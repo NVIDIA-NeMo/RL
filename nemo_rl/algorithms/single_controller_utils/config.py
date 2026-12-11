@@ -2201,7 +2201,10 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
             generation["backend"] == "vllm"
             and not cast(VllmConfig, generation)["vllm_cfg"]["async_engine"]
         ),
-        "policy.sequence_packing.enabled": policy["sequence_packing"]["enabled"],
+        "policy.automodel_cfg.pipeline_parallel_size": (
+            policy["sequence_packing"]["enabled"]
+            and automodel["pipeline_parallel_size"] != 1
+        ),
         "policy.dynamic_batching.enabled": policy["dynamic_batching"]["enabled"],
         "policy.automodel_cfg.tensor_parallel_size": (
             automodel["tensor_parallel_size"] != 1
@@ -2224,17 +2227,41 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
         ),
         "policy.draft.enabled": draft is not None and draft.enabled,
         "policy.quant_cfg": policy.get("quant_cfg") is not None,
-        "policy.precision": policy["precision"] not in ("bfloat16", "float32"),
+        "policy.precision": (
+            policy["precision"] != "bfloat16"
+            if policy["sequence_packing"]["enabled"]
+            else policy["precision"] not in ("bfloat16", "float32")
+        ),
     }
     rejected = [key for key, is_unsupported in unsupported.items() if is_unsupported]
     if rejected:
         raise ValueError(
             "AutoModel SC supports text GRPO on in_order sampling, full-batch or "
             "streaming, no prompt drops, disaggregated async vLLM, fixed "
-            "microbatches, FSDP2 with "
+            "microbatches or sequence packing (PP=1), FSDP2 with "
             "TP=CP=1, and unquantized bf16/fp32 full-parameter training. "
             f"Unsupported: {', '.join(rejected)}"
         )
+
+    packing = policy["sequence_packing"]
+    backend = automodel.get("automodel_kwargs", {}).get("backend", {})
+    if packing["enabled"] is True and backend.get("dispatcher") == "hybridep":
+        train_budget = packing["train_mb_tokens"]
+        logprob_budget = packing["logprob_mb_tokens"]
+        # HybridEP specializes its combine kernel in chunks of 64 tokens.
+        if train_budget % 64:
+            raise ValueError(
+                "AutoModel SC HybridEP sequence packing requires "
+                "policy.sequence_packing.train_mb_tokens to be a multiple of 64 "
+                f"(the padded input width for both stages); got {train_budget}."
+            )
+        if logprob_budget > train_budget:
+            raise ValueError(
+                "AutoModel SC HybridEP sequence packing requires "
+                f"policy.sequence_packing.logprob_mb_tokens ({logprob_budget}) "
+                "to be at most train_mb_tokens "
+                f"({train_budget}), which sets the padded input width."
+            )
 
 
 def _validate_rewritten_history_compaction(master_config: MasterConfig) -> None:

@@ -389,7 +389,6 @@ def validate_and_prepare_config(
                 "because FlashAttention does not support float32 inputs."
             )
         print(f"[Rank {rank}] Sequence packing is enabled for model {model_name}")
-        print(f"[Rank {rank}] Using FlashAttention2 for sequence packing")
 
     # Get HF config overrides
     hf_config_overrides = config.get("hf_config_overrides", {}) or {}
@@ -905,10 +904,8 @@ def setup_model_and_optimizer(
     # the explicit attn_implementation kwarg passed to from_pretrained() below.
     if "attn_implementation" in automodel_kwargs:
         requested = automodel_kwargs.pop("attn_implementation")
-        # Sequence packing relies on flash_attention_2 to honor cu_seqlens; any
-        # other backend would silently run cross-document attention. Packing with
-        # cp_size > 1 is already rejected above (see the cp_size/enable_seq_packing
-        # check), so enable_seq_packing here implies cp_size == 1 -> flash_attention_2.
+        # The Hugging Face packing path uses FlashAttention2 for document boundaries.
+        # Native AutoModel models select their attention backend through backend.attn.
         if runtime_config.enable_seq_packing and requested != "flash_attention_2":
             raise ValueError(
                 "sequence_packing requires attn_implementation='flash_attention_2', "

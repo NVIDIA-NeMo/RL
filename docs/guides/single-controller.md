@@ -18,8 +18,8 @@ uv run examples/run_grpo_single_controller.py --config <your-sc.yaml>
 
 ### AutoModel full-batch baseline
 
-AutoModel supports the initial text GRPO baseline: dense and MoE full-parameter FSDP2, TP=CP=1, fixed microbatches, disaggregated async vLLM, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step` for full-batch execution.
-Packing, dynamic batching, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, dynamic sampling, and token capture are not enabled in this stage.
+AutoModel supports text GRPO with dense and MoE full-parameter FSDP2, TP=CP=1, fixed or sequence-packed microbatches, disaggregated async vLLM, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step` for full-batch execution.
+Dynamic batching, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, dynamic sampling, and token capture are outside the supported AutoModel SC configuration.
 Both prompt-drop budgets must be zero.
 Explicit unsupported settings fail at setup.
 
@@ -52,12 +52,22 @@ uv run --extra automodel pytest unit/models/policy/test_automodel_split_parity.p
 
 See the [AutoModel full-batch design](../design-docs/automodel-single-controller-full-batch.md) for the lifecycle, numerical primitives, forward-padding contract, and training comparison curves.
 
+### AutoModel sequence packing
+
+Sequence packing groups text samples by token budget within each full-batch or streaming dispatch. It applies to policy training and policy/reference logprobs. It requires BF16, PP=1, and dynamic batching disabled. Native Qwen3.5 dense and MoE use Transformer Engine attention with fused RoPE disabled to preserve sample boundaries.
+
+| Setting | Effect |
+| --- | --- |
+| `policy.sequence_packing.enabled` | Enables sequence packing for the policy. |
+| `policy.sequence_packing.train_mb_tokens` | Training pack token budget and minimum padded width for both training and logprob forwards. With HybridEP, use a multiple of 64. |
+| `policy.sequence_packing.logprob_mb_tokens` | Logprob pack token budget. With HybridEP, keep it at or below `train_mb_tokens`. |
+
 ### AutoModel streaming
 
 Text GRPO with the per-prompt `grpo` advantage estimator also accepts `0 < async_rl.min_groups_for_streaming_train < grpo.num_prompts_per_step`.
 The `in_order` sampler accepts the same lookahead settings as full-batch dispatch.
 Ready prompt groups are processed while the remaining groups generate; one optimizer/scheduler update and refit still occur after the entire step.
-The sampler aligns chunks to both training and logprob microbatches on every DP rank.
+With fixed microbatches, the sampler aligns chunks to both training and logprob microbatches on every DP rank.
 For DP16 with four responses per prompt and MBS1, chunks contain multiples of four prompt groups, so an eight-prompt step can split 4+4.
 Setup rejects a streaming floor that rounds up to the whole step.
 The sampler may return the entire step when it is already ready.

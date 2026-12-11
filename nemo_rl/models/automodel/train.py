@@ -68,6 +68,7 @@ from nemo_rl.models.automodel.data import (
     drop_explicit_only_kwargs_not_in_forward,
     filter_multimodal_kwargs_for_model,
 )
+from nemo_rl.models.automodel.packed_attention import packed_attention_kwargs
 from nemo_rl.models.automodel.router_replay import (
     ReplayGate,
     microbatch_replay_context,
@@ -112,7 +113,7 @@ def _build_model_batch(
     if processed_inputs.position_ids is not None:
         model_batch["position_ids"] = processed_inputs.position_ids
     if processed_inputs.has_flash_attention:
-        model_batch["flash_attn_kwargs"] = processed_inputs.flash_attn_kwargs
+        model_batch.update(packed_attention_kwargs(model, processed_inputs))
 
     if processed_inputs.is_multimodal:
         model_batch.update(
