@@ -190,6 +190,49 @@ def test_unserved_failure_requires_terminal_evidence(
     assert_loss_once(forest, [] if masked else records, records)
 
 
+def test_unserved_failure_masks_when_custom_policy_terminal_disagrees_with_witness(
+    forest: ForestCapture,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    records, replies = forest.capture([None, 0])
+    asyncio.run(
+        forest.harness.ledger.record_failure(
+            "attempt", "unserved", "engine_refused_request"
+        )
+    )
+    (tmp_path / "wrong_terminal_policy.py").write_text(
+        "def choose(records, result):\n"
+        "    if result.get('duplicate'):\n"
+        "        return [records[0], records[0]], records[0].response_id\n"
+        "    return list(records), records[0].response_id\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    env = _env(forest.harness)
+    env._selection_policy = "wrong_terminal_policy:choose"
+    env._unserved_call_failure = "ignore"
+    output = ordinary(replies) | {"reward": 1.0}
+
+    processed = asyncio.run(
+        env._postprocess_receipt_mode({"_ng_rollout_id": "attempt"}, output)
+    )
+    owner_receipt = processed["receipt"]
+    assert owner_receipt["capture_poisoned"] is True
+    assert owner_receipt["failure_reason"] == "terminal_not_identified"
+    assert owner_receipt["terminal_model_call_id"] is None
+    assert processed["logical_selection"].response_ids == ()
+    assert processed["logical_selection"].truncated is False
+
+    with pytest.raises(
+        ValueError, match="Selection must contain unique captured calls"
+    ):
+        asyncio.run(
+            env._postprocess_receipt_mode(
+                {"_ng_rollout_id": "attempt"}, output | {"duplicate": True}
+            )
+        )
+
+
 def receipt(records: list, *, terminal: Any) -> dict:
     return {
         "capture_key": "attempt",

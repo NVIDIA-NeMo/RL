@@ -2430,13 +2430,6 @@ Depending on your data shape, you may want to change these values."""
                 selected, terminal_response_id = select(
                     [r.model_copy(deep=True) for r in parsed.records], result
                 )
-                if (
-                    witnessed_terminal is not None
-                    and witnessed_terminal.response_id != terminal_response_id
-                ):
-                    raise TerminalNotIdentified(
-                        "Selected terminal disagrees with the witnessed scored call"
-                    )
                 selected_call_ids = {r.model_call_id for r in selected}
                 if not selected or len(selected_call_ids) != len(selected):
                     raise ValueError("Selection must contain unique captured calls")
@@ -2446,12 +2439,21 @@ Depending on your data shape, you may want to change these values."""
                     )
                 if terminal_response_id not in {r.response_id for r in selected}:
                     raise ValueError("Selection must identify its scored terminal")
+                if (
+                    witnessed_terminal is not None
+                    and witnessed_terminal.response_id != terminal_response_id
+                ):
+                    raise TerminalNotIdentified(
+                        "Selected terminal disagrees with the witnessed scored call"
+                    )
                 if any(f.model_call_id in selected_call_ids for f in parsed.failures):
                     capture_failed = True
                     selected = []
             except TerminalNotIdentified as error:
                 # Mask the owner rather than fail the run; reported per step.
                 print(f"⚠️ Rollout {owner!r} masked: {error}", file=sys.stderr)
+                selected = []
+                terminal_response_id = None
                 terminal_failure = str(error)
             except ValueError as error:
                 raise ValueError(f"Rollout {owner!r}: {error}") from error
