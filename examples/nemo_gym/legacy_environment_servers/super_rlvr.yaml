@@ -86,14 +86,6 @@ env:
           agent_server:
             type: responses_api_agents
             name: equivalence_llm_judge_simple_agent
-    single_step_tool_use_with_argument_comparison_environment_server:
-      environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
-          entrypoint: app.py
-          agent_server:
-            type: responses_api_agents
-            name: single_step_tool_use_with_argument_comparison_agent
     reasoning_gym_environment_server:
       environment_servers:
         _delete_key: single_agent_turn_legacy
@@ -197,19 +189,3 @@ env:
           agent_server:
             type: responses_api_agents
             name: inverse_if_simple_agent
-    search_pivot_single_step_tool_use_with_argument_comparison_environment_server:
-      environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
-          entrypoint: app.py
-          agent_server:
-            type: responses_api_agents
-            name: search_pivot_single_step_tool_use_with_argument_comparison_agent
-    toolcall_schema_single_step_tool_use_with_argument_comparison_environment_server:
-      environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
-          entrypoint: app.py
-          agent_server:
-            type: responses_api_agents
-            name: toolcall_schema_single_step_tool_use_with_argument_comparison_agent
