@@ -56,6 +56,10 @@ GROUP_TOKEN_MEAN_WEIGHT = "group_token_mean_inverse_tokens"
 # SingleController advantage stage reads it to pick the row's settings.
 AGENT_NAME_TAG = "agent_name"
 
+# Category used to aggregate prompt-group staleness and trainer version at admission.
+ROLLOUT_CATEGORY_TAG = "rollout_category"
+READY_WEIGHT_VERSION_TAG = "ready_weight_version"
+
 # The per-token members of `tq_token_sink.STAGING_FIELDS` (Gym's
 # `StagedCallRecord` deltas, under the names `stage()` renames them to). Named
 # here rather than inside the sink so `nemo_rl.utils.rpc_guard` can build its
@@ -73,6 +77,10 @@ SAMPLE_MASK = "sample_mask"
 MASK_SAMPLE = "mask_sample"
 TRUNCATED = "truncated"
 META_IDX = "meta_idx"
+
+# Forest rows MoE expert-bias statistics must skip: execution padding and
+# failed owners' borrowed inputs. Bool, one per row; Forest batches only.
+ROUTER_EXCLUDED_ROWS = "router_excluded_rows"
 
 # Token-aligned message-violation fields consumed by SingleController advantages.
 INVALID_TOOL_CALL_MASK = "invalid_tool_call_mask"
@@ -125,6 +133,7 @@ SC_ROLLOUT_SCHEMA_FIELDS = (
     OPD_FULL_TEACHER_INDEX_FIELD,
     INVALID_TOOL_CALL_MASK,
     MALFORMED_THINKING_MASK,
+    ROUTER_EXCLUDED_ROWS,
 )
 
 # Core fields the logprob workers require; multimodal extras added by TQPolicy._logprob_dispatch.

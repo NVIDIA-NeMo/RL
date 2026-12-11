@@ -47,7 +47,7 @@ def _restorer(checkpoint_path: Path, store: Any, metas: list[Any]) -> Any:
     controller_cls = SingleControllerActor.__ray_metadata__.modified_class
     ctrl = object.__new__(controller_cls)
     ctrl._privilege_store = store
-    ctrl._buffer = SimpleNamespace(meta_list=metas)
+    ctrl._buffer = SimpleNamespace(meta_list=metas, queue_recycle_enabled=False)
     ctrl._resume = ResumeSource(path=str(checkpoint_path))
     attach_rollout_checkpointing(ctrl)
     return ctrl._rollout_restorer

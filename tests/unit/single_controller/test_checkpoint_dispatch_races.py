@@ -1237,6 +1237,7 @@ def test_recovery_replays_step_7_without_readmitting_the_batch(
                         attempt.pop("logical_selection", None)
                         attempt.pop("gym_instance_id")
                         attempt.pop("gym_attempt")
+                        attempt.pop("environment_task_index")
         recovery_path = tmp_path / ROLLOUT_RECOVERY_STATE_FILENAME
         torch.save(saved_state, recovery_path)
         payload_sha256 = hashlib.sha256(recovery_path.read_bytes()).hexdigest()
@@ -1277,6 +1278,7 @@ def test_recovery_replays_step_7_without_readmitting_the_batch(
             collate_fn=rl_collate_fn,
         )
         controller._buffer = SimpleNamespace(
+            queue_recycle_enabled=False,
             count_for_target_step=lambda _target_step: 0,
             metadata_state_dict=lambda *, saved_capacity: {
                 "groups": [],
@@ -1415,6 +1417,7 @@ async def _turn_recovery_restart(
         collate_fn=rl_collate_fn,
     )
     controller._buffer = SimpleNamespace(
+        queue_recycle_enabled=False,
         count_for_target_step=lambda _target_step: 0,
         metadata_state_dict=lambda *, saved_capacity: {
             "groups": [],
@@ -1760,6 +1763,7 @@ def test_recovery_readmits_one_reserved_batch_only_once(tmp_path) -> None:
             }
         )
         controller._buffer = SimpleNamespace(
+            queue_recycle_enabled=False,
             count_for_target_step=lambda _target_step: 0,
             metadata_state_dict=lambda *, saved_capacity: {
                 "groups": [],
@@ -1927,11 +1931,13 @@ def test_recovery_load_does_not_require_every_unfinished_group_to_fit_at_once(
             }
         )
         controller._buffer = SimpleNamespace(
+            queue_recycle_enabled=False,
             metadata_state_dict=lambda *, saved_capacity: {
                 "groups": [{"group_id": f"canonical-{idx}"} for idx in range(3)],
                 "saved_capacity": saved_capacity,
-            }
+            },
         )
+        controller._sampler = _CountingInOrderSampler()
 
         # Three canonical groups plus two unfinished groups exceed capacity four,
         # but only the canonical groups occupy slots at restore time. Recovery is

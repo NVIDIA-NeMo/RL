@@ -36,18 +36,22 @@ from nemo_rl.algorithms import opd as opd_module
 from nemo_rl.algorithms.advantage_estimator import create_advantage_estimator
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
     InOrderSamplerConfig,
+    QueueRecycleSamplerConfig,
     ReadyFirstSamplerConfig,
     SamplerConfig,
     require_drop_accounting_members,
     required_buffer_capacity_for_config,
     sampler_requires_single_weight_batch,
     sampler_uses_pooled_replacements,
+    sampler_uses_queue_recycling,
 )
 from nemo_rl.algorithms.grpo import (
     _REWARD_PENALTY_FLAGS,
     GRPOConfig,
     RewardPenaltyConfig,
+    _validate_fused_linear_logprobs_config,
     _validate_seq_logprob_error_in_loss,
+    uses_fused_linear_logprobs,
 )
 from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
@@ -61,6 +65,7 @@ from nemo_rl.algorithms.opd import OnPolicyDistillationConfig
 from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.ppo_utils.privileged_value import privilege_budget_tokens
 from nemo_rl.algorithms.single_controller_utils.debug_writer import DebugWriterConfig
+from nemo_rl.algorithms.single_controller_utils.watchdog import WatchdogConfig
 from nemo_rl.data import DataConfig
 from nemo_rl.data_plane.interfaces import DataPlaneConfig
 from nemo_rl.data_plane.schema import (
@@ -73,7 +78,10 @@ from nemo_rl.distributed.virtual_cluster import (
     ClusterConfig,
 )
 from nemo_rl.environments.call_selection import resolve_selection_policy
-from nemo_rl.environments.nemo_gym import should_use_nemo_gym
+from nemo_rl.environments.nemo_gym import (
+    should_use_nemo_gym,
+    validate_rewritten_history_compaction,
+)
 from nemo_rl.environments.nemo_gym_task import (
     get_nemo_gym_attribution_key,
     is_nemo_gym_task,
@@ -85,7 +93,6 @@ from nemo_rl.experience.rollout_recovery import (
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
-    parse_nvfp4_pertoken_rollout,
     resolve_vllm_logprobs_mode,
 )
 from nemo_rl.models.policy import AutomodelConfig, MegatronConfig, PolicyConfig
@@ -415,6 +422,8 @@ class FleetHealthConfig(BaseModel, extra="allow"):
 # rate-limit subset it raises its own retry ceiling on each attempt, so answering with
 # one of these is an unbounded loop rather than a bounded one.
 _GYM_RETRY_STATUSES: frozenset[int] = frozenset({429, 500, 502, 503, 504, 520})
+_QUEUE_RECYCLE_EXCESS_WARN_FRACTION = 0.25
+_QUEUE_RECYCLE_EXCESS_ERROR_FRACTION = 0.50
 
 
 class GenerationRouterConfig(BaseModel, extra="allow"):
@@ -478,29 +487,6 @@ class GenerationRouterConfig(BaseModel, extra="allow"):
         return self
 
 
-class WatchdogConfig(BaseModel, extra="allow"):
-    """Last-resort detection for stalls that no other layer catches."""
-
-    # How often the watchdog task runs its checks.
-    interval_s: PositiveFloat = 30.0
-    # Rollouts in flight but none committed for this long counts as a stall.
-    stall_timeout_s: PositiveFloat = 600.0
-    # Whether a detected stall only reports, or ends the run.
-    stall_action: Literal["warn", "abort"] = "warn"
-    # Poll NeMo-Gym's own RunHelper for dead subprocess servers each tick.
-    gym_subprocess_check: bool = True
-
-    @model_validator(mode="after")
-    def _check_consistent(self) -> "WatchdogConfig":
-        if self.stall_timeout_s <= self.interval_s:
-            raise ValueError(
-                f"async_rl.stall_watchdog.stall_timeout_s ({self.stall_timeout_s}) must be "
-                f"> interval_s ({self.interval_s}); otherwise the watchdog reports a "
-                "stall before it has had a chance to observe one."
-            )
-        return self
-
-
 class RefitActorConfig(BaseModel, extra="allow"):
     """Run the weight synchronizer in a separate CPU Ray actor (weight_sync/refit_actor.py)."""
 
@@ -539,6 +525,8 @@ class AsyncRLConfig(BaseModel, extra="allow"):
     # Teardown after a controller-side failure still publishes it. Cannot be combined
     # with rollout snapshots (rollout_checkpointing.snapshot_attempt_interval_s).
     defer_async_checkpoint_finalize: bool = False
+    # Emit per-lag bucket counts globally and per category, in addition to summaries.
+    log_staleness_buckets: bool = False
     # Staleness policy shared by the rollout and train pumps.
     sampler: SamplerConfig = Field(
         default_factory=InOrderSamplerConfig,
@@ -571,7 +559,7 @@ class AsyncRLConfig(BaseModel, extra="allow"):
     # what decides host-memory high-water mark on a generation-bound run.
     max_groups_for_streaming_train: Optional[int] = None
     # Cap on in-flight generate_and_push calls in the rollout pump.
-    max_inflight_prompts: int = 32
+    max_inflight_prompts: PositiveInt = 32
     # Cap on unconsumed rollout groups buffered in the DataPlane (backpressure).
     max_buffered_rollouts: int = 64
     # Enable per-rollout diagnostic prints (prompt content / completion previews).
@@ -755,12 +743,29 @@ class ForestConfig(BaseModel, extra="allow"):
     # all_captured includes every captured call, including abandoned attempts.
     # Custom policies use an importable package.module:function path.
     selection_policy: str = "returned_history"
+    # Cap physical rows, retaining a scored-call row in plan order; None keeps all.
+    max_rows_per_rollout: Optional[PositiveInt] = None
     # Which segments the token-level reward penalties (unwanted tokens,
     # malformed think tags) check.
     # scored_segment: the scored segment up to the scored call, inclusive (default).
-    # all_segments: also every other segment in full; any hit zeroes the owner's reward.
+    # all_segments: also every other segment in full, including rows
+    # max_rows_per_rollout drops; any hit zeroes the owner's reward.
     # Text penalties run once per rollout, on the scored response.
     penalty_scope: Literal["scored_segment", "all_segments"] = "scored_segment"
+    # What a failed segment invalidates.
+    # owner: every row of its logical rollout (default).
+    # row: only that row, unless it holds the scored call. Sequence-logprob-error
+    # and overlong filtering then mask each failing row alone, the scored row
+    # included.
+    owner_failure_scope: Literal["owner", "row"] = "owner"
+    # Mask a root segment that was never continued when another root started
+    # from the same prompt tokens and was continued (a retried first request).
+    mask_uncontinued_roots: bool = False
+    # vLLM generation only. Mask the whole rollout when a later call carries
+    # assistant history that matches no captured call (rewritten history),
+    # instead of rooting it as a new segment, so earlier generations never
+    # train as prompt. A subagent's first call carries no assistant history.
+    invalidate_rewritten_history: bool = False
 
     @field_validator("selection_policy")
     @classmethod
@@ -791,10 +796,18 @@ class TokenCaptureConfig(BaseModel, extra="allow"):
     # Hard deadline per control-plane call (S5 finding: control-plane death must
     # surface as a failed dispatch, not a silent retry stall).
     control_timeout_s: float = 60.0
-    # Root for Gym's per-rollout capture ledgers and base capture layer. None =
-    # derived at setup
-    # under the run's log dir.
+    # Root for Gym's per-rollout capture ledgers and base capture layer.
+    # None = derived at setup as a fresh directory under /tmp/nemo_rl-<user>/token_capture on each Gym node's local disk.
+    # Ledger traffic is many small-file metadata operations, which must stay off shared filesystems.
+    # Each Gym actor runs all of its servers on its own node,
+    # and a checkpoint copies the ledger rows it needs into the checkpoint directory,
+    # so nothing reads the ledgers from another node or after the run.
     capture_dir: Optional[str] = None
+    # Delete this run's ledgers when each Gym actor shuts down.
+    # Set False to keep them for debugging,
+    # or to skip the delete when the Slurm or Kubernetes epilogue already wipes node-local disk,
+    # which saves shutdown time on long runs.
+    capture_dir_cleanup: bool = True
     # How NeMo-Gym reaches the capture host; derived during setup, users should not
     # set it. "dynamo" = vLLM served through the Dynamo frontend
     # (policy.generation.dynamo): same workers and capture code, but Gym's
@@ -855,15 +868,21 @@ class RolloutRecoveryConfig(BaseModel, extra="allow"):
     # Seconds Gym gets to park its in-flight steps; see the exemplar YAML.
     gym_prepare_timeout_s: Annotated[float, Field(gt=0)] = 300.0
     # With target_level='turn' or 'prefix', a Gym server whose checkpoint mode
-    # is restart_only (the default for agents and resources servers) starts
-    # every in-flight rollout over after a crash. False fails setup and names such
-    # servers; true accepts them with a warning.
+    # is restart_only (the default for agents, resources servers and environment
+    # servers) starts every in-flight rollout over after a crash. False fails
+    # setup and names such servers; true accepts them with a warning.
     allow_restart_only_gym_servers: bool = False
     # Per-generation-owner TQ I/O limits for saved partial responses
     # (target_level: prefix). Rows per TQ write at a checkpoint cut.
     prefix_write_max_rows: Annotated[int, Field(gt=0)] = 256
     # Tokens per TQ write at a checkpoint cut; a larger row is written alone.
     prefix_write_max_tokens: Annotated[int, Field(gt=0)] = 4_194_304
+    # Writer actors per engine, or per HTTP frontend on native vLLM, that build
+    # and write a cut's rows in parallel, each needing one free CPU on its
+    # generation node. Only with target_level: prefix on a TransferQueue data
+    # plane, where the rows are built in writer actors rather than in the
+    # generation worker.
+    prefix_writers: Annotated[int, Field(gt=0)] = 1
     # Rows per TQ read at restore. 1 = each restore reads on its own.
     prefix_read_max_rows: Annotated[int, Field(gt=0)] = 256
 
@@ -1285,6 +1304,26 @@ def validate_sampler_buffer_capacity(
         )
 
 
+def validate_queue_recycle_concurrency(
+    *, max_inflight_prompts: int, num_prompts_per_step: int, max_staleness_versions: int
+) -> None:
+    """Check the in-flight prompt limit against one staleness window of training."""
+    window_groups = num_prompts_per_step * max_staleness_versions
+    excess_fraction = (max_inflight_prompts - window_groups) / max_inflight_prompts
+    if excess_fraction <= _QUEUE_RECYCLE_EXCESS_WARN_FRACTION:
+        return
+
+    message = (
+        f"queue_recycle: {excess_fraction:.1%} of max_inflight_prompts={max_inflight_prompts} "
+        f"falls outside the {window_groups}-group training window "
+        f"({num_prompts_per_step} prompts per step × {max_staleness_versions} versions). "
+        "Lower max_inflight_prompts or raise max_staleness_versions."
+    )
+    if excess_fraction > _QUEUE_RECYCLE_EXCESS_ERROR_FRACTION:
+        raise ValueError(message)
+    warnings.warn(message, stacklevel=2)
+
+
 def _validate_opd_full_config(
     master_config: MasterConfig, opd_config: OnPolicyDistillationConfig
 ) -> None:
@@ -1475,10 +1514,6 @@ def _validate_privileged_value(master_config: MasterConfig) -> None:
         return
     ppo_config = master_config.ppo
     assert ppo_config is not None  # a value block implies the PPO path
-    if master_config.token_capture.forest.enabled:
-        raise ValueError(
-            "value.privileged_value does not support token_capture.forest.enabled yet."
-        )
     if ppo_config.value_training_mode != "whole_batch":
         raise ValueError(
             "value.privileged_value requires ppo.value_training_mode="
@@ -1680,33 +1715,20 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
             "grpo.length_penalty."
         )
 
-    # Rejected here rather than at the first advantage call, which is a whole
-    # round of rollouts and logprobs later: gdpo needs one reward column per
-    # component and SC's payload writes a single total_reward, with
-    # AdvantageConfig.repeated_batch_fields never populated.
+    # Rejected at setup: the advantage stage never fetches the reward/<name>
+    # columns, and the first advantage call is a full round of rollouts later.
     if algo_cfg.adv_estimator.name == "gdpo":
         raise NotImplementedError(
             "adv_estimator 'gdpo' is not supported on the SingleController "
-            "path. It needs per-component reward columns (reward/<name>), and "
-            "the SC payload writes only total_reward, so the first advantage "
-            "call would raise 'GDPO requires multiple reward components' after "
-            "the run had already paid for a full step of rollouts. Set "
-            "adv_estimator.name to 'grpo'."
+            "path. The advantage stage does not fetch the per-component reward "
+            "columns (reward/<name>), so the first advantage call would raise "
+            "'GDPO requires multiple reward components' after the run had "
+            "already paid for a full step of rollouts. Set adv_estimator.name "
+            "to 'grpo'."
         )
 
     async_config = master_config.async_rl
     generation_config = master_config.policy["generation"]
-    if (
-        generation_config["backend"] == "vllm"
-        and parse_nvfp4_pertoken_rollout(cast(VllmConfig, generation_config))
-        is not None
-    ):
-        raise ValueError(
-            "SingleController does not support generation.nvfp4_pertoken_rollout: "
-            "the mode requires colocated vLLM rollout, while SingleController "
-            "requires non-colocated vLLM rollout. Disable nvfp4_pertoken_rollout "
-            "or use the supported GRPO entry point examples/run_grpo.py."
-        )
     if generation_config["colocated"]["enabled"]:
         if generation_config["backend"] != "megatron":
             raise ValueError(
@@ -1804,6 +1826,7 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
             f"({async_config.min_groups_for_streaming_train}) == "
             f"{algo_prefix}.num_prompts_per_step ({algo_cfg.num_prompts_per_step}). "
             "To stream with gae/raw_reward, set normalize_advantages=false; "
+            "for PPO, also set ppo.masked_reward_policy=exclude; "
             "with opd, set subtract_global_baseline=false."
         )
 
@@ -2062,15 +2085,12 @@ def validate_grpo_chunk_cap_alignment(
 ) -> None:
     """Reject a GRPO chunk cap whose samples cannot split across the policy.
 
-    GRPO passes no ``group_multiple`` to the sampler, so a chunk can be any size
-    from the floor up to the cap, and the training dispatch shards it without
-    ``allow_uneven_shards``. The chunk therefore has to satisfy the same
+    The training dispatch shards chunks without ``allow_uneven_shards``.
+    A capped chunk therefore has to satisfy the same
     ``sample_multiple`` PPO aligns to: the DP split, and under static batching the
     microbatch split inside each rank as well. This guards the full-cap chunk
     only: a cap of 3 at 2 generations per prompt is 6 samples, which fails on a
-    DP of 4. An unaligned chunk below the cap stays reachable, as it already is
-    from an unaligned ``min_groups_for_streaming_train``, which no validator
-    covers today.
+    DP of 4. AutoModel additionally aligns the sampler's selections below the cap.
 
     Only a cap below ``num_prompts_per_step`` can bind, and Forest is exempt:
     execution padding brings each training batch to the execution row multiple,
@@ -2107,6 +2127,40 @@ def validate_grpo_chunk_cap_alignment(
         )
 
 
+def resolve_automodel_grpo_chunk_alignment(
+    master_config: MasterConfig, policy_dp: int
+) -> int:
+    """Resolve whole prompt-group alignment for static AutoModel streaming."""
+    policy = master_config.policy
+    automodel = policy.get("automodel_cfg")
+    grpo = master_config.grpo
+    min_groups = master_config.async_rl.min_groups_for_streaming_train
+    if (
+        not automodel
+        or not automodel["enabled"]
+        or min_groups >= grpo.num_prompts_per_step
+    ):
+        return 1
+
+    sample_alignment = sample_multiple(policy, policy_dp)
+    group_multiple = sample_alignment // math.gcd(
+        sample_alignment, grpo.num_generations_per_prompt
+    )
+    if grpo.num_prompts_per_step % group_multiple:
+        raise ValueError(
+            f"AutoModel streaming requires num_prompts_per_step divisible by {group_multiple}"
+        )
+    aligned_floor = math.ceil(min_groups / group_multiple) * group_multiple
+    if aligned_floor >= grpo.num_prompts_per_step:
+        raise ValueError(
+            f"AutoModel streaming minimum ({min_groups} prompt groups) aligns to "
+            f"{aligned_floor} groups, which fills the entire step "
+            f"({grpo.num_prompts_per_step} groups). Reduce the minimum or "
+            "increase num_prompts_per_step."
+        )
+    return group_multiple
+
+
 def _validate_automodel_single_controller_config(master_config: MasterConfig) -> None:
     """Fail before allocating workers for unsupported AutoModel SC combinations."""
     policy = master_config.policy
@@ -2117,18 +2171,24 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
     algo_cfg = algo_config(master_config)
     async_cfg = master_config.async_rl
     sampler = async_cfg.sampler
+    streaming = async_cfg.min_groups_for_streaming_train < algo_cfg.num_prompts_per_step
     generation = policy["generation"]
     lora = automodel.get("lora_cfg")
     draft = policy.get("draft")
-    # The worker needs a complete batch; reject everything that can close a step short.
+    # The optimizer needs a complete batch across the step.
     unsupported = {
         "ppo": is_ppo_run(master_config),
+        "loss_fn.positive_example_nll_weight": (
+            streaming and master_config.loss_fn.positive_example_nll_weight != 0
+        ),
         "on_policy_distillation.enabled": opd_module.is_opd_enabled(master_config),
         "grpo.use_dynamic_sampling": algo_cfg.use_dynamic_sampling,
         "token_capture.enabled": master_config.token_capture.enabled,
         "async_rl.sampler.name": not isinstance(sampler, InOrderSamplerConfig),
         "async_rl.min_groups_for_streaming_train": (
-            async_cfg.min_groups_for_streaming_train != algo_cfg.num_prompts_per_step
+            not 1
+            <= async_cfg.min_groups_for_streaming_train
+            <= algo_cfg.num_prompts_per_step
         ),
         "async_rl.rollout_failure.max_skipped_prompts": bool(
             async_cfg.rollout_failure.max_skipped_prompts
@@ -2170,12 +2230,20 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
     rejected = [key for key, is_unsupported in unsupported.items() if is_unsupported]
     if rejected:
         raise ValueError(
-            "AutoModel SC supports text GRPO on in_order sampling, full-batch "
+            "AutoModel SC supports text GRPO on in_order sampling, full-batch or "
             "streaming, no prompt drops, disaggregated async vLLM, fixed "
             "microbatches, FSDP2 with "
             "TP=CP=1, and unquantized bf16/fp32 full-parameter training. "
             f"Unsupported: {', '.join(rejected)}"
         )
+
+
+def _validate_rewritten_history_compaction(master_config: MasterConfig) -> None:
+    """Reject explicit Gym compaction settings incompatible with the rewrite guard."""
+    gym = master_config.env.get("nemo_gym")
+    if gym is None or gym.get("shards"):
+        return
+    validate_rewritten_history_compaction(gym)
 
 
 def validate_single_controller_config(master_config: MasterConfig) -> None:
@@ -2191,6 +2259,18 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "setup requires policy-first initialization. Use the non-streaming "
             "GRPO or distillation entrypoint. Tracked in "
             "https://github.com/NVIDIA-NeMo/RL/issues/5415."
+        )
+    forest = master_config.token_capture.forest
+    if forest.enabled and forest.invalidate_rewritten_history:
+        _validate_rewritten_history_compaction(master_config)
+    if (
+        forest.enabled
+        and forest.invalidate_rewritten_history
+        and master_config.policy["generation"]["backend"] != "vllm"
+    ):
+        raise ValueError(
+            "token_capture.forest.invalidate_rewritten_history requires the vllm "
+            "generation backend"
         )
     if master_config.loss_fn.seq_logprob_error_in_loss:
         _validate_seq_logprob_error_in_loss(master_config)
@@ -2210,9 +2290,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         positive_example_nll_weight=loss_config.positive_example_nll_weight,
         seq_logprob_error_in_loss=loss_config.seq_logprob_error_in_loss,
     )
-    _validate_algo_settings(master_config)
-    _validate_automodel_single_controller_config(master_config)
-
     async_config = master_config.async_rl
     algo_cfg = algo_config(master_config)
 
@@ -2252,7 +2329,8 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "SingleController multiple dataloaders require a positive "
                 "num_prompts_per_dataloader that divides num_prompts_per_step."
             )
-        if not data_config.get("custom_dataloader"):
+        custom_dataloader = data_config.get("custom_dataloader")
+        if not custom_dataloader:
             raise ValueError(
                 "SingleController multiple dataloaders require data.custom_dataloader."
             )
@@ -2261,6 +2339,15 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             raise ValueError(
                 "SingleController multiple dataloaders require data.train to list "
                 "exactly two task sources."
+            )
+        if (
+            custom_dataloader
+            == "examples.custom_dataloader.custom_dataloader.example_custom_dataloader"
+            and algo_cfg.num_prompts_per_step != len(train_configs) * prompts_per_source
+        ):
+            raise ValueError(
+                "example_custom_dataloader takes one batch from each task; set "
+                "grpo.num_prompts_per_step to twice data.num_prompts_per_dataloader."
             )
         checkpointing = master_config.checkpointing
         if checkpointing.enabled and is_msc_path(checkpointing.checkpoint_dir):
@@ -2276,6 +2363,46 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "save_data_plane=true and load_replay_buffer=true to restore "
                 "prompt ownership along with the dataloader cursors."
             )
+
+    uses_queue_recycling = sampler_uses_queue_recycling(async_config.sampler)
+    if uses_queue_recycling:
+        if is_ppo_run(master_config) or master_config.token_capture.enabled:
+            raise ValueError(
+                "queue_recycle currently requires GRPO without token_capture"
+            )
+        if algo_cfg.use_dynamic_sampling:
+            raise ValueError(
+                "queue_recycle requires grpo.use_dynamic_sampling=false: a recycled "
+                "prompt must produce a completed group, but dynamic sampling can filter it."
+            )
+        if master_config.policy["generation"]["colocated"]["enabled"]:
+            raise ValueError("queue_recycle prefetch requires non-colocated generation")
+        if algo_cfg.max_num_epochs is not None:
+            raise ValueError(
+                "queue_recycle uses a cycling dataset; set max_num_epochs=null and max_num_steps"
+            )
+        if algo_cfg.max_num_steps <= 0:
+            raise ValueError("queue_recycle requires a positive grpo.max_num_steps")
+        if async_config.min_groups_for_streaming_train != algo_cfg.num_prompts_per_step:
+            raise ValueError(
+                "queue_recycle requires complete prompt batches before training"
+            )
+        failure = async_config.rollout_failure
+        if failure.max_skipped_prompts or failure.max_consecutive_dropped_prompts:
+            raise ValueError(
+                "queue_recycle requires fail-fast rollout failure budgets (both drop limits=0)"
+            )
+        # Custom samplers supply their effective bound when constructed.
+        if isinstance(async_config.sampler, QueueRecycleSamplerConfig):
+            validate_queue_recycle_concurrency(
+                max_inflight_prompts=async_config.max_inflight_prompts,
+                num_prompts_per_step=algo_cfg.num_prompts_per_step,
+                max_staleness_versions=async_config.sampler.max_staleness_versions,
+            )
+
+    _validate_algo_settings(master_config)
+    _validate_automodel_single_controller_config(master_config)
+    _validate_fused_linear_logprobs_config(master_config.policy)
 
     # The sampler's drop-accounting members are read on the async SC path regardless
     # of dynamic sampling, so a custom sampler missing one must fail validation here.
@@ -2408,15 +2535,13 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "See docs/guides/sampler-replay.md#head-size-and-top-p"
             )
 
-        megatron_cfg = master_config.policy.get("megatron_cfg") or {}
-        if megatron_cfg.get("enabled") and megatron_cfg.get(
-            "use_fused_linear_logprobs"
-        ):
+        if uses_fused_linear_logprobs(master_config.policy):
             raise ValueError(
                 "loss_fn.score_centering and policy.generation.sampler_replay.enabled "
                 "need vocabulary logits; disable "
                 "policy.megatron_cfg.use_fused_linear_logprobs"
             )
+        megatron_cfg = master_config.policy.get("megatron_cfg") or {}
         if megatron_cfg.get("enabled") and megatron_cfg.get("reuse_logits_storage"):
             raise ValueError(
                 "loss_fn.score_centering reads the packed logits again; disable "
