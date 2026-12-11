@@ -472,9 +472,12 @@ def test_an_uncaptured_call_answers_with_its_tokens_in_one_chunk(modules, logpro
     }
 
 
-def test_a_captured_call_is_staged_with_the_final_chunks_policy_epoch(modules):
+# Engines that finish a call: a decode engine after the handoff, or an
+# aggregated engine on its own.
+@pytest.mark.parametrize("role", ["decode", "aggregated"])
+def test_a_captured_call_is_staged_with_the_final_chunks_policy_epoch(modules, role):
     host = _Host()
-    engine = _engine(modules, "decode", host)
+    engine = _engine(modules, role, host)
     engine.items = _ITEMS
     (chunk,) = _run(engine, _gym_request(modules, admission=TOKEN_IN, prefix_len=4))
 

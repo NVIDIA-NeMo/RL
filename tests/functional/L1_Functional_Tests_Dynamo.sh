@@ -52,6 +52,7 @@ run_test fast uv run --no-sync bash ./tests/functional/grpo_async_gym_single_con
 # The tiny DeepSeek model adds a second routing layout to the native run's Qwen3-MoE build.
 run_test fast uv run --no-sync bash ./tests/functional/grpo_router_replay_prefix_recovery_single_controller_1n2g.sh ++policy.generation.dynamo=true policy.model_name=silence09/DeepSeek-R1-Small-2layers policy.tokenizer.name=silence09/DeepSeek-R1-Small-2layers
 # grpo_dynamo_pd_megatron_single_controller.sh joins once the pinned Megatron-LM's InferenceConfig has disaggregation_role.
+# It then also runs with ++policy.generation.disaggregation.enabled=false for aggregated Megatron engines behind Dynamo.
 
 cd "${PROJECT_ROOT}/tests"
 if compgen -G ".coverage*" > /dev/null; then

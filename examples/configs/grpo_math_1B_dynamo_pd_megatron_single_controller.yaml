@@ -9,11 +9,13 @@
 #
 # Weight updates use the packed collective by default, as for backend: megatron
 # with colocated.enabled: false; refit_transport: mcore selects Megatron-Core's
-# native refit, as the aggregated Megatron engines use. Before each refit every
+# native refit, as Megatron engines without Dynamo use. Before each refit every
 # engine is suspended in one wave, without waiting for decode to pull
 # handed-off prefill blocks; after the refit every engine resumes in one wave.
 # async_rl.generation_fleet_health.refit_timeout_s bounds each step
 # (null below: no deadline).
+# grpo_math_1B_dynamo_megatron_single_controller.yaml is the same run with
+# aggregated engines.
 defaults: grpo_math_1B_megatron_single_controller.yaml
 
 async_rl:
@@ -31,7 +33,7 @@ policy:
   # logical weights through the refit.
   generation:
     backend: megatron
-    # Serve the engines through a managed Dynamo frontend (prefill/decode only).
+    # Serve the engines through a managed Dynamo frontend.
     dynamo: true
     # null: packed collective (train rank zero broadcasts HF tensors; every
     # engine rank imports them). mcore: Megatron-Core's native refit, with

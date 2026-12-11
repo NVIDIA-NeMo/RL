@@ -206,7 +206,7 @@ def test_a_training_only_worker_has_no_role_and_imports_no_integration(
     assert imported == []
 
 
-@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize("role", ["aggregated", "prefill", "decode"])
 def test_an_engine_role_runs_the_early_megatron_lm_check(monkeypatch, role):
     checks = []
     monkeypatch.setattr(
@@ -223,10 +223,10 @@ def test_an_engine_role_runs_the_early_megatron_lm_check(monkeypatch, role):
 
 
 def test_an_unknown_engine_role_is_refused():
-    worker = _bare_worker(role="aggregated")
-    with pytest.raises(ValueError, match="must be 'prefill' or 'decode'"):
+    worker = _bare_worker(role="sideways")
+    with pytest.raises(ValueError, match="must be 'aggregated', 'prefill' or 'decode'"):
         worker._disaggregation_role
-    with pytest.raises(ValueError, match="must be 'prefill' or 'decode'"):
+    with pytest.raises(ValueError, match="must be 'aggregated', 'prefill' or 'decode'"):
         worker._check_generation_requirements(worker.cfg)
 
 
@@ -293,6 +293,22 @@ def test_dynamo_worker_builds_the_handoff_engine(engine_modules, role):
         role=role, require_handoff_claim=True
     )
     plain.assert_not_called()
+
+
+def test_an_aggregated_engine_builds_the_plain_engine(engine_modules):
+    """Nothing is handed off: no NIXL, no role for Megatron-LM, a local coordinator."""
+    plain, handoff = engine_modules
+    worker = _bare_worker(role="aggregated")
+    controller, context = MagicMock(), MagicMock()
+
+    assert worker._disaggregation_role == "aggregated"
+    assert worker._inference_config_overrides() == {}
+    assert worker._coordinator_kwargs() == {}
+    assert worker._build_dynamic_inference_engine(controller, context) is (
+        plain.return_value
+    )
+    plain.assert_called_once_with(controller, context)
+    handoff.assert_not_called()
 
 
 def test_engine_state_reset_clears_the_event_reporter_and_endpoint():
@@ -514,7 +530,7 @@ def _wait_until(predicate, timeout=5.0):
         time.sleep(0.01)
 
 
-@pytest.mark.parametrize("role", ["prefill", "decode"])
+@pytest.mark.parametrize("role", ["aggregated", "prefill", "decode"])
 def test_start_dynamo_endpoint_hosts_the_adapter_on_the_inference_loop(
     dynamo_endpoint_env, role
 ):
@@ -652,6 +668,24 @@ def test_attach_dynamo_events_reports_ready_to_the_adapter_once(dynamo_endpoint_
     assert len(env.records.reporters) == 1 and len(reporter.events) == 1
 
 
+def test_an_aggregated_engine_reports_events_without_a_progress_callback(
+    dynamo_endpoint_env,
+):
+    """The plain engine has no set_progress_callback; only decode probes wait on progress."""
+    env = dynamo_endpoint_env
+    address = _start(env, role="aggregated")["parent_event_address"]
+    # Spec'd like Megatron-LM's plain engine: set_progress_callback is absent.
+    env.worker.dynamic_inference_engine = MagicMock(spec=["is_mp_coordinator"])
+
+    env.worker.attach_dynamo_events(parent_event_address=address)
+
+    (reporter,) = env.records.reporters
+    assert reporter.started_on is env.worker._inference_loop
+    assert reporter.events == [
+        ("ready", {"coordinator_address": "tcp://10.0.0.5:6000"})
+    ]
+
+
 def test_dynamo_worker_requires_the_megatron_dynamo_integration(monkeypatch):
     module = "megatron.inference.integrations.dynamo.dynamic_engine"
     monkeypatch.setitem(sys.modules, module, types.ModuleType(module))
@@ -729,17 +763,19 @@ _MCORE_GENERATION_CONFIG = {
 }
 
 # (worker class, role): the plain mixin, the composite with no role (every
-# Megatron worker now), and the composite as a prefill or decode engine.
+# Megatron worker now), and the composite as a prefill, decode or aggregated engine.
 _HOSTS = [
     pytest.param(MegatronGenerationMixin, None, id="plain_mixin"),
     pytest.param(_Worker, None, id="no_role"),
     pytest.param(_Worker, "prefill", id="prefill"),
     pytest.param(_Worker, "decode", id="decode"),
+    pytest.param(_Worker, "aggregated", id="aggregated"),
 ]
 
 # Only this test builds the real InferenceConfig; the other _HOSTS users stay as they are.
 _HOSTS_ON_INSTALLED_MEGATRON_LM = [
     *_HOSTS[:2],
+    _HOSTS[-1],
     *(
         pytest.param(_Worker, role, id=role, marks=_needs_role(TypeError))
         for role in ("prefill", "decode")
@@ -779,7 +815,7 @@ def _engine_ready_worker(monkeypatch, cls, role):
 
 
 def _expected_overrides(role):
-    if role is None:
+    if role is None or role == "aggregated":
         return {}
     return {"kv_transport_backend": "nixl", "disaggregation_role": role}
 
@@ -800,7 +836,7 @@ def test_role_overrides_reach_the_inference_config(monkeypatch, cls, role):
 
     expected = _expected_overrides(role)
     assert {key: seen[key] for key in expected} == expected
-    if role is None:
+    if role is None or role == "aggregated":
         assert "disaggregation_role" not in seen
 
 
@@ -843,7 +879,7 @@ def test_engine_build_goes_through_the_role_hook(
 
     worker._initialize_inference_engine(dict(_MCORE_GENERATION_CONFIG))
 
-    if role is None:
+    if role is None or role == "aggregated":
         assert worker.dynamic_inference_engine is plain.return_value
         handoff.assert_not_called()
     else:
@@ -872,7 +908,7 @@ def test_coordinator_launch_gets_the_role_kwargs(monkeypatch, cls, role):
 
     asyncio.run(worker._start_inference_coordinator())
 
-    expected = {} if role is None else {"hostname": "10.0.0.5"}
+    expected = {} if role in (None, "aggregated") else {"hostname": "10.0.0.5"}
     assert calls == [
         {
             "inference_coordinator_port": None,
@@ -945,9 +981,10 @@ def test_attach_dynamo_events_on_a_non_leader_rank_sends_no_ready(
 # ---------------------------------------------------------------------------
 
 
-def test_no_engine_serves_http_behind_dynamo():
+@pytest.mark.parametrize("role", ["aggregated", "decode"])
+def test_no_engine_serves_http_behind_dynamo(role):
     # The base class would start Megatron-LM's server on the coordinator.
-    assert _bare_worker(role="decode")._setup_openai_api_server() is None
+    assert _bare_worker(role=role)._setup_openai_api_server() is None
 
 
 def test_dynamo_chat_spec_is_the_same_on_every_role():
@@ -968,12 +1005,12 @@ def test_dynamo_chat_spec_is_the_same_on_every_role():
         },
     }
     specs = []
-    for role in ("prefill", "decode"):
+    for role in ("aggregated", "prefill", "decode"):
         worker = _bare_worker(role=role)
         worker.cfg["generation"].update(generation)
         specs.append(worker.dynamo_chat_spec())
 
-    assert specs[0] == specs[1] == megatron_chat_spec(generation)
+    assert specs[0] == specs[1] == specs[2] == megatron_chat_spec(generation)
     assert "_disaggregation_role" not in specs[0]["generation"]
     assert "tensor_model_parallel_size" not in str(specs[0])
 
@@ -1044,8 +1081,9 @@ def capture_env(monkeypatch):
     return SimpleNamespace(make=make, clients=clients, stagers=stagers)
 
 
-def test_token_capture_attaches_no_engine_hooks_behind_dynamo(capture_env):
-    worker, engine = capture_env.make("decode")
+@pytest.mark.parametrize("role", ["aggregated", "decode"])
+def test_token_capture_attaches_no_engine_hooks_behind_dynamo(capture_env, role):
+    worker, engine = capture_env.make(role)
 
     assert worker.setup_token_capture({"dp": 1}, "staging") is None
 
@@ -1055,7 +1093,8 @@ def test_token_capture_attaches_no_engine_hooks_behind_dynamo(capture_env):
     assert not hasattr(engine, "payload_stager")
     assert worker._request_prompt_preparer is None
     assert worker._request_payload_stager is None
-    # The decode leader keeps one stager, for stage_dynamo_gym_call only.
+    # The leader of an engine that finishes calls keeps one stager, for
+    # stage_dynamo_gym_call only.
     assert len(capture_env.stagers) == 1
     assert worker._dynamo_gym_stager is not None
     assert capture_env.clients == [({"dp": 1}, {"bootstrap": False, "segment_size": 0})]
@@ -1072,9 +1111,10 @@ def test_token_capture_attaches_no_engine_hooks_behind_dynamo(capture_env):
         pytest.param("prefill", True, id="prefill_leader"),
         pytest.param("prefill", False, id="prefill_follower"),
         pytest.param("decode", False, id="decode_follower"),
+        pytest.param("aggregated", False, id="aggregated_follower"),
     ],
 )
-def test_only_the_decode_leader_builds_a_stager(capture_env, role, coordinator):
+def test_only_a_finishing_leader_builds_a_stager(capture_env, role, coordinator):
     worker, engine = capture_env.make(role, coordinator=coordinator)
 
     worker.setup_token_capture({"dp": 1}, "staging")
