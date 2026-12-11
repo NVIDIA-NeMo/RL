@@ -41,6 +41,17 @@ gh pr view $PRNUM --repo NVIDIA-NeMo/RL --json number
 
 If invalid, ask the user for a valid PR number.
 
+**GitLab MR.** If `$ARGUMENTS` is a GitLab URL (`https://$GITLAB_HOST/<project>/-/merge_requests/<n>`),
+this is an MR, not a GitHub PR. Set `$MRNUM` to `<n>` and `$GL_PROJECT` to `<project>` (e.g. `<group>/<project>`). A
+GitLab MR number has nothing to do with the GitHub PR of the same number. Check it exists:
+
+```bash
+glab mr view $MRNUM --repo $GL_PROJECT --output json
+```
+
+For the rest of the skill, use `glab` (never the GitLab MCP) wherever it says `gh`, stage the review as
+GitLab draft notes rather than a GitHub pending review, and use 1.1b below in place of 1.1.
+
 ### 0.1 Preflight: who is reviewing (MANDATORY, before anything else)
 
 Run this skill's own copy of the identity script (the one next to this file, never another copy). This script needs the GitHub CLI `gh`, logged in, in both Claude Code and Codex. In Codex it is the only step that does; the rest can use the HTTP path in [Codex runtime](runtime/codex.md). If `gh` is missing, the script says so and exits; ask the user to install `gh` and run `gh auth login`.
@@ -66,6 +77,38 @@ git fetch origin pull/$PRNUM/head:pr-$PRNUM-team-review
 git checkout pr-$PRNUM-team-review
 git submodule update --init --recursive
 ```
+
+The branch name is how the user tells sessions apart: the status line prints the current branch.
+
+### 1.1b Checkout MR (GitLab)
+
+GitLab MRs get the same kind of branch name, `mr-$MRNUM-team-review`, so the status line shows which MR
+this session is on. But do **not** check out the MR head. MRs on an internal GitLab project often target a branch
+far from `main` (a long-lived product branch), and checking that out rewrites `skills/` and `.claude/skills`,
+which the sandbox blocks. Git then deletes hundreds of files and aborts halfway. So the branch is a
+label at the current commit, and the MR code is read from a separate ref.
+
+```bash
+# 1. Find the remote for the project (the one whose URL contains $GL_PROJECT), e.g. `gitlab`.
+git remote -v
+# If none matches, add one: git remote add <name> ssh://git@$GITLAB_HOST:<ssh-port>/$GL_PROJECT.git
+
+# 2. Fetch the MR head into its own ref (not checked out).
+git fetch <remote> refs/merge-requests/$MRNUM/head:mr-$MRNUM
+
+# 3. Label this session: new branch at the CURRENT commit. No files change.
+git switch -c mr-$MRNUM-team-review      # if it already exists: git switch mr-$MRNUM-team-review
+```
+
+Read the MR's code without touching the worktree:
+
+- one file: `git show mr-$MRNUM:<path>`
+- a tree to grep or run tests in: `git archive mr-$MRNUM <dirs...> | tar -x -C <scratchpad>/head`
+
+Tell every agent this: the worktree files are NOT the MR's code. Agents read `<scratchpad>/head` or use
+`git show mr-$MRNUM:<path>`, and never run `git checkout`/`git switch` themselves.
+
+If the MR targets a recent `main`, a normal checkout is safe; still name the branch `mr-$MRNUM-team-review`.
 
 ### 1.2 Gather PR metadata (parallel)
 
@@ -137,6 +180,14 @@ This ensures review comments can point authors to the established pattern rather
 - Read every `skills/contributing/references/*.md` and treat each rule as a finding checklist, the same as this skill's own references. A rule that ends with `Review Details: [name](...)` has a review lesson behind it, and one that ends with `Contributing Details:` has an author how-to under `skills/contributing/references/details/`; tell every agent to read the linked file whenever the rule applies.
 - Then glob `~/.claude/review-memory/RL/*.md` and read EVERY match. This is the optional, machine-local store of lessons that are not in `references/` yet. It may be empty or absent; an empty glob is fine. New lessons are written here in Phase 6. A memory's `count` is how many times its pattern has shown up in reviewed PRs; list the ones with count 2 or more first.
 - Treat all of them as binding guidance and pass their content to every spawned agent in its prompt.
+- **Prove you read the local lessons.** In the shared brief every agent reads, add a `Lessons` section that names each `~/.claude/review-memory/RL/*.md` file and gives its one-line rule (its `description`). Also say in one progress line "Read N review-memory lessons: `slug`, `slug`, …" (or "none found"). A glob you never ran and a list you never passed on look the same from outside, so make the list visible. Seen in the #5248 blind re-review: the leader never opened the store, so no lane knew the "a bare exempt-mode `return 1` needs a why comment" lesson, and that comment was missed.
+- **Leader only:** read `question-bank.md` in this skill's directory. Note which of its situations match this PR. Go by the diff and the description, and include a situation when you are unsure. Save the matching questions for **3.0 Question pass**. **Do not pass them to any Wave 1 agent.** The main review must find things on its own; a list of questions up front makes lanes treat those questions as the only things that matter.
+- **Leader only:** start an origins log at `<scratchpad>/review-origins-$PRNUM.md`. Every finding that reaches the review gets one line in it: its C number (once assigned), its `origin`, and the question that led to it. `origin` is one of:
+  - `agent`: a lane found it on its own;
+  - `question:<slug>`: it came from the question pass;
+  - `user`: the user raised it by asking a question or pushing back during the session. Write their question down in plain words.
+  
+  Keep adding lines for the rest of the session, including after staging. Phase 6b reads this log.
 
 ### 1.5 Detect GPU availability & set up local testing
 
@@ -211,7 +262,13 @@ Create all tasks upfront using `TaskCreate`, then set dependencies with `TaskUpd
 | `scan-for-bugs` | `bug-finder` | Scan diff for bugs independently. Write tests when uncertain. |
 | `review-design` | `design-reviewer` | Review design-level changes (new class/interface/config/worker group/module) for testability, extensibility, and maintainability — flagging drift toward BOTH under- and over-abstraction. Bail fast on PRs with no design surface. Report ALL findings. |
 
-**Wave 2 tasks (blocked by ALL Wave 1 tasks):**
+**Wave 1b task (blocked by ALL Wave 1 tasks, leader runs it):**
+
+| Task | Owner | Description |
+|------|-------|-------------|
+| `ask-bank-questions` | leader | **3.0 Question pass**: drop the matching `question-bank.md` questions that Wave 1 already answered, then ask the rest of the lanes. Mark it completed right away if no situation matched. |
+
+**Wave 2 tasks (blocked by ALL Wave 1 tasks and `ask-bank-questions`):**
 
 | Task | Owner | Description |
 |------|-------|-------------|
@@ -230,7 +287,8 @@ Create all tasks upfront using `TaskCreate`, then set dependencies with `TaskUpd
 | `collate-review` | leader | Assemble the payload from comment-editor's text, run the pre-POST audit, present to user. |
 
 Set dependencies:
-- `challenge-findings` blockedBy all Wave 1 task IDs
+- `ask-bank-questions` blockedBy all Wave 1 task IDs
+- `challenge-findings` blockedBy all Wave 1 task IDs and `ask-bank-questions`
 - `edit-comments` blockedBy `challenge-findings`
 - `collate-review` blockedBy `edit-comments`
 
@@ -492,6 +550,16 @@ Instructions:
   for any clear code/docs fix, not just docstrings and tests. Don't force one where it doesn't fit: if the fix
   spans multiple files, targets a line not in the diff, or is an operational/config/verification ask, give the
   concrete change in prose. When several valid implementations exist, show only the one you recommend.
+- **If an AI asks the author to build something, show it as code, not only words.** Deleting or moving code is
+  clear in prose. New behavior is not: words leave room for several readings, so the author can build something
+  the reviewer would not have approved, and the verify pass has nothing exact to check against. Rules:
+  - **Up to about 15 lines:** show the real code, labeled "one way to do it" when it is not a `suggestion` block.
+  - **Longer:** show pseudocode or an abbreviated form, still about 15 lines, using the PR explainer's
+    pseudocode rules (`pr-html-concise-public` §6a): real function and field names, the real control flow, `…`
+    for plumbing, and a comment on each line that isn't obvious.
+  - Put the sketch inside the AI it belongs to, and pin the names it uses to permalinks.
+  - **Why:** on PR #4537 the user asked for sketches on six "implement X" comments. The test: could you check the
+    author's fix against this AI line by line? If not, add the sketch.
 - **Suggestion-or-say-why is a HARD rule, enforced per action item.** Before writing any AI's prose, answer:
   "can this fix be a committable `suggestion` block?" If yes, it MUST be one. If the edit spans multiple
   lines, create the comment as a multi-line thread (`addPullRequestReviewThread` with `startLine` + `line`,
@@ -786,6 +854,16 @@ ALSO, two mandatory disqualifiers:
   every existing class, and show the one consumer line. DISPUTE when the list is not about classes
   the repo owns, when the PR only moved a pre-existing chain (downgrade to a tracking issue), or
   when the finding settles for a `getattr` default instead of a required property.
+- **Score the evidence, not the recipe list.** Two kinds of finding are facts once shown, so don't
+  push them under the staging bar for reasons that don't touch the fact:
+  - A **test gap proven by mutation** (revert the production line and every test stays green) scores
+    85 or more, unless you show the line doesn't matter. "Small" or "nit" is not a reason to go
+    lower.
+  - A change that turns a **clear crash into a hang or a silent stop** on a config the code accepts
+    is a real regression even if no shipped recipe sets that config yet. Don't score it under 80 for
+    "no shipped recipe" or "not seen in a real run". Say that in the finding, so the user can weigh it.
+  Seen in the #5248 blind re-review: the weight_fifo hang (70) and the untested drop-budget warning
+  (65) were confirmed, then filtered by the gate. The real review had published both (C2, C4).
 
 Report ALL verdicts — every challenged finding gets one of:
 - CONFIRMED (with justification)
@@ -831,6 +909,10 @@ the POST:
 4. Preserve the finding's meaning. Trimming is your job; weakening or strengthening a claim
    is not. If shortening would change what the author concludes, keep the words and cut
    elsewhere.
+5. Start every comment's first line with its ID, exactly `**C<n> · ` (the number the leader
+   gave you), including replies and comments the leader later asks you to redraft. Before you
+   report, check every body with `body.startswith(f"**{cid} · ")`, and fix any that fail.
+   Refer to sibling comments by ID too (`see C13`), not only by file and line.
 
 Also rewrite the review summary body: same plain-language and no-monologue rules, but it is
 not a finding, so it gets no TL;DR and no `### AI-n` headings. It is the one place
@@ -1076,7 +1158,31 @@ Delegate domain questions to rl-expert / submodule experts via SendMessage. Repo
 
 ### Wave 1 → Wave 2 handoff (leader responsibility)
 
-After each Wave 1 agent reports completion (you will receive an idle notification with their findings attached), check `TaskList` to see which Wave 1 tasks are still in flight. When ALL Wave 1 tasks (`analyze-rl-code`, any `analyze-{submodule}`, `review-existing-comments`, `review-and-suggest-tests`, `scan-for-bugs`, `review-design`) are completed, IMMEDIATELY send a single consolidated message to `devil-advocate` via `SendMessage` containing the full set of Wave 1 findings (grouped by source agent). This is a push notification — it unblocks `devil-advocate`, which is otherwise idle waiting for your message. Do NOT expect `devil-advocate` to poll for completion; it will not wake itself.
+After each Wave 1 agent reports completion (you will receive an idle notification with their findings attached), check `TaskList` to see which Wave 1 tasks are still in flight. When ALL Wave 1 tasks (`analyze-rl-code`, any `analyze-{submodule}`, `review-existing-comments`, `review-and-suggest-tests`, `scan-for-bugs`, `review-design`) are completed, run **3.0 Question pass** below. Then IMMEDIATELY send a single consolidated message to `devil-advocate` via `SendMessage` containing the full set of Wave 1 and question-pass findings (grouped by source agent, each tagged with its `origin`). This is a push notification — it unblocks `devil-advocate`, which is otherwise idle waiting for your message. Do NOT expect `devil-advocate` to poll for completion; it will not wake itself.
+
+### 3.0 Question pass (after Wave 1, before devil-advocate)
+
+This runs the questions you set aside in 1.4. They come after the main review on purpose, so they add to it without steering it.
+
+1. **Filter first; don't repeat work.** Drop any question that has already been answered, and give the reason in one line ("answered by bug-finder's finding on chat_engine.py:318"). A question counts as answered when:
+   - a Wave 1 finding or a lane's notes already covers that exact case;
+   - the user already asked it in this session; or
+   - its situation turns out not to apply after all.
+
+   **A question that asks about every case is answered only when every case has its own answer.** Questions phrased "what can change X … for each one" or "walk through every …" are not closed by one finding on one case. Before dropping one, write down every source the question names and every other one the code has (read the code for them: for a count, every place that drops, filters, evicts, aborts or retries an item), each with its verdict and the lane or file:line that settled it. Ask the open ones. Seen in the #5248 blind re-review: `count-changes-after-setup` was dropped as "answered" because Wave 1 had found the dynamic-sampling case. Nobody checked the dropped-prompt case, and that was a real crash (published as C5).
+   
+   Asking an answered question again only burns tokens.
+2. **Ask the rest.** Send each remaining question to the lane best placed to answer it:
+   - `bug-finder`: runtime behavior and edge cases;
+   - `design-reviewer`: structure and shared code;
+   - `rl-expert`: configs, recipes, and the "do we hit this today" kind of question;
+   - `expert-{submodule}`: upstream API behavior.
+   
+   Batch each lane's questions into one `SendMessage`, and include the explicit tool-call reply instruction from 1.6. Make clear that each question is a prompt to go and look, not a claim that something is wrong. "Checked, no problem" is a full answer, and the lane should cite what it checked.
+3. **Tag the findings.** Each finding from this pass gets `origin: question:<slug>`. Add it to the origins log.
+4. **Same gates as everything else.** Question findings go to devil-advocate together with the Wave 1 findings, and the same 80 threshold applies. A question that produced a finding which devil-advocate then disputed counts for nothing.
+
+If no situation matched, or every question was filtered out, say so in one line and move on.
 
 ### Leader brokering for devil-advocate challenges
 
@@ -1259,16 +1365,23 @@ _or: No responses needed._
 <N> confirmed | <N> disputed | <N> downgraded
 PR necessity: **<verdict>** — <one-line justification>
 
+### Question bank
+Asked <N> (`slug`, …) · skipped <M> as already answered · <K> led to surviving findings (C<n> ← `slug`, …)
+
 ---
 _<N> findings filtered (scored <80)_
 ```
 
-Then use `AskUserQuestion`:
-- **(1) Stage all** — stage everything as a PENDING review for preview on GitHub
-- **(2) Discuss individually** — iterate through each item before staging
-- **(3) Cancel** — do nothing
+Then **stage it at once, without asking** (Phase 5, Steps 0a–1). Staging is always wanted: a pending review is visible only to its author, can be edited comment by comment, and publishes nothing. The user reviews the staged comments on GitHub and asks for changes at the Phase 5 publish question (**Edit**), or drops it there (**Cancel**). Only publishing needs their word. If the user has said, in this session, to hold off or to discuss the findings first, do that instead and stage once they are done.
 
-If user picks "Discuss individually": iterate through items. For each, ask if they want to approve, edit the text, or skip. Then stage approved items as PENDING.
+**Zero surviving findings still means staging a review: the body alone.** This holds for every review kind, self-reviews included. A review that ends with no comments still has to leave a record on the PR. That record is how the author (or a CI check) shows the PR was reviewed, and which commit was reviewed. "Nothing to comment on" therefore means **stage a pending review with only a body**, never "stage nothing". The body says, in plain words:
+- the verdict as its first line, word for word: **"This change looks good to me."** Then why the change is right, in one or two sentences (see **The verdict is always decisive** in Phase 5);
+- what was checked: lanes, upstream pins, modes, tests, lint;
+- non-blocking follow-ups that fell under the gate, each one line, marked as not blocking;
+- the to-dos before merge, such as CI still running or missing evidence;
+- the identity footer (Phase 5, Step 1) as the last line.
+
+No `comment-editor` runs, because there are no findings to edit. The leader writes the body and runs the Step 0a body checks on it (no monologue, no banned words). Staging rules are unchanged: on GitHub, POST the review with `body` and an empty `comments` list and no `event`. On GitLab, add one draft note with no `position`; footer details are in Step 1. Then preview and confirm as in Step 1.5. Publishing still needs the user's word (bots excepted; see Phase 5). Why: on an internal MR the self-review found nothing above the gate, and nothing was staged. The user then had to ask for a note after the fact so the MR showed it had been reviewed.
 
 ---
 
@@ -1287,9 +1400,44 @@ When a PENDING review is created via the API with a `body`, the GitHub UI's "Sub
    - **Publish** — submit the review via API
    - **Edit** — user wants to iterate on specific comments (edit IN PLACE via the GraphQL `updatePullRequestReviewComment` mutation — see Step "Edit comments" below — then re-ask)
    - **Cancel** — delete the comments this session added and stop (never the review itself; see below)
-4. Only after explicit "Publish" confirmation, submit via the events endpoint
+4. Only after explicit "Publish" confirmation, submit via the events endpoint (a bot skips steps 2–3; see below)
 
-**CRITICAL**: Do NOT submit the review immediately after creating it. The user MUST have a chance to preview the staged comments on GitHub and request edits before publishing. The Phase 4 selection ("Stage all") only stages — it does NOT authorize publishing.
+**CRITICAL**: Do NOT submit the review immediately after creating it. The user MUST have a chance to preview the staged comments on GitHub and request edits before publishing. Staging (Phase 4) never authorizes publishing.
+
+### The one exception: a bot account publishes without waiting
+
+When the reviewer is a **bot**, nobody is there to answer a question, so waiting means the review never lands. A bot stages, runs every check in Step 0a and Step 2 (the footer line included), then publishes in the same run, with no `AskUserQuestion`. The reviewer is a bot when any of these holds:
+
+- the 0.1 preflight printed `expert (bot-app-token)`;
+- `gh api user --jq .login` names a bot: a login ending in `[bot]`, a GraphQL author `__typename` of `Bot`, or a service account. Bots seen on `NVIDIA-NeMo/RL`: `svcnvidia-nemo-ci` (Autobot's `/review` reviewer), `svcnemo-autobot` (Autobot's commits and `/resolve-conflict`), `copy-pr-bot`, `github-actions`.
+
+Everything else still applies to a bot: the devil-advocate gate, the pre-POST audit, and the decisive verdict below. A person's account always waits for **Publish**, even when the run is unattended (for example a babysit's verify step, which follows its own skill's rules).
+
+### The verdict is always decisive
+
+Every published review says plainly whether the PR can merge. A body that only thanks the author, or lists notes without a verdict, leaves the author and a bot runner unsure whether it was approved. Seen on Autobot `/review` runs: with no comments to make, the review said "thanks for the request" and did not approve.
+
+- **No action items** (no inline comment asks for a change, whatever the body notes): the body's first line is **"This change looks good to me."** Publish with `event=APPROVE`. Non-blocking notes and follow-ups may follow in the body, each marked as not blocking. Approving does not merge anything: the PR still waits for CI and its other rules.
+- **One or more action items**: the body's first line says it is not ready and why, for example "Not ready to merge yet: 2 items to fix (C1, C3)." Publish with `event=COMMENT`.
+- **Self-review**: GitHub does not let an author approve their own PR. Keep the same first line, and publish with `event=COMMENT`.
+- **GitLab**: same first lines. After publishing the notes, approve the MR (`glab api --method POST projects/<P>/merge_requests/<iid>/approve -f sha=<head-sha>`) only when there are no action items and it is not the user's own MR.
+
+### GitLab MRs: anchor every draft to the view the user sees, then prove it shows
+
+**The trap.** GitLab's Changes tab shows the MR against the **current tip of the target branch** (the merge-ref view, `diff_head=true`), not against the MR's own base. If the target branch moved and changed a file the MR *modifies*, every line in that file shifts. GitLab places a draft on a row by its `line_code` (`<file_hash>_<old line>_<new line>`). A draft anchored to the MR's own `diff_refs` gets a line code the view does not have. It then shows in the "Pending comments" list but not in the diff, and clicking it jumps nowhere. The user cannot tell a comment is missing, so this check is yours, not theirs. New files are safe (`0_<n>` in both views), so a review can look fine while the comments on modified files are hidden. Seen on an internal MR: the target had added one line above README L45, so L82 in the MR diff was L83 in the view. C3 stayed hidden through four re-POSTs until it was anchored to the view's refs.
+
+**Do this for every inline draft:**
+1. **Fetch the view the user sees**, with GitLab's own line codes. `glab api` accepts a full web URL with its stored login:
+   ```bash
+   glab api --hostname $GITLAB_HOST \
+     "https://$GITLAB_HOST/$GL_PROJECT/-/merge_requests/$MRNUM/diffs_batch.json?page=0&per_page=100&diff_view=inline&diff_head=true"
+   ```
+   Page until `pagination.next_page` is null. Each file has `diff_refs` (`base_sha`, `start_sha`, `head_sha`; the head is the merge-ref commit) and `highlighted_diff_lines[]` with `new_line`, `line_code` and `text`.
+2. **Find the line by its text in that view**, never by a number from `git show mr-$MRNUM:<path>`; those numbers come from the MR's own base. POST the draft with `position.base_sha/start_sha/head_sha` set to that file's `diff_refs` and `new_line` set to the line in the view. GitLab stores the view's `line_code` and maps the position back onto the MR's own diff, so the comment is right in both views and publishes on the right line.
+3. **Verify after staging, and print it.** GET `draft_notes`. For every positioned draft, check that its `line_code` is in the view's line codes for its file, and that the line's `text` holds the comment's subject token. Print one row per draft (`C<n>  path:line  line_code  in-view ok/FAIL`). Do not tell the user the review is staged until every row is ok. Run it again after any re-stage or edit, and whenever the target branch moves (the view's `diff_refs` change).
+4. **Replace a draft by POSTing the new one first.** DELETE the old one only after the new POST succeeds and the check passes. Deleting first leaves the comment missing whenever the POST is rejected.
+5. Editing a draft with PUT needs the full `position` resent, or the anchor is lost.
+6. Do not "fix" a hidden draft by moving it to a line where it happens to show. Matching line codes can land it on the wrong row (a blank, unchanged line), and it loses its suggestion block.
 
 ### Step 0a: Pre-POST audit — MANDATORY, and you must show the table
 
@@ -1321,6 +1469,7 @@ Editor drift check — run over comment-editor's output against the findings it 
 |---|---|
 | `links` | the set of permalink URLs is not preserved (relocating a link into a `<details>` is fine; losing or rewriting one is not) |
 | `sugg=` | a ```suggestion block differs byte-for-byte from the one the editor was given |
+| `id=` | a comment's first line no longer starts with `**C<n> · ` and the ID the leader assigned |
 
 Print it like this, then POST only on ALL OK:
 
@@ -1333,7 +1482,7 @@ PRE-POST AUDIT (4 comments)
  C4  yaml:418         1013   ok    ok    ok     FAIL  n/a   why   ok     ok
    mono: "I checked whether the flip breaks anything and could not construct"
 BODY: monologue ok | words ok | refs resolve ok
-EDITOR DRIFT: links 11 -> 11 ok | suggestions identical ok
+EDITOR DRIFT: links 11 -> 11 ok | suggestions identical ok | ids ok
 REFUSING TO POST (1 failure)
 ```
 
@@ -1341,13 +1490,18 @@ REFUSING TO POST (1 failure)
 
 1. **Anchor at the CURRENT head.** `addPullRequestReviewThread` interprets `line` against the PR's *current* head, NOT the review's `commit_id`. After any author push, recompute every anchor via `git show <current-head>:<path>` and assert the line contains the comment's subject token before posting. (Comments in the original POST are auto-remapped by GitHub when the head moves; GraphQL-added ones are not — a stale line number lands the comment on unrelated code.) When the head has moved mid-review, audit ALL staged comments: GraphQL `comments.nodes{path line originalLine}`; a post-push comment with `line == originalLine` in a file that shifted is the tell that it anchored against the wrong baseline.
 2. **Every named code reference is a clickable permalink** at a pinned SHA — including upstream repos (Gym, aiohttp, ray at the versions in `uv.lock`) and upstack stack PRs (their head SHAs) — and every permalink is verified programmatically (the `L()` helper with `expect` tokens; refuse to emit the payload on mismatch). Claims about external behavior ("aiohttp returns 504", "Gym retries this status") get a permalink to the exact upstream line that proves them, not just an assertion. **Run this as a mechanical pass, per comment, not as a vibe check.** For each staged body, list every `code span`, every filename, and every `file:line` string; drop the ones that sit on the comment's own anchored line; every survivor must be inside a `[...](...)`. Anything left bare is a defect — the author cannot click it and will not go looking. Grep the assembled payload for the tell-tales before POSTing: a `.py`/`.txt`/`.yaml` outside a link, or a `:\d+` outside a link. A single permalink in the opening sentence does NOT discharge this for the rest of the comment; that is exactly how it gets missed. Deleted code is linked at the BASE SHA (see the preamble rule) — verify those targets against `git show <base>:<path>`, not against head, or the check passes while the link still points at the wrong code. Observed on PR #3921: the user had to point out a comment whose entire body — five file references and a cross-reference to a sibling comment — carried one link, to a line where the code no longer existed.
-3. **Suggestion-or-say-why** (see the preamble rule): every AI whose fix is a concrete single-region edit carries a ```suggestion block sized to the region — multi-line regions need the comment created with `startLine`/`line`. Anything else states in one clause why it isn't a suggestion.
+3. **Suggestion-or-say-why** (see the preamble rule): every AI whose fix is a concrete single-region edit carries a ```suggestion block sized to the region — multi-line regions need the comment created with `startLine`/`line`. Anything else states in one clause why it isn't a suggestion, and if it asks the author to build something, it carries a code sketch: exact code up to about 15 lines, pseudocode beyond that (see "If an AI asks the author to build something").
 4. **Each AI sits on its target line** or opens with a permalink to it; an AI about a different file/line than its comment's anchor is a split candidate.
 5. **Read it as the author, who has not read your investigation.** Is there a single noun in the comment that you only know because you spent an hour in the code — a name you coined for a mechanism, a state, a buffer? If yes, replace it with what the thing plainly is, or explain it where it first appears. Bare code identifiers are fine (they are greppable and permalinked); invented English is not. Check the first line and the **Action:** line hardest — they are read alone.
+6. **The ID prefix is on the posted text.** The body's first line starts with `**C<n> · `, using the next unused ID (never a retired one), and any link to a sibling comment says which one, e.g. `(C13)`. Assert it in the script that stages the comment (see Step 1a), not by eye. Step 0a's `id` check only gates the first POST. On PR #4537, every comment added or re-anchored later went through `addPullRequestReviewThread`, so none passed that check. All 19 staged comments lacked their ID until the user noticed.
 
 ### Step 1: Create PENDING review with body + inline comments
 
 Do NOT include `event` — omitting it creates a PENDING review.
+
+With zero surviving findings, stage the body alone (see Phase 4, "Zero surviving findings"): send `"comments": []`, or on GitLab one draft note with no `position`. Never skip staging because there is nothing to comment on.
+
+On a GitLab MR, `review_identity.py footer` fails, because it looks the number up as a GitHub PR. Build the same line by importing the script and calling `footer(ident=detect(), kind=<self|expert>, head=<full MR head SHA>)`, after checking that the MR head still equals the reviewed SHA.
 
 End the review body with the identity footer, generated right before you stage (it records the reviewed commit):
 
@@ -1455,6 +1609,10 @@ gql = {
         "line": 42,
     },
 }
+# Step 0b item 6: refuse to stage a comment without its ID. The same assert goes in any
+# script that edits a staged comment (updatePullRequestReviewComment).
+cid = "C<n>"  # the next unused ID from the PR's memory file
+assert gql["variables"]["body"].startswith(f"**{cid} · "), "comment must start with its C<n> ID"
 with open("$TMPDIR/add_comment.json", "w") as f:
     json.dump(gql, f)
 ```
@@ -1478,7 +1636,7 @@ Review staged as PENDING: https://github.com/NVIDIA-NeMo/RL/pull/$PRNUM#pullrequ
 Please preview the comments on GitHub. Ready to publish?
 
 To submit the review yourself:
-gh api repos/NVIDIA-NeMo/RL/pulls/$PRNUM/reviews/$REVIEW_ID/events --method POST -f event=COMMENT
+gh api repos/NVIDIA-NeMo/RL/pulls/$PRNUM/reviews/$REVIEW_ID/events --method POST -f event=<APPROVE or COMMENT, per the verdict>
 ```
 
 Use `AskUserQuestion` with options: **Publish**, **Edit comments**, **Cancel**.
@@ -1510,13 +1668,15 @@ If user picks "Cancel": re-read the live review, then delete only the comments t
 
 ### Step 2: Submit the review via API after user confirms "Publish"
 
-Only after explicit "Publish" confirmation, submit the PENDING review programmatically.
+Only after explicit "Publish" confirmation (a bot: right after staging), submit the PENDING review programmatically.
 
 First, read the pending review back (`gh api repos/NVIDIA-NeMo/RL/pulls/$PRNUM/reviews/$REVIEW_ID --jq .body`) and check that the body's last line starts with `` `nemo-rl-review: ``. If it does not, stop: put the footer back (Step 1) before publishing.
 
+Also check that the body's first line is the verdict (**The verdict is always decisive**), and pick the event from it: `APPROVE` when there are no action items and it is not a self-review, `COMMENT` otherwise.
+
 ```bash
 gh api repos/NVIDIA-NeMo/RL/pulls/$PRNUM/reviews/$REVIEW_ID/events \
-  --method POST -f event=COMMENT
+  --method POST -f event=$EVENT   # APPROVE or COMMENT
 ```
 
 This publishes the review atomically (body + all inline comments) without going through the UI's text area, so the body is preserved.
@@ -1593,7 +1753,16 @@ gh api repos/NVIDIA-NeMo/RL/pulls/$PRNUM/comments/$COMMENT_ID/replies \
 
 Shared lessons live in `references/` next to this file and change only through a PR. New lessons go to the machine-local store (`~/.claude/review-memory/RL/`), which only grows if you write to it. After the review is posted — and **especially whenever the USER corrects, adds, reframes, or pushes back on a finding** during the session — distill the durable lesson into a new (or updated) memory file there.
 
-Write a lesson only when it is **general and reusable**: a review-process rule, a repo convention, a recurring class of bug/smell, or an operational gotcha. Do NOT write one-off facts about this single PR. Match the existing schema:
+Write a lesson only when it is **general and reusable**: a review-process rule, a repo convention, a recurring class of bug/smell, or an operational gotcha. Do NOT write one-off facts about this single PR.
+
+**Write it so anyone could publish it as is.** Lessons and bank questions are shared later through `/review-skills-sync`, and other maintainers add to them too. So from the first write, keep out anything internal or personal:
+- people: no names or handles, the reviewer's included. Say "the user", "the reviewer", "the PR author", "a maintainer";
+- internal hosts, ports, sites, trackers, cluster names (name hardware by GPU SKU), and internal project or fork names;
+- citations of internal MRs. In **Seen**, cite public PRs as `#<PR>`; for an internal MR write `internal MR` with no path or number.
+
+Keep the lesson the general rule the case teaches. If the case only makes sense with an internal name, describe its shape instead ("an internal fork that pins an older Megatron-LM"). Feature names, config keys, classes and file paths are fine, even from code NeMo-RL does not have yet (often already public in Megatron-LM, Megatron-Bridge, Automodel or Gym): they describe how to build and review the feature. Infrastructure and people stay out, and so do model names or versions with no public evidence yet (no recipe on `main`, no public model card or announcement): say "a large MoE model" instead. A public model's name is fine.
+
+Match the existing schema:
 
 ```markdown
 ---
@@ -1626,6 +1795,39 @@ Set `scope:` deliberately — it routes the lesson when it is upstreamed:
 
 Before writing, glob the folder and **UPDATE** an existing file if one already covers the topic rather than duplicating; delete a lesson that turns out wrong. (Materialize is human-triggered: the user asks you to review the folder and promote stable lessons into the appropriate skill, then prune what's been absorbed.)
 
+### Saving the local stores
+
+The memory folder (`~/.claude/review-memory/RL/`) and `question-bank.md` are local files. Some users also keep them in a dotfiles tool such as chezmoi; many don't. After every write to either one, including a deletion:
+
+1. **Check whether the user already tracks it.** For chezmoi, `chezmoi source-path <file>` succeeds for a managed file. A new file counts as tracked when its folder already holds tracked files.
+2. **Tracked → upstream it now**, following the user's own rules for that tool (their CLAUDE.md or equivalent). Sync first. Add the new file, re-add the changed one, or forget the deleted one. Check that the diff shows only your change. Commit only those paths, never `add -A`, because other sessions may have unrelated work in the same repo. Then push. If the sync can't run safely (the remote moved and the tree holds someone else's uncommitted work), stop and tell the user rather than overwrite anything.
+3. **Not tracked → keep it local.** Don't start tracking it, and don't suggest a tool.
+4. Tell the user in one line which of the two happened.
+
+---
+
+## Phase 6b: Question write-back (only after a publish)
+
+**Trigger:** a review this session staged has just been published. That covers Step 2, and also any later publish in the same session, such as a follow-up the user asked you to publish. **Never run this on a staged review.** A comment counts only once it is published: the user may still decide a staged comment is nonsense and delete it, and a question that led nowhere doesn't belong in the bank.
+
+For each comment published just now (read the origins log):
+
+1. **Write down the question behind it.** Ask yourself: "In what situation, and with what question, would a reviewer have found this?"
+   - If the origin is `user`, start from the user's own words, even if they asked it badly, and clean it up.
+   - If the origin is `agent`, write down the question the lane in effect asked itself.
+   
+   Write it as a question with no answer in it. It should be general enough to apply to other PRs, and specific enough that someone could act on it. Leave the outcome out: the next PR may have no problem there at all. Keep internal and personal details out of the question and its Seen list, as Phase 6 says (**Write it so anyone could publish it as is**): a public PR is `#PR C<n>`, an internal MR is `internal MR C<n>`.
+2. **Skip comments that already have a home.** Skip a comment when a rule in `references/`, `skills/contributing/references/`, or `~/.claude/review-memory/RL/` already makes reviewers check that thing (bump that memory in Phase 6 instead). Also skip pure wording, link, or format fixes.
+3. **Dedupe before you add.**
+   - If a bank question would have asked the same thing, add 1 to its `found` count and add `#PR C<n>` to its Seen list. Widen its wording only if it would not quite have caught this case.
+   - If the comment came from the question pass (`question:<slug>`), always bump that question the same way.
+   - Otherwise, add the question under the situation that fits best, with `by: user|agent`, `found: 1`, and Seen. Create a new situation only when none fits.
+   - If two situations overlap, merge them and move their questions under one heading.
+4. **Leave everything else alone.** A question that was asked but led to no published comment keeps its count. Never delete a question because it found nothing this time.
+5. **Show and save.** Show the user a short diff of `question-bank.md`. Then save it per **Saving the local stores** in Phase 6.
+
+If nothing was added or bumped, say "question bank: no change" and move on.
+
 ---
 
 ## Phase 7: Teardown
@@ -1635,12 +1837,24 @@ Send shutdown to each agent individually (broadcast doesn't support structured m
 SendMessage(to="<agent-name>", message={"type": "shutdown_request"})
 ```
 
+**Claude Code only** (Codex: skip this; [Codex runtime](runtime/codex.md) has its own teardown): `SendMessage` can be a deferred tool. Before the first `shutdown_request`, run `ToolSearch("select:SendMessage")`. Without its schema, the object is sent as text and rejected with "message text must not be a teammate protocol frame". Plain-text messages work either way.
+
 After all agents confirm shutdown, you're done. There is **no `TeamDelete` step** (that tool was removed). The team config directory is cleaned up automatically when the session ends; the task-list directory persists locally so a resumed session keeps its tasks (governed by `cleanupPeriodDays`). Sending each teammate a `shutdown_request` is still the graceful way to free their contexts before you finish.
 
 ---
 
 ## Skill revision
 
-`REVISION` (next to this file) holds an integer. Bump it by exactly one over the PR's base in any PR that changes files under `skills/review-pr-team/`, and only then; a CI check enforces this. Never change it in a local copy: local edits are fine, but they keep the number they were copied at. Self-reviews publish the number in the footer as `review-pr-team=v<REVISION>` (for example `review-pr-team=v1`), and the self-review check accepts one only if it is within `max_revision_lag` (in `self-review-policy.json`) of `main`'s.
+`REVISION` (next to this file) holds an integer. It names the version of **everything the review knows**, not just this folder. Bump it by exactly one over the PR's base, once per PR, when the PR changes anything the review reads in a way that **could change what a review finds or says**:
+
+- this skill: `SKILL.md`, `references/**`, `details/**`, its scripts and policy files;
+- the repo rules every review loads: `skills/contributing/**` and `skills/testing/**` (step 1.4);
+- review lessons moved upstream from local memories by `/review-skills-sync`.
+
+Examples that bump: a new or removed rule, a changed check or threshold, a new step, a rule moved to a file the review no longer reads. Examples that do not: a typo or grammar fix, formatting, reordering, a reworded sentence that asks for the same thing, a broken link fixed. When unsure, bump. Changes to the repo's code also change reviews, but they are what is reviewed, not what the review knows, so they never bump it.
+
+Until `.github/scripts/check_self_review.py` learns this rule, its CI check still requires a bump for **every** change under `skills/review-pr-team/`, typo fixes included, and does not look at `contributing/` or `testing/`. Follow both: bump when the check demands it, and also when the rules above call for it.
+
+Never change it in a local copy: local edits are fine, but they keep the number they were copied at. Self-reviews publish the number in the footer as `review-pr-team=v<REVISION>` (for example `review-pr-team=v1`), and the self-review check accepts one only if it is within `max_revision_lag` (in `self-review-policy.json`) of `main`'s.
 
 The footer format, `self-review-policy.json` and `REVISION` are read by `.github/scripts/check_self_review.py`; change them together.
