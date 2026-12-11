@@ -2334,7 +2334,9 @@ class AsyncNemoGymRolloutImpl:
             }
             for result in agent_results
         ]
-        for key in agent_extras[0].keys():
+        # Union over rollouts: a failed first rollout may omit optional metrics.
+        agent_extra_keys = dict.fromkeys(key for r in agent_extras for key in r)
+        for key in agent_extra_keys:
             if key in _SHARED_GENRM_METRICS:
                 continue
             values = [
