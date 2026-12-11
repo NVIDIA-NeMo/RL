@@ -170,6 +170,7 @@ policy:
       async_save: false
       ckpt_assume_constant_structure: false
       parallel_read_threads: 4  # threads per rank reading torch_dist checkpoints; 1 = off
+      load_optim: true  # false = resume the weights with a fresh optimizer and LR scheduler
     empty_unused_memory_level: 1
     # Megatron-style manual GC: disable automatic Python GC and collect on every rank
     # together every manual_gc_interval optimizer steps (a positive integer).
@@ -407,6 +408,7 @@ value:
       async_save: false
       ckpt_assume_constant_structure: false
       parallel_read_threads: 4  # threads per rank reading torch_dist checkpoints; 1 = off
+      load_optim: true  # false = resume the weights with a fresh optimizer and LR scheduler
     empty_unused_memory_level: 1
     # Megatron-style manual GC: disable automatic Python GC and collect on every rank
     # together every manual_gc_interval optimizer steps (a positive integer).

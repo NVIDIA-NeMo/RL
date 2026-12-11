@@ -3227,6 +3227,43 @@ class TestCreateCheckpointConfig:
         assert config.load_rng is resume_weights
         assert config.load_optim is resume_optimizer
 
+    def test_load_optim_false_resumes_weights_with_a_fresh_optimizer(self, tmp_path):
+        """load_optim: false keeps the weights resume but skips the optimizer and its LR scheduler."""
+        from nemo_rl.models.megatron.setup import _create_checkpoint_config
+
+        weights_path = str(tmp_path / "weights")
+        checkpoint_config = _create_checkpoint_config(
+            str(tmp_path / "pretrained"),
+            weights_path,
+            str(tmp_path / "optimizer"),
+            ckpt_cfg={"load_optim": False},
+        )
+
+        assert checkpoint_config.load == weights_path
+        assert checkpoint_config.load_optim is False
+        assert checkpoint_config.load_rng is True
+
+    @pytest.mark.parametrize("ckpt_cfg", [None, {}, {"load_optim": True}])
+    def test_load_optim_defaults_to_resuming_the_optimizer(self, tmp_path, ckpt_cfg):
+        from nemo_rl.models.megatron.setup import _create_checkpoint_config
+
+        resumed = _create_checkpoint_config(
+            str(tmp_path / "pretrained"),
+            str(tmp_path / "weights"),
+            str(tmp_path / "optimizer"),
+            ckpt_cfg=ckpt_cfg,
+        )
+        assert resumed.load_optim is True
+
+        # Without saved optimizer state there is nothing to load either way.
+        fresh = _create_checkpoint_config(
+            str(tmp_path / "pretrained"),
+            str(tmp_path / "weights"),
+            None,
+            ckpt_cfg=ckpt_cfg,
+        )
+        assert fresh.load_optim is False
+
     def test_missing_ckpt_cfg_defaults_to_sync_save(self, tmp_path):
         """An absent checkpoint block keeps Megatron Bridge's default (sync save).
 
