@@ -7,15 +7,16 @@ This lets the shared controller own rollout admission, training dispatch, and we
 The [single-controller guide](../guides/single-controller.md) describes the controller, sampler, and rollout architecture shared with the Megatron backend.
 This document describes the AutoModel worker contract and its full-batch execution.
 
-Supported scope is text GRPO, full-parameter FSDP2, TP=CP=1, fixed microbatches, disaggregated async vLLM, and `in_order` sampling at any lookahead.
+Supported scope is text GRPO, full-parameter FSDP2, TP=CP=1, fixed or sequence-packed microbatches, disaggregated async vLLM, and `in_order` sampling at any lookahead.
 Lookahead zero and one are covered by nightly recipes; lookahead four has been exercised in a 50-step functional run (see [Enabling lookahead](#enabling-lookahead)).
 Dense and MoE models use the same lifecycle.
 Expert parallelism uses AutoModel's existing MoE mesh, dispatcher, gradient synchronization, and distributed clipping.
 Configure expert parallelism and the dispatcher through the existing AutoModel settings.
 Supported expert layouts, model architectures, and weight-refit formats remain subject to the AutoModel and generation backends.
 
-Packing, dynamic batching, HSDP, CPU offload, LoRA, draft training, VLM, quantization, PPO, distillation, dynamic sampling, token capture, and colocation are outside the supported scope.
-Configuration validation rejects unsupported combinations before allocation.
+Sequence packing requires BF16 and PP=1. Native Qwen3-Next cannot be packed because its linear attention does not preserve sample boundaries.
+Dynamic batching, HSDP, CPU offload, LoRA, draft training, VLM, quantization, PPO, distillation, dynamic sampling, token capture, and colocation are outside the supported scope.
+Configuration checks run before allocation. Model-specific checks run during worker setup.
 
 ## Configuration entrypoint
 
@@ -43,7 +44,8 @@ One rollout batch must supply exactly one global training batch:
 
 ```text
 GBS = num_prompts_per_step × num_generations_per_prompt
-GBS % (DP size × MBS) = 0
+Fixed microbatches: GBS % (DP size × MBS) = 0
+Sequence packing: GBS % DP size = 0
 ```
 
 Full-batch admission waits for all prompt groups before dispatch.
@@ -119,7 +121,9 @@ The Qwen3 and Qwen3.5 MoE validation runs set `gate_bias_update_factor=0.0`, so 
 Mark dispatch attempted before execution.
 A failure requires abort before opening a new step. Each successful streaming dispatch adds gradients for its own rows.
 In this stage the controller never aborts an open step, because no supported configuration closes a step short: abort is exercised only by unit tests, and a failed dispatch ends the run.
-DP row validation uses a collective minimum/maximum before forward collectives. It requires equal positive MBS-aligned rows on every DP rank without exceeding the remaining local step batch. Full-batch admission supplies the entire batch. Streaming can supply partial batches.
+For fixed microbatches, DP row validation checks the collective minimum and maximum before forward collectives. Each rank must have the same positive number of rows, divisible by MBS and within the remaining local batch.
+For sequence packing, a collective sum counts rows and empty ranks. Ranks may have different row counts, and each must have at least one row. The cumulative count must stay within GBS and equal GBS before the optimizer update.
+Full-batch admission supplies the entire batch. Streaming can supply partial batches.
 Full-batch admission requires the streaming threshold to equal prompts per step and zero prompt-drop budgets.
 
 Commit failures are not transactional: optimizer updates cannot be rolled back.

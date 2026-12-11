@@ -14,6 +14,7 @@
 
 from contextlib import nullcontext
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -34,7 +35,7 @@ from nemo_rl.models.automodel.data import (
     check_sequence_dim,
     make_processed_microbatch_iterator,
 )
-from nemo_rl.models.automodel.packed_attention import configure_qwen35_packed_attention
+from nemo_rl.models.automodel.packed_attention import configure_packed_attention
 from nemo_rl.models.automodel.train import (
     LogprobsPostProcessor,
     LossPostProcessor,
@@ -65,6 +66,24 @@ def _prepare_cp1(
         padding_token_id=0,
         allow_flash_attn_args=allow_flash_attn_args,
     )
+
+
+@pytest.mark.automodel
+def test_qwen35_packing_requires_adapter_initialization() -> None:
+    from nemo_automodel.components.models.qwen3_5.model import Qwen3_5ForCausalLM
+
+    model = Qwen3_5ForCausalLM.__new__(Qwen3_5ForCausalLM)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(model_type="qwen3_5_text")
+    inputs = ProcessedInputs(
+        input_ids=torch.ones((1, 4), dtype=torch.long),
+        flash_attn_kwargs=get_flash_attention_kwargs(torch.tensor([2, 2])),
+        seq_len=4,
+    )
+    with pytest.raises(RuntimeError, match="packed attention is not configured"):
+        _prepare_cp1(model, inputs)
+    generic = _prepare_cp1(torch.nn.Linear(2, 2), inputs)
+    assert generic.model_batch["flash_attn_kwargs"] is inputs.flash_attn_kwargs
 
 
 @pytest.mark.automodel
@@ -131,11 +150,15 @@ def test_qwen35_packing_preserves_document_boundaries(model_kind: str):
         enable_hf_state_dict_adapter=False,
     )
     torch.manual_seed(42)
-    with torch.device("cuda"), torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
-        model = model_class.from_config(config, backend=backend).eval()
-        for parameter in model.parameters():
-            parameter.normal_(0, 0.02)
-        configure_qwen35_packed_attention(model)
+    with (
+        torch.device("cuda"),
+        torch.autocast("cuda", torch.bfloat16, cache_enabled=False),
+    ):
+        with torch.no_grad():
+            model = model_class.from_config(config, backend=backend).eval()
+            for parameter in model.parameters():
+                parameter.normal_(0, 0.02)
+        configure_packed_attention(model)
         tokens = torch.randint(0, vocab_size, (1, 32))
         changed_tokens = tokens.clone()
         changed_tokens[:, :12] = (changed_tokens[:, :12] + 1) % vocab_size
@@ -153,19 +176,25 @@ def test_qwen35_packing_preserves_document_boundaries(model_kind: str):
             )
             return model_forward(model, _prepare_cp1(model, inputs).model_batch).logits
 
-        packed = logits(tokens)
-        changed = logits(changed_tokens)
+        with torch.no_grad():
+            packed = logits(tokens)
+            changed = logits(changed_tokens)
         assert torch.isfinite(packed[:, :26]).all()
         assert not torch.equal(packed[:, :12], changed[:, :12])
         torch.testing.assert_close(packed[:, 12:26], changed[:, 12:26])
 
-        for start, end in ((0, 12), (12, 26)):
-            sequence = tokens[:, start:end]
-            standalone = model(
+        def standalone_logits(sequence: torch.Tensor) -> torch.Tensor:
+            return model(
                 input_ids=sequence,
-                position_ids=torch.arange(end - start).unsqueeze(0),
+                position_ids=torch.arange(sequence.shape[1]).unsqueeze(0),
                 use_cache=False,
             ).logits
+
+        documents = ((0, 12), (12, 26))
+        for start, end in documents:
+            sequence = tokens[:, start:end]
+            with torch.no_grad():
+                standalone = standalone_logits(sequence)
             next_tokens = sequence[:, 1:].unsqueeze(-1)
             packed_logprobs = packed[:, start : end - 1].float().log_softmax(-1)
             standalone_logprobs = standalone[:, :-1].float().log_softmax(-1)
@@ -175,6 +204,45 @@ def test_qwen35_packing_preserves_document_boundaries(model_kind: str):
                 rtol=0,
                 atol=0.003,
             )
+
+        if model_kind == "dense":
+            model.train()
+            packed = logits(tokens)
+            packed_predictions = torch.cat(
+                [packed[:, start : end - 1] for start, end in documents], dim=1
+            )
+            standalone_predictions = torch.cat(
+                [
+                    standalone_logits(tokens[:, start:end])[:, :-1]
+                    for start, end in documents
+                ],
+                dim=1,
+            )
+            labels = torch.cat(
+                [tokens[:, start + 1 : end] for start, end in documents], dim=1
+            ).flatten()
+            parameters = tuple(model.parameters())
+            gradients = []
+            for predictions in (packed_predictions, standalone_predictions):
+                loss = torch.nn.functional.cross_entropy(
+                    predictions.float().flatten(0, 1), labels
+                )
+                gradients.append(
+                    torch.cat(
+                        [
+                            grad.float().flatten()
+                            for grad in torch.autograd.grad(loss, parameters)
+                        ]
+                    )
+                )
+            packed_grad, standalone_grad = gradients
+            assert torch.isfinite(packed_grad).all()
+            assert torch.isfinite(standalone_grad).all()
+            assert standalone_grad.norm() > 0
+            # BF16 parameter gradients can round differently across forwards.
+            assert (
+                packed_grad - standalone_grad
+            ).norm() < 0.03 * standalone_grad.norm()
 
 
 @pytest.fixture

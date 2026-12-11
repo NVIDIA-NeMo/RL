@@ -668,7 +668,7 @@ class TestValidateAndPrepareConfig:
 
         captured = capsys.readouterr()
         assert "[Rank 0] Sequence packing is enabled for model gpt2" in captured.out
-        assert "[Rank 0] Using FlashAttention2 for sequence packing" in captured.out
+        assert "Using FlashAttention2" not in captured.out
         assert result.enable_seq_packing is True
 
     @patch("nemo_rl.models.automodel.setup.AutoConfig")

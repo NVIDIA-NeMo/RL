@@ -36,12 +36,13 @@ def _squeeze_qwen35_packed_te_inputs(
     return tuple(arg.squeeze(0) for arg in args), kwargs
 
 
-def configure_qwen35_packed_attention(model: nn.Module) -> None:
-    """Connect NeMo RL's packing metadata to AutoModel's native Qwen3.5."""
-    model_type = getattr(getattr(model, "config", None), "model_type", None)
-    if model_type not in _QWEN35_MODEL_TYPES or _qwen35_adapter_configured(model):
-        return
+def _model_type(model: nn.Module) -> str | None:
+    return getattr(getattr(model, "config", None), "model_type", None)
 
+
+def _is_native_qwen35(model: nn.Module) -> bool:
+    if _model_type(model) not in _QWEN35_MODEL_TYPES:
+        return False
     # Keep these optional model imports off the generic AutoModel path.
     from nemo_automodel.components.models.qwen3_5.model import (
         Qwen3_5ForCausalLM,
@@ -51,11 +52,8 @@ def configure_qwen35_packed_attention(model: nn.Module) -> None:
         Qwen3_5MoeForCausalLM,
         Qwen3_5MoeForConditionalGeneration,
     )
-    from nemo_automodel.components.models.qwen3_next.layers import (
-        Qwen3NextAttention,
-    )
 
-    if not isinstance(
+    return isinstance(
         model,
         (
             Qwen3_5ForCausalLM,
@@ -63,10 +61,30 @@ def configure_qwen35_packed_attention(model: nn.Module) -> None:
             Qwen3_5MoeForCausalLM,
             Qwen3_5MoeForConditionalGeneration,
         ),
-    ):
+    )
+
+
+def configure_packed_attention(model: nn.Module) -> None:
+    """Validate and initialize model-specific packed attention for SC."""
+    model_type = _model_type(model)
+    if model_type == "qwen3_next":
+        from nemo_automodel.components.models.qwen3_next.model import (
+            Qwen3NextForCausalLM,
+        )
+
+        if isinstance(model, Qwen3NextForCausalLM):
+            raise ValueError(
+                "AutoModel SC sequence packing is unsupported for native Qwen3-Next "
+                "because its linear attention does not preserve sample boundaries."
+            )
+    if model_type not in _QWEN35_MODEL_TYPES or _qwen35_adapter_configured(model):
+        return
+    if not _is_native_qwen35(model):
         raise ValueError("Qwen3.5 packing requires the native AutoModel model")
     if model.backend.attn != "te" or model.backend.rope_fusion:
         raise ValueError("Qwen3.5 packing requires TE attention and rope_fusion=false")
+    from nemo_automodel.components.models.qwen3_next.layers import Qwen3NextAttention
+
     for attention in model.modules():
         if isinstance(attention, Qwen3NextAttention):
             attention.attn_module.register_forward_pre_hook(
@@ -110,6 +128,11 @@ def packed_attention_kwargs(
     model: nn.Module, processed_inputs: ProcessedInputs
 ) -> dict[str, Any]:
     """Resolve packed attention arguments for the loaded AutoModel policy."""
-    if _qwen35_adapter_configured(model):
+    if _is_native_qwen35(model):
+        if not _qwen35_adapter_configured(model):
+            raise RuntimeError(
+                "Native Qwen3.5 packed attention is not configured. "
+                "Initialize it during AutoModel SC setup."
+            )
         return _qwen35_packed_forward_kwargs(processed_inputs)
     return {"flash_attn_kwargs": processed_inputs.flash_attn_kwargs}

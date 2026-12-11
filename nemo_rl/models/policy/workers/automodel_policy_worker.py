@@ -55,6 +55,7 @@ from nemo_rl.models.automodel.data import (
     get_microbatch_iterator,
     process_global_batch,
 )
+from nemo_rl.models.automodel.packed_attention import configure_packed_attention
 from nemo_rl.models.automodel.pipeline_parallel import (
     ExecutionBatch,
     PipelineWeightExporter,
@@ -66,7 +67,6 @@ from nemo_rl.models.automodel.pipeline_parallel import (
     plan_execution_batches,
     release_pipeline_runtime_state,
 )
-from nemo_rl.models.automodel.packed_attention import configure_qwen35_packed_attention
 from nemo_rl.models.automodel.router_replay import (
     microbatch_replay_context,
     router_replay_gates,
@@ -745,7 +745,7 @@ class AutomodelPolicyWorkerImpl(
         _validate_packed_moe_gates(
             module for module in self.model.modules() if isinstance(module, Gate)
         )
-        configure_qwen35_packed_attention(self.model)
+        configure_packed_attention(self.model)
 
     def _update_moe_gate_bias_if_supported(self) -> None:
         """Update the non-gradient MoE routing bias after the optimizer step."""
