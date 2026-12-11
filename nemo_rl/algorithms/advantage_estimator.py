@@ -66,6 +66,13 @@ class AdvEstimatorConfig(BaseModel, extra="allow"):
     normalize_rewards: bool = True
     # Full valid-group sample SD; only valid with use_leave_one_out_baseline=true.
     full_group_std: Optional[bool] = None
+    # GRPO/GDPO: lower bound on the reward std a normalized advantage is divided
+    # by. None (default) divides by std and leaves rows whose comparison rewards
+    # are all equal unscaled. A positive value divides every normalized row by
+    # max(std, reward_std_floor), with a NaN std or an all-equal comparison set
+    # counted as below the floor, so a GRPO |advantage| (or a GDPO per-reward one,
+    # before batch normalization) is at most reward range / floor.
+    reward_std_floor: Optional[float] = None
     use_leave_one_out_baseline: bool = True
     # GDPO specific: optional per-component weights w_n for the aggregation.
     reward_weights: dict[str, float] | None = None
@@ -97,6 +104,37 @@ class AdvEstimatorConfig(BaseModel, extra="allow"):
                 "without it the std already covers the whole group."
             )
         return self
+
+    @model_validator(mode="after")
+    def validate_reward_std_floor(self) -> "AdvEstimatorConfig":
+        """Reject a reward_std_floor that is not a positive number or would be ignored."""
+        floor = self.reward_std_floor
+        if floor is None:
+            return self
+        if not (math.isfinite(floor) and floor > 0):
+            raise ValueError(
+                f"adv_estimator.reward_std_floor must be a positive number, got {floor}."
+            )
+        if self.name not in ("grpo", "gdpo"):
+            raise ValueError(
+                "adv_estimator.reward_std_floor is only supported for name='grpo' "
+                f"or 'gdpo', got {self.name!r}."
+            )
+        return self
+
+
+def floor_reward_std(
+    std: torch.Tensor,
+    is_trivial_distribution: torch.Tensor,
+    reward_std_floor: float,
+) -> torch.Tensor:
+    """Return max(std, reward_std_floor) per row, flooring NaN and trivial rows.
+
+    A trivial row (all of its comparison rewards equal) has no reward scale, and
+    any nonzero std it carries is float32 rounding noise, so it gets the floor.
+    """
+    keep = (std >= reward_std_floor) & ~is_trivial_distribution
+    return torch.where(keep, std, std.new_full((), reward_std_floor))
 
 
 class GAEConfig(BaseModel, extra="allow"):
@@ -144,6 +182,7 @@ class GRPOAdvantageEstimator(AdvantageEstimator):
         self.use_leave_one_out_baseline = estimator_config.use_leave_one_out_baseline
         self.normalize_rewards = estimator_config.normalize_rewards
         self.full_group_std = bool(estimator_config.full_group_std)
+        self.reward_std_floor = estimator_config.reward_std_floor
 
     @property
     def requires_global_batch(self) -> bool:
@@ -194,9 +233,17 @@ class GRPOAdvantageEstimator(AdvantageEstimator):
         advantages = (rewards - baseline).unsqueeze(-1)
 
         if normalize_rows is not None or self.normalize_rewards:
-            # don't sharpen the ones with no variation
             epsilon = 1e-6
-            normalize_mask = (std > 0) & ~is_trivial_distribution
+            if self.reward_std_floor is None:
+                # don't sharpen the ones with no variation
+                normalize_mask = (std > 0) & ~is_trivial_distribution
+                scale = std
+            else:
+                # Every row is divided by at least the floor.
+                normalize_mask = torch.ones_like(std, dtype=torch.bool)
+                scale = floor_reward_std(
+                    std, is_trivial_distribution, self.reward_std_floor
+                )
             if normalize_rows is not None:
                 normalize_rows = normalize_rows.reshape(-1).to(
                     device=normalize_mask.device, dtype=torch.bool
@@ -208,7 +255,7 @@ class GRPOAdvantageEstimator(AdvantageEstimator):
                     )
                 normalize_mask = normalize_mask & normalize_rows
             advantages[normalize_mask] = advantages[normalize_mask] / (
-                std.unsqueeze(-1)[normalize_mask] + epsilon
+                scale.unsqueeze(-1)[normalize_mask] + epsilon
             )
 
         if self.full_group_std:
@@ -236,6 +283,7 @@ class GDPOAdvantageEstimator(AdvantageEstimator):
     ):
         self.use_leave_one_out_baseline = estimator_config.use_leave_one_out_baseline
         self.normalize_rewards = estimator_config.normalize_rewards
+        self.reward_std_floor = estimator_config.reward_std_floor
         # Optional per-reward weights w_n for the aggregation A = sum_n w_n * A_n
         # (paper: https://arxiv.org/abs/2601.05242). None => equal weights (all 1.0).
         self.reward_weights = estimator_config.reward_weights
@@ -309,9 +357,16 @@ class GDPOAdvantageEstimator(AdvantageEstimator):
             adv_k = (r - base).unsqueeze(-1)
             if self.normalize_rewards:
                 epsilon = 1e-6
-                normalize_mask = (std_k > 0) & ~is_trivial_distribution
+                if self.reward_std_floor is None:
+                    normalize_mask = (std_k > 0) & ~is_trivial_distribution
+                    scale_k = std_k
+                else:
+                    normalize_mask = torch.ones_like(std_k, dtype=torch.bool)
+                    scale_k = floor_reward_std(
+                        std_k, is_trivial_distribution, self.reward_std_floor
+                    )
                 adv_k[normalize_mask] = adv_k[normalize_mask] / (
-                    std_k.unsqueeze(-1)[normalize_mask] + epsilon
+                    scale_k.unsqueeze(-1)[normalize_mask] + epsilon
                 )
 
             advantage_parts.append(adv_k)

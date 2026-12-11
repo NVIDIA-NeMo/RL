@@ -356,6 +356,67 @@ def test_clips_owner_advantages_once_without_activating_padding(bounds, reorder)
     assert ctrl._step_log_dict["reward_partials"][0].weight == 2
 
 
+@pytest.mark.parametrize("clip", [5.0, 20.0])
+@pytest.mark.parametrize("mask_slot1", [False, True])
+@pytest.mark.parametrize("reorder", [False, True])
+def test_reward_std_floor_applies_once_per_owner_before_clip_and_fanout(
+    mask_slot1: bool, reorder: bool, clip: float
+) -> None:
+    """The floor divides each owner's advantage before the clip, a filtered owner
+    stays out of the std, and every segment copies its owner's clipped value."""
+    floor = 0.1
+    # Slot 0 has two segments; slot 1 scores 1.0 but is filtered when masked.
+    meta, data = _batch([("a", [(0.0, 2), (1.0, 1), (0.0, 1), (1.0, 1)])], padding=True)
+    if mask_slot1:
+        data["mask_sample"][2] = True
+    if reorder:
+        order = [5, 3, 1, 4, 0, 2]
+        meta, data = meta.subset(order), data[order]
+
+    def run(reward_std_floor):
+        run_data = data.clone()
+        grpo = dict(
+            adv_estimator=AdvEstimatorConfig(
+                normalize_rewards=True,
+                use_leave_one_out_baseline=True,
+                reward_std_floor=reward_std_floor,
+            ),
+            advantage_clip_low=-clip,
+            advantage_clip_high=clip,
+        )
+        validate_forest_objective(GRPOConfig(**grpo), ClippedPGLossConfig())
+        ctrl = _controller(meta, run_data, grpo=grpo)
+        _, valid = asyncio.run(ctrl._advantage_stage(meta))
+        assert valid
+        return {
+            row: run_data["advantages"][row, 0].item() for row in range(len(meta.tags))
+        }
+
+    floored, unfloored = run(floor), run(None)
+    if mask_slot1:
+        # Slot 3's comparison owners {0, 0} are all equal: floor, then clip.
+        expected = {0: -0.5 / (0.5**0.5 + 1e-6), 2: -0.5 / (0.5**0.5 + 1e-6)}
+        # clip=20 leaves the floored 1 / 0.1 unclipped, so a missing floor shows.
+        expected |= {1: 0.0, 3: min(1.0 / (floor + 1e-6), clip)}
+        # Unfloored, slot 3 keeps its raw reward-scale advantage.
+        unfloored_slot3 = 1.0
+    else:
+        # Every owner's comparison owners have a spread above the floor:
+        # unchanged (std of {0, 1, 1} and of {0, 0, 1} is sqrt(1/3)).
+        std = (1 / 3) ** 0.5
+        expected = {0: -(2 / 3) / (std + 1e-6), 2: -(2 / 3) / (std + 1e-6)}
+        expected |= {1: (2 / 3) / (std + 1e-6), 3: (2 / 3) / (std + 1e-6)}
+        unfloored_slot3 = expected[3]
+    for row, tag in enumerate(meta.tags):
+        slot = tag["logical_slot"]
+        value = 0.0 if slot is None else expected[slot]
+        assert floored[row] == pytest.approx(value, rel=1e-5)
+        if slot == 3:
+            assert unfloored[row] == pytest.approx(unfloored_slot3, rel=1e-5)
+        elif slot is not None:
+            assert unfloored[row] == pytest.approx(value, rel=1e-5)
+
+
 def test_clipping_does_not_reactivate_filtered_logical_owners():
     meta, data = _batch([("a", [(0.0, 2), (1.0, 1)])], padding=True)
     data["mask_sample"][0] = True

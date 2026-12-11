@@ -541,6 +541,24 @@ class GRPOConfig(BaseModel, extra="allow"):
                 )
         return self
 
+    @model_validator(mode="after")
+    def _validate_reward_std_floor(self) -> "GRPOConfig":
+        """Reject a reward std floor that no row's normalization would use."""
+        adv_estimator = self.adv_estimator
+        if adv_estimator.reward_std_floor is None or adv_estimator.normalize_rewards:
+            return self
+        if any(
+            override.normalize_rewards
+            for override in (self.agent_overrides or {}).values()
+        ):
+            return self
+        raise ValueError(
+            "grpo.adv_estimator.reward_std_floor needs "
+            "grpo.adv_estimator.normalize_rewards=true (or an agent_overrides "
+            "entry with normalize_rewards: true); without normalization the "
+            "floor is never applied."
+        )
+
     def agent_override_value(
         self, agent_name: Optional[str], field_name: str, default: bool
     ) -> bool:
