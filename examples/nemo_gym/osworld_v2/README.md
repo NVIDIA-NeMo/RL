@@ -149,6 +149,7 @@ Available recipe presets in `launch_osworld_v2_cc.py`:
 - default (`grpo_nemotron_omni_30ba3b_osworld_v2_cc.yaml`): 1-prompt, 2-generation SingleController smoke config
 - `--molt-b8k8` (`grpo_nemotron_omni_30ba3b_osworld_v2_cc_molt_b8k8.yaml`): 4-node B=8/N=8/K=8 Molt-aligned recipe
 - `--molt-b8k8-checkpoint` (`grpo_nemotron_omni_30ba3b_osworld_v2_cc_molt_b8k8_checkpoint.yaml`): adds step-boundary checkpointing and resume
+- `--flashreinforce-b32n4` (`grpo_nemotron_omni_30ba3b_osworld_v2_flashreinforce_b32n4.yaml`): B=32/N=4 AgentENV same-state-fork recipe with binary-KL `seq-mask-tis` gating and bounded per-token IS weights
 
 To launch across 4 Slurm nodes, pass the command above as `COMMAND` to NeMo RL's
 top-level `ray.sub` script following `docs/cluster.md`.
@@ -175,3 +176,34 @@ uv run --no-sync examples/nemo_gym/run_grpo_nemo_gym.py \
 For parallel evaluation across multiple jobs, split `eval-361.jsonl` into
 disjoint shards, set `OSWORLD_GRPO_VAL_DATA` to one shard per job, and
 aggregate completed episodes with `reward == 1` over total completed episodes.
+
+## 6. FlashREINFORCE B32/N4 on AgentENV
+
+`grpo_nemotron_omni_30ba3b_osworld_v2_flashreinforce_b32n4.yaml` extends the
+checkpointed OSWorld v2 recipe for AgentENV microVMs with same-state group
+forks (`B=32` prompts × `N=4` siblings, `rollout_recovery.target_level:
+prompt_group`), Dr.GRPO (`grpo.adv_estimator.normalize_rewards: false`,
+`use_leave_one_out_baseline: false`), token-level IS correction capped at
+`actor_importance_sampling_ratio_max: 10.0`, and per-segment binary-KL
+`seq-mask-tis` gating (`0.01`).
+
+Validate and launch with `--flashreinforce-b32n4`:
+
+```bash
+uv run --no-sync examples/nemo_gym/launch_osworld_v2_cc.py \
+  --flashreinforce-b32n4 \
+  --validate-only
+```
+
+AgentENV-specific environment variables:
+
+- `AGENTENV_URL`, `AGENTENV_API_KEY`, `AGENTENV_TEMPLATE`: endpoint, credential, and OSWorld template for your AgentENV deployment (optional `AGENTENV_TLS_CA` and `AGENTENV_TEMPLATE_WEIGHTS`).
+- `OSWORLD_RLVR_FUNCTIONS_ROOT` *(optional)*: directory of frozen per-task evaluator modules (`<task_id>/getters/` and `<task_id>/metrics/`). Leave unset for standard OSWorld tasks.
+- `OSWORLD_CANONICAL_HARNESS_ROOT`, `OSWORLD_CANONICAL_AGENT_SHA256`, `OSWORLD_CANONICAL_FEEDBACK_SHA256` *(optional)*: leave unset to use Gym's bundled canonical harness; set all three to override with a verified external checkout.
+- `OSWORLD_TOP_P` *(optional)*: overrides `policy.generation.top_p` (default `1.0`).
+
+Requires Gym's `benchmarks/osworld/configs/osworld_nemo_rl_agentenv_flashreinforce.yaml`
+profile (tracked in [Gym #6458](https://github.com/NVIDIA-NeMo/Gym/pull/6458)).
+Optional Slurm wrapper scripts for OSWorld v2 deployment are tracked separately
+in [RL #5637](https://github.com/NVIDIA-NeMo/RL/pull/5637) and its AgentENV
+deployment follow-up branch.
