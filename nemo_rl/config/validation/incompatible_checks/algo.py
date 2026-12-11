@@ -527,6 +527,14 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 "without it the std already covers the whole group."
             )
 
+        # dynamic sampling discards zero-variance groups before batch centering
+        if grpo.use_dynamic_sampling and estimator.name == "flash_reinforce":
+            raise ValueError(
+                "grpo.use_dynamic_sampling=true is incompatible with "
+                "grpo.adv_estimator.name='flash_reinforce'. Set grpo.use_dynamic_sampling=false "
+                "to keep the full batch, including single-rollout and homogeneous groups."
+            )
+
         # dynamic sampling
         if grpo.use_dynamic_sampling and grpo.num_generations_per_prompt < 2:
             raise ValueError(

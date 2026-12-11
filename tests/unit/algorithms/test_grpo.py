@@ -9157,6 +9157,47 @@ def test_grpo_rejects_incompatible_training_settings(
         check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
 
 
+class TestFlashReinforceValidation:
+    @pytest.fixture(autouse=True)
+    def reset_env_calls(self) -> None:
+        """Configuration checks do not need the module's Ray environments."""
+
+    @pytest.mark.parametrize(
+        "entrypoint", [EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER]
+    )
+    @pytest.mark.parametrize("num_generations_per_prompt", [1, 4])
+    def test_flash_reinforce_rejects_dynamic_sampling(
+        self, grpo_validation_config, entrypoint, num_generations_per_prompt
+    ):
+        config = grpo_validation_config
+        config.grpo.adv_estimator = AdvEstimatorConfig(name="flash_reinforce")
+        config.grpo.num_generations_per_prompt = num_generations_per_prompt
+        config.policy["train_global_batch_size"] = (
+            config.grpo.num_prompts_per_step * num_generations_per_prompt
+        )
+        if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+            config = SingleControllerMasterConfig.model_construct(
+                checkpointing=config.checkpointing,
+                data_plane={
+                    "enabled": True,
+                    "impl": "transfer_queue",
+                    "backend": "simple",
+                },
+                policy=config.policy,
+                grpo=config.grpo.model_copy(update={"async_grpo": None}),
+                loss_fn=config.loss_fn,
+                env=config.env,
+                async_rl=AsyncRLConfig(
+                    min_groups_for_streaming_train=config.grpo.num_prompts_per_step
+                ),
+            )
+        check_incompatible_config(config, entrypoint=entrypoint)
+
+        config.grpo.use_dynamic_sampling = True
+        with pytest.raises(ValueError, match="use_dynamic_sampling.*flash_reinforce"):
+            check_incompatible_config(config, entrypoint=entrypoint)
+
+
 @pytest.mark.parametrize(
     "option",
     [
