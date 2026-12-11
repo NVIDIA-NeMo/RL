@@ -271,7 +271,7 @@ mcore = [
   # flash-attn, mamba-ssm and causal-conv1d (built from source here) do not use.
   "torch==2.13.0",
   "torchvision==0.28.0",
-  # Megatron-Bridge c945132 requires >=5.21.1,<5.24.
+  # Megatron-Bridge 7f89226 requires >=5.21.1,<5.24.
   "transformers==5.21.1",
   "tilelang==0.1.13; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
   # Flash-attn version should be selected to satisfy both TE + vLLM requirements (xformers in particular)
