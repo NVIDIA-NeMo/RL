@@ -99,10 +99,15 @@ class MultipleDataloaderWrapper:
     def __next__(self):
         if self.data_iterators is None:
             self.data_iterators = self._make_data_iterators()
-        # sample data from the dataloaders
-        result, self.data_iterators = self.custom_dataloader_func(
-            self.data_iterators, self.dataloaders, **self.records
-        )
+        try:
+            result, self.data_iterators = self.custom_dataloader_func(
+                self.data_iterators, self.dataloaders, **self.records
+            )
+        except StopIteration as exc:
+            raise RuntimeError(
+                "custom_dataloader raised StopIteration; reset exhausted source "
+                "iterators inside the callback."
+            ) from exc
 
         # check if the number of prompts is expected
         assert len(result["message_log"]) == self.expected_num_prompts, (

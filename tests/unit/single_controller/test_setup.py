@@ -2363,6 +2363,70 @@ class TestSetup:
         patched_factories["setup_response_data"].assert_not_called()
         patched_factories["_build_clusters"].assert_not_called()
 
+    @pytest.mark.parametrize(
+        ("resume_case", "expected"),
+        [
+            ("legacy_sync", "missing: replay_buffer_metadata.pt, rollout_recovery.pt"),
+            ("no_metadata", "missing: replay_buffer_metadata.pt"),
+            ("no_ledger", "missing: rollout_recovery.pt"),
+            ("no_replay", "checkpointing.load_replay_buffer=true"),
+            ("msc", "msc:// is unsupported"),
+            ("complete", None),
+        ],
+    )
+    def test_multiple_dataloader_preflights_selected_resume_checkpoint(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        patched_factories: dict[str, Any],
+        resume_case: str,
+        expected: str | None,
+    ) -> None:
+        mc = _make_master_config(
+            use_multiple_dataloader=True,
+            max_num_epochs=None,
+            sampler_cfg=InOrderSamplerConfig(max_lookahead_versions=0),
+        )
+        mc.data.update(
+            num_prompts_per_dataloader=2,
+            custom_dataloader=(
+                "examples.custom_dataloader.custom_dataloader.example_custom_dataloader"
+            ),
+            train=[{"dataset_name": "short"}, {"dataset_name": "long"}],
+        )
+        mc.checkpointing.checkpoint_dir = str(tmp_path)
+        mc.checkpointing.enabled = False
+        mc.checkpointing.load_replay_buffer = resume_case != "no_replay"
+        checkpoint = tmp_path / "step_3"
+        (checkpoint / "policy" / "optimizer").mkdir(parents=True)
+        (checkpoint / "training_info.json").write_text(json.dumps(vars(_save_state())))
+        if resume_case not in {"legacy_sync", "no_metadata"}:
+            (checkpoint / REPLAY_BUFFER_METADATA_FILENAME).touch()
+        if resume_case not in {"legacy_sync", "no_ledger"}:
+            (checkpoint / sc_setup_mod.ROLLOUT_RECOVERY_STATE_FILENAME).touch()
+        if resume_case == "msc":
+            checkpointer = MagicMock()
+            checkpointer.get_latest_checkpoint_path.return_value = (
+                "msc://profile/step_3"
+            )
+            checkpointer.load_training_info.return_value = vars(_save_state())
+            checkpointer.get_resume_paths.return_value = (None, None)
+            monkeypatch.setattr(
+                sc_setup_mod, "CheckpointManager", MagicMock(return_value=checkpointer)
+            )
+
+        data_setup = patched_factories["setup_response_data"]
+        if expected is None:
+            data_setup.side_effect = RuntimeError("reached data setup")
+            with pytest.raises(RuntimeError, match="reached data setup"):
+                setup_single_controller(mc, MagicMock(pad_token_id=0))
+            data_setup.assert_called_once()
+        else:
+            with pytest.raises(RuntimeError, match=expected):
+                setup_single_controller(mc, MagicMock(pad_token_id=0))
+            data_setup.assert_not_called()
+        patched_factories["_build_clusters"].assert_not_called()
+
     @pytest.mark.parametrize("same_task", [False, True])
     def test_real_data_setup_preserves_distinct_source_tasks(
         self, monkeypatch: pytest.MonkeyPatch, same_task: bool
@@ -2394,7 +2458,7 @@ class TestSetup:
             MagicMock(), data_config, load_validation=False
         )
         if same_task:
-            with pytest.raises(ValueError, match="two distinct tasks"):
+            with pytest.raises(ValueError, match="distinct task names"):
                 sc_setup_mod._build_training_dataloader(
                     sources,
                     data_config,

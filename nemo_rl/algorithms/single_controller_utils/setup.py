@@ -1144,9 +1144,10 @@ def _build_training_dataloader(
         return build(dataset)
 
     train_configs = cast(list[ResponseDatasetConfig], data_config["train"])
-    if len(dataset) != 2 or len(train_configs) != 2:
+    if len(dataset) != len(train_configs):
         raise ValueError(
-            "SingleController multiple dataloaders require two distinct tasks."
+            "SingleController multiple dataloaders require distinct task names "
+            "across data.train sources."
         )
     if recovery_checkpoint_path is not None:
         with open_path(os.path.join(recovery_checkpoint_path, "config.yaml")) as f:
@@ -2064,9 +2065,35 @@ def setup_single_controller(
             f"without considering newer periodic snapshots: {trainer_checkpoint_path}",
             flush=True,
         )
+    if data_config["use_multiple_dataloader"] and recovery_checkpoint_path is not None:
+        if is_msc_path(recovery_checkpoint_path):
+            raise RuntimeError(
+                "Multiple dataloader resume requires a POSIX checkpoint; "
+                f"msc:// is unsupported: {recovery_checkpoint_path!r}."
+            )
+        if not master_config.checkpointing.load_replay_buffer:
+            raise RuntimeError(
+                "Multiple dataloader resume requires "
+                "checkpointing.load_replay_buffer=true."
+            )
+
     recovery_path = (
         Path(recovery_checkpoint_path) if recovery_checkpoint_path is not None else None
     )
+    if data_config["use_multiple_dataloader"] and recovery_path is not None:
+        missing = [
+            name
+            for name in (
+                REPLAY_BUFFER_METADATA_FILENAME,
+                ROLLOUT_RECOVERY_STATE_FILENAME,
+            )
+            if not (recovery_path / name).is_file()
+        ]
+        if missing:
+            raise RuntimeError(
+                f"Multiple dataloader resume from {recovery_path} requires native "
+                f"replay metadata and a rollout recovery ledger; missing: {', '.join(missing)}."
+            )
     has_rollout_checkpoint_payload = recovery_path is not None and (
         (recovery_path / REPLAY_BUFFER_METADATA_FILENAME).is_file()
         or (recovery_path / ROLLOUT_RECOVERY_STATE_FILENAME).is_file()

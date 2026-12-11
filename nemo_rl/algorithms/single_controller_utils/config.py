@@ -2343,8 +2343,9 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             or algo_cfg.use_dynamic_sampling
         ):
             raise ValueError(
-                "SingleController multiple dataloaders require standard GRPO "
-                "with dynamic sampling disabled."
+                "SingleController multiple dataloaders require standard GRPO. "
+                "PPO, NeMo-Gym, OPD, and dynamic sampling are not supported "
+                "in this mode."
             )
         sampler = async_config.sampler
         if (
