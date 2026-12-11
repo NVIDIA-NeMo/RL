@@ -1,17 +1,27 @@
 # NVFP4 K/V simulation with constant amax 448 and dynamic block scales, read
-# as FP8 (`nvfp4_fp8_upcast`), plus the FP8 query cast with scale 1.
+# as FP8 (`fp8_upcast`, as in ModelOpt's `kv_nvfp4_cast` unit), plus the FP8
+# query cast with scale 1 (ModelOpt's `q_fp8_cast` unit).
 # Use on the policy; for fake-quant rollout use the same recipe on generation.
-# modelopt-schema: modelopt.recipe.config.ModelOptPTQRecipe
-imports:
-  base_disable_all: configs/ptq/units/base_disable_all
-  kv_nvfp4_cast: configs/ptq/units/kv_nvfp4_cast
-  q_fp8_cast: configs/ptq/units/q_fp8_cast
 metadata:
   recipe_type: ptq
   description: NVFP4 KV-cache quantization with constant amax 448, read as FP8, with an FP8 query cast.
 quantize:
   algorithm: max
   quant_cfg:
-    - $import: base_disable_all
-    - $import: kv_nvfp4_cast
-    - $import: q_fp8_cast
+    - quantizer_name: '*'
+      enable: false
+    - quantizer_name: '*[kv]_bmm_quantizer'
+      enable: true
+      cfg:
+        block_sizes:
+          -1: 16
+          type: dynamic
+          scale_bits: e4m3
+          fp8_upcast: true
+        num_bits: e2m1
+        use_constant_amax: true
+    - quantizer_name: '*q_bmm_quantizer'
+      enable: true
+      cfg:
+        num_bits: e4m3
+        use_constant_amax: true

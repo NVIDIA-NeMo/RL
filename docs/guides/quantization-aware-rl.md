@@ -15,12 +15,6 @@ Real-quant rollout is supported by the non-streaming GRPO and distillation entry
 
 See [Verified Configurations](#verified-configurations) for the workflow + recipe combinations that have been empirically validated, and [Supported Quantization Formats](#supported-quantization-formats) for the full set of available formats. Results are recipe- and model-specific: the generic W4A4 `NVFP4_DEFAULT_CFG` has known GRPO convergence issues, while the routed-expert Qwen3 W4A4 real-quant recipe below completed the documented single-seed campaign.
 
-## Worker Class Selection
-
-`policy.worker_extension_cls_fqn` and `policy.generation.worker_extension_cls_fqn` select the policy and vLLM workers. When `quant_cfg` or `policy.generation.real_quant` is set, the FQN must match the ModelOpt worker for the selected backend (Megatron, or synchronous/asynchronous vLLM). An incompatible FQN raises an error naming the required class before workers are allocated. Custom subclasses are not accepted with quantization.
-
-Existing recipes can continue to omit the field: initialization fills it into the config and warns with the selected FQN. Set that FQN explicitly to silence the warning; update it if you change backend or `vllm_cfg.async_engine`. Frozen non-colocated teachers clear the student's quantization and worker-extension settings and use the plain Megatron worker.
-
 ## Verified Configurations
 
 The following table records prior recipe campaigns and the validation level reached. Real-quant results that predate the native vLLM loader migration require architecture-specific revalidation on the native path.
@@ -80,7 +74,7 @@ The KV-only examples are:
 - `kv_cache_fp8.yaml`: FP8 E4M3 K/V fake quantization with constant amax.
 - `kv_cache_nvfp4.yaml`: calibrated NVFP4 K/V fake quantization with dynamic per-block scales and a calibrated global amax, read as FP8 (`nvfp4_fp8_upcast`) as vLLM reads the NVFP4 cache.
 
-Both recipes, and `kv_cache_nvfp4_constant.yaml`, also import ModelOpt's `q_fp8_cast` unit, which casts the query to FP8 with scale 1. vLLM does the same when it runs FP8 attention over a quantized KV cache, for example with FlashInfer's TRT-LLM-gen kernels on Blackwell. If your rollout kernel keeps the query in BF16 (for example FlashInfer XQA decode on Hopper), remove that import.
+Both recipes, and `kv_cache_nvfp4_constant.yaml`, also cast the query to FP8 with scale 1 (the same entry as ModelOpt's `q_fp8_cast` unit). vLLM does the same when it runs FP8 attention over a quantized KV cache, for example with FlashInfer's TRT-LLM-gen kernels on Blackwell. If your rollout kernel keeps the query in BF16 (for example FlashInfer XQA decode on Hopper), remove the `*q_bmm_quantizer` entry.
 
 NVFP4 K/V quantization has shown training-quality degradation in current experiments. It is intended for studying QARL-based recovery of PTQ accuracy and alternative recipes, including mixed formats and quantizing K/V in only selected layers.
 
@@ -285,8 +279,7 @@ mv checkpoints/grpo-qwen3-8b-base-dapo-2n-long-w4a16 checkpoints/grpo-qwen3-8b-b
 
 # Converted Megatron checkpoint: under `$NRL_MEGATRON_CHECKPOINT_DIR` if set,
 # else `$HF_HOME/nemo_rl` or `~/.cache/huggingface/nemo_rl`. The subdirectory is
-# named after the HF model and the Megatron-Bridge version (`<model>__mbridge_<version>`);
-# see "Megatron Checkpoint Directory" below.
+# named after the HF model; see "Megatron Checkpoint Directory" below.
 MEGATRON_CKPT_ROOT="${NRL_MEGATRON_CHECKPOINT_DIR:-${HF_HOME:-$HOME/.cache/huggingface}/nemo_rl}"
 mv "$MEGATRON_CKPT_ROOT/<hf-model-subdir>" "$MEGATRON_CKPT_ROOT/<hf-model-subdir>.old"
 ```
