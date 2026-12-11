@@ -6,6 +6,11 @@
 # The reward model gets its own GPUs (env.reward_model.resources). On one node
 # they come out of cluster.gpus_per_node; on more nodes the reward model takes
 # whole nodes.
+#
+# Rollouts are scored one sample at a time by a single reward-model actor, which
+# can bottleneck throughput under high rollout concurrency; one data-parallel
+# copy only (split a bigger reward model with tensor/context/pipeline parallel).
+# See docs/guides/environments.md.
 defaults: grpo_math_1B_megatron_generation_colocated_single_controller.yaml
 
 policy:

@@ -1148,16 +1148,6 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         )
 
         dp_size = self.data_parallel_size
-        # Every DP rank must get the same number of rows to keep its collectives
-        # in step, so pad an uneven batch (e.g. the SingleController's one-row
-        # environment steps) by repeating the last row; the extra scores are
-        # dropped below.
-        orig_size = data.size
-        pad_count = -orig_size % dp_size
-        if pad_count:
-            data = data.select_indices(
-                list(range(orig_size)) + [orig_size - 1] * pad_count
-            )
         sharded_data = data.shard_by_batch_size(dp_size, batch_size=None)
         futures = self.worker_group.run_all_workers_sharded_data(
             "score",
@@ -1187,8 +1177,6 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
             raise ValueError(
                 f"Missing required keys for ScoreOutputSpec: {missing_keys}"
             )
-        if pad_count:
-            result["scores"] = result["scores"][:orig_size]
 
         return result
 

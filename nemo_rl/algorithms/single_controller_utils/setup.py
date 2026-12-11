@@ -653,6 +653,25 @@ def _reward_model_reservation(master_config: MasterConfig) -> tuple[int, int]:
             f"env.reward_model.resources.gpus_per_node={rm_gpus_per_node} exceeds "
             f"cluster.gpus_per_node={master_config.cluster.gpus_per_node}."
         )
+    # SC steps the environment one sample at a time, so data-parallel copies of the
+    # reward model would only score padding. Read the parallel sizes the way the
+    # AutoModel worker does (setup_distributed) so this agrees with what it builds.
+    automodel_cfg = master_config.env["reward_model"]["automodel_cfg"]
+    model_parallel_size = (
+        automodel_cfg.get("tensor_parallel_size", 1)
+        * automodel_cfg.get("context_parallel_size", 1)
+        * automodel_cfg["pipeline_parallel_size"]
+    )
+    rm_dp_size = rm_nodes * rm_gpus_per_node // model_parallel_size
+    if rm_dp_size > 1:
+        raise ValueError(
+            f"env.reward_model would run {rm_dp_size} data-parallel copies "
+            f"({rm_nodes * rm_gpus_per_node} GPUs / tensor x context x pipeline "
+            f"parallel size {model_parallel_size}). SingleController scores one "
+            "sample at a time, so extra copies add no throughput. Give the reward "
+            "model one GPU, or spread it with automodel_cfg.tensor_parallel_size, "
+            "context_parallel_size or pipeline_parallel_size."
+        )
     if master_config.cluster.num_nodes == 1:
         if rm_nodes != 1:
             raise ValueError(
@@ -723,7 +742,6 @@ def _build_clusters(
     generation_config = master_config.policy["generation"]
     colocated = generation_config["colocated"]["enabled"]
     backend = generation_config["backend"]
-    num_nodes = cluster_config.num_nodes
     gpus_per_node = cluster_config.gpus_per_node
     segment_size = cluster_config.segment_size
     port_range_low = cluster_config.master_port_range_low

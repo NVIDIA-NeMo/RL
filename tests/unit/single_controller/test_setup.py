@@ -735,11 +735,27 @@ def _reward_model_master_config(
     gpus_per_node: int,
     rm_resources: dict[str, int],
     colocated: bool = False,
+    rm_parallel: dict[str, int] | None = None,
 ) -> MasterConfig:
+    """Reward-model config; by default one model copy (TP over a node, PP over nodes)."""
+    automodel_cfg = (
+        rm_parallel
+        if rm_parallel is not None
+        else {
+            "tensor_parallel_size": rm_resources["gpus_per_node"],
+            "context_parallel_size": 1,
+            "pipeline_parallel_size": rm_resources["num_nodes"],
+        }
+    )
     master_config = _make_master_config(
         colocated=colocated,
         backend="megatron" if colocated else "vllm",
-        env={"reward_model": {"resources": rm_resources}},
+        env={
+            "reward_model": {
+                "resources": rm_resources,
+                "automodel_cfg": automodel_cfg,
+            }
+        },
     )
     master_config.data["train"] = [{"env_name": "reward_model"}]
     master_config.cluster = ClusterConfig(
@@ -890,6 +906,48 @@ def test_build_clusters_rejects_invalid_reward_model_resources(
     monkeypatch.setattr(sc_setup_mod, "RayVirtualCluster", _RecordingCluster)
 
     with pytest.raises(ValueError, match=match):
+        sc_setup_mod._build_clusters(master_config)
+
+
+@pytest.mark.parametrize(
+    ("num_nodes", "rm_resources", "rm_parallel"),
+    [
+        # Two whole copies on one node.
+        (
+            1,
+            {"num_nodes": 1, "gpus_per_node": 2},
+            {
+                "tensor_parallel_size": 1,
+                "context_parallel_size": 1,
+                "pipeline_parallel_size": 1,
+            },
+        ),
+        # A dedicated node where TP covers only half the GPUs.
+        (
+            3,
+            {"num_nodes": 1, "gpus_per_node": 8},
+            {
+                "tensor_parallel_size": 4,
+                "context_parallel_size": 1,
+                "pipeline_parallel_size": 1,
+            },
+        ),
+    ],
+    ids=["two_copies_on_one_node", "half_node_tp_on_dedicated_node"],
+)
+def test_build_clusters_rejects_data_parallel_reward_model(
+    monkeypatch, num_nodes, rm_resources, rm_parallel
+):
+    """SC scores one sample at a time, so data-parallel reward-model copies are rejected."""
+    master_config = _reward_model_master_config(
+        num_nodes=num_nodes,
+        gpus_per_node=8,
+        rm_resources=rm_resources,
+        rm_parallel=rm_parallel,
+    )
+    monkeypatch.setattr(sc_setup_mod, "RayVirtualCluster", _RecordingCluster)
+
+    with pytest.raises(ValueError, match="would run 2 data-parallel copies"):
         sc_setup_mod._build_clusters(master_config)
 
 
