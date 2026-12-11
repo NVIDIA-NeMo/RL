@@ -398,7 +398,7 @@ def test_fp8_refit_quantizes_only_routed_experts(monkeypatch):
     assert all(sent[name] is incoming[name] for name in kept)
 
 
-def test_dsv41_per_layer_refit_filters_non_local_experts_and_unheld_subtrees(
+def test_dsv41_refit_stages_local_moe_experts_and_reloads_non_experts_directly(
     monkeypatch,
 ):
     from nemo_rl.models.generation.trtllm import trtllm_backend as backend
@@ -426,23 +426,18 @@ def test_dsv41_per_layer_refit_filters_non_local_experts_and_unheld_subtrees(
             self.model.layers = torch.nn.ModuleList([_FakeLayer(), _FakeLayer()])
 
     class _FakeVLM(torch.nn.Module):
-        def __init__(self, vision=None):
+        def __init__(self):
             super().__init__()
-            self.vision = vision
             self.llm = _FakeDsv41LM()
             self.model_config = SimpleNamespace(quant_config=None)
 
-    vlm = _FakeVLM(vision=None)
+    vlm = _FakeVLM()
     extension.engine.model_engine.model = vlm
     extension._dsv41_lm_cache = None
     monkeypatch.setitem(
         sys.modules,
         "tensorrt_llm._torch.models.modeling_deepseekv41",
-        SimpleNamespace(
-            DeepseekV41ForCausalLM=_FakeDsv41LM,
-            _V41_DROP_PREFIXES=("vision.", "aligner."),
-            _V41_DROP_KEYS=("image_start", "image_end", "image_newline"),
-        ),
+        SimpleNamespace(DeepseekV41ForCausalLM=_FakeDsv41LM),
     )
     assert extension._dsv41_lm() is vlm.llm
 
@@ -452,30 +447,26 @@ def test_dsv41_per_layer_refit_filters_non_local_experts_and_unheld_subtrees(
             {"layers.1.engram.embed.weight": (t.shape, t.dtype)}
         )
 
-    # Text-only engine drops vision.* and unconfigured mtp.*, stages per layer across
-    # split buckets, drops non-local expert 1, and reloads through the root model.
+    # Non-expert weights reload directly per bucket; routed experts drop non-local
+    # expert 1 and stage per layer across split buckets before whole-layer reload.
     info = {
         "embed.weight": (t.shape, t.dtype),
-        "vision.patch.weight": (t.shape, t.dtype),
-        "mtp.0.head.weight": (t.shape, t.dtype),
         "layers.0.attn.q.weight": (t.shape, t.dtype),
         "layers.0.ffn.experts.0.w1.weight": (t.shape, t.dtype),
+        "layers.0.ffn.experts.0.w2.weight": (t.shape, t.dtype),
         "layers.0.ffn.experts.1.w1.weight": (t.shape, t.dtype),
-        "layers.1.attn.q.weight": (t.shape, t.dtype),
         "layers.1.ffn.experts.0.w1.weight": (t.shape, t.dtype),
     }
     extension.prepare_refit_info(info)
     buckets = [
         [
             ("embed.weight", t),
-            ("vision.patch.weight", t),
-            ("mtp.0.head.weight", t),
             ("layers.0.attn.q.weight", t),
             ("layers.0.ffn.experts.0.w1.weight", t),
+            ("layers.0.ffn.experts.1.w1.weight", t),
         ],
         [
-            ("layers.0.ffn.experts.1.w1.weight", t),
-            ("layers.1.attn.q.weight", t),
+            ("layers.0.ffn.experts.0.w2.weight", t),
             ("layers.1.ffn.experts.0.w1.weight", t),
         ],
     ]
@@ -488,49 +479,31 @@ def test_dsv41_per_layer_refit_filters_non_local_experts_and_unheld_subtrees(
     assert extension.update_weights_from_collective() is True
     assert all(c.args[0] is vlm for c in model_loader.reload.call_args_list)
     assert [set(c.args[1].keys()) for c in model_loader.reload.call_args_list] == [
-        {"layers.0.attn.q.weight", "layers.0.ffn.experts.0.w1.weight"},
-        {"layers.1.attn.q.weight", "layers.1.ffn.experts.0.w1.weight"},
-        {"embed.weight"},
+        {"embed.weight", "layers.0.attn.q.weight"},
+        {"layers.0.ffn.experts.0.w1.weight", "layers.0.ffn.experts.0.w2.weight"},
+        {"layers.1.ffn.experts.0.w1.weight"},
     ]
 
-    # Multimodal + configured MTP layer keeps vision.* and mtp.0.* (dropping mtp.1.*).
-    vlm.vision = object()
-    vlm.llm.model.layers.append(_FakeLayer())
-    assert extension._dsv41_group("vision.patch.weight") == "global"
-    assert extension._dsv41_group("mtp.0.head.weight") == "mtp"
-    assert extension._dsv41_group("mtp.1.head.weight") is None
-
-    # Successful split-chunk IPC-ZMQ refit clones staged tensors off the shared IPC
-    # buffer before ACK so trainer reuse cannot corrupt already-staged layer weights.
-    vlm.vision = None
-    vlm.llm.model.layers.pop(-1)
+    # Split-chunk IPC-ZMQ clones staged experts off the shared buffer before ACK.
     ipc_info = {
-        "embed.weight": (t.shape, t.dtype),
-        "layers.0.attn.q.weight": (t.shape, t.dtype),
         "layers.0.ffn.experts.0.w1.weight": (t.shape, t.dtype),
-        "layers.1.attn.q.weight": (t.shape, t.dtype),
+        "layers.0.ffn.experts.0.w2.weight": (t.shape, t.dtype),
     }
     extension.prepare_refit_info(ipc_info)
     model_loader.reload.reset_mock()
     extension.zmq_socket.send.reset_mock()
-    ipc_buffer = torch.zeros(1536, dtype=torch.uint8)
-    ipc_buffer[:8].view(torch.bfloat16).fill_(1.0)
-    ipc_buffer[512:520].view(torch.bfloat16).fill_(2.0)
+    ipc_buffer = torch.zeros(512, dtype=torch.uint8)
+    ipc_buffer[:8].view(torch.bfloat16).fill_(2.0)
 
     def overwrite_after_first_ack(*_):
         if extension.zmq_socket.send.call_count == 1:
             ipc_buffer.fill_(0xFF)
             ipc_buffer[:8].view(torch.bfloat16).fill_(3.0)
-            ipc_buffer[512:520].view(torch.bfloat16).fill_(4.0)
 
     extension.zmq_socket.send.side_effect = overwrite_after_first_ack
     extension.zmq_socket.recv_pyobj.side_effect = [
-        ("ipc_handle", ["embed.weight", "layers.0.attn.q.weight"], 1024),
-        (
-            "ipc_handle",
-            ["layers.0.ffn.experts.0.w1.weight", "layers.1.attn.q.weight"],
-            1024,
-        ),
+        ("ipc_handle", ["layers.0.ffn.experts.0.w1.weight"], 512),
+        ("ipc_handle", ["layers.0.ffn.experts.0.w2.weight"], 512),
         IPCProtocol.COMPLETE,
     ]
     monkeypatch.setattr(
@@ -539,37 +512,26 @@ def test_dsv41_per_layer_refit_filters_non_local_experts_and_unheld_subtrees(
     monkeypatch.setattr(backend.torch.cuda, "current_stream", lambda: MagicMock())
     monkeypatch.setattr(backend.torch.cuda, "empty_cache", lambda: None)
     assert extension.update_weights_via_ipc_zmq() is True
-    reloaded_by_key = {
-        k: v for c in model_loader.reload.call_args_list for k, v in c.args[1].items()
-    }
+    model_loader.reload.assert_called_once()
+    reloaded = model_loader.reload.call_args.args[1]
     assert torch.equal(
-        reloaded_by_key["embed.weight"],
-        torch.full((2, 2), 1.0, dtype=torch.bfloat16),
-    )
-    assert torch.equal(
-        reloaded_by_key["layers.0.attn.q.weight"],
+        reloaded["layers.0.ffn.experts.0.w1.weight"],
         torch.full((2, 2), 2.0, dtype=torch.bfloat16),
     )
     assert torch.equal(
-        reloaded_by_key["layers.0.ffn.experts.0.w1.weight"],
+        reloaded["layers.0.ffn.experts.0.w2.weight"],
         torch.full((2, 2), 3.0, dtype=torch.bfloat16),
     )
-    assert torch.equal(
-        reloaded_by_key["layers.1.attn.q.weight"],
-        torch.full((2, 2), 4.0, dtype=torch.bfloat16),
-    )
 
-    # Incomplete IPC-ZMQ refit raises and clears staging state.
-    extension.prepare_refit_info(info)
+    # Incomplete expert layer raises and clears staging state.
+    extension.prepare_refit_info(ipc_info)
     extension.zmq_socket.send.side_effect = None
-    buffer = torch.zeros(512, dtype=torch.uint8)
     extension.zmq_socket.recv_pyobj.side_effect = [
-        ("ipc_handle", ["embed.weight"], 512),
+        ("ipc_handle", ["layers.0.ffn.experts.0.w1.weight"], 512),
         IPCProtocol.COMPLETE,
     ]
-    monkeypatch.setattr(backend, "rebuild_cuda_tensor_from_ipc", lambda h, d: buffer)
-    with pytest.raises(RuntimeError, match="incomplete"):
+    with pytest.raises(RuntimeError, match="incomplete MoE expert layers"):
         extension.update_weights_via_ipc_zmq()
-    assert extension._dsv41_groups is None
-    assert extension._dsv41_seen is None
+    assert extension._dsv41_staged_experts is None
+    assert extension._dsv41_reloaded_layers is None
     model_loader.abort_update_weights.assert_called_once_with()

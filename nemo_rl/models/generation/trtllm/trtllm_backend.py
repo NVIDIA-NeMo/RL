@@ -101,16 +101,14 @@ class NcclExtension(WorkerExtension):
     _reload_batch_bytes: int = 2 << 30
     # Receive streams across PP stages.
     _refit_num_streams: int = 2
-    # DeepSeek-V4.1 per-layer refit state (MXFP4 MoE layers require whole-layer
-    # reloads in TRT-LLM's allow_partial_loading path).
+    # DeepSeek-V4.1 MXFP4 MoE layers require whole-layer local-expert reloads
+    # in TRT-LLM's allow_partial_loading path; non-expert tensors reload directly.
     _dsv41_lm_cache: Any = None
-    _dsv41_plan: Optional[dict[Any, int]] = None
-    _dsv41_local: Optional[dict[int, Optional[frozenset[int]]]] = None
-    _dsv41_groups: Optional[dict[Any, dict[str, torch.Tensor]]] = None
-    _dsv41_seen: Optional[dict[Any, int]] = None
-    _DSV41_LAYER_RE = re.compile(r"^layers\.(\d+)\.")
+    _dsv41_expert_plan: Optional[dict[int, int]] = None
+    _dsv41_local_experts: Optional[dict[int, Optional[frozenset[int]]]] = None
+    _dsv41_staged_experts: Optional[dict[int, dict[str, torch.Tensor]]] = None
+    _dsv41_reloaded_layers: Optional[set[int]] = None
     _DSV41_EXPERT_RE = re.compile(r"^layers\.(\d+)\.ffn\.experts\.(\d+)\.")
-    _DSV41_MTP_RE = re.compile(r"^mtp\.(\d+)\.")
     _DSV41_MTP_EXPERT_RE = re.compile(r"^mtp\.0\.ffn\.experts\.(\d+)\.")
     _DSV41_MOE_MODULE_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.mlp\.experts$")
 
@@ -224,8 +222,8 @@ class NcclExtension(WorkerExtension):
                 )
                 self._finish_refit(recompute_kv)
             except Exception:
-                self._dsv41_groups = None
-                self._dsv41_seen = None
+                self._dsv41_staged_experts = None
+                self._dsv41_reloaded_layers = None
                 self.engine.model_engine.model_loader.abort_update_weights()
                 raise
 
@@ -261,7 +259,6 @@ class NcclExtension(WorkerExtension):
             "state_dict_info not set — call prepare_refit_info first"
         )
         model_engine = self.engine.model_engine
-        model = model_engine.model
 
         buffer = None
         weights = None
@@ -315,8 +312,8 @@ class NcclExtension(WorkerExtension):
             torch.cuda.empty_cache()
             return True
         except Exception:
-            self._dsv41_groups = None
-            self._dsv41_seen = None
+            self._dsv41_staged_experts = None
+            self._dsv41_reloaded_layers = None
             model_engine.model_loader.abort_update_weights()
             raise
 
@@ -383,7 +380,7 @@ class NcclExtension(WorkerExtension):
         )
 
     # ------------------------------------------------------------------ #
-    #  DeepSeek-V4.1: per-layer refit via model_loader.reload
+    #  DeepSeek-V4.1: whole-layer MXFP4 MoE staging via model_loader.reload
     # ------------------------------------------------------------------ #
     def _dsv41_lm(self) -> Any:
         """Return the ``DeepseekV41ForCausalLM`` submodule on this engine, or None."""
@@ -404,48 +401,29 @@ class NcclExtension(WorkerExtension):
         self._dsv41_lm_cache = found if found is not None else False
         return found
 
-    def _dsv41_group(self, name: str) -> Any:
-        """Return decoder layer index, ``'mtp'``, ``'global'``, or None if unheld."""
-        if ".engram.embed." in name:
-            raise ValueError(
-                f"DeepSeek-V4.1 refit received frozen Engram table {name!r}; "
-                "the trainer must exclude it so the engine keeps the released table."
-            )
-        model = self.engine.model_engine.model
-        if getattr(model, "vision", None) is None:
-            mod = sys.modules.get("tensorrt_llm._torch.models.modeling_deepseekv41")
-            vision_prefixes = getattr(mod, "_V41_DROP_PREFIXES", ())
-            vision_keys = getattr(mod, "_V41_DROP_KEYS", ())
-            if (vision_prefixes and name.startswith(vision_prefixes)) or (
-                name in vision_keys
-            ):
-                return None
-        mtp = self._DSV41_MTP_RE.match(name)
-        if mtp is not None:
-            lm = self._dsv41_lm()
-            built_layers = len(getattr(getattr(lm, "model", None), "layers", ()))
-            keep_mtp = min(1, max(0, built_layers - int(lm.config.num_hidden_layers)))
-            return "mtp" if int(mtp.group(1)) < keep_mtp else None
-        if name.startswith("mtp."):
-            return None
-        match = self._DSV41_LAYER_RE.match(name)
-        return int(match.group(1)) if match is not None else "global"
+    def _dsv41_expert_target(
+        self, name: str, local_experts: dict[int, Optional[frozenset[int]]]
+    ) -> Optional[tuple[int, int]]:
+        """Return ``(layer_idx, expert_id)`` for a built DS-v4.1 MoE expert key."""
+        match = self._DSV41_EXPERT_RE.match(name)
+        if match is not None:
+            return int(match.group(1)), int(match.group(2))
+        mtp_match = self._DSV41_MTP_EXPERT_RE.match(name)
+        if mtp_match is not None:
+            mtp_layer = int(self._dsv41_lm().config.num_hidden_layers)
+            if mtp_layer in local_experts:
+                return mtp_layer, int(mtp_match.group(1))
+        return None
 
     def _dsv41_prepare(self, state_dict_info: dict[str, Any]) -> None:
-        """Build per-layer tensor counts and local-expert filters for DS-v4.1 refit."""
-        lm = self._dsv41_lm()
-        plan: dict[Any, int] = {}
+        """Build per-layer local-expert counts for DS-v4.1 MXFP4 MoE refit."""
         for name in state_dict_info:
-            group = self._dsv41_group(name)
-            if group is not None:
-                plan[group] = plan.get(group, 0) + 1
-        num_layers = int(lm.config.num_hidden_layers)
-        missing = [layer for layer in range(num_layers) if layer not in plan]
-        if missing or "global" not in plan:
-            raise ValueError(
-                f"DeepSeek-V4.1 refit: missing tensors for layers {missing[:8]}"
-                f"{' or embedding/head' if 'global' not in plan else ''}"
-            )
+            if ".engram.embed." in name:
+                raise ValueError(
+                    f"DeepSeek-V4.1 refit received frozen Engram table {name!r}; "
+                    "the trainer must exclude it so the engine keeps the released table."
+                )
+        lm = self._dsv41_lm()
         local: dict[int, Optional[frozenset[int]]] = {}
         for name, module in lm.named_modules():
             match = self._DSV41_MOE_MODULE_RE.search(name)
@@ -459,91 +437,86 @@ class NcclExtension(WorkerExtension):
             local[int(match.group(1))] = (
                 None if ids is None else frozenset(int(i) for i in ids)
             )
-        self._dsv41_plan = plan
-        self._dsv41_local = local
-        self._dsv41_groups = None
-        self._dsv41_seen = None
+        plan: dict[int, int] = {}
+        for name in state_dict_info:
+            target = self._dsv41_expert_target(name, local)
+            if target is None:
+                continue
+            layer_idx, expert_id = target
+            ids = local.get(layer_idx)
+            if ids is None or expert_id in ids:
+                plan[layer_idx] = plan.get(layer_idx, 0) + 1
+        self._dsv41_local_experts = local
+        self._dsv41_expert_plan = plan
+        self._dsv41_staged_experts = None
+        self._dsv41_reloaded_layers = None
 
     def _dsv41_receive(self, weight_list: list[tuple[str, torch.Tensor]]) -> None:
-        """Stage DS-v4.1 weights per layer on CPU, dropping non-local experts."""
-        plan = self._dsv41_plan
-        local = self._dsv41_local
+        """Reload non-expert DS-v4.1 weights directly and stage MXFP4 MoE experts per layer."""
+        plan = self._dsv41_expert_plan
+        local = self._dsv41_local_experts
         if plan is None or local is None:
             raise RuntimeError(
                 "DeepSeek-V4.1 refit requires prepare_refit_info before reload"
             )
-        if self._dsv41_groups is None or self._dsv41_seen is None:
-            self._dsv41_groups = {}
-            self._dsv41_seen = {}
-        groups, seen = self._dsv41_groups, self._dsv41_seen
-        num_layers = int(self._dsv41_lm().config.num_hidden_layers)
+        if self._dsv41_staged_experts is None or self._dsv41_reloaded_layers is None:
+            self._dsv41_staged_experts = {}
+            self._dsv41_reloaded_layers = set()
+        staged = self._dsv41_staged_experts
+        reloaded = self._dsv41_reloaded_layers
+        direct: dict[str, torch.Tensor] = {}
+        completed: list[int] = []
         for name, tensor in weight_list:
-            group = self._dsv41_group(name)
-            if group is None:
-                continue
-            seen[group] = seen.get(group, 0) + 1
-            expert = self._DSV41_EXPERT_RE.match(name)
-            if expert is not None:
-                ids = local.get(int(expert.group(1)))
-                keep = ids is None or int(expert.group(2)) in ids
-            elif (mtp_expert := self._DSV41_MTP_EXPERT_RE.match(name)) is not None:
-                ids = local.get(num_layers)
-                keep = ids is None or int(mtp_expert.group(1)) in ids
-            else:
-                keep = True
-            if keep:
-                groups.setdefault(group, {})[name] = tensor.detach().to(
-                    "cpu", copy=True
+            if ".engram.embed." in name:
+                raise ValueError(
+                    f"DeepSeek-V4.1 refit received frozen Engram table {name!r}; "
+                    "the trainer must exclude it so the engine keeps the released table."
                 )
-            if group != "global" and seen[group] == plan.get(group):
-                self._dsv41_reload_groups([group])
-
-    def _dsv41_reload_groups(self, groups_to_load: list[Any]) -> None:
-        """Load one or more completed layer/global groups via TRT-LLM's partial reload."""
-        groups = self._dsv41_groups
-        if groups is None:
-            return
-        weights: dict[str, torch.Tensor] = {}
-        for group in groups_to_load:
-            weights.update(groups.pop(group, {}))
-        if not weights:
-            return
+            target = self._dsv41_expert_target(name, local)
+            if target is None:
+                direct[name] = tensor
+                continue
+            layer_idx, expert_id = target
+            ids = local.get(layer_idx)
+            if ids is not None and expert_id not in ids:
+                continue
+            layer_weights = staged.setdefault(layer_idx, {})
+            layer_weights[name] = tensor.detach().to("cpu", copy=True)
+            if len(layer_weights) == plan.get(layer_idx):
+                completed.append(layer_idx)
         model_engine = self.engine.model_engine
-        model_engine.model_loader.reload(
-            model_engine.model,
-            weights,
-            allow_partial_loading=True,
-        )
+        if direct:
+            model_engine.model_loader.reload(
+                model_engine.model, direct, allow_partial_loading=True
+            )
+        for layer_idx in completed:
+            layer_weights = staged.pop(layer_idx, None)
+            if layer_weights:
+                model_engine.model_loader.reload(
+                    model_engine.model, layer_weights, allow_partial_loading=True
+                )
+                reloaded.add(layer_idx)
 
     def _dsv41_flush(self) -> None:
-        """Verify completeness and reload any remaining staged DS-v4.1 groups."""
-        if self._dsv41_lm() is None or self._dsv41_plan is None:
+        """Verify every planned DS-v4.1 MoE expert layer completed reload."""
+        if self._dsv41_lm() is None or self._dsv41_expert_plan is None:
             return
-        plan = self._dsv41_plan
-        groups = self._dsv41_groups or {}
-        seen = self._dsv41_seen or {}
+        plan = self._dsv41_expert_plan
+        staged = self._dsv41_staged_experts or {}
+        reloaded = self._dsv41_reloaded_layers or set()
+        self._dsv41_staged_experts = None
+        self._dsv41_reloaded_layers = None
         incomplete = {
-            group: (seen.get(group, 0), count)
-            for group, count in plan.items()
-            if seen.get(group, 0) != count
+            layer: (len(staged.get(layer, ())), count)
+            for layer, count in plan.items()
+            if layer not in reloaded
         }
         if incomplete:
-            self._dsv41_groups = None
-            self._dsv41_seen = None
-            raise RuntimeError(f"DeepSeek-V4.1 refit incomplete: {incomplete}")
-        try:
-            remaining = sorted(
-                (group for group in groups if group != "global"),
-                key=lambda g: (isinstance(g, str), g),
+            raise RuntimeError(
+                f"DeepSeek-V4.1 refit incomplete MoE expert layers: {incomplete}"
             )
-            if "global" in groups:
-                remaining.append("global")
-            if remaining:
-                self._dsv41_reload_groups(remaining)
-        finally:
-            self._dsv41_groups = None
-            self._dsv41_seen = None
-        gc.collect()
+        if plan:
+            gc.collect()
 
     # ------------------------------------------------------------------ #
     #  nccl_reshard (shard-to-shard) refit

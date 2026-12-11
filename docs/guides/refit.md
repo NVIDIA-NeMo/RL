@@ -91,17 +91,6 @@ This selects the CUTLASS MoE backend (the default) or the CuTe DSL backend (`moe
 
 The installed TensorRT-LLM must provide the incremental-refit lifecycle APIs `begin_update_weights`, `finalize_update_weights`, `abort_update_weights`, and `WorkerExtension.finalize_weight_update`. NeMo RL fails during setup if any of the three model-loader hooks is missing; `finalize_weight_update` is called directly and is not checked up front.
 
-### TensorRT-LLM Native DeepSeek-V4.1 Per-Layer Refit
-
-DeepSeek-V4.1 (`DeepseekV41ForCausalLM` / `DeepseekV41ForConditionalGeneration`) uses a separate automatic per-layer refit path for BF16 Megatron training paired with a native MXFP4/FP8 generation checkpoint over collective broadcast or colocated IPC-ZMQ (`refit_transport: null`). Do not set `trtllm_cfg.precision: fp8` (which targets Qwen routed-expert quantization).
-
-Required setup for this path:
-
-- Set `policy.generation.trtllm_cfg.load_format: auto`: the default training `load_format: dummy` fails initialization because host-resident Engram embedding tables require regular checkpoint loading.
-- Export `TRTLLM_ENGRAM_DISABLE_NODE_SHARE=1` before launching TRT-LLM workers: upstream `NVIDIA/TensorRT-LLM#23510` rejects partial refits when node-shared Engram tables are active. Private per-process tables increase pinned host memory on generation nodes proportionally to the per-rank Engram shard size.
-- Keep `.engram.embed.` lookup tables frozen on the trainer (for example via `policy.megatron_cfg.freeze_params_regex`): frozen Engram tasks are excluded on export so the engine retains its checkpoint tables, and trainable Engram tables fail loudly at setup.
-- Requires TensorRT-LLM with `NVIDIA/TensorRT-LLM#23510` (`allow_partial_loading=True` in `modeling_deepseekv41.py`) and DeepSeek-V4.1 Megatron-Bridge/Megatron-LM support.
-
 ## Minimal Configuration
 
 Colocated vLLM and SGLang refit need no transport configuration:
