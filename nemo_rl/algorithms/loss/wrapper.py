@@ -340,13 +340,9 @@ class DraftLossWrapper:
         if self.draft_provider is not None:
             # Per-step drafter outputs (dataclasses, even modules) live in `data`
             # for loss_stats; the policy loss slices every entry per sequence.
-            transient_output_keys = {
-                "dflash_output",
-                "dspark_output",
-                "eagle3_output",
-                "lilicorr_output",
-                "lilicorr_head",
-            } & data.keys()
+            transient_output_keys = (
+                self.draft_provider.transient_output_keys & data.keys()
+            )
             if transient_output_keys:
                 policy_data = copy(data)
                 policy_data.data = {
@@ -409,11 +405,7 @@ class DraftLossWrapper:
                 )
             else:
                 assert stats is not None
-                if self.draft_provider.config.speculator_type in (
-                    "dflash",
-                    "dspark",
-                    "lilicorr",
-                ):
+                if self.draft_provider.config.plans_anchor_blocks:
                     if self.draft_normalization_counts is None:
                         raise RuntimeError(
                             "block-draft synchronous loss requires full-batch global counts"

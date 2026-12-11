@@ -827,6 +827,29 @@ def test_configure_quant_engine_kwargs_for_fake_quant_without_quant_cfg(
     )
 
 
+def test_validate_real_quant_policy_config_allows_cotrained_lilicorr_drafter():
+    """Real-quant refit streams a co-trained DFlash-family drafter, so it is allowed."""
+    cfg = _with_generation(
+        vllm_kwargs={
+            "speculative_config": {"method": "dflash", "num_speculative_tokens": 7}
+        }
+    )
+    cfg["draft"] = {"enabled": True, "speculator_type": "lilicorr"}
+    modelopt_utils.validate_real_quant_policy_config(cfg)
+
+
+def test_validate_real_quant_policy_config_rejects_mtp_with_disabled_draft():
+    """MTP is never refit by real-quant, even when a disabled draft block exists."""
+    cfg = _with_generation(
+        vllm_kwargs={
+            "speculative_config": {"method": "mtp", "num_speculative_tokens": 2}
+        }
+    )
+    cfg["draft"] = {"enabled": False, "speculator_type": "lilicorr"}
+    with pytest.raises(ValueError, match="speculative decoding only"):
+        modelopt_utils.validate_real_quant_policy_config(cfg)
+
+
 def test_quant_generation_worker_create_engine_configures_quant(monkeypatch):
     worker_mod = pytest.importorskip(
         "nemo_rl.modelopt.models.generation.vllm_quant_worker"

@@ -3135,3 +3135,43 @@ def test_get_pack_sequence_parameters_for_megatron(get_pack_sequence_parameters_
         # Check that all workers succeeded
         for i, result in enumerate(results):
             assert result["success"], f"Worker {i} failed: {result['error']}"
+
+    @patch("nemo_rl.models.megatron.data._get_packed_draft_sequence_layout")
+    @patch("nemo_rl.models.megatron.data.process_microbatch")
+    def test_iterator_forwards_cp_local_draft_input_ids(
+        self, process_microbatch, packed_draft_layout
+    ):
+        from nemo_rl.models.megatron.data import (
+            ProcessedInputs,
+            make_processed_microbatch_iterator,
+        )
+
+        cp_local = torch.tensor([[7, 8]])
+        process_microbatch.return_value = ProcessedInputs(
+            input_ids=torch.tensor([[1, 2, 3, 4]]),
+            input_ids_cp_sharded=torch.tensor([[1, 2]]),
+            attention_mask=None,
+            position_ids=torch.arange(4).unsqueeze(0),
+            packed_seq_params=None,
+            cu_seqlens_padded=None,
+            draft_input_ids_cp_local=cp_local,
+        )
+        packed_draft_layout.return_value = None
+        data = BatchedDataDict({"input_ids": torch.tensor([[1, 2, 3, 4]])})
+
+        with patch.object(data, "to", return_value=data):
+            processed = next(
+                make_processed_microbatch_iterator(
+                    raw_iterator=iter([data]),
+                    cfg={"sequence_packing": {"enabled": False}},
+                    seq_length_key=None,
+                    pad_individual_seqs_to_multiple_of=1,
+                    pad_packed_seq_to_multiple_of=1,
+                    straggler_timer=MagicMock(),
+                    pad_full_seq_to=None,
+                )
+            )
+
+        # The draft forward reads these ids; dropping them silently falls back
+        # to the policy's CP shard.
+        assert processed.draft_input_ids_cp_local is cp_local

@@ -586,17 +586,8 @@ class MegatronQuantPolicyWorker(MegatronPolicyWorkerImpl):
                 "generation.vllm_cfg.kv_cache_dtype=auto"
             )
         if self.draft_model is not None:
-            # A drafter is allowed: it is NOT part of the ModelOpt export plan.
-            #
-            # This config is injected as vLLM hf_overrides["quantization_config"], which
-            # applies to the MAIN model. vLLM loads the speculative drafter from its own
-            # `speculative_config["model"]` path with that checkpoint's own (bf16) config,
-            # so the policy can be NVFP4 while the drafter stays bf16. Draft weights are
-            # streamed separately by _draft_weights_for_refit, outside the export plan.
-            #
-            # What WOULD be wrong is a drafter that is itself quantized, since its tensors
-            # would then need deployment metadata this config does not describe. Assert
-            # that narrower invariant instead of refusing every drafter.
+            # This config applies to the main model only; vLLM loads the BF16 drafter
+            # with its own config, so only a quantized drafter is unsupported.
             quantized_draft_params = [
                 name
                 for name, _ in self.draft_model.named_parameters()
@@ -630,7 +621,7 @@ class MegatronQuantPolicyWorker(MegatronPolicyWorkerImpl):
         # ``real_quant_refit_sync_every`` thins that rendezvous to every k-th group
         # (1 = every group). Every rank consumes the same group sequence, so all ranks
         # agree on where the barriers fall; the end of the stream always has one.
-        sync_every = int(generation_cfg.get("real_quant_refit_sync_every", 1))
+        sync_every = int(generation_cfg["real_quant_refit_sync_every"])
         self._sync_real_quant_refit()
         consumed = 0
         for group in groups:
@@ -856,7 +847,7 @@ class MegatronQuantPolicyWorker(MegatronPolicyWorkerImpl):
             for name, tensor in super()._iter_params_with_optional_kv_scales(
                 kv_scales,
                 conversion_tasks=folded_tasks,
-                include_draft=include_draft,
+                include_draft=False,
             ):
                 if "weight_quantizer" in name:
                     continue
@@ -866,6 +857,9 @@ class MegatronQuantPolicyWorker(MegatronPolicyWorkerImpl):
                 conversion_tasks,
                 yielded_names,
             )
+            # Draft last, matching _prepare_source_refit_info's metadata order.
+            if include_draft:
+                yield from self._draft_weights_for_refit()
         except RuntimeError:
             raise
         except Exception as e:

@@ -80,7 +80,12 @@ def test_provider_threads_cp_local_layout_and_groups() -> None:
     keyword_values = {
         keyword.arg: keyword.value for keyword in provider_calls[0].keywords
     }
-    assert ast.unparse(keyword_values["input_ids_cp_local"]) == "input_ids_cp_sharded"
+    # Packed CP microbatches carry their own CP-local draft ids; others fall back.
+    assert ast.unparse(keyword_values["input_ids_cp_local"]) == (
+        "processed_mb.draft_input_ids_cp_local "
+        "if processed_mb.draft_input_ids_cp_local is not None "
+        "else input_ids_cp_sharded"
+    )
     assert (
         ast.unparse(keyword_values["sequence_layout"])
         == "processed_mb.draft_sequence_layout"
@@ -110,7 +115,6 @@ def test_provider_capabilities_are_explicit_and_method_scoped() -> None:
         "supports_context_parallel",
         "supports_sequence_packing",
         "supports_target_sequence_parallel",
-        "requires_full_cp_local_capture",
     }
 
     protocol = next(
@@ -158,7 +162,6 @@ def test_provider_capabilities_are_explicit_and_method_scoped() -> None:
                 "supports_context_parallel": False,
                 "supports_sequence_packing": True,
                 "supports_target_sequence_parallel": False,
-                "requires_full_cp_local_capture": False,
             },
         ),
         ("DFlashSpeculator", dict.fromkeys(capability_names, True)),
@@ -326,3 +329,52 @@ def test_split_draft_counts_reduce_once_over_dp_cp() -> None:
     assert source.count("with_context_parallel=True") == 1
     assert "draft_counts" in source
     assert "all_reduce(draft_counts" in source
+
+
+def test_provider_forward_writes_only_declared_transient_keys() -> None:
+    """The policy loss drops exactly these keys, so every forward() output key must
+    be declared, or the policy loss tries to slice a drafter output per sequence."""
+    training = ast.parse(
+        (_REPO_ROOT / "nemo_rl/models/megatron/draft/training.py").read_text()
+    )
+    classes = {
+        node.name: node for node in training.body if isinstance(node, ast.ClassDef)
+    }
+
+    def declared(name: str) -> set[str]:
+        node = next(
+            item.value
+            for item in classes[name].body
+            if isinstance(item, ast.AnnAssign)
+            and isinstance(item.target, ast.Name)
+            and item.target.id == "transient_output_keys"
+        )
+        if isinstance(node, ast.Call):  # frozenset({...})
+            return {element.value for element in node.args[0].elts}
+        assert isinstance(node, ast.BinOp)  # Parent.transient_output_keys | {...}
+        assert isinstance(node.left, ast.Attribute)
+        assert isinstance(node.left.value, ast.Name)
+        return declared(node.left.value.id) | {e.value for e in node.right.elts}
+
+    for name in (
+        "Eagle3Speculator",
+        "DFlashSpeculator",
+        "DSparkSpeculator",
+        "LiLiCorrSpeculator",
+    ):
+        forward = _function(training, class_name=name, function_name="forward")
+        written = {
+            target.slice.value
+            for node in ast.walk(forward)
+            if isinstance(node, ast.Assign)
+            for target in node.targets
+            if isinstance(target, ast.Subscript)
+            and isinstance(target.value, ast.Name)
+            and target.value.id == "data"
+            and isinstance(target.slice, ast.Constant)
+            # Plain tensors such as student_logits are sliced like policy data;
+            # drafter output objects and modules are not.
+            and target.slice.value.endswith(("_output", "_head"))
+        }
+        assert written, name
+        assert written <= declared(name), (name, written - declared(name))

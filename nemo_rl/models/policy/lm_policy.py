@@ -45,13 +45,10 @@ from nemo_rl.models.generation.interfaces import (
     GenerationOutputSpec,
 )
 from nemo_rl.models.policy import (
-    BLOCK_DRAFT_ALGOS,
     AutomodelConfig,
     PolicyConfig,
 )
 from nemo_rl.models.policy.draft_config import (
-    MegatronDFlashDraftConfig,
-    MegatronDSparkDraftConfig,
     coerce_draft_config,
     draft_refit_enabled,
 )
@@ -202,26 +199,18 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
             # Both-enabled and neither-enabled are already rejected above, so
             # exactly one of megatron_enabled/automodel_enabled is true below.
             draft_algo = draft_config.speculator_type
-            megatron_draft = isinstance(
-                draft_config, (MegatronDFlashDraftConfig, MegatronDSparkDraftConfig)
-            )
-            if megatron_draft and not megatron_enabled:
-                raise ValueError(
-                    f"policy.draft.speculator_type={draft_algo} with "
-                    "target_hidden_state_layer_ids selects the Megatron draft "
-                    "provider, which requires policy.megatron_cfg.enabled=true. "
-                    "Drop target_hidden_state_layer_ids to use the Automodel one."
-                )
-            if (
-                draft_algo in BLOCK_DRAFT_ALGOS
-                and not megatron_draft
-                and not automodel_enabled
-            ):
+            if megatron_enabled and not draft_config.megatron_trainable:
                 raise ValueError(
                     f"policy.draft.speculator_type={draft_algo} requires the "
                     "Automodel backend (policy.automodel_cfg.enabled=true), or "
                     "set target_hidden_state_layer_ids to select the Megatron "
                     "draft provider."
+                )
+            if automodel_enabled and not draft_config.automodel_trainable:
+                raise ValueError(
+                    f"policy.draft.speculator_type={draft_algo} selects the "
+                    "Megatron draft provider, which requires "
+                    "policy.megatron_cfg.enabled=true."
                 )
             if megatron_enabled:
                 # Megatron-specific guards (main #3463).

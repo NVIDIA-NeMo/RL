@@ -30,9 +30,9 @@ from transformers import PreTrainedTokenizerBase
 from nemo_rl.algorithms.grpo import (
     AsyncGRPOConfig,
     GRPOConfig,
-    _attach_grpo_draft_sample_ids,
-    _draft_needs_sample_ids,
     _get_effort_config,
+    attach_grpo_draft_sample_ids,
+    draft_needs_sample_ids,
     exclude_infra_policy_kinds,
 )
 from nemo_rl.algorithms.grpo import (
@@ -205,7 +205,7 @@ class AsyncTrajectoryCollector:
         self._num_prompts_per_step = int(algorithm_config.num_prompts_per_step)
         self._num_generations_per_prompt = algorithm_config.num_generations_per_prompt
         self._max_rollout_turns = algorithm_config.max_rollout_turns
-        self._draft_needs_sample_ids = _draft_needs_sample_ids(master_config.policy)
+        self.draft_needs_sample_ids = draft_needs_sample_ids(master_config.policy)
         self.replay_buffer = replay_buffer
         self.teacher_worker_groups = teacher_worker_groups or {}
         self.alias_to_group_alias = alias_to_group_alias or {}
@@ -930,8 +930,8 @@ class AsyncTrajectoryCollector:
                 num_generations,
                 share_immutable_media=self._deduplicate_multimodal_data,
             )
-            if self._draft_needs_sample_ids:
-                _attach_grpo_draft_sample_ids(
+            if self.draft_needs_sample_ids:
+                attach_grpo_draft_sample_ids(
                     repeated_batch, num_generations_per_prompt=num_generations
                 )
             print_multimodal_payload_metrics(

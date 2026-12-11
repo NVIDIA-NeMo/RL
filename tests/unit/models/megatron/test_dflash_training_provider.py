@@ -29,6 +29,7 @@ from nemo_rl.models.megatron.draft.training import (
     DFlashForwardOutput,
     _check_cp_boundary_exclusion,
     _embed_draft_mask_tokens,
+    _embed_lilicorr_candidates,
     _validate_captured_sequence_layout,
     resolve_draft_speculator,
 )
@@ -144,6 +145,46 @@ def test_dflash_mask_embedding_pads_and_reconstructs_target_sp_gamma(
         :5
     ].transpose(0, 1)
     torch.testing.assert_close(output, expected)
+
+
+class _RealSequenceParallelEmbedding(torch.nn.Module):
+    """Megatron-style SP embedding on TP rank 0 of 2: transpose, keep dim-0 half."""
+
+    reduce_scatter_embeddings = True
+
+    def __init__(self, vocab_size: int, hidden_size: int) -> None:
+        super().__init__()
+        self.table = torch.nn.Embedding(vocab_size, hidden_size)
+        self.full: Tensor | None = None
+
+    def forward(self, input_ids: Tensor) -> Tensor:
+        self.full = self.table(input_ids).transpose(0, 1).contiguous()
+        return self.full[: self.full.shape[0] // 2]
+
+
+@pytest.mark.parametrize("num_blocks", [0, 1, 3, 4])
+def test_lilicorr_candidate_embedding_undoes_target_sequence_parallelism(
+    monkeypatch: pytest.MonkeyPatch,
+    num_blocks: int,
+) -> None:
+    """Every block gets its own candidates' embeddings, whatever the block count."""
+    torch.manual_seed(0)
+    embedding = _RealSequenceParallelEmbedding(vocab_size=50, hidden_size=4)
+    token_ids = torch.randint(0, 50, (1, num_blocks, 3, 3))
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(
+        "nemo_rl.models.megatron.draft.training.all_gather_tensor_autograd",
+        lambda local, *, gather_dim, group: embedding.full,
+    )
+
+    output = _embed_lilicorr_candidates(
+        embedding, token_ids, tensor_parallel_group=object()
+    )
+
+    assert output.shape == (1, num_blocks, 3, 3, 4)
+    torch.testing.assert_close(output, embedding.table(token_ids))
 
 
 def test_dflash_provider_prepares_forward_and_raw_position_bins() -> None:

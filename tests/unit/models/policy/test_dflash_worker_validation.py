@@ -27,6 +27,7 @@ from nemo_rl.models.megatron.draft.training import (  # noqa: E402
     resolve_draft_speculator,
 )
 from nemo_rl.models.policy.draft_config import (  # noqa: E402
+    LiLiCorrDraftConfig,
     MegatronDFlashDraftConfig,
     MegatronDSparkDraftConfig,
 )
@@ -482,3 +483,62 @@ def test_block_draft_setup_allows_generation_that_does_not_inherit_training_cp(
         config={"sequence_packing": {"enabled": True}, "generation": generation},
         model_cfg=_model_cfg(context_parallel_size=context_parallel_size),
     )
+
+
+def _lilicorr_provider(taps=(1, 5)):
+    provider = resolve_draft_speculator(
+        LiLiCorrDraftConfig(
+            enabled=True,
+            gamma=3,
+            mask_token_id=7,
+            target_hidden_state_layer_ids=list(taps) if taps else None,
+        )
+    )
+    assert provider is not None
+    return provider
+
+
+def _lilicorr_model_cfg(context_parallel_size: int) -> SimpleNamespace:
+    return SimpleNamespace(
+        tensor_model_parallel_size=1,
+        pipeline_model_parallel_size=1,
+        context_parallel_size=context_parallel_size,
+        sequence_parallel=False,
+        virtual_pipeline_model_parallel_size=None,
+        num_layers=8,
+    )
+
+
+def test_lilicorr_setup_rejects_cp_without_packing() -> None:
+    with pytest.raises(ValueError, match="LiLiCorr co-training setup is unsupported"):
+        _validate_draft_training_setup(
+            draft_provider=_lilicorr_provider(),
+            config={"sequence_packing": {"enabled": False}, "generation": None},
+            model_cfg=_lilicorr_model_cfg(context_parallel_size=2),
+        )
+
+
+def test_lilicorr_setup_accepts_packed_cp1_served_as_dflash() -> None:
+    _validate_draft_training_setup(
+        draft_provider=_lilicorr_provider(),
+        config={
+            "sequence_packing": {"enabled": True},
+            "generation": {"vllm_kwargs": {"speculative_config": {"method": "dflash"}}},
+        },
+        model_cfg=_lilicorr_model_cfg(context_parallel_size=1),
+    )
+
+
+def test_lilicorr_setup_without_taps_fails_with_capture_message() -> None:
+    with pytest.raises(ValueError, match="pins no target layers"):
+        _validate_draft_training_setup(
+            draft_provider=_lilicorr_provider(taps=None),
+            config={"sequence_packing": {"enabled": True}, "generation": None},
+            model_cfg=_lilicorr_model_cfg(context_parallel_size=1),
+        )
+
+
+@pytest.mark.parametrize("taps", [[-1, 3], [2, 2]])
+def test_lilicorr_config_rejects_invalid_tap_overrides(taps) -> None:
+    with pytest.raises(ValueError, match="layer IDs must be"):
+        LiLiCorrDraftConfig(enabled=True, target_hidden_state_layer_ids=taps)

@@ -995,7 +995,7 @@ class TestFinish:
             == 1
         )
         # Draft gradients use their own denominator after policy scaling.
-        assert draft_param.main_grad.item() == pytest.approx(3.0 * policy_count / 1024)
+        assert draft_param.main_grad.item() == pytest.approx(3.0 / 1024)
         mock_module_symbols[
             "pstate"
         ].get_context_parallel_world_size.assert_called_once_with()

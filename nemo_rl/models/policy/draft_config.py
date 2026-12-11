@@ -43,7 +43,40 @@ class DraftOptimizerConfig(BaseModel, extra="forbid"):
         return self
 
 
-class _DraftConfigBase(BaseModel, extra="allow"):
+_DRAFT_FAMILY_FACTS = (
+    "plans_anchor_blocks",
+    "megatron_trainable",
+    "automodel_trainable",
+)
+
+
+class DraftConfigBase(BaseModel):
+    """Facts every draft config states about its own family.
+
+    * ``plans_anchor_blocks``: training plans per-row anchor blocks, so it needs
+      draft_sample_ids.
+    * ``megatron_trainable``: the Megatron policy worker can co-train this config.
+    * ``automodel_trainable``: the Automodel policy worker can co-train this config.
+
+    Each concrete (non-underscore) config class must set all three itself, so a new
+    family states them instead of inheriting a sibling's answer.
+    """
+
+    plans_anchor_blocks: ClassVar[bool]
+    megatron_trainable: ClassVar[bool]
+    automodel_trainable: ClassVar[bool]
+
+    @classmethod
+    def __pydantic_init_subclass__(cls, **kwargs: Any) -> None:
+        super().__pydantic_init_subclass__(**kwargs)
+        if cls.__name__.startswith("_"):
+            return
+        missing = [fact for fact in _DRAFT_FAMILY_FACTS if fact not in vars(cls)]
+        if missing:
+            raise TypeError(f"{cls.__name__} must set {', '.join(missing)}")
+
+
+class _DraftConfigBase(DraftConfigBase, extra="allow"):
     """Shared near-miss-key guard for every concrete draft config."""
 
     @model_validator(mode="after")
@@ -70,6 +103,10 @@ class Eagle3DraftConfig(_DraftConfigBase):
     sizes, draft vocab, d2t/t2d maps) are read from the draft checkpoint's
     config.json instead.
     """
+
+    plans_anchor_blocks: ClassVar[bool] = False
+    megatron_trainable: ClassVar[bool] = True
+    automodel_trainable: ClassVar[bool] = True
 
     supports_context_parallel: ClassVar[bool] = False
     # Packed EAGLE-3 still requires pipeline_model_parallel_size=1 (see the
@@ -147,6 +184,10 @@ class _BlockDraftConfig(_DraftConfigBase):
 class DSparkDraftConfig(_BlockDraftConfig):
     """Training options for DSpark draft co-training (Automodel backend only)."""
 
+    plans_anchor_blocks: ClassVar[bool] = False
+    megatron_trainable: ClassVar[bool] = False
+    automodel_trainable: ClassVar[bool] = True
+
     speculator_type: Literal["dspark"] = "dspark"
 
 
@@ -157,11 +198,15 @@ class DFlashDraftConfig(_BlockDraftConfig):
     checkpoints carry no confidence head.
     """
 
+    plans_anchor_blocks: ClassVar[bool] = False
+    megatron_trainable: ClassVar[bool] = False
+    automodel_trainable: ClassVar[bool] = True
+
     speculator_type: Literal["dflash"] = "dflash"
     confidence_loss_alpha: float = 0.0
 
 
-class _MegatronBlockDraftConfigBase(BaseModel, extra="forbid"):
+class _MegatronBlockDraftConfigBase(DraftConfigBase, extra="forbid"):
     """Strict base for the Megatron block drafters."""
 
     @model_validator(mode="before")
@@ -188,6 +233,10 @@ class MegatronDFlashDraftConfig(_MegatronBlockDraftConfigBase):
     Selected over ``DFlashDraftConfig`` when ``target_hidden_state_layer_ids``
     is set. The draft architecture comes from this config, not a checkpoint.
     """
+
+    plans_anchor_blocks: ClassVar[bool] = True
+    megatron_trainable: ClassVar[bool] = True
+    automodel_trainable: ClassVar[bool] = False
 
     supports_context_parallel: ClassVar[bool] = True
     supports_sequence_packing: ClassVar[bool] = True
@@ -232,6 +281,10 @@ class MegatronDSparkDraftConfig(_MegatronBlockDraftConfigBase):
     Selected over ``DSparkDraftConfig`` when ``target_hidden_state_layer_ids``
     is set. The draft architecture comes from this config, not a checkpoint.
     """
+
+    plans_anchor_blocks: ClassVar[bool] = True
+    megatron_trainable: ClassVar[bool] = True
+    automodel_trainable: ClassVar[bool] = False
 
     supports_context_parallel: ClassVar[bool] = True
     supports_sequence_packing: ClassVar[bool] = True
@@ -304,14 +357,6 @@ class MegatronDSparkDraftConfig(_MegatronBlockDraftConfigBase):
 
 MEGATRON_BLOCK_DRAFT_ALGOS = ("dflash", "dspark")
 
-# Speculators whose training needs a stable per-row anchor schedule, and therefore
-# draft_sample_ids on every batch. DELIBERATELY separate from
-# MEGATRON_BLOCK_DRAFT_ALGOS above: that tuple also drives the config discriminator,
-# where membership plus target taps selects a "megatron_<algo>" variant. lilicorr has no
-# such variant -- it is a single checkpoint-driven config -- so adding it there would
-# route to a tag that does not exist and fail validation instead.
-BLOCK_DRAFT_ALGOS_NEEDING_SAMPLE_IDS = MEGATRON_BLOCK_DRAFT_ALGOS + ("lilicorr",)
-
 
 class LiLiCorrDraftConfig(_MegatronBlockDraftConfigBase):
     """Co-training a PRETRAINED LiLiCorr drafter against a live target (Megatron).
@@ -328,6 +373,10 @@ class LiLiCorrDraftConfig(_MegatronBlockDraftConfigBase):
     here would let a value drift from the trained weights, which is a silent accuracy
     loss rather than an error.
     """
+
+    plans_anchor_blocks: ClassVar[bool] = True
+    megatron_trainable: ClassVar[bool] = True
+    automodel_trainable: ClassVar[bool] = False
 
     # The body always runs CP=1; the target's CP-sharded hidden states are gathered
     # before reaching it, so the POLICY is free to run context parallel.
@@ -425,17 +474,25 @@ class LiLiCorrDraftConfig(_MegatronBlockDraftConfigBase):
                 )
         return self
 
+    @model_validator(mode="after")
+    def _validate_target_taps(self) -> Self:
+        """Check taps (from the checkpoint or an override) like DFlash does."""
+        taps = self.target_hidden_state_layer_ids
+        if taps is None:
+            return self
+        if any(layer_id < 0 for layer_id in taps):
+            raise ValueError("target hidden-state layer IDs must be non-negative")
+        if len(set(taps)) != len(taps):
+            raise ValueError("target hidden-state layer IDs must be unique")
+        return self
+
     # Optional override of the taps read from the checkpoint. Left None, the checkpoint's
     # target_layer_ids win -- which is what a released drafter was trained against.
     target_hidden_state_layer_ids: Annotated[list[int], Field(min_length=1)] | None = (
         None
     )
-    # The reranker's three-term objective. These have no analogue in DFlash's projected
-    # soft CE or DSpark's hard-CE/TVD/confidence terms, which is the part of LiLiCorr
-    # that is genuinely new rather than a rewiring.
+    # Weight of the reranker lattice NLL, added to the DFlash backbone loss.
     reranker_ce_alpha: Annotated[float, Field(ge=0)] = 1.0
-    reranker_margin_alpha: Annotated[float, Field(ge=0)] = 1.0
-    reranker_penalty_alpha: Annotated[float, Field(ge=0)] = 1.0
 
 
 def _speculator_type(v: Any) -> str:

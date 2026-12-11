@@ -32,6 +32,7 @@ def _mock_step_state_without_megatron() -> tuple[types.ModuleType, types.ModuleT
     module = types.ModuleType("nemo_rl.models.megatron.draft.step_state")
     module.DRAFT_STEP_PAYLOAD_KEY = DRAFT_STEP_PAYLOAD_KEY
     module.DRAFT_LOSS_METRIC_KEY = "draft_loss"
+    module.DRAFT_AUX_LOSS_KEY = "draft_aux_loss_tensor"
     module.DraftStepState = MagicMock()
     package = types.ModuleType("nemo_rl.models.megatron.draft")
     package.step_state = module
@@ -511,3 +512,46 @@ def test_packed_eagle3_deferred_payload_matches_synchronous_loss():
     assert stats.normalized(
         normalization_counts=global_valid_toks.reshape(1)
     ).item() == pytest.approx(sync_loss.item(), rel=1e-5)
+
+
+def _run_cp_draft_metrics_are_averaged(rank: int, world_size: int) -> None:
+    from nemo_rl.algorithms.loss.wrapper import DraftLossWrapper
+    from nemo_rl.models.megatron.draft.step_state import DRAFT_AUX_LOSS_KEY
+
+    # Each CP rank owns different draft windows, so its local draft loss differs.
+    local_draft = torch.tensor(2.0 + 4.0 * rank, requires_grad=True)
+    local_aux = torch.tensor(1.0 + 2.0 * rank)
+    data = BatchedDataDict({DRAFT_AUX_LOSS_KEY: local_aux})
+    with patch(
+        "nemo_rl.algorithms.loss.wrapper.DraftCrossEntropyLossFn",
+        return_value=MagicMock(return_value=local_draft),
+    ):
+        wrapper = DraftLossWrapper(
+            loss_fn=MagicMock(return_value=(torch.tensor(0.0), {"loss": 0.0})),
+            prepare_fn=MagicMock(return_value=({}, data)),
+            data_dict=data,
+            loss_weight=0.5,
+            context_parallel_group=torch.distributed.group.WORLD,
+        )
+        combined_loss, metrics = wrapper(
+            next_token_logits=torch.randn(1, 2, 3),
+            data=data,
+            global_valid_seqs=torch.tensor(1.0),
+            global_valid_toks=torch.tensor(1.0),
+        )
+
+    # Metrics average over CP (ranks: draft 2+1 and 6+3; aux 1 and 3) ...
+    assert metrics["draft_loss"] == pytest.approx(6.0)
+    assert metrics["draft_aux_loss"] == pytest.approx(2.0)
+    assert metrics["total_loss"] == pytest.approx(3.0)
+    # ... but the backward loss stays this rank's own.
+    assert combined_loss.item() == pytest.approx(0.5 * (local_draft + local_aux).item())
+
+
+def test_draft_loss_wrapper_averages_draft_metrics_over_context_parallel(
+    distributed_test_runner,
+):
+    """Metrics come from CP rank 0, so the logged draft loss must cover every rank."""
+    distributed_test_runner(
+        _run_cp_draft_metrics_are_averaged, world_size=2, backend="gloo"
+    )

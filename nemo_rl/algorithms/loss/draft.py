@@ -980,6 +980,10 @@ def dflash_projected_vocab_parallel_soft_ce(
         if output_weight.dtype != draft_hidden.dtype:
             raise ValueError("output_weight and draft_hidden must share a dtype.")
         zero = draft_hidden.sum(dtype=torch.float32)
+        if train_output_weight:
+            # Megatron DDP needs a (zero) gradient for every parameter on every
+            # rank; a drafter-owned head is otherwise unused on an empty rank.
+            zero = zero + output_weight.sum(dtype=torch.float32) * 0.0
         return DraftLossStats(
             numerators=zero.expand(gamma),
             counts=torch.zeros(gamma, dtype=torch.float32, device=draft_hidden.device),
