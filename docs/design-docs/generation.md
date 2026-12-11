@@ -305,16 +305,7 @@ The current engine has one prompt contract for all requests. Supporting differen
 
 ## TensorRT-LLM Backend
 
-The TensorRT-LLM backend (`nemo_rl/models/generation/trtllm/`) implements {py:class}`GenerationInterface <nemo_rl.models.generation.interfaces.GenerationInterface>` on top of [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM)'s PyTorch `AsyncLLM` engine (`orchestrator_type="ray"`). It supports synchronous and asynchronous GRPO, colocated and non-colocated topologies, online routed-expert FP8/MXFP8 rollouts, `nccl_reshard` MoE refit, NeMo-Gym HTTP serving, and prefill/decode (PD) disaggregation.
-
-### Architecture and Key APIs
-
-- **{py:class}`~nemo_rl.models.generation.trtllm.trtllm_generation.TrtllmGeneration`** (`trtllm_generation.py`): Driver-side coordinator that plans engine placement across nodes and NVLink segments, creates Ray placement groups (per-node for node-local TP, unified for cross-node TP), dispatches batched and streaming rollouts (`generate`, `generate_async`), orchestrates weight refit, and manages sleep/wake, prefix-cache resets, and PD disaggregation frontends.
-- **{py:class}`~nemo_rl.models.generation.trtllm.trtllm_worker_async.TrtllmAsyncGenerationWorker`** (`trtllm_worker_async.py`): Outer Ray actor wrapping `tensorrt_llm.AsyncLLM` inside the isolated `trtllm` virtual environment (`uv run --locked --extra trtllm`).
-- **{py:class}`~nemo_rl.models.generation.trtllm.trtllm_backend.NcclExtension`** (`trtllm_backend.py`): Worker extension loaded into TRT-LLM's internal `RayGPUWorker` ranks via `ray_worker_extension_cls`. Implements collective NCCL refit, colocated ZMQ CUDA-IPC refit, shard-to-shard `nccl_reshard` MoE expert refit, online routed-expert FP8/MXFP8 conversion, and post-refit KV-cache recomputation / prefix-cache invalidation.
-- **`trtllm_http_server.py`**: Per-engine OpenAI-compatible HTTP server (`expose_http_server: true`) for NeMo-Gym and multi-turn agent rollouts, including chat-template rendering, tool/reasoning parsers, token-ID capture, and `ConversationParams.conversation_id` forwarding for attention-DP prefix affinity.
-- **{py:class}`~nemo_rl.models.generation.trtllm.trtllm_disagg_server.DisaggServerActor`** (`trtllm_disagg_server.py`): CPU-only Ray actor hosting TensorRT-LLM's `OpenAIDisaggServer` frontends when PD disaggregation is enabled.
-- **`config.py`**: Typed config schemas (`TrtllmConfig`, `TrtllmSpecificArgs`, `TrtllmEngineArgs`, `TrtllmDisaggServerConfig`), per-role override merging (`resolve_role_overrides`), and replica width accounting (`replica_width`).
+The TensorRT-LLM backend (`nemo_rl/models/generation/trtllm/`) implements {py:class}`GenerationInterface <nemo_rl.models.generation.interfaces.GenerationInterface>` on top of [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM)'s PyTorch `AsyncLLM` engine (`orchestrator_type="ray"`).
 
 ### Key Features
 
