@@ -13,10 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Install pycountry into the NeMo Gym vLLM server environments of the Gym container.
+# Install the packages vLLM needs at start-up into the NeMo Gym vLLM server
+# environments of the Gym container.
 #
-# NeMo Gym leaves pycountry out of those environments and vLLM imports it at start-up,
-# so run this on every node that can host a Gym vLLM server:
+# NeMo Gym leaves pycountry and torchvision out of those environments and vLLM imports
+# both when a model server starts, so run this on every node that can host one:
 #
 #   bash tools/install_gym_vllm_deps.sh
 #
@@ -39,12 +40,26 @@ for python in "${pythons[@]}"; do
 import sys
 from importlib.util import find_spec
 
-sys.exit(0 if find_spec("vllm") and not find_spec("pycountry") else 1)
+missing = not (find_spec("pycountry") and find_spec("torchvision"))
+sys.exit(0 if find_spec("vllm") and missing else 1)
 '; then
+        # torchvision has to come from the same CUDA build as the torch that is installed.
+        torch_build=$("$python" -c '
+from importlib.metadata import version
+
+print(version("torch").partition("+")[2])
+')
+        index_args=()
+        if [[ "$torch_build" == cu* ]]; then
+            # uv tries an extra index before the default one, so torchvision resolves here.
+            index_args=(--extra-index-url "https://download.pytorch.org/whl/$torch_build")
+        fi
         # `--no-config` keeps the working directory's uv config (the RL checkout's [tool.uv]) out of
-        # this install; the pin matches NeMo Gym's opt-in set (docker/excluded_deps/pyproject.toml).
-        echo "[gym-vllm-deps] Installing pycountry for $python..."
-        uv pip install --no-config --python "$python" "pycountry==26.2.16"
+        # this install; the pins match NeMo Gym's opt-in set (docker/excluded_deps/pyproject.toml).
+        echo "[gym-vllm-deps] Installing pycountry and torchvision for $python..."
+        uv pip install --no-config "${index_args[@]}" --python "$python" \
+            "pycountry==26.2.16" \
+            "torchvision==0.28.0"
     fi
 done
 
