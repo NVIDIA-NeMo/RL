@@ -139,12 +139,13 @@ def _refit_tensor_dtype(
     in the inference model; downcasting their refit payload loses precision
     before the inference loader copies them into FP32 storage.
 
-    The set below mirrors which parameters the inference engines (vLLM,
-    SGLang) allocate as FP32. It cannot be derived here: the trainer's
-    parameters are all FP32 master weights, so source dtype says nothing
-    about engine dtype. Add a leaf only when, at the pinned engine version
-    and for every architecture in scope, the engine stores it FP32 and
-    Automodel yields it FP32.
+    Without optimizer-owned FP32 master weights, Automodel loads the model
+    in FP32. With optimizer-owned masters, it loads the model in the runtime
+    dtype, while individual parameters such as ``dt_bias`` may still be FP32.
+    In either case, the inference engine's storage dtype determines which
+    source FP32 tensors need to retain their precision. Add a leaf to the
+    allowlist only if the pinned inference engines store it in FP32 and
+    Automodel exports it in FP32 for every architecture in scope.
     """
     if not tensor.is_floating_point():
         return tensor.dtype
