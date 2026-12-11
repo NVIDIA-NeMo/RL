@@ -688,7 +688,9 @@ class AutomodelPolicyWorkerImpl(
 
         # R3: the policy's replayable MoE gates, fixed for the model's lifetime.
         self._router_replay_gates = (
-            router_replay_gates(self.model) if router_replay_enabled(config) else None
+            router_replay_gates(self.model, model_config=self.model_config)
+            if router_replay_enabled(config)
+            else None
         )
         if self._router_replay_gates == []:
             raise RuntimeError(
