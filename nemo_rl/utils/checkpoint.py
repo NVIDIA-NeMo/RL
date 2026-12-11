@@ -21,11 +21,11 @@ import json
 import os
 import re
 import threading
-from tempfile import NamedTemporaryFile
 import warnings
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import (
     Any,
     Callable,
