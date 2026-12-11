@@ -1,8 +1,9 @@
 defaults: ./grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16-single-controller-full-batch.yaml
 policy:
+  logprob_chunk_size: 512
   dynamic_batching:
     enabled: true
-    train_mb_tokens: 4096
+    train_mb_tokens: 8192
     logprob_mb_tokens: 8192
 checkpointing:
   checkpoint_dir: results/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16-single-controller-dynamicbatch
