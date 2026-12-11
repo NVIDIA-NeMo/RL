@@ -41,8 +41,8 @@ from importlib.util import find_spec
 
 sys.exit(0 if find_spec("vllm") and not find_spec("pycountry") else 1)
 '; then
-        # `--no-config` bypasses the exclusion in the server's own pyproject; the pin
-        # matches NeMo Gym's opt-in set (docker/excluded_deps/pyproject.toml).
+        # `--no-config` keeps the working directory's uv config (the RL checkout's [tool.uv]) out of
+        # this install; the pin matches NeMo Gym's opt-in set (docker/excluded_deps/pyproject.toml).
         echo "[gym-vllm-deps] Installing pycountry for $python..."
         uv pip install --no-config --python "$python" "pycountry==26.2.16"
     fi

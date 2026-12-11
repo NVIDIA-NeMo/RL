@@ -242,8 +242,6 @@ SEGMENT_SIZE=2     # nodes per NVLink-domain segment; -> sbatch --segment
 # ===== END CONFIG =====
 ```
 
-The same block can set `SETUP_COMMAND="<command>"`. `tools/launch` passes it to `ray.sub`, which runs it in the container on every node before Ray starts, for example to install a package the image does not ship.
-
 ## Kubernetes
 
 This guide outlines the process of migrating NeMo RL training jobs from a Slurm environment to a Kubernetes cluster utilizing Ray orchestration and NVIDIA GPUs.
