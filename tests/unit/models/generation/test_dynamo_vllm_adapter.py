@@ -527,6 +527,7 @@ def _gym_call(token_ids: list[int], **fields) -> dict:
     ``fields`` set the prepared prompt's fields and the call's others by name.
     """
     plan = {
+        "prompt_len": len(token_ids),
         "splice": None,
         "prefix_len": None,
         "request_max_tokens": None,
