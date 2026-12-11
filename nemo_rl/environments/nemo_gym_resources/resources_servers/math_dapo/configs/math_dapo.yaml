@@ -1,0 +1,36 @@
+math_dapo:
+  resources_servers:
+    math_dapo:
+      entrypoint: app.py
+      domain: math
+      verified: false
+      description: Math answers scored with the DAPO verifier (last 300 characters, `Answer:` line, Minerva normalization)
+      value: Match NeMo RL's native dapo_math_verify reward inside NeMo Gym
+
+math_dapo_simple_agent:
+  responses_api_agents:
+    simple_agent:
+      entrypoint: app.py
+      resources_server:
+        type: resources_servers
+        name: math_dapo
+      model_server:
+        type: responses_api_models
+        name: policy_model
+      datasets:
+      - name: example
+        type: example
+        jsonl_fpath: resources_servers/math_dapo/data/example.jsonl
+
+math_dapo_environment_server:
+  environment_servers:
+    single_agent_turn_legacy:
+      entrypoint: app.py
+      resources_server:
+        type: resources_servers
+        name: math_dapo
+      agent_server:
+        type: responses_api_agents
+        name: math_dapo_simple_agent
+      resources_tool_transports:
+      - direct_http

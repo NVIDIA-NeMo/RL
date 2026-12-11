@@ -1222,6 +1222,52 @@ def _publish_gym_resource_identity() -> None:
     )
 
 
+_NEMO_GYM_EXTRA_ROOTS_ENV = "NEMO_GYM_EXTRA_ROOTS"
+_NEMO_GYM_ALLOWED_COMPONENT_ROOTS_ENV = "NEMO_GYM_ALLOWED_COMPONENT_ROOTS"
+_BUILTIN_NEMO_GYM_COMPONENT_ROOT = (
+    Path(__file__).resolve().parent / "nemo_gym_resources"
+)
+
+
+def _append_env_path(env_var: str, path: Path) -> None:
+    """Append ``path`` to an ``os.pathsep``-separated env var if not already present."""
+    resolved_target = path.resolve()
+    raw = os.environ.get(env_var, "")
+    entries = [entry for entry in raw.split(os.pathsep) if entry]
+    for entry in entries:
+        try:
+            if Path(entry).resolve() == resolved_target:
+                return
+        except OSError:
+            if entry == str(resolved_target):
+                return
+    entries.append(str(resolved_target))
+    os.environ[env_var] = os.pathsep.join(entries)
+
+
+def register_builtin_nemo_gym_component_root() -> Path:
+    """Register NeMo-RL's bundled Gym component root without overriding user roots.
+
+    Appends ``nemo_rl/environments/nemo_gym_resources`` to ``NEMO_GYM_EXTRA_ROOTS``
+    so caller-configured roots keep higher precedence. When
+    ``NEMO_GYM_ALLOWED_COMPONENT_ROOTS`` is set, appends the same root so
+    scheduler component path gates accept bundled servers.
+    """
+    root = _BUILTIN_NEMO_GYM_COMPONENT_ROOT.resolve()
+    if not root.is_dir():
+        return root
+
+    _append_env_path(_NEMO_GYM_EXTRA_ROOTS_ENV, root)
+    if os.environ.get(_NEMO_GYM_ALLOWED_COMPONENT_ROOTS_ENV):
+        _append_env_path(_NEMO_GYM_ALLOWED_COMPONENT_ROOTS_ENV, root)
+
+    gym_module = sys.modules.get("nemo_gym")
+    augment_sys_path = getattr(gym_module, "_augment_sys_path", None)
+    if callable(augment_sys_path):
+        augment_sys_path()
+    return root
+
+
 # Fail fast rather than restart. The servers this actor owns are started in
 # _spinup, which Ray does not re-run after a restart, so a restarted actor is
 # permanently broken: _require_spinup() rejects every later rollout call, and
@@ -1231,6 +1277,7 @@ class NemoGym(EnvironmentInterface):
     """This environment class isn't really used for training. It's really meant as an integration wrapper around NeMo-Gym that hooks into the existing NeMo RL resource management via ray. So there is still one source of truth for resource management in NeMo RL."""
 
     def __init__(self, cfg: NemoGymConfig):
+        register_builtin_nemo_gym_component_root()
         # Import ahead of init_telemetry_worker so lens sees Gym's span groups when
         # it validates the spec. Guarded because NemoGym is also constructed without
         # the optional nemo_gym extra (unit tests), and the early import only avoids
@@ -1342,6 +1389,7 @@ class NemoGym(EnvironmentInterface):
         server URLs are available, overlapping with vLLM model loading.
         """
         self._environment_server_routes = None
+        register_builtin_nemo_gym_component_root()
         self.node_ip = _get_node_ip_local()
         _gym_port_low = self.cfg.get("port_range_low", DEFAULT_GYM_PORT_RANGE_LOW)
         _gym_port_high = self.cfg.get("port_range_high", DEFAULT_GYM_PORT_RANGE_HIGH)
