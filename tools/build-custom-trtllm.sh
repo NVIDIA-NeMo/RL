@@ -146,11 +146,10 @@ git submodule update --init --recursive --depth=1
 assert_patch_target requirements.txt 'setuptools<80'
 sed -i 's|^setuptools<80$|setuptools|' requirements.txt
 
-#   - drop PyNvVideoCodec. The pinned ~=2.1.0 range admits only 2.1.0, which
-#     ships no cp313 wheel on any platform and no sdist, so build_wheel.py's
-#     `pip install -r requirements-dev.txt` aborts before cmake ever runs.
-#     Nothing in this build path decodes video. Not asserted: the pin only
-#     appeared after 1.3.0rc21, so older refs legitimately lack the line.
+#   - drop PyNvVideoCodec. It bundles royalty-sensitive FFmpeg codecs (excluded
+#     globally in root pyproject.toml override-dependencies), and older pins
+#     (e.g. ~=2.1.0) also lacked cp313 wheels. Nothing in this build path
+#     decodes video. Not asserted: older refs legitimately lack the line.
 sed -i '/^PyNvVideoCodec/d' requirements.txt
 
 #   - drop nvidia-modelopt (preventive). build_wheel.py installs

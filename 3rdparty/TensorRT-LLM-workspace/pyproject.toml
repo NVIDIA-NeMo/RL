@@ -14,10 +14,9 @@
 # nvidia-modelopt, and smg-grpc-proto as direct requirements (no longer listed
 # below as a result — not a nemorl-side omission).
 # Intentional omissions from requirements.txt:
-#   - datasets               → conflicts with nemorl base datasets>=4.0.0
 #   - setuptools<80          → conflicts with nemorl override setuptools>=80.10.2
-#   - triton (==3.9.0 upstream) → nemorl base manages triton via pytorch-cu132/cu130 index
-#   - evaluate               → pulls in conflicting datasets transitively
+#   - triton (==3.9.0 upstream) → root pyproject.toml pins triton==3.9.0 on `trtllm` via direct wheel URLs (other extras use pytorch-cu130)
+#   - evaluate               → not needed for RL generation
 #   - build / ninja / meson / patchelf  → build-time only, not runtime deps
 #   - cuda-core              → included in cuda-python>=13
 #   - graphviz / polygraphy / mcp  → optional dev/test tools
@@ -28,7 +27,7 @@
 #
 # Conflicts against nemorl's own pins, and how they are settled:
 #   - torch>=2.15.0a0,<=2.15.0 (upstream): RESOLVED. The root pyproject.toml's
-#     `trtllm` extra pins torch==2.15.0 / torchvision==0.29.1 from pytorch-cu132.
+#     `trtllm` extra pins torch==2.15.0 / torchvision==0.29.1 via direct cu132 wheel URLs.
 #   - apache-tvm-ffi==0.1.13.post2 (upstream) vs. nemorl's per-package override
 #     of apache-tvm-ffi==0.1.12 (root pyproject.toml) for tilelang 0.1.13 compat.
 #   - xgrammar==0.2.8 (upstream) vs. nemorl's global override-dependencies pin
@@ -41,6 +40,7 @@ name = "tensorrt-llm"
 version = "1.4.0rc6"
 requires-python = ">=3.13"
 dependencies = [
+  "datasets",
   "filelock>=4.2.1",
   "mpi4py",
   "numpy>=2.0.0,<2.4",

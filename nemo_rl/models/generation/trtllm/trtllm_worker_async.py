@@ -276,11 +276,8 @@ class TrtllmAsyncGenerationWorkerImpl:
         gpu_mem_util = engine_cfg.get("gpu_memory_utilization")
         if gpu_mem_util is not None:
             kv_cache_kwargs.setdefault("free_gpu_memory_fraction", gpu_mem_util)
-        if needs_kvcm1 and "use_kv_cache_manager_v2" in getattr(
-            KvCacheConfig, "model_fields", {}
-        ):
-            if kv_cache_kwargs.get("use_kv_cache_manager_v2") is None:
-                kv_cache_kwargs["use_kv_cache_manager_v2"] = False
+        if needs_kvcm1 and kv_cache_kwargs.get("use_kv_cache_manager_v2") is None:
+            kv_cache_kwargs["use_kv_cache_manager_v2"] = False
         if kv_cache_kwargs:
             llm_kwargs["kv_cache_config"] = KvCacheConfig(**kv_cache_kwargs)
 
@@ -305,22 +302,17 @@ class TrtllmAsyncGenerationWorkerImpl:
             # without disaggregated_params.
             if "cache_transceiver_config" not in extra_trtllm_kwargs:
                 transceiver_kwargs: dict[str, Any] = {"backend": "DEFAULT"}
-                if kv_cache_kwargs.get("use_kv_cache_manager_v2") is False and (
-                    "transceiver_runtime"
-                    in getattr(CacheTransceiverConfig, "model_fields", {})
-                ):
+                if kv_cache_kwargs.get("use_kv_cache_manager_v2") is False:
                     transceiver_kwargs["transceiver_runtime"] = "CPP"
                 llm_kwargs["cache_transceiver_config"] = CacheTransceiverConfig(
                     **transceiver_kwargs
                 )
-            elif (
-                kv_cache_kwargs.get("use_kv_cache_manager_v2") is False
-                and isinstance(extra_trtllm_kwargs["cache_transceiver_config"], dict)
-                and "transceiver_runtime"
-                in getattr(CacheTransceiverConfig, "model_fields", {})
+            elif kv_cache_kwargs.get("use_kv_cache_manager_v2") is False and isinstance(
+                extra_trtllm_kwargs["cache_transceiver_config"], dict
             ):
                 transceiver_cfg = dict(extra_trtllm_kwargs["cache_transceiver_config"])
-                transceiver_cfg.setdefault("transceiver_runtime", "CPP")
+                if transceiver_cfg.get("transceiver_runtime") is None:
+                    transceiver_cfg["transceiver_runtime"] = "CPP"
                 extra_trtllm_kwargs["cache_transceiver_config"] = transceiver_cfg
 
         moe_tp = engine_cfg.get("moe_tensor_parallel_size")

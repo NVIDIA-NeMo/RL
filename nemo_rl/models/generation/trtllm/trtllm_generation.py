@@ -47,7 +47,7 @@ from nemo_rl.models.generation.trtllm.config import (
     resolve_disagg_server_config,
     role_engine_config,
     role_tensor_parallel_size,
-    validate_kv_cache_v2_compatibility,
+    validate_trtllm_kv_cache_config,
 )
 
 
@@ -151,6 +151,8 @@ class TrtllmGeneration(GenerationInterface):
             f"({self._engine_tps}) but the cluster has {cluster.world_size()}."
         )
 
+        validate_trtllm_kv_cache_config(self.cfg)
+
         # MoE: TRT-LLM partitions TP on MoE layers into moe_tp x moe_ep, so the
         # product must equal that engine's TP width. Validate here to fail fast
         # -- the LLM constructor would otherwise raise a less actionable error
@@ -165,17 +167,6 @@ class TrtllmGeneration(GenerationInterface):
             engine_configs = [("trtllm_cfg", self.cfg["trtllm_cfg"])]
 
         for label, kwargs in engine_configs:
-            trtllm_kwargs = (
-                kwargs.get("trtllm_kwargs")
-                if self._disagg_cfg.enabled
-                else self.cfg.get("trtllm_kwargs")
-            )
-            validate_kv_cache_v2_compatibility(
-                kwargs,
-                trtllm_kwargs,
-                disagg_enabled=self._disagg_cfg.enabled,
-                label=label,
-            )
             m_tp = kwargs.get("moe_tensor_parallel_size")
             m_ep = kwargs.get("moe_expert_parallel_size")
             if m_tp is None and m_ep is None:

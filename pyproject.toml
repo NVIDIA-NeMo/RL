@@ -147,8 +147,8 @@ nemo_rl = "nemo_rl.utils.vllm_plugin:register"
 
 
 [project.optional-dependencies]
-# Megatron-Core and FlashInfer 0.7 (vllm) require cuDNN frontend >=1.31; nemo-automodel[cuda] requires
-# >=1.27 (automodel pins 1.27.0); other backends retain 1.25.
+# Megatron-Core and FlashInfer 0.7 (vllm) require cuDNN frontend >=1.31; trtllm requires >=1.32.0;
+# nemo-automodel[cuda] requires >=1.27 (automodel pins 1.27.0); sglang retains 1.25.
 # Keep these pins per backend so the existing conflicting extras resolve separately.
 automodel = [
   # Colocated with vLLM engines (CUDA-IPC refit), so vLLM must be able to open the

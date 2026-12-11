@@ -168,7 +168,23 @@ def validate_kv_cache_v2_compatibility(
     disagg_enabled: bool,
     label: str = "trtllm_cfg",
 ) -> None:
-    """Reject explicit KVCM2 / non-CPP transceiver settings when V1 is required."""
+    """Reject explicit KVCM2 / non-CPP transceiver settings when V1 is required.
+
+    Args:
+        engine_cfg: Engine config whose ``in_flight_weight_updates`` flag
+            decides whether V1 is required.
+        trtllm_kwargs: Merged ``trtllm_kwargs`` for this engine, or ``None``.
+        disagg_enabled: Whether PD disaggregation is enabled; also checks
+            ``cache_transceiver_config``.
+        label: Config path included in the error message.
+
+    Raises:
+        ValueError: If V1 is required and
+            ``kv_cache_config.use_kv_cache_manager_v2`` is neither ``None`` nor
+            ``False``, or under disaggregation
+            ``cache_transceiver_config.transceiver_runtime`` is neither
+            ``None`` nor ``"CPP"``.
+    """
     if not requires_kv_cache_manager_v1(engine_cfg):
         return
     kwargs = trtllm_kwargs or {}

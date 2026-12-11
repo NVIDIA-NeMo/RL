@@ -8309,6 +8309,7 @@ dependencies = [
     { name = "colored" },
     { name = "cuda-python" },
     { name = "cuda-tile" },
+    { name = "datasets" },
     { name = "diffusers" },
     { name = "einops" },
     { name = "etcd-sdk-python" },
