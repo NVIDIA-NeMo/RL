@@ -5395,12 +5395,12 @@ def _startup_pipeline_ready(
     """Return whether async training can overlap safely with lookahead generation.
 
     A restored buffer may already contain ``step``, letting startup consume it
-    before the collector generates ``step + 1``. After the refit that follows
-    ``step``, the collector's target window advances to ``step + 2``, so an
-    unclaimed ``step + 1`` would then be permanently missing. Requiring the
-    next target to be complete *or* actively claimed keeps that gap closed
-    while preserving the training/generation overlap used by steady-state async
-    training, and without letting an unrelated reservation open the barrier.
+    before the collector generates ``step + 1``. Without this barrier ``step + 1``
+    would only be generated after the refit that follows ``step``, stalling that
+    step. Requiring the next target to be complete *or* actively claimed keeps
+    generation of ``step + 1`` running while ``step`` trains, preserving the
+    overlap used by steady-state async training, without letting an unrelated
+    reservation open the barrier.
     """
     if not current_step_ready:
         return False
@@ -5923,7 +5923,7 @@ def async_grpo_train(
                 print(
                     f"  Pipeline barrier: step {step} ready but "
                     f"step {step + 1} is not yet claimed — waiting for lookahead "
-                    f"to prevent resume deadlock"
+                    f"so it generates while step {step} trains"
                 )
 
             if pipeline_ready:

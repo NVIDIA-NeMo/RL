@@ -1515,6 +1515,44 @@ class TestAsyncTrajectoryCollector:
         assert status["data_exhausted"] is False
         assert status["running"] is False
 
+    def test_collection_loop_keeps_a_wake_that_lands_during_the_pause_check(self):
+        """A worker's set() during the pause check must not be cleared away.
+
+        Regression: the loop used to check first and clear second, so a wake that
+        landed in between was erased and the following wait() never returned.
+        """
+        collector = self.create_local_collector()
+        self._prime_collection_loop(collector)
+        calls = []
+
+        def should_pause():
+            calls.append(None)
+            if len(calls) == 1:
+                # A worker releases a short target while the check runs.
+                collector._generation_limit_cleared.set()
+                return True
+            return False
+
+        collector._should_pause_for_generation_limits = should_pause
+        processed = []
+
+        def process(batch):
+            processed.append(batch)
+            collector.running = False
+
+        collector._process_batch = process
+        collector.dataloader = [{"b": 0}]
+
+        loop = threading.Thread(target=collector._collection_loop, daemon=True)
+        loop.start()
+        loop.join(timeout=10)
+        if loop.is_alive():
+            collector.running = False
+            collector._generation_limit_cleared.set()
+            loop.join(timeout=5)
+
+        assert processed == [{"b": 0}]
+
     def test_collection_loop_no_exhaustion_on_manual_stop(self):
         """Breaking out (running=False) must not set data_exhausted/errored."""
         collector = self.create_local_collector()
@@ -1925,6 +1963,7 @@ class TestAsyncTrajectoryCollector:
                 replay_buffer=_ReplayBuffer(), max_generation_failures=5
             )
             collector.running = True
+            monkeypatch.setattr(collector, "_target_still_short", lambda target: False)
             collector._generating_targets.add(3)
             collector._outstanding_task_indices = {5, 6}
             monkeypatch.setattr(
@@ -2892,6 +2931,67 @@ class TestAsyncTrajectoryCollector:
         ray.kill(buffer)
         ray.kill(mock_env)
 
+    @pytest.mark.parametrize("short_by", [1, 0])
+    def test_short_current_target_is_backfilled_after_refit(self, short_by):
+        """A target still short when the weights reach it is filled at age 0.
+
+        Regression: a frontier-aligned resume regenerated abandoned ordinals,
+        gap-filling target 42 with a partial batch; the refit to version 42
+        landed before the rest was reserved. The look-ahead window at version
+        42 is [43], so target 42 stayed short forever and training deadlocked.
+        """
+        collector = self.create_local_collector()
+        num_prompts = collector._num_prompts_per_step
+        max_age = collector._max_trajectory_age_steps
+        assert num_prompts >= 2
+        target = 42
+
+        buffer = ReplayBuffer.remote(
+            max_size=4 * num_prompts, drop_incomplete_targets_on_restore=False
+        )
+        try:
+            seed = ReplayBuffer.remote(
+                max_size=4 * num_prompts, drop_incomplete_targets_on_restore=False
+            )
+            for _ in range(num_prompts - short_by):
+                ray.get(
+                    seed.add.remote(
+                        {"batch": {"data": "x"}, "rollout_metrics": {}},
+                        weight_version=target - 1,
+                        target_weight_version=target,
+                    )
+                )
+            state = ray.get(seed.state_dict.remote())
+            ray.kill(seed)
+            ray.get(
+                buffer.load_state_dict.remote(
+                    state,
+                    num_prompts_per_step=num_prompts,
+                    current_training_step=target,
+                    max_age_steps=max_age,
+                )
+            )
+
+            collector = self.create_local_collector(replay_buffer=buffer)
+            collector.initial_weight_version = target - 2
+            collector.current_weight_version = target
+
+            # With the look-ahead targets busy, only a short current target can
+            # keep the collection loop from pausing.
+            look_ahead = collector._calculate_target_weights(target)
+            collector._generating_targets.update(look_ahead)
+            assert collector._should_pause_for_generation_limits() is (short_by == 0)
+            collector._generating_targets.difference_update(look_ahead)
+
+            reserved = collector._get_next_target_for_generation(target)
+            if short_by:
+                assert reserved == target
+            else:
+                # Full current target: behave exactly as before (look ahead).
+                assert reserved == target + 1
+        finally:
+            ray.kill(buffer)
+
     def test_release_target_is_idempotent(self):
         """A batch worker can safely release its target exactly once."""
         collector = self.create_local_collector()
@@ -3244,6 +3344,7 @@ class TestAsyncTrajectoryCollector:
         replay_buffer = FakeReplayBuffer()
         collector = self.create_local_collector(replay_buffer=replay_buffer)
         collector.running = True
+        monkeypatch.setattr(collector, "_target_still_short", lambda target: False)
         target_weight = 13
         collector._generating_targets.add(target_weight)
         batches = [
@@ -3368,6 +3469,7 @@ class TestAsyncTrajectoryCollector:
         replay_buffer = FakeReplayBuffer()
         collector = self.create_local_collector(replay_buffer=replay_buffer)
         collector.running = True
+        monkeypatch.setattr(collector, "_target_still_short", lambda target: False)
         collector.master_config.policy["generation"] = {
             "stop_token_ids": [1],
             "stop_strings": ["stop"],
@@ -3595,6 +3697,7 @@ class TestAsyncTrajectoryCollector:
                 raise outcome
 
         monkeypatch.setattr(collector, "_collect_rollout_batch", collect_rollout_batch)
+        monkeypatch.setattr(collector, "_target_still_short", lambda target: False)
 
         def run_worker(*, expect_generation_wake):
             collector._generation_limit_cleared.clear()
@@ -3748,6 +3851,70 @@ class TestAsyncTrajectoryCollector:
         assert target_weight not in collector._generating_targets
         assert threading.current_thread() not in collector._inflight_threads
         collector.check_health()
+
+    @pytest.mark.parametrize(
+        "running,num_buffered,buffer_dead,expect_wake",
+        [
+            (True, 1, False, True),
+            (True, 2, False, False),
+            (False, 1, False, False),
+            # A dead buffer must wake the loop. This case passes only once
+            # _target_still_short catches RayError and returns True.
+            (True, 2, True, True),
+        ],
+    )
+    def test_successful_underfilled_worker_wakes_generation_pause(
+        self, monkeypatch, running, num_buffered, buffer_dead, expect_wake
+    ):
+        """A successful worker that leaves its target short wakes the loop.
+
+        Regression: after checkpoint resume a carried-over remainder gap-fills
+        only part of a target. Without a wake the collection loop stayed parked
+        in the generation-limit wait (cleared only by set_weight_version) while
+        the trainer waited for that target, deadlocking the run.
+        """
+        target_weight = 7
+        buffer = ReplayBuffer.remote(
+            max_size=8, drop_incomplete_targets_on_restore=False
+        )
+        try:
+            for _ in range(num_buffered):
+                ray.get(
+                    buffer.add.remote(
+                        {"batch": {"data": "x"}, "rollout_metrics": {}},
+                        weight_version=target_weight - 1,
+                        target_weight_version=target_weight,
+                    )
+                )
+            if buffer_dead:
+                ray.kill(buffer)
+            collector = self.create_local_collector(replay_buffer=buffer)
+            assert collector._num_prompts_per_step == 2
+            collector.running = running
+            collector._generating_targets.add(target_weight)
+            collector._generation_limit_cleared.clear()
+
+            async def succeed(**kwargs):
+                return None
+
+            monkeypatch.setattr(collector, "_collect_rollout_batch", succeed)
+
+            asyncio.run(
+                collector._run_rollout_batch_worker(
+                    repeated_batch=None,
+                    generation_weight_version=target_weight - 1,
+                    target_weight_version=target_weight,
+                    num_generations=1,
+                    use_nemo_gym=False,
+                )
+            )
+
+            assert target_weight not in collector._generating_targets
+            assert collector._failure_count == 0
+            assert collector._generation_limit_cleared.is_set() is expect_wake
+            collector.check_health()
+        finally:
+            ray.kill(buffer)
 
 
 class TestAsyncUtilsIntegration:
