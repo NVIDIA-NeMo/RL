@@ -153,6 +153,11 @@ ROUTE_PASSTHROUGH_FLAG = "route_passthrough"
 GENERATION_TOPK_IDS_FIELD = "generation_topk_ids"
 GENERATION_TOPK_LOGPROBS_FIELD = "generation_topk_logprobs"
 GENERATION_TOPK_FIELDS = (GENERATION_TOPK_IDS_FIELD, GENERATION_TOPK_LOGPROBS_FIELD)
+# A context-parallel rank's block of every padded top-k row, under which the trainer's fetch
+# leaves it (``TQWorkerMixin._fetch``); the Megatron microbatch iterator gathers the rows back.
+GENERATION_TOPK_CP_BLOCK_FIELDS = {
+    field: f"{field}_cp_block" for field in GENERATION_TOPK_FIELDS
+}
 
 
 def fields_with_optional_routed_experts(
