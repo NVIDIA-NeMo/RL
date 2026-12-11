@@ -22,6 +22,7 @@ from omegaconf import OmegaConf
 # so the repository's examples package must be bound first.
 from examples.nemo_gym.launch_osworld_v2_cc import (
     CONFIG_PATH,
+    FLASHREINFORCE_CONFIG_PATH,
     MOLT_CHECKPOINT_CONFIG_PATH,
     MOLT_CONFIG_PATH,
     compose_and_validate_config,
@@ -63,6 +64,40 @@ def _resolve_gym_config(config):
             offline=True,
         )
     )
+
+
+@pytest.mark.parametrize("external_harness", [False, True])
+def test_flashreinforce_recipe_reads_harness_and_sampling_environment(
+    monkeypatch, external_harness
+):
+    settings = {
+        "OSWORLD_CANONICAL_HARNESS_ROOT": "/harness",
+        "OSWORLD_CANONICAL_AGENT_SHA256": "1" * 64,
+        "OSWORLD_CANONICAL_FEEDBACK_SHA256": "2" * 64,
+        "OSWORLD_RLVR_FUNCTIONS_ROOT": "/rlvr/tmp_funcs",
+        "OSWORLD_TOP_P": "0.95",
+    }
+    for name, value in settings.items():
+        if external_harness:
+            monkeypatch.setenv(name, value)
+        else:
+            monkeypatch.delenv(name, raising=False)
+
+    register_omegaconf_resolvers()
+    recipe = load_config(FLASHREINFORCE_CONFIG_PATH)
+    agent = (
+        recipe.env.nemo_gym.osworld_nano_omni_agent.responses_api_agents.osworld_agent
+    )
+    options = agent.agent_kwargs.canonical_harness
+    assert recipe.policy.generation.top_p == (0.95 if external_harness else 1.0)
+    assert agent.frozen_evaluator_root == (
+        "/rlvr/tmp_funcs" if external_harness else None
+    )
+    assert OmegaConf.to_container(options, resolve=True) == {
+        "root": "/harness" if external_harness else None,
+        "agent_sha256": "1" * 64 if external_harness else None,
+        "feedback_sha256": "2" * 64 if external_harness else None,
+    }
 
 
 def test_osworld_v2_recipe_composes_to_initial_cc_envelope(monkeypatch):
@@ -405,5 +440,71 @@ def test_launcher_selects_molt_checkpoint_recipe(monkeypatch):
 
     assert args.molt_b8k8 is False
     assert args.molt_b8k8_checkpoint is True
+    assert args.validate_only is True
+    assert overrides == []
+
+
+def test_osworld_v2_flashreinforce_recipe_composes_and_validates(monkeypatch):
+    monkeypatch.setenv("NANO_OMNI_MODEL_NAME", "/models/nemotron-omni")
+    monkeypatch.setenv(
+        "NANO_OMNI_CHAT_TEMPLATE",
+        "/models/nemotron-omni/chat_template.jinja",
+    )
+    monkeypatch.setenv("OSWORLD_GRPO_TRAIN_DATA", "/data/osworld-train.jsonl")
+    monkeypatch.setenv("OSWORLD_CHECKPOINT_DIR", "/checkpoints/osworld-fr")
+    monkeypatch.delenv("OSWORLD_HISTORY_LAYOUT", raising=False)
+
+    raw = load_config(FLASHREINFORCE_CONFIG_PATH)
+    check_outdated_config(OmegaConf.to_container(raw, resolve=False))
+    compose_and_validate_config([], config_path=FLASHREINFORCE_CONFIG_PATH)
+
+
+@pytest.mark.parametrize(
+    ("env_layout", "expected_layout"),
+    [(None, "osworld"), ("custom_layout", "custom_layout")],
+)
+def test_flashreinforce_recipe_overrides_inherited_history_layout(
+    monkeypatch, env_layout, expected_layout
+):
+    monkeypatch.setenv("NANO_OMNI_MODEL_NAME", "/models/nemotron-omni")
+    monkeypatch.setenv(
+        "NANO_OMNI_CHAT_TEMPLATE",
+        "/models/nemotron-omni/chat_template.jinja",
+    )
+    monkeypatch.setenv("OSWORLD_GRPO_TRAIN_DATA", "/data/osworld-train.jsonl")
+    monkeypatch.setenv("OSWORLD_CHECKPOINT_DIR", "/checkpoints/osworld-fr")
+    if env_layout is None:
+        monkeypatch.delenv("OSWORLD_HISTORY_LAYOUT", raising=False)
+    else:
+        monkeypatch.setenv("OSWORLD_HISTORY_LAYOUT", env_layout)
+
+    config = compose_and_validate_config([], config_path=FLASHREINFORCE_CONFIG_PATH)
+    agent_kwargs = config.env["nemo_gym"]["osworld_nano_omni_agent"][
+        "responses_api_agents"
+    ]["osworld_agent"]["agent_kwargs"]
+    # The parent Molt recipe sets history_layout to cc_chat, which
+    # CanonicalNemotronAgent rejects at construction time.
+    assert agent_kwargs["history_layout"] == expected_layout
+    assert agent_kwargs["assistant_history_replay"] == "raw_full"
+    assert agent_kwargs["legacy_response_parser"] is True
+    assert agent_kwargs["context_overflow_policy"] == "stop"
+
+
+def test_launcher_selects_flashreinforce_recipe(monkeypatch):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "launch_osworld_v2_cc.py",
+            "--flashreinforce-b32n4",
+            "--validate-only",
+        ],
+    )
+
+    args, overrides = parse_args()
+
+    assert args.molt_b8k8 is False
+    assert args.molt_b8k8_checkpoint is False
+    assert args.flashreinforce_b32n4 is True
     assert args.validate_only is True
     assert overrides == []

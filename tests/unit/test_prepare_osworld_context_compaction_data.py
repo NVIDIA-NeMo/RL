@@ -86,12 +86,31 @@ def test_documented_preparation_preserves_recipe_output_budget(
     }
 
 
+def test_prepare_rows_strips_group_rollout_indices_key():
+    from nemo_rl.experience.interfaces import NEMO_GYM_GROUP_ROLLOUT_INDICES_KEY
+
+    assert NEMO_GYM_GROUP_ROLLOUT_INDICES_KEY == "_ng_group_rollout_indices"
+
+    row = _row()
+    row[NEMO_GYM_GROUP_ROLLOUT_INDICES_KEY] = [0, 1]
+    [prepared] = prepare.prepare_osworld_rows(
+        [row],
+        num_repeats=1,
+        agent_name="osworld_nano_omni_agent",
+        max_output_tokens=2048,
+        temperature=1.0,
+        top_p=1.0,
+    )
+    assert NEMO_GYM_GROUP_ROLLOUT_INDICES_KEY not in prepared
+
+
 def test_prepare_rows_adds_v2_routing_and_keeps_only_stable_provenance():
     source = _row("task-7", proxy=False, possibility_of_env_change="low")
     source.update(
         {
             "_ng_rollout_id": "stale-runtime-owner",
             "_ng_group_id": "stale-runtime-group",
+            "_ng_group_rollout_indices": [0],
             "trajectory_identity": {"rollout_id": "stale-generic-rollout"},
             "context_compaction_contract_version": 2,
             "context_compaction_rollout_id": "stale-legacy-rollout",
