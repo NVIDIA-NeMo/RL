@@ -438,7 +438,11 @@ def test_dsv41_per_layer_refit_filters_non_local_experts_and_unheld_subtrees(
     monkeypatch.setitem(
         sys.modules,
         "tensorrt_llm._torch.models.modeling_deepseekv41",
-        SimpleNamespace(DeepseekV41ForCausalLM=_FakeDsv41LM),
+        SimpleNamespace(
+            DeepseekV41ForCausalLM=_FakeDsv41LM,
+            _V41_DROP_PREFIXES=("vision.", "aligner."),
+            _V41_DROP_KEYS=("image_start", "image_end", "image_newline"),
+        ),
     )
     assert extension._dsv41_lm() is vlm.llm
 
@@ -496,17 +500,74 @@ def test_dsv41_per_layer_refit_filters_non_local_experts_and_unheld_subtrees(
     assert extension._dsv41_group("mtp.0.head.weight") == "mtp"
     assert extension._dsv41_group("mtp.1.head.weight") is None
 
-    # Incomplete IPC-ZMQ refit raises and clears staging state.
+    # Successful split-chunk IPC-ZMQ refit clones staged tensors off the shared IPC
+    # buffer before ACK so trainer reuse cannot corrupt already-staged layer weights.
     vlm.vision = None
     vlm.llm.model.layers.pop(-1)
+    ipc_info = {
+        "embed.weight": (t.shape, t.dtype),
+        "layers.0.attn.q.weight": (t.shape, t.dtype),
+        "layers.0.ffn.experts.0.w1.weight": (t.shape, t.dtype),
+        "layers.1.attn.q.weight": (t.shape, t.dtype),
+    }
+    extension.prepare_refit_info(ipc_info)
+    model_loader.reload.reset_mock()
+    extension.zmq_socket.send.reset_mock()
+    ipc_buffer = torch.zeros(1536, dtype=torch.uint8)
+    ipc_buffer[:8].view(torch.bfloat16).fill_(1.0)
+    ipc_buffer[512:520].view(torch.bfloat16).fill_(2.0)
+
+    def overwrite_after_first_ack(*_):
+        if extension.zmq_socket.send.call_count == 1:
+            ipc_buffer.fill_(0xFF)
+            ipc_buffer[:8].view(torch.bfloat16).fill_(3.0)
+            ipc_buffer[512:520].view(torch.bfloat16).fill_(4.0)
+
+    extension.zmq_socket.send.side_effect = overwrite_after_first_ack
+    extension.zmq_socket.recv_pyobj.side_effect = [
+        ("ipc_handle", ["embed.weight", "layers.0.attn.q.weight"], 1024),
+        (
+            "ipc_handle",
+            ["layers.0.ffn.experts.0.w1.weight", "layers.1.attn.q.weight"],
+            1024,
+        ),
+        IPCProtocol.COMPLETE,
+    ]
+    monkeypatch.setattr(
+        backend, "rebuild_cuda_tensor_from_ipc", lambda h, d: ipc_buffer
+    )
+    monkeypatch.setattr(backend.torch.cuda, "current_stream", lambda: MagicMock())
+    monkeypatch.setattr(backend.torch.cuda, "empty_cache", lambda: None)
+    assert extension.update_weights_via_ipc_zmq() is True
+    reloaded_by_key = {
+        k: v for c in model_loader.reload.call_args_list for k, v in c.args[1].items()
+    }
+    assert torch.equal(
+        reloaded_by_key["embed.weight"],
+        torch.full((2, 2), 1.0, dtype=torch.bfloat16),
+    )
+    assert torch.equal(
+        reloaded_by_key["layers.0.attn.q.weight"],
+        torch.full((2, 2), 2.0, dtype=torch.bfloat16),
+    )
+    assert torch.equal(
+        reloaded_by_key["layers.0.ffn.experts.0.w1.weight"],
+        torch.full((2, 2), 3.0, dtype=torch.bfloat16),
+    )
+    assert torch.equal(
+        reloaded_by_key["layers.1.attn.q.weight"],
+        torch.full((2, 2), 4.0, dtype=torch.bfloat16),
+    )
+
+    # Incomplete IPC-ZMQ refit raises and clears staging state.
     extension.prepare_refit_info(info)
+    extension.zmq_socket.send.side_effect = None
     buffer = torch.zeros(512, dtype=torch.uint8)
     extension.zmq_socket.recv_pyobj.side_effect = [
         ("ipc_handle", ["embed.weight"], 512),
         IPCProtocol.COMPLETE,
     ]
     monkeypatch.setattr(backend, "rebuild_cuda_tensor_from_ipc", lambda h, d: buffer)
-    monkeypatch.setattr(backend.torch.cuda, "current_stream", lambda: MagicMock())
     with pytest.raises(RuntimeError, match="incomplete"):
         extension.update_weights_via_ipc_zmq()
     assert extension._dsv41_groups is None

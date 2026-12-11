@@ -113,8 +113,6 @@ class NcclExtension(WorkerExtension):
     _DSV41_MTP_RE = re.compile(r"^mtp\.(\d+)\.")
     _DSV41_MTP_EXPERT_RE = re.compile(r"^mtp\.0\.ffn\.experts\.(\d+)\.")
     _DSV41_MOE_MODULE_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.mlp\.experts$")
-    _DSV41_VISION_PREFIXES = ("vision.", "aligner.")
-    _DSV41_VISION_KEYS = frozenset(("image_start", "image_end", "image_newline"))
 
     # ------------------------------------------------------------------ #
     #  Collective initialisation (called once during setup)
@@ -414,11 +412,14 @@ class NcclExtension(WorkerExtension):
                 "the trainer must exclude it so the engine keeps the released table."
             )
         model = self.engine.model_engine.model
-        if getattr(model, "vision", None) is None and (
-            name.startswith(self._DSV41_VISION_PREFIXES)
-            or name in self._DSV41_VISION_KEYS
-        ):
-            return None
+        if getattr(model, "vision", None) is None:
+            mod = sys.modules.get("tensorrt_llm._torch.models.modeling_deepseekv41")
+            vision_prefixes = getattr(mod, "_V41_DROP_PREFIXES", ())
+            vision_keys = getattr(mod, "_V41_DROP_KEYS", ())
+            if (vision_prefixes and name.startswith(vision_prefixes)) or (
+                name in vision_keys
+            ):
+                return None
         mtp = self._DSV41_MTP_RE.match(name)
         if mtp is not None:
             lm = self._dsv41_lm()
