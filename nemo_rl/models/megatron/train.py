@@ -173,6 +173,7 @@ def model_forward(
     loss_mask_cp_sharded: Optional[torch.Tensor] = None,
     media_token_validity_mask: Optional[torch.Tensor] = None,
     model_slices_context_parallel_inputs: bool = False,
+    fused_linear_logprobs_temperature: float = 1.0,
 ) -> torch.Tensor:
     """Perform a single forward pass through the model.
 
@@ -196,6 +197,8 @@ def model_forward(
             projected feature, already in this model's token layout. Only passed
             when the model accepts it; otherwise the model derives its own.
         model_slices_context_parallel_inputs: Whether the model CP-slices its own inputs.
+        fused_linear_logprobs_temperature: Temperature the fused kernel divides
+            the logits by before the log-softmax (only with use_fused_linear_logprobs)
 
     Returns:
         torch.Tensor: Output tensor from the model (logits)
@@ -257,6 +260,9 @@ def model_forward(
         # Only pass this kwarg when linear CE fusion is enabled. Older Megatron-LM
         # GPTModel.forward signatures do not accept it.
         additional_kwargs["return_logprobs_for_linear_ce_fusion"] = True
+        additional_kwargs["linear_ce_fusion_temperature"] = (
+            fused_linear_logprobs_temperature
+        )
 
     with straggler_timer() if straggler_timer is not None else nullcontext():
         output_tensor = model(
@@ -377,6 +383,25 @@ def forward_with_post_processing_fn(
     opd_full_capture_context, opd_full_capture = get_opd_full_capture_context(
         model, bool(enable_opd_full_capture)
     )
+    # Apply temperature scaling only for sampling-oriented post-processors.
+    # Loss computation should use unscaled logits.
+    apply_sampling_temperature = labels_cp_sharded is None and isinstance(
+        post_processing_fn,
+        (
+            LossPostProcessor,
+            LogprobsPostProcessor,
+            TeacherFullPayloadPostProcessor,
+            TopkLogitsPostProcessor,
+        ),
+    )
+    fused_linear_logprobs_temperature = (
+        sampling_params.temperature
+        if use_fused_linear_logprobs
+        and apply_sampling_temperature
+        and sampling_params is not None
+        else 1.0
+    )
+
     try:
         with capture_context, opd_full_capture_context:
             output_tensor = model_forward(
@@ -395,6 +420,7 @@ def forward_with_post_processing_fn(
                 loss_mask_cp_sharded=loss_mask_cp_sharded,
                 media_token_validity_mask=media_token_validity_mask,
                 model_slices_context_parallel_inputs=model_slices_context_parallel_inputs,
+                fused_linear_logprobs_temperature=fused_linear_logprobs_temperature,
             )
     except Exception:
         # The forward above armed the router-replay action (set_router_replay_forward);
@@ -445,17 +471,7 @@ def forward_with_post_processing_fn(
             packed_seq_params=packed_seq_params,
         )
 
-    # Apply temperature scaling only for sampling-oriented post-processors.
-    # Loss computation should use unscaled logits.
-    if labels_cp_sharded is None and isinstance(
-        post_processing_fn,
-        (
-            LossPostProcessor,
-            LogprobsPostProcessor,
-            TeacherFullPayloadPostProcessor,
-            TopkLogitsPostProcessor,
-        ),
-    ):
+    if apply_sampling_temperature and not use_fused_linear_logprobs:
         # Temperature scaling is element-wise, directly applying it here.
         # Other sampling parameters like top-k and top-p need the logits from whole vocabulary,
         # so applying them when gathering logits from vocab parallel (called in LossPostProcessor and LogprobsPostProcessor).
