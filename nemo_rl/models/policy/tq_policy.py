@@ -387,7 +387,7 @@ class TQPolicy(TQDriverMixin, Policy):
             task_name=task_name,
             want_routes=include_router_replay,
         )
-        metas, _ = shard_meta_for_dp(
+        metas = shard_meta_for_dp(
             lp_meta,
             dp_world=self.sharding_annotations.get_axis_size("data_parallel"),
             batch_size=None,
@@ -532,7 +532,7 @@ class TQPolicy(TQDriverMixin, Policy):
             want_routes=True,
         )
         with timer.time("policy_training/shard_meta") if timer else nullcontext():
-            dp_metas, _ = shard_meta_for_dp(
+            dp_metas = shard_meta_for_dp(
                 train_meta,
                 dp_world=self.sharding_annotations.get_axis_size("data_parallel"),
                 batch_size=None,

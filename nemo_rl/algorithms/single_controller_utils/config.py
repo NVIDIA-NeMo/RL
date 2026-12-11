@@ -98,6 +98,7 @@ from nemo_rl.models.generation.vllm.config import (
     resolve_vllm_logprobs_mode,
 )
 from nemo_rl.models.policy import AutomodelConfig, MegatronConfig, PolicyConfig
+from nemo_rl.models.policy.shared_prefix import validate_shared_prefix_config
 from nemo_rl.models.value import ValueConfig
 from nemo_rl.models.value.config import PrivilegedValueConfig
 from nemo_rl.telemetry.config import TelemetryConfig
@@ -2372,6 +2373,7 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
     _validate_algo_settings(master_config)
     _validate_automodel_single_controller_config(master_config)
     _validate_fused_linear_logprobs_config(master_config.policy)
+    validate_shared_prefix_config(master_config)
 
     # The sampler's drop-accounting members are read on the async SC path regardless
     # of dynamic sampling, so a custom sampler missing one must fail validation here.

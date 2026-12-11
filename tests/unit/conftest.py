@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import dataclasses
 import json
 import os
 import random
@@ -403,6 +404,25 @@ def tracker(request, session_data, ray_gpu_monitor):
 
 def pytest_sessionstart(session):
     os.makedirs(TEST_ASSETS_DIR, exist_ok=True)
+    # The Megatron lanes set the switch. A Megatron-LM without shared prefixes fails the
+    # lane here, before a test module imports it. Shared-prefix tests fail without GPUs.
+    if (
+        session.config.getoption("--mcore-only")
+        and os.environ.get("NRL_REQUIRE_SHARED_PREFIX_TESTS") == "1"
+    ):
+        message = (
+            "NRL_REQUIRE_SHARED_PREFIX_TESTS=1 but the installed Megatron-LM "
+            "lacks megatron.core.shared_prefix or the seq_prefix field of "
+            "megatron.core.packed_seq_params.PackedSeqParams."
+        )
+        try:
+            import megatron.core.shared_prefix  # noqa: F401
+            from megatron.core.packed_seq_params import PackedSeqParams
+        except ImportError as error:
+            raise ImportError(message) from error
+        fields = {field.name for field in dataclasses.fields(PackedSeqParams)}
+        if "seq_prefix" not in fields:
+            raise ImportError(message)
 
 
 def pytest_sessionfinish(session, exitstatus):

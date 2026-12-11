@@ -263,6 +263,9 @@ class SequencePackingConfig(TypedDict):
     fuse_loss: NotRequired[bool]
     pair_grouping_key: NotRequired[Literal["pair_index"]]
     max_sequences_per_bin: NotRequired[int]
+    # Megatron only: store a prompt once per microbatch for all the rows that
+    # start with it. Needs token capture, which records each row's prompt.
+    share_prefixes: NotRequired[bool]
 
 
 class RewardModelConfig(TypedDict):

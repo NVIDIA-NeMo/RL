@@ -55,11 +55,14 @@ from nemo_rl.data.multimodal_utils import (  # noqa: E402
     row_shapes_key,
 )
 from nemo_rl.data_plane.schema import (  # noqa: E402
+    PROMPT_DIGEST_TAG,
+    PROMPT_LENGTH_TAG,
     ROUTE_PASSTHROUGH_FLAG,
     ROUTE_PLAN_TAG,
     SAMPLER_TOPK_FIELDS,
     SAMPLER_TOPK_LOGPROBS_FIELD,
     SAMPLER_TOPK_TOKEN_IDS_FIELD,
+    SHARED_PREFIX,
 )
 from nemo_rl.data_plane.tq_token_sink import (  # noqa: E402
     MEDIA_STAGING_FIELDS,
@@ -710,6 +713,56 @@ def test_finalize_group_reports_valid_and_total_row_counts(tq_client, partitions
     rows = _fetch_rows(tq_client, rollout_ids)
     sample_mask = torch.as_tensor(rows["sample_mask"]).flatten()
     assert sample_mask.tolist() == [0.0, 0.0]  # published as placeholders, not dropped
+
+
+def test_finalize_group_stamps_prompt_tags_on_every_row(
+    tq_client, partitions, monkeypatch
+):
+    """Every row carries the length and a digest of the prompt that it may share."""
+    group_id = "grp_prompt_tags"
+    rollout_ids = [f"{group_id}_g{index}" for index in range(5)]
+    staged = [
+        _stage_fixture(tq_client, "single_call", rollout_id=rollout_id)
+        for rollout_id in rollout_ids[:4]
+    ]
+    finalizer = _finalizer(tq_client)
+    finalize_rollout = finalizer.finalize_rollout
+
+    def finalize_with_changed_prompt(rollout_id, receipt, **kwargs):
+        row = finalize_rollout(rollout_id, receipt, **kwargs)
+        if rollout_id == rollout_ids[2]:
+            # The prompt now covers the first generated token.
+            row = replace(row, prompt_len=row.prompt_len + 1)
+        elif rollout_id == rollout_ids[3]:
+            # Another prompt of the same length.
+            row = replace(row, token_ids=[row.token_ids[0] + 1, *row.token_ids[1:]])
+        return row
+
+    monkeypatch.setattr(finalizer, "finalize_rollout", finalize_with_changed_prompt)
+    finalized = finalizer.finalize_group(
+        group_id,
+        rollout_ids,
+        [receipt for receipt, _ in staged] + [None],  # the last row is a placeholder
+        [1.0, 1.0, 0.0, 0.5, 0.0],
+        mask_sample=[False] * 5,
+        fallback_weight_version=4,
+        prompt_idx=17,
+    )
+
+    assert finalized.meta is not None
+    assert finalized.valid_row_count == 4
+    tags = finalized.meta.tags
+    length = staged[0][1].prompt_len
+    assert [tag[PROMPT_LENGTH_TAG] for tag in tags] == [length, length, 0, length, 0]
+    digests = [tag[PROMPT_DIGEST_TAG] for tag in tags]
+    # Two rows with one prompt have one digest, and another prompt has another.
+    assert digests[0] == digests[1] != digests[3]
+    # The row whose prompt carries loss has the digest of a row without a prompt.
+    assert digests[2] == digests[4] not in (digests[0], digests[3])
+    # The prompt metadata travels as tags only: the partition gains no column.
+    assert not {PROMPT_LENGTH_TAG, PROMPT_DIGEST_TAG, SHARED_PREFIX} & set(
+        finalized.meta.fields
+    )
 
 
 # ---------------------------------------------------------------------------

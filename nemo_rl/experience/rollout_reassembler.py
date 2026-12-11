@@ -34,6 +34,7 @@ pre-publication ``route_assembly:<reason>`` rejection.
 
 from __future__ import annotations
 
+import hashlib
 import math
 import time
 from collections import Counter, defaultdict
@@ -56,6 +57,8 @@ from nemo_rl.data_plane.schema import (
     INVALID_TOOL_CALL_MASK,
     MALFORMED_THINKING_MASK,
     MASK_SAMPLE,
+    PROMPT_DIGEST_TAG,
+    PROMPT_LENGTH_TAG,
     ROUTE_PLAN_TAG,
     ROUTER_EXCLUDED_ROWS,
     SAMPLER_TOPK_LOGPROBS_FIELD,
@@ -1546,6 +1549,15 @@ class RolloutReassembler:
             prompt_idx=prompt_idx,
             rollout_category=rollout_category,
         )
+        for index, (tag, row) in enumerate(zip(tags, rows, strict=True)):
+            # Another row may hold this row's prompt only if the prompt carries no loss.
+            prompt_len = min(row.prompt_len, len(row.token_ids))
+            shareable = row.valid and not token_mask[index, :prompt_len].any()
+            prompt = input_ids[index, : prompt_len if shareable else 0]
+            tag[PROMPT_LENGTH_TAG] = len(prompt)
+            tag[PROMPT_DIGEST_TAG] = int.from_bytes(
+                hashlib.blake2b(prompt.numpy().tobytes(), digest_size=7).digest(), "big"
+            )
         if self._defer_routed_experts_to_policy:
             encoded_sizes = 0
             span_count = 0

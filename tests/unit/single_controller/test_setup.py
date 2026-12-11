@@ -4500,6 +4500,16 @@ class TestSetup:
             setup_single_controller(mc, MagicMock(pad_token_id=0))
         mock_spinup.assert_not_called()
 
+    def test_validator_runs_the_share_prefixes_rules(self):
+        """``validate_single_controller_config`` runs the ``share_prefixes`` rules."""
+        mc = _make_master_config()
+        mc.policy["sequence_packing"] = {"enabled": False, "share_prefixes": True}
+
+        with pytest.raises(
+            ValueError, match="share_prefixes requires policy.sequence_packing.enabled"
+        ):
+            validate_single_controller_config(mc)
+
     def test_megatron_fleet_health_rejected_with_clean_backend_error(self):
         """megatron + generation_fleet_health fails naming the backend.
 

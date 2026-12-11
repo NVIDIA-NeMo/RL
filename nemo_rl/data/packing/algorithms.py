@@ -199,6 +199,56 @@ class SequencePacker(ABC):
 
         return bins
 
+    def pack_shared_prefixes(
+        self,
+        sequence_lengths: List[int],
+        prompts: List[Tuple[int, int]],
+        halo: int,
+        pad_multiple: int,
+    ) -> Tuple[List[List[int]], List[int]]:
+        """Pack next-fit, storing each prompt once per bin.
+
+        The first sequence with a prompt in a bin stores it whole,
+        while the rest only store its last `halo` tokens.
+
+        Args:
+            sequence_lengths: Unpadded length of each sequence.
+            prompts: Per sequence, its prompt length and a key that equal prompts share.
+            halo: Prompt tokens a sequence stores even when another one holds its prompt.
+            pad_multiple: Each stored sequence is padded to a multiple of this value.
+
+        Returns:
+            The bins, as from ``pack``, and per sequence the prompt tokens it leaves
+            to the first sequence of its bin with the same prompt.
+        """
+        leaves = [max(length - halo, 0) for length, _ in prompts]
+
+        def stored(index: int, held: bool) -> int:
+            length = sequence_lengths[index] - (leaves[index] if held else 0)
+            return -(-length // pad_multiple) * pad_multiple
+
+        self._validate_sequence_lengths([stored(i, False) for i in range(len(prompts))])
+        bins: List[List[int]] = []
+        here: set[Tuple[int, int]] = set()
+        room = -1
+        for index in sorted(range(len(prompts)), key=prompts.__getitem__):
+            cost = stored(index, prompts[index] in here)
+            if cost > room or len(bins[-1]) == self.max_sequences_per_bin:
+                bins.append([])
+                here, room, cost = set(), self.bin_capacity, stored(index, False)
+            bins[-1].append(index)
+            here.add(prompts[index])
+            room -= cost
+        # A sequence moved to a bin of its own stores its prompt whole there.
+        bins = self._adjust_bin_count(bins)
+        held = [0] * len(prompts)
+        for bin_indices in bins:
+            first: Dict[Tuple[int, int], int] = {}
+            for index in bin_indices:
+                if first.setdefault(prompts[index], index) != index:
+                    held[index] = leaves[index]
+        return bins, held
+
     def reset_metrics(self) -> None:
         """Reset collected metrics."""
         if self.metrics:

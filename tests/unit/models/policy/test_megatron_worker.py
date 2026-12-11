@@ -2856,6 +2856,32 @@ def test_megatron_worker_init_validates_manual_gc_early_and_enables_it_last(
     ), "_maybe_enable_manual_gc must be the last statement of __init__"
 
 
+def test_megatron_policy_worker_init_checks_the_model_under_share_prefixes():
+    """__init__ hands the facts of the built model to the share_prefixes check.
+
+    Source check, as above: one call inside the ``if`` on the option, and its arguments.
+    """
+    init_fn = _megatron_worker_method_ast("policy", "__init__")
+    (guard,) = [
+        node
+        for node in ast.walk(init_fn)
+        if isinstance(node, ast.If) and "share_prefixes" in ast.unparse(node.test)
+    ]
+    (check,) = [
+        node
+        for node in ast.walk(init_fn)
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "validate_shared_prefix_model"
+    ]
+    assert check in list(ast.walk(guard))
+    assert [ast.unparse(argument) for argument in check.args] == ["self.cfg"]
+    assert {keyword.arg: ast.unparse(keyword.value) for keyword in check.keywords} == {
+        "model_mtp_num_layers": "mtp_num_layers",
+        "model_slices_inputs": "self.model_slices_context_parallel_inputs",
+        "model_is_hybrid": "isinstance(self.megatron_cfg.model, HybridModelProvider)",
+    }
+
+
 @pytest.mark.parametrize("worker_kind", sorted(_MANUAL_GC_WORKERS))
 def test_megatron_train_runs_manual_gc_after_each_optimizer_step(worker_kind):
     """The monolithic train() (v1 SFT/RM/DPO, and the PPO value worker) must reach
