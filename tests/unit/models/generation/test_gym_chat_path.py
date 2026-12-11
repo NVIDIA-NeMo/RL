@@ -368,7 +368,7 @@ class _Engine:
 
 
 def _media(prompt) -> Any:
-    """The processed media an engine prompt runs: its token ranges and tensors."""
+    """The processed media an engine prompt runs: its token ranges, tensors and keys."""
     if "mm_kwargs" not in prompt:
         return None
     return (
@@ -380,6 +380,7 @@ def _media(prompt) -> Any:
             modality: [{key: elem.data for key, elem in item.items()} for item in items]
             for modality, items in prompt["mm_kwargs"].items()
         },
+        prompt["mm_hashes"],
     )
 
 
@@ -443,6 +444,8 @@ class _Outcome:
     acknowledged: Optional[str] = None
     # What the engine was told of each run's reasoning.
     reasoning_ended: list[Optional[bool]] = field(default_factory=list)
+    # The request Dynamo's router was handed, on the Dynamo path.
+    routed: Optional[dict[str, Any]] = None
 
 
 def _host(
@@ -521,9 +524,10 @@ class _Router:
     def __init__(self, adapter: DynamoVllmAdapter, *, stopped: bool) -> None:
         self._adapter = adapter
         self._stopped = stopped
+        self.routed: Optional[dict[str, Any]] = None
 
     async def generate(self, request, context=None):
-        wire = json.loads(json.dumps(request))
+        wire = self.routed = json.loads(json.dumps(request))
         context = _Context(self._stopped)
 
         async def stream():
@@ -585,14 +589,14 @@ async def _dynamo(
     capture._prefix_cache = host._chain_prefix
     # The frontend's request context, which carries the response headers.
     context = _Context(stopped)
+    router = _Router(DynamoVllmAdapter(host, leader_worker_idx=0), stopped=stopped)
     engine = chat_engine.NemoRLChatEngine(
         pool=kit.pool,
-        routed_engine=_Router(
-            DynamoVllmAdapter(host, leader_worker_idx=0), stopped=stopped
-        ),
+        routed_engine=router,
         spec=json.loads(json.dumps(chat_runtime_data(host)))[
             chat_engine.RUNTIME_DATA_KEY
         ],
+        kv_block_size=16,
         capture=capture,
     )
     try:
@@ -616,6 +620,7 @@ async def _dynamo(
         sink.staged,
         failed,
         reasoning_ended=host.llm.reasoning_ended,
+        routed=router.routed,
     )
 
 
@@ -695,7 +700,7 @@ KITS = {
 }
 
 
-def _build_kit(kit_spec: _KitSpec, path: str) -> _Kit:
+def _build_kit(kit_spec: _KitSpec, path: str, snapshot: Path) -> _Kit:
     generation = kit_spec.generation
     # No processor cache: each case's engine gets the media itself, not a handle
     # to media an earlier case processed.
@@ -716,8 +721,11 @@ def _build_kit(kit_spec: _KitSpec, path: str) -> _Kit:
             )
         )
     )[chat_engine.RUNTIME_DATA_KEY]
+    # The frontend renders from its own copy of the model's files, under
+    # another path than the engine's model.
+    snapshot.symlink_to(path)
     pool = RenderPool(workers=1)
-    pool.build(spec, path)
+    pool.build(spec, str(snapshot))
     return _Kit(
         path=path,
         generation=generation,
@@ -740,7 +748,9 @@ def kits(tiny_qwen3_model_path, tmp_path_factory):
         if name not in built:
             spec = KITS[name]
             built[name] = _build_kit(
-                spec, spec.checkpoint(tiny_qwen3_model_path, tmp_path_factory)
+                spec,
+                spec.checkpoint(tiny_qwen3_model_path, tmp_path_factory),
+                tmp_path_factory.mktemp("frontend") / "snapshot",
             )
         return built[name]
 
@@ -1103,6 +1113,17 @@ def test_a_gym_call_takes_the_same_steps_through_dynamo_as_natively(kits, case) 
     assert dynamo_salt == native_salt
     _assert_same_media(dynamo_media, native_media)
     assert (native_media is not None) == (case.kit == "vlm")
+    if dynamo_media is not None:
+        # The router is told each image by the ID in the key vLLM got for it.
+        # vLLM's own hash covers the model's path, and the engine's is not the
+        # frontend's.
+        keys = dynamo_media[2]["image"]
+        assert all(key[16:] == "0" * 48 for key in keys)
+        assert {
+            item["mm_hash"]
+            for block in dynamo.routed["mm_routing_info"]["block_mm_infos"]
+            for item in (block or {"mm_objects": []})["mm_objects"]
+        } == {int(key[:16], 16) for key in keys}
     _assert_same_sampling_params(dynamo_params, native_params)
     # ...and was told the same of the call's reasoning, read from its template.
     assert dynamo.reasoning_ended == native.reasoning_ended
