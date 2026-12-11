@@ -150,7 +150,10 @@ def test_trtllm_rl_workarounds_are_still_needed() -> None:
     """Trip-wire: these workarounds were written against TensorRT-LLM v1.4.0rc6."""
     with open(REPO_ROOT / "3rdparty/TensorRT-LLM-workspace/pyproject.toml", "rb") as f:
         ref = tomllib.load(f)["tool"]["trtllm"]["ref"]
-    assert ref == "1921d69f852a4cae110b7414739a24e1d5f8d818", (
+    expected_ref = (
+        "1921d69f852a4cae110b7414739a24e1d5f8d818"  # pragma: allowlist secret
+    )
+    assert ref == expected_ref, (
         "TensorRT-LLM ref moved; re-check each workaround and update this ref:\n"
         "1. requires_kv_cache_manager_v1 and validate_kv_cache_v2_compatibility "
         "(nemo_rl/models/generation/trtllm/config.py): drop once "
