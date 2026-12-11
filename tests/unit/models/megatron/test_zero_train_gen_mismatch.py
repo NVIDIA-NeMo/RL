@@ -626,12 +626,17 @@ def test_enable_batch_invariant_kernels_passes_the_recipe_settings(monkeypatch):
     )
     torch_swiglu: list[bool] = []
     monkeypatch.setattr(zgm, "_use_torch_swiglu", lambda: torch_swiglu.append(True))
+    unfused_norm: list[bool] = []
+    monkeypatch.setattr(
+        zgm, "_use_unfused_mxfp8_rmsnorm", lambda: unfused_norm.append(True)
+    )
 
     zgm.enable_batch_invariant_kernels(_policy_config())
 
     assert shimmed == [True]
     assert tuned == [True]
     assert torch_swiglu == [True]
+    assert unfused_norm == [True]
     assert calls == [
         ("assert_te", (), {}),
         ("enable", (), {"backend": "te_native", "collective": "ordered"}),
@@ -649,6 +654,68 @@ def test_swiglu_leaves_the_triton_path(monkeypatch, has_triton_path):
 
     assert getattr(fused_bias_swiglu, "HAVE_TRITON", False) is False
     assert hasattr(fused_bias_swiglu, "HAVE_TRITON") == has_triton_path
+
+
+class _FakeMXFP8Quantizer:
+    def __call__(self, tensor):
+        return ("mxfp8", tensor)
+
+
+def _fake_rmsnorm_fwd(calls: list[tuple]):
+    def rmsnorm_fwd(*args):
+        calls.append(args)
+        return "y", "mu", "rsigma"
+
+    return rmsnorm_fwd
+
+
+def _install_fake_te_norm(monkeypatch, calls: list[tuple]) -> types.ModuleType:
+    common = types.ModuleType("transformer_engine.pytorch.module._common")
+    funcs = {
+        ("RMSNorm", True): _fake_rmsnorm_fwd(calls),
+        ("RMSNorm", False): "rmsnorm_bwd",
+        ("LayerNorm", True): "layernorm_fwd",
+    }
+    common._get_normalization_func = lambda name, fwd: funcs[(name, fwd)]  # type: ignore[attr-defined]
+    mxfp8_tensor = types.ModuleType("transformer_engine.pytorch.tensor.mxfp8_tensor")
+    mxfp8_tensor.MXFP8Quantizer = _FakeMXFP8Quantizer  # type: ignore[attr-defined]
+    _install_fake_module(monkeypatch, common.__name__, common)
+    _install_fake_module(monkeypatch, mxfp8_tensor.__name__, mxfp8_tensor)
+    return common
+
+
+def test_mxfp8_rmsnorm_is_quantized_from_the_bf16_output(monkeypatch):
+    calls: list[tuple] = []
+    common = _install_fake_te_norm(monkeypatch, calls)
+
+    zgm._use_unfused_mxfp8_rmsnorm()
+    zgm._use_unfused_mxfp8_rmsnorm()  # a second call must not wrap twice
+    rmsnorm_fwd = common._get_normalization_func("RMSNorm", True)
+    quantizer = _FakeMXFP8Quantizer()
+
+    out = rmsnorm_fwd("x", "w", 1e-5, None, quantizer, "bf16", 0, False)
+
+    assert out == (("mxfp8", "y"), "mu", "rsigma")
+    assert calls == [("x", "w", 1e-5, None, None, "bf16", 0, False)]
+    assert common._get_normalization_func("RMSNorm", False) == "rmsnorm_bwd"
+    assert common._get_normalization_func("LayerNorm", True) == "layernorm_fwd"
+
+
+@pytest.mark.parametrize(
+    ("ln_out", "quantizer"), [(None, None), (None, object()), ("buffer", "mxfp8")]
+)
+def test_other_rmsnorm_calls_pass_through(monkeypatch, ln_out, quantizer):
+    calls: list[tuple] = []
+    common = _install_fake_te_norm(monkeypatch, calls)
+    if quantizer == "mxfp8":
+        quantizer = _FakeMXFP8Quantizer()
+
+    zgm._use_unfused_mxfp8_rmsnorm()
+    args = ("x", "w", 1e-5, ln_out, quantizer, "bf16", 0, False)
+    out = common._get_normalization_func("RMSNorm", True)(*args)
+
+    assert out == ("y", "mu", "rsigma")
+    assert calls == [args]
 
 
 def _fake_tuning(monkeypatch: pytest.MonkeyPatch) -> list[tuple]:
