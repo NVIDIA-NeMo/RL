@@ -434,8 +434,9 @@ nv-grouped-gemm = { git = "https://github.com/fanshiqing/grouped_gemm", tag = "v
 flash_mla = { git = "https://github.com/deepseek-ai/FlashMLA", rev = "b7643bd54521f563b839b98289b5cd048c062ba2" }
 # Shared export, checkpoint and pipeline-calibration support for pinned Bridge/Core.
 # Includes grouped checkpoint sharding fixes; the ModelOpt worker hides all
-# AnyQuantizer containers when toggling DDP hooks.
-nvidia-modelopt = { git = "https://github.com/NVIDIA/Model-Optimizer", rev = "3c815f8db9717cb7f4cf44821e8e395edbb24c2b" }
+# AnyQuantizer containers when toggling DDP hooks. Also finds GroupedLinear expert
+# weights on Transformer Engine 2.21+, which passes no bias inputs when bias=False.
+nvidia-modelopt = { git = "https://github.com/NVIDIA/Model-Optimizer", rev = "4bfb2a595cfea5d62f132b56b540912505098e5f" }
 nvidia-resiliency-ext = { git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git", tag = "v0.7.0" }
 flashinfer-cubin = { index = "flashinfer" }
 flashinfer-jit-cache = { index = "flashinfer-cu130" }
