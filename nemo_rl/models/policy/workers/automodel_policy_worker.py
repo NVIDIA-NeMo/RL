@@ -87,7 +87,10 @@ from nemo_rl.models.automodel.train import (
     forward_with_post_processing_fn,
     prepare_model_forward,
 )
-from nemo_rl.models.automodel.utils import release_moe_dispatcher_state
+from nemo_rl.models.automodel.utils import (
+    reference_model_state_items,
+    release_moe_dispatcher_state,
+)
 from nemo_rl.models.megatron.router_replay import router_replay_enabled
 from nemo_rl.models.policy import AutomodelConfig, PolicyConfig
 from nemo_rl.models.policy.interfaces import (
@@ -686,7 +689,9 @@ class AutomodelPolicyWorkerImpl(
         # reference stays anchored to the same policy across resumes.
         self.reference_model_state_dict = None
         if init_reference_model:
-            self.reference_model_state_dict = setup_reference_model_state(self.model)
+            self.reference_model_state_dict = setup_reference_model_state(
+                self.model, lora_enabled=self.lora_enabled
+            )
 
         self._weight_exporter = (
             PipelineWeightExporter(
@@ -1772,11 +1777,14 @@ class AutomodelPolicyWorkerImpl(
         with torch.no_grad():
             # Save train model state_dict
             curr_state_dict = get_cpu_state_dict(
-                self.model.state_dict().items(), pin_memory=True
+                reference_model_state_items(self.model, lora_enabled=self.lora_enabled),
+                pin_memory=True,
             )
 
             # Swap reference model state_dict to self.model
-            for k, v in self.model.state_dict().items():
+            for k, v in reference_model_state_items(
+                self.model, lora_enabled=self.lora_enabled
+            ):
                 val = to_local_if_dtensor(v)
                 val.copy_(self.reference_model_state_dict[k])
 
@@ -1803,7 +1811,9 @@ class AutomodelPolicyWorkerImpl(
             self.sampling_params = saved_sampling_params
 
             # Restore train model state_dict
-            for k, v in self.model.state_dict().items():
+            for k, v in reference_model_state_items(
+                self.model, lora_enabled=self.lora_enabled
+            ):
                 val = to_local_if_dtensor(v)
                 val.copy_(curr_state_dict[k])
 

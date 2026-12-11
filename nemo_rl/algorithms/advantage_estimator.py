@@ -18,11 +18,13 @@ This module provides different advantage estimation strategies:
 - GRPOAdvantageEstimator: Standard GRPO advantage with leave-one-out baseline
 - GDPOAdvantageEstimator: Multi-reward GDPO (per-component baselines, optional per-reward weights, then normalize)
 - ReinforcePlusPlusAdvantageEstimator: Reinforce++ with optional baseline subtraction (minus_baseline) and KL penalty in reward
+- FlashREINFORCEAdvantageEstimator: One-Batch REINFORCE sample-level batch-mean centering (no per-prompt grouping or std scaling)
 - RawRewardAdvantageEstimator: Raw reward as advantage with optional batch normalization (no baseline, no value model)
 - GeneralizedAdvantageEstimator: Generalized Advantage Estimation (GAE) with temporal bootstrapping
 - OPDAdvantageEstimator: Multi-Teacher On-Policy Distillation (MOPD) token-level distillation advantages
 
-Every group-relative estimator (GRPO, GDPO, Reinforce++) accepts a binary
+Every group-relative or batch-relative estimator (GRPO, GDPO, Reinforce++,
+FlashREINFORCE) accepts a binary
 ``valid_mask`` and must honor it. GRPO training selects this mask with
 ``grpo.masked_reward_policy`` independently of the sample loss mask: ``include``
 lets every row with a nonzero dataset weight vote in the group statistics and
@@ -40,6 +42,7 @@ masking, independently of those votes.
 Reference papers:
 - ProRLv2: https://developer.nvidia.com/blog/scaling-llm-reinforcement-learning-with-prolonged-training-using-prorl-v2/
 - Reinforce++: https://arxiv.org/abs/2501.03262
+- FlashREINFORCE: https://arxiv.org/abs/2611.18627
 - GAE: https://arxiv.org/abs/1506.02438 (High-Dimensional Continuous Control Using Generalized Advantage Estimation)
 - MOPD: https://arxiv.org/abs/2601.02780
 """
@@ -61,9 +64,11 @@ from nemo_rl.utils.tensor_ops import masked_mean, masked_var
 
 
 class AdvEstimatorConfig(BaseModel, extra="allow"):
-    """Configuration for advantage estimator (GRPO, GDPO, OPD, or Reinforce++)."""
+    """Configuration for advantage estimator (GRPO, GDPO, OPD, Reinforce++, or FlashREINFORCE)."""
 
-    name: Literal["grpo", "gdpo", "opd", "reinforce_plus_plus"] = "grpo"
+    name: Literal["grpo", "gdpo", "opd", "reinforce_plus_plus", "flash_reinforce"] = (
+        "grpo"
+    )
     # GRPO specific
     normalize_rewards: bool = True
     # Full valid-group sample SD; only valid with use_leave_one_out_baseline=true.
@@ -434,6 +439,99 @@ class ReinforcePlusPlusAdvantageEstimator(AdvantageEstimator):
         adv = (adv - adv_mean) * adv_rstd
 
         return adv
+
+
+class FlashREINFORCEAdvantageEstimator(AdvantageEstimator):
+    """One-Batch REINFORCE advantage estimator from FlashREINFORCE.
+
+    Centers scalar trajectory rewards against the step-level batch mean over
+    participating rows, without per-prompt sibling grouping or standard-deviation
+    scaling:
+
+        A_i = R_i - (1 / |V|) * sum_{j in V} R_j   for i in V,
+        A_i = 0                                     for i not in V.
+
+    Designed for critic-free, single-rollout (``num_generations_per_prompt=1``)
+    or multi-rollout one-pass asynchronous RL. Pair with
+    ``loss_fn.normalization=sequence_mean``, ``loss_fn.force_on_policy_ratio=true``
+    (or ``disable_ppo_ratio=true``), ``loss_fn.truncated_importance_sampling_type=seq-mask-tis``,
+    and ``loss_fn.is_correction_gating=binary_kl`` (or ``tv``).
+
+    Reference: https://arxiv.org/abs/2611.18627
+    """
+
+    def __init__(
+        self,
+        estimator_config: AdvEstimatorConfig,
+        loss_config: ClippedPGLossConfig | None = None,
+    ):
+        if (
+            loss_config is not None
+            and loss_config.use_kl_in_reward
+            and loss_config.reference_policy_kl_penalty > 0
+        ):
+            raise ValueError(
+                "flash_reinforce does not support loss_fn.use_kl_in_reward=true "
+                "with a nonzero loss_fn.reference_policy_kl_penalty; set "
+                "use_kl_in_reward=false or reference_policy_kl_penalty=0."
+            )
+
+    @property
+    def requires_global_batch(self) -> bool:
+        return True
+
+    def compute_advantage(  # pyrefly: ignore[bad-override]  AdvantageEstimator declares compute_advantage as a ClassVar
+        self,
+        prompt_ids,
+        rewards,
+        mask,
+        valid_mask=None,
+        **kwargs,
+    ):
+        """Compute batch-centered scalar advantages expanded to token shape.
+
+        Args:
+            prompt_ids: Unused (FlashREINFORCE centers across the full step batch,
+                not within per-prompt sibling groups).
+            rewards: Tensor of shape ``[batch_size]`` containing scalar rewards.
+            mask: Response token mask of shape ``[batch_size, seq_len]`` used to
+                determine the expanded output shape.
+            valid_mask: Optional binary participation mask of shape ``[batch_size]``
+                where nonzero entries vote in the batch mean and zero entries
+                receive zero advantage without influencing the baseline.
+                ``None`` treats every row as participating.
+            **kwargs: Additional arguments (unused).
+
+        Returns:
+            Advantages tensor of shape ``[batch_size, seq_len]``.
+        """
+        if valid_mask is None:
+            valid_bool = torch.ones_like(rewards, dtype=torch.bool)
+        else:
+            valid_bool = valid_mask.reshape(-1).to(
+                device=rewards.device, dtype=torch.bool
+            )
+            if valid_bool.shape != rewards.shape:
+                raise ValueError(
+                    f"valid_mask shape {tuple(valid_bool.shape)} must match "
+                    f"rewards shape {tuple(rewards.shape)}."
+                )
+
+        work_dtype = torch.float64 if rewards.dtype == torch.float64 else torch.float32
+        out_dtype = rewards.dtype if rewards.is_floating_point() else work_dtype
+        num_valid = valid_bool.sum()
+        if num_valid == 0:
+            return torch.zeros(mask.shape, device=rewards.device, dtype=out_dtype)
+
+        rewards_f = rewards.to(work_dtype)
+        zeros = torch.zeros_like(rewards_f)
+        batch_mean = torch.where(valid_bool, rewards_f, zeros).sum() / num_valid.to(
+            work_dtype
+        )
+        advantages = torch.where(valid_bool, rewards_f - batch_mean, zeros)
+        if out_dtype != work_dtype:
+            advantages = advantages.to(out_dtype)
+        return advantages.unsqueeze(-1).expand(mask.shape)
 
 
 class RawRewardAdvantageEstimator(AdvantageEstimator):
@@ -913,6 +1011,8 @@ def create_advantage_estimator(
         return GDPOAdvantageEstimator(config, loss_config)
     if config.name == "reinforce_plus_plus":
         return ReinforcePlusPlusAdvantageEstimator(config, loss_config)
+    if config.name == "flash_reinforce":
+        return FlashREINFORCEAdvantageEstimator(config, loss_config)
     if config.name == "opd":
         return OPDAdvantageEstimator(config, loss_config)
     raise ValueError(f"Invalid adv_estimator name: {config.name}")

@@ -1883,6 +1883,403 @@ def test_clipped_pg_loss_tis_min_bound_defaults_to_zero(
     assert metrics["is_oob_ratio"] == pytest.approx(expected_oob_ratio)
 
 
+@pytest.mark.parametrize("ratio_min", [None, 0.0])
+@pytest.mark.parametrize(
+    "gating,expected_loss,expected_oob",
+    [
+        # Row 1 has Bernoulli KL 0.0201/3 <= 0.01 but TV 0.1/3 > 0.01.
+        ("binary_kl", -6.25 / 9, 1 / 3),
+        ("tv", -3.0 / 9, 2 / 3),
+    ],
+)
+def test_seq_mask_tis_divergence_gate(gating, expected_loss, expected_oob, ratio_min):
+    data, batch_size, seq_len, _ = _setup_clipped_pg_test_data(
+        batch_size=3, device="cpu"
+    )
+    loss_fn = ClippedPGLossFn(
+        ClippedPGLossConfig(
+            reference_policy_kl_penalty=0.0,
+            use_importance_sampling_correction=True,
+            truncated_importance_sampling_type="seq-mask-tis",
+            is_correction_gating=gating,
+            truncated_importance_sampling_ratio_min=ratio_min,
+            truncated_importance_sampling_ratio=0.01,
+            force_on_policy_ratio=True,
+        )
+    )
+    log = lambda p: torch.log(torch.tensor(p)).item()  # noqa: E731
+    data["advantages"][:, 1:] = 1.0
+    data["generation_logprobs"][:, 1:] = torch.tensor(
+        [
+            [log(0.5), log(0.5), log(0.5)],
+            [log(0.4), log(0.5), log(0.5)],
+            [log(0.1), log(0.5), log(0.5)],
+        ]
+    )
+
+    loss, metrics = loss_fn(
+        next_token_logprobs=torch.full((batch_size, seq_len - 1), log(0.5)),
+        data=data,
+        global_valid_seqs=torch.tensor(float(batch_size)),
+        global_valid_toks=torch.tensor(float(batch_size * (seq_len - 1))),
+    )
+
+    # Kept rows keep raw token IS: row 0 is [1, 1, 1], row 1 is [1.25, 1, 1].
+    torch.testing.assert_close(loss, torch.tensor(expected_loss))
+    assert metrics["is_oob_ratio"] == pytest.approx(expected_oob)
+
+
+def test_seq_mask_tis_divergence_gate_validation():
+    with pytest.raises(ValueError, match="ratio_min <= 0"):
+        ClippedPGLossFn(
+            ClippedPGLossConfig(
+                use_importance_sampling_correction=True,
+                truncated_importance_sampling_type="seq-mask-tis",
+                is_correction_gating="binary_kl",
+                truncated_importance_sampling_ratio_min=0.001,
+                truncated_importance_sampling_ratio=0.01,
+            )
+        )
+    with pytest.raises(ValueError, match="requires truncated_importance_sampling"):
+        ClippedPGLossFn(
+            ClippedPGLossConfig(
+                use_importance_sampling_correction=True,
+                truncated_importance_sampling_type="icepop",
+                is_correction_gating="tv",
+                truncated_importance_sampling_ratio_min=0.5,
+                truncated_importance_sampling_ratio=5.0,
+            )
+        )
+    with pytest.raises(
+        ValueError,
+        match="actor_importance_sampling_ratio_min cannot exceed",
+    ):
+        ClippedPGLossFn(
+            ClippedPGLossConfig(
+                use_importance_sampling_correction=True,
+                actor_importance_sampling_ratio_min=2.0,
+                actor_importance_sampling_ratio_max=1.0,
+            )
+        )
+
+
+def test_seq_mask_tis_binary_kl_retains_near_identical_policy():
+    """Float32 cancellation in Bernoulli KL must not drop near-identical policies."""
+    data, batch_size, seq_len, _ = _setup_clipped_pg_test_data(
+        batch_size=1, device="cpu"
+    )
+    loss_fn = ClippedPGLossFn(
+        ClippedPGLossConfig(
+            reference_policy_kl_penalty=0.0,
+            use_importance_sampling_correction=True,
+            truncated_importance_sampling_type="seq-mask-tis",
+            is_correction_gating="binary_kl",
+            truncated_importance_sampling_ratio_min=None,
+            truncated_importance_sampling_ratio=0.01,
+            force_on_policy_ratio=True,
+        )
+    )
+    p = torch.linspace(0.01, 0.99, 99)[3]  # ~0.04
+    q = p + 1e-6
+    data["advantages"][:, 1:] = 1.0
+    data["generation_logprobs"][:, 1:] = torch.log(p).item()
+
+    loss, metrics = loss_fn(
+        next_token_logprobs=torch.full((batch_size, seq_len - 1), torch.log(q).item()),
+        data=data,
+        global_valid_seqs=torch.tensor(float(batch_size)),
+        global_valid_toks=torch.tensor(float(batch_size * (seq_len - 1))),
+    )
+
+    assert metrics["is_oob_ratio"] == pytest.approx(0.0)
+    torch.testing.assert_close(loss, -(q / p))
+
+
+@pytest.mark.parametrize("gating", ["binary_kl", "tv"])
+@pytest.mark.parametrize(
+    ("gen_bad", "prev_bad", "seq_len", "use_force_on_policy"),
+    [
+        (float("nan"), -0.5, 4, True),
+        (
+            float("inf"),
+            -1e-4,
+            101,
+            True,
+        ),  # +inf must not be hidden by probability clamping
+        (float("-inf"), -0.5, 4, True),
+        (float("-inf"), float("-inf"), 4, False),
+    ],
+)
+def test_seq_mask_tis_divergence_gate_rejects_nonfinite_tokens(
+    gating, gen_bad, prev_bad, seq_len, use_force_on_policy
+):
+    """Any non-finite valid-token logprob must drop the sequence regardless of length."""
+    data, batch_size, _, _ = _setup_clipped_pg_test_data(
+        batch_size=1, seq_len=seq_len, device="cpu"
+    )
+    loss_fn = ClippedPGLossFn(
+        ClippedPGLossConfig(
+            reference_policy_kl_penalty=0.0,
+            use_importance_sampling_correction=True,
+            truncated_importance_sampling_type="seq-mask-tis",
+            is_correction_gating=gating,
+            truncated_importance_sampling_ratio=0.05,
+            force_on_policy_ratio=use_force_on_policy,
+            disable_ppo_ratio=not use_force_on_policy,
+        )
+    )
+    log_half = torch.log(torch.tensor(0.5)).item()
+    data["advantages"][:, 1:] = 1.0
+    data["generation_logprobs"][:, 1:] = log_half
+    data["generation_logprobs"][0, 1] = gen_bad
+    data["prev_logprobs"][:, 1:] = log_half
+    data["prev_logprobs"][0, 1] = prev_bad
+    curr_logprobs = torch.full((batch_size, seq_len - 1), log_half)
+    if use_force_on_policy:
+        curr_logprobs[0, 0] = prev_bad
+
+    loss, metrics = loss_fn(
+        next_token_logprobs=curr_logprobs,
+        data=data,
+        global_valid_seqs=torch.tensor(float(batch_size)),
+        global_valid_toks=torch.tensor(float(batch_size * (seq_len - 1))),
+    )
+
+    assert metrics["is_oob_ratio"] == pytest.approx(1.0)
+    torch.testing.assert_close(loss, torch.tensor(0.0))
+
+
+def test_actor_importance_sampling_ratio_bounds():
+    data, batch_size, seq_len, _ = _setup_clipped_pg_test_data(
+        batch_size=2, device="cpu"
+    )
+    loss_fn = ClippedPGLossFn(
+        ClippedPGLossConfig(
+            reference_policy_kl_penalty=0.0,
+            use_importance_sampling_correction=True,
+            actor_importance_sampling_ratio_min=0.5,
+            actor_importance_sampling_ratio_max=2.0,
+            force_on_policy_ratio=True,
+        )
+    )
+    log4 = torch.log(torch.tensor(4.0)).item()
+    data["advantages"][:, 1:] = 1.0
+    data["generation_logprobs"][:, 1:] = torch.tensor(
+        [[-log4, log4, 0.0], [float("nan"), float("inf"), float("-inf")]]
+    )
+
+    loss, _ = loss_fn(
+        next_token_logprobs=torch.zeros((batch_size, seq_len - 1)),
+        data=data,
+        global_valid_seqs=torch.tensor(float(batch_size)),
+        global_valid_toks=torch.tensor(float(batch_size * (seq_len - 1))),
+    )
+
+    # Row 0 finite weights [4, 0.25, 1] clamp to [2, 0.5, 1] (sum=3.5).
+    # Row 1 weights [nan, 0, +inf]: finite 0 clamps to min=0.5, non-finite map to 0.0 (sum=0.5).
+    torch.testing.assert_close(loss, torch.tensor(-(3.5 + 0.5) / 6))
+
+
+@pytest.mark.parametrize(
+    ("use_is", "ratio_min", "ratio_max", "reject"),
+    [
+        (True, 0.5, None, True),
+        (True, 0.0, 2.0, True),
+        (True, 0.0, None, False),
+        (False, 0.5, 2.0, False),
+    ],
+)
+def test_score_centering_only_rejects_active_actor_is_bounds(
+    use_is, ratio_min, ratio_max, reject
+):
+    cfg = ClippedPGLossConfig(
+        score_centering=True,
+        use_importance_sampling_correction=use_is,
+        actor_importance_sampling_ratio_min=ratio_min,
+        actor_importance_sampling_ratio_max=ratio_max,
+    )
+    if reject:
+        with pytest.raises(
+            ValueError, match="score_centering.*actor importance-sampling"
+        ):
+            ClippedPGLossFn(cfg)
+    else:
+        assert ClippedPGLossFn(cfg).score_centering
+
+
+def test_binary_kl_gating_preserves_extreme_logprob_tail_without_flooring():
+    """Extreme trainer logprob (-100) must not be floored away by a probability clamp."""
+    num_tokens = 1000
+    data, _, _, _ = _setup_clipped_pg_test_data(
+        batch_size=1, seq_len=num_tokens + 1, device="cpu"
+    )
+    token_mask = torch.ones((1, num_tokens + 1))
+    token_mask[:, 0] = 0.0
+    data["token_mask"] = token_mask
+    data["advantages"] = torch.ones((1, num_tokens + 1))
+
+    log_half = torch.log(torch.tensor(0.5)).item()
+    # 1 token has rollout prob 0.5 vs trainer logprob -100; 999 tokens match at 0.5.
+    # Exact mean binary KL = 0.5 * (log(0.5) + 100 + log(0.5)) / 1000 ~= 0.0493 > 0.01.
+    prev_lp = torch.full((1, num_tokens), log_half)
+    prev_lp[0, 0] = -100.0
+    curr_lp = prev_lp.clone().requires_grad_(True)
+    gen_lp = torch.full((1, num_tokens), log_half)
+    data["prev_logprobs"][:, 1:] = prev_lp
+    data["generation_logprobs"][:, 1:] = gen_lp
+
+    loss_fn = ClippedPGLossFn(
+        ClippedPGLossConfig(
+            normalization="sequence_mean",
+            reference_policy_kl_penalty=0.0,
+            force_on_policy_ratio=True,
+            use_importance_sampling_correction=True,
+            truncated_importance_sampling_type="seq-mask-tis",
+            is_correction_gating="binary_kl",
+            truncated_importance_sampling_ratio=0.01,
+        )
+    )
+    loss, metrics = loss_fn(
+        next_token_logprobs=curr_lp,
+        data=data,
+        global_valid_seqs=torch.tensor(1.0),
+        global_valid_toks=torch.tensor(float(num_tokens)),
+    )
+    loss.backward()
+
+    assert metrics["is_oob_ratio"] == pytest.approx(1.0)
+    torch.testing.assert_close(curr_lp.grad, torch.zeros_like(curr_lp))
+
+
+def test_binary_kl_gating_zero_complement_boundaries():
+    """Exact prob=1 tokens (logprob=0) yield KL=0 when matched and +inf when mismatched."""
+    data, _, _, _ = _setup_clipped_pg_test_data(batch_size=2, seq_len=3, device="cpu")
+    token_mask = torch.tensor([[0.0, 1.0, 1.0], [0.0, 1.0, 1.0]])
+    data["token_mask"] = token_mask
+    data["advantages"] = torch.ones((2, 3))
+
+    # Row 0: both rollout and trainer have prob=1 (logprob=0) -> KL=0 (kept).
+    # Row 1: rollout prob=exp(-0.5) < 1 while trainer prob=1 -> KL=+inf (rejected).
+    prev_lp = torch.tensor([[0.0, 0.0], [0.0, 0.0]])
+    curr_lp = prev_lp.clone().requires_grad_(True)
+    data["prev_logprobs"][:, 1:] = prev_lp
+    data["generation_logprobs"][:, 1:] = torch.tensor([[0.0, 0.0], [-0.5, 0.0]])
+
+    loss_fn = ClippedPGLossFn(
+        ClippedPGLossConfig(
+            normalization="sequence_mean",
+            reference_policy_kl_penalty=0.0,
+            force_on_policy_ratio=True,
+            use_importance_sampling_correction=True,
+            truncated_importance_sampling_type="seq-mask-tis",
+            is_correction_gating="binary_kl",
+            truncated_importance_sampling_ratio=0.01,
+        )
+    )
+    loss, metrics = loss_fn(
+        next_token_logprobs=curr_lp,
+        data=data,
+        global_valid_seqs=torch.tensor(2.0),
+        global_valid_toks=torch.tensor(4.0),
+    )
+    loss.backward()
+
+    assert metrics["is_oob_ratio"] == pytest.approx(0.5)
+    assert torch.isfinite(loss)
+    torch.testing.assert_close(curr_lp.grad[1], torch.zeros_like(curr_lp.grad[1]))
+    assert torch.all(curr_lp.grad[0] != 0)
+
+
+@pytest.mark.parametrize("use_force_on_policy", [True, False])
+@pytest.mark.parametrize(
+    ("actor_is_min", "actor_is_max", "expected_token0_grad"),
+    [
+        # Paper Equations 9-11: retain detached token IS ratio (0.5 / 0.4 = 1.25 -> 5/48).
+        pytest.param(0.0, None, 5.0 / 48.0, id="paper-token-is"),
+        # Gating-only ablation: clamp actor IS weights to 1.0 (-> 1/12).
+        pytest.param(1.0, 1.0, 1.0 / 12.0, id="gating-only-ablation"),
+    ],
+)
+def test_flash_reinforce_end_to_end_objective_and_gradients(
+    use_force_on_policy, actor_is_min, actor_is_max, expected_token0_grad
+):
+    """FlashREINFORCE advantage + sequence_mean + binary_kl gate matches paper gradients."""
+    from nemo_rl.algorithms.advantage_estimator import (
+        AdvEstimatorConfig,
+        create_advantage_estimator,
+    )
+
+    batch_size, seq_len = 3, 5
+    data, _, _, _ = _setup_clipped_pg_test_data(
+        batch_size=batch_size, seq_len=seq_len, device="cpu"
+    )
+    # Variable valid response lengths: 2, 4, 3 tokens (row 0, row 1, row 2).
+    token_mask = torch.tensor(
+        [
+            [0.0, 1.0, 1.0, 0.0, 0.0],
+            [0.0, 1.0, 1.0, 1.0, 1.0],
+            [0.0, 1.0, 1.0, 1.0, 0.0],
+        ]
+    )
+    data["token_mask"] = token_mask
+
+    loss_cfg = ClippedPGLossConfig(
+        normalization="sequence_mean",
+        reference_policy_kl_penalty=0.0,
+        force_on_policy_ratio=use_force_on_policy,
+        disable_ppo_ratio=not use_force_on_policy,
+        use_importance_sampling_correction=True,
+        truncated_importance_sampling_type="seq-mask-tis",
+        is_correction_gating="binary_kl",
+        truncated_importance_sampling_ratio=0.01,
+        actor_importance_sampling_ratio_min=actor_is_min,
+        actor_importance_sampling_ratio_max=actor_is_max,
+    )
+    estimator = create_advantage_estimator(
+        AdvEstimatorConfig(name="flash_reinforce"), loss_cfg
+    )
+    rewards = torch.tensor([1.0, 0.0, 2.0])  # mean = 1.0 -> adv = [0.0, -1.0, 1.0]
+    advantages = estimator.compute_advantage(
+        prompt_ids=torch.arange(batch_size).unsqueeze(-1),
+        rewards=rewards,
+        mask=token_mask,
+    )
+    data["advantages"] = advantages
+
+    log = lambda p: torch.log(torch.tensor(p)).item()  # noqa: E731
+    # Row 0: exact match (kept, adv=0)
+    # Row 1: small shift on 1/4 tokens -> binary KL ~0.005 <= 0.01 (kept, adv=-1, len=4, token-0 IS ratio=1.25)
+    # Row 2: large shift on 1/3 tokens -> binary KL ~0.128 > 0.01 (rejected, adv=+1)
+    curr_lp = torch.full((batch_size, seq_len - 1), log(0.5), requires_grad=True)
+    gen_lp = torch.tensor(
+        [
+            [log(0.5), log(0.5), log(0.5), log(0.5)],
+            [log(0.4), log(0.5), log(0.5), log(0.5)],
+            [log(0.1), log(0.5), log(0.5), log(0.5)],
+        ]
+    )
+    data["prev_logprobs"][:, 1:] = curr_lp.detach()
+    data["generation_logprobs"][:, 1:] = gen_lp
+
+    loss_fn = ClippedPGLossFn(loss_cfg)
+    loss, metrics = loss_fn(
+        next_token_logprobs=curr_lp,
+        data=data,
+        global_valid_seqs=torch.tensor(float(batch_size)),
+        global_valid_toks=token_mask[:, 1:].sum(),
+    )
+    loss.backward()
+
+    # Row 2 rejected, rows 0 and 1 kept -> is_oob_ratio = 1/3.
+    assert metrics["is_oob_ratio"] == pytest.approx(1.0 / 3.0)
+    # Exact paper gradient: dL/dlog_pi[i, t] = -(1 / B) * I[D_i <= delta] * w[i, t] * A_i / |o_i|.
+    # Row 0: A_0 = 0 -> 0; Row 1: token 0 uses w[1,0] (1.25 or 1.0), tokens 1..3 use 1.0; Row 2: gated out -> 0.
+    expected_grad = torch.zeros_like(curr_lp)
+    expected_grad[1, 0] = expected_token0_grad
+    expected_grad[1, 1:4] = 1.0 / 12.0
+    torch.testing.assert_close(curr_lp.grad, expected_grad)
+
+
 def test_clipped_pg_loss_seq_mask_tis():
     """Tests ClippedPGLossFn with seq-mask-tis, including nan_to_num on -inf.
 
