@@ -24,9 +24,10 @@ annotation. This adapter then:
 1. on a prefill engine, runs Megatron-LM's prefill leg unchanged: it generates
    nothing, and the call's tokens come from the decode engine the frontend
    sends it to next, with the same annotations and ``extra_args``;
-2. on a decode engine, builds the engine's sampling from the rendered request,
-   as Megatron-LM's chat endpoint does (:func:`gym_sampling_request`);
-3. runs Megatron-LM's decode leg, keeps the engine's final
+2. on a decode or aggregated engine, builds the engine's sampling from the
+   rendered request, as Megatron-LM's chat endpoint does
+   (:func:`gym_sampling_request`);
+3. runs Megatron-LM's decode leg (an aggregated engine's whole request), keeps the engine's final
    record (``_stream_chunks``), stages a captured call in this process (the
    engine's rank zero, which holds its token-capture stager), and answers
    with one chunk whose ``engine_data`` carries the output the frontend builds

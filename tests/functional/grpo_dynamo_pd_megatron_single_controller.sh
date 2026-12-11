@@ -13,8 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Three-GPU SingleController run: one Megatron trainer GPU, one Megatron
-# prefill engine, and one Megatron decode engine behind a Dynamo frontend.
+# Three-GPU SingleController run: one Megatron trainer GPU and two Megatron
+# engines behind a Dynamo frontend, one prefill and one decode. With
+# policy.generation.disaggregation.enabled=false the two engines are aggregated.
 
 set -euo pipefail
 
@@ -37,7 +38,7 @@ MCORE_VENV_ROOT="${NEMO_RL_VENV_DIR:-${PROJECT_ROOT}/venvs}"
 MCORE_PYTHON="${MCORE_VENV_ROOT}/nemo_rl.models.policy.workers.megatron_policy_worker.MegatronDynamoPolicyWorker/bin/python"
 (cd "${PROJECT_ROOT}" && uv run --no-sync nemo_rl/utils/prefetch_venvs.py megatron_policy_worker.MegatronDynamoPolicyWorker)
 "${MCORE_PYTHON}" -c \
-  'import importlib.metadata as m; assert m.version("ai-dynamo") == "1.5.1"'
+  'import importlib.metadata as m; assert m.version("ai-dynamo") == "1.8.0.dev20261117"'
 uv run --no-sync python -c \
   'from nemo_rl.models.generation.dynamo.managed_runtime import _service_executable as e; e("etcd"); e("nats-server")'
 # Rank zero of each engine imports Megatron-LM's Dynamo integration.
@@ -73,7 +74,7 @@ uv run --no-sync coverage run -a \
   "$@" \
   2>&1 | tee "${RUN_LOG}"
 
-# Every weight sync after the first suspends both engines (prefill first) and
+# Every weight sync after the first suspends both engines in one wave and
 # resumes them in one wave. The first sync only builds the engines: they
 # start unpaused, so it logs neither a pause nor a resume.
 sync_count=$(grep -Fc "_sync_weights: sync done" "${RUN_LOG}" || true)
@@ -85,9 +86,9 @@ if [[ "${sync_count}" -lt 2 || "${pause_count}" -lt $(( 2 * (sync_count - 1) )) 
   echo "Expected every weight sync after the first to pause and resume both engines; syncs=${sync_count}, pauses=${pause_count}, resumes=${resume_count}" >&2
   exit 1
 fi
-# The frontend saw both roles register before the first rollout.
-if ! grep -Fq "[Dynamo] frontend ready" "${RUN_LOG}"; then
-  echo "Expected the Dynamo frontend to report both engine roles ready" >&2
+# The frontend saw every engine register before the first rollout.
+if ! grep -Eq "\[Dynamo\] frontend .* routes to 2 engine\(s\)" "${RUN_LOG}"; then
+  echo "Expected the Dynamo frontend to report every engine ready" >&2
   exit 1
 fi
 

@@ -30,8 +30,10 @@ from nemo_rl.distributed.virtual_cluster import (
     _get_free_port_local,
     _get_node_ip_local,
 )
-from nemo_rl.models.generation.disagg_layout import ROLES, Role
-from nemo_rl.models.generation.megatron.dynamo_config import DYNAMO_COMPONENT_BY_ROLE
+from nemo_rl.models.generation.megatron.dynamo_config import (
+    DYNAMO_COMPONENT_BY_ROLE,
+    EngineRole,
+)
 from nemo_rl.models.generation.megatron.megatron_worker import MegatronGenerationMixin
 
 if TYPE_CHECKING:
@@ -52,24 +54,27 @@ if TYPE_CHECKING:
     from nemo_rl.models.policy import PolicyConfig
 
 
-def _role_from_generation_config(generation: Mapping[str, Any] | None) -> Role | None:
+def _role_from_generation_config(
+    generation: Mapping[str, Any] | None,
+) -> EngineRole | None:
     """The engine role ``MegatronDynamoGeneration`` wrote into ``generation``, if any.
 
     ``generation`` may be absent or null: training-only workers (SFT, DPO)
     carry no generation config and have no role.
 
     Raises:
-        ValueError: For a role that is neither ``prefill`` nor ``decode``.
+        ValueError: For a role other than ``aggregated``, ``prefill`` or ``decode``.
     """
     if not generation:
         return None
     role = generation.get("_disaggregation_role")
     if role is None:
         return None
-    if role not in ROLES:
+    if role not in DYNAMO_COMPONENT_BY_ROLE:
         raise ValueError(
-            "policy.generation._disaggregation_role must be 'prefill' or 'decode' when "
-            f"set, got {role!r}; MegatronDynamoGeneration sets it per engine"
+            "policy.generation._disaggregation_role must be 'aggregated', 'prefill' "
+            f"or 'decode' when set, got {role!r}; MegatronDynamoGeneration sets it "
+            "per engine"
         )
     return role
 
@@ -109,15 +114,16 @@ def require_megatron_dynamo_integration() -> None:
 
 
 class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
-    """Prefill/decode engine hooks for a Megatron worker served through Dynamo.
+    """Engine hooks for a Megatron worker served through Dynamo.
 
     Composed into ``MegatronPolicyWorkerImpl`` ahead of
     ``MegatronGenerationMixin``, so every Megatron worker carries it. A worker
     whose config has no ``generation._disaggregation_role`` (training, plain
     inference) gets the plain behaviour: every override here falls back to
     ``super()`` when the role is unset. ``MegatronDynamoGeneration`` sets the
-    role per engine; it picks the state-handoff engine variant and its KV
-    transfer agents.
+    role per engine. An aggregated engine is the plain engine served through
+    Dynamo; a prefill or decode role also picks the state-handoff engine variant
+    and its KV transfer agents.
 
     Any further override of a ``MegatronGenerationMixin`` method must fall back
     the same way; ``test_megatron_dynamo_worker_mixin`` lists the guarded ones.
@@ -125,7 +131,8 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
     Token capture behind Dynamo installs none of the engine-side Megatron-LM
     hooks the base class does (``engine.prompt_preparer`` and
     ``engine.payload_stager``): the frontend reads the capture prefix and
-    splices it, and the decode engine's adapter stages each finished call
+    splices it, and the adapter of the engine that finishes the call (decode or
+    aggregated) stages each finished call
     through ``stage_dynamo_gym_call``. So no engine prepares or stages a
     request itself, and a call never carries ``offload_params``.
     """
@@ -139,8 +146,8 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
     _token_capture_enabled: bool
 
     @property
-    def _disaggregation_role(self) -> Role | None:
-        """``"prefill"`` or ``"decode"`` for an engine behind Dynamo; ``None`` otherwise."""
+    def _disaggregation_role(self) -> EngineRole | None:
+        """The role of an engine behind Dynamo; ``None`` otherwise."""
         return _role_from_generation_config(self.cfg.get("generation"))
 
     def _check_generation_requirements(self, config: "PolicyConfig") -> None:
@@ -162,13 +169,13 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
         # What start_dynamo_endpoint returned; kept so a repeat call reads the
         # same ports and handoff owner.
         self._dynamo_endpoint_metadata: Optional[dict[str, Any]] = None
-        # Decode rank zero only: the stager setup_token_capture builds for
+        # Decode or aggregated rank zero only: the stager setup_token_capture builds for
         # stage_dynamo_gym_call. Never attached to the engine.
         self._dynamo_gym_stager: Optional["TQMegatronTokenStager"] = None
 
     def _inference_config_overrides(self) -> dict[str, Any]:
         role = self._disaggregation_role
-        if role is None:
+        if role is None or role == "aggregated":
             return super()._inference_config_overrides()
         # Prefill and decode engines are separate process groups, so the
         # handoff must cross them; NIXL is the only transport that does. The
@@ -182,7 +189,9 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
         context: "DynamicInferenceContext",
     ) -> "DynamicInferenceEngine":
         role = self._disaggregation_role
-        if role is None:
+        # An aggregated engine hands nothing off: the plain engine, as
+        # Megatron-LM's own Dynamo engine service builds for that role.
+        if role is None or role == "aggregated":
             return super()._build_dynamic_inference_engine(controller, context)
         # Prefill/decode behind Dynamo: the state-handoff engine pins prefill
         # blocks until decode releases them and imports them on decode.
@@ -200,7 +209,7 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
         return engine
 
     def _coordinator_kwargs(self) -> dict[str, Any]:
-        if self._disaggregation_role is None:
+        if self._disaggregation_role in (None, "aggregated"):
             return super()._coordinator_kwargs()
         # The peer role's engines connect to this coordinator from other
         # processes and nodes.
@@ -440,7 +449,7 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
         The frontend's chat engine renders each call and sends it to the
         engines through Dynamo (``dynamo/megatron/adapter.py``), so the base
         class's per-engine Megatron-LM server, which would call this engine's
-        coordinator directly and bypass the prefill/decode split, is not
+        coordinator directly and bypass the frontend's router, is not
         started. A worker without a role starts the base class's server.
         """
         if self._disaggregation_role is None:
@@ -468,9 +477,9 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
         Unlike the base class, no ``prompt_preparer`` or ``payload_stager``
         goes on the engine: behind Dynamo the frontend splices the capture
         prefix and the adapter stages the finished call, so an engine-side
-        hook would only see calls it must not touch. Only a decode engine's
-        rank zero builds the stager (and its TQ client): prefill engines
-        generate nothing and never stage. Every rank still marks capture set
+        hook would only see calls it must not touch. Only a decode or
+        aggregated engine's rank zero builds the stager (and its TQ client):
+        prefill engines generate nothing and never stage. Every rank still marks capture set
         up, so ``set_rollout_weight_version`` stamps prefill engines too.
 
         Raises:
@@ -491,7 +500,7 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
                 "Megatron token capture requires an initialized inference engine"
             )
         self._token_capture_enabled = True
-        if self._disaggregation_role != "decode" or not engine.is_mp_coordinator:
+        if self._disaggregation_role == "prefill" or not engine.is_mp_coordinator:
             return None
         if self._dynamo_gym_stager is not None:
             return None
@@ -523,7 +532,7 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
     ) -> dict[str, Any]:
         """Stage a NeMo-Gym call this engine's Dynamo adapter served; return its coords.
 
-        Runs on a decode engine's rank zero, off the inference loop, with the
+        Runs on a decode or aggregated engine's rank zero, off the inference loop, with the
         stager ``setup_token_capture`` built.
 
         Raises:
@@ -559,9 +568,13 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
         reporter = EngineEventReporter(
             self.dynamic_inference_engine, parent_event_address
         )
-        self.dynamic_inference_engine.set_progress_callback(
-            lambda: reporter.observe("progress", {})
-        )
+        # Only the handoff engine reports scheduling progress, which the
+        # adapter's decode health probe waits on; an aggregated engine answers
+        # probes by generating.
+        if self._disaggregation_role != "aggregated":
+            self.dynamic_inference_engine.set_progress_callback(
+                lambda: reporter.observe("progress", {})
+            )
         reporter.start()
         return reporter
 

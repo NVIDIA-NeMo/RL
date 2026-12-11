@@ -12,7 +12,7 @@ policy:
 The same NeMo RL vLLM workers run the same engines, with the same refit transports, pause and resume, quantization, speculative decoding and metrics.
 Each engine also registers with a managed `dynamo.frontend`, and NeMo RL's own rollouts (`generate_async`) go through that frontend, so each request lands on the engine that already holds most of its prompt's KV cache. The few settings Dynamo cannot serve fail at startup; see [Not supported](#not-supported).
 
-The Megatron backend can also serve its rollouts through the same frontend, split into prefill and decode engines; see [Run Megatron prefill/decode engines under the SingleController](#run-megatron-prefilldecode-engines-under-the-singlecontroller).
+The Megatron backend can also serve its rollouts through the same frontend, from aggregated engines or split into prefill and decode engines; see [Run Megatron engines under the SingleController](#run-megatron-engines-under-the-singlecontroller).
 
 See the [Dynamo integration design](../design-docs/dynamo-integration.md) for how the engines are hosted and why Dynamo upgrades and vLLM bumps stay independent.
 
@@ -103,7 +103,7 @@ Startup rejects these with `dynamo: true`:
 - `vllm_cfg.http_server_api_key_required`: the frontend serves the same engines on 0.0.0.0 and checks no bearer token.
 - `vllm_cfg.http_api_server_count` above 1: NeMo-Gym's calls go through the Dynamo frontend, so the extra vLLM HTTP frontends would serve none of them. `frontend_args.render_workers` sets how many processes render chat calls behind Dynamo.
 - `frontend_args.router_mode: direct`: it needs a worker ID on every request, and NeMo RL's rollouts name none.
-- `dynamo: true` on a backend other than vLLM or Megatron, and a `dynamo_cfg` block without `dynamo: true`. The Megatron backend has its own limits; see [Run Megatron prefill/decode engines under the SingleController](#run-megatron-prefilldecode-engines-under-the-singlecontroller).
+- `dynamo: true` on a backend other than vLLM or Megatron, and a `dynamo_cfg` block without `dynamo: true`. The Megatron backend has its own limits; see [Run Megatron engines under the SingleController](#run-megatron-engines-under-the-singlecontroller).
 
 Per-sample `max_new_tokens_for_sample` caps ([GRPO guide](grpo.md)) are not supported either. Processors set them per sample at run time, so a rollout that carries one raises an error instead of being sent to the frontend.
 
@@ -141,10 +141,10 @@ uv run examples/run_grpo_single_controller.py \
 
 [`examples/configs/grpo_math_1B_dynamo_single_controller.yaml`](../../examples/configs/grpo_math_1B_dynamo_single_controller.yaml) is the same run with every `dynamo_cfg` default spelled out.
 
-## Run Megatron prefill/decode engines under the SingleController
+## Run Megatron engines under the SingleController
 
 The SingleController can also put NeMo RL's own Megatron inference engines
-behind the Dynamo frontend, split into a prefill pool and a decode pool. This
+behind the Dynamo frontend, either as aggregated engines or split into a prefill pool and a decode pool. This
 is the Megatron backend with the same `dynamo: true` switch as the vLLM path
 above; the vLLM-only sections above do not apply to it. Start from
 [`examples/configs/grpo_math_1B_dynamo_pd_megatron_single_controller.yaml`](../../examples/configs/grpo_math_1B_dynamo_pd_megatron_single_controller.yaml)
@@ -161,7 +161,7 @@ policy:
     backend: megatron
     dynamo: true             # serve the engines through a managed Dynamo frontend
     refit_transport: null    # packed collective; or mcore (see below)
-    dynamo_cfg: {}           # frontend args, timeouts, per-role layouts; all defaulted
+    dynamo_cfg: {}           # frontend args and timeouts; all defaulted
     disaggregation:
       enabled: true
       num_prefill_engines: 1
@@ -174,6 +174,19 @@ policy:
       enabled: false
 ```
 
+### Aggregated engines
+
+With `disaggregation.enabled: false` every engine is aggregated: it prefills and decodes its own requests, as the vLLM engines behind Dynamo do, and the frontend's KV router picks an engine per request. Everything else below is the same (refit, NeMo-Gym through the frontend's chat engine, token capture), except for the KV handoff, which aggregated engines do not have.
+
+| Key | Aggregated engines |
+|---|---|
+| `policy.generation.disaggregation.enabled` | `false` |
+| `policy.generation.mcore_generation_config` | Sizes every engine (`tensor_model_parallel_size` x `pipeline_model_parallel_size` GPUs); engines tile the inference GPUs. |
+| `policy.generation.mcore_generation_config.prefill_engine` / `decode_engine` | Rejected: they size prefill/decode engines only. |
+| `mcore_generation_config.enable_prefix_caching` / `kv_cache_management_mode` | Still `true` / `persist`: the KV router routes by the KV events engines publish only with prefix caching on. |
+
+Aggregated engines register as the `backend` component, need no `nixl`, and build Megatron-LM's plain inference engine. For a like-for-like comparison, an aggregated run and a prefill/decode run differ only in the `disaggregation` block (and the per-role layouts).
+
 What runs:
 
 - **Engines.** `disaggregation` tiles the inference GPUs into replicas of
@@ -182,7 +195,7 @@ What runs:
   (its own worker group, data parallel one), the same object `backend:
   megatron` builds when `colocated.enabled` is false. Every engine has the
   layout of `policy.megatron_cfg` with `mcore_generation_config` applied, plus
-  its role's `dynamo_cfg.prefill_engine` / `decode_engine` overrides (below);
+  its role's `mcore_generation_config.prefill_engine` / `decode_engine` overrides (below);
   each engine's width (TP x PP) must fit on one node.
 - **Dynamo endpoint on rank zero.** Once an engine is built, its rank zero
   also hosts Megatron-LM's Dynamo adapter
@@ -203,8 +216,8 @@ What runs:
   posted to the frontend as token-ID completions; the sampled token IDs and
   log-probabilities come back as on the direct path.
 
-Prefill and decode engines may use different layouts. `dynamo_cfg.prefill_engine`
-and `dynamo_cfg.decode_engine` override `tensor_model_parallel_size` and
+Prefill and decode engines may use different layouts. `mcore_generation_config.prefill_engine`
+and `mcore_generation_config.decode_engine` override `tensor_model_parallel_size` and
 `pipeline_model_parallel_size` for one role (a `null` field keeps the shared
 layout); Megatron reshards the KV cache during the handoff, so the two sides
 need not match. They also take `max_requests`, the cap on requests one engine
@@ -216,15 +229,14 @@ engines at TP 2 is an 8-GPU replica:
 ```yaml
 policy:
   generation:
-    dynamo_cfg:
-      prefill_engine:
-        tensor_model_parallel_size: 4
     disaggregation:
       enabled: true
       num_prefill_engines: 1
       num_decode_engines: 2
     mcore_generation_config:
       tensor_model_parallel_size: 2
+      prefill_engine:
+        tensor_model_parallel_size: 4
 ```
 
 For hybrid (Mamba) models, `mcore_generation_config.prefix_caching_mamba_gb`
@@ -261,11 +273,11 @@ the fleet standing in for one dedicated engine:
   `refit_transport: null` broadcasts HF tensors from train rank zero and every
   engine rank imports them into Megatron. `refit_transport: mcore` with
   `mcore_generation_config.refit_backend: nccl` (or `gloo`) uses
-  Megatron-Core's native refit instead, as the aggregated Megatron engines
+  Megatron-Core's native refit instead, as Megatron engines without Dynamo
   do: each training rank sends its own shards straight to the engine ranks
   that hold them. One transfer covers every engine even when prefill and
   decode use different tensor-parallel sizes, because each engine reports its
-  layout at its own ranks in the group. Like the aggregated native refit, it
+  layout at its own ranks in the group. Like the native refit without Dynamo, it
   needs `async_rl.generation_fleet_health.refit_timeout_s: null`.
 - Shutdown stops decode engines first, confirms their termination to every
   prefill coordinator so pinned blocks are released, then stops prefill, then
@@ -273,8 +285,6 @@ the fleet standing in for one dedicated engine:
 
 Limits:
 
-- Prefill/decode only: aggregated Megatron engines behind Dynamo are rejected
-  (leave `dynamo` false for that).
 - NeMo-Gym calls the frontend, as on the vLLM path (see [NeMo-Gym](#nemo-gym)): with `mcore_generation_config.expose_http_server: true`, the frontend's chat engine renders each call and builds its reply with Megatron-LM's `ChatRenderer`, the render and reply half of Megatron-LM's own chat endpoint (chat template, the reasoning and tool parsers in `mcore_generation_config.parsers`), then sends the call's token ids across the prefill and decode engines. As that endpoint does, the model's earlier turns are spliced in by its EOS ids first and its BOS rule (the request's `add_BOS`, default off) is applied after the splice. No engine serves HTTP itself. The driver publishes the chat settings from the config when the frontend starts, so the render workers are built while the engines load.
 - NeMo-Gym through the frontend needs a Megatron-LM with `ChatRenderer` (NVIDIA/Megatron-LM#9579). The Megatron-LM pinned through Megatron-Bridge does not have it yet; the render workers fail to start until that pin is bumped.
 - Token capture (`token_capture.enabled`) reads each call's prefix from TQ in the frontend and stages the call on the decode engine that generated it, from that engine's rank zero. The engines get none of Megatron-LM's engine-side capture hooks (prompt preparer, payload stager), so no call carries `offload_params`; prefill engines open no TQ client. Text capture only: no media, no sampler top-k (`top_logprobs`), and no generation cuts (`rollout_recovery.target_level: prefix`).

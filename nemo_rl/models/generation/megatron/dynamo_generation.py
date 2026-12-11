@@ -11,15 +11,16 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Generation over NeMo-RL-owned Megatron prefill/decode engines behind a Dynamo frontend.
+"""Generation over NeMo-RL-owned Megatron engines behind a Dynamo frontend.
 
 One engine is one ``MegatronGeneration`` over its own worker group, the same
 dedicated inference policy the Megatron backend already builds, with its role
 in its config. Once the first refit has built the engine, its rank zero hosts
 Megatron-LM's Dynamo adapter (``MegatronLLMEngine``, driven by a Dynamo
 ``Worker`` task on the inference loop), which registers the engine with the
-frontend, forwards requests to the engine's coordinator, and carries the KV
-handoff between prefill and decode. ``MegatronDynamoGeneration`` makes the
+frontend, forwards requests to the engine's coordinator, and, for prefill and
+decode engines, carries the KV handoff between them. An aggregated engine
+prefills and decodes its own requests. ``MegatronDynamoGeneration`` makes the
 engines exist, in refit rank order, starts their endpoints, and is their refit
 side.
 """
@@ -43,7 +44,6 @@ from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 from nemo_rl.data_plane.interfaces import storage_unit_placement
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster, _get_node_ip_local
-from nemo_rl.models.generation.disagg_layout import ROLES, Role
 from nemo_rl.models.generation.dynamo.config import dynamo_cfg
 from nemo_rl.models.generation.dynamo.managed_runtime import (
     RUNTIME_DATA_KEY,
@@ -60,6 +60,7 @@ from nemo_rl.models.generation.interfaces import (
 from nemo_rl.models.generation.megatron.config import MCoreGenerationConfig
 from nemo_rl.models.generation.megatron.dynamo_config import (
     DYNAMO_COMPONENT_BY_ROLE,
+    EngineRole,
     plan_megatron_engines,
     role_overrides,
     validate_megatron_dynamo_generation,
@@ -87,14 +88,15 @@ LOGGER = logging.getLogger(__name__)
 
 def role_policy_config(
     policy_config: Mapping[str, Any],
-    role: Role,
+    role: EngineRole,
     overrides: Mapping[str, int],
 ) -> dict[str, Any]:
     """The policy config a worker of one role builds its engine from.
 
     A deep copy of ``policy_config`` with the role in
-    ``generation._disaggregation_role`` (what makes the worker build the handoff
-    engine for that role) and ``overrides`` (the role's
+    ``generation._disaggregation_role`` (what makes the worker serve through
+    Dynamo, and build the handoff engine for a prefill or decode role) and
+    ``overrides`` (the role's
     ``mcore_generation_config.prefill_engine`` / ``decode_engine`` keys) merged into
     ``generation.mcore_generation_config``, which is where the dedicated
     inference policy takes its layout from. ``generation.dynamo`` is turned
@@ -104,7 +106,7 @@ def role_policy_config(
 
     Args:
         policy_config: The full ``policy`` config.
-        role: ``prefill`` or ``decode``.
+        role: ``aggregated``, ``prefill`` or ``decode``.
         overrides: Keys from ``dynamo_config.role_overrides``; empty for
             a role that keeps the shared ``mcore_generation_config``.
 
@@ -274,7 +276,7 @@ class MegatronDynamoEngineHandle:
     and the SingleController actor's copy drives the engine through the handles.
 
     Attributes:
-        role: ``prefill`` or ``decode``.
+        role: ``aggregated``, ``prefill`` or ``decode``.
         world_size: Ranks the engine spans.
         instance_id: ``<role>-<ordinal>``, the engine's name in logs and errors.
         node_ip: The node rank zero sits on: where the engine's coordinator
@@ -283,7 +285,7 @@ class MegatronDynamoEngineHandle:
         leader: The worker leading the engine's single DP shard.
     """
 
-    role: Role
+    role: EngineRole
     world_size: int
     instance_id: str
     node_ip: str
@@ -295,7 +297,7 @@ class MegatronDynamoEngineHandle:
         cls,
         generation: MegatronGeneration,
         *,
-        role: Role,
+        role: EngineRole,
         world_size: int,
         instance_id: str,
         node_ip: str,
@@ -305,7 +307,7 @@ class MegatronDynamoEngineHandle:
         Args:
             generation: The engine's owning object; its worker group supplies
                 the handles.
-            role: ``prefill`` or ``decode``.
+            role: ``aggregated``, ``prefill`` or ``decode``.
             world_size: Ranks the engine spans.
             instance_id: ``<role>-<ordinal>``, the engine's name in logs and errors.
             node_ip: The node rank zero sits on: where the engine's
@@ -425,13 +427,13 @@ class MegatronDynamoGeneration(GenerationInterface):
 
     A sibling of ``MegatronGeneration``, not a subclass: ``resolve_generation_class``
     picks it over ``MegatronGeneration`` when the switch is set. Instead of one
-    dedicated inference policy it owns one ``MegatronGeneration`` per prefill or
-    decode engine, each over its own virtual cluster on the nodes it takes and
+    dedicated inference policy it owns one ``MegatronGeneration`` per engine
+    (aggregated, or prefill or decode), each over its own virtual cluster on the nodes it takes and
     built with ``skip_weight_load=True`` so its inference engine comes up at the
     first weight refit. An engine wider than a node takes whole nodes inside one
     pinned NVLink segment. Every engine has
-    the layout the policy config gives plus its role's
-    ``mcore_generation_config.prefill_engine`` / ``decode_engine`` overrides, so prefill and
+    the layout the policy config gives, plus, for a prefill or decode engine,
+    its role's ``mcore_generation_config.prefill_engine`` / ``decode_engine`` overrides, so prefill and
     decode engines may differ in TP and PP (the KV handoff reshards between
     them). An engine's role, carried in its config, also picks the engine
     variant and KV-transfer agents its ranks build and the Dynamo component it
@@ -470,7 +472,7 @@ class MegatronDynamoGeneration(GenerationInterface):
 
     @classmethod
     def validate_settings(cls, master_config: "MasterConfig") -> None:
-        """Reject what prefill/decode engines behind the Dynamo frontend cannot serve."""
+        """Reject what Megatron engines behind the Dynamo frontend cannot serve."""
         MegatronGeneration.validate_settings(master_config)
         policy_config = master_config.policy
         validate_megatron_dynamo_generation(policy_config["generation"])
@@ -495,8 +497,9 @@ class MegatronDynamoGeneration(GenerationInterface):
         if router_replay_enabled(policy_config):
             raise ValueError(
                 "policy.router_replay.enabled must be false when "
-                "policy.generation.dynamo=true: the KV handoff does not transfer "
-                "the prompt's routing-replay buffers."
+                "policy.generation.dynamo=true: the engines' Dynamo adapter stages "
+                "calls without routing-replay buffers, and the KV handoff does not "
+                "transfer them."
             )
         dp_config = master_config.data_plane
         placement = storage_unit_placement(dp_config)
@@ -515,7 +518,7 @@ class MegatronDynamoGeneration(GenerationInterface):
         if master_config.policy.get("quant_cfg") is not None:
             raise ValueError(
                 "policy.quant_cfg must be unset when policy.generation.dynamo=true: "
-                "quantized prefill/decode engines are not supported."
+                "quantized Megatron engines behind Dynamo are not supported."
             )
 
     def __init__(
@@ -1331,9 +1334,8 @@ class MegatronDynamoGeneration(GenerationInterface):
                 "Megatron engines behind Dynamo serve text prompts only"
             )
         # Every engine marks capture set up, so set_rollout_weight_version
-        # stamps them all; only decode engines build a stager and TQ client
-        # (MegatronDynamoGenerationMixin.setup_token_capture), since prefill
-        # never stages. No engine gets Megatron-LM's engine-side hooks.
+        # stamps them all; only decode and aggregated engines build a stager,
+        # since prefill never stages. No engine gets the engine-side hooks.
         self._call_engines(
             range(self.num_engines),
             lambda handle: handle.setup_token_capture(dp_cfg, staging_partition),
@@ -1359,11 +1361,13 @@ class MegatronDynamoGeneration(GenerationInterface):
     # Engine lifecycle
     # ------------------------------------------------------------------
 
-    def _start_engines(self, roles: Sequence[Role], widths: Sequence[int]) -> None:
+    def _start_engines(
+        self, roles: Sequence[EngineRole], widths: Sequence[int]
+    ) -> None:
         """Bring up one engine per planned entry, in plan order.
 
         Args:
-            roles: ``prefill`` / ``decode`` per engine, from
+            roles: ``aggregated`` / ``prefill`` / ``decode`` per engine, from
                 ``dynamo_config.plan_megatron_engines``; the order is the refit
                 rank order.
             widths: GPU ranks each engine spans, parallel to ``roles``.
@@ -1386,9 +1390,14 @@ class MegatronDynamoGeneration(GenerationInterface):
             try:
                 engine_node_slots([width], self._num_gpus_per_node, nodes_per_segment)
             except ValueError as err:
+                layout_key = (
+                    "policy.generation.mcore_generation_config"
+                    if role == "aggregated"
+                    else f"policy.generation.mcore_generation_config.{role}_engine "
+                    "(or the shared mcore_generation_config)"
+                )
                 raise ValueError(
-                    f"{err} Change policy.generation.mcore_generation_config."
-                    f"{role}_engine (or the shared mcore_generation_config) "
+                    f"{err} Change {layout_key} "
                     "tensor_model_parallel_size x pipeline_model_parallel_size."
                 ) from err
         node_slots_by_engine = engine_node_slots(
@@ -1408,7 +1417,7 @@ class MegatronDynamoGeneration(GenerationInterface):
             role: role_policy_config(
                 self._policy_config, role, role_overrides(self.cfg, role)
             )
-            for role in ROLES
+            for role in dict.fromkeys(roles)
         }
         # One call per engine, in launch order, that starts it.
         starts: list[
@@ -1482,7 +1491,7 @@ class MegatronDynamoGeneration(GenerationInterface):
     def _start_engine(
         self,
         *,
-        role: Role,
+        role: EngineRole,
         instance_id: str,
         width: int,
         num_nodes: int,
