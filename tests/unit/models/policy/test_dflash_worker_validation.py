@@ -106,8 +106,10 @@ def _provider_with_capabilities(
     sequence_packing: bool = True,
     target_sequence_parallel: bool = True,
 ) -> Any:
+    provider = make_provider()
     return SimpleNamespace(
-        config=make_provider().config,
+        config=provider.config,
+        capture_layer_ids=provider.capture_layer_ids,
         supports_context_parallel=context_parallel,
         supports_sequence_packing=sequence_packing,
         supports_target_sequence_parallel=target_sequence_parallel,
