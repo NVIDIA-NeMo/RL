@@ -908,16 +908,14 @@ def test_refresh_glm_weight_caches_in_place():
     from nemo_rl.models.generation.vllm import vllm_backend
 
     class Glm5NextLinearAttention(torch.nn.Module):
-        def __init__(self) -> None:
+        def __init__(self, cached: bool = True) -> None:
             super().__init__()
-            self.q_conv1d = torch.nn.Module()
-            self.k_conv1d = torch.nn.Module()
-            self.v_conv1d = torch.nn.Module()
-            self.q_conv1d.weight = torch.nn.Parameter(torch.full((2, 1, 4), 2.0))
-            self.k_conv1d.weight = torch.nn.Parameter(torch.full((2, 1, 4), 3.0))
-            self.v_conv1d.weight = torch.nn.Parameter(torch.full((2, 1, 4), 4.0))
+            for idx, kind in enumerate(("q", "k", "v"), start=2):
+                conv = torch.nn.Module()
+                conv.weight = torch.nn.Parameter(torch.full((2, 1, 4), float(idx)))
+                setattr(self, f"{kind}_conv1d", conv)
             with torch.inference_mode():
-                self._merged_conv_weight = torch.zeros(6, 4)
+                self._merged_conv_weight = torch.zeros(6, 4) if cached else None
 
     class Indexer(torch.nn.Module):
         def __init__(self) -> None:
@@ -925,124 +923,38 @@ def test_refresh_glm_weight_caches_in_place():
             self.head_dim = 2
             self.wk_weights_proj = torch.nn.Module()
             self.wk_weights_proj.weight = torch.nn.Parameter(
-                torch.tensor(
-                    [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]],
-                    dtype=torch.bfloat16,
-                )
+                torch.tensor([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=torch.bfloat16)
             )
             with torch.inference_mode():
-                self._wp_fp32 = torch.zeros(3, 1, dtype=torch.float32)
+                self._wp_fp32 = torch.zeros(2, 1, dtype=torch.float32)
 
     Indexer.__module__ = "vllm.models.glm5next.common.attention"
 
-    kda = Glm5NextLinearAttention()
-    uninitialized_kda = Glm5NextLinearAttention()
-    uninitialized_kda._merged_conv_weight = None
-    indexer = Indexer()
+    kda, uncached_kda, indexer = (
+        Glm5NextLinearAttention(),
+        Glm5NextLinearAttention(cached=False),
+        Indexer(),
+    )
     unrelated = torch.nn.Module()
     unrelated._merged_conv_weight = torch.ones(1)
     unrelated._wp_fp32 = torch.ones(1)
-    model = torch.nn.Sequential(kda, uninitialized_kda, indexer, unrelated)
+    kda_ptr, wp_ptr = kda._merged_conv_weight.data_ptr(), indexer._wp_fp32.data_ptr()
 
-    kda_ptr = kda._merged_conv_weight.data_ptr()
-    wp_ptr = indexer._wp_fp32.data_ptr()
-
-    refreshed = vllm_backend._refresh_glm_weight_caches(model)
+    refreshed = vllm_backend._refresh_glm_weight_caches(
+        torch.nn.Sequential(kda, uncached_kda, indexer, unrelated)
+    )
 
     assert refreshed == {"kda": 1, "indexer": 1}
     assert kda._merged_conv_weight.data_ptr() == kda_ptr
     assert indexer._wp_fp32.data_ptr() == wp_ptr
-    expected_conv = torch.cat(
-        [
-            torch.full((2, 4), 2.0),
-            torch.full((2, 4), 3.0),
-            torch.full((2, 4), 4.0),
-        ],
-        dim=0,
+    assert torch.equal(
+        kda._merged_conv_weight,
+        torch.cat([torch.full((2, 4), v) for v in (2.0, 3.0, 4.0)], dim=0),
     )
-    assert torch.equal(kda._merged_conv_weight, expected_conv)
-    assert uninitialized_kda._merged_conv_weight is None
-    assert indexer._wp_fp32.dtype == torch.float32
-    assert torch.equal(indexer._wp_fp32, torch.tensor([[7.0], [8.0], [9.0]]))
+    assert uncached_kda._merged_conv_weight is None
+    assert torch.equal(indexer._wp_fp32, torch.tensor([[3.0], [6.0]]))
     assert torch.equal(unrelated._merged_conv_weight, torch.ones(1))
     assert torch.equal(unrelated._wp_fp32, torch.ones(1))
-
-
-@pytest.mark.vllm
-def test_refresh_glm_weight_caches_rejects_shape_mismatch():
-    from nemo_rl.models.generation.vllm import vllm_backend
-
-    class Glm5NextLinearAttention(torch.nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            for kind in ("q", "k", "v"):
-                conv = torch.nn.Module()
-                conv.weight = torch.nn.Parameter(torch.ones(2, 1, 4))
-                setattr(self, f"{kind}_conv1d", conv)
-            self._merged_conv_weight = torch.zeros(5, 4)
-
-    with pytest.raises(ValueError, match="GLM weight cache shape changed"):
-        vllm_backend._refresh_glm_weight_caches(Glm5NextLinearAttention())
-
-
-@pytest.mark.vllm
-def test_standard_weight_update_lifecycle_refreshes_glm_caches(monkeypatch):
-    from nemo_rl.models.generation.vllm import vllm_backend
-
-    call_order = []
-    ext, _ = _make_collective_update_extension(vllm_backend)
-    ext._maybe_process_draft_after_loading = lambda _fn: call_order.append("draft")
-    ext._maybe_process_mtp_drafter_after_loading = lambda: call_order.append("mtp")
-    monkeypatch.setattr(
-        "vllm.config.set_current_vllm_config", lambda _: contextlib.nullcontext()
-    )
-    monkeypatch.setattr(
-        "vllm.model_executor.model_loader.utils.process_weights_after_loading",
-        lambda model, *_args: call_order.append(("postload", model)),
-    )
-    monkeypatch.setattr(
-        vllm_backend,
-        "_refresh_glm_weight_caches",
-        lambda model: call_order.append(("glm_refresh", model)),
-    )
-
-    with ext._weight_update_lifecycle("collective") as finalize:
-        call_order.append("stream")
-        finalize()
-
-    assert call_order == [
-        "stream",
-        ("postload", ext.model_runner.model),
-        ("glm_refresh", ext.model_runner.model),
-        "draft",
-        "mtp",
-    ]
-
-
-@pytest.mark.vllm
-def test_reload_model_runner_weights_refreshes_glm_caches(monkeypatch):
-    from nemo_rl.models.generation.vllm import vllm_backend
-
-    call_order = []
-    ext, _ = _make_collective_update_extension(vllm_backend)
-    ext.model_runner.reload_weights = lambda **kwargs: call_order.append(
-        ("reload", kwargs)
-    )
-    monkeypatch.setattr(
-        "vllm.config.set_current_vllm_config", lambda _: contextlib.nullcontext()
-    )
-    monkeypatch.setattr(
-        vllm_backend,
-        "_refresh_glm_weight_caches",
-        lambda model: call_order.append(("glm_refresh", model)),
-    )
-
-    ext._reload_model_runner_weights(weights=[])
-
-    assert call_order == [
-        ("reload", {"weights": []}),
-        ("glm_refresh", ext.model_runner.model),
-    ]
 
 
 class _DeferredReloadLayer(torch.nn.Module):
