@@ -40,11 +40,12 @@ ModelOpt real-quant rollout (`policy.generation.real_quant: true`) passes canoni
 | MCore native refit | Megatron | Megatron | Supports MCore's configured copy-service backend. |
 | SGLang NCCL weight-update group | SGLang | Megatron | Trainer rank 0 broadcasts finalized HF tensors to the engine leaders. |
 | NCCL reshard | vLLM, Megatron or TensorRT-LLM | Megatron | Supports BF16 and the documented FP8/MXFP8 combinations; see the [NCCL Reshard Refit design](../design-docs/nccl-reshard-refit.md). TensorRT-LLM moves only routed MoE experts shard-to-shard and needs pure expert parallelism (`moe_expert_parallel_size == tensor_parallel_size`, generation PP 1) on every engine role, with no expert load balancer; models with dense MLP layers or expert TP use the default NCCL transport (generation-side expert TP support is tracked in [#5131](https://github.com/NVIDIA-NeMo/RL/issues/5131)). Example: [`grpo-qwen3.5-35ba3b-4n4g-megatron-trtllm-mxfp8-noncolocated-reshard.yaml`](../../examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-4n4g-megatron-trtllm-mxfp8-noncolocated-reshard.yaml). |
+| NCCL reshard | SGLang | Megatron | Experimental dense Qwen2 BF16 on one engine within one node. Requires generation PP=EP=DP=1 and disabled memory offload and fault tolerance. |
 | Sparse delta | vLLM | Megatron | BF16/FP16, unquantized rollout only. |
 | NIXL, full weights | vLLM | Automodel or Megatron | Supports the standard full-weight FP8 loader. Automodel FP8 KV-cache scale transfer is not yet supported. |
 | NIXL, sharded experts | vLLM | Automodel or Megatron | Unquantized BF16/FP16 Triton MoE only; FP8/MXFP8 and dynamic expert placement are rejected. |
 
-Non-colocated SGLang generation is supported with a Megatron policy and `refit_transport: null`; it creates its own NCCL weight-update group. The NIXL restrictions are on the generation backend; both Megatron and Automodel policy workers can send weights. Sparse delta is currently limited to GRPO. NIXL is initialized by the GRPO and distillation setup paths; PPO currently requires colocated generation.
+Non-colocated SGLang generation is supported with a Megatron policy and `refit_transport: null` or `refit_transport: nccl_reshard` (experimental; see the NCCL reshard row above). With `null`, it creates its own NCCL weight-update group. The NIXL restrictions are on the generation backend; both Megatron and Automodel policy workers can send weights. Sparse delta is currently limited to GRPO. NIXL is initialized by the GRPO and distillation setup paths; PPO currently requires colocated generation.
 
 ## Refit Performance Options
 
@@ -173,6 +174,37 @@ policy:
 ```
 
 With vLLM, TensorRT-LLM, or Megatron generation, `offload_policy_before_refit` also works with this transport. The reshard moves only parameters, so releasing gradient buffers, optimizer state, and caches before transfer is safe.
+
+For experimental SGLang NCCL reshard, use dense Qwen2 BF16 weights with Megatron training and one rollout engine. Keep the engine within one node and disable memory offload and fault tolerance:
+
+```yaml
+policy:
+  precision: bfloat16
+  generation:
+    backend: sglang
+    refit_transport: nccl_reshard
+    colocated:
+      enabled: false
+    sglang_cfg:
+      tp_size: 2
+      pp_size: 1
+      ep_size: 1
+      dp_size: 1
+      quantization:
+        scheme: bf16
+      sglang_server_config:
+        num_gpus: 2
+        needs_offload: false
+        pause_generation_mode: abort
+      sglang_fault_tolerance_config:
+        use_fault_tolerance: false
+```
+
+SGLang's optimized path rejects MoE and quantized weights. A failed transfer latches a terminal error on the controller so generation stays paused until the run is restarted; if the failure occurs inside SGLang's custom loader, the SGLang engine process also exits.
+
+With `refit_transport: nccl_reshard`, the default transfer uses the Python implementation and logs `reshard path: xferdtensor_python (exact-transfer)`.
+To use native NCCL, set `NRL_XFERDTENSOR_NCCL=1` on both the Megatron and SGLang workers and leave `NRL_XFERDTENSOR_PYTHON` and `NRL_XFERDTENSOR_GOLDEN` unset. Verify that the refit logs `reshard path: real nccl.m2n.reshard`.
+Both worker environments get `nccl-extensions==0.1.0` from the base dependencies. The lockfile pins NCCL 2.30.7. NeMo RL enables the symmetric-memory allocator before initializing the communicators.
 
 For sparse delta, select one data plane and configure its scope:
 
