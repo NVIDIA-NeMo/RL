@@ -13,12 +13,23 @@
 # limitations under the License.
 import os
 from dataclasses import dataclass
-from typing import Any, NotRequired, Optional, Protocol, TypedDict, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    NotRequired,
+    Optional,
+    Protocol,
+    TypedDict,
+    Union,
+)
 
 import torch
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
 from nemo_rl.data.multimodal_utils import PackedTensor
+
+if TYPE_CHECKING:
+    from nemo_rl.environments.interfaces import EnvironmentInterface
 
 # OpenAI-API-like message log, but every messsage may contain associated tensors (i.e. tokenized strings and logprobs) in addition to the original "content" string
 LLMMessageLogType = list[dict[str, Union[str, torch.Tensor]]]
@@ -83,6 +94,21 @@ class PreferenceDatumSpec(TypedDict):
     loss_multiplier: float
     idx: int
     task_name: NotRequired[str]
+
+
+@dataclass
+class CustomTrainingData:
+    """Datasets and environments a task builds in code instead of from the config.
+
+    Returned by the function ``data.custom_training_data_builder`` names, which
+    SingleController setup calls in place of building from ``data`` and ``env``
+    (native rollout path only: NeMo-Gym brings up its own environments).
+    """
+
+    train_dataset: Any
+    # Unused until SC runs validation; kept so a builder returns both splits.
+    val_dataset: Any
+    task_to_env: dict[str, "EnvironmentInterface"]
 
 
 @dataclass

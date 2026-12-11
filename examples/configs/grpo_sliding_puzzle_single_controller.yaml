@@ -1,0 +1,48 @@
+# SingleController variant of grpo_sliding_puzzle.yaml: multi-turn GRPO on the
+# sliding puzzle game. Run with:
+# uv run examples/run_grpo_single_controller.py --config examples/configs/grpo_sliding_puzzle_single_controller.yaml
+#
+# data.custom_training_data_builder builds the puzzle dataset and environment in
+# code, so the inherited dataset settings are not used for training.
+defaults: grpo_math_1B_automodel_single_controller.yaml
+
+grpo:
+  num_prompts_per_step: 32
+  num_generations_per_prompt: 16
+  max_rollout_turns: 50 # Maximum turns allowed per rollout
+  max_num_steps: 10000
+  max_num_epochs: 1
+
+policy:
+  model_name: "Qwen/Qwen2.5-1.5B-Instruct"
+  max_total_sequence_length: 1024
+  generation:
+    max_new_tokens: ${policy.max_total_sequence_length}
+    temperature: 1.0
+    top_p: 0.999
+    top_k: 10000
+    stop_token_ids: null
+    stop_strings: null
+    vllm_cfg:
+      gpu_memory_utilization: 0.6
+      max_model_len: ${policy.max_total_sequence_length}
+
+data:
+  # Function (master_config, tokenizer) -> CustomTrainingData that SC calls
+  # instead of building datasets and environments from data/env.
+  custom_training_data_builder: nemo_rl.environments.games.sliding_puzzle_data.build_puzzle_data
+  add_system_prompt: false
+  shuffle: false # disable dataloader shuffle, shuffle is handled within the dataset
+
+env:
+  sliding_puzzle_game:
+    cfg:
+      game_config:
+        size: 5 # Size of the puzzle (e.g., 2 for 2x2, 3 for 3x3)
+        shuffle_moves: 10 # Number of random moves to shuffle the solved state
+      max_moves: 30 # Maximum moves allowed per episode
+
+logger:
+  log_dir: logs/grpo-sliding-puzzle-single-controller
+  wandb:
+    name: grpo-sliding-puzzle-single-controller

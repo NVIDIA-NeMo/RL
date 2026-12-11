@@ -102,6 +102,12 @@ class DataConfig(TypedDict):
     use_multiple_dataloader: NotRequired[bool]
     num_prompts_per_dataloader: NotRequired[int]
     custom_dataloader: NotRequired[str]
+    # Dotted path of a function (master_config, tokenizer) -> CustomTrainingData
+    # that builds the training datasets and environments in code, for tasks the
+    # data/env sections cannot describe (e.g.
+    # nemo_rl.environments.games.sliding_puzzle_data.build_puzzle_data).
+    # SingleController only, native rollout path. Unset: build from data/env.
+    custom_training_data_builder: NotRequired[str]
     # dataset configs
     train: (
         ResponseDatasetConfig
