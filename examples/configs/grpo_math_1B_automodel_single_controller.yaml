@@ -40,6 +40,8 @@ data_plane:
   enabled: true
 
 async_rl:
+  # Add detailed per-lag counts to the prompt-group staleness summaries.
+  log_staleness_buckets: false
   sampler:
     name: in_order
     max_lookahead_versions: 0
