@@ -139,11 +139,11 @@ install_go() {
     export GOTOOLCHAIN=local
 }
 
-# apptainer bundles gocryptfs as a separate upstream project. It is downloaded
-# (and vendored) by scripts/download-dependencies and built by
-# scripts/compile-dependencies from its OWN go.mod, so the `go get` patching of
-# apptainer's go.mod below never reaches it. Patch its vendored deps here, i.e.
-# after download and before compile (compile runs with GOPROXY=off -mod=vendor).
+# Apptainer bundles gocryptfs as a separate upstream project.
+# download_apptainer_dependencies fetches it; patch_gocryptfs updates and vendors
+# its dependencies before scripts/compile-dependencies builds it from its own
+# go.mod. Patching Apptainer's go.mod below does not reach this separate module.
+# Patch it after download and before compilation with GOPROXY=off -mod=vendor.
 patch_gocryptfs() {
     local tarball
     local dir

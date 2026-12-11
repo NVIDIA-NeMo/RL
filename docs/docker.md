@@ -107,7 +107,7 @@ docker buildx build --secret id=APPTAINER_GITHUB_TOKEN,env=GITHUB_TOKEN \
 
 The installer uses GitHub's API for the release asset and patches. It keeps the token out of shell traces and command arguments.
 
-A builder that confines credentials to a trusted downloader can instead provide a directory of prefetched files. Put the Apptainer release archive, helper archives and patches beside the setup script in a custom build context, then set `--build-arg APPTAINER_DOWNLOAD_DIR=/tmp/custom-setup/apptainer-downloads` and `--build-context custom-setup=<directory>`. Use the filenames from the release's `dist/rpm/apptainer.spec.in` and `apptainer-<version>.tar.gz` for the release archive. The installer verifies the pinned release checksum and fails if a required local file is missing. It still downloads the Go toolchain and Go modules separately.
+A builder that confines credentials to a trusted downloader can instead provide a directory of prefetched files. Put the Apptainer release archive, helper archives and patches beside the setup script in a custom build context, then set `--build-arg APPTAINER_DOWNLOAD_DIR=/tmp/custom-setup` and `--build-context custom-setup=<directory>`. Use the filenames from the release's `dist/rpm/apptainer.spec.in` and `apptainer-<version>.tar.gz` for the release archive. The installer verifies the pinned release checksum and fails if a required local file is missing. It still downloads the Go toolchain and Go modules separately.
 
 ### Override with a custom script
 

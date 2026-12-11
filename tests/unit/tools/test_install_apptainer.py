@@ -117,6 +117,23 @@ def test_local_download_fails_closed(tmp_path: Path) -> None:
     assert not record.exists()
 
 
+def test_prefetched_custom_setup_context(tmp_path: Path) -> None:
+    record = fake_curl(tmp_path)
+    context = tmp_path / "custom-setup"
+    context.mkdir()
+    (context / "install_apptainer.sh").write_bytes(INSTALLER.read_bytes())
+    release = "apptainer-1.4.5.tar.gz"
+    (context / release).write_bytes(b"release bytes")
+    result = run_download(
+        tmp_path,
+        f"download_apptainer_file https://github.com/apptainer/apptainer/releases/download/v1.4.5/{release} {release}",
+        local=str(context),
+    )
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / release).read_bytes() == b"release bytes"
+    assert not record.exists()
+
+
 def test_dependency_failure_stops_downloads(tmp_path: Path) -> None:
     spec = tmp_path / "dist/rpm/apptainer.spec.in"
     spec.parent.mkdir(parents=True)
@@ -125,6 +142,7 @@ def test_dependency_failure_stops_downloads(tmp_path: Path) -> None:
     )
     local = tmp_path / "prefetched"
     local.mkdir()
+    (local / "helper.tar.gz").write_bytes(b"helper bytes")
     result = run_download(
         tmp_path,
         "if download_apptainer_dependencies; then exit 0; else exit $?; fi",
