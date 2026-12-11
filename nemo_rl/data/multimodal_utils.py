@@ -1061,6 +1061,21 @@ class PackedTensor:
                 "merge_segments only collapses dedup-enabled values"
             )
             return cls.concat(from_packed_tensors)
+        if preprocess_spec.get("preprocess_mode") == "patchify":
+            # Keep image geometry across the queue. AutoModel consumes NCHW,
+            # while the Megatron consumer requests patchification at forward.
+            segments = []
+            offsets = [0]
+            for packed in from_packed_tensors:
+                segments.extend(packed.iter_logical_segments())
+                offsets.append(len(segments))
+            return cls(
+                segments,
+                dim_to_packs[0],
+                **preprocess_spec,
+                _row_offsets=offsets,
+                _segment_indices=list(range(len(segments))),
+            )
         tensors = [p.as_tensor() for p in from_packed_tensors]
         return cls(
             tensors,

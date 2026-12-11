@@ -663,6 +663,29 @@ def test_patchify_survives_flattened_concat():
     )
 
 
+def test_omni_pixels_survive_grouping_and_wire_for_both_trainers():
+    # Two images in the first conversation and one in the second.
+    images = torch.arange(3 * 3 * 32 * 48).reshape(3, 3, 32, 48)
+    rows = [
+        PackedTensor(
+            segments,
+            dim_to_pack=0,
+            preprocess_mode="patchify",
+            preprocess_kwargs={"patch_dim": 16},
+        )
+        for segments in ([images[:1], images[1:2]], [images[2:]])
+    ]
+    grouped = PackedTensor.flattened_concat(rows)
+    tags = multimodal_row_tags({"pixel_values": grouped}, len(rows))
+    fields = {"pixel_values": encode_multimodal_for_wire("pixel_values", grouped)}
+    reassemble_packed_multimodal(fields, tags)
+    restored = fields["pixel_values"]
+
+    assert restored.logical_segment_counts_by_row() == [2, 1]
+    assert torch.equal(restored.as_tensor(mode="pad_to_max_shape"), images)
+    assert torch.equal(restored.as_tensor(), PackedTensor.concat(rows).as_tensor())
+
+
 def test_patchify_rejects_indivisible_image_size():
     with pytest.raises(ValueError, match="not divisible by patch_dim=16"):
         PackedTensor(
