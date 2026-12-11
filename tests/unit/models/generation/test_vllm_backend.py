@@ -16,9 +16,11 @@
 # inside the test bodies (which are marked @pytest.mark.vllm). This keeps the
 # module collectable in the non-vllm unit lane, where these tests are deselected.
 
+import builtins
 import contextlib
 import json
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
@@ -901,6 +903,154 @@ def test_refresh_hpc_modules_after_layerwise_reload(monkeypatch):
     vllm_backend._refresh_hpc_modules_after_layerwise_reload(model)
 
     hpc_module.process_weights_after_loading.assert_called_once_with(model)
+
+
+@pytest.mark.vllm
+@pytest.mark.parametrize("namespace", ["common", "nvidia"])
+def test_invalidate_glm_weight_caches(monkeypatch, namespace: str):
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    class FakeGlm5NextLinearAttention(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self._merged_conv_weight = torch.ones(1)
+
+    class FakeGlm5NextIndexer(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self._wp_fp32 = torch.ones(1)
+
+    for candidate in ("common", "nvidia"):
+        for name in ("attention", "kda"):
+            monkeypatch.setitem(
+                sys.modules, f"vllm.models.glm5next.{candidate}.{name}", None
+            )
+
+    fake_kda_module = ModuleType(f"vllm.models.glm5next.{namespace}.kda")
+    fake_kda_module.Glm5NextLinearAttention = FakeGlm5NextLinearAttention
+    fake_attention_module = ModuleType(f"vllm.models.glm5next.{namespace}.attention")
+    fake_attention_module.Indexer = FakeGlm5NextIndexer
+    monkeypatch.setitem(sys.modules, fake_kda_module.__name__, fake_kda_module)
+    monkeypatch.setitem(
+        sys.modules, fake_attention_module.__name__, fake_attention_module
+    )
+
+    kda = FakeGlm5NextLinearAttention()
+    indexer = FakeGlm5NextIndexer()
+    unrelated = torch.nn.Module()
+    unrelated._merged_conv_weight = torch.ones(1)
+    unrelated._wp_fp32 = torch.ones(1)
+    model = torch.nn.Sequential(kda, indexer, unrelated)
+
+    invalidated = vllm_backend._invalidate_glm_weight_caches(model)
+
+    assert invalidated == {"kda": 1, "indexer": 1}
+    assert kda._merged_conv_weight is None
+    assert indexer._wp_fp32 is None
+    assert torch.equal(unrelated._merged_conv_weight, torch.ones(1))
+    assert torch.equal(unrelated._wp_fp32, torch.ones(1))
+
+
+@pytest.mark.vllm
+@pytest.mark.parametrize("is_glm", [False, True])
+def test_invalidate_glm_weight_caches_missing_classes(monkeypatch, is_glm: bool):
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    for namespace in ("common", "nvidia"):
+        for name in ("attention", "kda"):
+            monkeypatch.setitem(
+                sys.modules, f"vllm.models.glm5next.{namespace}.{name}", None
+            )
+
+    class Model(torch.nn.Module):
+        pass
+
+    if is_glm:
+        Model.__module__ = "vllm.models.glm5next.future.model"
+        with pytest.raises(RuntimeError, match="Cannot resolve GLM classes"):
+            vllm_backend._invalidate_glm_weight_caches(Model())
+    else:
+        assert vllm_backend._invalidate_glm_weight_caches(Model()) == {
+            "kda": 0,
+            "indexer": 0,
+        }
+
+
+@pytest.mark.vllm
+@pytest.mark.parametrize("error_type", [ImportError, ModuleNotFoundError])
+def test_invalidate_glm_weight_caches_import_failure(monkeypatch, error_type):
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    original_import = builtins.__import__
+
+    def failing_import(name, *args, **kwargs):
+        if name == "vllm.models.glm5next.common.attention":
+            raise error_type("broken dependency", name="glm_dependency")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", failing_import)
+    with pytest.raises(error_type, match="broken dependency"):
+        vllm_backend._invalidate_glm_weight_caches(torch.nn.Module())
+
+
+@pytest.mark.vllm
+def test_standard_weight_update_lifecycle_invalidates_glm_caches(monkeypatch):
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    call_order = []
+    ext, _ = _make_collective_update_extension(vllm_backend)
+    ext._maybe_process_draft_after_loading = lambda _fn: call_order.append("draft")
+    ext._maybe_process_mtp_drafter_after_loading = lambda: call_order.append("mtp")
+    monkeypatch.setattr(
+        "vllm.config.set_current_vllm_config", lambda _: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        "vllm.model_executor.model_loader.utils.process_weights_after_loading",
+        lambda model, *_args: call_order.append(("postload", model)),
+    )
+    monkeypatch.setattr(
+        vllm_backend,
+        "_invalidate_glm_weight_caches",
+        lambda model: call_order.append(("glm_invalidate", model)),
+    )
+
+    with ext._weight_update_lifecycle("collective") as finalize:
+        call_order.append("stream")
+        finalize()
+
+    assert call_order == [
+        "stream",
+        ("postload", ext.model_runner.model),
+        ("glm_invalidate", ext.model_runner.model),
+        "draft",
+        "mtp",
+    ]
+
+
+@pytest.mark.vllm
+def test_reload_model_runner_weights_invalidates_glm_caches(monkeypatch):
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    call_order = []
+    ext, _ = _make_collective_update_extension(vllm_backend)
+    ext.model_runner.reload_weights = lambda **kwargs: call_order.append(
+        ("reload", kwargs)
+    )
+    monkeypatch.setattr(
+        "vllm.config.set_current_vllm_config", lambda _: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        vllm_backend,
+        "_invalidate_glm_weight_caches",
+        lambda model: call_order.append(("glm_invalidate", model)),
+    )
+
+    ext._reload_model_runner_weights(weights=[])
+
+    assert call_order == [
+        ("reload", {"weights": []}),
+        ("glm_invalidate", ext.model_runner.model),
+    ]
 
 
 class _DeferredReloadLayer(torch.nn.Module):

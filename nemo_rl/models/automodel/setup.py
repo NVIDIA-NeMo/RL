@@ -48,6 +48,7 @@ from nemo_automodel.components.distributed.tensor_utils import get_cpu_state_dic
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
 from safetensors import safe_open
 from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy
+from torch.distributed.tensor import DTensor
 from transformers import (
     AutoConfig,
     AutoProcessor,
@@ -102,6 +103,17 @@ STRING_TO_DTYPE = {
 }
 
 
+def _is_te_fused_adam(optimizer_cls: type[torch.optim.Optimizer]) -> bool:
+    """Whether ``optimizer_cls`` is Transformer Engine's ``FusedAdam``."""
+    # TE is optional; only import it when inspecting a resolved optimizer class.
+    try:
+        from transformer_engine.pytorch.optimizers import FusedAdam
+    except ImportError:
+        return False
+
+    return optimizer_cls is FusedAdam
+
+
 def _has_optimizer_fp32_master(
     optimizer_cls: type[torch.optim.Optimizer], optimizer_kwargs: dict[str, Any]
 ) -> bool:
@@ -109,17 +121,48 @@ def _has_optimizer_fp32_master(
     if optimizer_kwargs.get("master_weights") is not True:
         return False
 
-    # TE is optional; only import it when checking an optimizer with master weights.
-    try:
-        from transformer_engine.pytorch.optimizers import FusedAdam
-    except ImportError:
-        return False
-
     # FusedAdam defaults to FP32 masters when master_weight_dtype is omitted.
-    return optimizer_cls is FusedAdam and (
+    return _is_te_fused_adam(optimizer_cls) and (
         "master_weight_dtype" not in optimizer_kwargs
         or optimizer_kwargs["master_weight_dtype"] == torch.float32
     )
+
+
+def _filter_optimizer_parameters(
+    parameters: list[torch.nn.Parameter],
+    optimizer_cls: type[torch.optim.Optimizer],
+) -> list[torch.nn.Parameter]:
+    """Drop rank-local empty DTensor shards before constructing TE FusedAdam.
+
+    FSDP2 can produce empty local shards when a parameter's leading dimension
+    is smaller than the shard mesh (e.g. small hyper-connection vectors sharded
+    across many ranks). TE FusedAdam's multi-tensor kernel does not accept empty
+    tensors and faults at the first optimizer step.
+    """
+    if not _is_te_fused_adam(optimizer_cls):
+        return parameters
+
+    filtered = [
+        parameter
+        for parameter in parameters
+        if (
+            parameter.to_local().numel()
+            if isinstance(parameter, DTensor)
+            else parameter.numel()
+        )
+        > 0
+    ]
+    if parameters and not filtered:
+        raise ValueError(
+            "Every trainable parameter has a zero-numel local shard on this rank; "
+            "Transformer Engine FusedAdam cannot update an empty parameter list."
+        )
+    if len(filtered) != len(parameters):
+        print(
+            f"Dropped {len(parameters) - len(filtered)} zero-numel local parameter "
+            "shard(s) from Transformer Engine FusedAdam."
+        )
+    return filtered
 
 
 # Dense architectures that NeMo RL runs on the HuggingFace implementation unless
@@ -805,6 +848,8 @@ def setup_model_and_optimizer(
 
     model_name = config["model_name"]
 
+    optimizer_cls: type[torch.optim.Optimizer] | None = None
+    optimizer_kwargs: dict[str, Any] = {}
     if init_optimizer:
         optimizer_cfg = config.get("optimizer")
         if not optimizer_cfg:
@@ -1066,17 +1111,17 @@ def setup_model_and_optimizer(
         # -- without them, updates smaller than half a bf16 ULP are silently
         # dropped, so require master weights rather than train a draft that
         # looks like it's learning but isn't.
-        if init_optimizer and not _has_optimizer_fp32_master(
-            optimizer_cls, optimizer_kwargs
-        ):
-            raise ValueError(
-                "Draft co-training requires an optimizer with FP32 master "
-                "weights (e.g. transformer_engine's FusedAdam with "
-                "master_weights=true): without them the draft trains in pure "
-                f"{runtime_config.dtype}, silently dropping sub-ULP updates. "
-                f"Got {optimizer_cls.__name__} with "
-                f"master_weights={optimizer_kwargs.get('master_weights')!r}."
-            )
+        if init_optimizer:
+            assert optimizer_cls is not None
+            if not _has_optimizer_fp32_master(optimizer_cls, optimizer_kwargs):
+                raise ValueError(
+                    "Draft co-training requires an optimizer with FP32 master "
+                    "weights (e.g. transformer_engine's FusedAdam with "
+                    "master_weights=true): without them the draft trains in pure "
+                    f"{runtime_config.dtype}, silently dropping sub-ULP updates. "
+                    f"Got {optimizer_cls.__name__} with "
+                    f"master_weights={optimizer_kwargs.get('master_weights')!r}."
+                )
         draft_dtype = runtime_config.dtype
         if draft_algo == "eagle3":
             target_text_config = (
@@ -1112,6 +1157,7 @@ def setup_model_and_optimizer(
     # Initialize optimizer
     optimizer = None
     if init_optimizer:
+        assert optimizer_cls is not None
         # Only pass trainable params to the optimizer. TE FusedAdam's step()
         # allocates per-param state (exp_avg/exp_avg_sq/master_param) before the
         # p.grad-is-None check, so passing frozen params (e.g. the visual
@@ -1136,8 +1182,12 @@ def setup_model_and_optimizer(
                 draft_config=draft_config,
             )
         else:
+            optimizer_parameters = _filter_optimizer_parameters(
+                [p for p in model.parameters() if p.requires_grad],
+                optimizer_cls,
+            )
             optimizer = optimizer_cls(
-                (p for p in model.parameters() if p.requires_grad),
+                optimizer_parameters,
                 **optimizer_kwargs,
             )
 

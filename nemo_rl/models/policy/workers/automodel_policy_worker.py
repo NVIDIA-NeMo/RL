@@ -164,9 +164,10 @@ def _refit_tensor_dtype(
     Integer/bool buffers (e.g. the reduced-vocab draft's d2t index map) must
     keep their dtype — token ids are not representable in bf16. FP32
     ``e_score_correction_bias`` tensors are inference-critical MoE router
-    state and must also stay FP32. SSM ``A_log`` parameters also remain FP32
-    in the inference model; downcasting their refit payload loses precision
-    before the inference loader copies them into FP32 storage.
+    state and must also stay FP32. SSM ``A_log`` and mHC hyper-connection
+    ``hc_{attn,ffn}_{base,scale}`` parameters also remain FP32 in the
+    inference model; downcasting their refit payload loses precision before
+    the inference loader copies them into FP32 storage.
 
     Without optimizer-owned FP32 master weights, Automodel loads the model
     in FP32. With optimizer-owned masters, it loads the model in the runtime
@@ -181,6 +182,10 @@ def _refit_tensor_dtype(
     preserve_fp32 = fqn.rsplit(".", maxsplit=1)[-1] in {
         "e_score_correction_bias",
         "A_log",
+        "hc_attn_base",
+        "hc_attn_scale",
+        "hc_ffn_base",
+        "hc_ffn_scale",
     }
     if preserve_fp32 and tensor.dtype == torch.float32:
         return tensor.dtype

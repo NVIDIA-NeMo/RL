@@ -793,6 +793,7 @@ class PolicyConfig(TypedDict):
     max_total_sequence_length: int
     # This sets the clipping norm for the AutomodelPolicyWorkers (Megatron's is called clip_grad)
     max_grad_norm: NotRequired[float | int | None]
+    dequantize_base_checkpoint: NotRequired[bool]
     refit_buffer_size_gb: NotRequired[float | int]
     # Run the policy offload lifecycle before non-colocated refit.
     offload_policy_before_refit: bool

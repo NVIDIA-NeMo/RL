@@ -161,6 +161,69 @@ def _refresh_hpc_modules_after_layerwise_reload(model: torch.nn.Module) -> None:
             module.process_weights_after_loading(model)
 
 
+def _invalidate_glm_weight_caches(model: torch.nn.Module) -> dict[str, int]:
+    """Invalidate GLM tensors lazily derived from weights after a refit.
+
+    GLM-5.3's KDA layer lazily merges its q/k/v convolution parameters on the
+    first forward, and its DSA indexer caches an FP32 view of the
+    ``weights_proj`` shard. vLLM's refit paths replace those parameters without
+    clearing the cached tensors; clear both so the next rollout derives them
+    from the newly refit weights instead of reusing stale values.
+    """
+    # Import only while inspecting a constructed model because older vLLM
+    # releases do not provide the GLM-5.3 implementation.
+    try:
+        from vllm.models.glm5next.common.attention import Indexer
+        from vllm.models.glm5next.common.kda import Glm5NextLinearAttention
+    except ModuleNotFoundError as exc:
+        if exc.name is None or not any(
+            path == exc.name or path.startswith(exc.name + ".")
+            for path in (
+                "vllm.models.glm5next.common.attention",
+                "vllm.models.glm5next.common.kda",
+            )
+        ):
+            raise
+        # vLLM versions before the shared GLM implementation used nvidia/.
+        try:
+            from vllm.models.glm5next.nvidia.attention import Indexer
+            from vllm.models.glm5next.nvidia.kda import Glm5NextLinearAttention
+        except ModuleNotFoundError as exc:
+            if exc.name is None or not any(
+                path == exc.name or path.startswith(exc.name + ".")
+                for path in (
+                    "vllm.models.glm5next.nvidia.attention",
+                    "vllm.models.glm5next.nvidia.kda",
+                )
+            ):
+                raise
+            if any(
+                type(module).__module__.startswith("vllm.models.glm5next.")
+                for module in model.modules()
+            ):
+                raise RuntimeError(
+                    "Cannot resolve GLM classes for weight cache invalidation"
+                ) from exc
+            return {"kda": 0, "indexer": 0}
+
+    invalidated = {"kda": 0, "indexer": 0}
+    for module in model.modules():
+        if isinstance(module, Glm5NextLinearAttention):
+            module._merged_conv_weight = None
+            invalidated["kda"] += 1
+        elif isinstance(module, Indexer):
+            module._wp_fp32 = None
+            invalidated["indexer"] += 1
+
+    if any(invalidated.values()):
+        logger.info(
+            "Invalidated %d GLM KDA convolution and %d DSA indexer weight caches",
+            invalidated["kda"],
+            invalidated["indexer"],
+        )
+    return invalidated
+
+
 def _unquantized_flashinfer_trtllm_modules(
     model: torch.nn.Module,
 ) -> list[torch.nn.Module]:
@@ -1829,6 +1892,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
 
         with set_current_vllm_config(self.model_runner.vllm_config):
             self.model_runner.reload_weights(**kwargs)
+        _invalidate_glm_weight_caches(self.model_runner.model)
 
     def _get_native_layerwise_reload_targets(self) -> list[torch.nn.Module]:
         """Select modules whose runtime layout must be restored before loading.
@@ -1900,6 +1964,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                             model, reloaded_module_ids
                         )
                     _refresh_hpc_modules_after_layerwise_reload(model)
+                    _invalidate_glm_weight_caches(model)
                     self._maybe_process_draft_after_loading(
                         process_weights_after_loading
                     )
@@ -1959,6 +2024,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                 process_weights_after_loading(
                     self.model_runner.model, self.model_config, self.device
                 )
+                _invalidate_glm_weight_caches(self.model_runner.model)
                 self._maybe_process_draft_after_loading(process_weights_after_loading)
             self._maybe_process_mtp_drafter_after_loading()
 
