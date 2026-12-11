@@ -120,6 +120,10 @@ class VllmSpecificArgs(TypedDict):
     # server that ask for logprobs but not prompt logprobs, so it requires
     # async_engine: true and expose_http_server: true. Default false.
     flat_logprobs: NotRequired[bool]
+    # Pack sample-logprob histories (sampled token plus top-k) for captured
+    # FINAL_ONLY HTTP requests; each HTTP frontend packs the requests it serves.
+    # Requires flat_logprobs; off when absent.
+    packed_capture_logprobs: NotRequired[bool]
     # Bound how long vLLM's front-end output loops may hold the generation actor's
     # event loop under a backlog: output_handler yields once per engine step and the
     # output-socket reader after this many ms of continuous work (20 is a good value).
@@ -164,9 +168,11 @@ class VllmSpecificArgs(TypedDict):
     # for per-recipe knobs (e.g. forcing a specific fused-MoE backend) without
     # affecting other test cases.
     env_vars: NotRequired[dict[str, str]]
-    # Opt into vLLM's native reload_weights API for refit. The default stays
-    # False so existing IPC/NCCL refit behavior keeps using NeMo-RL's legacy
-    # loader path.
+    # Opt into vLLM's native reload_weights API for generic refit. The default
+    # stays False so existing IPC/NCCL refit behavior keeps using NeMo-RL's
+    # legacy loader path. Per-token NVFP4 rollout (nvfp4_pertoken_rollout)
+    # uses native reload automatically over the default transport (CUDA IPC
+    # when colocated, NCCL otherwise) regardless of this flag.
     refit_with_reload_api: NotRequired[bool]
     # A filepath that can be imported to register a vLLM reasoning parser
     reasoning_parser_plugin: NotRequired[str]
@@ -453,6 +459,11 @@ def validate_vllm_async_actor_settings(config: VllmConfig) -> None:
             "through the async engine's HTTP server; it requires async_engine: true "
             "and expose_http_server: true."
         )
+    if vllm_cfg.get("packed_capture_logprobs") and not vllm_cfg.get("flat_logprobs"):
+        raise ValueError(
+            "policy.generation.vllm_cfg.packed_capture_logprobs requires "
+            f"flat_logprobs: true, got {vllm_cfg.get('flat_logprobs')!r}"
+        )
     budget_ms = vllm_cfg.get("output_loop_yield_budget_ms")
     if budget_ms is None:
         return
@@ -546,7 +557,7 @@ def materialize_vllm_video_config(
 # Entry points with end-to-end coverage for the per-token NVFP4 rollout.
 # Every other entry point shares the same Megatron training worker and vLLM
 # refit path, so the mode is expected to work there, but is unvalidated.
-NVFP4_PERTOKEN_VALIDATED_ENTRY_POINTS = frozenset({"grpo"})
+NVFP4_PERTOKEN_VALIDATED_ENTRY_POINTS = frozenset({"grpo", "single_controller"})
 
 
 def parse_nvfp4_pertoken_rollout(
@@ -670,10 +681,7 @@ def validate_nvfp4_pertoken_generation(
         raise ValueError(
             "generation.nvfp4_pertoken_rollout requires refit_transport=null"
         )
-    colocated = config.get("colocated") or {}
     vllm_cfg = config["vllm_cfg"]
-    if not colocated.get("enabled"):
-        raise ValueError("generation.nvfp4_pertoken_rollout requires colocated rollout")
     if vllm_cfg["pipeline_parallel_size"] > 1:
         raise ValueError(
             "generation.nvfp4_pertoken_rollout does not support vLLM PP>1 yet: "
