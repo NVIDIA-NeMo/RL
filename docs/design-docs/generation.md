@@ -303,6 +303,17 @@ policy:
 
 The current engine has one prompt contract for all requests. Supporting different prompt styles in one engine would require a future per-request endpoint or engine configuration.
 
+## TensorRT-LLM Backend
+
+The TensorRT-LLM backend (`nemo_rl/models/generation/trtllm/`) implements {py:class}`GenerationInterface <nemo_rl.models.generation.interfaces.GenerationInterface>` on top of TensorRT-LLM's PyTorch `AsyncLLM` engine (`orchestrator_type="ray"`):
+
+- **{py:class}`~nemo_rl.models.generation.trtllm.trtllm_generation.TrtllmGeneration`**: Coordinates engine placement across nodes and NVLink segments, synchronous and asynchronous rollouts, weight refit (colocated CUDA IPC over ZMQ, non-colocated NCCL broadcast, and `nccl_reshard` MoE expert refit), sleep/wake lifecycle, prefix-cache resets, and PD disaggregation frontends.
+- **{py:class}`~nemo_rl.models.generation.trtllm.trtllm_worker_async.TrtllmAsyncGenerationWorker`**: Ray actor hosting `AsyncLLM` in the isolated `trtllm` venv, optionally exposing an OpenAI-compatible HTTP endpoint (`trtllm_http_server.py`) for NeMo-Gym and multi-turn agent rollouts.
+- **{py:class}`~nemo_rl.models.generation.trtllm.trtllm_backend.NcclExtension`**: Worker extension injected into TRT-LLM's internal `RayGPUWorker` ranks for collective, IPC, and `nccl_reshard` weight updates, online routed-expert FP8/MXFP8 quantization, and post-refit KV-cache recomputation.
+- **{py:class}`~nemo_rl.models.generation.trtllm.trtllm_disagg_server.DisaggServerActor`**: CPU-only Ray actor running `OpenAIDisaggServer` frontends for prefill/decode disaggregation.
+
+See the [TensorRT-LLM Generation Backend guide](../guides/trtllm-generation.md) for configuration, supported features, and recipes, and [NemoRL<>TRTLLM Disaggregation Rollout](pd-disaggregation-rollout.md) for PD disaggregation architecture.
+
 ## Usage Examples
 
 ### Using VLLM Backend
