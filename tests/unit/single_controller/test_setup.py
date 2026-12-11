@@ -2391,7 +2391,7 @@ class TestSetup:
                 NotImplementedError,
                 "defer_routed_experts_to_policy",
             ),
-            ("gym_on_sglang", NotImplementedError, "vllm and megatron"),
+            ("gym_on_sglang", NotImplementedError, "vllm, megatron, and trtllm"),
             (
                 "deferred_routes_without_capture",
                 ValueError,

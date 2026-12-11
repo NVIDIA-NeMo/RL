@@ -1217,7 +1217,16 @@ class TrtllmGeneration(GenerationInterface):
         staging_partition: str,
         *,
         capture_media: bool = False,
+        media_family: str | None = None,
         top_logprobs: int = 0,
+        generation_prefix_cuts_enabled: bool = False,
+        generation_cut_control_token: str | None = None,
+        generation_cut_control_timeout_s: float | None = None,
+        prefix_write_max_rows: int = 0,
+        prefix_write_max_tokens: int = 0,
+        prefix_writers: int = 0,
+        prefix_read_max_rows: int = 0,
+        invalidate_rewritten_history: bool = False,
     ) -> None:
         """Install token capture on every PD disagg frontend.
 
@@ -1232,6 +1241,10 @@ class TrtllmGeneration(GenerationInterface):
             raise NotImplementedError(
                 "TRT-LLM token capture does not stage sampler top-k log-probs "
                 "(policy.generation.top_logprobs)"
+            )
+        if generation_prefix_cuts_enabled:
+            raise NotImplementedError(
+                "generation-prefix recovery is not implemented for TRT-LLM inference"
             )
         if not self._disagg_actors:
             raise NotImplementedError(

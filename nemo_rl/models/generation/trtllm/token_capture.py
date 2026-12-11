@@ -251,7 +251,9 @@ def _replay(body: bytes) -> Any:
 def _with_content_length(
     headers: list[tuple[bytes, bytes]], length: int
 ) -> list[tuple[bytes, bytes]]:
-    kept = [(name, value) for name, value in headers if name.lower() != b"content-length"]
+    kept = [
+        (name, value) for name, value in headers if name.lower() != b"content-length"
+    ]
     return [*kept, (b"content-length", str(length).encode())]
 
 
@@ -325,7 +327,7 @@ class TokenCaptureMiddleware:
         context = (
             payload.pop(NG_CAPTURE_FIELD, None) if isinstance(payload, dict) else None
         )
-        if context is None:
+        if not isinstance(payload, dict) or context is None:
             await self.app(scope, _replay(body), send)
             return
         try:
@@ -356,7 +358,9 @@ class TokenCaptureMiddleware:
         except ValueError:
             completed = None
         if completed is not None:
-            completed = await asyncio.to_thread(self._host.complete, captured, completed)
+            completed = await asyncio.to_thread(
+                self._host.complete, captured, completed
+            )
             body = json.dumps(completed).encode()
         else:
             # The engines' context-length rejection reaches here as a 400 with

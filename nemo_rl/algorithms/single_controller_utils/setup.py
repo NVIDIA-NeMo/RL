@@ -2522,15 +2522,9 @@ def setup_single_controller(
             for megatron_port_holder in megatron_port_holders:
                 ray.kill(megatron_port_holder)
             raise
-        # add nemo_gym spinup task
-        if gym_waits_for_generation:
-            # Bound to the generation build's future at submission time below.
-            build_tasks["nemo_gym"] = partial(
-                _spinup_gym_after_generation,
-                master_config=master_config,
-                tokenizer=tokenizer,
-            )
-        else:
+        # add nemo_gym spinup task (when gym_waits_for_generation is True, it is
+        # submitted directly below once the generation future exists).
+        if not gym_waits_for_generation:
             build_tasks["nemo_gym"] = partial(
                 _spinup_gym,
                 master_config=master_config,
@@ -2638,7 +2632,9 @@ def setup_single_controller(
     submitted: dict[str, Any] = {}
     nemo_gym_shards = None
     try:
-        with ThreadPoolExecutor(max_workers=len(build_tasks)) as executor:
+        with ThreadPoolExecutor(
+            max_workers=len(build_tasks) + int(gym_waits_for_generation)
+        ) as executor:
             # A Megatron trainer waits for the dataset; see _TRAINER_BUILD_DATASET_WAIT_S.
             defer_trainer = (
                 overlap_dataset_load
@@ -2650,7 +2646,6 @@ def setup_single_controller(
                 k: executor.submit(fn)
                 for k, fn in build_tasks.items()
                 if not (defer_trainer and k == "trainer")
-                and not (gym_waits_for_generation and k == "nemo_gym")
             }
             if early_trainer_future is not None:
                 submitted["trainer"] = early_trainer_future
@@ -2658,8 +2653,10 @@ def setup_single_controller(
                 # Its own pool thread blocks on the generation build, never the
                 # trainer's, so the two still come up in parallel.
                 submitted["nemo_gym"] = executor.submit(
-                    build_tasks["nemo_gym"],
+                    _spinup_gym_after_generation,
                     generation_future=submitted["generation"],
+                    master_config=master_config,
+                    tokenizer=tokenizer,
                 )
             if preloaded_training_data is not None:
                 dataset, _val_dataset, env_handles, dataloader = preloaded_training_data
