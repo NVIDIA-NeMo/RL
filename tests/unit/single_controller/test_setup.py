@@ -616,8 +616,7 @@ def test_score_centering_requires_top_logprobs_and_unfiltered_sampling():
 
     mc.policy["generation"]["temperature"] = 1.0
     mc.policy["sequence_packing"] = {"enabled": True, "fuse_loss": True}
-    with pytest.raises(ValueError, match="fuse_loss=false"):
-        validate_single_controller_config(mc)
+    validate_single_controller_config(mc)
 
     mc.policy["sequence_packing"]["fuse_loss"] = False
     validate_single_controller_config(mc)

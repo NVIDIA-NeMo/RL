@@ -1666,12 +1666,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             raise ValueError(
                 "loss_fn.score_centering needs policy.generation.temperature=1"
             )
-        # The fused packing loss (prepare_packed_loss_input) has no top-k gather.
-        packing_cfg = master_config.policy.get("sequence_packing") or {}
-        if packing_cfg.get("enabled", False) and packing_cfg.get("fuse_loss", False):
-            raise ValueError(
-                "loss_fn.score_centering needs policy.sequence_packing.fuse_loss=false"
-            )
 
     if algo_cfg.num_prompts_per_step < async_config.min_groups_for_streaming_train:
         raise ValueError(
