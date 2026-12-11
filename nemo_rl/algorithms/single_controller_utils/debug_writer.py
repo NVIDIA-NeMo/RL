@@ -314,7 +314,7 @@ class JsonDebugWriter(DebugWriter):
         lengths = chunk.input_lengths.detach().cpu().reshape(-1).tolist()
         with part.open(mode) as stream:
             for i, length in enumerate(lengths):
-                row = {"sample_id": chunk.sample_ids[i]}
+                row: dict[str, Any] = {"sample_id": chunk.sample_ids[i]}
                 for key, values in columns.items():
                     row[key] = values[i][:length].tolist()
                 stream.write(
