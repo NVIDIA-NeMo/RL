@@ -166,6 +166,7 @@ checkpointing:
   # toward short rollouts at a save boundary).
   load_replay_buffer: true
   save_data_plane: false
+  exit_drain_max_s: null
   save_optimizer: true
   ft_keep_latest_k: null
   ft_save_period: null
