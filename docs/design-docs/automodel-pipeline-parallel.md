@@ -107,6 +107,19 @@ Clipping uses `scale_grads_and_clip_grad_norm(pp_enabled=True, num_label_tokens=
 - **Offload.** `offload_before_refit` releases the stage's forward cache and receive buffers before rollout; the next schedule call reallocates them.
 - **TransferQueue.** The replica group is the flattened `(pp, cp, tp)` sub-mesh, so one rank per DP replica writes back.
 
+## Non-Colocated Refit Validation
+
+Matched 50-update runs on H100 8-GPU nodes compare `PP=1` against `PP=2` with non-colocated NCCL collective refit (`generation.colocated.enabled=false`, `generation.refit_transport=null`), including mid-run checkpoint save and resume:
+
+| Model (layout) | Algorithm | Step 50 val accuracy (`PP=1` / `PP=2`) | Mean `gen_kl_error` (`PP=1` / `PP=2`) | Median step time s (`PP=1` / `PP=2`) | Median weight sync s (`PP=1` / `PP=2`) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Qwen3.5-35B-A3B Base (16t + 8g, vLLM TP=8; EP=16 vs EP=8) | V1 Non-coloc GRPO | 0.590 / 0.609 | 8.6e-4 / 8.5e-4 | 302.6 / 317.2 | 2.93 / 3.82 |
+| Nemotron-3.5-Lightning-30B-A3B (16t + 16g, vLLM TP=4; EP=8) | V1 Non-coloc DAPO | 0.613 / 0.637 | 1.58e-3 / 1.60e-3 | 360.7 / 362.0 | 2.75 / 3.17 |
+
+For full-batch SingleController `PP=1` versus `PP=2` results, see [automodel-single-controller-full-batch.md](./automodel-single-controller-full-batch.md#full-batch-pipeline-parallel-validation).
+
+![AutoModel Non-Colocated Collective Refit: PP=1 vs PP=2 on Qwen3.5-35B-A3B GRPO and Nemotron-3.5-Lightning-30B-A3B DAPO](../assets/automodel-pp/pp1-vs-pp2-noncoloc-qwen35-nemotron35.png)
+
 ## Limitations
 
 - Only 1F1B. Interleaved and V-shaped schedules place several stages on one rank and would need per-rank lists of stages, optimizers, and schedulers.

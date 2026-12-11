@@ -95,6 +95,7 @@ from nemo_rl.models.generation.vllm.config import (
     resolve_vllm_logprobs_mode,
 )
 from nemo_rl.models.policy import AutomodelConfig, MegatronConfig, PolicyConfig
+from nemo_rl.models.policy.utils import validate_automodel_pipeline_policy_config
 from nemo_rl.models.value import ValueConfig
 from nemo_rl.models.value.config import PrivilegedValueConfig
 from nemo_rl.telemetry.config import TelemetryConfig
@@ -2225,6 +2226,13 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
             "async vLLM, fixed microbatches, FSDP2 with "
             "TP=CP=1, and unquantized bf16/fp32 full-parameter training. "
             f"Unsupported: {', '.join(rejected)}"
+        )
+    if pp_size > 1:
+        validate_automodel_pipeline_policy_config(
+            policy,
+            is_vlm=bool(
+                policy.get("is_vlm") or policy["tokenizer"].get("use_processor")
+            ),
         )
 
 
