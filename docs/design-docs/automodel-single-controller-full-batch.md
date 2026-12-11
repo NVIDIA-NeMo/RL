@@ -332,8 +332,8 @@ The following comparisons pair `CP=1` and `CP=2` across full-batch (1 dispatch/s
 
 | Model (layout) | Mode / LA | Updates (CP=1 / CP=2) | Reward, last 20 (CP=1 / CP=2) | Mean `gen_kl_error` (CP=1 / CP=2) | Mean step time (s): CP=1 / CP=2 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Qwen3.5-35B-A3B Base (EP=16, 16t+8g) | Full-batch, LA0 | 100 / 97 | 0.344 / 0.484 | 9.5e-4 / 8.8e-4 | 134.1 / 137.9 |
-| Qwen3.5-35B-A3B Base (EP=16, 16t+8g) | Streaming 4+4, LA0 | 98 / 94 | 0.514 / 0.414 | 9.2e-4 / 8.8e-4 | 137.3 / 141.3 |
+| Qwen3.5-35B-A3B Base (EP=16, 16t+8g) | Full-batch, LA0 | 200 / 200 | 0.523 / 0.528 | 9.2e-4 / 8.7e-4 | 133.6 / 136.8 |
+| Qwen3.5-35B-A3B Base (EP=16, 16t+8g) | Streaming 4+4, LA0 | 200 / 200 | 0.497 / 0.539 | 9.6e-4 / 1.0e-3 | 137.8 / 139.8 |
 | Nemotron 3.5 Lightning-30B-A3B (EP=8, 16t+8g) | Full-batch, LA0 | 100 / 100 | 0.402 / 0.350 | 9.5e-4 / 9.4e-4 | 87.0 / 90.3 |
 | Nemotron 3.5 Lightning-30B-A3B (EP=8, 16t+8g) | Streaming 4+4, LA0 | 100 / 100 | 0.356 / 0.350 | 9.4e-4 / 9.4e-4 | 93.4 / 96.1 |
 | Qwen3-8B (Dense, 4t+4g) | Full-batch, LA0 | 100 / 100 | 0.020 / 0.017 | 8.4e-4 / 8.4e-4 | 43.2 / 54.6 |
