@@ -28,11 +28,11 @@ from typing import Any, Dict, List, Tuple
 
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
-from nemo_rl.algorithms.x_token.token_aligner import (
+from nemo_rl.data.chat_templates import find_rendered_message_content_span
+from nemo_rl.data.cross_tokenizer.token_aligner import (
     NativeAlignmentPart,
     NativeAlignmentRegions,
 )
-from nemo_rl.data.chat_templates import find_rendered_message_content_span
 
 _THINK_PATTERN = re.compile(r"<think>.*?</think>", re.DOTALL)
 _IM_START_ASSISTANT = "<|im_start|>assistant\n"
