@@ -19,6 +19,7 @@ import json
 import math
 import threading
 from collections import deque
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -41,10 +42,13 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
     REPLAY_BUFFER_METADATA_FILENAME,
     REPLAY_BUFFER_METADATA_SCHEMA_VERSION,
     DataPlaneCheckpointBarrier,
+    TQReplayBuffer,
 )
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
     BaseSampler,
+    CustomSamplerConfig,
     InOrderSampler,
+    QueueRecycleSampler,
     ReadyFirstSampler,
     ReadyFirstSamplerConfig,
     WindowedSampler,
@@ -162,6 +166,10 @@ class _InitBuffer:
 
     def __init__(self) -> None:
         self.checkpoint_barrier: DataPlaneCheckpointBarrier | None = None
+        self.trainer_version_fn: Callable[[], int] | None = None
+
+    def set_trainer_version_provider(self, provider: Callable[[], int]) -> None:
+        self.trainer_version_fn = provider
 
     def set_data_plane_checkpoint_barrier(
         self, barrier: DataPlaneCheckpointBarrier
@@ -283,6 +291,55 @@ def _init_controller(master_config, actor_args):
         actor_args=actor_args,
         setup_timing_metrics=SetupTimingMetrics(),
     )
+
+
+class _TwoVersionQueueSampler(QueueRecycleSampler):
+    def __init__(self, buffer: TQReplayBuffer) -> None:
+        super().__init__(buffer, max_staleness_versions=2)
+
+
+@pytest.mark.parametrize(
+    "sampler",
+    [
+        CustomSamplerConfig(
+            target="nemo_rl.algorithms.async_utils.staleness_sampler:QueueRecycleSampler",
+            max_staleness_versions=2,
+        ),
+        CustomSamplerConfig(target=f"{__name__}:_TwoVersionQueueSampler"),
+    ],
+    ids=["explicit-bound", "constructor-bound"],
+)
+def test_custom_queue_concurrency_uses_effective_bound(
+    sampler: CustomSamplerConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(single_controller, "Logger", lambda _: MagicMock())
+    config = _grpo_master_config(tmp_path)
+    config.grpo.max_num_epochs = None
+    config.async_rl.sampler = sampler
+    config.async_rl.min_groups_for_streaming_train = config.grpo.num_prompts_per_step
+    args = _actor_args_for_init(tq_buffer=MagicMock(spec=TQReplayBuffer))
+    config.async_rl.max_inflight_prompts = 6
+    with pytest.warns(UserWarning, match="max_inflight_prompts"):
+        _init_controller(config, args)
+
+    config.async_rl.max_inflight_prompts = 9
+    with pytest.raises(ValueError, match="max_inflight_prompts"):
+        _init_controller(config, args)
+
+
+def test_ready_version_provider_uses_live_restored_trainer_clock(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setattr(single_controller, "Logger", lambda _: MagicMock())
+    args = _actor_args_for_init()
+    args.save_state.trainer_version = 7
+    args.save_state.current_step = 5
+    ctrl = _init_controller(_grpo_master_config(tmp_path), args)
+    provider = args.tq_buffer.trainer_version_fn
+    assert provider is not None
+    assert provider() == 7
+    ctrl._trainer_version = 8
+    assert provider() == 8
 
 
 @pytest.mark.parametrize(
@@ -2518,6 +2575,8 @@ class _SequenceSampler(_EmptySampler):
 
 
 class _EmptyBuffer:
+    queue_recycle_enabled = False
+
     def __len__(self) -> int:
         return 0
 
@@ -2528,7 +2587,9 @@ class _EmptyBuffer:
     def training_owned_group_ids(self) -> set[str]:
         return set()
 
-    def release_training_claims(self, group_ids: list[str]) -> None:
+    def release_training_claims(
+        self, group_ids: list[str], *, completed_version: int
+    ) -> None:
         assert not group_ids
 
 
@@ -2732,6 +2793,7 @@ def _train_pump_controller(*, sampler) -> object:
     ctrl._async_cfg = SimpleNamespace(
         min_groups_for_streaming_train=1,
         max_groups_for_streaming_train=None,
+        log_staleness_buckets=False,
         rollout_failure=SimpleNamespace(min_step_batch_fraction=0.9),
         sampler=SimpleNamespace(
             max_lookahead_versions=1,
@@ -3739,6 +3801,91 @@ def test_train_pump_logs_nonzero_stale_group_metrics(monkeypatch) -> None:
     assert train_metrics["aborted_stale_inflight_groups"] == 1
 
 
+@pytest.mark.parametrize("valid_ready_version", [True, False])
+def test_train_pump_logs_group_staleness_before_the_weight_update(
+    monkeypatch, caplog, valid_ready_version: bool
+) -> None:
+    metas = [
+        KVBatchMeta(
+            partition_id="rollout_data",
+            task_name="train",
+            sample_ids=["fresh_g0", "fresh_g1", "fresh_g2"],
+            fields=[],
+            sequence_lengths=[1, 1, 1],
+            tags=[
+                {
+                    "weight_version": 5,
+                    GROUP_ID_TAG: "fresh",
+                    "rollout_category": "ifbench",
+                    "ready_weight_version": 5,
+                }
+            ]
+            * 3,
+        ),
+        KVBatchMeta(
+            partition_id="rollout_data",
+            task_name="train",
+            sample_ids=["old_g0"],
+            fields=[],
+            sequence_lengths=[1],
+            tags=[
+                {
+                    "weight_version": 3,
+                    GROUP_ID_TAG: "old",
+                    "rollout_category": "code",
+                    "ready_weight_version": 4 if valid_ready_version else 7,
+                }
+            ],
+        ),
+    ]
+    ctrl = _train_pump_controller(sampler=_SequenceSampler(metas))
+    ctrl._async_cfg.log_staleness_buckets = True
+    ctrl._trainer_version = 5
+    ctrl._sync_weights = AsyncMock(return_value=0)
+    ctrl._logger = MagicMock()
+    monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
+
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
+
+    calls = ctrl._logger.log_metrics.call_args_list
+    staleness_calls = [
+        (index, call)
+        for index, call in enumerate(calls)
+        if "staleness/skipped" in call.args[0]
+    ]
+    assert ctrl._trainer_version == 6
+    assert len(staleness_calls) == 1
+    index, call = staleness_calls[0]
+    metrics = call.args[0]
+    assert call.kwargs == {"step": 1}
+    if not valid_ready_version:
+        assert "Skipping staleness metrics" in caplog.text
+        assert metrics == {"staleness/skipped": 1.0}
+        ctrl._sync_weights.assert_awaited_once()
+        return
+    assert metrics["staleness/skipped"] == 0.0
+    assert metrics["staleness/total/mean"] == 1
+    assert metrics["staleness/total/variance"] == 1
+    assert metrics["staleness/total/num_groups"] == 2
+    assert metrics["staleness/total/count_0"] == 1
+    assert metrics["staleness/total/count_2"] == 1
+    assert metrics["staleness/category/ifbench/total/count_0"] == 1
+    assert metrics["staleness/category/ifbench/total/num_groups"] == 1
+    assert metrics["staleness/category/code/total/num_groups"] == 1
+    assert metrics["staleness/pre_queue/count_0"] == 1
+    assert metrics["staleness/pre_queue/count_1"] == 1
+    assert metrics["staleness/in_queue/count_0"] == 1
+    assert metrics["staleness/in_queue/count_1"] == 1
+    assert metrics["staleness/category/code/total/count_2"] == 1
+    assert metrics["staleness/category/code/pre_queue/count_1"] == 1
+    assert metrics["staleness/category/code/in_queue/count_1"] == 1
+    assert metrics["staleness/decomposition/frac_known"] == 1
+    assert not any(key.endswith("/distribution") for key in metrics)
+    assert index < next(
+        i for i, log_call in enumerate(calls) if log_call.kwargs.get("step_finished")
+    )
+
+
 def test_train_pump_aggregates_selected_rollout_metrics_across_chunks(
     monkeypatch,
     capsys,
@@ -3851,6 +3998,7 @@ def test_run_pumps_releases_environment_state_after_checkpoint_shutdown(
         events.append("release")
 
     ctrl._environment_checkpoint = SimpleNamespace(check_startup=AsyncMock())
+    ctrl._sampler = _EmptySampler()
     ctrl._weight_synchronizer = SimpleNamespace(is_stale=False, shutdown=MagicMock())
     ctrl._rollout_manager = SimpleNamespace(
         set_weight_version=MagicMock(), set_tally_step_provider=MagicMock()
@@ -5293,6 +5441,8 @@ def test_streaming_ppo_tail_aware_wait_preserves_prep_and_full_batch_update(
     ]
 
     class ClaimBuffer:
+        queue_recycle_enabled = False
+
         def __init__(self) -> None:
             self.meta_list: list[KVBatchMeta] = []
             self.target_step_list: list[int] = []
@@ -5317,7 +5467,9 @@ def test_streaming_ppo_tail_aware_wait_preserves_prep_and_full_batch_update(
         def training_owned_group_ids(self) -> set[str]:
             return set(self.owned)
 
-        def release_training_claims(self, group_ids: list[str]) -> None:
+        def release_training_claims(
+            self, group_ids: list[str], *, completed_version: int
+        ) -> None:
             assert set(group_ids) == self.owned
             assert "critic.finish_training" in calls
             self.owned.clear()
@@ -6597,9 +6749,7 @@ def test_advantage_stage_placeholders_never_vote(
         plane = _AdvantageDataPlane(data)
         ctrl = object.__new__(SingleControllerActor.__ray_metadata__.modified_class)
         ctrl._dp_client = plane
-        ctrl._advantage_cfg = AdvantageConfig(
-            repeated_batch_fields=["reward/a", "reward/b"]
-        )
+        ctrl._advantage_cfg = AdvantageConfig()
         ctrl._advantage_estimator = _create_advantage_estimator(master)
         ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
         ctrl._policy_logprobs_required = False
@@ -6688,9 +6838,7 @@ def test_advantage_stage_infra_masked_reward_never_moves_valid_siblings(
         estimator = MagicMock(wraps=_create_advantage_estimator(master))
         ctrl = object.__new__(SingleControllerActor.__ray_metadata__.modified_class)
         ctrl._dp_client = plane
-        ctrl._advantage_cfg = AdvantageConfig(
-            repeated_batch_fields=["reward/a", "reward/b"]
-        )
+        ctrl._advantage_cfg = AdvantageConfig()
         ctrl._advantage_estimator = estimator
         ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
         ctrl._policy_logprobs_required = False
