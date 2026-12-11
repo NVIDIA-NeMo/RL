@@ -602,6 +602,8 @@ class ClippedPGLossFn(LossFunction):
             )
 
         mask = token_mask * sample_mask.unsqueeze(-1)
+        if self.score_centering:
+            advantages = torch.where(mask.bool(), advantages.detach(), 0.0)
 
         # For truly on-policy training, use curr_logprobs as prev_logprobs
         # This avoids computing prev_logprobs upstream
@@ -920,6 +922,8 @@ class ClippedPGLossFn(LossFunction):
             assert next_token_topk_logprobs is not None, (
                 "score_centering requires next_token_topk_logprobs from prepare_loss_input"
             )
+            if self.seq_logprob_error_in_loss:
+                advantages = torch.where(mask.bool(), advantages.detach(), 0.0)
             centering, head_mass = score_centering_term(
                 next_token_topk_logprobs,
                 data["generation_topk_logprobs"][:, 1:],

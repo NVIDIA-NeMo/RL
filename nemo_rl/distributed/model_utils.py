@@ -1778,50 +1778,15 @@ def get_next_token_topk_logprobs_from_logits(
     Returns:
         Log-probs ``[B, S - 1, k]``.
     """
-    if cp_sharder is not None or isinstance(
-        next_token_logits, torch.distributed.tensor.DTensor
-    ):
-        raise NotImplementedError(
-            "score centering supports the Megatron vocab-parallel and single-device paths"
-        )
-    target = topk_ids.to(device=next_token_logits.device, dtype=torch.int64)
-    target = target.roll(shifts=-1, dims=1)
-    if vocab_parallel_group is None:
-        logprobs = torch.nn.functional.log_softmax(
-            next_token_logits.to(torch.float32), dim=-1
-        )
-        return logprobs.gather(dim=-1, index=target)[:, :-1]
-
-    assert vocab_parallel_rank is not None, (
-        "vocab_parallel_rank must be provided when vocab_parallel_group is provided"
+    return get_policy_logprobs_at_sampler_topk(
+        sampler_topk_token_ids=topk_ids,
+        next_token_logits=next_token_logits,
+        vocab_parallel_rank=vocab_parallel_rank,
+        vocab_parallel_group=vocab_parallel_group,
+        context_parallel_group=context_parallel_group,
+        chunk_size=chunk_size,
+        cp_sharder=cp_sharder,
     )
-    vocab_part_size = int(next_token_logits.shape[-1])
-    cp_size = (
-        1
-        if context_parallel_group is None
-        else torch.distributed.get_world_size(context_parallel_group)
-    )
-    pad_len = next_token_logits.shape[1] * cp_size - target.shape[1]
-    if pad_len > 0:
-        target = torch.nn.functional.pad(target, (0, 0, 0, pad_len), value=0)
-    cp_rank = torch.distributed.get_rank(context_parallel_group)
-    target = _get_tokens_on_this_cp_rank(target, cp_rank, cp_size, seq_dim=1)
-    logprobs = ChunkedDistributedGatherLogprob.apply(  # type: ignore
-        next_token_logits,
-        target,
-        vocab_parallel_rank * vocab_part_size,
-        (vocab_parallel_rank + 1) * vocab_part_size,
-        chunk_size if chunk_size is not None else int(next_token_logits.shape[1]),
-        vocab_parallel_group,
-        False,
-    )
-    if cp_size > 1:
-        logprobs = allgather_cp_sharded_tensor(
-            logprobs, context_parallel_group, seq_dim=1
-        )
-    if pad_len > 0:
-        logprobs = logprobs[:, :-pad_len]
-    return logprobs[:, :-1]
 
 
 def get_policy_logprobs_at_sampler_topk(

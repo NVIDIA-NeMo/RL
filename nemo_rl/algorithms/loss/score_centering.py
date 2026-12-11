@@ -56,12 +56,18 @@ def compute_score_centering_term(
 
     Returns:
         The per-token term ``[B, S]`` and the sampler mass the head covers ``[B, S]``.
+        Both are zero off ``token_mask``. The ``[.., k]`` arithmetic runs on the
+        active positions only, so its temporaries scale with the trained tokens
+        rather than with the padded ``B * S``.
     """
     active = token_mask.bool()
-    p_log = torch.where(active.unsqueeze(-1), policy_logprobs_at_sampler_topk, 0.0)
-    q_log = torch.where(active.unsqueeze(-1), sampler_topk_logprobs.detach(), 0.0)
-    p = p_log.detach().exp()
-    q = q_log.exp()
+    sampler_logprobs = sampler_topk_logprobs.detach()[active]
+    slots = ~torch.isneginf(sampler_logprobs)
+    p_log = torch.where(slots, policy_logprobs_at_sampler_topk[active], 0.0)
+    q_log = torch.where(slots, sampler_logprobs, 0.0)
+    del sampler_logprobs
+    p = torch.where(slots, p_log.detach().exp(), 0.0)
+    q = torch.where(slots, q_log.exp(), 0.0)
     head_mass = q.sum(-1)
     rho = (1.0 - head_mass).clamp(min=0.0) / (1.0 - p.sum(-1)).clamp(min=1e-6)
     if importance_sampling_mode == "off":
@@ -88,13 +94,18 @@ def compute_score_centering_term(
         )
     coefficients = mass - alpha.unsqueeze(-1) * p
     term = (coefficients.detach() * p_log).sum(-1)
-    return torch.where(active, term, 0.0), torch.where(active, head_mass, 0.0)
+    return (
+        term.new_zeros(active.shape).masked_scatter(active, term),
+        head_mass.new_zeros(active.shape).masked_scatter(active, head_mass),
+    )
 
 
 def score_centering_term(topk_logprobs, sampler_topk_logprobs, is_bounds, token_mask):
     """Compatibility adapter for this snapshot's loss input names."""
     return compute_score_centering_term(
-        topk_logprobs, sampler_topk_logprobs=sampler_topk_logprobs,
+        topk_logprobs,
+        sampler_topk_logprobs=sampler_topk_logprobs,
         importance_sampling_mode="off" if is_bounds is None else "tis",
-        is_bounds=is_bounds, token_mask=token_mask,
+        is_bounds=is_bounds,
+        token_mask=token_mask,
     )

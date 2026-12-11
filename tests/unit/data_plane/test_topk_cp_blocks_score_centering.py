@@ -96,7 +96,7 @@ def _wire(seed: int):
     )
 
 
-def _consumers(data, row_logits, *, cu_seqlens, cu_seqlens_padded, groups, layout):
+def _consumers(data, row_logits, *, cu_seqlens, cu_seqlens_padded, groups):
     """Everything score centering and the PG loss compute from one microbatch, gradients included."""
     from nemo_rl.algorithms.loss import (
         ClippedPGLossConfig,
@@ -109,14 +109,15 @@ def _consumers(data, row_logits, *, cu_seqlens, cu_seqlens_padded, groups, layou
     tp_rank, tp_size, tp_group, cp_rank, cp_size, cp_group = groups
     local_vocab = _V // tp_size
     shard = slice(tp_rank * local_vocab, (tp_rank + 1) * local_vocab)
+    cu_q_t = torch.tensor(cu_seqlens, dtype=torch.int32)
+    cu_pad_t = torch.tensor(cu_seqlens_padded, dtype=torch.int32)
     leaf = (
         _pack_input_ids(
             row_logits[..., shard],
-            cu_seqlens,
-            cu_seqlens_padded,
+            cu_q_t,
+            cu_pad_t,
             cp_rank=cp_rank,
             cp_size=cp_size,
-            cp_layout=layout,
         )
         .clone()
         .requires_grad_()
@@ -141,18 +142,18 @@ def _consumers(data, row_logits, *, cu_seqlens, cu_seqlens_padded, groups, layou
         leaf,
         data,
         loss_fn,
-        cu_seqlens,
-        cu_seqlens_padded,
+        cu_q_t,
+        cu_pad_t,
         vocab_parallel_rank=tp_rank,
         vocab_parallel_group=tp_group,
         context_parallel_group=cp_group,
         chunk_size=3,
-        cp_layout=layout,
     )
     term, head_mass = score_centering_term(
         loss_input["next_token_topk_logprobs"],
         prepared["generation_topk_logprobs"][:, 1:],
         (0.0, 2.5),
+        active,
     )
     loss, metrics = loss_fn(
         data=prepared,
@@ -238,14 +239,11 @@ def _run(rank, tp_size, cp_size, init_file):
             ]
             cu_seqlens = tuple(itertools.accumulate(lengths, initial=0))
             cu_seqlens_padded = tuple(itertools.accumulate(padded_lengths, initial=0))
-            for layout, cu_q in itertools.product(
-                ("zigzag", "contiguous"), (cu_seqlens, cu_seqlens_padded)
-            ):
+            for cu_q in (cu_seqlens, cu_seqlens_padded):
                 kwargs = dict(
                     cu_seqlens=cu_q,
                     cu_seqlens_padded=cu_seqlens_padded,
                     groups=groups,
-                    layout=layout,
                 )
                 old = _consumers(before, logits[start:end], **kwargs)
                 new = _consumers(after, logits[start:end], **kwargs)
