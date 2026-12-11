@@ -93,6 +93,7 @@ from tests.unit.models.generation.test_dynamo_vllm_adapter import (  # noqa: E40
     _logprob,
     _media_adapter,
     _output,
+    _piece,
 )
 from tests.unit.models.generation.test_vllm_token_capture_hosting import (  # noqa: E402
     _active_call_inventory,
@@ -559,10 +560,10 @@ def test_a_restored_media_call_is_checked_against_its_cuts_tensor_digests(
     _assert_stages_captured_tensors(host.token_capture.attachments[0], tensors)
 
 
-def test_a_captured_call_records_what_a_cut_needs() -> None:
+def test_a_captured_call_records_what_a_cut_needs(monkeypatch) -> None:
     """A checkpoint cuts only a call whose output budget and progress it knows."""
-    final = _output([1, 3, 4], _completion([10, 11], "stop"))
-    llm = _FakeLLM([final])
+    monkeypatch.setattr(vllm_adapter, "PROGRESS_INTERVAL_TOKENS", 2)
+    llm = _FakeLLM([_piece([10]), _piece([11, 12]), _piece([13], "stop")])
     host = _capturing_host(llm)
     host._prefix_recovery = MagicMock(wraps=NoPrefixRecovery())
 
@@ -576,9 +577,13 @@ def test_a_captured_call_records_what_a_cut_needs() -> None:
         call.args for call in host._prefix_recovery.on_sampling_params.call_args_list
     ]
     assert recorded_params is params
-    assert [call.args for call in host._prefix_recovery.observe.call_args_list] == [
-        (chat, final)
+    # A cut reads a call's tokens from its first one: once, on the joined call.
+    ((observed_chat, observed),) = [
+        call.args for call in host._prefix_recovery.observe.call_args_list
     ]
+    assert observed_chat is chat
+    assert observed.outputs[0].token_ids == [10, 11, 12, 13]
+    assert observed.outputs[0].finish_reason == "stop"
 
 
 def test_a_call_dynamo_moved_runs_from_its_own_prompt() -> None:
