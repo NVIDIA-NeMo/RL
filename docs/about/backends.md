@@ -14,7 +14,7 @@ The training backend is automatically determined based on your YAML configuratio
 NeMo RL supports multiple generation/rollout backends to accommodate different model sizes and hardware configurations:
 
 - [**vLLM**](https://github.com/vllm-project/vllm) - A high-throughput and memory-efficient popular inference and serving engine
-- [**TensorRT-LLM**](https://github.com/NVIDIA/TensorRT-LLM) - NVIDIA's high-performance inference engine with async rollouts, online FP8/MXFP8 MoE refit, `nccl_reshard`, NeMo-Gym HTTP serving, and PD disaggregation (see the [TensorRT-LLM Generation Backend guide](../guides/trtllm-generation.md))
+- [**TensorRT-LLM**](https://github.com/NVIDIA/TensorRT-LLM) - NVIDIA's high-performance inference engine with async rollouts, online FP8/MXFP8 MoE refit, `nccl_reshard`, NeMo-Gym HTTP serving, and PD disaggregation (see [TensorRT-LLM Backend](../design-docs/generation.md#tensorrt-llm-backend))
 - [**SGLang**](https://github.com/sgl-project/sglang) - Fast structured generation and rollout backend
 - [**Megatron**](https://github.com/NVIDIA/Megatron-LM/tree/main/megatron/core/inference) - A high-performance Megatron-native inference backend which eliminates weight conversion between training and inference
 

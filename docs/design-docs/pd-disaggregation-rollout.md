@@ -1,6 +1,6 @@
 # NemoRL<>TRTLLM Disaggregation Rollout
 
-PD disaggregation is supported on the TensorRT-LLM generation backend over the NeMo-Gym HTTP rollout path. See the [TensorRT-LLM Generation Backend guide](../guides/trtllm-generation.md) for general backend setup and configuration.
+PD disaggregation is supported on the TensorRT-LLM generation backend over the NeMo-Gym HTTP rollout path. See [TensorRT-LLM Backend](generation.md#tensorrt-llm-backend) for general backend setup and configuration.
 
 NeMo RL owns the *replica* (which engines exist, how they are placed, and their lifecycle) and the *refit safety* (what happens when weights change mid-request). It delegates both the *KV handshake* and the *routing inside a replica* to the inference backend's own disaggregation front-end — for TensorRT-LLM, `OpenAIDisaggServer`.
 

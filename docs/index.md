@@ -86,13 +86,6 @@ Configure and launch NeMo RL on multi-node Slurm or Kubernetes clusters for dist
 Serve the SingleController's non-colocated vLLM generation through Dynamo's frontend and KV-aware router with `dynamo: true`.
 :::
 
-:::{grid-item-card} {octicon}`zap` TensorRT-LLM Generation Backend
-:link: guides/trtllm-generation
-:link-type: doc
-
-Run RL rollouts with TensorRT-LLM: colocated/non-colocated GRPO, online FP8/MXFP8 refit, `nccl_reshard`, NeMo-Gym HTTP serving, and PD disaggregation.
-:::
-
 ::::
 
 ## Guides and Examples
@@ -359,7 +352,6 @@ guides/refit.md
 guides/checkpoint-engine-refit.md
 guides/persistent-jit-caches.md
 guides/dynamo-generation.md
-guides/trtllm-generation.md
 guides/router-replay.md
 guides/sampler-replay.md
 guides/muon-optimizer.md
