@@ -109,6 +109,11 @@ class NonColocatedTeachersConfig(BaseModel, extra="allow"):
         default_factory=TeacherResourceConfig
     )
     teacher_overrides: dict[str, TeacherResourceOverrides] = Field(default_factory=dict)
+    # Legacy async GRPO runtime only. Text-only prompt groups that wait for the
+    # same teacher are scored in one forward call of at most this many samples
+    # (a larger prompt group is scored on its own). None scores every prompt
+    # group in its own call.
+    max_samples_per_teacher_call: Optional[int] = Field(default=None, ge=1)
 
 
 class OnPolicyDistillationFullConfig(BaseModel, extra="allow"):

@@ -20,6 +20,7 @@ import threading as _threading
 import time
 from collections import defaultdict, deque
 from collections.abc import AsyncGenerator
+from dataclasses import dataclass
 from typing import Any, Optional, cast
 
 import ray
@@ -135,6 +136,46 @@ def _caused_by_ray_actor_death(error: BaseException) -> bool:
     return False
 
 
+def _pad_rows_to_dp_multiple(
+    input_ids: torch.Tensor,
+    input_lengths: Optional[torch.Tensor],
+    dp_size: int,
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Repeat the last row until the batch size is a multiple of the teacher's DP size."""
+    remainder = input_ids.shape[0] % dp_size
+    if remainder == 0:
+        return input_ids, input_lengths
+    pad_count = dp_size - remainder
+    # Repeat last row to fill — can't slice [:pad_count] when the batch is
+    # smaller than pad_count (e.g., 1 sample, dp_size=4)
+    input_ids = torch.cat([input_ids, input_ids[-1:].expand(pad_count, -1)], dim=0)
+    if input_lengths is not None:
+        input_lengths = torch.cat(
+            [input_lengths, input_lengths[-1:].expand(pad_count)], dim=0
+        )
+    return input_ids, input_lengths
+
+
+@dataclass
+class _TeacherLogprobRequest:
+    """One prompt group waiting for a teacher call that may also score other groups."""
+
+    input_ids: torch.Tensor
+    input_lengths: Optional[torch.Tensor]
+    done: bool
+    logprobs: Optional[torch.Tensor]
+    error: Optional[Exception]
+
+
+@dataclass
+class _TeacherCallQueue:
+    """The prompt groups waiting for one teacher, oldest first."""
+
+    condition: _threading.Condition
+    pending: deque[_TeacherLogprobRequest]
+    call_in_flight: bool
+
+
 @ray.remote  # pragma: no cover
 class AsyncTrajectoryCollector:
     """Collects trajectories asynchronously and adds them to replay buffer."""
@@ -220,6 +261,20 @@ class AsyncTrajectoryCollector:
         # in parallel since they use separate NCCL groups on separate nodes.
         self._teacher_locks: dict[str, _threading.Lock] = {
             k: _threading.Lock() for k in self.teacher_worker_groups
+        }
+        non_colocated_teachers_cfg = self.on_policy_distillation_cfg.get(
+            "non_colocated_teachers"
+        )
+        self._max_samples_per_teacher_call: Optional[int] = (
+            non_colocated_teachers_cfg.get("max_samples_per_teacher_call")
+            if non_colocated_teachers_cfg
+            else None
+        )
+        self._teacher_call_queues: dict[str, _TeacherCallQueue] = {
+            k: _TeacherCallQueue(
+                condition=_threading.Condition(), pending=deque(), call_in_flight=False
+            )
+            for k in self.teacher_worker_groups
         }
         self.running = False
         self.data_exhausted = False
@@ -1362,6 +1417,126 @@ class AsyncTrajectoryCollector:
                     f"🧹 Released reservation for target weight {target_weight_version}"
                 )
 
+    def _score_teacher_requests(
+        self, group_key: str, requests: list[_TeacherLogprobRequest]
+    ) -> list[torch.Tensor]:
+        """Score several prompt groups in one teacher call.
+
+        Rows are right-padded to the longest prompt group. Returns one
+        ``[samples, sequence length]`` tensor per prompt group, in request order.
+        """
+        twg = self.teacher_worker_groups[group_key]
+        seq_len = max(request.input_ids.shape[1] for request in requests)
+        input_ids = torch.cat(
+            [
+                torch.nn.functional.pad(
+                    request.input_ids,
+                    (0, seq_len - request.input_ids.shape[1]),
+                    value=self.tokenizer.pad_token_id,
+                )
+                for request in requests
+            ],
+            dim=0,
+        )
+        input_lengths = None
+        if requests[0].input_lengths is not None:
+            input_lengths = torch.cat(
+                [cast(torch.Tensor, request.input_lengths) for request in requests],
+                dim=0,
+            )
+        num_samples = input_ids.shape[0]
+        input_ids, input_lengths = _pad_rows_to_dp_multiple(
+            input_ids,
+            input_lengths,
+            twg.sharding_annotations.get_axis_size("data_parallel"),
+        )
+        data = BatchedDataDict({"input_ids": input_ids})
+        if input_lengths is not None:
+            data["input_lengths"] = input_lengths
+
+        # Serialize calls per teacher to prevent NCCL collective desync
+        with self._teacher_locks[group_key]:
+            t_inference_start = time.time()
+            logprobs = twg.get_logprobs(data)["reference_logprobs"]
+        print(
+            f"[teacher_logprob] group={group_key} samples={num_samples} "
+            f"prompt_groups={len(requests)} "
+            f"inference={time.time() - t_inference_start:.2f}s"
+        )
+
+        outputs = []
+        offset = 0
+        for request in requests:
+            rows, length = request.input_ids.shape
+            outputs.append(logprobs[offset : offset + rows, :length])
+            offset += rows
+        return outputs
+
+    def _score_with_waiting_prompt_groups(
+        self,
+        group_key: str,
+        input_ids: torch.Tensor,
+        input_lengths: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """Score one prompt group together with the others waiting for its teacher.
+
+        The first waiting thread that finds the teacher free takes the oldest
+        waiting prompt groups, up to ``max_samples_per_teacher_call`` samples
+        (always at least one group), and scores them in one call. Every other
+        thread waits for that call, then either finds its result or runs the
+        next call.
+        """
+        assert self._max_samples_per_teacher_call is not None
+        queue = self._teacher_call_queues[group_key]
+        request = _TeacherLogprobRequest(
+            input_ids=input_ids,
+            input_lengths=input_lengths,
+            done=False,
+            logprobs=None,
+            error=None,
+        )
+        with queue.condition:
+            queue.pending.append(request)
+        while True:
+            with queue.condition:
+                while not request.done and queue.call_in_flight:
+                    queue.condition.wait()
+                if request.done:
+                    break
+                queue.call_in_flight = True
+                batch = [queue.pending.popleft()]
+                num_samples = batch[0].input_ids.shape[0]
+                while (
+                    queue.pending
+                    and num_samples + queue.pending[0].input_ids.shape[0]
+                    <= self._max_samples_per_teacher_call
+                ):
+                    batch.append(queue.pending.popleft())
+                    num_samples += batch[-1].input_ids.shape[0]
+            outputs: Optional[list[torch.Tensor]] = None
+            failure: Optional[Exception] = None
+            try:
+                outputs = self._score_teacher_requests(group_key, batch)
+            except Exception as error:
+                # The call also scored other threads' prompt groups; each of
+                # them raises this failure from its own thread below.
+                failure = error
+            finally:
+                with queue.condition:
+                    for index, scored in enumerate(batch):
+                        if outputs is not None:
+                            scored.logprobs = outputs[index]
+                        scored.error = failure
+                        scored.done = True
+                    queue.call_in_flight = False
+                    queue.condition.notify_all()
+        if request.logprobs is None:
+            raise RuntimeError(
+                f"The teacher call that scored this prompt group failed "
+                f"(group={group_key})"
+            ) from request.error
+        return request.logprobs
+
     def _compute_teacher_logprobs(
         self,
         input_ids: torch.Tensor,
@@ -1417,23 +1592,22 @@ class AsyncTrajectoryCollector:
             twg = self.teacher_worker_groups[group_key]
             sub_input_ids = input_ids[indices]
             sub_lengths = input_lengths[indices] if input_lengths is not None else None
+            if self._max_samples_per_teacher_call is not None and not multimodal_data:
+                return indices, self._score_with_waiting_prompt_groups(
+                    group_key, sub_input_ids, sub_lengths
+                )
             row_indices = list(indices)
 
             # Pad batch to multiple of dp_size (required for DP sharding)
-            dp_size = twg.sharding_annotations.get_axis_size("data_parallel")
             actual_batch_size = sub_input_ids.shape[0]
-            remainder = actual_batch_size % dp_size
-            if remainder != 0:
-                pad_count = dp_size - remainder
-                # Repeat last row to fill — can't slice [:pad_count] when
-                # actual_batch_size < pad_count (e.g., 1 sample, dp_size=4)
-                pad_rows = sub_input_ids[-1:].expand(pad_count, -1)
-                sub_input_ids = torch.cat([sub_input_ids, pad_rows], dim=0)
-                if sub_lengths is not None:
-                    sub_lengths = torch.cat(
-                        [sub_lengths, sub_lengths[-1:].expand(pad_count)], dim=0
-                    )
-                row_indices.extend([row_indices[-1]] * pad_count)
+            sub_input_ids, sub_lengths = _pad_rows_to_dp_multiple(
+                sub_input_ids,
+                sub_lengths,
+                twg.sharding_annotations.get_axis_size("data_parallel"),
+            )
+            row_indices.extend(
+                [row_indices[-1]] * (sub_input_ids.shape[0] - actual_batch_size)
+            )
 
             sub_data = BatchedDataDict({"input_ids": sub_input_ids})
             if sub_lengths is not None:

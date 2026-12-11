@@ -2184,6 +2184,22 @@ class TestSetup:
 
         patched_factories["_build_clusters"].assert_not_called()
 
+    def test_mopd_rejects_max_samples_per_teacher_call(self):
+        mc = _make_master_config(env={"should_use_nemo_gym": True})
+        mc.grpo.adv_estimator = AdvEstimatorConfig(name="opd")
+        mc.on_policy_distillation = OnPolicyDistillationConfig(
+            enabled=True,
+            teacher_model_by_agent_name={"teacher": "/ckpt/teacher"},
+            default_teacher_alias="teacher",
+            non_colocated_teachers={
+                "enabled": True,
+                "max_samples_per_teacher_call": 64,
+            },
+        )
+
+        with pytest.raises(ValueError, match="max_samples_per_teacher_call"):
+            validate_single_controller_config(mc)
+
     def test_mopd_global_baseline_requires_one_streaming_chunk_per_step(
         self, patched_factories
     ):

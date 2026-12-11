@@ -2734,6 +2734,14 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "SingleController MOPD currently requires "
                 "on_policy_distillation.non_colocated_teachers.enabled=true."
             )
+        assert opd_config.non_colocated_teachers is not None
+        if opd_config.non_colocated_teachers.max_samples_per_teacher_call is not None:
+            raise ValueError(
+                "on_policy_distillation.non_colocated_teachers."
+                "max_samples_per_teacher_call is only implemented on the legacy "
+                "async GRPO runtime. SingleController never reads it and scores "
+                "every prompt group in its own teacher call."
+            )
         if env_config is not None and not bool(env_config.get("should_use_nemo_gym")):
             raise ValueError(
                 "on_policy_distillation requires env.should_use_nemo_gym=true: "
