@@ -1415,10 +1415,12 @@ def _apply_moe_config(model_cfg: Any, config: PolicyConfig) -> None:
         model_cfg.moe_router_group_topk = config["megatron_cfg"][
             "moe_router_group_topk"
         ]
-    if (
-        config["megatron_cfg"].get("transformer_impl") == "inference_optimized"
-        and getattr(model_cfg, "moe_router_num_groups", None) == 1
-    ):
+    # One router group selects the same experts as no grouping. Clear it on training
+    # and generation models alike: MCore's InferenceTopKRouter rejects groups, and in
+    # batch-invariant mode only ungrouped routing runs the Triton sigmoid top-k
+    # kernel. Clearing it on one side only leaves training and generation on different
+    # routing kernels whose probabilities differ in the last bit.
+    if getattr(model_cfg, "moe_router_num_groups", None) == 1:
         model_cfg.moe_router_num_groups = None
         model_cfg.moe_router_group_topk = None
     if (

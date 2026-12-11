@@ -1114,6 +1114,34 @@ class TestApplyMoeConfig:
         assert model_cfg.inference_flashinfer_mxfp8_token_capacity == 512
 
     @pytest.mark.parametrize(
+        "transformer_impl", ["inference_optimized", "transformer_engine"]
+    )
+    @pytest.mark.parametrize(
+        ("num_groups", "group_topk", "expected"),
+        [(1, 1, (None, None)), (8, 4, (8, 4)), (None, None, (None, None))],
+    )
+    def test_single_router_group_is_cleared_on_every_model(
+        self, transformer_impl, num_groups, group_topk, expected
+    ):
+        """Training and generation must both drop a single group, or they route on different kernels."""
+        from nemo_rl.models.megatron.setup import _apply_moe_config
+
+        model_cfg = MagicMock()
+        model_cfg.num_moe_experts = 128
+        model_cfg.moe_router_num_groups = num_groups
+        model_cfg.moe_router_group_topk = group_topk
+        megatron_cfg = self._base_moe_megatron_cfg()
+        megatron_cfg["transformer_impl"] = transformer_impl
+        megatron_cfg["moe_router_dtype"] = "fp32"
+
+        _apply_moe_config(model_cfg, {"megatron_cfg": megatron_cfg})
+
+        assert (
+            model_cfg.moe_router_num_groups,
+            model_cfg.moe_router_group_topk,
+        ) == expected
+
+    @pytest.mark.parametrize(
         ("transformer_impl", "num_moe_experts", "moe_router_dtype", "raises"),
         [
             ("inference_optimized", 128, "fp64", True),

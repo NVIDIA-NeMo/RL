@@ -527,8 +527,8 @@ class MegatronConfig(TypedDict):
     # rows for the local expert count (Nano-30B: >=256 rows at 16 local experts,
     # >=1024 at 64); smaller capacities fail CUDA-graph capture.
     inference_flashinfer_mxfp8_token_capacity: NotRequired[int | None]
-    # InferenceTopKRouter requires moe_router_num_groups=None
-    # (used when transformer_impl='inference_optimized')
+    # Setup clears a single router group (num_groups=1) to None on every model:
+    # InferenceTopKRouter requires None, and training must route the same way.
     moe_router_num_groups: NotRequired[int | None]
     moe_router_group_topk: NotRequired[int | None]
     # Transformer implementation backing the model. 'inference_optimized'
