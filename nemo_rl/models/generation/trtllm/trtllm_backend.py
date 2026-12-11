@@ -26,8 +26,6 @@ Injected into TRT-LLM's RayGPUWorker via ``ray_worker_extension_cls``.
 import gc
 import inspect
 import os
-import re
-import sys
 from collections import OrderedDict
 from typing import Any, Optional
 
@@ -49,6 +47,25 @@ from nemo_rl.utils.packed_tensor import packed_broadcast_consumer
 # stream-level sync in packed_broadcast_consumer covers them without us
 # needing defensive cross-stream synchronize() calls. Also lower peak memory.
 os.environ.setdefault("TRT_LLM_DISABLE_LOAD_WEIGHTS_IN_PARALLEL", "True")
+
+
+_PREQUANTIZED_REFIT_DTYPES = frozenset(
+    dt
+    for dt in (
+        getattr(torch, "float8_e4m3fn", None),
+        getattr(torch, "float8_e8m0fnu", None),
+        getattr(torch, "float4_e2m1fn_x2", None),
+    )
+    if dt is not None
+)
+
+
+def _has_prequantized_refit_weights(state_dict_info: dict[str, Any]) -> bool:
+    """Return True when refit metadata already carries pre-quantized FP8/FP4/E8M0 tensors."""
+    return any(
+        dtype in _PREQUANTIZED_REFIT_DTYPES
+        for _shape, dtype in state_dict_info.values()
+    )
 
 
 def _require_fp8_refit_hooks(model_loader: Any) -> None:
@@ -101,16 +118,6 @@ class NcclExtension(WorkerExtension):
     _reload_batch_bytes: int = 2 << 30
     # Receive streams across PP stages.
     _refit_num_streams: int = 2
-    # DeepSeek-V4.1 MXFP4 MoE layers require whole-layer local-expert reloads
-    # in TRT-LLM's allow_partial_loading path; non-expert tensors reload directly.
-    _dsv41_lm_cache: Any = None
-    _dsv41_expert_plan: Optional[dict[int, int]] = None
-    _dsv41_local_experts: Optional[dict[int, Optional[frozenset[int]]]] = None
-    _dsv41_staged_experts: Optional[dict[int, dict[str, torch.Tensor]]] = None
-    _dsv41_reloaded_layers: Optional[set[int]] = None
-    _DSV41_EXPERT_RE = re.compile(r"^layers\.(\d+)\.ffn\.experts\.(\d+)\.")
-    _DSV41_MTP_EXPERT_RE = re.compile(r"^mtp\.0\.ffn\.experts\.(\d+)\.")
-    _DSV41_MOE_MODULE_RE = re.compile(r"(?:^|\.)layers\.(\d+)\.mlp\.experts$")
 
     # ------------------------------------------------------------------ #
     #  Collective initialisation (called once during setup)
@@ -160,14 +167,19 @@ class NcclExtension(WorkerExtension):
     #  Refit metadata (weight name → (shape, dtype) mapping)
     # ------------------------------------------------------------------ #
 
+    def _uses_online_fp8_refit(self, quant_config: Any) -> bool:
+        """Return True when BF16 routed experts need online FP8/MXFP8 conversion."""
+        return fp8_quantization.is_quantized_expert_refit(
+            quant_config
+        ) and not _has_prequantized_refit_weights(
+            getattr(self, "state_dict_info", None) or {}
+        )
+
     def prepare_refit_info(self, state_dict_info: dict[str, Any]) -> None:
         self.state_dict_info = state_dict_info
         model = self.engine.model_engine.model
         self._local_expert_lookup = None
-        if self._dsv41_lm() is not None:
-            self._dsv41_prepare(state_dict_info)
-            return
-        if fp8_quantization.is_quantized_expert_refit(model.model_config.quant_config):
+        if self._uses_online_fp8_refit(model.model_config.quant_config):
             fp8_quantization.validate_routed_experts(state_dict_info)
             _require_fp8_refit_hooks(self.engine.model_engine.model_loader)
             # Every rank receives the full expert stacks but loads only its
@@ -222,8 +234,6 @@ class NcclExtension(WorkerExtension):
                 )
                 self._finish_refit(recompute_kv)
             except Exception:
-                self._dsv41_staged_experts = None
-                self._dsv41_reloaded_layers = None
                 self.engine.model_engine.model_loader.abort_update_weights()
                 raise
 
@@ -305,15 +315,12 @@ class NcclExtension(WorkerExtension):
                 buffer = None
                 self.zmq_socket.send(IPCProtocol.ACK.value.encode())
 
-            self._dsv41_flush()
             self.finalize_weight_update()
             self.finish_weight_update()
             gc.collect()
             torch.cuda.empty_cache()
             return True
         except Exception:
-            self._dsv41_staged_experts = None
-            self._dsv41_reloaded_layers = None
             model_engine.model_loader.abort_update_weights()
             raise
 
@@ -340,7 +347,6 @@ class NcclExtension(WorkerExtension):
     # ------------------------------------------------------------------ #
     def _finish_refit(self, recompute_kv: bool) -> None:
         """Finalize a refit inside control_action."""
-        self._dsv41_flush()
         self.finalize_weight_update()
         if recompute_kv:
             # Re-prefill in-flight requests under the new weights; this
@@ -355,13 +361,10 @@ class NcclExtension(WorkerExtension):
         clone_mapper_staging: bool = False,
     ) -> None:
         """Convert routed experts if the engine is FP8/MXFP8, then reload."""
-        if self._dsv41_lm() is not None:
-            self._dsv41_receive(weight_list)
-            return
         model_engine = self.engine.model_engine
         model = model_engine.model
         quant_config = model.model_config.quant_config
-        if fp8_quantization.is_quantized_expert_refit(quant_config):
+        if self._uses_online_fp8_refit(quant_config):
             weights = fp8_quantization.load_weights(
                 weight_list,
                 is_mx=fp8_quantization.is_mxfp8_model(quant_config),
@@ -378,145 +381,6 @@ class NcclExtension(WorkerExtension):
             weights,
             allow_partial_loading=True,
         )
-
-    # ------------------------------------------------------------------ #
-    #  DeepSeek-V4.1: whole-layer MXFP4 MoE staging via model_loader.reload
-    # ------------------------------------------------------------------ #
-    def _dsv41_lm(self) -> Any:
-        """Return the ``DeepseekV41ForCausalLM`` submodule on this engine, or None."""
-        cached = self._dsv41_lm_cache
-        if cached is not None:
-            return cached if cached is not False else None
-        model = self.engine.model_engine.model
-        found = None
-        # Only inspect sys.modules: if this engine holds a DeepseekV41ForCausalLM,
-        # its module is already loaded, avoiding heavy imports on other models.
-        mod = sys.modules.get("tensorrt_llm._torch.models.modeling_deepseekv41")
-        dsv41_cls = getattr(mod, "DeepseekV41ForCausalLM", None)
-        if dsv41_cls is not None and callable(getattr(model, "modules", None)):
-            for module in model.modules():
-                if isinstance(module, dsv41_cls):
-                    found = module
-                    break
-        self._dsv41_lm_cache = found if found is not None else False
-        return found
-
-    def _dsv41_expert_target(
-        self, name: str, local_experts: dict[int, Optional[frozenset[int]]]
-    ) -> Optional[tuple[int, int]]:
-        """Return ``(layer_idx, expert_id)`` for a built DS-v4.1 MoE expert key."""
-        match = self._DSV41_EXPERT_RE.match(name)
-        if match is not None:
-            return int(match.group(1)), int(match.group(2))
-        mtp_match = self._DSV41_MTP_EXPERT_RE.match(name)
-        if mtp_match is not None:
-            mtp_layer = int(self._dsv41_lm().config.num_hidden_layers)
-            if mtp_layer in local_experts:
-                return mtp_layer, int(mtp_match.group(1))
-        return None
-
-    def _dsv41_prepare(self, state_dict_info: dict[str, Any]) -> None:
-        """Build per-layer local-expert counts for DS-v4.1 MXFP4 MoE refit."""
-        for name in state_dict_info:
-            if ".engram.embed." in name:
-                raise ValueError(
-                    f"DeepSeek-V4.1 refit received frozen Engram table {name!r}; "
-                    "the trainer must exclude it so the engine keeps the released table."
-                )
-        lm = self._dsv41_lm()
-        local: dict[int, Optional[frozenset[int]]] = {}
-        for name, module in lm.named_modules():
-            match = self._DSV41_MOE_MODULE_RE.search(name)
-            if match is None:
-                continue
-            ids = getattr(module, "initial_local_expert_ids", None)
-            if ids is None:
-                ids = getattr(
-                    getattr(module, "backend", None), "initial_local_expert_ids", None
-                )
-            local[int(match.group(1))] = (
-                None if ids is None else frozenset(int(i) for i in ids)
-            )
-        plan: dict[int, int] = {}
-        for name in state_dict_info:
-            target = self._dsv41_expert_target(name, local)
-            if target is None:
-                continue
-            layer_idx, expert_id = target
-            ids = local.get(layer_idx)
-            if ids is None or expert_id in ids:
-                plan[layer_idx] = plan.get(layer_idx, 0) + 1
-        self._dsv41_local_experts = local
-        self._dsv41_expert_plan = plan
-        self._dsv41_staged_experts = None
-        self._dsv41_reloaded_layers = None
-
-    def _dsv41_receive(self, weight_list: list[tuple[str, torch.Tensor]]) -> None:
-        """Reload non-expert DS-v4.1 weights directly and stage MXFP4 MoE experts per layer."""
-        plan = self._dsv41_expert_plan
-        local = self._dsv41_local_experts
-        if plan is None or local is None:
-            raise RuntimeError(
-                "DeepSeek-V4.1 refit requires prepare_refit_info before reload"
-            )
-        if self._dsv41_staged_experts is None or self._dsv41_reloaded_layers is None:
-            self._dsv41_staged_experts = {}
-            self._dsv41_reloaded_layers = set()
-        staged = self._dsv41_staged_experts
-        reloaded = self._dsv41_reloaded_layers
-        direct: dict[str, torch.Tensor] = {}
-        completed: list[int] = []
-        for name, tensor in weight_list:
-            if ".engram.embed." in name:
-                raise ValueError(
-                    f"DeepSeek-V4.1 refit received frozen Engram table {name!r}; "
-                    "the trainer must exclude it so the engine keeps the released table."
-                )
-            target = self._dsv41_expert_target(name, local)
-            if target is None:
-                direct[name] = tensor
-                continue
-            layer_idx, expert_id = target
-            ids = local.get(layer_idx)
-            if ids is not None and expert_id not in ids:
-                continue
-            layer_weights = staged.setdefault(layer_idx, {})
-            layer_weights[name] = tensor.detach().to("cpu", copy=True)
-            if len(layer_weights) == plan.get(layer_idx):
-                completed.append(layer_idx)
-        model_engine = self.engine.model_engine
-        if direct:
-            model_engine.model_loader.reload(
-                model_engine.model, direct, allow_partial_loading=True
-            )
-        for layer_idx in completed:
-            layer_weights = staged.pop(layer_idx, None)
-            if layer_weights:
-                model_engine.model_loader.reload(
-                    model_engine.model, layer_weights, allow_partial_loading=True
-                )
-                reloaded.add(layer_idx)
-
-    def _dsv41_flush(self) -> None:
-        """Verify every planned DS-v4.1 MoE expert layer completed reload."""
-        if self._dsv41_lm() is None or self._dsv41_expert_plan is None:
-            return
-        plan = self._dsv41_expert_plan
-        staged = self._dsv41_staged_experts or {}
-        reloaded = self._dsv41_reloaded_layers or set()
-        self._dsv41_staged_experts = None
-        self._dsv41_reloaded_layers = None
-        incomplete = {
-            layer: (len(staged.get(layer, ())), count)
-            for layer, count in plan.items()
-            if layer not in reloaded
-        }
-        if incomplete:
-            raise RuntimeError(
-                f"DeepSeek-V4.1 refit incomplete MoE expert layers: {incomplete}"
-            )
-        if plan:
-            gc.collect()
 
     # ------------------------------------------------------------------ #
     #  nccl_reshard (shard-to-shard) refit

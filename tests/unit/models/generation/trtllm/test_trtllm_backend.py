@@ -15,7 +15,6 @@
 # trtllm_backend imports tensorrt_llm eagerly, so import it only inside tests.
 
 import contextlib
-import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -398,140 +397,56 @@ def test_fp8_refit_quantizes_only_routed_experts(monkeypatch):
     assert all(sent[name] is incoming[name] for name in kept)
 
 
-def test_dsv41_refit_stages_local_moe_experts_and_reloads_non_experts_directly(
-    monkeypatch,
-):
+def test_prequantized_refit_bypasses_online_fp8_conversion(monkeypatch):
+    """Native pre-quantized refit payloads skip Qwen online FP8 validation and conversion."""
     from nemo_rl.models.generation.trtllm import trtllm_backend as backend
     from nemo_rl.models.policy.utils import IPCProtocol
 
     extension, model_loader, _ = _ipc_extension(backend)
-    assert extension._dsv41_lm() is None
-
-    class _FakeMoE(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.initial_local_expert_ids = [0]
-
-    class _FakeLayer(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.mlp = torch.nn.Module()
-            self.mlp.experts = _FakeMoE()
-
-    class _FakeDsv41LM(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.config = SimpleNamespace(num_hidden_layers=2)
-            self.model = torch.nn.Module()
-            self.model.layers = torch.nn.ModuleList([_FakeLayer(), _FakeLayer()])
-
-    class _FakeVLM(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.llm = _FakeDsv41LM()
-            self.model_config = SimpleNamespace(quant_config=None)
-
-    vlm = _FakeVLM()
-    extension.engine.model_engine.model = vlm
-    extension._dsv41_lm_cache = None
-    monkeypatch.setitem(
-        sys.modules,
-        "tensorrt_llm._torch.models.modeling_deepseekv41",
-        SimpleNamespace(DeepseekV41ForCausalLM=_FakeDsv41LM),
-    )
-    assert extension._dsv41_lm() is vlm.llm
-
-    t = torch.ones(2, 2, dtype=torch.bfloat16)
-    with pytest.raises(ValueError, match="frozen Engram table"):
-        extension.prepare_refit_info(
-            {"layers.1.engram.embed.weight": (t.shape, t.dtype)}
+    model = extension.engine.model_engine.model
+    model.model_config = SimpleNamespace(
+        quant_config=SimpleNamespace(
+            layer_quant_mode=SimpleNamespace(
+                has_fp8_block_scales=lambda: True,
+                has_mxfp8=lambda: False,
+            )
         )
+    )
 
-    # Non-expert weights reload directly per bucket; routed experts drop non-local
-    # expert 1 and stage per layer across split buckets before whole-layer reload.
-    info = {
-        "embed.weight": (t.shape, t.dtype),
-        "layers.0.attn.q.weight": (t.shape, t.dtype),
-        "layers.0.ffn.experts.0.w1.weight": (t.shape, t.dtype),
-        "layers.0.ffn.experts.0.w2.weight": (t.shape, t.dtype),
-        "layers.0.ffn.experts.1.w1.weight": (t.shape, t.dtype),
-        "layers.1.ffn.experts.0.w1.weight": (t.shape, t.dtype),
+    incoming = {
+        "layers.0.attn.wq_a.weight": torch.zeros(4, 4, dtype=torch.float8_e4m3fn),
+        "layers.0.attn.wq_a.scale": torch.ones(4, 1, dtype=torch.float8_e8m0fnu),
+        "layers.0.ffn.experts.0.w1.weight": torch.zeros(4, 4, dtype=torch.int8),
+        "layers.0.ffn.experts.0.w1.scale": torch.ones(4, 1, dtype=torch.float8_e8m0fnu),
     }
+    info = {name: (t.shape, t.dtype) for name, t in incoming.items()}
+
+    # Without pre-quantized bypass, Qwen validate_routed_experts would reject these keys.
     extension.prepare_refit_info(info)
-    buckets = [
-        [
-            ("embed.weight", t),
-            ("layers.0.attn.q.weight", t),
-            ("layers.0.ffn.experts.0.w1.weight", t),
-            ("layers.0.ffn.experts.1.w1.weight", t),
-        ],
-        [
-            ("layers.0.ffn.experts.0.w2.weight", t),
-            ("layers.1.ffn.experts.0.w1.weight", t),
-        ],
-    ]
+    assert extension._local_expert_lookup is None
 
     def packed_consumer(*, post_unpack_func, **_):
-        for bucket in buckets:
-            post_unpack_func(bucket)
+        post_unpack_func(list(incoming.items()))
 
     monkeypatch.setattr(backend, "packed_broadcast_consumer", packed_consumer)
     assert extension.update_weights_from_collective() is True
-    assert all(c.args[0] is vlm for c in model_loader.reload.call_args_list)
-    assert [set(c.args[1].keys()) for c in model_loader.reload.call_args_list] == [
-        {"embed.weight", "layers.0.attn.q.weight"},
-        {"layers.0.ffn.experts.0.w1.weight", "layers.0.ffn.experts.0.w2.weight"},
-        {"layers.1.ffn.experts.0.w1.weight"},
-    ]
+    sent = model_loader.reload.call_args.args[1]
+    assert sent == incoming
+    assert all(sent[name] is incoming[name] for name in incoming)
 
-    # Split-chunk IPC-ZMQ clones staged experts off the shared buffer before ACK.
-    ipc_info = {
-        "layers.0.ffn.experts.0.w1.weight": (t.shape, t.dtype),
-        "layers.0.ffn.experts.0.w2.weight": (t.shape, t.dtype),
-    }
-    extension.prepare_refit_info(ipc_info)
+    # IPC-ZMQ path shares the same bypass.
     model_loader.reload.reset_mock()
-    extension.zmq_socket.send.reset_mock()
-    ipc_buffer = torch.zeros(512, dtype=torch.uint8)
-    ipc_buffer[:8].view(torch.bfloat16).fill_(2.0)
-
-    def overwrite_after_first_ack(*_):
-        if extension.zmq_socket.send.call_count == 1:
-            ipc_buffer.fill_(0xFF)
-            ipc_buffer[:8].view(torch.bfloat16).fill_(3.0)
-
-    extension.zmq_socket.send.side_effect = overwrite_after_first_ack
+    ipc_key = "layers.0.attn.wq_a.weight"
+    buffer = torch.zeros(512, dtype=torch.uint8)
     extension.zmq_socket.recv_pyobj.side_effect = [
-        ("ipc_handle", ["layers.0.ffn.experts.0.w1.weight"], 512),
-        ("ipc_handle", ["layers.0.ffn.experts.0.w2.weight"], 512),
+        ("ipc_handle", [ipc_key], 512),
         IPCProtocol.COMPLETE,
     ]
-    monkeypatch.setattr(
-        backend, "rebuild_cuda_tensor_from_ipc", lambda h, d: ipc_buffer
-    )
+    monkeypatch.setattr(backend, "rebuild_cuda_tensor_from_ipc", lambda h, d: buffer)
     monkeypatch.setattr(backend.torch.cuda, "current_stream", lambda: MagicMock())
     monkeypatch.setattr(backend.torch.cuda, "empty_cache", lambda: None)
     assert extension.update_weights_via_ipc_zmq() is True
     model_loader.reload.assert_called_once()
-    reloaded = model_loader.reload.call_args.args[1]
-    assert torch.equal(
-        reloaded["layers.0.ffn.experts.0.w1.weight"],
-        torch.full((2, 2), 2.0, dtype=torch.bfloat16),
-    )
-    assert torch.equal(
-        reloaded["layers.0.ffn.experts.0.w2.weight"],
-        torch.full((2, 2), 3.0, dtype=torch.bfloat16),
-    )
-
-    # Incomplete expert layer raises and clears staging state.
-    extension.prepare_refit_info(ipc_info)
-    extension.zmq_socket.send.side_effect = None
-    extension.zmq_socket.recv_pyobj.side_effect = [
-        ("ipc_handle", ["layers.0.ffn.experts.0.w1.weight"], 512),
-        IPCProtocol.COMPLETE,
-    ]
-    with pytest.raises(RuntimeError, match="incomplete MoE expert layers"):
-        extension.update_weights_via_ipc_zmq()
-    assert extension._dsv41_staged_experts is None
-    assert extension._dsv41_reloaded_layers is None
-    model_loader.abort_update_weights.assert_called_once_with()
+    ipc_sent = model_loader.reload.call_args.args[1]
+    assert list(ipc_sent) == [ipc_key]
+    assert ipc_sent[ipc_key].dtype == torch.float8_e4m3fn
