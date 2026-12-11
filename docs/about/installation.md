@@ -103,6 +103,11 @@ Quick install:
 curl -LsSf https://astral.sh/uv/install.sh | sh
 ```
 
+NeMo RL requires one exact uv version, set by `required-version` in `pyproject.toml`. With any other version, uv stops and names the one it needs. Switch to it with:
+```sh
+uv self update <version>
+```
+
 ## Create Virtual Environment
 
 Initialize the NeMo RL project virtual environment:
