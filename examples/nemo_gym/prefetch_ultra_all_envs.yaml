@@ -11,9 +11,6 @@ defaults: legacy_environment_servers/ultra_rlvr.yaml
 env:
   should_use_nemo_gym: true
   nemo_gym:
-    # The inherited legacy file defines these two servers; their Gym configs are not prefetched here.
-    ns_tools_environment_server: null
-    math_formal_lean_refinement_environment_server: null
     # code_gen requires sandbox_config.image, and the dry run validates it. The dry run starts no
     # sandbox, so any string works here.
     code_gen:

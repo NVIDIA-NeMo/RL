@@ -127,7 +127,7 @@ For each external dataset you elect to use, you are responsible for confirming t
 
 ### Build the sandbox container
 
-Several Gym environments used by the Lightning blend, including `ns_tools` and `math_formal_lean`, execute verification tools in a sandbox container.
+The launch script starts a NeMo-Skills sandbox container next to the training job and requires `SANDBOX_CONTAINER`.
 Build it from the [NeMo Skills Dockerfile](https://github.com/NVIDIA-NeMo/Skills/blob/main/dockerfiles/Dockerfile.sandbox):
 
 ```bash
