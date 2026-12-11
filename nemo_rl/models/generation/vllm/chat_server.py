@@ -161,7 +161,7 @@ class NeMoRLMeasureChatRequest(NeMoRLChatCompletionRequest):
         return replace(super().build_tok_params(model_config), max_total_tokens=None)
 
 
-def apply_scheduling_priority(request: Any, *, vllm_cfg: dict[str, Any]) -> None:
+def apply_scheduling_priority(request: Any, *, vllm_cfg: Mapping[str, Any]) -> None:
     """Set the priority vLLM schedules a Gym call at, from the turn priority it brought.
 
     With ``vllm_cfg.turn_priority_aging_s`` the priority is aged at the call's
