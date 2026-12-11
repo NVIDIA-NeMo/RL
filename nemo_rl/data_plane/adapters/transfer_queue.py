@@ -996,12 +996,14 @@ def _init_tq(
                 },
             },
         }
-        if simple_cfg.async_checkpoint:
-            # Load the SimpleStorage-only hook only when it is requested.
-            from nemo_rl.data_plane.adapters.tq_simple_checkpoint import (
-                configure_simple_checkpoint,
-            )
+        # Load checkpoint hooks only for this optional storage backend.
+        from nemo_rl.data_plane.adapters.tq_simple_checkpoint import (
+            configure_simple_checkpoint,
+            configure_simple_storage_compaction,
+        )
 
+        configure_simple_storage_compaction()
+        if simple_cfg.async_checkpoint:
             configure_simple_checkpoint()
         if storage_unit_node_ids is not None:
             _pin_simple_storage_units(storage_unit_node_ids)
