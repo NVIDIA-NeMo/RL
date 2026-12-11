@@ -26,6 +26,10 @@ checkpointing:
   ft_save_period: null
   pretrained_checkpoint: null
   save_data_plane: false
+  exit_drain_max_s: null
+  ready_batch_projection: false
+  ready_batch_projection_margin: 1.25
+  fresh_batch_wave_s: null
   load_replay_buffer: true
 
 policy:

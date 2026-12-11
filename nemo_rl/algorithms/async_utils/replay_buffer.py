@@ -1289,6 +1289,9 @@ class TQReplayBuffer:
         # Per-slot target training step (set when force_in_order=True, else None).
         self.target_step_list: list[Optional[int]] = []
         self.ready_list: list[bool] = []
+        # Per-slot time.monotonic() of the reserve() that dispatched its rollout; None
+        # for a slot restored from a checkpoint, dispatched by an earlier process.
+        self.reserved_at_list: list[Optional[float]] = []
         self._group_ids: list[str] = []
         # Parallel to the lists above; populated only in token-capture mode.
         self._rollout_ids_list: list[Optional[list[str]]] = []
@@ -1480,6 +1483,7 @@ class TQReplayBuffer:
         self.end_weight_list.append(-1)
         self.target_step_list.append(target_step)
         self.ready_list.append(False)
+        self.reserved_at_list.append(time.monotonic())
         self._group_ids.append(group_id)
         self._rollout_ids_list.append(
             list(rollout_ids) if rollout_ids is not None else None
@@ -1829,6 +1833,7 @@ class TQReplayBuffer:
         del self.end_weight_list[idx]
         del self.target_step_list[idx]
         del self.ready_list[idx]
+        del self.reserved_at_list[idx]
         del self._group_ids[idx]
         del self._rollout_ids_list[idx]
         del self._staging_keys_list[idx]
@@ -2436,6 +2441,7 @@ class TQReplayBuffer:
             self.end_weight_list.append(group["end_weight"])
             self.target_step_list.append(group["target_step"])
             self.ready_list.append(True)
+            self.reserved_at_list.append(None)
             self._group_ids.append(group["group_id"])
             # Live token-capture reservations retain physical rollout IDs. Once a
             # group is canonical, only stable sample IDs are durable and sufficient
@@ -2455,6 +2461,31 @@ class TQReplayBuffer:
     def count_for_target_step(self, target_step: int) -> int:
         """Return how many slots are stamped with ``target_step``."""
         return sum(1 for target in self.target_step_list if target == target_step)
+
+    def ready_count_for_target_step(self, target_step: int) -> int:
+        """Return how many committed (ready) slots are stamped with ``target_step``."""
+        return sum(
+            1
+            for target, ready in zip(self.target_step_list, self.ready_list)
+            if target == target_step and ready
+        )
+
+    def unready_reserved_at_for_target_step(
+        self, target_step: int
+    ) -> list[Optional[float]]:
+        """Return when each unready slot stamped with ``target_step`` was reserved.
+
+        A slot is reserved as its rollout is dispatched, so these are the dispatch
+        times, on ``time.monotonic()``, of the step's groups still in flight; None
+        for a slot with no recorded time.
+        """
+        return [
+            reserved_at
+            for target, ready, reserved_at in zip(
+                self.target_step_list, self.ready_list, self.reserved_at_list
+            )
+            if target == target_step and not ready
+        ]
 
     def promote_ready_group(self, *, to_target_step: int) -> Optional[int]:
         """Re-stamp a finished group from a later step so it lands in this one.
