@@ -95,7 +95,7 @@ The installed TensorRT-LLM must provide the incremental-refit lifecycle APIs `be
 
 ## Minimal Configuration
 
-Colocated vLLM and SGLang refit need no transport configuration:
+Colocated vLLM, TensorRT-LLM, and SGLang refit need no transport configuration:
 
 ```yaml
 policy:

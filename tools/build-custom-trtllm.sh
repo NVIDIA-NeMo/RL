@@ -214,7 +214,12 @@ if p.exists():
         "glm52::glm52PlainLayerKernel, cudaFuncAttributeSharedMemoryMode,\n"
         "            cudaSharedMemoryModePreferOversizedSharedMemory));"
     )
-    if old in src:
+    if "cudaFuncAttributeSharedMemoryMode" in src and "CUDART_VERSION" not in src:
+        if old not in src:
+            raise SystemExit(
+                f"[ERROR] Expected patch target not found in {p} "
+                "(did TRT-LLM upstream reformat it?)"
+            )
         new = (
             "#if defined(CUDART_VERSION) && CUDART_VERSION >= 13050\n"
             + old

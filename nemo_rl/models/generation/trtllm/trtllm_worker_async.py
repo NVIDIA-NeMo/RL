@@ -34,7 +34,6 @@ import ray
 import torch
 
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
-from nemo_rl.distributed.virtual_cluster import PY_EXECUTABLES
 from nemo_rl.distributed.worker_group_utils import get_nsight_config_if_pattern_matches
 from nemo_rl.models.generation.interfaces import (
     GenerationDatumSpec,
@@ -47,7 +46,6 @@ from nemo_rl.models.generation.trtllm.config import (
     role_engine_config,
     validate_kv_cache_v2_compatibility,
 )
-from nemo_rl.utils.venvs import DEFAULT_VENV_DIR
 
 
 def _tag_nsys_output(output_spec: str, tag: str) -> str:
@@ -90,26 +88,9 @@ class TrtllmAsyncGenerationWorkerImpl:
         # Ray actors that each need a GPU.  The outer actor therefore
         # gives up its GPU reservation.
         resources: dict[str, Any] = {"num_gpus": 0, "num_cpus": 0}
-        # TRT-LLM's TllmGenFmhaKernel locates FMHA NVRTC headers via
-        # `popen("pip show tensorrt_llm")`. Pin the worker venv's bin dir to
-        # the front of PATH so `pip` resolves to the venv containing
-        # tensorrt_llm rather than the base container venv.
-        venv_root = os.environ.get("NEMO_RL_VENV_DIR") or DEFAULT_VENV_DIR
-        worker_venv_bin = os.path.join(
-            venv_root,
-            "nemo_rl.models.generation.trtllm.trtllm_worker_async.TrtllmAsyncGenerationWorker",
-            "bin",
-        )
-        worker_py_bin_dir = (
-            worker_venv_bin
-            if os.path.isdir(worker_venv_bin)
-            else os.path.dirname(PY_EXECUTABLES.TRTLLM)
-        )
-        worker_path = f"{worker_py_bin_dir}:" + os.environ.get("PATH", "")
         env_vars: dict[str, str] = {
             "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
             "NCCL_CUMEM_ENABLE": "1",
-            "PATH": worker_path,
         }
         init_kwargs: dict[str, Any] = {}
 
@@ -287,9 +268,7 @@ class TrtllmAsyncGenerationWorkerImpl:
             extra_trtllm_kwargs,
             disagg_enabled=self._disagg_role is not None,
         )
-        needs_kvcm1 = requires_kv_cache_manager_v1(
-            engine_cfg, disagg_enabled=self._disagg_role is not None
-        )
+        needs_kvcm1 = requires_kv_cache_manager_v1(engine_cfg)
         kv_cache_kwargs = dict(extra_trtllm_kwargs.pop("kv_cache_config", None) or {})
 
         # gpu_memory_utilization is a dedicated engine_cfg knob for
@@ -300,7 +279,8 @@ class TrtllmAsyncGenerationWorkerImpl:
         if needs_kvcm1 and "use_kv_cache_manager_v2" in getattr(
             KvCacheConfig, "model_fields", {}
         ):
-            kv_cache_kwargs.setdefault("use_kv_cache_manager_v2", False)
+            if kv_cache_kwargs.get("use_kv_cache_manager_v2") is None:
+                kv_cache_kwargs["use_kv_cache_manager_v2"] = False
         if kv_cache_kwargs:
             llm_kwargs["kv_cache_config"] = KvCacheConfig(**kv_cache_kwargs)
 

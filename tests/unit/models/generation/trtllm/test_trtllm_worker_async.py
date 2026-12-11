@@ -64,9 +64,7 @@ def _worker():
     return worker
 
 
-def test_configure_worker_reserves_gpus_for_internal_trtllm_actors(monkeypatch):
-    monkeypatch.setenv("PATH", "/usr/bin")
-
+def test_configure_worker_reserves_gpus_for_internal_trtllm_actors():
     resources, env_vars, init_kwargs, actor_options = (
         TrtllmAsyncGenerationWorkerImpl.configure_worker(
             num_gpus=2,
@@ -75,33 +73,16 @@ def test_configure_worker_reserves_gpus_for_internal_trtllm_actors(monkeypatch):
     )
 
     assert resources == {"num_gpus": 0, "num_cpus": 0}
-    assert env_vars["RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES"] == "1"
-    assert env_vars["NCCL_CUMEM_ENABLE"] == "1"
-    assert env_vars["PATH"].endswith(":/usr/bin")
+    assert env_vars == {
+        "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
+        "NCCL_CUMEM_ENABLE": "1",
+    }
     assert init_kwargs == {
         "bundle_indices": [2, 3],
         "bundle_pg_idx": 0,
         "fraction_of_gpus": 2,
     }
     assert actor_options == {}
-
-
-def test_configure_worker_prepends_trtllm_venv_bin_to_path(monkeypatch, tmp_path):
-    venv_bin = (
-        tmp_path
-        / "nemo_rl.models.generation.trtllm.trtllm_worker_async.TrtllmAsyncGenerationWorker"
-        / "bin"
-    )
-    venv_bin.mkdir(parents=True)
-    monkeypatch.setenv("NEMO_RL_VENV_DIR", str(tmp_path))
-    monkeypatch.setenv("PATH", "/opt/nemo_rl_venv/bin:/usr/bin")
-
-    _, env_vars, _, _ = TrtllmAsyncGenerationWorkerImpl.configure_worker(
-        num_gpus=1,
-        bundle_indices=(0, [0]),
-    )
-
-    assert env_vars["PATH"] == f"{venv_bin}:/opt/nemo_rl_venv/bin:/usr/bin"
 
 
 @pytest.mark.asyncio
@@ -413,6 +394,28 @@ def test_disagg_in_flight_defaults_to_kvcm1_and_cpp_transceiver(recorded_async_l
     }
 
 
+def test_disagg_in_flight_default_cache_transceiver_uses_cpp_runtime(
+    recorded_async_llm,
+):
+    import sys
+
+    llm_args = sys.modules["tensorrt_llm.llmapi.llm_args"]
+    llm_args.KvCacheConfig.model_fields = {"use_kv_cache_manager_v2": object()}
+    llm_args.CacheTransceiverConfig.model_fields = {"transceiver_runtime": object()}
+
+    cfg = _disagg_worker_config()
+    cfg["trtllm_cfg"]["in_flight_weight_updates"] = True
+    cfg["trtllm_cfg"]["prefill_engine"]["in_flight_weight_updates"] = True
+
+    kwargs = _engine_kwargs(recorded_async_llm, cfg)
+
+    assert kwargs["kv_cache_config"].kwargs["use_kv_cache_manager_v2"] is False
+    assert kwargs["cache_transceiver_config"].kwargs == {
+        "backend": "DEFAULT",
+        "transceiver_runtime": "CPP",
+    }
+
+
 def test_aggregated_in_flight_defaults_to_kvcm1(recorded_async_llm):
     import sys
 
@@ -421,6 +424,7 @@ def test_aggregated_in_flight_defaults_to_kvcm1(recorded_async_llm):
 
     cfg = _config()
     cfg["trtllm_cfg"]["in_flight_weight_updates"] = True
+    cfg["trtllm_kwargs"] = {"kv_cache_config": {"use_kv_cache_manager_v2": None}}
 
     kwargs = _engine_kwargs(recorded_async_llm, cfg)
 
@@ -454,7 +458,41 @@ def test_non_in_flight_allows_explicit_kvcm2(recorded_async_llm):
     assert kwargs["kv_cache_config"].kwargs["use_kv_cache_manager_v2"] is True
 
 
-@pytest.mark.parametrize("runtime", ["PYTHON", "DEFAULT"])
+def test_disagg_non_in_flight_with_recompute_allows_kvcm2_and_python_transceiver(
+    recorded_async_llm,
+):
+    import sys
+
+    llm_args = sys.modules["tensorrt_llm.llmapi.llm_args"]
+    llm_args.KvCacheConfig.model_fields = {"use_kv_cache_manager_v2": object()}
+    llm_args.CacheTransceiverConfig.model_fields = {"transceiver_runtime": object()}
+
+    cfg = _disagg_worker_config(
+        {
+            "kv_cache_config": {"use_kv_cache_manager_v2": True},
+            "cache_transceiver_config": {
+                "backend": "NIXL",
+                "transceiver_runtime": "PYTHON",
+            },
+        }
+    )
+    cfg["trtllm_cfg"]["in_flight_weight_updates"] = False
+    cfg["trtllm_cfg"]["recompute_kv_cache_after_weight_updates"] = True
+    cfg["trtllm_cfg"]["prefill_engine"]["in_flight_weight_updates"] = False
+    cfg["trtllm_cfg"]["prefill_engine"]["recompute_kv_cache_after_weight_updates"] = (
+        True
+    )
+
+    kwargs = _engine_kwargs(recorded_async_llm, cfg)
+
+    assert kwargs["kv_cache_config"].kwargs["use_kv_cache_manager_v2"] is True
+    assert kwargs["cache_transceiver_config"] == {
+        "backend": "NIXL",
+        "transceiver_runtime": "PYTHON",
+    }
+
+
+@pytest.mark.parametrize("runtime", ["PYTHON", "auto", "cpp"])
 def test_disagg_in_flight_rejects_non_cpp_transceiver_runtime(
     recorded_async_llm, runtime
 ):

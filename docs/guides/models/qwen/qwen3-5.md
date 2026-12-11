@@ -28,7 +28,7 @@ The Qwen3.5 family is supported on both the Megatron (MCore) and Automodel backe
 | Model | Modality | Training backend | Parallelism | Inference |
 | --- | --- | --- | --- | --- |
 | `Qwen/Qwen3.5-9B-Base` | LLM (dense) | Megatron | TP | vLLM |
-| `Qwen/Qwen3.5-35B-A3B-Base` | LLM (MoE) | Megatron | TP + EP + PP + CP | vLLM |
+| `Qwen/Qwen3.5-35B-A3B-Base` | LLM (MoE) | Megatron | TP + EP + PP + CP | vLLM, TensorRT-LLM |
 | `Qwen/Qwen3.5-35B-A3B-Base` | LLM (MoE) | Automodel | EP + CP | vLLM |
 | `Qwen/Qwen3.5-35B-A3B-Base` | VLM (MoE) | Megatron | TP + EP + PP + CP | vLLM |
 | `Qwen/Qwen3.5-35B-A3B-Base` | VLM (MoE) | Automodel | EP | vLLM |
