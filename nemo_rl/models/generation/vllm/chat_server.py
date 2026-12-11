@@ -374,6 +374,7 @@ class NeMoRLOpenAIServingMixin:
         # Resolve before TQ reads without mutating the host's ng_capture dictionary.
         serving_admission = admission
         verify_retained_media = False
+        rewritten_history = False
         if managed_capture:
             decision = resolve_capture_input(
                 admission,
@@ -389,6 +390,7 @@ class NeMoRLOpenAIServingMixin:
             admission = decision.storage
             serving_admission = decision.serving
             verify_retained_media = decision.verify_retained_media
+            rewritten_history = decision.rewritten_history
 
         return RenderedChat(
             template_token_ids=list(engine_prompt["prompt_token_ids"]),
@@ -399,6 +401,7 @@ class NeMoRLOpenAIServingMixin:
             admission=admission,
             serving_admission=serving_admission,
             verify_retained_media=verify_retained_media,
+            rewritten_history=rewritten_history,
             request_max_tokens=request_max_tokens,
             reasoning_ended=ended,
             conversation=conversation,
@@ -501,6 +504,7 @@ class RenderedChat:
     # How the prompt is served: "token_in" reads the prefix from TQ.
     serving_admission: Any
     verify_retained_media: bool
+    rewritten_history: bool
     # The output budget the request asked for, before the render lowered it.
     request_max_tokens: Optional[int]
     # Whether reasoning is over before the call generates (reasoning_ended).

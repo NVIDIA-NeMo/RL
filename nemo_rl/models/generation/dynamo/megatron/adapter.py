@@ -27,8 +27,9 @@ annotation. This adapter then:
 2. on a decode or aggregated engine, builds the engine's sampling from the
    rendered request, as Megatron-LM's chat endpoint does
    (:func:`gym_sampling_request`);
-3. runs Megatron-LM's decode leg (an aggregated engine's whole request), keeps the engine's final
-   record (``_stream_chunks``), stages a captured call in this process (the
+3. runs Megatron-LM's decode leg (an aggregated engine's whole request), reads
+   the request's ``policy_epoch`` from its final chunk's ``engine_data``, stages
+   a captured call in this process (the
    engine's rank zero, which holds its token-capture stager), and answers
    with one chunk whose ``engine_data`` carries the output the frontend builds
    the reply from and the call's
@@ -41,7 +42,6 @@ recovery) is Megatron-LM's own.
 from __future__ import annotations
 
 import asyncio
-import contextvars
 import dataclasses
 from collections.abc import AsyncGenerator
 from typing import Any, Optional, Protocol
@@ -59,12 +59,6 @@ from nemo_rl.models.generation.dynamo.chat_engine import (
 from nemo_rl.models.generation.gym_call import GymCallResult
 from nemo_rl.models.generation.gym_prompt import PreparedPrompt
 
-# The engine's final record of the Gym call this task is serving; set around
-# the decode leg so _stream_chunks can hand it over.
-_FINAL_RECORD: contextvars.ContextVar[Optional[dict[str, Any]]] = (
-    contextvars.ContextVar("nemo_rl_megatron_gym_final_record", default=None)
-)
-
 
 class GymCallHost(Protocol):
     """What the adapter needs from the Megatron worker it runs in (rank zero)."""
@@ -80,7 +74,7 @@ class GymCallHost(Protocol):
         prompt_token_ids: list[int],
         generated_token_ids: list[int],
         generated_log_probs: list[float],
-        final_record: dict[str, Any],
+        policy_epoch: Optional[list[list[int]]],
     ) -> dict[str, Any]:
         """Stage a captured call in one TQ write; returns its commit coordinates."""
         ...
@@ -122,27 +116,6 @@ def gym_sampling_request(
         },
         "output_options": ({"logprobs": 0} if captured or chat.get("logprobs") else {}),
     }
-
-
-class _FinalTee:
-    """An engine stream that also records its final record in ``sink``."""
-
-    def __init__(self, stream: Any, sink: dict[str, Any]) -> None:
-        self._stream = stream
-        self._sink = sink
-        self.request_id = stream.request_id
-
-    def __aiter__(self) -> "_FinalTee":
-        return self
-
-    async def __anext__(self) -> dict[str, Any]:
-        item = await self._stream.__anext__()
-        if "final" in item:
-            self._sink.update(item["final"])
-        return item
-
-    async def aclose(self) -> None:
-        await self._stream.aclose()
 
 
 class NemoRLMegatronLLMEngine(MegatronLLMEngine):
@@ -218,18 +191,13 @@ class NemoRLMegatronLLMEngine(MegatronLLMEngine):
         context: Any,
     ) -> Optional[dict[str, Any]]:
         """Run the decode leg, then stage or answer the call in one chunk."""
-        final: dict[str, Any] = {}
         token_ids: list[int] = []
         log_probs: list[float] = []
         last: dict[str, Any] = {}
-        reset = _FINAL_RECORD.set(final)
-        try:
-            async for chunk in super().generate(request, context):
-                token_ids += chunk.get("token_ids") or []
-                log_probs += chunk.get("log_probs") or []
-                last = chunk
-        finally:
-            _FINAL_RECORD.reset(reset)
+        async for chunk in super().generate(request, context):
+            token_ids += chunk.get("token_ids") or []
+            log_probs += chunk.get("log_probs") or []
+            last = chunk
         finish_reason = last.get("finish_reason")
         if finish_reason == "cancelled":
             # Nothing was staged: capture begins and completes in one write.
@@ -253,14 +221,15 @@ class NemoRLMegatronLLMEngine(MegatronLLMEngine):
                 prompt_token_ids=prompt_token_ids,
                 generated_token_ids=token_ids,
                 generated_log_probs=log_probs,
-                final_record=final,
+                # Megatron-LM's final chunk carries the request's
+                # (token_index, epoch) boundaries in engine_data.
+                policy_epoch=(last.get("engine_data") or {}).get("policy_epoch"),
             )
             result = GymCallResult(ng_commit_coords=coords)
         else:
             if wire["request"].get("logprobs"):
                 output["log_probs"] = log_probs
-            # DRAFT: routing_indices for router replay would come from the final
-            # record; router replay stays refused behind Dynamo
+            # DRAFT: router replay stays refused behind Dynamo
             # (MegatronDynamoGeneration.validate_settings).
             result = GymCallResult(
                 prompt_token_ids=prompt_token_ids,
@@ -280,15 +249,6 @@ class NemoRLMegatronLLMEngine(MegatronLLMEngine):
         if last.get("completion_usage") is not None:
             chunk["completion_usage"] = last["completion_usage"]
         return chunk
-
-    async def _stream_chunks(
-        self, stream: Any, prompt_token_ids: list[int], params: Any
-    ) -> AsyncGenerator[dict[str, Any], None]:
-        sink = _FINAL_RECORD.get()
-        if sink is not None:
-            stream = _FinalTee(stream, sink)
-        async for chunk in super()._stream_chunks(stream, prompt_token_ids, params):
-            yield chunk
 
 
 def _refusal(status: int, message: str) -> dict[str, Any]:

@@ -9,9 +9,11 @@
 #
 # Weight updates use the packed collective by default, as for backend: megatron
 # with colocated.enabled: false; refit_transport: mcore selects Megatron-Core's
-# native refit, as Megatron engines without Dynamo use. Every engine is
-# suspended for the refit in one wave, without waiting for decode to pull
+# native refit, as Megatron engines without Dynamo use. Before each refit every
+# engine is suspended in one wave, without waiting for decode to pull
 # handed-off prefill blocks; after the refit every engine resumes in one wave.
+# async_rl.generation_fleet_health.refit_timeout_s bounds each step
+# (null below: no deadline).
 # grpo_math_1B_dynamo_megatron_single_controller.yaml is the same run with
 # aggregated engines.
 defaults: grpo_math_1B_megatron_single_controller.yaml
@@ -56,7 +58,7 @@ policy:
         extra_cli_args: []
     # One prefill and one decode engine per replica; every engine has the
     # layout of policy.megatron_cfg with mcore_generation_config applied, plus
-    # its role's prefill_engine / decode_engine overrides below.
+    # its role's mcore_generation_config.prefill_engine / decode_engine below.
     disaggregation:
       enabled: true
       num_prefill_engines: 1
@@ -71,7 +73,7 @@ policy:
       expose_http_server: false
       # Only read by refit_transport: mcore (then nccl or gloo).
       refit_backend: null
-      # Per-role overrides. null = use the shared layout above; set to give
+      # Per-role overrides. null = use the shared value above; set to give
       # prefill and decode different layouts (Megatron reshards the KV handoff
       # between them) or request caps. Prefill holds each finished prompt until
       # decode claims it, so a shared max_requests can throttle prefill.

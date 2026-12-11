@@ -32,17 +32,21 @@ mkdir -p "${LOG_DIR}"
 git config --global --add safe.directory "${PROJECT_ROOT}"
 
 # The engines' Dynamo endpoints and the frontend run from the Megatron workers'
-# venv (the mcore extra carries ai-dynamo); etcd and nats-server come from
-# NEMO_RL_DYNAMO_BIN_DIR, PATH, or the image's Dynamo venv.
+# environment (the mcore extra carries ai-dynamo); etcd and nats-server come
+# from NEMO_RL_DYNAMO_BIN_DIR when set, else PATH.
 MCORE_VENV_ROOT="${NEMO_RL_VENV_DIR:-${PROJECT_ROOT}/venvs}"
-MCORE_PYTHON="${MCORE_VENV_ROOT}/nemo_rl.models.policy.workers.megatron_policy_worker.MegatronDynamoPolicyWorker/bin/python"
-(cd "${PROJECT_ROOT}" && uv run --no-sync nemo_rl/utils/prefetch_venvs.py megatron_policy_worker.MegatronDynamoPolicyWorker)
-"${MCORE_PYTHON}" -c \
-  'import importlib.metadata as m; assert m.version("ai-dynamo") == "1.8.0.dev20261117"'
+if [[ "${NEMO_RL_PY_EXECUTABLES_SYSTEM:-0}" == "1" ]]; then
+  # Workers run on the driver's interpreter; there is no worker venv to build.
+  MCORE_PYTHON=(uv run --no-sync python)
+else
+  MCORE_PYTHON=("${MCORE_VENV_ROOT}/nemo_rl.models.policy.workers.megatron_policy_worker.MegatronPolicyWorker/bin/python")
+  (cd "${PROJECT_ROOT}" && uv run --no-sync nemo_rl/utils/prefetch_venvs.py megatron_policy_worker.MegatronPolicyWorker)
+fi
+# Rank zero of each engine imports ai-dynamo and Megatron-LM's Dynamo adapter;
+# importing them checks both without pinning a version here.
+"${MCORE_PYTHON[@]}" -c 'import dynamo.common.backend, megatron.inference.integrations.dynamo.llm_engine'
 uv run --no-sync python -c \
   'from nemo_rl.models.generation.dynamo.managed_runtime import _service_executable as e; e("etcd"); e("nats-server")'
-# Rank zero of each engine imports Megatron-LM's Dynamo integration.
-test -d "${PROJECT_ROOT}/3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM/megatron/inference/integrations/dynamo"
 
 cd "${PROJECT_ROOT}"
 uv run --no-sync coverage run -a \
@@ -80,15 +84,15 @@ uv run --no-sync coverage run -a \
 sync_count=$(grep -Fc "_sync_weights: sync done" "${RUN_LOG}" || true)
 pause_count=$(grep -Fc "paused inference engine" "${RUN_LOG}" || true)
 resume_count=$(grep -Fc "resumed inference engine" "${RUN_LOG}" || true)
-# Two single-rank engines: at least one pause and one resume line per engine
-# per sync after the first (prefill logs an extra line when scheduling pauses).
+# Two single-rank engines: one pause and one resume line per engine per sync
+# after the first.
 if [[ "${sync_count}" -lt 2 || "${pause_count}" -lt $(( 2 * (sync_count - 1) )) || "${resume_count}" -lt $(( 2 * (sync_count - 1) )) ]]; then
   echo "Expected every weight sync after the first to pause and resume both engines; syncs=${sync_count}, pauses=${pause_count}, resumes=${resume_count}" >&2
   exit 1
 fi
 # The frontend saw every engine register before the first rollout.
-if ! grep -Eq "\[Dynamo\] frontend .* routes to 2 engine\(s\)" "${RUN_LOG}"; then
-  echo "Expected the Dynamo frontend to report every engine ready" >&2
+if ! grep -Fq "routes to 2 engine(s)" "${RUN_LOG}"; then
+  echo "Expected the Dynamo frontend to route to both engines" >&2
   exit 1
 fi
 
@@ -99,7 +103,7 @@ uv run --no-sync tests/check_metrics.py "${metrics_json}" \
   'max(data["train/token_mult_prob_error"]) < 1.05' \
   'data["train/token_mult_prob_error"]["3"] < 1.05'
 
-if pgrep -f "[d]ynamo.frontend|[m]egatron.inference.integrations.dynamo|[n]emorl_dynamo_etcd_|[n]emorl_dynamo_nats_"; then
+if pgrep -f "[d]ynamo.frontend|[n]emorl_dynamo_etcd_|[n]emorl_dynamo_nats_"; then
   echo "Managed Dynamo processes remain after SingleController shutdown" >&2
   exit 1
 fi

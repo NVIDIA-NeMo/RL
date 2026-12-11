@@ -218,6 +218,7 @@ class MegatronRenderer:
             admission = CaptureAdmission.model_validate(body["ng_capture"])
         serving_admission = admission
         verify_retained_media = False
+        rewritten_history = False
         if admission is not None and (
             admission.mode == "candidate" or admission.request_replay is not None
         ):
@@ -235,6 +236,7 @@ class MegatronRenderer:
             admission = decision.storage
             serving_admission = decision.serving
             verify_retained_media = decision.verify_retained_media
+            rewritten_history = decision.rewritten_history
         history_token_ids = None
         if required_prefix_token_ids is not None or (
             serving_admission is not None and serving_admission.mode == "token_in"
@@ -252,6 +254,7 @@ class MegatronRenderer:
             admission=admission,
             serving_admission=serving_admission,
             verify_retained_media=verify_retained_media,
+            rewritten_history=rewritten_history,
             has_media=False,
             request={key: value for key, value in body.items() if key != "messages"},
             request_max_tokens=request_max_tokens,

@@ -138,6 +138,7 @@ def _rendered(**fields) -> RenderedCall:
             "admission": None,
             "serving_admission": None,
             "verify_retained_media": False,
+            "rewritten_history": False,
             "multimodal": None,
             "request": {"model": "model"},
             "request_max_tokens": None,

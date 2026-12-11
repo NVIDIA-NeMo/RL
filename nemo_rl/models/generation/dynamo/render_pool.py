@@ -88,6 +88,7 @@ class RenderedCall:
     admission: Any
     serving_admission: Any
     verify_retained_media: bool
+    rewritten_history: bool
     # Whether the call has media, which the engine then processes itself.
     has_media: bool
     # The chat request as rendered (parsers may adjust it), without messages:

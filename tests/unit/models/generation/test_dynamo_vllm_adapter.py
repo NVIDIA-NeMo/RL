@@ -530,6 +530,7 @@ def _gym_call(token_ids: list[int], **fields) -> dict:
         "admission": None,
         "serving_admission": None,
         "verify_retained_media": False,
+        "rewritten_history": False,
     }
     wire: ForwardedCall = {
         "prepared_prompt": plan,

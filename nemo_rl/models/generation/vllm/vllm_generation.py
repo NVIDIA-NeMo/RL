@@ -220,6 +220,7 @@ class _TokenCaptureSetup:
     prefix_write_max_tokens: int
     prefix_writers: int
     prefix_read_max_rows: int
+    invalidate_rewritten_history: bool
 
 
 class VllmGeneration(GenerationInterface):
@@ -918,6 +919,7 @@ class VllmGeneration(GenerationInterface):
         prefix_write_max_tokens: int,
         prefix_writers: int,
         prefix_read_max_rows: int,
+        invalidate_rewritten_history: bool = False,
     ) -> "Optional[MediaColumnSpec]":
         """Install ledger-authoritative token capture in every DP-leader worker.
 
@@ -945,6 +947,7 @@ class VllmGeneration(GenerationInterface):
             prefix_write_max_tokens,
             prefix_writers,
             prefix_read_max_rows,
+            invalidate_rewritten_history,
         )
         futures = self.worker_group.run_all_workers_single_data(
             "setup_token_capture",
