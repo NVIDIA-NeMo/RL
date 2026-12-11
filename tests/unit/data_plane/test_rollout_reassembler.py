@@ -276,7 +276,7 @@ def test_finalize_group_zero_fills_missing_reward_components(tq_client, partitio
         fallback_weight_version=9,
         prompt_idx=17,
         # A sealed rollout has no components when its verifier omitted them or
-        # when it was restored from a schema 8 ledger.
+        # when it was restored from a schema 11 or earlier ledger.
         reward_components=[
             {"reward/correctness": 1.0, "reward/format": 0.5},
             None,

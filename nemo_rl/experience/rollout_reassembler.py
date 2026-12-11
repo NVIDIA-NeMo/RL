@@ -1030,7 +1030,7 @@ class RolloutReassembler:
             "reward_components must be one per rollout"
         )
         # Capture rollouts are sealed one at a time, so a rollout whose verifier
-        # omitted its components, or one restored from schema 8, has none: fill 0.0.
+        # omitted its components, or one restored from schema 11 or earlier, has none: fill 0.0.
         names = sorted({name for c in components_by_rollout if c for name in c})
         component_columns = reward_component_columns(
             [

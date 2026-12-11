@@ -1439,6 +1439,26 @@ def test_receipt_completion_carries_gym_reward_components():
     }
 
 
+def test_forest_receipt_completion_skips_gym_reward_components():
+    from nemo_rl.experience.rollout_reassembler import (
+        ActionOutputFlags,
+        RolloutSelection,
+    )
+
+    result = _mask_gate_receipt_result()
+    result["full_result"]["reward"] = 1.5
+    result["full_result"]["reward_components"] = {"correctness": 1.0, "format": 0.5}
+    result["logical_selection"] = RolloutSelection(
+        response_ids=("resp-0",),
+        action_flags=(ActionOutputFlags(False, False),),
+    )
+    impl = _nemo_gym_impl(True)
+    impl._forest_training = True
+    completion = impl._results_to_completions([result])[0][0]
+    assert completion.reward == 1.5
+    assert completion.reward_components is None
+
+
 @pytest.mark.parametrize(("reward", "expected"), [(0.25, 0.25), (None, 0.0)])
 def test_receipt_completion_keeps_independent_scalar_and_components(reward, expected):
     result = _mask_gate_receipt_result()
@@ -3958,6 +3978,50 @@ def test_capture_manager_forwards_reward_components_to_reassembly(
     )
     request, _ = _run(mgr.generate_for_finalization({"prompt": "p", "idx": 0}))
     assert request.reward_components == (components, components)
+
+
+@pytest.mark.parametrize("granularity", list(RecoveryGranularity))
+def test_forest_capture_manager_skips_reward_components_sealing_and_forwarding(
+    monkeypatch, granularity
+):
+    from nemo_rl.experience.rollout_reassembler import (
+        ActionOutputFlags,
+        RolloutSelection,
+    )
+
+    selection = RolloutSelection(
+        response_ids=("resp-0",),
+        action_flags=(ActionOutputFlags(False, False),),
+    )
+    components = {"reward/correctness": 0.5, "reward/format": 0.0}
+    original = _receipt_record
+
+    def with_forest_and_components(*args, **kwargs):
+        record = original(*args, **kwargs)
+        for completion in record.completions:
+            for entry in completion.env_extras["ng_receipt"]["manifest"]:
+                entry["model_call_id"] = "call"
+            completion.env_extras["ng_logical_selection"] = selection
+            completion.reward_components = dict(components)
+        return record
+
+    monkeypatch.setattr(
+        "nemo_rl.experience.rollout_recovery._owned_staging_key",
+        lambda owner, call_id, source: f"{source or owner}/{call_id}",
+    )
+    monkeypatch.setattr(f"{__name__}._receipt_record", with_forest_and_components)
+    mgr = _make_capture_manager(
+        _FakeCaptureBuffer(),
+        recovery_config=RolloutRecoveryConfig(
+            target_level=RecoveryTargetLevel(granularity.value)
+        ),
+    )
+    mgr._forest_training = True
+    request, _ = _run(mgr.generate_for_finalization({"prompt": "p", "idx": 0}))
+    assert request.logical_selections == (selection, selection)
+    assert request.reward_components is None
+    group = mgr.recovery_ledger.get_group(request.group_id)
+    assert [s.current_attempt.reward_components for s in group.siblings] == [None, None]
 
 
 def _components_by_generation(monkeypatch, by_generation):

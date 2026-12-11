@@ -2114,7 +2114,12 @@ class AsyncNemoGymRolloutImpl:
         # A sample without components gets zeros, as on the legacy path, so a
         # verify result that omits them does not fail the group's payload.
         component_columns = build_reward_component_columns(
-            [extract_reward_components(result["full_result"]) for result in results]
+            [
+                None
+                if self._forest_training and "receipt" in result
+                else extract_reward_components(result["full_result"])
+                for result in results
+            ]
         )
         completions = []
         for index, (result, matched) in enumerate(zip(results, rule_matches)):
@@ -3528,7 +3533,9 @@ class RolloutManager:
                     reward_log_context=env_extras.get("ng_reward_log_context"),
                     failure_kind=failure_kind,
                     logical_selection=selection,
-                    reward_components=completion.reward_components,
+                    reward_components=(
+                        None if self._forest_training else completion.reward_components
+                    ),
                 )
                 previous = pending_group_results.get(generation_index)
                 if previous is not None:
@@ -3564,7 +3571,9 @@ class RolloutManager:
                     reward_log_context=env_extras.get("ng_reward_log_context"),
                     failure_kind=failure_kind,
                     logical_selection=selection,
-                    reward_components=completion.reward_components,
+                    reward_components=(
+                        None if self._forest_training else completion.reward_components
+                    ),
                 )
 
         try:
@@ -3665,8 +3674,10 @@ class RolloutManager:
                     if self._forest_training
                     else None
                 ),
-                reward_components=self._recovery_ledger.finalization_reward_components(
-                    group_id
+                reward_components=(
+                    None
+                    if self._forest_training
+                    else self._recovery_ledger.finalization_reward_components(group_id)
                 ),
                 resolved_agent_name=resolved_agent_name,
                 attribution_key=attribution_key,
