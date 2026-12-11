@@ -269,6 +269,22 @@ def test_reinforce_plus_plus_requires_full_batch_statistics() -> None:
     validate_single_controller_config(cfg)
 
 
+def test_flash_reinforce_requires_full_batch_statistics_and_supports_single_rollout() -> (
+    None
+):
+    cfg = _master_config()
+    cfg.grpo.adv_estimator.name = "flash_reinforce"
+    cfg.grpo.num_generations_per_prompt = 1
+    cfg.policy["train_global_batch_size"] = cfg.grpo.num_prompts_per_step
+    cfg.async_rl.min_groups_for_streaming_train = 2
+
+    with pytest.raises(ValueError, match="flash_reinforce.*min_groups"):
+        validate_single_controller_config(cfg)
+
+    cfg.async_rl.min_groups_for_streaming_train = cfg.grpo.num_prompts_per_step
+    validate_single_controller_config(cfg)
+
+
 def test_streaming_uses_the_estimator_batch_requirement(monkeypatch) -> None:
     """Changing an estimator's requirement must not need a new name check."""
     monkeypatch.setattr(
