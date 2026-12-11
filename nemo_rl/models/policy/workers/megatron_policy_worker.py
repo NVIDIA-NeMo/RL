@@ -1397,17 +1397,6 @@ class MegatronPolicyWorkerImpl(
         ]
         return metrics, kept_seqs, kept_toks
 
-    def _maybe_snap_dsv41_engine_grid(self, update_successful: bool) -> None:
-        """Snap DeepSeek-V4.1 weights onto the rollout engine quantization grid after an update."""
-        grid = getattr(self, "_dsv41_engine_grid", None)
-        if grid is None:
-            from nemo_rl.utils.dsv41_delta_refit import Dsv41EngineGridWeights
-
-            grid = Dsv41EngineGridWeights(self)
-            self._dsv41_engine_grid = grid
-        if update_successful and grid.tensors:
-            grid.snap()
-
     @wrap_with_nvtx_name("megatron_policy_worker/train")
     def train(
         self,
@@ -1625,7 +1614,6 @@ class MegatronPolicyWorkerImpl(
                     update_successful, grad_norm, num_zeros_in_grad = (
                         self.optimizer.step()
                     )
-                    self._maybe_snap_dsv41_engine_grid(bool(update_successful))
                     # Megatron-LM PR #4116 replaced the optimizer.mtp_grad_norm attribute
                     # with a per-group dict populated during gradient clipping. Value is
                     # None when clip_grad == 0 or this rank owns no MTP-tagged params
@@ -2485,7 +2473,6 @@ class MegatronPolicyWorkerImpl(
         # opt.step clips internally (clip_grad config); operates on the
         # already-rescaled grad. Returns (success, grad_norm, num_zeros).
         update_successful, grad_norm, num_zeros_in_grad = self.optimizer.step()
-        self._maybe_snap_dsv41_engine_grid(bool(update_successful))
         mtp_grad_norm = (
             self.optimizer.grad_norms_by_group.get("mtp")
             if state["mtp_enabled"]
@@ -3480,40 +3467,11 @@ class MegatronPolicyWorkerImpl(
         self.refit_param_info_mcore = self._calculate_refit_param_info()
 
         # Collect tensor metadata for refit / hf side info.
-        from nemo_rl.utils import dsv41_delta_refit
-
-        generation_cfg = (getattr(self, "cfg", None) or {}).get("generation") or {}
-        colocated = bool((generation_cfg.get("colocated") or {}).get("enabled", False))
-        delta = None
-        if (
-            getattr(self, "draft_model", None) is None
-            and generation_cfg.get("backend") == "trtllm"
-            and not colocated
-            and generation_cfg.get("refit_transport") is None
-        ):
-            delta = dsv41_delta_refit.TrainerPlan(self.refit_conversion_tasks)
         refit_param_info_hf = {}
-        param_iter = (
-            self._iter_params_with_optional_kv_scales()
-            if delta is None
-            else self._iter_params_with_optional_kv_scales(conversion_tasks=delta.tasks)
-        )
-        for name, tensor in param_iter:
+        for name, tensor in self._iter_params_with_optional_kv_scales():
             refit_param_info_hf[name] = (tensor.shape, tensor.dtype)
-            if delta is not None:
-                delta.note(name)
 
         self._refit_param_info_hf = refit_param_info_hf
-        self._dsv41_delta = None
-        if delta is not None and delta.finish(refit_param_info_hf):
-            self._dsv41_delta = delta
-            return {
-                **refit_param_info_hf,
-                dsv41_delta_refit.MARKER: (
-                    torch.Size([delta.units]),
-                    torch.uint8,
-                ),
-            }
         return refit_param_info_hf
 
     def prepare_refit_info(
@@ -3784,6 +3742,31 @@ class MegatronPolicyWorkerImpl(
         """Return True if the train side stores weights as TE blockwise FP8."""
         return is_blockwise_fp8_param_storage(self.fp8_cfg)
 
+    @staticmethod
+    def _refit_skips_task(task: Any, *, skip_mtp: bool = False) -> bool:
+        """Return True for init-only buffers, frozen Engram tables, and unheld MTP tasks."""
+        mapping = getattr(task, "mapping", None)
+        if mapping is None:
+            return False
+        if type(mapping).__name__ == "InitOnlyMapping":
+            return True
+        hf_param = getattr(mapping, "hf_param", None)
+        names = hf_param.values() if isinstance(hf_param, dict) else [hf_param]
+        for name in names:
+            if not isinstance(name, str):
+                continue
+            if ".engram.embed." in name:
+                weight = getattr(task, "param_weight", None)
+                if weight is not None and weight.requires_grad:
+                    raise ValueError(
+                        f"{name} is trainable; skipping it during refit would leave "
+                        "the engine on stale Engram weights."
+                    )
+                return True
+            if skip_mtp and name.startswith("mtp."):
+                return True
+        return False
+
     def _build_refit_conversion_tasks(
         self, *, exclude_param_patterns: tuple[str, ...] = ()
     ) -> list:
@@ -3800,13 +3783,12 @@ class MegatronPolicyWorkerImpl(
                 )
             else:
                 tasks = self.megatron_bridge.get_conversion_tasks([self.model])
-            from nemo_rl.utils.dsv41_delta_refit import refit_skips_task
-
             skip_mtp = not getattr(self, "mtp_enabled", False)
             return [
                 task
                 for task in tasks
-                if task is not None and not refit_skips_task(task, skip_mtp=skip_mtp)
+                if task is not None
+                and not self._refit_skips_task(task, skip_mtp=skip_mtp)
             ]
 
     def _generation_needs_logical_weights(self) -> bool:
@@ -4259,27 +4241,6 @@ class MegatronPolicyWorkerImpl(
         num_buffers: Optional[int] = None,
         use_legacy_packing: bool = False,
     ) -> None:
-        delta = getattr(self, "_dsv41_delta", None)
-        if delta is not None:
-            plan = delta.plan(self.model_update_group)
-            if plan["names"]:
-                packed_broadcast_producer(
-                    iterator=delta.guard(
-                        self._iter_params_with_optional_kv_scales(
-                            kv_scales=kv_scales,
-                            conversion_tasks=plan["tasks"],
-                        ),
-                        plan["names"],
-                    ),
-                    group=self.model_update_group,
-                    src=0,
-                    post_iter_func=lambda x: x[1],
-                    buffer_size_bytes=buffer_size_bytes,
-                    num_buffers=num_buffers,
-                    use_legacy_packing=use_legacy_packing,
-                )
-            delta.commit(plan)
-            return
         # param_iterator will return (name, tensor), we only need tensor.
         packed_broadcast_producer(
             iterator=self._iter_params_with_optional_kv_scales(kv_scales=kv_scales),

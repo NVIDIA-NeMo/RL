@@ -15,6 +15,7 @@
 # trtllm_backend imports tensorrt_llm eagerly, so import it only inside tests.
 
 import contextlib
+import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -397,11 +398,14 @@ def test_fp8_refit_quantizes_only_routed_experts(monkeypatch):
     assert all(sent[name] is incoming[name] for name in kept)
 
 
-def test_dsv41_per_layer_and_delta_refit_filters_non_local_experts():
+def test_dsv41_per_layer_refit_filters_non_local_experts_and_unheld_subtrees(
+    monkeypatch,
+):
     from nemo_rl.models.generation.trtllm import trtllm_backend as backend
-    from nemo_rl.utils import dsv41_delta_refit
+    from nemo_rl.models.policy.utils import IPCProtocol
 
-    extension, _, _, model_loader, _ = _extension(backend)
+    extension, model_loader, _ = _ipc_extension(backend)
+    assert extension._dsv41_lm() is None
 
     class _FakeMoE(torch.nn.Module):
         def __init__(self):
@@ -414,52 +418,97 @@ def test_dsv41_per_layer_and_delta_refit_filters_non_local_experts():
             self.mlp = torch.nn.Module()
             self.mlp.experts = _FakeMoE()
 
-    lm = torch.nn.Module()
-    lm.config = SimpleNamespace(num_hidden_layers=2)
-    lm.model = torch.nn.Module()
-    lm.model.layers = torch.nn.ModuleList([_FakeLayer(), _FakeLayer()])
-    extension._dsv41_lm_cache = lm
+    class _FakeDsv41LM(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(num_hidden_layers=2)
+            self.model = torch.nn.Module()
+            self.model.layers = torch.nn.ModuleList([_FakeLayer(), _FakeLayer()])
+
+    class _FakeVLM(torch.nn.Module):
+        def __init__(self, vision=None):
+            super().__init__()
+            self.vision = vision
+            self.llm = _FakeDsv41LM()
+            self.model_config = SimpleNamespace(quant_config=None)
+
+    vlm = _FakeVLM(vision=None)
+    extension.engine.model_engine.model = vlm
+    extension._dsv41_lm_cache = None
+    monkeypatch.setitem(
+        sys.modules,
+        "tensorrt_llm._torch.models.modeling_deepseekv41",
+        SimpleNamespace(DeepseekV41ForCausalLM=_FakeDsv41LM),
+    )
+    assert extension._dsv41_lm() is vlm.llm
 
     t = torch.ones(2, 2, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="frozen Engram table"):
+        extension.prepare_refit_info(
+            {"layers.1.engram.embed.weight": (t.shape, t.dtype)}
+        )
+
+    # Text-only engine drops vision.* and unconfigured mtp.*, stages per layer across
+    # split buckets, drops non-local expert 1, and reloads through the root model.
     info = {
         "embed.weight": (t.shape, t.dtype),
+        "vision.patch.weight": (t.shape, t.dtype),
+        "mtp.0.head.weight": (t.shape, t.dtype),
         "layers.0.attn.q.weight": (t.shape, t.dtype),
         "layers.0.ffn.experts.0.w1.weight": (t.shape, t.dtype),
         "layers.0.ffn.experts.1.w1.weight": (t.shape, t.dtype),
         "layers.1.attn.q.weight": (t.shape, t.dtype),
         "layers.1.ffn.experts.0.w1.weight": (t.shape, t.dtype),
-        dsv41_delta_refit.MARKER: (torch.Size([5]), torch.uint8),
     }
     extension.prepare_refit_info(info)
-    assert extension._dsv41_delta_num_units == 5
+    buckets = [
+        [
+            ("embed.weight", t),
+            ("vision.patch.weight", t),
+            ("mtp.0.head.weight", t),
+            ("layers.0.attn.q.weight", t),
+            ("layers.0.ffn.experts.0.w1.weight", t),
+        ],
+        [
+            ("layers.0.ffn.experts.1.w1.weight", t),
+            ("layers.1.attn.q.weight", t),
+            ("layers.1.ffn.experts.0.w1.weight", t),
+        ],
+    ]
 
-    # Full pass (all 5 units selected): expert 1 on layer 0 is non-local and dropped.
-    items = list(extension._dsv41_delta_select([1, 1, 1, 1, 1]))
-    assert len(items) == 6
-    extension._dsv41_receive([(name, t) for name, _ in items])
-    extension._dsv41_flush()
-    extension._dsv41_delta_base_ok = True
+    def packed_consumer(*, post_unpack_func, **_):
+        for bucket in buckets:
+            post_unpack_func(bucket)
 
-    reloaded_full = [set(c.args[1].keys()) for c in model_loader.reload.call_args_list]
-    assert reloaded_full == [
+    monkeypatch.setattr(backend, "packed_broadcast_consumer", packed_consumer)
+    assert extension.update_weights_from_collective() is True
+    assert all(c.args[0] is vlm for c in model_loader.reload.call_args_list)
+    assert [set(c.args[1].keys()) for c in model_loader.reload.call_args_list] == [
         {"layers.0.attn.q.weight", "layers.0.ffn.experts.0.w1.weight"},
         {"layers.1.attn.q.weight", "layers.1.ffn.experts.0.w1.weight"},
         {"embed.weight"},
     ]
 
-    # Delta pass skipping both routed-expert units (units 1 and 3).
-    model_loader.reload.reset_mock()
-    delta_items = list(extension._dsv41_delta_select([1, 0, 1, 0, 1]))
-    assert [name for name, _ in delta_items] == [
-        "embed.weight",
-        "layers.0.attn.q.weight",
-        "layers.1.attn.q.weight",
+    # Multimodal + configured MTP layer keeps vision.* and mtp.0.* (dropping mtp.1.*).
+    vlm.vision = object()
+    vlm.llm.model.layers.append(_FakeLayer())
+    assert extension._dsv41_group("vision.patch.weight") == "global"
+    assert extension._dsv41_group("mtp.0.head.weight") == "mtp"
+    assert extension._dsv41_group("mtp.1.head.weight") is None
+
+    # Incomplete IPC-ZMQ refit raises and clears staging state.
+    vlm.vision = None
+    vlm.llm.model.layers.pop(-1)
+    extension.prepare_refit_info(info)
+    buffer = torch.zeros(512, dtype=torch.uint8)
+    extension.zmq_socket.recv_pyobj.side_effect = [
+        ("ipc_handle", ["embed.weight"], 512),
+        IPCProtocol.COMPLETE,
     ]
-    extension._dsv41_receive([(name, t) for name, _ in delta_items])
-    extension._dsv41_flush()
-    model_loader.reload.assert_called_once()
-    assert set(model_loader.reload.call_args.args[1].keys()) == {
-        "embed.weight",
-        "layers.0.attn.q.weight",
-        "layers.1.attn.q.weight",
-    }
+    monkeypatch.setattr(backend, "rebuild_cuda_tensor_from_ipc", lambda h, d: buffer)
+    monkeypatch.setattr(backend.torch.cuda, "current_stream", lambda: MagicMock())
+    with pytest.raises(RuntimeError, match="incomplete"):
+        extension.update_weights_via_ipc_zmq()
+    assert extension._dsv41_groups is None
+    assert extension._dsv41_seen is None
+    model_loader.abort_update_weights.assert_called_once_with()

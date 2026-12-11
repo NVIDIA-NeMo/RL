@@ -232,6 +232,44 @@ def test_megatron_fp8_refit_tasks_preserve_backend_export(
     # export still needs physical FP8 data and scales.
     assert worker._build_bulk_refit_conversion_tasks() == logical_tasks[1:]
 
+    # _build_refit_conversion_tasks skips InitOnlyMapping, frozen Engram tables,
+    # and mtp.* only when mtp_enabled is False, while failing loud on trainable Engram.
+    class InitOnlyMapping:
+        hf_param = "layers.0.buf.__init_only__"
+
+    init_only = SimpleNamespace(mapping=InitOnlyMapping())
+    frozen_engram = SimpleNamespace(
+        mapping=SimpleNamespace(hf_param="layers.1.engram.embed.weight"),
+        param_weight=torch.nn.Parameter(torch.zeros(2, 2), requires_grad=False),
+    )
+    mtp_task = SimpleNamespace(
+        mapping=SimpleNamespace(hf_param="mtp.0.head.weight"),
+    )
+    keep_task = SimpleNamespace(
+        mapping=SimpleNamespace(hf_param="layers.0.attn.q.weight"),
+    )
+    worker.fp8_cfg = None
+    worker.cfg = {"generation": {"backend": "trtllm"}}
+    worker.megatron_bridge = SimpleNamespace(
+        get_conversion_tasks=MagicMock(
+            return_value=[init_only, frozen_engram, mtp_task, keep_task]
+        )
+    )
+    worker.mtp_enabled = False
+    assert worker._build_refit_conversion_tasks() == [keep_task]
+    worker.mtp_enabled = True
+    assert worker._build_refit_conversion_tasks() == [mtp_task, keep_task]
+
+    trainable_engram = SimpleNamespace(
+        mapping=SimpleNamespace(hf_param="layers.1.engram.embed.weight"),
+        param_weight=torch.nn.Parameter(torch.zeros(2, 2), requires_grad=True),
+    )
+    worker.megatron_bridge = SimpleNamespace(
+        get_conversion_tasks=MagicMock(return_value=[trainable_engram])
+    )
+    with pytest.raises(ValueError, match="trainable"):
+        worker._build_refit_conversion_tasks()
+
 
 def test_fp8_export_payload_survives_for_non_megatron_backends() -> None:
     """The misc/collective vLLM export retains Bridge's physical FP8 payload.
