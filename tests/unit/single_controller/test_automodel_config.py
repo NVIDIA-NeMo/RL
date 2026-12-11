@@ -62,7 +62,6 @@ def test_lookahead_supported(
     "path,value",
     [
         ("on_policy_distillation.enabled", True),
-        ("grpo.use_dynamic_sampling", True),
         ("token_capture.enabled", True),
         ("async_rl.sampler.name", "ready_first"),
         ("async_rl.min_groups_for_streaming_train", 0),
@@ -149,4 +148,39 @@ def test_streaming_rejects_independent_loss_normalization(config, option, value)
     config["async_rl"]["min_groups_for_streaming_train"] = 1
     config["loss_fn"][option] = value
     with pytest.raises(ValueError, match=r"loss_fn\.positive_example_nll_weight"):
+        _validate_automodel_single_controller_config(MasterConfig(**config))
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
+def test_dapo_supported(config: dict[str, Any], streaming: bool) -> None:
+    config["grpo"]["use_dynamic_sampling"] = True
+    config["policy"].update(train_micro_batch_size=1, logprob_batch_size=1)
+    if streaming:
+        config["async_rl"]["min_groups_for_streaming_train"] = 1
+        config["async_rl"]["max_groups_for_streaming_train"] = 1
+    validate_single_controller_config(MasterConfig(**config))
+
+
+def test_dapo_rejects_independent_loss_normalization(
+    config: dict[str, Any],
+) -> None:
+    config["grpo"]["use_dynamic_sampling"] = True
+    config["loss_fn"]["positive_example_nll_weight"] = 0.1
+    with pytest.raises(ValueError, match=r"loss_fn\.positive_example_nll_weight"):
+        _validate_automodel_single_controller_config(MasterConfig(**config))
+
+
+def test_dapo_dynamic_execution_requires_joint_qualification(
+    config: dict[str, Any],
+) -> None:
+    config["grpo"]["use_dynamic_sampling"] = True
+    config["policy"]["dynamic_batching"]["enabled"] = True
+    with pytest.raises(ValueError, match="policy.dynamic_batching.enabled"):
+        _validate_automodel_single_controller_config(MasterConfig(**config))
+
+
+def test_dapo_pipeline_parallelism_deferred(config: dict[str, Any]) -> None:
+    config["grpo"]["use_dynamic_sampling"] = True
+    config["policy"]["automodel_cfg"]["pipeline_parallel_size"] = 2
+    with pytest.raises(ValueError, match="pipeline_parallel_size"):
         _validate_automodel_single_controller_config(MasterConfig(**config))

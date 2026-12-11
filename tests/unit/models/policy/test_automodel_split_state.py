@@ -312,18 +312,31 @@ def test_dispatch_requires_begin(worker):
         dispatch(worker)
 
 
-@pytest.mark.parametrize("minimum,maximum", [(1, 2), (2, 3), (0, 0)])
-def test_rejects_incomplete_or_unequal_dp_batch(worker, monkeypatch, minimum, maximum):
+@pytest.mark.parametrize(
+    "minimum,maximum,mbs", [(1, 2, 1), (2, 3, 1), (0, 0, 1), (3, 3, 2)]
+)
+def test_rejects_unaligned_or_unequal_dp_batch(
+    worker: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    minimum: int,
+    maximum: int,
+    mbs: int,
+) -> None:
     def reduce_sizes(sizes, **kwargs):
         sizes.copy_(torch.tensor([minimum, -maximum]))
 
     monkeypatch.setattr(torch.distributed, "all_reduce", reduce_sizes)
-    worker.begin_train_step(Mock())
+    before = worker.model.weight.detach().clone()
+    worker.begin_train_step(Mock(), gbs=8, mbs=mbs)
     with pytest.raises(ValueError, match="every DP rank"):
-        dispatch(worker)
+        worker.train_microbatch(Mock(size=minimum))
     with pytest.raises(RuntimeError, match="successfully completed"):
         worker.finish_train_step()
     worker.abort_train_step()
+    torch.testing.assert_close(before, worker.model.weight)
+    assert worker.model.weight.grad is None
+    assert not worker.optimizer.state
+    assert worker.scheduler.last_epoch == 0
 
 
 def test_failed_backward_can_abort_and_start_again(worker, monkeypatch):
@@ -394,6 +407,32 @@ def test_streaming_retains_gradients_until_one_update(
     torch.testing.assert_close(seen[0], first_grad * 2 / (4 if token_level else 2))
     assert worker.scheduler.last_epoch == 1
     assert worker.model.weight.grad is None
+
+
+@pytest.mark.parametrize("num_chunks", [1, 2])
+def test_short_step_normalizes_only_accepted_tokens(
+    worker: Any, num_chunks: int
+) -> None:
+    worker.cfg["train_global_batch_size"] = 8
+    worker.max_grad_norm = 100.0
+    before = worker.model.weight.detach().clone()
+    worker.begin_train_step(
+        ClippedPGLossFn(ClippedPGLossConfig(normalization="global_token_mean"))
+    )
+    for _ in range(num_chunks):
+        partial_batch(worker)
+        torch.testing.assert_close(worker.model.weight, before)
+        assert not worker.optimizer.state
+        assert worker.scheduler.last_epoch == 0
+    numerator_gradient = worker.model.weight.grad.detach().clone()
+    worker.finish_train_step()
+    expected_gradient = numerator_gradient / (2 * num_chunks)
+    torch.testing.assert_close(worker.model.weight, before - 0.1 * expected_gradient)
+    torch.testing.assert_close(
+        worker.optimizer.state[worker.model.weight]["momentum_buffer"],
+        expected_gradient,
+    )
+    assert worker.scheduler.last_epoch == 1
 
 
 def test_streaming_zero_tokens_requires_abort(worker: Any) -> None:

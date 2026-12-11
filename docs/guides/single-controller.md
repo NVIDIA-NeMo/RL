@@ -19,7 +19,7 @@ uv run examples/run_grpo_single_controller.py --config <your-sc.yaml>
 ### AutoModel full-batch baseline
 
 AutoModel supports the initial text GRPO baseline: dense and MoE full-parameter FSDP2, TP=CP=1, fixed microbatches, disaggregated async vLLM, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step` for full-batch execution.
-Packing, dynamic batching, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, dynamic sampling, and token capture are not enabled in this stage.
+Packing, dynamic batching, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, and token capture are not enabled in this stage. AutoModel also supports [dynamic sampling](#dynamic-sampling) with the restrictions listed there.
 Both prompt-drop budgets must be zero.
 Explicit unsupported settings fail at setup.
 
@@ -29,7 +29,7 @@ The same full-batch lifecycle and gradient clipping operate on AutoModel's exper
 
 One full-batch dispatch still runs multiple backend forward/backward passes.
 The optimizer and scheduler advance once, in `finish_train_step`.
-A failed dispatch or commit ends the run, which is then restarted from a checkpoint; in this stage `abort_train_step` is exercised only by unit tests.
+A failed dispatch or commit ends the run, which is then restarted from a checkpoint. An exhausted DAPO step below the train/skip floor aborts without an optimizer update.
 The existing synchronous AutoModel training path retains its broader configuration support.
 
 Run the checkpoint/resume integration smoke on two GPUs:
@@ -488,6 +488,16 @@ When sizing replay storage, allow for up to `max_buffered_rollouts + 2 × num_pr
 With data-plane checkpointing, completed groups retain their queue order, selected groups retain their batch assignments, and pending prompts retain their source dataset identity. Unfinished rollouts run again after resume and may finish in a different order.
 
 ## Dynamic sampling
+
+AutoModel supports dynamic sampling with full-batch or streaming dispatch; see the [DAPO recipe](../../examples/configs/recipes/llm/dapo-qwen2.5-1.5b-instruct-1n8g-automodel-single-controller.yaml). In addition to the AutoModel restrictions above, it requires:
+
+| Setting | AutoModel DAPO requirement |
+|---|---|
+| Sampler and parallelism | `in_order`, TP=CP=PP=1, fixed microbatches |
+| Dispatch alignment | Each dispatched chunk must contain a multiple of `actual_DP × lcm(train_micro_batch_size, logprob_batch_size)` rows; individual prompt groups need not satisfy this multiple |
+| Independently normalized losses | `loss_fn.positive_example_nll_weight: 0` and zero auxiliary-loss coefficients on loaded native MoE gates |
+
+At data exhaustion, aligned accepted batches at or above `async_rl.rollout_failure.min_step_batch_fraction` train with actual valid counts; aligned below-floor steps discard any accumulated gradients. Unaligned tails remain unsupported and raise during selection or dispatch, rather than being padded or silently dropped. Streaming remains experimental and requires the model-specific numerical qualification described above.
 
 Set `grpo.use_dynamic_sampling: true` to drop prompt groups whose participating rewards carry no group-relative advantage signal, as in [DAPO](dapo.md). The filter reads the environment's reward as the environment returned it, before `env.nemo_gym.effort_levels` shaping and `reward_penalties`, on both rollout paths. A group whose rewards differ only because of that shaping or a penalty is therefore dropped, even though the trained rewards differ. `in_order` and `ready_first` draw substitutes from a filtering pool. `in_order` can fill a stamped step immediately by borrowing a later step's finished group; `ready_first` does not stamp steps. `windowed` uses later ordinary dispatches instead of a pool. Setup requires:
 

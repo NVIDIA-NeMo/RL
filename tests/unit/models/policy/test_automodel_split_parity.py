@@ -22,6 +22,7 @@ and every per-microbatch metric of each optimizer step.
 
 import itertools
 import math
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -87,6 +88,7 @@ def _make_policy(
     logprob_chunk_size: int | None,
     precision: str = "bfloat16",
     torch_moe: bool = False,
+    global_batch_size: int | None = None,
 ) -> tuple[Policy, RayVirtualCluster]:
     cluster = RayVirtualCluster(
         name=cluster_name,
@@ -98,6 +100,8 @@ def _make_policy(
     config = create_test_config(
         model_name, precision=precision, expert_parallel_size=expert_parallel_size
     )
+    if global_batch_size is not None:
+        config["train_global_batch_size"] = global_batch_size
     automodel_cfg = config["automodel_cfg"]
     if expert_parallel_size == 1:
         # Shipped dense recipes omit the key; setup treats that as EP=1.
@@ -197,10 +201,12 @@ def _loss_fns() -> list[ClippedPGLossFn]:
     ]
 
 
-def _run_sync(policy: Policy, data: BatchedDataDict) -> list[dict[str, Any]]:
+def _run_sync(
+    policy: Policy, data: BatchedDataDict, *, gbs: int | None = None
+) -> list[dict[str, Any]]:
     policy.prepare_for_training()
     return [
-        policy.train(data, loss_fn)
+        policy.train(data, loss_fn, gbs=gbs)
         for loss_fn in _loss_fns()
         for _step in range(NUM_STEPS)
     ]
@@ -442,6 +448,51 @@ def test_partial_dispatch_matches_fp32_sync_train(tiny_fp32_model_path) -> None:
 
     assert all(result["grad_norm"] > 0 for result in sync_results)
     _assert_step_metrics_match(sync_results, split_results, partial_dispatch=True)
+    for expected, actual in zip(sync_weights, split_weights, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=RTOL, atol=ATOL)
+
+
+@pytest.mark.timeout(900)
+def test_exhausted_tail_matches_direct_accepted_rows(
+    tiny_fp32_model_path: Path,
+) -> None:
+    if torch.cuda.device_count() < NUM_GPUS:
+        pytest.skip("Requires two CUDA GPUs")
+    model_path = str(tiny_fp32_model_path)
+    policy, cluster = _make_policy(
+        model_path,
+        "automodel-dapo-tail-sync",
+        expert_parallel_size=1,
+        logprob_chunk_size=None,
+        precision="float32",
+        global_batch_size=8,
+    )
+    accepted_rows = policy.cfg["train_global_batch_size"] // 2
+    data = _make_grpo_batch(accepted_rows)
+    try:
+        _add_logprobs(policy, data)
+        sync_results = _run_sync(policy, data, gbs=accepted_rows)
+        sync_weights = _local_weights(policy)
+    finally:
+        policy.shutdown()
+        cluster.shutdown()
+
+    policy, cluster = _make_policy(
+        model_path,
+        "automodel-dapo-tail-split",
+        expert_parallel_size=1,
+        logprob_chunk_size=None,
+        precision="float32",
+        global_batch_size=8,
+    )
+    try:
+        split_results = _run_split(policy, data)
+        split_weights = _local_weights(policy)
+    finally:
+        policy.shutdown()
+        cluster.shutdown()
+
+    _assert_step_metrics_match(sync_results, split_results)
     for expected, actual in zip(sync_weights, split_weights, strict=True):
         torch.testing.assert_close(actual, expected, rtol=RTOL, atol=ATOL)
 

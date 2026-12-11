@@ -43,6 +43,7 @@ run_test      uv run --no-sync bash ./tests/functional/sft_automodel_lora.sh
 run_test      uv run --no-sync bash ./tests/functional/test_automodel_extra_installed_correctly.sh
 run_test fast uv run --no-sync bash ./tests/functional/automodel_sc_full_batch_smoke.sh
 run_test fast uv run --no-sync bash ./tests/functional/automodel_sc_streaming_smoke.sh
+run_test fast uv run --no-sync bash ./tests/functional/automodel_sc_dapo_smoke.sh
 
 cd ${PROJECT_ROOT}/tests
 if compgen -G ".coverage*" > /dev/null; then

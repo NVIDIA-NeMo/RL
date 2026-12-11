@@ -2174,14 +2174,13 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
     generation = policy["generation"]
     lora = automodel.get("lora_cfg")
     draft = policy.get("draft")
-    # The optimizer needs a complete batch across the step.
     unsupported = {
         "ppo": is_ppo_run(master_config),
         "loss_fn.positive_example_nll_weight": (
-            streaming and master_config.loss_fn.positive_example_nll_weight != 0
+            (streaming or algo_cfg.use_dynamic_sampling)
+            and master_config.loss_fn.positive_example_nll_weight != 0
         ),
         "on_policy_distillation.enabled": opd_module.is_opd_enabled(master_config),
-        "grpo.use_dynamic_sampling": algo_cfg.use_dynamic_sampling,
         "token_capture.enabled": master_config.token_capture.enabled,
         "async_rl.sampler.name": not isinstance(sampler, InOrderSamplerConfig),
         "async_rl.min_groups_for_streaming_train": (
@@ -2209,6 +2208,9 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
         "policy.automodel_cfg.context_parallel_size": (
             automodel["context_parallel_size"] != 1
         ),
+        "policy.automodel_cfg.pipeline_parallel_size": (
+            algo_cfg.use_dynamic_sampling and automodel["pipeline_parallel_size"] != 1
+        ),
         "policy.automodel_cfg.dp_replicate_size": (
             automodel.get("dp_replicate_size") not in (None, 1)
         ),
@@ -2233,6 +2235,8 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
             "streaming, no prompt drops, disaggregated async vLLM, fixed "
             "microbatches, FSDP2 with "
             "TP=CP=1, and unquantized bf16/fp32 full-parameter training. "
+            "DAPO requires PP=1; streaming and DAPO tails require "
+            "positive_example_nll_weight=0. "
             f"Unsupported: {', '.join(rejected)}"
         )
 
