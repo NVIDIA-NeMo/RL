@@ -372,6 +372,8 @@ class GenerationDatumSpec(TypedDict):
     - input_ids: Tensor of token IDs representing the input sequences (right padded)
     - input_lengths: Tensor containing the actual length of each sequence (without padding)
     - stop_strings: Optional list of strings to stop generation (per sample)
+    - max_new_tokens_for_sample: Optional per-sample cap on generated tokens (vLLM
+      only); None keeps the configured max_new_tokens for that sample
     - __extra__: Additional model-specific data fields
 
     Example of a batch with 4 entries with different sequence lengths:
@@ -397,6 +399,7 @@ class GenerationDatumSpec(TypedDict):
     input_ids: torch.Tensor
     input_lengths: torch.Tensor
     stop_strings: NotRequired[list[str]]
+    max_new_tokens_for_sample: NotRequired[list[int | None]]
     __extra__: Any
 
 
@@ -711,6 +714,11 @@ class GenerationInterface(ABC):
         generation_prefix_cuts_enabled: bool = False,
         generation_cut_control_token: str | None = None,
         generation_cut_control_timeout_s: float | None = None,
+        prefix_write_max_rows: int,
+        prefix_write_max_tokens: int,
+        prefix_writers: int,
+        prefix_read_max_rows: int,
+        invalidate_rewritten_history: bool = False,
     ) -> "Optional[MediaColumnSpec]":
         """Install token capture in the serving workers (``token_capture.enabled``).
 
@@ -736,6 +744,17 @@ class GenerationInterface(ABC):
                 coordinator to authorize generation-cut requests.
             generation_cut_control_timeout_s: Bound on one generation-cut
                 request; calls not cut by then are acknowledged as failures.
+            prefix_write_max_rows: Maximum rows per TQ write at a checkpoint cut.
+            prefix_write_max_tokens: Maximum tokens per TQ write at a checkpoint
+                cut; a single larger row is written alone.
+            prefix_writers: Writer actors per engine, or per HTTP frontend on
+                native vLLM, that build and write a cut's rows in parallel, on
+                a TransferQueue data plane.
+            prefix_read_max_rows: Maximum rows per TQ read at restore; 1 reads
+                each restore on its own.
+            invalidate_rewritten_history: Whether workers fail the capture of a
+                call whose assistant history matches no captured call, masking
+                its rollout (``token_capture.forest.invalidate_rewritten_history``).
 
         Returns:
             With ``capture_media``, the pixel dtype and patch size the workers

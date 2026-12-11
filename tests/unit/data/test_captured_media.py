@@ -827,11 +827,10 @@ def _stage_media_prefix(dp, tokens, prompt):
             worker, SimpleNamespace(media=media)
         ),
     )
-    staged = sink.stage_generation_prefix(
-        record, checkpoint_id="checkpoint-1", chunk_sequence=0
+    [staged_key] = sink.stage_generation_prefix_batch(
+        [record], checkpoint_id="checkpoint-1", chunk_sequences=[0]
     )
-    assert staged.ok
-    return worker, media, staged.staging_key
+    return worker, media, staged_key
 
 
 @pytest.mark.parametrize(
@@ -932,13 +931,7 @@ def test_generation_cut_rebuild_rejects_extras_after_the_first_chunk(dp):
     _, chunk = _media_prefix_chunk(dp)
     later = replace(chunk, extras={MEDIA_SPANS_FIELD: []})
     recovery = SimpleNamespace(
-        _parts=SimpleNamespace(
-            staging_source=SimpleNamespace(
-                fetch_for_finalization=lambda keys, **include: [chunk, later]
-            ),
-            router_replay=False,
-            sampler_top_k=0,
-        )
+        _parts=SimpleNamespace(router_replay=False, sampler_top_k=0)
     )
     admission = SimpleNamespace(
         generation_cut=SimpleNamespace(staging_keys=("chunk-0", "chunk-1"))
@@ -946,7 +939,7 @@ def test_generation_cut_rebuild_rejects_extras_after_the_first_chunk(dp):
 
     # The check runs before the admission or recovery state is consulted.
     with pytest.raises(RuntimeError, match="only the first generation-cut chunk"):
-        PrefixRecovery._rebuild_prefix(recovery, admission, [])
+        PrefixRecovery._rebuild_prefix(recovery, admission, [], [chunk, later])
 
 
 def _image_media() -> CapturedMedia:
@@ -1781,15 +1774,12 @@ async def test_retained_media_rejection_precedes_inference_and_survives_gym(
     restored_request = chat_request(
         restored_capture, max_tokens=8, max_completion_tokens=None, min_tokens=None
     )
+
     # resolve_restore's verified prefix.
-    monkeypatch.setattr(
-        worker._prefix_recovery,
-        "resolve_restore",
-        lambda admission, prefix_token_ids: (
-            admission,
-            _ResolvedGenerationCut(snapshot=cut),
-        ),
-    )
+    async def resolve_restore(admission, prefix_token_ids):
+        return admission, _ResolvedGenerationCut(snapshot=cut)
+
+    monkeypatch.setattr(worker._prefix_recovery, "resolve_restore", resolve_restore)
     monkeypatch.setattr(
         renderer, "model_config", SimpleNamespace(max_model_len=64), raising=False
     )
@@ -1897,19 +1887,15 @@ def test_rl_owned_multimodal_rows_reuse_foundation_media_and_cleanup(dp, routes)
         prompt_idx=0,
         canonical_sample_ids=["g_g0"],
         logical_selections=[selection],
-        execution_row_multiple=4,
     )
     assert result.valid_row_count == 2 and result.meta.sample_ids == [
         "g_g0_s0",
         "g_g0_s1",
-        "g_pad0",
-        "g_pad1",
     ]
     fields = dict(dp.get_samples(result.meta.sample_ids, "train", result.meta.fields))
     reassemble_packed_multimodal(fields, result.meta.tags)
-    assert fields["pixel_values"].logical_segment_counts_by_row() == [1, 1, 1, 1]
-    # Padding has a borrowed execution layout and zero loss; it owns no action.
-    assert fields["sample_mask"].tolist() == [1.0, 1.0, 0.0, 0.0]
+    assert fields["pixel_values"].logical_segment_counts_by_row() == [1, 1]
+    assert fields["sample_mask"].tolist() == [1.0, 1.0]
     assert (
         fields["token_mask"][0].tolist()
         == [0.0] * 4 + [1.0] * 2 + [0.0] * 3 + [1.0] * 2
@@ -2204,7 +2190,6 @@ def test_bad_media_masks_all_segments_of_owner_and_keeps_healthy_sibling(dp, dam
         fallback_weight_version=3,
         prompt_idx=0,
         canonical_sample_ids=["g_g0", "g_g1"],
-        execution_row_multiple=4,
         logical_selections=[
             RolloutSelection(
                 tuple(record.response_id for record in records),
@@ -2214,10 +2199,10 @@ def test_bad_media_masks_all_segments_of_owner_and_keeps_healthy_sibling(dp, dam
         ],
     )
     assert result.valid_row_count == 1
-    assert result.meta.sample_ids == ["g_g0_s0", "g_g0_s1", "g_g1_s0", "g_pad0"]
+    assert result.meta.sample_ids == ["g_g0_s0", "g_g0_s1", "g_g1_s0"]
     fields = dp.get_samples(result.meta.sample_ids, "train", result.meta.fields)
-    assert fields["sample_mask"].tolist() == [0, 0, 1, 0]
-    assert [int(mask.sum()) for mask in fields["token_mask"].unbind()] == [0, 0, 2, 0]
+    assert fields["sample_mask"].tolist() == [0, 0, 1]
+    assert [int(mask.sum()) for mask in fields["token_mask"].unbind()] == [0, 0, 2]
     assert result.canonical_output_tokens == 2
     assert not dp.list_sample_ids("staging")
 
@@ -2264,7 +2249,7 @@ def test_media_column_spec_rejects_malformed_geometry(
         MediaColumnSpec(pixel_dtype=pixel_dtype, patch_size=patch_size)
 
 
-def test_text_only_forest_keeps_pinned_media_columns_on_padding(dp):
+def test_text_only_forest_keeps_pinned_media_columns(dp):
     from nemo_rl.experience.rollout_reassembler import (
         ActionOutputFlags,
         RolloutSelection,
@@ -2283,10 +2268,9 @@ def test_text_only_forest_keeps_pinned_media_columns_on_padding(dp):
         logical_selections=[
             RolloutSelection((record.response_id,), (ActionOutputFlags(False, False),))
         ],
-        execution_row_multiple=4,
     )
     assert result.valid_row_count == 1
-    assert result.meta.sample_ids == ["g_g0_s0", "g_pad0", "g_pad1", "g_pad2"]
+    assert result.meta.sample_ids == ["g_g0_s0"]
     fields = dict(dp.get_samples(result.meta.sample_ids, "train", result.meta.fields))
     # The in-memory plane stacks equal-length empty wire rows into a rectangle.
     # The shape tags still preserve every row's zero-patch geometry for TQ.
@@ -2295,10 +2279,10 @@ def test_text_only_forest_keeps_pinned_media_columns_on_padding(dp):
         ("imgs_sizes", [0, 2]),
         ("num_frames", [0]),
     ):
-        assert fields[field].shape == (4, 0)
+        assert fields[field].shape == (1, 0)
         assert all(
             tag[row_shapes_key(field)]["shapes"] == [shape] for tag in result.meta.tags
         )
     assert fields["pixel_values"].dtype == torch.float32
-    assert fields["sample_mask"].tolist() == [1.0, 0.0, 0.0, 0.0]
+    assert fields["sample_mask"].tolist() == [1.0]
     assert dp.list_sample_ids("staging") == []

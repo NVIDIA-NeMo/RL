@@ -21,7 +21,9 @@ hour three of a run.
 """
 
 import warnings
+from contextlib import AbstractContextManager, nullcontext
 from typing import get_args
+from unittest.mock import MagicMock
 
 import pytest
 from pydantic import ValidationError
@@ -29,6 +31,8 @@ from pydantic import ValidationError
 from nemo_rl.algorithms.advantage_estimator import GRPOAdvantageEstimator
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
     CustomSamplerConfig,
+    QueueRecycleSampler,
+    QueueRecycleSamplerConfig,
     SamplerConfig,
 )
 from nemo_rl.algorithms.grpo import GRPOConfig
@@ -36,16 +40,20 @@ from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.single_controller_utils.config import (
     AsyncRLConfig,
     FleetHealthConfig,
+    ForestConfig,
     GenerationRouterConfig,
     MasterConfig,
     RefitActorConfig,
     RolloutFailureConfig,
     TokenCaptureConfig,
-    WatchdogConfig,
     logprob_passes_required,
     validate_single_controller_config,
 )
-from nemo_rl.algorithms.single_controller_utils.setup import _build_retry_policy
+from nemo_rl.algorithms.single_controller_utils.setup import (
+    _build_retry_policy,
+    setup_single_controller,
+)
+from nemo_rl.algorithms.single_controller_utils.watchdog import WatchdogConfig
 from nemo_rl.utils.checkpoint import CheckpointingConfig
 
 
@@ -92,6 +100,108 @@ def _master_config(*, num_prompts_per_step: int = 8, **async_kwargs) -> MasterCo
     )
 
 
+class InheritedQueueRecycleSampler(QueueRecycleSampler):
+    """Custom sampler using the built-in FIFO selection and prefetch policy."""
+
+
+@pytest.fixture(
+    params=[
+        QueueRecycleSamplerConfig(),
+        CustomSamplerConfig(
+            target="nemo_rl.algorithms.async_utils.staleness_sampler:QueueRecycleSampler",
+            max_staleness_versions=8,
+        ),
+        CustomSamplerConfig(
+            target=f"{__name__}:InheritedQueueRecycleSampler", max_staleness_versions=8
+        ),
+    ],
+    ids=["built-in", "custom-target", "custom-subclass"],
+)
+def queue_sampler(request: pytest.FixtureRequest) -> SamplerConfig:
+    return request.param
+
+
+def test_queue_recycle_rejects_dynamic_filtering(queue_sampler: SamplerConfig) -> None:
+    cfg = _master_config(sampler=queue_sampler)
+    cfg.grpo.max_num_epochs = None
+    cfg.grpo.use_dynamic_sampling = True
+    with pytest.raises(ValueError, match="queue_recycle.*use_dynamic_sampling"):
+        validate_single_controller_config(cfg)
+
+
+def test_queue_recycle_requires_cycling_and_full_batches(
+    queue_sampler: SamplerConfig,
+) -> None:
+    cfg = _master_config(sampler=queue_sampler)
+    cfg.grpo.max_num_epochs = 1
+    with pytest.raises(ValueError, match="queue_recycle uses a cycling dataset"):
+        validate_single_controller_config(cfg)
+    cfg.grpo.max_num_epochs = None
+    validate_single_controller_config(cfg)
+    cfg.async_rl.min_groups_for_streaming_train = 1
+    with pytest.raises(
+        ValueError, match="queue_recycle requires complete prompt batches"
+    ):
+        validate_single_controller_config(cfg)
+
+
+def test_queue_recycle_requires_space_for_one_waiting_group(
+    queue_sampler: SamplerConfig,
+) -> None:
+    cfg = _master_config(sampler=queue_sampler, max_buffered_rollouts=0)
+    cfg.grpo.max_num_epochs = None
+    with pytest.raises(ValueError, match="max_buffered_rollouts.*required capacity"):
+        validate_single_controller_config(cfg)
+
+
+def test_queue_recycle_rejects_colocated_megatron(queue_sampler: SamplerConfig) -> None:
+    cfg = _master_config(sampler=queue_sampler)
+    cfg.grpo.max_num_epochs = None
+    cfg.policy["generation"] = {"backend": "megatron", "colocated": {"enabled": True}}
+    with pytest.raises(
+        ValueError, match="queue_recycle prefetch requires non-colocated"
+    ):
+        validate_single_controller_config(cfg)
+
+
+def test_queue_recycle_requires_positive_step_budget(
+    queue_sampler: SamplerConfig,
+) -> None:
+    cfg = _master_config(sampler=queue_sampler)
+    cfg.grpo.max_num_epochs = None
+    cfg.grpo.max_num_steps = 0
+    with pytest.raises(
+        ValueError, match=r"queue_recycle requires a positive grpo\.max_num_steps"
+    ):
+        validate_single_controller_config(cfg)
+
+
+@pytest.mark.parametrize(
+    ("groups_per_step", "inflight_prompts", "expectation"),
+    [
+        (4, 8, nullcontext()),
+        (3, 8, nullcontext()),  # Exactly 25% excess is accepted silently.
+        (4, 12, pytest.warns(UserWarning, match="max_inflight_prompts")),
+        (4, 16, pytest.warns(UserWarning, match="max_inflight_prompts")),  # 50%
+        (4, 20, pytest.raises(ValueError, match="max_inflight_prompts")),
+    ],
+)
+@pytest.mark.filterwarnings("error:.*max_inflight_prompts:UserWarning")
+def test_queue_recycle_inflight_limits(
+    groups_per_step: int,
+    inflight_prompts: int,
+    expectation: AbstractContextManager,
+) -> None:
+    cfg = _master_config(
+        sampler=QueueRecycleSamplerConfig(max_staleness_versions=2),
+        num_prompts_per_step=groups_per_step,
+        max_inflight_prompts=inflight_prompts,
+    )
+    cfg.grpo.max_num_epochs = None
+    with expectation:
+        validate_single_controller_config(cfg)
+
+
 def _single_forward_config() -> MasterConfig:
     cfg = _master_config()
     cfg.loss_fn.seq_logprob_error_in_loss = True
@@ -111,10 +221,10 @@ def test_single_forward_threshold_accepted_and_skips_policy_logprobs() -> None:
 
 def test_single_forward_threshold_rejected_for_forest_training() -> None:
     cfg = _single_forward_config()
-    # enabled=True so the "forest_training requires token_capture.enabled"
+    # enabled=True so the "forest.enabled requires token_capture.enabled"
     # check cannot stand in for the in-loss rejection.
     cfg.token_capture = TokenCaptureConfig.model_construct(
-        enabled=True, forest_training=True
+        enabled=True, forest=ForestConfig(enabled=True)
     )
     with pytest.raises(ValueError, match="seq_logprob_error_in_loss"):
         validate_single_controller_config(cfg)
@@ -195,6 +305,19 @@ def test_refit_actor_rejected_with_non_nccl_refit_transport() -> None:
     cfg.policy["generation"]["refit_transport"] = "nixl"
     with pytest.raises(ValueError, match="NCCL refit transports"):
         validate_single_controller_config(cfg)
+
+
+def test_group_token_mean_requires_megatron_before_setup() -> None:
+    cfg = _master_config()
+    cfg.loss_fn.normalization = "group_token_mean"
+    cfg.policy["megatron_cfg"] = {"enabled": True}
+    validate_single_controller_config(cfg)
+    cfg.policy["megatron_cfg"]["enabled"] = False
+    # Missing setup fields must not hide this compatibility error.
+    with pytest.raises(
+        ValueError, match="group_token_mean requires SingleController GRPO"
+    ):
+        setup_single_controller(cfg, MagicMock(pad_token_id=0))
 
 
 class TestRolloutFailureValidation:
@@ -753,10 +876,23 @@ class TestADropBudgetIsAcceptedUnderEverySampler:
         with pytest.raises(ValueError, match="custom.*drop budget"):
             validate_single_controller_config(cfg)
 
-    def test_every_built_in_accepts_the_budget(self):
+    @pytest.mark.parametrize(
+        "budget", ["max_skipped_prompts", "max_consecutive_dropped_prompts"]
+    )
+    def test_queue_recycle_requires_fail_fast_rollout_failures(
+        self, budget, queue_sampler
+    ):
+        cfg = _master_config(sampler=queue_sampler, rollout_failure={budget: 1})
+        cfg.grpo.max_num_epochs = None
+        with pytest.raises(ValueError, match="queue_recycle requires fail-fast"):
+            validate_single_controller_config(cfg)
+
+    def test_every_remaining_built_in_accepts_the_budget(self):
         """Read off the union, so a sampler added later is covered by default."""
         built_ins = [
-            n for n in _all_sampler_names() if n not in ("custom", "weight_fifo")
+            n
+            for n in _all_sampler_names()
+            if n not in ("custom", "weight_fifo", "queue_recycle")
         ]
         assert built_ins, "the union should carry at least one built-in sampler"
         for sampler_name in built_ins:

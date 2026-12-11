@@ -36,11 +36,11 @@ from __future__ import annotations
 
 import math
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field, replace
 from graphlib import CycleError, TopologicalSorter
-from typing import TYPE_CHECKING, Any, Optional, cast
+from typing import TYPE_CHECKING, Any, Literal, Optional, cast
 
 import torch
 
@@ -52,10 +52,12 @@ from nemo_rl.data.captured_media import (
 from nemo_rl.data.multimodal_utils import PackedTensor
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.schema import (
+    AGENT_NAME_TAG,
     INVALID_TOOL_CALL_MASK,
     MALFORMED_THINKING_MASK,
     MASK_SAMPLE,
     ROUTE_PLAN_TAG,
+    ROUTER_EXCLUDED_ROWS,
     SAMPLER_TOPK_LOGPROBS_FIELD,
     SAMPLER_TOPK_TOKEN_IDS_FIELD,
     TRUNCATED,
@@ -69,6 +71,7 @@ from nemo_rl.data_plane.tq_token_sink import (
     TQTokenSink,
     TQTokenSource,
 )
+from nemo_rl.environments.call_selection import LENGTH_FINISH_REASONS
 from nemo_rl.experience.metric_utils import calculate_single_metric, pct
 from nemo_rl.experience.payload import pack_payload
 from nemo_rl.experience.reward_penalties import (
@@ -76,6 +79,7 @@ from nemo_rl.experience.reward_penalties import (
     FinalizedReward,
     RewardChecks,
     RewardLogContext,
+    capture_token_penalty_counts,
     finalize_capture_reward,
 )
 from nemo_rl.experience.rollout_recovery import (
@@ -141,6 +145,11 @@ class FinalizedRollout:
     # (model call ID, weight version stamped when it began, tokens it generated)
     # for the same owned calls.
     call_versions: tuple[tuple[str, int, int], ...] = ()
+    # The scored terminal call stopped at its output-token cap (Gym's
+    # ``incomplete_reason`` is ``max_output_tokens``), whether or not the row
+    # fills max_seq_len.
+    stopped_at_output_cap: bool = False
+    loss_masked: bool = False
 
 
 @dataclass(frozen=True)
@@ -163,6 +172,7 @@ class RolloutSelection:
     response_ids: tuple[str, ...]
     action_flags: tuple[ActionOutputFlags, ...]
     truncated: bool = False
+    max_rows_per_rollout: int | None = None
 
 
 @dataclass(frozen=True)
@@ -187,6 +197,8 @@ class _LogicalRows:
     staging_keys: list[str]
     truncated: list[bool]
     valid_owner_count: int
+    dropped_by_cap: int = 0
+    owner_truncated: dict[int, bool] = field(default_factory=dict)
 
 
 @dataclass
@@ -207,6 +219,9 @@ class FinalizedGroup:
     reward_mask_sample: list[bool] = field(default_factory=list)
     reward_truncated: list[bool] = field(default_factory=list)
     reward_original: list[float] = field(default_factory=list)
+    # Under grpo.masked_reward_policy=exclude_infra, whether each of those rows is an
+    # infrastructure failure (rollouts.infra_failure_flags); None under the other policies.
+    reward_infra_failure: Optional[list[bool]] = None
     loss_multiplier: float = 1.0
     # True when the finalizer rejected the whole group as a structural outcome
     # (see drop_reason); the caller aborts the slot instead of committing it.
@@ -216,7 +231,7 @@ class FinalizedGroup:
     dropped: bool = False
     # Which policy dropped the group, for the caller's log line.
     drop_reason: Optional[str] = None
-    # Real rows that verified vs. real rows in the group; padding is excluded.
+    # Rows that verified vs. all rows in the group.
     # Forest admission uses logical-owner metrics instead. 0/0 on a dropped
     # group (the caller does not read these when dropped is True).
     valid_row_count: int = 0
@@ -242,9 +257,9 @@ def _capture_token_metrics(
 ) -> dict[str, Any]:
     """Count verified output per logical owner, before sample-level filtering.
 
-    Called before execution padding. Invalid owners contribute zero; environment
-    masks do not erase verified generations. Shared ancestors already have zero
-    loss on later paths, and generation_lengths excludes those same owned calls.
+    Invalid owners contribute zero; environment masks do not erase verified
+    generations. Shared ancestors already have zero loss on later paths, and
+    generation_lengths excludes those same owned calls.
     """
     n = len(contexts)
     generated = [0] * n
@@ -368,6 +383,54 @@ def _empty_trainer_media(
     }
 
 
+def _masked_segment(
+    row: FinalizedRollout, reason: str, *, reward: float
+) -> FinalizedRollout:
+    """A segment row that keeps its owner's reward but carries no training data."""
+    return replace(
+        row,
+        valid=False,
+        rejection_reason=reason,
+        token_ids=[],
+        token_mask=[],
+        logprobs=[],
+        prompt_len=0,
+        model_call_ids=(),
+        routed_experts=None,
+        route_plan=None,
+        media=None,
+        output_masks={},
+        reward=reward,
+        penalty_counts={},
+    )
+
+
+def _uncontinued_root_rows(
+    rows: list[FinalizedRollout], rows_ok: list[bool], scored_call: str
+) -> set[int]:
+    """Rows of uncontinued roots whose prompt also started a continued root.
+
+    A retried first request leaves an abandoned root beside the attempt the
+    session went on with; both carry the same prompt tokens. A root is
+    continued when its row spans several calls or holds the scored call.
+    """
+
+    def continued(row: FinalizedRollout) -> bool:
+        return len(row.model_call_ids) > 1 or scored_call in row.model_call_ids
+
+    pools: dict[tuple[int, ...], list[int]] = defaultdict(list)
+    for index, (row, ok) in enumerate(zip(rows, rows_ok, strict=True)):
+        if ok and row.prompt_len:
+            pools[tuple(row.token_ids[: row.prompt_len])].append(index)
+    return {
+        index
+        for pool in pools.values()
+        if any(continued(rows[index]) for index in pool)
+        for index in pool
+        if not continued(rows[index])
+    }
+
+
 def _media_fields_for_group(rows: list[FinalizedRollout]) -> dict[str, PackedTensor]:
     """Stack per-rollout media into group-level PackedTensors, one logical row each.
 
@@ -412,8 +475,19 @@ class RolloutReassembler:
         tokenizer: Any = None,
         thinking_tags: Sequence[str] | None = None,
         top_logprobs: int = 0,
+        stamp_agent_names: bool = False,
+        forest_penalty_scope: Literal["scored_segment", "all_segments"] | None = None,
+        owner_failure_scope: Literal["owner", "row"] = "owner",
+        mask_uncontinued_roots: bool = False,
     ) -> None:
         self._reward_penalty_config = reward_penalty_config
+        self._forest_penalty_scope = forest_penalty_scope
+        # token_capture.forest.owner_failure_scope and mask_uncontinued_roots.
+        self._owner_failure_scope = owner_failure_scope
+        self._mask_uncontinued_roots = mask_uncontinued_roots
+        # grpo.agent_overrides: stamp each published row's tag with its group's
+        # NeMo-Gym agent so the advantage stage can apply per-agent settings.
+        self._stamp_agent_names = bool(stamp_agent_names)
         self._length_penalty_config = length_penalty_config
         # Decodes generations for the malformed-think-tag string check.
         self._tokenizer = tokenizer
@@ -476,6 +550,9 @@ class RolloutReassembler:
         substitutes a placeholder.
         """
         # Deferred: nemo_gym is an optional extra absent in non-gym runs.
+        from nemo_gym.token_id_capture.records import (
+            MAX_OUTPUT_TOKENS_INCOMPLETE_REASON,
+        )
         from nemo_gym.token_id_capture.staging.rebuild import (
             RebuildError,
             ReceiptVerificationError,
@@ -584,6 +661,18 @@ class RolloutReassembler:
                 )
             except ValueError as error:
                 return rejected(f"reward_processing:{error}", staging_keys)
+        elif (
+            self._forest_penalty_scope == "all_segments"
+            and self._reward_penalty_config is not None
+        ):
+            # Token checks on every other segment; the owner combines them.
+            penalty_counts = capture_token_penalty_counts(
+                self._reward_penalty_config,
+                token_ids=row.token_ids,
+                link_spans=row.link_spans,
+                decode=self._decode if self._tokenizer is not None else None,
+                thinking_tags=self._thinking_tags,
+            )
         weight_versions = [record.weight_version for record in parsed.manifest]
         min_wv, max_wv = min(weight_versions), max(weight_versions)
 
@@ -727,10 +816,16 @@ class RolloutReassembler:
                     flags.malformed_thinking and call_id not in loss_excluded_call_ids
                 ] * generation_len
                 position = end
+        # Gym's verdict on the rebuilt row: no verdict (None) when token-identical
+        # retries of the terminal call recorded different finish reasons.
+        stopped_at_output_cap = (
+            row.incomplete_reason == MAX_OUTPUT_TOKENS_INCOMPLETE_REASON
+        )
         return FinalizedRollout(
             rollout_id=rollout_id,
             valid=True,
             rejection_reason=None,
+            stopped_at_output_cap=stopped_at_output_cap,
             token_ids=row.token_ids,
             token_mask=token_mask,
             generation_lengths=tuple(
@@ -864,10 +959,11 @@ class RolloutReassembler:
         mask_sample: list[bool],
         fallback_weight_version: int,
         prompt_idx: int,
+        rollout_category: str | None = None,
         loss_multiplier: float = 1.0,
+        infra_failure: Optional[list[bool]] = None,
         canonical_sample_ids: Optional[list[str]] = None,
         logical_selections: Optional[list[RolloutSelection]] = None,
-        execution_row_multiple: int = 1,
         reward_checks: Optional[list[RewardChecks | None]] = None,
         reward_log_contexts: Optional[list[RewardLogContext | None]] = None,
     ) -> FinalizedGroup:
@@ -882,13 +978,20 @@ class RolloutReassembler:
         environment masking reads the same field on both paths (placeholder
         rows already train nothing through ``sample_mask`` 0).
         ``loss_multiplier`` supplies the dataset-level weight for every valid
-        row, matching the ordinary ``record_to_train_batch`` path. ``truncated``
-        is not carried from the dispatcher -- the receipt path has no real
-        tokens to measure it from at dispatch time -- so it is computed here
-        instead, from each row's rebuilt length against ``max_seq_len``.
+        row, except loss-masked uncontinued roots and rows flagged by
+        ``infra_failure`` under ``grpo.masked_reward_policy: exclude_infra``,
+        which get zero weight. Ordinary capture computes truncation from the
+        sequence length and scored terminal output-token cap. Forest row scope
+        keeps per-path truncation flags; owner scope broadcasts rollout-wide
+        truncation, including the dispatcher's selection length-stop flag.
+        ``rollout_category`` carries the prompt's telemetry category onto every
+        canonical row, including masked placeholders.
         """
         assert len(rollout_ids) == len(receipts) == len(rewards) == len(mask_sample), (
             "rollout_ids, receipts, rewards, and mask_sample must be parallel"
+        )
+        assert infra_failure is None or len(infra_failure) == len(rollout_ids), (
+            "infra_failure must be one per rollout"
         )
         if canonical_sample_ids is None:
             canonical_sample_ids = rollout_ids
@@ -911,10 +1014,6 @@ class RolloutReassembler:
         assert len(log_contexts) == len(rollout_ids), (
             "reward_log_contexts must be one per rollout"
         )
-        if type(execution_row_multiple) is not int or execution_row_multiple < 1:
-            raise ValueError("execution_row_multiple must be a positive integer")
-        if logical_selections is None and execution_row_multiple != 1:
-            raise ValueError("execution row padding requires logical Forest segments")
         if logical_selections is not None and loss_multiplier != 1.0:
             raise ValueError("Forest currently requires unit dataset loss_multiplier")
         _group_t0 = time.perf_counter()
@@ -929,7 +1028,7 @@ class RolloutReassembler:
                 )
             ]
         else:
-            logical_segments = self._plan_selected_calls(
+            logical_segments, dropped_segments = self._plan_capped_calls(
                 rollout_ids, receipts, logical_selections
             )
             logical = self._finalize_logical_rows(
@@ -941,7 +1040,14 @@ class RolloutReassembler:
                 canonical_sample_ids=canonical_sample_ids,
                 receipts=receipts,
                 reward_checks=checks_by_rollout,
+                dropped_segments=dropped_segments,
             )
+            for slot, selection in enumerate(logical_selections):
+                logical.owner_truncated[slot] |= selection.truncated
+            if self._owner_failure_scope == "owner":
+                logical.truncated = [
+                    logical.owner_truncated[tag["logical_slot"]] for tag in logical.tags
+                ]
             rows = logical.rows
             # Keep every captured call cleanup-owned, including unselected roots.
             logical.staging_keys = list(
@@ -952,6 +1058,13 @@ class RolloutReassembler:
                 )
             )
             mask_sample = logical.mask_sample
+        # One flag per published row: each Forest segment row takes its
+        # rollout's flag, as it takes its mask_sample.
+        row_infra_failure = (
+            [infra_failure[tag["logical_slot"]] for tag in logical.tags]
+            if logical is not None and infra_failure is not None
+            else infra_failure
+        )
         _rollouts_ms = (time.perf_counter() - _group_t0) * 1000.0
         length_metrics = self._apply_length_penalty(rows, checks_by_rollout)
         valid_rows = [row for row in rows if row.valid]
@@ -974,6 +1087,10 @@ class RolloutReassembler:
                 else 0.0
             ),
         }
+        if infra_failure is not None:
+            # grpo.masked_reward_policy=exclude_infra: the same flags give
+            # these rows a sample_mask of 0 below.
+            metrics["infra_failure_sample_rate"] = sum(infra_failure) / len(rollout_ids)
         if logical is not None:
             metrics["finalize/logical_owner_count"] = float(len(rollout_ids))
             metrics["finalize/valid_logical_owner_count"] = float(
@@ -1020,14 +1137,17 @@ class RolloutReassembler:
             )
         )
         # Logical placeholders share a rejection bucket; retain the ingestion cause.
-        metrics["finalize/selection_not_closed_rollouts"] = float(
-            sum(
-                1
-                for receipt in receipts
-                if isinstance(receipt, dict)
-                and receipt.get("failure_reason") == "selection_not_closed"
+        for reason in ("selection_not_closed", "terminal_not_identified"):
+            metrics[f"finalize/{reason}_rollouts"] = float(
+                sum(
+                    1
+                    for receipt in receipts
+                    if isinstance(receipt, dict)
+                    and receipt.get("failure_reason") == reason
+                )
             )
-        )
+        if logical is not None:
+            metrics["finalize/segments_dropped_by_cap"] = float(logical.dropped_by_cap)
         # Per-method terminal-selection breakdown. Witness methods
         # (declared/response_id/content) resolve from evidence; heuristic is
         # the no-witness parent-link fallback — a nonzero heuristic fraction
@@ -1094,11 +1214,14 @@ class RolloutReassembler:
         if logical is None:
             reward_rows = [(index, index, row) for index, row in enumerate(rows)]
         else:
-            reward_rows = [
-                (index, tag["logical_slot"], row)
-                for index, (tag, row) in enumerate(zip(logical.tags, rows, strict=True))
-                if tag["segment_index"] == 0
-            ]
+            reward_rows = []
+            seen_slots: set[int] = set()
+            for index, (tag, row) in enumerate(zip(logical.tags, rows, strict=True)):
+                slot = tag["logical_slot"]
+                if not row.valid or row.loss_masked or slot in seen_slots:
+                    continue
+                reward_rows.append((index, slot, row))
+                seen_slots.add(slot)
         reward_observations = [
             FinalizedReward(
                 canonical_sample_ids[slot],
@@ -1115,6 +1238,10 @@ class RolloutReassembler:
         # termination rates like the penalty counts; receipt-side rates only
         # saw a placeholder truncated=False.
         truncated_flags = self._truncated_flags(rows, logical)
+        if logical is not None:
+            truncated_flags = [
+                logical.owner_truncated[tag["logical_slot"]] for tag in logical.tags
+            ]
         reward_mask_sample = [
             mask_sample[index] for index, _, row in reward_rows if row.valid
         ]
@@ -1122,6 +1249,11 @@ class RolloutReassembler:
             truncated_flags[index] for index, _, row in reward_rows if row.valid
         ]
         reward_original = [rewards[slot] for _, slot, row in reward_rows if row.valid]
+        reward_infra_failure = (
+            [infra_failure[slot] for _, slot, row in reward_rows if row.valid]
+            if infra_failure is not None
+            else None
+        )
         metrics["finalize/truncated_count"] = 0.0
         for index, slot, row in reward_rows:
             if row.valid:
@@ -1132,7 +1264,6 @@ class RolloutReassembler:
                     key = f"finalize/truncated_count/{context.agent_name}"
                     metrics[key] = metrics.get(key, 0.0) + truncated
 
-        # Compute before _publish_rows appends execution padding.
         token_metrics = _capture_token_metrics(
             rows,
             [tag["logical_slot"] for tag in logical.tags]
@@ -1140,13 +1271,20 @@ class RolloutReassembler:
             else list(range(len(rows))),
             log_contexts,
         )
+        slot_agent_names = (
+            [c.agent_name if c is not None else None for c in log_contexts]
+            if self._stamp_agent_names
+            else None
+        )
         finalized = self._publish_rows(
             group_id,
             rows,
-            rollout_ids,
+            slot_agent_names=slot_agent_names,
             mask_sample=mask_sample,
+            infra_failure=row_infra_failure,
             fallback_weight_version=fallback_weight_version,
             prompt_idx=prompt_idx,
+            rollout_category=rollout_category,
             staging_keys=staging_keys,
             metrics=metrics,
             rollouts_ms=_rollouts_ms,
@@ -1154,8 +1292,8 @@ class RolloutReassembler:
             reward_mask_sample=reward_mask_sample,
             reward_truncated=reward_truncated,
             reward_original=reward_original,
+            reward_infra_failure=reward_infra_failure,
             logical=logical,
-            execution_row_multiple=execution_row_multiple,
             canonical_sample_ids=canonical_sample_ids,
             loss_multiplier=loss_multiplier,
         )
@@ -1205,24 +1343,33 @@ class RolloutReassembler:
     def _truncated_flags(
         self, rows: Sequence[FinalizedRollout], logical: Optional[_LogicalRows]
     ) -> list[bool]:
-        """Per-row truncation, shared by the TRUNCATED column and termination rates.
+        """Return truncation flags for the published TRUNCATED column.
 
-        Forest rows carry their rollout's Gym-reported truncation; ordinary rows
-        count as truncated when they fill ``max_seq_len``.
+        Forest uses per-path flags under row scope and rollout-wide flags under
+        owner scope. Forest termination rates separately use owner aggregates.
+        Ordinary rows count as truncated when they fill ``max_seq_len`` or the scored
+        generation stopped at its output-token cap, as the non-capture NeMo-Gym
+        path (``nemo_gym_rollout_hit_max_tokens``) counts them: an answer cut at
+        ``max_new_tokens`` usually ends well short of ``max_seq_len``.
         """
         if logical is not None:
             return list(logical.truncated)
-        return [len(row.token_ids) == self._max_seq_len for row in rows]
+        return [
+            len(row.token_ids) == self._max_seq_len or row.stopped_at_output_cap
+            for row in rows
+        ]
 
     def _publish_rows(
         self,
         group_id: str,
         rows: list[FinalizedRollout],
-        rollout_ids: list[str],
         *,
+        slot_agent_names: Optional[list[Optional[str]]] = None,
         mask_sample: list[bool],
+        infra_failure: Optional[list[bool]],
         fallback_weight_version: int,
         prompt_idx: int,
+        rollout_category: str | None,
         staging_keys: list[str],
         metrics: dict[str, float],
         rollouts_ms: float,
@@ -1230,14 +1377,13 @@ class RolloutReassembler:
         reward_mask_sample: list[bool],
         reward_truncated: list[bool],
         reward_original: list[float],
+        reward_infra_failure: Optional[list[bool]],
         logical: Optional[_LogicalRows],
-        execution_row_multiple: int,
         canonical_sample_ids: list[str],
         loss_multiplier: float,
     ) -> FinalizedGroup:
         """Shared ordinary/Forest tensorization, single publication, and cleanup."""
         valid_rows = [row for row in rows if row.valid]
-        real_row_count = len(rows)
         if logical is not None:
             if not valid_rows:
                 self._clear_staging(staging_keys)
@@ -1252,49 +1398,14 @@ class RolloutReassembler:
                     drop_reason="Forest group has no verified input layout for dummy rows",
                 )
             planned_ids = forest_row_ids(
-                group_id,
                 canonical_sample_ids,
                 [
                     tag["segment_count"]
                     for tag in logical.tags
                     if tag["segment_index"] == 0
                 ],
-                execution_row_multiple=execution_row_multiple,
             )
-            padding_count = len(planned_ids) - real_row_count
             dummy_layout = valid_rows[0]
-            for ordinal in range(padding_count):
-                rows.append(
-                    replace(
-                        dummy_layout,
-                        rollout_id=planned_ids[real_row_count + ordinal],
-                        valid=False,
-                        reward=0.0,
-                        staging_keys=[],
-                    )
-                )
-                logical.prompt_ids.append([self._pad_token_id])
-                logical.mask_sample.append(True)
-                logical.truncated.append(False)
-                logical.tags.append(
-                    asdict(
-                        LogicalRowTag(
-                            dispatch_group_id=group_id,
-                            logical_group_size=len(rollout_ids),
-                            logical_rollout_id=None,
-                            logical_slot=None,
-                            segment_index=None,
-                            segment_count=0,
-                            is_execution_padding=True,
-                        )
-                    )
-                    | {
-                        "num_invalid_tool_calls": 0,
-                        "num_malformed_thinking": 0,
-                        "num_assistant_messages": 0,
-                    }
-                )
-            metrics["finalize/execution_padding_rows"] = float(padding_count)
             # Failed owners retain their own reward/grouping identity, but
             # logprob forwards need a sound full input/media layout as well.
             layouts = [row if row.valid else dummy_layout for row in rows]
@@ -1355,7 +1466,11 @@ class RolloutReassembler:
             input_ids[i, :length] = torch.tensor(row.token_ids, dtype=torch.int64)
             token_mask[i, :length] = torch.tensor(row.token_mask, dtype=torch.float32)
             logprobs[i, :length] = torch.tensor(row.logprobs, dtype=torch.float32)
-            sample_mask[i] = float(loss_multiplier)
+            sample_mask[i] = (
+                0.0
+                if row.loss_masked or (infra_failure is not None and infra_failure[i])
+                else float(loss_multiplier)
+            )
             if sampler_topk_token_ids is not None:
                 assert sampler_topk_logprobs is not None
                 assert row.sampler_topk_token_ids is not None
@@ -1369,6 +1484,9 @@ class RolloutReassembler:
             "generation_logprobs": logprobs,
             "token_mask": token_mask,
             "sample_mask": sample_mask,
+            "is_placeholder": torch.tensor(
+                [not row.valid for row in rows], dtype=torch.bool
+            ),
             "prompt_ids_for_adv": prompt_ids_for_adv,
             "total_reward": rewards_t,
             MASK_SAMPLE: torch.tensor(mask_sample, dtype=torch.bool),
@@ -1380,6 +1498,10 @@ class RolloutReassembler:
             train_batch[SAMPLER_TOPK_TOKEN_IDS_FIELD] = sampler_topk_token_ids
             train_batch[SAMPLER_TOPK_LOGPROBS_FIELD] = sampler_topk_logprobs
         if logical is not None:
+            # Failed owners borrow another row's input; their tokens are not data.
+            train_batch[ROUTER_EXCLUDED_ROWS] = torch.tensor(
+                [not row.valid for row in rows], dtype=torch.bool
+            )
             for key in (INVALID_TOOL_CALL_MASK, MALFORMED_THINKING_MASK):
                 values = torch.zeros((n, max_len), dtype=torch.bool)
                 for index, row in enumerate(rows):
@@ -1422,6 +1544,7 @@ class RolloutReassembler:
             weight_version=group_min_wv,
             group_id=group_id,
             prompt_idx=prompt_idx,
+            rollout_category=rollout_category,
         )
         if self._defer_routed_experts_to_policy:
             encoded_sizes = 0
@@ -1460,6 +1583,20 @@ class RolloutReassembler:
                 raise ValueError("Forest publication IDs differ from the cleanup plan")
             for tag, owner_tag in zip(tags, logical.tags, strict=True):
                 tag.update(owner_tag)
+        if slot_agent_names is not None:
+            # grpo.agent_overrides: each row's tag names its rollout's agent
+            # (Forest rows by logical slot). Rows without one take the group's
+            # agent: a prompt group has one agent.
+            group_agent = next((name for name in slot_agent_names if name), None)
+            for index, tag in enumerate(tags):
+                slot = tag.get("logical_slot") if logical is not None else index
+                name = (
+                    slot_agent_names[slot]
+                    if slot is not None and 0 <= slot < len(slot_agent_names)
+                    else None
+                ) or group_agent
+                if name is not None:
+                    tag[AGENT_NAME_TAG] = name
         _tensorize_ms = (time.perf_counter() - _tensorize_t0) * 1000.0
         _put_t0 = time.perf_counter()
         self._call_dp(
@@ -1504,9 +1641,10 @@ class RolloutReassembler:
             reward_mask_sample=reward_mask_sample,
             reward_truncated=reward_truncated,
             reward_original=reward_original,
+            reward_infra_failure=reward_infra_failure,
             loss_multiplier=loss_multiplier,
             valid_row_count=len(valid_rows),
-            total_row_count=real_row_count,
+            total_row_count=len(rows),
         )
 
     # ── internals ───────────────────────────────────────────────────────────
@@ -1518,6 +1656,17 @@ class RolloutReassembler:
         selections: list[RolloutSelection],
     ) -> list[list[SegmentReceipt]]:
         """Plan paths to selected leaves using committed capture parents."""
+        return RolloutReassembler._plan_capped_calls(rollout_ids, receipts, selections)[
+            0
+        ]
+
+    @staticmethod
+    def _plan_capped_calls(
+        rollout_ids: list[str],
+        receipts: list[Optional[dict[str, Any]]],
+        selections: list[RolloutSelection],
+    ) -> tuple[list[list[SegmentReceipt]], list[list[SegmentReceipt]]]:
+        """Plan each owner's kept rows and the rows its row cap drops, in plan order."""
         # Capture wire types are optional outside this finalization path.
         from nemo_gym.token_id_capture.staging.records import (
             CallRecord,
@@ -1527,6 +1676,7 @@ class RolloutReassembler:
         if len(selections) != len(rollout_ids):
             raise ValueError("Selection must cover every logical owner")
         plans = []
+        dropped: list[list[SegmentReceipt]] = []
         for owner, receipt, selection in zip(
             rollout_ids, receipts, selections, strict=True
         ):
@@ -1555,6 +1705,7 @@ class RolloutReassembler:
                 plans.append(
                     [SegmentReceipt(owner, parsed.model_dump(), (), action_flags=())]
                 )
+                dropped.append([])
                 continue
             by_response = {record.response_id: record for record in parsed.manifest}
             if (
@@ -1645,11 +1796,34 @@ class RolloutReassembler:
                         action_flags=tuple(
                             flags_by_call[record.model_call_id] for record in chain
                         ),
-                        truncated=selection.truncated,
+                        truncated=any(
+                            record.finish_reason in LENGTH_FINISH_REASONS
+                            for record in chain
+                        ),
                     )
                 )
+            max_rows = selection.max_rows_per_rollout
+            owner_dropped: list[SegmentReceipt] = []
+            if max_rows is not None and len(owner_plan) > max_rows:
+                scored_response = by_call[parsed.terminal_model_call_id].response_id
+                scored_index = next(
+                    index
+                    for index, segment in enumerate(owner_plan)
+                    if scored_response in segment.selected_response_ids
+                )
+                others = [i for i in range(len(owner_plan)) if i != scored_index]
+                kept = {scored_index, *others[: max_rows - 1]}
+                owner_dropped = [
+                    segment
+                    for index, segment in enumerate(owner_plan)
+                    if index not in kept
+                ]
+                owner_plan = [
+                    segment for index, segment in enumerate(owner_plan) if index in kept
+                ]
             plans.append(owner_plan)
-        return plans
+            dropped.append(owner_dropped)
+        return plans, dropped
 
     def _finalize_logical_rows(
         self,
@@ -1662,8 +1836,15 @@ class RolloutReassembler:
         canonical_sample_ids: list[str],
         receipts: list[Optional[dict[str, Any]]],
         reward_checks: tuple[RewardChecks | None, ...],
+        dropped_segments: list[list[SegmentReceipt]],
     ) -> _LogicalRows:
-        """Verify ordinary segments, then keep all or none of each owner's rows.
+        """Verify ordinary segments, then mask each owner's rows per the failure scope.
+
+        Capped rows are not published, but are verified for ``all_segments``
+        token penalties or uncontinued-root masking. Verification failures
+        invalidate the owner only under owner scope. Under row scope, failed
+        capped rows are excluded from penalties and a verified scored row
+        can still train.
 
         A missing initial prompt is a structural group failure: a sibling's
         possibly different post-agent prompt is not evidence for a failed owner.
@@ -1683,6 +1864,14 @@ class RolloutReassembler:
             raise ValueError("logical capture requires direct route assembly")
 
         prepared = _LogicalRows([], [], [], [], [], [], 0)
+        check_dropped = (
+            self._forest_penalty_scope == "all_segments"
+            and self._reward_penalty_config is not None
+            and any(
+                spec.text_match is None and spec.enabled(self._reward_penalty_config)
+                for spec in CAPTURE_PENALTIES
+            )
+        )
         seen_responses: set[str] = set()
         for slot, (owner_id, segments, reward, owner_mask) in enumerate(
             zip(
@@ -1701,7 +1890,7 @@ class RolloutReassembler:
             ).terminal_model_call_id
             reward_row: FinalizedRollout | None = None
             parsed_receipts = []
-            owner_valid = True
+            rows_ok: list[bool] = []
             owner_records = {}
             owner_flags = {}
             owner_responses: set[str] = set()
@@ -1787,10 +1976,32 @@ class RolloutReassembler:
                         (call_id, record_by_call[call_id])
                         for call_id in row.model_call_ids
                     )
-                owner_valid = owner_valid and row.valid and selection_valid
+                rows_ok.append(row.valid and selection_valid)
                 rebuilt.append(row)
                 parsed_receipts.append(parsed)
+            prepared.dropped_by_cap += len(dropped_segments[slot])
+            dropped_checked: list[FinalizedRollout] = []
+            if check_dropped or self._mask_uncontinued_roots:
+                for segment in dropped_segments[slot]:
+                    row = self.finalize_rollout(
+                        rollout_ids[slot],
+                        segment.receipt,
+                        reward=reward,
+                        forest_training=True,
+                        action_flags=segment.action_flags,
+                        loss_excluded_call_ids=frozenset(owner_records),
+                        reward_checks=reward_checks[slot],
+                    )
+                    dropped_checked.append(row)
             seen_responses.update(owner_responses)
+            if self._owner_failure_scope == "row":
+                # Only the scored segment decides the owner; others drop alone.
+                owner_valid = any(
+                    ok and row is reward_row
+                    for ok, row in zip(rows_ok, rebuilt, strict=True)
+                )
+            else:
+                owner_valid = all(rows_ok) and all(row.valid for row in dropped_checked)
 
             first = rebuilt[0]
             parsed = parsed_receipts[0]
@@ -1845,7 +2056,52 @@ class RolloutReassembler:
             if owner_valid:
                 if reward_row is None:
                     raise ValueError(f"{owner_id}: missing scored-call reward evidence")
-                rebuilt = [replace(row, reward=reward_row.reward) for row in rebuilt]
+                # Rows masked inside a valid owner: failed segments (row scope)
+                # and, when configured, retried roots.
+                masked = {
+                    index: "logical_segment_invalid"
+                    for index, ok in enumerate(rows_ok)
+                    if not ok
+                }
+                uncontinued = (
+                    _uncontinued_root_rows(
+                        rebuilt + dropped_checked,
+                        rows_ok + [row.valid for row in dropped_checked],
+                        scored_call,
+                    )
+                    if self._mask_uncontinued_roots
+                    else set()
+                )
+                checked = [
+                    row
+                    for index, row in enumerate(rebuilt + dropped_checked)
+                    if row.valid and index not in masked and index not in uncontinued
+                ]
+                owner_reward, owner_counts = (
+                    reward_row.reward,
+                    reward_row.penalty_counts,
+                )
+                if self._forest_penalty_scope == "all_segments":
+                    owner_counts = {
+                        name: max(row.penalty_counts.get(name, 0) for row in checked)
+                        for name in {
+                            name for row in checked for name in row.penalty_counts
+                        }
+                    }
+                    if any(owner_counts.values()):
+                        owner_reward = 0.0
+                # Counts ride the scored row so metrics count each owner once.
+                rebuilt = [
+                    _masked_segment(row, masked[index], reward=owner_reward)
+                    if index in masked
+                    else replace(
+                        row,
+                        reward=owner_reward,
+                        penalty_counts=owner_counts if row is reward_row else {},
+                        loss_masked=index in uncontinued,
+                    )
+                    for index, row in enumerate(rebuilt)
+                ]
                 prepared.valid_owner_count += 1
             else:
                 rebuilt = [
@@ -1866,6 +2122,9 @@ class RolloutReassembler:
                     )
                     for _ in segments
                 ]
+            prepared.owner_truncated[slot] = any(
+                candidate.truncated for candidate in segments + dropped_segments[slot]
+            )
             for ordinal, row in enumerate(rebuilt):
                 segment = segments[ordinal]
                 flags = tuple(
@@ -1880,9 +2139,7 @@ class RolloutReassembler:
                 )
                 prepared.prompt_ids.append(original_prompt)
                 prepared.mask_sample.append(owner_mask)
-                prepared.truncated.append(
-                    any(segment.truncated for segment in segments)
-                )
+                prepared.truncated.append(segment.truncated)
                 prepared.tags.append(
                     asdict(
                         LogicalRowTag(
@@ -1917,9 +2174,9 @@ class RolloutReassembler:
     ) -> torch.Tensor:
         """[n, max_len, L, K] int16 routes for the group; sentinel elsewhere.
 
-        Padding, placeholder rows, and valid rows whose rebuild carried no
-        routes are all-sentinel: Megatron's replay falls back to its own
-        router for exactly those positions. (L, K) is learned from the first
+        Placeholder rows and valid rows whose rebuild carried no routes are
+        all-sentinel: Megatron's replay falls back to its own router for
+        exactly those positions. (L, K) is learned from the first
         rebuilt row that carries routes and cached for placeholder-only
         groups; a group arriving before any routed row has been seen cannot
         be shaped and fails loudly (unreachable once the first real rollout

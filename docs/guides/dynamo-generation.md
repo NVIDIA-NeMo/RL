@@ -23,6 +23,7 @@ With `dynamo: true`:
 - Each engine turns on vLLM's KV-cache events for `router_mode: kv` and registers with the frontends from inside its own worker process. Setup waits until every frontend routes to every engine.
 - With NeMo-Gym (`vllm_cfg.expose_http_server: true`), each frontend starts its render workers at launch and builds them while the engines load, from the settings one engine sends before it loads. Gym's first calls then do not wait for them. Other runs start none.
 - vLLM publishes KV-cache events only for blocks its prefix cache stores. With `vllm_cfg.enable_prefix_caching: false`, the engines publish none, and the KV router routes on load alone.
+- With `vllm_cfg.expert_parallel_size > tensor_parallel_size`, each vLLM data-parallel rank of an expert-parallel group is an engine of its own behind the frontends, as it is natively. Those engines publish their KV-cache events on a TCP port of their node's IP, which vLLM reads from `VLLM_HOST_IP` or, when that is unset, from the node's default route. If you set `VLLM_HOST_IP`, set it per node, in the environment that node's Ray workers start with: a value exported where the run is launched or set in `vllm_cfg.env_vars` reaches every node, and an engine cannot bind another node's address.
 - Shutdown stops the services after the engines.
 
 ## Configure
@@ -66,18 +67,20 @@ The frontend serves chat with NeMo RL's chat engine instead of Dynamo's own rend
 
 1. In the frontend, a render-pool process renders the call with the engine's own tokenizer, template, processor and `vllm_cfg` chat settings (parser plugins included), which each engine publishes when it registers. It also decides how a token-capture call's prefix is served.
 2. The chat engine checks on-policy sampling, reads a captured prefix from TQ, splices the prefix into the render, clamps the output budget to the context, and routes the final token IDs through the KV router.
-3. On the engine, the adapter snapshots the call's media, begins its capture, generates with the `SamplingParams` the native server builds, and stages the call in one TQ write. Only the commit coordinates travel back.
+3. On the engine, the adapter renders a call with media again to process its media, snapshots the media, begins the call's capture, generates with the `SamplingParams` the native server builds, and stages the call in one TQ write. Only the commit coordinates travel back.
 4. A render-pool process builds the reply with vLLM's reasoning and tool parsers.
 
-`tests/unit/models/generation/test_gym_chat_path.py` sends the same calls down both paths and checks they run the same prompt and `SamplingParams`, stage the same record and return the same reply.
+`tests/unit/models/generation/test_gym_chat_path.py` sends the same calls down both paths and checks they run the same prompt and `SamplingParams` (but for the output mode below), stage the same record and return the same reply.
 
 Where the behavior differs from the native endpoint:
 
 - The frontend refuses more than 32 `stop` strings or 32 `stop_token_ids`, and vLLM request fields its own request type lacks (for example `structured_outputs`, `return_token_ids`, `truncate_prompt_tokens`, `priority`, `chat_template`), with HTTP 400.
 - gpt-oss (Harmony) chat calls are refused with HTTP 400.
 - A call that streams (`stream: true`) or asks for more than one choice (`n`) is refused with HTTP 400. The native endpoint serves both, and fails the capture of a streamed token-capture call. NeMo-Gym sends neither.
+- The engine answers the frontend in pieces: the call's first token when vLLM generates it, then its tokens every 256, then the rest when the call ends. The first piece tells the frontend's router that the call's prefill is over, and each piece renews the call in the router's books, which drop a call 300 to 600 seconds after its last piece (`DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS`). vLLM runs the call with `output_kind` `DELTA` and a `stream_interval` of 256, where the native endpoint asks for `FINAL_ONLY`, and the adapter joins the outputs with vLLM's `RequestOutput.add`. With `vllm_cfg.flat_logprobs` on, that join rebuilds every position's entries.
 - A call refused with a status other than 400 (a full queue's 503, for example) is answered with that status and the status's standard text. The engine's own message is only in the frontend's log. A 400 keeps its message, and a refused token-capture call is acknowledged in the `x-ng-capture-refused` header, both as on the native endpoint.
-- A call's processed media travels to the engine inside the request.
+- A call with media is rendered twice: in the frontend for the prompt's token layout, and on the engine, which processes the media. The engine fails a call whose two renders give different token IDs, with HTTP 500. Keep vLLM's processor cache off (`vllm_kwargs.mm_processor_cache_gb: 0`, as the shipped VLM recipes set it; vLLM's default is on): every render worker and every engine has its own cache, and for a processor that sizes an image by the other images of its call (the Nemotron VL and Omni family) a cached image can keep a size a fresh render does not give it.
+- With `router_mode: kv` and prefix caching on, a call with media is routed by its media as well as its token IDs. Images of one size render to the same token IDs, so the request tells the KV router which media items each block of the prompt holds, and the engines' KV-cache events name the same items. For this, vLLM gets a 64-bit ID in place of each media item's hash on every NeMo-Gym call with media: its prefix cache and encoder cache then tell media items apart by those 64 bits, where the native endpoint uses the whole hash.
 - A call NeMo-Gym marks as untrained, such as an LLM judge's on the policy model, keeps its own sampling on the native endpoint, which reads the mark from the `x-ng-sampling: null` header. Dynamo's frontend does not forward that header, so NeMo RL's chat engine reads the mark from the `nemo_rl:gym:` annotation (`ng_sampling`). The pinned NeMo-Gym does not send it there yet: until it does, such a call is refused with HTTP 400 unless it matches the training or validation sampling. Give a judge that samples differently a model server of its own.
 
 ### Rollout recovery
@@ -97,11 +100,12 @@ Startup rejects these with `dynamo: true`:
 - `async_rl.generation_router`: each frontend already routes to the whole fleet.
 - `bad_words` in `extra_body` or `sampling_overrides` on the policy model (`env.nemo_gym.policy_model.responses_api_models.vllm_model`): the frontend answers every request carrying it with HTTP 400. Startup checks only this overlay, not Gym's own YAMLs.
 - `vllm_cfg.skip_tokenizer_init: true` with NeMo-Gym: the engine detokenizes the replies Gym's calls get through the frontend.
-- `vllm_cfg.expert_parallel_size > tensor_parallel_size`: that runs data parallelism inside vLLM, which Dynamo does not serve yet. Above data-parallel rank 0, vLLM rejects each engine's `ipc://` KV-event endpoint.
 - `vllm_cfg.http_server_api_key_required`: the frontend serves the same engines on 0.0.0.0 and checks no bearer token.
 - `vllm_cfg.http_api_server_count` above 1: NeMo-Gym's calls go through the Dynamo frontend, so the extra vLLM HTTP frontends would serve none of them. `frontend_args.render_workers` sets how many processes render chat calls behind Dynamo.
 - `frontend_args.router_mode: direct`: it needs a worker ID on every request, and NeMo RL's rollouts name none.
 - `dynamo: true` on a backend other than vLLM, and a `dynamo_cfg` block without `dynamo: true`.
+
+Per-sample `max_new_tokens_for_sample` caps ([GRPO guide](grpo.md)) are not supported either. Processors set them per sample at run time, so a rollout that carries one raises an error instead of being sent to the frontend.
 
 ## Build the image
 

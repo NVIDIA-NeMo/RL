@@ -21,7 +21,7 @@ call in flight. Each worker process builds the same vLLM objects NeMo RL's
 native chat server uses, from the engine's own engine args, and runs:
 
 - ``render``: the native server's render step (``_render_chat_call``: the
-  render, the capture decision, the history render the splice cuts against);
+  render, the historical-prefix verification and the capture decision);
 - ``respond``: vLLM's own non-streaming response builder over the engine's
   output, so the reply is the one the native server builds.
 
@@ -39,7 +39,6 @@ import json
 import logging
 import multiprocessing
 import os
-import pickle
 import shutil
 import tempfile
 import threading
@@ -73,6 +72,33 @@ class RestoredReply(TypedDict):
 
 
 @dataclass(frozen=True)
+class MediaFeature:
+    """One media item of a call.
+
+    The hash vLLM's processor gave it, and the range of its placeholder tokens
+    in a prompt.
+    """
+
+    mm_hash: str
+    offset: int
+    length: int
+
+
+def _media_features(engine_prompt: dict[str, Any]) -> dict[str, list[MediaFeature]]:
+    """A rendered prompt's media items, without the tensors vLLM keeps on them."""
+    hashes = engine_prompt.get("mm_hashes") or {}
+    return {
+        modality: [
+            MediaFeature(
+                mm_hash=mm_hash, offset=placeholder.offset, length=placeholder.length
+            )
+            for mm_hash, placeholder in zip(hashes[modality], ranges, strict=True)
+        ]
+        for modality, ranges in (engine_prompt.get("mm_placeholders") or {}).items()
+    }
+
+
+@dataclass(frozen=True)
 class RenderedCall:
     """What the frontend needs from a render to plan, route and serve a call.
 
@@ -88,8 +114,12 @@ class RenderedCall:
     admission: Any
     serving_admission: Any
     verify_retained_media: bool
-    # The rendered engine input's multimodal part (pickled), or None for text.
-    multimodal: Optional[bytes]
+    rewritten_history: bool
+    # Whether the call has media, which the engine then processes itself.
+    has_media: bool
+    # Its media items by modality, placed in the template's ids; the chat
+    # engine tells the router which blocks of the prompt hold them.
+    media_features: dict[str, list[MediaFeature]]
     # The chat request as rendered (parsers may adjust it), without messages:
     # the engine builds its SamplingParams from it, as the native server does.
     request: dict[str, Any]
@@ -141,7 +171,7 @@ class _Worker:
 
         cfg = spec["generation"]
         chat_server.register_parser_plugins(cfg)
-        # This worker decodes the call's videos; the engine runs its pixels.
+        # Decodes videos with the engine's loader, so both lay them out alike.
         register_vllm_video_loader(cfg)
         # The engine's own args, with the weight-free snapshot Dynamo fetched.
         # Sleep mode is the engine's memory management, and vLLM's CPU platform
@@ -162,21 +192,9 @@ class _Worker:
         )
         renderer = renderer_from_config(vllm_config)
         self.tokenizer = renderer.tokenizer
-        serving_chat_kwargs, default_chat_template_kwargs = (
-            chat_server.serving_chat_settings(cfg)
-        )
+        serving_chat_kwargs, renderer_kwargs = chat_server.serving_chat_settings(cfg)
         self.online_renderer = chat_server.FrontendRenderer(
-            model_config=self.model_config,
-            renderer=renderer,
-            request_logger=None,
-            chat_template=serving_chat_kwargs["chat_template"],
-            chat_template_content_format=serving_chat_kwargs[
-                "chat_template_content_format"
-            ],
-            enable_auto_tools=serving_chat_kwargs["enable_auto_tools"],
-            tool_parser=serving_chat_kwargs.get("tool_parser"),
-            reasoning_parser=serving_chat_kwargs.get("reasoning_parser"),
-            default_chat_template_kwargs=default_chat_template_kwargs,
+            model_config=self.model_config, renderer=renderer, **renderer_kwargs
         )
         # As vLLM's API server does at startup: compiles the chat template and
         # warms the multimodal processor, so the first render does neither.
@@ -262,16 +280,6 @@ class _Worker:
                     self.serving_chat._effective_chat_template_kwargs(chat)
                 )
             }
-        multimodal = None
-        if rendered.engine_prompt.get("mm_kwargs"):
-            multimodal = pickle.dumps(
-                {
-                    key: value
-                    for key, value in rendered.engine_prompt.items()
-                    if key != "prompt_token_ids"
-                },
-                protocol=pickle.HIGHEST_PROTOCOL,
-            )
         return RenderedCall(
             template_token_ids=list(rendered.engine_prompt["prompt_token_ids"]),
             history_token_ids=rendered.history_token_ids,
@@ -279,7 +287,9 @@ class _Worker:
             admission=rendered.admission,
             serving_admission=rendered.serving_admission,
             verify_retained_media=rendered.verify_retained_media,
-            multimodal=multimodal,
+            rewritten_history=rendered.rewritten_history,
+            has_media=bool(rendered.engine_prompt.get("mm_kwargs")),
+            media_features=_media_features(rendered.engine_prompt),
             request=chat.model_dump(mode="json", exclude={"messages"}),
             request_max_tokens=rendered.request_max_tokens,
             reasoning_ended=rendered.reasoning_ended,

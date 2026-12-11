@@ -13,19 +13,105 @@
 # limitations under the License.
 
 import asyncio
+import functools
+import importlib.metadata
+import json
 import os
 import time
-from collections.abc import Iterator
+import weakref
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from importlib.util import find_spec
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable, cast
+
+from packaging.version import Version
 
 if TYPE_CHECKING:
     import torch
+    from vllm.config import ModelConfig
 
 # Keep this module free of NeMo RL imports, including lazy ones inside
 # functions: tools/external_gym_vllm/serve_vllm_on_ray.py loads it by path and
 # calls _apply_vllm_patches in serving containers that do not install NeMo RL.
+
+# PackedCaptureLogprobs replaces private OutputProcessor/LogprobsProcessor state
+# that was checked on this vLLM release.
+_PACKED_CAPTURE_VLLM_RELEASE = (0, 33)
+
+
+class PackedCaptureLogprobs:
+    """Install packed histories for captured FINAL_ONLY requests, with or without top-k."""
+
+    def __init__(
+        self,
+        processor: Any,
+        is_captured: Callable[[], bool],
+        *,
+        history_factory: Callable[..., Any],
+    ) -> None:
+        installed = importlib.metadata.version("vllm")
+        if Version(installed).release[:2] != _PACKED_CAPTURE_VLLM_RELEASE:
+            expected = ".".join(map(str, _PACKED_CAPTURE_VLLM_RELEASE))
+            raise RuntimeError(
+                "packed_capture_logprobs replaces vLLM's private request state, "
+                f"checked on vLLM {expected}.x; vLLM {installed} is installed. "
+                "Re-check nemo_rl.models.generation.vllm.patches.PackedCaptureLogprobs."
+            )
+        # vLLM is optional outside the generation worker's environment.
+        from vllm.logprobs import FlatLogprobs, Logprob
+        from vllm.sampling_params import RequestOutputKind
+
+        self._processor = processor
+        self._original = processor.add_request
+        self._closed = False
+
+        @functools.wraps(self._original)
+        def add_request(request: Any, *args: Any, **kwargs: Any) -> Any:
+            result = self._original(request, *args, **kwargs)
+            if not is_captured():
+                return result
+            state = processor.request_states[request.request_id]
+            lp = state.logprobs_processor
+            if (
+                lp is None
+                or not isinstance(lp.logprobs, FlatLogprobs)
+                # -1 asks for every vocabulary entry; packing keeps fixed-width rows.
+                or lp.num_logprobs < 0
+                or lp.num_prompt_logprobs is not None
+                or state.output_kind != RequestOutputKind.FINAL_ONLY
+            ):
+                return result
+            if len(lp.logprobs):
+                raise RuntimeError("Install packed capture before the first token")
+            width = lp.num_logprobs + 1
+            history = history_factory(Logprob, width=width)
+            lp.logprobs = history
+            reference = weakref.ref(lp)
+
+            def update(lists: Any) -> None:
+                current = reference()
+                if current is None:
+                    raise RuntimeError("Captured logprob processor was released")
+                token_ids, values, ranks, _ = lists
+                before = len(history)
+                # vLLM pads every row to the step's widest top-k; native vLLM keeps
+                # the sampled token and this request's own top-k, the first columns.
+                history.append_arrays(token_ids[:, :width], values[:, :width], ranks)
+                current.cumulative_logprob = history.cumulative_after(
+                    current.cumulative_logprob, start=before
+                )
+
+            lp._update_sample_logprobs = update
+            return result
+
+        self._wrapper = add_request
+        processor.add_request = add_request
+
+    def close(self) -> None:
+        if not self._closed and self._processor.add_request is self._wrapper:
+            self._processor.add_request = self._original
+        self._closed = True
 
 
 def _get_vllm_file(relative_path: str) -> str:
@@ -100,6 +186,40 @@ def _forward_env_vars_to_ray_workers(extra_env_vars: list[str] | None) -> None:
     os.environ["VLLM_RAY_EXTRA_ENV_VARS_TO_COPY"] = ",".join(sorted(merged))
 
 
+def _patch_vllm_compile_cache_per_device(logger) -> None:
+    """Add the GPU's device index to vLLM's per-rank compile cache folders.
+
+    The code Inductor generates hard-codes the device index (``cuda:N``,
+    ``torch.cuda._DeviceGuard(N)``), but vLLM names the cache folder after the
+    rank only. Since vllm#61211 (vLLM >= 0.33) the cache key ignores placement,
+    so an engine on GPUs 2-3 finds the folder an engine on GPUs 0-1 wrote, loads
+    code compiled for cuda:0/1 and fails with a CUDA error. With the device index
+    in the name, each placement compiles and caches its own copy; the cache key
+    and the other caches stay shared. Patches the AOT compile cache
+    (compilation/decorators.py) and the torch.compile cache
+    (compilation/backends.py), and raises if either no longer matches.
+
+    Applied by nemo_rl/utils/compile_cache.py on every node an engine runs on,
+    not by _apply_vllm_patches, and only when persistent compile caches are on.
+    Remove once vLLM puts the device index in the folder name or cache key.
+    """
+    old_snippet = 'f"rank_{rank}_{dp_rank}"'
+    new_snippet = 'f"rank_{rank}_{dp_rank}_dev{torch.cuda.current_device()}"'
+    for relative_path in ("compilation/decorators.py", "compilation/backends.py"):
+        file_to_patch = _get_vllm_file(relative_path)
+        with _locked_file_patch(file_to_patch) as (content, write_back):
+            if new_snippet in content:
+                continue
+            if content.count(old_snippet) != 1 or "\nimport torch\n" not in content:
+                raise RuntimeError(
+                    "Persistent compile caches are on but the per-device cache "
+                    f"folder patch does not match {file_to_patch}; the vLLM version "
+                    "changed. Update _patch_vllm_compile_cache_per_device."
+                )
+            write_back(content.replace(old_snippet, new_snippet, 1))
+    logger.info("Patched vLLM to keep one compile cache folder per GPU.")
+
+
 def _patch_vllm_llama_eagle3_own_lm_head(logger) -> None:
     """Patch LlamaEagle3 to keep truncated draft lm_head ownership."""
     try:
@@ -151,6 +271,9 @@ def _patch_vllm_llama_eagle3_own_lm_head(logger) -> None:
     logger.info("Successfully patched llama_eagle3 lm_head ownership.")
 
 
+# RayExecutorV2 is also patched at runtime by nemo_rl/utils/vllm_nsight_plugin.py
+# (wraps _build_runtime_env; swaps the executor module's `ray` for per-worker GPU
+# metrics). Check both on a vLLM bump.
 def _patch_vllm_ray_executor_v2_tcpstore_port(logger) -> None:
     """Keep RayExecutorV2's TCPStore port out of the MessageQueue's scan range.
 
@@ -431,7 +554,7 @@ def _patch_vllm_radio_layerscale_loader(logger) -> None:
 
     Applied as two INDEPENDENT edits rather than one block replacement, each
     anchored on text that is stable across loader variants. Both anchors are
-    verified against stock vLLM 0.25.1 and 0.29.0. Custom vLLM builds that
+    verified against stock vLLM 0.33.0. Custom vLLM builds that
     reshape the surrounding loader body (for example by gating the legacy
     branch or adding a native-name mapping branch) still take the required
     edit, where matching the whole body as one snippet would silently no-op.
@@ -464,7 +587,8 @@ def _patch_vllm_radio_layerscale_loader(logger) -> None:
 
         return loaded_params
 """
-    new_snippet = """                loaded_params.add(vllm_key)
+    # Upgrade sources already patched by main's eager-fill form of this patch.
+    previous_snippet = """                loaded_params.add(vllm_key)
 
         initializer_factor = getattr(self.config, "initializer_factor", 1.0)
         # Refit calls load_weights once per batch. Remember every LayerScale name
@@ -479,9 +603,29 @@ def _patch_vllm_radio_layerscale_loader(logger) -> None:
 
         return loaded_params
 """
+    new_snippet = """                loaded_params.add(vllm_key)
+
+        initializer_factor = getattr(self.config, "initializer_factor", 1.0)
+        ever_loaded_ls = getattr(self, "_nemo_rl_loaded_layerscale", set())
+        ever_loaded_ls.update(n for n in loaded_params if n.endswith((".ls1", ".ls2")))
+        self._nemo_rl_loaded_layerscale = ever_loaded_ls
+        for ls_name, ls_param in params_dict.items():
+            if (
+                ls_name.endswith((".ls1", ".ls2"))
+                and ls_name not in ever_loaded_ls
+                and not ls_param.is_meta
+            ):
+                # Native reload defers defaults until the complete refit ends.
+                weight_loader = getattr(ls_param, "weight_loader", default_weight_loader)
+                weight_loader(ls_param, torch.full_like(ls_param, initializer_factor))
+                ever_loaded_ls.add(ls_name)
+                loaded_params.add(ls_name)
+
+        return loaded_params
+"""
 
     with _locked_file_patch(file_to_patch) as (content, write_back):
-        if "ls_param.data.fill_(initializer_factor)" in content:
+        if new_snippet in content:
             logger.info("vLLM RADIO LayerScale loader patch already applied.")
             return
 
@@ -490,19 +634,17 @@ def _patch_vllm_radio_layerscale_loader(logger) -> None:
         if skip_removed:
             updated = updated.replace(skip_old, skip_new, 1)
 
-        if old_snippet not in updated:
-            # Without the fill loop the parameters stay at dummy init, so refuse
-            # to write a half-applied patch and make the reason loud.
-            logger.warning(
+        if previous_snippet in updated:
+            updated = updated.replace(previous_snippet, new_snippet, 1)
+        elif old_snippet in updated:
+            updated = updated.replace(old_snippet, new_snippet, 1)
+        else:
+            # Without the fill loop the parameters stay at dummy init.
+            raise RuntimeError(
                 "Could not apply vLLM RADIO LayerScale loader patch: the "
-                "load_weights tail anchor was not found in %s. LayerScale "
-                "parameters would keep their dummy initialization; expect a "
-                "degraded vision tower and inflated token_mult_prob_error.",
-                file_to_patch,
+                f"load_weights tail anchor was not found in {file_to_patch}. "
+                "LayerScale parameters would keep their dummy initialization."
             )
-            return
-        updated = updated.replace(old_snippet, new_snippet, 1)
-
         write_back(updated)
 
     logger.info(
@@ -803,8 +945,12 @@ def _patch_vllm_radio_final_layernorm(logger) -> None:
                             "Checkpoint has final vision LayerNorm weights but "
                             "the model configuration did not construct the layer"
                         )
+                    param = vision_norm_params[param_name]
                     with torch.no_grad():
-                        default_weight_loader(vision_norm_params[param_name], w)
+                        weight_loader = getattr(
+                            param, "weight_loader", default_weight_loader
+                        )
+                        weight_loader(param, w)
                     self._loaded_vision_final_layernorm_params.add(param_name)
                     if (
                         self._loaded_vision_final_layernorm_params
@@ -815,7 +961,24 @@ def _patch_vllm_radio_final_layernorm(logger) -> None:
         ),
     )
     with _locked_file_patch(file_to_patch) as (content, write_back):
+        # Upgrade installations patched before final-norm loading became hook-aware.
+        previous_loader = """                    with torch.no_grad():
+                        default_weight_loader(vision_norm_params[param_name], w)
+                    self._loaded_vision_final_layernorm_params.add(param_name)
+"""
+        hook_loader = """                    param = vision_norm_params[param_name]
+                    with torch.no_grad():
+                        weight_loader = getattr(
+                            param, "weight_loader", default_weight_loader
+                        )
+                        weight_loader(param, w)
+                    self._loaded_vision_final_layernorm_params.add(param_name)
+"""
+        original_content = content
+        content = content.replace(previous_loader, hook_loader, 1)
         if all(new in content for _, new in replacements):
+            if content != original_content:
+                write_back(content)
             return
         if any(content.count(old) != 1 for old, _ in replacements):
             raise RuntimeError(
@@ -826,6 +989,34 @@ def _patch_vllm_radio_final_layernorm(logger) -> None:
             content = content.replace(old, new, 1)
         write_back(content)
     logger.info("Patched checkpoint-backed Super Omni final vision LayerNorm.")
+
+
+def _patch_vllm_nano_vl_projector_loader(logger) -> None:
+    """Backport hook-aware Nano Nemotron VL projector loading."""
+    # vLLM 0.33.0 still writes mlp1 through default_weight_loader, which native
+    # layerwise reload drops; the same fix in vLLM #61287 was closed unmerged.
+    file_to_patch = _get_vllm_file("model_executor/models/nano_nemotron_vl.py")
+    old_snippet = """                param = adapter_dict[trimmed_name]
+                with torch.no_grad():
+                    default_weight_loader(param, w)
+"""
+    new_snippet = """                param = adapter_dict[trimmed_name]
+                with torch.no_grad():
+                    weight_loader = getattr(
+                        param, "weight_loader", default_weight_loader
+                    )
+                    weight_loader(param, w)
+"""
+    with _locked_file_patch(file_to_patch) as (content, write_back):
+        if new_snippet in content:
+            return
+        if content.count(old_snippet) != 1:
+            raise RuntimeError(
+                "Nano Nemotron VL projector patch requires the pinned vLLM loader "
+                "or its hook-aware equivalent"
+            )
+        write_back(content.replace(old_snippet, new_snippet, 1))
+    logger.info("Patched Nano Nemotron VL projector parameter loading.")
 
 
 def _patch_vllm_glm_decoder_sequence_parallel_moe(logger) -> None:
@@ -884,171 +1075,184 @@ def _patch_vllm_glm_decoder_sequence_parallel_moe(logger) -> None:
     logger.info("Successfully disabled decoder-level SP-MoE for GLM DSA models.")
 
 
-def _patch_vllm_moe_routed_experts_capture(logger, *, required: bool = False) -> bool:
-    """Fire the routed-experts capture hook on the monolithic fused-MoE path.
+_RADIO_INDEX_FILE = "model.safetensors.index.json"
 
-    ``RoutedExpertsCapturer`` (used by router replay / R3) is driven by the
-    ``capture_fn`` that only fires inside ``BaseRouter._select_experts``. But
-    ``MoERunner._apply_quant_method`` calls ``select_experts`` only on the
-    *modular* kernel branch; *monolithic* kernels (e.g. the FlashInfer TRT-LLM
-    NVFP4-per-token fused MoE) compute top-k routing internally via
-    ``forward_monolithic`` and never call it. The capture buffer therefore
-    stays zero, and the returned ``routed_experts`` are all-zero -> Megatron's
-    router replay sees duplicate expert ids and dies with "Split sizes doesn't
-    match total dim 0" in the MoE all_to_all during get_logprobs.
 
-    This inserts an explicit ``select_experts`` call on the monolithic branch,
-    guarded by ``capture_fn is not None`` so it only runs during rollout when
-    routing capture is active (no cost otherwise).
+def _immutable_revision(model_config: "ModelConfig") -> str | None:
+    revision = (
+        getattr(model_config.hf_config, "_commit_hash", None) or model_config.revision
+    )
+    if (
+        isinstance(revision, str)
+        and len(revision) == 40
+        and all(char in "0123456789abcdefABCDEF" for char in revision)
+    ):
+        return revision
+    return None
+
+
+def _is_identity_radio(radio_config: Any) -> bool:
+    # vLLM builds its own RadioConfig and sets ls1/ls2 to initializer_factor.
+    return (
+        getattr(radio_config, "model_type", None) == "radio"
+        and getattr(radio_config, "initializer_factor", None) == 1.0
+    )
+
+
+def uses_identity_radio(model: "torch.nn.Module") -> bool:
+    """Whether the model's vision encoder is a vLLM RADIO with identity LayerScales."""
+    unwrap = getattr(model, "unwrap", None)
+    if callable(unwrap):
+        model = cast("torch.nn.Module", unwrap())
+    radio = getattr(model, "vision_model", None)
+    return _is_identity_radio(getattr(radio, "config", None))
+
+
+def prefetch_radio_checkpoint_index(model_config: "ModelConfig") -> None:
+    """Cache the RADIO checkpoint index on this worker before the first refit.
+
+    Dummy-loaded generation workers never download checkpoint files, so the
+    LayerScale identity check could otherwise miss the index at refit time.
     """
+    if Path(model_config.model).is_dir():
+        return
+    revision = _immutable_revision(model_config)
+    if revision is None:
+        return
+    import httpx
+    from huggingface_hub import hf_hub_download
+
     try:
-        file_to_patch = _get_vllm_file(
-            "model_executor/layers/fused_moe/runner/moe_runner.py"
+        hf_hub_download(model_config.model, _RADIO_INDEX_FILE, revision=revision)
+    # Hub, offline and cache errors are OSErrors; proxy and exhausted-retry
+    # transport errors escape as httpx errors.
+    except (OSError, httpx.HTTPError) as error:
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "Could not cache %s for %s@%s; RADIO refits that omit LayerScales "
+            "will fail: %s",
+            _RADIO_INDEX_FILE,
+            model_config.model,
+            revision,
+            error,
         )
-    except RuntimeError:
-        message = "Could not locate moe_runner.py for routed-experts capture patch."
-        if required:
-            raise RuntimeError(message) from None
-        logger.warning(message)
-        return False
-
-    marker = "NeMo-RL patch (routed-experts capture for router replay)"
-    old_snippet = (
-        "        if self.routed_experts.quant_method.is_monolithic:\n"
-        "            # Monolithic kernels: pass router_logits to routed_experts\n"
-        "            router_logits = self.router.prepare_monolithic_logits(router_logits)\n"
-        "            fused_out = self.routed_experts.forward_monolithic("
-    )
-    new_snippet = (
-        "        if self.routed_experts.quant_method.is_monolithic:\n"
-        "            # Monolithic kernels: pass router_logits to routed_experts\n"
-        "            router_logits = self.router.prepare_monolithic_logits(router_logits)\n"
-        "            # NeMo-RL patch (routed-experts capture for router replay): "
-        "monolithic MoE kernels compute top-k routing\n"
-        "            # inside the fused kernel and never call router.select_experts,\n"
-        "            # so the RoutedExpertsCapturer hook never fires and returned\n"
-        "            # routes are all-zero. Fire it explicitly when capture is on.\n"
-        '            if getattr(self.router, "capture_fn", None) is not None:\n'
-        "                self.router.select_experts(\n"
-        "                    hidden_states=hidden_states,\n"
-        "                    router_logits=router_logits,\n"
-        "                    topk_indices_dtype=self._quant_method.topk_indices_dtype,\n"
-        "                    input_ids=input_ids,\n"
-        "                )\n"
-        "            fused_out = self.routed_experts.forward_monolithic("
-    )
-
-    with _locked_file_patch(file_to_patch) as (content, write_back):
-        if marker in content:
-            logger.info("MoE routed-experts capture patch already applied.")
-            return True
-        if old_snippet not in content:
-            message = (
-                "Could not apply MoE routed-experts capture patch: expected "
-                f"code snippet not found in {file_to_patch}. The vLLM version "
-                "may have changed."
-            )
-            if required:
-                raise RuntimeError(message)
-            logger.warning(message)
-            return False
-        content = content.replace(old_snippet, new_snippet, 1)
-        write_back(content)
-
-    logger.info("Successfully patched MoE routed-experts capture (monolithic path).")
-    return True
 
 
-def _patch_vllm_routed_experts_capture_router_fallback(
-    logger, *, required: bool = False
+def _radio_has_identity_checkpoint(
+    radio_config: Any, model_config: "ModelConfig"
 ) -> bool:
-    """Let monolithic MoE kernels without in-kernel capture use the router hook.
-
-    ``routed_experts_capturer.bind_routed_experts_capturer`` requires a
-    monolithic kernel to report ``supports_routing_replay_capture()`` and then
-    gives the layer a ``RoutedExpertsSink`` whose buffer the kernel fills with
-    ``routing_replay_out``; any other monolithic kernel is rejected with
-    ``ValueError``. NeMo-RL's NVFP4 per-token kernel is the one FlashInfer
-    launch that has not been validated with a replay buffer attached, so it
-    reports no in-kernel capture (see
-    ``nvfp4_pertoken.host_captured_experts_cls``). Such kernels fall back to
-    ``router.set_capture_fn`` — the hook that
-    ``_patch_vllm_moe_routed_experts_capture`` fires on the monolithic branch.
-    """
-    try:
-        file_to_patch = _get_vllm_file(
-            "model_executor/layers/fused_moe/routed_experts_capturer.py"
-        )
-    except RuntimeError:
-        message = (
-            "Could not locate routed_experts_capturer.py for the routed-experts "
-            "capture router-fallback patch."
-        )
-        if required:
-            raise RuntimeError(message) from None
-        logger.warning(message)
+    """Verify the original checkpoint's optional, absent identity LayerScales."""
+    if not _is_identity_radio(radio_config):
         return False
 
-    marker = "NeMo-RL patch (router fallback for monolithic routed-experts capture)"
-    old_snippet = (
-        "            if not (\n"
-        "                isinstance(fused_experts, FusedMoEExpertsMonolithic)\n"
-        "                and fused_experts.supports_routing_replay_capture()\n"
-        "            ):\n"
-        "                raise ValueError(\n"
-        '                    "Routed-experts capture is not supported with monolithic "\n'
-        '                    f"MoE kernel {type(fused_experts).__name__}."\n'
-        "                )\n"
-        "            module.routed_experts.routing_sink = RoutedExpertsSink(\n"
-        "                fused_experts.moe_config, capture_fn\n"
-        "            )\n"
-        "            num_bound += 1\n"
-    )
-    new_snippet = (
-        "            # NeMo-RL patch (router fallback for monolithic routed-experts capture):\n"
-        "            # a monolithic kernel that does not capture routing itself is\n"
-        "            # captured through the router; NeMo-RL's moe_runner patch fires\n"
-        "            # router.select_experts on the monolithic branch when capture_fn is set.\n"
-        "            if (\n"
-        "                isinstance(fused_experts, FusedMoEExpertsMonolithic)\n"
-        "                and fused_experts.supports_routing_replay_capture()\n"
-        "            ):\n"
-        "                module.routed_experts.routing_sink = RoutedExpertsSink(\n"
-        "                    fused_experts.moe_config, capture_fn\n"
-        "                )\n"
-        "                num_bound += 1\n"
-        "            elif isinstance(module.router, BaseRouter):\n"
-        "                module.router.set_capture_fn(capture_fn)\n"
-        "                num_bound += 1\n"
-        "            else:\n"
-        "                raise ValueError(\n"
-        '                    "Routed-experts capture is not supported with monolithic "\n'
-        '                    f"MoE kernel {type(fused_experts).__name__}."\n'
-        "                )\n"
-    )
-
-    with _locked_file_patch(file_to_patch) as (content, write_back):
-        if marker in content:
-            logger.info("Routed-experts capture router-fallback patch already applied.")
-            return True
-        if old_snippet not in content:
-            message = (
-                "Could not apply the routed-experts capture router-fallback patch: "
-                f"expected code snippet not found in {file_to_patch}. The vLLM "
-                "version may have changed."
-            )
-            if required:
-                raise RuntimeError(message)
-            logger.warning(message)
+    source = Path(model_config.model)
+    index = source / _RADIO_INDEX_FILE
+    if source.is_dir():
+        if not index.is_file():
             return False
-        content = content.replace(old_snippet, new_snippet, 1)
-        write_back(content)
+    else:
+        revision = _immutable_revision(model_config)
+        if revision is None:
+            return False
+        # Read only the cached immutable revision; prepare_refit_info prefetches it.
+        from huggingface_hub import try_to_load_from_cache
 
-    logger.info(
-        "Successfully patched routed-experts capture (router fallback for "
-        "monolithic kernels)."
+        cached = try_to_load_from_cache(
+            model_config.model, _RADIO_INDEX_FILE, revision=revision
+        )
+        if not isinstance(cached, str):
+            return False
+        index = Path(cached)
+    with index.open() as handle:
+        keys = json.load(handle)["weight_map"]
+    vision_keys = [key for key in keys if key.startswith("vision_model.")]
+    return bool(vision_keys) and not any(
+        part in ("ls1", "ls2", "layer_scale1", "layer_scale2", "lambda1")
+        for key in vision_keys
+        for part in key.split(".")
     )
-    return True
+
+
+def finalize_radio_layerscale_loading(
+    model: "torch.nn.Module", model_config: "ModelConfig"
+) -> None:
+    """Complete RADIO scales once all explicit refit weights have been loaded."""
+    unwrap = getattr(model, "unwrap", None)
+    if callable(unwrap):
+        model = cast("torch.nn.Module", unwrap())
+    radio = getattr(model, "vision_model", None)
+    initialized = getattr(radio, "_nemo_rl_loaded_layerscale", None)
+    if initialized is None:
+        return
+
+    # Read native metadata only while a real layerwise refit is active.
+    import torch
+    from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
+
+    updates = []
+    for prefix, layer in radio.named_modules():
+        names = {name for name in ("ls1", "ls2") if name in layer._parameters}
+        if not names:
+            continue
+        info = get_layerwise_info(layer)
+        if info.kernel_tensors is None:
+            continue
+        pending = {name for name, _ in info.loaded_weights}
+        for name in names - pending:
+            full_name = f"{prefix}.{name}"
+            if full_name not in initialized:
+                updates.append((full_name, layer, name, None))
+            elif pending:
+                # A partially updated parent must retain its omitted partner.
+                updates.append((full_name, layer, name, info.kernel_tensors[0][name]))
+
+    if any(weight is None for _, _, _, weight in updates):
+        if not _radio_has_identity_checkpoint(
+            getattr(radio, "config", None), model_config
+        ):
+            raise ValueError(
+                "RADIO refit omitted uninitialized LayerScale weights without a "
+                "verified identity-only checkpoint; export the explicit policy scales"
+            )
+    for full_name, layer, name, weight in updates:
+        param = getattr(layer, name)
+        if weight is None:
+            info = get_layerwise_info(layer)
+            weight = torch.ones_like(info.kernel_tensors[0][name])
+        param.weight_loader(param, weight)
+        initialized.add(full_name)
+
+
+@contextmanager
+def radio_layerscale_full_reload(
+    model: "torch.nn.Module", model_config: "ModelConfig"
+) -> Iterator[None]:
+    """Finish buffered RADIO vision loading before the runner finalizes reload."""
+    radio = getattr(model, "vision_model", None)
+    if getattr(getattr(radio, "config", None), "model_type", None) != "radio":
+        yield
+        return
+    # vLLM models add load_weights beyond nn.Module's declared interface.
+    reloadable = cast(Any, model)
+    original = reloadable.load_weights
+    had_override = "load_weights" in vars(model)
+
+    def load_weights(
+        weights: Iterable[tuple[str, "torch.Tensor"]],
+    ) -> set[str] | None:
+        result = original(weights)
+        finalize_radio_layerscale_loading(model, model_config)
+        return result
+
+    reloadable.load_weights = load_weights
+    try:
+        yield
+    finally:
+        if had_override:
+            reloadable.load_weights = original
+        else:
+            del reloadable.load_weights
 
 
 @contextmanager
@@ -1181,13 +1385,13 @@ def ensure_vllm_source_compat() -> None:
     _patch_vllm_radio_layerscale_loader(patch_logger)
     _patch_vllm_radio_native_loader(patch_logger)
     _patch_vllm_radio_final_layernorm(patch_logger)
+    _patch_vllm_nano_vl_projector_loader(patch_logger)
     _patch_vllm_glm_decoder_sequence_parallel_moe(patch_logger)
 
 
 def _apply_vllm_patches(
     *,
     extra_env_vars: list[str] | None = None,
-    require_moe_routed_experts_capture: bool = False,
 ) -> None:
     # Import lazily so importing the worker module does not import vLLM.
     from vllm.logger import init_logger
@@ -1201,10 +1405,5 @@ def _apply_vllm_patches(
     _patch_vllm_radio_layerscale_loader(patch_logger)
     _patch_vllm_radio_native_loader(patch_logger)
     _patch_vllm_radio_final_layernorm(patch_logger)
+    _patch_vllm_nano_vl_projector_loader(patch_logger)
     _patch_vllm_glm_decoder_sequence_parallel_moe(patch_logger)
-    _patch_vllm_moe_routed_experts_capture(
-        patch_logger, required=require_moe_routed_experts_capture
-    )
-    _patch_vllm_routed_experts_capture_router_fallback(
-        patch_logger, required=require_moe_routed_experts_capture
-    )

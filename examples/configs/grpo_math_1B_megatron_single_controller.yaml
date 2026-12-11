@@ -22,6 +22,8 @@ reward_penalties:
   # token_ids: {unwanted: [2], think_open: 12, think_close: 13}
 
 async_rl:
+  # Add detailed per-lag counts to the prompt-group staleness summaries.
+  log_staleness_buckets: false
   sampler:
     name: in_order
     # How far generation may run ahead of the trainer.
@@ -60,6 +62,17 @@ async_rl:
   # process, which both holds a whole cohort's advantage inputs in the
   # controller's heap and blocks its event loop while the stage runs.
   num_advantage_workers: 0
+  # Build the trainer while setup reserves the vLLM workers (NeMo-Gym runs with
+  # non-colocated vLLM, cluster.segment_size and no resume). Adds load on the Ray GCS.
+  early_trainer_build: false
+  # Synthetic first training pass on a Megatron trainer, run while it waits for
+  # generation or the first rollouts (non-colocated generation). Setups it does not
+  # cover skip it and log why.
+  trainer_warmup:
+    enabled: false
+    # Lengths of the synthetic sequences; null fills two microbatches near the
+    # microbatch token budget.
+    seqlens: null
 
   # ── Resiliency ─────────────────────────────────────────────────────────────
   # What happens to a prompt whose rollout fails. Infrastructure failures are
@@ -246,9 +259,22 @@ data_plane:
 token_capture:
   enabled: false
   # Optional multi-path reconstruction; keeps one reward/advantage per rollout.
-  forest_training: false
-  # returned_history (default) or all_captured, including discarded attempts.
-  selection_policy: returned_history
+  # The other forest keys apply only with enabled: true.
+  forest:
+    enabled: false
+    # returned_history (default) or all_captured, including discarded attempts.
+    selection_policy: returned_history
+    # Cap physical rows, retaining a scored-call row; null keeps all.
+    max_rows_per_rollout: null
+    # Segments the token penalties check: scored_segment or all_segments.
+    penalty_scope: scored_segment
+    # What a failed segment masks: owner (the whole rollout) or row (only itself,
+    # unless it holds the scored call).
+    owner_failure_scope: owner
+    # Mask an uncontinued root when a continued root started from the same prompt.
+    mask_uncontinued_roots: false
+    # vLLM only. Mask a rollout whose later call rewrites assistant history.
+    invalidate_rewritten_history: false
   staging_partition: rollout_staging
 
 
@@ -258,7 +284,7 @@ token_capture:
 # regenerates every sibling in an unfinished group.
 # "turn" and "prefix" also require env.should_use_nemo_gym, the vllm generation
 # backend, token_capture.enabled: true, rollout_checkpointing.restore_mode: latest,
-# both override maps left empty, only legacy_agent Gym environment servers, and
+# both override maps left empty, and
 # async_rl.stall_watchdog.stall_timeout_s above
 # gym_prepare_timeout_s + 2 * token_capture.control_timeout_s.
 rollout_recovery:
@@ -279,10 +305,22 @@ rollout_recovery:
   # other Gym control call.
   gym_prepare_timeout_s: 300.0
   # With "turn" or "prefix", setup fails if a Gym server's checkpoint mode is
-  # restart_only (the default for agents and resources servers). Such a server's in-flight
+  # restart_only (the default for agents, resources servers and environment servers). Such a server's in-flight
   # rollouts start over after a crash.
   # Set true to accept that with a warning; only valid with target_level: turn or prefix.
   allow_restart_only_gym_servers: false
+  # Per-generation-owner TQ I/O limits for saved partial responses with
+  # target_level: prefix. Rows per TQ write at a checkpoint cut.
+  prefix_write_max_rows: 256
+  # Tokens per TQ write at a checkpoint cut; a larger row is written alone.
+  prefix_write_max_tokens: 4194304
+  # Writer actors per engine, or per HTTP frontend on native vLLM, that build
+  # and write a cut's rows in parallel, each on one free CPU of its generation
+  # node. Values above 1 need target_level: prefix and
+  # data_plane.impl: transfer_queue.
+  prefix_writers: 1
+  # Rows per TQ read at restore. 1 = each restore reads on its own.
+  prefix_read_max_rows: 256
 
 # Leaving either map above non-empty requires the top-level token_capture section
 # to set enabled: true.

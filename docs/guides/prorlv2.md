@@ -92,7 +92,7 @@ grpo:
 - **Implementation**: `apply_reward_shaping()` in [`nemo_rl/algorithms/reward_functions.py`](../../nemo_rl/algorithms/reward_functions.py).
 
 :::{important}
-In the current implementation, if `stop_properly_penalty_coef` is set (not `null`), `apply_reward_shaping()` **returns early** after applying truncation scaling. That means you **cannot** apply DAPO "overlong reward shaping" in the same run unless you set `stop_properly_penalty_coef: null` and provide the DAPO overlong parameters (`overlong_buffer_length`, `overlong_buffer_penalty`, `max_response_length`).
+By default, if `stop_properly_penalty_coef` is set (not `null`), `apply_reward_shaping()` **returns early** after applying truncation scaling, so DAPO "overlong reward shaping" is not applied in the same run. Set `combine_stop_properly_and_overlong: true` (together with the DAPO overlong parameters `overlong_buffer_length`, `overlong_buffer_penalty` and `max_response_length`) to apply the overlong penalty after the truncation scaling instead; `clamp_overlong_penalty: true` additionally floors that penalty at `-overlong_buffer_penalty`. Without the combine flag, the overlong parameters stay ignored.
 :::
 
 ## Loss: Decoupled (Asymmetric) Clipping
@@ -115,7 +115,7 @@ ProRLv2 enables token-level loss:
 
 ```yaml
 loss_fn:
-  token_level_loss: true
+  normalization: global_token_mean
 ```
 
 This computes the policy gradient loss per token (under masking) instead of aggregating per sequence, which is often helpful for long CoT/variable-length rollouts.

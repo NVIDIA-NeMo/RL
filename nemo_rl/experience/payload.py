@@ -14,7 +14,7 @@
 
 """Producer-side payload helpers for the async-RL TQ path."""
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Any, cast
 
 import numpy as np
@@ -33,11 +33,13 @@ from nemo_rl.data_plane.schema import (
     INVALID_TOOL_CALL_MASK,
     MALFORMED_THINKING_MASK,
     MASK_SAMPLE,
+    PROMPT_IDX_TAG,
+    ROLLOUT_CATEGORY_TAG,
     ROUTED_EXPERTS_FIELD,
     TRUNCATED,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
-from nemo_rl.experience.interfaces import PromptGroupRecord
+from nemo_rl.experience.interfaces import Completion, PromptGroupRecord
 
 VIOLATION_TAG_KEYS = (
     "num_invalid_tool_calls",
@@ -95,12 +97,50 @@ def _add_message_violation_masks(
             )
 
 
+def _reward_component_columns(
+    completions: list[Completion],
+) -> dict[str, torch.Tensor]:
+    """Return one ``[N]`` column per reward component of a multi-reward prompt group.
+
+    Args:
+        completions: The prompt group's completions.
+
+    Returns:
+        A float32 column per component name, or an empty dict for a
+        single-reward group.
+
+    Raises:
+        ValueError: If the completions disagree on their component names, or a
+            name lacks the ``reward/`` prefix that keeps it apart from the
+            other payload fields.
+    """
+    if all(c.reward_components is None for c in completions):
+        return {}
+    components = [c.reward_components or {} for c in completions]
+    names = sorted(components[0])
+    if any(sorted(c) != names for c in components):
+        raise ValueError(
+            "Completions of one prompt group must share the same reward "
+            f"components, got {[sorted(c) for c in components]}."
+        )
+    unprefixed = [name for name in names if not name.startswith("reward/")]
+    if unprefixed:
+        raise ValueError(
+            f"Reward component names must start with 'reward/', got {unprefixed}."
+        )
+    return {
+        name: torch.tensor([c[name] for c in components], dtype=torch.float32)
+        for name in names
+    }
+
+
 def record_to_train_batch(
     record: PromptGroupRecord,
     *,
     pad_value_dict: Mapping[str, int],
     include_message_violation_fields: bool,
     per_token_multimodal_fields: tuple[str, ...] = (),
+    policy_failure_kinds: Collection[str] | None = None,
 ) -> BatchedDataDict[Any]:
     """Convert one prompt group's record into a packed BatchedDataDict of N rows.
 
@@ -111,6 +151,11 @@ def record_to_train_batch(
             flags for configured advantage penalties.
         per_token_multimodal_fields: Fixed per-token schema for a multimodal
             run. Missing message fields get text defaults before flattening.
+        policy_failure_kinds: Under ``grpo.masked_reward_policy: exclude_infra``,
+            the ``grpo.policy_failure_kinds``: every other env-masked completion
+            gets a ``sample_mask`` (dataset weight) of 0, so it never votes in
+            the advantage statistics (see ``rollouts.infra_failure_flags``).
+            ``None`` leaves the weights alone.
 
     Returns:
         BatchedDataDict with input IDs and lengths, generation log probabilities,
@@ -130,6 +175,7 @@ def record_to_train_batch(
     from nemo_rl.experience.rollouts import (
         _mask_sample_flags,
         backfill_missing_routed_experts,
+        infra_failure_flags,
     )
 
     completions = record.completions
@@ -170,6 +216,11 @@ def record_to_train_batch(
     mask_sample = _mask_sample_flags(c.env_extras for c in completions)
     truncated = torch.tensor([c.truncated for c in completions], dtype=torch.bool)
     sample_mask = torch.full((n,), float(record.loss_multiplier), dtype=torch.float32)
+    if policy_failure_kinds is not None:
+        infra_failure = infra_failure_flags(
+            (c.env_extras for c in completions), policy_failure_kinds
+        )
+        sample_mask[infra_failure] = 0
 
     train_data: dict[str, Any] = {
         "input_ids": flat["token_ids"],
@@ -177,11 +228,13 @@ def record_to_train_batch(
         "generation_logprobs": flat["generation_logprobs"],
         "token_mask": flat["token_loss_mask"],
         "sample_mask": sample_mask,
+        "is_placeholder": torch.zeros(n, dtype=torch.bool),
         "prompt_ids_for_adv": prompt_flat["token_ids"],
         MASK_SAMPLE: mask_sample,
         TRUNCATED: truncated,
         "total_reward": total_reward,
         _VIOLATION_COUNTS_KEY: violation_counts,
+        **_reward_component_columns(completions),
     }
     if ROUTED_EXPERTS_FIELD in flat:
         train_data[ROUTED_EXPERTS_FIELD] = flat[ROUTED_EXPERTS_FIELD]
@@ -198,6 +251,7 @@ def pack_payload(
     weight_version: int,
     group_id: str,
     prompt_idx: int,
+    rollout_category: str | None = None,
 ) -> tuple[list[str], TensorDict, list[dict[str, Any]]]:
     """Pack a producer batch into (sample_ids, fields, tags) for put_samples.
 
@@ -207,6 +261,7 @@ def pack_payload(
         group_id: Per-group identifier used as the sample_id prefix and stamped
             on every row's tag; the caller owns uniqueness.
         prompt_idx: Stable dataset prompt index stamped on every row's tag.
+        rollout_category: Optional telemetry category stamped on every row.
 
     Returns:
         Sample IDs of the form ``{group_id}_g{i}``, a jagged-packed TensorDict
@@ -237,7 +292,7 @@ def pack_payload(
     tags = [
         {
             "weight_version": weight_version,
-            "prompt_idx": prompt_idx,
+            PROMPT_IDX_TAG: prompt_idx,
             # Named per row rather than left implicit in the sample_id prefix:
             # the advantage stage groups rows by this to build its baseline,
             # and parsing it back out of "{group_id}_g{i}" would make the
@@ -248,4 +303,7 @@ def pack_payload(
         }
         for i in range(n)
     ]
+    if rollout_category is not None:
+        for tag in tags:
+            tag[ROLLOUT_CATEGORY_TAG] = rollout_category
     return sample_ids, fields_td, tags

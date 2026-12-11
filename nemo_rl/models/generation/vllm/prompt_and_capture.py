@@ -45,6 +45,7 @@ from vllm.entrypoints.serve.exception_handling.error_response import (
 from vllm.exceptions import GracefulHTTPError, VLLMClientError, VLLMValidationError
 
 from nemo_rl.data.captured_media import MediaCaptureRejected
+from nemo_rl.models.generation.capture_context import SystemMessageReordered
 from nemo_rl.models.generation.openai_server_utils import (
     PrefixSplice,
     splice_prefix_tokens,
@@ -135,9 +136,9 @@ async def resolve_restored_call(
     """
     if serving_admission.generation_cut is None:
         return serving_admission, None
-    # Off-loop: the saved rows are a blocking TQ read.
-    resolved_admission, resolved = await asyncio.to_thread(
-        host._prefix_recovery.resolve_restore, serving_admission, prefix_token_ids
+    # On the serving loop, so restores arriving together share one TQ read.
+    resolved_admission, resolved = await host._prefix_recovery.resolve_restore(
+        serving_admission, prefix_token_ids
     )
     if resolved is None:
         return resolved_admission, None
@@ -269,6 +270,9 @@ class RenderedPrompt(Protocol):
     @property
     def verify_retained_media(self) -> bool: ...
 
+    @property
+    def rewritten_history(self) -> bool: ...
+
     # The output budget the request asked for; None when it set none.
     @property
     def request_max_tokens(self) -> Optional[int]: ...
@@ -292,6 +296,7 @@ class PreparedPrompt:
     admission: Any
     serving_admission: Any
     verify_retained_media: bool
+    rewritten_history: bool
 
     @property
     def begin_call_prefix_token_ids(self) -> Optional[list[int]]:
@@ -301,8 +306,9 @@ class PreparedPrompt:
         return self.prompt_token_ids[: self.prefix_len]
 
     def to_json(self) -> dict[str, Any]:
-        """As JSON, without the prompt (it rides as the call's token ids)."""
+        """As JSON, with the prompt's length only: it rides as the call's token ids."""
         return {
+            "prompt_len": len(self.prompt_token_ids),
             "splice": None
             if self.splice is None
             else [self.splice.model_cut_end, self.splice.template_cut_start],
@@ -312,6 +318,7 @@ class PreparedPrompt:
             "admission": _admission_json(self.admission),
             "serving_admission": _admission_json(self.serving_admission),
             "verify_retained_media": self.verify_retained_media,
+            "rewritten_history": self.rewritten_history,
         }
 
     @classmethod
@@ -323,6 +330,9 @@ class PreparedPrompt:
         parse_admission: Callable[[Any], Any],
     ) -> "PreparedPrompt":
         """What :meth:`to_json` sent, for the prompt it rides beside."""
+        # Dynamo's migration appends the tokens a call already sent to its token
+        # ids: drop them, so a moved call runs again from its own prompt.
+        prompt_token_ids = prompt_token_ids[: wire["prompt_len"]]
         splice = None
         if wire["splice"] is not None:
             splice = PrefixSplice(prompt_token_ids, *wire["splice"])
@@ -342,6 +352,7 @@ class PreparedPrompt:
             admission=admission,
             serving_admission=serving_admission,
             verify_retained_media=wire["verify_retained_media"],
+            rewritten_history=wire["rewritten_history"],
         )
 
 
@@ -408,6 +419,7 @@ async def prepare_prompt(
         admission=rendered.admission,
         serving_admission=rendered.serving_admission,
         verify_retained_media=rendered.verify_retained_media,
+        rewritten_history=rendered.rewritten_history,
     )
 
 
@@ -528,6 +540,7 @@ async def start_capture(
         prompt_token_ids,
         admission=admission,
         prefix_token_ids=plan.begin_call_prefix_token_ids,
+        rewritten_history=plan.rewritten_history,
         media=media,
         generation_cut=None if restored is None else restored.saved,
         generation_cut_routed_experts=(
@@ -581,9 +594,9 @@ def error_reply(error: Exception) -> Optional[ErrorReply]:
     message = str(error)
     # Gym detects a context overflow by this text.
     overflow = "maximum context length" in message
-    if isinstance(error, MediaCaptureRejected):
+    if isinstance(error, (MediaCaptureRejected, SystemMessageReordered)):
         # First, since it is a ValueError too. A stable code lets Gym and the
-        # worker log tell a retained-media re-tile from an engine error.
+        # worker log distinguish a capture refusal from an engine error.
         return ErrorReply(
             status=400,
             message=message,

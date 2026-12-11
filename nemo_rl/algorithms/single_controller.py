@@ -70,7 +70,6 @@ from ray.exceptions import RayActorError
 from wandb import Table
 
 from nemo_rl.algorithms import opd as opd_module
-from nemo_rl.algorithms.advantage_estimator import GRPOAdvantageEstimator
 from nemo_rl.algorithms.async_utils.replay_buffer import (
     CHECKPOINT_MUTATION_KINDS,
     CheckpointMutationKind,
@@ -79,10 +78,13 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
 )
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
     BaseSampler,
+    CustomSamplerConfig,
+    QueueRecycleSampler,
     ReadyFirstSamplerConfig,
     TransactionalAdmissionSampler,
     create_sampler,
 )
+from nemo_rl.algorithms.forest_utils.utils import pad_forest_step_rows
 from nemo_rl.algorithms.grpo import (
     GRPOConfig,
     GRPOSaveState,
@@ -125,6 +127,7 @@ from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
     AdvantageStageConfig,
     row_group_ids,
     split_meta_by_prompt_group,
+    validate_forest_estimator,
 )
 from nemo_rl.algorithms.single_controller_utils.config import (
     AdvantageConfig,
@@ -134,18 +137,29 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     is_ppo_run,
     rollout_snapshots_enabled,
     validate_forest_objective,
+    validate_queue_recycle_concurrency,
 )
 from nemo_rl.algorithms.single_controller_utils.debug_writer import (
     ChunkReceipt,
     make_debug_writer,
 )
-from nemo_rl.algorithms.single_controller_utils.logical_advantage import (
-    has_logical_owners,
+from nemo_rl.algorithms.single_controller_utils.masking_stats import (
+    new_masking_stats_accumulator,
+    reduce_masking_stats,
+)
+from nemo_rl.algorithms.single_controller_utils.rollout_stats import (
+    merge_stats_accumulator,
+    new_rollout_stats_accumulator,
+    reduce_rollout_stats,
 )
 from nemo_rl.algorithms.single_controller_utils.setup import (
     SingleControllerActorArgs,
     _maybe_restore_native_data_plane_checkpoint,
     _register_single_controller_partitions,
+)
+from nemo_rl.algorithms.single_controller_utils.simulator import (
+    SimulatorConfig,
+    simulate_train_step,
 )
 from nemo_rl.algorithms.single_controller_utils.step_assembly import (
     ShortfallCredit,
@@ -169,17 +183,22 @@ from nemo_rl.data_plane.adapters.tq_mooncake_checkpoint import (
 )
 from nemo_rl.data_plane.async_utils import call_data_plane
 from nemo_rl.data_plane.checkpoint import checkpoint_io
+from nemo_rl.data_plane.grouping import prompt_group_ids, row_owner_group_ids
 from nemo_rl.data_plane.mooncake_storage_unit import stop_storage_units
 from nemo_rl.data_plane.observability import (
+    backend_health_metrics,
     log_step_metrics,
     metrics_never_fail_the_step,
 )
 from nemo_rl.data_plane.schema import (
     DP_CALIB_INPUT_FIELDS,
-    DP_TRAIN_FIELDS,
+    DP_VALUE_TRAIN_FIELDS,
+    READY_WEIGHT_VERSION_TAG,
+    ROLLOUT_CATEGORY_TAG,
     ROLLOUT_METRICS,
     ROUTE_PLAN_TAG,
-    SAMPLER_TOPK_FIELDS,
+    ROUTER_EXCLUDED_ROWS,
+    has_logical_owners,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.refit_watchdog import RefitAborted, is_refit_context_lost
@@ -187,8 +206,9 @@ from nemo_rl.environments.checkpointing import build_environment_checkpoint
 from nemo_rl.environments.checkpointing.interfaces import (
     EnvironmentCheckpoint,
 )
-from nemo_rl.environments.nemo_gym import should_use_nemo_gym
+from nemo_rl.environments.nemo_gym import as_nemo_gym_shard_set, should_use_nemo_gym
 from nemo_rl.experience.failures import RolloutStall
+from nemo_rl.experience.metric_utils import calculate_staleness_metrics
 from nemo_rl.experience.payload import VIOLATION_TAG_KEYS
 from nemo_rl.experience.reward_penalties import (
     FinalizedReward,
@@ -201,7 +221,6 @@ from nemo_rl.experience.rollout_manager import (
 from nemo_rl.experience.route_plan import decode_route_plan
 from nemo_rl.models.generation.engine_supervisor import EngineSupervisor
 from nemo_rl.models.generation.fleet_health import ShardState
-from nemo_rl.models.generation.interfaces import sampler_replay_enabled
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
 from nemo_rl.models.generation.vllm import VllmGeneration
@@ -245,6 +264,7 @@ from nemo_rl.utils.timer import TimeoutChecker, Timer
 from nemo_rl.weight_sync.refit_actor import RemoteWeightSynchronizer
 
 if TYPE_CHECKING:
+    from nemo_rl.algorithms.ppo_utils.privileged_value import PrivilegePrefixStore
     from nemo_rl.experience.rollout_reassembler import FinalizedGroup
     from nemo_rl.experience.rollout_reassembler_actor import ReassemblyRequest
 
@@ -307,24 +327,6 @@ def _pooled_opd_metrics(
     }
 
 
-def _train_fields_for_step(
-    *,
-    policy_logprobs_required: bool,
-    reference_logprobs_required: bool,
-    sampler_head_required: bool,
-) -> tuple[str, ...]:
-    """Return only the data-plane columns produced for this train step."""
-    fields = tuple(
-        field
-        for field in DP_TRAIN_FIELDS
-        if (policy_logprobs_required or field != "prev_logprobs")
-        and (reference_logprobs_required or field != "reference_policy_logprobs")
-    )
-    if sampler_head_required:
-        fields += SAMPLER_TOPK_FIELDS
-    return fields
-
-
 def _worker_group_snapshots(worker_group: Any) -> Callable[[], list[dict[str, Any]]]:
     """Snapshot source reading every rank's data-plane counters in one fan-out."""
 
@@ -333,6 +335,32 @@ def _worker_group_snapshots(worker_group: Any) -> Callable[[], list[dict[str, An
         return [s for s in ray.get(futures) if s]
 
     return fan_out
+
+
+def _selected_group_staleness_metrics(
+    metas: list[KVBatchMeta], *, train_weight_version: int, include_buckets: bool
+) -> dict[str, float]:
+    """Measure lag over the selected dispatch groups across all training chunks."""
+    versions: list[tuple[str, int]] = []
+    categories: dict[str, str | None] = {}
+    ready_versions: dict[str, int | None] = {}
+    group_ids: dict[str, str] = {}
+    for meta in metas:
+        tags = meta.tags or []
+        owners = row_owner_group_ids(meta)
+        for sample_id, tag, group_id in zip(meta.sample_ids, tags, owners, strict=True):
+            versions.append((sample_id, tag["weight_version"]))
+            categories[sample_id] = tag.get(ROLLOUT_CATEGORY_TAG)
+            ready_versions[sample_id] = tag.get(READY_WEIGHT_VERSION_TAG)
+            group_ids[sample_id] = group_id
+    return calculate_staleness_metrics(
+        versions,
+        train_weight_version=train_weight_version,
+        sample_categories=categories,
+        sample_ready_versions=ready_versions,
+        sample_group_ids=group_ids,
+        include_buckets=include_buckets,
+    )
 
 
 @ray.remote(num_cpus=1, num_gpus=0)  # pragma: no cover
@@ -377,6 +405,19 @@ class SingleControllerActor:
     # rather than raising out of the training loop.
     _tracer: Any = None
 
+    # Same again: the train pump asks whether the run is simulated on every
+    # step, and ``None`` is the training-run answer, so a controller built
+    # without __init__ (the test stubs) trains rather than raises.
+    _simulator: Optional[SimulatorConfig] = None
+
+    # Privileged value prefix cache, declared on the class for the same
+    # reason: an instance built without __init__ runs with a blind critic.
+    _privilege_store: Optional[PrivilegePrefixStore] = None
+
+    # Declared on the class, like _tracer, so an instance built without __init__ can still time an admission.
+    _admission_gate_wait_started: Optional[float] = None
+    _admission_gate_wait_seconds: float = 0.0
+
     def __init__(
         self,
         master_config: MasterConfig,
@@ -418,6 +459,7 @@ class SingleControllerActor:
             and self._async_cfg.min_groups_for_streaming_train
             < self._algo_cfg.num_prompts_per_step
         )
+        self._automodel_grpo_group_multiple = actor_args.automodel_grpo_group_multiple
         self._ppo_group_multiple = actor_args.ppo_group_multiple
         self._ppo_min_remaining_groups = actor_args.ppo_min_remaining_groups
         self._value_dedicated: bool = dedicated_value_enabled(master_config)
@@ -443,13 +485,15 @@ class SingleControllerActor:
         )
         self._reference_logprobs_required = stage_cfg.reference_logprobs_required
         self._teacher_logprobs_required = stage_cfg.teacher_logprobs_required
-        self._train_fields = _train_fields_for_step(
-            policy_logprobs_required=self._policy_logprobs_required,
-            reference_logprobs_required=self._reference_logprobs_required,
-            # Score centering and sampler replay both read the captured head.
-            sampler_head_required=master_config.loss_fn.score_centering
-            or sampler_replay_enabled(master_config.policy["generation"]),
+        self._train_fields = stage_cfg.train_fields(master_config)
+        # Workers mask these rows out of expert-bias statistics only when fetched.
+        self._forest_train_fields: tuple[str, ...] = (
+            (ROUTER_EXCLUDED_ROWS,)
+            if master_config.token_capture.forest.enabled
+            else ()
         )
+        self._train_fields += self._forest_train_fields
+        self._forest_step_row_multiple = actor_args.forest_step_row_multiple
         self._dp_client = actor_args.dp_client
         self._dp_backend = master_config.data_plane["backend"]
         if self._dp_backend == "mooncake_cpu":
@@ -492,6 +536,7 @@ class SingleControllerActor:
                     save_state=actor_args.save_state,
                     partition_id=self._partition_id,
                     sampler_name=master_config.async_rl.sampler.name,
+                    loss_normalization=master_config.loss_fn.resolved_normalization,
                     opd_full_teacher_checkpoints=(
                         opd_module.opd_full_teacher_checkpoints_by_index(master_config)
                     ),
@@ -521,6 +566,10 @@ class SingleControllerActor:
         self._value: Optional[TQValue] = getattr(actor_args, "value_handle", None)
         self._dataloader = actor_args.dataloader
         self._weight_synchronizer = actor_args.weight_synchronizer
+        # None selects the ordinary training path.
+        self._simulator: Optional[SimulatorConfig] = getattr(
+            actor_args, "simulator", None
+        )
         self._advantage_estimator = actor_args.advantage_estimator
         # Built driver-side so the actors attach their TQ clients before this
         # process configures checkpoint participants. Empty means the stage runs
@@ -536,6 +585,10 @@ class SingleControllerActor:
             advantage_estimator=self._advantage_estimator,
         )
         self._loss_fn = actor_args.loss_fn
+        self._train_fields = (
+            *self._train_fields,
+            *self._advantage_stage_config.objective_reduction.extra_fields,
+        )
         self._value_loss_fn: LossFunction | None = getattr(
             actor_args, "value_loss_fn", None
         )
@@ -563,7 +616,6 @@ class SingleControllerActor:
                 master_config,
                 env_handles=self._env_handles,
                 rollout_manager=self._rollout_manager,
-                dp_client=self._dp_client,
                 generation=self._gen,
             )
         )
@@ -600,9 +652,14 @@ class SingleControllerActor:
                 ),
                 on_policy_distillation_cfg=opd_module._opd_cfg(master_config),
             )
-            self._buffer.set_post_write_enricher(self._teacher_coordinator.enrich)
+            self._buffer.add_post_write_enricher(self._teacher_coordinator.enrich)
         else:
             self._teacher_coordinator = None
+        # Privileged value: stamp each group with its reference-block prefix
+        # before it becomes selectable.
+        self._privilege_store = getattr(actor_args, "privilege_store", None)
+        if self._privilege_store is not None:
+            self._buffer.add_post_write_enricher(self._privilege_store.enrich)
         if self._value is not None:
             self._trainer.add_data_plane_snapshot_fn(
                 _worker_group_snapshots(self._value.worker_group)
@@ -681,6 +738,15 @@ class SingleControllerActor:
             self._async_cfg.sampler,
             min_groups_for_streaming_train=self._async_cfg.min_groups_for_streaming_train,
         )
+        if isinstance(self._async_cfg.sampler, CustomSamplerConfig) and isinstance(
+            self._sampler, QueueRecycleSampler
+        ):
+            # A custom constructor can choose its own staleness bound.
+            validate_queue_recycle_concurrency(
+                max_inflight_prompts=self._async_cfg.max_inflight_prompts,
+                num_prompts_per_step=self._algo_cfg.num_prompts_per_step,
+                max_staleness_versions=self._sampler.max_staleness_versions,
+            )
         restored_dispatch_index = actor_args.save_state.sampler_dispatch_index
         # The saved dispatch index counts groups dispatched ahead of training, which
         # only a data-plane snapshot can give back. Without one (e.g. msc://), those
@@ -715,7 +781,8 @@ class SingleControllerActor:
             is not None
         )
         self._rollout_recovery_enabled = bool(
-            restoring_rollout_recovery
+            isinstance(self._sampler, QueueRecycleSampler)
+            or restoring_rollout_recovery
             or (
                 self._master_config.checkpointing.enabled
                 and self._master_config.checkpointing.save_data_plane
@@ -757,6 +824,9 @@ class SingleControllerActor:
 
         self._inflight_by_group_id: dict[str, tuple[asyncio.Task[None], int]] = {}
 
+        self._trainer_warmup_task: Optional[asyncio.Task[dict[str, Any]]] = None
+        self._trainer_warmup_kwargs = actor_args.trainer_warmup_kwargs
+
         # Per-step counts of how each step got made whole with spare prompts (logged
         # so a step's batch size stays explainable after the fact).
         #
@@ -791,6 +861,8 @@ class SingleControllerActor:
         self._buffer_capacity: asyncio.Semaphore = asyncio.Semaphore(
             self._async_cfg.max_buffered_rollouts
         )
+        if isinstance(self._sampler, QueueRecycleSampler):
+            self._buffer.enable_queue_recycle(self._async_cfg.max_buffered_rollouts)
 
         # Where running captured calls switched weights, for batch age.
         self._refit_cuts = RefitCuts()
@@ -819,6 +891,7 @@ class SingleControllerActor:
         )
 
         self._trainer_version: int = restored_trainer_version
+        self._buffer.set_trainer_version_provider(lambda: self._trainer_version)
         self._train_steps: int = actor_args.save_state.current_step
         self._current_epoch: int = actor_args.save_state.current_epoch
         self._step_log_dict: dict[str, list] = {
@@ -830,6 +903,17 @@ class SingleControllerActor:
             "sample_mask_metrics": [],
             **{key: [] for key in VIOLATION_TAG_KEYS},
         }
+        # Per-row masking reasons and rollout distributions (generated tokens,
+        # assistant turns, group reward mix, context use), merged from every
+        # advantage call and reduced once per step; see
+        # single_controller_utils/{masking_stats,rollout_stats}.py.
+        self._masking_stats_acc = new_masking_stats_accumulator()
+        self._rollout_stats_acc = new_rollout_stats_accumulator()
+        # Only the rollout_stats context-use metric reads it; without it that one
+        # metric is skipped rather than failing controller construction.
+        self._max_total_sequence_length = master_config.policy.get(
+            "max_total_sequence_length"
+        )
         self._opd_gap_sum = 0.0
         self._opd_stat_sum = 0.0
         self._opd_stat_sumsq = 0.0
@@ -855,6 +939,14 @@ class SingleControllerActor:
             f"weight_sync={type(self._weight_synchronizer).__name__}",
             flush=True,
         )
+        if self._simulator is not None:
+            print(
+                f"SingleControllerActor: simulator mode={self._simulator.mode} "
+                f"train_backend={self._simulator.train_backend} "
+                f"train_time_s={self._simulator.train_time_s} "
+                f"refit_time_s={self._simulator.refit_time_s}",
+                flush=True,
+            )
 
     # ── public API ─────────────────────────────────────────────────────────
     async def run(self) -> dict[str, Any]:
@@ -900,6 +992,8 @@ class SingleControllerActor:
             await asyncio.to_thread(self._gen.snapshot_step_metrics)
         except RayActorError as error:
             log.warning("Skipping generation snapshot metrics: %s", error)
+
+        self._maybe_start_trainer_warmup()
 
         # Start the rollout and train pumps, plus the watchdog
         rollout_task = asyncio.create_task(self._rollout_pump())
@@ -977,6 +1071,8 @@ class SingleControllerActor:
             if not stop_after_rollout_checkpoint:
                 await train_task
         finally:
+            if isinstance(self._sampler, QueueRecycleSampler):
+                await self._sampler.cancel_prefetch()
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -988,6 +1084,10 @@ class SingleControllerActor:
                 await self._finish_pending_save(blocking=True)
             except Exception as e:  # teardown must not mask the original failure
                 print(f"Error publishing the pending checkpoint: {e}", flush=True)
+            if self._trainer_warmup_task is not None:
+                # Not in `tasks`: the train pump awaits it and surfaces its failure.
+                self._trainer_warmup_task.cancel()
+                await asyncio.gather(self._trainer_warmup_task, return_exceptions=True)
             if self._engine_supervisor is not None:
                 # Not in `tasks`: the supervisor creates a task per restart, on demand, so
                 # there is nothing to cancel in that list. Without this an in-flight
@@ -1016,11 +1116,34 @@ class SingleControllerActor:
             finally:
                 self._logger.finish()
                 await asyncio.to_thread(self._checkpointer.shutdown)
+                # After shutdown, which waits for old checkpoints to be pruned.
+                try:
+                    await self._rollout_snapshots.release_environment_state()
+                except Exception as e:  # teardown must not mask the original failure
+                    print(f"Error releasing environment state: {e}", flush=True)
 
         return {
             "train_steps": self._train_steps,
             "trainer_version": self._trainer_version,
         }
+
+    def _maybe_start_trainer_warmup(self) -> None:
+        """Run the warm-up beside the first rollouts if setup chose it and did not run it."""
+        kwargs = self._trainer_warmup_kwargs
+        if kwargs is None:
+            return
+        self._trainer_warmup_task = asyncio.create_task(
+            asyncio.to_thread(self._trainer.warmup_first_pass, self._loss_fn, **kwargs)
+        )
+
+    async def _finish_trainer_warmup(self) -> None:
+        task = self._trainer_warmup_task
+        if task is None:
+            return
+        with self._timer.time("trainer_warmup_wait"):
+            summary = await task
+        self._trainer_warmup_task = None
+        print(f"  ✓ Trainer warm-up (rank 0): {summary}", flush=True)
 
     async def ping(self) -> dict[str, Any]:
         """Liveness check — returns immediately if event loop is running."""
@@ -1078,6 +1201,7 @@ class SingleControllerActor:
             data_plane_barrier=self._data_plane_checkpoint_barrier,
             environment_checkpoint=self._environment_checkpoint,
             runtime_state=self._rollout_runtime,
+            privilege_store=self._privilege_store,
             read_progress=self._training_progress,
             log_metrics=self._log_telemetry_metrics,
             trace=self._rollout_trace,
@@ -1192,6 +1316,16 @@ class SingleControllerActor:
             assert group_id is not None, "a recorded prompt group has an ID"
             self._rollout_manager.discard_prompt_group(cut, group_id)
 
+    @contextlib.contextmanager
+    def _admission_gate_wait(self) -> Iterator[None]:
+        """Add a wait at the sampler's admission gate to the telemetry total."""
+        self._admission_gate_wait_started = started = time.monotonic()
+        try:
+            yield
+        finally:
+            self._admission_gate_wait_seconds += time.monotonic() - started
+            self._admission_gate_wait_started = None
+
     async def _admit_step(
         self,
         group_ids: list[Optional[str]],
@@ -1203,11 +1337,12 @@ class SingleControllerActor:
             return await self._admit_reserved_prompt_groups(
                 cast(list[str], group_ids), wait_until_admissible=wait_until_admissible
             )
-        if wait_until_admissible is not None:
-            await wait_until_admissible()
-        target_step = await self._sampler.admit(
-            trainer_version_fn=lambda: self._trainer_version
-        )
+        with self._admission_gate_wait():
+            if wait_until_admissible is not None:
+                await wait_until_admissible()
+            target_step = await self._sampler.admit(
+                trainer_version_fn=lambda: self._trainer_version
+            )
         self._rollout_runtime.sampler_stamps_target_steps = True
         self._require_unoccupied_target_step(target_step)
         return target_step
@@ -1247,12 +1382,13 @@ class SingleControllerActor:
             return target_step
 
         if isinstance(self._sampler, TransactionalAdmissionSampler):
-            if wait_until_admissible is not None:
-                await wait_until_admissible()
-            else:
-                await self._sampler.wait_until_admissible(
-                    trainer_version_fn=lambda: self._trainer_version
-                )
+            with self._admission_gate_wait():
+                if wait_until_admissible is not None:
+                    await wait_until_admissible()
+                else:
+                    await self._sampler.wait_until_admissible(
+                        trainer_version_fn=lambda: self._trainer_version
+                    )
             async with self._data_plane_checkpoint_barrier.mutation(
                 "prompt_reservations"
             ) as cut:
@@ -1268,9 +1404,10 @@ class SingleControllerActor:
         async with self._data_plane_checkpoint_barrier.mutation(
             "prompt_reservations"
         ) as cut:
-            target_step = await self._sampler.admit(
-                trainer_version_fn=lambda: self._trainer_version
-            )
+            with self._admission_gate_wait():
+                target_step = await self._sampler.admit(
+                    trainer_version_fn=lambda: self._trainer_version
+                )
             return _commit(cut, target_step)
 
     async def _ray_get(self, obj_ref: Any) -> Any:
@@ -1369,7 +1506,7 @@ class SingleControllerActor:
         )
         if min_valid_fraction is None:
             return None
-        if self._master_config.token_capture.forest_training:
+        if self._master_config.token_capture.forest.enabled:
             # Compaction expands owners into unequal row counts; use the
             # finalizer's owner totals.
             valid_count = int(finalized.metrics["finalize/valid_logical_owner_count"])
@@ -1420,6 +1557,34 @@ class SingleControllerActor:
         finally:
             if claimed:
                 self._filtered_spares_claimed -= 1
+
+    async def _finalized_env_info(
+        self, request: "ReassemblyRequest"
+    ) -> Optional[dict[str, Any]]:
+        """The ``extra_env_info`` the replay buffer's enricher sees for a finalized group.
+
+        Routing metadata comes from the finalized request. A privileged critic
+        also needs the prompt's own env info, which the metadata-only request
+        does not carry, so the prompt is looked up.
+        """
+        env_info: dict[str, Any] = {}
+        if request.attribution_key is not None:
+            env_info["attribution_key"] = request.attribution_key
+        if request.resolved_agent_name is not None:
+            env_info["agent_ref"] = {"name": request.resolved_agent_name}
+        if self._privilege_store is None:
+            return env_info or None
+        prompt = await self._rollout_restorer.load_recovery_prompt(
+            group_id=request.group_id, sample_id=str(request.prompt_idx)
+        )
+        if prompt.get("idx") != request.prompt_idx:
+            # The prefix would describe another prompt: fail, not mislabel.
+            raise ValueError(
+                "privileged critic: dataset position "
+                f"{request.prompt_idx} holds prompt idx={prompt.get('idx')!r} "
+                f"(group={request.group_id!r})"
+            )
+        return {**dict(prompt.get("extra_env_info") or {}), **env_info}
 
     async def _finalize_with_actor(
         self,
@@ -1597,13 +1762,6 @@ class SingleControllerActor:
                     )
                     committed = False
                 else:
-                    extra_env_info: dict[str, Any] = {}
-                    if request.attribution_key is not None:
-                        extra_env_info["attribution_key"] = request.attribution_key
-                    if request.resolved_agent_name is not None:
-                        extra_env_info["agent_ref"] = {
-                            "name": request.resolved_agent_name
-                        }
                     try:
                         meta = finalized.meta
                         # Gym rollout metrics and the finalizer's verified token
@@ -1644,7 +1802,7 @@ class SingleControllerActor:
                             finalized.group_min_wv,
                             finalized.group_max_wv,
                             staging_keys=finalized.staging_keys,
-                            extra_env_info=extra_env_info or None,
+                            extra_env_info=await self._finalized_env_info(request),
                         )
                     except BaseException as commit_error:
                         try:
@@ -1742,14 +1900,13 @@ class SingleControllerActor:
     async def _log_data_plane_metrics(self, total_step_time: float) -> None:
         """Log this step's data-plane cost. Never raises.
 
-        On by default, so this runs every step of every recipe. Mirrors
-        ``grpo_sync._log_data_plane_metrics``.
+        On by default, so this runs every step of every recipe.
         """
         with metrics_never_fail_the_step(self._train_steps):
             await self._log_data_plane_metrics_impl(total_step_time)
 
     async def _log_data_plane_metrics_impl(self, total_step_time: float) -> None:
-        """Log this step's data-plane cost. No-op unless observability is enabled.
+        """Log this step's data-plane cost.
 
         This client's share depends on the configuration: it writes the rollout
         rows unless token capture moves that to the finalizer actors, and it
@@ -1759,18 +1916,15 @@ class SingleControllerActor:
         cluster view. The fan-out blocks on ``ray.get``, so it runs off the
         event loop.
 
-        nixl's unit metrics (retired memory, SSD spills) are logged even with
-        observability off: a leak only shows over a long run, in the runs that
-        need it.
+        nixl's unit metrics (retired memory, SSD spills) and Mooncake's master
+        counters (memory use, SSD offload) are logged even with observability
+        off: a leak only shows over a long run, in the runs that need it, and
+        the first SSD spill / offload of a run logs its warning from here.
         """
-        if self._dp_backend == "nixl":
-            from nemo_rl.data_plane.adapters.tq_nixl import unit_metrics
-
-            unit = unit_metrics()
-            if unit:
-                self._logger.log_metrics(
-                    unit, self._train_steps, prefix="data_plane/nixl"
-                )
+        health = await asyncio.to_thread(backend_health_metrics, self._dp_backend)
+        if health:
+            prefix, metrics = health
+            self._logger.log_metrics(metrics, self._train_steps, prefix=prefix)
         result = await asyncio.to_thread(
             self._trainer.get_data_plane_step_metrics,
             total_step_time,
@@ -1781,22 +1935,126 @@ class SingleControllerActor:
         metrics, scope = result
         log_step_metrics(self._logger, metrics, self._train_steps, scope)
 
-    @staticmethod
-    def _group_ids_from_meta(meta: KVBatchMeta) -> list[str]:
-        """Return stable prompt-group IDs in canonical sample order.
-
-        Reads the same tag the advantage stage keys its baseline on rather than
-        parsing the ``_g{i}`` suffix back off the sample ids, so the two do not
-        disagree about what a group is. The stage would raise on a batch whose
-        tag is missing anyway; doing it here fails one stage earlier in the
-        same iteration.
-        """
-        if has_logical_owners(meta):
-            assert meta.tags is not None
-            return list(dict.fromkeys(tag["dispatch_group_id"] for tag in meta.tags))
-        return list(dict.fromkeys(row_group_ids(meta)))
-
     # ── the three pumps + the inline advantage stage ───────────────────────
+
+    async def _wait_for_rollout_permit(self) -> None:
+        """Track workers blocked on the refit gate, including through cancellation."""
+        self._rollout_permitted_waiters += 1
+        try:
+            await self._rollout_permitted.wait()
+        finally:
+            self._rollout_permitted_waiters -= 1
+
+    async def _queue_recycle_rollout_pump(self) -> None:
+        """Publish completed groups continuously, prioritizing FIFO retries.
+
+        Workers retain an in-flight slot through publication backpressure.
+        Only completed queue entries consume the buffer's queue capacity;
+        prefetched batches and dataloader reservations have separate ownership.
+        """
+        pending: deque[tuple[DatumSpec, str, float]] = deque()
+        source_lock = asyncio.Lock()
+        iterator = iter(self._dataloader)
+        self._rollout_exhausted.clear()
+
+        async def restore_prompt(
+            prompt: DatumSpec, target_step: Optional[int], group_id: Optional[str]
+        ) -> None:
+            if target_step is not None or group_id is None:
+                raise ValueError(
+                    "queue_recycle cannot restore stamped or unowned prompts"
+                )
+            pending.append((prompt, group_id, time.monotonic()))
+
+        await self._rollout_restorer.redispatch_restored(
+            restore_prompt, self._admit_reserved_prompt_groups
+        )
+
+        async def next_prompt() -> tuple[DatumSpec, str, float]:
+            nonlocal iterator
+            async with source_lock:
+                recycled = self._buffer.peek_recycled_prompt()
+                if recycled is not None:
+                    # Wait for the original ledger owner to close before reserving
+                    # the retry under a new group ID.
+                    while recycled.group_id in self._rollout_manager.recovery_ledger:
+                        await asyncio.sleep(0.005)
+                    prompt = await self._rollout_restorer.load_recycled_prompt(recycled)
+                    async with self._data_plane_checkpoint_barrier.mutation(
+                        "prompt_reservations"
+                    ) as cut:
+                        group_id = self._rollout_manager.reserve_prompt_group(
+                            cut, prompt, target_step=None
+                        )
+                        if self._buffer.pop_recycled_prompt(cut) != recycled:
+                            raise RuntimeError(
+                                "Recycle FIFO ownership changed during dispatch"
+                            )
+                    return prompt, group_id, time.monotonic()
+                if not pending:
+                    async with self._data_plane_checkpoint_barrier.mutation(
+                        "prompt_reservations"
+                    ) as cut:
+                        try:
+                            batch = next(iterator)
+                        except StopIteration:
+                            self._current_epoch += 1
+                            iterator = iter(self._dataloader)
+                            try:
+                                batch = next(iterator)
+                            except StopIteration as error:
+                                raise RuntimeError(
+                                    "queue_recycle requires a nonempty dataset"
+                                ) from error
+                        if batch.size == 0:
+                            raise ValueError(
+                                "queue_recycle received an empty prompt batch"
+                            )
+                        for row in range(batch.size):
+                            prompt = cast(
+                                DatumSpec, {k: v[row] for k, v in batch.items()}
+                            )
+                            group_id = self._rollout_manager.reserve_prompt_group(
+                                cut, prompt, target_step=None
+                            )
+                            pending.append((prompt, group_id, time.monotonic()))
+                return pending.popleft()
+
+        async def worker() -> None:
+            while True:
+                await self._wait_for_rollout_permit()
+                prompt, group_id, work_started = await next_prompt()
+                await self._wait_for_rollout_permit()
+                task = asyncio.current_task()
+                assert task is not None
+                self._dispatched_rollouts.add(task)
+                self._inflight_rollouts += 1
+                dispatch_started = time.monotonic()
+                try:
+                    with per_prompt_scope():
+                        outcome = await self._rollout_manager.generate_and_push(
+                            prompt,
+                            target_step=None,
+                            lineage_group_id=group_id,
+                            inflight_registry=self._inflight_by_group_id,
+                        )
+                    if outcome is not RolloutOutcome.COMMITTED:
+                        raise RuntimeError(
+                            "queue_recycle requires failed prompts to raise, not silently skip"
+                        )
+                    self._record_rollout_timing(
+                        work_started=work_started, dispatch_started=dispatch_started
+                    )
+                    if self._async_cfg.diagnostics:
+                        print(f"  rollout done for group={group_id}", flush=True)
+                finally:
+                    self._inflight_rollouts -= 1
+                    self._dispatched_rollouts.discard(task)
+
+        async with asyncio.TaskGroup() as workers:
+            for _ in range(self._async_cfg.max_inflight_prompts):
+                workers.create_task(worker())
+
     async def _rollout_pump(self) -> None:
         """Continuously dispatch rollout tasks until cancellation.
 
@@ -1826,9 +2084,18 @@ class SingleControllerActor:
         Once every epoch is done, whatever is left in the spare pool is dispatched as
         ordinary steps rather than discarded (see _drain_reserve_into_steps).
         """
+        print("rollout_pump: starting", flush=True)
+        if isinstance(self._sampler, QueueRecycleSampler):
+            try:
+                await self._queue_recycle_rollout_pump()
+            finally:
+                print(
+                    f"rollout_pump: stopped after {self._current_epoch} completed epoch(s)",
+                    flush=True,
+                )
+            return
         sem = asyncio.Semaphore(self._async_cfg.max_inflight_prompts)
         self._rollout_exhausted.clear()
-        print("rollout_pump: starting", flush=True)
 
         async def _dispatch_one_prompt(
             prompt: DatumSpec,
@@ -2217,11 +2484,7 @@ class SingleControllerActor:
             finally:
                 self._rollout_slot_waiters -= 1
             # wait for rollout to be permitted
-            self._rollout_permitted_waiters += 1
-            try:
-                await self._rollout_permitted.wait()
-            finally:
-                self._rollout_permitted_waiters -= 1
+            await self._wait_for_rollout_permit()
             dispatch_started = time.monotonic()
 
             task_started_event = asyncio.Event()
@@ -2746,6 +3009,17 @@ class SingleControllerActor:
             )
         return target
 
+    def _streaming_selection_kwargs(self) -> dict[str, int]:
+        """Keep fixed AutoModel dispatches aligned before claiming prompt groups."""
+        if self._streaming_ppo:
+            return {
+                "group_multiple": self._ppo_group_multiple,
+                "min_remaining_groups": self._ppo_min_remaining_groups,
+            }
+        if self._automodel_grpo_group_multiple > 1:
+            return {"group_multiple": self._automodel_grpo_group_multiple}
+        return {}
+
     async def _train_pump(self) -> None:
         """Per-prompt-group streaming train loop.
 
@@ -2770,7 +3044,7 @@ class SingleControllerActor:
                 b. Full-batch PPO closes each actor epoch here (kept for ppo_epochs > 1);
                     streaming PPO and GRPO accumulate across chunks and close the policy
                     step in 5. Streaming PPO requires ppo.ppo_epochs=1.
-            4. Close the chunk. Refresh min_sample_version and the dispatch tally. The
+            4. Close the chunk. Collect sample lags and refresh the dispatch tally. The
                 consumed rows stay in TQ: staged capture deltas are read by the policy
                 workers during 3, so nothing is cleared until the step closes.
                 Streaming PPO prepares the critic before waiting for the next chunk.
@@ -2790,19 +3064,19 @@ class SingleControllerActor:
         run. For the first N steps 5b still trains the critic every step, but policy
         training and refit are skipped. The trainer version still advances, and the
         sampler's lookahead is widened while the policy is frozen.
+
+        A simulator run with the no-op trainer consumes each selected chunk as it
+        is: 2b, 2c and 3 are skipped, and 5a is the simulated hold. Selection,
+        cleanup, the version advance and the refit are the same code.
         """
         policy_training_start_step = (
             self._algo_cfg.policy_training_start_step if self._is_ppo else 0
         )
-        forest_training = self._master_config.token_capture.forest_training
-        selection_kwargs = (
-            {
-                "group_multiple": self._ppo_group_multiple,
-                "min_remaining_groups": self._ppo_min_remaining_groups,
-            }
-            if self._streaming_ppo
-            else {}
+        forest_training = self._master_config.token_capture.forest.enabled
+        no_op_trainer = (
+            self._simulator is not None and self._simulator.uses_no_op_trainer
         )
+        selection_kwargs = self._streaming_selection_kwargs()
 
         while self._train_steps < self._algo_cfg.max_num_steps:
             maybe_gpu_profile_step(self._trainer, self._train_steps + 1)
@@ -2814,10 +3088,11 @@ class SingleControllerActor:
             self._step_assembler.begin_step(version_during_step)
             groups_dispatched = 0
             evicted_stale_prompt_groups = 0
-            min_sample_version = None
+            sample_lags: list[int] = []
             step_open = False
             value_inference_prepared = False
             chunks_dispatched = 0
+            policy_train_dispatches = 0
             calibration_batches: list[BatchedDataDict[Any]] = []
             selected_rollout_metrics: list[dict[str, Any]] = []
             # Only the final epoch's metrics are retained for each model.
@@ -2828,6 +3103,9 @@ class SingleControllerActor:
             step_has_valid_training_tokens = False
             early_refit_done = False
             aborted_stale_inflight_groups = 0
+            # Simulator runs only: the held train step and its idle-skipped part.
+            simulated_train_s = 0.0
+            simulated_idle_skipped_s = 0.0
             # Always True off the PPO path: the start step is pinned to 0 there.
             is_policy_training_step = self._train_steps >= policy_training_start_step
             policy_logprobs_required = self._policy_logprobs_required or (
@@ -2836,6 +3114,7 @@ class SingleControllerActor:
             consumed_metas: list[KVBatchMeta] = []
             consumed_training_claim_ids: list[str] = []
             consumed_group_count = 0
+            forest_padding_rows = 0
             step_finalizer_metrics: dict[str, list[float]] = {}
             logical_owners: set[str] = set()
             step_finalizer_rewards: list[FinalizedReward] = []
@@ -2968,8 +3247,17 @@ class SingleControllerActor:
                             training_claim_ids_after - training_claim_ids_before
                         )
                         if train_meta is not None:
-                            selected_group_ids = self._group_ids_from_meta(train_meta)
-                            if new_training_claim_ids:
+                            selected_group_ids = prompt_group_ids(train_meta)
+                            if self._buffer.queue_recycle_enabled:
+                                if (
+                                    not set(selected_group_ids)
+                                    <= training_claim_ids_after
+                                ):
+                                    raise RuntimeError(
+                                        "Prefetched batch lost its training claims"
+                                    )
+                                selected_training_claim_ids = selected_group_ids
+                            elif new_training_claim_ids:
                                 if set(selected_group_ids) != new_training_claim_ids:
                                     raise RuntimeError(
                                         "sampler selection does not match its new "
@@ -3057,6 +3345,14 @@ class SingleControllerActor:
                         consumed_metas.append(train_meta)
                         consumed_training_claim_ids.extend(selected_training_claim_ids)
                         consumed_group_count += num_groups
+                        if (
+                            isinstance(self._sampler, QueueRecycleSampler)
+                            and self._train_steps + 1 < self._algo_cfg.max_num_steps
+                        ):
+                            self._sampler.start_prefetch(
+                                dequeue_version=version_during_step,
+                                num_groups=self._algo_cfg.num_prompts_per_step,
+                            )
                         if forest_training:
                             if (
                                 not has_logical_owners(train_meta)
@@ -3103,6 +3399,20 @@ class SingleControllerActor:
                         # the switch to training must not tick them down.
                         self._rollout_manager.suspend_request_deadlines()
                         await asyncio.to_thread(self._gen.finish_generation)
+
+                    if self._forest_step_row_multiple > 1:
+                        with self._timer.time("data_processing"):
+                            train_meta, pad_meta = await pad_forest_step_rows(
+                                self._dp_client,
+                                self._data_plane_checkpoint_barrier,
+                                train_meta,
+                                self._forest_step_row_multiple,
+                            )
+                        if pad_meta is not None:
+                            consumed_metas.append(pad_meta)
+                            forest_padding_rows += pad_meta.size
+                    if self._trainer_warmup_task is not None:
+                        await self._finish_trainer_warmup()
 
                     # ---- 2. Prepare the batch ----
                     if self._is_ppo:
@@ -3151,7 +3461,9 @@ class SingleControllerActor:
                                 )
 
                     # Compute prev_logprobs / ref_logprobs
-                    if policy_logprobs_required or self._reference_logprobs_required:
+                    if not no_op_trainer and (
+                        policy_logprobs_required or self._reference_logprobs_required
+                    ):
                         with (
                             self._timer.time("logprob_inference_prep"),
                             managed_span(
@@ -3188,21 +3500,25 @@ class SingleControllerActor:
                                     train_meta,
                                 )
                     # Compute advantages
-                    with (
-                        self._timer.time("advantage_calculation"),
-                        managed_span(
-                            RLSpanGroup.ADVANTAGE,
-                            "rl.sc.advantage_calculation",
-                            tracer=self._tracer,
-                        ),
-                    ):
-                        (
-                            train_meta,
-                            has_valid_training_tokens,
-                        ) = await self._advantage_stage(
-                            train_meta,
-                            policy_logprobs_required=policy_logprobs_required,
-                        )
+                    if no_op_trainer:
+                        # The stand-in consumes the selected groups without training on them.
+                        has_valid_training_tokens = False
+                    else:
+                        with (
+                            self._timer.time("advantage_calculation"),
+                            managed_span(
+                                RLSpanGroup.ADVANTAGE,
+                                "rl.sc.advantage_calculation",
+                                tracer=self._tracer,
+                            ),
+                        ):
+                            (
+                                train_meta,
+                                has_valid_training_tokens,
+                            ) = await self._advantage_stage(
+                                train_meta,
+                                policy_logprobs_required=policy_logprobs_required,
+                            )
                     if forest_training:
                         # The advantage stage has verified every owner/segment.
                         # Count those owners, not the physical rows or sampler tally.
@@ -3251,7 +3567,7 @@ class SingleControllerActor:
                     # policy resident until every actor epoch has completed.
                     # TODO(#2625): value_result, policy_result only record the last epoch's metrics.
                     # That matches ppo.py for the losses; total_flops is additive and undercounted.
-                    if is_policy_training_step:
+                    if is_policy_training_step and not no_op_trainer:
                         if (
                             self._is_ppo
                             and groups_dispatched == 0
@@ -3298,6 +3614,7 @@ class SingleControllerActor:
                                         train_meta,
                                         train_fields=self._train_fields,
                                     )
+                                    policy_train_dispatches += 1
                                     # Full-batch PPO closes each policy epoch;
                                     # streaming keeps accumulating across chunks.
                                     if self._is_ppo and not self._streaming_ppo:
@@ -3318,8 +3635,7 @@ class SingleControllerActor:
                         )
 
                     if getattr(self._gen, "requires_kv_scale_sync", False):
-                        # Mirrors grpo_sync's calibration filter. The static
-                        # list cannot name the VLM extras -- which of
+                        # The static list cannot name the VLM extras -- which of
                         # pixel_values / image_grid_thw / ... exist is
                         # per-processor -- so without the union this path
                         # calibrates image-blind on a VLM run.
@@ -3337,17 +3653,12 @@ class SingleControllerActor:
                         )
 
                     # ---- 4. Clear the batch ----
-                    # Refresh min_sample_version
-                    curr_min_sample_version = min(
-                        t["weight_version"]
+                    # Pool across chunks so each retained rollout has equal weight.
+                    sample_lags.extend(
+                        version_during_step - t["weight_version"]
                         for t in train_meta.tags  # type: ignore
+                        if not forest_training or t["segment_index"] == 0
                     )
-                    if min_sample_version is not None:
-                        min_sample_version = min(
-                            min_sample_version, curr_min_sample_version
-                        )
-                    else:
-                        min_sample_version = curr_min_sample_version
 
                     groups_dispatched += num_groups
                     chunks_dispatched += 1
@@ -3442,6 +3753,25 @@ class SingleControllerActor:
                         * self._async_cfg.rollout_failure.min_step_batch_fraction
                     )
                 )
+                if (
+                    forest_training
+                    and not skipped_step
+                    and (
+                        groups_dispatched
+                        != self._target_groups_for_step(version_during_step)
+                        or len(logical_owners)
+                        != groups_dispatched * self._algo_cfg.num_generations_per_prompt
+                    )
+                ):
+                    raise ValueError(
+                        "Forest optimizer step requires complete retained logical groups"
+                    )
+                queue_recycle_metrics = {}
+                if isinstance(self._sampler, QueueRecycleSampler):
+                    # Keep rollout snapshots available while waiting for the next batch.
+                    with self._timer.time("queue_prefetch_wait"):
+                        await self._sampler.finish_prefetch()
+                    queue_recycle_metrics = self._sampler.drain_metrics()
                 if skipped_step:
                     if step_open:
                         await asyncio.to_thread(self._trainer.abort_train_step)
@@ -3547,16 +3877,7 @@ class SingleControllerActor:
                             num_epochs=self._critic_ppo_epochs,
                         )
                 else:
-                    if forest_training and (
-                        groups_dispatched
-                        != self._target_groups_for_step(version_during_step)
-                        or len(logical_owners)
-                        != groups_dispatched * self._algo_cfg.num_generations_per_prompt
-                    ):
-                        raise ValueError(
-                            "Forest optimizer step requires complete retained logical groups"
-                        )
-                    if not step_open:
+                    if not no_op_trainer and not step_open:
                         raise RuntimeError(
                             "SingleController has no valid response tokens after "
                             "filtering. Check seq_logprob_error_threshold, "
@@ -3572,25 +3893,68 @@ class SingleControllerActor:
                             tracer=self._tracer,
                         ),
                     ):
-                        policy_result = await asyncio.to_thread(
-                            self._trainer.finish_train_step
-                        )
+                        if no_op_trainer:
+                            assert self._simulator is not None
+                            (
+                                simulated_train_s,
+                                simulated_idle_skipped_s,
+                            ) = await simulate_train_step(
+                                self._simulator.train_time_s,
+                                lambda: (
+                                    self._inflight_rollouts == 0
+                                    and not self._dispatched_rollouts
+                                ),
+                            )
+                        else:
+                            policy_result = await asyncio.to_thread(
+                                self._trainer.finish_train_step
+                            )
                     await self._rollout_snapshots.begin_optimizer_commit(
                         drain_snapshot=False
                     )
 
                 # Aggregate step metrics
                 step_metrics: dict[str, Any] = {"skipped_step": int(skipped_step)}
+                if self._forest_step_row_multiple > 1:
+                    # Copies added to fill each training batch to the row multiple.
+                    step_metrics["forest_padding_rows"] = forest_padding_rows
                 if policy_result is not None:
                     step_metrics.update(aggregate_step_metrics(policy_result))
+                    step_metrics["policy_train_dispatches"] = policy_train_dispatches
                     _update_adaptive_loss_state(self._loss_fn, step_metrics)
                 if value_result is not None:
                     step_metrics.update(_compute_critic_metrics(value_result))
+                if self._privilege_store is not None:
+                    step_metrics.update(
+                        self._privilege_store.step_metrics(consumed_metas)
+                    )
+                try:
+                    staleness_metrics = _selected_group_staleness_metrics(
+                        consumed_metas,
+                        train_weight_version=version_during_step,
+                        include_buckets=self._async_cfg.log_staleness_buckets,
+                    )
+                except (KeyError, TypeError, ValueError) as error:
+                    log.warning(
+                        "Skipping staleness metrics at step %d: %s",
+                        self._train_steps,
+                        error,
+                    )
+                    staleness_metrics = {"staleness/skipped": 1.0}
+                else:
+                    staleness_metrics["staleness/skipped"] = 0.0
                 async with self._data_plane_checkpoint_barrier.mutation(
                     "sample_clears"
                 ) as cut:
                     await self._cleanup_consumed_metas_unlocked(cut, consumed_metas)
-                    self._buffer.release_training_claims(consumed_training_claim_ids)
+                    self._buffer.release_training_claims(
+                        consumed_training_claim_ids,
+                        completed_version=version_during_step,
+                    )
+                    # Same cut as the claim release: a snapshot between them would
+                    # re-persist groups whose prefixes are gone.
+                    if self._privilege_store is not None:
+                        self._privilege_store.release(consumed_metas)
                     for group_id in step_finalizer_group_ids:
                         self._rollout_runtime.finalizer_metrics_by_group.pop(
                             group_id, None
@@ -3598,8 +3962,9 @@ class SingleControllerActor:
                         self._rollout_runtime.finalizer_rewards_by_group.pop(
                             group_id, None
                         )
-                for _ in range(consumed_group_count):
-                    self._buffer_capacity.release()
+                if not self._buffer.queue_recycle_enabled:
+                    for _ in range(consumed_group_count):
+                        self._buffer_capacity.release()
                 step_metrics.update(
                     {
                         name: statistics.fmean(values)
@@ -3644,6 +4009,16 @@ class SingleControllerActor:
                         step_finalizer_rewards
                     ).items():
                         step_metrics[name] = Table(data=data, columns=["Full result"])
+                step_metrics.update(reduce_masking_stats(self._masking_stats_acc))
+                step_metrics.update(
+                    reduce_rollout_stats(
+                        self._rollout_stats_acc,
+                        max_seq_len=self._max_total_sequence_length,
+                    )
+                )
+                step_metrics.update(self._rollout_manager.pop_mask_rule_metrics())
+                self._masking_stats_acc = new_masking_stats_accumulator()
+                self._rollout_stats_acc = new_rollout_stats_accumulator()
                 try:
                     step_metrics.update(
                         await asyncio.to_thread(
@@ -3683,6 +4058,8 @@ class SingleControllerActor:
                 self._opd_stat_count = 0
                 if self._teacher_coordinator is not None:
                     step_metrics.update(self._teacher_coordinator.drain_metrics())
+
+                step_metrics.update(queue_recycle_metrics)
 
                 if self._train_data_dump is not None:
                     with self._timer.time("train_data_dump"):
@@ -3826,6 +4203,15 @@ class SingleControllerActor:
                         "promoted_prompt_groups": promoted_prompt_groups,
                     }
                 )
+                if no_op_trainer:
+                    # Where policy.train() would have run, and how much of that
+                    # hold was skipped because no rollout was left to overlap with.
+                    step_metrics.update(
+                        {
+                            "simulated_train_time_s": simulated_train_s,
+                            "simulated_train_idle_skipped_s": simulated_idle_skipped_s,
+                        }
+                    )
                 # Include pre-filter rewards so uniform-group filtering cannot hide policy progress.
                 reward_metrics = self._rollout_manager.drain_step_reward_metrics(
                     version_during_step
@@ -3889,14 +4275,18 @@ class SingleControllerActor:
                 percent = (v / total_time * 100) if total_time > 0 else 0.0
                 print(f"  • {k}: {v:.2f}s ({percent:.1f}%)")
 
-            # min sample version refers to the version each consumed sample was
-            # generated with; lag = training version - oldest sample version.
-            lag = (
-                version_during_step - min_sample_version
-                if min_sample_version is not None
-                else 0
-            )
-            step_metrics["weight_version_lag"] = lag
+            lag = step_metrics["weight_version_lag_max"] = max(sample_lags, default=0)
+            if sample_lags:
+                step_metrics["weight_version_lag_mean"] = statistics.fmean(sample_lags)
+                percentiles = (
+                    statistics.quantiles(sample_lags, n=100, method="inclusive")
+                    if len(sample_lags) > 1
+                    else sample_lags * 99
+                )
+                for percentile in (50, 90, 95, 99):
+                    step_metrics[f"weight_version_lag_p{percentile}"] = percentiles[
+                        percentile - 1
+                    ]
             # TODO: vllm metrics logger,
             #   histogram log, pretty-print "Training Results" block,
             #   print_performance_metrics.
@@ -3909,10 +4299,11 @@ class SingleControllerActor:
             self._logger.log_metrics(
                 step_metrics, step=self._train_steps, prefix="train"
             )
+            self._logger.log_metrics(staleness_metrics, step=self._train_steps)
             # Must precede the step_finished=True log below. That log commits
             # the wandb step, and wandb silently discards anything logged
             # against a step it has already committed -- no exception, no
-            # failed return, just an empty chart. grpo_sync had the same bug.
+            # failed return, just an empty chart.
             await self._log_data_plane_metrics(total_time)
             # step_finished=True here since this is the final log of our current step.
             self._logger.log_metrics(
@@ -4244,6 +4635,8 @@ class SingleControllerActor:
         Only ever called for a CONFIRMED actor death. A frozen rank never produces one, so
         its deadline still fires and still ends the run attributably.
         """
+        if self._simulator is not None and self._simulator.uses_no_op_trainer:
+            return
         try:
             for worker in self._trainer.worker_group.workers:
                 worker.stand_down_refit_watchdog.remote()
@@ -4495,42 +4888,24 @@ class SingleControllerActor:
                 )
 
     async def _check_env_health(self, timeout_s: float) -> list[str]:
-        """Ask each environment actor that exposes a health check whether it is whole.
+        """Ask every NeMo-Gym actor whether its servers are alive.
 
         Returns the problems found, empty when everything is well. It *reports* rather
         than raises so the caller can route the verdict through ``stall_action``, the
-        same way the stall path does. Raising here bypassed ``stall_action`` entirely:
-        under the documented default (``"warn"``, which promises to "only report"), and
-        with ``gym_subprocess_check`` defaulting to true, an unhealthy environment killed
-        the run -- a run-ending path switched on by default, in a feature whose whole
-        posture is inert-by-default.
+        same way the stall path does.
 
-        Each probe is bounded. ``NemoGym`` is an asyncio actor, so a *wedged* environment
-        -- precisely the case this check exists to catch -- left the await hanging
-        forever, the pump never ticked again, and stall detection was dead exactly when
-        it was needed. A probe that does not answer within one tick IS the unhealthy
-        signal; it is not a reason to stop watching.
+        Each probe is bounded. A probe that does not answer within one tick IS the
+        unhealthy signal; it is not a reason to stop watching.
 
-        Environments without the method are skipped rather than treated as unhealthy;
-        only NeMo-Gym has subprocess servers to lose.
+        The NeMo-Gym entry of the environment handles is read with
+        ``as_nemo_gym_shard_set``, the way the rollout code reads it, and every actor
+        of the set is asked; see ``NemoGymShardSet.check_health``. Other environments
+        are not asked: only NeMo-Gym has subprocess servers to lose.
         """
-        problems: list[str] = []
-        for env_name, handle in self._env_handles.items():
-            health_check = getattr(handle, "health_check", None)
-            if health_check is None:
-                continue
-            try:
-                await asyncio.wait_for(
-                    self._ray_get(health_check.remote()), timeout=timeout_s
-                )
-            except asyncio.TimeoutError:
-                problems.append(
-                    f"environment {env_name!r} did not answer its health check within "
-                    f"{timeout_s}s"
-                )
-            except Exception as error:
-                problems.append(f"environment {env_name!r} reported unhealthy: {error}")
-        return problems
+        nemo_gym = self._env_handles.get("nemo_gym")
+        if nemo_gym is None:
+            return []
+        return await as_nemo_gym_shard_set(nemo_gym).check_health(timeout_s)
 
     async def _abort_stale_inflight(self) -> int:
         """Abort in-flight rollouts that the sampler can no longer select."""
@@ -4582,13 +4957,18 @@ class SingleControllerActor:
         return len(stale_tasks)
 
     def _prune_finalizer_state(self, selected_group_ids: set[str]) -> None:
-        """Release pending finalizer state for groups evicted before training.
+        """Release pending per-group state for groups evicted before training.
+
+        Covers the finalizer metrics and rewards and the privileged critic's
+        prefix references.
 
         Eviction reports only a count, so reconcile against the groups that can
         still be consumed: those in the buffer plus those already selected by
         the step in progress.
         """
         live = set(self._buffer.group_ids) | selected_group_ids
+        if self._privilege_store is not None:
+            self._privilege_store.retain(live)
         for group_id in (
             self._rollout_runtime.finalizer_metrics_by_group.keys()
             | self._rollout_runtime.finalizer_rewards_by_group.keys()
@@ -4615,6 +4995,10 @@ class SingleControllerActor:
     ) -> None:
         """Compare generation-engine output with canonical TQ publication."""
         now = time.monotonic()
+        # Count a wait still in progress, so a long one shows before it ends.
+        admission_wait_seconds = self._admission_gate_wait_seconds
+        if self._admission_gate_wait_started is not None:
+            admission_wait_seconds += now - self._admission_gate_wait_started
         counters = self._rollout_manager.telemetry_snapshot()
         barrier = await self._data_plane_checkpoint_barrier.drain_telemetry()
         generation_metrics: dict[str, Any] = {}
@@ -4659,6 +5043,7 @@ class SingleControllerActor:
                 "controller_buffer_capacity_waiters": float(
                     self._buffer_capacity_waiters
                 ),
+                "admission_gate_wait_seconds_total": admission_wait_seconds,
                 "checkpoint_barrier_active": float(barrier.checkpoint_active),
                 "checkpoint_active_mutations": float(barrier.active_mutations),
                 "checkpoint_waiting_mutations": float(barrier.waiting_mutations),
@@ -4669,6 +5054,7 @@ class SingleControllerActor:
                     sum(barrier.blocked_by_kind.values())
                 ),
                 "buffer_occupancy_groups": float(len(self._buffer)),
+                "buffer_ready_groups": float(sum(self._buffer.ready_list)),
             }
         )
         for kind in CHECKPOINT_MUTATION_KINDS:
@@ -4885,8 +5271,9 @@ class SingleControllerActor:
                         checkpoint_io, captured_snapshot.data_plane.release
                     )
 
-            # Canonical publication can resume while the retained TQ cut is saved.
-            # Checkpoint persistence still finishes before model save/publication.
+            # Canonical publication can resume while the retained TQ cut and its
+            # recovery state are saved, which still finishes before model
+            # save/publication.
             if captured_snapshot.data_plane is not None:
                 captured = await captured_snapshot.persist()
 
@@ -5339,7 +5726,15 @@ class SingleControllerActor:
         """
         if not already_prepared:
             await asyncio.to_thread(self._value.prepare_for_inference)
-        await asyncio.to_thread(self._value.get_values_from_meta, meta)
+        await asyncio.to_thread(
+            self._value.get_values_from_meta,
+            meta,
+            privilege_prefixes=(
+                self._privilege_store.prefixes_for(meta)
+                if self._privilege_store is not None
+                else None
+            ),
+        )
         await asyncio.to_thread(self._value.finish_inference)
         return meta.with_fields([self._advantage_cfg.values_field])
 
@@ -5351,18 +5746,34 @@ class SingleControllerActor:
         if value_loss_fn is None:
             raise RuntimeError("PPO value training requires a value loss function")
         await asyncio.to_thread(self._value.prepare_for_training)
+        # Forest steps carry a variable number of physical rows; the critic
+        # takes all of them as one optimizer step, like the policy.
+        gbs = sum(m.size for m in metas) if has_logical_owners(metas[0]) else None
+        train_fields = (*DP_VALUE_TRAIN_FIELDS, *self._forest_train_fields)
         result: dict[str, Any] | None = None
         if self._algo_cfg.value_training_mode == "whole_batch":
             full_meta = metas[0].concat(*metas[1:])
+            privilege_prefixes = (
+                self._privilege_store.prefixes_for(full_meta)
+                if self._privilege_store is not None
+                else None
+            )
             for _ in range(num_epochs):
                 result = await asyncio.to_thread(
-                    self._value.train_from_meta, full_meta, value_loss_fn
+                    self._value.train_from_meta,
+                    full_meta,
+                    value_loss_fn,
+                    gbs=gbs,
+                    train_fields=train_fields,
+                    privilege_prefixes=privilege_prefixes,
                 )
         else:
             # Split exposes the per-chunk API, but this controller still collects
             # all step chunks before training the critic.
             for _ in range(num_epochs):
-                await asyncio.to_thread(self._value.begin_train_step, value_loss_fn)
+                await asyncio.to_thread(
+                    self._value.begin_train_step, value_loss_fn, gbs=gbs
+                )
                 for meta in metas:
                     await asyncio.to_thread(
                         self._value.train_microbatches_from_meta, meta
@@ -5396,15 +5807,7 @@ class SingleControllerActor:
 
         logical = has_logical_owners(meta)
         if logical:
-            if (
-                self._is_ppo
-                or not isinstance(self._algo_cfg, GRPOConfig)
-                or self._algo_cfg.adv_estimator.name != "grpo"
-                or not isinstance(self._advantage_estimator, GRPOAdvantageEstimator)
-            ):
-                raise ValueError(
-                    "Forest logical owners require the standard GRPO estimator"
-                )
+            validate_forest_estimator(self._advantage_estimator, is_ppo=self._is_ppo)
             validate_forest_objective(self._algo_cfg, self._master_config.loss_fn)
         if self._advantage_estimator is None:
             return meta, True
@@ -5510,6 +5913,10 @@ class SingleControllerActor:
         )
         self._step_log_dict["reward_partials"].append(outcome.reward_partial)
         self._step_log_dict["advantage_partials"].append(outcome.advantage_partial)
+        if outcome.masking_stats is not None:
+            merge_stats_accumulator(self._masking_stats_acc, outcome.masking_stats)
+        if outcome.rollout_stats is not None:
+            merge_stats_accumulator(self._rollout_stats_acc, outcome.rollout_stats)
         if outcome.seq_logprob_error_metrics is not None:
             self._step_log_dict["seq_logprob_error_metrics"].append(
                 outcome.seq_logprob_error_metrics

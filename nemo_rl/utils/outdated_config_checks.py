@@ -177,6 +177,23 @@ def reject_outdated_mcore_generation_keys(config: dict[str, Any]) -> None:
             )
 
 
+def reject_outdated_real_quant_ignore(config: dict[str, Any]) -> None:
+    """Fail when generation still contains the removed real-quant ignore list.
+
+    Args:
+        config: The config as the user wrote it, resolved to plain dicts.
+    """
+    policy = config.get("policy")
+    if not isinstance(policy, dict):
+        return
+    generation = policy.get("generation")
+    if isinstance(generation, dict) and "real_quant_ignore" in generation:
+        raise ValueError(
+            "policy.generation.real_quant_ignore was removed. Move quantization "
+            "exclusions into the ModelOpt recipe referenced by policy.quant_cfg."
+        )
+
+
 def _dynamo_frontend_args(config: dict[str, Any]) -> dict[str, Any]:
     """``policy.generation.dynamo_cfg.frontend_args``, or ``{}`` when absent."""
     node: Any = config
@@ -281,14 +298,28 @@ def reject_outdated_dynamo_backend(config: dict[str, Any]) -> None:
         raise ValueError(" ".join(problems))
 
 
-def reject_outdated_context_compaction(config: dict[str, Any]) -> None:
-    """Reject the old forest-training switch before schema validation."""
+# Removed token_capture key -> its key in the token_capture.forest block.
+_MOVED_FOREST_KEYS = {
+    "context_compaction": "enabled",
+    "forest_training": "enabled",
+    "selection_policy": "selection_policy",
+}
+
+
+def reject_outdated_forest_keys(config: dict[str, Any]) -> None:
+    """Reject Forest keys that moved into the token_capture.forest block."""
     capture = config.get("token_capture")
-    if isinstance(capture, dict) and "context_compaction" in capture:
+    if not isinstance(capture, dict):
+        return
+    moved = [key for key in _MOVED_FOREST_KEYS if key in capture]
+    if moved:
+        renames = ", ".join(
+            f"token_capture.{key} -> token_capture.forest.{_MOVED_FOREST_KEYS[key]}"
+            for key in moved
+        )
         raise ValueError(
-            "token_capture.context_compaction was renamed to "
-            "token_capture.forest_training. Rename the key, keeping its value; "
-            "selection_policy=returned_history preserves the existing behavior."
+            f"Forest keys moved into the token_capture.forest block: {renames}. "
+            "Move each key, keeping its value."
         )
 
 
@@ -331,6 +362,37 @@ def reject_outdated_rollout_recovery_granularity(config: dict[str, Any]) -> None
     raise ValueError(message)
 
 
+def reject_outdated_token_level_loss(loss_config: dict[str, Any]) -> None:
+    """Reject the removed loss selector and explain how to preserve its reduction."""
+    if "token_level_loss" in loss_config:
+        raise ValueError(
+            "loss_fn.token_level_loss was removed. Set loss_fn.normalization="
+            "global_token_mean for true or sequence_mean for false, and remove "
+            "token_level_loss. If its value is null, just remove the key."
+        )
+
+
+def reject_outdated_gdpo_reward_weights(config: dict[str, Any]) -> None:
+    """Fail when grpo.adv_estimator.reward_weights uses the removed list form.
+
+    Args:
+        config: The config as the user wrote it, resolved to plain dicts.
+    """
+    grpo = config.get("grpo")
+    if not isinstance(grpo, dict):
+        return
+    adv_estimator = grpo.get("adv_estimator")
+    if not isinstance(adv_estimator, dict):
+        return
+    if isinstance(adv_estimator.get("reward_weights"), list):
+        raise ValueError(
+            "grpo.adv_estimator.reward_weights no longer accepts a list. "
+            "Pass a {name: weight} mapping keyed by component name without the "
+            "'reward/' prefix (e.g. {correctness: 1.0, format: 0.5}), or omit it "
+            "for equal weights."
+        )
+
+
 def check_outdated_config(config: dict[str, Any]) -> None:
     """Fail fast on config the code no longer accepts, naming the migration to apply.
 
@@ -348,8 +410,13 @@ def check_outdated_config(config: dict[str, Any]) -> None:
     reject_outdated_dataset_config(config)
     reject_outdated_metric_name_format(config)
     reject_outdated_mcore_generation_keys(config)
+    reject_outdated_real_quant_ignore(config)
     reject_outdated_dynamo_router_reset_states(config)
     reject_outdated_dynamo_router_mode(config)
     reject_outdated_dynamo_backend(config)
-    reject_outdated_context_compaction(config)
+    reject_outdated_forest_keys(config)
     reject_outdated_rollout_recovery_granularity(config)
+    reject_outdated_gdpo_reward_weights(config)
+    loss_config = config.get("loss_fn")
+    if isinstance(loss_config, dict):
+        reject_outdated_token_level_loss(loss_config)

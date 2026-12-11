@@ -62,6 +62,11 @@ _SKIPPED_RESPONSE_HEADERS = frozenset(
 _STREAM_CHUNK_BYTES = 64 * 1024
 
 
+def _error_body(message: str, code: str) -> dict[str, Any]:
+    """Return OpenAI's error object for an error this router builds itself."""
+    return {"message": message, "type": "server_error", "param": None, "code": code}
+
+
 class GenerationRouterImpl:
     """Routing logic and HTTP server, split out so it is testable without Ray."""
 
@@ -210,7 +215,9 @@ class GenerationRouterImpl:
             # one of those would spin forever. This code must stay outside that set.
             return web.json_response(
                 {
-                    "error": "no healthy generation backend",
+                    "error": _error_body(
+                        "no healthy generation backend", "no_healthy_backend"
+                    ),
                     "backends": self._all_backends,
                 },
                 status=self._no_healthy_backend_status,
@@ -236,7 +243,12 @@ class GenerationRouterImpl:
                 # ClientConnectionResetError here even though vLLM answered. Do not let
                 # that transport race poison fleet health and evict a working shard.
                 return web.json_response(
-                    {"error": f"backend probe failed: {type(error).__name__}: {error}"},
+                    {
+                        "error": _error_body(
+                            f"backend probe failed: {type(error).__name__}: {error}",
+                            "backend_probe_failed",
+                        )
+                    },
                     status=404,
                 )
             return self._on_backend_error(backend, error)
@@ -281,7 +293,10 @@ class GenerationRouterImpl:
         status = 500 if self._serving else self._no_healthy_backend_status
         return web.json_response(
             {
-                "error": f"backend failed: {type(error).__name__}: {error}",
+                "error": _error_body(
+                    f"backend failed: {type(error).__name__}: {error}",
+                    "backend_failed",
+                ),
                 "backend": backend,
             },
             status=status,

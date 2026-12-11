@@ -32,7 +32,7 @@ import os
 import shutil
 import time
 import warnings
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -41,6 +41,7 @@ from typing import (
     Callable,
     Optional,
     TypedDict,
+    TypeVar,
 )
 
 import torch
@@ -54,6 +55,7 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
     DataPlaneMutationCut,
     TQReplayGroupMetadata,
     TQReplayMetadataState,
+    is_queue_prefetch_for,
 )
 from nemo_rl.algorithms.metric_utils import (
     ROLLOUT_CHECKPOINT_ATTEMPT_DURATION_KEY,
@@ -65,8 +67,10 @@ from nemo_rl.algorithms.metric_utils import (
     RolloutCheckpointAttemptReason,
     rollout_checkpoint_reason_key,
 )
+from nemo_rl.algorithms.ppo_utils.privileged_value import PRIVILEGE_PREFIXES_FILENAME
 from nemo_rl.algorithms.rollout_checkpointing.inventory import (
     capture_reward_settings,
+    list_staging_keys,
     validate_replay_inventory,
     validate_rollout_recovery_inventory,
 )
@@ -81,6 +85,7 @@ from nemo_rl.algorithms.rollout_checkpointing.manifest import (
     prepare_snapshot_paths,
     prepare_staged_snapshot_path,
     prune_bootstrap_snapshots,
+    published_snapshot_dirs,
 )
 from nemo_rl.algorithms.rollout_checkpointing.state import (
     CapturedRolloutState,
@@ -96,6 +101,7 @@ from nemo_rl.data_plane import (
 from nemo_rl.data_plane.async_utils import call_data_plane
 from nemo_rl.data_plane.checkpoint import (
     CheckpointCapture,
+    CheckpointReleaseError,
     capture_checkpoint,
     checkpoint_io,
 )
@@ -116,6 +122,8 @@ from nemo_rl.utils.path_utils import (
     save_checkpoint_object,
 )
 from nemo_rl.utils.timer import TimeoutChecker
+
+T = TypeVar("T")
 
 
 class _RolloutRecoveryMetadata(TypedDict):
@@ -143,6 +151,12 @@ def _serialize_recovery_state(
             "rollout_recovery_group_count": len(state["groups"]),
         },
     )
+
+
+async def _timed(work: Awaitable[T]) -> tuple[T, float]:
+    started = time.monotonic()
+    result = await work
+    return result, time.monotonic() - started
 
 
 @dataclass(frozen=True)
@@ -191,6 +205,7 @@ async def write_controller_sidecars(
     objects = {
         REPLACEMENT_RESERVE_FILENAME: captured.replacement_reserve,
         REPLAY_BUFFER_METADATA_FILENAME: captured.replay_metadata,
+        PRIVILEGE_PREFIXES_FILENAME: captured.privilege_state,
     }
     for filename, value in objects.items():
         if value is not None:
@@ -350,12 +365,12 @@ class RolloutSnapshotter(_UsesRolloutParts):
             "single_controller_epoch": current_epoch,
             "partition_id": self._partition_id,
             "sampler_name": self._async_cfg.sampler.name,
+            "loss_normalization": self._master_config.loss_fn.resolved_normalization,
             "mode": "authoritative" if replay_metadata is not None else "shadow",
-            "forest_training": self._master_config.token_capture.forest_training,
+            "forest_training": self._master_config.token_capture.forest.enabled,
+            # Forest groups publish unpadded; restore rejects a saved multiple > 1.
             "forest_execution_row_multiple": (
-                self._rollout_manager.execution_row_multiple
-                if self._master_config.token_capture.forest_training
-                else None
+                1 if self._master_config.token_capture.forest.enabled else None
             ),
         }
         if replay_metadata is not None:
@@ -433,13 +448,121 @@ class RolloutSnapshotter(_UsesRolloutParts):
             flush=True,
         )
 
+    async def _release_failed_capture(self, captured: CheckpointCapture) -> None:
+        """Release a view whose checkpoint failed before the caller took it."""
+        try:
+            await checkpoint_io(captured.release)
+        except Exception as error:
+            raise CheckpointReleaseError(
+                f"Cannot confirm release of checkpoint capture {captured.token}; "
+                "actors may still retain it, so stop checkpointing"
+            ) from error
+
+    async def _run_capture_phases(
+        self, phases: dict[str, Awaitable[Any]]
+    ) -> dict[str, tuple[Any, float]]:
+        """Run independent capture phases concurrently under the barrier.
+
+        On failure or cancellation, a TQ view captured beside the failed phase
+        (key ``"tq_capture"``) is released before this raises.
+
+        Returns:
+            Each phase's result and the seconds it took.
+        """
+        tasks: dict[str, asyncio.Task[tuple[Any, float]]] = {
+            name: asyncio.create_task(_timed(phase)) for name, phase in phases.items()
+        }
+
+        def raise_release_error(done: list[asyncio.Task[Any]]) -> None:
+            # A capture that could not release its view means "stop
+            # checkpointing", so it wins over a cancel or a retryable error.
+            for task in done:
+                error = None if task.cancelled() else task.exception()
+                if isinstance(error, CheckpointReleaseError):
+                    raise error
+
+        try:
+            await asyncio.wait(tasks.values())
+        except asyncio.CancelledError:
+            for task in tasks.values():
+                task.cancel()
+            # A cancelled capture releases its own late view, and the other
+            # phases only read, so an abandoned build thread changes nothing.
+            while not all(task.done() for task in tasks.values()):
+                try:
+                    await asyncio.wait(tasks.values())
+                except asyncio.CancelledError:
+                    continue
+            raise_release_error(list(tasks.values()))
+            await self._release_captured_view(tasks.get("tq_capture"))
+            raise
+        failed = [
+            task
+            for task in tasks.values()
+            if task.cancelled() or task.exception() is not None
+        ]
+        if failed:
+            raise_release_error(failed)
+            await self._release_captured_view(tasks.get("tq_capture"))
+            # Re-raises the first failed phase's error.
+            failed[0].result()
+        return {name: task.result() for name, task in tasks.items()}
+
+    async def _release_captured_view(
+        self, task: Optional[asyncio.Task[tuple[Any, float]]]
+    ) -> None:
+        if task is None or task.cancelled() or task.exception() is not None:
+            return
+        captured, _ = task.result()
+        if captured is not None:
+            await self._release_failed_capture(captured)
+
+    async def _check_staging(
+        self,
+        cut: DataPlaneMutationCut,
+        *,
+        replay_metadata: Optional[TQReplayMetadataState],
+        environment_snapshot: Optional[EnvironmentSnapshot],
+    ) -> int:
+        """List TQ's staging rows once; check the environment's and RL's references.
+
+        Returns:
+            The staging rows RL references, or 0 without token capture.
+        """
+        token_capture = self._master_config.token_capture
+        staging_keys: frozenset[str] = frozenset()
+        if token_capture.enabled:
+            staging_keys = await list_staging_keys(
+                self._dp_client, token_capture.staging_partition
+            )
+        environment_keys: frozenset[str] = frozenset()
+        if environment_snapshot is not None:
+            # The environment's saved state can reference rows RL's ledger does
+            # not own, such as a generation prefix; the TQ capture must hold
+            # those too.
+            environment_keys = await environment_snapshot.check_against_cut(
+                cut, staging_keys
+            )
+        if not token_capture.enabled:
+            return 0
+        return await validate_rollout_recovery_inventory(
+            cut,
+            dp_client=self._dp_client,
+            recovery_ledger=self._rollout_recovery_ledger,
+            staging_partition=token_capture.staging_partition,
+            actual_staging_keys=staging_keys,
+            replay_metadata=replay_metadata,
+            clear_unreferenced=False,
+            additional_expected_staging_keys=set(environment_keys),
+        )
+
     async def capture(
         self,
         cut: DataPlaneMutationCut,
         checkpoint_path: PathLike,
         kind: CheckpointKind,
         *,
-        additional_expected_staging_keys: Optional[set[str]] = None,
+        environment_snapshot: Optional[EnvironmentSnapshot] = None,
         allow_deferred: bool = False,
     ) -> SnapshotCapture:
         """Capture restart-facing controller state under the mutation barrier.
@@ -448,6 +571,12 @@ class RolloutSnapshotter(_UsesRolloutParts):
         and refuses rows an unfinished streamed step still owns. A rollout
         snapshot always saves TQ and re-indexes those rows in the persisted cut
         only; the live trainer keeps accumulating gradients without modification.
+
+        The inventory checks, the recovery-state build and, with
+        ``allow_deferred``, the TQ capture run concurrently: nothing they read
+        can change while the barrier is held. ``environment_snapshot``, a
+        rollout snapshot's paused environment, is checked against the same
+        staging listing as RL's ledger.
 
         With ``allow_deferred``, a supporting backend retains a stable TQ view
         and the recovery state is serialized after the barrier opens. The caller
@@ -477,10 +606,17 @@ class RolloutSnapshotter(_UsesRolloutParts):
         recovery_state_build_seconds = 0.0
         recovery_state_serialize_seconds = 0.0
         staging_inventory_seconds = 0.0
-        data_plane_capture = None
+        data_plane_capture: CheckpointCapture | None = None
         if snapshot or self._master_config.checkpointing.save_data_plane:
             training_owned_groups = self._buffer.training_owned_replay_groups()
-            if training_owned_groups and not snapshot:
+            progress = self._read_progress()
+            # A full save follows the version increment. Only the batch
+            # prefetched before that update can still own canonical rows.
+            if not snapshot and any(
+                not self._buffer.queue_recycle_enabled
+                or not is_queue_prefetch_for(group, progress.trainer_version)
+                for group in training_owned_groups
+            ):
                 raise RuntimeError(
                     "full trainer checkpoint still owns streamed training rows: "
                     f"groups={[group['group_id'] for group in training_owned_groups]!r}"
@@ -488,87 +624,108 @@ class RolloutSnapshotter(_UsesRolloutParts):
             if snapshot or self._sampler.supports_buffer_checkpoint:
                 replay_metadata = self._buffer.metadata_state_dict(
                     saved_capacity=self._async_cfg.max_buffered_rollouts,
-                    additional_groups=training_owned_groups,
+                    already_claimed_groups=training_owned_groups,
                 )
-                replay_inventory_started = time.monotonic()
-                await validate_replay_inventory(
+            data_plane_metadata: dict[str, Any] = dict(
+                self._data_plane_checkpoint_metadata(
+                    train_steps=progress.train_steps,
+                    trainer_version=progress.trainer_version,
+                    current_epoch=progress.current_epoch,
+                    replay_metadata=replay_metadata,
+                )
+            )
+            phases: dict[str, Awaitable[Any]] = {}
+            if replay_metadata is not None:
+                # Only a mid-step snapshot may hold step padding copies;
+                # restore deletes them.
+                phases["replay_inventory"] = validate_replay_inventory(
                     replay_metadata,
                     dp_client=self._dp_client,
                     partition_id=self._partition_id,
+                    step_padding=(
+                        "allow"
+                        if snapshot and self._master_config.token_capture.forest.enabled
+                        else "reject"
+                    ),
                 )
-                replay_inventory_seconds = time.monotonic() - replay_inventory_started
-
             if snapshot or self._records_prompt_groups():
-                recovery_state_build_started = time.monotonic()
-                recovery_state = build_rollout_recovery_state(
-                    self._rollout_manager.recovery_ledger,
-                    batch_shortfall=self._rollout_runtime.batch_shortfall,
-                    steps_allowed_short=self._rollout_runtime.steps_allowed_short,
-                    sampler_stamps_target_steps=self._rollout_runtime.sampler_stamps_target_steps,
-                    finalizer_metrics_by_group=self._rollout_runtime.finalizer_metrics_by_group,
-                    finalizer_rewards_by_group=self._rollout_runtime.finalizer_rewards_by_group,
-                    reward_settings=capture_reward_settings(self._master_config),
-                    canonical_group_ids={
-                        group["group_id"] for group in replay_metadata["groups"]
-                    }
+                runtime = self._rollout_runtime
+                # The build runs in a thread. Every ledger mutation needs the
+                # barrier, but these controller maps are copied here on the loop.
+                canonical_group_ids = (
+                    {group["group_id"] for group in replay_metadata["groups"]}
                     if replay_metadata is not None
-                    else set(),
+                    else set()
                 )
-                recovery_state_build_seconds = (
-                    time.monotonic() - recovery_state_build_started
+                if self._buffer.queue_recycle_enabled:
+                    canonical_group_ids.update(self._buffer.recycled_prompt_group_ids)
+                phases["recovery_state"] = asyncio.to_thread(
+                    build_rollout_recovery_state,
+                    self._rollout_manager.recovery_ledger,
+                    batch_shortfall=dict(runtime.batch_shortfall),
+                    steps_allowed_short=set(runtime.steps_allowed_short),
+                    sampler_stamps_target_steps=runtime.sampler_stamps_target_steps,
+                    finalizer_metrics_by_group={
+                        group_id: dict(metrics)
+                        for group_id, metrics in runtime.finalizer_metrics_by_group.items()
+                    },
+                    finalizer_rewards_by_group={
+                        group_id: list(rewards)
+                        for group_id, rewards in runtime.finalizer_rewards_by_group.items()
+                    },
+                    reward_settings=capture_reward_settings(self._master_config),
+                    multi_harness_routes=self._rollout_manager.multi_harness_routes_state(),
+                    canonical_group_ids=canonical_group_ids,
                 )
-                recovery_group_count = len(recovery_state["groups"])
-
-            if self._master_config.token_capture.enabled:
-                staging_inventory_started = time.monotonic()
-                staging_row_count = await validate_rollout_recovery_inventory(
+            if (
+                self._master_config.token_capture.enabled
+                or environment_snapshot is not None
+            ):
+                phases["staging_inventory"] = self._check_staging(
                     cut,
-                    dp_client=self._dp_client,
-                    recovery_ledger=self._rollout_recovery_ledger,
-                    staging_partition=self._master_config.token_capture.staging_partition,
                     replay_metadata=replay_metadata,
-                    clear_unreferenced=False,
-                    additional_expected_staging_keys=additional_expected_staging_keys,
+                    environment_snapshot=environment_snapshot,
                 )
-                staging_inventory_seconds = time.monotonic() - staging_inventory_started
-            data_plane_metadata: dict[str, Any] = dict(
-                self._data_plane_checkpoint_metadata(
-                    train_steps=self._read_progress().train_steps,
-                    trainer_version=self._read_progress().trainer_version,
-                    current_epoch=self._read_progress().current_epoch,
-                    replay_metadata=replay_metadata,
-                )
-            )
-            tq_save_started = time.monotonic()
             if allow_deferred:
-                data_plane_capture = await self._capture_data_plane_checkpoint(
+                phases["tq_capture"] = self._capture_data_plane_checkpoint(
                     checkpoint_path, data_plane_metadata
                 )
-            if data_plane_capture is None:
-                if recovery_state is not None:
-                    (
-                        recovery_payload,
-                        recovery_state_serialize_seconds,
-                        binding,
-                    ) = await asyncio.to_thread(
-                        _serialize_recovery_state, recovery_state
-                    )
-                    data_plane_metadata.update(binding)
-                await self._save_data_plane_checkpoint(
-                    checkpoint_path, data_plane_metadata
-                )
-            tq_save_seconds = (
-                time.monotonic() - tq_save_started - recovery_state_serialize_seconds
+            results = await self._run_capture_phases(phases)
+            _, replay_inventory_seconds = results.get("replay_inventory", (None, 0.0))
+            recovery_state, recovery_state_build_seconds = results.get(
+                "recovery_state", (None, 0.0)
             )
-            if data_plane_capture is not None:
-                try:
+            staging_row_count, staging_inventory_seconds = results.get(
+                "staging_inventory", (0, 0.0)
+            )
+            data_plane_capture, tq_save_seconds = results.get("tq_capture", (None, 0.0))
+            if recovery_state is not None:
+                recovery_group_count = len(recovery_state["groups"])
+            try:
+                if data_plane_capture is None:
+                    if recovery_state is not None:
+                        (
+                            recovery_payload,
+                            recovery_state_serialize_seconds,
+                            binding,
+                        ) = await asyncio.to_thread(
+                            _serialize_recovery_state, recovery_state
+                        )
+                        data_plane_metadata.update(binding)
+                    tq_save_started = time.monotonic()
+                    await self._save_data_plane_checkpoint(
+                        checkpoint_path, data_plane_metadata
+                    )
+                    tq_save_seconds = time.monotonic() - tq_save_started
+                else:
                     # These containers outlive the barrier while dispatch advances.
                     dataloader_state = copy.deepcopy(dataloader_state)
                     replacement_reserve = copy.deepcopy(replacement_reserve)
                     replay_metadata = copy.deepcopy(replay_metadata)
-                except BaseException:
-                    await checkpoint_io(data_plane_capture.release)
-                    raise
+            except BaseException:
+                if data_plane_capture is not None:
+                    await self._release_failed_capture(data_plane_capture)
+                raise
             # A trainer checkpoint holds no environment state, so when the
             # environment keeps some it does not stand in for the next rollout
             # snapshot.
@@ -582,6 +739,12 @@ class RolloutSnapshotter(_UsesRolloutParts):
             next_nemo_gym_task_index=next_nemo_gym_task_index,
             replacement_reserve=replacement_reserve,
             replay_metadata=replay_metadata,
+            # The prefixes travel with the replay groups that reference them.
+            privilege_state=(
+                self._privilege_store.state_dict()
+                if self._privilege_store is not None and replay_metadata is not None
+                else None
+            ),
             rollout_recovery_payload=recovery_payload,
             rollout_recovery_group_count=recovery_group_count,
             replay_row_count=sum(
@@ -763,6 +926,9 @@ class RolloutSnapshotter(_UsesRolloutParts):
                 step_N to be published and move the snapshot in; skip it if
                 step_N never appears.
         """
+        # Outside the save lock: a trainer checkpoint never waits for the
+        # environment's deletes, only the snapshot that would queue behind them.
+        await self._environment_checkpoint.wait_released()
         async with self._save_lock:
             if self._rollout_runtime.shortfall_reconciliation_pending:
                 return RolloutCheckpointSaveResult(
@@ -865,21 +1031,11 @@ class RolloutSnapshotter(_UsesRolloutParts):
                                 reason="shortfall_reconciliation_pending",
                             )
                         snapshot_epoch = self._read_progress().current_epoch
-                        environment_staging_keys: frozenset[str] = frozenset()
-                        if environment_snapshot is not None:
-                            # The environment's saved state can reference rows
-                            # RL's ledger does not own, such as a generation
-                            # prefix; the TQ capture must hold those too.
-                            environment_staging_keys = (
-                                await environment_snapshot.check_against_cut(cut)
-                            )
                         captured = await self.capture(
                             cut,
                             tmp_path,
                             "rollout_snapshot",
-                            additional_expected_staging_keys=set(
-                                environment_staging_keys
-                            ),
+                            environment_snapshot=environment_snapshot,
                             allow_deferred=True,
                         )
                         snapshot_cut = captured.state
@@ -1041,7 +1197,41 @@ class RolloutSnapshotter(_UsesRolloutParts):
                 + ")",
                 flush=True,
             )
+            await self._release_environment_state()
             return RolloutCheckpointSaveResult(saved=True, reason="completed")
+
+    async def release_environment_state(self) -> None:
+        """Let the environment delete outside state no published snapshot uses.
+
+        Called once at the end of the run, after the last trainer checkpoint's
+        old checkpoints are pruned; each published snapshot already releases.
+        Returns once the environment finished deleting.
+        """
+        async with self._save_lock:
+            await self._release_environment_state()
+        await self._environment_checkpoint.wait_released()
+
+    async def _release_environment_state(self) -> None:
+        """Release with every published snapshot as kept.
+
+        Callers hold the save lock, so no snapshot can start between listing
+        the published ones and the environment deciding which checkpoint the
+        release names. Its deletes run after the lock is released.
+        """
+        if not self._environment_checkpoint.holds_rollout_state:
+            return
+        try:
+            snapshot_dirs = await asyncio.to_thread(
+                published_snapshot_dirs, self._checkpointer.checkpoint_dir
+            )
+        except OSError as error:
+            warnings.warn(
+                "Skipping the environment release: cannot list the published "
+                f"rollout snapshots: {type(error).__name__}: {error}",
+                stacklevel=2,
+            )
+            return
+        await self._environment_checkpoint.release(snapshot_dirs)
 
     def _warn_if_snapshots_keep_losing_to_train_steps(
         self, consecutive_discards: int

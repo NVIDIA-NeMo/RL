@@ -14,7 +14,6 @@
 import copy
 import datetime
 import gc
-import inspect
 import logging
 import os
 import re
@@ -44,13 +43,16 @@ from megatron.bridge.training.utils.train_utils import (
 from megatron.bridge.utils.common_utils import get_rank_safe
 from megatron.core import parallel_state
 from megatron.core.distributed import DistributedDataParallel
+from megatron.core.distributed.finalize_model_grads import reset_model_temporary_tensors
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import (
     FullyShardedDataParallelV1,
     FullyShardedDataParallelV2,
 )
 from megatron.core.optimizer import ChainedOptimizer
 from megatron.core.rerun_state_machine import get_rerun_state_machine
-from megatron.core.transformer.moe.router import Router, TopKRouter
+from megatron.core.tensor_parallel.random import get_cuda_rng_tracker
+from megatron.core.transformer.moe.moe_utils import clear_aux_losses_tracker
+from megatron.core.transformer.multi_token_prediction import MTPLossLoggingHelper
 from megatron.core.utils import get_model_config, unwrap_model
 from nvidia_resiliency_ext.checkpointing.async_ckpt.filesystem_async import (
     FileSystemWriterAsync,
@@ -60,10 +62,18 @@ from transformers import PreTrainedTokenizerBase
 from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
 )
-from nemo_rl.algorithms.loss.interfaces import SEQ_LOGPROB_KEEP_MASK_KEY, LossFunction
+from nemo_rl.algorithms.loss.interfaces import (
+    SEQ_LOGPROB_KEEP_MASK_KEY,
+    LossFunction,
+    get_objective_reduction,
+)
 from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossFn
-from nemo_rl.algorithms.loss.utils import rescale_loss_metrics
-from nemo_rl.algorithms.metric_utils import LEARNING_RATE_KEY
+from nemo_rl.algorithms.loss.utils import (
+    metric_normalizer_scales,
+    rescale_loss_metrics,
+)
+from nemo_rl.algorithms.loss.wrapper import StreamingObjectiveLoss
+from nemo_rl.algorithms.metric_utils import LEARNING_RATE_KEY, TOTAL_FLOPS_KEY
 from nemo_rl.data.multimodal_utils import (
     attach_media_token_validity_mask,
 )
@@ -72,6 +82,9 @@ from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.named_sharding import NamedSharding
 from nemo_rl.experience.route_assembly import RouteLayout
 from nemo_rl.models.generation.interfaces import GenerationDatumSpec
+from nemo_rl.models.generation.megatron.dynamo_worker_mixin import (
+    MegatronDynamoGenerationMixin,
+)
 from nemo_rl.models.generation.megatron.megatron_worker import (
     MegatronGenerationMixin,
     MegatronGenerationRefitMixin,
@@ -86,12 +99,15 @@ from nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken_config import (
     NvFp4PerTokenRolloutConfig,
 )
 from nemo_rl.models.megatron.common import (
-    _unwrapped_chunks,
     clear_transient_megatron_caches,
     get_aux_loss_track_names,
     get_moe_metrics,
+    model_has_chunkwise_cp,
     model_media_placeholder_token_id,
+    model_needs_router_padding_mask,
+    model_self_packs_for_cp,
     model_slices_context_parallel_inputs,
+    validate_forest_routers,
 )
 from nemo_rl.models.megatron.data import (
     get_microbatch_iterator,
@@ -143,18 +159,24 @@ from nemo_rl.models.megatron.train import (
     should_reduce_loss_across_context_parallel,
     strip_context_parallel_local_loss_metric,
 )
-from nemo_rl.models.policy import PolicyConfig
+from nemo_rl.models.policy import Fp4Config, PolicyConfig
 from nemo_rl.models.policy.interfaces import (
     ColocatablePolicyInterface,
     LogprobOutputSpec,
     ReferenceLogprobOutputSpec,
     TeacherFullPayloadOutputSpec,
 )
+from nemo_rl.models.policy.trainer_warmup import (
+    build_warmup_batch,
+    may_draw_token_id,
+    warmup_seqlens,
+)
 from nemo_rl.models.policy.utils import (
     broadcast_hf_buckets_via_distributed_impl,
     connect_rollout_engines_from_distributed,
     disconnect_rollout_engines_from_distributed,
     get_runtime_env_for_policy_worker,
+    is_shared_frozen_lora_param,
     make_empty_cache_best_effort_under_expandable_segments,
     send_hf_buckets_via_ipc_actor_impl,
 )
@@ -195,6 +217,68 @@ from nemo_rl.weight_sync.nccl_reshard_utils import (
 
 TokenizerType = TypeVar("TokenizerType", bound=PreTrainedTokenizerBase)
 
+# megatron_cfg settings that torch.compile's shape profiles depend on, besides the
+# model and the world size.
+_SHAPE_PROFILE_LAYOUT = (
+    "tensor_model_parallel_size",
+    "pipeline_model_parallel_size",
+    "num_layers_in_first_pipeline_stage",
+    "num_layers_in_last_pipeline_stage",
+    "context_parallel_size",
+    "sequence_parallel",
+    "expert_model_parallel_size",
+    "expert_tensor_parallel_size",
+)
+
+
+def _validate_streaming_router_auxiliaries(model_config: Any) -> None:
+    """Reject router losses that need a separate streaming normalization."""
+    # Dense models instantiate no router, even if unused MoE fields remain.
+    if getattr(model_config, "num_moe_experts", None) is None:
+        return
+
+    def nonzero(value: Any) -> bool:
+        if isinstance(value, (list, tuple)):
+            return any(nonzero(item) for item in value)
+        return value is not None and float(value) != 0
+
+    # Mirrors Megatron-LM TopKRouter.get_aux_loss_coeff / is_aux_loss_enabled
+    # (modes gated by the configured balancing type, coefficient > 0) and
+    # apply_z_loss (fires whenever moe_z_loss_coeff is not None), at the pinned
+    # commit 3e95097b. Re-check on a Megatron-LM bump.
+    routing_type = getattr(model_config, "moe_router_load_balancing_type", None)
+    aux_coeff: Any = getattr(model_config, "moe_aux_loss_coeff", 0.0)
+    if isinstance(routing_type, (list, tuple)):
+        if not isinstance(aux_coeff, (list, tuple)) or len(routing_type) != len(
+            aux_coeff
+        ):
+            raise ValueError(
+                "Streaming non-token objective normalization requires matching "
+                "routing-mode and auxiliary-coefficient lists"
+            )
+    active_modes = []
+    for name in ("aux_loss", "seq_aux_loss", "global_aux_loss"):
+        coeff = 0.0
+        if routing_type == name:
+            coeff = aux_coeff
+        elif isinstance(routing_type, (list, tuple)) and name in routing_type:
+            coeff = aux_coeff[routing_type.index(name)]
+        if coeff is not None and float(coeff) > 0:
+            active_modes.append(name)
+    if active_modes:
+        raise ValueError(
+            "Streaming non-token objective normalization requires zero active MoE auxiliary losses; "
+            f"modes={active_modes}, moe_aux_loss_coeff={aux_coeff!r}; "
+            "auxiliary gradients use a different denominator"
+        )
+    # Router z-loss is independent of the load-balancing mode. A zero
+    # coefficient may still create a tracker, but contributes no gradient.
+    if nonzero(getattr(model_config, "moe_z_loss_coeff", None)):
+        raise ValueError(
+            "Streaming non-token objective normalization requires moe_z_loss_coeff=0; "
+            "auxiliary gradients use a different denominator"
+        )
+
 
 def _should_use_router_replay(
     *,
@@ -216,27 +300,6 @@ def _should_use_router_replay(
     )
 
 
-def _model_self_packs_for_cp(model: Any) -> bool:
-    """Whether the model packs sequences + CP-shards inside its own forward.
-
-    Such models (mbridge VLM wrappers) call ``preprocess_packed_seqs`` in their
-    forward, so NeMo-RL must hand them an unpacked ``[B, S]`` batch instead of
-    pre-packing + CP-sharding itself. New wrappers advertise the capability
-    through ``model_owns_packing``. The Qwen3VL type check remains as a
-    compatibility fallback until that upstream model exposes the capability.
-    """
-    from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model import Qwen3VLModel
-    from megatron.core.utils import unwrap_model
-
-    unwrapped = unwrap_model(model)
-    chunks = unwrapped if isinstance(unwrapped, (list, tuple)) else [unwrapped]
-    return any(
-        bool(getattr(chunk, "model_owns_packing", False))
-        or isinstance(chunk, Qwen3VLModel)
-        for chunk in chunks
-    )
-
-
 def _model_self_packs_mtp_loss_mask(model: Any) -> bool:
     """Whether a self-packing model also aligns and CP-shards MTP masks."""
     from megatron.core.utils import unwrap_model
@@ -247,67 +310,6 @@ def _model_self_packs_mtp_loss_mask(model: Any) -> bool:
         bool(getattr(chunk, "model_owns_mtp_loss_mask_packing", False))
         for chunk in chunks
     )
-
-
-def _model_has_chunkwise_cp(model: Any) -> bool:
-    return any(
-        getattr(
-            getattr(owner, "decoder", None),
-            "_has_linear_layer_with_chunkwise_cp",
-            False,
-        )
-        for chunk in _unwrapped_chunks(model)
-        for owner in (chunk, getattr(chunk, "language_model", None))
-    )
-
-
-def _model_needs_router_padding_mask(
-    model: Any,
-    *,
-    pack_sequences: bool = False,
-    allow_unmasked_chunkwise_cp: bool = False,
-) -> bool:
-    """Resolve masks once for nonzero, unfrozen expert-bias updates."""
-    chunks = _unwrapped_chunks(model)
-    # Training/eval mode is transient at setup; rate and frozen buffers define
-    # whether subsequent training can update any expert bias.
-    if not any(
-        getattr(chunk.config, "moe_router_enable_expert_bias", False)
-        and getattr(chunk.config, "moe_router_bias_update_rate", 0.0) != 0.0
-        and any(
-            getattr(module, "expert_bias", None) is not None
-            and not getattr(module, "frozen_expert_bias", False)
-            for module in chunk.modules()
-        )
-        for chunk in chunks
-    ):
-        return False
-    if pack_sequences and _model_self_packs_for_cp(model):
-        raise ValueError(
-            "Expert-bias padding masks are unsupported with model-owned sequence "
-            "packing. Disable sequence packing or expert-bias updates; the model "
-            "does not preserve real-token validity through delegated packing."
-        )
-    for chunk in chunks:
-        if "padding_mask" not in inspect.signature(chunk.forward).parameters:
-            raise ValueError(
-                "Expert-bias padding masks require a model forward that "
-                f"explicitly accepts padding_mask; got {type(chunk).__name__}."
-            )
-    if _model_has_chunkwise_cp(model):
-        if allow_unmasked_chunkwise_cp:
-            log.warning(
-                "HybridBlock chunkwise context parallelism does not support padding "
-                "masks. Proceeding with padding_mask=None for prepacked HybridEP "
-                "training, keeping expert bias enabled. Padding tokens will contribute "
-                "to expert-load counts and may affect bias updates."
-            )
-            return False
-        raise ValueError(
-            "Expert-bias padding masks are unsupported for "
-            "HybridBlock chunkwise context parallelism."
-        )
-    return True
 
 
 def _estimate_refit_tensor_size_in_bytes(
@@ -583,8 +585,8 @@ def _collect_local_refit_hf_names(conversion_tasks: Iterable[Any]) -> set[str]:
     """Return HF names whose Bridge tasks expose safe direct local views.
 
     Every task contributing to a grouped HF tensor must provide local specs.
-    Mappings that need transpose, interleave, or other grouped-export transforms
-    return no specs and therefore stay on the normal Bridge conversion path.
+    Canonical local views do not include grouped destination transposition;
+    those mappings must stay on the normal Bridge conversion path.
 
     The result is expert-parallel invariant. Bridge conversion tasks are
     EP-local -- each EP rank only enumerates its own ``experts.N.*`` -- while the
@@ -596,7 +598,9 @@ def _collect_local_refit_hf_names(conversion_tasks: Iterable[Any]) -> set[str]:
     for task in conversion_tasks:
         if task is None:
             continue
-        has_local_views = bool(task.local_hf_param_specs())
+        has_local_views = bool(task.local_hf_param_specs()) and not getattr(
+            task.mapping, "transpose_on_export", False
+        )
         for name in task.hf_param_names:
             support_by_name[name] = support_by_name.get(name, True) and has_local_views
 
@@ -709,6 +713,9 @@ def _reserved_http_server_port_for_rank(
 # This is useful when using worker extension classes.
 class MegatronPolicyWorkerImpl(
     ManualGCMixin,
+    # Ahead of MegatronGenerationMixin: its engine hooks serve a prefill or
+    # decode engine behind Dynamo and fall back to the plain ones otherwise.
+    MegatronDynamoGenerationMixin,
     MegatronGenerationMixin,
     MegatronGenerationRefitMixin,
     TQWorkerMixin,
@@ -727,6 +734,7 @@ class MegatronPolicyWorkerImpl(
     _train_step_state: Optional[dict[str, Any]] = None
     _remote_sparse_refit: Any = None
     _async_checkpoint_cuda_cache_active: bool = False
+    _shape_profiles: Optional[compile_cache.ShapeProfiles] = None
 
     def __repr__(self):
         """Customizes the actor's prefix in the Ray logs.
@@ -751,34 +759,18 @@ class MegatronPolicyWorkerImpl(
         """Return the route layout from the initialized Megatron model config."""
         return router_replay_layout(self._get_model_config())
 
-    def validate_forest_execution_padding(self) -> None:
+    def configure_forest_router_padding(self) -> None:
         """Reject unqualified dummy-sensitive routers in the actual loaded model.
 
         Policy/reference logprobs and training use this same model (reference
         inference swaps weights only). Inspect nested routers, not just the outer
         VLM config, after checkpoint settings and provider overrides resolve.
+        Also require that the model can mask Forest's artificial rows out of its
+        expert-bias statistics.
         """
-        # TODO: Exclude artificial inputs from expert-bias update counts; see
-        # https://github.com/NVIDIA-NeMo/RL/pull/4519. Allow configured updates
-        # meanwhile: dummy rows can affect the counts despite zero policy loss.
-        for chunk in _unwrapped_chunks(self.model):
-            for module in chunk.modules():
-                if not isinstance(module, Router):
-                    continue
-                config = module.config
-                if (
-                    not isinstance(module, TopKRouter)
-                    or module.routing_type in ("sinkhorn", "quantile_balancing")
-                    or config.moe_expert_capacity_factor is not None
-                    or config.moe_expert_rank_capacity_factor is not None
-                    or config.moe_pad_experts_for_cuda_graph_inference
-                    or config.moe_token_dropping
-                    or get_aux_loss_track_names(config)
-                ):
-                    raise ValueError(
-                        "Forest execution padding requires dropless per-token MoE routing "
-                        "without auxiliary losses"
-                    )
+        validate_forest_routers(
+            self.model, pack_sequences=self.cfg["sequence_packing"]["enabled"]
+        )
 
     def _get_replica_group(self) -> Optional[Any]:
         """Replica group = TP × CP × PP siblings within this DP rank.
@@ -887,6 +879,9 @@ class MegatronPolicyWorkerImpl(
         **kwargs: Any,
     ):
         """Initialize the MegatronPolicyWorker."""
+        # Before anything loads: a worker that cannot build its inference
+        # engine would otherwise fail only at its first refit.
+        self._check_generation_requirements(config)
         # Resume loads from weights_path/optimizer_path during setup, before any
         # save; Megatron-Bridge only sees msc:// URLs once MSC is enabled.
         maybe_enable_msc(weights_path, optimizer_path)
@@ -956,6 +951,21 @@ class MegatronPolicyWorkerImpl(
 
         # Step 1: Setup distributed
         setup_distributed(config)
+        # torch.compile reads this rank's shape profile once, at its first compile.
+        self._shape_profiles = compile_cache.ShapeProfiles.load(
+            "megatron",
+            {
+                "model": config["model_name"],
+                **{k: config["megatron_cfg"].get(k) for k in _SHAPE_PROFILE_LAYOUT},
+            },
+        )
+        if self.rank == 0:
+            compile_cache.warn_if_autotuning_is_shared(
+                bool(
+                    config["megatron_cfg"].get("zero_train_gen_mismatch")
+                    or config["megatron_cfg"].get("batch_invariant_mode")
+                )
+            )
         log_gpu_memory_diagnostics(
             label="after_nccl_init", worker_type="MegatronPolicyWorker"
         )
@@ -1122,14 +1132,14 @@ class MegatronPolicyWorkerImpl(
         # Whether the model packs sequences + CP-shards inside its own forward
         # (mbridge VLM wrappers like Qwen3VL). If so, NeMo-RL must hand it an
         # unpacked [B, S] batch rather than pre-packing + CP-sharding itself.
-        self.delegate_pack_to_model = _model_self_packs_for_cp(self.model)
+        self.delegate_pack_to_model = model_self_packs_for_cp(self.model)
         self.allow_unmasked_chunkwise_cp = (
-            _model_has_chunkwise_cp(self.model)
+            model_has_chunkwise_cp(self.model)
             and uses_hybridep_flex_dispatcher(self.cfg["megatron_cfg"])
             and self.cfg["sequence_packing"]["enabled"]
             and self.cfg["sequence_packing"].get("fuse_loss", False)
         )
-        self.create_router_padding_mask = _model_needs_router_padding_mask(
+        self.create_router_padding_mask = model_needs_router_padding_mask(
             self.model,
             pack_sequences=self.cfg["sequence_packing"]["enabled"],
             allow_unmasked_chunkwise_cp=self.allow_unmasked_chunkwise_cp,
@@ -1385,6 +1395,8 @@ class MegatronPolicyWorkerImpl(
                 loss_fn.metric_normalizations,
                 token_factor=token_factor,
                 sequence_factor=sequence_factor,
+                # The gradient was rescaled by token_factor above.
+                loss_divisor_factor=token_factor,
             )
             for m in metrics
         ]
@@ -1656,6 +1668,8 @@ class MegatronPolicyWorkerImpl(
                 )
                 if not eval_mode:
                     self._restore_first_train_step_param_sync(update_successful)
+                    if self._shape_profiles is not None:
+                        self._shape_profiles.step_done(update_successful)
 
                 warn_if_inf_grad_norm(grad_norm)
 
@@ -1791,7 +1805,7 @@ class MegatronPolicyWorkerImpl(
                 finally:
                     self.mcore_state.cfg.model.seq_length = _orig_seq
 
-                metrics["total_flops"] = flops_per_sample * gbs * num_global_batches
+                metrics[TOTAL_FLOPS_KEY] = flops_per_sample * gbs * num_global_batches
                 metrics["num_ranks"] = torch.distributed.get_world_size()
             except Exception as e:
                 warnings.warn(f"Failed to compute FLOPs for MFU reporting: {e}")
@@ -1830,6 +1844,9 @@ class MegatronPolicyWorkerImpl(
             )
 
         return_data = BatchedDataDict[ReferenceLogprobOutputSpec]()
+        # get_logprobs returns logprobs only on the model-parallel replica leader.
+        if not self._is_replica_leader():
+            return return_data
         return_data["reference_logprobs"] = reference_logprobs["logprobs"].cpu()
         return return_data
 
@@ -1891,21 +1908,25 @@ class MegatronPolicyWorkerImpl(
         mtp_detach_heads = bool(getattr(model_config, "mtp_detach_heads", False))
         mtp_loss_scaling_factor = getattr(model_config, "mtp_loss_scaling_factor", 0.1)
         loss_type = getattr(loss_fn, "loss_type", LossType.TOKEN_LEVEL)
+        objective_reduction = get_objective_reduction(loss_fn)
+        non_token_normalization = not objective_reduction.token_normalized
+        if non_token_normalization:
+            _validate_streaming_router_auxiliaries(model_config)
 
         # MTP is a token-summed auxiliary loss and therefore always needs the
-        # valid-token denominator. Under a sequence-level main loss, the split
-        # path can apply that distinct denominator only when mcore has isolated
+        # valid-token denominator. When the main objective uses another
+        # denominator, the split path can apply that denominator only when mcore has isolated
         # and tagged the detached MTP parameters. Attached-head gradients are
         # already mixed into the backbone and cannot be corrected after the
         # global counts become available at finish.
         if (
             mtp_enabled
             and mtp_loss_scaling_factor != 0
-            and loss_type != LossType.TOKEN_LEVEL
+            and non_token_normalization
             and not mtp_detach_heads
         ):
             raise ValueError(
-                "MTP with a nonzero loss weight and sequence-level loss requires "
+                "MTP with a nonzero loss weight and non-token objective normalization requires "
                 "policy.megatron_cfg.mtp_detach_heads=True on the SingleController "
                 "split training path because the MTP auxiliary gradient must be "
                 "normalized by valid tokens independently of the main loss. "
@@ -1916,6 +1937,10 @@ class MegatronPolicyWorkerImpl(
         return {
             "loss_fn": loss_fn,
             "loss_type": loss_type,
+            "objective_reduction": objective_reduction,
+            "local_objective_denominator": torch.zeros(
+                (), dtype=torch.float64, device="cuda"
+            ),
             "metric_normalizations": metric_normalizations,
             "mtp_enabled": mtp_enabled,
             "mtp_detach_heads": mtp_detach_heads,
@@ -2146,18 +2171,18 @@ class MegatronPolicyWorkerImpl(
         # call process_global_batch directly because it eagerly all_reduces
         # the local sums, which is exactly what we're trying to defer.
         assert "sample_mask" in data, "sample_mask required on microbatch data"
-        sample_mask = data["sample_mask"]
-        call_local_seqs = torch.sum(sample_mask).to(torch.float64)
-        if "token_mask" in data:
-            token_mask = data["token_mask"]
-            call_local_toks = torch.sum(
-                token_mask[:, 1:] * sample_mask.unsqueeze(-1)
-            ).to(torch.float64)
-        else:
-            call_local_toks = call_local_seqs * data["input_ids"].shape[1]
+        # Reuse one row-length reduction for diagnostics and the objective,
+        # before packing/CP; only DP partitions these full response rows.
+        objective_reduction = state["objective_reduction"]
+        call_local_seqs, call_local_toks, call_objective_denominator = (
+            objective_reduction.local_counts(data)
+        )
+        if objective_reduction.requires_explicit_denominator:
+            loss_fn = StreamingObjectiveLoss(loss_fn)
 
         state["local_valid_seqs"] = state["local_valid_seqs"] + call_local_seqs
         state["local_valid_toks"] = state["local_valid_toks"] + call_local_toks
+        state["local_objective_denominator"] += call_objective_denominator
 
         # Match the synchronous Megatron path: derive the mask on the worker
         # immediately before microbatch processing so sequence packing applies
@@ -2336,8 +2361,6 @@ class MegatronPolicyWorkerImpl(
         return result
 
     def _finish_train_step_body(self, state: dict[str, Any]) -> dict[str, Any]:
-        from nemo_rl.algorithms.loss.interfaces import LossType
-
         # Recover policy and draft counts with one existing DP collective.
         # The draft slice is length-1 while the step is active and empty
         # otherwise, so every rank in the DP group has to agree on
@@ -2351,13 +2374,16 @@ class MegatronPolicyWorkerImpl(
         if in_loss_filter:
             # Chunks backpropagated unnormalized survivor sums, so divide by the
             # survivor counts. Metrics are already on every PP stage; reduce DP only.
-            policy_counts = _local_survivor_counts(
+            seq_and_tok_counts = _local_survivor_counts(
                 state["all_mb_metrics"], state["local_valid_toks"].device
             )
         else:
-            policy_counts = torch.stack(
+            seq_and_tok_counts = torch.stack(
                 [state["local_valid_seqs"], state["local_valid_toks"]]
             ).to(torch.float64)
+        policy_counts = torch.cat(
+            [seq_and_tok_counts, state["local_objective_denominator"].reshape(1)]
+        )
         to_reduce = torch.cat(
             [
                 policy_counts,
@@ -2369,14 +2395,16 @@ class MegatronPolicyWorkerImpl(
         )
         global_valid_seqs = to_reduce[0]
         global_valid_toks = to_reduce[1]
-        draft_step_state.set_global_counts(to_reduce[2:])
+        draft_step_state.set_global_counts(to_reduce[policy_counts.numel() :])
         if in_loss_filter:
             _raise_if_no_survivors(global_valid_toks)
 
-        if state["loss_type"] == LossType.TOKEN_LEVEL:
-            n_true = global_valid_toks
-        else:
-            n_true = global_valid_seqs
+        # Under in-loss filtering the token and sequence counts are survivors.
+        n_true = state["objective_reduction"].loss_divisor(
+            global_valid_toks=global_valid_toks,
+            global_valid_seqs=global_valid_seqs,
+            global_objective_denominator=to_reduce[2],
+        )
         n_safe = n_true if n_true.item() > 0 else torch.ones_like(n_true)
         gradient_scale = n_safe.reciprocal()
         inv_n = float(gradient_scale.item())
@@ -2393,7 +2421,7 @@ class MegatronPolicyWorkerImpl(
             )
         # The uniform rescale gives MTP the main loss's denominator. Correct
         # detached, MTP-tagged parameters back to the valid-token denominator
-        # used by the synchronous path. For token-level loss the factor is 1.
+        # used by the synchronous path. For global-token loss the factor is 1.
         # This runs before gradient reduction; scaling and reduction are linear.
         if state["mtp_enabled"] and state["mtp_detach_heads"]:
             self._scale_mtp_param_grads(
@@ -2491,6 +2519,8 @@ class MegatronPolicyWorkerImpl(
         # Mirrors train(): without re-enabling the pre-hook __init__ removed, the
         # param all-gather never runs and each forward sees only its own shard.
         self._restore_first_train_step_param_sync(update_successful)
+        if self._shape_profiles is not None:
+            self._shape_profiles.step_done(update_successful)
 
         if self.cfg["megatron_cfg"]["empty_unused_memory_level"] >= 2:
             torch.cuda.empty_cache()
@@ -2547,8 +2577,12 @@ class MegatronPolicyWorkerImpl(
             if global_valid_seqs.item() > 0
             else torch.tensor(1.0, device="cuda")
         )
-        inv_toks = float((1.0 / n_toks_safe).item())
-        inv_seqs = float((1.0 / n_seqs_safe).item())
+        scales = metric_normalizer_scales(
+            state["objective_reduction"],
+            global_valid_toks=n_toks_safe,
+            global_valid_seqs=n_seqs_safe,
+            global_objective_denominator=n_safe,
+        )
 
         from nemo_rl.algorithms.loss.interfaces import MetricNormalizer
 
@@ -2558,17 +2592,15 @@ class MegatronPolicyWorkerImpl(
             """Apply the loss-advertised per-metric denominator.
 
             Metrics the loss did not advertise fall back to the gradient
-            normalization (the ``loss_type`` denominator).
+            normalization (the objective denominator).
             """
             kind = metric_normalizations.get(name)
             if kind is MetricNormalizer.NONE:
                 return value
-            if kind is MetricNormalizer.TOKENS:
-                scale = inv_toks
-            elif kind is MetricNormalizer.SEQUENCES:
-                scale = inv_seqs
-            else:  # not advertised → same as gradient normalization
+            if kind is None:  # not advertised → same as gradient normalization
                 scale = inv_n
+            else:
+                scale = scales[kind]
             return (
                 value.detach() * scale
                 if isinstance(value, torch.Tensor)
@@ -2670,6 +2702,122 @@ class MegatronPolicyWorkerImpl(
             self.optimizer.zero_grad()
             self._train_step_state = None
 
+    def _trainer_warmup_skip_reason(self) -> Optional[str]:
+        """Why warmup_first_pass would leave state behind on this model, else None."""
+        megatron_cfg = self.cfg["megatron_cfg"]
+        fp8_recipe = self.fp8_cfg.get("fp8_recipe") if self.fp8_cfg else None
+        raw_fp4_cfg = megatron_cfg.get("fp4_cfg")
+        fp4_enabled = (
+            raw_fp4_cfg is not None and Fp4Config.model_validate(raw_fp4_cfg).enabled
+        )
+        if self.optimizer is None:
+            return "no optimizer"
+        if get_model_config(self.model).cuda_graph_impl != "none":
+            return "CUDA graphs would be captured on the synthetic batch's shapes"
+        if self._router_replay_enabled:
+            return "router replay needs the routes recorded during generation"
+        if self.fp8_cfg and self.fp8_cfg["enabled"] and fp8_recipe == "delayed":
+            return "FP8 delayed scaling would keep the synthetic batch's amax history"
+        if fp4_enabled or megatron_cfg.get("te_precision_config_file"):
+            return "FP4 and per-module precision recipes are not covered"
+        if "draft" in self.cfg and self.cfg["draft"].enabled:
+            return "draft-model training is not covered"
+        if self.delegate_pack_to_model:
+            return "models that pack their own inputs are not covered"
+        if self.media_placeholder_token_id is not None and may_draw_token_id(
+            self.media_placeholder_token_id
+        ):
+            return "the synthetic batch could hold the media placeholder token"
+        return None
+
+    def warmup_first_pass(
+        self,
+        loss_fn: LossFunction,
+        train_fields: tuple[str, ...],
+        run_logprobs: bool,
+        seqlens: Optional[list[int]],
+    ) -> dict[str, Any]:
+        """Run one synthetic logprob pass and forward/backward, keeping nothing.
+
+        Ends in ``abort_train_step`` instead of an optimizer step, then resets what
+        the first real step would otherwise count: the routers' token counts, the
+        MoE and MTP metric trackers, the RNG states and the step timer. Returns the
+        phase timings, or ``{"skipped": reason}``.
+        """
+        reason = self._trainer_warmup_skip_reason()
+        if reason is not None:
+            return {"skipped": reason}
+        if getattr(self, "_train_step_state", None) is not None:
+            raise RuntimeError(
+                "the trainer warm-up cannot run inside an open train step"
+            )
+
+        t0 = time.perf_counter()
+        lengths = warmup_seqlens(self.cfg, seqlens)
+        data = self._apply_packing_prep(
+            build_warmup_batch(
+                lengths,
+                train_fields=train_fields,
+                pad_to_multiple=self.cfg["make_sequence_length_divisible_by"],
+            )
+        )
+        rng_tracker = get_cuda_rng_tracker()
+        saved = {
+            n: s.get_state() if isinstance(s, torch.Generator) else s.clone()
+            for n, s in rng_tracker.get_states().items()
+        }
+        cpu_rng_state = torch.get_rng_state()
+        cuda_rng_state = torch.cuda.get_rng_state()
+        grad_enabled = torch.is_grad_enabled()
+        step_timer, self.timer = self.timer, Timer()
+        summary: dict[str, Any] = {"seqlens": lengths}
+        try:
+            if run_logprobs:
+                t = time.perf_counter()
+                self.prepare_for_lp_inference()
+                # Every rank trains on these logprobs; the host-copy path returns
+                # them only on the model-parallel replica leader.
+                logprobs = self.get_logprobs(
+                    data=data, require_router_replay=False, keep_on_gpu=True
+                )["logprobs"].to(data["input_ids"].device)
+                # As in a real step: the ratio to these logprobs starts at one.
+                if logprobs.shape == data["input_ids"].shape:
+                    for name in (
+                        "prev_logprobs",
+                        "generation_logprobs",
+                        "reference_policy_logprobs",
+                    ):
+                        if name in data:
+                            data[name] = logprobs.clone()
+                summary["logprobs_s"] = time.perf_counter() - t
+            t = time.perf_counter()
+            self.prepare_for_training()
+            self.begin_train_step(loss_fn)
+            self.train_microbatch(data)
+            torch.cuda.synchronize()
+            summary["train_s"] = time.perf_counter() - t
+        finally:
+            torch.set_grad_enabled(grad_enabled)
+            self.abort_train_step()
+            reset_model_temporary_tensors(get_model_config(self.model), [self.model])
+            clear_aux_losses_tracker()
+            MTPLossLoggingHelper.clean_metrics_in_tracker()
+            torch.set_rng_state(cpu_rng_state)
+            torch.cuda.set_rng_state(cuda_rng_state)
+            live = rng_tracker.get_states()
+            for n, s in live.items():
+                if isinstance(s, torch.Generator):
+                    # In place: CUDA graphs see the same RNG state.
+                    s.set_state(saved[n])
+                else:
+                    live[n] = saved[n]
+            rng_tracker.set_states(live)
+            self.timer = step_timer
+            if self.cfg["megatron_cfg"]["empty_unused_memory_level"] >= 1:
+                torch.cuda.empty_cache()
+        summary["total_s"] = time.perf_counter() - t0
+        return summary
+
     @wrap_with_nvtx_name("megatron_policy_worker/get_logprobs")
     def get_logprobs(
         self,
@@ -2690,6 +2838,8 @@ class MegatronPolicyWorkerImpl(
 
         Returns:
           a BatchedDataDict with key "logprobs" and shape [batch_size, sequence_length].
+          Without ``keep_on_gpu``, only the model-parallel replica leader gets it;
+          other ranks get an empty BatchedDataDict.
           We use the convention that the logprob of the first token is 0 so that the sequence length is maintained.
           The logprob of input token i is specified at position i in the output logprobs tensor.
         """
@@ -2779,6 +2929,10 @@ class MegatronPolicyWorkerImpl(
 
         if keep_on_gpu:
             return BatchedDataDict[LogprobOutputSpec](logprobs=logprobs)
+        # Only the model-parallel replica leader is consumed by the driver.
+        if not self._is_replica_leader():
+            return BatchedDataDict[LogprobOutputSpec]()
+
         # TODO: @nan: will remove in the future
         cpu_logprobs = torch.empty_like(
             logprobs,
@@ -3114,16 +3268,21 @@ class MegatronPolicyWorkerImpl(
 
         Args:
             source_state_dict: State dict to apply (e.g. reference_state_dict or saved model_state_dict).
-            raise_if_key_missing: If True, raise when a key in self.model.state_dict() is missing
+            raise_if_key_missing: If True, raise when a selected model state key is missing
                 from source_state_dict; if False, skip such keys.
             non_blocking: Passed to the in-place copies; callers staging from
                 pinned CPU memory must synchronize afterwards.
         """
-        for state_dict_key, param_or_buf in self.model.state_dict().items():
+        peft_enabled = self.cfg["megatron_cfg"].get("peft", {}).get("enabled", False)
+        for state_dict_key, param_or_buf in self.model.state_dict(
+            keep_vars=True
+        ).items():
             if (
                 not isinstance(param_or_buf, torch.Tensor)
                 or "draft_model." in state_dict_key
             ):
+                continue
+            if is_shared_frozen_lora_param(param_or_buf, peft_enabled):
                 continue
             if state_dict_key not in source_state_dict:
                 if raise_if_key_missing:
@@ -3157,28 +3316,34 @@ class MegatronPolicyWorkerImpl(
 
     @contextmanager
     def use_reference_model(self):
-        """Context manager that temporarily swaps the reference model and active model.
+        """Temporarily load reference state and disable top-k/top-p filtering.
 
-        On entry: Moves model to CPU, moves reference_model to CUDA. Swaps the references.
-                  Also disables top-k/top-p filtering since the reference policy's distribution
-                  is different from the current policy, making filtered logprobs incompatible.
-        On exit: Restores original references and re-flips cuda/cpu, restores sampling_params.
+        PEFT swaps trainable parameters and persistent state while retaining frozen
+        base parameters on the GPU. Restore policy state, sampling parameters,
+        and forward hooks after successful scoring.
         """
         ## disable overlap param gather when swapping weights
-        if self.should_disable_forward_pre_hook:
+        reenable_forward_pre_hook = (
+            self.should_disable_forward_pre_hook and self._forward_pre_hook_enabled()
+        )
+        if reenable_forward_pre_hook:
             self.disable_forward_pre_hook()
 
         with torch.no_grad():
-            # Save original references
+            peft_enabled = (
+                self.cfg["megatron_cfg"].get("peft", {}).get("enabled", False)
+            )
             model_state_dict = {}
-            for name, item in self.model.state_dict().items():
+            for name, item in self.model.state_dict(keep_vars=True).items():
+                if is_shared_frozen_lora_param(item, peft_enabled):
+                    continue
                 if isinstance(item, torch.Tensor):
                     item = item.detach().to(device="cpu", non_blocking=True, copy=True)
                 model_state_dict[name] = item
 
-            # Swap reference state into self.model. Use _apply_state_dict_to_model
-            # (rather than load_state_dict) so FP8 _extra_state with mismatched shape
-            # is routed through set_extra_state() correctly.
+            saved_sampling_params = self.sampling_params
+
+            # set_extra_state() handles FP8 metadata with mismatched shapes.
             self._apply_state_dict_to_model(
                 self.reference_state_dict,
                 raise_if_key_missing=True,
@@ -3188,12 +3353,7 @@ class MegatronPolicyWorkerImpl(
                 gc.collect()
                 torch.cuda.empty_cache()
 
-            # Temporarily disable top-k/top-p filtering for reference policy logprobs.
-            # The reference policy has different weights, so its top-k/top-p set is
-            # inherently different from the current policy. Using filtered logprobs
-            # would cause -inf mismatches that cannot be resolved by masking.
-            # Note: We keep temperature scaling since it was applied to prev_logprobs.
-            saved_sampling_params = self.sampling_params
+            # Reference top-k/top-p sets differ; keep the policy temperature.
             if saved_sampling_params is not None:
                 self.sampling_params = TrainingSamplingParams(
                     top_k=None,
@@ -3203,14 +3363,9 @@ class MegatronPolicyWorkerImpl(
             else:
                 self.sampling_params = None
 
-            # - self.model is the original reference_model, now on CUDA
-            # - self.reference_model is the original model, now on CPU
             yield
 
-            # Restore sampling_params
             self.sampling_params = saved_sampling_params
-
-            # Restore original policy state (weights + FP8 extra_state) from saved model_state_dict
             self._apply_state_dict_to_model(
                 model_state_dict,
                 raise_if_key_missing=True,
@@ -3221,7 +3376,7 @@ class MegatronPolicyWorkerImpl(
                 torch.cuda.empty_cache()
 
             ## re-enable overlap param gather after weight swap
-            if self.should_disable_forward_pre_hook:
+            if reenable_forward_pre_hook:
                 self.enable_forward_pre_hook()
 
     @wrap_with_nvtx_name("megatron_policy_worker/get_topk_logits")
@@ -5211,7 +5366,11 @@ class MegatronPolicyWorkerImpl(
             if not is_training:
                 self.model.eval()
 
-            if self.should_disable_forward_pre_hook:
+            reenable_forward_pre_hook = (
+                self.should_disable_forward_pre_hook
+                and self._forward_pre_hook_enabled()
+            )
+            if reenable_forward_pre_hook:
                 self.disable_forward_pre_hook()
             if self.scheduler is not None:
                 # Megatron-Bridge copies consumed_train_samples into scheduler.num_steps
@@ -5242,7 +5401,7 @@ class MegatronPolicyWorkerImpl(
                     ckpt_cfg=self.mcore_state.cfg.checkpoint,
                     blocking=True,
                 )
-            if self.should_disable_forward_pre_hook:
+            if reenable_forward_pre_hook:
                 self.enable_forward_pre_hook()
 
             if not is_training:

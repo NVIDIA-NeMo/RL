@@ -17,14 +17,17 @@ import contextlib
 import importlib.util
 import inspect
 import json
+import logging
 import os
+import pickle
+import re
 import sys
 import threading
 import time
 import types
 import warnings
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
@@ -56,13 +59,22 @@ from nemo_rl.models.generation.interfaces import (
     sampler_replay_enabled,
 )
 from nemo_rl.models.generation.openai_server_utils import replace_prefix_tokens
-from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
+from nemo_rl.models.generation.prefix_recovery.write_pipeline import PREFIX_WRITE_LIMITS
+from nemo_rl.models.generation.vllm import (
+    VllmConfig,
+    VllmGeneration,
+    generation_cut_route,
+)
 from nemo_rl.models.generation.vllm.config import (
     NVFP4_PERTOKEN_VALIDATED_ENTRY_POINTS,
     normalize_nvfp4_pertoken_policy_config,
     normalize_vllm_refit_config,
 )
-from nemo_rl.models.generation.vllm.generation_cut_route import GENERATION_CUT_ROUTE
+from nemo_rl.models.generation.vllm.generation_cut_route import (
+    CUT_REPLY_MARGIN_S,
+    FRONTEND_CUT_ROUTE,
+    GENERATION_CUT_ROUTE,
+)
 from nemo_rl.models.generation.vllm.multi_api import MultiAPIServerPool
 from nemo_rl.models.generation.vllm.vllm_worker import (
     BaseVllmGenerationWorker,
@@ -248,6 +260,7 @@ basic_automodel_test_config: PolicyConfig = {
         "activation_checkpointing": False,
         "tensor_parallel_size": 1,
         "context_parallel_size": 1,
+        "pipeline_parallel_size": 1,
         "custom_parallel_plan": None,
     },
     "dynamic_batching": {
@@ -315,13 +328,23 @@ def test_prepare_refit_info_uses_live_leaders_and_unions_prequant_names():
 
 
 @pytest.mark.parametrize("async_engine", [False, True])
+@pytest.mark.parametrize("custom", [False, True])
 def test_vllm_generation_selects_worker_extension(
-    async_engine,
+    async_engine: bool,
+    custom: bool,
 ) -> None:
     config = deepcopy(basic_vllm_test_config)
     config["vllm_cfg"]["async_engine"] = async_engine
     extension_fqn = "tests.extensions.CustomGenerationWorker"
-    config["worker_extension_cls_fqn"] = extension_fqn
+    if custom:
+        config["worker_extension_cls_fqn"] = extension_fqn
+        expected = extension_fqn
+    elif async_engine:
+        expected = (
+            "nemo_rl.models.generation.vllm.vllm_worker_async.VllmAsyncGenerationWorker"
+        )
+    else:
+        expected = "nemo_rl.models.generation.vllm.vllm_worker.VllmGenerationWorker"
 
     cluster = MagicMock()
     cluster.world_size.return_value = 1
@@ -346,26 +369,138 @@ def test_vllm_generation_selects_worker_extension(
         worker_group.return_value.dp_size = 1
         VllmGeneration(cluster, config, defer_model_load=True)
 
-    assert worker_builder.call_args.args[:2] == (extension_fqn, config)
+    assert worker_builder.call_args.args[:2] == (expected, config)
     assert worker_builder.call_args.kwargs == (
         {"defer_model_load": True} if async_engine else {}
     )
 
 
-def test_vllm_generation_rejects_worker_extension_with_quantization() -> None:
+class _StopAtWorkerGroup(Exception):
+    pass
+
+
+@pytest.mark.parametrize("tensor_parallel_size", [1, 2])
+def test_vllm_generation_leaves_shared_gpu_metrics_to_training_workers(
+    tensor_parallel_size,
+):
+    """Both RayWorkerGroup constructions (TP=1, TP>1) yield the GPU-metrics claim."""
     config = deepcopy(basic_vllm_test_config)
-    config["worker_extension_cls_fqn"] = "tests.extensions.CustomGenerationWorker"
+    config["vllm_cfg"]["tensor_parallel_size"] = tensor_parallel_size
+    cluster = MagicMock()
+    cluster.world_size.return_value = tensor_parallel_size
+    cluster.num_gpus_per_node = tensor_parallel_size
+
+    with (
+        patch("nemo_rl.models.generation.vllm.vllm_generation.RayWorkerBuilder"),
+        patch(
+            "nemo_rl.models.generation.vllm.vllm_generation.RayWorkerGroup",
+            side_effect=_StopAtWorkerGroup,
+        ) as worker_group,
+        patch.object(
+            VllmGeneration,
+            "_get_tied_worker_bundle_indices",
+            return_value=[(0, list(range(tensor_parallel_size)))],
+        ),
+        pytest.raises(_StopAtWorkerGroup),
+    ):
+        VllmGeneration(cluster, config)
+
+    assert worker_group.call_args.kwargs["nsys_gpu_metrics_on_shared_gpu"] is False
+
+
+_VLLM_QUANT_WORKERS = {
+    False: "nemo_rl.modelopt.models.generation.vllm_quant_worker.VllmQuantGenerationWorker",
+    True: "nemo_rl.modelopt.models.generation.vllm_quant_worker.VllmQuantAsyncGenerationWorker",
+}
+
+
+@pytest.mark.parametrize("async_engine", [False, True])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_vllm_generation_selects_quant_worker(
+    async_engine: bool, explicit: bool
+) -> None:
+    config = deepcopy(basic_vllm_test_config)
+    config["vllm_cfg"]["async_engine"] = async_engine
     config["quant_cfg"] = "NVFP4"
+    expected = _VLLM_QUANT_WORKERS[async_engine]
+    if explicit:
+        config["worker_extension_cls_fqn"] = expected
     cluster = MagicMock()
     cluster.world_size.return_value = 1
     cluster.num_gpus_per_node = 1
 
-    with pytest.raises(
-        ValueError,
-        match="worker_extension_cls_fqn and quant_cfg are mutually exclusive",
+    with (
+        patch(
+            "nemo_rl.models.generation.vllm.vllm_generation.RayWorkerBuilder"
+        ) as worker_builder,
+        patch(
+            "nemo_rl.models.generation.vllm.vllm_generation.RayWorkerGroup"
+        ) as worker_group,
+        patch(
+            "nemo_rl.models.generation.vllm.vllm_generation.ray.get",
+            return_value=[None],
+        ),
+        warnings.catch_warnings(record=True) as recorded,
+    ):
+        warnings.simplefilter("always")
+        worker_group.return_value.dp_size = 1
+        VllmGeneration(cluster, config, defer_model_load=True)
+
+    assert worker_builder.call_args.args[0] == expected
+    assert worker_builder.call_args.args[1]["worker_extension_cls_fqn"] == expected
+    assert worker_builder.call_args.kwargs == (
+        {"defer_model_load": True} if async_engine else {}
+    )
+    assert config["worker_extension_cls_fqn"] == expected
+    filled = [
+        w
+        for w in recorded
+        if issubclass(w.category, UserWarning)
+        and "setting it automatically" in str(w.message)
+    ]
+    assert len(filled) == (0 if explicit else 1)
+
+
+@pytest.mark.parametrize("async_engine", [False, True])
+@pytest.mark.parametrize("configured", ["custom", "other_engine"])
+@pytest.mark.parametrize(("quant_cfg", "real_quant"), [("NVFP4", False), (None, True)])
+def test_vllm_generation_rejects_worker_extension_with_quantization(
+    async_engine: bool, configured: str, quant_cfg: str | None, real_quant: bool
+) -> None:
+    config = deepcopy(basic_vllm_test_config)
+    config["vllm_cfg"]["async_engine"] = async_engine
+    config["quant_cfg"] = quant_cfg
+    config["real_quant"] = real_quant
+    config["worker_extension_cls_fqn"] = (
+        "tests.extensions.CustomGenerationWorker"
+        if configured == "custom"
+        else _VLLM_QUANT_WORKERS[not async_engine]
+    )
+    required = _VLLM_QUANT_WORKERS[async_engine]
+    cluster = MagicMock()
+    cluster.world_size.return_value = 1
+    cluster.num_gpus_per_node = 1
+
+    with (
+        patch(
+            "nemo_rl.models.generation.vllm.vllm_generation.get_actor_python_env",
+            return_value="python",
+        ) as actor_environment,
+        patch(
+            "nemo_rl.models.generation.vllm.vllm_generation.RayWorkerBuilder",
+            side_effect=AssertionError("must reject before worker construction"),
+        ) as worker_builder,
+        pytest.raises(
+            ValueError,
+            match=re.escape(
+                f"quantization requires worker_extension_cls_fqn={required!r}"
+            ),
+        ),
     ):
         VllmGeneration(cluster, config, defer_model_load=True)
 
+    actor_environment.assert_not_called()
+    worker_builder.assert_not_called()
     cluster._init_placement_groups.assert_not_called()
 
 
@@ -388,6 +523,30 @@ def test_vllm_generation_rejects_unregistered_worker_extension(
     ):
         VllmGeneration(cluster, config, defer_model_load=True)
 
+    worker_group.assert_not_called()
+    cluster._init_placement_groups.assert_not_called()
+
+
+def test_vllm_rejects_unregistered_resolved_worker_without_worker_extension() -> None:
+    """The resolved worker is checked even when the config names no extension."""
+    config = deepcopy(basic_vllm_test_config)
+    cluster = MagicMock()
+    cluster.world_size.return_value = 1
+    cluster.num_gpus_per_node = 1
+
+    with (
+        patch(
+            "nemo_rl.models.generation.vllm.vllm_generation.resolve_generation_worker_cls",
+            return_value="tests.extensions.UnregisteredGenerationWorker",
+        ),
+        patch(
+            "nemo_rl.models.generation.vllm.vllm_generation.RayWorkerGroup"
+        ) as worker_group,
+        pytest.raises(ValueError, match="No actor environment registered"),
+    ):
+        VllmGeneration(cluster, config, defer_model_load=True)
+
+    assert config.get("worker_extension_cls_fqn") is None
     worker_group.assert_not_called()
     cluster._init_placement_groups.assert_not_called()
 
@@ -656,6 +815,120 @@ async def test_async_vllm_generate_async_budget(
         ((_, sampling),) = llm.calls
         assert sampling["max_tokens"] == expected_max_tokens
         assert output["truncated"].tolist() == [True]
+
+
+@pytest.mark.asyncio
+async def test_async_vllm_worker_gpu_profiling_leaves_outer_profiler_alone(
+    monkeypatch,
+) -> None:
+    """The outer async actor never opens its own capture (no near-empty outer report);
+    a non-owner worker (llm is None) is a no-op."""
+    start, stop = MagicMock(), MagicMock()
+    monkeypatch.setattr(torch.cuda.profiler, "start", start)
+    monkeypatch.setattr(torch.cuda.profiler, "stop", stop)
+    worker = VllmAsyncGenerationWorkerImpl.__new__(VllmAsyncGenerationWorkerImpl)
+    worker.llm = MagicMock(collective_rpc=AsyncMock())
+
+    await worker.start_gpu_profiling()
+    await worker.stop_gpu_profiling()
+    start.assert_not_called()
+    stop.assert_not_called()
+
+    worker.llm = None
+    await worker.start_gpu_profiling()
+    await worker.stop_gpu_profiling()
+    start.assert_not_called()
+    stop.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "installed,vllm_plugins,error",
+    [
+        (["nemo_rl"], None, None),
+        (["other_plugin"], None, "is not installed"),
+        (["nemo_rl"], "other_plugin", "excludes"),
+        (["nemo_rl"], "other_plugin,nemo_rl", None),
+        (["nemo_rl"], "", "excludes"),  # vLLM loads no plugin with VLLM_PLUGINS=""
+    ],
+)
+def test_vllm_nsight_plugin_check(installed, vllm_plugins, error, monkeypatch):
+    """Profiling the inner TP workers fails at engine startup unless vLLM will load
+    NeMo RL's vLLM plugin: installed, not excluded by VLLM_PLUGINS, and importable."""
+    loaded = []
+
+    def fake_entry_points(group):
+        assert group == "vllm.general_plugins"
+        return [
+            types.SimpleNamespace(
+                name=name,
+                value=f"{name}:register",
+                load=lambda n=name: loaded.append(n),
+            )
+            for name in installed
+        ]
+
+    monkeypatch.setattr("importlib.metadata.entry_points", fake_entry_points)
+    if vllm_plugins is None:
+        monkeypatch.delenv("VLLM_PLUGINS", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_PLUGINS", vllm_plugins)
+    if error is None:
+        VllmGenerationWorkerImpl._check_vllm_nsight_plugin()
+        assert loaded == ["nemo_rl"]
+    else:
+        with pytest.raises(RuntimeError, match=error):
+            VllmGenerationWorkerImpl._check_vllm_nsight_plugin()
+        assert loaded == []
+
+
+def test_vllm_nsight_plugin_check_loads_the_plugin(monkeypatch):
+    """vLLM only logs a plugin that fails to import and runs without it, so the check
+    imports it: a stale entry point (moved module) fails at engine startup."""
+
+    def load():
+        raise ModuleNotFoundError("No module named 'nemo_rl.utils.vllm_plugin'")
+
+    monkeypatch.setattr(
+        "importlib.metadata.entry_points",
+        lambda group: [
+            types.SimpleNamespace(
+                name="nemo_rl", value="nemo_rl.utils.vllm_plugin:register", load=load
+            )
+        ],
+    )
+    monkeypatch.delenv("VLLM_PLUGINS", raising=False)
+    with pytest.raises(RuntimeError, match="fails to import") as excinfo:
+        VllmGenerationWorkerImpl._check_vllm_nsight_plugin()
+    assert isinstance(excinfo.value.__cause__, ModuleNotFoundError)
+
+
+def test_vllm_nsight_plugin_check_loads_the_last_entry_point_of_the_name(monkeypatch):
+    """vLLM keeps the last entry point of a name, so the check imports that one."""
+    loaded = []
+    monkeypatch.setattr(
+        "importlib.metadata.entry_points",
+        lambda group: [
+            types.SimpleNamespace(
+                name="nemo_rl", value=value, load=lambda v=value: loaded.append(v)
+            )
+            for value in ("first:register", "last:register")
+        ],
+    )
+    monkeypatch.delenv("VLLM_PLUGINS", raising=False)
+    VllmGenerationWorkerImpl._check_vllm_nsight_plugin()
+    assert loaded == ["last:register"]
+
+
+@pytest.mark.parametrize(
+    "worker_cls", [VllmGenerationWorkerImpl, VllmAsyncGenerationWorkerImpl]
+)
+@pytest.mark.parametrize("value", [True, False])
+def test_vllm_kwargs_ray_workers_use_nsight_is_rejected(worker_cls, value):
+    """NeMo RL sets ray_workers_use_nsight from NRL_NSYS_WORKER_PATTERNS; config may not."""
+    worker = worker_cls.__new__(worker_cls)
+    worker.cfg = {"vllm_kwargs": {"ray_workers_use_nsight": value}}
+    with pytest.raises(ValueError, match="ray_workers_use_nsight is not supported"):
+        worker_cls._load_model.__wrapped__(worker, None, 0)
 
 
 @pytest.mark.asyncio
@@ -1427,6 +1700,7 @@ def _setup_fake_vllm_app(
 
     worker._capture_registry = CaptureRegistry()
     worker._prefix_recovery = NoPrefixRecovery()
+    worker._generation_cut_peer_urls = []
     worker._capture_top_logprobs = 0
     worker._cut_routes_dtype = None
     worker.token_capture = None
@@ -1778,11 +2052,16 @@ def _generation_cut_route(
     enabled: bool = True,
     token: str | None = "control-token",
     timeout_s: float | None = None,
+    peer_urls: tuple[str, ...] = (),
+    route: str = GENERATION_CUT_ROUTE,
 ):
-    """The generation-cut control route, with the cut it runs stubbed.
+    """A generation-cut control route, with the cut it runs stubbed.
+
+    ``peer_urls`` are the worker's other HTTP frontends.
 
     Returns:
-        The route handler and the ``(inventory, deadline)`` of each cut it ran.
+        The route handler and the ``(inventory, deadline, held_only)`` of each
+        cut it ran.
     """
     from nemo_rl.models.generation.prefix_recovery import (
         NoPrefixRecovery,
@@ -1793,9 +2072,13 @@ def _generation_cut_route(
     worker, _, app = _setup_fake_vllm_app(monkeypatch)
     cuts = []
 
-    def checkpoint_cut(inventory, *, deadline):
-        cuts.append((inventory, deadline))
-        return types.SimpleNamespace(model_dump=lambda mode: {"acked": inventory})
+    def submit(inventory, *, deadline, held_only):
+        cuts.append((inventory, deadline, held_only))
+        receipt: Future = Future()
+        receipt.set_result(
+            types.SimpleNamespace(model_dump=lambda mode: {"acked": inventory})
+        )
+        return receipt
 
     if enabled:
         recovery = PrefixRecovery(
@@ -1812,12 +2095,18 @@ def _generation_cut_route(
                 prefix_row_extras=lambda state: None,
                 router_replay=False,
                 sampler_top_k=0,
+                prefix_write_max_rows=256,
+                prefix_write_max_tokens=4_194_304,
+                prefix_read_max_rows=256,
+                write_limits=PREFIX_WRITE_LIMITS,
             )
         )
-        recovery.checkpoint_cut = checkpoint_cut
+        # Every cut goes through the write pipeline; record what it is handed.
+        recovery._pipeline.submit = submit
         worker._prefix_recovery = recovery
     else:
         worker._prefix_recovery = NoPrefixRecovery()
+    worker._generation_cut_peer_urls = list(peer_urls)
     # nemo_gym is an optional extra; the route only uses it to type the inventory.
     generation_cut = types.ModuleType("nemo_gym._checkpoint.generation_cut")
     generation_cut.GenerationCutInventory = types.SimpleNamespace(
@@ -1826,7 +2115,7 @@ def _generation_cut_route(
     monkeypatch.setitem(
         sys.modules, "nemo_gym._checkpoint.generation_cut", generation_cut
     )
-    return _route_handler(app, GENERATION_CUT_ROUTE), cuts
+    return _route_handler(app, route), cuts
 
 
 @pytest.mark.asyncio
@@ -1873,13 +2162,236 @@ async def test_generation_cut_route_runs_the_cut_against_its_deadline(
     returned = time.monotonic()
 
     assert receipt == {"acked": ("typed", inventory)}
-    ((typed_inventory, deadline),) = cuts
+    # Gym reached the only frontend, so its receipt answers for every call.
+    ((typed_inventory, deadline, held_only),) = cuts
+    assert not held_only
     assert typed_inventory == ("typed", inventory)
     if timeout_s is None:
         assert deadline is None
     else:
         # The deadline counts from the request's arrival.
         assert arrived + timeout_s <= deadline <= returned + timeout_s
+
+
+def _typed_inventory(monkeypatch) -> types.SimpleNamespace:
+    """Make the faked Gym type every inventory as one recognizable object."""
+    typed = types.SimpleNamespace(
+        checkpoint_id="checkpoint-1", model_dump=lambda mode: {"typed": True}
+    )
+    monkeypatch.setattr(
+        sys.modules["nemo_gym._checkpoint.generation_cut"],
+        "GenerationCutInventory",
+        types.SimpleNamespace(model_validate=lambda inventory: typed),
+    )
+    return typed
+
+
+@pytest.mark.asyncio
+async def test_generation_cut_route_fans_out_to_every_http_frontend(monkeypatch):
+    peers = ("http://127.0.0.1:1", "http://127.0.0.1:3")
+    route, cuts = _generation_cut_route(monkeypatch, timeout_s=30.0, peer_urls=peers)
+    typed = _typed_inventory(monkeypatch)
+    peer_requests = []
+
+    async def cut_on_peer(self, url, inventory, deadline):
+        peer_requests.append((url, inventory, deadline))
+        return [f"{url}-ack"]
+
+    merged = []
+
+    def merge_cut_receipts(inventory, prefixes):
+        merged.append((inventory, sorted(map(tuple, prefixes))))
+        return types.SimpleNamespace(model_dump=lambda mode: {"merged": True})
+
+    monkeypatch.setattr(
+        generation_cut_route.FrontendCutFanOut, "_cut_on_peer", cut_on_peer
+    )
+    monkeypatch.setattr(generation_cut_route, "merge_cut_receipts", merge_cut_receipts)
+    monkeypatch.setattr(generation_cut_route, "held_acks", lambda r: ["own"])
+
+    arrived_wall, arrived = time.time(), time.monotonic()
+    receipt = await route(
+        {"checkpoint_id": "checkpoint-1"}, authorization="Bearer control-token"
+    )
+
+    assert receipt == {"merged": True}
+    # Every frontend works to one deadline, counted from the cut's arrival.
+    ((own_inventory, own_deadline, held_only),) = cuts
+    # The merge answers for the calls no frontend holds.
+    assert held_only
+    assert own_inventory is typed
+    assert own_deadline <= time.monotonic() + 30.0 - CUT_REPLY_MARGIN_S
+    assert own_deadline >= arrived + 30.0 - CUT_REPLY_MARGIN_S - 1.0
+    assert [(url, inventory) for url, inventory, _ in peer_requests] == [
+        (url, typed) for url in peers
+    ]
+    assert all(
+        arrived_wall + 30.0 <= deadline <= time.time() + 30.0
+        for _, _, deadline in peer_requests
+    )
+    assert merged == [(typed, sorted([("own",), *((f"{url}-ack",) for url in peers)]))]
+
+
+@pytest.mark.asyncio
+async def test_generation_cut_fan_out_merges_without_a_late_frontend(
+    monkeypatch, caplog
+):
+    route, _ = _generation_cut_route(
+        monkeypatch, timeout_s=0.2, peer_urls=("http://127.0.0.1:1",)
+    )
+    typed = _typed_inventory(monkeypatch)
+
+    async def cut_on_peer(self, url, inventory, deadline):
+        await asyncio.sleep(5)
+        return ["late-ack"]
+
+    merged = []
+
+    def merge_cut_receipts(inventory, prefixes):
+        merged.append((inventory, list(prefixes)))
+        return types.SimpleNamespace(model_dump=lambda mode: {})
+
+    monkeypatch.setattr(
+        generation_cut_route.FrontendCutFanOut, "_cut_on_peer", cut_on_peer
+    )
+    monkeypatch.setattr(generation_cut_route, "merge_cut_receipts", merge_cut_receipts)
+    monkeypatch.setattr(generation_cut_route, "held_acks", lambda r: ["own"])
+
+    started = time.monotonic()
+    await route({}, authorization="Bearer control-token")
+
+    # The late frontend's calls regenerate; the cut still answers in time.
+    assert time.monotonic() - started < 2.0
+    assert merged == [(typed, [["own"]])]
+    assert "['http://127.0.0.1:1'] did not answer in time" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_fan_out_cut_merges_in_target_order_and_names_late_targets(
+    monkeypatch, caplog
+):
+    merged = []
+
+    def merge_cut_receipts(inventory, prefixes):
+        merged.append(list(prefixes))
+        return "receipt"
+
+    monkeypatch.setattr(generation_cut_route, "merge_cut_receipts", merge_cut_receipts)
+
+    async def answer(acks, delay):
+        await asyncio.sleep(delay)
+        return acks
+
+    receipt = await generation_cut_route.fan_out_cut(
+        types.SimpleNamespace(checkpoint_id="checkpoint-1"),
+        {
+            "first": answer(["a"], 0.05),
+            "late": answer(["late"], 5),
+            "second": answer(["b"], 0),
+        },
+        deadline=time.time() + 0.3,
+    )
+
+    assert receipt == "receipt"
+    # Target order, not the order they finished in.
+    assert merged == [[["a"], ["b"]]]
+    assert "['late'] did not answer in time" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_frontend_cut_peer_timeout_costs_only_its_calls(monkeypatch):
+    def timed_out(*args, **kwargs):
+        raise TimeoutError
+
+    monkeypatch.setattr(generation_cut_route.aiohttp, "ClientSession", timed_out)
+    fan_out = generation_cut_route.FrontendCutFanOut(
+        types.SimpleNamespace(control_token="control-token"), ()
+    )
+    inventory = types.SimpleNamespace(
+        checkpoint_id="checkpoint-1", model_dump=lambda mode: {"calls": []}
+    )
+
+    # Not one of aiohttp's own errors, so only a broad catch keeps the cut alive.
+    assert await fan_out._cut_on_peer("http://127.0.0.1:1", inventory, None) == ()
+
+
+@pytest.mark.asyncio
+async def test_frontend_cut_route_answers_this_frontends_durable_acks(monkeypatch):
+    route, cuts = _generation_cut_route(monkeypatch, route=FRONTEND_CUT_ROUTE)
+    typed = _typed_inventory(monkeypatch)
+    monkeypatch.setattr(generation_cut_route, "held_acks", lambda r: ["ack"])
+    request = {"inventory": {"checkpoint_id": "checkpoint-1"}, "deadline": None}
+
+    with pytest.raises(HTTPException) as error:
+        await route(request, authorization="Bearer wrong-token")
+    assert error.value.status_code == 401
+    answer = await route(
+        {**request, "deadline": time.time() + 30.0},
+        authorization="Bearer control-token",
+    )
+
+    assert answer == {"prefixes": ["ack"]}
+    ((inventory, deadline, held_only),) = cuts
+    assert held_only
+    assert inventory is typed
+    # The coordinator's wall-clock deadline, on this frontend's monotonic clock.
+    assert deadline <= time.monotonic() + 30.0 - CUT_REPLY_MARGIN_S
+
+
+# A peer answers for every call it holds; the log names only the ones it cut.
+_PEER_ACKS = [
+    {"model_call_id": "call-1", "disposition": "durable_prefix"},
+    {"model_call_id": "call-2", "disposition": "durable_failure"},
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "body", "expected"),
+    [
+        (200, {"prefixes": _PEER_ACKS}, _PEER_ACKS),
+        (500, {}, ()),
+        (200, {}, ()),
+    ],
+)
+async def test_frontend_cut_peer_request_over_http(status, body, expected, caplog):
+    from aiohttp import web
+
+    seen = []
+
+    async def frontend_cut(request):
+        seen.append((request.headers["authorization"], await request.json()))
+        return web.json_response(body, status=status)
+
+    app = web.Application()
+    app.router.add_post(FRONTEND_CUT_ROUTE, frontend_cut)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    fan_out = generation_cut_route.FrontendCutFanOut(
+        types.SimpleNamespace(control_token="control-token"), ()
+    )
+    inventory = types.SimpleNamespace(
+        checkpoint_id="checkpoint-1", model_dump=lambda mode: {"calls": []}
+    )
+    url = f"http://127.0.0.1:{port}"
+    caplog.set_level(logging.INFO, logger=generation_cut_route.__name__)
+    try:
+        prefixes = await fan_out._cut_on_peer(url, inventory, 123.0)
+    finally:
+        await runner.cleanup()
+
+    assert prefixes == expected
+    assert seen == [
+        ("Bearer control-token", {"inventory": {"calls": []}, "deadline": 123.0})
+    ]
+    # The functional test's snapshot selection reads which calls a peer cut.
+    assert (
+        f"generation cut checkpoint-1: HTTP frontend {url} cut 1 model calls: "
+        "['call-1']" in caplog.text
+    ) == bool(expected)
 
 
 @pytest.mark.asyncio
@@ -2483,6 +2995,63 @@ def test_configure_generation_config_respects_explicit_training_load_format():
     assert configured["vllm_cfg"]["load_format"] == "auto"
 
 
+@pytest.mark.vllm
+@pytest.mark.parametrize(
+    ("real_quant", "family_matches", "requested", "expected"),
+    [
+        (True, True, "dummy", "dummy"),
+        (False, True, "dummy", "auto"),
+        (False, True, "auto", "auto"),
+        (True, False, "dummy", "dummy"),
+        (False, False, "dummy", "dummy"),
+        (False, False, "auto", "auto"),
+    ],
+)
+def test_load_model_preserves_native_quant_loader(
+    monkeypatch, real_quant, family_matches, requested, expected
+):
+    cfg = deepcopy(basic_vllm_test_config)
+    cfg["real_quant"] = real_quant
+    cfg["vllm_cfg"]["load_format"] = requested
+    cfg["vllm_kwargs"]["speculative_config"] = {
+        "method": "mtp",
+        "num_speculative_tokens": 1,
+    }
+    hf_config = types.SimpleNamespace(
+        model_type="nemotron_h_omni" if family_matches else "qwen3",
+        architectures=[],
+    )
+    monkeypatch.setattr(
+        "transformers.AutoConfig.from_pretrained", lambda *args, **kwargs: hf_config
+    )
+    monkeypatch.setattr(
+        "nemo_rl.models.generation.vllm.vllm_worker.log_gpu_memory_diagnostics",
+        lambda **kwargs: None,
+    )
+    monkeypatch.setattr(
+        "nemo_rl.models.generation.vllm.vllm_worker.get_nsight_config_if_pattern_matches",
+        lambda pattern: [],
+    )
+    engines = []
+    worker = types.SimpleNamespace(
+        cfg=cfg,
+        model_name="test-model",
+        tensor_parallel_size=1,
+        pipeline_parallel_size=1,
+        expert_parallel_size=1,
+        enable_expert_parallel=False,
+        gpu_memory_utilization=0.7,
+        precision="bfloat16",
+        _create_engine=engines.append,
+    )
+
+    BaseVllmGenerationWorker._load_model(worker, bundle_indices=[], seed=42)
+
+    assert len(engines) == 1
+    assert engines[0]["load_format"] == expected
+    assert worker._mtp_load_from_disk is (expected == "dummy")
+
+
 @pytest.mark.parametrize(
     ("mutation", "message"),
     [
@@ -2512,6 +3081,15 @@ def test_nvfp4_pertoken_rejects_incompatible_generation_modes(mutation, message)
         )
 
 
+def test_nvfp4_pertoken_accepts_non_colocated_rollout():
+    """Non-colocated rollout refits through the collective native reload path."""
+    config = _make_nvfp4_pertoken_generation_config()
+    _deep_update(config, {"colocated": {"enabled": False}})
+    configure_generation_config(
+        config, MagicMock(pad_token_id=0, eos_token_id=1), is_eval=False
+    )
+
+
 def test_nvfp4_pertoken_rejects_standalone_eval():
     """Per-token rollout requires a refit before generation and cannot evaluate alone."""
     with pytest.raises(ValueError, match="standalone evaluation"):
@@ -2525,7 +3103,6 @@ def test_nvfp4_pertoken_rejects_standalone_eval():
 @pytest.mark.parametrize(
     "mutation",
     [
-        {"colocated": {"enabled": False}},
         {"vllm_cfg": {"pipeline_parallel_size": 2}},
         {"vllm_cfg": {"expert_parallel_size": 2}},
         {"vllm_cfg": {"kv_cache_dtype": "fp8"}},
@@ -2533,7 +3110,7 @@ def test_nvfp4_pertoken_rejects_standalone_eval():
     ],
 )
 def test_nvfp4_pertoken_rejects_unsupported_topology(mutation):
-    """The fused refit stream requires colocated rollout and vLLM EP=1."""
+    """The fused refit stream requires vLLM EP=1 and PP=1."""
     config = _make_nvfp4_pertoken_generation_config()
     _deep_update(config, mutation)
     with pytest.raises(ValueError, match="nvfp4_pertoken_rollout"):
@@ -2874,16 +3451,21 @@ def test_configure_generation_config_keeps_real_quant_export_on_cpu() -> None:
     assert configured["real_quant_export_cpu_offload"] is True
 
 
-def test_configure_generation_config_keeps_colocated_real_quant_export_on_gpu() -> None:
+@pytest.mark.parametrize("colocated", [True, False])
+def test_configure_generation_config_keeps_real_quant_export_on_gpu(
+    colocated: bool,
+) -> None:
     vllm_config = deepcopy(basic_vllm_test_config)
     vllm_config["real_quant"] = True
     vllm_config["real_quant_export_cpu_offload"] = False
+    vllm_config["colocated"]["enabled"] = colocated
 
     configured = configure_generation_config(
         vllm_config, MagicMock(pad_token_id=0, eos_token_id=1)
     )
 
     assert configured["real_quant_export_cpu_offload"] is False
+    assert configured["colocated"]["enabled"] is colocated
 
 
 def test_configure_generation_config_rejects_missing_real_quant_export_placement() -> (
@@ -2909,20 +3491,6 @@ def test_configure_generation_config_rejects_non_boolean_real_quant_export() -> 
         )
 
 
-def test_configure_generation_config_rejects_gpu_export_for_non_colocated_refit() -> (
-    None
-):
-    vllm_config = deepcopy(basic_vllm_test_config)
-    vllm_config["real_quant"] = True
-    vllm_config["real_quant_export_cpu_offload"] = False
-    vllm_config["colocated"]["enabled"] = False
-
-    with pytest.raises(ValueError, match="colocated CUDA-IPC refit"):
-        configure_generation_config(
-            vllm_config, MagicMock(pad_token_id=0, eos_token_id=1)
-        )
-
-
 def test_configure_generation_config_rejects_gpu_export_without_colocated_config() -> (
     None
 ):
@@ -2931,22 +3499,25 @@ def test_configure_generation_config_rejects_gpu_export_without_colocated_config
     vllm_config["real_quant_export_cpu_offload"] = False
     del vllm_config["colocated"]
 
-    with pytest.raises(ValueError, match="colocated CUDA-IPC refit"):
+    with pytest.raises(ValueError, match="CUDA-IPC or non-colocated collective"):
         configure_generation_config(
             vllm_config, MagicMock(pad_token_id=0, eos_token_id=1)
         )
 
 
-@pytest.mark.parametrize("refit_transport", ["vllm_zmq_sparse", "nixl"])
+@pytest.mark.parametrize("colocated", [True, False])
+@pytest.mark.parametrize("refit_transport", ["vllm_zmq_sparse", "nixl", "nccl_reshard"])
 def test_configure_generation_config_rejects_gpu_export_for_explicit_refit_transport(
     refit_transport: str,
+    colocated: bool,
 ) -> None:
     vllm_config = deepcopy(basic_vllm_test_config)
     vllm_config["real_quant"] = True
     vllm_config["real_quant_export_cpu_offload"] = False
     vllm_config["refit_transport"] = refit_transport
+    vllm_config["colocated"]["enabled"] = colocated
 
-    with pytest.raises(ValueError, match="colocated CUDA-IPC refit"):
+    with pytest.raises(ValueError, match="CUDA-IPC or non-colocated collective"):
         configure_generation_config(
             vllm_config, MagicMock(pad_token_id=0, eos_token_id=1)
         )
@@ -3503,6 +4074,108 @@ def test_vllm_dynamo_rollouts_go_through_the_frontend(monkeypatch):
     # count as a DATA failure against the prompt.
     with pytest.raises(GenerationUnavailable, match="HTTP 503"):
         asyncio.run(anext(generation.generate_async(data)))
+
+
+def test_vllm_dynamo_rejects_per_sample_output_caps(monkeypatch):
+    from nemo_rl.experience.failures import UnsupportedOutputCap
+    from nemo_rl.models.generation.dynamo import rollout_client
+    from nemo_rl.models.generation.rollout_result import (
+        RolloutResult,
+        rollout_result_to_wire,
+    )
+
+    result = RolloutResult([7], [-0.5], False, None, None)
+    frontend = AsyncMock(
+        return_value={
+            "rollout": rollout_result_to_wire(result),
+            "gen_leader_worker_idx": 0,
+        }
+    )
+    monkeypatch.setattr(rollout_client, "post_rollout", frontend)
+    generation = object.__new__(VllmGeneration)
+    generation.cfg = {
+        "model_name": "model",
+        "_pad_token_id": 0,
+        "vllm_cfg": {"max_model_len": 16},
+    }
+    generation.dynamo_frontend_urls = ("http://frontend/v1",)
+    data = {"input_ids": torch.tensor([[5, 6, 0]]), "input_lengths": torch.tensor([2])}
+
+    # A capped row would lose its cap at the frontend, so it is rejected before sending.
+    capped = BatchedDataDict({**data, "max_new_tokens_for_sample": [4]})
+    with pytest.raises(
+        UnsupportedOutputCap, match="not supported through the Dynamo frontend"
+    ):
+        asyncio.run(anext(generation.generate_async(capped)))
+    frontend.assert_not_called()
+
+    # An uncapped row from a partly capped batch still goes through the frontend.
+    uncapped = BatchedDataDict({**data, "max_new_tokens_for_sample": [None]})
+    asyncio.run(anext(generation.generate_async(uncapped)))
+    frontend.assert_awaited_once()
+
+
+def test_vllm_dynamo_output_cap_rejection_stops_async_rollout():
+    from nemo_rl.experience.failures import UnsupportedOutputCap
+    from nemo_rl.experience.rollouts import _run_multi_turn_rollout_async
+
+    generation = object.__new__(VllmGeneration)
+    generation.cfg = {
+        "backend": "vllm",
+        "model_name": "model",
+        "_pad_token_id": 0,
+        "vllm_cfg": {"async_engine": True, "max_model_len": 16},
+    }
+    generation.dynamo_frontend_urls = ("http://frontend/v1",)
+    batch = BatchedDataDict(
+        message_log=[
+            [{"role": "user", "content": "hi", "token_ids": torch.tensor([5, 6])}]
+        ],
+        extra_env_info=[{"max_new_tokens_for_sample": 4}],
+        task_name=["math"],
+    )
+
+    # The per-turn handler ends a sample on generation errors; this one must
+    # stop the run instead of returning an empty, zero-reward rollout.
+    with pytest.raises(RuntimeError, match="not supported through the Dynamo") as err:
+        asyncio.run(
+            _run_multi_turn_rollout_async(
+                generation,
+                batch,
+                types.SimpleNamespace(pad_token_id=0),
+                task_to_env={},
+                max_seq_len=16,
+            )
+        )
+    assert isinstance(err.value.__cause__, UnsupportedOutputCap)
+
+
+def test_vllm_frontend_load_is_drained_from_a_pickled_copy(monkeypatch):
+    from nemo_rl.models.generation.dynamo import managed_runtime
+
+    load = {"dynamo_frontend_queued_requests": {0: [7.0]}}
+    asked = []
+    monkeypatch.setattr(
+        managed_runtime, "frontend_load", lambda urls: asked.append(urls) or load
+    )
+    monkeypatch.setattr(
+        VllmGeneration,
+        "drain_latest_vllm_logger_metrics",
+        lambda self: {"inflight_batch_sizes": {0: [1]}},
+    )
+    generation = object.__new__(VllmGeneration)
+    generation._dynamo_runtime = object()
+    generation.dynamo_frontend_urls = ("http://frontend-0/v1",)
+
+    # The SingleController's actor drains a pickled copy, which has no runtime.
+    copy = pickle.loads(pickle.dumps(generation))
+
+    assert copy._dynamo_runtime is None
+    assert copy.drain_latest_logger_metrics() == {
+        "inflight_batch_sizes": {0: [1]},
+        **load,
+    }
+    assert asked == [generation.dynamo_frontend_urls]
 
 
 def test_vllm_policy_generation(policy, test_input_data, tokenizer):
