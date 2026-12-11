@@ -35,7 +35,6 @@ from nemo_rl.models.automodel.config import DistributedContext
 from nemo_rl.models.automodel.setup import (
     ModelAndOptimizerState,
     RuntimeConfig,
-    _filter_optimizer_parameters,
     _maybe_set_force_hf,
     get_tokenizer,
     setup_distributed,
@@ -86,55 +85,6 @@ def mock_autoconfig():
     config.num_labels = 2
     config.torch_dtype = "float32"
     return config
-
-
-@pytest.mark.automodel
-class TestFilterOptimizerParameters:
-    """Tests for dropping rank-local zero-numel shards with TE FusedAdam."""
-
-    def test_te_fused_adam_drops_empty_local_parameters(self, capsys):
-        class FakeFusedAdam(torch.optim.Optimizer):
-            pass
-
-        empty_plain = torch.nn.Parameter(torch.empty(0))
-        empty_dtensor_like = MagicMock(spec=torch.distributed.tensor.DTensor)
-        empty_dtensor_like.to_local.return_value = torch.empty(0)
-        kept = torch.nn.Parameter(torch.ones(2))
-
-        with patch(
-            "nemo_rl.models.automodel.setup._is_te_fused_adam",
-            side_effect=lambda cls: cls is FakeFusedAdam,
-        ):
-            result = _filter_optimizer_parameters(
-                [empty_plain, empty_dtensor_like, kept], FakeFusedAdam
-            )
-
-        assert result == [kept]
-        assert (
-            "Dropped 2 zero-numel local parameter shard(s)" in capsys.readouterr().out
-        )
-
-    def test_non_te_optimizer_keeps_empty_local_parameters(self):
-        empty = torch.nn.Parameter(torch.empty(0))
-
-        result = _filter_optimizer_parameters([empty], torch.optim.AdamW)
-
-        assert result == [empty]
-
-    def test_te_fused_adam_rejects_all_empty_local_parameters(self):
-        class FakeFusedAdam(torch.optim.Optimizer):
-            pass
-
-        empty = torch.nn.Parameter(torch.empty(0))
-
-        with (
-            patch(
-                "nemo_rl.models.automodel.setup._is_te_fused_adam",
-                return_value=True,
-            ),
-            pytest.raises(ValueError, match="Every trainable parameter"),
-        ):
-            _filter_optimizer_parameters([empty], FakeFusedAdam)
 
 
 @pytest.mark.automodel
@@ -1217,6 +1167,7 @@ class TestSetupModelAndOptimizer:
             "te-fp16-master",
         ],
     )
+    @patch("nemo_rl.models.automodel.setup.apply_te_patches")
     @patch("nemo_rl.models.automodel.setup.torch.optim.lr_scheduler.LambdaLR")
     @patch("nemo_rl.models.automodel.setup.torch.distributed.get_rank")
     @patch("nemo_rl.models.automodel.setup.get_class")
@@ -1225,6 +1176,7 @@ class TestSetupModelAndOptimizer:
         mock_get_class,
         mock_get_rank,
         mock_lambda_lr,
+        mock_apply_te_patches,
         mock_config,
         mock_runtime_config,
         mock_distributed_context,
@@ -1272,6 +1224,7 @@ class TestSetupModelAndOptimizer:
             init_optimizer=True,
         )
 
+        mock_apply_te_patches.assert_called_once_with()
         assert isinstance(result, ModelAndOptimizerState)
         # Automodel r0.6.0 requires the distributed topology + policies to arrive as a
         # single DistributedSetup; the separate kwargs are rejected with a TypeError.
