@@ -393,13 +393,7 @@ def test_an_explicit_cache_transceiver_config_is_not_overridden(recorded_async_l
     assert kwargs["cache_transceiver_config"] == {"backend": "NIXL"}
 
 
-@pytest.mark.parametrize(
-    "flag",
-    ["in_flight_weight_updates", "recompute_kv_cache_after_weight_updates"],
-)
-def test_disagg_in_flight_refit_defaults_to_kvcm1_and_cpp_transceiver(
-    recorded_async_llm, flag
-):
+def test_disagg_in_flight_defaults_to_kvcm1_and_cpp_transceiver(recorded_async_llm):
     import sys
 
     llm_args = sys.modules["tensorrt_llm.llmapi.llm_args"]
@@ -407,8 +401,8 @@ def test_disagg_in_flight_refit_defaults_to_kvcm1_and_cpp_transceiver(
     llm_args.CacheTransceiverConfig.model_fields = {"transceiver_runtime": object()}
 
     cfg = _disagg_worker_config({"cache_transceiver_config": {"backend": "NIXL"}})
-    cfg["trtllm_cfg"][flag] = True
-    cfg["trtllm_cfg"]["prefill_engine"][flag] = True
+    cfg["trtllm_cfg"]["in_flight_weight_updates"] = True
+    cfg["trtllm_cfg"]["prefill_engine"]["in_flight_weight_updates"] = True
 
     kwargs = _engine_kwargs(recorded_async_llm, cfg)
 
@@ -417,6 +411,61 @@ def test_disagg_in_flight_refit_defaults_to_kvcm1_and_cpp_transceiver(
         "backend": "NIXL",
         "transceiver_runtime": "CPP",
     }
+
+
+def test_aggregated_in_flight_defaults_to_kvcm1(recorded_async_llm):
+    import sys
+
+    llm_args = sys.modules["tensorrt_llm.llmapi.llm_args"]
+    llm_args.KvCacheConfig.model_fields = {"use_kv_cache_manager_v2": object()}
+
+    cfg = _config()
+    cfg["trtllm_cfg"]["in_flight_weight_updates"] = True
+
+    kwargs = _engine_kwargs(recorded_async_llm, cfg)
+
+    assert kwargs["kv_cache_config"].kwargs["use_kv_cache_manager_v2"] is False
+
+
+@pytest.mark.parametrize("use_v2", [True, "auto"])
+@pytest.mark.parametrize("disagg", [False, True])
+def test_in_flight_rejects_explicit_kvcm2(recorded_async_llm, use_v2, disagg):
+    if disagg:
+        cfg = _disagg_worker_config()
+        cfg["trtllm_cfg"]["prefill_engine"]["in_flight_weight_updates"] = True
+        cfg["trtllm_cfg"]["prefill_engine"]["trtllm_kwargs"] = {
+            "kv_cache_config": {"use_kv_cache_manager_v2": use_v2}
+        }
+    else:
+        cfg = _config()
+        cfg["trtllm_cfg"]["in_flight_weight_updates"] = True
+        cfg["trtllm_kwargs"] = {"kv_cache_config": {"use_kv_cache_manager_v2": use_v2}}
+
+    with pytest.raises(ValueError, match="use_kv_cache_manager_v2"):
+        _engine_kwargs(recorded_async_llm, cfg)
+
+
+def test_non_in_flight_allows_explicit_kvcm2(recorded_async_llm):
+    cfg = _config()
+    cfg["trtllm_kwargs"] = {"kv_cache_config": {"use_kv_cache_manager_v2": True}}
+
+    kwargs = _engine_kwargs(recorded_async_llm, cfg)
+
+    assert kwargs["kv_cache_config"].kwargs["use_kv_cache_manager_v2"] is True
+
+
+@pytest.mark.parametrize("runtime", ["PYTHON", "DEFAULT"])
+def test_disagg_in_flight_rejects_non_cpp_transceiver_runtime(
+    recorded_async_llm, runtime
+):
+    cfg = _disagg_worker_config()
+    cfg["trtllm_cfg"]["prefill_engine"]["in_flight_weight_updates"] = True
+    cfg["trtllm_cfg"]["prefill_engine"]["trtllm_kwargs"] = {
+        "cache_transceiver_config": {"backend": "NIXL", "transceiver_runtime": runtime}
+    }
+
+    with pytest.raises(ValueError, match="transceiver_runtime"):
+        _engine_kwargs(recorded_async_llm, cfg)
 
 
 def test_a_role_kv_cache_config_adds_to_the_shared_one(recorded_async_llm):

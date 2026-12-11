@@ -693,6 +693,67 @@ def test_role_blocks_are_left_as_written_without_disaggregation(disaggregation):
     assert resolve_role_overrides(cfg) is cfg
 
 
+@pytest.mark.parametrize("use_v2", [True, "auto"])
+@pytest.mark.parametrize("location", ["shared", "prefill_engine", "decode_engine"])
+def test_disagg_in_flight_rejects_explicit_kv_cache_manager_v2(use_v2, location):
+    kv_cfg = {"kv_cache_config": {"use_kv_cache_manager_v2": use_v2}}
+    if location == "shared":
+        cfg = _disagg_config(in_flight_weight_updates=True)
+        cfg["trtllm_kwargs"] = kv_cfg
+    else:
+        cfg = _disagg_config(
+            in_flight_weight_updates=True, **{location: {"trtllm_kwargs": kv_cfg}}
+        )
+
+    with pytest.raises(ValueError, match="use_kv_cache_manager_v2"):
+        resolve_role_overrides(cfg)
+
+
+@pytest.mark.parametrize("runtime", ["PYTHON", "DEFAULT"])
+@pytest.mark.parametrize("location", ["shared", "prefill_engine", "decode_engine"])
+def test_disagg_in_flight_rejects_non_cpp_transceiver_runtime(runtime, location):
+    tx_cfg = {"cache_transceiver_config": {"transceiver_runtime": runtime}}
+    if location == "shared":
+        cfg = _disagg_config(in_flight_weight_updates=True)
+        cfg["trtllm_kwargs"] = tx_cfg
+    else:
+        cfg = _disagg_config(
+            in_flight_weight_updates=True, **{location: {"trtllm_kwargs": tx_cfg}}
+        )
+
+    with pytest.raises(ValueError, match="transceiver_runtime"):
+        resolve_role_overrides(cfg)
+
+
+def test_aggregated_in_flight_rejects_explicit_kv_cache_manager_v2():
+    from nemo_rl.models.generation.trtllm.config import (
+        validate_kv_cache_v2_compatibility,
+    )
+
+    cfg = _config(in_flight_weight_updates=True)
+    with pytest.raises(ValueError, match="use_kv_cache_manager_v2"):
+        validate_kv_cache_v2_compatibility(
+            cfg["trtllm_cfg"],
+            {"kv_cache_config": {"use_kv_cache_manager_v2": True}},
+            disagg_enabled=False,
+        )
+
+
+def test_disagg_in_flight_allows_explicit_kv_cache_manager_v2_false():
+    cfg = _disagg_config(in_flight_weight_updates=True)
+    cfg["trtllm_kwargs"] = {
+        "kv_cache_config": {"use_kv_cache_manager_v2": False},
+        "cache_transceiver_config": {"transceiver_runtime": "CPP"},
+    }
+
+    resolved = resolve_role_overrides(cfg)
+
+    for role in ("prefill", "decode"):
+        role_kwargs = role_engine_config(resolved, role)["trtllm_kwargs"]
+        assert role_kwargs["kv_cache_config"]["use_kv_cache_manager_v2"] is False
+        assert role_kwargs["cache_transceiver_config"]["transceiver_runtime"] == "CPP"
+
+
 class _LoadFormatTokenizer:
     pad_token_id = 0
     eos_token_id = 1
