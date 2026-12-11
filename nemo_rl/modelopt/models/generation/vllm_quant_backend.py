@@ -22,6 +22,7 @@ import vllm  # noqa: F401
 import zmq
 from modelopt.torch.quantization.nn.modules.tensor_quantizer import TensorQuantizer
 
+from nemo_rl.modelopt.models.fused_moe_refit import is_fused_nvfp4_moe_batch
 from nemo_rl.modelopt.models.generation.vllm_quant_moe_amax import (
     route_moe_input_quantizer_amax,
 )
@@ -116,6 +117,7 @@ class VllmQuantInternalWorkerExtension(VllmInternalWorkerExtension):
                 if not isinstance(weights, list):
                     weights = list(weights)
                 input_names = tuple(name for name, _ in weights)
+                is_fused_nvfp4_moe_batch(input_names, self.state_dict_info)
                 result = self.model_runner.model.load_weights(weights)
                 if coverage is not None:
                     coverage.record_loaded(input_names)

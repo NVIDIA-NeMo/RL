@@ -1702,6 +1702,10 @@ def test_ipc_packet_ownership_preserves_deferred_views(monkeypatch, real_quant):
     )
     extension._load_weights = loader
     extension._is_real_quant_model = lambda: real_quant
+    extension.state_dict_info = {
+        "first": (torch.Size([2]), torch.int32),
+        "second": (torch.Size([2]), torch.int32),
+    }
     source = torch.arange(4096, dtype=torch.int32).view(torch.uint8)[512:]
     used_bytes = 1024
     clones = []
@@ -1740,6 +1744,55 @@ def test_ipc_packet_ownership_preserves_deferred_views(monkeypatch, real_quant):
         pending[1][1],
         torch.tensor([256, 257] if real_quant else [0, 0], dtype=torch.int32),
     )
+
+
+@pytest.mark.parametrize("case", ["incomplete", "fused", "legacy_fp8"])
+def test_ipc_fused_moe_packet_validates_before_native_load(
+    monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    backend = _import_vllm_quant_backend(monkeypatch)
+    extension = object.__new__(backend.VllmQuantInternalWorkerExtension)
+    extension._is_real_quant_model = lambda: True
+    loaded = []
+    extension.model_runner = types.SimpleNamespace(
+        model=types.SimpleNamespace(load_weights=loaded.append)
+    )
+    extension.state_dict_info = {
+        f"model.layers.0.mlp.experts.{projection}_{field}": (torch.Size([1]), dtype)
+        for projection in ("w13", "w2")
+        for field, dtype in (
+            ("weight", torch.uint8),
+            ("weight_scale", torch.float8_e4m3fn),
+            ("weight_scale_2", torch.float32),
+            ("input_scale", torch.float32),
+        )
+    }
+    if case == "legacy_fp8":
+        extension.state_dict_info = {
+            "model.layers.0.mlp.experts.w13_weight": (
+                torch.Size([1]),
+                torch.float8_e4m3fn,
+            )
+        }
+    names = list(extension.state_dict_info)
+    if case == "incomplete":
+        names.pop()
+    offsets = range(0, 512 * len(names), 512)
+    source = torch.zeros(512 * len(names), dtype=torch.uint8)
+    owned, load_weights = extension._prepare_ipc_weight_buffer(source, source.nbytes)
+    weights = []
+    for name, offset in zip(names, offsets, strict=True):
+        _, dtype = extension.state_dict_info[name]
+        weights.append((name, owned[offset : offset + dtype.itemsize].view(dtype)))
+    if case == "incomplete":
+        with pytest.raises(ValueError, match="must contain exactly"):
+            load_weights(weights)
+        assert loaded == []
+        return
+
+    load_weights(weights)
+    assert len(loaded) == 1
+    assert loaded[0] is weights
 
 
 def test_weight_snapshot_returns_cpu_clone_and_missing_name_raises(monkeypatch):

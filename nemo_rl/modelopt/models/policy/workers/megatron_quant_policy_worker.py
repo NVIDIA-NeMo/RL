@@ -38,6 +38,7 @@ from modelopt.torch.quantization.nn.modules.tensor_quantizer import TensorQuanti
 from modelopt.torch.quantization.utils import apply_without_qdq
 
 import nemo_rl.models.policy.workers.megatron_policy_worker as megatron_policy_worker
+from nemo_rl.modelopt.models.fused_moe_refit import is_fused_nvfp4_moe_batch
 from nemo_rl.modelopt.models.policy.workers.utils import (
     get_quantization_layer_spec,
     get_quantization_mamba_stack_spec,
@@ -576,6 +577,8 @@ class MegatronQuantPolicyWorker(MegatronPolicyWorkerImpl):
 
         from nemo_rl.models.policy.utils import stream_weights_via_ipc_zmq_impl
 
+        state_dict_info = self._refit_param_info_hf or {}
+
         stream_weights_via_ipc_zmq_impl(
             params_generator=self._iter_real_quant_refit_groups(kv_scales),
             buffer_size_bytes=buffer_size_bytes,
@@ -583,6 +586,9 @@ class MegatronQuantPolicyWorker(MegatronPolicyWorkerImpl):
             rank=self.rank,
             worker_name=str(self),
             drain_between_groups=True,
+            requires_single_packet=lambda names: is_fused_nvfp4_moe_batch(
+                names, state_dict_info
+            ),
         )
 
     @staticmethod
