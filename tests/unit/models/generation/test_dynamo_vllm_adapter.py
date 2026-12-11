@@ -34,7 +34,9 @@ pytest.importorskip("dynamo._core")
 vllm = pytest.importorskip("vllm")
 
 from dynamo.llm.exceptions import InvalidArgument  # noqa: E402
+from vllm.logprobs import Logprob  # noqa: E402
 from vllm.multimodal.inputs import PlaceholderRange  # noqa: E402
+from vllm.outputs import CompletionOutput, RequestOutput  # noqa: E402
 
 from nemo_rl.models.generation.dynamo import engine_adapter  # noqa: E402
 from nemo_rl.models.generation.dynamo.config import (  # noqa: E402
@@ -149,6 +151,8 @@ class _FakeLLM:
     async def generate(self, prompt, sampling_params, request_id, **kwargs):
         self.calls.append((prompt, sampling_params, request_id, kwargs))
         for output in self.outputs:
+            if isinstance(output, Exception):
+                raise output
             yield output
 
 
@@ -523,6 +527,7 @@ def _gym_call(token_ids: list[int], **fields) -> dict:
     ``fields`` set the prepared prompt's fields and the call's others by name.
     """
     plan = {
+        "prompt_len": len(token_ids),
         "splice": None,
         "prefix_len": None,
         "request_max_tokens": None,
@@ -635,7 +640,9 @@ def test_gym_calls_generate_with_the_native_servers_sampling_params(
         ["</s>"],
         0,
     )
-    assert params.output_kind == vllm.sampling_params.RequestOutputKind.FINAL_ONLY
+    # ...but for the output mode: vLLM emits the call's tokens in pieces.
+    assert params.output_kind == vllm.sampling_params.RequestOutputKind.DELTA
+    assert params.stream_interval == vllm_adapter.PROGRESS_INTERVAL_TOKENS
     # What vLLM's chat serving hands the engine besides the prompt.
     assert kwargs == {
         "reasoning_ended": False,
@@ -659,6 +666,100 @@ def test_gym_calls_generate_with_the_native_servers_sampling_params(
         },
     }
     assert chunk["completion_usage"]["prompt_tokens"] == 3
+
+
+def _piece(token_ids: list[int], finish_reason=None) -> RequestOutput:
+    """One of the outputs vLLM emits for a call asked for in pieces."""
+    return RequestOutput(
+        request_id="request-0",
+        prompt=None,
+        prompt_token_ids=[1, 3, 4],
+        prompt_logprobs=None,
+        outputs=[
+            CompletionOutput(
+                index=0,
+                text="".join(f"<{token_id}>" for token_id in token_ids),
+                token_ids=list(token_ids),
+                cumulative_logprob=None,
+                logprobs=[{t: Logprob(-0.5, 1, None)} for t in token_ids],
+                finish_reason=finish_reason,
+            )
+        ],
+        finished=finish_reason is not None,
+        num_cached_tokens=0,
+    )
+
+
+def test_a_gym_call_sends_its_tokens_ahead_in_pieces(monkeypatch) -> None:
+    monkeypatch.setattr(vllm_adapter, "PROGRESS_INTERVAL_TOKENS", 2)
+    llm = _FakeLLM([_piece([10]), _piece([11, 12]), _piece([13], "stop")])
+    engine = vllm_adapter.DynamoVllmAdapter(_host(llm), leader_worker_idx=0)
+
+    first, second, last = _collect(
+        engine, _gym_call([1, 3, 4], request=_chat(logprobs=True, top_logprobs=0))
+    )
+
+    # What the frontend's router reads: the first token, then every interval.
+    assert first == {"token_ids": [10], "index": 0}
+    assert second == {"token_ids": [11, 12], "index": 0}
+    # Each token crosses once, and the last chunk still carries the whole call.
+    assert last["token_ids"] == [13]
+    assert last["completion_usage"]["completion_tokens"] == 4
+    assert last["engine_data"]["output"]["token_ids"] == [10, 11, 12, 13]
+    assert last["engine_data"]["output"]["text"] == "<10><11><12><13>"
+    assert last["engine_data"]["result"]["generation_log_probs"] == [-0.5] * 4
+
+
+def test_a_gym_call_that_fails_after_a_piece_is_answered_last() -> None:
+    llm = _FakeLLM([_piece([10]), vllm.exceptions.QueueOverflowError()])
+    engine = vllm_adapter.DynamoVllmAdapter(_host(llm), leader_worker_idx=0)
+
+    first, last = _collect(engine, _gym_call([1, 3, 4]))
+
+    assert first == {"token_ids": [10], "index": 0}
+    assert last["token_ids"] == []
+    assert last["engine_data"]["refusal"]["status"] == 503
+
+
+def test_a_vllm_that_ignores_the_interval_fails_the_call(monkeypatch) -> None:
+    monkeypatch.setattr(vllm_adapter, "PROGRESS_INTERVAL_TOKENS", 2)
+    llm = _FakeLLM([_piece([10]), _piece([11]), _piece([12], "stop")])
+    engine = vllm_adapter.DynamoVllmAdapter(_host(llm), leader_worker_idx=0)
+
+    # A piece per token is the cost the interval is there to avoid.
+    with pytest.raises(InvalidArgument, match="ignores SamplingParams.stream_interval"):
+        _collect(engine, _gym_call([1, 3, 4]))
+
+
+def test_a_gym_call_whose_reader_left_is_cancelled() -> None:
+    class _Stalled(_FakeLLM):
+        cancelled = False
+
+        async def generate(self, prompt, sampling_params, request_id, **kwargs):
+            yield _piece([10])
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                self.cancelled = True
+                raise
+
+    llm = _Stalled()
+    engine = vllm_adapter.DynamoVllmAdapter(_host(llm), leader_worker_idx=0)
+
+    async def run() -> None:
+        chunks = engine.generate(_gym_call([1, 3, 4]), _Context())
+        assert await anext(chunks) == {"token_ids": [10], "index": 0}
+        await chunks.aclose()
+        # Inside the loop: asyncio.run() cancels whatever still runs when it
+        # returns. The loop closes the adapter's inner generator a few ticks on.
+        for _ in range(100):
+            if llm.cancelled:
+                break
+            await asyncio.sleep(0.01)
+        # The generation does not run on with nobody to answer.
+        assert llm.cancelled
+
+    asyncio.run(run())
 
 
 def test_a_gym_call_that_carries_a_trace_hands_it_to_vllm() -> None:
