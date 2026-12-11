@@ -68,7 +68,7 @@ class AdvEstimatorConfig(BaseModel, extra="allow"):
     full_group_std: Optional[bool] = None
     use_leave_one_out_baseline: bool = True
     # GDPO specific: optional per-component weights w_n for the aggregation.
-    reward_weights: list[float] | None = None
+    reward_weights: dict[str, float] | None = None
     # Reinforce++ specific
     minus_baseline: bool = True
     # OPD specific: TROPD proximal-teacher weight alpha in (0, 1]. The advantage
@@ -244,6 +244,16 @@ class GDPOAdvantageEstimator(AdvantageEstimator):
     def requires_global_batch(self) -> bool:
         return True
 
+    def _component_weights(self, keys: list[str]) -> list[float]:
+        weights = self.reward_weights
+        if weights is None:
+            return [1.0] * len(keys)
+        names = [key.removeprefix("reward/") for key in keys]
+        missing = [name for name in names if name not in weights]
+        if missing:
+            raise ValueError(f"reward_weights is missing weights for {missing}")
+        return [weights[name] for name in names]
+
     def compute_advantage(
         self,
         prompt_ids,
@@ -275,18 +285,7 @@ class GDPOAdvantageEstimator(AdvantageEstimator):
                 f"This batch has {len(reward_component_keys)} component(s): {reward_component_keys}. "
                 "Switch to GRPO by setting grpo.adv_estimator.name to 'grpo' in your config."
             )
-        # Resolve per-reward weights (ordered to match the reward/<name> components,
-        # sorted alphabetically by name — same order as reward_component_keys).
-        weights = self.reward_weights
-        if weights is None:
-            weights = [1.0] * len(reward_component_keys)
-        elif len(weights) != len(reward_component_keys):
-            raise ValueError(
-                f"reward_weights has {len(weights)} entries but this batch has "
-                f"{len(reward_component_keys)} reward components ({reward_component_keys}). "
-                "Provide exactly one weight per component, ordered alphabetically by "
-                "component name (matching the sorted reward/<name> keys)."
-            )
+        weights = self._component_weights(reward_component_keys)
         reference = repeated_batch[reward_component_keys[0]]
         valid = torch.ones_like(reference) if valid_mask is None else valid_mask.float()
         leave_one_out = self.use_leave_one_out_baseline
