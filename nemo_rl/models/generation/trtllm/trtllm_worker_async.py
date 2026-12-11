@@ -41,7 +41,12 @@ from nemo_rl.models.generation.interfaces import (
     GenerationOutputSpec,
     verify_right_padding,
 )
-from nemo_rl.models.generation.trtllm.config import TrtllmConfig, role_engine_config
+from nemo_rl.models.generation.trtllm.config import (
+    TrtllmConfig,
+    requires_kv_cache_manager_v1,
+    role_engine_config,
+    validate_kv_cache_v2_compatibility,
+)
 from nemo_rl.utils.venvs import DEFAULT_VENV_DIR
 
 
@@ -277,6 +282,14 @@ class TrtllmAsyncGenerationWorkerImpl:
             )
             or {}
         )
+        validate_kv_cache_v2_compatibility(
+            engine_cfg,
+            extra_trtllm_kwargs,
+            disagg_enabled=self._disagg_role is not None,
+        )
+        needs_kvcm1 = requires_kv_cache_manager_v1(
+            engine_cfg, disagg_enabled=self._disagg_role is not None
+        )
         kv_cache_kwargs = dict(extra_trtllm_kwargs.pop("kv_cache_config", None) or {})
 
         # gpu_memory_utilization is a dedicated engine_cfg knob for
@@ -284,20 +297,8 @@ class TrtllmAsyncGenerationWorkerImpl:
         gpu_mem_util = engine_cfg.get("gpu_memory_utilization")
         if gpu_mem_util is not None:
             kv_cache_kwargs.setdefault("free_gpu_memory_fraction", gpu_mem_util)
-        # TRT-LLM v1.4.0rc6 defaults use_kv_cache_manager_v2=True, whose
-        # clear_reusable_blocks() asserts zero open KV caches. During in-flight
-        # weight updates under PD disaggregation, both finish_weight_update()
-        # and recompute_active_requests() call reset_prefix_cache() while
-        # in-flight / transfer-bound KV caches remain open, tripping that
-        # assertion. Select V1 (+ CPP transceiver below) unless the caller
-        # explicitly opted into V2.
-        if (
-            self._disagg_role is not None
-            and (
-                engine_cfg.get("in_flight_weight_updates", False)
-                or engine_cfg.get("recompute_kv_cache_after_weight_updates", False)
-            )
-            and "use_kv_cache_manager_v2" in getattr(KvCacheConfig, "model_fields", {})
+        if needs_kvcm1 and "use_kv_cache_manager_v2" in getattr(
+            KvCacheConfig, "model_fields", {}
         ):
             kv_cache_kwargs.setdefault("use_kv_cache_manager_v2", False)
         if kv_cache_kwargs:
