@@ -22,6 +22,7 @@ from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.models.generation.interfaces import GenerationConfig
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
+    merge_vllm_hf_overrides,
     resolve_vllm_kv_cache_dtype,
     validate_vllm_async_actor_settings,
     validate_vllm_quantization_config,
@@ -312,3 +313,125 @@ def test_async_actor_settings_accept_supported_options(vllm_cfg: dict) -> None:
 
 def test_async_actor_settings_allow_omitted_vllm_cfg() -> None:
     validate_vllm_async_actor_settings(cast(VllmConfig, {}))
+
+
+def test_packed_capture_requires_flat_logprobs() -> None:
+    settings = {
+        "packed_capture_logprobs": True,
+        "flat_logprobs": False,
+        "async_engine": True,
+        "expose_http_server": True,
+    }
+    with pytest.raises(ValueError, match="packed_capture_logprobs requires"):
+        validate_vllm_async_actor_settings(cast(VllmConfig, {"vllm_cfg": settings}))
+
+
+@pytest.mark.parametrize("api_server_count", [1, 2])
+def test_packed_capture_accepts_async_http_frontends(api_server_count: int) -> None:
+    validate_vllm_async_actor_settings(
+        cast(
+            VllmConfig,
+            {
+                "vllm_cfg": {
+                    "packed_capture_logprobs": True,
+                    "flat_logprobs": True,
+                    "async_engine": True,
+                    "expose_http_server": True,
+                    "http_api_server_count": api_server_count,
+                }
+            },
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "policy_overrides", [{}, {"rope_theta": 10000, "shared": "generation"}]
+)
+def test_hf_overrides_keep_generation_only_keys(
+    policy_overrides: dict,
+) -> None:
+    generation_only = {"output_dir": "/job/refit"}
+    vllm_kwargs = {
+        "skip_mm_profiling": True,
+        "hf_overrides": {"generation_only": generation_only, "shared": "generation"},
+    }
+    policy = {"hf_config_overrides": deepcopy(policy_overrides)}
+
+    merge_vllm_hf_overrides(vllm_kwargs, policy)
+
+    overrides = vllm_kwargs["hf_overrides"]
+    assert overrides["generation_only"] == generation_only
+    assert overrides["shared"] == "generation"
+    if policy_overrides:
+        assert overrides["rope_theta"] == 10000
+    assert vllm_kwargs["skip_mm_profiling"] is True
+    assert policy["hf_config_overrides"] == policy_overrides
+
+
+@pytest.mark.parametrize(
+    "policy_overrides,generation_overrides,expected",
+    [
+        (None, {"a": 1}, {"a": 1}),
+        ({"rope_theta": 10000}, None, {"rope_theta": 10000}),
+        (None, None, {}),
+    ],
+)
+def test_missing_hf_overrides_are_empty(
+    policy_overrides: dict | None, generation_overrides: dict | None, expected: dict
+) -> None:
+    vllm_kwargs = {"hf_overrides": generation_overrides}
+    merge_vllm_hf_overrides(vllm_kwargs, {"hf_config_overrides": policy_overrides})
+    assert vllm_kwargs["hf_overrides"] == expected
+
+
+def test_hf_overrides_without_policy_key() -> None:
+    vllm_kwargs = {}
+    merge_vllm_hf_overrides(vllm_kwargs, {})
+    assert vllm_kwargs == {"hf_overrides": {}}
+
+
+def test_hf_overrides_conflicting_values_raise() -> None:
+    vllm_kwargs = {"hf_overrides": {"rope_theta": 1.0, "other": "keep"}}
+
+    with pytest.raises(ValueError, match=r"\['rope_theta'\]"):
+        merge_vllm_hf_overrides(
+            vllm_kwargs, {"hf_config_overrides": {"rope_theta": 2.0}}
+        )
+
+
+def test_hf_overrides_disjoint_nested_sub_keys_merge() -> None:
+    vllm_kwargs = {"hf_overrides": {"text_config": {"max_position_embeddings": 8192}}}
+
+    merge_vllm_hf_overrides(
+        vllm_kwargs,
+        {"hf_config_overrides": {"text_config": {"router_aux_loss_coef": 0.0}}},
+    )
+
+    assert vllm_kwargs["hf_overrides"] == {
+        "text_config": {"max_position_embeddings": 8192, "router_aux_loss_coef": 0.0}
+    }
+
+
+def test_hf_overrides_conflicting_nested_leaf_raises_with_full_path() -> None:
+    vllm_kwargs = {"hf_overrides": {"text_config": {"rope_theta": 1.0, "other": 1}}}
+
+    with pytest.raises(ValueError, match=r"\['text_config\.rope_theta'\]"):
+        merge_vllm_hf_overrides(
+            vllm_kwargs,
+            {"hf_config_overrides": {"text_config": {"rope_theta": 2.0}}},
+        )
+
+
+def test_hf_overrides_policy_nested_mapping_is_not_aliased() -> None:
+    policy_overrides = {"text_config": {"router_aux_loss_coef": 0.0}}
+    vllm_kwargs = {}
+
+    merge_vllm_hf_overrides(vllm_kwargs, {"hf_config_overrides": policy_overrides})
+    vllm_kwargs["hf_overrides"]["text_config"]["extra"] = 1
+
+    assert policy_overrides == {"text_config": {"router_aux_loss_coef": 0.0}}
+
+
+def test_hf_overrides_non_mapping_generation_overrides_are_rejected() -> None:
+    with pytest.raises(ValueError, match="must be a mapping"):
+        merge_vllm_hf_overrides({"hf_overrides": "oops"}, {})

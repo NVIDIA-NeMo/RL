@@ -33,8 +33,7 @@ from nemo_rl.models.generation.interfaces import (
 from nemo_rl.models.generation.openai_server_utils import PrefixSplice
 from nemo_rl.models.generation.score_centering import (
     VLLM_LOGPROB_FLOOR,
-    extract_flat_score_centering_samples,
-    extract_score_centering_samples,
+    extract_output_score_centering_samples,
 )
 from nemo_rl.models.generation.vllm.config import VllmConfig
 from nemo_rl.models.generation.vllm.metric_names import (
@@ -59,6 +58,8 @@ from nemo_rl.models.generation.vllm.metric_names import (
     PROMPT_TOKENS_KEY,
     REQUEST_SUCCESS_COUNTERS,
 )
+from nemo_rl.models.generation.vllm.packed_logprobs import PackedSelectedLogprobs
+from nemo_rl.utils.config import resolve_worker_cls
 from nemo_rl.utils.routed_experts_codec import encode_routed_experts
 
 
@@ -104,6 +105,10 @@ def extract_generation_logprobs(
             "vLLM generation output with token IDs did not include logprobs"
         )
     end = start + len(token_ids)
+    if isinstance(logprobs, PackedSelectedLogprobs):
+        return logprobs.selected_values(
+            token_ids, start=start, stop=end, floor=VLLM_LOGPROB_FLOOR, where=where
+        )
     flat = _flat_logprob_arrays(logprobs)
     published = len(logprobs) if flat is None else min(len(flat[0]), len(flat[1]))
     if published < end:
@@ -625,15 +630,45 @@ def on_policy_sampling(
     }
 
 
-def validate_rollout_prompt(expected: list[int], actual: list[int] | None) -> None:
-    """Reject rollouts generated from a different prompt than the learner's."""
-    if actual != expected:
-        actual_length = None if actual is None else len(actual)
-        raise ValueError(
-            "vLLM processed prompt differs from the learner prompt: "
-            f"expected_length={len(expected)}, actual_length={actual_length}. "
-            "Refusing to train on a different prompt."
-        )
+def validate_rollout_prompt(
+    expected: list[int],
+    actual: list[int] | None,
+    *,
+    expanded_placeholder_token_id: int | None = None,
+) -> None:
+    """Reject changed text, allowing an explicitly declared single media expansion.
+
+    Some models keep one media placeholder token in the learner prompt and
+    expand it inside their forward, while vLLM returns the expanded run of
+    placeholder tokens. With ``expanded_placeholder_token_id`` set, only that
+    one contiguous run may differ; the prefix and suffix must match exactly.
+    Without it, the prompts must be token-identical.
+    """
+    if actual == expected:
+        return
+    if (
+        actual is not None
+        and expanded_placeholder_token_id is not None
+        and expected.count(expanded_placeholder_token_id) == 1
+    ):
+        start = expected.index(expanded_placeholder_token_id)
+        width = len(actual) - len(expected) + 1
+        if (
+            width > 1
+            and actual[:start] == expected[:start]
+            and all(
+                token == expanded_placeholder_token_id
+                for token in actual[start : start + width]
+            )
+            and actual[start + width :] == expected[start + 1 :]
+        ):
+            return
+    actual_length = None if actual is None else len(actual)
+    raise ValueError(
+        "vLLM processed prompt differs from the learner prompt: "
+        f"expected_length={len(expected)}, actual_length={actual_length}. "
+        "Refusing to train on a different prompt."
+    )
 
 
 def format_prompt_for_vllm_generation(
@@ -1024,17 +1059,10 @@ def attach_sampler_topk_logprobs_to_chat_response_choices(
     }
     for choice in getattr(response, "choices", []):
         output = outputs_by_index[choice.index]
-        # vLLM stores sample logprobs as a list of per-position dicts, or as
-        # FlatLogprobs when the request set flat_logprobs.
-        extract = (
-            extract_score_centering_samples
-            if output.logprobs is None or isinstance(output.logprobs, list)
-            else extract_flat_score_centering_samples
-        )
         (
             choice.message.sampler_topk_token_ids,
             choice.message.sampler_topk_logprobs,
-        ) = extract(output, num_candidates=top_k)
+        ) = extract_output_score_centering_samples(output, num_candidates=top_k)
 
     return response
 
@@ -1328,13 +1356,14 @@ GENERATION_WORKER_OVERRIDES = {
 }
 
 
-def resolve_generation_worker_cls(default_cls: str, config: dict) -> str:
-    """Return the quantized vLLM generation worker FQN if ``quant_cfg`` is set, else ``default_cls``.
-
-    Safe to call even when ModelOpt is not installed — returns ``default_cls``
-    unchanged whenever ``quant_cfg`` is ``None``, so the core generation path
-    stays import-free of ModelOpt.
-    """
-    if config.get("quant_cfg") is None:
-        return default_cls
-    return GENERATION_WORKER_OVERRIDES.get(default_cls, default_cls)
+def resolve_generation_worker_cls(default_cls: str, config: VllmConfig) -> str:
+    """Resolve the configured generation worker without importing ModelOpt."""
+    return resolve_worker_cls(
+        default_cls,
+        config,
+        quantized_cls=(
+            GENERATION_WORKER_OVERRIDES[default_cls]
+            if config.get("quant_cfg") is not None or config.get("real_quant")
+            else None
+        ),
+    )

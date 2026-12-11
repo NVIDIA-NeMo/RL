@@ -1785,7 +1785,8 @@ def test_min_valid_fraction_counts_rollouts_independently_of_segments(
     ctrl = object.__new__(SingleControllerActor.__ray_metadata__.modified_class)
     ctrl._master_config = SimpleNamespace(
         token_capture=SimpleNamespace(
-            min_valid_fraction_per_group=threshold, forest_training=forest_training
+            min_valid_fraction_per_group=threshold,
+            forest=SimpleNamespace(enabled=forest_training),
         ),
     )
 
@@ -1819,7 +1820,7 @@ def test_below_valid_fraction_outcome_substitutes_or_closes_short(
         ctrl._master_config = SimpleNamespace(
             grpo=GRPOConfig.model_construct(max_num_epochs=1),
             token_capture=SimpleNamespace(
-                min_valid_fraction_per_group=0.8, forest_training=False
+                min_valid_fraction_per_group=0.8, forest=SimpleNamespace(enabled=False)
             ),
         )
         ctrl._algo_cfg = ctrl._master_config.grpo
@@ -1906,7 +1907,7 @@ def test_zero_variance_outcome_substitutes_from_the_filtered_pool_or_closes_shor
         ctrl._master_config = SimpleNamespace(
             grpo=GRPOConfig.model_construct(max_num_epochs=1),
             token_capture=SimpleNamespace(
-                min_valid_fraction_per_group=None, forest_training=False
+                min_valid_fraction_per_group=None, forest=SimpleNamespace(enabled=False)
             ),
         )
         ctrl._algo_cfg = ctrl._master_config.grpo
@@ -1996,7 +1997,7 @@ def test_a_group_rejected_for_both_reasons_tallies_each_attempt_once(
         ctrl._master_config = SimpleNamespace(
             grpo=GRPOConfig.model_construct(max_num_epochs=1),
             token_capture=SimpleNamespace(
-                min_valid_fraction_per_group=0.8, forest_training=False
+                min_valid_fraction_per_group=0.8, forest=SimpleNamespace(enabled=False)
             ),
         )
         ctrl._algo_cfg = ctrl._master_config.grpo
@@ -2174,7 +2175,7 @@ def test_pump_claims_and_pops_a_filtered_spare_for_a_real_zero_variance_rejectio
             grpo=GRPOConfig.model_construct(max_num_epochs=1, num_prompts_per_step=1),
             token_capture=SimpleNamespace(
                 min_valid_fraction_per_group=None,
-                forest_training=False,
+                forest=SimpleNamespace(enabled=False),
                 staging_partition="staging",
             ),
         )
@@ -2684,12 +2685,12 @@ def test_rollout_pump_writes_expected_tq_data(
     for tag in tags:
         assert tag["weight_version"] == 0
         assert tag["prompt_idx"] == input_sample["idx"]
-        # Tag schema: recovery identity, the prompt-group key the advantage
-        # stage reduces over, and per-row violation counts.
+        assert tag["rollout_category"] == input_sample["task_name"]
         assert set(tag) == {
             "weight_version",
             "prompt_idx",
             "group_id",
+            "rollout_category",
             "num_invalid_tool_calls",
             "num_malformed_thinking",
             "num_assistant_messages",

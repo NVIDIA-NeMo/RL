@@ -71,6 +71,7 @@ def _group(num_workers=2, killable=True):
             "bundle_idx": i,
             "num_gpus": 1.0,
             "worker_bundle_indices": (0, [i]),
+            "sample_gpu_metrics": False,
             "extra_options": {"name": f"vllm_policy-0-{i}", "runtime_env": {"x": i}},
         }
         for i in range(num_workers)
@@ -111,6 +112,16 @@ class TestReplay:
         assert call["num_gpus"] == 1.0
         assert call["runtime_env"] == {"x": 0}
         assert call["num_gpus_per_node"] == 8
+
+    def test_the_replacement_keeps_the_gpu_metrics_decision(self):
+        """The cluster picks the sampling group once; a rebuilt worker replays that
+        choice instead of claiming again (it may run on an unpickled copy)."""
+        group, initializer = _group()
+        group._worker_specs[1]["sample_gpu_metrics"] = True
+
+        group.recreate_worker(1)
+
+        assert initializer.calls[0]["sample_gpu_metrics"] is True
 
     def test_the_new_handle_replaces_the_old_one_in_place(self):
         group, _ = _group()
