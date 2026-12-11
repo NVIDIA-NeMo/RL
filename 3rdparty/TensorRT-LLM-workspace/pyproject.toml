@@ -31,6 +31,8 @@
 #     `trtllm` extra pins torch==2.15.0 / torchvision==0.29.1 from pytorch-cu132.
 #   - apache-tvm-ffi==0.1.13.post2 (upstream) vs. nemorl's per-package override
 #     of apache-tvm-ffi==0.1.12 (root pyproject.toml) for tilelang 0.1.13 compat.
+#   - xgrammar==0.2.8 (upstream) vs. nemorl's global override-dependencies pin
+#     of xgrammar>=0.2.1,<1.0.0 (root pyproject.toml); uv.lock resolves 0.2.7.
 #   - mistral-common[opencv]>=1.13.0 (upstream): `[opencv]` extra omitted because
 #     opencv-python-headless is excluded globally (`sys_platform == 'never'`).
 

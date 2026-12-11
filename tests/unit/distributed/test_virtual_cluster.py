@@ -1057,8 +1057,35 @@ def test_init_ray_worker_setup_drops_srun_env_in_trtllm_workers_only():
 
     with patch.dict(os.environ, env, clear=True), patch(spec, return_value=object()):
         hook()
-        assert dict(os.environ) == kept
+        expected = {**kept, "PATH": os.path.dirname(sys.executable)}
+        assert dict(os.environ) == expected
 
     with patch.dict(os.environ, env, clear=True), patch(spec, return_value=None):
         hook()
         assert dict(os.environ) == env
+
+    # With an existing PATH, the worker venv bin dir is prepended once in TRT-LLM
+    # workers and left untouched in other workers.
+    worker_bin = os.path.dirname(sys.executable)
+    with (
+        patch.dict(os.environ, {"PATH": "/opt/nemo_rl_venv/bin:/usr/bin"}, clear=True),
+        patch(spec, return_value=object()),
+    ):
+        hook()
+        assert (
+            os.environ["PATH"]
+            == f"{worker_bin}{os.pathsep}/opt/nemo_rl_venv/bin:/usr/bin"
+        )
+        # Idempotent on repeated calls.
+        hook()
+        assert (
+            os.environ["PATH"]
+            == f"{worker_bin}{os.pathsep}/opt/nemo_rl_venv/bin:/usr/bin"
+        )
+
+    with (
+        patch.dict(os.environ, {"PATH": "/opt/nemo_rl_venv/bin:/usr/bin"}, clear=True),
+        patch(spec, return_value=None),
+    ):
+        hook()
+        assert os.environ["PATH"] == "/opt/nemo_rl_venv/bin:/usr/bin"

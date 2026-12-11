@@ -103,7 +103,7 @@ def test_mcore_energon_floor_is_within_megatron_lm_range(
     )
 
 
-@pytest.mark.parametrize("package", ["av", "opencv-python-headless"])
+@pytest.mark.parametrize("package", ["av", "opencv-python-headless", "pynvvideocodec"])
 def test_royalty_sensitive_codecs_are_excluded(package: str) -> None:
     lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text())
     canonical_name = canonicalize_name(package)

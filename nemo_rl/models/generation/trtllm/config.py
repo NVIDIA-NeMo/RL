@@ -149,22 +149,16 @@ def _deep_merge(base: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
-def requires_kv_cache_manager_v1(
-    engine_cfg: dict[str, Any], *, disagg_enabled: bool
-) -> bool:
+def requires_kv_cache_manager_v1(engine_cfg: dict[str, Any]) -> bool:
     """Whether TRT-LLM's KV cache manager V1 is required to avoid KVCM2 refit crashes.
 
     TRT-LLM v1.4.0rc6 defaults ``KvCacheConfig.use_kv_cache_manager_v2=True``,
     whose ``clear_reusable_blocks()`` asserts zero open KV caches. During
-    in-flight weight updates (both aggregated and PD-disaggregated) and
-    disaggregated recompute, ``reset_prefix_cache()`` is called while KV caches
-    remain open, tripping that assertion until upstream TRT-LLM PR #20095 lands
-    in a release.
+    in-flight weight updates (both aggregated and PD-disaggregated),
+    ``reset_prefix_cache()`` is called while KV caches remain open, tripping
+    that assertion until upstream TRT-LLM PR #20095 lands in a release.
     """
-    return bool(engine_cfg.get("in_flight_weight_updates", False)) or (
-        disagg_enabled
-        and bool(engine_cfg.get("recompute_kv_cache_after_weight_updates", False))
-    )
+    return bool(engine_cfg.get("in_flight_weight_updates", False))
 
 
 def validate_kv_cache_v2_compatibility(
@@ -175,7 +169,7 @@ def validate_kv_cache_v2_compatibility(
     label: str = "trtllm_cfg",
 ) -> None:
     """Reject explicit KVCM2 / non-CPP transceiver settings when V1 is required."""
-    if not requires_kv_cache_manager_v1(engine_cfg, disagg_enabled=disagg_enabled):
+    if not requires_kv_cache_manager_v1(engine_cfg):
         return
     kwargs = trtllm_kwargs or {}
     kv_cache_cfg = kwargs.get("kv_cache_config")
@@ -193,7 +187,7 @@ def validate_kv_cache_v2_compatibility(
         transceiver_cfg = kwargs.get("cache_transceiver_config")
         if isinstance(transceiver_cfg, dict):
             runtime = transceiver_cfg.get("transceiver_runtime")
-            if runtime is not None and str(runtime).upper() != "CPP":
+            if runtime is not None and runtime != "CPP":
                 raise ValueError(
                     f"TRT-LLM PD disaggregation with in-flight weight updates "
                     f"does not support "
@@ -202,6 +196,27 @@ def validate_kv_cache_v2_compatibility(
                     f"which requires transceiver_runtime='CPP'; omit "
                     f"transceiver_runtime or set it to 'CPP'."
                 )
+
+
+def validate_trtllm_kv_cache_config(config: TrtllmConfig) -> None:
+    """Validate KVCM2 / transceiver compatibility across all engine roles."""
+    disagg_enabled = resolve_disagg_layout(config).enabled
+    if disagg_enabled:
+        for role in ("prefill", "decode"):
+            role_cfg = role_engine_config(config, role)
+            validate_kv_cache_v2_compatibility(
+                role_cfg,
+                role_cfg.get("trtllm_kwargs"),
+                disagg_enabled=True,
+                label=f"trtllm_cfg.{role}_engine",
+            )
+    else:
+        validate_kv_cache_v2_compatibility(
+            cast(dict[str, Any], config["trtllm_cfg"]),
+            config.get("trtllm_kwargs"),
+            disagg_enabled=False,
+            label="trtllm_cfg",
+        )
 
 
 def resolve_role_overrides(config: TrtllmConfig) -> TrtllmConfig:
@@ -250,22 +265,14 @@ def resolve_role_overrides(config: TrtllmConfig) -> TrtllmConfig:
                 f"replica belong on trtllm_cfg itself, and engine kwargs shared "
                 f"by both roles on generation.trtllm_kwargs."
             )
-        merged_trtllm_kwargs = _deep_merge(
-            dict(config.get("trtllm_kwargs") or {}),
-            dict(overrides.get("trtllm_kwargs") or {}),
-        )
-        role_cfg = {
+        resolved[f"{role}_engine"] = {
             **shared,
             **overrides,
-            "trtllm_kwargs": merged_trtllm_kwargs,
+            "trtllm_kwargs": _deep_merge(
+                dict(config.get("trtllm_kwargs") or {}),
+                dict(overrides.get("trtllm_kwargs") or {}),
+            ),
         }
-        validate_kv_cache_v2_compatibility(
-            role_cfg,
-            merged_trtllm_kwargs,
-            disagg_enabled=True,
-            label=f"trtllm_cfg.{role}_engine",
-        )
-        resolved[f"{role}_engine"] = role_cfg
     return cast(TrtllmConfig, {**config, "trtllm_cfg": resolved})
 
 

@@ -394,11 +394,16 @@ def test_prepare_refit_info_skips_missing_metadata_and_dispatches_present_metada
 
 
 @pytest.mark.parametrize(
-    ("in_flight", "recompute_kv", "expected_drain"),
-    [(False, False, True), (True, False, False), (True, True, False)],
+    ("in_flight", "recompute_kv", "expected_drain", "expected_recompute"),
+    [
+        (False, False, True, False),
+        (False, True, True, False),
+        (True, False, False, False),
+        (True, True, False, True),
+    ],
 )
 def test_collective_refit_forwards_async_update_policy(
-    in_flight, recompute_kv, expected_drain
+    in_flight, recompute_kv, expected_drain, expected_recompute
 ):
     generation = _bare_generation(
         colocated=False,
@@ -419,7 +424,7 @@ def test_collective_refit_forwards_async_update_policy(
     assert [c.kwargs["worker_idx"] for c in run_one.call_args_list] == [0, 1]
     for call in run_one.call_args_list:
         assert call.kwargs["drain"] is expected_drain
-        assert call.kwargs["recompute_kv"] is recompute_kv
+        assert call.kwargs["recompute_kv"] is expected_recompute
 
 
 def test_ipc_refit_and_missing_worker_group():
@@ -696,6 +701,8 @@ def test_role_blocks_are_left_as_written_without_disaggregation(disaggregation):
 @pytest.mark.parametrize("use_v2", [True, "auto"])
 @pytest.mark.parametrize("location", ["shared", "prefill_engine", "decode_engine"])
 def test_disagg_in_flight_rejects_explicit_kv_cache_manager_v2(use_v2, location):
+    from nemo_rl.models.generation import configure_generation_config
+
     kv_cfg = {"kv_cache_config": {"use_kv_cache_manager_v2": use_v2}}
     if location == "shared":
         cfg = _disagg_config(in_flight_weight_updates=True)
@@ -706,12 +713,14 @@ def test_disagg_in_flight_rejects_explicit_kv_cache_manager_v2(use_v2, location)
         )
 
     with pytest.raises(ValueError, match="use_kv_cache_manager_v2"):
-        resolve_role_overrides(cfg)
+        configure_generation_config(cfg, _LoadFormatTokenizer())
 
 
-@pytest.mark.parametrize("runtime", ["PYTHON", "DEFAULT"])
+@pytest.mark.parametrize("runtime", ["PYTHON", "auto", "cpp"])
 @pytest.mark.parametrize("location", ["shared", "prefill_engine", "decode_engine"])
 def test_disagg_in_flight_rejects_non_cpp_transceiver_runtime(runtime, location):
+    from nemo_rl.models.generation import configure_generation_config
+
     tx_cfg = {"cache_transceiver_config": {"transceiver_runtime": runtime}}
     if location == "shared":
         cfg = _disagg_config(in_flight_weight_updates=True)
@@ -722,31 +731,57 @@ def test_disagg_in_flight_rejects_non_cpp_transceiver_runtime(runtime, location)
         )
 
     with pytest.raises(ValueError, match="transceiver_runtime"):
-        resolve_role_overrides(cfg)
+        configure_generation_config(cfg, _LoadFormatTokenizer())
 
 
 def test_aggregated_in_flight_rejects_explicit_kv_cache_manager_v2():
-    from nemo_rl.models.generation.trtllm.config import (
-        validate_kv_cache_v2_compatibility,
-    )
+    from nemo_rl.models.generation import configure_generation_config
 
     cfg = _config(in_flight_weight_updates=True)
+    cfg["trtllm_kwargs"] = {"kv_cache_config": {"use_kv_cache_manager_v2": True}}
+
     with pytest.raises(ValueError, match="use_kv_cache_manager_v2"):
-        validate_kv_cache_v2_compatibility(
-            cfg["trtllm_cfg"],
-            {"kv_cache_config": {"use_kv_cache_manager_v2": True}},
-            disagg_enabled=False,
+        configure_generation_config(cfg, _LoadFormatTokenizer())
+
+    with pytest.raises(ValueError, match="use_kv_cache_manager_v2"):
+        TrtllmGeneration(_Cluster(), cfg)
+
+
+def test_disagg_non_in_flight_with_recompute_allows_kvcm2_and_python_transceiver():
+    from nemo_rl.models.generation import configure_generation_config
+
+    cfg = _disagg_config(
+        in_flight_weight_updates=False,
+        recompute_kv_cache_after_weight_updates=True,
+    )
+    cfg["trtllm_kwargs"] = {
+        "kv_cache_config": {"use_kv_cache_manager_v2": True},
+        "cache_transceiver_config": {
+            "backend": "NIXL",
+            "transceiver_runtime": "PYTHON",
+        },
+    }
+
+    resolved = configure_generation_config(cfg, _LoadFormatTokenizer())
+
+    for role in ("prefill", "decode"):
+        role_kwargs = role_engine_config(resolved, role)["trtllm_kwargs"]
+        assert role_kwargs["kv_cache_config"]["use_kv_cache_manager_v2"] is True
+        assert (
+            role_kwargs["cache_transceiver_config"]["transceiver_runtime"] == "PYTHON"
         )
 
 
 def test_disagg_in_flight_allows_explicit_kv_cache_manager_v2_false():
+    from nemo_rl.models.generation import configure_generation_config
+
     cfg = _disagg_config(in_flight_weight_updates=True)
     cfg["trtllm_kwargs"] = {
         "kv_cache_config": {"use_kv_cache_manager_v2": False},
         "cache_transceiver_config": {"transceiver_runtime": "CPP"},
     }
 
-    resolved = resolve_role_overrides(cfg)
+    resolved = configure_generation_config(cfg, _LoadFormatTokenizer())
 
     for role in ("prefill", "decode"):
         role_kwargs = role_engine_config(resolved, role)["trtllm_kwargs"]
