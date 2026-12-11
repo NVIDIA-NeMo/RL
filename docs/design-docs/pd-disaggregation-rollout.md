@@ -1,6 +1,6 @@
-# NemoRL<>TRTLLM Disaggregation Rollout (Experimental)
+# NemoRL<>TRTLLM Disaggregation Rollout
 
-> **Experimental**: PD disaggregation is wired for the TensorRT-LLM backend on the NeMo-Gym rollout path only.
+PD disaggregation is supported on the TensorRT-LLM generation backend over the NeMo-Gym HTTP rollout path. See the [TensorRT-LLM Generation Backend guide](../guides/trtllm-generation.md) for general backend setup and configuration.
 
 NeMo RL owns the *replica* (which engines exist, how they are placed, and their lifecycle) and the *refit safety* (what happens when weights change mid-request). It delegates both the *KV handshake* and the *routing inside a replica* to the inference backend's own disaggregation front-end — for TensorRT-LLM, `OpenAIDisaggServer`.
 
@@ -77,9 +77,12 @@ Which of the two boundaries actually costs depends on the platform:
 
 ## Refit safety
 
-**TODO — re-prefill a mid-decode request after an in-flight update.** With `in_flight_weight_updates`, a request that is already decoding keeps decoding against KV built under the old weights; the correct handling is to send it back to a prefill engine and re-prefill its prefix under the new ones. That is not implemented, so the tokens a request emits across an update boundary are produced from a mix of weights.
+With `in_flight_weight_updates: true`, engines update weights without draining active requests:
 
-Multi-turn bounds how far this propagates. `reset_prefix_cache()` runs on every engine after the update, so the next turn's prefill cannot reuse any pre-update block and re-prefills the whole conversation under the new weights — the staleness is confined to the turn that was in flight, rather than being carried forward by the prefix cache for the rest of the trajectory.
+- When `recompute_kv_cache_after_weight_updates: true`, NeMo RL invokes `engine.recompute_active_requests()` inside `control_action()` after loading the new weights. Active requests are freed and re-prefilled under the new weights, except disaggregated `transfer_bound` requests (in-flight KV transfers), which finish on the pre-update KV cache.
+- When `recompute_kv_cache_after_weight_updates: false`, requests already decoding finish their current turn against KV built under the pre-update weights.
+- In both cases, `reset_prefix_cache()` runs on every engine after the update so subsequent turns cannot reuse pre-update KV blocks and re-prefill cleanly under the new weights.
+- On TensorRT-LLM `v1.4.0rc6`, KV cache manager V2 asserts zero open KV caches in `clear_reusable_blocks()`. NeMo RL therefore defaults disaggregated in-flight / recompute engines to KV cache manager V1 (`use_kv_cache_manager_v2: false`) and `cache_transceiver_config.transceiver_runtime: "CPP"`, and rejects explicit `use_kv_cache_manager_v2: true`/`"auto"` or non-`"CPP"` transceiver runtimes at setup.
 
 ## Configuration
 
@@ -155,3 +158,8 @@ inference GPUs = num_replicas * replica width
 Same-role engines are contiguous within a replica, which keeps each role's block of GPUs adjacent. The replica *count* is derived from the inference cluster's size rather than configured — `num_replicas = inference_GPUs / replica_width`, the same rule the DP-shard count follows without disaggregation — so `replica_width` must divide the inference GPU count.
 
 Each frontend's `DisaggServerConfig.node_id` must be set explicitly, and must be distinct across *all* of them — not just across replicas. Its default is `uuid.getnode() % 256`, documented as assuming one disagg server per machine, and we run N×F of them. It keys the snowflake request-id mint (`process_id` is hardwired to 0 without a coordinator, and `time.monotonic()` shares an origin across processes on one node), so a collision would let two frontends mint the same `ctx_request_id`. We use `replica_idx * num_frontend_workers + frontend_idx`; the field is 8 bits, hence the asserted `num_replicas * num_frontend_workers <= 256`.
+
+## Recipes
+
+- [`examples/configs/recipes/llm/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1.yaml`](../../examples/configs/recipes/llm/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1.yaml): 2-node (4 GPU/node) Qwen3-1.7B async GRPO with 1P+1D (TP2 each), 2 frontends, `frontend_tokenize: true`, and NIXL KV transfer on SWE1.
+- [`examples/configs/recipes/llm/grpo-qwen3-30ba3b-thinking-swe1-4n4g-megatron-trtllm-bf16-async-disagg-reshard-gym.yaml`](../../examples/configs/recipes/llm/grpo-qwen3-30ba3b-thinking-swe1-4n4g-megatron-trtllm-bf16-async-disagg-reshard-gym.yaml): 4-node (4 GPU/node) Qwen3-30B-A3B-Thinking async GRPO with 1P+3D (EP2 each), `nccl_reshard` MoE refit, 2 frontends, `frontend_tokenize: true`, and NIXL KV transfer on SWE1.
