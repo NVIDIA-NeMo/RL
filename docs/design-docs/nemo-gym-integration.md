@@ -94,6 +94,7 @@ The engine's total work does not change, only its order: the first calls of new 
 | Configuration key | Default | Purpose |
 |---|---|---|
 | `policy.generation.vllm_cfg.prioritize_later_turns` | `false` | Serve vLLM with priority scheduling and have Gym send each model call's turn priority. |
+| `policy.generation.vllm_cfg.turn_priority_aging_s` | `null` | With `prioritize_later_turns`: a waiting call gains one turn of priority per this many seconds in the queue, so the first turns of new rollouts are not starved. `null` keeps strict turn priority. |
 
 With `policy.generation.dynamo: true`, the Dynamo frontend refuses an unknown top-level `priority`, so Gym sends it in its `nemo_rl:gym:` annotation. NeMo RL's chat engine renders it as the request's `priority`, and the engine's adapter hands it to vLLM. Only the engine's vLLM queue is ordered by it. Dynamo's router, which queues requests before an engine only when its frontend gets `--router-queue-threshold` (through `policy.generation.dynamo_cfg.frontend_args.extra_cli_args`), does not read it.
 
