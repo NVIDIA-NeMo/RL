@@ -16,11 +16,9 @@
 # inside the test bodies (which are marked @pytest.mark.vllm). This keeps the
 # module collectable in the non-vllm unit lane, where these tests are deselected.
 
-import builtins
 import contextlib
 import json
-import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
@@ -906,95 +904,89 @@ def test_refresh_hpc_modules_after_layerwise_reload(monkeypatch):
 
 
 @pytest.mark.vllm
-@pytest.mark.parametrize("namespace", ["common", "nvidia"])
-def test_invalidate_glm_weight_caches(monkeypatch, namespace: str):
+def test_refresh_glm_weight_caches_in_place():
     from nemo_rl.models.generation.vllm import vllm_backend
 
-    class FakeGlm5NextLinearAttention(torch.nn.Module):
+    class Glm5NextLinearAttention(torch.nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            self._merged_conv_weight = torch.ones(1)
+            self.q_conv1d = torch.nn.Module()
+            self.k_conv1d = torch.nn.Module()
+            self.v_conv1d = torch.nn.Module()
+            self.q_conv1d.weight = torch.nn.Parameter(torch.full((2, 1, 4), 2.0))
+            self.k_conv1d.weight = torch.nn.Parameter(torch.full((2, 1, 4), 3.0))
+            self.v_conv1d.weight = torch.nn.Parameter(torch.full((2, 1, 4), 4.0))
+            with torch.inference_mode():
+                self._merged_conv_weight = torch.zeros(6, 4)
 
-    class FakeGlm5NextIndexer(torch.nn.Module):
+    class Indexer(torch.nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            self._wp_fp32 = torch.ones(1)
-
-    for candidate in ("common", "nvidia"):
-        for name in ("attention", "kda"):
-            monkeypatch.setitem(
-                sys.modules, f"vllm.models.glm5next.{candidate}.{name}", None
+            self.head_dim = 2
+            self.wk_weights_proj = torch.nn.Module()
+            self.wk_weights_proj.weight = torch.nn.Parameter(
+                torch.tensor(
+                    [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]],
+                    dtype=torch.bfloat16,
+                )
             )
+            with torch.inference_mode():
+                self._wp_fp32 = torch.zeros(3, 1, dtype=torch.float32)
 
-    fake_kda_module = ModuleType(f"vllm.models.glm5next.{namespace}.kda")
-    fake_kda_module.Glm5NextLinearAttention = FakeGlm5NextLinearAttention
-    fake_attention_module = ModuleType(f"vllm.models.glm5next.{namespace}.attention")
-    fake_attention_module.Indexer = FakeGlm5NextIndexer
-    monkeypatch.setitem(sys.modules, fake_kda_module.__name__, fake_kda_module)
-    monkeypatch.setitem(
-        sys.modules, fake_attention_module.__name__, fake_attention_module
-    )
+    Indexer.__module__ = "vllm.models.glm5next.common.attention"
 
-    kda = FakeGlm5NextLinearAttention()
-    indexer = FakeGlm5NextIndexer()
+    kda = Glm5NextLinearAttention()
+    uninitialized_kda = Glm5NextLinearAttention()
+    uninitialized_kda._merged_conv_weight = None
+    indexer = Indexer()
     unrelated = torch.nn.Module()
     unrelated._merged_conv_weight = torch.ones(1)
     unrelated._wp_fp32 = torch.ones(1)
-    model = torch.nn.Sequential(kda, indexer, unrelated)
+    model = torch.nn.Sequential(kda, uninitialized_kda, indexer, unrelated)
 
-    invalidated = vllm_backend._invalidate_glm_weight_caches(model)
+    kda_ptr = kda._merged_conv_weight.data_ptr()
+    wp_ptr = indexer._wp_fp32.data_ptr()
 
-    assert invalidated == {"kda": 1, "indexer": 1}
-    assert kda._merged_conv_weight is None
-    assert indexer._wp_fp32 is None
+    refreshed = vllm_backend._refresh_glm_weight_caches(model)
+
+    assert refreshed == {"kda": 1, "indexer": 1}
+    assert kda._merged_conv_weight.data_ptr() == kda_ptr
+    assert indexer._wp_fp32.data_ptr() == wp_ptr
+    expected_conv = torch.cat(
+        [
+            torch.full((2, 4), 2.0),
+            torch.full((2, 4), 3.0),
+            torch.full((2, 4), 4.0),
+        ],
+        dim=0,
+    )
+    assert torch.equal(kda._merged_conv_weight, expected_conv)
+    assert uninitialized_kda._merged_conv_weight is None
+    assert indexer._wp_fp32.dtype == torch.float32
+    assert torch.equal(indexer._wp_fp32, torch.tensor([[7.0], [8.0], [9.0]]))
     assert torch.equal(unrelated._merged_conv_weight, torch.ones(1))
     assert torch.equal(unrelated._wp_fp32, torch.ones(1))
 
 
 @pytest.mark.vllm
-@pytest.mark.parametrize("is_glm", [False, True])
-def test_invalidate_glm_weight_caches_missing_classes(monkeypatch, is_glm: bool):
+def test_refresh_glm_weight_caches_rejects_shape_mismatch():
     from nemo_rl.models.generation.vllm import vllm_backend
 
-    for namespace in ("common", "nvidia"):
-        for name in ("attention", "kda"):
-            monkeypatch.setitem(
-                sys.modules, f"vllm.models.glm5next.{namespace}.{name}", None
-            )
+    class Glm5NextLinearAttention(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            for kind in ("q", "k", "v"):
+                conv = torch.nn.Module()
+                conv.weight = torch.nn.Parameter(torch.ones(2, 1, 4))
+                setattr(self, f"{kind}_conv1d", conv)
+            self._merged_conv_weight = torch.zeros(5, 4)
 
-    class Model(torch.nn.Module):
-        pass
-
-    if is_glm:
-        Model.__module__ = "vllm.models.glm5next.future.model"
-        with pytest.raises(RuntimeError, match="Cannot resolve GLM classes"):
-            vllm_backend._invalidate_glm_weight_caches(Model())
-    else:
-        assert vllm_backend._invalidate_glm_weight_caches(Model()) == {
-            "kda": 0,
-            "indexer": 0,
-        }
+    with pytest.raises(ValueError, match="GLM weight cache shape changed"):
+        vllm_backend._refresh_glm_weight_caches(Glm5NextLinearAttention())
 
 
 @pytest.mark.vllm
-@pytest.mark.parametrize("error_type", [ImportError, ModuleNotFoundError])
-def test_invalidate_glm_weight_caches_import_failure(monkeypatch, error_type):
-    from nemo_rl.models.generation.vllm import vllm_backend
-
-    original_import = builtins.__import__
-
-    def failing_import(name, *args, **kwargs):
-        if name == "vllm.models.glm5next.common.attention":
-            raise error_type("broken dependency", name="glm_dependency")
-        return original_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", failing_import)
-    with pytest.raises(error_type, match="broken dependency"):
-        vllm_backend._invalidate_glm_weight_caches(torch.nn.Module())
-
-
-@pytest.mark.vllm
-def test_standard_weight_update_lifecycle_invalidates_glm_caches(monkeypatch):
+def test_standard_weight_update_lifecycle_refreshes_glm_caches(monkeypatch):
     from nemo_rl.models.generation.vllm import vllm_backend
 
     call_order = []
@@ -1010,8 +1002,8 @@ def test_standard_weight_update_lifecycle_invalidates_glm_caches(monkeypatch):
     )
     monkeypatch.setattr(
         vllm_backend,
-        "_invalidate_glm_weight_caches",
-        lambda model: call_order.append(("glm_invalidate", model)),
+        "_refresh_glm_weight_caches",
+        lambda model: call_order.append(("glm_refresh", model)),
     )
 
     with ext._weight_update_lifecycle("collective") as finalize:
@@ -1021,14 +1013,14 @@ def test_standard_weight_update_lifecycle_invalidates_glm_caches(monkeypatch):
     assert call_order == [
         "stream",
         ("postload", ext.model_runner.model),
-        ("glm_invalidate", ext.model_runner.model),
+        ("glm_refresh", ext.model_runner.model),
         "draft",
         "mtp",
     ]
 
 
 @pytest.mark.vllm
-def test_reload_model_runner_weights_invalidates_glm_caches(monkeypatch):
+def test_reload_model_runner_weights_refreshes_glm_caches(monkeypatch):
     from nemo_rl.models.generation.vllm import vllm_backend
 
     call_order = []
@@ -1041,15 +1033,15 @@ def test_reload_model_runner_weights_invalidates_glm_caches(monkeypatch):
     )
     monkeypatch.setattr(
         vllm_backend,
-        "_invalidate_glm_weight_caches",
-        lambda model: call_order.append(("glm_invalidate", model)),
+        "_refresh_glm_weight_caches",
+        lambda model: call_order.append(("glm_refresh", model)),
     )
 
     ext._reload_model_runner_weights(weights=[])
 
     assert call_order == [
         ("reload", {"weights": []}),
-        ("glm_invalidate", ext.model_runner.model),
+        ("glm_refresh", ext.model_runner.model),
     ]
 
 

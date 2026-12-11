@@ -105,7 +105,6 @@ STRING_TO_DTYPE = {
 
 def _is_te_fused_adam(optimizer_cls: type[torch.optim.Optimizer]) -> bool:
     """Whether ``optimizer_cls`` is Transformer Engine's ``FusedAdam``."""
-    # TE is optional; only import it when inspecting a resolved optimizer class.
     try:
         from transformer_engine.pytorch.optimizers import FusedAdam
     except ImportError:
@@ -132,13 +131,7 @@ def _filter_optimizer_parameters(
     parameters: list[torch.nn.Parameter],
     optimizer_cls: type[torch.optim.Optimizer],
 ) -> list[torch.nn.Parameter]:
-    """Drop rank-local empty DTensor shards before constructing TE FusedAdam.
-
-    FSDP2 can produce empty local shards when a parameter's leading dimension
-    is smaller than the shard mesh (e.g. small hyper-connection vectors sharded
-    across many ranks). TE FusedAdam's multi-tensor kernel does not accept empty
-    tensors and faults at the first optimizer step.
-    """
+    """Drop rank-local empty DTensor shards because TE FusedAdam faults on empty tensors."""
     if not _is_te_fused_adam(optimizer_cls):
         return parameters
 
