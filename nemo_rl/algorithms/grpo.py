@@ -1594,7 +1594,10 @@ def setup(
     backend = generation_config["backend"]
     discard_vllm_weights_on_sleep = (
         backend == "vllm"
-        and generation_config["vllm_cfg"].get("discard_weights_on_sleep") is True
+        and cast(VllmConfig, generation_config)["vllm_cfg"].get(
+            "discard_weights_on_sleep"
+        )
+        is True
     )
     offload_policy_before_refit = policy_config["offload_policy_before_refit"]
     validate_offload_policy_before_refit(
@@ -3846,7 +3849,7 @@ def _grpo_train_impl(
     colocated_inference = master_config.policy["generation"]["colocated"]["enabled"]
     discard_weights_on_sleep = (
         master_config.policy["generation"]["backend"] == "vllm"
-        and master_config.policy["generation"]["vllm_cfg"].get(
+        and cast(VllmConfig, master_config.policy["generation"])["vllm_cfg"].get(
             "discard_weights_on_sleep"
         )
         is True
@@ -5498,7 +5501,10 @@ def _raise_if_async_grpo_discard_weights_on_sleep_enabled(
     generation_config = master_config.policy["generation"]
     if (
         generation_config["backend"] == "vllm"
-        and generation_config["vllm_cfg"].get("discard_weights_on_sleep") is True
+        and cast(VllmConfig, generation_config)["vllm_cfg"].get(
+            "discard_weights_on_sleep"
+        )
+        is True
     ):
         raise NotImplementedError(
             "generation.vllm_cfg.discard_weights_on_sleep is not supported by "
