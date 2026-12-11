@@ -132,7 +132,7 @@ class _FakeLLM:
         )
         self.vllm_config = SimpleNamespace(
             model_config=SimpleNamespace(
-                max_model_len=MAX_MODEL_LEN, multimodal_config=None
+                max_model_len=MAX_MODEL_LEN, multimodal_config=None, max_logprobs=20
             ),
             kv_events_config=None,
             parallel_config=SimpleNamespace(data_parallel_rank=0),
@@ -404,10 +404,14 @@ def test_an_engine_warns_when_vllms_processor_cache_is_on(
         (2, "tcp://10.0.0.7:41000", "tcp://10.0.0.7:41000"),
     ],
 )
+# vLLM's -1 is "no cap": the engine then admits up to its vocabulary size.
+@pytest.mark.parametrize(("engine_cap", "published"), [(32, 32), (-1, 131072)])
 def test_engines_register_the_block_size_and_rank_of_their_kv_events(
-    rank, bound, subscribed
+    rank, bound, subscribed, engine_cap, published
 ) -> None:
     llm = _FakeLLM()
+    llm.vllm_config.model_config.max_logprobs = engine_cap
+    llm.vllm_config.model_config.get_vocab_size = lambda: 131072
     llm.vllm_config.parallel_config.data_parallel_rank = rank
     llm.kv_event_sources = {rank: SimpleNamespace(endpoint=bound)}
     llm.vllm_config.cache_config = SimpleNamespace(block_size=16, num_gpu_blocks=64)
@@ -445,8 +449,12 @@ def test_engines_register_the_block_size_and_rank_of_their_kv_events(
     ) == (rank, 1)
     assert (source.endpoint, source.dp_rank) == (subscribed, rank)
     assert engine.component_metrics_dp_ranks() == [rank]
-    # The frontend's chat engine renders with what the engine publishes.
-    assert config.runtime_data == vllm_adapter.chat_runtime_data(host)
+    # The frontend's chat engine renders with what the engine publishes, and
+    # the frontend takes its logprobs limit (at most 255) from it.
+    assert config.runtime_data == {
+        **vllm_adapter.chat_runtime_data(host),
+        vllm_adapter._MAX_LOGPROBS_KEY: published,
+    }
 
 
 def test_an_engine_sends_its_chat_settings_before_it_builds_the_engine(
@@ -877,17 +885,29 @@ def test_vllm_binds_a_data_parallel_engines_kv_endpoint_above_rank_zero(
     assert host == "127.0.0.1" and int(port) > 0
 
 
-def test_main_attention_kinds_match_dynamos() -> None:
+@pytest.mark.parametrize(
+    ("module", "name", "ours"),
+    [
+        (
+            "dynamo.vllm.cache_info",
+            "MAIN_ATTENTION_KV_CACHE_KINDS",
+            {kind.value for kind in vllm_adapter._MAIN_ATTENTION_KINDS},
+        ),
+        (
+            "dynamo.vllm.capacity",
+            "MAX_LOGPROBS_RUNTIME_KEY",
+            vllm_adapter._MAX_LOGPROBS_KEY,
+        ),
+    ],
+)
+def test_values_copied_from_dynamo_match_dynamos(module, name, ours) -> None:
     # Read from source: importing dynamo.vllm would import Dynamo's vLLM integration.
-    spec = importlib.util.find_spec("dynamo.vllm.cache_info")
+    spec = importlib.util.find_spec(module)
     tree = ast.parse(Path(spec.origin).read_text())
     (dynamos,) = [
         ast.literal_eval(node.value)
         for node in tree.body
         if isinstance(node, ast.Assign)
-        and any(
-            getattr(t, "id", None) == "MAIN_ATTENTION_KV_CACHE_KINDS"
-            for t in node.targets
-        )
+        and any(getattr(t, "id", None) == name for t in node.targets)
     ]
-    assert {kind.value for kind in vllm_adapter._MAIN_ATTENTION_KINDS} == dynamos
+    assert ours == dynamos

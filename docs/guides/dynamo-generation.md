@@ -44,7 +44,7 @@ With `dynamo: true`:
 
 With `vllm_cfg.enable_vllm_metrics_logger` on, the SingleController's telemetry also logs `rollout/throughput/dynamo_frontend_requests_queued` and `rollout/throughput/dynamo_frontend_requests_inflight`: the calls waiting in the frontends for their first response and the calls in flight, summed over the frontends. Each frontend's own counts are logged as `rollout/throughput/dynamo_frontend_<i>_requests_queued` and `..._inflight`, where `<i>` is the frontend's place in the `[Dynamo] frontends, by index` line of the driver log. A call that waits in a frontend is in no engine's vLLM metrics.
 
-With `telemetry.vllm_native_tracing` on, NeMo RL also turns on Dynamo's trace export (`OTEL_EXPORT_ENABLED`) in the frontends and the vLLM workers. vLLM's request span then joins the trace of the frontend's request span, and Dynamo exports its own frontend and engine spans to the same collector, which it reads from the same `OTEL_EXPORTER_OTLP_*` variables. The frontend continues the caller's trace only when it accepts the call's `traceparent`: Dynamo 1.8.0.dev20261117 ignores one whose trace flags are `03`, which NeMo-Gym sends, and starts a new trace ([ai-dynamo/dynamo#19106](https://github.com/ai-dynamo/dynamo/issues/19106)).
+With `telemetry.vllm_native_tracing` on, NeMo RL also turns on Dynamo's trace export (`OTEL_EXPORT_ENABLED`) in the frontends and the vLLM workers. vLLM's request span then joins the trace of the frontend's request span, and Dynamo exports its own frontend and engine spans to the same collector, which it reads from the same `OTEL_EXPORTER_OTLP_*` variables. The frontend continues the caller's trace from the call's `traceparent`.
 
 The etcd and nats-server binaries are found in `NEMO_RL_DYNAMO_BIN_DIR` when it is set (the image sets it to `/opt/dynamo/bin`), and on `PATH` otherwise.
 
@@ -74,7 +74,8 @@ The frontend serves chat with NeMo RL's chat engine instead of Dynamo's own rend
 
 Where the behavior differs from the native endpoint:
 
-- The frontend refuses more than 32 `stop` strings or 32 `stop_token_ids`, and vLLM request fields its own request type lacks (for example `structured_outputs`, `return_token_ids`, `truncate_prompt_tokens`, `priority`, `chat_template`), with HTTP 400.
+- The frontend refuses more than 32 `stop` strings or 32 `stop_token_ids`, a `tools` list that declares one tool name twice with different parameter schemas or `strict` settings, and vLLM request fields its own request type lacks (for example `structured_outputs`, `return_token_ids`, `truncate_prompt_tokens`, `priority`, `chat_template`), with HTTP 400.
+- The frontend refuses a call that asks for more than 255 logprobs (`top_logprobs`, or `logprobs` on completions), or `top_logprobs: -1`, with HTTP 400. The native endpoint serves up to the engines' `max_logprobs`. Keep `policy.generation.top_logprobs` at 255 or below with `dynamo: true`.
 - gpt-oss (Harmony) chat calls are refused with HTTP 400.
 - A call that streams (`stream: true`) or asks for more than one choice (`n`) is refused with HTTP 400. The native endpoint serves both, and fails the capture of a streamed token-capture call. NeMo-Gym sends neither.
 - A call refused with a status other than 400 (a full queue's 503, for example) is answered with that status and the status's standard text. The engine's own message is only in the frontend's log. A 400 keeps its message, and a refused token-capture call is acknowledged in the `x-ng-capture-refused` header, both as on the native endpoint.

@@ -212,12 +212,12 @@ vllm = [
   # Dynamo serving (policy.generation.dynamo=true) hosts these vLLM workers behind
   # dynamo.frontend through Dynamo's engine-agnostic backend SDK. Only the base
   # package: its [vllm] extra pins Dynamo's own vLLM, which NeMo RL never runs.
-  # A nightly built from Dynamo's main, where 1.8.0 is in development. The 1.7.0
-  # release branch lacks what NeMo RL embeds Dynamo with (custom chat processors,
-  # route extensions that take a POST, the Worker's logging opt-out), so pin
-  # 1.8.0 once it is released.
-  "ai-dynamo==1.8.0.dev20261117",
-  "ai-dynamo-runtime==1.8.0.dev20261117",
+  # A nightly built from Dynamo's main, where 1.9.0 is in development. The 1.7
+  # releases lack what NeMo RL embeds Dynamo with (custom chat processors, route
+  # extensions that take a POST, the Worker's logging opt-out, the logprobs limit
+  # engines publish), so pin a release that has them once one is out.
+  "ai-dynamo==1.9.0.dev20261208",
+  "ai-dynamo-runtime==1.9.0.dev20261208",
 ]
 sglang = [
   # sglang-miles (3003d70f) and sglang-kernel 0.4.5 are built against torch 2.11;
@@ -263,8 +263,8 @@ mcore = [
   # adapter through Dynamo's engine-agnostic backend SDK. Base package only: its
   # [vllm] extra pins Dynamo's own vLLM, which these engines never run. The same
   # nightly as the vllm extra: the frontend and every engine run one release.
-  "ai-dynamo==1.8.0.dev20261117",
-  "ai-dynamo-runtime==1.8.0.dev20261117",
+  "ai-dynamo==1.9.0.dev20261208",
+  "ai-dynamo-runtime==1.9.0.dev20261208",
   # Colocated with vLLM engines (CUDA-IPC refit), so vLLM must be able to open the
   # CUDA IPC handles this torch writes. torch 2.13 and 2.14 (vLLM) write the same
   # handle version. Not moved to 2.14: its headers need C++20, which DeepEP,
@@ -538,9 +538,9 @@ override-dependencies = [
   "nvidia-nvshmem-cu13>=3.6.5; sys_platform != 'darwin'",
   "opencv-python-headless; sys_platform == 'never'",
   # ai-dynamo (vllm extra) requires these for its planner and simulators only
-  # (aisimulate brings jax, flax and tfp-nightly). The backend SDK and frontend
+  # (aisim brings jax, flax and tfp-nightly). The backend SDK and frontend
   # that Dynamo serving uses import neither.
-  "aisimulate; sys_platform == 'never'",
+  "aisim; sys_platform == 'never'",
   "kubernetes; sys_platform == 'never'",
   "timm<=1.0.22",
   "fastapi[standard]>=0.133.0,<0.137.0",
