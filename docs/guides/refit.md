@@ -6,9 +6,9 @@ Weight refit copies updated policy weights into the rollout model. Choose the to
 
 | Topology | `refit_transport` | Transport | Use when |
 |---|---|---|---|
-| `colocated.enabled: true` | `null` | CUDA IPC | Policy and rollout workers share GPUs; vLLM uses ZMQ plus CUDA IPC handles and SGLang uses Ray CUDA IPC. |
+| `colocated.enabled: true` | `null` | CUDA IPC | Policy and rollout workers share GPUs; vLLM and TensorRT-LLM use ZMQ plus CUDA IPC handles and SGLang uses Ray CUDA IPC. |
 | `colocated.enabled: true` | `mcore` | MCore wake-reshard | Megatron policy and generation share GPUs. |
-| `colocated.enabled: false` | `null` | NCCL broadcast | vLLM and Megatron use the default full-weight collective; SGLang uses its own weight-update group. |
+| `colocated.enabled: false` | `null` | NCCL broadcast | vLLM, TensorRT-LLM, and Megatron use the default full-weight collective; SGLang uses its own weight-update group. |
 | `colocated.enabled: false` | `mcore` | MCore native refit | Megatron policy sends directly to Megatron generation through an MCore copy service. |
 | `colocated.enabled: false` | `nccl_reshard` | NCCL reshard | Provides the best performance for large models (>100s B models). |
 | `colocated.enabled: false` | `vllm_zmq_sparse` | Sparse delta over ZeroMQ | The link is bandwidth-limited and workers can reach a relay over TCP. |
@@ -34,8 +34,8 @@ ModelOpt real-quant rollout (`policy.generation.real_quant: true`) passes canoni
 
 | Transport | Generation backend | Policy backend | Quantization and MoE |
 |---|---|---|---|
-| Colocated CUDA IPC | vLLM or SGLang | Automodel or Megatron | Uses the generation backend's standard loader. Per-token NVFP4 rollout (`nvfp4_pertoken_rollout`) automatically uses vLLM's native `reload_weights` API over CUDA IPC. |
-| NCCL | vLLM or Megatron | Automodel or Megatron | Uses the standard full-weight loader. |
+| Colocated CUDA IPC | vLLM, TensorRT-LLM, or SGLang | Automodel or Megatron | Uses the generation backend's standard loader. Per-token NVFP4 rollout (`nvfp4_pertoken_rollout`) automatically uses vLLM's native `reload_weights` API over CUDA IPC. |
+| NCCL | vLLM, TensorRT-LLM, or Megatron | Automodel or Megatron | Uses the standard full-weight loader. |
 | NCCL + reload API | vLLM | Automodel or Megatron | Default non-colocated NCCL only. Per-token NVFP4 rollout (`nvfp4_pertoken_rollout`) enables this path automatically; generic `refit_with_reload_api: true` rejects colocated refit, `nccl_reshard`, sparse delta, NIXL/checkpoint-engine transports, ModelOpt fake quantization (`quant_cfg`), and Eagle/MTP trainer-refit draft weights. ModelOpt real quant uses canonical policy-exported tensors and requires Megatron. |
 | MCore native refit | Megatron | Megatron | Supports MCore's configured copy-service backend. |
 | SGLang NCCL weight-update group | SGLang | Megatron | Trainer rank 0 broadcasts finalized HF tensors to the engine leaders. |
@@ -95,7 +95,7 @@ The installed TensorRT-LLM must provide the incremental-refit lifecycle APIs `be
 
 ## Minimal Configuration
 
-Colocated vLLM and SGLang refit need no transport configuration:
+Colocated vLLM, TensorRT-LLM, and SGLang refit need no transport configuration:
 
 ```yaml
 policy:

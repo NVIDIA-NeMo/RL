@@ -468,7 +468,7 @@ COPY --from=nemo-rl --link 3rdparty/TensorRT-LLM-workspace/ ./3rdparty/TensorRT-
 # the environment of every later RUN, so declaring it above the dependency RUN
 # would make a NIXL bump bust that hour-long layer for every image, including
 # SKIP_TRTLLM_BUILD=1 ones.
-ARG NIXL_VERSION=v1.4.0
+ARG NIXL_VERSION=v1.5.2
 # The NGC base image sets ENV NIXL_VERSION=1.0.1, and an ARG only changes the
 # build-time environment. Re-export so the image -- and _backend.py's wheel
 # cache key, since build_wheel.py bundles NIXL into the wheel -- see the
