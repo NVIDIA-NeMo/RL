@@ -46,6 +46,7 @@ from nemo_automodel.components.distributed.mesh import MeshContext, ParallelismS
 from nemo_automodel.components.distributed.pipelining.config import PipelineConfig
 from nemo_automodel.components.distributed.tensor_utils import get_cpu_state_dict
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
+from nemo_automodel.shared.te_patches import apply_te_patches
 from safetensors import safe_open
 from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy
 from transformers import (
@@ -806,6 +807,8 @@ def setup_model_and_optimizer(
     model_name = config["model_name"]
 
     if init_optimizer:
+        # Apply Automodel TE FusedAdam patches (e.g. empty FSDP shards in TE#3202).
+        apply_te_patches()
         optimizer_cfg = config.get("optimizer")
         if not optimizer_cfg:
             raise ValueError("optimizer config is required when init_optimizer=True")

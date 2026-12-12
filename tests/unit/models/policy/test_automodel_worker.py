@@ -1244,6 +1244,45 @@ def test_refit_ssm_a_log_precision_and_metadata(source_dtype: torch.dtype) -> No
 
 @pytest.mark.automodel
 @pytest.mark.skipif(not NEMO_AUTOMODEL_AVAILABLE, reason="nemo_automodel not available")
+@pytest.mark.parametrize(
+    "leaf_name",
+    ["hc_attn_base", "hc_attn_scale", "hc_ffn_base", "hc_ffn_scale"],
+)
+def test_refit_mhc_hyperconnection_fp32_precision_and_metadata(leaf_name: str) -> None:
+    """Metadata and payload must preserve FP32 mHC hyper-connection parameters."""
+    model = nn.Module()
+    model.layer = nn.Module()
+    setattr(
+        model.layer,
+        leaf_name,
+        nn.Parameter(torch.tensor([0.123456, 0.876543, 1.000123], dtype=torch.float32)),
+    )
+    model.layer.ordinary = nn.Parameter(
+        torch.tensor([0.123456, 0.876543], dtype=torch.float32)
+    )
+
+    worker = object.__new__(AutomodelPolicyWorkerImpl)
+    worker.model = model
+    worker.pipeline = None
+    worker._weight_exporter = None
+    worker.dtype = torch.bfloat16
+    worker.draft_model = None
+    worker.lora_enabled = False
+    metadata = worker.prepare_refit_info()
+    payload = dict(automodel_params_generator(model, worker.dtype))
+
+    fqn = f"layer.{leaf_name}"
+    source_param = getattr(model.layer, leaf_name)
+    assert metadata[fqn] == (torch.Size([3]), torch.float32)
+    assert payload[fqn].dtype == torch.float32
+    torch.testing.assert_close(payload[fqn], source_param, rtol=0, atol=0)
+    assert not torch.equal(payload[fqn], source_param.bfloat16().float())
+    assert metadata["layer.ordinary"][1] == torch.bfloat16
+    assert payload["layer.ordinary"].dtype == torch.bfloat16
+
+
+@pytest.mark.automodel
+@pytest.mark.skipif(not NEMO_AUTOMODEL_AVAILABLE, reason="nemo_automodel not available")
 class TestAutocastContext:
     """Tests for the precision context retained by the policy worker."""
 

@@ -161,6 +161,60 @@ def _refresh_hpc_modules_after_layerwise_reload(model: torch.nn.Module) -> None:
             module.process_weights_after_loading(model)
 
 
+# Removable on vLLM >= 0.34.0 (https://github.com/vllm-project/vllm/pull/60991,
+# https://github.com/vllm-project/vllm/pull/64692).
+@torch.inference_mode()
+def _refresh_glm_weight_caches(model: torch.nn.Module) -> dict[str, int]:
+    """Refresh GLM-5.3 weight-derived caches in place so CUDA graphs keep valid addresses."""
+    refreshed = {"kda": 0, "indexer": 0}
+    for name, module in model.named_modules():
+        cls_name = type(module).__name__
+        if cls_name == "Glm5NextLinearAttention":
+            cached = getattr(module, "_merged_conv_weight", None)
+            if not isinstance(cached, torch.Tensor):
+                continue
+            conv_weights = [
+                getattr(module, f"{kind}_conv1d").weight for kind in ("q", "k", "v")
+            ]
+            updated = torch.cat(
+                [w.view(w.size(0), w.size(2)) for w in conv_weights], dim=0
+            )
+            cache_name = f"{name}._merged_conv_weight"
+            bucket = "kda"
+        elif cls_name == "Indexer" and type(module).__module__.startswith(
+            "vllm.models.glm5next."
+        ):
+            cached = getattr(module, "_wp_fp32", None)
+            if not isinstance(cached, torch.Tensor):
+                continue
+            updated = (
+                module.wk_weights_proj.weight[module.head_dim :, :]
+                .t()
+                .contiguous()
+                .float()
+            )
+            cache_name = f"{name}._wp_fp32"
+            bucket = "indexer"
+        else:
+            continue
+
+        if cached.shape != updated.shape:
+            raise ValueError(
+                f"GLM weight cache shape changed for {cache_name}: "
+                f"{cached.shape} vs {updated.shape}"
+            )
+        cached.copy_(updated)
+        refreshed[bucket] += 1
+
+    if any(refreshed.values()):
+        logger.info(
+            "Refreshed %d GLM KDA convolution and %d DSA indexer weight caches",
+            refreshed["kda"],
+            refreshed["indexer"],
+        )
+    return refreshed
+
+
 def _unquantized_flashinfer_trtllm_modules(
     model: torch.nn.Module,
 ) -> list[torch.nn.Module]:
@@ -1829,6 +1883,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
 
         with set_current_vllm_config(self.model_runner.vllm_config):
             self.model_runner.reload_weights(**kwargs)
+        _refresh_glm_weight_caches(self.model_runner.model)
 
     def _get_native_layerwise_reload_targets(self) -> list[torch.nn.Module]:
         """Select modules whose runtime layout must be restored before loading.
@@ -1900,6 +1955,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                             model, reloaded_module_ids
                         )
                     _refresh_hpc_modules_after_layerwise_reload(model)
+                    _refresh_glm_weight_caches(model)
                     self._maybe_process_draft_after_loading(
                         process_weights_after_loading
                     )
@@ -1959,6 +2015,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                 process_weights_after_loading(
                     self.model_runner.model, self.model_config, self.device
                 )
+                _refresh_glm_weight_caches(self.model_runner.model)
                 self._maybe_process_draft_after_loading(process_weights_after_loading)
             self._maybe_process_mtp_drafter_after_loading()
 

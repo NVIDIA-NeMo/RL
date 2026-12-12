@@ -1142,6 +1142,12 @@ class TestSetupModelAndOptimizer:
         tokenizer.pad_token_id = 0
         return tokenizer
 
+    @pytest.fixture(autouse=True)
+    def mock_te_patches(self):
+        """Prevent setup_model_and_optimizer tests from monkey-patching global TE state."""
+        with patch("nemo_rl.models.automodel.setup.apply_te_patches") as mock_fn:
+            yield mock_fn
+
     @pytest.mark.parametrize(
         "use_te, optimizer_kwargs, expected_dtype",
         [
@@ -1175,6 +1181,7 @@ class TestSetupModelAndOptimizer:
         mock_get_class,
         mock_get_rank,
         mock_lambda_lr,
+        mock_te_patches,
         mock_config,
         mock_runtime_config,
         mock_distributed_context,
@@ -1222,6 +1229,7 @@ class TestSetupModelAndOptimizer:
             init_optimizer=True,
         )
 
+        mock_te_patches.assert_called_once_with()
         assert isinstance(result, ModelAndOptimizerState)
         # Automodel r0.6.0 requires the distributed topology + policies to arrive as a
         # single DistributedSetup; the separate kwargs are rejected with a TypeError.
@@ -1509,6 +1517,7 @@ class TestSetupModelAndOptimizer:
         self,
         mock_get_class,
         mock_get_rank,
+        mock_te_patches,
         mock_config,
         mock_runtime_config,
         mock_distributed_context,
@@ -1546,6 +1555,7 @@ class TestSetupModelAndOptimizer:
             init_optimizer=False,
         )
 
+        mock_te_patches.assert_not_called()
         assert result.optimizer is None
         assert result.scheduler is None
         call_kwargs = mock_runtime_config.model_class.from_pretrained.call_args[1]

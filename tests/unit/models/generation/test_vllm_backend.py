@@ -903,6 +903,68 @@ def test_refresh_hpc_modules_after_layerwise_reload(monkeypatch):
     hpc_module.process_weights_after_loading.assert_called_once_with(model)
 
 
+@pytest.mark.vllm
+def test_refresh_glm_weight_caches_in_place():
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    class Glm5NextLinearAttention(torch.nn.Module):
+        def __init__(self, cached: bool = True) -> None:
+            super().__init__()
+            for idx, kind in enumerate(("q", "k", "v"), start=2):
+                conv = torch.nn.Module()
+                conv.weight = torch.nn.Parameter(torch.full((2, 1, 4), float(idx)))
+                setattr(self, f"{kind}_conv1d", conv)
+            with torch.inference_mode():
+                self._merged_conv_weight = torch.zeros(6, 4) if cached else None
+
+    class Indexer(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.head_dim = 2
+            self.wk_weights_proj = torch.nn.Module()
+            self.wk_weights_proj.weight = torch.nn.Parameter(
+                torch.tensor(
+                    [
+                        [1.0, 2.0, 3.0, 4.0],
+                        [5.0, 6.0, 7.0, 8.0],
+                        [9.0, 10.0, 11.0, 12.0],
+                    ],
+                    dtype=torch.bfloat16,
+                )
+            )
+            with torch.inference_mode():
+                self._wp_fp32 = torch.zeros(4, 1, dtype=torch.float32)
+
+    Indexer.__module__ = "vllm.models.glm5next.common.attention"
+
+    kda, uncached_kda, indexer = (
+        Glm5NextLinearAttention(),
+        Glm5NextLinearAttention(cached=False),
+        Indexer(),
+    )
+    unrelated = torch.nn.Module()
+    unrelated._merged_conv_weight = torch.ones(1)
+    unrelated._wp_fp32 = torch.ones(1)
+    kda_ptr, wp_ptr = kda._merged_conv_weight.data_ptr(), indexer._wp_fp32.data_ptr()
+
+    refreshed = vllm_backend._refresh_glm_weight_caches(
+        torch.nn.Sequential(kda, uncached_kda, indexer, unrelated)
+    )
+
+    assert refreshed == {"kda": 1, "indexer": 1}
+    assert kda._merged_conv_weight.data_ptr() == kda_ptr
+    assert indexer._wp_fp32.data_ptr() == wp_ptr
+    assert torch.equal(
+        kda._merged_conv_weight,
+        torch.cat([torch.full((2, 4), v) for v in (2.0, 3.0, 4.0)], dim=0),
+    )
+    assert uncached_kda._merged_conv_weight is None
+    assert indexer._wp_fp32.dtype == torch.float32
+    assert torch.equal(indexer._wp_fp32, torch.tensor([[9.0], [10.0], [11.0], [12.0]]))
+    assert torch.equal(unrelated._merged_conv_weight, torch.ones(1))
+    assert torch.equal(unrelated._wp_fp32, torch.ones(1))
+
+
 class _DeferredReloadLayer(torch.nn.Module):
     def __init__(self) -> None:
         super().__init__()
