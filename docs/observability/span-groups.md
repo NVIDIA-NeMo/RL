@@ -64,6 +64,35 @@ One consequence worth knowing: registration is an *import side effect*, so a gro
 | `data_plane` | RL | `rl.data_plane.<op>` — one span per transfer-queue operation from a batch-shaped caller. The twelve ops give `rl.data_plane.register`, `rl.data_plane.claim_meta`, `rl.data_plane.get_data`, `rl.data_plane.check_consumption_status`, `rl.data_plane.put`, `rl.data_plane.get`, `rl.data_plane.list_sample_ids`, `rl.data_plane.clear`, `rl.data_plane.capture_checkpoint`, `rl.data_plane.save_checkpoint`, `rl.data_plane.load_checkpoint`, `rl.data_plane.close`. The nixl backend's checkpoint restore adds `rl.data_plane.restore_shards`, which covers reading the saved shards back into the store |
 | `per_prompt` | RL | spans emitted once per prompt: `rl.sc.generate_and_push`, the rollout path's `rl.data_plane.put`, and `rl.gym.run_rollouts` when the single controller dispatches it. A cardinality axis rather than a phase — see [Per-prompt spans](#per-prompt-spans) |
 | `efficiency` | RL | idle phases on async GRPO — driver-side `rl.idle.buffer_starvation`, `rl.idle.refit_bubble`, and collector-side `rl.idle.refit_event_wait`, `rl.idle.generation_limit_pause` |
+| `checkpoint_detail` | RL | opt-in only, not in `default` or `per_step`: `rl.checkpoint.detail.<phase>` for Gym checkpoint control, the prefix pipeline and the prefix writer. See [Checkpoint detail](#checkpoint-detail-opt-in) |
+
+### Checkpoint detail (opt-in)
+
+Add `checkpoint_detail` explicitly (for example, `telemetry.span_groups: "default,checkpoint_detail"`) to observe checkpoint control and prefix preparation without enabling per-prompt traces. It is absent from the `default` and `per_step` presets and included in `all`. Its metrics are listed in [Metrics](metrics.md).
+
+Detail spans are named `rl.checkpoint.detail.<phase>`:
+
+| Phase | What it includes |
+|---|---|
+| `coordinator.prepare/commit/retire/forget/renew/restore/resume` | One coordinated operation, including dispatch, replies and local bookkeeping. |
+| `control.collect` | Waiting for the operation's replica replies; its metric points carry the control operation. |
+| `control.reply` | One replica reply after submission; instance ID is trace-only. Includes admission, remote work and reply delivery, not a pure Ray queue measurement. |
+| `gym.prepare/commit/retire/forget/renew/restore/resume` | Actor-side operation through the Gym adapter, after Ray schedules the method. |
+| `controller.retire` | Retirement inventory, remote retirement and finished-rollout bookkeeping. |
+| `controller.reply_drain` | Waiting for replies Gym did not export. |
+| `prefix.cut` | One generation cut on a vLLM worker, from submission to its receipt; carries the checkpoint ID (trace-only). The parent of that cut's other `prefix.*` spans. |
+| `prefix.prepare` | One synchronous generator advance: progress capture, record/digest construction and transaction preparation, until the next write is yielded. |
+| `prefix.settle` | Applying durable write replies and sealing transactions. |
+| `prefix.write` | A coalesced write, including retries/fallbacks handled by the existing pipeline. |
+| `prefix.encode` | Encoding rows into numeric columns and a TensorDict. |
+| `prefix.put` | The sink's PUT including writer handoff when configured. |
+| `writer.put` | Writer-side reconstruction plus backend PUT. |
+| `writer.reconstruct` | Rebuilding TensorDict views of the received columns. |
+| `writer.backend_put` | The writer's native data-plane client call. |
+
+These are umbrella spans, with no goodput bucket: phases nest, overlap, and run in different processes. Do not add them to derive blocking time. Keep using `gym_parked_seconds`, `exclusive_hold_seconds` and the existing snapshot timing metrics for end-to-end pause measurements.
+
+Trace context uses the existing Ray carrier helpers on coordinator-to-Gym and generation-to-writer calls. A cut reaches the vLLM worker as Gym's HTTP call, which carries no trace context, so each cut opens its own `prefix.cut` trace: the pipeline threads reattach it in preparation, write and settle, and it is not linked to the coordinator's trace. Match the two by the checkpoint ID. A coalesced write uses its first inventory's parent; its workload is counted once, not once per parent.
 
 ## Examples
 
@@ -106,7 +135,7 @@ The controlling group is shown for each; a span is emitted whenever its group is
 | **Distillation** | `rl.distillation.job`, `rl.distillation.step`, `rl.distillation.data_processing`, `rl.distillation.generation`, `rl.distillation.teacher_logprob_inference`, `rl.distillation.policy_training`, `rl.distillation.checkpointing`, `rl.distillation.evaluate` |
 | **SingleController** | `rl.sc.job`, `rl.sc.step`, `rl.sc.logprob_inference_prep`, `rl.sc.policy_and_reference_logprobs`, `rl.sc.value_inference_prep`, `rl.sc.value_inference`, `rl.sc.advantage_calculation`, `rl.sc.training_prep`, `rl.sc.policy_training`, `rl.sc.policy_optimizer_step`, `rl.sc.value_training`, `rl.sc.checkpointing`, `rl.sc.rollout_checkpoint.save` — opened inside the `SingleControllerActor`, which is where the run actually lives |
 | **SingleController** (rollout) | `rl.sc.generate_and_push` — `per_prompt` group (umbrella, so unbucketed), one span per dispatch attempt; and `idle/buffer_starvation` / `idle/refit_bubble` reusing async GRPO's `efficiency` category names. `rl.idle.buffer_starvation` is one span per *wait*, not per poll — the pump retries every 5 ms, so a span per iteration would bury a startup stall under thousands of them; it carries `rl.idle.polls` |
-| **Transfer queue** | `rl.data_plane.<op>` — `data_plane` group, or `per_prompt` when the caller is a rollout; emitted wherever a data-plane client is built (SC actor, `TQPolicy` / `TQValue` workers) |
+| **Transfer queue** | `rl.data_plane.<op>` — `data_plane` group, or `per_prompt` when the caller is a rollout; emitted wherever a data-plane client is built (SC actor, `TQPolicy` / `TQValue` workers, and the prefix writer when `checkpoint_detail` is on) |
 | **NeMo-Gym** | `rl.gym.run_rollouts` — one span per dispatch in the `NemoGym` actor, carrying `rl.gym.batch_size`; the HTTP calls Gym makes nest under it — see [NeMo-Gym spans](#nemo-gym-spans-cross-the-http-boundary). `rollout` group from the sync batch path, `per_prompt` from the single controller, which dispatches one per prompt. Umbrella either way, so unbucketed: these overlap |
 | **vLLM** (driver-side) | `rl.vllm.generate`, `rl.vllm.generate_text` — `generation` group; nested under the active rollout span |
 | **vLLM** (worker-side) | `rl.vllm.load_model` — `model_init` group; a root span in the generation worker's process, since Ray carries no trace context into `__init__` |
@@ -199,7 +228,7 @@ Leaf groups are tagged automatically when using `nemo_rl.telemetry.instrumentati
 
 | Group | `rl.bucket` |
 |---|---|
-| `job`, `step`, `rollout`, `model_init`, `evaluate`, `setup`, `per_prompt` (aliased `U_JOB`, `U_STEP`, …) | *(none — umbrella)* |
+| `job`, `step`, `rollout`, `model_init`, `evaluate`, `setup`, `per_prompt`, `checkpoint_detail` (aliased `U_JOB`, `U_STEP`, …) | *(none — umbrella)* |
 | `generation`, `reward`, `policy_update` | `productive` |
 | `data_processing`, `data_plane`, `checkpoint`, `logprob`, `advantage` | `overhead` — except `rl.checkpoint.finalize` and `rl.sc.rollout_checkpoint.save`, which are unbucketed because they overlap training (see below) |
 | `efficiency` | `idle` for the two driver-side phases; *none* for the two collector-side ones (see below) |

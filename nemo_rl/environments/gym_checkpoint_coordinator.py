@@ -21,9 +21,9 @@ import json
 import os
 import time
 import warnings
-from collections.abc import AsyncIterator, Iterable, Mapping
-from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass
+from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +37,8 @@ from nemo_rl.environments.gym_checkpoint_adapter import (
 )
 from nemo_rl.environments.nemo_gym import NemoGymShardSet
 from nemo_rl.experience.failures import FailureClass, classify_rollout_failure
+from nemo_rl.telemetry.checkpoint import checkpoint_phase, checkpoint_timed
+from nemo_rl.telemetry.instrumentation import dispatch_with_trace_context
 
 GYM_CHECKPOINT_MANIFEST_FILENAME = "gym_checkpoint.json"
 # Capture lineage must include the configured model identity to preserve token masks.
@@ -262,6 +264,27 @@ class GymCheckpointPrepared:
     generation_cut_counts: dict[str, int]
 
 
+@dataclass
+class GymCheckpointTimings:
+    """Wall seconds one Gym checkpoint spent in each step, filled in as it runs."""
+
+    # Summed per step: lease renewals and resume retries repeat.
+    seconds: dict[str, float] = field(default_factory=dict)
+    # Each instance's reply time to the step's call, for prepare and commit.
+    reply_seconds: dict[str, dict[str, float]] = field(default_factory=dict)
+
+    @contextmanager
+    def timed(self, step: str) -> Iterator[None]:
+        """Add the wall time of the enclosed block to ``step``."""
+        started = time.monotonic()
+        try:
+            yield
+        finally:
+            self.seconds[step] = self.seconds.get(step, 0.0) + (
+                time.monotonic() - started
+            )
+
+
 @dataclass(frozen=True)
 class GymCheckpointCommitResult:
     """Outer manifest plus each Gym actor's validated commit summary."""
@@ -350,6 +373,7 @@ class GymCheckpointCoordinator:
         references: Mapping[str, Any],
         *,
         deadline_ts: float,
+        reply_seconds: dict[str, float] | None = None,
     ) -> dict[str, Any]:
         """Wait for every actor's reply, but never past the call's deadline.
 
@@ -357,41 +381,61 @@ class GymCheckpointCoordinator:
         event loop is stuck, or a call Ray never schedules, would otherwise be
         waited on forever. Giving up is safe: a Gym deployment left parked
         reopens by itself when its checkpoint lease expires.
-        """
-        tasks = {
-            instance_id: asyncio.ensure_future(reference)
-            for instance_id, reference in references.items()
-        }
-        grace_s = min(self._control_timeout_s, _MAX_REPLY_GRACE_S)
-        timeout_s = max(0.0, deadline_ts - time.time()) + grace_s
-        try:
-            await asyncio.wait(tasks.values(), timeout=timeout_s)
-        except BaseException:
-            for task in tasks.values():
-                task.cancel()
-            raise
-        results: dict[str, Any] = {}
-        failures: dict[str, BaseException] = {}
-        for instance_id, task in tasks.items():
-            if not task.done():
-                task.cancel()
-                _cancel_remote(references[instance_id])
-                failures[instance_id] = TimeoutError(
-                    f"no reply within {timeout_s:.1f}s of the {operation} call"
-                )
-            elif task.cancelled():
-                failures[instance_id] = asyncio.CancelledError()
-            elif task.exception() is not None:
-                failures[instance_id] = task.exception()
-            else:
-                results[instance_id] = task.result()
-        if failures:
-            raise GymCheckpointOperationError(operation, failures)
-        return results
 
+        ``reply_seconds``, when given, receives each answering instance's reply
+        time, measured from just after the calls were submitted.
+        """
+        submitted = time.monotonic()
+
+        async def observed_reply(instance_id: str, reference: Any) -> Any:
+            with checkpoint_phase(
+                "control.reply", operation=operation, instance_id=instance_id
+            ):
+                result = await reference
+            if reply_seconds is not None:
+                reply_seconds[instance_id] = time.monotonic() - submitted
+            return result
+
+        with checkpoint_phase("control.collect", operation=operation):
+            tasks = {
+                instance_id: asyncio.ensure_future(
+                    observed_reply(instance_id, reference)
+                )
+                for instance_id, reference in references.items()
+            }
+            grace_s = min(self._control_timeout_s, _MAX_REPLY_GRACE_S)
+            timeout_s = max(0.0, deadline_ts - time.time()) + grace_s
+            try:
+                await asyncio.wait(tasks.values(), timeout=timeout_s)
+            except BaseException:
+                for task in tasks.values():
+                    task.cancel()
+                raise
+            results: dict[str, Any] = {}
+            failures: dict[str, BaseException] = {}
+            for instance_id, task in tasks.items():
+                if not task.done():
+                    task.cancel()
+                    _cancel_remote(references[instance_id])
+                    failures[instance_id] = TimeoutError(
+                        f"no reply within {timeout_s:.1f}s of the {operation} call"
+                    )
+                elif task.cancelled():
+                    failures[instance_id] = asyncio.CancelledError()
+                elif (error := task.exception()) is not None:
+                    failures[instance_id] = error
+                else:
+                    results[instance_id] = task.result()
+            if failures:
+                raise GymCheckpointOperationError(operation, failures)
+            return results
+
+    @checkpoint_timed("coordinator.prepare")
     async def prepare(
         self,
         checkpoint_id: str,
+        *,
+        reply_seconds: dict[str, float] | None = None,
     ) -> dict[str, GymCheckpointPrepareSummary]:
         self._latest_checkpoint_id = checkpoint_id
         # Parking waits for in-flight agent and environment steps to reach a
@@ -400,13 +444,15 @@ class GymCheckpointCoordinator:
         results = await self._collect(
             "prepare",
             {
-                instance_id: handle.checkpoint_prepare.remote(
+                instance_id: dispatch_with_trace_context(
+                    handle.checkpoint_prepare,
                     checkpoint_id,
                     deadline_ts=deadline_ts,
                 )
                 for instance_id, handle in self._handles.items()
             },
             deadline_ts=deadline_ts,
+            reply_seconds=reply_seconds,
         )
         summaries = {instance_id: result for instance_id, result in results.items()}
         blockers = {
@@ -418,12 +464,14 @@ class GymCheckpointCoordinator:
             raise GymCheckpointNotReady(blockers)
         return summaries
 
+    @checkpoint_timed("coordinator.renew")
     async def renew(self, checkpoint_id: str) -> None:
         deadline_ts = self._deadline()
         await self._collect(
             "renew",
             {
-                instance_id: handle.checkpoint_renew.remote(
+                instance_id: dispatch_with_trace_context(
+                    handle.checkpoint_renew,
                     checkpoint_id,
                     deadline_ts=deadline_ts,
                 )
@@ -461,6 +509,7 @@ class GymCheckpointCoordinator:
             for instance_id in self._handles
         }
 
+    @checkpoint_timed("coordinator.commit")
     async def commit(
         self,
         checkpoint_id: str,
@@ -468,6 +517,7 @@ class GymCheckpointCoordinator:
         episodes_by_instance: Mapping[str, tuple[GymCheckpointEpisode, ...]],
         *,
         restarts: Mapping[str, tuple[GymCheckpointEpisode, ...]],
+        reply_seconds: dict[str, float] | None = None,
     ) -> GymCheckpointCommitResult:
         """Save ``episodes_by_instance`` and record ``restarts`` as starting over.
 
@@ -480,7 +530,8 @@ class GymCheckpointCoordinator:
         summaries: dict[str, GymCheckpointCommitSummary] = await self._collect(
             "commit",
             {
-                instance_id: self._handles[instance_id].checkpoint_commit.remote(
+                instance_id: dispatch_with_trace_context(
+                    self._handles[instance_id].checkpoint_commit,
                     checkpoint_id,
                     str(checkpoint_root),
                     episodes,
@@ -489,6 +540,7 @@ class GymCheckpointCoordinator:
                 for instance_id, episodes in inventory.items()
             },
             deadline_ts=deadline_ts,
+            reply_seconds=reply_seconds,
         )
         # The adapter already checked every participant's export against the
         # episodes requested here.
@@ -522,6 +574,7 @@ class GymCheckpointCoordinator:
             instances=summaries,
         )
 
+    @checkpoint_timed("coordinator.retire")
     async def retire(
         self,
         checkpoint_id: str,
@@ -533,7 +586,8 @@ class GymCheckpointCoordinator:
         await self._collect(
             "retire",
             {
-                instance_id: self._handles[instance_id].checkpoint_retire.remote(
+                instance_id: dispatch_with_trace_context(
+                    self._handles[instance_id].checkpoint_retire,
                     checkpoint_id,
                     episodes,
                     deadline_ts=deadline_ts,
@@ -543,6 +597,7 @@ class GymCheckpointCoordinator:
             deadline_ts=deadline_ts,
         )
 
+    @checkpoint_timed("coordinator.forget")
     async def forget(
         self,
         checkpoint_id: str,
@@ -562,7 +617,8 @@ class GymCheckpointCoordinator:
         await self._collect(
             "forget",
             {
-                instance_id: self._handles[instance_id].checkpoint_forget.remote(
+                instance_id: dispatch_with_trace_context(
+                    self._handles[instance_id].checkpoint_forget,
                     checkpoint_id,
                     tuple(sorted({episode.rollout_id for episode in episodes})),
                     deadline_ts=deadline_ts,
@@ -622,6 +678,7 @@ class GymCheckpointCoordinator:
             },
         )
 
+    @checkpoint_timed("coordinator.restore")
     async def restore(
         self,
         restore_id: str,
@@ -635,7 +692,8 @@ class GymCheckpointCoordinator:
             await self._collect(
                 "restore",
                 {
-                    instance_id: self._handles[instance_id].checkpoint_restore.remote(
+                    instance_id: dispatch_with_trace_context(
+                        self._handles[instance_id].checkpoint_restore,
                         restore_id,
                         str(checkpoint_root),
                         episodes,
@@ -701,6 +759,7 @@ class GymCheckpointCoordinator:
         else:
             await self.resume(restore_id)
 
+    @checkpoint_timed("coordinator.resume")
     async def resume(self, checkpoint_id: str) -> None:
         """Reopen every deployment, retrying the ones a transient failure left closed."""
         handles = dict(self._handles)
@@ -710,7 +769,8 @@ class GymCheckpointCoordinator:
                 await self._collect(
                     "resume",
                     {
-                        instance_id: handle.checkpoint_resume.remote(
+                        instance_id: dispatch_with_trace_context(
+                            handle.checkpoint_resume,
                             checkpoint_id,
                             deadline_ts=deadline_ts,
                         )
@@ -735,6 +795,7 @@ class GymCheckpointCoordinator:
         self,
         checkpoint_id: str,
         stop: asyncio.Event,
+        timings: GymCheckpointTimings,
     ) -> None:
         """Keep a prepared Gym deployment parked during a slow outer save."""
         interval_s = max(0.01, min(self._control_timeout_s / 3.0, 10.0))
@@ -742,32 +803,43 @@ class GymCheckpointCoordinator:
             try:
                 await asyncio.wait_for(stop.wait(), timeout=interval_s)
             except TimeoutError:
-                await self.renew(checkpoint_id)
+                with timings.timed("renew"):
+                    await self.renew(checkpoint_id)
             else:
                 return
 
     @asynccontextmanager
     async def prepared(
-        self, checkpoint_id: str
+        self,
+        checkpoint_id: str,
+        *,
+        timings: GymCheckpointTimings | None = None,
     ) -> AsyncIterator[GymCheckpointPrepared]:
         """Prepare every deployment, renew its lease, and always release it.
 
         Yields each instance's restarts, the episodes a commit must leave out,
-        and Gym's generation-cut counts.
+        and Gym's generation-cut counts. ``timings``, when given, receives the
+        prepare, renew and resume times and each instance's prepare reply time.
         Gym resumes when the body exits, before the caller publishes, so new
         rollouts wait only for Gym's own commit. Once the body succeeded every
         commit is written and resume only reopens admission: a resume that
         still fails is reported, not raised, since Gym's lease reopens that
         deployment on its own and the checkpoint stays valid.
         """
+        timings = timings if timings is not None else GymCheckpointTimings()
         try:
-            summaries = await self.prepare(checkpoint_id)
+            with timings.timed("prepare"):
+                summaries = await self.prepare(
+                    checkpoint_id,
+                    reply_seconds=timings.reply_seconds.setdefault("prepare", {}),
+                )
             # A prepare may use most of its original deadline. Refresh once before
             # the outer controller begins disk I/O, then keep the lease alive.
-            await self.renew(checkpoint_id)
+            with timings.timed("renew"):
+                await self.renew(checkpoint_id)
             stop = asyncio.Event()
             renew_task = asyncio.create_task(
-                self._renew_until_stopped(checkpoint_id, stop)
+                self._renew_until_stopped(checkpoint_id, stop, timings)
             )
             body_error: BaseException | None = None
             try:
@@ -802,7 +874,8 @@ class GymCheckpointCoordinator:
                     )
         except BaseException as error:
             try:
-                await self.resume(checkpoint_id)
+                with timings.timed("resume"):
+                    await self.resume(checkpoint_id)
             except Exception as resume_error:
                 error.add_note(
                     "Gym checkpoint cleanup also failed: "
@@ -811,7 +884,8 @@ class GymCheckpointCoordinator:
             raise
         else:
             try:
-                await self.resume(checkpoint_id)
+                with timings.timed("resume"):
+                    await self.resume(checkpoint_id)
             except GymCheckpointOperationError as error:
                 warnings.warn(
                     f"Gym checkpoint {checkpoint_id!r} is saved, but resume failed on "

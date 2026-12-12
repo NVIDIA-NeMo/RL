@@ -2449,7 +2449,8 @@ class VllmAsyncGenerationWorkerImpl(
             # Teardown must unblock an in-flight remote PUT, not await it forever.
             prefix_writer = getattr(self, "_prefix_writer", None)
             if prefix_writer is not None:
-                prefix_writer.close()
+                # Off the loop: close can wait on the writer's telemetry flush.
+                await asyncio.to_thread(prefix_writer.close)
                 self._prefix_writer = None
             packed_hook = getattr(self, "_packed_capture_hook", None)
             if packed_hook is not None:

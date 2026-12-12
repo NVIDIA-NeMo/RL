@@ -191,6 +191,7 @@ class _FakeEnvironmentSnapshot:
     """An environment's part of a snapshot that records its check and its pause."""
 
     restarted_rollouts = 0
+    paused_seconds = 0.0
 
     def __init__(self) -> None:
         self.checked_cuts: list[Any] = []
@@ -203,8 +204,8 @@ class _FakeEnvironmentSnapshot:
         self.checked_staging_keys.append(tq_staging_keys)
         return frozenset()
 
-    def metrics(self, paused_seconds: float) -> dict[str, float]:
-        return {"environment_paused_seconds": paused_seconds}
+    def metrics(self) -> dict[str, float]:
+        return {"environment_paused_seconds": self.paused_seconds}
 
 
 class _FakeEnvironmentCheckpoint(NoEnvironmentCheckpoint):
@@ -3024,7 +3025,10 @@ class TestPeriodicRolloutCheckpoint:
 
         @contextlib.asynccontextmanager
         async def snapshot(_path):
+            # The environment owns its pause, as Gym does from admission close.
+            paused_since = time.monotonic()
             yield environment_snapshot
+            environment_snapshot.paused_seconds = time.monotonic() - paused_since
 
         actor._environment_checkpoint = _FakeEnvironmentCheckpoint(snapshot)
         attach_rollout_checkpointing(actor)

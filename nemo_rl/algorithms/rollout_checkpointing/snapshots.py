@@ -994,7 +994,6 @@ class RolloutSnapshotter(_UsesRolloutParts):
             tq_persist_seconds = 0.0
             tq_release_seconds = 0.0
             try:
-                environment_pause_started = time.monotonic()
                 async with contextlib.AsyncExitStack() as environment_phase:
                     (
                         entered,
@@ -1040,11 +1039,6 @@ class RolloutSnapshotter(_UsesRolloutParts):
                         )
                         snapshot_cut = captured.state
                     barrier_released = time.monotonic()
-                # Dispatch reopens and the environment resumes when that block
-                # exits, so this spans every second new rollouts could not start.
-                environment_paused_seconds = (
-                    time.monotonic() - environment_pause_started
-                )
                 # Persist before a staged snapshot is adopted: adoption renames
                 # tmp_path, which holds the captured data-plane directory.
                 if captured.data_plane is not None:
@@ -1159,12 +1153,10 @@ class RolloutSnapshotter(_UsesRolloutParts):
             environment_metrics: dict[str, float] = {}
             if environment_snapshot is not None:
                 restarted_rollouts = environment_snapshot.restarted_rollouts
-                environment_metrics = environment_snapshot.metrics(
-                    environment_paused_seconds
-                )
+                environment_metrics = environment_snapshot.metrics()
                 checkpoint_metrics.update(environment_metrics)
                 _warn_if_environment_paused_past_interval(
-                    environment_paused_seconds,
+                    environment_snapshot.paused_seconds,
                     self._master_config.rollout_checkpointing.snapshot_attempt_interval_s,
                 )
             self._log_metrics(

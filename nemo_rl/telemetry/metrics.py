@@ -173,6 +173,16 @@ RL_CHECKPOINT_SECONDS_SINCE_LAST_SUCCESS_METRIC = (
 )
 RL_CHECKPOINT_OUTCOME_ATTR = "rl.checkpoint.outcome"
 RL_CHECKPOINT_REASON_ATTR = "rl.checkpoint.reason"
+# The opt-in checkpoint_detail group's series, recorded in nemo_rl.telemetry.checkpoint.
+RL_CHECKPOINT_DETAIL_DURATION_METRIC = "rl.checkpoint.detail.duration"
+RL_CHECKPOINT_DETAIL_THREAD_CPU_METRIC = "rl.checkpoint.detail.thread_cpu"
+RL_CHECKPOINT_DETAIL_PREPARED_ROWS_METRIC = "rl.checkpoint.detail.prepared_rows"
+RL_CHECKPOINT_DETAIL_DELTA_POSITIONS_METRIC = "rl.checkpoint.detail.delta_positions"
+RL_CHECKPOINT_DETAIL_CUMULATIVE_TOKENS_METRIC = "rl.checkpoint.detail.cumulative_tokens"
+RL_CHECKPOINT_DETAIL_ESTIMATED_PAYLOAD_METRIC = "rl.checkpoint.detail.estimated_payload"
+RL_CHECKPOINT_DETAIL_ROUTE_BYTES_METRIC = "rl.checkpoint.detail.route_bytes"
+RL_CHECKPOINT_DETAIL_CALLS_METRIC = "rl.checkpoint.detail.calls"
+RL_CHECKPOINT_DETAIL_FAILED_CALLS_METRIC = "rl.checkpoint.detail.failed_calls"
 
 # Keys that ``print_efficiency_summary`` puts in the Logger dict.
 _EFFICIENCY_KEY_PREFIX = "efficiency/"
@@ -227,6 +237,17 @@ _CHECKPOINT_DURATION_PHASES = {
     "snapshot_commit_seconds": "publication",
     "trainer_publish_wait_seconds": "trainer_publish_wait",
     "gym_parked_seconds": "gym_parked",
+    "obsolete_cut_rows_delete_seconds": "obsolete_cut_rows_delete",
+    "gym_retire_seconds": "gym_retire",
+    "gym_prepare_seconds": "gym_prepare",
+    "gym_renew_seconds": "gym_renew",
+    "gym_commit_seconds": "gym_commit",
+    "gym_reply_drain_seconds": "gym_reply_drain",
+    "gym_resume_seconds": "gym_resume",
+    "gym_prepare_slowest_reply_seconds": "gym_prepare_slowest_reply",
+    "gym_prepare_median_reply_seconds": "gym_prepare_median_reply",
+    "gym_commit_slowest_reply_seconds": "gym_commit_slowest_reply",
+    "gym_commit_median_reply_seconds": "gym_commit_median_reply",
     "gym_release_seconds": "gym_release",
     "total_load_seconds": "total",
     "snapshot_resolution_seconds": "snapshot_resolution",
@@ -399,6 +420,65 @@ def _metric_specs() -> list[MetricSpec]:
             callback=row.callback,
         )
         for row in recorded_metrics()
+    )
+    specs.extend(
+        MetricSpec(registry_key(name), name, kind, unit=unit, description=description)
+        for name, kind, unit, description in (
+            (
+                RL_CHECKPOINT_DETAIL_DURATION_METRIC,
+                "histogram",
+                "s",
+                "One detailed phase; phases may nest and overlap.",
+            ),
+            (
+                RL_CHECKPOINT_DETAIL_THREAD_CPU_METRIC,
+                "histogram",
+                "s",
+                "Synchronous phase thread CPU; not a direct GIL-wait measurement.",
+            ),
+            (
+                RL_CHECKPOINT_DETAIL_PREPARED_ROWS_METRIC,
+                "counter",
+                "{row}",
+                "Prepared prefix rows, before durable PUT acknowledgement.",
+            ),
+            (
+                RL_CHECKPOINT_DETAIL_DELTA_POSITIONS_METRIC,
+                "counter",
+                "{token}",
+                "Prepared delta positions, including prompt positions in first chunks.",
+            ),
+            (
+                RL_CHECKPOINT_DETAIL_CUMULATIVE_TOKENS_METRIC,
+                "counter",
+                "{token}",
+                "Generated prefix positions referenced by uncached durable receipts, including reused history.",
+            ),
+            (
+                RL_CHECKPOINT_DETAIL_ESTIMATED_PAYLOAD_METRIC,
+                "counter",
+                "By",
+                "Prepared payload reservation estimate, not measured network traffic.",
+            ),
+            (
+                RL_CHECKPOINT_DETAIL_ROUTE_BYTES_METRIC,
+                "counter",
+                "By",
+                "Route attachment bytes of prepared prefix rows.",
+            ),
+            (
+                RL_CHECKPOINT_DETAIL_CALLS_METRIC,
+                "counter",
+                "{call}",
+                "Call dispositions in uncached prefix receipts.",
+            ),
+            (
+                RL_CHECKPOINT_DETAIL_FAILED_CALLS_METRIC,
+                "counter",
+                "{call}",
+                "Failed model cuts by bounded source-owned reason.",
+            ),
+        )
     )
     return specs
 
