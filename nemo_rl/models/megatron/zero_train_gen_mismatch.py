@@ -418,6 +418,65 @@ def _use_full_vocab_log_softmax() -> None:
             setattr(model_utils, name, shim_cls(current))
 
 
+def _use_torch_swiglu() -> None:
+    """Keep Megatron-Core's bias-free SwiGLU on its torch path in batch-invariant mode.
+
+    Megatron-Core sends bias-free SwiGLU through Triton kernels whenever Triton is
+    installed, in batch-invariant mode too. They round differently from the
+    activation inside generation's fused MoE kernels, so MoE expert outputs, and
+    the train/generation KL of SwiGLU MoE models, stop matching bitwise. The torch
+    path matches generation. Older Megatron-Core has no Triton path and no flag.
+    """
+    # Deferred: Megatron-Core exists only in worker venvs.
+    from megatron.core.fusions import fused_bias_swiglu
+
+    if hasattr(fused_bias_swiglu, "HAVE_TRITON"):
+        fused_bias_swiglu.HAVE_TRITON = False
+
+
+def _unfused_mxfp8_rmsnorm_fwd(rmsnorm_fwd, mxfp8_quantizer_cls):
+    """Wrap TE's ``rmsnorm_fwd`` so MXFP8 output is quantized from the bf16 norm output."""
+
+    def wrapper(*args):
+        # Trailing args: ln_out, quantizer, otype, sm_margin, zero_centered_gamma.
+        ln_out, quantizer = args[-5], args[-4]
+        if ln_out is not None or not isinstance(quantizer, mxfp8_quantizer_cls):
+            return rmsnorm_fwd(*args)
+        y, mu, rsigma = rmsnorm_fwd(*args[:-5], None, None, *args[-3:])
+        return quantizer(y), mu, rsigma
+
+    wrapper._nemo_rl_unfused_mxfp8 = True
+    return wrapper
+
+
+def _use_unfused_mxfp8_rmsnorm() -> None:
+    """Quantize RMSNorm output to MXFP8 from bf16, whatever the token count.
+
+    Transformer Engine 2.22 fuses RMSNorm with MXFP8 quantization when the token
+    and hidden counts are multiples of 128. The fused kernel quantizes the FP32
+    normalized values; otherwise TE rounds them to bf16 first. Training and
+    generation run different token counts, so their MXFP8 inputs, and the
+    train/generation KL of MXFP8 models, stop matching bitwise. Always taking the
+    unfused path matches TE 2.18 and earlier, which never fused.
+    """
+    # Deferred: Transformer Engine exists only in worker venvs.
+    from transformer_engine.pytorch.module import _common
+    from transformer_engine.pytorch.tensor.mxfp8_tensor import MXFP8Quantizer
+
+    get_normalization_func = _common._get_normalization_func
+    if getattr(get_normalization_func, "_nemo_rl_unfused_mxfp8", False):
+        return
+
+    def patched(normalization: str, forward: bool):
+        func = get_normalization_func(normalization, forward)
+        if normalization == "RMSNorm" and forward:
+            return _unfused_mxfp8_rmsnorm_fwd(func, MXFP8Quantizer)
+        return func
+
+    patched._nemo_rl_unfused_mxfp8 = True
+    _common._get_normalization_func = patched
+
+
 def _enable_mcore_deterministic_tuning() -> None:
     """Pin Megatron-Core's Triton kernel configs when MAMBA_DETERMINISTIC=1 is set.
 
@@ -440,7 +499,10 @@ def _enable_mcore_deterministic_tuning() -> None:
 
 
 def enable_batch_invariant_kernels(config: PolicyConfig) -> None:
-    """Pin TE FA support and call MCore ``enable_batch_invariant_mode``."""
+    """Pin TE FA support, call MCore ``enable_batch_invariant_mode``, and pin rounding-sensitive kernels.
+
+    SwiGLU stays on torch and RMSNorm output is quantized to MXFP8 from bf16.
+    """
     megatron_cfg = config["megatron_cfg"]
     collective = megatron_cfg["batch_invariant_collective"]
 
@@ -458,6 +520,8 @@ def enable_batch_invariant_kernels(config: PolicyConfig) -> None:
     )
     _enable_mcore_deterministic_tuning()
     _use_full_vocab_log_softmax()
+    _use_torch_swiglu()
+    _use_unfused_mxfp8_rmsnorm()
     print(
         "[zero_train_gen_mismatch] batch-invariant kernels enabled: "
         f"backend={megatron_cfg['batch_invariant_backend']} "

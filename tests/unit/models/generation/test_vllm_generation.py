@@ -6376,9 +6376,18 @@ def test_vllm_megatron_weight_update_memory(cluster, tokenizer):
         peak_allocated = max(peak_allocated, status["peak_memory_allocated_mb"])
         peak_reserved = max(peak_reserved, status["peak_memory_reserved_mb"])
 
-    # Check memory stats - should be minimal after refit
-    assert current_allocated <= 0.1, "Memory should be minimal after refit completed"
-    assert current_reserved <= 2.1, "Memory should be minimal after refit completed"
+    # Check memory stats - should be minimal after refit. Transformer Engine 2.22+
+    # keeps one cuBLAS workspace (32 MiB + 1 KiB on Hopper and newer) allocated for
+    # the life of the process, so allow that much. The allocator reserves it as a
+    # 34 MiB segment (large blocks round up to 2 MiB).
+    te_cublas_workspace_mb = (32 * 1024 * 1024 + 1024) / (1024 * 1024)
+    te_cublas_workspace_reserved_mb = 34
+    assert current_allocated <= te_cublas_workspace_mb + 0.1, (
+        f"Memory should be minimal after refit completed, got {current_allocated} MB"
+    )
+    assert current_reserved <= te_cublas_workspace_reserved_mb + 2.1, (
+        f"Memory should be minimal after refit completed, got {current_reserved} MB"
+    )
 
     # Memory thresholds for Qwen2.5-0.5B model on 2 GPUs with Megatron
     assert peak_allocated < 6000, (

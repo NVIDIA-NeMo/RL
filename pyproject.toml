@@ -58,8 +58,8 @@ dependencies = [
   # torchaudio and torchcodec are NOT installed in the container image.
   # Run tools/install_audio_deps.sh before using audio features or audio tests.
   # Keep the base range compatible with every backend-specific pin (5.5.4 through
-  # 5.18.0). Environments without a backend extra resolve to the upper bound.
-  "transformers>=5.5.0,<=5.18.0",
+  # 5.21.1). Environments without a backend extra resolve to the upper bound.
+  "transformers>=5.5.0,<=5.21.1",
   "num2words>=0.5.14",                                                                                                       # for SmolVLM
   "timm",
   "open-clip-torch>=3.2.0",
@@ -172,7 +172,7 @@ automodel = [
   "mistral-common>=1.11.0",
   "mamba-ssm",
   "causal-conv1d",
-  "transformer-engine[pytorch,core_cu13] @ git+https://github.com/NVIDIA/TransformerEngine.git@v2.14.1",
+  "transformer-engine[pytorch,core_cu13]==2.18.0",
   "deep_ep @ git+https://github.com/deepseek-ai/DeepEP.git@17cfb817bccec3a9c247013360cc550c2bac441e",
 ]
 vllm = [
@@ -199,7 +199,7 @@ vllm = [
   # flashinfer-jit-cache 0.7.2 is a meta package over one wheel per GPU arch. They only
   # exist on the flashinfer cu130 index, and [tool.uv.sources] index pins only apply to
   # direct requirements, so each one is named here.
-  # sm110a and sm121a ship aarch64 wheels only (see the matching override-dependencies).
+  # sm110a and sm121a ship aarch64 wheels only (see the flashinfer-jit-cache dependency-metadata).
   "flashinfer-jit-cache-sm80==0.7.2.post1",
   "flashinfer-jit-cache-sm89==0.7.2.post1",
   "flashinfer-jit-cache-sm90a==0.7.2.post1",
@@ -251,8 +251,8 @@ mcore = [
   # megatron-bridge is installed straight from the submodule's own pyproject.toml, so its
   # dependencies (transformers, transformer-engine, megatron-core[dev,mlm] -> nvidia-modelopt,
   # onnxscript, flash-linear-attention, ...) flow transitively and pick up upstream changes on
-  # every submodule bump + `uv lock`. Do not mirror them here. transformer-engine's exact
-  # version is still pinned globally via [tool.uv] override-dependencies.
+  # every submodule bump + `uv lock`. Do not mirror them here. transformer-engine comes
+  # from Megatron-LM's own pin (only its metadata is mirrored, see dependency-metadata).
   # [te]/[ssm] activate megatron-bridge's transformer-engine and mamba-ssm/causal-conv1d extras.
   # megatron-core is intentionally NOT listed: it flows from megatron-bridge's own
   # dependency megatron-core[dev,mlm] and its [tool.uv.sources] path mapping, so Megatron-LM
@@ -271,8 +271,8 @@ mcore = [
   # flash-attn, mamba-ssm and causal-conv1d (built from source here) do not use.
   "torch==2.13.0",
   "torchvision==0.28.0",
-  # Matches main and the vllm extra. Megatron-Bridge accepts >=5.15,<5.21; ModelOpt (3c815f8d) warns from 5.19.
-  "transformers==5.16.1",
+  # Megatron-Bridge c945132 requires >=5.21.1,<5.24.
+  "transformers==5.21.1",
   "tilelang==0.1.13; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
   # Flash-attn version should be selected to satisfy both TE + vLLM requirements (xformers in particular)
   # https://github.com/NVIDIA/TransformerEngine/blob/v2.3/transformer_engine/pytorch/attention/dot_product_attention/utils.py#L108
@@ -280,8 +280,8 @@ mcore = [
   "flash-attn==2.8.1",
   # FlashAttention-4 (CuTe DSL). Required by megatron_cfg.flash_attention_version=4, which
   # zero_train_gen_mismatch / batch_invariant_mode pins on both train and generation.
-  # b27 supports QuACK's current packed-subtraction API and CUTLASS >=4.6.2.
-  "flash-attn-4==4.0.0b27 ; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+  # Matches Megatron-LM's megatron-core[dev] pin.
+  "flash-attn-4==4.0.0b33 ; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
   # FA4 requires apache-tvm-ffi >=0.1.12; TileLang 0.1.13 requires apache-tvm-ffi <0.1.13.
   "apache-tvm-ffi==0.1.12",
   # Core's tool.uv constraint is not inherited by downstream projects. Older
@@ -294,18 +294,18 @@ mcore = [
   "mamba-ssm",
   "causal-conv1d",
   "deep_ep @ git+https://github.com/deepseek-ai/DeepEP.git@17cfb817bccec3a9c247013360cc550c2bac441e",
-  "flashinfer-python==0.7.2.post1",
-  "flashinfer-cubin==0.7.2.post1",
-  "flashinfer-jit-cache==0.7.2.post1",
+  "flashinfer-python==0.7.6",
+  "flashinfer-cubin==0.7.6",
+  "flashinfer-jit-cache==0.7.6",
   # Same per-arch JIT-cache wheels as the vllm extra; index sources apply only to direct requirements.
-  "flashinfer-jit-cache-sm80==0.7.2.post1",
-  "flashinfer-jit-cache-sm89==0.7.2.post1",
-  "flashinfer-jit-cache-sm90a==0.7.2.post1",
-  "flashinfer-jit-cache-sm100a==0.7.2.post1",
-  "flashinfer-jit-cache-sm103a==0.7.2.post1",
-  "flashinfer-jit-cache-sm110a==0.7.2.post1; platform_machine == 'aarch64'",
-  "flashinfer-jit-cache-sm120f==0.7.2.post1",
-  "flashinfer-jit-cache-sm121a==0.7.2.post1; platform_machine == 'aarch64'",
+  "flashinfer-jit-cache-sm80==0.7.6",
+  "flashinfer-jit-cache-sm89==0.7.6",
+  "flashinfer-jit-cache-sm90a==0.7.6",
+  "flashinfer-jit-cache-sm100a==0.7.6",
+  "flashinfer-jit-cache-sm103a==0.7.6",
+  "flashinfer-jit-cache-sm110a==0.7.6; platform_machine == 'aarch64'",
+  "flashinfer-jit-cache-sm120f==0.7.6",
+  "flashinfer-jit-cache-sm121a==0.7.6; platform_machine == 'aarch64'",
   "flash_mla ; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
   "nvidia-cutlass-dsl[cu13]==4.8.0 ; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
   "torch-memory-saver>=0.0.9.post1",
@@ -434,8 +434,9 @@ mamba-ssm = { git = "https://github.com/state-spaces/mamba.git", rev = "a14b1dff
 flash_mla = { git = "https://github.com/deepseek-ai/FlashMLA", rev = "b7643bd54521f563b839b98289b5cd048c062ba2" }
 # Shared export, checkpoint and pipeline-calibration support for pinned Bridge/Core.
 # Includes grouped checkpoint sharding fixes; the ModelOpt worker hides all
-# AnyQuantizer containers when toggling DDP hooks.
-nvidia-modelopt = { git = "https://github.com/NVIDIA/Model-Optimizer", rev = "3c815f8db9717cb7f4cf44821e8e395edbb24c2b" }
+# AnyQuantizer containers when toggling DDP hooks. Also finds GroupedLinear expert
+# weights on Transformer Engine 2.21+, which passes no bias inputs when bias=False.
+nvidia-modelopt = { git = "https://github.com/NVIDIA/Model-Optimizer", rev = "4bfb2a595cfea5d62f132b56b540912505098e5f" }
 nvidia-resiliency-ext = { git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git", tag = "v0.7.0" }
 flashinfer-cubin = { index = "flashinfer" }
 flashinfer-jit-cache = { index = "flashinfer-cu130" }
@@ -491,6 +492,7 @@ environments = [
 preview = true # Enable preview features like extra-build-dependencies
 no-build-isolation-package = [
   "transformer-engine-torch",
+  "transformer-engine",
   "flash-attn",
   "mamba-ssm",
   "causal-conv1d",
@@ -521,15 +523,15 @@ override-dependencies = [
   { package = { name = "megatron-bridge" }, dependencies = [
     "hydra-core>=1.3.4,<1.5",
   ] },
-  # uv reads flashinfer-jit-cache's requirements from its aarch64 wheel, which also lists
-  # these two aarch64-only GPU-arch wheels; without the marker an x86_64 sync fails on them.
-  "flashinfer-jit-cache-sm110a==0.7.2.post1; platform_machine == 'aarch64'",
-  "flashinfer-jit-cache-sm121a==0.7.2.post1; platform_machine == 'aarch64'",
   # Keep TRT-LLM on apache-tvm-ffi 0.1.12 for tilelang 0.1.13 compat without constraining Megatron.
   { package = { name = "tensorrt-llm" }, dependencies = [
     "apache-tvm-ffi==0.1.12",
   ] },
-  "transformer-engine[pytorch,core_cu13]==2.18.0",
+  # Keep the automodel extra on TE 2.18.0, which it ran on under the former global TE
+  # override; nemo-automodel itself asks for >=2.19. Megatron takes Megatron-LM's TE pin.
+  { package = { name = "nemo-automodel" }, dependencies = [
+    "transformer-engine[pytorch]==2.18.0",
+  ] },
   "nvidia-cublas==13.8.2.12; sys_platform != 'darwin'",
   "nvidia-cudnn-cu13==9.26.0.51; sys_platform != 'darwin'",
   # NCCL 2.30.4 fixes a context-parallel hang on GB200 when GPUs are non-contiguous;
@@ -611,7 +613,7 @@ constraint-dependencies = [
   # whose [tool.uv.sources] pins them to git. uv requires such URL deps to also appear as a
   # direct requirement or constraint of the root project. Keep these URLs/revs in sync with
   # Megatron-LM's [tool.uv.sources] (uv errors loudly on mismatch after a submodule bump).
-  "emerging-optimizers @ git+https://github.com/NVIDIA-NeMo/Emerging-Optimizers.git@v0.3.0",
+  "emerging-optimizers @ git+https://github.com/NVIDIA-NeMo/Emerging-Optimizers.git@v0.5.0",
   "fast-hadamard-transform @ git+https://github.com/Dao-AILab/fast-hadamard-transform.git@f134af63deb2df17e1171a9ec1ea4a7d8604d5ca",
   # Same story for megatron-fsdp, which nemo-automodel resolves from a
   # Megatron-LM fork via its own [tool.uv.sources] instead of PyPI. Keep this URL/rev
@@ -682,6 +684,7 @@ conflicts = [
 flash-attn = [{ requirement = "torch", match-runtime = true }]
 # Git-sourced packages CAN use match-runtime = true if we provide dependency-metadata
 deep_ep = [{ requirement = "torch", match-runtime = true }]
+transformer-engine = [{ requirement = "torch", match-runtime = true }]
 transformer-engine-torch = [{ requirement = "torch", match-runtime = true }]
 mamba-ssm = [{ requirement = "torch", match-runtime = true }]
 causal-conv1d = [{ requirement = "torch", match-runtime = true }]
@@ -699,6 +702,55 @@ torch-memory-saver = { TMS_CUDA_MAJOR = "13" }
 # `Killed "$CICC_PATH/cicc"`) on both x86 and aarch64. 4 jobs x 4 threads built cleanly on
 # both architectures (2h47m aarch64, ~2h x86 alongside TE/flash-mla).
 flash-attn = { MAX_JOBS = "4" }
+
+# Megatron-core picks transformer-engine (a git rev in Megatron-LM's [tool.uv.sources]).
+# Building it to read metadata needs CUDA, so mirror Megatron-LM's metadata here; keep in
+# sync with 3rdparty/Megatron-LM/pyproject.toml on every bump.
+[[tool.uv.dependency-metadata]]
+name = "transformer-engine"
+version = "2.22.0+d05e4b83"
+requires-dist = [
+  "pydantic<2.14",
+  "importlib-metadata>=1.0",
+  "packaging",
+  "torch>=2.8",
+  "einops",
+  "onnxscript",
+  "onnx",
+  "nvdlfw-inspect",
+  "nvidia-cudnn-frontend>=1.31.0",
+]
+
+# uv locks flashinfer-jit-cache's requirements from its aarch64 wheel, which also lists the
+# aarch64-only sm110a/sm121a wheels; restate them with platform markers so x86_64 installs work.
+# One entry per version: the vllm extra pins 0.7.2.post1, the mcore extra follows Megatron-Bridge.
+[[tool.uv.dependency-metadata]]
+name = "flashinfer-jit-cache"
+version = "0.7.2.post1+cu130"
+requires-dist = [
+  "flashinfer-jit-cache-sm80==0.7.2.post1",
+  "flashinfer-jit-cache-sm89==0.7.2.post1",
+  "flashinfer-jit-cache-sm90a==0.7.2.post1",
+  "flashinfer-jit-cache-sm100a==0.7.2.post1",
+  "flashinfer-jit-cache-sm103a==0.7.2.post1",
+  "flashinfer-jit-cache-sm110a==0.7.2.post1; platform_machine == 'aarch64'",
+  "flashinfer-jit-cache-sm120f==0.7.2.post1",
+  "flashinfer-jit-cache-sm121a==0.7.2.post1; platform_machine == 'aarch64'",
+]
+
+[[tool.uv.dependency-metadata]]
+name = "flashinfer-jit-cache"
+version = "0.7.6+cu130"
+requires-dist = [
+  "flashinfer-jit-cache-sm80==0.7.6",
+  "flashinfer-jit-cache-sm89==0.7.6",
+  "flashinfer-jit-cache-sm90a==0.7.6",
+  "flashinfer-jit-cache-sm100a==0.7.6",
+  "flashinfer-jit-cache-sm103a==0.7.6",
+  "flashinfer-jit-cache-sm110a==0.7.6; platform_machine == 'aarch64'",
+  "flashinfer-jit-cache-sm120f==0.7.6",
+  "flashinfer-jit-cache-sm121a==0.7.6; platform_machine == 'aarch64'",
+]
 
 # Needed when building from source
 [[tool.uv.dependency-metadata]]

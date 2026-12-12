@@ -17,6 +17,7 @@ import os
 import sys
 import time
 import traceback
+import types
 import unittest.mock
 import warnings
 import weakref
@@ -33,6 +34,7 @@ from nemo_rl.models.policy.utils import (
     enable_deterministic_algorithms,
     ensure_teacher_ipc_buffer,
     get_megatron_checkpoint_dir,
+    get_megatron_conversion_cache_tag,
     make_empty_cache_best_effort_under_expandable_segments,
     rebuild_cuda_tensor_from_ipc,
     stream_weights_via_ipc_zmq_impl,
@@ -125,6 +127,46 @@ class TestGetMegatronCheckpointDir:
                 f"Using default megatron checkpoint dir: {expected_dir}" in captured.out
             )
             assert result == expected_dir
+
+
+@pytest.mark.parametrize(
+    ("bridge_version", "expected_tag"),
+    [
+        ("0.9.0+c945132", "mbridge_0.9.0_c945132"),
+        ("0.9.0rc1", "mbridge_0.9.0rc1"),
+    ],
+)
+def test_megatron_conversion_cache_tag_uses_bridge_version(
+    monkeypatch, bridge_version, expected_tag
+):
+    """The tag carries the Megatron-Bridge version, made safe for a directory name."""
+    bridge = types.ModuleType("megatron.bridge")
+    bridge.__version__ = bridge_version
+    megatron = types.ModuleType("megatron")
+    megatron.bridge = bridge
+    monkeypatch.setitem(sys.modules, "megatron", megatron)
+    monkeypatch.setitem(sys.modules, "megatron.bridge", bridge)
+
+    assert get_megatron_conversion_cache_tag() == expected_tag
+
+
+def test_megatron_conversion_cache_tag_reads_package_info_without_importing_bridge(
+    monkeypatch, tmp_path
+):
+    """The driver has no Megatron-core, so the tag must not import megatron.bridge."""
+    bridge_dir = tmp_path / "megatron" / "bridge"
+    bridge_dir.mkdir(parents=True)
+    (bridge_dir / "__init__.py").write_text("raise ImportError('must not import')\n")
+    (bridge_dir / "package_info.py").write_text("__version__ = '0.9.0+abc1234'\n")
+    monkeypatch.delitem(sys.modules, "megatron.bridge", raising=False)
+    monkeypatch.setattr(
+        "importlib.util.find_spec",
+        lambda name: types.SimpleNamespace(submodule_search_locations=[str(bridge_dir)])
+        if name == "megatron.bridge"
+        else None,
+    )
+
+    assert get_megatron_conversion_cache_tag() == "mbridge_0.9.0_abc1234"
 
 
 class _FakeIpcSocket:
