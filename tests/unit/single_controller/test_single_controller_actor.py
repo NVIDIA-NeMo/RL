@@ -347,6 +347,7 @@ def test_ppo_group_multiple_requires_complete_microbatches(
     packed: bool, dynamic: bool, expected_groups: int
 ) -> None:
     config = MasterConfig.model_construct(
+        loss_fn=ClippedPGLossConfig(),
         ppo=PPOConfig(num_prompts_per_step=32, num_generations_per_prompt=16),
         policy={
             "train_micro_batch_size": 4,
@@ -382,6 +383,7 @@ def test_ppo_chunk_validation_rejects_incomplete_chunks(
     num_prompts_per_step: int, min_groups: int, chunk_cap: int | None, error: str
 ) -> None:
     config = MasterConfig.model_construct(
+        loss_fn=ClippedPGLossConfig(),
         ppo=PPOConfig(
             num_prompts_per_step=num_prompts_per_step,
             num_generations_per_prompt=16,
@@ -405,6 +407,7 @@ def test_ppo_chunk_validation_rejects_incomplete_chunks(
 
 def test_ppo_accepts_a_chunk_cap_aligned_to_the_dp_layout() -> None:
     config = MasterConfig.model_construct(
+        loss_fn=ClippedPGLossConfig(),
         ppo=PPOConfig(num_prompts_per_step=32, num_generations_per_prompt=16),
         policy={
             "train_micro_batch_size": 4,
@@ -427,6 +430,7 @@ def test_ppo_accepts_a_chunk_cap_aligned_to_the_dp_layout() -> None:
 
 def test_ppo_chunk_validation_accepts_complete_chunks() -> None:
     config = MasterConfig.model_construct(
+        loss_fn=ClippedPGLossConfig(),
         ppo=PPOConfig(num_prompts_per_step=32, num_generations_per_prompt=16),
         policy={
             "train_micro_batch_size": 4,
@@ -449,6 +453,7 @@ def test_ppo_chunk_alignment_skips_group_counts_under_forest(forest: bool) -> No
         "sequence_packing": {"enabled": True},
     }
     config = MasterConfig.model_construct(
+        loss_fn=ClippedPGLossConfig(),
         # Six one-row groups do not split into DP=4 shards by group count.
         ppo=PPOConfig(num_prompts_per_step=6, num_generations_per_prompt=1),
         policy=packed,
@@ -477,6 +482,7 @@ def test_ppo_accepts_a_chunk_cap_that_cannot_bind(
     selection rejects a config that would have run.
     """
     config = MasterConfig.model_construct(
+        loss_fn=ClippedPGLossConfig(),
         ppo=PPOConfig(num_prompts_per_step=32, num_generations_per_prompt=16),
         policy={
             "train_micro_batch_size": 4,
@@ -506,6 +512,7 @@ def _grpo_chunk_cap_config(
     min_groups: int = 2,
 ) -> MasterConfig:
     return MasterConfig.model_construct(
+        loss_fn=ClippedPGLossConfig(),
         grpo=GRPOConfig.model_construct(
             num_prompts_per_step=8,
             num_generations_per_prompt=num_generations_per_prompt,
@@ -587,6 +594,7 @@ def test_forest_is_exempt_because_its_batches_are_padded_to_execution_rows() -> 
 def test_ppo_alignment_incorporates_value_dp_and_requires_it() -> None:
     """PPO uses the joint policy/value LCM and rejects a missing value_dp."""
     config = MasterConfig.model_construct(
+        loss_fn=ClippedPGLossConfig(),
         ppo=PPOConfig(num_prompts_per_step=32, num_generations_per_prompt=2),
         policy={
             "train_micro_batch_size": 1,
@@ -604,6 +612,17 @@ def test_ppo_alignment_incorporates_value_dp_and_requires_it() -> None:
 
     assert resolve_chunk_alignment(config, policy_dp=4, value_dp=8) == (4, 2)
     with pytest.raises(ValueError, match="value_dp"):
+        resolve_chunk_alignment(config, policy_dp=4)
+
+
+def test_grpo_alignment_only_counts_required_logprob_passes() -> None:
+    config = _grpo_chunk_cap_config(None, dynamic_batching=False)
+    config.policy["logprob_batch_size"] = 4
+    config.loss_fn.force_on_policy_ratio = True
+    config.loss_fn.reference_policy_kl_penalty = 0
+    assert resolve_chunk_alignment(config, policy_dp=4) == (2, 1)
+    config.loss_fn.reference_policy_kl_penalty = 0.1
+    with pytest.raises(ValueError, match="min_groups_for_streaming_train"):
         resolve_chunk_alignment(config, policy_dp=4)
 
 
@@ -5731,6 +5750,7 @@ def test_streaming_ppo_aligns_complete_groups_to_both_model_dp_sizes(
     ctrl._group_multiple, ctrl._min_remaining_groups = resolve_chunk_alignment(
         SimpleNamespace(
             ppo=ctrl._algo_cfg,
+            loss_fn=ClippedPGLossConfig(),
             policy=ctrl._master_config.policy,
             value=ctrl._master_config.value,
             async_rl=ctrl._async_cfg,
@@ -5785,6 +5805,7 @@ def test_streaming_ppo_rejects_unshardable_full_batch_during_setup(
         resolve_chunk_alignment(
             SimpleNamespace(
                 ppo=ctrl._algo_cfg,
+                loss_fn=ClippedPGLossConfig(),
                 policy=ctrl._master_config.policy,
                 value=ctrl._master_config.value,
                 async_rl=ctrl._async_cfg,
@@ -6808,283 +6829,130 @@ def test_worker_group_snapshots_fan_out_and_drop_silent_ranks(monkeypatch) -> No
     assert snapshots == [{"total_wall_ms": 1.0}]
 
 
-def _unified_path_config(
-    path: str,
-    *,
-    num_prompts_per_step: int,
-    num_generations_per_prompt: int,
-    min_groups: int,
-    chunk_cap: int | None,
-    forest: bool = False,
-) -> MasterConfig:
-    policy_cfg: dict[str, Any] = {
-        "train_micro_batch_size": 1,
-        "logprob_batch_size": 1,
-        "dynamic_batching": {"enabled": False},
-        "sequence_packing": {"enabled": False},
-        "automodel_cfg": {"enabled": path == "automodel_grpo"},
-        "megatron_cfg": {"enabled": path != "automodel_grpo"},
-    }
-    async_cfg = AsyncRLConfig(
-        min_groups_for_streaming_train=min_groups,
-        max_groups_for_streaming_train=chunk_cap,
+async def _ready_buffer(*, groups: int, generations: int) -> TQReplayBuffer:
+    buffer = TQReplayBuffer(
+        _NoOpDataPlane(),
+        "rollout_data",
+        pad_value_dict={},
+        include_message_violation_fields=False,
     )
-    token_capture = TokenCaptureConfig.model_construct(
-        forest=ForestConfig(enabled=True) if forest else ForestConfigDisabled()
-    )
-    if path == "megatron_ppo":
-        return MasterConfig.model_construct(
-            ppo=PPOConfig(
-                num_prompts_per_step=num_prompts_per_step,
-                num_generations_per_prompt=num_generations_per_prompt,
-            ),
-            policy=policy_cfg,
-            value={
-                "train_micro_batch_size": 1,
-                "logprob_batch_size": 1,
-                "dynamic_batching": {"enabled": False},
-                "sequence_packing": {"enabled": False},
-            },
-            async_rl=async_cfg,
-            token_capture=token_capture,
-        )
-    return MasterConfig.model_construct(
-        grpo=GRPOConfig.model_construct(
-            num_prompts_per_step=num_prompts_per_step,
-            num_generations_per_prompt=num_generations_per_prompt,
-        ),
-        policy=policy_cfg,
-        async_rl=async_cfg,
-        token_capture=token_capture,
-    )
-
-
-class _UnifiedTestBuffer:
-    def __init__(self, *, num_generations: int) -> None:
-        self._num_generations = num_generations
-        self.meta_list: list[KVBatchMeta] = []
-        self.target_step_list: list[int] = []
-        self.start_weight_list: list[int] = []
-        self.ready_list: list[bool] = []
-        self.owned: set[str] = set()
-
-    def __len__(self) -> int:
-        return len(self.meta_list)
-
-    def add_group(self, index: int) -> None:
-        group_id = f"group-{index}"
-        self.meta_list.append(
-            KVBatchMeta(
+    barrier = DataPlaneCheckpointBarrier()
+    buffer.set_data_plane_checkpoint_barrier(barrier)
+    async with barrier.mutation("group_commits") as cut:
+        for index in range(groups):
+            group_id = buffer.reserve(
+                weight_version=0, target_step=0, group_id=f"group-{index}"
+            )
+            meta = KVBatchMeta(
                 partition_id="rollout_data",
                 task_name="train",
-                sample_ids=[
-                    f"{group_id}_g{gen}" for gen in range(self._num_generations)
-                ],
+                sample_ids=[f"{group_id}_g{gen}" for gen in range(generations)],
                 fields=["input_ids", "token_mask"],
-                sequence_lengths=[2] * self._num_generations,
+                sequence_lengths=[2] * generations,
                 tags=[
                     {"weight_version": 0, GROUP_ID_TAG: group_id}
-                    for _ in range(self._num_generations)
+                    for _ in range(generations)
                 ],
             )
-        )
-        self.target_step_list.append(0)
-        self.start_weight_list.append(0)
-        self.ready_list.append(True)
-
-    async def claim_for_training(self, indices: list[int]) -> int:
-        for index in sorted(indices, reverse=True):
-            meta = self.meta_list.pop(index)
-            self.owned.add(meta.tags[0][GROUP_ID_TAG])
-            self.target_step_list.pop(index)
-            self.start_weight_list.pop(index)
-            self.ready_list.pop(index)
-        return len(indices)
-
-    def training_owned_group_ids(self) -> set[str]:
-        return set(self.owned)
-
-    def release_training_claims(self, group_ids: list[str]) -> None:
-        self.owned.difference_update(group_ids)
+            await buffer.commit_finalized(cut, group_id, meta, 0, 0)
+    return buffer
 
 
 @pytest.mark.parametrize("path", ["megatron_grpo", "automodel_grpo", "megatron_ppo"])
-def test_unified_streaming_chunk_alignment_takes_two_of_three_ready_groups(
-    path: str,
+@pytest.mark.parametrize(
+    "generations, minimum, ready, expected", [(2, 2, 3, 2), (4, 4, 7, 0)]
+)
+def test_streaming_selection_aligns_and_defers_small_tails(
+    path: str, generations: int, minimum: int, ready: int, expected: int
 ) -> None:
-    """Issue #5537 behavior 1: all three paths take 2 of 3 ready groups."""
-    config = _unified_path_config(
-        path,
-        num_prompts_per_step=8,
-        num_generations_per_prompt=2,
-        min_groups=2,
-        chunk_cap=8,
+    config = _grpo_chunk_cap_config(
+        None,
+        num_generations_per_prompt=generations,
+        dynamic_batching=False,
+        min_groups=minimum,
     )
-    group_multiple, min_remaining_groups = resolve_chunk_alignment(
-        config,
-        policy_dp=4,
-        value_dp=4 if path == "megatron_ppo" else None,
-    )
-    assert (group_multiple, min_remaining_groups) == (2, 1)
+    config.policy["automodel_cfg"] = {"enabled": path == "automodel_grpo"}
+    if path == "megatron_ppo":
+        config.grpo = None
+        config.ppo = PPOConfig(
+            num_prompts_per_step=8, num_generations_per_prompt=generations
+        )
+        config.value = {"dynamic_batching": {"enabled": True}}
 
-    ctrl = _train_pump_controller(sampler=_EmptySampler())
-    ctrl._algo_cfg = config.ppo if path == "megatron_ppo" else config.grpo
-    ctrl._async_cfg = config.async_rl
-    ctrl._group_multiple = group_multiple
-    ctrl._min_remaining_groups = min_remaining_groups
-
-    buffer = _UnifiedTestBuffer(num_generations=2)
-    for index in range(3):
-        buffer.add_group(index)
+    buffer = asyncio.run(_ready_buffer(groups=8, generations=generations))
+    buffer.ready_list[ready:] = [False] * (8 - ready)
     sampler = InOrderSampler(buffer, max_lookahead_versions=0)
+    ctrl = _train_pump_controller(sampler=sampler)
+    ctrl._algo_cfg = config.ppo or config.grpo
+    ctrl._async_cfg = config.async_rl
+    ctrl._group_multiple, ctrl._min_remaining_groups = resolve_chunk_alignment(
+        config, policy_dp=4, value_dp=4 if config.ppo else None
+    )
 
-    selected, count = asyncio.run(
-        sampler.select(
+    async def select() -> tuple[KVBatchMeta | None, int]:
+        return await sampler.select(
             current_train_weight=0,
-            min_prompt_groups=2,
+            min_prompt_groups=minimum,
             max_prompt_groups=8,
             **ctrl._streaming_selection_kwargs(),
         )
-    )
-    assert count == 2
-    assert selected is not None
-    assert selected.size == 4
-    assert len(buffer) == 1
+
+    selected, count = asyncio.run(select())
+    assert count == expected
+    assert len(buffer) == 8 - expected
+    if not expected:
+        assert selected is None
+        buffer.ready_list[-1] = True
+        selected, count = asyncio.run(select())
+        assert count == 8
+    assert selected is not None and selected.size == count * generations
 
 
-@pytest.mark.parametrize("path", ["megatron_grpo", "automodel_grpo", "megatron_ppo"])
-def test_unified_streaming_tail_waits_at_seven_then_dispatches_eight(
-    path: str,
-) -> None:
-    """Issue #5537 behavior 2: with group_multiple=1, min=4, cap=8, wait at 7."""
-    config = _unified_path_config(
-        path,
-        num_prompts_per_step=8,
-        num_generations_per_prompt=4,
-        min_groups=4,
-        chunk_cap=8,
-    )
-    group_multiple, min_remaining_groups = resolve_chunk_alignment(
-        config,
-        policy_dp=4,
-        value_dp=4 if path == "megatron_ppo" else None,
-    )
-    assert (group_multiple, min_remaining_groups) == (1, 2)
-
-    ctrl = _train_pump_controller(sampler=_EmptySampler())
-    ctrl._algo_cfg = config.ppo if path == "megatron_ppo" else config.grpo
-    ctrl._async_cfg = config.async_rl
-    ctrl._group_multiple = group_multiple
-    ctrl._min_remaining_groups = min_remaining_groups
-
-    buffer = _UnifiedTestBuffer(num_generations=4)
-    for index in range(7):
-        buffer.add_group(index)
-    sampler = InOrderSampler(buffer, max_lookahead_versions=0)
-    kwargs = ctrl._streaming_selection_kwargs()
-    assert kwargs == {"min_remaining_groups": 2}
-
-    assert asyncio.run(
-        sampler.select(
-            current_train_weight=0,
-            min_prompt_groups=4,
-            max_prompt_groups=8,
-            **kwargs,
-        )
-    ) == (None, 0)
-    assert len(buffer) == 7
-
-    buffer.add_group(7)
-    selected, count = asyncio.run(
-        sampler.select(
-            current_train_weight=0,
-            min_prompt_groups=4,
-            max_prompt_groups=8,
-            **kwargs,
-        )
-    )
-    assert count == 8
-    assert selected is not None
-    assert len(buffer) == 0
-
-
-@pytest.mark.parametrize("path", ["megatron_grpo", "automodel_grpo", "megatron_ppo"])
-def test_unified_setup_validation_across_all_paths(path: str) -> None:
-    """All three non-Forest paths enforce the same setup alignment checks."""
-    value_dp = 4 if path == "megatron_ppo" else None
-
-    bad_step = _unified_path_config(
-        path,
-        num_prompts_per_step=5,
-        num_generations_per_prompt=2,
-        min_groups=2,
-        chunk_cap=None,
-    )
-    with pytest.raises(ValueError, match="num_prompts_per_step"):
-        resolve_chunk_alignment(bad_step, policy_dp=4, value_dp=value_dp)
-
-    bad_min = _unified_path_config(
-        path,
-        num_prompts_per_step=8,
-        num_generations_per_prompt=2,
-        min_groups=1,
-        chunk_cap=None,
-    )
-    with pytest.raises(ValueError, match="min_groups_for_streaming_train"):
-        resolve_chunk_alignment(bad_min, policy_dp=4, value_dp=value_dp)
-
-    bad_cap = _unified_path_config(
-        path,
-        num_prompts_per_step=8,
-        num_generations_per_prompt=2,
-        min_groups=2,
-        chunk_cap=3,
-    )
-    with pytest.raises(ValueError, match="max_groups_for_streaming_train"):
-        resolve_chunk_alignment(bad_cap, policy_dp=4, value_dp=value_dp)
-
-    forest_cfg = _unified_path_config(
-        path,
-        num_prompts_per_step=6,
-        num_generations_per_prompt=2,
-        min_groups=3,
-        chunk_cap=3,
-        forest=True,
-    )
-    assert resolve_chunk_alignment(forest_cfg, policy_dp=4, value_dp=value_dp) == (
-        1,
-        2,
-    )
-
-
-def test_windowed_streaming_eof_drain_ignores_min_remaining_groups(
+@pytest.mark.parametrize(
+    "windowed, multiple, fraction, trained",
+    [(True, 1, 0.8, 7), (True, 2, 0.75, 6), (False, 2, 0.8, 0)],
+)
+def test_streaming_short_step_drains_claims_and_trains_only_aligned_groups(
     monkeypatch: pytest.MonkeyPatch,
+    windowed: bool,
+    multiple: int,
+    fraction: float,
+    trained: int,
 ) -> None:
-    """At rollout exhaustion, WindowedSampler drains 7 of 8 groups instead of waiting."""
-    buffer = _UnifiedTestBuffer(num_generations=4)
-    for index in range(7):
-        buffer.add_group(index)
-    sampler = WindowedSampler(buffer, max_staleness_versions=1)
-
+    buffer = asyncio.run(_ready_buffer(groups=7, generations=2))
+    sampler = (
+        WindowedSampler(buffer, max_staleness_versions=1)
+        if windowed
+        else InOrderSampler(buffer, max_lookahead_versions=0)
+    )
     ctrl = _train_pump_controller(sampler=sampler)
     ctrl._buffer = buffer
+    ctrl._data_plane_checkpoint_barrier = buffer.data_plane_checkpoint_barrier
     ctrl._algo_cfg.num_prompts_per_step = 8
-    ctrl._algo_cfg.num_generations_per_prompt = 4
-    ctrl._algo_cfg.max_num_steps = 1
+    ctrl._algo_cfg.num_generations_per_prompt = 2
     ctrl._async_cfg.min_groups_for_streaming_train = 4
-    ctrl._async_cfg.rollout_failure.min_step_batch_fraction = 0.8
-    ctrl._group_multiple = 1
+    ctrl._async_cfg.rollout_failure.min_step_batch_fraction = fraction
+    ctrl._group_multiple = multiple
     ctrl._min_remaining_groups = 2
-    ctrl._buffer_capacity = asyncio.Semaphore(8)
-    for _ in range(7):
-        asyncio.run(ctrl._buffer_capacity.acquire())
-    ctrl._rollout_exhausted.set()
+    ctrl._buffer_capacity = asyncio.Semaphore(0)
+    ctrl._dynamic_sampling_enabled = True
+    if not windowed:
+        ctrl._step_assembler.credit_shortfall(0, allow_short=True)
     ctrl._sync_weights = AsyncMock(return_value=1)
     ctrl._logger = MagicMock()
+    ctrl._trainer.abort_train_step = MagicMock()
+    ctrl._trainer.train_microbatches_from_meta = MagicMock()
     monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
 
     asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
 
-    assert ctrl._train_steps == 1
-    assert ctrl._consumed_samples == 7
+    ctrl._trainer.train_microbatches_from_meta.assert_called_once()
+    assert (
+        ctrl._trainer.train_microbatches_from_meta.call_args.args[0].size
+        == (7 // multiple * multiple) * 2
+    )
+    assert ctrl._trainer.abort_train_step.call_count == int(not trained)
+    assert ctrl._consumed_samples == trained
     assert len(buffer) == 0
+    assert not buffer.training_owned_group_ids()
+    assert ctrl._buffer_capacity._value == 7

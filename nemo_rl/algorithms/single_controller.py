@@ -3035,6 +3035,8 @@ class SingleControllerActor:
                     because the buffer wrote them that way at rollout time.
                 c. Claimed groups retain their _buffer_capacity permits until
                     step cleanup; evicted groups release theirs immediately.
+                d. A short step's unalignable tail is claimed for cleanup only.
+                    The batch floor applies to the groups dispatched to training.
             2. Prepare the batch.
                 a. Value model forward (PPO only), parking policy parameters and
                     optimizer on CPU where supported. Pending policy gradients
@@ -3079,6 +3081,7 @@ class SingleControllerActor:
             self._simulator is not None and self._simulator.uses_no_op_trainer
         )
         selection_kwargs = self._streaming_selection_kwargs()
+        group_multiple = selection_kwargs.get("group_multiple", 1)
 
         while self._train_steps < self._algo_cfg.max_num_steps:
             maybe_gpu_profile_step(self._trainer, self._train_steps + 1)
@@ -3114,6 +3117,7 @@ class SingleControllerActor:
                 self._warmup_policy_logprobs_required and not is_policy_training_step
             )
             consumed_metas: list[KVBatchMeta] = []
+            discarded_metas: list[KVBatchMeta] = []
             consumed_training_claim_ids: list[str] = []
             consumed_group_count = 0
             forest_padding_rows = 0
@@ -3150,7 +3154,7 @@ class SingleControllerActor:
                 # Re-read on every iteration rather than once: a prompt stamped for this
                 # step can be dropped while the pump is already waiting for it, which is
                 # precisely the case that would otherwise wait forever.
-                while groups_dispatched < self._target_groups_for_step(
+                while consumed_group_count < self._target_groups_for_step(
                     version_during_step
                 ):
                     # ---- 1. Select the rollouts to train on ----
@@ -3184,7 +3188,7 @@ class SingleControllerActor:
                         target_groups = self._target_groups_for_step(
                             version_during_step
                         )
-                        max_prompt_groups = target_groups - groups_dispatched
+                        max_prompt_groups = target_groups - consumed_group_count
                         if max_prompt_groups <= 0:
                             break
                         # Bound what one dispatch materializes; the floor below
@@ -3192,25 +3196,27 @@ class SingleControllerActor:
                         chunk_cap = self._async_cfg.max_groups_for_streaming_train
                         if chunk_cap is not None:
                             max_prompt_groups = min(max_prompt_groups, chunk_cap)
+                        draining = (
+                            self._rollout_exhausted.is_set()
+                            and self._sampler.closes_short_at_exhaustion
+                        )
+                        discard_tail = max_prompt_groups < group_multiple or (
+                            draining and 0 < len(self._buffer) < group_multiple
+                        )
+                        if not discard_tail:
+                            max_prompt_groups -= max_prompt_groups % group_multiple
                         # For a colocated engine this is max_prompt_groups, pinned inside setup.
                         min_prompt_groups = min(
                             self._async_cfg.min_groups_for_streaming_train,
                             max_prompt_groups,
                         )
-                        call_selection_kwargs = selection_kwargs
-                        if (
-                            self._rollout_exhausted.is_set()
-                            and self._sampler.closes_short_at_exhaustion
-                        ):
+                        call_selection_kwargs = {} if discard_tail else selection_kwargs
+                        if draining:
                             # Nothing more will arrive, so take what is left instead of
                             # waiting for a full chunk or a larger tail.
                             min_prompt_groups = 1
-                            if "min_remaining_groups" in call_selection_kwargs:
-                                call_selection_kwargs = {
-                                    k: v
-                                    for k, v in call_selection_kwargs.items()
-                                    if k != "min_remaining_groups"
-                                }
+                            call_selection_kwargs = call_selection_kwargs.copy()
+                            call_selection_kwargs.pop("min_remaining_groups", None)
                         selected_group_ids: list[str] = []
                         selected_training_claim_ids: list[str] = []
                         training_claim_ids_before = (
@@ -3230,7 +3236,7 @@ class SingleControllerActor:
                             **call_selection_kwargs,
                         )
                         assembly.selection_credits = None
-                        assembly.selected_groups = groups_dispatched + num_groups
+                        assembly.selected_groups = consumed_group_count + num_groups
                         # Credits remain checkpoint-visible while the claim waits.
                         self._step_assembler.reconcile_selection_credits(
                             cursor_before_selection, selection_credits
@@ -3287,7 +3293,7 @@ class SingleControllerActor:
                         if train_meta is None:
                             if self._rollout_exhausted.is_set():
                                 buffered_groups = len(self._buffer)
-                                if groups_dispatched == 0 and buffered_groups == 0:
+                                if consumed_group_count == 0 and buffered_groups == 0:
                                     print(
                                         "train_pump: rollout exhausted and "
                                         "buffer drained",
@@ -3296,7 +3302,7 @@ class SingleControllerActor:
                                     return
                                 if self._sampler.closes_short_at_exhaustion:
                                     # At EOF, later groups cannot fill these slots.
-                                    missing = target_groups - groups_dispatched
+                                    missing = target_groups - consumed_group_count
                                     if self._dynamic_sampling_enabled:
                                         self._rollout_runtime.steps_allowed_short.add(
                                             version_during_step
@@ -3351,9 +3357,19 @@ class SingleControllerActor:
                             starvation_span.end()
                             starvation_span = None
 
-                        consumed_metas.append(train_meta)
                         consumed_training_claim_ids.extend(selected_training_claim_ids)
                         consumed_group_count += num_groups
+                        if discard_tail:
+                            discarded_metas.append(train_meta)
+                            step_finalizer_group_ids.update(selected_group_ids)
+                            log.info(
+                                "train_pump: step %d discarding %d group(s) below alignment %d",
+                                version_during_step,
+                                num_groups,
+                                group_multiple,
+                            )
+                            continue
+                        consumed_metas.append(train_meta)
                         if (
                             isinstance(self._sampler, QueueRecycleSampler)
                             and self._train_steps + 1 < self._algo_cfg.max_num_steps
@@ -3754,14 +3770,20 @@ class SingleControllerActor:
                     groups_dispatched,
                 )
 
-                skipped_step = (
-                    version_during_step in self._rollout_runtime.steps_allowed_short
-                    and groups_dispatched
-                    < math.ceil(
-                        self._algo_cfg.num_prompts_per_step
-                        * self._async_cfg.rollout_failure.min_step_batch_fraction
-                    )
+                floor = math.ceil(
+                    self._algo_cfg.num_prompts_per_step
+                    * self._async_cfg.rollout_failure.min_step_batch_fraction
                 )
+                skipped_step = groups_dispatched < floor
+                if (
+                    skipped_step
+                    and version_during_step
+                    not in self._rollout_runtime.steps_allowed_short
+                ):
+                    raise RuntimeError(
+                        f"training step {version_during_step} has {groups_dispatched} "
+                        f"aligned prompt groups, below the floor of {floor}"
+                    )
                 if (
                     forest_training
                     and not skipped_step
@@ -3955,6 +3977,7 @@ class SingleControllerActor:
                 async with self._data_plane_checkpoint_barrier.mutation(
                     "sample_clears"
                 ) as cut:
+                    consumed_metas.extend(discarded_metas)
                     await self._cleanup_consumed_metas_unlocked(cut, consumed_metas)
                     self._buffer.release_training_claims(
                         consumed_training_claim_ids,
@@ -4097,6 +4120,7 @@ class SingleControllerActor:
                 dropped_prompt_groups = self._rollout_runtime.batch_shortfall.get(
                     version_during_step, 0
                 )
+                dropped_prompt_groups += consumed_group_count - groups_dispatched
                 replaced_prompt_groups = self._batch_replacements.get(
                     version_during_step, 0
                 )

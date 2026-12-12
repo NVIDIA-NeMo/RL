@@ -2045,7 +2045,9 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
         )
 
 
-def sample_multiple(config: PolicyConfig | ValueConfig, dp_size: int) -> int:
+def sample_multiple(
+    config: PolicyConfig | ValueConfig, dp_size: int, *, logprobs_required: bool
+) -> int:
     """Samples a dispatch must be a multiple of to split cleanly on this consumer.
 
     A dispatch is split twice: once across the DP ranks, and then on the static
@@ -2056,6 +2058,7 @@ def sample_multiple(config: PolicyConfig | ValueConfig, dp_size: int) -> int:
     Args:
         config: Policy or value configuration of the consuming trainer.
         dp_size: Data-parallel size of that trainer.
+        logprobs_required: Whether a separate inference pass uses the logprob batch size.
 
     Returns:
         The sample count both splits divide.
@@ -2065,6 +2068,8 @@ def sample_multiple(config: PolicyConfig | ValueConfig, dp_size: int) -> int:
     ):
         return dp_size
     train_micro_batch_size = config["train_micro_batch_size"]
+    if not logprobs_required:
+        return dp_size * train_micro_batch_size
     logprob_batch_size = config.get("logprob_batch_size") or train_micro_batch_size
     return dp_size * math.lcm(train_micro_batch_size, logprob_batch_size)
 
@@ -2098,14 +2103,24 @@ def resolve_chunk_alignment(
         return 1, min_remaining_groups
 
     is_ppo = is_ppo_run(master_config)
-    sample_alignment = sample_multiple(master_config.policy, policy_dp)
+    warmup_logprobs = (
+        is_ppo
+        and cast(PPOConfig, algo_cfg).policy_training_start_step > 0
+        and master_config.loss_fn.seq_logprob_error_in_loss
+    )
+    sample_alignment = sample_multiple(
+        master_config.policy,
+        policy_dp,
+        logprobs_required=warmup_logprobs
+        or any(logprob_passes_required(master_config, algo_cfg)),
+    )
     if is_ppo:
         value_config = master_config.value
         if value_config is None or value_dp is None:
             raise ValueError("PPO requires a value model configuration and value_dp")
         sample_alignment = math.lcm(
             sample_alignment,
-            sample_multiple(value_config, value_dp),
+            sample_multiple(value_config, value_dp, logprobs_required=True),
         )
 
     algo_label = "PPO" if is_ppo else "GRPO"
