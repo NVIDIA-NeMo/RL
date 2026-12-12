@@ -306,8 +306,9 @@ class PreparedPrompt:
         return self.prompt_token_ids[: self.prefix_len]
 
     def to_json(self) -> dict[str, Any]:
-        """As JSON, without the prompt (it rides as the call's token ids)."""
+        """As JSON, with the prompt's length only: it rides as the call's token ids."""
         return {
+            "prompt_len": len(self.prompt_token_ids),
             "splice": None
             if self.splice is None
             else [self.splice.model_cut_end, self.splice.template_cut_start],
@@ -329,6 +330,9 @@ class PreparedPrompt:
         parse_admission: Callable[[Any], Any],
     ) -> "PreparedPrompt":
         """What :meth:`to_json` sent, for the prompt it rides beside."""
+        # Dynamo's migration appends the tokens a call already sent to its token
+        # ids: drop them, so a moved call runs again from its own prompt.
+        prompt_token_ids = prompt_token_ids[: wire["prompt_len"]]
         splice = None
         if wire["splice"] is not None:
             splice = PrefixSplice(prompt_token_ids, *wire["splice"])
