@@ -124,6 +124,7 @@ checkpointing:
 policy:
   model_name: "Qwen/Qwen2.5-1.5B"
   tokenizer:
+    use_gigatoken: false # Use Gigatoken for text preprocessing and native Megatron rollout (requires mcore).
     name: ${policy.model_name}
     chat_template_kwargs: null
   hf_config_overrides: {}
@@ -376,6 +377,7 @@ value:
     num_nodes: null
   model_name: ${policy.model_name}
   tokenizer:
+    use_gigatoken: false # Use Gigatoken for text preprocessing and native Megatron rollout (requires mcore).
     name: ${value.model_name}
     chat_template_kwargs: null
   hf_config_overrides: {}

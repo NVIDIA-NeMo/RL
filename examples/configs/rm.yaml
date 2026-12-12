@@ -26,6 +26,7 @@ checkpointing:
 policy:
   model_name: "meta-llama/Llama-3.2-1B-Instruct"
   tokenizer:
+    use_gigatoken: false # Use Gigatoken for text preprocessing and native Megatron rollout (requires mcore).
     name: ${policy.model_name} ## specify if you'd like to use a tokenizer different from the model's default
     # We don't use the "default" chat template because the Llama tokenizer inserts the current
     # date in the system prompt, which could make the reward model's output date-dependent.

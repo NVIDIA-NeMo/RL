@@ -41,6 +41,7 @@ generation:
 
 tokenizer:
   name: ${generation.model_name}
+  use_gigatoken: false # Gigatoken supports text tokenizers only
   chat_template: "default"
   chat_template_kwargs: null
 

@@ -44,6 +44,7 @@ generation:
 
 tokenizer:
   name: ${generation.model_name} ## specify if you'd like to use a tokenizer different from the model's default
+  use_gigatoken: false
   chat_template: "default"
   chat_template_kwargs: null # can be used to pass kwargs to the chat template, e.g., enable_thinking=true
 

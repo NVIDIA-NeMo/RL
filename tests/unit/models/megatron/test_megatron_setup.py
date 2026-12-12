@@ -4968,6 +4968,7 @@ class TestSetupReferenceModelState:
 class TestFinalizeMegatronSetup:
     """Tests for finalize_megatron_setup function."""
 
+    @pytest.mark.parametrize("use_gigatoken", [None, False, True])
     @patch("nemo_rl.models.megatron.setup.ProcessGroupCollection")
     @patch("nemo_rl.models.megatron.setup._update_model_config_funcs")
     @patch("nemo_rl.models.megatron.setup.build_tokenizer")
@@ -4980,6 +4981,7 @@ class TestFinalizeMegatronSetup:
         mock_build_tokenizer,
         mock_update_model_config,
         mock_pg_collection,
+        use_gigatoken,
     ):
         """Test basic finalize_megatron_setup."""
         from nemo_rl.models.megatron.setup import finalize_megatron_setup
@@ -5013,6 +5015,8 @@ class TestFinalizeMegatronSetup:
                 },
             }
         }
+        if use_gigatoken is not None:
+            config["tokenizer"] = {"use_gigatoken": use_gigatoken}
 
         result = finalize_megatron_setup(
             config=config,
@@ -5035,6 +5039,9 @@ class TestFinalizeMegatronSetup:
         mock_get_model_config.assert_called_once_with(mock_model)
         assert mock_update_model_config.call_args.args[1] is runtime_model_config
         mock_build_tokenizer.assert_called_once()
+        assert mock_build_tokenizer.call_args.args[0].use_gigatoken is bool(
+            use_gigatoken
+        )
         mock_auto_bridge.from_hf_pretrained.assert_called_once_with(
             "test-model", trust_remote_code=True
         )

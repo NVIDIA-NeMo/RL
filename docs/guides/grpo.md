@@ -181,6 +181,14 @@ def my_data_processor(
 
 We have an example of this as `math_data_processor` in [processors.py](../../nemo_rl/data/processors.py).
 
+#### Gigatoken text tokenization
+
+Set `policy.tokenizer.use_gigatoken: true` to accelerate text encoding during input preparation in the training driver and in native Megatron rollouts. The setting defaults to `false`.
+
+Install the `mcore` extra in the driver environment and use a fast Hugging Face BPE text tokenizer. Disable fastokens in the effective configuration, including the `NRL_USE_FASTOKENS` environment override.
+
+Tokenizers transferred to Ray actors retain their Hugging Face state and use the Hugging Face backend. Separately configured generation engines continue to use their own tokenizers.
+
 #### Multiple Dataloaders
 
 By default, NeMo RL uses a single dataloader that aggregates data from multiple datasets. For scenarios requiring fine-grained control over the number of prompts loaded from each dataset, NeMo RL provides support for multiple dataloaders.

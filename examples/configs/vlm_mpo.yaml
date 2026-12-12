@@ -35,6 +35,7 @@ checkpointing:
 policy:
   model_name: nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16
   tokenizer:
+    use_gigatoken: false # Use Gigatoken for text preprocessing and native Megatron rollout (requires mcore).
     name: ${policy.model_name}
     chat_template_kwargs: null
     fix_mistral_regex: true
