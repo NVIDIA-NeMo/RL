@@ -44,16 +44,6 @@ class _WorkerConfig:
 pytestmark = pytest.mark.mcore
 
 
-_NEEDS_ROLE = (
-    "The pinned Megatron-LM has no InferenceConfig.disaggregation_role. Once a "
-    "Megatron-LM bump brings it, this test passes: remove this xfail."
-)
-
-
-def _needs_role(raises: type[Exception]) -> pytest.MarkDecorator:
-    return pytest.mark.xfail(raises=raises, strict=True, reason=_NEEDS_ROLE)
-
-
 class _Worker(MegatronDynamoGenerationMixin, MegatronGenerationMixin):
     """MegatronPolicyWorkerImpl's generation bases, in the order it composes them."""
 
@@ -665,13 +655,7 @@ def test_dynamo_worker_requires_an_inference_config_with_the_role(monkeypatch):
         require_megatron_dynamo_integration()
 
 
-@pytest.mark.parametrize(
-    "role",
-    [
-        pytest.param(role, marks=_needs_role(AssertionError))
-        for role in ("prefill", "decode")
-    ],
-)
+@pytest.mark.parametrize("role", ["prefill", "decode"])
 def test_inference_config_accepts_every_dynamo_override(role):
     """The installed Megatron-LM takes every key the role hooks add."""
     from megatron.core.inference.config import InferenceConfig
@@ -712,15 +696,6 @@ _HOSTS = [
     pytest.param(_Worker, None, id="no_role"),
     pytest.param(_Worker, "prefill", id="prefill"),
     pytest.param(_Worker, "decode", id="decode"),
-]
-
-# Only this test builds the real InferenceConfig; the other _HOSTS users stay as they are.
-_HOSTS_ON_INSTALLED_MEGATRON_LM = [
-    *_HOSTS[:2],
-    *(
-        pytest.param(_Worker, role, id=role, marks=_needs_role(TypeError))
-        for role in ("prefill", "decode")
-    ),
 ]
 
 
@@ -781,7 +756,7 @@ def test_role_overrides_reach_the_inference_config(monkeypatch, cls, role):
         assert "disaggregation_role" not in seen
 
 
-@pytest.mark.parametrize(("cls", "role"), _HOSTS_ON_INSTALLED_MEGATRON_LM)
+@pytest.mark.parametrize(("cls", "role"), _HOSTS)
 def test_the_installed_inference_config_takes_the_role_kwargs(monkeypatch, cls, role):
     """The real InferenceConfig is built; the call stops at the context after it."""
     monkeypatch.setattr(
@@ -859,7 +834,6 @@ def test_coordinator_launch_gets_the_role_kwargs(monkeypatch, cls, role):
     ]
 
 
-@_needs_role(RuntimeError)
 def test_installed_megatron_lm_serves_the_dynamo_worker_hooks():
     """The real Megatron-LM classes the hooks call take the arguments they pass."""
     from megatron.core.inference.engines.dynamic_engine import DynamicInferenceEngine

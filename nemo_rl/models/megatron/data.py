@@ -552,7 +552,7 @@ def _get_direct_packed_bundle_on_this_cp_rank(
 
     ``get_batch_on_this_cp_rank`` dispatches to
     ``_get_batch_on_this_cp_rank_per_document_balancing`` because ``cu_seqlens``
-    is not None and ``is_hybrid_cp`` is False, which is why every packed segment
+    is not None and ``dynamic_cp`` is False, which is why every packed segment
     must be divisible by ``2 * cp_size``.
     """
     if not batch:
@@ -592,11 +592,11 @@ def _get_direct_packed_bundle_on_this_cp_rank(
             "cu_seqlens_padded": cu_seqlens.unsqueeze(0),
             "max_seqlen": packed_max_seqlen,
             "local_cp_size": None,
-            "hybrid_cp_group": None,
+            "dynamic_cp_group": None,
         }
         mcore_batch = get_batch_on_this_cp_rank(
             mcore_batch,
-            is_hybrid_cp=False,
+            dynamic_cp=False,
             cp_group=get_context_parallel_group(),
         )
         cp_batch = {
