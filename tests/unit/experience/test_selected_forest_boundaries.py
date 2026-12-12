@@ -2166,3 +2166,51 @@ def test_forest_rows_take_their_rollouts_infra_failure_flag(forest):
         for sample_id in result.meta.sample_ids
     ]
     assert sample_mask == [1.0, 0.0, 0.0]
+
+
+@pytest.mark.parametrize(
+    ("finish_reason", "expected_reward", "expected_penalty"),
+    [
+        ("length", 1.0, 0),
+        ("max_output_tokens", 1.0, 0),
+        ("stop", 0.0, 1),
+    ],
+)
+def test_forest_unclosed_think_tag_exemption_requires_length_truncation(
+    forest: ForestCapture,
+    finish_reason: str,
+    expected_reward: float,
+    expected_penalty: int,
+) -> None:
+    class _ThinkTokenizer:
+        def decode(self, token_ids: list[int], **_: Any) -> str:
+            return "".join(
+                {11: "<think>", 9999: "</think>"}.get(token, "x") for token in token_ids
+            )
+
+    records, _ = forest.capture([None])
+    row_receipt = receipt(records, terminal=records[0])
+    row_receipt["manifest"][0]["finish_reason"] = finish_reason
+    finalizer = RolloutReassembler(
+        forest.plane,
+        partition_id="canonical",
+        staging_partition="staged",
+        pad_token_id=0,
+        max_seq_len=1024,
+        reward_penalty_config=RewardPenaltyConfig(
+            penalize_malformed_think_tag=True,
+            token_ids={"think_open": 11, "think_close": 9999},
+        ),
+        tokenizer=_ThinkTokenizer(),
+        thinking_tags=("<think>", "</think>"),
+    )
+    row = finalizer.finalize_rollout(
+        "attempt",
+        row_receipt,
+        reward=1.0,
+        forest_training=True,
+        reward_call_id=records[0].model_call_id,
+    )
+    assert row.valid
+    assert row.reward == expected_reward
+    assert row.penalty_counts.get("malformed_think_tag", 0) == expected_penalty

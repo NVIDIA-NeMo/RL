@@ -658,6 +658,13 @@ class RolloutReassembler:
                     link_spans=reward_spans,
                     decode=self._decode if self._tokenizer is not None else None,
                     thinking_tags=self._thinking_tags,
+                    # Only output-limit truncation excuses a missing closing tag.
+                    final_span_may_be_unclosed=(
+                        forest_training
+                        and reward_call_id is not None
+                        and records_by_call[reward_call_id].finish_reason
+                        in LENGTH_FINISH_REASONS
+                    ),
                 )
             except ValueError as error:
                 return rejected(f"reward_processing:{error}", staging_keys)
