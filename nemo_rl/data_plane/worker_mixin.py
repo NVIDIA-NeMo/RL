@@ -37,6 +37,11 @@ from typing import TYPE_CHECKING, Any, Literal, Optional, cast
 import numpy as np
 import torch
 
+from nemo_rl.algorithms.loss.interfaces import (
+    CURR_LOGPROBS_KEY,
+    SEQ_LOGPROB_KEEP_MASK_KEY,
+)
+from nemo_rl.algorithms.loss.utils import scatter_curr_logprobs
 from nemo_rl.data.multimodal_utils import PER_TOKEN_MULTIMODAL_FIELDS, PackedTensor
 from nemo_rl.data_plane.adapters.tq_mooncake_checkpoint import run_checkpoint_command
 from nemo_rl.data_plane.codec import pad_batch
@@ -49,8 +54,10 @@ from nemo_rl.data_plane.privilege_prefix import (
     values_to_policy_layout,
 )
 from nemo_rl.data_plane.schema import (
+    CURR_LOGPROBS,
     ELEM_COUNTS_PER_GB,
     GLOBAL_FORWARD_PAD_SEQLEN,
+    INPUT_IDS,
     MICRO_BATCH_INDICES,
     MICRO_BATCH_LENGTHS,
     MICROBATCH_PADDED_FIELDS,
@@ -1372,11 +1379,15 @@ class TQWorkerMixin:
         """
         data = self._fetch(meta)
         data, row_order = self._attach_or_repack_with_order(data, meta)
-        keep_mask = self.train_microbatch(  # type: ignore[attr-defined]
+        row_outputs = self.train_microbatch(  # type: ignore[attr-defined]
             data=data,
         )
+        keep_mask = row_outputs.get(SEQ_LOGPROB_KEEP_MASK_KEY)
         if keep_mask is not None:
             self._write_back_in_loss_keep_mask(meta, data, keep_mask, row_order)
+        curr_logprob_rows = row_outputs.get(CURR_LOGPROBS_KEY)
+        if curr_logprob_rows is not None:
+            self._write_back_curr_logprobs(meta, data, curr_logprob_rows, row_order)
 
     def _write_back_in_loss_keep_mask(
         self,
@@ -1405,6 +1416,32 @@ class TQWorkerMixin:
             in_meta_order[torch.tensor(row_order, dtype=torch.long)] = kept
             kept = in_meta_order
         self._write_back(meta, {SAMPLE_MASK: kept})
+
+    def _write_back_curr_logprobs(
+        self,
+        meta: "KVBatchMeta",
+        data: BatchedDataDict[Any],
+        rows: list[torch.Tensor],
+        row_order: Optional[list[int]],
+    ) -> None:
+        """Write each row's training-forward logprobs to ``CURR_LOGPROBS``.
+
+        ``rows`` follow ``data`` rows; ``row_order`` maps them back to
+        ``meta.sample_ids``. The training-data dump reads the column after the
+        optimizer step.
+        """
+        width = data[INPUT_IDS].shape[1]
+        row_index = torch.tensor(
+            row_order if row_order is not None else range(len(rows)), dtype=torch.long
+        )
+        # A microbatch may be padded wider than the batch; those tail positions
+        # are padding, not tokens of the row.
+        curr_logprobs = scatter_curr_logprobs(
+            [row[: width - 1] for row in rows],
+            row_index,
+            seq_shape=(len(meta.sample_ids), width),
+        )
+        self._write_back(meta, {CURR_LOGPROBS: curr_logprobs})
 
     @accepts_trace_context
     @wrap_with_nvtx_name("policy_worker/finish_train_step_presharded")

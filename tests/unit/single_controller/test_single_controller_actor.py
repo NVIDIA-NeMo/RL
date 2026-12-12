@@ -87,6 +87,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     validate_single_controller_config,
 )
 from nemo_rl.algorithms.single_controller_utils.debug_writer import (
+    ChunkReceipt,
     DebugWriterConfig,
     JsonDebugWriter,
     TrainChunk,
@@ -2849,6 +2850,7 @@ def _train_pump_controller(*, sampler) -> object:
         pop_mask_rule_metrics=lambda: {},
     )
     ctrl._loss_fn = None
+    ctrl._train_data_dump_late_receipts = []
     ctrl._dp_client = _NoOpDataPlane()
     ctrl._timer = Timer()
     ctrl._trainer_version = 0
@@ -6158,6 +6160,7 @@ def test_train_pump_logs_dump_timing_after_optimizer_step(
     monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
     final = tmp_path / "train_data_step1.jsonl"
     if dump_enabled:
+        ctrl._loss_fn = SimpleNamespace(emit_curr_logprobs=False)
         ctrl._train_data_dump = JsonDebugWriter(str(tmp_path))
         receipt = ctrl._train_data_dump.add_chunk(
             TrainChunk(
@@ -6226,6 +6229,7 @@ def test_train_pump_flushes_every_writer_before_publishing(
             raise RuntimeError("flush failed")
         events.append(name)
 
+    ctrl._loss_fn = SimpleNamespace(emit_curr_logprobs=False)
     ctrl._train_data_dump = MagicMock()
     ctrl._train_data_dump_receipts = []
     ctrl._train_data_dump.finish_step.side_effect = lambda *_: events.append("publish")
@@ -6261,6 +6265,63 @@ def test_train_pump_flushes_every_writer_before_publishing(
         assert {"flush-last"} <= set(events)
         if pooled:
             assert {"flush-first", "flush-last"} <= set(events[:-1])
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+def test_train_pump_adds_curr_logprobs_before_clearing_the_trained_rows(
+    monkeypatch: pytest.MonkeyPatch, pooled: bool
+) -> None:
+    meta = KVBatchMeta(
+        partition_id="rollout_data",
+        task_name="train",
+        sample_ids=["sample-0", "sample-1"],
+        fields=[],
+        sequence_lengths=[1, 1],
+        tags=_one_group_tags(2),
+    )
+    ctrl = _train_pump_controller(sampler=_FullStepSampler(meta))
+    ctrl._logger = MagicMock()
+    ctrl._sync_weights = AsyncMock(return_value=1)
+    monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
+    events: list[str] = []
+    late = [ChunkReceipt(shard_id="0", rows=2, ref="late-0")]
+
+    async def dump_curr_logprobs(
+        step: int, untrained_sample_ids: set[str]
+    ) -> list[ChunkReceipt]:
+        assert step == 0 and untrained_sample_ids == set()
+        events.append("curr_logprobs")
+        return late
+
+    cleanup = ctrl._cleanup_consumed_metas_unlocked
+
+    async def record_cleanup(*args, **kwargs):
+        events.append("cleanup")
+        return await cleanup(*args, **kwargs)
+
+    ctrl._cleanup_consumed_metas_unlocked = record_cleanup
+    ctrl._loss_fn = SimpleNamespace(emit_curr_logprobs=True)
+    ctrl._train_data_dump = MagicMock()
+    ctrl._train_data_dump_receipts = []
+    if pooled:
+        ctrl._advantage_actors = [
+            SimpleNamespace(
+                flush_train_data_dump=SimpleNamespace(remote=AsyncMock()),
+                dump_curr_logprobs=SimpleNamespace(remote=dump_curr_logprobs),
+            )
+        ]
+    else:
+        ctrl._advantage_actors = []
+        ctrl._advantage_computer = SimpleNamespace(
+            flush_train_data_dump=lambda: None,
+            dump_curr_logprobs=dump_curr_logprobs,
+        )
+    ctrl._trainer.finish_train_step = MagicMock(return_value={})
+
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=5.0))
+    assert events[:2] == ["curr_logprobs", "cleanup"]
+    ctrl._train_data_dump.finish_step.assert_called_once_with(0, [], late)
+    assert ctrl._train_data_dump_late_receipts == []
 
 
 @pytest.mark.parametrize("log_full_result_tables", [False, True])

@@ -925,6 +925,8 @@ class SingleControllerActor:
         )
         # Receipts of the chunks the stage stored this step, across every shard.
         self._train_data_dump_receipts: list[ChunkReceipt] = []
+        # Receipts of the training-forward logprobs added to those rows.
+        self._train_data_dump_late_receipts: list[ChunkReceipt] = []
 
         # Seeded here rather than in run(): on resume _trainer_version is the
         # checkpoint's step, so a run resuming mid-warmup needs the widened
@@ -3112,6 +3114,8 @@ class SingleControllerActor:
                 self._warmup_policy_logprobs_required and not is_policy_training_step
             )
             consumed_metas: list[KVBatchMeta] = []
+            # Rows of chunks consumed without a training forward.
+            untrained_sample_ids: set[str] = set()
             consumed_training_claim_ids: list[str] = []
             consumed_group_count = 0
             forest_padding_rows = 0
@@ -3540,6 +3544,8 @@ class SingleControllerActor:
                         logical_owners.update(chunk_owners)
 
                     step_has_valid_training_tokens |= has_valid_training_tokens
+                    if not has_valid_training_tokens:
+                        untrained_sample_ids.update(train_meta.sample_ids)
                     if self._is_ppo:
                         value_train_metas.append(train_meta)
 
@@ -3943,6 +3949,16 @@ class SingleControllerActor:
                     staleness_metrics = {"staleness/skipped": 1.0}
                 else:
                     staleness_metrics["staleness/skipped"] = 0.0
+                if (
+                    self._train_data_dump is not None
+                    and policy_result is not None
+                    and self._loss_fn.emit_curr_logprobs
+                ):
+                    # The workers' curr_logprobs column is cleared with the rows.
+                    with self._timer.time("train_data_dump"):
+                        self._train_data_dump_late_receipts = (
+                            await self._dump_curr_logprobs(untrained_sample_ids)
+                        )
                 async with self._data_plane_checkpoint_barrier.mutation(
                     "sample_clears"
                 ) as cut:
@@ -4070,8 +4086,10 @@ class SingleControllerActor:
                             self._train_data_dump.finish_step,
                             self._train_steps,
                             self._train_data_dump_receipts,
+                            self._train_data_dump_late_receipts,
                         )
                     self._train_data_dump_receipts = []
+                    self._train_data_dump_late_receipts = []
 
                 if not early_refit_done:
                     self._trainer_version += 1
@@ -5884,6 +5902,22 @@ class SingleControllerActor:
         await asyncio.gather(
             *(actor.flush_train_data_dump.remote() for actor in self._advantage_actors)
         )
+
+    async def _dump_curr_logprobs(
+        self, untrained_sample_ids: set[str]
+    ) -> list[ChunkReceipt]:
+        """Add this step's training-forward logprobs to every writer's dumped rows."""
+        if not self._advantage_actors:
+            return await self._advantage_computer.dump_curr_logprobs(
+                self._train_steps, untrained_sample_ids
+            )
+        per_actor = await asyncio.gather(
+            *(
+                actor.dump_curr_logprobs.remote(self._train_steps, untrained_sample_ids)
+                for actor in self._advantage_actors
+            )
+        )
+        return [receipt for receipts in per_actor for receipt in receipts]
 
     async def _run_advantage_stage(self, request: AdvantageRequest) -> AdvantageOutcome:
         """Run one advantage stage on the pool, or in-process without one."""

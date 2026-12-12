@@ -35,6 +35,8 @@ run_test() {
 }
 
 run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_single_controller.sh
+# Training-data dump with the training-forward curr_logprobs joined after the step.
+run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_single_controller_curr_logprobs.sh
 # Same non-colocated vLLM SingleController smoke, but install refitted weights
 # through vLLM's native reload_weights API.
 run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_single_controller_reload_refit.sh

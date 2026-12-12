@@ -2496,11 +2496,15 @@ def setup_single_controller(
             build_tasks["trainer"] = trainer_factory
 
     dataset_agent_names = None
+    opd_full = opd_module.get_opd_full_config(master_config)
     loss_fn = ClippedPGLossFn(
         master_config.loss_fn,
         use_fused_linear_logprobs=uses_fused_linear_logprobs(master_config.policy),
-        opd_full=opd_module.get_opd_full_config(master_config),
+        opd_full=opd_full,
         seq_logprob_error_threshold=algo_cfg.seq_logprob_error_threshold,
+        emit_curr_logprobs=(
+            master_config.async_rl.log_full_train_data and opd_full is None
+        ),
     )
     _restore_adaptive_loss_state(loss_fn, save_state)
 
