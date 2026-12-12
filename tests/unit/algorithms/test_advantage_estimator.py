@@ -18,8 +18,11 @@ from pydantic import ValidationError
 
 from nemo_rl.algorithms.advantage_estimator import (
     AdvEstimatorConfig,
+    FlashREINFORCEAdvantageEstimator,
     OPDAdvantageEstimator,
+    create_advantage_estimator,
 )
+from nemo_rl.algorithms.loss import ClippedPGLossConfig
 
 
 def _make_estimator(alpha=1.0, subtract_global_baseline=False):
@@ -267,3 +270,127 @@ def test_tropd_all_masked_batch_is_finite_zero():
     assert all(
         torch.isfinite(torch.tensor(value)) for value in estimator.last_metrics.values()
     )
+
+
+def test_flash_reinforce_batch_mean_centering():
+    """One-Batch REINFORCE centers rewards over the full batch with no std scaling."""
+    estimator = create_advantage_estimator(
+        AdvEstimatorConfig(name="flash_reinforce"),
+        ClippedPGLossConfig(reference_policy_kl_penalty=0.0),
+    )
+    assert isinstance(estimator, FlashREINFORCEAdvantageEstimator)
+    assert estimator.requires_global_batch is True
+
+    # Distinct prompt IDs (N=1 per prompt) and heterogeneous rewards.
+    prompt_ids = torch.arange(4, dtype=torch.long).unsqueeze(-1)
+    rewards = torch.tensor([0.0, 2.0, 4.0, 6.0])  # mean = 3.0
+    mask = torch.tensor(
+        [
+            [0.0, 1.0, 1.0, 0.0],
+            [0.0, 1.0, 1.0, 1.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 1.0, 1.0, 1.0],
+        ]
+    )
+
+    advantages = estimator.compute_advantage(prompt_ids, rewards, mask)
+    expected = torch.tensor([-3.0, -1.0, 1.0, 3.0]).unsqueeze(-1).expand_as(mask)
+    torch.testing.assert_close(advantages, expected)
+    # Prompt grouping must not change the result.
+    grouped = estimator.compute_advantage(torch.zeros_like(prompt_ids), rewards, mask)
+    assert torch.equal(advantages, grouped)
+
+
+@pytest.mark.parametrize(
+    ("rewards", "valid_mask"),
+    [
+        (torch.tensor([1.0, 1.0, 1.0]), None),
+        (torch.tensor([2.5]), None),
+        (torch.tensor([2.5, 9.0, -4.0]), torch.tensor([1.0, 0.0, 0.0])),
+        (torch.tensor([1.0, 2.0]), torch.tensor([0.0, 0.0])),
+    ],
+)
+def test_flash_reinforce_degenerate_batches_yield_zero(rewards, valid_mask):
+    estimator = FlashREINFORCEAdvantageEstimator(
+        AdvEstimatorConfig(name="flash_reinforce"),
+        ClippedPGLossConfig(reference_policy_kl_penalty=0.0),
+    )
+    mask = torch.ones(len(rewards), 4)
+    adv = estimator.compute_advantage(
+        torch.arange(len(rewards)).unsqueeze(-1),
+        rewards,
+        mask,
+        valid_mask=valid_mask,
+    )
+    torch.testing.assert_close(adv, torch.zeros_like(mask))
+    assert adv.dtype == rewards.dtype
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.float64])
+def test_flash_reinforce_preserves_floating_dtype(dtype):
+    estimator = FlashREINFORCEAdvantageEstimator(
+        AdvEstimatorConfig(name="flash_reinforce"),
+        ClippedPGLossConfig(reference_policy_kl_penalty=0.0),
+    )
+    rewards = torch.tensor([1.0, 3.0, 5.0], dtype=dtype)
+    mask = torch.ones(3, 2)
+    adv = estimator.compute_advantage(None, rewards, mask)
+    assert adv.dtype == dtype
+    expected = torch.tensor([-2.0, 0.0, 2.0], dtype=dtype).unsqueeze(-1).expand(3, 2)
+    torch.testing.assert_close(adv, expected)
+
+
+def test_flash_reinforce_valid_mask_shape_mismatch_raises():
+    estimator = FlashREINFORCEAdvantageEstimator(
+        AdvEstimatorConfig(name="flash_reinforce"),
+        ClippedPGLossConfig(reference_policy_kl_penalty=0.0),
+    )
+    with pytest.raises(ValueError, match="valid_mask shape"):
+        estimator.compute_advantage(
+            None,
+            torch.tensor([1.0, 2.0, 3.0]),
+            torch.ones(3, 2),
+            valid_mask=torch.ones(2),
+        )
+
+
+def test_flash_reinforce_rejects_active_kl_in_reward():
+    with pytest.raises(ValueError, match="use_kl_in_reward"):
+        create_advantage_estimator(
+            AdvEstimatorConfig(name="flash_reinforce"),
+            ClippedPGLossConfig(
+                use_kl_in_reward=True, reference_policy_kl_penalty=0.05
+            ),
+        )
+
+    # Zero KL penalty or use_kl_in_reward=False is accepted.
+    est = create_advantage_estimator(
+        AdvEstimatorConfig(name="flash_reinforce"),
+        ClippedPGLossConfig(use_kl_in_reward=True, reference_policy_kl_penalty=0.0),
+    )
+    assert isinstance(est, FlashREINFORCEAdvantageEstimator)
+
+
+@pytest.mark.parametrize("num_generations_per_prompt", [1, 4])
+def test_flash_reinforce_rejects_dynamic_sampling(num_generations_per_prompt):
+    from pydantic import ValidationError
+
+    from nemo_rl.algorithms.grpo import GRPOConfig
+
+    with pytest.raises(ValidationError, match="use_dynamic_sampling"):
+        GRPOConfig(
+            num_prompts_per_step=4,
+            num_generations_per_prompt=num_generations_per_prompt,
+            max_num_epochs=1,
+            max_num_steps=1,
+            normalize_rewards=False,
+            use_leave_one_out_baseline=False,
+            val_period=0,
+            val_at_start=False,
+            overlong_filtering=False,
+            max_val_samples=1,
+            val_batch_size=1,
+            seed=0,
+            use_dynamic_sampling=True,
+            adv_estimator=AdvEstimatorConfig(name="flash_reinforce"),
+        )

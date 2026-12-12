@@ -484,7 +484,7 @@ class GRPOConfig(BaseModel, extra="allow"):
     # Advantage value to assign to tokens with malformed <think>/</think> tags. When set (e.g. -5.0),
     # overwrites the computed advantage for those tokens; absent/None disables the penalty.
     malformed_thinking_advantage: float | None = None
-    # Advantage estimator configuration (grpo or reinforce_plus_plus)
+    # Advantage estimator configuration (grpo, gdpo, opd, reinforce_plus_plus, or flash_reinforce)
     adv_estimator: AdvEstimatorConfig = Field(default_factory=AdvEstimatorConfig)
     # Share and compact immutable image/video/audio payload segments across
     # logical GRPO rows. Prompt identity is never used as proof of equality.
@@ -495,6 +495,18 @@ class GRPOConfig(BaseModel, extra="allow"):
     # training rollout rewards (binary single-reward envs only); see
     # docs/guides/length-penalty.md. None/absent disables the feature.
     length_penalty: Optional[LengthPenaltyConfig] = None
+
+    @model_validator(mode="after")
+    def _validate_flash_reinforce_dynamic_sampling(self) -> "GRPOConfig":
+        if self.use_dynamic_sampling and self.adv_estimator.name == "flash_reinforce":
+            raise ValueError(
+                "grpo.use_dynamic_sampling=true is incompatible with "
+                "grpo.adv_estimator.name='flash_reinforce': dynamic sampling filters "
+                "prompt groups by within-group reward variance, whereas "
+                "flash_reinforce centers rewards across the full batch (including "
+                "num_generations_per_prompt=1 and homogeneous prompt groups)."
+            )
+        return self
 
     @model_validator(mode="after")
     def _validate_agent_overrides(self) -> "GRPOConfig":

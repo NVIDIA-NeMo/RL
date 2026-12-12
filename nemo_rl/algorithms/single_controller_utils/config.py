@@ -1863,7 +1863,7 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
         raise ValueError(
             f"{algo_prefix}.adv_estimator.name={algo_cfg.adv_estimator.name!r} "
             "requires the whole step's batch with its current settings "
-            "(gdpo and reinforce_plus_plus always; gae and raw_reward with "
+            "(gdpo, reinforce_plus_plus, and flash_reinforce always; gae and raw_reward with "
             "normalize_advantages=true; opd with subtract_global_baseline=true). "
             "Set async_rl.min_groups_for_streaming_train "
             f"({async_config.min_groups_for_streaming_train}) == "
