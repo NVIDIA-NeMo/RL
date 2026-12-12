@@ -1,0 +1,31 @@
+defaults: ./vlm_grpo-qwen2.5-vl-3b-instruct-clevr-1n8g-automodel.v1.yaml
+grpo:
+  async_grpo: null
+  num_prompts_per_step: 16
+  num_generations_per_prompt: 8
+  val_period: 0
+checkpointing:
+  save_data_plane: true
+  metric_name: null
+  checkpoint_dir: results/qwen2.5-vl-3b-clevr-automodel-sc
+data_plane:
+  enabled: true
+async_rl:
+  sampler:
+    name: in_order
+    max_lookahead_versions: 0
+  min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
+  max_inflight_prompts: ${grpo.num_prompts_per_step}
+  max_buffered_rollouts: ${grpo.num_prompts_per_step}
+policy:
+  is_vlm: true
+  dynamic_batching:
+    enabled: false
+  generation:
+    vllm_cfg:
+      async_engine: true
+    colocated:
+      enabled: false
+      resources:
+        gpus_per_node: 4
+        num_nodes: 1

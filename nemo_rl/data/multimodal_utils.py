@@ -1022,15 +1022,17 @@ class PackedTensor:
 
     @classmethod
     def flattened_concat(
-        cls, from_packed_tensors: list["PackedTensor"]
+        cls,
+        from_packed_tensors: list["PackedTensor"],
+        *,
+        preserve_segments: bool = False,
     ) -> "PackedTensor":
-        """Given a list of PackedTensor objects, flattens each PackedTensor and then concatenates them into a single PackedTensor.
+        """Group each input into one logical row for length and slicing.
 
-        Each PackedTensor is first flattened by packing along the PackedTensor's `dim_to_pack` dimension. Then, the resulting flattened tensors are used to create a new PackedTensor.
-
-        This is different from `PackedTensor.concat` which simply extends the underlying list of tensors. This is important because the `slice` and `__len__` methods operate on the underlying list of tensors. Note, however, that calling `as_tensor` on the resulting PackedTensor will result in the same tensor as `concat`.
-
-        Each batch must have the same dim_to_pack.
+        Plain inputs concatenate along their shared packing dimension. Patchified
+        image inputs retain native segments until materialization. Their companion
+        metadata can retain the same boundaries with ``preserve_segments``.
+        Compact inputs already carry logical row boundaries.
 
         Example:
         ```{doctest}
@@ -1061,6 +1063,21 @@ class PackedTensor:
                 "merge_segments only collapses dedup-enabled values"
             )
             return cls.concat(from_packed_tensors)
+        if preserve_segments or preprocess_spec.get("preprocess_mode") == "patchify":
+            # Keep image geometry across the queue. AutoModel consumes NCHW,
+            # while the Megatron consumer requests patchification at forward.
+            segments = []
+            offsets = [0]
+            for packed in from_packed_tensors:
+                segments.extend(packed.iter_logical_segments())
+                offsets.append(len(segments))
+            return cls(
+                segments,
+                dim_to_packs[0],
+                **preprocess_spec,
+                _row_offsets=offsets,
+                _segment_indices=list(range(len(segments))),
+            )
         tensors = [p.as_tensor() for p in from_packed_tensors]
         return cls(
             tensors,
@@ -1487,6 +1504,13 @@ def extract_multimodal_model_inputs(
             )
         if key in ("imgs_sizes", "num_frames"):
             value = value.to(dtype=torch.int32)
+            pixels = processed.get("pixel_values")
+            if uses_image_placeholder(processor) and isinstance(pixels, list):
+                # Ragged still images have one tile and one metadata entry per
+                # image. Video frame counts describe clips, not individual tiles.
+                frames = processed["num_frames"]
+                if len(pixels) == len(frames) and torch.all(frames == 1):
+                    value = list(value.split(1))
         extracted[key] = PackedTensor(
             value,
             dim_to_pack=get_dim_to_pack_along(processor, key),
