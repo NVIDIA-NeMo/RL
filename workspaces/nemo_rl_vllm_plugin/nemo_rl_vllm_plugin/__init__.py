@@ -1,0 +1,59 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""NeMo RL's vLLM plugin: every change NeMo RL makes to vLLM.
+
+vLLM calls ``register()`` (entry point ``nemo_rl`` of ``vllm.general_plugins``) in every
+process it starts. ``register()`` picks, for the installed vLLM, the code of each change
+that must run inside vLLM's processes (``nemo_rl_vllm_plugin.versions``) and applies it.
+Fixes are always applied; features are applied only when their env var
+(``nemo_rl_vllm_plugin.envs``) turns them on.
+
+This package imports only the standard library at the top of each module, and only
+vLLM and vLLM's own dependencies (torch, ray, packaging) inside functions. It never
+imports ``nemo_rl``, so it also installs into a stock vLLM image. See
+docs/vllm-patches-and-plugins.md.
+"""
+
+import importlib
+
+from nemo_rl_vllm_plugin.versions import Change, implementations
+
+# Every module that lists its changes in a CHANGES tuple.
+CHANGE_MODULES = ("nsight",)
+
+
+def changes() -> list[Change]:
+    """Every change NeMo RL makes to vLLM, both those applied at startup and the rest."""
+    return [
+        change
+        for name in CHANGE_MODULES
+        for change in importlib.import_module(f"nemo_rl_vllm_plugin.{name}").CHANGES
+    ]
+
+
+def register() -> None:
+    """Apply NeMo RL's changes to vLLM in this process. Safe to call more than once.
+
+    Checks that every enabled change has a range for the installed vLLM before applying
+    any, so an untested vLLM fails at startup and the error names every change it
+    lacks.
+
+    Raises:
+        UnsupportedVllmError: A change has no range for the installed vLLM.
+    """
+    startup = [change for change in changes() if change.at_startup and change.enabled()]
+    for _, apply in implementations(startup):
+        if apply is not None:
+            apply()
