@@ -26,6 +26,7 @@ from typing import Any, Callable, Literal, Optional, TypeVar, cast
 import numpy as np
 import ray
 import torch
+from nemo_rl_vllm_plugin.fp8 import REFITTABLE_FP8_KV_CACHE_DTYPES
 from pydantic import BaseModel, Field, model_validator
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers import AutoProcessor
@@ -150,7 +151,6 @@ from nemo_rl.models.generation.trtllm import TrtllmConfig, TrtllmGeneration
 from nemo_rl.models.generation.trtllm.config import replica_width
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 from nemo_rl.models.generation.vllm.config import (
-    REFITTABLE_FP8_KV_CACHE_DTYPES,
     VLLM_SPARSE_REFIT_TRANSPORTS,
     merge_vllm_hf_overrides,
     normalize_nvfp4_pertoken_policy_config,

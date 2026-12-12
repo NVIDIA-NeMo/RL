@@ -23,6 +23,7 @@ from typing import Any, Literal, Optional, Protocol
 
 import torch
 import zmq
+from nemo_rl_vllm_plugin.fp8 import REFITTABLE_FP8_KV_CACHE_DTYPES
 from nemo_rl_vllm_plugin.refit import (
     finalize_radio_layerscale_loading,
     prefetch_radio_checkpoint_index,
@@ -36,7 +37,6 @@ from nemo_rl.models.generation.vllm.checkpoint_engine import (
     preinit_nixl_from_vllm_config,
     resolve_rollout_rank,
 )
-from nemo_rl.models.generation.vllm.config import REFITTABLE_FP8_KV_CACHE_DTYPES
 from nemo_rl.models.generation.vllm.draft_utils import (
     _assert_drafter_owns_modules,
     _draft_owns_speculator,
@@ -726,7 +726,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
             ]
             roots = ()
             if candidates:
-                from nemo_rl.models.generation.vllm.quantization.fp8 import (
+                from nemo_rl_vllm_plugin.fp8_refit import (
                     uses_native_mxfp8_linear_refit,
                 )
 
@@ -1124,14 +1124,17 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         if serialized_fp8_config is None:
             return None
 
+        from nemo_rl_vllm_plugin import fp8 as fp8_plugin
+
         from nemo_rl.models.generation.vllm.quantization import fp8
 
         fp8.install_fp8_config(serialized_fp8_config)
         fp8.set_refit_manifest_names(set(state_dict_info))
+        fp8_config = fp8_plugin.config()
         if not (
-            fp8.global_fp8_config is not None
-            and fp8.global_fp8_config.is_mx
-            and fp8.global_fp8_config.refit_prequantize
+            fp8_config is not None
+            and fp8_config.is_mx
+            and fp8_config.refit_prequantize
             and fp8.is_fp8_model(self.model_runner.vllm_config)
         ):
             return None
@@ -1958,10 +1961,12 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
 
         try:
             if getattr(self.model_runner.vllm_config, "quant_config", None) is not None:
+                from nemo_rl_vllm_plugin.fp8_refit import prepare_fp8_linear_refit
+
                 from nemo_rl.models.generation.vllm.quantization import fp8
 
                 if fp8.is_fp8_model(self.model_runner.vllm_config):
-                    fp8.prepare_fp8_linear_refit(self.model_runner.model)
+                    prepare_fp8_linear_refit(self.model_runner.model)
             yield finalize
             # KV-cache scales are covered by the full process_weights_after_loading
             # pass in finalize(); no second pass is needed.

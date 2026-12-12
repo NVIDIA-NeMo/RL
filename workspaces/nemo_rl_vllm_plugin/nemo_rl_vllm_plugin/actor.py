@@ -19,11 +19,15 @@ function picks the code for the installed vLLM from its ``Change``.
 """
 
 import asyncio
+import contextlib
 import functools
 import os
+import sys
+import threading
 import time
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from typing import Any
 
 from nemo_rl_vllm_plugin.versions import Change, implementation
@@ -64,6 +68,32 @@ def install_packed_capture(
     if install is None:
         return None
     return install(processor, is_captured, history_factory=history_factory)
+
+
+def install_progress_reads(
+    processor: Any,
+    is_captured: Callable[[str], bool],
+    *,
+    progress_factory: Callable[..., Any],
+) -> "ProgressReads | None":
+    """Let another thread read captured requests' progress from ``processor``.
+
+    ``processor`` is vLLM's OutputProcessor; ``is_captured(request_id)`` says whether
+    a request's state is kept after it finishes; ``progress_factory`` builds what
+    ``ProgressReads.read_request`` returns, from keyword arguments ``token_ids``,
+    ``logprobs``, ``finish_reason``, ``stop_reason`` and ``route_pieces``.
+
+    Returns:
+        The installed reads. None if the installed vLLM needs no change.
+
+    Raises:
+        UnsupportedVllmError: The change has no range for the installed vLLM.
+        RuntimeError: See ``ProgressReads``.
+    """
+    install = implementation(PROGRESS_READS)
+    if install is None:
+        return None
+    return install(processor, is_captured, progress_factory=progress_factory)
 
 
 def _install_output_loop_yield_v0_33(llm: Any, *, reader_budget_s: float) -> None:
@@ -220,6 +250,163 @@ class PackedCaptureLogprobs:
         self._closed = True
 
 
+@dataclass(frozen=True)
+class _FinishedRequest:
+    """A finished request's state, kept until its consumer has the final output."""
+
+    request_state: Any
+    finish_reason: str | None
+    stop_reason: str | int | None
+
+
+class ProgressReads:
+    """Read captured requests' progress from vLLM's request state on another thread.
+
+    Queuing each read onto the engine loop waited behind everything else on it
+    (router-replay route reads measured 52 ms median, 588 ms p95 and 40 s worst
+    that way, against 1-4 ms read directly). Instead, each
+    ``OutputProcessor.process_outputs`` call runs under ``_lock``, so a read
+    under the same lock sees each call between output chunks (up to
+    ``VLLM_V1_OUTPUT_PROC_CHUNK_SIZE`` requests; different calls may be one
+    decode step apart) and waits for at most one chunk. ``_finish_request``
+    keeps a finished request's state until its consumer has the final output,
+    so a request vLLM just finished is still read whole.
+
+    Reads private OutputProcessor and RequestState fields, checked on vLLM 0.33.
+
+    Raises:
+        RuntimeError: The interpreter is not GIL-enabled CPython, the processor
+            lacks the hooks, or another reader already wraps it.
+    """
+
+    def __init__(
+        self,
+        processor: Any,
+        is_captured: Callable[[str], bool],
+        *,
+        progress_factory: Callable[..., Any],
+    ) -> None:
+        if not (sys.implementation.name == "cpython" and sys._is_gil_enabled()):
+            raise RuntimeError(
+                "generation-prefix cuts read vLLM's request state from another "
+                "thread, which needs GIL-enabled CPython"
+            )
+        try:
+            process_outputs = processor.process_outputs
+            finish_request = processor._finish_request
+        except AttributeError as e:
+            raise RuntimeError(
+                "generation-prefix cuts wrap vLLM's OutputProcessor.process_outputs "
+                "and _finish_request, which the installed vLLM does not have; "
+                "update nemo_rl_vllm_plugin.actor.ProgressReads"
+            ) from e
+        # Marked on the processor: a second wrap would read under a lock vLLM
+        # no longer takes.
+        if getattr(processor, "_nrl_progress_reads", False):
+            raise RuntimeError(
+                "another reader already wraps this vLLM OutputProcessor for "
+                "generation-progress reads"
+            )
+        self._processor = processor
+        self._progress_factory = progress_factory
+        # Reentrant: vLLM's finish hook runs inside the process_outputs call
+        # that holds it.
+        self._lock = threading.RLock()
+        # Finished captured requests whose consumers have not yet taken the
+        # final output, by engine request ID.
+        self._finished_requests: dict[str, _FinishedRequest | None] = {}
+
+        def locked_process_outputs(*args: Any, **kwargs: Any) -> Any:
+            with self._lock:
+                return process_outputs(*args, **kwargs)
+
+        def retaining_finish_request(req_state: Any) -> Any:
+            with self._lock:
+                request_id = req_state.external_req_id
+                if is_captured(request_id):
+                    # vLLM queued the final output just before this hook.
+                    output = getattr(req_state.queue, "output", None)
+                    choices = getattr(output, "outputs", None) or ()
+                    finished = (
+                        _FinishedRequest(
+                            req_state,
+                            getattr(choices[0], "finish_reason", None),
+                            getattr(choices[0], "stop_reason", None),
+                        )
+                        if len(choices) == 1
+                        else None
+                    )
+                    # A second engine request under one ID cannot be read.
+                    self._finished_requests[request_id] = (
+                        None if request_id in self._finished_requests else finished
+                    )
+                return finish_request(req_state)
+
+        processor.process_outputs = locked_process_outputs
+        processor._finish_request = retaining_finish_request
+        processor._nrl_progress_reads = True
+
+    def forget(self, request_id: str) -> None:
+        """Drop a finished request once its consumer has taken the final output."""
+        with self._lock:
+            self._finished_requests.pop(request_id, None)
+
+    @contextlib.contextmanager
+    def held(self, timeout_s: float | None) -> Iterator[None]:
+        """Hold the output lock, so vLLM is between output chunks; then read requests.
+
+        Raises:
+            TimeoutError: vLLM held the lock past ``timeout_s`` (None waits forever).
+        """
+        if not self._lock.acquire(
+            timeout=-1 if timeout_s is None else max(0.0, timeout_s)
+        ):
+            raise TimeoutError("vLLM held its output lock past the cut's deadline")
+        try:
+            yield
+        finally:
+            self._lock.release()
+
+    def read_request(
+        self, request_id: str, start: int, *, routes: bool = False
+    ) -> Any | None:
+        """One request's generated tokens past ``start``; call inside ``held()``.
+
+        Returns:
+            ``progress_factory(...)``, or None if the request cannot be read whole
+            (unknown, split across engine requests, or not yet detokenizing).
+        """
+        processor = self._processor
+        if request_id in self._finished_requests:
+            finished = self._finished_requests[request_id]
+            if finished is None:
+                return None
+            request_state = finished.request_state
+            finish_reason, stop_reason = finished.finish_reason, finished.stop_reason
+        else:
+            internal_ids = processor.external_req_ids.get(request_id)
+            if not internal_ids or len(internal_ids) != 1:
+                return None
+            request_state = processor.request_states.get(internal_ids[0])
+            if request_state is None:
+                return None
+            finish_reason = stop_reason = None
+        if request_state.detokenizer is None:
+            return None
+        logprobs_processor = request_state.logprobs_processor
+        # A shallow copy: vLLM appends route pieces but never rewrites one.
+        route_pieces = request_state.routed_experts_chunks if routes else None
+        return self._progress_factory(
+            token_ids=list(request_state.detokenizer.output_token_ids[start:]),
+            logprobs=None
+            if logprobs_processor is None
+            else logprobs_processor.logprobs,
+            finish_reason=finish_reason,
+            stop_reason=stop_reason,
+            route_pieces=None if route_pieces is None else list(route_pieces),
+        )
+
+
 OUTPUT_LOOP_YIELD = Change(
     "yield in AsyncLLM's output loops",
     by_vllm={">=0.33,<0.34": _install_output_loop_yield_v0_33},
@@ -230,4 +417,9 @@ PACKED_CAPTURE = Change(
     by_vllm={">=0.33,<0.34": PackedCaptureLogprobs},
     at_startup=False,
 )
-CHANGES = (OUTPUT_LOOP_YIELD, PACKED_CAPTURE)
+PROGRESS_READS = Change(
+    "progress reads under the OutputProcessor lock",
+    by_vllm={">=0.33,<0.34": ProgressReads},
+    at_startup=False,
+)
+CHANGES = (OUTPUT_LOOP_YIELD, PACKED_CAPTURE, PROGRESS_READS)

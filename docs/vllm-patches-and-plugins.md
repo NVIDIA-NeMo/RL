@@ -8,9 +8,9 @@ A vLLM plugin is a package with a `vllm.general_plugins` entry point. Once it is
 
 - The entry point is `nemo_rl = "nemo_rl_vllm_plugin:register"`. Keep the name: users who set `VLLM_PLUGINS` list plugins by it.
 - `register()` picks each change's code for the installed vLLM, then applies it. If a change has no code for that vLLM, it raises before applying anything (see [vLLM Versions](#vllm-versions)).
-- **Fixes** (vLLM bugs NeMo RL works around) are always applied. **Features** are applied only when their env var is set. `register()` runs before any engine config exists, so env vars are the only switch it can read; their names live in `nemo_rl_vllm_plugin/envs.py`. A feature that needs settings while it runs can read them from `additional_config`.
+- **Fixes** (vLLM bugs NeMo RL works around) are always applied. **Features** are applied only when their env var is set. `register()` runs before any engine config exists, so env vars are the only switch it can read; their names live in `nemo_rl_vllm_plugin/envs.py`. A feature that needs settings while it runs can read them from `additional_config`, or, when the settings decide which of its changes apply, from its env var's value (`NRL_VLLM_FP8_CONFIG` holds the fp8 config as JSON).
 - Changes that only matter in NeMo RL's own actor are package functions NeMo RL calls, not applied by `register()`.
-- The package never imports `nemo_rl`, and its modules import only the standard library at the top; vLLM, torch and ray are imported inside functions. It installs into NeMo RL's image as a workspace member, and into a stock vLLM image with `pip install --no-deps workspaces/nemo_rl_vllm_plugin` at image build time. `--no-deps` keeps pip away from the image's vLLM.
+- The package never imports `nemo_rl`. The modules `register()` imports (`CHANGE_MODULES`) import only the standard library at the top; vLLM, torch and ray are imported inside functions. Replacement code too large for a function body lives in its own module that imports vLLM at the top (`fp8_refit`), imported only by a change's code and by NeMo RL's vLLM workers. ModelOpt is imported only inside the functions NeMo RL's ModelOpt workers call (`modelopt_quant`). It installs into NeMo RL's image as a workspace member, and into a stock vLLM image with `pip install --no-deps workspaces/nemo_rl_vllm_plugin` at image build time. `--no-deps` keeps pip away from the image's vLLM.
 - vLLM only logs a plugin that fails to import, then runs without it. A NeMo RL feature that needs the plugin checks at engine startup that the entry point is installed, allowed by `VLLM_PLUGINS`, and imports.
 
 ## The Three Ways
@@ -94,6 +94,7 @@ Change(
 - A range is a PEP 440 specifier. A dev or fork build uses the range its version is in: `0.33.1.dev5+gabc` is in `>=0.33,<0.34`.
 - A range with code has an upper bound, because later vLLM is untested. `None` (nothing to apply) may be open-ended. Ranges do not overlap.
 - If any enabled change has no range for the installed vLLM, `register()` raises before it applies anything, naming every such change. There is no switch to skip this: an untested vLLM gets a clear error instead of a half-applied plugin.
+- One feature env var can turn on several changes, each only for some of its values: fp8 refit's `NRL_VLLM_FP8_CONFIG` turns on the MXFP8 change only for an MXFP8 config. Give each such change a `when` test of the value.
 - A change NeMo RL applies to an object it built (`at_startup=False`) has a public function NeMo RL calls, such as `actor.install_output_loop_yield`. That function asks `implementation(change)` for the code for the installed vLLM, so an untested vLLM fails there with the same error.
 
 ## When vLLM Is Bumped
@@ -113,7 +114,7 @@ Each step says what to check, not which test file, so it stays true as tests mov
 
 - **Fail loudly at startup.** Every hook, patch and rewrite raises when it cannot apply; never warn and continue. A warning in a worker log is not enough: a vLLM bump must fail in CI, not partway through a GPU job.
 - **Safe to run twice.** vLLM may call `register()` more than once in a process.
-- **Call the original.** Other packages' plugins may wrap the same function, and vLLM does not fix the order it loads plugins in.
+- **Call the original.** Other packages' plugins may wrap the same function, and vLLM does not fix the order it loads plugins in. The exception is a change whose point is to skip vLLM's step, such as fp8 refit's post-load replacements; its module docstring says why.
 - **Register only names NeMo RL owns.** A second registration of a model architecture, quantization method or attention backend raises or silently replaces the first, depending on the registry. If NeMo RL replaces a vLLM built-in on purpose, say so in a comment at the registration.
 - **Map a rewrite to `None` when its vLLM PR lands.** When a vLLM bump breaks a rewrite's test, first check whether the PR landed. If it did, the new vLLM's range maps to `None`; the rewrite stays for older ranges until NeMo RL drops them.
 

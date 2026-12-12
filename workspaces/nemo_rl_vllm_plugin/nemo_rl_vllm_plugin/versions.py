@@ -47,16 +47,26 @@ class Change:
         at_startup: True if ``register()`` applies it by calling its code with no
             arguments. False for a change NeMo RL applies to an object it built; NeMo RL
             calls ``implementation()`` and runs the result on that object.
+        when: For a feature whose env var turns on several changes, a test of what
+            the env var holds that says whether this one applies (fp8 refit sets one
+            config var; only some of its changes apply to a given config).
     """
 
     name: str
     by_vllm: Mapping[str, Callable[..., Any] | None]
     env: str | None = None
     at_startup: bool = True
+    when: Callable[[], bool] | None = None
 
     def enabled(self) -> bool:
-        """A fix is always on; a feature is on when its env var is set and not "0"."""
-        return self.env is None or os.environ.get(self.env, "") not in ("", "0")
+        """Whether to apply this change.
+
+        A fix is always on. A feature is on when its env var is set and not "0" and
+        its ``when`` test, if any, passes.
+        """
+        if self.env is not None and os.environ.get(self.env, "") in ("", "0"):
+            return False
+        return self.when is None or self.when()
 
 
 class UnsupportedVllmError(RuntimeError):

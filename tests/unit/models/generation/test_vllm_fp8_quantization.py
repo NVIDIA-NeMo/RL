@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 import os
 import types
 from dataclasses import dataclass
@@ -19,43 +20,33 @@ from typing import Literal
 
 import pytest
 import torch
+from nemo_rl_vllm_plugin import envs as fp8_envs
+from nemo_rl_vllm_plugin import fp8 as fp8_plugin
 
 pytestmark = pytest.mark.vllm
 
 
 @pytest.fixture()
-def fp8_module():
+def fp8_module(monkeypatch):
+    """nemo_rl's fp8 module with no fp8 config installed; init_fp8 does not touch vLLM.
+
+    init_fp8 installs its config in the plugin through _install_in_vllm_processes,
+    which here only records it: the real one sets env vars and applies the plugin's
+    fp8 changes to vLLM's classes in this process.
+    """
     pytest.importorskip("vllm")
 
     from nemo_rl.models.generation.vllm.quantization import fp8
 
-    old_config = fp8.global_fp8_config
-    old_state = fp8.fp8_state
-    old_patches_applied = fp8.fp8_patches_applied
-    old_run_engine_core = fp8.EngineCoreProc.run_engine_core
-    old_core_manager_init = fp8.CoreEngineProcManager.__init__
-    env_keys = {
-        "VLLM_USE_DEEP_GEMM",
-        "VLLM_USE_DEEP_GEMM_E8M0",
-    }
-    old_env = {key: os.environ.get(key) for key in env_keys}
-    fp8.global_fp8_config = None
-    fp8.fp8_state = fp8.FP8State()
-    fp8.fp8_patches_applied = False
+    def install(config):
+        fp8_plugin.current = config
 
-    try:
-        yield fp8
-    finally:
-        fp8.global_fp8_config = old_config
-        fp8.fp8_state = old_state
-        fp8.fp8_patches_applied = old_patches_applied
-        fp8.EngineCoreProc.run_engine_core = old_run_engine_core
-        fp8.CoreEngineProcManager.__init__ = old_core_manager_init
-        for key, value in old_env.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
+    monkeypatch.setattr(fp8_plugin, "current", None)
+    monkeypatch.setattr(fp8, "fp8_state", fp8.FP8State())
+    monkeypatch.setattr(fp8, "_install_in_vllm_processes", install)
+    for key in (fp8_envs.FP8_CONFIG, "VLLM_USE_DEEP_GEMM", "VLLM_USE_DEEP_GEMM_E8M0"):
+        monkeypatch.delenv(key, raising=False)
+    return fp8
 
 
 def test_fp8_load_weights_streams_to_model_loader(fp8_module, monkeypatch):
@@ -89,34 +80,25 @@ def test_fp8_load_weights_streams_to_model_loader(fp8_module, monkeypatch):
     assert received == quantized_weights
 
 
-@pytest.mark.parametrize("async_engine", [False, True])
 @pytest.mark.parametrize("refit_with_reload_api", [False, True])
 def test_init_fp8_uses_mxfp8_quantization_config(
-    fp8_module, monkeypatch, async_engine, refit_with_reload_api
+    fp8_module, monkeypatch, refit_with_reload_api
 ):
     fp8 = fp8_module
-    original_run_engine_core = fp8.EngineCoreProc.run_engine_core
-    original_core_manager_init = fp8.CoreEngineProcManager.__init__
-    applied_configs = []
+    installed = []
 
     monkeypatch.setattr(
         fp8.AutoConfig,
         "from_pretrained",
         lambda *_args, **_kwargs: types.SimpleNamespace(num_hidden_layers=4),
     )
-    monkeypatch.setattr(
-        fp8,
-        "monkey_patch_vllm_ray_executor",
-        lambda fp8_config: applied_configs.append(fp8_config),
-    )
-    monkeypatch.delenv("VLLM_USE_DEEP_GEMM", raising=False)
-    monkeypatch.delenv("VLLM_USE_DEEP_GEMM_E8M0", raising=False)
+    monkeypatch.setattr(fp8, "_install_in_vllm_processes", installed.append)
 
     vllm_kwargs = fp8.init_fp8(
         {
             "precision": "fp8",
             "kv_cache_dtype": "auto",
-            "async_engine": async_engine,
+            "async_engine": False,
             "is_mx": True,
             "use_deep_gemm": True,
             "refit_with_reload_api": refit_with_reload_api,
@@ -136,19 +118,41 @@ def test_init_fp8_uses_mxfp8_quantization_config(
             }
         },
     }
-    assert fp8.global_fp8_config.refit_with_reload_api is refit_with_reload_api
-    if async_engine:
-        assert applied_configs == []
-        assert fp8.EngineCoreProc.run_engine_core is fp8.my_run_engine_core
-        assert fp8.CoreEngineProcManager.__init__ is fp8.my_init
-    else:
-        assert len(applied_configs) == 1
-        assert applied_configs[0] is fp8.global_fp8_config
-        assert fp8.EngineCoreProc.run_engine_core is original_run_engine_core
-        assert fp8.CoreEngineProcManager.__init__ is original_core_manager_init
-    assert fp8.global_fp8_config.is_mx is True
+    [config] = installed
+    assert config.refit_with_reload_api is refit_with_reload_api
+    assert config.is_mx is True
     assert "VLLM_USE_DEEP_GEMM" not in fp8.os.environ
     assert "VLLM_USE_DEEP_GEMM_E8M0" not in fp8.os.environ
+
+
+def test_install_in_vllm_processes_reaches_every_vllm_process(monkeypatch):
+    """The config goes in the env var vLLM's processes read, on vLLM's Ray copy list,
+    and register() runs again for an engine already loaded in this process."""
+    pytest.importorskip("vllm")
+    from nemo_rl.models.generation.vllm.quantization import fp8
+
+    config = fp8.FP8Config(is_mx=True, kv_cache_dtype="fp8")
+    registered = []
+    monkeypatch.setattr(fp8_plugin, "current", None)
+    # Recorded, so the value _install_in_vllm_processes sets is removed after the test.
+    monkeypatch.setenv(fp8_envs.FP8_CONFIG, "")
+    monkeypatch.setenv("VLLM_RAY_EXTRA_ENV_VARS_TO_COPY", "OTHER_VAR")
+    monkeypatch.setattr(
+        fp8.nemo_rl_vllm_plugin, "register", lambda: registered.append(True)
+    )
+
+    fp8._install_in_vllm_processes(config)
+
+    assert fp8_plugin.current is config
+    assert (
+        fp8_plugin.FP8Config(**json.loads(fp8.os.environ[fp8_envs.FP8_CONFIG]))
+        == config
+    )
+    assert set(fp8.os.environ["VLLM_RAY_EXTRA_ENV_VARS_TO_COPY"].split(",")) >= {
+        "OTHER_VAR",
+        fp8_envs.FP8_CONFIG,
+    }
+    assert registered == [True]
 
 
 def test_init_fp8_passes_modelopt_ignore_patterns_without_hf_expansion(
@@ -170,8 +174,6 @@ def test_init_fp8_passes_modelopt_ignore_patterns_without_hf_expansion(
             "ModelOpt ignore patterns must not depend on AutoModel names"
         ),
     )
-    monkeypatch.setattr(fp8, "monkey_patch_vllm_ray_executor", lambda _config: None)
-
     vllm_kwargs = fp8.init_fp8(
         {
             "precision": "fp8",
@@ -195,7 +197,7 @@ def test_init_fp8_passes_modelopt_ignore_patterns_without_hf_expansion(
         "lm_head",
     ]
     assert quant_config["ignored_layers"] == ["lm_head"]
-    assert fp8.global_fp8_config.refit_with_reload_api is False
+    assert fp8_plugin.config().refit_with_reload_api is False
 
     modelopt_config = ModelOptMxFp8Config.from_config(quant_config)
     qwen3_quantizable_families = {
@@ -354,8 +356,6 @@ def test_init_fp8_keeps_mixed_recipe_boundary_targets_in_bf16(
             named_parameters=lambda: [(name, None) for name in param_names]
         ),
     )
-    monkeypatch.setattr(fp8, "monkey_patch_vllm_ray_executor", lambda _config: None)
-
     vllm_kwargs = fp8.init_fp8(
         {
             "precision": "fp8",
@@ -456,7 +456,7 @@ def test_init_fp8_rejects_invalid_bf16_layer_boundaries(
     patch_calls = []
     monkeypatch.setattr(
         fp8,
-        "monkey_patch_vllm_ray_executor",
+        "_install_in_vllm_processes",
         lambda config: patch_calls.append(config),
     )
 
@@ -474,7 +474,7 @@ def test_init_fp8_rejects_invalid_bf16_layer_boundaries(
         fp8.init_fp8(vllm_cfg, "dummy-qwen-model", model_parallel_size=1)
 
     assert patch_calls == []
-    assert fp8.global_fp8_config is None
+    assert fp8_plugin.config() is None
 
 
 def test_init_fp8_reads_layer_count_from_text_config(fp8_module, monkeypatch):
@@ -501,8 +501,6 @@ def test_init_fp8_reads_layer_count_from_text_config(fp8_module, monkeypatch):
         )
 
     monkeypatch.setattr(fp8.AutoModel, "from_config", from_config)
-    monkeypatch.setattr(fp8, "monkey_patch_vllm_ray_executor", lambda _config: None)
-
     vllm_kwargs = fp8.init_fp8(
         {
             "precision": "fp8",
@@ -562,8 +560,6 @@ def test_init_fp8_does_not_add_draft_model_patterns_to_target_config(
         "from_pretrained",
         lambda *_args, **_kwargs: config,
     )
-    monkeypatch.setattr(fp8, "monkey_patch_vllm_ray_executor", lambda _config: None)
-
     vllm_kwargs = fp8.init_fp8(
         {
             "precision": "fp8",
@@ -588,8 +584,6 @@ def test_init_fp8_loads_remote_model_config(fp8_module, monkeypatch):
         return types.SimpleNamespace(num_hidden_layers=61)
 
     monkeypatch.setattr(fp8.AutoConfig, "from_pretrained", load_config)
-    monkeypatch.setattr(fp8, "monkey_patch_vllm_ray_executor", lambda _config: None)
-
     fp8.init_fp8(
         {
             "precision": "fp8",
@@ -615,8 +609,6 @@ def test_init_fp8_deduplicates_explicit_ignore_pattern(fp8_module, monkeypatch):
             num_nextn_predict_layers=1,
         ),
     )
-    monkeypatch.setattr(fp8, "monkey_patch_vllm_ray_executor", lambda _config: None)
-
     vllm_kwargs = fp8.init_fp8(
         {
             "precision": "fp8",
@@ -643,8 +635,6 @@ def test_init_fp8_excludes_lm_head_from_regular_fp8(fp8_module, monkeypatch):
         "from_pretrained",
         lambda *_args, **_kwargs: types.SimpleNamespace(num_hidden_layers=4),
     )
-    monkeypatch.setattr(fp8, "monkey_patch_vllm_ray_executor", lambda _config: None)
-
     vllm_kwargs = fp8.init_fp8(
         {
             "precision": "fp8",
@@ -702,8 +692,6 @@ def test_init_fp8_rejects_empty_modelopt_ignore_pattern(
         "from_pretrained",
         lambda *_args, **_kwargs: types.SimpleNamespace(num_hidden_layers=4),
     )
-    monkeypatch.setattr(fp8, "monkey_patch_vllm_ray_executor", lambda _config: None)
-
     with pytest.raises(ValueError, match="non-empty strings"):
         fp8.init_fp8(
             {
@@ -736,8 +724,6 @@ def test_init_fp8_combines_legacy_and_modelopt_ignore_patterns(fp8_module, monke
     monkeypatch.setattr(
         fp8.AutoModel, "from_config", lambda *_args, **_kwargs: FakeModel()
     )
-    monkeypatch.setattr(fp8, "monkey_patch_vllm_ray_executor", lambda _config: None)
-
     with pytest.warns(
         DeprecationWarning,
         match="quantization_ignored_layer_kws.*quantization_ignore_patterns",
@@ -773,8 +759,6 @@ def test_init_fp8_rejects_modelopt_ignore_patterns_for_regular_fp8(
         "from_pretrained",
         lambda *_args, **_kwargs: types.SimpleNamespace(num_hidden_layers=4),
     )
-    monkeypatch.setattr(fp8, "monkey_patch_vllm_ray_executor", lambda _config: None)
-
     with pytest.raises(ValueError, match="requires is_mx=True"):
         fp8.init_fp8(
             {
@@ -850,8 +834,9 @@ def test_quantize_mxfp8_weight_restores_grouped_expert_shape(fp8_module, monkeyp
 def test_batched_moe_shuffle_matches_per_expert(
     fp8_module, is_gated, intermediate_size, hidden_size
 ):
+    from nemo_rl_vllm_plugin import fp8_refit
+
     pytest.importorskip("flashinfer")
-    fp8 = fp8_module
     torch.manual_seed(0)
     num_experts = 4
     w13_rows = (2 if is_gated else 1) * intermediate_size
@@ -868,7 +853,7 @@ def test_batched_moe_shuffle_matches_per_expert(
     w13_scale = rand_bytes(num_experts, w13_rows, hidden_size // 32)
     w2_scale = rand_bytes(num_experts, hidden_size, intermediate_size // 32)
 
-    batched = fp8._shuffle_mxfp8_moe_batched(
+    batched = fp8_refit._shuffle_mxfp8_moe_batched(
         types.SimpleNamespace(),
         w13_weight,
         w2_weight,
@@ -877,7 +862,7 @@ def test_batched_moe_shuffle_matches_per_expert(
         is_gated,
         128,
     )
-    reference = fp8._shuffle_mxfp8_moe_per_expert(
+    reference = fp8_refit._shuffle_mxfp8_moe_per_expert(
         w13_weight,
         w2_weight,
         w13_scale,
@@ -895,6 +880,7 @@ def test_batched_moe_shuffle_matches_per_expert(
 def test_process_mxfp8_linear_separates_checkpoint_and_runtime_scales(
     fp8_module, monkeypatch
 ):
+    from nemo_rl_vllm_plugin import fp8_refit
     from vllm.model_executor import parameter as vllm_parameter
     from vllm.model_executor.kernels.linear.mxfp8 import flashinfer
     from vllm.model_executor.layers.quantization.utils import mxfp8_utils
@@ -923,7 +909,7 @@ def test_process_mxfp8_linear_separates_checkpoint_and_runtime_scales(
     monkeypatch.setattr(flashinfer, "FlashInferCutlassMxfp8LinearKernel", kernel_type)
     method = types.SimpleNamespace(kernel=kernel_type())
 
-    fp8_module.process_weights_after_loading_mxfp8_linear(method, layer)
+    fp8_refit.process_weights_after_loading_mxfp8_linear(method, layer)
 
     runtime_parameter = layer.weight_scale
     runtime_ptr = runtime_parameter.data_ptr()
@@ -932,7 +918,7 @@ def test_process_mxfp8_linear_separates_checkpoint_and_runtime_scales(
     torch.testing.assert_close(runtime_parameter, checkpoint_scale + 1)
 
     layer.weight_scale_from_checkpoint.fill_(4)
-    fp8_module.process_weights_after_loading_mxfp8_linear(method, layer)
+    fp8_refit.process_weights_after_loading_mxfp8_linear(method, layer)
 
     assert layer.weight_scale is runtime_parameter
     assert layer.weight_scale.data_ptr() == runtime_ptr
@@ -943,10 +929,11 @@ def test_process_mxfp8_linear_separates_checkpoint_and_runtime_scales(
 def test_process_mxfp8_moe_refit_uses_batched_flashinfer_shuffle(
     fp8_module, monkeypatch, is_gated
 ):
+    from nemo_rl_vllm_plugin import fp8_refit
     from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
 
     fp8 = fp8_module
-    fp8.global_fp8_config = fp8.FP8Config(
+    fp8_plugin.current = fp8.FP8Config(
         use_fp8_weights=True,
         model_parallel_size=1,
         is_mx=True,
@@ -1019,7 +1006,7 @@ def test_process_mxfp8_moe_refit_uses_batched_flashinfer_shuffle(
         calls.append(("batched", args))
         return shuffled
 
-    monkeypatch.setattr(fp8, "_shuffle_mxfp8_moe_batched", batched_shuffle)
+    monkeypatch.setattr(fp8_refit, "_shuffle_mxfp8_moe_batched", batched_shuffle)
 
     from vllm.model_executor.layers.quantization.utils import flashinfer_utils
 
@@ -1050,7 +1037,7 @@ def test_process_mxfp8_moe_refit_uses_batched_flashinfer_shuffle(
         )
     )
 
-    fp8.process_weights_after_loading_mxfp8_moe(quant_method, layer)
+    fp8_refit.process_weights_after_loading_mxfp8_moe(quant_method, layer)
 
     assert len(calls) == 1
     selected_path, args = calls[0]
@@ -1088,6 +1075,7 @@ def test_process_mxfp8_moe_refit_uses_batched_flashinfer_shuffle(
 
 
 def test_process_mxfp8_moe_refit_rejects_non_flashinfer_backend(fp8_module):
+    from nemo_rl_vllm_plugin import fp8_refit
     from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
 
     quant_method = types.SimpleNamespace(mxfp8_backend=Fp8MoeBackend.DEEPGEMM)
@@ -1096,17 +1084,18 @@ def test_process_mxfp8_moe_refit_rejects_non_flashinfer_backend(fp8_module):
         NotImplementedError,
         match="only supports FLASHINFER_TRTLLM",
     ):
-        fp8_module.process_weights_after_loading_mxfp8_moe(quant_method, object())
+        fp8_refit.process_weights_after_loading_mxfp8_moe(quant_method, object())
 
 
 @pytest.mark.parametrize("replace_runtime_scales", [False, True])
 def test_process_mxfp8_moe_initializes_kernel_once(
     fp8_module, monkeypatch, replace_runtime_scales
 ):
+    from nemo_rl_vllm_plugin import fp8_refit
     from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
 
     fp8 = fp8_module
-    fp8.global_fp8_config = fp8.FP8Config(
+    fp8_plugin.current = fp8.FP8Config(
         use_fp8_weights=True,
         model_parallel_size=1,
         is_mx=True,
@@ -1153,7 +1142,7 @@ def test_process_mxfp8_moe_initializes_kernel_once(
         fill = len(shuffle_calls)
         return tuple(torch.full_like(tensor, fill) for tensor in args[1:5])
 
-    monkeypatch.setattr(fp8, "_shuffle_mxfp8_moe_batched", shuffle)
+    monkeypatch.setattr(fp8_refit, "_shuffle_mxfp8_moe_batched", shuffle)
 
     from vllm.model_executor import parameter as vllm_parameter
     from vllm.model_executor.layers.quantization import fp8 as vllm_fp8
@@ -1169,7 +1158,7 @@ def test_process_mxfp8_moe_initializes_kernel_once(
 
     monkeypatch.setattr(vllm_fp8, "make_fp8_moe_kernel", make_kernel)
 
-    fp8.process_weights_after_loading_mxfp8_moe(quant_method, layer)
+    fp8_refit.process_weights_after_loading_mxfp8_moe(quant_method, layer)
 
     runtime_parameters = (
         layer.w13_weight,
@@ -1189,7 +1178,7 @@ def test_process_mxfp8_moe_initializes_kernel_once(
         layer.w2_weight_scale = torch.nn.Parameter(
             torch.zeros_like(layer.w2_weight_scale), requires_grad=False
         )
-    fp8.process_weights_after_loading_mxfp8_moe(quant_method, layer)
+    fp8_refit.process_weights_after_loading_mxfp8_moe(quant_method, layer)
 
     assert quant_method.moe_kernel is kernel
     assert quant_method.moe_quant_config is quant_config
@@ -1236,11 +1225,12 @@ def test_process_mxfp8_moe_initializes_kernel_once(
 def test_process_mxfp8_moe_padding_preserves_refit_tensors(
     fp8_module, monkeypatch, is_gated, tp_size
 ):
+    from nemo_rl_vllm_plugin import fp8_refit
     from vllm.model_executor import parameter as vllm_parameter
     from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
 
     fp8 = fp8_module
-    fp8.global_fp8_config = fp8.FP8Config(
+    fp8_plugin.current = fp8.FP8Config(
         use_fp8_weights=True,
         model_parallel_size=1,
         is_mx=True,
@@ -1323,7 +1313,7 @@ def test_process_mxfp8_moe_padding_preserves_refit_tensors(
         make_kernel,
     )
     monkeypatch.setattr(
-        fp8,
+        fp8_refit,
         "_shuffle_mxfp8_moe_batched",
         lambda _layer, w13, w2, s13, s2, _gated, _tile: (w13, w2, s13, s2),
     )
@@ -1332,7 +1322,7 @@ def test_process_mxfp8_moe_padding_preserves_refit_tensors(
         lambda value: value,
     )
 
-    fp8.process_weights_after_loading_mxfp8_moe(quant_method, layer)
+    fp8_refit.process_weights_after_loading_mxfp8_moe(quant_method, layer)
 
     assert tuple(layer.w13_weight.shape) == (1, w13_rows, 128)
     assert tuple(layer.w2_weight.shape) == (1, 128, 32)
@@ -1400,7 +1390,7 @@ def test_process_mxfp8_moe_padding_preserves_refit_tensors(
         layer.w13_weight_scale_from_checkpoint.fill_(4)
         layer.w2_weight_scale_from_checkpoint.fill_(4)
 
-    fp8.process_weights_after_loading_mxfp8_moe(quant_method, layer)
+    fp8_refit.process_weights_after_loading_mxfp8_moe(quant_method, layer)
 
     assert all(
         id(getattr(layer, name)) == parameter_id
@@ -1435,9 +1425,9 @@ def test_process_mxfp8_moe_padding_preserves_refit_tensors(
 
 
 def test_process_mxfp8_moe_padding_rejects_modular_kernel(fp8_module, monkeypatch):
+    from nemo_rl_vllm_plugin import fp8_refit
     from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
 
-    fp8 = fp8_module
     layer = torch.nn.Module()
     for name, value in (
         ("w13_weight", torch.ones(1, 32, 128)),
@@ -1456,13 +1446,13 @@ def test_process_mxfp8_moe_padding_rejects_modular_kernel(fp8_module, monkeypatc
         experts_cls=types.SimpleNamespace(is_monolithic=lambda: False),
     )
     monkeypatch.setattr(
-        fp8,
+        fp8_refit,
         "_shuffle_mxfp8_moe_batched",
         lambda _layer, w13, w2, s13, s2, _gated, _tile: (w13, w2, s13, s2),
     )
 
     with pytest.raises(NotImplementedError, match="requires a monolithic kernel"):
-        fp8.process_weights_after_loading_mxfp8_moe(method, layer)
+        fp8_refit.process_weights_after_loading_mxfp8_moe(method, layer)
 
 
 @pytest.mark.parametrize("requires_padding", [False, True])
@@ -1471,9 +1461,9 @@ def test_apply_monolithic_mxfp8_moe_uses_padded_apply_weights(
 ):
     import inspect
 
+    from nemo_rl_vllm_plugin import fp8_refit
     from vllm.model_executor.layers.fused_moe.modular_kernel import FusedMoEKernel
 
-    fp8 = fp8_module
     calls = []
     kernel_signature = inspect.signature(FusedMoEKernel.apply_monolithic)
 
@@ -1519,7 +1509,7 @@ def test_apply_monolithic_mxfp8_moe_uses_padded_apply_weights(
     x = torch.arange(2 * 2688, dtype=torch.float32).reshape(2, 2688)
     router_logits = torch.ones(2, 4)
 
-    output = fp8.apply_monolithic_mxfp8_moe(method, layer, x, router_logits)
+    output = fp8_refit.apply_monolithic_mxfp8_moe(method, layer, x, router_logits)
 
     padded_x, w13, w2, actual_logits, _kwargs = calls[0]
     expected_hidden_size = 3072 if requires_padding else 2688
@@ -1549,6 +1539,8 @@ def test_apply_monolithic_mxfp8_moe_uses_padded_apply_weights(
 
 
 def test_apply_monolithic_mxfp8_moe_rejects_hidden_size_mismatch(fp8_module):
+    from nemo_rl_vllm_plugin import fp8_refit
+
     kernel_moe_config = types.SimpleNamespace(
         hidden_dim=512,
         hidden_dim_unpadded=128,
@@ -1561,7 +1553,7 @@ def test_apply_monolithic_mxfp8_moe_rejects_hidden_size_mismatch(fp8_module):
     )
 
     with pytest.raises(ValueError, match="Expected MXFP8 MoE hidden size 128, got 64"):
-        fp8_module.apply_monolithic_mxfp8_moe(
+        fp8_refit.apply_monolithic_mxfp8_moe(
             method,
             object(),
             torch.zeros(2, 64),
@@ -1598,113 +1590,6 @@ def test_init_fp8_rejects_non_pow2_mxfp8_scales(fp8_module, monkeypatch, field, 
         )
 
 
-def test_apply_fp8_patches_registers_modelopt_patches_only_for_mxfp8(
-    fp8_module, monkeypatch
-):
-    fp8 = fp8_module
-    patched_calls = []
-
-    class FakePatch:
-        def __init__(self, path):
-            self.path = path
-            self.started = False
-
-        def start(self):
-            self.started = True
-
-    def fake_patch(path, replacement):
-        patched_calls.append((path, replacement))
-        return FakePatch(path)
-
-    monkeypatch.setattr(fp8, "patch", fake_patch)
-
-    fp8.apply_fp8_patches(
-        None,
-        fp8.FP8Config(use_fp8_weights=True, model_parallel_size=1, is_mx=False),
-    )
-    assert not any("ModelOptMxFp8" in path for path, _replacement in patched_calls)
-    assert all(patcher.started for patcher in fp8.fp8_state.vllm_patches)
-
-    fp8.fp8_state = fp8.FP8State()
-    fp8.fp8_patches_applied = False
-    patched_calls.clear()
-
-    fp8.apply_fp8_patches(
-        None,
-        fp8.FP8Config(
-            use_fp8_weights=True,
-            model_parallel_size=1,
-            use_activation_pow2_scale=True,
-        ),
-    )
-    assert any(
-        "per_token_group_quant_fp8" in path for path, _replacement in patched_calls
-    )
-    assert all(patcher.started for patcher in fp8.fp8_state.vllm_patches)
-
-    fp8.fp8_state = fp8.FP8State()
-    fp8.fp8_patches_applied = False
-    patched_calls.clear()
-
-    fp8.apply_fp8_patches(
-        None,
-        fp8.FP8Config(use_fp8_weights=True, model_parallel_size=1, is_mx=True),
-    )
-
-    expected_mxfp8_calls = [
-        (
-            "vllm.model_executor.layers.quantization.modelopt."
-            "ModelOptMxFp8FusedMoE.create_weights",
-            fp8.create_weights_mxfp8_moe,
-        ),
-        (
-            "vllm.model_executor.layers.quantization.modelopt."
-            "ModelOptMxFp8FusedMoE.process_weights_after_loading",
-            fp8.process_weights_after_loading_mxfp8_moe,
-        ),
-        (
-            "vllm.model_executor.layers.quantization.modelopt."
-            "ModelOptMxFp8FusedMoE.apply_monolithic",
-            fp8.apply_monolithic_mxfp8_moe,
-        ),
-    ]
-    actual_mxfp8_calls = [call for call in patched_calls if "ModelOptMxFp8" in call[0]]
-    assert actual_mxfp8_calls == expected_mxfp8_calls
-    # vLLM has one linear method for every ModelOpt format, so the MXFP8 linear
-    # post-load is patched onto it through a router.
-    assert [
-        path for path, _replacement in patched_calls if "ModelOptLinearMethod" in path
-    ] == [
-        "vllm.model_executor.layers.quantization.modelopt."
-        "ModelOptLinearMethod.process_weights_after_loading"
-    ]
-    assert all(patcher.started for patcher in fp8.fp8_state.vllm_patches)
-
-    fp8.fp8_state = fp8.FP8State()
-    fp8.fp8_patches_applied = False
-    patched_calls.clear()
-
-    reload_fp8_config = fp8.FP8Config(
-        use_fp8_weights=True,
-        model_parallel_size=1,
-        is_mx=True,
-        use_activation_pow2_scale=True,
-        refit_with_reload_api=True,
-    )
-    fp8.apply_fp8_patches(None, reload_fp8_config)
-
-    assert fp8.global_fp8_config is reload_fp8_config
-    assert not any(
-        path.endswith("process_weights_after_loading")
-        for path, _replacement in patched_calls
-    )
-    assert not any("ModelOptMxFp8" in path for path, _replacement in patched_calls)
-    assert any(
-        "per_token_group_quant_fp8" in path for path, _replacement in patched_calls
-    )
-    assert all(patcher.started for patcher in fp8.fp8_state.vllm_patches)
-
-
 def test_get_module_from_param_name_resolves_vllm_025_routed_experts(
     fp8_module: types.ModuleType,
 ) -> None:
@@ -1728,7 +1613,7 @@ def test_load_weights_preserves_prequantized_mxfp8_and_clamps_scales(
     from vllm.model_executor.layers.quantization.utils import mxfp8_utils
 
     fp8 = fp8_module
-    fp8.global_fp8_config = types.SimpleNamespace(
+    fp8_plugin.current = types.SimpleNamespace(
         is_mx=True,
         refit_prequantize=True,
     )
@@ -1804,7 +1689,7 @@ def test_load_weights_preserves_prequantized_mxfp8_and_clamps_scales(
 
 def test_load_weights_rejects_unnegotiated_mxfp8_payload(fp8_module, monkeypatch):
     fp8 = fp8_module
-    fp8.global_fp8_config = types.SimpleNamespace(
+    fp8_plugin.current = types.SimpleNamespace(
         is_mx=True,
         refit_prequantize=False,
     )
@@ -1823,7 +1708,7 @@ def test_load_weights_rejects_unnegotiated_mxfp8_payload(fp8_module, monkeypatch
 
 def test_load_weights_rejects_prequantized_mxfp8_without_scale(fp8_module, monkeypatch):
     fp8 = fp8_module
-    fp8.global_fp8_config = types.SimpleNamespace(
+    fp8_plugin.current = types.SimpleNamespace(
         is_mx=True,
         refit_prequantize=True,
     )
@@ -1842,7 +1727,7 @@ def test_load_weights_rejects_prequantized_mxfp8_without_scale(fp8_module, monke
 
 def test_load_weights_preserves_non_mx_blockwise_fp8_payload(fp8_module, monkeypatch):
     fp8 = fp8_module
-    fp8.global_fp8_config = types.SimpleNamespace(
+    fp8_plugin.current = types.SimpleNamespace(
         is_mx=False,
         refit_prequantize=False,
     )
@@ -1873,20 +1758,21 @@ def test_load_weights_preserves_non_mx_blockwise_fp8_payload(fp8_module, monkeyp
 def test_mxfp8_padding_helpers_preserve_values_and_fill_padding(
     fp8_module: types.ModuleType,
 ) -> None:
-    fp8 = fp8_module
+    from nemo_rl_vllm_plugin import fp8_refit
+
     tensor = torch.arange(12).reshape(2, 2, 3)
 
-    assert fp8.flashinfer_mxfp8_moe_padding_plan(2816, 1856) == (3072, 1920)
-    assert fp8.pad_tensor_dim(tensor, 1, 2) is tensor
+    assert fp8_refit.flashinfer_mxfp8_moe_padding_plan(2816, 1856) == (3072, 1920)
+    assert fp8_refit.pad_tensor_dim(tensor, 1, 2) is tensor
 
-    padded = fp8.pad_tensor_dim(tensor, 1, 4, pad_value=7)
+    padded = fp8_refit.pad_tensor_dim(tensor, 1, 4, pad_value=7)
     torch.testing.assert_close(padded[:, :2], tensor)
     torch.testing.assert_close(padded[:, 2:], torch.full((2, 2, 3), 7))
 
     w13 = torch.arange(24).reshape(2, 4, 3)
-    assert fp8.pad_w13_intermediate(w13, 2, is_gated=True) is w13
+    assert fp8_refit.pad_w13_intermediate(w13, 2, is_gated=True) is w13
 
-    padded_w13 = fp8.pad_w13_intermediate(w13, 3, is_gated=True, pad_value=9)
+    padded_w13 = fp8_refit.pad_w13_intermediate(w13, 3, is_gated=True, pad_value=9)
     expected_w13 = torch.tensor(
         [
             [[0, 1, 2], [3, 4, 5], [9, 9, 9], [6, 7, 8], [9, 10, 11], [9, 9, 9]],
@@ -1906,14 +1792,17 @@ def test_mxfp8_padding_helpers_preserve_values_and_fill_padding(
 def test_mxfp8_apply_tensor_reuses_matching_storage(
     fp8_module: types.ModuleType,
 ) -> None:
-    fp8 = fp8_module
+    from nemo_rl_vllm_plugin import fp8_refit
+
     layer = torch.nn.Module()
 
-    fp8.assign_or_replace_parameter(layer, "weight_for_apply", torch.ones(2, 3))
+    fp8_refit.assign_or_replace_parameter(layer, "weight_for_apply", torch.ones(2, 3))
     first = layer.weight_for_apply
     first_data_ptr = first.data_ptr()
 
-    fp8.assign_or_replace_parameter(layer, "weight_for_apply", torch.full((2, 3), 4.0))
+    fp8_refit.assign_or_replace_parameter(
+        layer, "weight_for_apply", torch.full((2, 3), 4.0)
+    )
 
     assert layer.weight_for_apply is first
     assert layer.weight_for_apply.data_ptr() == first_data_ptr
@@ -1923,9 +1812,9 @@ def test_mxfp8_apply_tensor_reuses_matching_storage(
 def test_process_mxfp8_moe_rejects_non_trtllm_backend_before_mutation(
     fp8_module: types.ModuleType,
 ) -> None:
+    from nemo_rl_vllm_plugin import fp8_refit
     from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
 
-    fp8 = fp8_module
     quant_method = types.SimpleNamespace(
         mxfp8_backend=Fp8MoeBackend.DEEPGEMM,
         experts_cls=types.SimpleNamespace(is_monolithic=lambda: True),
@@ -1936,87 +1825,9 @@ def test_process_mxfp8_moe_rejects_non_trtllm_backend_before_mutation(
         NotImplementedError,
         match="only supports FLASHINFER_TRTLLM",
     ):
-        fp8.process_weights_after_loading_mxfp8_moe(quant_method, layer)
+        fp8_refit.process_weights_after_loading_mxfp8_moe(quant_method, layer)
 
     assert not hasattr(layer, "weight_block_size")
-
-
-def test_multi_gpu_fp8_patches_before_model_load(fp8_module, monkeypatch):
-    """The Ray executor must receive the FP8 patches before worker/model init."""
-    from vllm.v1.executor.abstract import Executor
-    from vllm.v1.executor.ray_executor_v2 import RayExecutorV2, RayWorkerProc
-
-    fp8 = fp8_module
-    events = []
-    fp8_config = fp8.FP8Config(model_parallel_size=2)
-    vllm_config = types.SimpleNamespace(
-        parallel_config=types.SimpleNamespace(distributed_executor_backend="ray")
-    )
-    assert Executor.get_class(vllm_config) is RayExecutorV2
-
-    def fake_apply_fp8_patches(_worker, config):
-        events.append(("apply_fp8_patches", config))
-        fp8.fp8_patches_applied = True
-
-    def fake_initialize_worker(_worker, *args, **kwargs):
-        events.append(("initialize_worker", args))
-        assert fp8.fp8_patches_applied, (
-            "RayExecutorV2 started worker/model initialization before NeMo-RL "
-            "installed its FP8 patches"
-        )
-
-    monkeypatch.setattr(fp8, "apply_fp8_patches", fake_apply_fp8_patches)
-    # monkey_patch_vllm_ray_executor() rebinds this by raw class assignment with
-    # no cleanup of its own, so register it with monkeypatch to undo the rebind
-    # even when this regression test fails.
-    monkeypatch.setattr(RayWorkerProc, "initialize_worker", fake_initialize_worker)
-
-    fp8.monkey_patch_vllm_ray_executor(fp8_config)
-
-    patched_initialize_worker = RayWorkerProc.initialize_worker
-    # cloudpickle reconstructs nested functions with a distinct globals dict.
-    worker_initialize_worker = types.FunctionType(
-        patched_initialize_worker.__code__,
-        patched_initialize_worker.__globals__.copy(),
-        closure=patched_initialize_worker.__closure__,
-    )
-    worker_initialize_worker(object(), 0, {})
-    worker_initialize_worker(object(), 0, {})
-
-    assert events == [
-        ("apply_fp8_patches", fp8_config),
-        ("initialize_worker", (0, {})),
-        ("initialize_worker", (0, {})),
-    ]
-
-
-@pytest.mark.parametrize("cache_dtype", ["fp8_ds_mla", "fp8_per_token_head"])
-def test_dynamic_cache_skips_static_kv_scale_patch(
-    fp8_module, monkeypatch, cache_dtype
-):
-    fp8 = fp8_module
-    patched_paths = []
-
-    class FakePatch:
-        def start(self):
-            pass
-
-    def fake_patch(path, _replacement):
-        patched_paths.append(path)
-        return FakePatch()
-
-    monkeypatch.setattr(fp8, "patch", fake_patch)
-
-    fp8.apply_fp8_patches(
-        None,
-        fp8.FP8Config(
-            use_fp8_weights=True,
-            model_parallel_size=1,
-            kv_cache_dtype=cache_dtype,
-        ),
-    )
-
-    assert not any("BaseKVCacheMethod" in path for path in patched_paths)
 
 
 @pytest.mark.parametrize("per_token", [False, True])
@@ -2028,8 +1839,6 @@ def test_init_fp8_accepts_dynamic_cache(fp8_module, monkeypatch, per_token):
         "from_pretrained",
         lambda *_args, **_kwargs: types.SimpleNamespace(num_hidden_layers=4),
     )
-    monkeypatch.setattr(fp8, "monkey_patch_vllm_ray_executor", lambda _config: None)
-
     vllm_kwargs = fp8.init_fp8(
         {
             "precision": "fp8",
@@ -2042,7 +1851,7 @@ def test_init_fp8_accepts_dynamic_cache(fp8_module, monkeypatch, per_token):
 
     expected = "fp8_per_token_head" if per_token else "fp8_ds_mla"
     assert vllm_kwargs["kv_cache_dtype"] == expected
-    assert fp8.global_fp8_config.kv_cache_dtype == expected
+    assert fp8_plugin.config().kv_cache_dtype == expected
     assert "attention_backend" not in vllm_kwargs
 
 
@@ -2075,7 +1884,6 @@ def test_init_fp8_uses_explicit_e8m0_for_dsv4(fp8_module, monkeypatch):
             model_type="deepseek_v4",
         ),
     )
-    monkeypatch.setattr(fp8, "monkey_patch_vllm_ray_executor", lambda _config: None)
     monkeypatch.delenv("VLLM_USE_DEEP_GEMM", raising=False)
     monkeypatch.setenv("VLLM_USE_DEEP_GEMM_E8M0", "1")
 
@@ -2097,7 +1905,7 @@ def test_init_fp8_uses_explicit_e8m0_for_dsv4(fp8_module, monkeypatch):
     assert quantization_config["weight_block_size"] == [128, 128]
     assert os.environ["VLLM_USE_DEEP_GEMM"] == "1"
     assert os.environ["VLLM_USE_DEEP_GEMM_E8M0"] == "1"
-    assert fp8.global_fp8_config.is_deepseek_v4 is True
+    assert fp8_plugin.config().is_deepseek_v4 is True
 
 
 def test_init_fp8_keeps_e8m0_disabled_for_other_deep_gemm_models(
@@ -2111,7 +1919,6 @@ def test_init_fp8_keeps_e8m0_disabled_for_other_deep_gemm_models(
             num_hidden_layers=4, model_type="deepseek_v3"
         ),
     )
-    monkeypatch.setattr(fp8, "monkey_patch_vllm_ray_executor", lambda _config: None)
     monkeypatch.delenv("VLLM_USE_DEEP_GEMM_E8M0", raising=False)
 
     fp8.init_fp8(
@@ -2126,7 +1933,7 @@ def test_init_fp8_keeps_e8m0_disabled_for_other_deep_gemm_models(
     )
 
     assert os.environ["VLLM_USE_DEEP_GEMM_E8M0"] == "0"
-    assert fp8.global_fp8_config.is_deepseek_v4 is False
+    assert fp8_plugin.config().is_deepseek_v4 is False
 
 
 @pytest.mark.parametrize("kv_cache_dtype", ["fp8", "fp8_e4m3"])
@@ -2223,7 +2030,6 @@ def test_dsv4_routed_experts_refit_uses_immediate_raw_storage(fp8_module, monkey
     import torch
     from vllm.model_executor.model_loader.reload import meta
 
-    fp8 = fp8_module
     from nemo_rl.models.generation.vllm.quantization import deepseek_v4_fp8
 
     process_calls = []
@@ -2299,10 +2105,10 @@ def test_dsv4_routed_experts_refit_uses_immediate_raw_storage(fp8_module, monkey
 
 def test_dsv4_bmm_post_process_uses_vllm_bmm_layout(fp8_module, monkeypatch):
     import torch
+    from nemo_rl_vllm_plugin import fp8_refit
     from vllm.model_executor.layers.quantization.utils import fp8_utils
     from vllm.utils import deep_gemm
 
-    fp8 = fp8_module
     weight = torch.nn.Parameter(torch.zeros(4, 4), requires_grad=False)
     scale = torch.nn.Parameter(torch.zeros(2, 2), requires_grad=False)
 
@@ -2339,7 +2145,7 @@ def test_dsv4_bmm_post_process_uses_vllm_bmm_layout(fp8_module, monkeypatch):
         fp8_utils, "deepgemm_post_process_fp8_weight_block", post_process
     )
 
-    fp8.maybe_post_process_fp8_weight_block(layer)
+    fp8_refit.maybe_post_process_fp8_weight_block(layer)
 
     assert layer.weight.shape == (2, 2, 4)
     assert layer.weight_scale_inv.shape == (2, 1, 2)
@@ -2352,6 +2158,7 @@ def test_dsv4_bmm_post_process_uses_vllm_bmm_layout(fp8_module, monkeypatch):
 def test_linear_fp8_post_process_preserves_scale_loader_on_layout_change(
     fp8_module, monkeypatch
 ):
+    from nemo_rl_vllm_plugin import fp8_refit
     from vllm.model_executor.layers.quantization.utils import fp8_utils
     from vllm.utils import deep_gemm
 
@@ -2385,15 +2192,15 @@ def test_linear_fp8_post_process_preserves_scale_loader_on_layout_change(
         fp8_utils, "deepgemm_post_process_fp8_weight_block", post_process
     )
 
-    fp8_module.maybe_post_process_fp8_weight_block(layer)
+    fp8_refit.maybe_post_process_fp8_weight_block(layer)
     scale_ptr = scale.data.data_ptr()
     checkpoint_ptr = layer._nrl_fp8_checkpoint_scale.data_ptr()
     for expected_scale in (2, 3):
-        fp8_module.prepare_fp8_linear_refit(layer)
+        fp8_refit.prepare_fp8_linear_refit(layer)
         assert scale.shape == (2, 2)
         assert scale.data.data_ptr() == checkpoint_ptr
         scale.data.fill_(expected_scale)
-        fp8_module.maybe_post_process_fp8_weight_block(layer)
+        fp8_refit.maybe_post_process_fp8_weight_block(layer)
         assert scale.shape == (2, 1)
         assert scale.data.data_ptr() == scale_ptr
 
@@ -2412,9 +2219,8 @@ def test_process_weights_after_loading_copies_in_place_on_refit(monkeypatch):
     produced no test failure -- just a slow OOM in a nightly days later.
     """
     import torch
+    from nemo_rl_vllm_plugin import fp8_refit
     from vllm.model_executor.layers.quantization.utils import fp8_utils
-
-    from nemo_rl.models.generation.vllm.quantization import fp8
 
     layer = types.SimpleNamespace(
         weight=torch.nn.Parameter(torch.zeros(4, 4), requires_grad=False),
@@ -2427,7 +2233,9 @@ def test_process_weights_after_loading_copies_in_place_on_refit(monkeypatch):
         "process_fp8_weight_block_strategy",
         lambda w, s: (torch.ones_like(w), torch.ones_like(s)),
     )
-    monkeypatch.setattr(fp8, "maybe_post_process_fp8_weight_block", lambda _layer: None)
+    monkeypatch.setattr(
+        fp8_refit, "maybe_post_process_fp8_weight_block", lambda _layer: None
+    )
 
     method = types.SimpleNamespace(
         block_quant=True,
@@ -2441,7 +2249,7 @@ def test_process_weights_after_loading_copies_in_place_on_refit(monkeypatch):
     weight_param, scale_param = layer.weight, layer.weight_scale_inv
 
     for _ in range(3):  # initial load + two refits
-        fp8.process_weights_after_loading(method, layer)
+        fp8_refit.process_weights_after_loading(method, layer)
 
     assert layer.weight.data.data_ptr() == weight_ptr, (
         "weight storage was rebound instead of copied in place; on a real refit "
@@ -2482,7 +2290,7 @@ def test_mxfp8_load_weights_routes_moe_scales_to_checkpoint_params(
         vllm_config=types.SimpleNamespace(),
     )
 
-    fp8.global_fp8_config = fp8.FP8Config(is_mx=True)
+    fp8_plugin.current = fp8.FP8Config(is_mx=True)
     monkeypatch.setattr(fp8, "_is_fp8_weight", lambda _name, _model: True)
     monkeypatch.setattr(mxfp8_utils, "mxfp8_e4m3_quantize", fake_mxfp8_e4m3_quantize)
 
@@ -2514,7 +2322,7 @@ def test_mxfp8_reload_iterator_emits_upstream_checkpoint_names(fp8_module, monke
         vllm_config=types.SimpleNamespace(),
     )
     monkeypatch.setattr(fp8, "_is_fp8_weight", lambda _name, _model: True)
-    fp8.global_fp8_config = fp8.FP8Config(is_mx=True)
+    fp8_plugin.current = fp8.FP8Config(is_mx=True)
     monkeypatch.setattr(mxfp8_utils, "mxfp8_e4m3_quantize", fake_mxfp8_e4m3_quantize)
 
     quantized = list(
@@ -2540,9 +2348,10 @@ def test_mxfp8_reload_iterator_emits_upstream_checkpoint_names(fp8_module, monke
 def test_process_fp8_moe_preserves_storage_and_loaders(
     fp8_module, monkeypatch, change_layout, is_deepseek_v4
 ):
+    from nemo_rl_vllm_plugin import fp8_refit
     from vllm.model_executor.layers.quantization import fp8 as vllm_fp8
 
-    fp8_module.global_fp8_config = fp8_module.FP8Config(is_deepseek_v4=is_deepseek_v4)
+    fp8_plugin.current = fp8_module.FP8Config(is_deepseek_v4=is_deepseek_v4)
 
     def weight_loader(*_args, **_kwargs):
         pass
@@ -2582,7 +2391,7 @@ def test_process_fp8_moe_preserves_storage_and_loaders(
     params = {name: getattr(layer, name) for name in shapes}
     pointers = {name: param.data_ptr() for name, param in params.items()}
 
-    fp8_module.process_weights_after_loading_moe(method, layer)
+    fp8_refit.process_weights_after_loading_moe(method, layer)
     if change_layout != "none":
         # On a layout change vLLM keeps the parameter object and gives it new
         # storage; later refits must then reuse that storage.
@@ -2591,7 +2400,7 @@ def test_process_fp8_moe_preserves_storage_and_loaders(
             assert param.data_ptr() != pointers[name]
         pointers = {name: param.data_ptr() for name, param in params.items()}
     for _ in range(2):
-        fp8_module.process_weights_after_loading_moe(method, layer)
+        fp8_refit.process_weights_after_loading_moe(method, layer)
         for name, expected in converted.items():
             param = getattr(layer, name)
             assert param is params[name]
@@ -2606,9 +2415,10 @@ def test_process_fp8_moe_preserves_storage_and_loaders(
 def test_process_fp8_moe_rejects_non_dsv4_layout_change(
     fp8_module, monkeypatch, change_layout
 ):
+    from nemo_rl_vllm_plugin import fp8_refit
     from vllm.model_executor.layers.quantization import fp8 as vllm_fp8
 
-    fp8_module.global_fp8_config = fp8_module.FP8Config(is_deepseek_v4=False)
+    fp8_plugin.current = fp8_module.FP8Config(is_deepseek_v4=False)
     layer = torch.nn.Module()
     for name, shape in (
         ("w13_weight", (2, 4, 4)),
@@ -2638,13 +2448,14 @@ def test_process_fp8_moe_rejects_non_dsv4_layout_change(
 
     monkeypatch.setattr(vllm_fp8, "convert_to_fp8_moe_kernel_format", convert)
     with pytest.raises(ValueError, match="does not support .* layout changes"):
-        fp8_module.process_weights_after_loading_moe(method, layer)
+        fp8_refit.process_weights_after_loading_moe(method, layer)
 
 
 def test_process_fp8_moe_dsv4_shape_change_after_restore(fp8_module, monkeypatch):
+    from nemo_rl_vllm_plugin import fp8_refit
     from vllm.model_executor.layers.quantization import fp8 as vllm_fp8
 
-    fp8_module.global_fp8_config = fp8_module.FP8Config(is_deepseek_v4=True)
+    fp8_plugin.current = fp8_module.FP8Config(is_deepseek_v4=True)
     layer = torch.nn.Module()
     shapes = {
         "w13_weight": (2, 4, 4),
@@ -2681,7 +2492,7 @@ def test_process_fp8_moe_dsv4_shape_change_after_restore(fp8_module, monkeypatch
     )
 
     for _ in range(2):
-        fp8_module.process_weights_after_loading_moe(method, layer)
+        fp8_refit.process_weights_after_loading_moe(method, layer)
         assert layer.w2_weight.shape == (2, 2, 4)
         assert layer.w2_weight.weight_loader is weight_loader
         restore_checkpoint_layout()
@@ -2691,6 +2502,7 @@ def test_deepseek_v4_two_refits_preserve_kernel_fp32_scale_references(
     fp8_module, monkeypatch
 ):
     """Keep real vLLM configs current across two compatible FP32-scale refits."""
+    from nemo_rl_vllm_plugin import fp8_refit
     from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
     from vllm.model_executor.layers.quantization import fp8 as vllm_fp8
     from vllm.model_executor.model_loader import reload as vllm_reload
@@ -2699,7 +2511,7 @@ def test_deepseek_v4_two_refits_preserve_kernel_fp32_scale_references(
 
     from nemo_rl.models.generation.vllm.quantization import deepseek_v4_fp8
 
-    fp8_module.global_fp8_config = fp8_module.FP8Config(is_deepseek_v4=True)
+    fp8_plugin.current = fp8_module.FP8Config(is_deepseek_v4=True)
 
     class Experts(torch.nn.Module):
         pass
@@ -2730,7 +2542,7 @@ def test_deepseek_v4_two_refits_preserve_kernel_fp32_scale_references(
     monkeypatch.setattr(
         vllm_fp8.Fp8MoEMethod,
         "process_weights_after_loading",
-        fp8_module.process_weights_after_loading_moe,
+        fp8_refit.process_weights_after_loading_moe,
     )
     monkeypatch.setattr(vllm_fp8, "convert_to_fp8_moe_kernel_format", convert)
     monkeypatch.setattr(vllm_fp8, "make_fp8_moe_kernel", make_kernel)
@@ -2920,7 +2732,7 @@ def test_load_weights_passes_grouped_experts_through_for_ignored_bf16_layers(
     import torch
 
     fp8 = fp8_module
-    fp8.global_fp8_config = types.SimpleNamespace(
+    fp8_plugin.current = types.SimpleNamespace(
         is_mx=True,
         refit_prequantize=True,
     )
@@ -2986,7 +2798,7 @@ def test_load_weights_reroutes_prequantized_grouped_expert_scale_sidecars(
     import torch
 
     fp8 = fp8_module
-    fp8.global_fp8_config = types.SimpleNamespace(
+    fp8_plugin.current = types.SimpleNamespace(
         use_weight_pow2_scale=False,
         is_mx=True,
         refit_prequantize=True,
@@ -3066,7 +2878,7 @@ def test_prequantized_grouped_expert_scale_rejects_unvalidated_layout(
     fp8_module, monkeypatch
 ):
     fp8 = fp8_module
-    fp8.global_fp8_config = types.SimpleNamespace(is_mx=False, refit_prequantize=True)
+    fp8_plugin.current = types.SimpleNamespace(is_mx=False, refit_prequantize=True)
     monkeypatch.setattr(fp8, "_is_fp8_weight", lambda *_args: True)
     scale_name = "model.layers.0.mlp.experts.gate_up_proj_scale_from_checkpoint"
     runner = types.SimpleNamespace(
@@ -3119,9 +2931,7 @@ def test_load_weights_expands_grouped_experts_for_fp8_layers(
     import torch
 
     fp8 = fp8_module
-    fp8.global_fp8_config = types.SimpleNamespace(
-        use_weight_pow2_scale=False, is_mx=False
-    )
+    fp8_plugin.current = types.SimpleNamespace(use_weight_pow2_scale=False, is_mx=False)
     model = _grouped_expert_model(
         fp8, monkeypatch, torch.float8_e4m3fn, wrap_language_model
     )
@@ -3189,7 +2999,7 @@ def test_load_weights_expands_grouped_experts_for_mxfp8(
     import torch
 
     fp8 = fp8_module
-    fp8.global_fp8_config = fp8.FP8Config(is_mx=True)
+    fp8_plugin.current = fp8.FP8Config(is_mx=True)
     model = _grouped_expert_model(
         fp8, monkeypatch, torch.float8_e4m3fn, wrap_language_model
     )
@@ -3408,6 +3218,7 @@ def test_mxfp8_native_linear_kernel_refit_preserves_runtime_storage(
     runtime_weight_shape,
     runtime_scale_shape,
 ):
+    from nemo_rl_vllm_plugin import fp8_refit
     from vllm.config import set_current_vllm_config
     from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
     from vllm.model_executor.model_loader.reload import (
@@ -3462,7 +3273,7 @@ def test_mxfp8_native_linear_kernel_refit_preserves_runtime_storage(
             raise NotImplementedError
 
         def process_weights_after_loading(self, layer):
-            fp8_module.process_weights_after_loading_mxfp8_linear(self, layer)
+            fp8_refit.process_weights_after_loading_mxfp8_linear(self, layer)
 
     def weight_loader(param, loaded_weight, *args, **kwargs):
         param.data.copy_(loaded_weight)
@@ -3520,6 +3331,7 @@ def test_mxfp8_native_linear_kernel_refit_preserves_runtime_storage(
 
 
 def test_mxfp8_cutedsl_refit_requires_vllm_config_context(fp8_module, monkeypatch):
+    from nemo_rl_vllm_plugin import fp8_refit
     from vllm.config import get_current_vllm_config_or_none
 
     class FlashInferCutedslMxfp8LinearKernel:
@@ -3542,7 +3354,7 @@ def test_mxfp8_cutedsl_refit_requires_vllm_config_context(fp8_module, monkeypatc
 
     assert get_current_vllm_config_or_none() is None
     with pytest.raises(RuntimeError, match="requires set_current_vllm_config"):
-        fp8_module.process_weights_after_loading_mxfp8_linear(method, layer)
+        fp8_refit.process_weights_after_loading_mxfp8_linear(method, layer)
     assert method.kernel is kernel
     assert not hasattr(layer, "weight_scale_from_checkpoint")
 
@@ -3551,12 +3363,12 @@ def test_mxfp8_linear_kernel_names_resolve_on_installed_vllm(fp8_module):
     """Kernel detection matches class names, so a vLLM rename must fail here."""
     import inspect
 
+    from nemo_rl_vllm_plugin import fp8_refit
+    from nemo_rl_vllm_plugin.fp8 import NATIVE_MXFP8_LINEAR_KERNELS
     from vllm.model_executor.kernels.linear.mxfp8 import flashinfer
     from vllm.model_executor.layers.quantization.modelopt import (
         ModelOptLinearMethod,
     )
-
-    from nemo_rl.models.generation.vllm.config import NATIVE_MXFP8_LINEAR_KERNELS
 
     for kernel_name in (
         *NATIVE_MXFP8_LINEAR_KERNELS.values(),
@@ -3565,11 +3377,12 @@ def test_mxfp8_linear_kernel_names_resolve_on_installed_vllm(fp8_module):
         kernel_type = getattr(flashinfer, kernel_name)
         assert isinstance(kernel_type, type)
         kernel = kernel_type.__new__(kernel_type)
-        assert fp8_module._is_flashinfer_mxfp8_linear_kernel(kernel, kernel_name)
+        assert fp8_refit._is_flashinfer_mxfp8_linear_kernel(kernel, kernel_name)
     assert "self.kernel" in inspect.getsource(ModelOptLinearMethod)
 
 
 def test_mxfp8_auto_linear_backend_keeps_refit_cutlass_default(fp8_module, monkeypatch):
+    from nemo_rl_vllm_plugin import fp8_refit
     from vllm.config import set_current_vllm_config
     from vllm.model_executor import parameter as vllm_parameter
     from vllm.model_executor.layers.quantization.utils import mxfp8_utils
@@ -3621,7 +3434,7 @@ def test_mxfp8_auto_linear_backend_keeps_refit_cutlass_default(fp8_module, monke
     )
 
     with set_current_vllm_config(vllm_config):
-        fp8_module.process_weights_after_loading_mxfp8_linear(method, layer)
+        fp8_refit.process_weights_after_loading_mxfp8_linear(method, layer)
 
     assert isinstance(method.kernel, FlashInferCutlassMxfp8LinearKernel)
     assert hasattr(layer, "weight_scale_from_checkpoint")
@@ -3641,7 +3454,7 @@ def test_load_weights_uses_scale_name_for_mxfp8_linear_backend(
     from vllm.model_executor.layers.quantization.utils import mxfp8_utils
 
     fp8 = fp8_module
-    fp8.global_fp8_config = fp8.FP8Config(
+    fp8_plugin.current = fp8.FP8Config(
         use_fp8_weights=True,
         model_parallel_size=1,
         is_mx=True,
@@ -3694,7 +3507,7 @@ def test_load_weights_fused_qkv_shards_in_separate_batches(
     from vllm.model_executor.layers.quantization.utils import mxfp8_utils
 
     fp8 = fp8_module
-    fp8.global_fp8_config = fp8.FP8Config(
+    fp8_plugin.current = fp8.FP8Config(
         use_fp8_weights=True,
         model_parallel_size=1,
         is_mx=True,
@@ -3783,7 +3596,7 @@ def test_prequantized_mxfp8_scale_uses_native_linear_loader_name(
     fp8_module, monkeypatch, kernel_name, expected_scale_name
 ):
     fp8 = fp8_module
-    fp8.global_fp8_config = fp8.FP8Config(
+    fp8_plugin.current = fp8.FP8Config(
         use_fp8_weights=True,
         model_parallel_size=1,
         is_mx=True,

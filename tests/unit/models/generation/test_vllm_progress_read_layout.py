@@ -20,23 +20,20 @@ These fail on the upgrade instead. A field that still exists can still change
 meaning; the version pin is what sends a person to re-check.
 """
 
-import importlib.metadata
 import inspect
 
 import pytest
-from packaging.version import Version
-
-from nemo_rl.models.generation.vllm.progress_reader import (
-    _PROGRESS_READ_VLLM_RELEASE,
-)
+from nemo_rl_vllm_plugin import versions
+from nemo_rl_vllm_plugin.actor import PROGRESS_READS
 
 pytestmark = pytest.mark.vllm
 
 _RECHECK = """\
-Before moving _PROGRESS_READ_VLLM_RELEASE, re-read against the new vLLM:
-  - VllmProgressReader.__init__ (vllm/progress_reader.py): the process_outputs
+Before adding a vLLM range to PROGRESS_READS (nemo_rl_vllm_plugin.actor), re-read
+against the new vLLM:
+  - ProgressReads.__init__ (nemo_rl_vllm_plugin.actor): the process_outputs
     lock wrap and the _finish_request retention hook;
-  - VllmProgressReader._read_one_request: request_states, external_req_ids,
+  - ProgressReads.read_request: request_states, external_req_ids,
     detokenizer.output_token_ids, logprobs_processor.logprobs;
   - vllm/utils.py _flat_logprob_arrays: FlatLogprobs' arrays;
   - _bad_words_can_straddle_a_cut: SamplingParams._bad_words_token_ids;
@@ -45,12 +42,12 @@ Before moving _PROGRESS_READ_VLLM_RELEASE, re-read against the new vLLM:
 then update the checks in this file."""
 
 
-def test_progress_reads_are_pinned_to_the_checked_vllm_release():
-    installed = Version(importlib.metadata.version("vllm")).release[:2]
+def test_progress_reads_have_a_range_for_the_installed_vllm():
+    installed = versions.installed_vllm()
 
-    assert installed == _PROGRESS_READ_VLLM_RELEASE, (
+    assert versions.matching_ranges(PROGRESS_READS, installed), (
         f"vLLM {installed} is installed; progress reads were checked on "
-        f"{_PROGRESS_READ_VLLM_RELEASE}.\n{_RECHECK}"
+        f"{', '.join(PROGRESS_READS.by_vllm)}.\n{_RECHECK}"
     )
 
 
