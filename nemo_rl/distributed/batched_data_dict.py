@@ -849,7 +849,12 @@ class BatchedDataDict(UserDict, Generic[DictT]):
                     shard_ranges.append((shard_start, shard_end))
 
             for k, v in data.items():
-                if torch.is_tensor(v):
+                if torch.is_tensor(v) and v.is_nested:
+                    shard_rows = [
+                        i for start, end in shard_ranges for i in range(start, end)
+                    ]
+                    aggregated_shards[shard_idx][k] = _select_nested_rows(v, shard_rows)
+                elif torch.is_tensor(v):
                     # Pre-allocate and copy each chunk once
                     rows = sum(end - start for start, end in shard_ranges)
                     shard_tensor = torch.empty(
