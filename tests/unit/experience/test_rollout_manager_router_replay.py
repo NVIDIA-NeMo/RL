@@ -155,7 +155,7 @@ def test_single_rollout_adds_fallback_routes_to_environment_tokens() -> None:
     )
 
     with patch(
-        "nemo_rl.experience.rollout_manager.calculate_rewards",
+        "nemo_rl.experience.rollout_manager.calculate_rewards_async",
         return_value=env_output,
     ):
         completion, _ = asyncio.run(impl._run_single_rollout(input_sample, traj_idx=0))
@@ -204,7 +204,7 @@ def test_second_turn_overwrites_prefix_fallback_routes() -> None:
     )
 
     with patch(
-        "nemo_rl.experience.rollout_manager.calculate_rewards",
+        "nemo_rl.experience.rollout_manager.calculate_rewards_async",
         side_effect=[first_env_output, final_env_output],
     ):
         completion, _ = asyncio.run(impl._run_single_rollout(input_sample, traj_idx=0))
