@@ -20,9 +20,9 @@ Only when **all** of these hold:
 | # | Kind | What may change | Added |
 |---|---|---|---|
 | 1 | Docs, docstrings, code comments | Markdown docs, docstrings, `#` comments, YAML comments. Text only: no code, no config values. | 2026-12-11 (#5465 C7: a missing config-table row waited a week on the author) |
-| 2 | Unit tests | Add a test the review asked for; remove a test the review called redundant; fix a test's fixture, path or `pytest` marker. Files under `tests/unit/` only. **Never loosen a check:** no raised tolerance, no deleted or weakened assert, no new skip or xfail. | 2026-12-11 |
+| 2 | Unit tests | Add a test the review asked for; remove a test the review called redundant; fix a test's fixture, path or `pytest` marker. Files under `tests/unit/` only. Not on a skills-only PR (only `skills/**` changes): there, run the test locally and report it instead (see row 4). **Never loosen a check:** no raised tolerance, no deleted or weakened assert, no new skip or xfail. | 2026-12-11 |
 | 3 | Copyright headers | Add the repo's standard NVIDIA copyright header to any file a review or the `copyright-check` job says is missing it, source files included. Header only: at the top, or right after a shebang and a `# /// script` block, so the Copyright line is within the first 10 lines. Nothing else in the file changes. | 2026-12-11 (#5676: a new skill script was missing its header) |
-| 4 | Skill helper scripts | Small fixes to Python files under `skills/`, when a unit test covers the change (an existing one, or one added in the same push) and passes here. These scripts run no training, so no GPU rerun is needed. | 2026-12-11 (#5676 C2, C3: two small `review_sync.py` bugs waited on the author) |
+| 4 | Skill helper scripts | Small fixes to Python files under `skills/`. Test the change here first: write a test if none covers it, run it, and show it fails without the fix. **Do not commit that test**: a new file under `tests/unit/` moves a skills-only PR off `CI:docs` onto `CI:Lfast`. Say in the thread reply how it was checked. These scripts run no training, so no GPU rerun is needed. | 2026-12-11 (#5676 C2, C3: two small `review_sync.py` bugs waited on the author) |
 
 ## Never
 
