@@ -43,9 +43,10 @@ policy:
       # an ordinary AsyncLLM argument, so it goes here, per recipe:
       #   cache_transceiver_config:
       #     backend: NIXL            # DEFAULT | UCX | NIXL | MOONCAKE | MPI
-      #     transceiver_runtime: PYTHON   # a hybrid Mamba model's recurrent-
-      #                                   # state handoff needs the v2 one;
-      #                                   # TRT-LLM's "auto" may pick C++
+      #     transceiver_runtime: PYTHON   # v1.4.0rc6 default (for drained runs
+      #                                   # and hybrid Mamba models); in-flight
+      #                                   # weight updates default to "CPP" with
+      #                                   # KVCM V1 (see #5662)
       #     kv_transfer_timeout_ms: 600000  # the 60 s default is tuned for
       #                                     # short prompts at low concurrency
       # Omitted means backend=DEFAULT, which is what makes the engine report
