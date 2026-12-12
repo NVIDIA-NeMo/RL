@@ -6831,3 +6831,27 @@ def test_tito_requires_source_history_capture(missing: str) -> None:
         config.token_capture.enabled = False
     with pytest.raises(ValueError, match="tito_model requires"):
         validate_single_controller_config(config)
+
+
+@pytest.mark.parametrize("mode", ["incremental", "bridge", "splice"])
+def test_tito_swe_smoke_recipe_validates(mode: str) -> None:
+    register_omegaconf_resolvers()
+    recipe = (
+        Path(__file__).resolve().parents[3]
+        / "examples/nemo_gym/grpo_qwen3_0_6b_swe_tito.yaml"
+    )
+    raw = load_config(recipe)
+    if mode != "incremental":
+        raw.policy.generation.vllm_cfg.tito_model = None
+    if mode == "splice":
+        raw.policy.generation.vllm_cfg.tito_interface = False
+    resolved = OmegaConf.to_container(raw, resolve=True)
+    assert isinstance(resolved, dict)
+    config = MasterConfig.model_validate(resolved)
+    validate_single_controller_config(config)
+    assert config.policy["generation"]["backend"] == "vllm"
+    assert config.token_capture.enabled and config.token_capture.forest.enabled
+    assert (
+        config.grpo.num_prompts_per_step * config.grpo.num_generations_per_prompt
+        == config.policy["train_global_batch_size"]
+    )
