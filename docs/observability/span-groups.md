@@ -224,12 +224,13 @@ Three properties keep it from creating the double-counting problem it exists to 
 
 Async GRPO measures its stalls with `Timer` under labels like `idle/buffer_starvation`, on both sides of the run: the driver waiting on the collector, and the collector waiting on the driver. `efficiency_span` in `nemo_rl/telemetry/instrumentation.py` emits those as spans, taking the bucket from `EFFICIENCY_CATEGORY_BUCKET` so `idle/*` lands in `idle` rather than defaulting to `overhead`. Each span also carries `rl.efficiency.category` with the raw label, so idle time can be grouped by cause without parsing the span name.
 
-Two driver-side phases are wired today, both children of `rl.grpo.step`:
+Three driver-side phases are wired today, all children of `rl.grpo.step`:
 
 | Span | Category | Bucket | What the driver is waiting on |
 |---|---|---|---|
 | `rl.idle.buffer_starvation` | `idle/buffer_starvation` | `idle` | replay buffer is empty — the collector is not keeping up |
 | `rl.idle.refit_bubble` | `idle/refit_bubble` | `idle` | collector reaching a safe point, then weight sync |
+| `rl.idle.train_data_log_wait` | `idle/train_data_log_wait` | `idle` | the previous step's train data file is still being written |
 
 With these enabled, a step's child spans account for much more of the step duration, so a per-step goodput breakdown leaves a smaller unattributed gap.
 
@@ -239,7 +240,7 @@ Coalescing does mean the span covers the loop's own selection work, not just the
 
 #### Why `idle/validation` is not a span
 
-`idle/validation` is driver-side wall-clock like the two above, but it stays `Timer`-only, because the window it measures is already accounted as **`overhead`**: `validate()` wraps its generation in `bucket_scope`, so a second span calling the same interval `idle` would contradict the label and, wherever those generate spans exist, be counted twice — a rollup sums durations by `rl.bucket` with no notion of nesting, so the pass would read as nearly double its wall time.
+`idle/validation` is driver-side wall-clock like the three above, but it stays `Timer`-only, because the window it measures is already accounted as **`overhead`**: `validate()` wraps its generation in `bucket_scope`, so a second span calling the same interval `idle` would contradict the label and, wherever those generate spans exist, be counted twice — a rollup sums durations by `rl.bucket` with no notion of nesting, so the pass would read as nearly double its wall time.
 
 Whether the children exist depends on the rollout path: sync validation generates through the traced `rl.vllm.generate`, while async validation goes through `generate_async`, which carries no span today. The `overhead` attribution is the same either way, which is why this is `Timer`-only in both.
 

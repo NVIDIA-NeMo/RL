@@ -192,8 +192,8 @@ _DEFAULT_GROUP_BUCKET: Mapping[str, Bucket] = {
 #
 # The two halves are NOT interchangeable as spans. The wall-clock half is
 # driver-side and sequential, so :func:`efficiency_span` can emit it directly —
-# ``idle/buffer_starvation`` / ``idle/refit_bubble`` do exactly that in
-# ``nemo_rl/algorithms/grpo.py``.
+# ``idle/buffer_starvation`` / ``idle/refit_bubble`` /
+# ``idle/train_data_log_wait`` do exactly that in ``nemo_rl/algorithms/grpo.py``.
 #
 # One wall-clock category stays Timer-only. ``idle/validation`` wraps
 # ``validate()``, which is already accounted as ``overhead``: its
@@ -215,11 +215,12 @@ _DEFAULT_GROUP_BUCKET: Mapping[str, Bucket] = {
 # the batch-worker categories accumulate across threads (thread-seconds), so
 # they can exceed the wall time they happened in. Two of them are still worth
 # seeing in a trace and are emitted as *unbucketed* spans — see
-# :data:`UNBUCKETED_SPAN_CATEGORIES`. The other two stay ``Timer``-only,
-# reported as ``efficiency/*`` scalars from
-# ``async_utils/trajectory_collector.py``: ``idle/buffer_full_backoff`` is a
-# precomputed duration spanning a retry loop with no block to wrap, and
-# ``wasted/failed_trajectory`` covers the same window as the enclosing
+# :data:`UNBUCKETED_SPAN_CATEGORIES`. The other three are reported only as
+# ``efficiency/*`` scalars from ``async_utils/trajectory_collector.py``:
+# ``idle/buffer_full_backoff`` is a precomputed duration spanning a retry loop
+# with no block to wrap, ``idle/no_generation_in_flight`` is measured across the
+# collector's batches, whose generation starts and ends on different threads,
+# and ``wasted/failed_trajectory`` covers the same window as the enclosing
 # ``rl.grpo.generation`` span.
 #
 # Every category below is exported as the ``rl.efficiency.seconds`` metric (see
@@ -232,11 +233,15 @@ EFFICIENCY_CATEGORY_BUCKET: Mapping[str, Bucket] = {
     "idle/buffer_starvation": Bucket.IDLE,  # metric + span rl.idle.buffer_starvation
     "idle/refit_bubble": Bucket.IDLE,  # metric + span rl.idle.refit_bubble
     "idle/validation": Bucket.IDLE,  # metric only — span double-counts generate
+    "idle/train_data_log_wait": Bucket.IDLE,  # metric + span rl.idle.train_data_log_wait
     "idle/buffer_full_backoff": Bucket.IDLE,  # metric only — thread-seconds
     # Metric + span, but the span is unbucketed (trace-only): timed on the
     # collector's loop thread, concurrently with the driver's timeline.
     "idle/generation_limit_pause": Bucket.IDLE,
     "idle/refit_event_wait": Bucket.IDLE,
+    # Metric only: its intervals open and close on different threads, so there
+    # is no block to wrap.
+    "idle/no_generation_in_flight": Bucket.IDLE,
     "wasted/failed_trajectory": Bucket.WASTED,  # metric only — thread-seconds
 }
 
@@ -277,6 +282,14 @@ COLLECTOR_LOOP_CATEGORIES: frozenset[str] = frozenset(
         "idle/generation_limit_pause",
     }
 )
+
+# Collector-side categories that are sequential durations on one timeline, so
+# their metrics are ``collector_wall_clock`` rather than ``thread_seconds``: the
+# two loop waits, and the time no rollout batch had a generation request
+# outstanding, which the collector measures across its batches.
+COLLECTOR_WALL_CLOCK_CATEGORIES: frozenset[str] = COLLECTOR_LOOP_CATEGORIES | {
+    "idle/no_generation_in_flight"
+}
 
 # Categories emitted as spans but without ``rl.bucket``: worth seeing in a
 # waterfall, not safe to add to a driver-side denominator.
