@@ -152,6 +152,18 @@ runs:
           "$RUNNER_TEMP/megatron-lock-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$UUID" \
           "." "$TEST_COMMIT_SHA" "$MEGATRON_LM_COMMIT"
 
+    - name: Keep Megatron-LM's megatron.bridge out of the checkout
+      shell: bash -e -u -o pipefail {0}
+      working-directory: ${{ github.workspace }}/${{ github.run_id }}/${{ steps.uuid.outputs.id }}/nemo-rl
+      run: |
+        # The checkout is mounted over the image's /opt/nemo-rl. Newer Megatron-LM ships its
+        # own megatron.bridge package, which shadows Megatron-Bridge's on the editable path.
+        # The image leaves it out; Bridge's script drops it from this checkout the same way.
+        bridge_dir="3rdparty/Megatron-Bridge-workspace/Megatron-Bridge"
+        if [[ -f "$bridge_dir/scripts/prepare_mcore.sh" ]]; then
+          bash "$bridge_dir/scripts/prepare_mcore.sh" "$bridge_dir/3rdparty/Megatron-LM"
+        fi
+
     - name: Run tests
       id: test
       shell: bash
