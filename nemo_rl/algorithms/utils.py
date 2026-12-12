@@ -59,6 +59,23 @@ def get_gdpo_reward_component_keys(batch) -> list[str]:
     )
 
 
+def fill_missing_reward_components(batches: list["BatchedDataDict"]) -> None:
+    """Add each named reward component of ``batches`` to the batches without it, as zeros.
+
+    A prompt group carries only the components its own samples report, and
+    ``BatchedDataDict.from_batches`` rejects batches whose keys differ. Zero is what a
+    sample without a component gets when its rows are built as one batch.
+    """
+    templates: dict[str, torch.Tensor] = {}
+    for batch in batches:
+        for key in get_gdpo_reward_component_keys(batch):
+            templates.setdefault(key, batch[key])
+    for batch in batches:
+        for key, template in templates.items():
+            if key not in batch:
+                batch[key] = torch.zeros(batch.size, dtype=template.dtype)
+
+
 def calculate_kl(
     logprobs: torch.Tensor,
     logprobs_reference: torch.Tensor,
