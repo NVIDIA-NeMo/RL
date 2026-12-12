@@ -18,7 +18,6 @@ import importlib.metadata
 import json
 import os
 import time
-import weakref
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from importlib.util import find_spec
@@ -37,7 +36,7 @@ if TYPE_CHECKING:
 
 # PackedCaptureLogprobs replaces private OutputProcessor/LogprobsProcessor state
 # that was checked on this vLLM release.
-_PACKED_CAPTURE_VLLM_RELEASE = (0, 33)
+_PACKED_CAPTURE_VLLM_RELEASE = (0, 35)
 
 
 class PackedCaptureLogprobs:
@@ -84,25 +83,11 @@ class PackedCaptureLogprobs:
                 return result
             if len(lp.logprobs):
                 raise RuntimeError("Install packed capture before the first token")
-            width = lp.num_logprobs + 1
-            history = history_factory(Logprob, width=width)
-            lp.logprobs = history
-            reference = weakref.ref(lp)
-
-            def update(lists: Any) -> None:
-                current = reference()
-                if current is None:
-                    raise RuntimeError("Captured logprob processor was released")
-                token_ids, values, ranks, _ = lists
-                before = len(history)
-                # vLLM pads every row to the step's widest top-k; native vLLM keeps
-                # the sampled token and this request's own top-k, the first columns.
-                history.append_arrays(token_ids[:, :width], values[:, :width], ranks)
-                current.cumulative_logprob = history.cumulative_after(
-                    current.cumulative_logprob, start=before
-                )
-
-            lp._update_sample_logprobs = update
+            lp.logprobs = history_factory(Logprob, width=lp.num_logprobs + 1)
+            # vLLM 0.35's LogprobsProcessor is a slotted dataclass, so a method
+            # cannot be set on one instance. Swap the class in place instead: the
+            # subclass adds no slots, so the object keeps its layout and identity.
+            lp.__class__ = _packed_logprobs_processor(type(lp))
             return result
 
         self._wrapper = add_request
@@ -112,6 +97,30 @@ class PackedCaptureLogprobs:
         if not self._closed and self._processor.add_request is self._wrapper:
             self._processor.add_request = self._original
         self._closed = True
+
+
+@functools.cache
+def _packed_logprobs_processor(base: type) -> type:
+    """Return a subclass of ``base`` whose sample update appends to a packed history."""
+
+    def _update_sample_logprobs(self: Any, logprobs_lists: Any) -> None:
+        history = self.logprobs
+        width = history.width
+        token_ids, values, ranks, _ = logprobs_lists
+        before = len(history)
+        # vLLM pads every row to the step's widest top-k; native vLLM keeps
+        # the sampled token and this request's own top-k, the first columns.
+        history.append_arrays(token_ids[:, :width], values[:, :width], ranks)
+        self.cumulative_logprob = history.cumulative_after(
+            self.cumulative_logprob, start=before
+        )
+
+    # No new slots, so instances of ``base`` can switch to this class in place.
+    return type(
+        f"Packed{base.__name__}",
+        (base,),
+        {"__slots__": (), "_update_sample_logprobs": _update_sample_logprobs},
+    )
 
 
 def _get_vllm_file(relative_path: str) -> str:
@@ -540,24 +549,22 @@ def _patch_vllm_shm_broadcast_bind_retry(logger) -> None:
 
 
 def _patch_vllm_radio_layerscale_loader(logger) -> None:
-    """Load explicit RADIO LayerScale weights and initialize folded weights.
+    """Give RADIO LayerScale weights the checkpoint did not supply their identity value.
 
-    ``RadioVisionEncoderLayer`` scales each residual branch by ``ls1``/``ls2``
-    (``... + self.attn(...) * self.ls1``), but ``RadioModel.load_weights``
-    discards those entries for legacy ``radio_model.*`` checkpoints, and folded
-    checkpoints ship no LayerScale tensors at all. NeMo-RL forces
+    ``RadioLayer`` scales each residual branch by ``layer_scale{1,2}.lambda1``.
+    Folded checkpoints ship no LayerScale tensors at all. NeMo-RL forces
     ``load_format=dummy`` because weights arrive by refit, so anything the
     loader does not populate keeps its random initialization: the vision tower
     then multiplies every residual branch by noise. The failure is silent --
     unchanged step time, a collapsed reward, and a large
     train/token_mult_prob_error.
 
-    Applied as two INDEPENDENT edits rather than one block replacement, each
-    anchored on text that is stable across loader variants. Both anchors are
-    verified against stock vLLM 0.33.0. Custom vLLM builds that
-    reshape the surrounding loader body (for example by gating the legacy
-    branch or adding a native-name mapping branch) still take the required
-    edit, where matching the whole body as one snippet would silently no-op.
+    vLLM 0.35's ``RadioModel.load_weights`` loads both checkpoint layouts
+    through ``AutoWeightsLoader`` (its name mapper routes legacy ``ls{1,2}``
+    names to ``layer_scale{1,2}.lambda1``), so explicit LayerScale weights
+    already load. This patch adds the fill for the missing ones at the tail of
+    that loader, using ``config.layerscale_value`` (1.0 when the config omits
+    it). The anchor is verified against stock vLLM 0.35.0.
 
     Refit calls ``load_weights`` once per size-limited batch, so names loaded
     by any earlier call are remembered on the module and never re-filled.
@@ -568,270 +575,62 @@ def _patch_vllm_radio_layerscale_loader(logger) -> None:
         logger.warning("Could not locate radio.py for the LayerScale loader patch.")
         return
 
-    # Edit 1 (optional): stop discarding explicit LayerScale weights from legacy
-    # radio_model.* checkpoints. Stock vLLM drops native-format
-    # layer_scale{1,2}.lambda1 names entirely; only custom builds with a native
-    # name mapping route them to ls{1,2}.
-    skip_old = """                    # Skip layer-scale entries that vLLM doesn't use
-                    if suffix in {"ls1", "ls2"} or suffix.startswith(("ls1.", "ls2.")):
-                        continue
+    old_snippet = """        return loaded
+
+    def _extract_final(
 """
-    skip_new = ""
-
-    # Edit 2 (required): give every LayerScale parameter the checkpoint did not
-    # supply the configured identity factor instead of dummy-init noise.
-    # RadioConfig defaults initializer_factor=1.0, and getattr keeps this safe
-    # for configs that omit it. This is the edit that matters for the folded
-    # checkpoints we train on, which contain no ls1/ls2 tensors whatsoever.
-    old_snippet = """                loaded_params.add(vllm_key)
-
-        return loaded_params
-"""
-    # Upgrade sources already patched by main's eager-fill form of this patch.
-    previous_snippet = """                loaded_params.add(vllm_key)
-
-        initializer_factor = getattr(self.config, "initializer_factor", 1.0)
+    new_snippet = """        layerscale_value = getattr(self.config, "layerscale_value", 1.0)
         # Refit calls load_weights once per batch. Remember every LayerScale name
-        # any batch has loaded, so a later batch does not reset it to the factor.
+        # any batch has loaded, so a later batch does not reset it to the value.
         ever_loaded_ls = getattr(self, "_nemo_rl_loaded_layerscale", set())
-        ever_loaded_ls.update(n for n in loaded_params if n.endswith((".ls1", ".ls2")))
+        ever_loaded_ls.update(n for n in loaded if n.endswith(".lambda1"))
         self._nemo_rl_loaded_layerscale = ever_loaded_ls
-        for ls_name, ls_param in params_dict.items():
-            if ls_name.endswith((".ls1", ".ls2")) and ls_name not in ever_loaded_ls:
-                ls_param.data.fill_(initializer_factor)
-                loaded_params.add(ls_name)
-
-        return loaded_params
-"""
-    new_snippet = """                loaded_params.add(vllm_key)
-
-        initializer_factor = getattr(self.config, "initializer_factor", 1.0)
-        ever_loaded_ls = getattr(self, "_nemo_rl_loaded_layerscale", set())
-        ever_loaded_ls.update(n for n in loaded_params if n.endswith((".ls1", ".ls2")))
-        self._nemo_rl_loaded_layerscale = ever_loaded_ls
-        for ls_name, ls_param in params_dict.items():
+        for ls_name, ls_param in self.named_parameters():
             if (
-                ls_name.endswith((".ls1", ".ls2"))
+                ls_name.endswith(".lambda1")
                 and ls_name not in ever_loaded_ls
                 and not ls_param.is_meta
             ):
+                from vllm.model_executor.model_loader.weight_utils import (
+                    default_weight_loader,
+                )
+
                 # Native reload defers defaults until the complete refit ends.
                 weight_loader = getattr(ls_param, "weight_loader", default_weight_loader)
-                weight_loader(ls_param, torch.full_like(ls_param, initializer_factor))
+                weight_loader(ls_param, torch.full_like(ls_param, layerscale_value))
                 ever_loaded_ls.add(ls_name)
-                loaded_params.add(ls_name)
+                loaded.add(ls_name)
+        return loaded
 
-        return loaded_params
+    def _extract_final(
 """
 
     with _locked_file_patch(file_to_patch) as (content, write_back):
         if new_snippet in content:
             logger.info("vLLM RADIO LayerScale loader patch already applied.")
             return
-
-        updated = content
-        skip_removed = skip_old in updated
-        if skip_removed:
-            updated = updated.replace(skip_old, skip_new, 1)
-
-        if previous_snippet in updated:
-            updated = updated.replace(previous_snippet, new_snippet, 1)
-        elif old_snippet in updated:
-            updated = updated.replace(old_snippet, new_snippet, 1)
-        else:
+        if content.count(old_snippet) != 1:
             # Without the fill loop the parameters stay at dummy init.
             raise RuntimeError(
                 "Could not apply vLLM RADIO LayerScale loader patch: the "
                 f"load_weights tail anchor was not found in {file_to_patch}. "
                 "LayerScale parameters would keep their dummy initialization."
             )
-        write_back(updated)
+        write_back(content.replace(old_snippet, new_snippet, 1))
 
-    logger.info(
-        "Successfully patched vLLM RADIO LayerScale loading "
-        "(explicit legacy-skip removed: %s).",
-        skip_removed,
-    )
-
-
-def _patch_vllm_radio_native_loader(logger) -> None:
-    """Accept transformers-native RADIO weight names in vLLM's RADIO loader.
-
-    vLLM's ``RadioModel.load_weights`` only understands the legacy timm-style
-    layout (``radio_model.model.blocks.N.attn.qkv`` with a fused qkv). Nemotron
-    3.5 Super VL ships transformers-native remote code, so the Automodel policy
-    holds ``encoder.layer.N.attention.attention.{query,key,value}`` and
-    ``layer_scale{1,2}.lambda1`` parameters. Its per-tensor refit path cannot
-    fuse the three attention tensors back into one ``attn.qkv``, so those names
-    reach vLLM unchanged (Automodel main) or under the legacy block prefix
-    (Automodel r0.6.0: ``radio_model.model.blocks.N.attention.attention.query``).
-    Stock vLLM silently drops both forms and keeps generating with stale vision
-    weights once the vision tower is trained.
-
-    Port the native branch of the ``super_vl_rl_v0.25.1`` fork loader
-    (TomerBN-Nvidia/vllm commit 436aefb8): map native embedding and encoder
-    names onto vLLM's keys and write q/k/v as shards of the fused
-    ``QKVParallelLinear``. Legacy names keep the stock code path, so the
-    LayerScale loader patch and its anchors are unaffected.
-    """
-    try:
-        radio_file = _get_vllm_file("model_executor/models/radio.py")
-        vl_file = _get_vllm_file("model_executor/models/nano_nemotron_vl.py")
-    except RuntimeError:
-        logger.warning(
-            "Could not locate the RADIO model files for the native loader patch."
-        )
-        return
-
-    radio_replacements = (
-        (
-            """    def load_weights(self, weights) -> set[str]:
-        loaded_params: set[str] = set()
-        params_dict = dict(self.named_parameters())
-""",
-            """    def load_weights(self, weights) -> set[str]:
-        loaded_params: set[str] = set()
-        params_dict = dict(self.named_parameters())
-
-        def native_to_vllm(sub: str) -> tuple[str, str | None] | None:
-            # transformers-native RadioModel names -> vLLM keys (+ qkv shard).
-            # Returns None for names the legacy code path below handles.
-            for source, target in (
-                ("embeddings.patch_projection.", "model.patch_generator.embedder."),
-                (
-                    "embeddings.video_patch_projection.",
-                    "model.patch_generator.video_embedder.",
-                ),
-                ("embeddings.position_embedding", "model.patch_generator.pos_embed"),
-                ("embeddings.cls_register_token", "model.patch_generator.cls_token.token"),
-            ):
-                if sub.startswith(source):
-                    return target + sub[len(source) :], None
-            for prefix in ("encoder.layer.", "model.blocks."):
-                if not sub.startswith(prefix):
-                    continue
-                layer_idx, _, suffix = sub[len(prefix) :].partition(".")
-                for source, (target, shard_id) in (
-                    ("attention.attention.query.", ("attn.qkv.", "q")),
-                    ("attention.attention.key.", ("attn.qkv.", "k")),
-                    ("attention.attention.value.", ("attn.qkv.", "v")),
-                    ("attention.output.dense.", ("attn.proj.", None)),
-                    ("layer_scale1.lambda1", ("ls1", None)),
-                    ("layer_scale2.lambda1", ("ls2", None)),
-                ):
-                    if suffix.startswith(source):
-                        vllm_suffix = target + suffix[len(source) :]
-                        return f"model.encoder.layers.{layer_idx}.{vllm_suffix}", shard_id
-                if prefix == "encoder.layer.":
-                    return f"model.encoder.layers.{layer_idx}.{suffix}", None
-                return None
-            return None
-""",
-        ),
-        (
-            """        for name, weight in weights_list:
-            if not name.startswith("radio_model."):
-                # Skip non-radio weights
-                continue
-
-            sub = name[len("radio_model.") :]  # drop "radio_model." prefix
-
-            # Skip buffers not used in vLLM
-            if sub in {"summary_idxs"}:
-                continue
-            if sub.startswith("input_conditioner."):
-                # we normalize in the input processor,
-                # based on norm and std values from the config
-                continue
-
-            vllm_key = None
-            if sub.startswith("model.patch_generator."):
-""",
-            """        for name, weight in weights_list:
-            is_legacy = name.startswith("radio_model.")
-            sub = name.removeprefix("radio_model.")  # drop "radio_model." prefix
-            if not is_legacy and not sub.startswith(("embeddings.", "encoder.layer.")):
-                # Skip non-radio weights
-                continue
-
-            # Skip buffers not used in vLLM
-            if sub in {"summary_idxs"}:
-                continue
-            if sub.startswith("input_conditioner."):
-                # we normalize in the input processor,
-                # based on norm and std values from the config
-                continue
-
-            native = native_to_vllm(sub)
-            if native is not None:
-                vllm_key, shard_id = native
-                param = params_dict.get(vllm_key)
-                if param is not None:
-                    weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                    if shard_id is None:
-                        weight_loader(param, weight)
-                    else:
-                        weight_loader(param, weight, shard_id)
-                    loaded_params.add(vllm_key)
-                continue
-
-            vllm_key = None
-            if sub.startswith("model.patch_generator."):
-""",
-        ),
-    )
-    vl_replacements = (
-        (
-            """        def is_vision_weights(name: str) -> bool:
-            return name.startswith("vision_model.radio_model.")
-""",
-            """        def is_vision_weights(name: str) -> bool:
-            # Legacy "vision_model.radio_model.*" and transformers-native
-            # "vision_model.{embeddings,encoder}.*" RADIO names.
-            return name.startswith("vision_model.")
-""",
-        ),
-    )
-
-    for file_to_patch, replacements in (
-        (radio_file, radio_replacements),
-        (vl_file, vl_replacements),
-    ):
-        with _locked_file_patch(file_to_patch) as (content, write_back):
-            if all(new in content for _, new in replacements):
-                logger.info(
-                    "vLLM RADIO native-name loader patch already applied to %s.",
-                    file_to_patch,
-                )
-                continue
-            if any(content.count(old) != 1 for old, _ in replacements):
-                logger.warning(
-                    "Could not apply vLLM RADIO native-name loader patch: expected "
-                    "vLLM 0.29 source shape was not found in %s. Refit of a "
-                    "transformers-native RADIO vision tower (Nemotron 3.5 Super VL) "
-                    "would be silently dropped by vLLM.",
-                    file_to_patch,
-                )
-                return
-            for old, new in replacements:
-                content = content.replace(old, new, 1)
-            write_back(content)
-        logger.info(
-            "Successfully patched vLLM RADIO loader for native weight names in %s.",
-            file_to_patch,
-        )
+    logger.info("Successfully patched vLLM RADIO LayerScale loading.")
 
 
 def _patch_vllm_radio_final_layernorm(logger) -> None:
     """Make vLLM's Super Omni final vision LayerNorm match the Megatron scoring path.
 
-    vLLM 0.33 builds the layer itself, but runs it in the LLM dtype after the
+    vLLM 0.35 builds the layer itself, but runs it in the LLM dtype after the
     BF16 cast, applies it even when no checkpoint weights were loaded, and only
     reads the ``vision_projector.`` weight names. This patch runs it in FP32
     before the cast, turns it on only once both affine parameters have loaded
     (so dummy startup + refit stays a no-op until then), and also reads the bare
     ``vision_final_layernorm.`` names.
-    Supports stock vLLM 0.33 source or this patch's complete output; unexpected
+    Supports stock vLLM 0.35 source or this patch's complete output; unexpected
     source layouts fail before writing rather than being skipped.
     References: RL #4036.
     """
@@ -868,13 +667,10 @@ def _patch_vllm_radio_final_layernorm(logger) -> None:
 """,
         ),
         (
-            """        return x
-
-    def extract_feature_dynamic(
+            """    def extract_feature_dynamic(
+        self, pixel_values: torch.Tensor, imgs_sizes: list[tuple[int, int]]
 """,
-            """        return x
-
-    def _apply_vision_final_layernorm(
+            """    def _apply_vision_final_layernorm(
         self, vit_embeds: torch.Tensor
     ) -> torch.Tensor:
         if not self._vision_final_layernorm_enabled:
@@ -884,6 +680,7 @@ def _patch_vllm_radio_final_layernorm(logger) -> None:
         return self.vision_final_layernorm(vit_embeds.float()).to(output_dtype)
 
     def extract_feature_dynamic(
+        self, pixel_values: torch.Tensor, imgs_sizes: list[tuple[int, int]]
 """,
         ),
         (
@@ -982,7 +779,7 @@ def _patch_vllm_radio_final_layernorm(logger) -> None:
             return
         if any(content.count(old) != 1 for old, _ in replacements):
             raise RuntimeError(
-                "Final vision LayerNorm patch requires the vLLM 0.33 model source "
+                "Final vision LayerNorm patch requires the vLLM 0.35 model source "
                 f"or its fully patched equivalent: {file_to_patch}"
             )
         for old, new in replacements:
@@ -1019,6 +816,51 @@ def _patch_vllm_nano_vl_projector_loader(logger) -> None:
     logger.info("Patched Nano Nemotron VL projector parameter loading.")
 
 
+def _patch_vllm_generation_config_stop_set(logger) -> None:
+    """Make EOS ids from generation_config.json stop generation (vLLM #69815).
+
+    vLLM 0.35 freezes ``stop_token_ids`` into ``_stop_token_ids_set`` when a
+    SamplingParams is built, and the scheduler checks only that set.
+    ``update_from_generation_config`` adds the model's generation_config EOS ids
+    afterwards without refreshing it. NeMo RL starts vLLM with
+    ``skip_tokenizer_init``, so those ids are the only EOS vLLM knows: a model
+    whose chat turn ends with one (Moonlight's ``<|im_end|>``) never stops.
+    """
+    import sys
+
+    file_to_patch = _get_vllm_file("sampling_params.py")
+    old_snippet = "                    self.stop_token_ids = list(eos_ids)\n"
+    new_snippet = (
+        old_snippet
+        + "                    self._stop_token_ids_set = frozenset(self.stop_token_ids)\n"
+    )
+    with _locked_file_patch(file_to_patch) as (content, write_back):
+        if new_snippet not in content:
+            if content.count(old_snippet) != 1:
+                raise RuntimeError(
+                    "generation_config stop-set patch requires vLLM 0.35's "
+                    "SamplingParams.update_from_generation_config"
+                )
+            write_back(content.replace(old_snippet, new_snippet, 1))
+            logger.info("Patched SamplingParams to refresh its stop-token set.")
+
+    # Processes that imported vLLM before the file edit keep the old method.
+    module = sys.modules.get("vllm.sampling_params")
+    if module is None:
+        return
+    sampling_params_cls = module.SamplingParams
+    original = sampling_params_cls.update_from_generation_config
+    if getattr(original, "_nemo_rl_refreshes_stop_set", False):
+        return
+
+    def update_from_generation_config(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        self._stop_token_ids_set = frozenset(self.stop_token_ids or ())
+
+    update_from_generation_config._nemo_rl_refreshes_stop_set = True
+    sampling_params_cls.update_from_generation_config = update_from_generation_config
+
+
 def _patch_vllm_glm_decoder_sequence_parallel_moe(logger) -> None:
     """Restore the vLLM 0.24 decoder boundary for GLM DSA models.
 
@@ -1044,14 +886,11 @@ def _patch_vllm_glm_decoder_sequence_parallel_moe(logger) -> None:
         return
 
     old_snippet = """        self.use_sequence_parallel_moe = (
-            parallel_config.use_sequence_parallel_moe
-            and parallel_config.pipeline_parallel_size == 1
-            and is_moe_layer
+            parallel_config.use_sequence_parallel_moe and is_moe_layer
         )
 """
     new_snippet = """        self.use_sequence_parallel_moe = (
             parallel_config.use_sequence_parallel_moe
-            and parallel_config.pipeline_parallel_size == 1
             and is_moe_layer
             # vLLM 0.25.1's decoder-level SP-MoE path corrupts iterative
             # decoding for GLM-5.1/5.2. Retain the vLLM 0.24 MoE-local path.
@@ -1066,7 +905,7 @@ def _patch_vllm_glm_decoder_sequence_parallel_moe(logger) -> None:
         if old_snippet not in content:
             logger.warning(
                 "Could not apply vLLM GLM decoder SP-MoE patch: expected "
-                "vLLM 0.25.1 source shape was not found in %s.",
+                "vLLM 0.35 source shape was not found in %s.",
                 file_to_patch,
             )
             return
@@ -1092,10 +931,10 @@ def _immutable_revision(model_config: "ModelConfig") -> str | None:
 
 
 def _is_identity_radio(radio_config: Any) -> bool:
-    # vLLM builds its own RadioConfig and sets ls1/ls2 to initializer_factor.
+    # vLLM builds a Transformers RadioConfig; its LayerScales start at layerscale_value.
     return (
         getattr(radio_config, "model_type", None) == "radio"
-        and getattr(radio_config, "initializer_factor", None) == 1.0
+        and getattr(radio_config, "layerscale_value", None) == 1.0
     )
 
 
@@ -1192,7 +1031,8 @@ def finalize_radio_layerscale_loading(
 
     updates = []
     for prefix, layer in radio.named_modules():
-        names = {name for name in ("ls1", "ls2") if name in layer._parameters}
+        # vLLM 0.35's RadioLayerScale holds its scale as ``lambda1``.
+        names = {name for name in ("lambda1",) if name in layer._parameters}
         if not names:
             continue
         info = get_layerwise_info(layer)
@@ -1383,7 +1223,6 @@ def ensure_vllm_source_compat() -> None:
 
     patch_logger = init_logger("vllm_patch")
     _patch_vllm_radio_layerscale_loader(patch_logger)
-    _patch_vllm_radio_native_loader(patch_logger)
     _patch_vllm_radio_final_layernorm(patch_logger)
     _patch_vllm_nano_vl_projector_loader(patch_logger)
     _patch_vllm_glm_decoder_sequence_parallel_moe(patch_logger)
@@ -1402,8 +1241,8 @@ def _apply_vllm_patches(
     _patch_vllm_llama_eagle3_own_lm_head(patch_logger)
     _patch_vllm_ray_executor_v2_tcpstore_port(patch_logger)
     _patch_vllm_shm_broadcast_bind_retry(patch_logger)
+    _patch_vllm_generation_config_stop_set(patch_logger)
     _patch_vllm_radio_layerscale_loader(patch_logger)
-    _patch_vllm_radio_native_loader(patch_logger)
     _patch_vllm_radio_final_layernorm(patch_logger)
     _patch_vllm_nano_vl_projector_loader(patch_logger)
     _patch_vllm_glm_decoder_sequence_parallel_moe(patch_logger)

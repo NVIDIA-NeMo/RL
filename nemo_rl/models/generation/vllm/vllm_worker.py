@@ -160,6 +160,20 @@ def _maybe_enable_vllm_native_tracing(llm_kwargs: dict[str, Any]) -> None:
     )
 
 
+def _engine_defaults_kept_from_vllm_033(vllm_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Engine defaults vLLM changed after 0.33, kept at their 0.33 values.
+
+    From 0.34, vLLM turns the extensible KV cache on by default (KV memory is
+    mapped by the driver outside the CuMem pool that sleep mode frees, and sized
+    after warmup), and ``numa_bind=None`` lets vLLM wrap mp/uni executor
+    workers in numactl. NeMo RL sleeps colocated engines between rollouts and
+    sets placement itself, so keep both off. Keys the user sets in
+    ``vllm_kwargs`` win.
+    """
+    defaults = {"enable_extensible_kv_cache": False, "numa_bind": False}
+    return {key: value for key, value in defaults.items() if key not in vllm_kwargs}
+
+
 def _resolve_enable_prefix_caching(vllm_cfg: dict[str, Any]) -> bool:
     enable_prefix_caching = vllm_cfg.get("enable_prefix_caching", None)
     if enable_prefix_caching is None:
@@ -804,6 +818,7 @@ class BaseVllmGenerationWorker:
             enable_sleep_mode=True,
             # Set disable_log_stats=False so that self.llm.get_metrics() works.
             disable_log_stats=False,
+            **_engine_defaults_kept_from_vllm_033(vllm_kwargs),
             **vllm_kwargs,
         )
 

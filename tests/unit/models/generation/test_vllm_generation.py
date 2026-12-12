@@ -80,6 +80,7 @@ from nemo_rl.models.generation.vllm.vllm_worker import (
     BaseVllmGenerationWorker,
     VllmGenerationWorkerImpl,
     _context_capped_max_new_tokens,
+    _engine_defaults_kept_from_vllm_033,
     _resolve_enable_prefix_caching,
 )
 from nemo_rl.models.generation.vllm.vllm_worker_async import (
@@ -1334,6 +1335,18 @@ def test_resolve_enable_prefix_caching_uses_cuda_capability_for_auto(monkeypatch
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (7, 5))
 
     assert _resolve_enable_prefix_caching({}) is False
+
+
+def test_engine_defaults_kept_from_vllm_033():
+    assert _engine_defaults_kept_from_vllm_033({}) == {
+        "enable_extensible_kv_cache": False,
+        "numa_bind": False,
+    }
+
+
+def test_engine_defaults_kept_from_vllm_033_yield_to_user_vllm_kwargs():
+    user = {"numa_bind": True, "enable_extensible_kv_cache": True}
+    assert _engine_defaults_kept_from_vllm_033(user) == {}
 
 
 basic_lora_test_config: LoRAConfig = {
@@ -5087,8 +5100,11 @@ def test_vllm_http_server(cluster, tokenizer):
         d.pop("ec_transfer_params", None)
         # vLLM 0.29 added `completion_tokens_details` to UsageInfo.
         d.get("usage", {}).pop("completion_tokens_details", None)
+        # Since vLLM 0.34, `prompt_tokens_details` and `annotations` are omitted
+        # when they are None.
+        d.get("usage", {}).pop("prompt_tokens_details", None)
         message = d["choices"][0]["message"]
-        for key in ("reasoning", "reasoning_content"):
+        for key in ("reasoning", "reasoning_content", "annotations"):
             message.pop(key, None)
         message.pop("generation_log_probs", None)
 

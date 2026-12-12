@@ -409,9 +409,30 @@ def _processed_omni_tensors(
         )
     else:
         pixels = data.get("pixel_values_flat")
-        if not isinstance(pixels, torch.Tensor) or pixels.ndim != 3:
+        if not isinstance(pixels, torch.Tensor) or pixels.ndim not in (2, 3):
             raise MediaCaptureRejected("Image capture requires processed CHW pixels")
         sizes = _geometry_tensor(data["imgs_sizes"])
+        if pixels.ndim == 2:
+            # vLLM 0.35 hands over the image already in pack_images' layout:
+            # [(height / patch) * (width / patch), 3 * patch * patch].
+            if tuple(sizes.shape) != (2,) or any(
+                side % patch_size for side in sizes.tolist()
+            ):
+                raise MediaCaptureRejected(
+                    "Image geometry does not match the patch layout"
+                )
+            height, width = sizes.tolist()
+            expected = (
+                (height // patch_size) * (width // patch_size),
+                3 * patch_size**2,
+            )
+            if tuple(pixels.shape) != expected:
+                raise MediaCaptureRejected(
+                    "Image geometry does not match the patch layout"
+                )
+            if pixels.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+                raise MediaCaptureRejected("Unsupported processed pixel dtype")
+            return pixels.unsqueeze(0), sizes.unsqueeze(0)
         if tuple(sizes.shape) != (2,) or sizes.tolist() != list(pixels.shape[-2:]):
             raise MediaCaptureRejected("Image capture requires exact CHW/HW geometry")
         pixels, sizes = pixels.unsqueeze(0), sizes.unsqueeze(0)

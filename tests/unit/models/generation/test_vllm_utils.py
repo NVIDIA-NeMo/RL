@@ -999,6 +999,8 @@ def test_flat_logprob_read_matches_vllm_mappings():
             )
         sampled.append(token_id)
 
+    # The read must take the column path, not index positions into mappings.
+    assert vllm_utils._flat_logprob_arrays(flat) is not None
     expected = extract_generation_logprobs(sampled[10:], mappings, start=10)
     assert extract_generation_logprobs(sampled[10:], flat, start=10) == expected
     assert expected == [

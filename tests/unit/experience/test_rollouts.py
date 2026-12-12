@@ -1711,7 +1711,8 @@ def initial_sliding_puzzle_batch(rollout_tokenizer):
         "loss_multiplier": batch_loss_multipliers,
         "idx": batch_indices,
         "task_name": batch_task_names,
-        "stop_strings": ["</action>"],
+        # One list of stop strings per sample, as the dataset's datums carry.
+        "stop_strings": [["</action>"] for _ in batch_message_logs],
     }
     return BatchedDataDict(initial_batch_dict)
 

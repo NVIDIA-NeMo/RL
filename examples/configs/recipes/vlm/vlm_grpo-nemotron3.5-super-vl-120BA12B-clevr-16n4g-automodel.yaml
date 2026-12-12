@@ -7,17 +7,15 @@ defaults: ../../vlm_grpo_3B.yaml
 #
 # Requirements: see docs/guides/models/nemotron/nemotron-3.5-super-vl.md
 #   - Automodel 41f926247 or later (the submodule pin on main).
-#   - Stock vLLM 0.33.0 (pyproject pin) plus NeMo RL's vLLM source patches:
-#     the RADIO final vision LayerNorm (_patch_vllm_radio_final_layernorm) and
-#     the transformers-native RADIO weight-name loader
-#     (_patch_vllm_radio_native_loader). Both apply automatically when the
-#     generation workers start.
+#   - Stock vLLM (pyproject pin) plus NeMo RL's RADIO final vision LayerNorm
+#     source patch (_patch_vllm_radio_final_layernorm), which applies
+#     automatically when the generation workers start.
 #
 # Model-specific notes:
 #   - vLLM loads the checkpoint's vision weights from disk (load_format=auto via
 #     ModelFlag.VLLM_LOAD_FORMAT_AUTO for model_type nemotron_h_omni); the
 #     Automodel Omni adapter streams transformers-native RADIO names at refit and
-#     the native-name loader patch writes them into vLLM's fused qkv, so
+#     vLLM's RADIO loader writes them into its fused qkv, so
 #     freeze_config can be changed freely.
 #   - hf_config_overrides.num_nextn_predict_layers=0 drops the MTP head on the
 #     training side. vLLM only sees it as a top-level override, so

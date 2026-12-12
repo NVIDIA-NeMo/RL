@@ -66,7 +66,7 @@ The architecture is format-neutral. Runtime support is the intersection of:
 
 This permits mixed real-quant and unquantized leaves, and mixed real-quant formats when vLLM supports the complete fused-layer combination. NeMo RL does not translate unsupported schemas. vLLM may reject an unsupported combination or select an unquantized fallback, so native-method inspection is required before a schema is considered qualified.
 
-The following schema support was source-checked against the pinned [vLLM 0.33.0 ModelOpt loader](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/model_executor/layers/quantization/modelopt.py).
+The following schema support was source-checked against the pinned [vLLM 0.35.0 ModelOpt loader](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/model_executor/layers/quantization/modelopt.py).
 These entries describe loader support, not end-to-end refit validation. Recheck native methods when using another version:
 
 | ModelOpt format | Uniform schema | Inside `MIXED_PRECISION` |
