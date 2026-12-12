@@ -719,6 +719,25 @@ def test_render_workers_start_at_registration_only_where_chat_is_served(
     assert started == ([3] if exposes_chat else [])
 
 
+def test_render_workers_start_after_the_calls_steps_are_imported(monkeypatch) -> None:
+    order: list[str] = []
+
+    class _Pool:
+        async def start(self) -> None:
+            order.append("workers start")
+
+    async def import_steps(func, /, *args) -> None:
+        order.append("import")
+
+    monkeypatch.setattr(asyncio, "to_thread", import_steps)
+
+    asyncio.run(chat_engine._start_chat_workers(_Pool()))
+
+    # A process launched while the import sets environment variables can get a
+    # corrupt environment, so the workers start only once the import is done.
+    assert order == ["import", "workers start"]
+
+
 @pytest.mark.parametrize(
     "sent_early, kept, built_from",
     [

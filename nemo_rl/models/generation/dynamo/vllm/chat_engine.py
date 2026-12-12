@@ -335,17 +335,19 @@ def _log_failed_start(task: asyncio.Task[None]) -> None:
 async def _start_chat_workers(pool: RenderPool) -> None:
     """Do what the first chat call would otherwise wait for.
 
-    The render workers start, and the steps a call runs are imported (they
-    import vLLM) in a thread, so the frontend's event loop keeps serving.
+    The steps a call runs are imported (they import vLLM) in a thread, so the
+    frontend's event loop keeps serving, and then the render workers start.
     A call that arrives first waits for the workers, as without this.
+
+    The import comes first because it sets environment variables, and a
+    process launched while another thread sets one can get a corrupt
+    environment or fail to launch.
     """
-    await asyncio.gather(
-        pool.start(),
-        asyncio.to_thread(
-            importlib.import_module,
-            "nemo_rl.models.generation.vllm.prompt_and_capture",
-        ),
+    await asyncio.to_thread(
+        importlib.import_module,
+        "nemo_rl.models.generation.vllm.prompt_and_capture",
     )
+    await pool.start()
 
 
 class _StepTimes:
