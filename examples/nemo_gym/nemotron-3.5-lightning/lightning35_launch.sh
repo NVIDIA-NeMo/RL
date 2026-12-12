@@ -448,7 +448,7 @@ if (( NUM_EXTERNAL_SERVICE_NODES > 0 )); then
 fi
 
 # =============================================================================
-# NeMo Skills sandbox (for math_formal_lean, ns_tools, etc.)
+# NeMo Skills sandbox
 # =============================================================================
 export SANDBOX_CONTAINER
 export SANDBOX_COMMAND="${SANDBOX_COMMAND:-/start-with-nginx.sh}"
