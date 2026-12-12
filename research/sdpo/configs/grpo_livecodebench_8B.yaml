@@ -1,0 +1,121 @@
+# GRPO baseline on LiveCodeBench v6 with Qwen3-8B, for comparison with
+# sdpo_livecodebench_8B.yaml.
+#
+# Same model, data, environment, prompt, rollout batch (32 questions x 8),
+# sequence lengths and validation protocol as the SDPO config. GRPO settings
+# follow the GRPO hyperparameter table (Table 13) of arXiv:2601.20802: mini batch
+# of 8 questions (4 off-policy updates per rollout step), lr 1e-6 with 10
+# warmup steps, unnormalized group-mean advantages, clip-higher eps_high 0.28,
+# truncated rollout importance sampling at 2, no KL penalty.
+#
+# Run with core's GRPO entry point from this project directory, so that the
+# project's dataset (sdpo.data.livecodebench) is importable:
+#   cd research/sdpo
+#   uv run --locked --no-sync python ../../examples/run_grpo.py --config configs/grpo_livecodebench_8B.yaml
+defaults: ../../../examples/configs/grpo_math_1B.yaml
+
+grpo:
+  num_prompts_per_step: 32
+  num_generations_per_prompt: 8
+  normalize_rewards: false           # advantage without std normalization
+  use_leave_one_out_baseline: false
+  max_num_epochs: 100
+  max_num_steps: 90
+  val_period: 5                    # validation every 5 steps
+  val_at_start: true
+  val_at_end: true
+  max_val_samples: 131
+  val_batch_size: 64
+  val_num_generations_per_prompt: 4
+  seed: 42
+
+loss_fn:
+  reference_policy_kl_penalty: 0.0
+  ratio_clip_min: 0.2
+  ratio_clip_max: 0.28
+  use_importance_sampling_correction: true
+  truncated_importance_sampling_type: "tis"
+  truncated_importance_sampling_ratio: 2.0
+
+checkpointing:
+  checkpoint_dir: "results/grpo_lcbv6_8b"
+
+policy:
+  model_name: "Qwen/Qwen3-8B"
+  tokenizer:
+    chat_template_kwargs: {"enable_thinking": false}
+  train_global_batch_size: 64        # 8 questions x 8 rollouts
+  train_micro_batch_size: 1
+  generation_batch_size: 16
+  logprob_batch_size: ${policy.train_micro_batch_size}
+  max_total_sequence_length: 32768
+  make_sequence_length_divisible_by: ${policy.automodel_cfg.tensor_parallel_size}
+  automodel_cfg:
+    tensor_parallel_size: 2
+    activation_checkpointing: true
+  dynamic_batching:
+    enabled: false
+  sequence_packing:
+    enabled: true
+  optimizer:
+    kwargs:
+      lr: 1.0e-6
+      weight_decay: 0.01
+  scheduler:
+    - name: "torch.optim.lr_scheduler.LinearLR"
+      kwargs:
+        start_factor: 0.1
+        end_factor: 1.0
+        total_iters: 10
+    - name: "torch.optim.lr_scheduler.ConstantLR"
+      kwargs:
+        factor: 1.0
+        total_iters: 10000000000
+    - milestones: [10]
+  generation:
+    max_new_tokens: 8192
+    temperature: 1.0
+    top_p: 1.0
+    val_temperature: 0.6
+    val_top_p: 0.95
+    vllm_cfg:
+      tensor_parallel_size: 2
+      gpu_memory_utilization: 0.35
+      max_model_len: ${policy.max_total_sequence_length}
+
+data:
+  max_input_seq_length: ${policy.max_total_sequence_length}
+  train:
+    dataset_name: sdpo.data.livecodebench.LiveCodeBenchDataset
+    starter_code_prompt: "signature"   # plain function signature ("starter_code": the full starter code block)
+    split: "train"
+    split_validation_size: 0         # validation is its own split below
+  validation:
+    dataset_name: sdpo.data.livecodebench.LiveCodeBenchDataset
+    starter_code_prompt: "signature"   # plain function signature ("starter_code": the full starter code block)
+    split: "validation"
+  default:
+    prompt_file: null
+    system_prompt_file: null
+    processor: "livecodebench_processor"
+    env_name: "livecodebench"
+
+env:
+  livecodebench:
+    num_workers: 16
+    timeout_per_test_seconds: 6.0      # wall clock per test, interpreter start-up included; the prompt text says "1 second"
+    max_feedback_chars: 2000
+    max_failed_tests_in_feedback: 2
+    max_input_chars_per_test: 250
+    max_input_lines_per_test: 8
+
+logger:
+  log_dir: "logs/grpo_lcbv6_8b"
+  wandb_enabled: true
+  wandb:
+    project: "sdpo-dev"
+    name: "grpo-lcbv6-8b"
+
+cluster:
+  gpus_per_node: 8
+  num_nodes: 1

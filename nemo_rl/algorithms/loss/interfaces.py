@@ -529,6 +529,18 @@ class LossFunction(Protocol):
     optional: split-API trainers fall back to the objective denominator for
     metrics (or losses) that do not advertise. Survivor rescaling requires
     every returned metric to be listed.
+
+    Top-k distillation losses (``LossInputType.DISTILLATION``) may expose
+    ``full_vocab_topk_logprobs: bool``. When true, the loss works on
+    log-probabilities of the full vocabulary at the k token ids instead of ones
+    renormalized within the top-k, so the mass outside the top-k stays
+    recoverable as ``1 - sum(p)``: ``data["teacher_topk_logits"]`` must then
+    already hold such log-probabilities, ``student_topk_logprobs`` is computed
+    the same way, and ``H_all`` is not computed. Absent means false.
+
+    They may also expose ``needs_next_token_logprobs: bool``. When true, the
+    loss additionally receives ``next_token_logprobs``: the current policy's
+    unfiltered log-probabilities at the sampled tokens. Absent means false.
     """
 
     loss_type: LossType
@@ -560,7 +572,7 @@ class LossFunction(Protocol):
                 - For LossInputType.LOGIT: logits (torch.Tensor)
                 - For LossInputType.OPD_FULL: opd_full_divergence, and optionally
                   opd_full_entropy / opd_full_cross_entropy (torch.Tensor)
-                - For LossInputType.DISTILLATION: student_topk_logprobs, teacher_topk_logprobs, H_all (torch.Tensor)
+                - For LossInputType.DISTILLATION: student_topk_logprobs, teacher_topk_logprobs, H_all (torch.Tensor); plus next_token_logprobs (torch.Tensor) when the loss sets needs_next_token_logprobs
                 - For LossInputType.DISTILLATION_CROSS_TOKENIZER: logits (torch.Tensor), teacher_full_logits_by_idx (dict[int, torch.Tensor])
                 - For LossInputType.DRAFT: teacher_logits, student_logits, mask (torch.Tensor)
 

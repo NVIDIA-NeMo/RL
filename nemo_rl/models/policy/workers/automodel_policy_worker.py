@@ -81,6 +81,7 @@ from nemo_rl.models.automodel.setup import (
 )
 from nemo_rl.models.automodel.train import (
     FullLogitsPostProcessor,
+    LogitsAtIndicesPostProcessor,
     LogprobsPostProcessor,
     LossPostProcessor,
     ScorePostProcessor,
@@ -1639,6 +1640,90 @@ class AutomodelPolicyWorkerImpl(
         ret["topk_indices"] = pad_and_concat(
             out_topk_idx, target_len=seq_dim_size
         ).cpu()
+        return ret
+
+    @wrap_with_nvtx_name("automodel_policy_worker/get_logits_at_indices")
+    def get_logits_at_indices(
+        self,
+        *,
+        data: BatchedDataDict[Any],
+        micro_batch_size: Optional[int] = None,
+        return_logsumexp: bool = False,
+    ) -> BatchedDataDict[Any]:
+        """Return the per-position logits at caller-given token ids.
+
+        Args:
+            data: Inputs with ``LOGIT_INDICES_KEY`` [B, S, k]: the global
+                vocabulary ids to evaluate at every position.
+            micro_batch_size: Overrides the configured ``logprob_batch_size``.
+            return_logsumexp: Also return the full-vocabulary logsumexp.
+
+        Returns:
+            ``logits`` [B, S, k] (float32) and, if requested, ``logsumexp``
+            [B, S]. Positions are not shifted for next-token alignment.
+            Context parallelism is not supported.
+        """
+        self._raise_if_pipeline_parallel("get_logits_at_indices")
+        batch_size = (
+            micro_batch_size
+            if micro_batch_size is not None
+            else self.cfg["logprob_batch_size"]
+        )
+        sequence_dim, seq_dim_size = check_sequence_dim(data)
+
+        post_processor = LogitsAtIndicesPostProcessor(
+            tp_mesh=self.tp_mesh,
+            enable_seq_packing=self.enable_seq_packing,
+            return_logsumexp=return_logsumexp,
+        )
+        out_logits = []
+        out_logsumexp = []
+        self.model.eval()
+
+        with torch.no_grad():
+            data.to("cuda")
+            processed_iterator, iterator_len = get_microbatch_iterator(
+                data,
+                self.cfg,
+                batch_size,
+                self.dp_mesh,
+                tokenizer=self.tokenizer,
+            )
+
+            for batch_idx, processed_mb in enumerate(processed_iterator):
+                prepared = prepare_model_forward(
+                    self.model,
+                    processed_mb.processed_inputs,
+                    device_mesh=self.device_mesh,
+                    cp_size=self.cp_size,
+                    padding_token_id=self.tokenizer.pad_token_id or 0,
+                    allow_flash_attn_args=self.allow_flash_attn_args,
+                )
+
+                with prepared.model_context_factory(), self._autocast_context():
+                    result, _metrics, _ = forward_with_post_processing_fn(
+                        model=self.model,
+                        prepared=prepared,
+                        post_processing_fn=post_processor,
+                        processed_mb=processed_mb,
+                        sampling_params=self.sampling_params,
+                        sequence_dim=sequence_dim,
+                    )
+
+                # skip the dummy batches
+                if batch_idx >= iterator_len:
+                    continue
+
+                out_logits.append(result.logits.cpu())
+                if result.logsumexp is not None:
+                    out_logsumexp.append(result.logsumexp.cpu())
+
+        ret = BatchedDataDict[Any]()
+        ret["logits"] = pad_and_concat(out_logits, target_len=seq_dim_size).cpu()
+        if return_logsumexp:
+            ret["logsumexp"] = pad_and_concat(
+                out_logsumexp, target_len=seq_dim_size
+            ).cpu()
         return ret
 
     def get_full_logits_ipc(

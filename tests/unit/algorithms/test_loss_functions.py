@@ -31,7 +31,7 @@ from nemo_rl.algorithms.loss import (
     prepare_loss_input,
 )
 from nemo_rl.algorithms.loss.clipped_pg import clipped_pg_diagnostic_metrics
-from nemo_rl.algorithms.loss.interfaces import MetricNormalizer
+from nemo_rl.algorithms.loss.interfaces import LossInputType, MetricNormalizer
 from nemo_rl.algorithms.loss.loss_functions import CrossTokenizerDistillationLossFn
 from nemo_rl.algorithms.utils import calculate_kl
 from nemo_rl.algorithms.x_token.loss_utils import (
@@ -3804,3 +3804,100 @@ def test_score_centering_rejects_unsupported_importance_sampling(overrides):
                 reference_policy_kl_penalty=0.0, score_centering=True, **overrides
             )
         )
+
+
+class _TopkDistillationLossStub:
+    """Minimal top-k distillation loss, as prepare_loss_input sees it."""
+
+    input_type = LossInputType.DISTILLATION
+    zero_outside_topk = False
+    kl_type = "reverse"
+
+    def __init__(self, full_vocab_topk_logprobs=None, needs_next_token_logprobs=None):
+        if full_vocab_topk_logprobs is not None:
+            self.full_vocab_topk_logprobs = full_vocab_topk_logprobs
+        if needs_next_token_logprobs is not None:
+            self.needs_next_token_logprobs = needs_next_token_logprobs
+
+
+@pytest.mark.parametrize("declared", [None, False])
+def test_distillation_loss_input_renormalizes_within_topk_by_default(declared):
+    torch.manual_seed(0)
+    B, S, V, K = 2, 4, 12, 3
+    logits = torch.randn(B, S, V)
+    indices = torch.topk(logits, K, dim=-1).indices
+    teacher_topk_logits = torch.randn(B, S, K)
+    data = BatchedDataDict(
+        {"teacher_topk_logits": teacher_topk_logits, "teacher_topk_indices": indices}
+    )
+
+    loss_input, _ = prepare_loss_input(
+        logits, data, _TopkDistillationLossStub(declared)
+    )
+
+    assert torch.allclose(
+        loss_input["teacher_topk_logprobs"],
+        torch.log_softmax(teacher_topk_logits, dim=-1)[:, :-1],
+    )
+    assert torch.allclose(
+        loss_input["student_topk_logprobs"].exp().sum(-1), torch.ones(B, S - 1)
+    )
+
+
+def test_distillation_loss_input_keeps_full_vocab_logprobs_when_declared():
+    torch.manual_seed(0)
+    B, S, V, K = 2, 4, 12, 3
+    logits = torch.randn(B, S, V)
+    indices = torch.topk(logits, K, dim=-1).indices
+    teacher_logprobs = torch.gather(
+        torch.log_softmax(torch.randn(B, S, V), dim=-1), -1, indices
+    )
+    data = BatchedDataDict(
+        {"teacher_topk_logits": teacher_logprobs, "teacher_topk_indices": indices}
+    )
+
+    loss_input, _ = prepare_loss_input(
+        logits, data, _TopkDistillationLossStub(full_vocab_topk_logprobs=True)
+    )
+
+    assert torch.equal(loss_input["teacher_topk_logprobs"], teacher_logprobs[:, :-1])
+    assert torch.allclose(
+        loss_input["student_topk_logprobs"],
+        torch.gather(torch.log_softmax(logits, dim=-1), -1, indices)[:, :-1],
+    )
+    assert loss_input["H_all"] is None
+
+
+@pytest.mark.parametrize("declared", [None, False, True])
+def test_distillation_loss_input_adds_sampled_token_logprobs_when_declared(declared):
+    torch.manual_seed(0)
+    B, S, V, K = 2, 4, 12, 3
+    logits = torch.randn(B, S, V)
+    input_ids = torch.randint(0, V, (B, S))
+    indices = torch.topk(logits, K, dim=-1).indices
+    teacher_logprobs = torch.gather(
+        torch.log_softmax(torch.randn(B, S, V), dim=-1), -1, indices
+    )
+    data = BatchedDataDict(
+        {
+            "input_ids": input_ids,
+            "teacher_topk_logits": teacher_logprobs,
+            "teacher_topk_indices": indices,
+        }
+    )
+
+    loss_input, _ = prepare_loss_input(
+        logits,
+        data,
+        _TopkDistillationLossStub(
+            full_vocab_topk_logprobs=True, needs_next_token_logprobs=declared
+        ),
+    )
+
+    if declared:
+        expected = torch.gather(
+            torch.log_softmax(logits[:, :-1], dim=-1), -1, input_ids[:, 1:, None]
+        ).squeeze(-1)
+        torch.testing.assert_close(loss_input["next_token_logprobs"], expected)
+    else:
+        assert "next_token_logprobs" not in loss_input

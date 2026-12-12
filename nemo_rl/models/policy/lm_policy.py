@@ -51,7 +51,9 @@ from nemo_rl.models.policy import (
 )
 from nemo_rl.models.policy.draft_config import coerce_draft_config
 from nemo_rl.models.policy.interfaces import (
+    LOGIT_INDICES_KEY,
     ColocatablePolicyInterface,
+    LogitsAtIndicesOutputSpec,
     LogprobOutputSpec,
     ReferenceLogprobOutputSpec,
     ScoreOutputSpec,
@@ -825,6 +827,120 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
             logprobs.reorder_data(unsorted_data_indices)
 
         return logprobs
+
+    def get_logits_at_indices(
+        self,
+        data: BatchedDataDict[GenerationDatumSpec],
+        indices: torch.Tensor,
+        micro_batch_size: Optional[int] = None,
+        timer: Optional[Timer] = None,
+        return_logsumexp: bool = False,
+    ) -> BatchedDataDict[LogitsAtIndicesOutputSpec]:
+        """Get the per-position logits at caller-given token ids.
+
+        Where ``get_topk_logits`` returns the model's own k largest logits,
+        this evaluates the logits at the ids the caller chooses, for example
+        another forward's top-k. Automodel backend only; context parallelism
+        is not supported.
+
+        Args:
+            data: Inputs (``input_ids``, ``input_lengths``).
+            indices: [B, S, k] global vocabulary ids for every input position.
+            micro_batch_size: Overrides the configured ``logprob_batch_size``.
+            timer: Optional timer.
+            return_logsumexp: Also return the logsumexp over the full
+                vocabulary, so that ``logits - logsumexp[..., None]`` are
+                log-probabilities.
+
+        Returns:
+            ``logits`` [B, S, k] and, if requested, ``logsumexp`` [B, S].
+            Positions are not shifted for next-token alignment.
+        """
+        return self._logits_at_indices(
+            "get_logits_at_indices",
+            data,
+            indices,
+            micro_batch_size=micro_batch_size,
+            timer=timer,
+            return_logsumexp=return_logsumexp,
+        )
+
+    def get_reference_policy_logits_at_indices(
+        self,
+        data: BatchedDataDict[GenerationDatumSpec],
+        indices: torch.Tensor,
+        micro_batch_size: Optional[int] = None,
+        timer: Optional[Timer] = None,
+        return_logsumexp: bool = False,
+    ) -> BatchedDataDict[LogitsAtIndicesOutputSpec]:
+        """``get_logits_at_indices`` under the frozen reference-policy weights.
+
+        Requires the policy to have been initialized with
+        ``init_reference_model=True``.
+        """
+        return self._logits_at_indices(
+            "get_reference_policy_logits_at_indices",
+            data,
+            indices,
+            micro_batch_size=micro_batch_size,
+            timer=timer,
+            return_logsumexp=return_logsumexp,
+        )
+
+    def _logits_at_indices(
+        self,
+        worker_method: str,
+        data: BatchedDataDict[GenerationDatumSpec],
+        indices: torch.Tensor,
+        *,
+        micro_batch_size: Optional[int],
+        timer: Optional[Timer],
+        return_logsumexp: bool,
+    ) -> BatchedDataDict[LogitsAtIndicesOutputSpec]:
+        """Dispatch ``worker_method`` with the ids travelling in the data."""
+        # The ids are sharded, batched and packed together with the inputs.
+        data_with_indices = BatchedDataDict({**data, LOGIT_INDICES_KEY: indices})
+
+        with timer.time(f"{worker_method}/shard_data") if timer else nullcontext():
+            sharded_data, unsorted_data_indices = self._shard_for_logprob(
+                data_with_indices
+            )
+
+        with timer.time(f"{worker_method}/submit_futures") if timer else nullcontext():
+            futures = self.worker_group.run_all_workers_sharded_data(
+                worker_method,
+                data=sharded_data,
+                in_sharded_axes=["data_parallel"],
+                replicate_on_axes=[
+                    "context_parallel",
+                    "tensor_parallel",
+                    "pipeline_parallel",
+                ],
+                output_is_replicated=[
+                    "context_parallel",
+                    "tensor_parallel",
+                    "pipeline_parallel",
+                ],
+                common_kwargs={
+                    "micro_batch_size": micro_batch_size,
+                    "return_logsumexp": return_logsumexp,
+                },
+            )
+
+        # As in get_topk_logits: BatchedDataDict.from_batches would flatten
+        # the [B, S, k] rows.
+        worker_batches = self.worker_group.get_all_worker_results(futures)
+        stacked: BatchedDataDict[LogitsAtIndicesOutputSpec] = BatchedDataDict()
+        stacked["logits"] = torch.cat([wb["logits"] for wb in worker_batches], dim=0)
+        if return_logsumexp:
+            stacked["logsumexp"] = torch.cat(
+                [wb["logsumexp"] for wb in worker_batches], dim=0
+            )
+
+        if unsorted_data_indices is not None:
+            stacked.reorder_data(unsorted_data_indices)
+
+        return stacked
 
     def get_reference_policy_logprobs(
         self,

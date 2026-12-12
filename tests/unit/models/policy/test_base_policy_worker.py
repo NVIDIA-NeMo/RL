@@ -13,6 +13,7 @@
 # limitations under the License.
 from contextlib import contextmanager
 
+import pytest
 import torch
 
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -44,3 +45,37 @@ def test_reference_logprobs_never_replay_rollout_routes():
         {"data": data, "micro_batch_size": 2, "require_router_replay": False},
     ]
     assert torch.equal(out["reference_logprobs"], torch.zeros(1, 3))
+
+
+def test_logits_at_indices_is_unsupported_by_default():
+    worker = AbstractPolicyWorker.__new__(AbstractPolicyWorker)
+    with pytest.raises(NotImplementedError, match="Automodel backend"):
+        worker.get_logits_at_indices(data=BatchedDataDict({}))
+
+
+def test_reference_logits_at_indices_run_under_the_reference_model():
+    calls = []
+
+    @contextmanager
+    def use_reference_model():
+        calls.append("reference_model")
+        yield
+
+    def get_logits_at_indices(**kwargs):
+        calls.append(kwargs)
+        return {"logits": torch.zeros(1, 3, 2)}
+
+    worker = AbstractPolicyWorker.__new__(AbstractPolicyWorker)
+    worker.use_reference_model = use_reference_model
+    worker.get_logits_at_indices = get_logits_at_indices
+    data = BatchedDataDict({"input_ids": torch.zeros(1, 3, dtype=torch.long)})
+
+    out = worker.get_reference_policy_logits_at_indices(
+        data=data, micro_batch_size=2, return_logsumexp=True
+    )
+
+    assert calls == [
+        "reference_model",
+        {"data": data, "micro_batch_size": 2, "return_logsumexp": True},
+    ]
+    assert torch.equal(out["logits"], torch.zeros(1, 3, 2))

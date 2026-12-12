@@ -81,6 +81,7 @@ from nemo_rl.experience.rollouts import (
     run_sample_multi_turn_rollout,
 )
 from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.generation.interfaces import GenerationSamplingParams
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 
 # These are all fixtures
@@ -925,6 +926,7 @@ def test_async_vlm_multiturn_drops_stale_vllm_content(
         sample_multimodal_data=None,
         deduplicate_multimodal_data=False,
         sample_extra_env_info=None,
+        sampling_params=None,
     ):
         calls.append(
             {
@@ -4009,3 +4011,72 @@ def test_postprocess_nemo_gym_group_zeroes_infra_failure_weights(
         assert rollout_result.rollout_metrics["infra_failure_sample_rate"] == 0.25
     else:
         assert "infra_failure_sample_rate" not in rollout_result.rollout_metrics
+
+
+class _ProfileCapturingSyncVllmGeneration(_CapturingSyncVllmGeneration):
+    sampling_params = None
+
+    def generate(self, data, greedy=False, sampling_params=None):
+        self.sampling_params = sampling_params
+        return super().generate(data, greedy=greedy)
+
+
+class _ProfileCapturingAsyncVllmGeneration(_CapturingAsyncVllmGeneration):
+    sampling_params = None
+
+    async def generate_async(self, data, greedy=False, sampling_params=None):
+        self.sampling_params = sampling_params
+        async for item in super().generate_async(data, greedy=greedy):
+            yield item
+
+
+@pytest.mark.parametrize(
+    "run_rollout,generation_cls",
+    [
+        (run_multi_turn_rollout, _ProfileCapturingSyncVllmGeneration),
+        (run_async_multi_turn_rollout, _ProfileCapturingAsyncVllmGeneration),
+    ],
+)
+def test_native_rollout_forwards_a_sampling_profile_to_generation(
+    monkeypatch, run_rollout, generation_cls
+):
+    """The profile reaches the backend; without one the call is unchanged.
+
+    The other tests in this file run rollouts without a profile against
+    backends whose generate methods do not take one.
+    """
+    generation = generation_cls()
+    profile = GenerationSamplingParams(temperature=0.6, top_p=0.95, top_k=None)
+    monkeypatch.setattr(
+        "nemo_rl.experience.rollouts.calculate_rewards",
+        lambda batch, task_to_env: EnvironmentReturn(
+            observations=[{"role": "user", "content": "done"}],
+            metadata=[None],
+            next_stop_strings=[None],
+            rewards=torch.tensor([0.0]),
+            terminateds=torch.tensor([True]),
+            answers=[None],
+        ),
+    )
+
+    run_rollout(
+        policy_generation=generation,
+        input_batch=BatchedDataDict(
+            {
+                "message_log": [
+                    [{"role": "user", "content": "", "token_ids": torch.tensor([1])}]
+                ],
+                "extra_env_info": [{}],
+                "task_name": ["task"],
+                "stop_strings": [None],
+                "idx": [0],
+            }
+        ),
+        tokenizer=_DummyTokenizer(),
+        task_to_env={},
+        max_seq_len=32,
+        max_rollout_turns=1,
+        sampling_params=profile,
+    )
+
+    assert generation.sampling_params is profile
