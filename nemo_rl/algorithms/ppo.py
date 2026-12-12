@@ -60,6 +60,7 @@ from nemo_rl.algorithms.reward_functions import (
     apply_reward_shaping,
 )
 from nemo_rl.algorithms.utils import (
+    fill_missing_reward_components,
     print_efficiency_summary,
     print_performance_metrics,
     set_seed,
@@ -2704,6 +2705,7 @@ def async_ppo_train(
                     )
 
                     per_prompt_batches = [t["batch"] for t in trajectories]
+                    fill_missing_reward_components(per_prompt_batches)
                     repeated_batch = BatchedDataDict.from_batches(per_prompt_batches)
 
                     per_group_metrics: dict[str, list] = {}
