@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import gc
+import importlib
 import os
 import traceback
 import warnings
@@ -279,6 +280,28 @@ def resolve_policy_worker_cls(default_cls: str, config: "PolicyConfig") -> str:
             else None
         ),
     )
+
+
+def import_bridge_plugins(module_names: list[str] | None) -> None:
+    """Import modules whose side effects register out-of-tree Megatron-Bridge bridges.
+
+    Megatron-Bridge dispatches on architecture names collected at import time and
+    has no plugin auto-discovery, so a bridge defined outside the package must be
+    imported before ``AutoBridge`` resolves the model. Modules are listed in
+    ``megatron_cfg.bridge_plugins``, the Megatron analog of
+    ``vllm_cfg.reasoning_parser_plugin``.
+    """
+    for module_name in module_names or []:
+        try:
+            importlib.import_module(module_name)
+        except ImportError as e:
+            raise ImportError(
+                f"Megatron-Bridge plugin {module_name!r} (megatron_cfg.bridge_plugins, "
+                "or a converter's --bridge-plugins) could not be imported. These are "
+                "dotted module paths, not file paths, and must be importable from the "
+                "process that resolves the model: the Megatron policy or value worker, "
+                "or the converter."
+            ) from e
 
 
 def validate_fp32_lm_head_config(

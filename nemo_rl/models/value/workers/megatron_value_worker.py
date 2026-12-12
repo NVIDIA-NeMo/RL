@@ -96,7 +96,10 @@ from nemo_rl.models.megatron.train import (
     model_forward,
     suspend_activation_offload_for_forward_only,
 )
-from nemo_rl.models.policy.utils import get_runtime_env_for_policy_worker
+from nemo_rl.models.policy.utils import (
+    get_runtime_env_for_policy_worker,
+    import_bridge_plugins,
+)
 from nemo_rl.models.policy.workers.base_policy_worker import AbstractPolicyWorker
 from nemo_rl.models.policy.workers.patches import apply_transformer_engine_patch
 from nemo_rl.models.value.config import ValueConfig
@@ -461,6 +464,9 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
 
         # Step 1: Setup distributed
         setup_distributed(config)
+
+        # Import side effects register out-of-tree bridges before AutoBridge runs.
+        import_bridge_plugins(config["megatron_cfg"].get("bridge_plugins"))
 
         # Step 2: Validate and setup model paths
         # Value config uses the same model_name field as policy config.
