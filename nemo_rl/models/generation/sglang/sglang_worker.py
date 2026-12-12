@@ -79,12 +79,12 @@ class SGLangGenerationWorker:
         port,
         nccl_port,
         host,
-        router_ip,
-        router_port,
     ):
-        self.router_ip = router_ip
-        self.router_port = router_port
+        """Launch the SGLang server and wait until it is healthy.
 
+        The worker never touches the router: ``SGLangGeneration`` admits the
+        server through ``RouterMembership`` once it may serve.
+        """
         host = _format_v6_uri(host)
         ip_part, port_part = dist_init_addr.rsplit(":", 1)
         dist_init_addr = f"{_format_v6_uri(ip_part)}:{port_part}"
@@ -127,44 +127,6 @@ class SGLangGenerationWorker:
             )
 
         self.process = p
-
-        if self.node_rank == 0 and self.router_ip and self.router_port:
-            payload = {
-                "url": self.server_base_url,
-                "worker_type": "regular",
-            }
-            response = requests.post(
-                f"http://{self.router_ip}:{self.router_port}/workers",
-                json=payload,
-            )
-            response.raise_for_status()
-            self._wait_for_router_registration()
-
-    def _wait_for_router_registration(
-        self, timeout: float = 30.0, interval: float = 0.5
-    ) -> None:
-        """Wait until this worker is visible through the router's workers API."""
-        workers_url = f"http://{self.router_ip}:{self.router_port}/workers"
-        deadline = time.monotonic() + timeout
-        last_error = None
-
-        while time.monotonic() < deadline:
-            try:
-                response = requests.get(workers_url, timeout=5)
-                response.raise_for_status()
-                workers = response.json().get("workers", [])
-                if any(worker.get("url") == self.server_base_url for worker in workers):
-                    return
-            except Exception as e:
-                last_error = e
-
-            time.sleep(interval)
-
-        detail = f" Last error: {last_error}" if last_error is not None else ""
-        raise RuntimeError(
-            f"Timed out waiting for worker {self.server_base_url} to appear in "
-            f"router {workers_url}.{detail}"
-        )
 
     def _make_request(self, endpoint: str, payload: dict | None = None):
         """Make a POST request to the specified endpoint with the given payload.
@@ -264,29 +226,6 @@ class SGLangGenerationWorker:
         from sglang.srt.utils import kill_process_tree
 
         logger.info(f"Shutdown engine {self.server_host}:{self.server_port}...")
-        if self.node_rank == 0:
-            worker_url = self.server_base_url
-            response = None
-            try:
-                all_workers = requests.get(
-                    f"http://{self.router_ip}:{self.router_port}/workers"
-                ).json()["workers"]
-                for worker in all_workers:
-                    if worker["url"] == worker_url:
-                        worker_id = worker["id"]
-                        response = requests.delete(
-                            f"http://{self.router_ip}:{self.router_port}/workers/{worker_id}"
-                        )
-                        break
-                else:
-                    logger.warning(
-                        f"Worker {worker_url} not found in router during shutdown."
-                    )
-            except Exception as e:
-                logger.warning(f"Failed to fetch workers list or remove worker: {e}")
-
-            if response is not None:
-                response.raise_for_status()
         kill_process_tree(self.process.pid)
 
     def release_memory_occupation(self, tags: list[str] | None = None):

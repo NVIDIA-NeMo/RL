@@ -919,6 +919,8 @@ def setup(
         pg = SGLangGeneration(
             cluster=inference_cluster,
             sglang_cfg=generation_config,
+            # A weight synchronizer refits the engines before they serve.
+            admission="after_refit",
         )
         pg.finish_generation()
         return pg, time.perf_counter() - t0

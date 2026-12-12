@@ -466,6 +466,7 @@ def test_sglang_recovery_failure_stops_refit_before_engine_rpcs(
     gen.pause_generation.assert_not_called()
     gen.begin_weight_update.assert_not_called()
     gen.continue_generation.assert_not_called()
+    gen.commit_refit.assert_not_called()
     policy.update_weights_to_sglang_colocated.assert_not_called()
     policy.update_weights_to_sglang_distributed.assert_not_called()
     if synchronizer_cls is SGLangColocatedWeightSynchronizer:
@@ -474,6 +475,82 @@ def test_sglang_recovery_failure_stops_refit_before_engine_rpcs(
     else:
         policy.offload_before_refit.assert_not_called()
         policy.offload_after_refit.assert_not_called()
+    assert sync.is_stale
+
+
+@pytest.mark.parametrize(
+    "synchronizer_cls",
+    [SGLangColocatedWeightSynchronizer, SGLangDisaggregatedWeightSynchronizer],
+)
+@patch(_SGLANG_RAY)
+def test_sglang_refit_commits_only_after_the_kv_cache_is_restored(
+    mock_ray: MagicMock,
+    synchronizer_cls: type[
+        SGLangColocatedWeightSynchronizer | SGLangDisaggregatedWeightSynchronizer
+    ],
+) -> None:
+    policy = _megatron_policy()
+    gen = _mock_sglang_generation(num_new_engines=1)
+    lifecycle = MagicMock()
+    lifecycle.attach_mock(policy, "policy")
+    lifecycle.attach_mock(gen, "generation")
+    mock_ray.get.side_effect = lambda refs: lifecycle.transfer_done()
+    sync = synchronizer_cls(policy, gen)
+
+    sync.sync_weights()
+
+    order = [
+        name
+        for name, _, _ in lifecycle.mock_calls
+        if not name.startswith(("generation.get_", "generation.sglang_cfg"))
+        and name
+        not in (
+            "generation.clear_updatable_num_new_engines",
+            "policy.get_free_memory_bytes",
+            "policy.update_weights_to_sglang_colocated",
+            "policy.update_weights_to_sglang_distributed",
+        )
+    ]
+    colocated = synchronizer_cls is SGLangColocatedWeightSynchronizer
+    assert order == [
+        *(["policy.offload_before_refit"] if colocated else []),
+        "generation.prepare_for_generation",
+        "policy.connect_sglang_rollout_engines"
+        if colocated
+        else "policy.connect_sglang_rollout_engines_distributed",
+        "generation.pause_generation",
+        "generation.invalidate_kv_cache",
+        "generation.begin_weight_update",
+        "transfer_done",
+        "generation.end_weight_update",
+        *(["policy.offload_after_refit"] if colocated else []),
+        "generation.restore_kv_cache",
+        "generation.commit_refit",
+    ]
+    gen.continue_generation.assert_not_called()
+    assert not sync.is_stale
+
+
+@pytest.mark.parametrize(
+    "synchronizer_cls",
+    [SGLangColocatedWeightSynchronizer, SGLangDisaggregatedWeightSynchronizer],
+)
+@patch(_SGLANG_RAY)
+def test_sglang_failed_refit_after_a_good_one_is_stale(
+    mock_ray: MagicMock,
+    synchronizer_cls: type[
+        SGLangColocatedWeightSynchronizer | SGLangDisaggregatedWeightSynchronizer
+    ],
+) -> None:
+    gen = _mock_sglang_generation()
+    sync = synchronizer_cls(_megatron_policy(), gen)
+    sync.sync_weights()
+    assert not sync.is_stale
+
+    gen.commit_refit.side_effect = RuntimeError("continue failed")
+    with pytest.raises(RuntimeError, match="continue failed"):
+        sync.sync_weights()
+
     assert sync.is_stale
 
 
@@ -491,7 +568,7 @@ class TestSGLangColocatedWeightSynchronizer:
 
         policy.sync_params_before_refit.assert_not_called()
         policy.offload_before_refit.assert_called_once()
-        gen.prepare_for_generation.assert_any_call(tags=["weights"])
+        gen.prepare_for_generation.assert_called_once_with(tags=["weights"])
         gen.pause_generation.assert_called_once_with(mode="retract")
         gen.invalidate_kv_cache.assert_called_once()
         gen.begin_weight_update.assert_called_once()
@@ -503,9 +580,9 @@ class TestSGLangColocatedWeightSynchronizer:
         mock_ray.get.assert_called_once()
 
         gen.end_weight_update.assert_called_once()
-        gen.continue_generation.assert_called_once()
         policy.offload_after_refit.assert_called_once()
-        gen.prepare_for_generation.assert_any_call(tags=["kv_cache"])
+        gen.restore_kv_cache.assert_called_once_with()
+        gen.commit_refit.assert_called_once_with()
 
     def test_fixed_buffer_size(self, mock_ray):
         policy = _mock_policy()
@@ -576,11 +653,13 @@ class TestSGLangColocatedWeightSynchronizer:
 
         gen.begin_weight_update.assert_not_called()
         gen.end_weight_update.assert_not_called()
-        gen.continue_generation.assert_called_once()
+        gen.restore_kv_cache.assert_not_called()
+        gen.commit_refit.assert_not_called()
+        gen.continue_generation.assert_not_called()
         policy.update_weights_to_sglang_colocated.assert_not_called()
         assert sync.is_stale
 
-    def test_pause_failure_still_resumes_generation(self, mock_ray):
+    def test_pause_failure_leaves_engines_paused_and_unadmitted(self, mock_ray):
         policy = _mock_policy()
         gen = _mock_sglang_generation()
         gen.pause_generation.side_effect = RuntimeError("pause failed")
@@ -588,7 +667,8 @@ class TestSGLangColocatedWeightSynchronizer:
         with pytest.raises(RuntimeError, match="pause failed"):
             SGLangColocatedWeightSynchronizer(policy, gen).sync_weights()
 
-        gen.continue_generation.assert_called_once()
+        gen.continue_generation.assert_not_called()
+        gen.commit_refit.assert_not_called()
         policy.offload_after_refit.assert_called_once()
 
     def test_prepare_failure_restores_policy_phase(self, mock_ray):
@@ -612,8 +692,8 @@ class TestSGLangColocatedWeightSynchronizer:
             policy.prepare_refit_info.return_value
         )
 
-    def test_phase_restoration_on_transfer_failure(self, mock_ray):
-        """The engine session and both sides' phases are restored on failure."""
+    def test_transfer_failure_closes_the_session_and_does_not_commit(self, mock_ray):
+        """The session closes and the trainer gets its memory back; engines stay paused."""
         mock_ray.get.side_effect = RuntimeError("IPC transfer exploded")
         policy = _mock_policy()
         gen = _mock_sglang_generation()
@@ -623,9 +703,10 @@ class TestSGLangColocatedWeightSynchronizer:
             sync.sync_weights()
 
         gen.end_weight_update.assert_called_once()
-        gen.continue_generation.assert_called_once()
         policy.offload_after_refit.assert_called_once()
-        gen.prepare_for_generation.assert_any_call(tags=["kv_cache"])
+        gen.restore_kv_cache.assert_not_called()
+        gen.commit_refit.assert_not_called()
+        gen.continue_generation.assert_not_called()
         assert sync.is_stale
 
     def test_negative_buffer_size_raises(self, mock_ray):
@@ -681,8 +762,9 @@ class TestSGLangDisaggregatedWeightSynchronizer:
 
         # Generation phases still run; SGLangGeneration no-ops them internally
         # when the engines own their GPUs.
-        gen.prepare_for_generation.assert_any_call(tags=["weights"])
-        gen.prepare_for_generation.assert_any_call(tags=["kv_cache"])
+        gen.prepare_for_generation.assert_called_once_with(tags=["weights"])
+        gen.restore_kv_cache.assert_called_once_with()
+        gen.commit_refit.assert_called_once_with()
 
         call_kwargs = policy.update_weights_to_sglang_distributed.call_args.kwargs
         assert call_kwargs["buffer_size_bytes"] == int((1024**3) * 0.3)
@@ -699,7 +781,7 @@ class TestSGLangDisaggregatedWeightSynchronizer:
         assert connect_kwargs["engine_gpu_counts"] == [2, 2]
         gen.clear_updatable_num_new_engines.assert_called_once()
 
-    def test_phase_restoration_on_transfer_failure(self, mock_ray):
+    def test_transfer_failure_closes_the_session_and_does_not_commit(self, mock_ray):
         mock_ray.get.side_effect = RuntimeError("broadcast exploded")
         policy = _megatron_policy()
         gen = _mock_sglang_generation()
@@ -709,7 +791,8 @@ class TestSGLangDisaggregatedWeightSynchronizer:
             sync.sync_weights()
 
         gen.end_weight_update.assert_called_once()
-        gen.prepare_for_generation.assert_any_call(tags=["kv_cache"])
+        gen.restore_kv_cache.assert_not_called()
+        gen.commit_refit.assert_not_called()
         policy.offload_after_refit.assert_not_called()
         assert sync.is_stale
 

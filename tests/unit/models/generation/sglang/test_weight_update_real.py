@@ -138,7 +138,8 @@ def sglang_gen(request, ray_cluster):
     )
     sglang_cfg = _make_sglang_cfg(tp_size)
 
-    gen = SGLangGeneration(cluster, sglang_cfg)
+    # The tests drive the refit steps by hand and generate before the first.
+    gen = SGLangGeneration(cluster, sglang_cfg, admission="on_boot")
     yield gen
 
     try:

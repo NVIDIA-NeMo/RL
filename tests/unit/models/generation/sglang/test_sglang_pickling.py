@@ -47,6 +47,7 @@ def _make_driver_generation() -> SGLangGeneration:
     gen._health_monitor = None
     gen.weight_synchronizer = None
     gen._router_actor = None
+    gen._membership = None
     gen.rollout_engine_lock = None
     gen.all_engines = [_PicklableEngine(), _PicklableEngine()]
     gen.sglang_cfg = {"sglang_cfg": {"model_path": "Qwen/Qwen3-0.6B"}}

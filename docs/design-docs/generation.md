@@ -68,6 +68,13 @@ NeMo RL supports multiple generation backends that implement the {py:class}`Gene
 
 SGLang fault tolerance is opt-in. Its serving-health monitor checks engines during generation; a separate bounded actor/process liveness probe covers the training and offloaded windows. The latter does not detect a live-but-wedged server, so both detectors are necessary. Replacements wait until the next refit to receive current policy weights before rollout resumes. Failure after a weight transfer starts is outside this recovery boundary.
 
+The router routes only to engines that hold the current policy weights. Engines never add or remove themselves; the driver's `RouterMembership` actor is the only writer to the router.
+
+- **When engines join.** With `admission="after_refit"` (GRPO, PPO, SingleController), every engine, startup ones included, joins only when the refit that gives it the current weights commits. Without a trainer, `admission="on_boot"` admits engines as they boot.
+- **Failed refits.** A failure before the commit resumes and admits nothing and leaves the synchronizer stale. After it, a failure to resume or admit an engine raises `RefitCommitError`; the transfer is not replayed.
+- **URLs.** Serving ports only move up within a run, so a replacement never reuses an earlier engine's URL. Each URL is posted at most once; an add whose reply was lost is recorded as unknown, not retried.
+- **External routers.** An external router outlives runs, so engines skip URLs it already lists and leave those entries alone; a listed host name or loopback address blocks its port on every node. It does not list an add that a dead run left queued, so a new engine can take that add's URL and be registered by it before its first refit; admission then finds the URL listed, fails, and leaves the entry in the router. A router that NeMo-RL launches starts empty with each run.
+
 The SGLang exemplar documents the defaults below. Fault-tolerance and client defaults are centralized in `SGLangFaultToleranceConfig` and `SGLangHttpClientConfig`, respectively:
 
 ```yaml

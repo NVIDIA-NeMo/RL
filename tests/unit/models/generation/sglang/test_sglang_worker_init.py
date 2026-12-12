@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for SGLangGenerationWorker.init — server launch and router registration.
+"""Tests for SGLangGenerationWorker.init — server launch, and no router writes.
 
 Uses a real Ray cluster, a real sglang router, and a real SGLang server
 (Qwen3-0.6B, TP=1).  A module-scoped worker is shared across all tests
@@ -77,13 +77,13 @@ def test_init_sets_base_url(worker):
     assert url.startswith("http://")
 
 
-def test_init_registers_with_router(worker, router):
-    """The worker registers itself with the session router on init."""
+def test_init_does_not_register_with_router(worker, router):
+    """Only RouterMembership adds servers to the router; init never does."""
     worker_url = ray.get(worker.get_base_url.remote())
     resp = requests.get(f"http://{router['ip']}:{router['port']}/workers", timeout=10)
     assert resp.status_code == 200
     workers_list = resp.json().get("workers", [])
-    assert any(w["url"] == worker_url for w in workers_list)
+    assert all(w["url"] != worker_url for w in workers_list)
 
 
 def test_health_generate_returns_true(worker):
