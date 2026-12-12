@@ -170,6 +170,24 @@ The masked-sequence count includes every row excluded by the configured filterin
 
 Optional `token_capture.min_valid_fraction_per_group` compares the fraction of verified logical rollouts with the configured minimum. Each rollout counts once, regardless of segment count, and execution padding is excluded. A group below the minimum is discarded and the controller seeks a replacement within its existing replacement budget. The default, `None`, disables this group-level filter.
 
+To use Forest with Reinforce++, apply these overrides to a Forest GRPO configuration. Set `async_rl.min_groups_for_streaming_train` to `grpo.num_prompts_per_step` so whitening sees the full step.
+
+```yaml
+grpo:
+  adv_estimator:
+    name: reinforce_plus_plus
+    minus_baseline: true
+  masked_reward_policy: include
+loss_fn:
+  use_importance_sampling_correction: true
+  truncated_importance_sampling_type: seq-mask-tis
+  truncated_importance_sampling_ratio_min: 0.999  # Example lower bound.
+  truncated_importance_sampling_ratio: 1.002   # Example upper bound.
+  force_on_policy_ratio: true
+```
+
+Each usable logical rollout casts one baseline vote, even if all its rows are masked. Only response tokens in rows that survive advantage-stage masking count toward batch whitening. The `seq-mask-tis` gate runs later in the loss and does not change the computed whitening statistics.
+
 With PPO, the critic scores every physical row and GAE runs per row with that row's own values; every row of a logical rollout carries the rollout's reward. The logical rollout still decides validity as above. By default (`ppo.masked_reward_policy: exclude`), GAE and advantage whitening exclude loss-masked rows. SingleController PPO's `include` policy retains verified real response tokens for GAE and whitening without changing policy or critic loss masks; execution padding remains excluded. The critic trains on all of a step's rows as one optimizer step, and execution padding is sized for both the policy's and the critic's data-parallel and microbatch shapes. Forest PPO requires `ppo.value_training_mode: whole_batch`. Each physical row is its own GAE episode: the reward sits on the row's last response token and values do not bootstrap across rows, which matters when `gae_lambda < 1`.
 
 Batch cardinality counts logical rollouts; GRPO advantages are per logical rollout, PPO advantages are per physical row. The environment-filtered metric also counts each flagged rollout once, excluding padding. By default, any selected generation stopping for a length limit marks the entire rollout truncated; `grpo.overlong_filtering` or `ppo.overlong_filtering` then excludes all its rows. With `owner_failure_scope: row`, only paths containing a length stop are filtered; termination metrics still count each logical rollout once. This differs from checking only whether the final physical row reaches the sequence limit. Reward shaping and message-level advantage overrides remain unsupported for forest training. Reward penalties apply once per logical rollout: text checks read the scored response, token checks the scored segment up to the scored call, and `token_capture.forest.penalty_scope: all_segments` also checks every other segment in full, including rows dropped by `max_rows_per_rollout`. Future length penalties must use the rollout's total generated tokens across all rows, preserving one reward per logical rollout.
@@ -186,7 +204,7 @@ Two `token_capture.forest` options change which rows train when part of a rollou
 
 Captured-rollout length metrics are emitted after tensor verification, with one observation per logical rollout. `gen_tokens_per_sample` sums uniquely owned generated tokens across its rows; `max_gen_tokens_per_turn` is the largest actual model generation, and `total_tokens_per_sample` is its longest verified context chain. Rewritten input, shared-prefix copies, and execution padding do not count as generated output. Environment masking does not erase verified generations; unverifiable owners contribute zero. These are generation statistics before learner-side filtering, not counts of tokens ultimately used in the loss.
 
-The implementation supports concurrent capture through Responses and Chat, bounded resampling of definite responses, ordinary text/images supported by the foundation processor path, token-level GRPO, PPO with GAE, and direct route assembly. It retains existing forest-training guards on deferred route assembly, incompatible objectives, message-level advantage overrides and non-unit dataset loss multipliers. Buffered Responses SSE is supported through a non-streaming upstream call. Incremental engine streaming, provider-managed conversation state, assistant prefill, and engine prompt truncation are rejected. Ordinary capture keeps its existing path with the option disabled.
+The implementation supports concurrent capture through Responses and Chat, bounded resampling of definite responses, ordinary text/images supported by the foundation processor path, token-level GRPO and Reinforce++, PPO with GAE, and direct route assembly. It retains existing forest-training guards on deferred route assembly, incompatible objectives, message-level advantage overrides and non-unit dataset loss multipliers. Buffered Responses SSE is supported through a non-streaming upstream call. Incremental engine streaming, provider-managed conversation state, assistant prefill, and engine prompt truncation are rejected. Ordinary capture keeps its existing path with the option disabled.
 
 Both repositories must use the paired capture schema v3 revision, including the `ReplaySummary` representation on this route. Earlier experimental v3 ledgers that persisted `ReplayContext.items` are rejected, as are prior v2 staged checkpoints; there is no automatic migration of those older capture formats. Source normalization and token/media digest versions are unchanged by the summary representation.
 
