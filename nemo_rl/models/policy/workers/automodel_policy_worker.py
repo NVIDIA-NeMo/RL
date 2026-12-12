@@ -1541,8 +1541,9 @@ class AutomodelPolicyWorkerImpl(
 
                 all_rm_scores.append(rm_scores)
 
-        all_rm_scores = torch.cat(all_rm_scores, dim=0)
-        all_rm_scores = all_rm_scores.squeeze(-1).cpu()
+        # ScorePostProcessor already dropped the head's size-1 dim, so this is
+        # [batch]; squeezing again would make a one-row batch 0-d.
+        all_rm_scores = torch.cat(all_rm_scores, dim=0).cpu()
         return_data = BatchedDataDict[ScoreOutputSpec](
             {
                 "scores": all_rm_scores,

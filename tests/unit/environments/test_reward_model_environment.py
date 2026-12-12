@@ -219,3 +219,24 @@ class TestRewardModelEnvironment:
         assert torch.allclose(output.rewards, expected_rewards, atol=1e-1)
         # Version-robust invariant: correct answer must out-score the incorrect one.
         assert output.rewards[1] > output.rewards[0]
+
+    def test_reward_model_environment_scores_a_single_conversation(
+        self, reward_model_env
+    ):
+        """A one-row step keeps its batch dim.
+
+        The SingleController native rollout path steps the environment with one
+        sample at a time, so a 0-d score would break batching downstream.
+        """
+        message_log_batch = [
+            [
+                {"role": "user", "content": "What is the capital of France?"},
+                {"role": "assistant", "content": "The capital of France is Paris."},
+            ]
+        ]
+
+        output = ray.get(reward_model_env.step.remote(message_log_batch, []))
+
+        assert output.rewards.shape == (1,)
+        assert output.rewards.dtype == torch.float32
+        assert torch.allclose(output.rewards, torch.tensor([2.6719]), atol=1e-1)
