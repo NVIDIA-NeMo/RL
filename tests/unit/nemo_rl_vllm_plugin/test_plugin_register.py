@@ -21,7 +21,7 @@ from importlib.metadata import entry_points
 
 import nemo_rl_vllm_plugin
 import pytest
-from nemo_rl_vllm_plugin import versions
+from nemo_rl_vllm_plugin import fp8, versions
 
 
 def _run(code: str, **env: str) -> subprocess.CompletedProcess:
@@ -60,6 +60,7 @@ def test_package_imports_nothing_from_nemo_rl_or_heavy_deps():
         import nemo_rl_vllm_plugin.distributed, nemo_rl_vllm_plugin.models
         import nemo_rl_vllm_plugin.speculative
         import nemo_rl_vllm_plugin.actor, nemo_rl_vllm_plugin.refit
+        import nemo_rl_vllm_plugin.fp8
         import nemo_rl_vllm_plugin.versions, nemo_rl_vllm_plugin.check
         bad = sorted(
             m for m in sys.modules
@@ -129,6 +130,14 @@ def test_vllm_loader_applies_every_change():
             ("vllm.v1.worker.gpu.spec_decode.eagle.utils", "", "_should_share"),
             ("vllm.v1.worker.gpu.spec_decode.dflash.utils", "", "_should_share"),
             ("vllm.v1.spec_decode.llm_base_proposer", "SpecDecodeBaseProposer", "_maybe_share_embeddings"),
+            ("vllm.model_executor.layers.quantization.fp8", "Fp8LinearMethod", "process_weights_after_loading"),
+            ("vllm.model_executor.layers.quantization.fp8", "Fp8MoEMethod", "process_weights_after_loading"),
+            ("vllm.model_executor.layers.quantization.modelopt", "ModelOptLinearMethod", "process_weights_after_loading"),
+            ("vllm.model_executor.layers.quantization.modelopt", "ModelOptMxFp8FusedMoE", "create_weights"),
+            ("vllm.model_executor.layers.quantization.modelopt", "ModelOptMxFp8FusedMoE", "process_weights_after_loading"),
+            ("vllm.model_executor.layers.quantization.modelopt", "ModelOptMxFp8FusedMoE", "apply_monolithic"),
+            ("vllm.model_executor.layers.quantization.kv_cache", "BaseKVCacheMethod", "process_weights_after_loading"),
+            ("vllm.model_executor.layers.quantization.utils.fp8_utils", "", "per_token_group_quant_fp8"),
         ]
         missing = []
         for module_name, owner, name in targets:
@@ -145,6 +154,10 @@ def test_vllm_loader_applies_every_change():
         NRL_NSYS_PROFILE_STEP_RANGE="1:2",
         NRL_VLLM_COMPILE_CACHE_PER_DEVICE="1",
         NRL_DRAFT_DISABLE_MODULE_SHARING="1",
+        # Every fp8 refit change applies to this config.
+        NRL_VLLM_FP8_CONFIG=fp8.FP8Config(
+            is_mx=True, kv_cache_dtype="fp8", use_activation_pow2_scale=True
+        ).to_env(),
     )
     assert result.returncode == 0 and "ok" in result.stdout, result.stderr
 

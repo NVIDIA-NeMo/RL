@@ -17,6 +17,7 @@ import warnings
 from collections.abc import Mapping
 from typing import Annotated, Any, Literal, NotRequired, TypedDict, cast, get_args
 
+from nemo_rl_vllm_plugin.fp8 import NATIVE_MXFP8_LINEAR_KERNELS
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -43,7 +44,6 @@ from nemo_rl.models.generation.vllm.worker_utils import resolve_vllm_dp_size
 VllmRefitTransportName = Literal["s3", "zmq"]
 VllmRefitSelector = Literal["vllm_s3_sparse", "vllm_zmq_sparse", "nixl", "nccl_reshard"]
 VLLM_SPARSE_REFIT_TRANSPORTS = frozenset({"vllm_s3_sparse", "vllm_zmq_sparse"})
-REFITTABLE_FP8_KV_CACHE_DTYPES = frozenset({"fp8", "fp8_e4m3"})
 
 
 # TODO(rohitrango): Move model-specific video fields behind ProcessorInterface.
@@ -717,12 +717,6 @@ def validate_nvfp4_pertoken_model(hf_config: Any) -> None:
             "generation.nvfp4_pertoken_rollout requires a model with routed "
             f"experts; no routed-expert count was found for {architectures or 'the HF config'}."
         )
-
-
-NATIVE_MXFP8_LINEAR_KERNELS = {
-    "flashinfer_cutedsl": "FlashInferCutedslMxfp8LinearKernel",
-    "flashinfer_trtllm": "FlashInferTrtllmMxfp8LinearKernel",
-}
 
 
 def _requested_linear_backend(config: VllmConfig) -> str | None:

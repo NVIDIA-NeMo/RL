@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 import torch
+from nemo_rl_vllm_plugin import fp8 as fp8_plugin
 from safetensors.torch import save_file
 
 
@@ -2194,9 +2195,9 @@ def test_prepare_refit_info_reports_only_fp8_weights(monkeypatch, enabled):
         refit_prequantize=enabled,
         use_fp8_weights=True,
     )
-    monkeypatch.setattr(fp8, "global_fp8_config", source_config)
+    monkeypatch.setattr(fp8_plugin, "current", source_config)
     serialized_config = fp8.serialize_fp8_config()
-    monkeypatch.setattr(fp8, "global_fp8_config", None)
+    monkeypatch.setattr(fp8_plugin, "current", None)
     monkeypatch.setattr(fp8, "is_fp8_model", is_fp8_model)
     monkeypatch.setattr(fp8, "_is_fp8_weight", is_fp8_weight)
     _patch_pp_group(monkeypatch, vllm_backend)
@@ -2204,7 +2205,7 @@ def test_prepare_refit_info_reports_only_fp8_weights(monkeypatch, enabled):
     result = ext.prepare_refit_info(state_dict_info, serialized_config)
 
     assert ext.state_dict_info is state_dict_info
-    assert fp8.global_fp8_config == source_config
+    assert fp8_plugin.config() == source_config
     if enabled:
         assert result == ["model.linear.weight"]
         is_fp8_model.assert_called_once_with(config)
@@ -2552,7 +2553,7 @@ def test_real_quant_mxfp8_collective_reload_preserves_canonical_tensors(
         {"quant_method": "modelopt", "quant_algo": "MXFP8", "ignore": []}
     )
     assert fp8.is_fp8_model(ext.model_runner.vllm_config)
-    monkeypatch.setattr(fp8, "global_fp8_config", None)
+    monkeypatch.setattr(fp8_plugin, "current", None)
     legacy_converter = MagicMock(side_effect=AssertionError("legacy FP8 conversion"))
     monkeypatch.setattr(fp8, "get_quantized_weight_iterator", legacy_converter)
     monkeypatch.setattr(vllm_backend.gc, "collect", lambda: None)
@@ -2604,7 +2605,7 @@ def test_real_quant_mxfp8_collective_reload_preserves_canonical_tensors(
 
     assert receiver_buffer_counts == [1, 1]
     legacy_converter.assert_not_called()
-    assert fp8.global_fp8_config is None
+    assert fp8_plugin.config() is None
 
 
 @pytest.mark.vllm
