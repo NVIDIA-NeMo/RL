@@ -13,6 +13,7 @@
 # limitations under the License.
 """Worker-owned image capture through the real sink and ordinary finalizer."""
 
+import asyncio
 import inspect
 import json
 from dataclasses import dataclass, replace
@@ -35,6 +36,8 @@ from nemo_gym.token_id_capture.staging.records import (
     RolloutReceipt,
 )
 
+from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier
+from nemo_rl.algorithms.forest_utils.utils import pad_forest_step_rows
 from nemo_rl.data.captured_media import (
     MEDIA_TENSOR_DIGESTS_FIELD,
     CapturedMedia,
@@ -126,7 +129,13 @@ def dp():
     )
     client.register_partition(
         partition_id="train",
-        fields=list(DP_TRAIN_FIELDS) + ["pixel_values", "imgs_sizes", "num_frames"],
+        fields=list(DP_TRAIN_FIELDS)
+        + [
+            "pixel_values",
+            "imgs_sizes",
+            "num_frames",
+            "media_token_validity_mask",
+        ],
         num_samples=64,
         consumer_tasks=["train"],
     )
@@ -145,6 +154,7 @@ def stage(
     partition="staging",
     sink=None,
     expect="staged",
+    generation_token_ids=(31, 2),
 ):
     sink = sink or TQTokenSink(
         dp,
@@ -166,7 +176,11 @@ def stage(
         required_prefix_token_ids=prompt["prompt_token_ids"][:prev_len],
         parent_chain_hash=parent.chain_hash if parent else None,
     )
-    message = {"generation_token_ids": [31, 2], "generation_log_probs": [-0.25, -0.5]}
+    assert len(generation_token_ids) == 2
+    message = {
+        "generation_token_ids": list(generation_token_ids),
+        "generation_log_probs": [-0.25, -0.5],
+    }
     if routes:
         message["routed_experts"] = torch.zeros(
             len(prompt["prompt_token_ids"]) + 2, 1, 1, dtype=torch.int16
@@ -182,7 +196,7 @@ def stage(
             payload,
             prev_len=prev_len,
             prompt_len=len(prompt["prompt_token_ids"]),
-            generated_len=2,
+            generated_len=len(generation_token_ids),
         )
         attachments = {**(attachments or {}), "routed_experts": routed}
     # Pixels and routes ride beside the record as attachments: one sink write.
@@ -1872,6 +1886,8 @@ def test_rl_owned_multimodal_rows_reuse_foundation_media_and_cleanup(dp, routes)
         engine_prompt([10, 18, 18, 18], [(Span(1, 3), torch.ones(3, 4, 2))]),
         call_id="c3",
         routes=routes,
+        # A generated image-token vocabulary id is prose, not another anchor.
+        generation_token_ids=(18, 2),
     )
     selection = RolloutSelection(
         tuple(record.response_id for record in (first, second, rewritten)),
@@ -1896,6 +1912,23 @@ def test_rl_owned_multimodal_rows_reuse_foundation_media_and_cleanup(dp, routes)
     reassemble_packed_multimodal(fields, result.meta.tags)
     assert fields["pixel_values"].logical_segment_counts_by_row() == [1, 1]
     assert fields["sample_mask"].tolist() == [1.0, 1.0]
+    media_mask = fields["media_token_validity_mask"]
+    assert media_mask[0].nonzero().flatten().tolist() == [1, 2, 7, 8]
+    assert media_mask[1].nonzero().flatten().tolist() == [1, 2, 3]
+    assert not media_mask[1, 4]  # generated token id 18 stays ordinary text
+    # The train pump now pads the assembled step, borrowing its last real row.
+    padded, pads = asyncio.run(
+        pad_forest_step_rows(dp, DataPlaneCheckpointBarrier(), result.meta, 4)
+    )
+    assert padded.size == 4 and pads is not None
+    for pad_id in pads.sample_ids:
+        copied = dp.get_samples(
+            [pad_id], "train", ["sample_mask", "media_token_validity_mask"]
+        )
+        assert copied["sample_mask"].item() == 0
+        torch.testing.assert_close(
+            copied["media_token_validity_mask"][0], media_mask[1]
+        )
     assert (
         fields["token_mask"][0].tolist()
         == [0.0] * 4 + [1.0] * 2 + [0.0] * 3 + [1.0] * 2

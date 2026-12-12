@@ -1124,17 +1124,20 @@ def validate_forest_objective(
 ) -> None:
     """Keep the initial Forest objective identical at startup and before fanout.
 
-    GRPO uses one advantage per logical rollout; PPO runs GAE per physical row.
+    GRPO and Reinforce++ (``minus_baseline=True`` with token-level IS correction
+    and ``seq-mask-tis``) compute one advantage per logical rollout; PPO runs
+    GAE per physical row.
     """
     is_ppo = isinstance(algo_cfg, PPOConfig)
     section = "ppo" if is_ppo else "grpo"
+    reinforce_pp = not is_ppo and algo_cfg.adv_estimator.name == "reinforce_plus_plus"
+    seq_mask_tis = loss.truncated_importance_sampling_type == "seq-mask-tis"
     unsupported = {
         f"{section}.adv_estimator.name": algo_cfg.adv_estimator.name
-        != ("gae" if is_ppo else "grpo"),
+        not in (("gae",) if is_ppo else ("grpo", "reinforce_plus_plus")),
         "loss_fn.normalization": loss.resolved_normalization != "global_token_mean",
         "loss_fn.sequence_level_importance_ratios": loss.sequence_level_importance_ratios,
-        "loss_fn.truncated_importance_sampling_type": loss.truncated_importance_sampling_type
-        == "seq-mask-tis",
+        "loss_fn.truncated_importance_sampling_type": seq_mask_tis != reinforce_pp,
         "loss_fn.use_kl_in_reward": loss.use_kl_in_reward,
         "loss_fn.positive_example_nll_weight": loss.positive_example_nll_weight != 0,
         # The loss filters physical rows; forest training masks whole owners.
@@ -1151,11 +1154,28 @@ def validate_forest_objective(
         unsupported["grpo.calculate_advantages_on_gpu"] = bool(
             algo_cfg.calculate_advantages_on_gpu
         )
+    if reinforce_pp:
+        ratio_min = loss.truncated_importance_sampling_ratio_min
+        ratio_max = loss.truncated_importance_sampling_ratio
+        unsupported |= {
+            "grpo.adv_estimator.minus_baseline": not algo_cfg.adv_estimator.minus_baseline,
+            "grpo.masked_reward_policy": algo_cfg.masked_reward_policy != "include",
+            "loss_fn.use_importance_sampling_correction": not loss.use_importance_sampling_correction,
+            "loss_fn.truncated_importance_sampling_ratio_min/ratio": ratio_min is None
+            or ratio_max is None
+            or not 0 < ratio_min <= ratio_max,
+            "loss_fn.force_on_policy_ratio": not loss.force_on_policy_ratio,
+            "loss_fn.disable_ppo_ratio": loss.disable_ppo_ratio,
+            "loss_fn.use_cispo": loss.use_cispo,
+            "loss_fn.use_on_policy_kl_approximation": loss.use_on_policy_kl_approximation,
+        }
     bad = [name for name, enabled in unsupported.items() if enabled]
     if bad:
         raise ValueError(
             "Forest training (token_capture.forest.enabled) requires token-level "
-            f"GRPO or PPO with GAE; unsupported settings: {', '.join(bad)}"
+            "GRPO, reinforce_plus_plus (minus_baseline=True) with token-level IS "
+            "correction and seq-mask-tis, or PPO with GAE; "
+            f"unsupported settings: {', '.join(bad)}"
         )
 
 
@@ -2218,6 +2238,18 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
     generation = policy["generation"]
     lora = automodel.get("lora_cfg")
     draft = policy.get("draft")
+    train_dispatch_limit = policy.get("train_max_physical_rows_per_dispatch")
+    train_batch_size = policy["train_global_batch_size"]
+    if (
+        not streaming
+        and train_dispatch_limit is not None
+        and train_dispatch_limit < train_batch_size
+    ):
+        raise ValueError(
+            "Non-streaming AutoModel SC requires one full training batch per dispatch: "
+            f"policy.train_max_physical_rows_per_dispatch ({train_dispatch_limit}) "
+            f"must be at least policy.train_global_batch_size ({train_batch_size})"
+        )
     # The optimizer needs a complete batch across the step.
     unsupported = {
         "ppo": is_ppo_run(master_config),
@@ -2291,6 +2323,14 @@ def _validate_rewritten_history_compaction(master_config: MasterConfig) -> None:
 
 def validate_single_controller_config(master_config: MasterConfig) -> None:
     """Validate cross-section SingleController constraints before setup."""
+    if (
+        master_config.grpo is not None
+        and not master_config.checkpointing.load_optimizer
+    ):
+        raise ValueError(
+            "SingleController GRPO does not support checkpointing.load_optimizer=false. "
+            "Use the legacy GRPO runner for weights-only evaluation."
+        )
     generation_config = master_config.policy.get("generation")
     if (
         generation_config is not None

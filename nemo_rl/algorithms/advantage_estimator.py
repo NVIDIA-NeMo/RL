@@ -32,8 +32,10 @@ of 0; ``exclude`` lets only rows with a nonzero loss weight vote. Token-capture 
 over-length prompts (dataset weight 0) never vote. Reinforce++ also
 receives a ``normalization_mask`` for its token-level statistics; the loss mask
 is unchanged.
-Forest deduplicates segments before estimation so each logical rollout contributes
-at most one reward, using the same participation rule as ordinary rollouts.
+Forest deduplicates segments before estimation so each usable logical rollout
+contributes one baseline vote with ``include``. For Forest Reinforce++, the
+whitening weights count only response tokens in rows that survive advantage-stage
+masking, independently of those votes.
 
 Reference papers:
 - ProRLv2: https://developer.nvidia.com/blog/scaling-llm-reinforcement-learning-with-prolonged-training-using-prorl-v2/

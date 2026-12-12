@@ -32,6 +32,7 @@ import torch.multiprocessing as mp
 from nemo_rl.data.multimodal_utils import PackedTensor
 from nemo_rl.data_plane.worker_mixin import (
     _broadcast_batched_data_dict,
+    _broadcast_packed_wire,
     _pack_route_fragments,
     _unpack_route_fragments,
 )
@@ -352,12 +353,16 @@ def _int16_byte_wire_round_trip_body(rank: int, *, source_device: str) -> None:
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(dist, "broadcast", record_broadcast)
+        patch.setattr(
+            "nemo_rl.data_plane.worker_mixin._broadcast_packed_wire",
+            partial(_broadcast_packed_wire, chunk_bytes=50000),
+        )
         result = _broadcast_batched_data_dict(
             data, is_leader=rank == 0, src=0, group=dist.group.WORLD
         )
 
-    # Each payload covers the complete int16 domain without int32 expansion.
-    assert observed == [(torch.uint8, 131072), (torch.uint8, 131072)], observed
+    # The packed byte wire crosses chunk boundaries without widening int16.
+    assert observed == [(torch.uint8, n) for n in (131072, 50000, 50000, 31072)]
     assert result["routed_experts"].dtype == torch.int16
     assert result["routed_experts"].device == values.device
     assert torch.equal(result["routed_experts"], values)
@@ -446,6 +451,55 @@ def test_leader_broadcast_reports_descriptor_error_to_all_ranks(tmp_path):
     assert results[1][0] == 1
     assert results[1][1].startswith("err: RuntimeError:")
     assert all("source_ids" in outcome for _, outcome in results)
+
+
+def test_packed_wire_broadcast_uses_bounded_chunks(monkeypatch):
+    source = torch.arange(10, dtype=torch.float32)
+    broadcast_sizes = []
+
+    def leader_broadcast(wire, *, src, group):
+        del src, group
+        broadcast_sizes.append(wire.numel())
+
+    monkeypatch.setattr(torch.distributed, "broadcast", leader_broadcast)
+    result = _broadcast_packed_wire(
+        source,
+        total_elements=source.numel(),
+        dtype=source.dtype,
+        src_device="cpu",
+        bcast_device="cpu",
+        is_leader=True,
+        src=0,
+        group=object(),
+        chunk_bytes=12,
+    )
+
+    assert result is None
+    assert broadcast_sizes == [3, 3, 3, 1]
+
+    cursor = 0
+
+    def follower_broadcast(wire, *, src, group):
+        nonlocal cursor
+        del src, group
+        wire.copy_(source[cursor : cursor + wire.numel()])
+        cursor += wire.numel()
+
+    monkeypatch.setattr(torch.distributed, "broadcast", follower_broadcast)
+    received = _broadcast_packed_wire(
+        None,
+        total_elements=source.numel(),
+        dtype=source.dtype,
+        src_device="cpu",
+        bcast_device="cpu",
+        is_leader=False,
+        src=0,
+        group=object(),
+        chunk_bytes=12,
+    )
+
+    assert received is not None
+    assert torch.equal(received, source)
 
 
 def test_get_replica_group_default_is_none():

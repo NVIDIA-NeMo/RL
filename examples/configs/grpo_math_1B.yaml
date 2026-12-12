@@ -21,6 +21,7 @@ grpo:
   val_period: 10
   val_start_at: -1  # First step eligible for periodic validation; -1 disables the delay
   val_at_start: false
+  val_at_resume: false  # Legacy GRPO only: also run val_at_start after restoring a nonzero step
   val_at_end: false
   overlong_filtering: false
   agent_overrides: null  # per-environment overlong_filtering / normalize_rewards; see GRPOConfig
@@ -158,6 +159,7 @@ checkpointing:
   # toward short rollouts at a save boundary).
   load_replay_buffer: true
   save_optimizer: true
+  load_optimizer: true  # Legacy GRPO only: set false to restore policy weights without optimizer state
   # SingleController only: include native TQ state and the metadata-only replay
   # index. Required for recovery-capable samplers to preserve completed,
   # unconsumed rollouts.
@@ -175,6 +177,9 @@ policy:
   train_micro_batch_size: 4
   generation_batch_size: 32 # Only used when generating using HF backend
   logprob_batch_size: ${policy.train_micro_batch_size}
+  # Optional TransferQueue caps; leave the logprob key absent to inherit the training cap.
+  # train_max_physical_rows_per_dispatch: null  # Uncapped; set an aligned positive row count to cap.
+  # logprob_max_physical_rows_per_dispatch: null  # Uncomment to disable the logprob cap independently.
   max_total_sequence_length: 512
   precision: "bfloat16"
   logprob_chunk_size: null

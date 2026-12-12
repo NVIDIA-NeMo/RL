@@ -30,6 +30,7 @@ import json
 import tempfile
 import uuid
 import weakref
+from collections.abc import AsyncIterator
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -68,8 +69,13 @@ from nemo_rl.experience.interfaces import (
     PromptGroupRecord,
 )
 from nemo_rl.experience.mask_sample_rules import parse_mask_sample_rules
-from nemo_rl.experience.reward_penalties import RewardLogContext
+from nemo_rl.experience.reward_penalties import (
+    FinalizedReward,
+    RewardLogContext,
+    aggregate_capture_reward_metrics,
+)
 from nemo_rl.experience.rollout_manager import (
+    _OSWORLD_LEGACY_IDENTITY_FIELDS,
     AsyncNemoGymRolloutImpl,
     AsyncRolloutImpl,
     RolloutManager,
@@ -78,6 +84,7 @@ from nemo_rl.experience.rollout_manager import (
     RolloutStats,
     _nemo_gym_metric_namespace,
     _nemo_gym_task_indices,
+    _refresh_osworld_trajectory_identity,
 )
 from nemo_rl.experience.rollout_recovery import (
     PromptGroupPhase,
@@ -110,6 +117,7 @@ from tests.unit.experience.test_rollouts import (
     rollout_cluster,  # noqa: F401
     rollout_tokenizer,  # noqa: F401
 )
+from tests.unit.osworld_gym_contract import GYM_ROOT, load_legacy_identity_contract
 from tests.unit.test_envs import MultiStepCalcMetadata
 
 
@@ -1472,14 +1480,19 @@ def test_result_to_completion_truncated_on_length_incomplete_response(
     assert completion.truncated is expected_truncated
 
 
+@pytest.mark.parametrize("with_episode_end", [False, True])
 @pytest.mark.parametrize("log_full_result_tables", [False, True])
 @pytest.mark.parametrize("materialized", [False, True])
 def test_streamed_receipt_callback_uses_current_completion_conversion(
     log_full_result_tables,
     materialized,
+    with_episode_end,
 ):
     attribution_key = "usersim:train" if materialized else "resolved-agent"
     agent_ref = None if materialized else {"name": "resolved-agent"}
+    gym_result = {**_mask_gate_receipt_result(), "attribution_key": attribution_key}
+    if with_episode_end:
+        gym_result["full_result"]["episode_end_forced_fail"] = 1.0
 
     class _RunRolloutsRemote:
         def options(self, *, num_returns):
@@ -1493,7 +1506,7 @@ def test_streamed_receipt_callback_uses_current_completion_conversion(
                 return (
                     0,
                     agent_ref,
-                    {**_mask_gate_receipt_result(), "attribution_key": attribution_key},
+                    gym_result,
                     None,
                 )
 
@@ -1540,9 +1553,102 @@ def test_streamed_receipt_callback_uses_current_completion_conversion(
     assert "mask_sample" not in completion.env_extras["instance_config"]
     context = completion.env_extras["ng_reward_log_context"]
     assert context.agent_name == attribution_key
-    assert (context.full_result_json is not None) is log_full_result_tables
     if log_full_result_tables:
-        assert "reward" not in json.loads(context.full_result_json)
+        logged = json.loads(context.full_result_json)
+        assert "reward" not in logged
+        assert ("episode_end_forced_fail" in logged) is with_episode_end
+    elif with_episode_end:
+        assert json.loads(context.full_result_json) == {"episode_end_forced_fail": 1.0}
+    else:
+        assert context.full_result_json is None
+
+
+@pytest.mark.nemo_gym
+def test_osworld_episode_end_metrics_survive_without_full_result_tables(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Import the pinned component only in the Gym lane; no desktop is started.
+    monkeypatch.syspath_prepend(str(GYM_ROOT))
+    from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
+    from responses_api_agents.osworld_agent.app import (
+        OSWorldRunRequest,
+        _build_response,
+    )
+    from responses_api_agents.osworld_agent.client import EPISODE_END_KINDS
+
+    agent_ref = {"name": "osworld_nano_omni_agent"}
+    request = OSWorldRunRequest(
+        responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+        verifier_metadata={"task_id": "task-1"},
+    )
+    episode_ends = (*EPISODE_END_KINDS, None)
+    full_results = [
+        _build_response(
+            request,
+            {"reward": 0.0, "mask_sample": False, "episode_end": episode_end},
+            "test-policy",
+            1.0,
+            0.9,
+        ).model_dump(mode="json")
+        for episode_end in episode_ends
+    ]
+
+    async def stream() -> AsyncIterator[asyncio.Future]:
+        for index, full_result in enumerate(full_results):
+            rollout_id = f"rollout-{index}"
+            result = {
+                **_mask_gate_receipt_result(),
+                "rollout_id": rollout_id,
+                "receipt": {"capture_key": rollout_id, "manifest": []},
+                "full_result": full_result,
+            }
+            ref = asyncio.get_running_loop().create_future()
+            ref.set_result((index, agent_ref, result, None))
+            yield ref
+
+    run_rollouts = Mock()
+    run_rollouts.options.return_value.remote.return_value = stream()
+    env = SimpleNamespace(run_rollouts=run_rollouts)
+    count = len(full_results)
+    results = [None] * count
+    impl = _nemo_gym_impl(False, log_full_result_tables=False)
+    _run(
+        impl._stream_rows(
+            env,
+            [{"_rowidx": index} for index in range(count)],
+            results,
+            [None] * count,
+            count,
+            "timing/test",
+        )
+    )
+
+    observations = []
+    for index, (result, episode_end) in enumerate(
+        zip(results, episode_ends, strict=True)
+    ):
+        context = result["reward_log_context"]
+        if episode_end is None:
+            assert context.full_result_json is None
+        else:
+            assert json.loads(context.full_result_json) == {
+                f"episode_end_{kind}": float(kind == episode_end)
+                for kind in EPISODE_END_KINDS
+            }
+        observations.append(
+            FinalizedReward(
+                sample_id=f"sample-{index}",
+                rollout_id=result["rollout_id"],
+                reward=result["full_result"]["reward"],
+                log_context=context,
+            )
+        )
+    metrics = aggregate_capture_reward_metrics({}, observations)
+    assert metrics["finalize/reward_count"] == count
+    for kind in EPISODE_END_KINDS:
+        assert metrics[f"{agent_ref['name']}/episode_end_{kind}"] == pytest.approx(
+            1 / len(EPISODE_END_KINDS)
+        )
 
 
 def test_streamed_receipt_names_a_mixed_taskset_reward_by_harness():
@@ -2328,6 +2434,96 @@ def test_all_continued_rows_take_no_fresh_task_index():
 
     assert _nemo_gym_task_indices(record, [0], impl) == {0: 5}
     assert impl.get_next_nemo_gym_task_index() == 11
+
+
+def _osworld_sample() -> dict:
+    return {
+        "extra_env_info": {
+            "agent_ref": {
+                "type": "responses_api_agents",
+                "name": "osworld_nano_omni_agent",
+            },
+            "responses_create_params": {},
+            "verifier_metadata": {
+                "task_id": "task-7",
+                "osworld_task": {"id": "task-7"},
+            },
+            "context_compaction_group_id": "dataset-provenance-group",
+            "context_compaction_task_id": "task-7",
+            NEMO_GYM_GROUP_ATTEMPT_KEY: 2,
+            NEMO_GYM_GROUP_ID_KEY: "runtime-group",
+        }
+    }
+
+
+def test_nemo_gym_build_inputs_stamps_osworld_trajectory_identity() -> None:
+    impl = _nemo_gym_impl(True)
+    impl._num_generations_per_prompt = 2
+    sample = _osworld_sample()
+    resolve_identity, legacy_identity = load_legacy_identity_contract("task-7")
+    assert legacy_identity.keys() <= set(_OSWORLD_LEGACY_IDENTITY_FIELDS)
+    sample["extra_env_info"].update(legacy_identity)
+
+    rows = impl._build_inputs(sample, task_index=0, rollout_ids=["owner-0", "owner-1"])
+
+    assert [row["trajectory_identity"] for row in rows] == [
+        {
+            "schema_version": 1,
+            "rollout_id": f"owner-{index}",
+            "group_id": "runtime-group",
+            "task_id": "task-7",
+            "rollout_index": index,
+            "attempt_index": 2,
+        }
+        for index in range(2)
+    ]
+    for row in rows:
+        assert legacy_identity.keys().isdisjoint(row)
+        identity = resolve_identity(
+            request_extra=row,
+            verifier_metadata=row["verifier_metadata"],
+            model_name="policy",
+        )
+        assert identity == {
+            key: value
+            for key, value in row["trajectory_identity"].items()
+            if key != "schema_version"
+        } | {"identity_source": "caller"}
+
+
+def test_nemo_gym_build_inputs_leaves_osworld_rows_without_capture_unstamped():
+    impl = _nemo_gym_impl(True)
+    impl._num_generations_per_prompt = 2
+
+    rows = impl._build_inputs(_osworld_sample(), task_index=0)
+
+    assert all("trajectory_identity" not in row for row in rows)
+
+
+def test_nemo_gym_build_inputs_rejects_dataset_trajectory_identity():
+    impl = _nemo_gym_impl(True)
+    impl._num_generations_per_prompt = 2
+    sample = _osworld_sample()
+    sample["extra_env_info"]["trajectory_identity"] = {"schema_version": 1}
+
+    with pytest.raises(ValueError, match="runtime-owned"):
+        impl._build_inputs(sample, task_index=0, rollout_ids=["owner-0", "owner-1"])
+
+
+def test_osworld_trajectory_identity_follows_replaced_rollout_id_and_attempt():
+    impl = _nemo_gym_impl(True)
+    impl._num_generations_per_prompt = 2
+    row = impl._build_inputs(
+        _osworld_sample(), task_index=0, rollout_ids=["owner-0", "owner-1"]
+    )[1]
+
+    row["_ng_rollout_id"] = "owner-1-retry"
+    row[NEMO_GYM_GROUP_ATTEMPT_KEY] = 3
+    _refresh_osworld_trajectory_identity(row)
+
+    assert row["trajectory_identity"]["rollout_id"] == "owner-1-retry"
+    assert row["trajectory_identity"]["attempt_index"] == 3
+    assert row["trajectory_identity"]["rollout_index"] == 1
 
 
 @pytest.mark.parametrize("dataset_task_index", [None, 99])

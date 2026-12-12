@@ -61,7 +61,7 @@ The sampler aligns chunks to both training and logprob microbatches on every DP 
 For DP16 with four responses per prompt and MBS1, chunks contain multiples of four prompt groups, so an eight-prompt step can split 4+4.
 Setup rejects a streaming floor that rounds up to the whole step.
 The sampler may return the entire step when it is already ready.
-`train/policy_train_dispatches` records the number of actual policy backward dispatches, including a value of one when the entire step is selected together.
+`train/policy_train_dispatches` counts completed policy backward dispatches, including each physical-row partition produced by the cap below, across all policy epochs in the step.
 
 Streaming retains the full-batch restrictions above and additionally requires `loss_fn.positive_example_nll_weight: 0` and zero auxiliary-loss coefficients on the actual AutoModel MoE gates.
 Token-level and sequence-level losses use the total valid counts across all dispatches; gradients normalize once before clipping.
@@ -432,6 +432,22 @@ Field definitions:
 - `log_full_train_data` — writes every consumed sample to the log dir, as Parquet chunks by default or as `train_data_step<N>.jsonl` with `debug_writer.target: json`. The advantage stage is what holds the untruncated tensors, so the stage writes the dump wherever it runs: with a pool and the `json` writer each shard writes its own `train_data_step<N>.jsonl.part-<shard>` and the controller merges them in shard order on a completed optimizer step, assigning `idx` across the merged file. That requires the pool to share a filesystem with the controller: the log dir was controller-only before this, so a node-local one worked and now would not. The controller checks the merged row count against what the shards reported and fails the step rather than publishing a dump that is short a shard. JSON serialization runs in the background. The `train_data_dump` timer sums chunk preparation, submission and backpressure waits with the controller's remaining flush wait and final-file publication; serialization overlapped with computation is excluded. Debug-only — leave it `false` for production runs.
 - `defer_async_checkpoint_finalize` — with `policy.megatron_cfg.checkpoint.async_save: true`, finalizes an async policy checkpoint at a later step boundary, once every rank's background write is done, instead of from a background thread whose blocking finalize holds the policy workers until the write lands. The train pump polls at the top of each step, before the step's first policy-worker call; the next save and training exit still finalize blocking, and so does teardown after a failure. `tmp_step_N` is renamed to `step_N` only after that finalize, and resume reads only `step_N`, so a crash in that window — typically one step — resumes from the previous checkpoint. It cannot be combined with rollout snapshots taken while training continues (`rollout_checkpointing.snapshot_attempt_interval_s`, or `snapshot_on_trainer_checkpoint` with turn-level recovery), and setup rejects that combination: a snapshot anchors on `step_N`, which a deferred finalize publishes only after training has moved past step N. The snapshot at the `checkpoint_must_save_by` deadline is allowed: that save publishes `step_N` in the background right away, and the run then stops. Only non-colocated generation gains: a colocated refit, and PPO's per-chunk critic handoff, block on the finalize anyway. Time spent finalizing at a step boundary is reported as `timing/train/checkpoint_finalize`. Leave it `false` (the default) when `async_save` is off; setup rejects that combination.
 
+### Physical rows per policy dispatch
+
+`policy.train_max_physical_rows_per_dispatch` caps the number of physical rows materialized by one policy training dispatch, not the number of prompt groups. Omit it or set it to `null` for no cap. Splitting a dispatch does not change the optimizer step or its normalization. In AutoModel's full-batch mode, the training cap must be at least `policy.train_global_batch_size`; in streaming mode, smaller caps are allowed subject to DP and microbatch alignment.
+
+Producer-placed SFT batches are not split. If their combined physical rows across DP ranks exceed the training cap, dispatch fails before sending the backward work to workers.
+
+`policy.logprob_max_physical_rows_per_dispatch` independently caps policy and reference logprob dispatches. If omitted, it inherits the training cap; explicit `null` disables the logprob cap. Both caps must be positive multiples of the policy DP size, and under static batching they must be multiples of DP size times the corresponding training microbatch or logprob batch size.
+
+For example, with DP size 2 and both batch sizes set to 2, the following caps training at eight physical rows and leaves logprob dispatches uncapped:
+
+```yaml
+policy:
+  train_max_physical_rows_per_dispatch: 8
+  logprob_max_physical_rows_per_dispatch: null  # Omit this line to inherit 8.
+```
+
 ### Prompt-group staleness
 
 Each training step reports one observation per selected prompt group, pooled across all chunks in the step. When sibling responses have different start versions, the oldest start version represents the group. The three lag measurements use policy versions.
@@ -486,7 +502,6 @@ One staleness window can train `num_prompts_per_step × max_staleness_versions` 
 When sizing replay storage, allow for up to `max_buffered_rollouts + 2 × num_prompts_per_step` completed groups. A group frees its FIFO slot at dequeue, while its rows can remain in the data plane for the current training batch or the prefetched next batch.
 
 With data-plane checkpointing, completed groups retain their queue order, selected groups retain their batch assignments, and pending prompts retain their source dataset identity. Unfinished rollouts run again after resume and may finish in a different order.
-
 ## Dynamic sampling
 
 Set `grpo.use_dynamic_sampling: true` to drop prompt groups whose participating rewards carry no group-relative advantage signal, as in [DAPO](dapo.md). The filter reads the environment's reward as the environment returned it, before `env.nemo_gym.effort_levels` shaping and `reward_penalties`, on both rollout paths. A group whose rewards differ only because of that shaping or a penalty is therefore dropped, even though the trained rewards differ. `in_order` and `ready_first` draw substitutes from a filtering pool. `in_order` can fill a stamped step immediately by borrowing a later step's finished group; `ready_first` does not stamp steps. `windowed` uses later ordinary dispatches instead of a pool. Setup requires:
