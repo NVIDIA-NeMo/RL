@@ -44,6 +44,7 @@ grpo:
     max_generation_failures: 0  # Consecutive worker failures to tolerate
     in_flight_weight_updates: false  # Enable for faster weight synchronization
     recompute_kv_cache_after_weight_updates: true # Recompute KV after weight updates (default)
+    defer_async_checkpoint_finalize: false  # Finalize async checkpoints at a step boundary (see Checkpointing)
 ```
 
 ### Complete Example Config
@@ -73,6 +74,7 @@ grpo:
     max_generation_failures: 0  # Consecutive worker failures to tolerate
     in_flight_weight_updates: false  # Enable for faster weight synchronization
     recompute_kv_cache_after_weight_updates: true # Recompute KV after weight updates (default)
+    defer_async_checkpoint_finalize: false  # Finalize async checkpoints at a step boundary (see Checkpointing)
 
 cluster:
   num_nodes: 2
@@ -173,7 +175,19 @@ Async GRPO checkpoints the replay buffer alongside the rest of training state so
 
 On each checkpoint, a `replay_buffer.pt` file is written next to the other checkpoint artifacts. It contains all trajectories currently in the buffer together with their weight and target versions, and the `last_target_weight_already_generated` watermark.
 
+The replay buffer actor writes the file on a thread of its own, so training and the trajectory collector's calls to the buffer go on while it's written. The checkpoint is published (`tmp_step_N` renamed to `step_N`) only after the file and any asynchronous policy write are complete, and a failed write leaves it unpublished.
+
 The dataloader state saved alongside it is **frontier-aligned**: it captures the position of the first prompt that training has not yet consumed, rather than the collector's live cursor (which has already advanced past prompts that are still generating or sitting in the buffer). Every yielded prompt carries a monotonic ordinal, and the saved replay buffer records which ordinals its groups cover.
+
+### Finalizing asynchronous saves at a step boundary
+
+With `policy.megatron_cfg.checkpoint.async_save: true`, the policy checkpoint is written in the background, but by default a background thread calls the blocking `finalize_async_save` on every policy worker right after the save. The Megatron policy worker is an async Ray actor, which runs that synchronous call on its event loop, so the next step's policy calls wait until the write lands.
+
+Set `grpo.async_grpo.defer_async_checkpoint_finalize: true` to keep the save pending instead. At the start of each step, before the step's first policy-worker call, the training loop polls the write (`poll_async_save`, which does not wait) and finalizes it once every rank's write is done; only then is `tmp_step_N` renamed to `step_N` and `latest_checkpoint_status.json` updated. The next save and the end of training (last step, timeout, early stop) finalize a pending save blocking, so a failed write of the last checkpoint fails the run. Time spent finalizing at a step boundary is reported as `timing/train/checkpoint_finalize`. SFT v2 (`sft.defer_async_checkpoint_finalize`) and the SingleController (`async_rl.defer_async_checkpoint_finalize`) offer the same option.
+
+Resume reads only `step_N`, so a crash while the save is pending resumes from the previous checkpoint. A run that fails while a save is pending also leaves it unpublished: the failure can come from a finalize elsewhere (a refit, for example) that already took the write's error, after which another finalize would find nothing to wait for and publish the failed write.
+
+Setup rejects the option without the Megatron policy backend and `policy.megatron_cfg.checkpoint.async_save: true`, and with colocated generation, whose engine shares the policy workers on which the step boundary runs the finalize collectives.
 
 ### Restore behaviour
 

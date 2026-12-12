@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
+import json
 import math
 import os
 from concurrent.futures import Future
@@ -145,18 +147,53 @@ def _mock_policy_generation() -> MagicMock:
 
 def test_save_async_replay_buffer_checkpoint(tmp_path):
     replay_buffer = MagicMock()
-    replay_buffer.save_to_path.remote.return_value = 7
+    replay_buffer.save_to_path.remote.return_value = "replay_buffer_saved"
 
-    with patch("nemo_rl.algorithms.grpo.ray.get", side_effect=lambda value: value):
-        count = _save_async_replay_buffer_checkpoint(
+    with patch("nemo_rl.algorithms.grpo.ray.get") as ray_get:
+        saved = _save_async_replay_buffer_checkpoint(
             replay_buffer,
             str(tmp_path),
         )
 
-    assert count == 7
+    assert saved == "replay_buffer_saved"
+    ray_get.assert_not_called()
     replay_buffer.save_to_path.remote.assert_called_once_with(
         str(tmp_path / "replay_buffer.pt")
     )
+
+
+def test_deferred_async_save_publishes_after_the_replay_buffer_file_is_written():
+    """A checkpoint is published only once its replay buffer file and policy write are done."""
+    policy = MagicMock()
+    policy.poll_async_save.return_value = True
+    checkpointer = MagicMock()
+    written: list[bool] = []
+
+    def ray_wait(refs, timeout):
+        assert timeout == 0
+        return (refs, []) if written else ([], refs)
+
+    deferred = grpo_mod._DeferredAsyncSave(policy, checkpointer)
+    with (
+        patch("nemo_rl.algorithms.grpo.ray.wait", side_effect=ray_wait),
+        patch("nemo_rl.algorithms.grpo.ray.get", return_value=3) as ray_get,
+        patch("nemo_rl.algorithms.grpo._write_latest_checkpoint_status"),
+    ):
+        deferred.defer("tmp_step_4", 4, "replay_buffer_saved")
+        deferred.finish(blocking=False)
+        policy.poll_async_save.assert_not_called()
+        checkpointer.begin_finalization.assert_not_called()
+
+        written.append(True)
+        deferred.finish(blocking=False)
+        checkpointer.begin_finalization.assert_called_once_with("tmp_step_4")
+        ray_get.assert_called_once_with("replay_buffer_saved")
+
+        deferred.defer("tmp_step_6", 6, "replay_buffer_saved_6")
+        deferred.finish(blocking=True)
+        ray_get.assert_called_with("replay_buffer_saved_6")
+        policy.finalize_async_save.assert_called_once_with()
+        checkpointer.begin_finalization.assert_called_with("tmp_step_6")
 
 
 def test_restore_async_replay_buffer_checkpoint_by_default(tmp_path):
@@ -2437,6 +2474,246 @@ def test_async_checkpoint_persists_lowered_cut_not_trained_frontier(
     assert rollouts_state[RESUME_BASE_ORDINAL_KEY] == 0
 
 
+def _run_async_grpo_recording_checkpoint_events(
+    mock_grpo_components,
+    tmp_path,
+    *,
+    defer,
+    poll_results,
+    train_side_effect=None,
+    early_exit=None,
+):
+    """Run three async GRPO steps that each save; record saves and finalizes in order.
+
+    ``early_exit`` ("timeout" or "early_stop") ends the run at step 2 instead, with
+    the save that exit makes. Returns the events: ``("save", N)``, ``"poll"``,
+    ``"finalize"`` (blocking) and ``("publish", N, wait_fn)`` for each
+    ``begin_finalization``.
+    """
+    master_config = mock_grpo_components["master_config"]
+    master_config.grpo.max_num_steps = 3
+    master_config.grpo.val_period = 0
+    master_config.grpo.val_at_start = False
+    master_config.grpo.val_at_end = False
+    master_config.grpo.use_dynamic_sampling = False
+    master_config.grpo.async_grpo.defer_async_checkpoint_finalize = defer
+    master_config.policy["generation"]["colocated"]["enabled"] = False
+    master_config.checkpointing.enabled = True
+    master_config.checkpointing.save_period = 1
+    master_config.checkpointing.metric_name = None
+    if early_exit == "early_stop":
+        master_config.grpo.val_period = 2
+        master_config.grpo.stop_at_validation_metric = "accuracy"
+        master_config.grpo.stop_at_validation_threshold = 0.5
+    policy = mock_grpo_components["policy"]
+    checkpointer = mock_grpo_components["checkpointer"]
+    checkpointer.checkpoint_dir = tmp_path
+
+    events: list[Any] = []
+
+    def record_save(step, *args, **kwargs):
+        events.append(("save", step))
+        return str(tmp_path / f"tmp_step_{step}")
+
+    def record_poll():
+        events.append("poll")
+        result = poll_results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    def record_publish(checkpoint_path, wait_fn=None):
+        events.append(("publish", int(str(checkpoint_path).rsplit("_", 1)[1]), wait_fn))
+
+    checkpointer.init_tmp_checkpoint.side_effect = record_save
+    checkpointer.begin_finalization.side_effect = record_publish
+    policy.poll_async_save.side_effect = record_poll
+    policy.finalize_async_save.side_effect = lambda: events.append("finalize")
+    if train_side_effect is not None:
+        policy.train.side_effect = train_side_effect
+
+    mock_batch = next(iter(mock_grpo_components["train_dataloader"]))
+    with ExitStack() as stack:
+        stack.enter_context(
+            mock_async_grpo_infrastructure(
+                mock_batch, {"mean_gen_tokens_per_sample": 2.0}
+            )
+        )
+        stack.enter_context(_patched_logprob_phase(policy))
+        stack.enter_context(patch("nemo_rl.algorithms.grpo.torch.save"))
+        if early_exit == "timeout":
+            timeout_class = stack.enter_context(
+                patch("nemo_rl.algorithms.grpo.TimeoutChecker")
+            )
+            timeout_class.return_value.check_save.side_effect = [False, True]
+        elif early_exit == "early_stop":
+            stack.enter_context(
+                patch(
+                    "nemo_rl.algorithms.grpo.validate",
+                    return_value=({"accuracy": 0.75}, {}),
+                )
+            )
+        async_grpo_train(
+            policy,
+            _mock_policy_generation(),
+            mock_grpo_components["train_dataloader"],
+            mock_grpo_components["val_dataloader"],
+            mock_grpo_components["tokenizer"],
+            mock_grpo_components["loss_fn"],
+            mock_grpo_components["task_to_env"],
+            mock_grpo_components["val_task_to_env"],
+            mock_grpo_components["logger"],
+            checkpointer,
+            _initial_grpo_save_state(),
+            master_config,
+        )
+    return events
+
+
+def _last_checkpoint_status_step(tmp_path) -> int:
+    with open(tmp_path / "latest_checkpoint_status.json") as status_file:
+        return json.load(status_file)["last_checkpoint_step"]
+
+
+def test_async_grpo_deferred_finalize_publishes_at_step_boundaries(
+    mock_grpo_components, tmp_path
+):
+    """A deferred save is published by the first step-boundary poll that finds it done.
+
+    Step 1's write is still running at step 2's boundary, so step 2's save first
+    finalizes it blocking; step 2's write is done at step 3's boundary. The save
+    left pending when the loop ends is finalized blocking before it returns.
+    """
+    events = _run_async_grpo_recording_checkpoint_events(
+        mock_grpo_components, tmp_path, defer=True, poll_results=[False, True]
+    )
+
+    assert events == [
+        ("save", 1),
+        "poll",
+        "finalize",
+        ("publish", 1, None),
+        ("save", 2),
+        "poll",
+        ("publish", 2, None),
+        ("save", 3),
+        "finalize",
+        ("publish", 3, None),
+    ]
+    assert _last_checkpoint_status_step(tmp_path) == 3
+
+
+@pytest.mark.parametrize("early_exit", ["timeout", "early_stop"])
+def test_async_grpo_early_exit_publishes_the_deferred_save(
+    mock_grpo_components, tmp_path, early_exit
+):
+    """A timeout or early stop finalizes the save it just made, blocking, before it returns.
+
+    The finally block's checkpointer.shutdown() never sees a deferred save, so a
+    missing finalize here would leave the exit's checkpoint as tmp_step_N.
+    """
+    events = _run_async_grpo_recording_checkpoint_events(
+        mock_grpo_components,
+        tmp_path,
+        defer=True,
+        poll_results=[False],
+        early_exit=early_exit,
+    )
+
+    assert events == [
+        ("save", 1),
+        "poll",
+        "finalize",
+        ("publish", 1, None),
+        ("save", 2),
+        "finalize",
+        ("publish", 2, None),
+    ]
+    assert _last_checkpoint_status_step(tmp_path) == 2
+
+
+def test_async_grpo_without_deferral_finalizes_each_save_right_away(
+    mock_grpo_components, tmp_path
+):
+    policy = mock_grpo_components["policy"]
+
+    events = _run_async_grpo_recording_checkpoint_events(
+        mock_grpo_components, tmp_path, defer=False, poll_results=[]
+    )
+
+    def wait_fn_target(event):
+        if event[0] != "publish":
+            return event
+        wait_fn = event[2]
+        assert isinstance(wait_fn, functools.partial)
+        return ("publish", event[1], wait_fn.func, wait_fn.args[0])
+
+    assert [wait_fn_target(event) for event in events] == [
+        ("save", 1),
+        ("publish", 1, grpo_mod._wait_for_checkpoint_writes, policy),
+        ("save", 2),
+        ("publish", 2, grpo_mod._wait_for_checkpoint_writes, policy),
+        ("save", 3),
+        ("publish", 3, grpo_mod._wait_for_checkpoint_writes, policy),
+    ]
+    policy.poll_async_save.assert_not_called()
+
+
+def test_wait_for_checkpoint_writes_finalizes_the_policy_before_the_replay_buffer():
+    """The policy finalize goes out first: its collectives must reach the workers ahead of the loop's next calls."""
+    events: list[Any] = []
+    policy = MagicMock()
+    policy.finalize_async_save.side_effect = lambda: events.append("finalize")
+
+    def ray_get(ref):
+        events.append(("get", ref))
+        return 3
+
+    with patch("nemo_rl.algorithms.grpo.ray.get", side_effect=ray_get):
+        grpo_mod._wait_for_checkpoint_writes(policy, "replay_buffer_saved")
+
+    assert events == ["finalize", ("get", "replay_buffer_saved")]
+
+
+def test_async_grpo_deferred_save_failing_at_the_boundary_is_not_published(
+    mock_grpo_components, tmp_path
+):
+    """A poll that raises fails the run, and no later finalize publishes the save."""
+    with pytest.raises(RuntimeError, match="async write failed"):
+        _run_async_grpo_recording_checkpoint_events(
+            mock_grpo_components,
+            tmp_path,
+            defer=True,
+            poll_results=[RuntimeError("async write failed")],
+        )
+
+    checkpointer = mock_grpo_components["checkpointer"]
+    checkpointer.begin_finalization.assert_not_called()
+    mock_grpo_components["policy"].finalize_async_save.assert_not_called()
+    assert not (tmp_path / "latest_checkpoint_status.json").exists()
+
+
+def test_async_grpo_failure_leaves_the_deferred_save_unpublished(
+    mock_grpo_components, tmp_path
+):
+    """Training that fails while a save is pending finalizes and publishes nothing."""
+    policy = mock_grpo_components["policy"]
+    train_result = policy.train.return_value
+
+    with pytest.raises(RuntimeError, match="train failed"):
+        _run_async_grpo_recording_checkpoint_events(
+            mock_grpo_components,
+            tmp_path,
+            defer=True,
+            poll_results=[False],
+            train_side_effect=[train_result, RuntimeError("train failed")],
+        )
+
+    mock_grpo_components["checkpointer"].begin_finalization.assert_not_called()
+    policy.finalize_async_save.assert_not_called()
+    assert policy.poll_async_save.call_count == 1
+
+
 def test_async_resume_plumbs_frontier_metadata_into_collector(
     mock_grpo_components, tmp_path
 ):
@@ -4283,6 +4560,74 @@ def test_setup_megatron_kv_consistency_only_applies_to_async_grpo(
     ):
         grpo_mod.setup(master_config, MagicMock(), MagicMock(), None)
     assert policy_init.call_count == int(not mismatch)
+
+
+@pytest.mark.parametrize(
+    ("megatron_cfg", "colocated", "error"),
+    [
+        ({"enabled": True, "checkpoint": {"async_save": True}}, False, None),
+        ({"enabled": True, "checkpoint": {"async_save": False}}, False, "async_save"),
+        ({"enabled": True}, False, "async_save"),
+        ({"enabled": False, "checkpoint": {"async_save": True}}, False, "async_save"),
+        (None, False, "async_save"),
+        ({"enabled": True, "checkpoint": {"async_save": True}}, True, "colocated"),
+    ],
+    ids=[
+        "megatron-async-save",
+        "sync-save",
+        "no-checkpoint-block",
+        "megatron-disabled",
+        "no-megatron",
+        "colocated",
+    ],
+)
+def test_validate_deferred_async_checkpoint_finalize(
+    mock_grpo_components: dict[str, Any],
+    megatron_cfg: dict[str, Any] | None,
+    colocated: bool,
+    error: str | None,
+) -> None:
+    """Async GRPO defers the finalize of a Megatron async save, on dedicated GPUs only."""
+    master_config = mock_grpo_components["master_config"]
+    master_config.grpo.async_grpo = AsyncGRPOConfig(
+        enabled=True, defer_async_checkpoint_finalize=True
+    )
+    if megatron_cfg is None:
+        master_config.policy.pop("megatron_cfg", None)
+    else:
+        master_config.policy["megatron_cfg"] = megatron_cfg
+    master_config.policy["generation"]["colocated"]["enabled"] = colocated
+
+    if error is None:
+        grpo_mod._validate_deferred_async_checkpoint_finalize(master_config)
+    else:
+        with pytest.raises(
+            ValueError, match=f"defer_async_checkpoint_finalize requires.*{error}"
+        ):
+            grpo_mod._validate_deferred_async_checkpoint_finalize(master_config)
+
+
+def test_setup_rejects_deferred_async_checkpoint_finalize_before_starting_anything(
+    mock_grpo_components: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    master_config = mock_grpo_components["master_config"]
+    master_config.grpo.async_grpo = AsyncGRPOConfig(
+        enabled=True, defer_async_checkpoint_finalize=True
+    )
+    master_config.policy["megatron_cfg"] = {
+        "enabled": True,
+        "checkpoint": {"async_save": False},
+    }
+    master_config.policy["generation"]["colocated"]["enabled"] = False
+
+    class SetupContinued(Exception):
+        pass
+
+    # The logger is the first thing setup() starts after option validation.
+    monkeypatch.setattr(grpo_mod, "Logger", MagicMock(side_effect=SetupContinued))
+
+    with pytest.raises(ValueError, match="checkpoint.async_save=true"):
+        grpo_mod.setup(master_config, MagicMock(), MagicMock(), None)
 
 
 @pytest.mark.parametrize(
