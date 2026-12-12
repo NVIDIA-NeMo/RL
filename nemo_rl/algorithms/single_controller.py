@@ -4354,6 +4354,7 @@ class SingleControllerActor:
         max_num_steps = self._algo_cfg.max_num_steps
         last_progress = (-1, -1)
         last_progress_at = time.monotonic()
+        consecutive_gym_failures = 0
 
         while True:
             await asyncio.sleep(watchdog_cfg.interval_s)
@@ -4398,12 +4399,23 @@ class SingleControllerActor:
                 # _check_env_health.
                 problems = await self._check_env_health(watchdog_cfg.interval_s)
                 if problems:
+                    consecutive_gym_failures += 1
                     detail = "; ".join(problems)
                     if watchdog_cfg.stall_action == "abort":
-                        raise RuntimeError(
-                            f"environment health check failed -- {detail}"
+                        threshold = watchdog_cfg.gym_unhealthy_threshold
+                        if consecutive_gym_failures >= threshold:
+                            raise RuntimeError(
+                                f"environment health check failed -- {detail}"
+                            )
+                        # Below the threshold a failed check only reports.
+                        detail += (
+                            " (consecutive ticks with a failed check: "
+                            f"{consecutive_gym_failures}, run ends at "
+                            f"gym_unhealthy_threshold={threshold})"
                         )
                     print(f"WARNING: environment health -- {detail}", flush=True)
+                else:
+                    consecutive_gym_failures = 0
 
             if self._gen_fleet is not None and not self._recovering_from_refit:
                 # Raises once too few shards remain for the run to be worth continuing.

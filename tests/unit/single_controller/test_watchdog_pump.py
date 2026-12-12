@@ -63,6 +63,7 @@ def _make_controller(
     stall_timeout_s: float,
     stall_action: str = "warn",
     gym_subprocess_check: bool = False,
+    gym_unhealthy_threshold: int = 1,
     env_handles=None,
     train_steps: int = 0,
     max_num_steps: int = 100,
@@ -79,6 +80,7 @@ def _make_controller(
             stall_timeout_s=stall_timeout_s,
             stall_action=stall_action,
             gym_subprocess_check=gym_subprocess_check,
+            gym_unhealthy_threshold=gym_unhealthy_threshold,
         ),
         generation_fleet_health=SimpleNamespace(
             probe_timeout_s=1.0, probe_interval_s=probe_interval_s
@@ -793,6 +795,82 @@ class TestEnvHealthCheck:
             RuntimeError, match="'nemo_gym' instance 'search' reported unhealthy"
         ):
             asyncio.run(_run_full_ticks(ctrl, 2))
+
+
+class TestEnvHealthThreshold:
+    """``gym_unhealthy_threshold`` ticks in a row with a failed check end an ``abort`` run."""
+
+    @staticmethod
+    def _scripted(outcomes: list[bool]) -> tuple[SimpleNamespace, list[bool]]:
+        """Build a NeMo-Gym handle whose checks pass (True) or fail (False) in order.
+
+        The last outcome repeats once the list is used up. The second return value
+        records the outcome of every check that was made.
+        """
+        made: list[bool] = []
+
+        def _check():
+            healthy = outcomes[min(len(made), len(outcomes) - 1)]
+            made.append(healthy)
+            return _completed() if healthy else _failed(RuntimeError("subprocess died"))
+
+        return SimpleNamespace(health_check=SimpleNamespace(remote=_check)), made
+
+    @staticmethod
+    def _aborting(handle: SimpleNamespace, **kwargs):
+        """Build a controller under ``stall_action="abort"`` that checks ``handle``."""
+        return _make_controller(
+            stats=RolloutStats(),
+            inflight=0,
+            stall_timeout_s=1000.0,
+            stall_action="abort",
+            gym_subprocess_check=True,
+            env_handles={"nemo_gym": handle},
+            **kwargs,
+        )
+
+    def test_failed_checks_below_the_threshold_only_warn(self, capsys):
+        handle, made = self._scripted([False, False, True])
+        ctrl = self._aborting(handle, gym_unhealthy_threshold=3)
+
+        # Must complete its ticks rather than blowing up.
+        asyncio.run(_run_full_ticks(ctrl, 4))
+
+        assert made[:3] == [False, False, True]
+        out = capsys.readouterr().out
+        for count in (1, 2):
+            assert (
+                f"(consecutive ticks with a failed check: {count}, "
+                "run ends at gym_unhealthy_threshold=3)"
+            ) in out
+
+    def test_the_run_ends_at_the_threshold(self):
+        handle, made = self._scripted([False])
+        ctrl = self._aborting(handle, gym_unhealthy_threshold=3)
+
+        with pytest.raises(RuntimeError, match="environment health check failed"):
+            asyncio.run(_run_full_ticks(ctrl, 5))
+
+        assert made == [False, False, False]
+
+    def test_a_passing_check_resets_the_count(self):
+        """The run ends at two failures in a row, not at the second failure overall."""
+        handle, made = self._scripted([False, True, False, False])
+        ctrl = self._aborting(handle, gym_unhealthy_threshold=2)
+
+        with pytest.raises(RuntimeError, match="environment health check failed"):
+            asyncio.run(_run_full_ticks(ctrl, 6))
+
+        assert made == [False, True, False, False]
+
+    def test_a_threshold_of_one_ends_the_run_at_the_first_failed_check(self):
+        handle, made = self._scripted([False])
+        ctrl = self._aborting(handle, gym_unhealthy_threshold=1)
+
+        with pytest.raises(RuntimeError, match="environment health check failed"):
+            asyncio.run(_run_full_ticks(ctrl, 3))
+
+        assert made == [False]
 
 
 def _completed(_value=None):
