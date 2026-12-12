@@ -28,7 +28,10 @@ log = logging.getLogger(__name__)
 
 import ray
 import torch
-from megatron.bridge.models.conversion.param_mapping import LocalHFParamSpec
+from megatron.bridge.models.conversion.param_mapping import (
+    InitOnlyMapping,
+    LocalHFParamSpec,
+)
 from megatron.bridge.training.checkpointing import (
     is_empty_async_queue,
     maybe_finalize_async_save,
@@ -3742,6 +3745,31 @@ class MegatronPolicyWorkerImpl(
         """Return True if the train side stores weights as TE blockwise FP8."""
         return is_blockwise_fp8_param_storage(self.fp8_cfg)
 
+    @staticmethod
+    def _refit_skips_task(task: Any, *, skip_mtp: bool = False) -> bool:
+        """Return True for init-only buffers, frozen Engram tables, and unheld MTP tasks."""
+        mapping = getattr(task, "mapping", None)
+        if mapping is None:
+            return False
+        if isinstance(mapping, InitOnlyMapping):
+            return True
+        hf_param = getattr(mapping, "hf_param", None)
+        names = hf_param.values() if isinstance(hf_param, dict) else [hf_param]
+        for name in names:
+            if not isinstance(name, str):
+                continue
+            if ".engram.embed." in name:
+                weight = getattr(task, "param_weight", None)
+                if weight is not None and weight.requires_grad:
+                    raise ValueError(
+                        f"{name} is trainable; skipping it during refit would leave "
+                        "the engine on stale Engram weights."
+                    )
+                return True
+            if skip_mtp and name.startswith("mtp."):
+                return True
+        return False
+
     def _build_refit_conversion_tasks(
         self, *, exclude_param_patterns: tuple[str, ...] = ()
     ) -> list:
@@ -3758,7 +3786,13 @@ class MegatronPolicyWorkerImpl(
                 )
             else:
                 tasks = self.megatron_bridge.get_conversion_tasks([self.model])
-            return [task for task in tasks if task is not None]
+            skip_mtp = not getattr(self, "mtp_enabled", False)
+            return [
+                task
+                for task in tasks
+                if task is not None
+                and not self._refit_skips_task(task, skip_mtp=skip_mtp)
+            ]
 
     def _generation_needs_logical_weights(self) -> bool:
         """Megatron's existing non-bulk export consumes logical model weights."""

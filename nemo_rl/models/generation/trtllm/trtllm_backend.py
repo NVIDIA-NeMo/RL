@@ -49,6 +49,25 @@ from nemo_rl.utils.packed_tensor import packed_broadcast_consumer
 os.environ.setdefault("TRT_LLM_DISABLE_LOAD_WEIGHTS_IN_PARALLEL", "True")
 
 
+_PREQUANTIZED_REFIT_DTYPES = frozenset(
+    dt
+    for dt in (
+        getattr(torch, "float8_e4m3fn", None),
+        getattr(torch, "float8_e8m0fnu", None),
+        getattr(torch, "float4_e2m1fn_x2", None),
+    )
+    if dt is not None
+)
+
+
+def _has_prequantized_refit_weights(state_dict_info: dict[str, Any]) -> bool:
+    """Return True when refit metadata already carries pre-quantized FP8/FP4/E8M0 tensors."""
+    return any(
+        dtype in _PREQUANTIZED_REFIT_DTYPES
+        for _shape, dtype in state_dict_info.values()
+    )
+
+
 def _require_fp8_refit_hooks(model_loader: Any) -> None:
     """Require TRT-LLM hooks for transactional FP8 refits."""
     required_hooks = (
@@ -148,11 +167,26 @@ class NcclExtension(WorkerExtension):
     #  Refit metadata (weight name → (shape, dtype) mapping)
     # ------------------------------------------------------------------ #
 
+    def _uses_online_fp8_refit(self, quant_config: Any) -> bool:
+        """Return True when BF16 routed experts need online FP8/MXFP8 conversion."""
+        return fp8_quantization.is_quantized_expert_refit(
+            quant_config
+        ) and not _has_prequantized_refit_weights(
+            getattr(self, "state_dict_info", None) or {}
+        )
+
     def prepare_refit_info(self, state_dict_info: dict[str, Any]) -> None:
+        """Cache tensor metadata and prepare online FP8/MXFP8 refit when needed.
+
+        Native pre-quantized payloads bypass online conversion.
+
+        Args:
+            state_dict_info: Exported weight names mapped to ``(shape, dtype)`` pairs.
+        """
         self.state_dict_info = state_dict_info
         model = self.engine.model_engine.model
         self._local_expert_lookup = None
-        if fp8_quantization.is_quantized_expert_refit(model.model_config.quant_config):
+        if self._uses_online_fp8_refit(model.model_config.quant_config):
             fp8_quantization.validate_routed_experts(state_dict_info)
             _require_fp8_refit_hooks(self.engine.model_engine.model_loader)
             # Every rank receives the full expert stacks but loads only its
@@ -242,7 +276,6 @@ class NcclExtension(WorkerExtension):
             "state_dict_info not set — call prepare_refit_info first"
         )
         model_engine = self.engine.model_engine
-        model = model_engine.model
 
         buffer = None
         weights = None
@@ -279,25 +312,7 @@ class NcclExtension(WorkerExtension):
                     "Likely stale state_dict_info (wrong shape/dtype for some key)."
                 )
 
-                if fp8_quantization.is_quantized_expert_refit(
-                    model.model_config.quant_config
-                ):
-                    weights = fp8_quantization.load_weights(
-                        weights.items(),
-                        is_mx=fp8_quantization.is_mxfp8_model(
-                            model.model_config.quant_config
-                        ),
-                        local_experts=self._local_expert_lookup,
-                    )
-                    # The mapper may retain split QKVZ/BA views across IPC chunks;
-                    # detach them before ACK lets the trainer reuse the buffer.
-                    weights = fp8_quantization.clone_mapper_staging_weights(weights)
-
-                model_engine.model_loader.reload(
-                    model,
-                    weights,
-                    allow_partial_loading=True,
-                )
+                self._reload_bucket(list(weights.items()), clone_mapper_staging=True)
                 torch.cuda.current_stream().synchronize()
 
                 # Drop views before ACK — trainer reuses the buffer on the
@@ -335,7 +350,7 @@ class NcclExtension(WorkerExtension):
         return get_device_uuid(self.device_id)
 
     # ------------------------------------------------------------------ #
-    #  Per-bucket reload shared by the collective and nccl_reshard paths
+    #  Per-bucket reload shared by collective, IPC-ZMQ, and nccl_reshard
     # ------------------------------------------------------------------ #
     def _finish_refit(self, recompute_kv: bool) -> None:
         """Finalize a refit inside control_action."""
@@ -346,17 +361,26 @@ class NcclExtension(WorkerExtension):
             self.engine.recompute_active_requests()
         self.finish_weight_update()
 
-    def _reload_bucket(self, weight_list) -> None:
+    def _reload_bucket(
+        self,
+        weight_list: list[tuple[str, torch.Tensor]],
+        *,
+        clone_mapper_staging: bool = False,
+    ) -> None:
         """Convert routed experts if the engine is FP8/MXFP8, then reload."""
         model_engine = self.engine.model_engine
         model = model_engine.model
         quant_config = model.model_config.quant_config
-        if fp8_quantization.is_quantized_expert_refit(quant_config):
+        if self._uses_online_fp8_refit(quant_config):
             weights = fp8_quantization.load_weights(
                 weight_list,
                 is_mx=fp8_quantization.is_mxfp8_model(quant_config),
                 local_experts=self._local_expert_lookup,
             )
+            if clone_mapper_staging:
+                # The mapper may retain split QKVZ/BA views across IPC chunks;
+                # detach them before ACK lets the trainer reuse the buffer.
+                weights = fp8_quantization.clone_mapper_staging_weights(weights)
         else:
             weights = dict(weight_list)
         model_engine.model_loader.reload(
