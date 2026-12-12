@@ -283,6 +283,9 @@ def composed_radio_modules(tmp_path, monkeypatch):
         "model_executor/models/nano_nemotron_vl.py",
         "tool_parsers/utils.py",
         "model_executor/models/deepseek_v2.py",
+        # Drafter sources that ensure_vllm_source_compat() also patches.
+        "model_executor/models/lilicorr.py",
+        "v1/worker/gpu/spec_decode/dflash2/speculator.py",
     ):
         source = Path(patches._get_vllm_file(relative))
         target = tmp_path / relative
