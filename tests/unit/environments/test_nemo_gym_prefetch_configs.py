@@ -137,6 +137,58 @@ def test_prefetch_configs_exist():
     assert PREFETCH_CONFIGS, "No examples/nemo_gym/prefetch_*.yaml configs found"
 
 
+def test_swe_tito_agent_overrides_remain_routable() -> None:
+    from nemo_gym.global_config import (
+        GlobalConfigDictParser,
+        GlobalConfigDictParserConfig,
+        environment_server_agent_names,
+    )
+
+    recipe = load_config(
+        os.path.join(REPO_ROOT, "examples/nemo_gym/grpo_qwen3_0_6b_swe_tito.yaml")
+    )
+    initial = OmegaConf.to_container(recipe, resolve=True)["env"]["nemo_gym"]
+    parser = GlobalConfigDictParser()
+    merged = parser.parse(
+        GlobalConfigDictParserConfig(
+            initial_global_config_dict=OmegaConf.create(
+                {
+                    **initial,
+                    "policy_base_url": "http://127.0.0.1:8000/v1",
+                    "policy_api_key": "test-key",
+                    "policy_model_name": recipe.policy.model_name,
+                    "error_on_agent_without_environment_server": True,
+                }
+            ),
+            skip_load_from_cli=True,
+            skip_load_from_dotenv=True,
+            offline=True,
+        )
+    )
+    valid_servers = {
+        server.name for server in parser.filter_for_server_instance_configs(merged)
+    }
+    agent_overrides = {
+        name: instance["responses_api_agents"]
+        for name, instance in initial.items()
+        if isinstance(instance, dict) and "responses_api_agents" in instance
+    }
+    assert agent_overrides
+    for name, overrides in agent_overrides.items():
+        assert name in valid_servers
+        composed = merged[name]["responses_api_agents"]
+        assert OmegaConf.merge(composed, overrides) == composed
+        fronting_environments = [
+            environment_name
+            for environment_name in valid_servers
+            for server in merged[environment_name]
+            .get("environment_servers", {})
+            .values()
+            if name in environment_server_agent_names(server)
+        ]
+        assert len(fronting_environments) == 1
+
+
 # Where docker/Dockerfile puts the NeMo RL source (its WORKDIR and COPY target).
 CONTAINER_REPO_ROOT = "/opt/nemo-rl/"
 
