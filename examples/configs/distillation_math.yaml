@@ -251,6 +251,10 @@ policy: &POLICY_BASE
         # collective refit consume them there. Set true to copy them to CPU first, which
         # lowers transient GPU memory and slows every refit.
         real_quant_export_cpu_offload: false
+        # Real-quant collective refit: sync all policy ranks every N exported groups
+        # (1 = before every group). Larger N lets ranks overlap export with the
+        # broadcast; the end of the stream always syncs.
+        real_quant_refit_sync_every: 1
         vllm_cfg:
             http_api_server_count: 1 # Positive process count; values >1 require async_engine: true and expose_http_server: true.
             async_engine: false

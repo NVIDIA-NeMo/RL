@@ -675,6 +675,8 @@ def _stub_vllm_patches(monkeypatch, captured_extra_env_vars):
         "_patch_vllm_radio_native_loader",
         "_patch_vllm_radio_final_layernorm",
         "_patch_vllm_nano_vl_projector_loader",
+        "_patch_vllm_lilicorr_split_refit",
+        "_patch_vllm_dflash2_nonfinite_draft_fallback",
         "_patch_vllm_glm_decoder_sequence_parallel_moe",
     ):
         monkeypatch.setattr(patches, patch_name, lambda _logger: None)
@@ -1195,3 +1197,27 @@ def test_packed_capture_refuses_an_unchecked_vllm(
             processor, lambda: True, history_factory=PackedSelectedLogprobs
         )
     assert processor.add_request is original_add
+
+
+@pytest.mark.parametrize(
+    ("installed", "expect_skip"),
+    [("0.30.2", True), ("0.33.0", False), ("0.35.1", False)],
+)
+def test_draft_patch_skips_only_on_vllm_before_the_drafters(
+    monkeypatch, installed, expect_skip
+):
+    """A missing drafter file means "too old" before 0.33 and "moved" from 0.33 on."""
+
+    def missing(_relative_path):
+        raise RuntimeError("not found")
+
+    monkeypatch.setattr(patches, "_get_vllm_file", missing)
+    monkeypatch.setattr(patches.importlib.metadata, "version", lambda _pkg: installed)
+    infos = []
+    logger = SimpleNamespace(info=lambda *args: infos.append(args))
+    if expect_skip:
+        assert patches._draft_patch_file_or_skip("x.py", logger, "thing") is None
+        assert len(infos) == 1
+    else:
+        with pytest.raises(RuntimeError, match="not found"):
+            patches._draft_patch_file_or_skip("x.py", logger, "thing")

@@ -49,10 +49,22 @@ def validate_real_quant_policy_config(policy_config: PolicyConfig) -> None:
     vllm_cfg = generation_config["vllm_cfg"]
     vllm_kwargs = generation_config.get("vllm_kwargs") or {}
     speculative_config = vllm_kwargs.get("speculative_config") or {}
-    if speculative_config.get("num_speculative_tokens", 0):
+    from nemo_rl.models.policy.draft_config import coerce_draft_config
+
+    draft_config = coerce_draft_config(policy_config.get("draft"))
+    # Real-quant refit streams only a co-trained DFlash-family drafter (BF16,
+    # after the ModelOpt groups). MTP and checkpoint-loaded drafters would keep
+    # their dummy start weights, since real-quant forces load_format=dummy.
+    refits_drafter = (
+        draft_config is not None
+        and draft_config.enabled
+        and draft_config.speculator_type in ("dflash", "dspark", "lilicorr")
+    )
+    if speculative_config.get("num_speculative_tokens", 0) and not refits_drafter:
         raise ValueError(
-            "policy.generation.real_quant=true does not support speculative "
-            "decoding: native real-quant refit never refits the drafter"
+            "policy.generation.real_quant=true supports speculative decoding only "
+            "with a co-trained dflash, dspark or lilicorr drafter (policy.draft); "
+            "native real-quant refit refits no other drafter"
         )
     if vllm_cfg["kv_cache_dtype"] != "auto":
         raise ValueError(

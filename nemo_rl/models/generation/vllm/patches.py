@@ -1386,7 +1386,205 @@ def ensure_vllm_source_compat() -> None:
     _patch_vllm_radio_native_loader(patch_logger)
     _patch_vllm_radio_final_layernorm(patch_logger)
     _patch_vllm_nano_vl_projector_loader(patch_logger)
+    _patch_vllm_lilicorr_split_refit(patch_logger)
+    _patch_vllm_dflash2_nonfinite_draft_fallback(patch_logger)
     _patch_vllm_glm_decoder_sequence_parallel_moe(patch_logger)
+
+
+_LILICORR_COVERAGE_OLD = """        missing = expected - seen
+        if missing:
+            raise ValueError(
+                f"LiLiCorr checkpoint coverage mismatch: missing={sorted(missing)}"
+            )
+"""
+_LILICORR_COVERAGE_NEW = """        missing = expected - seen
+        # NeMo RL: an RL refit streams the drafter over several load_weights
+        # calls, so check coverage only for a complete load (vllm#66069).
+        from vllm.model_executor.model_loader.mtp_validation import (
+            is_mtp_completeness_check_enabled as _nrl_coverage_check_enabled,
+        )
+
+        if missing and _nrl_coverage_check_enabled():
+            raise ValueError(
+                f"LiLiCorr checkpoint coverage mismatch: missing={sorted(missing)}"
+            )
+"""
+
+
+_LILICORR_MATERIALIZE_OLD = """    @torch.no_grad()
+    def materialize_inference_buffers(
+        self, device: torch.device, dtype: torch.dtype
+    ) -> None:
+        \"\"\"Build inference-only views/copies after checkpoint weights are loaded.\"\"\"
+"""
+_LILICORR_MATERIALIZE_NEW = """    @torch.no_grad()
+    def materialize_inference_buffers(
+        self, device: torch.device, dtype: torch.dtype
+    ) -> None:
+        \"\"\"NeMo RL: rebuild, then refill existing buffers IN PLACE.
+
+        Captured CUDA graphs hold the first buffers' storage; rebinding new
+        tensors after a refit would leave the graphs scoring with stale head
+        weights.
+        \"\"\"
+        names = (
+            "_attn_bias",
+            "_fused_edge_weight",
+            "_fused_edge_bias",
+            "_factor_input_splits",
+            "_rank_frac_col",
+            "_is_top1_col",
+        )
+        previous = {name: getattr(self, name, None) for name in names}
+        self._nrl_build_inference_buffers(device, dtype)
+
+        def same(a, b):
+            return a.shape == b.shape and a.dtype == b.dtype and a.device == b.device
+
+        for name in names:
+            old, new = previous[name], getattr(self, name)
+            if old is None:
+                continue
+            if isinstance(old, tuple):
+                if len(old) == len(new) and all(same(o, n) for o, n in zip(old, new)):
+                    for o, n in zip(old, new):
+                        o.copy_(n)
+                    setattr(self, name, old)
+            elif same(old, new):
+                old.copy_(new)
+                setattr(self, name, old)
+
+    @torch.no_grad()
+    def _nrl_build_inference_buffers(
+        self, device: torch.device, dtype: torch.dtype
+    ) -> None:
+        \"\"\"Build inference-only views/copies after checkpoint weights are loaded.\"\"\"
+"""
+_LILICORR_INIT_OLD = """        self._rank_frac_col: torch.Tensor
+        self._is_top1_col: torch.Tensor
+
+"""
+_LILICORR_INIT_NEW = """        self._rank_frac_col: torch.Tensor
+        self._is_top1_col: torch.Tensor
+        # NeMo RL: build the buffers at construction. A dummy-weight start (the
+        # drafter's weights arrive by refit) never runs load_weights, so the first
+        # forward would find none; the first refit refills them in place.
+        if not self.slot_embedding.is_meta:
+            self.materialize_inference_buffers(
+                self.slot_embedding.device, self.slot_embedding.dtype
+            )
+
+"""
+
+
+# The release the LiLiCorr/DFlash2 patches were written for. It ships every file
+# they patch, so on this release or later a missing file means vLLM moved it.
+_DRAFT_PATCHES_VLLM_RELEASE = (0, 33)
+
+
+def _draft_patch_file_or_skip(relative_path: str, logger, what: str) -> str | None:
+    """Return the vLLM file to patch, or None on an older vLLM without it."""
+    try:
+        return _get_vllm_file(relative_path)
+    except RuntimeError:
+        try:
+            installed = Version(importlib.metadata.version("vllm")).release[:2]
+        except importlib.metadata.PackageNotFoundError:
+            installed = ()
+        if installed >= _DRAFT_PATCHES_VLLM_RELEASE:
+            raise
+        logger.info("vLLM %s has no %s; skipping its patch.", installed, what)
+        return None
+
+
+def _patch_vllm_lilicorr_split_refit(logger) -> None:
+    """Make vLLM 0.33's LiLiCorr drafter work as an RL-refit speculator.
+
+    1. ``load_weights`` raised unless every head/convolution tensor arrived in one
+       call; a refit streams the drafter in buckets. Gate the check on vLLM's
+       ``is_mtp_completeness_check_enabled`` scope (``_load_draft_weights``
+       disables it; startup loads keep it). ModelUpdateCoverage still proves every
+       streamed draft tensor loaded.
+    2. Inference buffers are built only in ``load_weights``, so a dummy-weight
+       start (weights by refit) failed on the first forward. Build them at
+       construction.
+    3. Rebuilding replaced the buffer tensors, which captured CUDA graphs would
+       not see. Refill them in place.
+    Port of vllm-project/vllm#66069 (closed unmerged) and the in-place refill of
+    #64692 to vLLM 0.33. Each call site still rebuilds after every load, which is
+    a pure function of the head weights loaded so far.
+    """
+    file_to_patch = _draft_patch_file_or_skip(
+        "model_executor/models/lilicorr.py", logger, "LiLiCorr drafter"
+    )
+    if file_to_patch is None:
+        return
+
+    replacements = (
+        (_LILICORR_COVERAGE_OLD, _LILICORR_COVERAGE_NEW),
+        (_LILICORR_MATERIALIZE_OLD, _LILICORR_MATERIALIZE_NEW),
+        (_LILICORR_INIT_OLD, _LILICORR_INIT_NEW),
+    )
+    with _locked_file_patch(file_to_patch) as (content, write_back):
+        if all(new in content for _, new in replacements):
+            return
+        if any(content.count(old) != 1 for old, _ in replacements):
+            raise RuntimeError(
+                "LiLiCorr refit patch requires the vLLM 0.33 lilicorr.py or its "
+                f"fully patched form: {file_to_patch}"
+            )
+        for old, new in replacements:
+            content = content.replace(old, new, 1)
+        write_back(content)
+    logger.info("Patched LiLiCorr for split refits, dummy starts and in-place buffers.")
+
+
+_DFLASH2_SCORES_OLD = """        scores = self._score_candidates(candidate_ids, unary_logits, hidden_states)
+"""
+_DFLASH2_SCORES_NEW = """        scores = self._score_candidates(candidate_ids, unary_logits, hidden_states)
+        # NeMo RL: a non-finite draft step proposes candidate 0 with q = 1.
+        # The drafter's sliding-window attention can turn NaN when a KV tile
+        # straddling the window start loads an evicted block (masked, but
+        # 0 * NaN = NaN). Probabilistic rejection then resamples from a NaN
+        # residual and emits token 0. A one-hot proposal keeps the step
+        # lossless: it is accepted with p(token), else resampled from p.
+        nonfinite = ~torch.isfinite(scores).flatten(2).all(-1)
+        fallback = torch.full_like(scores, float("-inf"))
+        fallback[..., 0] = 0.0
+        scores = torch.where(nonfinite[..., None, None], fallback, scores)
+"""
+
+
+def _patch_vllm_dflash2_nonfinite_draft_fallback(logger) -> None:
+    """Keep DFlash2/LiLiCorr probabilistic drafting lossless on NaN drafts.
+
+    On long contexts vLLM 0.33's sliding-window drafter (LiLiCorr: 8192) emits
+    all-NaN hidden states for ~40 positions each time the window start crosses
+    a KV block boundary: the attention tile straddling the window start loads
+    the evicted block's masked V rows, and 0 * NaN = NaN. With
+    ``draft_sample_method: greedy`` the NaN drafts are only rejected. With
+    ``probabilistic``, the cached draft distribution is NaN, the rejection
+    sampler's residual max(p - q, 0) is NaN, and the recovered token is id 0:
+    every request past ~10k tokens gets bursts of token 0 followed by
+    degenerate text (the AA-LCR drop with the drafter enabled). Replace a non-finite step's scores
+    with a one-hot on candidate 0 so the step degrades to a lossless greedy
+    proposal.
+    """
+    file_to_patch = _draft_patch_file_or_skip(
+        "v1/worker/gpu/spec_decode/dflash2/speculator.py", logger, "DFlash2 speculator"
+    )
+    if file_to_patch is None:
+        return
+    with _locked_file_patch(file_to_patch) as (content, write_back):
+        if _DFLASH2_SCORES_NEW in content:
+            return
+        if content.count(_DFLASH2_SCORES_OLD) != 1:
+            raise RuntimeError(
+                "DFlash2 NaN-draft patch requires the vLLM 0.33 dflash2 "
+                f"speculator or its patched form: {file_to_patch}"
+            )
+        write_back(content.replace(_DFLASH2_SCORES_OLD, _DFLASH2_SCORES_NEW, 1))
+    logger.info("Patched DFlash2/LiLiCorr to propose one-hot drafts on NaN scores.")
 
 
 def _apply_vllm_patches(
@@ -1406,4 +1604,6 @@ def _apply_vllm_patches(
     _patch_vllm_radio_native_loader(patch_logger)
     _patch_vllm_radio_final_layernorm(patch_logger)
     _patch_vllm_nano_vl_projector_loader(patch_logger)
+    _patch_vllm_lilicorr_split_refit(patch_logger)
+    _patch_vllm_dflash2_nonfinite_draft_fallback(patch_logger)
     _patch_vllm_glm_decoder_sequence_parallel_moe(patch_logger)
