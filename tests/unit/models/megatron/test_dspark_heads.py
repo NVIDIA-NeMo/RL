@@ -315,6 +315,14 @@ def _run_tp_markov_checkpoint(
     init_file: str,
     checkpoint_dir: str,
 ) -> None:
+    from nemo_rl.models.megatron.dcp_metadata import (
+        install_dcp_metadata_allowlist_patch,
+    )
+
+    # This spawned worker loads the heads by file path, so nothing else here
+    # installs the patch that lets Megatron-core read Python 3.13 DCP metadata.
+    install_dcp_metadata_allowlist_patch()
+
     from megatron.core import dist_checkpointing
     from megatron.core.dist_checkpointing.mapping import ShardedTensor
 
