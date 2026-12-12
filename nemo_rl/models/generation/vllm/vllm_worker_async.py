@@ -98,6 +98,8 @@ from nemo_rl.models.generation.vllm.config import (
 )
 from nemo_rl.models.generation.vllm.multi_api import MultiAPIServerPool
 from nemo_rl.models.generation.vllm.output_limits import per_request_output_limits
+from nemo_rl.models.generation.vllm.packed_logprobs import PackedSelectedLogprobs
+from nemo_rl.models.generation.vllm.patches import PackedCaptureLogprobs
 from nemo_rl.models.generation.vllm.progress_reader import VllmProgressReader
 from nemo_rl.models.generation.vllm.request_pipeline import (
     rollout_output,
@@ -367,6 +369,10 @@ class VllmAsyncGenerationWorkerImpl(
     BaseVllmGenerationWorker,
 ):
     _prefix_writer: PrefixWriterPool | None
+    _packed_capture_hook: PackedCaptureLogprobs | None
+    # token_capture.forest.invalidate_rewritten_history, set by
+    # setup_token_capture: a rewritten-history call is served but fails capture.
+    _invalidate_rewritten_history: bool = False
 
     def __init__(
         self,
@@ -462,6 +468,7 @@ class VllmAsyncGenerationWorkerImpl(
         # In-flight captured calls, by request and by Gym's model-call ID.
         self._capture_registry = CaptureRegistry()
         self._capture_sink: Any | None = None
+        self._packed_capture_hook: PackedCaptureLogprobs | None = None
         # Generation-prefix cuts and restores; a no-op unless setup_token_capture
         # enables them.
         self._prefix_recovery: PrefixRecovery | NoPrefixRecovery = NoPrefixRecovery()
@@ -897,6 +904,7 @@ class VllmAsyncGenerationWorkerImpl(
         prefix_write_max_tokens: int,
         prefix_writers: int,
         prefix_read_max_rows: int,
+        invalidate_rewritten_history: bool = False,
     ) -> MediaColumnSpec | None:
         """Host ledger-authoritative token capture in this worker.
 
@@ -916,6 +924,11 @@ class VllmAsyncGenerationWorkerImpl(
         if self._prefix_writer is not None:
             raise RuntimeError(
                 "Token capture with a prefix writer is already installed"
+            )
+        packed_logprobs = self.cfg["vllm_cfg"].get("packed_capture_logprobs")
+        if packed_logprobs and self._http_engine_client is None:
+            raise ValueError(
+                "Packed captured logprobs require an async HTTP API server"
             )
         # Deferred: nemo_gym is an optional extra absent in non-gym runs.
         from nemo_gym.token_id_capture.adapters.vllm import VLLMCaptureAdapter
@@ -999,6 +1012,7 @@ class VllmAsyncGenerationWorkerImpl(
             else:
                 raise ValueError(f"Unsupported media capture family {media_family!r}")
         self._capture_media = capture_media
+        self._invalidate_rewritten_history = invalidate_rewritten_history
         self._hash_captured_media = capture_media and generation_prefix_cuts_enabled
         self._capture_sink = sink
         if generation_prefix_cuts_enabled and self._http_engine_client is None:
@@ -1063,6 +1077,18 @@ class VllmAsyncGenerationWorkerImpl(
                 writer.close()
                 raise
             self._prefix_writer = writer
+        if packed_logprobs:
+
+            async def install_packed_capture() -> None:
+                if self._packed_capture_hook is not None:
+                    self._packed_capture_hook.close()
+                self._packed_capture_hook = PackedCaptureLogprobs(
+                    self._http_engine_client.output_processor,
+                    lambda: _CAPTURED_MODEL_CALL.get() is not None,
+                    history_factory=PackedSelectedLogprobs,
+                )
+
+            await self._http_engine_client._run_on_engine_loop(install_packed_capture)
         if self._api_server_pool is not None:
             await self._api_server_pool.command(
                 "capture",
@@ -1081,6 +1107,7 @@ class VllmAsyncGenerationWorkerImpl(
                     "prefix_write_max_tokens": prefix_write_max_tokens,
                     "prefix_writers": prefix_writers,
                     "prefix_read_max_rows": prefix_read_max_rows,
+                    "invalidate_rewritten_history": invalidate_rewritten_history,
                 },
             )
         if not capture_media:
@@ -1193,6 +1220,7 @@ class VllmAsyncGenerationWorkerImpl(
         generation_cut_routed_experts: torch.Tensor | None = None,
         generation_cut_sampler_topk: tuple[torch.Tensor, torch.Tensor] | None = None,
         resumed_generation_token_ids: list[int] | None = None,
+        rewritten_history: bool = False,
     ) -> None:
         """Admit one ledger-forwarded call into the capture layer.
 
@@ -1247,6 +1275,9 @@ class VllmAsyncGenerationWorkerImpl(
             routed_experts_dtype=self._cut_routes_dtype,
             restored_routed_experts=generation_cut_routed_experts,
             restored_sampler_topk=generation_cut_sampler_topk,
+            rewritten_history=(
+                self._invalidate_rewritten_history and rewritten_history
+            ),
         )
         self._capture_registry.add(request, state)
         # Counted once Gym's begin_call has accepted a restored cut.
@@ -1629,7 +1660,9 @@ class VllmAsyncGenerationWorkerImpl(
                 sampler_topk_token_ids=sampler_topk[0],
                 sampler_topk_logprobs=sampler_topk[1],
             )
-        if self._capture_top_logprobs > 0 and sampler_topk is None:
+        if state.rewritten_history:
+            coords = self.token_capture.fail_call(call, reason="rewritten_history")
+        elif self._capture_top_logprobs > 0 and sampler_topk is None:
             coords = self.token_capture.fail_call(
                 call, reason="missing sampler top-k tensors"
             )
@@ -2419,6 +2452,10 @@ class VllmAsyncGenerationWorkerImpl(
                 # Off the loop: close can wait on the writer's telemetry flush.
                 await asyncio.to_thread(prefix_writer.close)
                 self._prefix_writer = None
+            packed_hook = getattr(self, "_packed_capture_hook", None)
+            if packed_hook is not None:
+                packed_hook.close()
+                self._packed_capture_hook = None
             # Waiting for a wedged TQ write here would make actor shutdown hang.
             prefix_recovery = getattr(self, "_prefix_recovery", None)
             if prefix_recovery is not None:

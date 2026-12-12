@@ -248,6 +248,7 @@ _CHECKPOINT_DURATION_PHASES = {
     "gym_prepare_median_reply_seconds": "gym_prepare_median_reply",
     "gym_commit_slowest_reply_seconds": "gym_commit_slowest_reply",
     "gym_commit_median_reply_seconds": "gym_commit_median_reply",
+    "gym_release_seconds": "gym_release",
     "total_load_seconds": "total",
     "snapshot_resolution_seconds": "snapshot_resolution",
     "dataloader_load_seconds": "dataloader_load",

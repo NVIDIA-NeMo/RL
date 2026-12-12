@@ -738,11 +738,26 @@ class TestPPOValidation:
         with pytest.raises(ValueError, match="value_training_mode=whole_batch"):
             validate_single_controller_config(mc)
 
-    def test_rejects_a_privileged_value_with_forest_training(self):
-        mc = self._privileged_config()
+    @pytest.mark.parametrize("value_seq_len", [351, 352])
+    @pytest.mark.parametrize("training_mode", ["whole_batch", "split"])
+    def test_forest_privileged_value_preserves_training_constraints(
+        self, value_seq_len: int, training_mode: str
+    ) -> None:
+        mc = self._privileged_config(value_seq_len=value_seq_len)
+        mc.token_capture.enabled = True
         mc.token_capture.forest = ForestConfig(enabled=True)
-
-        with pytest.raises(ValueError, match="privileged_value does not support"):
+        mc.ppo.value_training_mode = training_mode
+        for model_config in (mc.policy, mc.value):
+            model_config["megatron_cfg"]["enabled"] = True
+            model_config["sequence_packing"] = {"enabled": False}
+            model_config["logprob_batch_size"] = 1
+        if training_mode == "split":
+            with pytest.raises(ValueError, match="value_training_mode=whole_batch"):
+                validate_single_controller_config(mc)
+        elif value_seq_len < 352:
+            with pytest.raises(ValueError, match="value.max_total_sequence_length"):
+                validate_single_controller_config(mc)
+        else:
             validate_single_controller_config(mc)
 
     def test_rejects_an_unloadable_privileged_value_prefix_builder(self):
@@ -790,6 +805,24 @@ class TestPPOValidation:
             validate_single_controller_config(mc)
         else:
             with pytest.raises(ValueError, match="length_penalty requires"):
+                validate_single_controller_config(mc)
+
+    @pytest.mark.parametrize("use_gym", [False, True])
+    def test_prioritize_later_turns_requires_gym(self, use_gym):
+        mc = _make_master_config()
+        mc.env = {"should_use_nemo_gym": use_gym}
+        mc.policy["generation"]["vllm_cfg"] = {
+            "async_engine": True,
+            "expose_http_server": True,
+            "prioritize_later_turns": True,
+        }
+        mc.policy["generation"]["vllm_kwargs"] = {"scheduling_policy": "priority"}
+        if use_gym:
+            validate_single_controller_config(mc)
+        else:
+            with pytest.raises(
+                ValueError, match="prioritize_later_turns requires NeMo-Gym"
+            ):
                 validate_single_controller_config(mc)
 
     @pytest.mark.parametrize("algorithm", ["grpo", "ppo"])

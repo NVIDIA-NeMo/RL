@@ -25,6 +25,7 @@ import asyncio
 import copy
 import logging
 import secrets
+import time
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -82,6 +83,7 @@ from nemo_rl.models.generation.prefix_recovery.restore import (
 from nemo_rl.models.generation.vllm.captured_chat_logprobs import (
     CapturedChatLogprobsMixin,
 )
+from nemo_rl.models.generation.vllm.config import aged_turn_priority
 from nemo_rl.models.generation.vllm.generation_cut_route import (
     register_generation_cut_route,
 )
@@ -157,6 +159,22 @@ class NeMoRLMeasureChatRequest(NeMoRLChatCompletionRequest):
 
     def build_tok_params(self, model_config: Any) -> Any:
         return replace(super().build_tok_params(model_config), max_total_tokens=None)
+
+
+def apply_scheduling_priority(request: Any, *, vllm_cfg: Mapping[str, Any]) -> None:
+    """Set the priority vLLM schedules a Gym call at, from the turn priority it brought.
+
+    With ``vllm_cfg.turn_priority_aging_s`` the priority is aged at the call's
+    arrival. The native route and the Dynamo engine adapter both call this, so a
+    call is scheduled the same way on either path.
+    """
+    aging_s = vllm_cfg.get("turn_priority_aging_s")
+    if aging_s is not None:
+        request.priority = aged_turn_priority(
+            request.priority,
+            aging_s=aging_s,
+            arrival_ms=time.time_ns() // 1_000_000,
+        )
 
 
 def chat_request_from_render(request: dict[str, Any]) -> NeMoRLChatCompletionRequest:
@@ -374,6 +392,7 @@ class NeMoRLOpenAIServingMixin:
         # Resolve before TQ reads without mutating the host's ng_capture dictionary.
         serving_admission = admission
         verify_retained_media = False
+        rewritten_history = False
         if managed_capture:
             decision = resolve_capture_input(
                 admission,
@@ -389,6 +408,7 @@ class NeMoRLOpenAIServingMixin:
             admission = decision.storage
             serving_admission = decision.serving
             verify_retained_media = decision.verify_retained_media
+            rewritten_history = decision.rewritten_history
 
         return RenderedChat(
             template_token_ids=list(engine_prompt["prompt_token_ids"]),
@@ -399,6 +419,7 @@ class NeMoRLOpenAIServingMixin:
             admission=admission,
             serving_admission=serving_admission,
             verify_retained_media=verify_retained_media,
+            rewritten_history=rewritten_history,
             request_max_tokens=request_max_tokens,
             reasoning_ended=ended,
             conversation=conversation,
@@ -501,6 +522,7 @@ class RenderedChat:
     # How the prompt is served: "token_in" reads the prefix from TQ.
     serving_admission: Any
     verify_retained_media: bool
+    rewritten_history: bool
     # The output budget the request asked for, before the render lowered it.
     request_max_tokens: Optional[int]
     # Whether reasoning is over before the call generates (reasoning_ended).
@@ -1020,6 +1042,7 @@ def register_routes(
                 )
                 for field, value in sampling.items():
                     setattr(request, field, value)
+            apply_scheduling_priority(request, vllm_cfg=generation_config["vllm_cfg"])
             generator = await openai_serving_chat.create_chat_completion(
                 request, raw_request
             )

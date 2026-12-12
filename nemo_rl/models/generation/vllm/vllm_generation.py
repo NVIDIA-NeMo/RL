@@ -220,6 +220,7 @@ class _TokenCaptureSetup:
     prefix_write_max_tokens: int
     prefix_writers: int
     prefix_read_max_rows: int
+    invalidate_rewritten_history: bool
 
 
 class VllmGeneration(GenerationInterface):
@@ -917,6 +918,7 @@ class VllmGeneration(GenerationInterface):
         prefix_write_max_tokens: int,
         prefix_writers: int,
         prefix_read_max_rows: int,
+        invalidate_rewritten_history: bool = False,
     ) -> "Optional[MediaColumnSpec]":
         """Install ledger-authoritative token capture in every DP-leader worker.
 
@@ -944,6 +946,7 @@ class VllmGeneration(GenerationInterface):
             prefix_write_max_tokens,
             prefix_writers,
             prefix_read_max_rows,
+            invalidate_rewritten_history,
         )
         futures = self.worker_group.run_all_workers_single_data(
             "setup_token_capture",
@@ -2147,9 +2150,13 @@ class VllmGeneration(GenerationInterface):
     def drain_latest_logger_metrics(self) -> dict[str, Any]:
         """Consume latest values without transferring full worker histories."""
         metrics = self.drain_latest_vllm_logger_metrics()
-        if metrics and self._dynamo_runtime is not None:
+        # From the URLs: the controller's pickled copy has no runtime object.
+        if metrics and self.dynamo_frontend_urls:
+            # Deferred: only a Dynamo run loads the managed runtime.
+            from nemo_rl.models.generation.dynamo.managed_runtime import frontend_load
+
             # A call waiting in a frontend is in no engine's counts.
-            metrics.update(self._dynamo_runtime.frontend_load())
+            metrics.update(frontend_load(self.dynamo_frontend_urls))
         return metrics
 
     def __del__(self) -> None:

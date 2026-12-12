@@ -178,6 +178,14 @@ While GAE is the default for PPO, the implementation also supports running witho
 
 - **`"raw_reward"`**: Raw reward as advantage (no value model, no baselines)
 
+### Masked Rows in SingleController Whitening
+
+| Key | Values | Behavior |
+| --- | --- | --- |
+| `ppo.masked_reward_policy` | `exclude` (default), `include` | `exclude` retains existing GAE and whitening over loss-bearing rows. `include` also computes GAE and whitening over verified response tokens in real, loss-masked rows; execution padding stays excluded. |
+
+Loss masks are unchanged: included rows still contribute no policy or critic loss. `include` requires GAE with advantage normalization and the SingleController PPO entrypoint. This uses GRPO's `masked_reward_policy` naming, but PPO computes per-token GAE statistics rather than a group reward baseline. PPO does not support `exclude_infra` in this version.
+
 ## PPO Training Loop
 
 The PPO training loop, [ppo_train](../../nemo_rl/algorithms/ppo.py), follows this sequence each step:
@@ -264,7 +272,7 @@ value:
 - **Budget**: `value.max_total_sequence_length` and every enabled value `sequence_packing` / `dynamic_batching` token budget must cover `policy.max_total_sequence_length + max_total_tokens + 256`; setup checks this at startup. The SWE builder truncates fields to fit `max_total_tokens` in the order `fail_to_pass` > `golden_patch` > `test_patch` > `pass_to_pass`, and marks a cut field in the block.
 - **Another environment**: point `prefix_builder_fqn` at a function `build_privilege_prefix(extra_env_info, tokenizer, cfg) -> (block, stats)` in your own module; `stats` carries `wanted_tokens`, `kept_tokens` and `truncated_fields`. An empty block fails the run rather than silently training a blind critic. The module may also define `validate_prefix_builder_kwargs(kwargs)`, which config validation calls at startup so a bad `prefix_builder_kwargs` fails before any worker starts.
 - **SWE data**: each prompt's `extra_env_info` must carry the instance's fields, either under `responses_create_params.metadata` (directly or in its `instance_dict` JSON) or at the row's top level. The golden patch is read from `golden_patch`, `gold_patch` or `patch`; R2E-Gym's structured `parsed_commit_content` is reassembled into a diff. A prompt without a golden patch fails the run.
-- **Constraints**: requires `ppo.value_training_mode: whole_batch`; the split value-training path does not splice the reference block. Not supported with `token_capture.forest.enabled: true` yet. The legacy `run_ppo.py` entrypoint rejects an enabled block.
+- **Constraints**: requires `ppo.value_training_mode: whole_batch`; the split value-training path does not splice the reference block. Forest training is supported: every physical row receives its prompt's reference block, and critic values are mapped back to policy token positions before advantage computation. The legacy `run_ppo.py` entrypoint rejects an enabled block.
 - **Warm start**: keep `max_total_tokens` and `prefix_builder_kwargs` identical to the critic-pretraining run you warm-start from; they decide what gets truncated.
 - **Metrics**: `privilege/*` per trained prompt, e.g. `privilege/frac_truncated` (share of prompts whose block was cut), `privilege/block_tokens_mean` and `privilege/dropped_tokens_mean`. `critic/privilege_prefix_tokens` is the number of prefix tokens the critic workers spliced into a value-training step; it is above 0 only when the critic really receives the blocks.
 - **Checkpoints**: the cached blocks are saved as `privilege_prefixes.pt` next to the replay-buffer metadata and restored with the replay groups on resume.
@@ -366,7 +374,7 @@ value_loss_fn:
 - **`ppo.value_training_mode`**: SingleController critic execution: `whole_batch` (default) trains each epoch on the assembled batch; `split` replays its chunks and performs one optimizer update per epoch. Split mode does not currently overlap critic training with policy work.
 - **`ppo.policy_training_start_step`**: Number of critic-only warmup steps before policy training begins
 - **`ppo.warm_start_value_checkpoint`**: Checkpoint step directory whose `value/` seeds the critic on a fresh run. See [Warm-Starting the Critic](#warm-starting-the-critic)
-- **`ppo.seq_logprob_error_threshold`**: Nullable sequence-level multiplicative probability-error threshold. PPO always logs sequence-level train/generation mismatch metrics; when this is set, sequences above the threshold are excluded from advantage and loss computation.
+- **`ppo.seq_logprob_error_threshold`**: Nullable sequence-level multiplicative probability-error threshold. PPO always logs sequence-level train/generation mismatch metrics; when this is set, sequences above the threshold are excluded from loss and, by default (`masked_reward_policy: exclude`), advantage computation. With SingleController PPO's `masked_reward_policy: include`, verified real response tokens remain in GAE and whitening; policy and critic loss masks and execution-padding exclusion are unchanged.
 - **`ppo.async_ppo`**: Enables replay-buffer-based asynchronous PPO. See [Asynchronous PPO](#asynchronous-ppo) for requirements and staleness controls.
 - **`ppo.adv_estimator.name`**: Set to `"gae"` for GAE advantage estimation (PPO default)
 - **`ppo.adv_estimator.gae_lambda`**: GAE $\lambda$ parameter (bias-variance tradeoff, typically 0.95)
