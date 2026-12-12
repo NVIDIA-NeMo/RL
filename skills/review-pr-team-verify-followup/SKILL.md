@@ -169,7 +169,7 @@ author is clearly still pushing to (a commit in the last 15 minutes).
    3. `POST git/commits` with `parents` = [head]. The author and committer are the reviewer, with
       their work email (`git config user.email`), so DCO passes. The message is
       `<type>(<scope>): <what> (review follow-up)`, then `Signed-off-by:` with the same name and
-      email. No `Co-Authored-By`.
+      email.
    4. `PATCH git/refs/heads/<branch>` with `force: false`.
 
    If the ref update fails because the author pushed meanwhile, drop the commit, mark nothing
