@@ -76,6 +76,7 @@ def _master_config(*, num_prompts_per_step: int = 8, **async_kwargs) -> MasterCo
             **async_kwargs,
         ),
         grpo=GRPOConfig.model_construct(
+            val_period=0,
             num_prompts_per_step=num_prompts_per_step,
             num_generations_per_prompt=4,
             skip_reference_policy_logprobs_calculation=False,
@@ -126,6 +127,18 @@ def test_queue_recycle_rejects_dynamic_filtering(queue_sampler: SamplerConfig) -
     cfg.grpo.max_num_epochs = None
     cfg.grpo.use_dynamic_sampling = True
     with pytest.raises(ValueError, match="queue_recycle.*use_dynamic_sampling"):
+        validate_single_controller_config(cfg)
+
+
+@pytest.mark.parametrize(("val_period", "val_at_end"), [(1, False), (0, True)])
+def test_queue_recycle_rejects_validation_that_drains_training(
+    queue_sampler: SamplerConfig, val_period: int, val_at_end: bool
+) -> None:
+    cfg = _master_config(sampler=queue_sampler)
+    cfg.grpo.max_num_epochs = None
+    cfg.grpo.val_period = val_period
+    cfg.grpo.val_at_end = val_at_end
+    with pytest.raises(ValueError, match="queue_recycle.*periodic or final validation"):
         validate_single_controller_config(cfg)
 
 
@@ -561,6 +574,7 @@ class TestWrongPathFaultToleranceIsRejected:
                 rollout_failure=rollout_failure,
             ),
             grpo=GRPOConfig.model_construct(
+                val_period=0,
                 num_prompts_per_step=2,
                 num_generations_per_prompt=4,
                 skip_reference_policy_logprobs_calculation=False,

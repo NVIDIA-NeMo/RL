@@ -319,6 +319,47 @@ def test_response_free_result_requires_token_capture(compatibility_response):
     )
 
 
+@pytest.mark.parametrize("capture", [False, True])
+@pytest.mark.parametrize("compatibility_response", [False, True])
+def test_taskset_validation_retains_rewards_without_response(
+    capture: bool, compatibility_response: bool
+) -> None:
+    class Collector:
+        def run_examples(
+            self, *, examples, head_server_config, route_failures_to_sidecar
+        ):
+            async def score(row):
+                reply = _reply(row)
+                del reply["result"]["response"]
+                return row, reply["result"] if compatibility_response else reply
+
+            return [score(row) for row in examples]
+
+    cls = NemoGym.__ray_metadata__.modified_class
+    env = cls.__new__(cls)
+    env.__init__({})
+    env.rh = object()
+    env.rch = Collector()
+    env.head_server_config = object()
+    env._tokenizer = object()
+    env._token_capture_enabled = capture
+    env._environment_server_routes = {"weather:train": "weather_environment"}
+
+    async def collect():
+        return [
+            item
+            async for item in env._stream_rollouts(
+                [_row()], "validation", skip_postprocess=True
+            )
+        ]
+
+    [(row_index, agent_ref, result, _)] = asyncio.run(collect())
+    assert row_index == 0
+    assert agent_ref is None
+    assert result["full_result"]["reward"] == 0.75
+    assert result["receipt"] is None
+
+
 @pytest.mark.parametrize("attempt,capture_key", [(0, "17-0"), (2, "17-0-a2")])
 def test_episode_receipt_uses_fallback_identity_without_response(attempt, capture_key):
     row = _row()

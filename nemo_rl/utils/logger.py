@@ -43,7 +43,7 @@ from rich.logging import RichHandler
 from rich.panel import Panel
 from torch.utils.tensorboard import SummaryWriter
 
-from nemo_rl.data.interfaces import LLMMessageLogType
+from nemo_rl.data.interfaces import LLMMessageLogType, VLMMessageLogType
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.experience.metric_utils import is_histogram_metric
 from nemo_rl.telemetry.host_memory import RAY_NODE_MEM_TOTAL, RAY_NODE_MEM_USED
@@ -1791,7 +1791,7 @@ def configure_rich_logging(
 
 
 def print_message_log_samples(
-    message_logs: list[LLMMessageLogType],
+    message_logs: list[LLMMessageLogType | VLMMessageLogType],
     rewards: list[float],
     num_samples: int = 5,
     step: int = 0,

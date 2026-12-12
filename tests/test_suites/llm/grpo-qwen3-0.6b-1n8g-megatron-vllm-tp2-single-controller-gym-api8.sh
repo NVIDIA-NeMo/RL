@@ -56,6 +56,12 @@ jq -c '.responses_create_params.tools |= (.[0:1])' \
 PYTHONUNBUFFERED=1 uv run examples/run_grpo_single_controller.py \
     --config "$CONFIG_PATH" \
     grpo.max_num_steps=$MAX_STEPS \
+    grpo.val_at_start=true \
+    grpo.val_period=0 \
+    grpo.val_at_end=true \
+    grpo.max_val_samples=2 \
+    grpo.val_batch_size=2 \
+    grpo.val_num_generations_per_prompt=1 \
     logger.log_dir="$LOG_DIR" \
     logger.wandb_enabled=True \
     logger.wandb.project=nemo-rl \
@@ -69,8 +75,9 @@ PYTHONUNBUFFERED=1 uv run examples/run_grpo_single_controller.py \
     2>&1 | tee "$RUN_LOG"
 
 uv run tests/json_dump_tb_logs.py "$LOG_DIR" --output_path "$JSON_METRICS"
-
 uv run tests/check_metrics.py "$JSON_METRICS" \
+    "set(data[\"validation/accuracy\"]) == {\"0\", \"$MAX_STEPS\"}" \
+    'all_finite(data["validation/accuracy"])' \
     'max(data["train/reward"]) > 0.1' \
     'median(data["train/gen_kl_error"]) < 0.002' \
     'all_finite(data["train/loss"])' \
