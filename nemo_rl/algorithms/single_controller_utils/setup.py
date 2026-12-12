@@ -2700,9 +2700,7 @@ def setup_single_controller(
                 validate_dataset_agent_coverage(
                     nemo_gym_shards, route_datasets, agent_names=dataset_agent_names
                 )
-                if not is_ppo_run(master_config) and (
-                    kinds := exclude_infra_policy_kinds(cast(GRPOConfig, algo_cfg))
-                ):
+                if kinds := exclude_infra_policy_kinds(algo_cfg):
                     validate_policy_failure_kinds(nemo_gym_shards, kinds)
                 env_handles["nemo_gym"] = cast(EnvironmentInterface, nemo_gym_shards)
                 setup_timing_metrics.nemo_gym_init_time_s = gym_time
@@ -2863,10 +2861,8 @@ def setup_single_controller(
     )
 
     pad_id = int(getattr(tokenizer, "pad_token_id", 0) or 0)
-    # exclude_infra kinds for both payload paths; None for PPO.
-    policy_failure_kinds = exclude_infra_policy_kinds(
-        None if is_ppo_run(master_config) else cast(GRPOConfig, algo_cfg)
-    )
+    # exclude_infra kinds for both payload paths (GRPO and PPO).
+    policy_failure_kinds = exclude_infra_policy_kinds(algo_cfg)
     tq_buffer = TQReplayBuffer(
         dp_client,
         partition_id=partition_id,

@@ -2737,6 +2737,57 @@ class TestSetup:
         assert tq_buffer.call_args.kwargs["policy_failure_kinds"] == expected
         assert rollout_manager.call_args.kwargs["policy_failure_kinds"] == expected
 
+    @pytest.mark.parametrize("policy", ["exclude_infra", "include", "exclude"])
+    def test_ppo_policy_failure_kinds_reach_payload_paths_and_gym_validation(
+        self, policy: str, patched_factories
+    ):
+        """ppo.masked_reward_policy=exclude_infra wires ppo.policy_failure_kinds
+        through payload builders and validates them against NeMo Gym shards."""
+        mc = _forest_ppo_config(_make_forest_master_config())
+        mc.ppo.masked_reward_policy = policy
+        mc.ppo.policy_failure_kinds = [
+            *DEFAULT_POLICY_FAILURE_KINDS,
+            "custom:policy_fault",
+        ]
+        policy_handle = patched_factories["fake_policy"]
+        policy_handle.cfg = mc.policy
+        policy_handle.sharding_annotations.get_axis_size.return_value = 1
+        value = MagicMock(name="value")
+        value.cfg = mc.value
+        value.sharding_annotations.get_axis_size.return_value = 1
+        fake_gym_shards = MagicMock(name="gym_shards")
+        patched_factories["setup_response_data"].return_value = (list(range(8)), None)
+
+        with (
+            patch.object(sc_setup_mod, "_build_value", return_value=(value, 0.0)),
+            patch.object(
+                sc_setup_mod, "build_nemo_gym_actors", return_value=fake_gym_shards
+            ),
+            patch.object(sc_setup_mod.ray, "get", return_value=None),
+            patch.object(sc_setup_mod, "router_replay_enabled", return_value=False),
+            patch(
+                "nemo_rl.experience.rollout_reassembler_actor.create_rollout_reassembler_actors",
+                return_value=[MagicMock()],
+            ),
+            patch.object(sc_setup_mod, "TQReplayBuffer") as tq_buffer,
+            patch.object(sc_setup_mod, "RolloutManager") as rollout_manager,
+        ):
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+        expected = (
+            frozenset(mc.ppo.policy_failure_kinds)
+            if policy == "exclude_infra"
+            else None
+        )
+        assert tq_buffer.call_args.kwargs["policy_failure_kinds"] == expected
+        assert rollout_manager.call_args.kwargs["policy_failure_kinds"] == expected
+        if policy == "exclude_infra":
+            patched_factories["validate_policy_failure_kinds"].assert_called_once_with(
+                fake_gym_shards, expected
+            )
+        else:
+            patched_factories["validate_policy_failure_kinds"].assert_not_called()
+
     @pytest.mark.parametrize(
         ("wandb_enabled", "table_flag", "expected"),
         [(False, True, False), (True, False, False), (True, True, True)],

@@ -4525,7 +4525,7 @@ def collect_dataset_agent_names(datasets: Mapping[str, Any]) -> dict[str, set[st
 def validate_policy_failure_kinds(
     shard_set: NemoGymShardSet, kinds: Collection[str]
 ) -> None:
-    """Fail at setup on a ``grpo.policy_failure_kinds`` name that Gym does not register.
+    """Fail at setup on a ``policy_failure_kinds`` name that Gym does not register.
 
     The driver runs without the ``nemo_gym`` extra, so one actor checks the names.
     """
@@ -4533,7 +4533,7 @@ def validate_policy_failure_kinds(
         shard_set.all_handles[0].refused_failure_kinds.remote(sorted(kinds))
     )
     if refused:
-        raise ValueError(f"grpo.policy_failure_kinds has names Gym refuses: {refused}")
+        raise ValueError(f"policy_failure_kinds has names Gym refuses: {refused}")
 
 
 def validate_dataset_agent_coverage(

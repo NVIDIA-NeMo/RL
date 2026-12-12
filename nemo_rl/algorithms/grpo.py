@@ -21,7 +21,7 @@ from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass, fields
-from typing import Any, Callable, Literal, Optional, TypeVar, cast
+from typing import Any, Callable, Literal, Optional, Protocol, TypeVar, cast
 
 import numpy as np
 import ray
@@ -405,6 +405,14 @@ class AgentOverrideConfig(BaseModel, extra="forbid"):
     normalize_rewards: Optional[bool] = None
 
 
+MaskedRewardPolicy = Literal["include", "exclude_infra", "exclude"]
+
+
+class _MaskedRewardPolicyConfig(Protocol):
+    masked_reward_policy: MaskedRewardPolicy
+    policy_failure_kinds: list[str]
+
+
 class GRPOConfig(BaseModel, extra="allow"):
     num_prompts_per_step: int = 32
     num_generations_per_prompt: int = 16
@@ -415,9 +423,7 @@ class GRPOConfig(BaseModel, extra="allow"):
     normalize_rewards: bool = True
     # Which rows vote in the advantage statistics; loss masks are unchanged.
     # See "Masked rewards in advantage statistics" in docs/guides/grpo.md.
-    masked_reward_policy: Literal["include", "exclude_infra", "exclude"] = (
-        "exclude_infra"
-    )
+    masked_reward_policy: MaskedRewardPolicy = "exclude_infra"
     # Gym failure kinds the policy caused; read only by "exclude_infra". Exact
     # match. See the same guide section.
     policy_failure_kinds: list[str] = Field(
@@ -831,7 +837,9 @@ def _validate_seq_logprob_error_in_loss(master_config: Any) -> None:
             "and ppo.masked_reward_policy=exclude, or set "
             "seq_logprob_error_in_loss=false to filter before advantage calculation. "
             "Normalization then follows ppo.masked_reward_policy: exclude uses "
-            "the filtered batch; include retains real loss-masked response tokens."
+            "the filtered batch; include and exclude_infra retain nonzero-weight "
+            "loss-masked response tokens (excluding infrastructure failures under "
+            "exclude_infra)."
         )
     policy = master_config.policy
     if "megatron_cfg" not in policy or not policy["megatron_cfg"]["enabled"]:
@@ -3109,24 +3117,26 @@ def _binary_participation(loss_weights: torch.Tensor) -> torch.Tensor:
     return (loss_weights != 0).to(dtype)
 
 
-def _votes_by_dataset_weight(grpo_config: GRPOConfig) -> bool:
+def _votes_by_dataset_weight(algo_config: _MaskedRewardPolicyConfig) -> bool:
     """True for ``include`` and ``exclude_infra``, which vote by dataset weight.
 
-    See "Masked rewards in advantage statistics" in docs/guides/grpo.md.
+    Shared by GRPO and SingleController PPO. See "Masked rewards in advantage
+    statistics" in docs/guides/grpo.md and docs/guides/ppo.md.
     """
-    return grpo_config.masked_reward_policy in ("include", "exclude_infra")
+    return algo_config.masked_reward_policy in ("include", "exclude_infra")
 
 
 def exclude_infra_policy_kinds(
-    grpo_config: GRPOConfig | None,
+    algo_config: _MaskedRewardPolicyConfig | None,
 ) -> frozenset[str] | None:
-    """``grpo.policy_failure_kinds`` under ``exclude_infra``, else ``None``.
+    """``policy_failure_kinds`` under ``exclude_infra``, else ``None``.
 
-    See "Masked rewards in advantage statistics" in docs/guides/grpo.md.
+    Shared by GRPO and SingleController PPO. See "Masked rewards in advantage
+    statistics" in docs/guides/grpo.md and docs/guides/ppo.md.
     """
-    if grpo_config is None or grpo_config.masked_reward_policy != "exclude_infra":
+    if algo_config is None or algo_config.masked_reward_policy != "exclude_infra":
         return None
-    return frozenset(grpo_config.policy_failure_kinds)
+    return frozenset(algo_config.policy_failure_kinds)
 
 
 def _include_valid_mask(
@@ -3163,19 +3173,20 @@ def _include_valid_mask(
 
 def _advantage_valid_mask(
     sample_mask: torch.Tensor,
-    grpo_config: GRPOConfig,
+    algo_config: _MaskedRewardPolicyConfig,
     dataset_loss_multiplier: torch.Tensor | None,
 ) -> torch.Tensor:
-    """Statistics participation at the estimator, per ``grpo.masked_reward_policy``.
+    """Statistics participation at the estimator, per ``masked_reward_policy``.
 
-    ``include`` and ``exclude_infra`` let every row with a nonzero dataset
-    weight vote (``_include_valid_mask``); ``exclude`` lets the rows with a
-    nonzero (final) loss weight vote. All return a binary mask and leave
-    ``sample_mask`` unchanged. The legacy trainers carry no
-    synthetic placeholder rows; the SingleController stage excludes its
-    token-capture placeholders itself (see ``advantage_stage.py``).
+    Shared by GRPO and SingleController PPO. ``include`` and ``exclude_infra``
+    let every row with a nonzero dataset weight vote (``_include_valid_mask``);
+    ``exclude`` lets the rows with a nonzero (final) loss weight vote. All
+    return a binary mask and leave ``sample_mask`` unchanged. The legacy
+    trainers carry no synthetic placeholder rows; the SingleController stage
+    excludes its token-capture placeholders and execution padding itself (see
+    ``advantage_stage.py``).
     """
-    if _votes_by_dataset_weight(grpo_config):
+    if _votes_by_dataset_weight(algo_config):
         return _include_valid_mask(dataset_loss_multiplier, sample_mask)
     return _binary_participation(sample_mask)
 

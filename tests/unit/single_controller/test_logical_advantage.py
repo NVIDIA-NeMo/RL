@@ -19,6 +19,7 @@ import math
 from collections import defaultdict
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -33,9 +34,18 @@ from nemo_rl.algorithms.advantage_estimator import (
 )
 from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier
 from nemo_rl.algorithms.forest_utils.utils import pad_forest_step_rows
-from nemo_rl.algorithms.grpo import AgentOverrideConfig, GRPOConfig
+from nemo_rl.algorithms.grpo import (
+    AgentOverrideConfig,
+    GRPOConfig,
+    exclude_infra_policy_kinds,
+)
 from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.loss.interfaces import make_objective_reduction
+from nemo_rl.algorithms.loss.loss_functions import (
+    ClippedPGLossFn,
+    MseValueLossConfig,
+    MseValueLossFn,
+)
 from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.single_controller import SingleControllerActor
 from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
@@ -61,6 +71,8 @@ from nemo_rl.data_plane.schema import (
     GROUP_ID_TAG,
     ROUTER_EXCLUDED_ROWS,
 )
+from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+from nemo_rl.experience.rollouts import infra_failure_flags
 from tests.unit.single_controller.test_advantage_stage import _InlineActor, _RowStore
 
 
@@ -937,14 +949,27 @@ def test_unsupported_forest_estimator_or_objective_is_rejected(grpo, loss):
     assert not ctrl._dp_client.puts
 
 
-def _ppo_controller(meta, data, *, masked_reward_policy="exclude", **gae):
+def _ppo_controller(
+    meta,
+    data,
+    *,
+    masked_reward_policy: str | None = None,
+    overlong_filtering: bool = False,
+    seq_logprob_error_threshold: float | None = None,
+    policy_logprobs_required: bool = False,
+    **gae,
+):
     """The GRPO harness above, switched to PPO with per-row GAE."""
-    ctrl = _controller(meta, data)
-    config = PPOConfig(
-        num_generations_per_prompt=ctrl._algo_cfg.num_generations_per_prompt,
-        masked_reward_policy=masked_reward_policy,
-        adv_estimator=GAEConfig(gae_lambda=1.0, gae_gamma=1.0, **gae),
-    )
+    ctrl = _controller(meta, data, policy_logprobs_required=policy_logprobs_required)
+    ppo_kwargs: dict[str, Any] = {
+        "num_generations_per_prompt": ctrl._algo_cfg.num_generations_per_prompt,
+        "overlong_filtering": overlong_filtering,
+        "seq_logprob_error_threshold": seq_logprob_error_threshold,
+        "adv_estimator": GAEConfig(gae_lambda=1.0, gae_gamma=1.0, **gae),
+    }
+    if masked_reward_policy is not None:
+        ppo_kwargs["masked_reward_policy"] = masked_reward_policy
+    config = PPOConfig(**ppo_kwargs)
     ctrl._algo_cfg = config
     ctrl._is_ppo = True
     ctrl._advantage_estimator = GeneralizedAdvantageEstimator(
@@ -954,7 +979,7 @@ def _ppo_controller(meta, data, *, masked_reward_policy="exclude", **gae):
         advantage=ctrl._advantage_cfg,
         algo=config,
         is_ppo=True,
-        policy_logprobs_required=False,
+        policy_logprobs_required=policy_logprobs_required,
         reference_logprobs_required=False,
         teacher_logprobs_required=False,
         message_level_advantage_penalties_enabled=False,
@@ -1032,33 +1057,256 @@ def test_forest_ppo_whitening_excludes_masked_rows_and_execution_padding() -> No
     assert data["advantages"][2:].count_nonzero() == 0
 
 
-@pytest.mark.parametrize("mask_field", ["mask_sample", "sample_mask"])
-def test_ppo_masked_reward_policy_changes_whitening_not_loss(mask_field: str) -> None:
-    meta, data = _batch([("a", [(0.0, 2), (1.0, 1)])], padding=True)
-    data = _with_values(data, seed=1)
-    data[mask_field][2] = True if mask_field == "mask_sample" else 0.0
+def _ordinary_participation_batch() -> tuple[KVBatchMeta, TensorDict]:
+    """Six non-Forest rows spanning every participation category:
+    0-1 trainable, 2 pre-filter zero-weight, 3 policy-fault mask_sample,
+    4 infra-fault mask_sample, 5 overlong-truncated."""
+    rewards = torch.tensor([1.0, 2.0, 50.0, 0.0, -50.0, 0.5])
+    n = rewards.numel()
+    data = TensorDict(
+        {
+            "prompt_ids_for_adv": torch.tensor([[17, 42]] * n),
+            "total_reward": rewards,
+            "token_mask": torch.tensor([[0.0, 1.0, 1.0]] * n),
+            "input_lengths": torch.full((n,), 3),
+            "sample_mask": torch.tensor([1.0, 1.0, 0.0, 1.0, 1.0, 1.0]),
+            "mask_sample": torch.tensor([False, False, False, True, True, False]),
+            "truncated": torch.tensor([False, False, False, False, False, True]),
+            "prev_logprobs": torch.full((n, 3), -0.5),
+            "generation_logprobs": torch.full((n, 3), -0.5),
+        },
+        batch_size=[n],
+    )
+    data = _with_values(data, seed=3)
+    meta = KVBatchMeta(
+        "train",
+        "train",
+        [f"r{i}" for i in range(n)],
+        fields=list(data.keys()),
+        tags=[{GROUP_ID_TAG: "a"} for _ in range(n)],
+    )
+    return meta, data
+
+
+def _forest_participation_batch() -> tuple[KVBatchMeta, TensorDict]:
+    """Six Forest owners + execution padding spanning every participation category:
+    slots 0-1 trainable, slot 2 pre-filter zero-weight, slot 3 policy-fault
+    mask_sample, slot 4 infra-fault mask_sample, slot 5 overlong-truncated,
+    last row execution padding with live token_mask and huge reward."""
+    meta, data = _batch(
+        [("a", [(1.0, 2), (2.0, 1), (50.0, 1), (0.0, 1), (-50.0, 1), (0.5, 1)])],
+        padding=True,
+    )
+    data = _with_values(data, seed=4)
+    data["sample_mask"][3] = 0.0
+    data["mask_sample"][4] = True
+    data["mask_sample"][5] = True
+    data["truncated"][6] = True
     data["token_mask"][-1] = torch.tensor([0.0, 1.0, 1.0])
-    inputs = data.clone()
-    results = {}
-    for policy in ("exclude", "include"):
-        current = inputs.clone()
-        ctrl = _ppo_controller(meta, current, masked_reward_policy=policy)
-        asyncio.run(ctrl._advantage_stage(meta))
-        results[policy] = current["advantages"].clone()
-        assert current["sample_mask"].tolist() == [1.0, 1.0, 0.0, 0.0]
-        assert current["advantages"][2:].count_nonzero() == 0
-    keep = torch.tensor([1.0, 1.0, 0.0, 0.0])
-    real = torch.tensor([1.0, 1.0, 1.0, 0.0]).unsqueeze(-1)
-    expected, _ = ctrl._advantage_estimator.compute_advantage(
-        prompt_ids=None,
-        rewards=inputs["total_reward"].float(),
-        mask=inputs["token_mask"] * real,
-        values=inputs["values"],
+    n = data.batch_size[0]
+    data["prev_logprobs"] = torch.full((n, 3), -0.5)
+    data["generation_logprobs"] = torch.full((n, 3), -0.5)
+    meta = KVBatchMeta(
+        "train", "train", meta.sample_ids, fields=list(data.keys()), tags=meta.tags
+    )
+    return meta, data
+
+
+def _apply_ingestion_infra_mask(
+    data: TensorDict, algo_cfg: GRPOConfig | PPOConfig, infra_row: int, policy_row: int
+) -> TensorDict:
+    """Mirror rollout ingestion zeroing sample_mask on infra failures under exclude_infra."""
+    out = data.clone()
+    kinds = exclude_infra_policy_kinds(algo_cfg)
+    if kinds is not None:
+        env_extras = [{} for _ in range(out.batch_size[0])]
+        env_extras[policy_row] = {"mask_sample": True, "failure_kind": "agent_timeout"}
+        env_extras[infra_row] = {"mask_sample": True}
+        out["sample_mask"][infra_failure_flags(env_extras, kinds)] = 0.0
+    return out
+
+
+@pytest.mark.parametrize("layout", ["ordinary", "forest"])
+@pytest.mark.parametrize("policy", [None, "exclude", "include", "exclude_infra"])
+def test_unified_masked_reward_participation_across_grpo_and_ppo(
+    layout: str, policy: str | None
+) -> None:
+    """Default and explicit policies apply identical row participation rules to
+    GRPO and PPO across ordinary and Forest layouts without altering loss masks."""
+    if layout == "ordinary":
+        meta, base = _ordinary_participation_batch()
+        policy_row, infra_row, seq_err_row = 3, 4, 1
+        keep_mask = torch.tensor([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        votes_by_policy = {
+            "exclude": torch.tensor([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            "exclude_infra": torch.tensor([1.0, 1.0, 0.0, 1.0, 0.0, 1.0]),
+            "include": torch.tensor([1.0, 1.0, 0.0, 1.0, 1.0, 1.0]),
+        }
+        trainable_slice = slice(0, 1)
+        masked_indices = [1, 2, 3, 4, 5]
+    else:
+        meta, base = _forest_participation_batch()
+        policy_row, infra_row, seq_err_row = 4, 5, 2
+        keep_mask = torch.tensor([1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+        votes_by_policy = {
+            "exclude": torch.tensor([1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            "exclude_infra": torch.tensor([1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0]),
+            "include": torch.tensor([1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0]),
+        }
+        trainable_slice = slice(0, 2)
+        masked_indices = [2, 3, 4, 5, 6, 7]
+
+    # Trigger post-filter seq_logprob_error masking on one otherwise-trainable row.
+    base["generation_logprobs"][seq_err_row] = torch.tensor([-0.5, -5.0, -5.0])
+
+    effective_grpo = "exclude_infra" if policy is None else policy
+    grpo_kwargs: dict[str, Any] = {
+        "overlong_filtering": True,
+        "seq_logprob_error_threshold": 2.0,
+    }
+    if policy is not None:
+        grpo_kwargs["masked_reward_policy"] = policy
+    grpo_probe = GRPOConfig(**grpo_kwargs)
+    assert grpo_probe.masked_reward_policy == effective_grpo
+    grpo_data = _apply_ingestion_infra_mask(base, grpo_probe, infra_row, policy_row)
+    grpo_ctrl = _controller(
+        meta,
+        grpo_data,
+        grpo=({"masked_reward_policy": grpo_probe.masked_reward_policy} | grpo_kwargs),
+        policy_logprobs_required=True,
+    )
+    asyncio.run(grpo_ctrl._advantage_stage(meta))
+    torch.testing.assert_close(grpo_data["sample_mask"], keep_mask)
+    if layout == "forest":
+        assert grpo_data["advantages"][masked_indices].count_nonzero() == 0
+    if layout == "ordinary":
+        owner_rewards = base["total_reward"]
+        owner_votes = votes_by_policy[effective_grpo]
+    else:
+        owner_rewards = base["total_reward"][[0, 2, 3, 4, 5, 6]]
+        owner_votes = votes_by_policy[effective_grpo][[0, 2, 3, 4, 5, 6]]
+    expected_baseline = (owner_rewards * owner_votes).sum() / owner_votes.sum()
+    expected_grpo = (base["total_reward"][0] - expected_baseline).expand_as(
+        grpo_data["advantages"][trainable_slice]
     )
     torch.testing.assert_close(
-        results["include"], expected * inputs["token_mask"] * keep.unsqueeze(-1)
+        grpo_data["advantages"][trainable_slice][:, 1:],
+        expected_grpo[:, 1:],
     )
-    assert not torch.allclose(results["include"], results["exclude"])
+
+    effective_ppo = "exclude" if policy is None else policy
+    ppo_probe = PPOConfig(
+        **({"masked_reward_policy": policy} if policy is not None else {})
+    )
+    assert ppo_probe.masked_reward_policy == effective_ppo
+    ppo_data = _apply_ingestion_infra_mask(base, ppo_probe, infra_row, policy_row)
+    ppo_inputs = ppo_data.clone()
+    ppo_ctrl = _ppo_controller(
+        meta,
+        ppo_data,
+        masked_reward_policy=policy,
+        overlong_filtering=True,
+        seq_logprob_error_threshold=2.0,
+        policy_logprobs_required=True,
+    )
+    asyncio.run(ppo_ctrl._advantage_stage(meta))
+    torch.testing.assert_close(ppo_data["sample_mask"], keep_mask)
+    assert ppo_data["advantages"][masked_indices].count_nonzero() == 0
+    expected_gae, _ = ppo_ctrl._advantage_estimator.compute_advantage(
+        prompt_ids=None,
+        rewards=ppo_inputs["total_reward"].float(),
+        mask=ppo_inputs["token_mask"] * votes_by_policy[effective_ppo].unsqueeze(-1),
+        values=ppo_inputs["values"],
+    )
+    torch.testing.assert_close(
+        ppo_data["advantages"],
+        expected_gae * ppo_inputs["token_mask"] * keep_mask.unsqueeze(-1),
+    )
+
+
+@pytest.mark.parametrize("layout", ["ordinary", "forest"])
+@pytest.mark.parametrize("policy", ["include", "exclude_infra"])
+def test_ppo_statistics_participation_does_not_enable_policy_or_critic_loss(
+    layout: str, policy: str
+) -> None:
+    """Included post-filter rows shift whitening while masked, zero-weight,
+    infra-failed, and padding rows produce zero policy and critic gradients."""
+    if layout == "ordinary":
+        meta, base = _ordinary_participation_batch()
+        policy_row, infra_row = 3, 4
+        masked_rows = torch.tensor([False, False, True, True, True, True])
+    else:
+        meta, base = _forest_participation_batch()
+        policy_row, infra_row = 4, 5
+        masked_rows = torch.tensor([False, False, False, True, True, True, True, True])
+
+    results = {}
+    for run_policy in ("exclude", policy):
+        cfg = PPOConfig(masked_reward_policy=run_policy, overlong_filtering=True)
+        current = _apply_ingestion_infra_mask(base, cfg, infra_row, policy_row)
+        ctrl = _ppo_controller(
+            meta,
+            current,
+            masked_reward_policy=run_policy,
+            overlong_filtering=True,
+        )
+        asyncio.run(ctrl._advantage_stage(meta))
+        results[run_policy] = current
+
+    assert not torch.allclose(
+        results[policy]["advantages"], results["exclude"]["advantages"]
+    )
+    batch = results[policy]
+    loss_mask = batch["token_mask"] * batch["sample_mask"].unsqueeze(-1)
+    assert batch["advantages"][masked_rows].count_nonzero() == 0
+    data = BatchedDataDict(
+        {
+            "token_mask": batch["token_mask"],
+            "sample_mask": batch["sample_mask"],
+            "advantages": batch["advantages"],
+            "returns": batch["returns"],
+            "values": batch["values"],
+            "prev_logprobs": batch["prev_logprobs"],
+            "generation_logprobs": batch["generation_logprobs"],
+            "reference_policy_logprobs": batch["prev_logprobs"],
+            "input_lengths": batch["input_lengths"],
+        }
+    )
+    logprobs = batch["prev_logprobs"][:, 1:].clone().requires_grad_()
+    actor_loss, _ = ClippedPGLossFn(ClippedPGLossConfig())(
+        next_token_logprobs=logprobs,
+        data=data,
+        global_valid_seqs=(batch["sample_mask"] != 0).sum(),
+        global_valid_toks=loss_mask[:, 1:].sum(),
+    )
+    actor_grad = torch.autograd.grad(actor_loss, logprobs)[0]
+    values = batch["values"].clone().requires_grad_()
+    critic_loss, _ = MseValueLossFn(MseValueLossConfig())(
+        logits=values,
+        data=data,
+        global_valid_seqs=(batch["sample_mask"] != 0).sum(),
+        global_valid_toks=loss_mask.sum(),
+    )
+    critic_grad = torch.autograd.grad(critic_loss, values)[0]
+    assert torch.isfinite(actor_loss) and torch.isfinite(critic_loss)
+    assert actor_grad[masked_rows].count_nonzero() == 0
+    assert critic_grad[masked_rows].count_nonzero() == 0
+    kept = (~masked_rows).nonzero().flatten()
+    retained = data.select_indices(kept)
+    retained_actor_loss, _ = ClippedPGLossFn(ClippedPGLossConfig())(
+        next_token_logprobs=logprobs[kept],
+        data=retained,
+        global_valid_seqs=(batch["sample_mask"] != 0).sum(),
+        global_valid_toks=loss_mask[:, 1:].sum(),
+    )
+    retained_critic_loss, _ = MseValueLossFn(MseValueLossConfig())(
+        logits=values[kept],
+        data=retained,
+        global_valid_seqs=(batch["sample_mask"] != 0).sum(),
+        global_valid_toks=loss_mask.sum(),
+    )
+    torch.testing.assert_close(actor_loss, retained_actor_loss)
+    torch.testing.assert_close(critic_loss, retained_critic_loss)
 
 
 def test_ppo_keeps_gae_advantages_for_weighted_rows() -> None:

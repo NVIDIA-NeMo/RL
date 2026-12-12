@@ -404,19 +404,46 @@ def test_default_policy_failure_kinds_follow_gyms_shared_kind_list() -> None:
 
 def test_exclude_infra_policy_kinds_only_under_exclude_infra() -> None:
     """Only exclude_infra asks the rollout builders to zero infra-failed rows."""
-    kinds = grpo_mod.exclude_infra_policy_kinds(
-        GRPOConfig(
-            masked_reward_policy="exclude_infra",
-            policy_failure_kinds=["agent_timeout", "critpt:response_incomplete"],
+    from nemo_rl.algorithms.ppo import PPOConfig
+
+    for cfg_cls in (GRPOConfig, PPOConfig):
+        kinds = grpo_mod.exclude_infra_policy_kinds(
+            cfg_cls(
+                masked_reward_policy="exclude_infra",
+                policy_failure_kinds=["agent_timeout", "critpt:response_incomplete"],
+            )
         )
-    )
-    assert kinds == frozenset({"agent_timeout", "critpt:response_incomplete"})
-    for policy in ("include", "exclude"):
-        assert (
-            grpo_mod.exclude_infra_policy_kinds(GRPOConfig(masked_reward_policy=policy))
-            is None
-        )
+        assert kinds == frozenset({"agent_timeout", "critpt:response_incomplete"})
+        for policy in ("include", "exclude"):
+            assert (
+                grpo_mod.exclude_infra_policy_kinds(
+                    cfg_cls(masked_reward_policy=policy)
+                )
+                is None
+            )
     assert grpo_mod.exclude_infra_policy_kinds(None) is None
+
+
+@pytest.mark.parametrize("policy", ["exclude", "include", "exclude_infra"])
+def test_advantage_valid_mask_matches_across_grpo_and_ppo(policy: str) -> None:
+    """GRPO and PPO select identical row participation for every policy."""
+    from nemo_rl.algorithms.ppo import PPOConfig
+
+    pre_filter = torch.tensor([1.0, 0.5, 0.0, 1.0])
+    post_filter = torch.tensor([1.0, 0.0, 0.0, 0.0])
+    grpo_mask = _advantage_valid_mask(
+        post_filter, GRPOConfig(masked_reward_policy=policy), pre_filter
+    )
+    ppo_mask = _advantage_valid_mask(
+        post_filter, PPOConfig(masked_reward_policy=policy), pre_filter
+    )
+    expected = (
+        torch.tensor([1.0, 0.0, 0.0, 0.0])
+        if policy == "exclude"
+        else torch.tensor([1.0, 1.0, 0.0, 1.0])
+    )
+    assert torch.equal(grpo_mask, expected)
+    assert torch.equal(ppo_mask, expected)
 
 
 class TestStatisticsParticipation:
