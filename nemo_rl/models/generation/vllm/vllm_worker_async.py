@@ -25,6 +25,8 @@ import uuid
 import warnings
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
+from functools import partial
+from typing import get_args
 from typing import Any, AsyncGenerator, Optional, cast
 
 import ray
@@ -110,6 +112,7 @@ from nemo_rl.models.generation.vllm.utils import (
     take_reasoning_ended,
     validate_rollout_prompt,
 )
+from nemo_rl.models.generation.vllm.tito_route import register_tito_route
 from nemo_rl.models.generation.vllm.vllm_worker import BaseVllmGenerationWorker
 from nemo_rl.telemetry.setup import shutdown_telemetry
 from nemo_rl.utils.routed_experts_codec import routed_experts_tensor_metadata
@@ -930,6 +933,13 @@ class VllmAsyncGenerationWorkerImpl(
             raise ValueError(
                 "Packed captured logprobs require an async HTTP API server"
             )
+        if self.cfg["vllm_cfg"].get("tito_interface") and (
+            capture_media or top_logprobs or generation_prefix_cuts_enabled
+        ):
+            raise ValueError(
+                "vllm_cfg.tito_interface does not support media capture, sampler "
+                "top-k capture or generation-prefix cuts"
+            )
         # Deferred: nemo_gym is an optional extra absent in non-gym runs.
         from nemo_gym.token_id_capture.adapters.vllm import VLLMCaptureAdapter
         from nemo_gym.token_id_capture.staging import install_capture
@@ -1749,6 +1759,24 @@ class VllmAsyncGenerationWorkerImpl(
         engine_client = self._http_engine_client
         if engine_client is None:
             raise RuntimeError("The HTTP engine client is not initialized.")
+        tito_interface = bool(self.cfg["vllm_cfg"].get("tito_interface"))
+        tito_reject_root_reasons = frozenset(
+            self.cfg["vllm_cfg"].get("tito_reject_root_reasons") or ()
+        )
+        if tito_reject_root_reasons:
+            # Deferred: nemo_gym is an optional extra absent in non-gym runs.
+            from nemo_gym.token_id_capture.staging.records import RootReason
+
+            unknown = tito_reject_root_reasons - set(get_args(RootReason))
+            if unknown:
+                raise ValueError(
+                    "vllm_cfg.tito_reject_root_reasons names unknown Gym root "
+                    f"reasons: {sorted(unknown)}"
+                )
+        if tito_interface and self._return_routed_experts_enabled():
+            raise ValueError(
+                "vllm_cfg.tito_interface does not support returning routed experts"
+            )
         server = chat_server.build_chat_server(
             self,
             engine_client=engine_client,
@@ -1756,6 +1784,14 @@ class VllmAsyncGenerationWorkerImpl(
             cfg=self.cfg,
         )
         chat_server.register_routes(app, server, host=self, generation_config=self.cfg)
+        if tito_interface:
+            register_tito_route(
+                app,
+                worker=self,
+                engine_client=engine_client,
+                abort_request_capture=partial(chat_server.abort_request_capture, self),
+                reject_root_reasons=tito_reject_root_reasons,
+            )
         chat_server.install_log_filters()
         return app
 

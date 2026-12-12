@@ -1544,7 +1544,14 @@ def _install_fake_vllm_openai_modules(monkeypatch):
         "vllm.renderers.online_renderer",
         OnlineRenderer=OnlineRenderer,
     )
-    make_module("vllm.renderers.hf", HfRenderer=type("HfRenderer", (), {}))
+    make_module(
+        "vllm.renderers.hf",
+        HfRenderer=type("HfRenderer", (), {}),
+        resolve_chat_template=MagicMock(return_value="chat-template"),
+        resolve_chat_template_content_format=lambda **kwargs: (
+            "string" if kwargs["given_format"] == "auto" else kwargs["given_format"]
+        ),
+    )
 
     def with_cancellation(handler):
         handler.cancels_on_disconnect = True
@@ -1649,6 +1656,8 @@ def _setup_fake_vllm_app(
     *,
     with_cancellation: Callable[..., Any] | None = None,
     openai_serving_chat: type | None = None,
+    vllm_cfg: dict[str, Any] | None = None,
+    hf_tokenizer: Any | None = None,
 ):
     """Build the worker's HTTP routes against the fake vLLM modules.
 
@@ -1660,6 +1669,9 @@ def _setup_fake_vllm_app(
             the stub, e.g. the real pinned one with a stub constructor. It must
             record its instances in a class-level ``instances`` list like the
             stub does.
+        vllm_cfg: The worker's ``vllm_cfg``; empty when omitted.
+        hf_tokenizer: When given, the engine serves this tokenizer through
+            vLLM's Hugging Face renderer and returns no routed experts.
 
     Returns:
         The worker, the OpenAIServingChat instance, and the app holding the
@@ -1689,7 +1701,7 @@ def _setup_fake_vllm_app(
         "val_temperature": 0.0,
         "val_top_p": 1.0,
         "val_top_k": None,
-        "vllm_cfg": {},
+        "vllm_cfg": vllm_cfg or {},
     }
     worker.llm = MagicMock(model_config="model-config", renderer="renderer")
     worker._http_engine_client = worker.llm
@@ -1708,6 +1720,11 @@ def _setup_fake_vllm_app(
     worker.llm_async_engine_args.create_model_config.return_value = MagicMock(
         served_model_name="served-model", model="model-path"
     )
+    if hf_tokenizer is not None:
+        renderer = sys.modules["vllm.renderers.hf"].HfRenderer()
+        renderer.get_tokenizer = lambda: hf_tokenizer
+        worker.llm.renderer = renderer
+        worker.llm_async_engine_args.enable_return_routed_experts = False
 
     app = _FakeFastAPIApp()
     worker._setup_vllm_openai_api_server(app)
@@ -6582,6 +6599,84 @@ def test_async_vllm_http_client_forwards_admission_checks() -> None:
     assert calls == [(1, None), (2, "req-2"), (3, "req-3")]
 
 
+_WORKER_MODULE = "nemo_rl.models.generation.vllm.vllm_worker_async"
+
+
+def _setup_tito_interface(monkeypatch, *, reject_root_reasons=(), vllm_cfg=None):
+    """Build the HTTP server with the token-in/token-out interface enabled.
+
+    Args:
+        monkeypatch: The pytest fixture used to install the fake module tree.
+        reject_root_reasons: The worker's ``tito_reject_root_reasons``.
+        vllm_cfg: Further ``vllm_cfg`` keys.
+
+    Returns:
+        The worker, its online renderer, and the qualification and route
+        registration mocks the server setup called.
+    """
+    qualify = MagicMock()
+    register = MagicMock()
+    monkeypatch.setattr(f"{_WORKER_MODULE}.register_tito_route", register)
+    worker, serving_chat, _ = _setup_fake_vllm_app(
+        monkeypatch,
+        vllm_cfg={
+            "tito_interface": True,
+            "tito_reject_root_reasons": list(reject_root_reasons),
+            **(vllm_cfg or {}),
+        },
+        hf_tokenizer=types.SimpleNamespace(eos_token_id=9),
+    )
+    worker._capture_media = False
+    worker._begin_request_capture = MagicMock()
+    return worker, serving_chat.kwargs["online_renderer"], qualify, register
+
+
+def test_tito_interface_rejects_routed_experts_at_server_setup(monkeypatch):
+    monkeypatch.setattr(
+        VllmAsyncGenerationWorkerImpl,
+        "_return_routed_experts_enabled",
+        lambda self: True,
+    )
+
+    with pytest.raises(ValueError, match="does not support returning routed experts"):
+        _setup_tito_interface(monkeypatch)
+
+
+@pytest.mark.parametrize(
+    "unsupported",
+    [
+        {"capture_media": True},
+        {"top_logprobs": 4},
+        {"generation_prefix_cuts_enabled": True},
+    ],
+)
+def test_tito_interface_rejects_capture_features_it_does_not_carry(unsupported):
+    worker = VllmAsyncGenerationWorkerImpl.__new__(VllmAsyncGenerationWorkerImpl)
+    worker._init_token_capture_state()
+    worker.is_model_owner = True
+    worker._api_server_pool = None
+    worker.cfg = {"vllm_cfg": {"tito_interface": True}}
+
+    with pytest.raises(ValueError, match="tito_interface does not support"):
+        asyncio.run(
+            worker.setup_token_capture(
+                {},
+                "staging",
+                prefix_write_max_rows=1,
+                prefix_write_max_tokens=1024,
+                prefix_writers=None,
+                prefix_read_max_rows=1,
+                **unsupported,
+            )
+        )
+
+
+@pytest.mark.nemo_gym
+def test_tito_interface_rejects_unknown_root_reasons_at_server_setup(monkeypatch):
+    with pytest.raises(ValueError, match="unknown Gym root reasons"):
+        _setup_tito_interface(monkeypatch, reject_root_reasons=["compacted"])
+
+
 def test_sync_worker_finishes_queued_batches_before_resetting_the_prefix_cache():
     events = []
 
@@ -6613,3 +6708,8 @@ def test_sync_worker_finishes_queued_batches_before_resetting_the_prefix_cache()
     worker.reset_prefix_cache()
 
     assert events == ["step", "reset with 0 queued"]
+
+
+def test_tito_interface_serves_the_core_route(monkeypatch):
+    worker, _, _, register = _setup_tito_interface(monkeypatch)
+    assert register.call_args.kwargs["worker"] is worker
