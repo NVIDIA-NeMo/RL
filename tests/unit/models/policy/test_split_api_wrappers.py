@@ -180,6 +180,21 @@ def _make_tq_policy() -> tuple[TQPolicy, MagicMock]:
 
 
 class TestTQPolicySplitFanout:
+    def test_dynamic_invalid_metadata_rejected_before_fanout(self):
+        policy, worker_group = _make_tq_policy()
+        policy.use_dynamic_batches = True
+        policy.cfg["dynamic_batching"] = {"train_mb_tokens": 16}
+        policy.dynamic_batching_args = {
+            "input_key": "input_ids",
+            "input_lengths_key": "input_lengths",
+            "sequence_length_round": 4,
+        }
+        meta = _meta()
+        meta.sequence_lengths = [8, 17]
+        with pytest.raises(ValueError, match="exceeds dynamic token budget"):
+            policy.train_microbatches_from_meta(meta)
+        worker_group.run_all_workers_sharded_data.assert_not_called()
+
     def test_pause_with_offloading_waits_for_all_workers(self):
         p, wg = _make_tq_policy()
         with (

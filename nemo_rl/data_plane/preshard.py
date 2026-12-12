@@ -107,6 +107,17 @@ def shard_meta_for_dp(
     input_ids_seqlen = 1
     if dynamic_batching_args is not None:
         input_ids_seqlen = int(dynamic_batching_args["max_tokens_per_microbatch"])
+        sequence_length_round = int(dynamic_batching_args["sequence_length_round"])
+        padded_max = (
+            (max(seq_lens) + sequence_length_round - 1)
+            // sequence_length_round
+            * sequence_length_round
+        )
+        if padded_max > input_ids_seqlen:
+            raise ValueError(
+                f"Padded sequence length {padded_max} exceeds dynamic token budget "
+                f"{input_ids_seqlen}; samples cannot be truncated to fit"
+            )
     skeleton = BatchedDataDict(
         {
             INPUT_IDS: torch.zeros(n, input_ids_seqlen, dtype=torch.int64),

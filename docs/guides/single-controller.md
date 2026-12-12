@@ -18,8 +18,8 @@ uv run examples/run_grpo_single_controller.py --config <your-sc.yaml>
 
 ### AutoModel full-batch baseline
 
-AutoModel supports the initial text GRPO baseline: dense and MoE full-parameter FSDP2, TP=CP=1, fixed microbatches, disaggregated async vLLM, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step` for full-batch execution.
-Packing, dynamic batching, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, dynamic sampling, and token capture are not enabled in this stage.
+AutoModel supports the initial text GRPO baseline: dense and MoE full-parameter FSDP2, TP=CP=1, fixed or dynamic microbatches, disaggregated async vLLM, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step` for full-batch execution.
+AutoModel SC dynamic batching is supported for both full-batch and streaming execution. Packing, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, dynamic sampling, and token capture remain gated.
 Both prompt-drop budgets must be zero.
 Explicit unsupported settings fail at setup.
 
@@ -57,20 +57,19 @@ See the [AutoModel full-batch design](../design-docs/automodel-single-controller
 Text GRPO with the per-prompt `grpo` advantage estimator also accepts `0 < async_rl.min_groups_for_streaming_train < grpo.num_prompts_per_step`.
 The `in_order` sampler accepts the same lookahead settings as full-batch dispatch.
 Ready prompt groups are processed while the remaining groups generate; one optimizer/scheduler update and refit still occur after the entire step.
-The sampler aligns chunks to both training and logprob microbatches on every DP rank.
+With static batching, the sampler aligns chunks to both training and logprob microbatches on every DP rank. With dynamic batching, chunks need only align to the DP split; each dispatch is independently divided into synchronized token-budget microbatches.
 For DP16 with four responses per prompt and MBS1, chunks contain multiples of four prompt groups, so an eight-prompt step can split 4+4.
 Setup rejects a streaming floor that rounds up to the whole step.
 The sampler may return the entire step when it is already ready.
 `train/policy_train_dispatches` records the number of actual policy backward dispatches, including a value of one when the entire step is selected together.
 
-Streaming retains the full-batch restrictions above and additionally requires `loss_fn.positive_example_nll_weight: 0` and zero auxiliary-loss coefficients on the actual AutoModel MoE gates.
+Streaming retains the full-batch restrictions above and additionally requires `loss_fn.positive_example_nll_weight: 0`. Both streaming and dynamic batching require zero auxiliary-loss coefficients on the actual AutoModel MoE gates.
 Token-level and sequence-level losses use the total valid counts across all dispatches; gradients normalize once before clipping.
 FSDP continues synchronizing each backward and retains reduced gradient shards between dispatches.
 This changes floating-point rounding; BF16 full-batch and streaming updates are not expected to be bitwise identical.
 
 Recovery from an interrupted streaming step restores the last committed checkpoint and its rollout metadata.
 
-Streaming is experimental.
 BF16 gradient differences require fixed-input qualification for each model and recipe.
 Qwen3.5 EP16 has not met the declared 1% gradient-difference limit; long-run reward curves do not replace that check.
 

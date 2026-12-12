@@ -130,7 +130,7 @@ from nemo_rl.utils.timer import Timer
 def _validate_streaming_moe_aux_loss(gates: Iterable[Gate]) -> None:
     if any(gate.aux_loss_coeff != 0 for gate in gates):
         raise ValueError(
-            "AutoModel streaming requires MoE auxiliary loss coefficient=0. "
+            "AutoModel streaming or dynamic batching requires MoE auxiliary loss coefficient=0. "
             "For Qwen3.5, set "
             "policy.hf_config_overrides.text_config.router_aux_loss_coef: 0.0."
         )
@@ -1076,12 +1076,13 @@ class AutomodelPolicyWorkerImpl(
             raise RuntimeError("an SC step requires an optimizer and scheduler")
         batch_size = self.cfg["train_global_batch_size"] if gbs is None else gbs
         micro_batch_size = self.cfg["train_micro_batch_size"] if mbs is None else mbs
-        if (
-            batch_size <= 0
-            or micro_batch_size <= 0
-            or batch_size % (self.dp_size * micro_batch_size) != 0
-        ):
-            raise ValueError("GBS must be positive and divisible by DP size × MBS")
+        dynamic = self.cfg["dynamic_batching"]["enabled"]
+        alignment = self.dp_size if dynamic else self.dp_size * micro_batch_size
+        if batch_size <= 0 or micro_batch_size <= 0 or batch_size % alignment != 0:
+            raise ValueError(
+                "GBS and MBS must be positive; GBS must be divisible by "
+                + ("DP size for dynamic batching" if dynamic else "DP size × MBS")
+            )
         state = _TrainStepState(
             loss_fn=loss_fn,
             gbs=batch_size,
@@ -1103,6 +1104,8 @@ class AutomodelPolicyWorkerImpl(
             if isinstance(loss_fn, ClippedPGLossFn)
             else {},
         )
+        if dynamic:
+            _validate_streaming_moe_aux_loss(gate for gate, _ in state.gates)
         self.optimizer.zero_grad()
         self.model.train()
         self._train_step_state = state
@@ -1139,11 +1142,12 @@ class AutomodelPolicyWorkerImpl(
         if (
             minimum != -negative_maximum
             or minimum <= 0
-            or minimum % state.mbs
+            or (not self.cfg["dynamic_batching"]["enabled"] and minimum % state.mbs)
             or state.local_rows + minimum > local_gbs
         ):
             raise ValueError(
-                f"AutoModel SC requires equal positive MBS-aligned rows on every DP rank, "
+                f"AutoModel SC requires equal positive rows on every DP rank "
+                f"(MBS-aligned for static batching), "
                 f"without exceeding {local_gbs} rows per step; "
                 f"received between {minimum} and {-negative_maximum}. Abort this step."
             )
@@ -1190,6 +1194,8 @@ class AutomodelPolicyWorkerImpl(
                 )
             global_valid_seqs = gb_result["global_valid_seqs"]
             global_valid_toks = gb_result["global_valid_toks"]
+            if global_valid_seqs <= 0 or global_valid_toks <= 0:
+                raise ValueError("AutoModel SC step has no valid response tokens")
             processed_iterator, iterator_len = get_microbatch_iterator(
                 gb_result["batch"],
                 cast(dict[str, Any], self.cfg),

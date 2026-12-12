@@ -33,11 +33,14 @@ pytest.importorskip("nemo_automodel")
 
 from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.data_plane.column_io import kv_first_write, write_columns
+from nemo_rl.data_plane.preshard import shard_meta_for_dp
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
 from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.policy import PytorchOptimizerConfig
 from nemo_rl.models.policy.lm_policy import Policy
-from nemo_rl.models.policy.tq_policy import _aggregate_train_results
+from nemo_rl.models.policy.tq_policy import TQPolicy, _aggregate_train_results
 from tests.unit.models.policy.test_automodel_worker import create_test_config
 
 pytestmark = pytest.mark.automodel
@@ -87,6 +90,9 @@ def _make_policy(
     logprob_chunk_size: int | None,
     precision: str = "bfloat16",
     torch_moe: bool = False,
+    dynamic_batching: bool = False,
+    batch_size: int = 4,
+    optimizer: PytorchOptimizerConfig | None = None,
 ) -> tuple[Policy, RayVirtualCluster]:
     cluster = RayVirtualCluster(
         name=cluster_name,
@@ -98,6 +104,8 @@ def _make_policy(
     config = create_test_config(
         model_name, precision=precision, expert_parallel_size=expert_parallel_size
     )
+    if optimizer is not None:
+        config["optimizer"] = optimizer
     automodel_cfg = config["automodel_cfg"]
     if expert_parallel_size == 1:
         # Shipped dense recipes omit the key; setup treats that as EP=1.
@@ -127,16 +135,37 @@ def _make_policy(
         "CUBLAS_WORKSPACE_CONFIG": ":4096:8",
         "NVTE_ALLOW_NONDETERMINISTIC_ALGO": "0",
     }
-    # Automodel SC rejects dynamic batching, so both paths use fixed microbatches.
-    config["dynamic_batching"]["enabled"] = False
+    config["dynamic_batching"].update(
+        enabled=dynamic_batching,
+        train_mb_tokens=64,
+        logprob_mb_tokens=192,
+    )
+    config["train_global_batch_size"] = batch_size
+    config["train_micro_batch_size"] = 2 if dynamic_batching else 1
+    config["make_sequence_length_divisible_by"] = 4
     config["logprob_chunk_size"] = logprob_chunk_size
     tokenizer = get_tokenizer(config["tokenizer"])
     config["generation"] = configure_generation_config(config["generation"], tokenizer)
-    policy = Policy(
+    policy_class = TQPolicy if dynamic_batching else Policy
+    extra = (
+        {
+            "dp_cfg": {
+                "enabled": True,
+                "impl": "transfer_queue",
+                "backend": "simple",
+                "claim_meta_poll_interval_s": 0.5,
+                "simple": {"storage_capacity": 1024, "num_storage_units": 1},
+            }
+        }
+        if dynamic_batching
+        else {}
+    )
+    policy = policy_class(
         cluster=cluster,
         config=config,
         tokenizer=tokenizer,
-        init_reference_model=False,
+        init_reference_model=dynamic_batching,
+        **extra,
     )
     return policy, cluster
 
@@ -471,3 +500,131 @@ def test_partial_dispatch_moe_ep2(tiny_moe_model_path) -> None:
         math.isfinite(result["grad_norm"]) and result["grad_norm"] > 0
         for result in results
     )
+
+
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize("expert_parallel_size", [1, 2], ids=["dense_dp2", "moe_ep2"])
+@pytest.mark.parametrize("masked_rank", [False, True])
+@pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
+def test_dynamic_tq_matches_fixed_updates(
+    request, expert_parallel_size, masked_rank, streaming
+):
+    """Compare logprobs and SGD updates for the same rows through real TQ workers.
+
+    SGD exposes gradient differences without Adam's amplification near zero.
+    """
+    if torch.cuda.device_count() < NUM_GPUS:
+        pytest.skip("Requires two CUDA GPUs")
+    model_path = str(
+        request.getfixturevalue(
+            "tiny_fp32_model_path"
+            if expert_parallel_size == 1
+            else "tiny_moe_model_path"
+        )
+    )
+    optimizer = PytorchOptimizerConfig(name="torch.optim.SGD", kwargs={"lr": 0.05})
+    policy, cluster = _make_policy(
+        model_path,
+        "automodel-dynamic-oracle",
+        expert_parallel_size=expert_parallel_size,
+        logprob_chunk_size=None,
+        precision="float32",
+        torch_moe=True,
+        batch_size=6,
+        optimizer=optimizer,
+    )
+    data = _make_grpo_batch(6)
+    data["input_lengths"] = torch.tensor([64, 8, 48, 12, 24, 16], dtype=torch.int32)
+    data["attention_mask"] = (
+        torch.arange(SEQ_LEN)[None, :] < data["input_lengths"][:, None]
+    ).float()
+    data["token_mask"] = data["attention_mask"].clone()
+    data["token_mask"][:, :4] = 0
+    if masked_rank:
+        data["sample_mask"][[0, 3, 4]] = 0
+    try:
+        _add_logprobs(policy, data)
+        expected_logprobs = data["prev_logprobs"].clone()
+        sync_results = _run_sync(policy, data)
+        sync_weights = _local_weights(policy)
+    finally:
+        policy.shutdown()
+        cluster.shutdown()
+
+    policy, cluster = _make_policy(
+        model_path,
+        "automodel-dynamic-tq",
+        expert_parallel_size=expert_parallel_size,
+        logprob_chunk_size=None,
+        precision="float32",
+        torch_moe=True,
+        dynamic_batching=True,
+        batch_size=6,
+        optimizer=optimizer,
+    )
+    try:
+        policy.dp_client.register_partition(
+            partition_id="dynamic-parity",
+            fields=list(data),
+            num_samples=6,
+            consumer_tasks=["train", "prev_lp", "ref_lp"],
+        )
+        meta = kv_first_write(
+            data,
+            sample_ids=[f"row{row}" for row in range(6)],
+            dp_client=policy.dp_client,
+            partition_id="dynamic-parity",
+        )
+        _, train_args = policy._packing_args("train_mb_tokens")
+        policy_dp = policy.sharding_annotations.get_axis_size("data_parallel")
+        assert policy_dp == 2
+        metas, _ = shard_meta_for_dp(
+            meta, dp_world=policy_dp, dynamic_batching_args=train_args
+        )
+        assert metas[0].extra_info["micro_batch_indices"] == [[[0, 2], [2, 3]]]
+        assert metas[0].extra_info["micro_batch_lengths"] == [[24, 64]]
+        dispatches = (meta.slice(0, 4), meta.slice(4, 6)) if streaming else (meta,)
+        policy.prepare_for_lp_inference()
+        for dispatch in dispatches:
+            policy.get_logprobs_from_meta(dispatch)
+            policy.get_reference_policy_logprobs_from_meta(dispatch)
+        scored = policy.read_from_dataplane(
+            meta, select_fields=["prev_logprobs", "reference_policy_logprobs"]
+        )
+        valid = data["attention_mask"].bool()
+        for key in ("prev_logprobs", "reference_policy_logprobs"):
+            torch.testing.assert_close(
+                scored[key][valid], expected_logprobs[valid], rtol=RTOL, atol=ATOL
+            )
+        write_columns(
+            policy.dp_client,
+            meta,
+            {key: data[key] for key in ("prev_logprobs", "reference_policy_logprobs")},
+        )
+        dynamic_results = []
+        policy.prepare_for_training()
+        for loss_fn in _loss_fns():
+            for step in range(NUM_STEPS):
+                if step == 0:
+                    before_abort = _local_weights(policy)
+                    policy.begin_train_step(loss_fn)
+                    policy.train_microbatches_from_meta(dispatches[0])
+                    policy.abort_train_step()
+                    torch.testing.assert_close(
+                        _local_weights(policy), before_abort, rtol=0, atol=0
+                    )
+                policy.begin_train_step(loss_fn)
+                for dispatch in dispatches:
+                    policy.train_microbatches_from_meta(dispatch)
+                dynamic_results.append(policy.finish_train_step())
+        for expected, actual in zip(sync_results, dynamic_results, strict=True):
+            for key in ("loss", "grad_norm"):
+                torch.testing.assert_close(
+                    actual[key], expected[key], rtol=RTOL, atol=ATOL
+                )
+        torch.testing.assert_close(
+            _local_weights(policy), sync_weights, rtol=RTOL, atol=ATOL
+        )
+    finally:
+        policy.shutdown()
+        cluster.shutdown()
