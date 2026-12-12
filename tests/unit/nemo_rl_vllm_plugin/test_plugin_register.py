@@ -60,7 +60,7 @@ def test_package_imports_nothing_from_nemo_rl_or_heavy_deps():
         import nemo_rl_vllm_plugin.distributed, nemo_rl_vllm_plugin.models
         import nemo_rl_vllm_plugin.speculative
         import nemo_rl_vllm_plugin.actor, nemo_rl_vllm_plugin.refit
-        import nemo_rl_vllm_plugin.fp8
+        import nemo_rl_vllm_plugin.fp8, nemo_rl_vllm_plugin.modelopt_quant
         import nemo_rl_vllm_plugin.versions, nemo_rl_vllm_plugin.check
         bad = sorted(
             m for m in sys.modules
