@@ -25,3 +25,8 @@ NSYS_WORKER_PATTERNS = "NRL_NSYS_WORKER_PATTERNS"
 # Opt-in feature ("1"): one compile-cache folder per GPU. NeMo RL sets it when
 # persistent compile caches are on (nemo_rl/utils/compile_cache.py).
 COMPILE_CACHE_PER_DEVICE = "NRL_VLLM_COMPILE_CACHE_PER_DEVICE"
+
+# Opt-in feature ("1"): keep a co-trained drafter's embed_tokens/lm_head its own.
+# NeMo RL sets it for full-stream draft co-training
+# (nemo_rl/models/generation/vllm/draft_utils.py).
+DRAFT_DISABLE_MODULE_SHARING = "NRL_DRAFT_DISABLE_MODULE_SHARING"

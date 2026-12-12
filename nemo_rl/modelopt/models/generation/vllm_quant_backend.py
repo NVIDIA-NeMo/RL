@@ -21,13 +21,13 @@ import torch
 import vllm  # noqa: F401
 import zmq
 from modelopt.torch.quantization.nn.modules.tensor_quantizer import TensorQuantizer
+from nemo_rl_vllm_plugin.refit import modelopt_moe_amax_aliases
 
 from nemo_rl.modelopt.models.generation.vllm_quant_moe_amax import (
     route_moe_input_quantizer_amax,
 )
 from nemo_rl.modelopt.utils import MODELOPT_REAL_QUANT_REFIT_TIMEOUT_MS
 from nemo_rl.models.generation.vllm.checkpoint_engine import VllmCheckpointEngineMixin
-from nemo_rl.models.generation.vllm.patches import modelopt_moe_amax_aliases
 from nemo_rl.models.generation.vllm.speculator_runtime import ModelUpdateCoverage
 from nemo_rl.models.generation.vllm.vllm_backend import (
     VllmInternalWorkerExtension,

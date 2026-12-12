@@ -94,7 +94,7 @@ Change(
 - A range is a PEP 440 specifier. A dev or fork build uses the range its version is in: `0.33.1.dev5+gabc` is in `>=0.33,<0.34`.
 - A range with code has an upper bound, because later vLLM is untested. `None` (nothing to apply) may be open-ended. Ranges do not overlap.
 - If any enabled change has no range for the installed vLLM, `register()` raises before it applies anything, naming every such change. There is no switch to skip this: an untested vLLM gets a clear error instead of a half-applied plugin.
-- A change NeMo RL applies to an object it built (`at_startup=False`) asks `implementation(change)` for its code when NeMo RL calls it.
+- A change NeMo RL applies to an object it built (`at_startup=False`) has a public function NeMo RL calls, such as `actor.install_output_loop_yield`. That function asks `implementation(change)` for the code for the installed vLLM, so an untested vLLM fails there with the same error.
 
 ## When vLLM Is Bumped
 

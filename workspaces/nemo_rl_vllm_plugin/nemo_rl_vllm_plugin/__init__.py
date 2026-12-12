@@ -31,7 +31,14 @@ import importlib
 from nemo_rl_vllm_plugin.versions import Change, implementations
 
 # Every module that lists its changes in a CHANGES tuple.
-CHANGE_MODULES = ("distributed", "models", "compile_cache", "nsight")
+CHANGE_MODULES = (
+    "distributed",
+    "models",
+    "compile_cache",
+    "speculative",
+    "nsight",
+    "actor",
+)
 
 
 def changes() -> list[Change]:

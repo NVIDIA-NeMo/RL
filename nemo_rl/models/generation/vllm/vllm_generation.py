@@ -32,6 +32,7 @@ from typing import (
 
 import numpy as np
 import ray
+from nemo_rl_vllm_plugin.envs import DRAFT_DISABLE_MODULE_SHARING
 from ray.util.placement_group import PlacementGroup
 from ray.util.queue import Empty
 from ray.util.queue import Queue as RayQueue
@@ -67,7 +68,6 @@ from nemo_rl.models.generation.vllm.config import (
     validate_vllm_quantization_config,
 )
 from nemo_rl.models.generation.vllm.draft_utils import (
-    DRAFT_DISABLE_MODULE_SHARING_ENV,
     draft_module_sharing_disable_required,
 )
 from nemo_rl.models.generation.vllm.metric_names import BATCH_DURATION_KEY
@@ -457,7 +457,7 @@ class VllmGeneration(GenerationInterface):
         # child actors, but runtime_env.env_vars set here (via
         # RayWorkerGroup(env_vars=...) below) is inherited by them.
         if draft_module_sharing_disable_required(self.cfg):
-            env_vars[DRAFT_DISABLE_MODULE_SHARING_ENV] = "1"
+            env_vars[DRAFT_DISABLE_MODULE_SHARING] = "1"
         if dynamo_enabled(self.cfg):
             # dynamo._core fixes its log format and its trace context when the engine
             # first imports it, before engine_env is applied: both go in the actor's env.
