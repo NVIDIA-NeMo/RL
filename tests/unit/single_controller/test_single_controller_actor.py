@@ -565,6 +565,13 @@ def test_grpo_rejects_a_step_size_that_cannot_shard_across_policy_dp() -> None:
         resolve_grpo_chunk_alignment(_grpo_chunk_cap_config(None), 6)
 
 
+def test_grpo_warns_when_a_drop_budget_can_break_chunk_alignment() -> None:
+    config = _grpo_chunk_cap_config(None)
+    config.async_rl.rollout_failure.max_skipped_prompts = 1
+    with pytest.warns(UserWarning, match="No multiple of N fits"):
+        resolve_grpo_chunk_alignment(config, 4)
+
+
 def test_grpo_group_multiple_ignores_logprob_batch_size_without_a_logprob_pass() -> (
     None
 ):

@@ -1730,6 +1730,9 @@ def test_windowed_eof_tail_below_group_multiple(
     assert trainer.chunk_sizes == [30 * 16]
     assert actor._train_steps == 1
     assert len(buffer) == 1
+    # The step before the stranded tail is the last, so it saves the final checkpoint.
+    assert trainer.save_calls[-1]["is_final_checkpoint"] is True
+    assert _step_dir_names(tmp_path / "checkpoints") == {"step_1"}
 
 
 # ── save trigger + write path ────────────────────────────────────────────────

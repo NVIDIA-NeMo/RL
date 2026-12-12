@@ -2133,8 +2133,8 @@ def resolve_grpo_group_multiple(master_config: MasterConfig, policy_dp: int) -> 
     The training dispatch shards a chunk without ``allow_uneven_shards``, so its
     samples must be a multiple of the policy's ``sample_multiple``, which counts
     the logprob microbatch size only when a logprob pass runs. Forest is exempt:
-    its producer pads each group to the execution row multiple, so the logical
-    group count is not the physical row count.
+    the controller pads each training batch to the execution row multiple, so the
+    logical group count is not the physical row count.
 
     Args:
         master_config: The run configuration.
@@ -2144,6 +2144,9 @@ def resolve_grpo_group_multiple(master_config: MasterConfig, policy_dp: int) -> 
         The group multiple to pass to the sampler; 1 imposes no alignment.
     """
     if master_config.token_capture.forest.enabled:
+        # The controller pads every Forest training batch to a multiple of
+        # forest_execution_row_multiple (pad_forest_step_rows), so any number of
+        # whole groups already shards evenly.
         return 1
     algo_cfg = algo_config(master_config)
     chunk_multiple = sample_multiple(
@@ -2166,7 +2169,7 @@ def resolve_grpo_chunk_alignment(master_config: MasterConfig, policy_dp: int) ->
 
     The step size is always checked. The cap is checked only when it is below
     ``num_prompts_per_step``, because a higher cap never binds. Forest is exempt:
-    its producer pads each group to the policy execution row multiple, so the
+    the controller pads each training batch to the execution row multiple, so the
     logical group count is not the physical row count.
 
     Args:

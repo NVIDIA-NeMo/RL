@@ -168,6 +168,8 @@ class _SyncDPAdapter:
 class _ReadyGroupBuffer:
     """Replay-buffer surface the samplers read, holding complete ready groups."""
 
+    queue_recycle_enabled = False
+
     def __init__(self, generations: int) -> None:
         self._generations = generations
         self._groups_added = 0
@@ -185,8 +187,10 @@ class _ReadyGroupBuffer:
     def training_owned_group_ids(self) -> set[str]:
         return set()
 
-    def release_training_claims(self, group_ids: list[str]) -> None:
-        del group_ids
+    def release_training_claims(
+        self, group_ids: list[str], *, completed_version: int | None = None
+    ) -> None:
+        del group_ids, completed_version
 
     def add_groups(self, count: int) -> None:
         for _ in range(count):
