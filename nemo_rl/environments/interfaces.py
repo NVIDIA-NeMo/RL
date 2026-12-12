@@ -88,3 +88,16 @@ class EnvironmentInterface(abc.ABC, Generic[MetadataT]):
         self, batch: BatchedDataDict
     ) -> tuple[BatchedDataDict, dict]:
         """Post processing function after all rollouts are done for the batch and returns metrics."""
+
+    def service_metrics(self) -> dict[str, float]:
+        """Load, since the previous call, of a service this environment drives.
+
+        Async GRPO logs the answer every step under ``environment/``, for example
+        a judge model's idle time and queue depth, beside the training and
+        generation metrics. It asks once before collection starts and, only if
+        that answer is not empty, again every step, waiting for the answer: an
+        environment actor that reports should serve this call on a thread its
+        environment steps cannot hold, such as a Ray concurrency group of its own.
+        An environment that drives no such service reports nothing.
+        """
+        return {}

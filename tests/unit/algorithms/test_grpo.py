@@ -143,6 +143,26 @@ def _mock_policy_generation() -> MagicMock:
     return policy_generation
 
 
+def test_only_environments_that_report_service_metrics_are_asked_each_step():
+    """A step waits only for environments that report, each asked once however many tasks share it."""
+
+    class Environment:
+        def __init__(self, answer):
+            self.answer, self.calls = answer, 0
+
+        def service_metrics(self):
+            self.calls += 1
+            return dict(self.answer)
+
+    judge = Environment({"judge/requests_in_flight": 3.0})
+    unloaded = Environment({})
+    environments = {"judged": judge, "also_judged": judge, "math": unloaded}
+    reporting = grpo_mod._environments_reporting_service_metrics(environments)
+    assert reporting == [judge] and judge.calls == 1 and unloaded.calls == 1
+    assert grpo_mod._environment_service_metrics(reporting[0]) == judge.answer
+    assert unloaded.calls == 1
+
+
 def test_save_async_replay_buffer_checkpoint(tmp_path):
     replay_buffer = MagicMock()
     replay_buffer.save_to_path.remote.return_value = 7
@@ -2646,6 +2666,56 @@ def test_async_grpo_logs_per_reason_sample_mask_metrics(
     # attributed to overlong filtering but is still counted as mask_sample.
     assert metrics["num_mask_sample_filtered"] == 1
     assert "num_masked_seqs_by_empty_response_output" not in metrics
+
+
+def test_async_grpo_logs_the_service_metrics_of_reporting_environments(
+    mock_grpo_components,
+) -> None:
+    master_config = mock_grpo_components["master_config"]
+    master_config.policy["generation"]["colocated"]["enabled"] = False
+    master_config.grpo.max_num_steps = 1
+    master_config.grpo.val_period = 0
+    master_config.grpo.val_at_start = False
+    master_config.grpo.val_at_end = False
+    master_config.grpo.use_dynamic_sampling = False
+
+    class JudgedEnvironment:
+        def __init__(self):
+            self.calls = 0
+
+        def service_metrics(self):
+            self.calls += 1
+            return {"judge/requests_in_flight": float(self.calls)}
+
+    judged = JudgedEnvironment()
+    mock_batch = next(iter(mock_grpo_components["train_dataloader"]))
+    with mock_async_grpo_infrastructure(
+        mock_batch,
+        {"mean_gen_tokens_per_sample": 2.0},
+    ):
+        async_grpo_train(
+            mock_grpo_components["policy"],
+            _mock_policy_generation(),
+            mock_grpo_components["train_dataloader"],
+            mock_grpo_components["val_dataloader"],
+            mock_grpo_components["tokenizer"],
+            mock_grpo_components["loss_fn"],
+            {"math": judged},
+            mock_grpo_components["val_task_to_env"],
+            mock_grpo_components["logger"],
+            mock_grpo_components["checkpointer"],
+            _initial_grpo_save_state(),
+            master_config,
+        )
+
+    # Asked once before collection and once for the step; the step's answer is logged.
+    assert judged.calls == 2
+    logged = [
+        call.args[0]
+        for call in mock_grpo_components["logger"].log_metrics.call_args_list
+        if call.kwargs.get("prefix") == "environment"
+    ]
+    assert logged == [{"judge/requests_in_flight": 2.0}]
 
 
 def test_async_grpo_folds_logprob_error_masks_into_sample_mask_total(
