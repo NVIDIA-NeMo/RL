@@ -17,6 +17,7 @@ Requirements, checked when the run starts:
 | Requirement | Reason |
 | --- | --- |
 | `vllm_cfg.async_engine: true` and `vllm_cfg.expose_http_server: true` | The interface is part of the HTTP server. |
+| `policy.generation.dynamo: false` | TITO is supported on the native vLLM server, not the Dynamo frontend. |
 | vLLM's Hugging Face renderer | Bridging uses the tokenizer's chat template. |
 | The chat template passes qualification | See [Qualification](#qualification). |
 | No routed experts, media capture, sampler top-k capture, or generation-prefix cuts | The interface does not carry them yet. |
@@ -73,12 +74,12 @@ Requests with media fail on this path.
 
 ### Incremental tokenization
 
-The bridge renders and tokenizes the whole conversation once per call to find the appended tokens. `tito_model` names a model family whose appended user and tool messages can be written directly in the chat template's format, so only they are tokenized. Both paths give the engine the same tokens; the bridge handles every request the incremental tokenizer does not.
+The bridge normally renders and tokenizes the whole conversation once per call to find the appended tokens. Late system messages retain the shared chat path's additional order and historical-prefix checks; a template that rewrites history starts a root rather than reusing an incompatible parent. `tito_model` names a model family whose appended user and tool messages can be written directly in the chat template's format, so only they are tokenized. Both paths give the engine the same tokens; the bridge handles every request the incremental tokenizer does not.
 
 | | Bridge | Incremental tokenization |
 | --- | --- | --- |
 | Chat templates | Any template that passes [qualification](#qualification) | The official Qwen3 template, matched by SHA-256 |
-| History rendered per call | Once | Not at all |
+| History rendered per call | Once, plus safety probes for late system messages | Not at all |
 | Cost grows with | History length | Appended messages only |
 | What it knows about the model | The turn-close tokens | The template's format for user and tool turns, written by hand |
 
@@ -96,6 +97,22 @@ The two limits of the incremental tokenizer:
 
 With `tito_model` set, enable DEBUG logging for `nemo_rl.models.generation.vllm.tito` to get one `Captured TITO {JSON}` event per captured chat request, with `outcome` (`incremental` or `bridge`), the `reason` a request was bridged, `reused_tokens`, `suffix_tokens`, and stage durations. Every 1000 requests each HTTP server process logs the cumulative counts at INFO as `Captured TITO outcomes over N requests: {JSON}`.
 
+To compare prompt construction on CPU with the same tokenizer and inputs:
+
+```bash
+uv run python tools/benchmark_captured_tito.py \
+  --model Qwen/Qwen3-0.6B --history-repeats 64 512 2048 \
+  --iterations 30 --output /tmp/captured-tito-cpu.json
+```
+
+The benchmark checks that the splice, the bridge and the incremental tokenizer produce equal tokens before it times them. It excludes parent matching, storage reads, generation and the environment.
+
+### Refusing roots
+
+By default a call whose parent cannot be identified starts a root and is counted. With `tito_reject_root_reasons` set, such a call is answered with HTTP 400 and the error code `tito_root_rejected` on both routes, and nothing is generated or recorded. The reasons are Gym's: `no_prefix_match`, `non_user_suffix`, `render_options_changed`, `ambiguous_candidate`, and `worker_rooted`. Use it to check that a harness never rewrites history, or in an experiment that must not contain re-rendered history; a rollout that hits it fails.
+
+Context-measuring requests to `/tokenize` are never refused.
+
 ## Qualification
 
 At startup the server replays fixed conversations through the chat template and requires that the bridged tokens:
@@ -111,6 +128,41 @@ With `tito_model` set, the server also requires that:
 - the chat template is the family's qualified template,
 - the template takes message content as a string,
 - on the same conversations, the incremental suffix equals the tail of the template's rendering, token for token, and the parent ends on the turn-close token.
+
+## Trying it on a Gym recipe
+
+`examples/nemo_gym/grpo_qwen3_0_6b_swe_tito.yaml` runs two short GRPO steps of Qwen/Qwen3-0.6B on multi-turn SWE-bench Verified tasks through Gym's sandboxed OpenCode agent, with one learner GPU and one vLLM GPU. It sets `tito_interface: true` and `tito_model: qwen3`. The small model checks that the protocol and the training data are compatible; it does not resolve the issues.
+
+1. Set up the pinned Gym and the training dependencies as for any NeMo RL run, and configure the Gym OpenSandbox provider with the sandbox images and agent binaries. The recipe does not provision infrastructure.
+2. In the pinned Gym checkout, prepare the official rows:
+
+   ```bash
+   uv run gym eval prepare --config benchmarks/swebench/verified/opencode.yaml
+   ```
+
+3. Select a few prepared rows and add the agent reference that `NemoGymDataset` reads:
+
+   ```bash
+   head -n 4 benchmarks/swebench/data/swebench_verified_benchmark.jsonl | \
+     jq -c '.agent_ref = {type: "responses_api_agents", name: "swebench_verified_opencode_sandboxed_agent"}' \
+     > /path/to/swe_tito_smoke.jsonl
+   ```
+
+4. From NeMo RL, run:
+
+   ```bash
+   NRL_LOG_LEVEL=DEBUG uv run examples/run_grpo_single_controller.py \
+     --config examples/nemo_gym/grpo_qwen3_0_6b_swe_tito.yaml \
+     data.train.data_path=/path/to/swe_tito_smoke.jsonl \
+     data.validation.data_path=/path/to/swe_tito_smoke.jsonl
+   ```
+
+| To compare | Override |
+| --- | --- |
+| The bridge alone | `policy.generation.vllm_cfg.tito_model=null` |
+| The existing prefix splice | `policy.generation.vllm_cfg.tito_model=null policy.generation.vllm_cfg.tito_interface=false` |
+
+Compare `finalize/token_in_rate` and the root-reason counts across the runs, and check the worker log for `Captured TITO` events with `outcome=incremental`. A model that produces no tool calls has no second turn and exercises neither path.
 
 ## Megatron backend
 
