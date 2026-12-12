@@ -53,6 +53,7 @@ from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.utils import (
     calculate_baseline_and_std_per_prompt,
     calculate_kl,
+    calculate_trivial_reward_distributions,
     get_gdpo_reward_component_keys,
 )
 from nemo_rl.utils.tensor_ops import masked_mean, masked_var
@@ -180,6 +181,9 @@ class GRPOAdvantageEstimator(AdvantageEstimator):
         Returns:
             Advantages tensor of shape [batch_size, seq_len].
         """
+        valid_mask_float = (
+            torch.ones_like(rewards) if valid_mask is None else valid_mask.float()
+        )
         (
             baseline,
             std,
@@ -187,11 +191,20 @@ class GRPOAdvantageEstimator(AdvantageEstimator):
         ) = calculate_baseline_and_std_per_prompt(
             prompt_ids,
             rewards,
-            torch.ones_like(rewards) if valid_mask is None else valid_mask.float(),
+            valid_mask_float,
             leave_one_out_baseline=self.use_leave_one_out_baseline,
             full_group_std=self.full_group_std,
         )
         advantages = (rewards - baseline).unsqueeze(-1)
+        # Groups with all-identical valid rewards carry no signal, so zero
+        # their advantages exactly instead of keeping the baseline residue.
+        advantages = torch.where(
+            calculate_trivial_reward_distributions(
+                prompt_ids, rewards, valid_mask_float
+            ).unsqueeze(-1),
+            torch.zeros_like(advantages),
+            advantages,
+        )
 
         if normalize_rows is not None or self.normalize_rewards:
             # don't sharpen the ones with no variation
