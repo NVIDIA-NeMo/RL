@@ -176,6 +176,13 @@ class NcclExtension(WorkerExtension):
         )
 
     def prepare_refit_info(self, state_dict_info: dict[str, Any]) -> None:
+        """Cache tensor metadata and prepare online FP8/MXFP8 refit when needed.
+
+        Native pre-quantized payloads bypass online conversion.
+
+        Args:
+            state_dict_info: Exported weight names mapped to ``(shape, dtype)`` pairs.
+        """
         self.state_dict_info = state_dict_info
         model = self.engine.model_engine.model
         self._local_expert_lookup = None

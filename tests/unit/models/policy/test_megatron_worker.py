@@ -235,14 +235,13 @@ def test_megatron_fp8_refit_tasks_preserve_backend_export(
 
 def test_megatron_refit_tasks_skip_init_only_engram_and_unheld_mtp() -> None:
     """_build_refit_conversion_tasks skips InitOnlyMapping, frozen Engram, and unheld MTP."""
+    from megatron.bridge.models.conversion.param_mapping import InitOnlyMapping
+
     from nemo_rl.models.policy.workers.megatron_policy_worker import (
         MegatronPolicyWorkerImpl,
     )
 
-    class InitOnlyMapping:
-        hf_param = "layers.0.buf.__init_only__"
-
-    init_only = SimpleNamespace(mapping=InitOnlyMapping())
+    init_only = SimpleNamespace(mapping=InitOnlyMapping(megatron_param="layers.0.buf"))
     frozen_engram = SimpleNamespace(
         mapping=SimpleNamespace(hf_param="layers.1.engram.embed.weight"),
         param_weight=torch.nn.Parameter(torch.zeros(2, 2), requires_grad=False),

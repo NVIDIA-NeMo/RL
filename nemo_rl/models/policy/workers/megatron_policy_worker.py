@@ -28,7 +28,10 @@ log = logging.getLogger(__name__)
 
 import ray
 import torch
-from megatron.bridge.models.conversion.param_mapping import LocalHFParamSpec
+from megatron.bridge.models.conversion.param_mapping import (
+    InitOnlyMapping,
+    LocalHFParamSpec,
+)
 from megatron.bridge.training.checkpointing import (
     is_empty_async_queue,
     maybe_finalize_async_save,
@@ -3748,7 +3751,7 @@ class MegatronPolicyWorkerImpl(
         mapping = getattr(task, "mapping", None)
         if mapping is None:
             return False
-        if type(mapping).__name__ == "InitOnlyMapping":
+        if isinstance(mapping, InitOnlyMapping):
             return True
         hf_param = getattr(mapping, "hf_param", None)
         names = hf_param.values() if isinstance(hf_param, dict) else [hf_param]

@@ -429,6 +429,11 @@ def test_prequantized_refit_bypasses_online_fp8_conversion(monkeypatch):
         post_unpack_func(list(incoming.items()))
 
     monkeypatch.setattr(backend, "packed_broadcast_consumer", packed_consumer)
+    monkeypatch.setattr(
+        backend.fp8_quantization,
+        "load_weights",
+        MagicMock(side_effect=AssertionError("native refit called online conversion")),
+    )
     assert extension.update_weights_from_collective() is True
     sent = model_loader.reload.call_args.args[1]
     assert sent.keys() == incoming.keys()
