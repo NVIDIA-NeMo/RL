@@ -1208,12 +1208,14 @@ class TestModelOwnedDTensorRefit:
     """Tests for model-owned DTensor (e.g. owner-sharded Engram) refit."""
 
     @staticmethod
-    def _make_fake_model_owned_dtensor(
+    def _make_model(
         local_tensor: torch.Tensor,
         *,
         owner_group: object,
-        mesh_ndim: int = 1,
-    ) -> nn.Parameter:
+        adapter: object,
+        canonical_key: str = "ple.weight",
+        param_key: str | None = None,
+    ) -> nn.Module:
         class _FakeModelOwnedDTensor(worker_mod.DTensor):
             @staticmethod
             def __new__(cls, data: torch.Tensor):
@@ -1227,12 +1229,31 @@ class TestModelOwnedDTensorRefit:
         param = _FakeModelOwnedDTensor(local_tensor)
         param._nemo_model_owned_grad_divisor = 2.0  # type: ignore[attr-defined]
         mesh = MagicMock()
-        mesh.ndim = mesh_ndim
+        mesh.ndim = 1
         mesh.get_group.return_value = owner_group
         param._spec = SimpleNamespace(mesh=mesh)  # type: ignore[attr-defined]
         # Bypass DTensor.device_mesh property descriptor on the synthetic subclass.
         type(param).device_mesh = property(lambda self: self._spec.mesh)  # type: ignore[assignment]
-        return param  # type: ignore[return-value]
+
+        exposed_param_key = param_key or canonical_key
+
+        class _Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.state_dict_adapter = adapter
+
+            def named_parameters(
+                self,
+                prefix: str = "",
+                recurse: bool = True,
+                remove_duplicate: bool = True,
+            ):
+                yield exposed_param_key, param
+
+            def state_dict(self, *args, **kwargs):
+                return {canonical_key: param}
+
+        return _Model()
 
     def test_prepare_refit_info_and_generator_stream_without_full_tensor(
         self, monkeypatch
@@ -1240,9 +1261,6 @@ class TestModelOwnedDTensorRefit:
         owner_group = object()
         rank0_shard = torch.tensor([[1.0, 2.0]], dtype=torch.bfloat16)
         rank1_shard = torch.tensor([[3.0, 4.0]], dtype=torch.bfloat16)
-        table_param = self._make_fake_model_owned_dtensor(
-            rank0_shard, owner_group=owner_group
-        )
         canonical_key = "layers.1.ple.ngram_embedding.weight"
         wrapped_key = "layers.1._checkpoint_wrapped_module.ple.ngram_embedding.weight"
 
@@ -1251,23 +1269,13 @@ class TestModelOwnedDTensorRefit:
                 assert fqn == canonical_key
                 return [("layers.1.ple.ngram_embedding.shard_0.weight", rank0_shard)]
 
-        class _Model(nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.state_dict_adapter = _Adapter()
-
-            def named_parameters(
-                self,
-                prefix: str = "",
-                recurse: bool = True,
-                remove_duplicate: bool = True,
-            ):
-                yield wrapped_key, table_param
-
-            def state_dict(self, *args, **kwargs):
-                return {canonical_key: table_param}
-
-        model = _Model()
+        model = self._make_model(
+            rank0_shard,
+            owner_group=owner_group,
+            adapter=_Adapter(),
+            canonical_key=canonical_key,
+            param_key=wrapped_key,
+        )
 
         def fake_all_gather_object(output_list, obj, group=None):
             assert group is owner_group
@@ -1321,31 +1329,12 @@ class TestModelOwnedDTensorRefit:
     def test_duplicate_owner_view_raises(self, monkeypatch):
         owner_group = object()
         shard = torch.tensor([[1.0, 2.0]], dtype=torch.bfloat16)
-        table_param = self._make_fake_model_owned_dtensor(
-            shard, owner_group=owner_group
-        )
 
         class _Adapter:
             def convert_single_tensor_to_hf(self, fqn, tensor, **_kwargs):
                 return [("ple.shard_0.weight", shard)]
 
-        class _Model(nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.state_dict_adapter = _Adapter()
-
-            def named_parameters(
-                self,
-                prefix: str = "",
-                recurse: bool = True,
-                remove_duplicate: bool = True,
-            ):
-                yield "ple.weight", table_param
-
-            def state_dict(self, *args, **kwargs):
-                return {"ple.weight": table_param}
-
-        model = _Model()
+        model = self._make_model(shard, owner_group=owner_group, adapter=_Adapter())
 
         def fake_all_gather_object(output_list, obj, group=None):
             output_list[0] = obj
@@ -1377,32 +1366,15 @@ class TestModelOwnedDTensorRefit:
     def test_adapter_returning_dtensor_raises(self):
         owner_group = object()
         shard = torch.tensor([[1.0, 2.0]], dtype=torch.bfloat16)
-        table_param = self._make_fake_model_owned_dtensor(
-            shard, owner_group=owner_group
-        )
 
         class _BadAdapter:
             def convert_single_tensor_to_hf(self, fqn, tensor, **_kwargs):
                 return [(fqn, tensor)]
 
-        class _Model(nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.state_dict_adapter = _BadAdapter()
-
-            def named_parameters(
-                self,
-                prefix: str = "",
-                recurse: bool = True,
-                remove_duplicate: bool = True,
-            ):
-                yield "ple.weight", table_param
-
-            def state_dict(self, *args, **kwargs):
-                return {"ple.weight": table_param}
+        model = self._make_model(shard, owner_group=owner_group, adapter=_BadAdapter())
 
         with pytest.raises(TypeError, match="rank-local tensors"):
-            list(automodel_params_generator(_Model(), torch.bfloat16))
+            list(automodel_params_generator(model, torch.bfloat16))
 
 
 @pytest.mark.automodel
