@@ -8416,27 +8416,6 @@
       "severity": "error"
     },
     {
-      "column": 12,
-      "path": "nemo_rl/utils/length_penalty.py",
-      "name": "bad-return",
-      "concise_description": "Returned type `tuple[list[bool | float | str | Unknown], dict[str, float]]` is not assignable to declared return type `tuple[list[float], dict[str, float]]`",
-      "severity": "error"
-    },
-    {
-      "column": 13,
-      "path": "nemo_rl/utils/length_penalty.py",
-      "name": "bad-index",
-      "concise_description": "Cannot index into `bool`",
-      "severity": "error"
-    },
-    {
-      "column": 13,
-      "path": "nemo_rl/utils/length_penalty.py",
-      "name": "unsupported-operation",
-      "concise_description": "`None` is not subscriptable",
-      "severity": "error"
-    },
-    {
       "column": 21,
       "path": "nemo_rl/utils/length_penalty.py",
       "name": "bad-assignment",
