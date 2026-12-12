@@ -264,6 +264,7 @@ def test_dynamo_worker_builds_the_handoff_engine(engine_modules, role):
     assert worker._inference_config_overrides() == {
         "kv_transport_backend": "nixl",
         "disaggregation_role": role,
+        "reserve_recurrent_state_dummy_slot": True,
     }
     assert worker._coordinator_kwargs() == {"hostname": "10.0.0.5"}
 
@@ -275,6 +276,21 @@ def test_dynamo_worker_builds_the_handoff_engine(engine_modules, role):
         role=role, require_handoff_claim=True
     )
     plain.assert_not_called()
+
+
+@pytest.mark.parametrize("role", ["prefill", "decode"])
+def test_dummy_slot_override_matches_the_handoff_engine(role):
+    """MCore's engine_factory takes this flag from the engine class; the
+    override hard-codes it, so check the two still agree."""
+    from megatron.inference.integrations.dynamo.dynamic_engine import (
+        DynamoDynamicInferenceEngine,
+    )
+
+    overrides = _bare_worker(role)._inference_config_overrides()
+    assert (
+        overrides["reserve_recurrent_state_dummy_slot"]
+        == DynamoDynamicInferenceEngine.requires_recurrent_state_dummy_slot
+    )
 
 
 def test_engine_state_reset_clears_the_event_reporter_and_endpoint():
@@ -758,7 +774,11 @@ def _engine_ready_worker(monkeypatch, cls, role):
 def _expected_overrides(role):
     if role is None:
         return {}
-    return {"kv_transport_backend": "nixl", "disaggregation_role": role}
+    return {
+        "kv_transport_backend": "nixl",
+        "disaggregation_role": role,
+        "reserve_recurrent_state_dummy_slot": True,
+    }
 
 
 @pytest.mark.parametrize(("cls", "role"), _HOSTS)

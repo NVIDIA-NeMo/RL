@@ -271,7 +271,8 @@ class MegatronDynamoEngineHandle:
         node_ip: The node rank zero sits on: where the engine's coordinator
             listens.
         workers: Every worker of the engine, in rank order.
-        leader: The worker leading the engine's single DP shard.
+        leader: The worker leading DP shard 0, which hosts the engine's
+            coordinator and Dynamo endpoint.
     """
 
     role: Role
@@ -303,7 +304,8 @@ class MegatronDynamoEngineHandle:
                 coordinator listens.
 
         Returns:
-            A handle holding the workers in rank order and the single DP shard's leader.
+            A handle holding the workers in rank order and the leader of DP
+            shard 0.
         """
         group = generation.worker_group
         workers = tuple(group.workers)
@@ -416,7 +418,7 @@ class MegatronDynamoGeneration(GenerationInterface):
     pinned NVLink segment. Every engine has
     the layout the policy config gives plus its role's
     ``mcore_generation_config.prefill_engine`` / ``decode_engine`` overrides, so prefill and
-    decode engines may differ in TP and PP (the KV handoff reshards between
+    decode engines may differ in TP, PP, EP and ETP (the KV handoff reshards between
     them). An engine's role, carried in its config, also picks the engine
     variant and KV-transfer agents its ranks build and the Dynamo component it
     registers under.
@@ -1257,7 +1259,8 @@ class MegatronDynamoGeneration(GenerationInterface):
                 raise ValueError(
                     f"{err} Change policy.generation.mcore_generation_config."
                     f"{role}_engine (or the shared mcore_generation_config) "
-                    "tensor_model_parallel_size x pipeline_model_parallel_size."
+                    "tensor_model_parallel_size x pipeline_model_parallel_size, "
+                    "or expert_tensor_parallel_size x expert_model_parallel_size."
                 ) from err
         node_slots_by_engine = engine_node_slots(
             widths, self._num_gpus_per_node, nodes_per_segment

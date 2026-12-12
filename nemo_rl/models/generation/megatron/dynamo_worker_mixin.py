@@ -158,7 +158,12 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
         # handoff must cross them; NIXL is the only transport that does. The
         # role sizes role-specific buffers: a decode context drops the Mamba
         # prefix cache that prefix_caching_mamba_gb gives prefill.
-        return {"kv_transport_backend": "nixl", "disaggregation_role": role}
+        return {
+            "kv_transport_backend": "nixl",
+            "disaggregation_role": role,
+            # Handoffs can hold every Mamba slot; keep one for EP dummy forwards.
+            "reserve_recurrent_state_dummy_slot": True,
+        }
 
     def _build_dynamic_inference_engine(
         self,
