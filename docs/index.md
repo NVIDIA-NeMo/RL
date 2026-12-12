@@ -340,6 +340,7 @@ guides/deepseek.md
 guides/models/index.md
 model-quirks.md
 guides/async-grpo.md
+guides/vpg.md
 guides/single-controller.md
 guides/single-controller-simulator.md
 guides/context-compaction.md

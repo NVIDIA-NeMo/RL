@@ -2291,6 +2291,18 @@ def _validate_rewritten_history_compaction(master_config: MasterConfig) -> None:
 
 def validate_single_controller_config(master_config: MasterConfig) -> None:
     """Validate cross-section SingleController constraints before setup."""
+    if (
+        master_config.grpo is not None
+        and master_config.grpo.async_grpo is not None
+        and (
+            master_config.grpo.async_grpo.version_point_gradient
+            or master_config.grpo.async_grpo.version_point_per_token
+        )
+    ):
+        raise ValueError(
+            "grpo.async_grpo.version_point_gradient requires legacy async GRPO; "
+            "it is not supported by SingleController."
+        )
     generation_config = master_config.policy.get("generation")
     if (
         generation_config is not None

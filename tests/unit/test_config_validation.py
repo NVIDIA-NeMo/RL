@@ -32,6 +32,7 @@ from nemo_rl.algorithms.grpo import (
 )
 from nemo_rl.algorithms.grpo import (
     RewardPenaltyConfig,
+    validate_version_point_config,
 )
 from nemo_rl.algorithms.loss import ClippedPGLossFn
 from nemo_rl.algorithms.mpo import MasterConfig as MPOMasterConfig
@@ -348,6 +349,19 @@ def _check_zero_train_gen_kl(config: DictConfig) -> None:
     validate_zero_train_gen_kl(policy, check_environment=False)
 
 
+def _check_version_point_config(config: DictConfig) -> None:
+    # Resolve only VPG configs: others may interpolate environment variables.
+    if not (
+        OmegaConf.select(config, "grpo.async_grpo.version_point_gradient")
+        or OmegaConf.select(config, "grpo.async_grpo.version_point_per_token")
+    ):
+        return
+    config_dict = OmegaConf.to_container(config, resolve=True)
+    if "async_rl" in config_dict:
+        return
+    validate_version_point_config(GRPOMasterConfig(**config_dict))
+
+
 def _check_policy_failure_kinds(config: DictConfig) -> None:
     kinds = OmegaConf.select(config, "grpo.policy_failure_kinds")
     if kinds is None:
@@ -392,6 +406,8 @@ def test_shipped_config(config_file: str, subtests: pytest.Subtests) -> None:
             _check_nccl_reshard_refit_support(deepcopy(config))
         with subtests.test(check="zero_train_gen_kl"):
             _check_zero_train_gen_kl(deepcopy(config))
+        with subtests.test(check="version_point"):
+            _check_version_point_config(deepcopy(config))
         with subtests.test(check="policy_failure_kinds"):
             _check_policy_failure_kinds(deepcopy(config))
 

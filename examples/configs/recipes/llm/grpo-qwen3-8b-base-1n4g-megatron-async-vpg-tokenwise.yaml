@@ -1,0 +1,17 @@
+defaults: grpo-qwen3-8b-base-1n4g-megatron-async-vpg.yaml
+grpo:
+  async_grpo:
+    version_point_per_token: true
+    in_flight_weight_updates: true
+    recompute_kv_cache_after_weight_updates: true
+policy:
+  # Older-version passes train truncated prefixes; packing removes their padding.
+  sequence_packing:
+    enabled: true
+    train_mb_tokens: 6144
+    logprob_mb_tokens: 6144
+  generation:
+    mcore_generation_config:
+      kv_cache_management_mode: recompute
+logger:
+  log_dir: logs/grpo-qwen3-8b-base-1n4g-megatron-async-vpg-tokenwise
