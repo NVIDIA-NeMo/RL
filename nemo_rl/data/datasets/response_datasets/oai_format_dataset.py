@@ -19,6 +19,7 @@ from typing import Any, Callable, Union
 from datasets import load_dataset
 
 from nemo_rl.data.datasets.raw_dataset import RawDataset
+from nemo_rl.data.datasets.utils import task_name_from_data_path
 
 
 class PreservingDataset:
@@ -134,9 +135,7 @@ class OpenAIFormatDataset(RawDataset):
         self.system_prompt = system_prompt
         self.tool_key = tool_key
 
-        self.task_name = "-".join(data_path.split("/")[-2:]).split(".")[0]
-        if self.task_name[0] == "-":
-            self.task_name = self.task_name[1:]
+        self.task_name = task_name_from_data_path(data_path)
 
         if not use_preserving_dataset:
             # Use the standard HuggingFace approach (faster and more standard)
