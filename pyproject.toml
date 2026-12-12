@@ -58,12 +58,12 @@ dependencies = [
   # torchaudio and torchcodec are NOT installed in the container image.
   # Run tools/install_audio_deps.sh before using audio features or audio tests.
   # Keep the base range compatible with every backend-specific pin (5.5.4 through
-  # 5.16.1). Environments without a backend extra resolve to the upper bound.
-  "transformers>=5.5.0,<=5.16.1",
+  # 5.18.0). Environments without a backend extra resolve to the upper bound.
+  "transformers>=5.5.0,<=5.18.0",
   "num2words>=0.5.14",                                                                                                       # for SmolVLM
   "timm",
   "open-clip-torch>=3.2.0",
-  "mlflow>=3.13.0",
+  "mlflow>=3.18.0",
   "nvidia-nvshmem-cu13>=3.6.5; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')", # for deep_ep build
   "swanlab",
   "pyzmq",
@@ -147,7 +147,8 @@ nemo_rl = "nemo_rl.utils.vllm_plugin:register"
 
 
 [project.optional-dependencies]
-# Megatron-Core and FlashInfer 0.7 (vllm) require cuDNN frontend >=1.31; other backends retain 1.25.
+# Megatron-Core and FlashInfer 0.7 (vllm) require cuDNN frontend >=1.31; nemo-automodel[cuda] requires
+# >=1.27 (automodel pins 1.27.0); other backends retain 1.25.
 # Keep these pins per backend so the existing conflicting extras resolve separately.
 automodel = [
   # Colocated with vLLM engines (CUDA-IPC refit), so vLLM must be able to open the
@@ -156,7 +157,7 @@ automodel = [
   # flash-attn, mamba-ssm and causal-conv1d (built from source here) do not use.
   "torch==2.13.0",
   "torchvision==0.28.0",
-  "nvidia-cudnn-frontend==1.25.0; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+  "nvidia-cudnn-frontend[cutedsl]==1.27.0; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
   "apache-tvm-ffi==0.1.11",
   "nemo-automodel[moe]",
   # Keep AutoModel's existing TileLang versions independent of Megatron's pin.
@@ -166,12 +167,11 @@ automodel = [
   # https://github.com/NVIDIA/TransformerEngine/blob/v2.3/transformer_engine/pytorch/attention/dot_product_attention/utils.py#L108
   # https://github.com/facebookresearch/xformers/blob/8354497deb2c04c67fbb2e2ad911e86530da0e90/xformers/ops/fmha/flash.py#L76
   "flash-attn==2.8.1",
-  # Mirrors nemo-automodel's own `transformers==5.12.1` pin (Automodel r0.6.0).
-  "transformers==5.12.1",
+  # Mirrors nemo-automodel's own `transformers==5.18.0` pin.
+  "transformers==5.18.0",
   "mistral-common>=1.11.0",
   "mamba-ssm",
   "causal-conv1d",
-  "nv-grouped-gemm",
   "transformer-engine[pytorch,core_cu13] @ git+https://github.com/NVIDIA/TransformerEngine.git@v2.14.1",
   "deep_ep @ git+https://github.com/deepseek-ai/DeepEP.git@17cfb817bccec3a9c247013360cc550c2bac441e",
 ]
@@ -370,7 +370,7 @@ docs = [
   "sphinx-reredirects",        # Preserves URLs when documentation pages move
   "myst_parser",               # For our markdown docs
   "nvidia-sphinx-theme",       # Our NVIDIA theme
-  "gitpython>=3.1.45",         # To git-related information
+  "gitpython>=3.2.1",          # To git-related information
   "python-dotenv",             # For environment variable management
   "sphinxcontrib-mermaid",     # For Mermaid diagram support
   "swagger-plugin-for-sphinx", # For Swagger/OpenAPI documentation
@@ -428,7 +428,6 @@ triton = [
 ]
 causal-conv1d = { git = "https://github.com/Dao-AILab/causal-conv1d", rev = "4f6ae4e26ae5fe8af9372f8d312ab25cc4595223" }
 mamba-ssm = { git = "https://github.com/state-spaces/mamba.git", rev = "a14b1dff0454a3bc27d9eb31355dc01e4b2490ec" }
-nv-grouped-gemm = { git = "https://github.com/fanshiqing/grouped_gemm", tag = "v1.1.4.post7" }
 # FlashMLA derives its version from the Git revision in setup.py. Keep this pin
 # synchronized with the static dependency metadata below.
 flash_mla = { git = "https://github.com/deepseek-ai/FlashMLA", rev = "b7643bd54521f563b839b98289b5cd048c062ba2" }
@@ -497,7 +496,6 @@ no-build-isolation-package = [
   "fast-hadamard-transform",
   "deep_ep",
   "flash_mla",
-  "nv-grouped-gemm",          # from mlm (added here to make sure it's built no isolation since mlm workspace uses setup.py)
   "tensorrt-llm",             # custom PEP 517 backend calls build-custom-trtllm.sh; needs torch/CUDA from main venv
 ]
 # Always apply the build group since dependencies like TE/mcore/nemo-run require build dependencies
@@ -532,7 +530,7 @@ override-dependencies = [
     "apache-tvm-ffi==0.1.11",
   ] },
   "transformer-engine[pytorch,core_cu13]==2.18.0",
-  "nvidia-cublas==13.5.1.27; sys_platform != 'darwin'",
+  "nvidia-cublas==13.8.2.12; sys_platform != 'darwin'",
   "nvidia-cudnn-cu13==9.26.0.51; sys_platform != 'darwin'",
   # NCCL 2.30.4 fixes a context-parallel hang on GB200 when GPUs are non-contiguous;
   # 2.30.7 additionally fixes hangs in the NCCL m2n reshard (<link to NCCL release note / internal bug>).
@@ -565,7 +563,7 @@ override-dependencies = [
   # override would otherwise force an incompatible downgrade).
   "xgrammar>=0.2.1,<1.0.0",
   # Override dependencies to address CVEs
-  "mlflow>=3.13.0",
+  "mlflow>=3.18.0",
   # Override langchain-core to address CVE GHSA-qh6h-p6c9-ff54 (path traversal in load_prompt)
   "langchain-core>=1.2.22",
   # Override outlines for Python 3.13 support
@@ -615,7 +613,7 @@ constraint-dependencies = [
   # Megatron-LM's [tool.uv.sources] (uv errors loudly on mismatch after a submodule bump).
   "emerging-optimizers @ git+https://github.com/NVIDIA-NeMo/Emerging-Optimizers.git@v0.3.0",
   "fast-hadamard-transform @ git+https://github.com/Dao-AILab/fast-hadamard-transform.git@f134af63deb2df17e1171a9ec1ea4a7d8604d5ca",
-  # Same story for megatron-fsdp, which nemo-automodel (r0.6.0) resolves from a
+  # Same story for megatron-fsdp, which nemo-automodel resolves from a
   # Megatron-LM fork via its own [tool.uv.sources] instead of PyPI. Keep this URL/rev
   # in sync with 3rdparty/Automodel-workspace/Automodel/pyproject.toml.
   "megatron-fsdp @ git+https://github.com/yuhezhang-ai/Megatron-LM.git@455389c480af6b3acdca74c7830c68b3274eb083#subdirectory=megatron/core/distributed/fsdp/src",
@@ -642,6 +640,10 @@ constraint-dependencies = [
   "prometheus-fastapi-instrumentator>=8.0.2",
   "av>=17.1.0",                               # Address CVE-2026-40962 (FFmpeg 8.0.1 bundled in av.libs; 17.1.0+ ships FFmpeg 8.1.x)
   "opencv-python-headless>=5.0.0",            # CVE floor: patches CVE-2025-9951, CVE-2025-1594, CVE-2024-31582 (bundled FFmpeg 5.1.6 in 4.x)
+  "virtualenv>=21.17.0",                      # Security fix floor (transitive)
+  "soupsieve>=4.1.3",                         # Security fix floor (transitive)
+  "dnspython>=2.9.2",                         # Security fix floor (transitive)
+  "msgpack>=1.2.4",                           # Security fix floor (transitive)
 ]
 
 # NOTE: do not exclude `nvidia-cutlass-dsl-libs-base` again. The 4.5.x workaround for
@@ -684,7 +686,6 @@ transformer-engine-torch = [{ requirement = "torch", match-runtime = true }]
 mamba-ssm = [{ requirement = "torch", match-runtime = true }]
 causal-conv1d = [{ requirement = "torch", match-runtime = true }]
 fast-hadamard-transform = [{ requirement = "torch", match-runtime = true }]
-nv-grouped-gemm = [{ requirement = "torch", match-runtime = true }]
 flash_mla = [{ requirement = "torch", match-runtime = true }]
 
 # torch-memory-saver's build backend reads TMS_CUDA_MAJOR at build time. Keep this in
@@ -731,12 +732,6 @@ name = "deep_ep"
 # This version has to match the version in the commit/rev/tag used
 version = "1.2.1+17cfb81"
 requires-dist = ["torch", "packaging", "ninja"]
-
-[[tool.uv.dependency-metadata]]
-name = "nv-grouped-gemm"
-# This version has to match the version in the commit/rev/tag used
-version = "v1.1.4.post7"
-requires-dist = ["setuptools", "wheel", "torch", "numpy"]
 
 [[tool.uv.dependency-metadata]]
 # Its build backend (poetry-dynamic-versioning) is not installed for --no-build-isolation runs, so uv must not need

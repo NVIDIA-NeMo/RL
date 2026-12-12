@@ -51,7 +51,11 @@ from nemo_rl.data.multimodal_utils import VLLM_CONTENT_KEY, VLLM_PROMPT_KEYS
 from nemo_rl.data_plane.schema import MASK_SAMPLE
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.environments.interfaces import EnvironmentInterface
-from nemo_rl.environments.nemo_gym import as_nemo_gym_shard_set
+from nemo_rl.environments.nemo_gym import (
+    as_nemo_gym_shard_set,
+    build_reward_component_columns,
+    extract_reward_components,
+)
 from nemo_rl.environments.nemo_gym_multi_harness import (
     HARNESS_RESULT_KEY,
     MultiHarnessRoutes,
@@ -103,7 +107,11 @@ from nemo_rl.experience.mask_sample_rules import (
     calculate_mask_rule_metrics,
     matching_rules,
 )
-from nemo_rl.experience.metric_utils import calculate_single_metric, pct
+from nemo_rl.experience.metric_utils import (
+    calculate_single_metric,
+    pct,
+    resolve_rollout_category,
+)
 from nemo_rl.experience.reward_penalties import RewardLogContext, compute_reward_checks
 from nemo_rl.experience.rollout_recovery import (
     PromptGroupPhase,
@@ -744,6 +752,7 @@ class AsyncRolloutImpl:
         task_name = input_sample["task_name"]
 
         total_reward = 0.0
+        reward_components: dict[str, float] = {}
         turn_count = 0
         # token statistics
         total_token_count = 0
@@ -843,10 +852,13 @@ class AsyncRolloutImpl:
                 )
 
             # Update reward and termination statistics
-            # Multi-reward isn't supported in RolloutManager now, see
-            # https://github.com/NVIDIA-NeMo/RL/issues/2625 for more details.
-            assert isinstance(env_output.rewards, torch.Tensor)
-            total_reward += float(env_output.rewards[0].item())
+            if isinstance(env_output.rewards, dict):
+                for name, reward in env_output.rewards.items():
+                    value = float(reward[0].item())
+                    reward_components[name] = reward_components.get(name, 0.0) + value
+                    total_reward += value
+            else:
+                total_reward += float(env_output.rewards[0].item())
             terminated = env_output.terminateds[0].item()
             env_obs_content = env_output.observations[0]["content"]
             tokenized_obs = self._tokenizer(
@@ -898,6 +910,7 @@ class AsyncRolloutImpl:
             env_extras=current_extra_env_info,
             truncated=truncated,
             reward=total_reward,
+            reward_components=reward_components or None,
         )
         sample_metrics = {
             "turn_count": turn_count,
@@ -1283,7 +1296,9 @@ class AsyncNemoGymRolloutImpl:
             prompt_idx=input_sample["idx"],
             prompt=prompt_message_log,
             extra_env_info=record_extra_env_info,
-            metadata={"task_name": "nemo_gym"},
+            # Preserve dataset identity for prompt recycling and checkpoint resume.
+            # Gym dispatch uses task_to_env["nemo_gym"], independently of this label.
+            metadata={"task_name": input_sample.get("task_name")},
             completions=completions,
             rollout_metrics=rollout_metrics,
             loss_multiplier=float(input_sample.get("loss_multiplier", 1.0)),
@@ -2096,8 +2111,18 @@ class AsyncNemoGymRolloutImpl:
         penalty_counts = apply_reward_penalties(
             token_results, self._reward_penalty_config
         )
+        # A sample without components gets zeros, as on the legacy path, so a
+        # verify result that omits them does not fail the group's payload.
+        component_columns = build_reward_component_columns(
+            [
+                None
+                if "receipt" in result
+                else extract_reward_components(result["full_result"])
+                for result in results
+            ]
+        )
         completions = []
-        for result, matched in zip(results, rule_matches):
+        for index, (result, matched) in enumerate(zip(results, rule_matches)):
             env_extras = dict(completion_extras(result["full_result"]))
             if matched:
                 env_extras["instance_config"] = {
@@ -2146,6 +2171,11 @@ class AsyncNemoGymRolloutImpl:
                     truncated=truncated,
                     reward=float(result["full_result"]["reward"]),
                     reward_original=result.get("reward_original"),
+                    reward_components={
+                        name: float(column[index])
+                        for name, column in component_columns.items()
+                    }
+                    or None,
                 )
             )
         return completions, penalty_counts, mask_rule_stats
@@ -3619,6 +3649,10 @@ class RolloutManager:
                 mask_sample=tuple(mask_sample),
                 infra_failure=infra_failure,
                 loss_multiplier=float(input_sample.get("loss_multiplier", 1.0)),
+                rollout_category=resolve_rollout_category(
+                    extra_env_info=input_sample.get("extra_env_info"),
+                    task_name=input_sample.get("task_name"),
+                ),
                 logical_selections=(
                     tuple(
                         sibling.current_attempt.logical_selection
