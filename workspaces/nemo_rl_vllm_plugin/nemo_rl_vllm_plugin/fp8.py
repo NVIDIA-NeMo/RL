@@ -127,20 +127,58 @@ def _pow2_activation_scales() -> bool:
     return cfg is not None and cfg.use_fp8_weights and cfg.use_activation_pow2_scale
 
 
+def _built_on_first_call(
+    build: Callable[[Callable[..., Any]], Callable[..., Any]],
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """A ``wrap`` builder whose wrapper calls ``build(original)`` on its first call.
+
+    The hooks below run as soon as vLLM imports a module, often while vLLM is still
+    importing its own packages. ``fp8_refit`` imports more of vLLM at the top, so
+    importing it then can be a circular import; by the first call vLLM has loaded.
+    """
+
+    def make(original: Callable[..., Any]) -> Callable[..., Any]:
+        built: Callable[..., Any] | None = None
+
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            nonlocal built
+            if built is None:
+                built = build(original)
+            return built(*args, **kwargs)
+
+        return wrapper
+
+    return make
+
+
 def _replaced_by(name: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """A ``wrap`` builder that replaces vLLM's function with ``fp8_refit.<name>``."""
 
-    def make(original: Callable[..., Any]) -> Callable[..., Any]:
+    def build(original: Callable[..., Any]) -> Callable[..., Any]:
         from nemo_rl_vllm_plugin import fp8_refit
 
-        replacement = getattr(fp8_refit, name)
+        return getattr(fp8_refit, name)
 
-        def replaced(*args: Any, **kwargs: Any) -> Any:
-            return replacement(*args, **kwargs)
+    return _built_on_first_call(build)
 
-        return replaced
 
-    return make
+def _mxfp8_linear_router(original: Callable[..., Any]) -> Callable[..., Any]:
+    from nemo_rl_vllm_plugin import fp8_refit
+
+    return fp8_refit.route_mxfp8_linear_post_load(original)
+
+
+_POW2_KERNELS = ("_per_token_group_quant_fp8", "_per_token_group_quant_fp8_colmajor")
+
+
+def _pow2_quant(original: Callable[..., Any]) -> Callable[..., Any]:
+    from vllm.model_executor.layers.quantization.utils import fp8_utils
+
+    from nemo_rl_vllm_plugin import fp8_refit
+
+    for name in _POW2_KERNELS:
+        setattr(fp8_utils, name, getattr(fp8_refit, name))
+    return fp8_refit.checked_per_token_group_quant_fp8(original)
 
 
 def keep_fp8_parameters() -> None:
@@ -163,14 +201,12 @@ def keep_mxfp8_parameters() -> None:
     """MXFP8 linear post-load, and MXFP8 MoE weights, post-load and forward."""
     from vllm.model_executor.layers.quantization import modelopt
 
-    from nemo_rl_vllm_plugin import fp8_refit
-
     # One ModelOptLinearMethod serves every ModelOpt linear format, so only its
     # MXFP8 layers take NeMo RL's post-load; the rest keep vLLM's.
     wrap(
         modelopt.ModelOptLinearMethod,
         "process_weights_after_loading",
-        fp8_refit.route_mxfp8_linear_post_load,
+        _built_on_first_call(_mxfp8_linear_router),
     )
     moe = modelopt.ModelOptMxFp8FusedMoE
     wrap(moe, "create_weights", _replaced_by("create_weights_mxfp8_moe"))
@@ -198,24 +234,18 @@ def use_pow2_activation_scales() -> None:
 
     vLLM's ``per_token_group_quant_fp8`` launches the two kernels by their module-level
     names, so those names are replaced with NeMo RL's kernels (Triton launches them as
-    ``kernel[grid](...)``, so a Python wrapper would not do).
+    ``kernel[grid](...)``, so a Python wrapper would not do). Only that function
+    launches them, so its first call swaps them in.
     """
     from vllm.model_executor.layers.quantization.utils import fp8_utils
 
-    from nemo_rl_vllm_plugin import fp8_refit
-
-    for name in ("_per_token_group_quant_fp8", "_per_token_group_quant_fp8_colmajor"):
+    for name in _POW2_KERNELS:
         if not hasattr(fp8_utils, name):
             raise RuntimeError(
                 f"nemo-rl-vllm-plugin replaces {FP8_UTILS}.{name}, which this vLLM "
                 "does not have"
             )
-        setattr(fp8_utils, name, getattr(fp8_refit, name))
-    wrap(
-        fp8_utils,
-        "per_token_group_quant_fp8",
-        fp8_refit.checked_per_token_group_quant_fp8,
-    )
+    wrap(fp8_utils, "per_token_group_quant_fp8", _built_on_first_call(_pow2_quant))
 
 
 CHANGES = (

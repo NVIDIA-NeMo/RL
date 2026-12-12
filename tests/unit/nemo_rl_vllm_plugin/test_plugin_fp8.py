@@ -15,6 +15,9 @@
 """fp8 refit in nemo_rl_vllm_plugin.fp8: which change applies to which config."""
 
 import importlib
+import subprocess
+import sys
+import textwrap
 
 import pytest
 from nemo_rl_vllm_plugin import envs, fp8
@@ -130,14 +133,82 @@ def test_every_change_replaces_its_vllm_targets(vllm_targets):
             apply()
             apply()  # a second apply leaves the first in place
 
+    kernels = []
     for owner, attribute in vllm_targets:
         replaced = getattr(owner, attribute)
-        assert replaced is not originals[(id(owner), attribute)], attribute
-        if attribute.startswith("_per_token_group_quant_fp8"):
-            # Triton kernels are launched as kernel[grid](...): swapped, not wrapped.
-            assert replaced is getattr(fp8_refit, attribute)
+        if attribute in fp8._POW2_KERNELS:
+            # Triton kernels are launched as kernel[grid](...): swapped, not wrapped,
+            # on the first call of the function that launches them.
+            assert replaced is originals[(id(owner), attribute)], attribute
+            kernels.append((owner, attribute))
         else:
             assert getattr(replaced, ORIGINAL_ATTR) is originals[(id(owner), attribute)]
+
+    fp8._pow2_quant(lambda *args, **kwargs: None)
+    for owner, attribute in kernels:
+        assert getattr(owner, attribute) is getattr(fp8_refit, attribute)
+
+
+def test_wrappers_import_fp8_refit_on_their_first_call_not_before():
+    """vLLM runs the hooks mid-import; fp8_refit imports more of vLLM, which would be a
+    circular import then (seen with Qwen3 and the fp8 KV cache on vLLM 0.33)."""
+    builds = []
+
+    def build(original):
+        builds.append(original)
+        return lambda *args: ("built", original(*args))
+
+    wrapper = fp8._built_on_first_call(build)(lambda x: x + 1)
+    assert builds == []
+    assert wrapper(1) == ("built", 2)
+    assert wrapper(2) == ("built", 3)
+    assert len(builds) == 1
+
+
+def test_applying_the_hooks_does_not_import_fp8_refit():
+    """Run in a fresh process with vLLM's modules faked, so the import is visible."""
+    script = textwrap.dedent(
+        """
+        import sys, types
+        from nemo_rl_vllm_plugin import fp8
+
+        def method_class():
+            return type("M", (), {
+                "process_weights_after_loading": lambda self, layer: None,
+                "create_weights": lambda self, *a: None,
+                "apply_monolithic": lambda self, *a: None,
+            })
+
+        def fake(name, **attrs):
+            parts = name.split(".")
+            for i in range(1, len(parts) + 1):
+                path = ".".join(parts[:i])
+                module = sys.modules.setdefault(path, types.ModuleType(path))
+                if i > 1:
+                    setattr(sys.modules[".".join(parts[:i - 1])], parts[i - 1], module)
+            module.__dict__.update(attrs)
+
+        fake(fp8.FP8, Fp8LinearMethod=method_class(), Fp8MoEMethod=method_class())
+        fake(fp8.MODELOPT, ModelOptLinearMethod=method_class(),
+             ModelOptMxFp8FusedMoE=method_class())
+        fake(fp8.KV_CACHE, BaseKVCacheMethod=method_class())
+        fake(fp8.FP8_UTILS, per_token_group_quant_fp8=lambda *a: None,
+             _per_token_group_quant_fp8=object(),
+             _per_token_group_quant_fp8_colmajor=object())
+
+        fp8.keep_fp8_parameters()
+        fp8.keep_mxfp8_parameters()
+        fp8.keep_kv_cache_scales()
+        fp8.use_pow2_activation_scales()
+        assert "nemo_rl_vllm_plugin.fp8_refit" not in sys.modules
+        print("ok")
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=120
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"
 
 
 @pytest.mark.vllm
