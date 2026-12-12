@@ -66,6 +66,7 @@ from nemo_rl.algorithms.utils import (
     calculate_baseline_and_std_per_prompt,
     calculate_trivial_reward_distributions,
     compute_seq_logprob_errors,
+    fill_missing_reward_components,
     finalize_draft_ratio_metrics,
     get_gdpo_reward_component_keys,
     log_generation_metrics,
@@ -342,6 +343,11 @@ class AsyncGRPOConfig(BaseModel, extra="allow"):
     # Does the weight synchronization as soon as the training is done
     # without waiting for the pending generations to finish.
     in_flight_weight_updates: bool = False
+    # Without in-flight weight updates, whether the weight synchronization also
+    # waits for the in-flight rollouts' environment steps (rewards) after their
+    # last generation. False lets rewards, e.g. a judge model's, finish during
+    # the synchronization and the next generation.
+    refit_waits_for_rewards: bool = True
     # Recomputes the KV cache after weight updates.
     recompute_kv_cache_after_weight_updates: bool = True
 
@@ -1003,6 +1009,19 @@ def setup(
     _validate_multimodal_dedup_capability(master_config)
     _validate_seq_logprob_error_in_loss(master_config)
     enable_nemo_gym = should_use_nemo_gym(master_config)
+    # A NeMo-Gym rollout does not report each sample's last generation, so its
+    # batches count as generating until they are scored and buffered.
+    if (
+        enable_nemo_gym
+        and grpo_config.async_grpo is not None
+        and grpo_config.async_grpo.enabled
+        and not grpo_config.async_grpo.refit_waits_for_rewards
+    ):
+        raise ValueError(
+            "grpo.async_grpo.refit_waits_for_rewards=false needs the native rollout "
+            "path: with NeMo-Gym rollouts a refit still waits for every reward. Set "
+            "it to true."
+        )
 
     _validate_val_sampling(master_config)
     assert grpo_config.val_num_generations_per_prompt >= 1, (
@@ -6111,6 +6130,7 @@ def async_grpo_train(
 
                     # Concatenate per-prompt groups into a single training batch
                     per_prompt_batches = [t["batch"] for t in trajectories]
+                    fill_missing_reward_components(per_prompt_batches)
                     repeated_batch = BatchedDataDict.from_batches(
                         per_prompt_batches,
                         allow_missing_packed_tensors=(
