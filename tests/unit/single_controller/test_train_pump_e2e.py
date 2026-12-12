@@ -151,6 +151,8 @@ def _prepopulate_buffer(
     buffer.end_weight_list.append(int(weight_version))
     buffer.target_step_list.append(None)
     buffer.ready_list.append(True)
+    # Like a slot restored from a checkpoint: no dispatch time of this process.
+    buffer.reserved_at_list.append(None)
     # Group id follows pack_payload's "{group_uuid}_g{i}" convention.
     group_id = meta.sample_ids[0].rpartition("_g")[0]
     buffer._group_ids.append(group_id)

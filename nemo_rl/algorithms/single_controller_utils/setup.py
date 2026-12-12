@@ -48,6 +48,7 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
     TQReplayBuffer,
 )
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
+    InOrderSamplerConfig,
     sampler_supports_buffer_checkpoint,
     sampler_supports_training_claims,
     sampler_supports_transactional_admission,
@@ -1627,6 +1628,40 @@ def setup_single_controller(
                 UserWarning,
                 stacklevel=2,
             )
+    # These options read the next batch, which only in_order stamps as target_step ==
+    # trainer_version. CheckpointingConfig checks the checkpointing prerequisites.
+    checkpointing_cfg = master_config.checkpointing
+    exit_drain_max_s = checkpointing_cfg.exit_drain_max_s
+    for option, enabled in (
+        ("exit_drain_max_s", exit_drain_max_s is not None),
+        ("ready_batch_projection", checkpointing_cfg.ready_batch_projection),
+        ("fresh_batch_wave_s", checkpointing_cfg.fresh_batch_wave_s is not None),
+    ):
+        if enabled and not isinstance(
+            master_config.async_rl.sampler, InOrderSamplerConfig
+        ):
+            raise ValueError(
+                f"checkpointing.{option} requires async_rl.sampler.name="
+                f"'in_order', got {master_config.async_rl.sampler.name!r}"
+            )
+    if exit_drain_max_s is not None and generation_config["colocated"]["enabled"]:
+        # A colocated engine is stood down for the save, so nothing completes in a hold.
+        raise ValueError(
+            "checkpointing.exit_drain_max_s requires "
+            "policy.generation.colocated.enabled=false"
+        )
+    stall_watchdog = master_config.async_rl.stall_watchdog
+    if (
+        exit_drain_max_s is not None
+        and stall_watchdog.stall_action == "abort"
+        and exit_drain_max_s >= stall_watchdog.stall_timeout_s
+    ):
+        # The watchdog keeps running during the hold, and its abort cancels the held save.
+        raise ValueError(
+            f"checkpointing.exit_drain_max_s ({exit_drain_max_s}) must be < "
+            f"async_rl.stall_watchdog.stall_timeout_s ({stall_watchdog.stall_timeout_s}) "
+            "when stall_action='abort'"
+        )
 
     assert generation_config is not None, (
         "single_controller_utils.setup requires policy.generation in master_config"
