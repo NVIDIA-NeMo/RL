@@ -19,6 +19,7 @@ import inspect
 import json
 import logging
 import os
+import pickle
 import re
 import sys
 import threading
@@ -4160,6 +4161,34 @@ def test_vllm_dynamo_output_cap_rejection_stops_async_rollout():
             )
         )
     assert isinstance(err.value.__cause__, UnsupportedOutputCap)
+
+
+def test_vllm_frontend_load_is_drained_from_a_pickled_copy(monkeypatch):
+    from nemo_rl.models.generation.dynamo import managed_runtime
+
+    load = {"dynamo_frontend_queued_requests": {0: [7.0]}}
+    asked = []
+    monkeypatch.setattr(
+        managed_runtime, "frontend_load", lambda urls: asked.append(urls) or load
+    )
+    monkeypatch.setattr(
+        VllmGeneration,
+        "drain_latest_vllm_logger_metrics",
+        lambda self: {"inflight_batch_sizes": {0: [1]}},
+    )
+    generation = object.__new__(VllmGeneration)
+    generation._dynamo_runtime = object()
+    generation.dynamo_frontend_urls = ("http://frontend-0/v1",)
+
+    # The SingleController's actor drains a pickled copy, which has no runtime.
+    copy = pickle.loads(pickle.dumps(generation))
+
+    assert copy._dynamo_runtime is None
+    assert copy.drain_latest_logger_metrics() == {
+        "inflight_batch_sizes": {0: [1]},
+        **load,
+    }
+    assert asked == [generation.dynamo_frontend_urls]
 
 
 def test_vllm_policy_generation(policy, test_input_data, tokenizer):

@@ -36,12 +36,14 @@ from nemo_rl.algorithms import opd as opd_module
 from nemo_rl.algorithms.advantage_estimator import create_advantage_estimator
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
     InOrderSamplerConfig,
+    QueueRecycleSamplerConfig,
     ReadyFirstSamplerConfig,
     SamplerConfig,
     require_drop_accounting_members,
     required_buffer_capacity_for_config,
     sampler_requires_single_weight_batch,
     sampler_uses_pooled_replacements,
+    sampler_uses_queue_recycling,
 )
 from nemo_rl.algorithms.grpo import (
     _REWARD_PENALTY_FLAGS,
@@ -84,10 +86,12 @@ from nemo_rl.environments.nemo_gym_task import (
     get_nemo_gym_attribution_key,
     is_nemo_gym_task,
 )
+from nemo_rl.experience.reward_penalties import effort_shaping_enabled
 from nemo_rl.experience.rollout_recovery import (
     RecoveryGranularity,
     RecoveryTargetLevel,
 )
+from nemo_rl.experience.rollouts import get_effort_config
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
@@ -419,6 +423,8 @@ class FleetHealthConfig(BaseModel, extra="allow"):
 # rate-limit subset it raises its own retry ceiling on each attempt, so answering with
 # one of these is an unbounded loop rather than a bounded one.
 _GYM_RETRY_STATUSES: frozenset[int] = frozenset({429, 500, 502, 503, 504, 520})
+_QUEUE_RECYCLE_EXCESS_WARN_FRACTION = 0.25
+_QUEUE_RECYCLE_EXCESS_ERROR_FRACTION = 0.50
 
 
 class GenerationRouterConfig(BaseModel, extra="allow"):
@@ -520,6 +526,8 @@ class AsyncRLConfig(BaseModel, extra="allow"):
     # Teardown after a controller-side failure still publishes it. Cannot be combined
     # with rollout snapshots (rollout_checkpointing.snapshot_attempt_interval_s).
     defer_async_checkpoint_finalize: bool = False
+    # Emit per-lag bucket counts globally and per category, in addition to summaries.
+    log_staleness_buckets: bool = False
     # Staleness policy shared by the rollout and train pumps.
     sampler: SamplerConfig = Field(
         default_factory=InOrderSamplerConfig,
@@ -552,7 +560,7 @@ class AsyncRLConfig(BaseModel, extra="allow"):
     # what decides host-memory high-water mark on a generation-bound run.
     max_groups_for_streaming_train: Optional[int] = None
     # Cap on in-flight generate_and_push calls in the rollout pump.
-    max_inflight_prompts: int = 32
+    max_inflight_prompts: PositiveInt = 32
     # Cap on unconsumed rollout groups buffered in the DataPlane (backpressure).
     max_buffered_rollouts: int = 64
     # Enable per-rollout diagnostic prints (prompt content / completion previews).
@@ -1297,6 +1305,26 @@ def validate_sampler_buffer_capacity(
         )
 
 
+def validate_queue_recycle_concurrency(
+    *, max_inflight_prompts: int, num_prompts_per_step: int, max_staleness_versions: int
+) -> None:
+    """Check the in-flight prompt limit against one staleness window of training."""
+    window_groups = num_prompts_per_step * max_staleness_versions
+    excess_fraction = (max_inflight_prompts - window_groups) / max_inflight_prompts
+    if excess_fraction <= _QUEUE_RECYCLE_EXCESS_WARN_FRACTION:
+        return
+
+    message = (
+        f"queue_recycle: {excess_fraction:.1%} of max_inflight_prompts={max_inflight_prompts} "
+        f"falls outside the {window_groups}-group training window "
+        f"({num_prompts_per_step} prompts per step × {max_staleness_versions} versions). "
+        "Lower max_inflight_prompts or raise max_staleness_versions."
+    )
+    if excess_fraction > _QUEUE_RECYCLE_EXCESS_ERROR_FRACTION:
+        raise ValueError(message)
+    warnings.warn(message, stacklevel=2)
+
+
 def _validate_opd_full_config(
     master_config: MasterConfig, opd_config: OnPolicyDistillationConfig
 ) -> None:
@@ -1688,16 +1716,55 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
             "grpo.length_penalty."
         )
 
-    # Rejected at setup: the advantage stage never fetches the reward/<name>
-    # columns, and the first advantage call is a full round of rollouts later.
-    if algo_cfg.adv_estimator.name == "gdpo":
+    if algo_cfg.adv_estimator.name == "gdpo" and master_config.token_capture.enabled:
         raise NotImplementedError(
-            "adv_estimator 'gdpo' is not supported on the SingleController "
-            "path. The advantage stage does not fetch the per-component reward "
-            "columns (reward/<name>), so the first advantage call would raise "
-            "'GDPO requires multiple reward components' after the run had "
-            "already paid for a full step of rollouts. Set adv_estimator.name "
-            "to 'grpo'."
+            "GDPO requires per-component rewards, which token capture does not "
+            "preserve. Set token_capture.enabled=false to use GDPO."
+        )
+
+    if (
+        algo_cfg.adv_estimator.name == "gdpo"
+        and master_config.loss_fn.use_kl_in_reward
+        and master_config.loss_fn.reference_policy_kl_penalty > 0
+    ):
+        raise NotImplementedError(
+            "GDPO does not apply KL to reward. Set loss_fn.use_kl_in_reward=false "
+            "to apply the reference-policy KL penalty in the loss."
+        )
+
+    if algo_cfg.adv_estimator.name == "gdpo" and algo_cfg.reward_shaping.enabled:
+        raise NotImplementedError(
+            "grpo.reward_shaping adjusts only the scalar reward, which GDPO does "
+            "not read -- the run would silently skip the shaping. Set "
+            "grpo.reward_shaping.enabled=false to use GDPO."
+        )
+
+    if (
+        algo_cfg.adv_estimator.name == "gdpo"
+        and getattr(algo_cfg, "length_penalty", None) is not None
+    ):
+        raise NotImplementedError(
+            "grpo.length_penalty adjusts only the scalar reward, which GDPO does "
+            "not read -- the run would silently skip the penalty. Remove "
+            "grpo.length_penalty to use GDPO."
+        )
+
+    if algo_cfg.adv_estimator.name == "gdpo" and any(
+        getattr(master_config.reward_penalties, flag) for flag in _REWARD_PENALTY_FLAGS
+    ):
+        raise NotImplementedError(
+            "reward_penalties zero only the scalar reward, which GDPO does not "
+            "read -- the run would silently skip the penalties. Disable every "
+            "reward_penalties.penalize_* flag to use GDPO."
+        )
+
+    if algo_cfg.adv_estimator.name == "gdpo" and effort_shaping_enabled(
+        get_effort_config(master_config.env)
+    ):
+        raise NotImplementedError(
+            "env.nemo_gym.effort_levels adjusts only the scalar reward, which "
+            "GDPO does not read -- the run would silently skip the shaping. "
+            "Remove env.nemo_gym.effort_levels to use GDPO."
         )
 
     async_config = master_config.async_rl
@@ -1793,7 +1860,7 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
         raise ValueError(
             f"{algo_prefix}.adv_estimator.name={algo_cfg.adv_estimator.name!r} "
             "requires the whole step's batch with its current settings "
-            "(reinforce_plus_plus always; gae and raw_reward with "
+            "(gdpo and reinforce_plus_plus always; gae and raw_reward with "
             "normalize_advantages=true; opd with subtract_global_baseline=true). "
             "Set async_rl.min_groups_for_streaming_train "
             f"({async_config.min_groups_for_streaming_train}) == "
@@ -2263,12 +2330,48 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         positive_example_nll_weight=loss_config.positive_example_nll_weight,
         seq_logprob_error_in_loss=loss_config.seq_logprob_error_in_loss,
     )
+    async_config = master_config.async_rl
+    algo_cfg = algo_config(master_config)
+
+    uses_queue_recycling = sampler_uses_queue_recycling(async_config.sampler)
+    if uses_queue_recycling:
+        if is_ppo_run(master_config) or master_config.token_capture.enabled:
+            raise ValueError(
+                "queue_recycle currently requires GRPO without token_capture"
+            )
+        if algo_cfg.use_dynamic_sampling:
+            raise ValueError(
+                "queue_recycle requires grpo.use_dynamic_sampling=false: a recycled "
+                "prompt must produce a completed group, but dynamic sampling can filter it."
+            )
+        if master_config.policy["generation"]["colocated"]["enabled"]:
+            raise ValueError("queue_recycle prefetch requires non-colocated generation")
+        if algo_cfg.max_num_epochs is not None:
+            raise ValueError(
+                "queue_recycle uses a cycling dataset; set max_num_epochs=null and max_num_steps"
+            )
+        if algo_cfg.max_num_steps <= 0:
+            raise ValueError("queue_recycle requires a positive grpo.max_num_steps")
+        if async_config.min_groups_for_streaming_train != algo_cfg.num_prompts_per_step:
+            raise ValueError(
+                "queue_recycle requires complete prompt batches before training"
+            )
+        failure = async_config.rollout_failure
+        if failure.max_skipped_prompts or failure.max_consecutive_dropped_prompts:
+            raise ValueError(
+                "queue_recycle requires fail-fast rollout failure budgets (both drop limits=0)"
+            )
+        # Custom samplers supply their effective bound when constructed.
+        if isinstance(async_config.sampler, QueueRecycleSamplerConfig):
+            validate_queue_recycle_concurrency(
+                max_inflight_prompts=async_config.max_inflight_prompts,
+                num_prompts_per_step=algo_cfg.num_prompts_per_step,
+                max_staleness_versions=async_config.sampler.max_staleness_versions,
+            )
+
     _validate_algo_settings(master_config)
     _validate_automodel_single_controller_config(master_config)
     _validate_fused_linear_logprobs_config(master_config.policy)
-
-    async_config = master_config.async_rl
-    algo_cfg = algo_config(master_config)
 
     # The sampler's drop-accounting members are read on the async SC path regardless
     # of dynamic sampling, so a custom sampler missing one must fail validation here.
