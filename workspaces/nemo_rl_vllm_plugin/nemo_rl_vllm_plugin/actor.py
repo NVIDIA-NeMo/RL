@@ -20,6 +20,7 @@ function picks the code for the installed vLLM from its ``Change``.
 
 import asyncio
 import functools
+import os
 import time
 import weakref
 from collections.abc import Callable
@@ -131,6 +132,23 @@ def _install_output_loop_yield_v0_33(llm: Any, *, reader_budget_s: float) -> Non
         return frames
 
     socket.recv_multipart = recv_multipart
+
+
+def forward_env_vars_to_ray_workers(extra_env_vars: list[str] | None) -> None:
+    """Forward extra env vars to vLLM's Ray workers, before the engine starts.
+
+    Uses vLLM's additive ``VLLM_RAY_EXTRA_ENV_VARS_TO_COPY``, keeping what the caller
+    already set. ``NCCL_*``, ``HF_*`` and ``HUGGING_FACE_*`` vars are already copied by
+    vLLM's default prefix list. The workers' interpreter needs no help: RayExecutorV2
+    creates them with a ``runtime_env`` that omits ``py_executable``, so they inherit
+    the parent actor's.
+    """
+    env_vars_to_copy = ["RAY_ENABLE_UV_RUN_RUNTIME_ENV", *(extra_env_vars or [])]
+    existing = os.environ.get("VLLM_RAY_EXTRA_ENV_VARS_TO_COPY", "")
+    merged = {
+        var.strip() for var in (*existing.split(","), *env_vars_to_copy) if var.strip()
+    }
+    os.environ["VLLM_RAY_EXTRA_ENV_VARS_TO_COPY"] = ",".join(sorted(merged))
 
 
 class PackedCaptureLogprobs:

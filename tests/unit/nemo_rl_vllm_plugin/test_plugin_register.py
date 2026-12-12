@@ -147,3 +147,31 @@ def test_vllm_loader_applies_every_change():
         NRL_DRAFT_DISABLE_MODULE_SHARING="1",
     )
     assert result.returncode == 0 and "ok" in result.stdout, result.stderr
+
+
+def test_check_loaded_by_vllm_names_the_fix(monkeypatch):
+    """Callers say how to fix a missing install for their setup (venv vs image)."""
+    monkeypatch.setattr("importlib.metadata.entry_points", lambda group: [])
+    with pytest.raises(RuntimeError, match="is not installed.*Do this."):
+        nemo_rl_vllm_plugin.check_loaded_by_vllm(fix="Do this.")
+
+
+def test_check_loaded_by_vllm_passes_when_installed_and_allowed(monkeypatch):
+    loaded = []
+    monkeypatch.setattr(
+        "importlib.metadata.entry_points",
+        lambda group: [
+            type(
+                "EP",
+                (),
+                {
+                    "name": "nemo_rl",
+                    "value": "x",
+                    "load": lambda self: loaded.append(1),
+                },
+            )()
+        ],
+    )
+    monkeypatch.setenv("VLLM_PLUGINS", "other,nemo_rl")
+    nemo_rl_vllm_plugin.check_loaded_by_vllm(fix="")
+    assert loaded == [1]
