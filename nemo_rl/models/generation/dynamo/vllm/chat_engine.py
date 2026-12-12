@@ -107,6 +107,8 @@ class ForwardedCall(TypedDict):
     request: dict[str, Any]
     # None for a text call, which sends its prompt once: as the final token ids.
     multimodal: Optional[ForwardedMedia]
+    # Template ids for a spliced text call that resumes a checkpoint cut.
+    resumed_template_token_ids: Optional[list[int]]
     reasoning_ended: Optional[bool]
     reasoning_parser_kwargs: Optional[dict[str, Any]]
 
@@ -503,10 +505,18 @@ class NemoRLChatEngine:
                     for modality, items in rendered.media_features.items()
                 },
             )
+        resumed_template_token_ids: Optional[list[int]] = None
+        if (
+            media is None
+            and plan.splice is not None
+            and getattr(plan.serving_admission, "generation_cut", None) is not None
+        ):
+            resumed_template_token_ids = rendered.template_token_ids
         wire: ForwardedCall = {
             "prepared_prompt": plan.to_json(),
             "request": rendered.request,
             "multimodal": media,
+            "resumed_template_token_ids": resumed_template_token_ids,
             "reasoning_ended": rendered.reasoning_ended,
             "reasoning_parser_kwargs": rendered.reasoning_parser_kwargs,
         }

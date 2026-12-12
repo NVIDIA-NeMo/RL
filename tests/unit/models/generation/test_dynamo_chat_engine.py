@@ -322,6 +322,7 @@ def test_a_gym_call_is_rendered_spliced_and_routed_with_its_capture_plan() -> No
     )
     # A text call sends its prompt once: the template's ids ride only with media.
     assert "template_token_ids" not in plan
+    assert wire["resumed_template_token_ids"] is None
     assert (plan["admission"], wire["multimodal"], wire["reasoning_ended"]) == (
         None,
         None,
@@ -510,6 +511,27 @@ def test_a_token_in_call_splices_the_prefix_staged_in_tq() -> None:
         TOKEN_IN,
         TOKEN_IN,
         len(PREFIX),
+    )
+
+
+def test_a_spliced_resumed_call_forwards_template_token_ids() -> None:
+    resumed_admission = {**TOKEN_IN, "generation_cut": {"prefix_token_count": 2}}
+    pool = _Pool(
+        _rendered(
+            template_token_ids=TEMPLATE,
+            history_token_ids=HISTORY,
+            admission=_admission(resumed_admission),
+            serving_admission=_admission(resumed_admission),
+        )
+    )
+    router = _Router()
+
+    _serve(pool, router, _call({"ng_capture": resumed_admission}), _Capture())
+
+    (routed,) = router.requests
+    assert (
+        routed["extra_args"][chat_engine.CALL_KEY]["resumed_template_token_ids"]
+        == TEMPLATE
     )
 
 
