@@ -134,7 +134,8 @@ def test_install_in_vllm_processes_reaches_every_vllm_process(monkeypatch):
     config = fp8.FP8Config(is_mx=True, kv_cache_dtype="fp8")
     registered = []
     monkeypatch.setattr(fp8_plugin, "current", None)
-    monkeypatch.delenv(fp8_envs.FP8_CONFIG, raising=False)
+    # Recorded, so the value _install_in_vllm_processes sets is removed after the test.
+    monkeypatch.setenv(fp8_envs.FP8_CONFIG, "")
     monkeypatch.setenv("VLLM_RAY_EXTRA_ENV_VARS_TO_COPY", "OTHER_VAR")
     monkeypatch.setattr(
         fp8.nemo_rl_vllm_plugin, "register", lambda: registered.append(True)
@@ -1883,7 +1884,6 @@ def test_init_fp8_uses_explicit_e8m0_for_dsv4(fp8_module, monkeypatch):
             model_type="deepseek_v4",
         ),
     )
-    monkeypatch.setattr(fp8, "_install_in_vllm_processes", lambda _config: None)
     monkeypatch.delenv("VLLM_USE_DEEP_GEMM", raising=False)
     monkeypatch.setenv("VLLM_USE_DEEP_GEMM_E8M0", "1")
 
@@ -1919,7 +1919,6 @@ def test_init_fp8_keeps_e8m0_disabled_for_other_deep_gemm_models(
             num_hidden_layers=4, model_type="deepseek_v3"
         ),
     )
-    monkeypatch.setattr(fp8, "_install_in_vllm_processes", lambda _config: None)
     monkeypatch.delenv("VLLM_USE_DEEP_GEMM_E8M0", raising=False)
 
     fp8.init_fp8(
