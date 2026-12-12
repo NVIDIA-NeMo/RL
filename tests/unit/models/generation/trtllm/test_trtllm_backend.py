@@ -431,7 +431,7 @@ def test_prequantized_refit_bypasses_online_fp8_conversion(monkeypatch):
     monkeypatch.setattr(backend, "packed_broadcast_consumer", packed_consumer)
     assert extension.update_weights_from_collective() is True
     sent = model_loader.reload.call_args.args[1]
-    assert sent == incoming
+    assert sent.keys() == incoming.keys()
     assert all(sent[name] is incoming[name] for name in incoming)
 
     # IPC-ZMQ path shares the same bypass.

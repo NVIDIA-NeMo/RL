@@ -232,8 +232,13 @@ def test_megatron_fp8_refit_tasks_preserve_backend_export(
     # export still needs physical FP8 data and scales.
     assert worker._build_bulk_refit_conversion_tasks() == logical_tasks[1:]
 
-    # _build_refit_conversion_tasks skips InitOnlyMapping, frozen Engram tables,
-    # and mtp.* only when mtp_enabled is False, while failing loud on trainable Engram.
+
+def test_megatron_refit_tasks_skip_init_only_engram_and_unheld_mtp() -> None:
+    """_build_refit_conversion_tasks skips InitOnlyMapping, frozen Engram, and unheld MTP."""
+    from nemo_rl.models.policy.workers.megatron_policy_worker import (
+        MegatronPolicyWorkerImpl,
+    )
+
     class InitOnlyMapping:
         hf_param = "layers.0.buf.__init_only__"
 
@@ -248,7 +253,10 @@ def test_megatron_fp8_refit_tasks_preserve_backend_export(
     keep_task = SimpleNamespace(
         mapping=SimpleNamespace(hf_param="layers.0.attn.q.weight"),
     )
+
+    worker = object.__new__(MegatronPolicyWorkerImpl)
     worker.fp8_cfg = None
+    worker.model = object()
     worker.cfg = {"generation": {"backend": "trtllm"}}
     worker.megatron_bridge = SimpleNamespace(
         get_conversion_tasks=MagicMock(
