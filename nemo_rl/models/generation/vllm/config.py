@@ -69,6 +69,9 @@ class VllmSpecificArgs(TypedDict):
     # Serve the token-in/token-out route and bridge chat continuations onto
     # their captured parent's tokens. See docs/guides/tito-interface.md.
     tito_interface: NotRequired[bool]
+    # Model family whose appended messages are tokenized without rendering the
+    # history. Requires tito_interface; None bridges every continuation.
+    tito_model: NotRequired[Literal["qwen3"] | None]
     # Gym root reasons that fail a call instead of re-rendering its history from
     # text. Requires tito_interface; first_call cannot be rejected.
     tito_reject_root_reasons: NotRequired[list[str]]
@@ -443,6 +446,12 @@ def validate_vllm_async_actor_settings(config: VllmConfig) -> None:
     vllm_cfg = config.get("vllm_cfg")
     if vllm_cfg is None:
         return
+    tito_model = vllm_cfg.get("tito_model")
+    if tito_model is not None:
+        if tito_model != "qwen3":
+            raise ValueError("vllm_cfg.tito_model must be null or qwen3")
+        if not vllm_cfg.get("tito_interface"):
+            raise ValueError("vllm_cfg.tito_model requires vllm_cfg.tito_interface")
     if vllm_cfg.get("tito_interface"):
         if config.get("dynamo"):
             raise ValueError(

@@ -525,6 +525,7 @@ policy:
       expose_http_server: false  # Start an OpenAI-compatible HTTP server alongside the persistent engine. Required for NeMo-Gym.
       http_server_num_replicas: 8  # HTTP frontend event loops per model-parallel coordinator.
     vllm_cfg:
+      tito_model: null
       tito_interface: false
       tito_reject_root_reasons: []
       http_api_server_count: 1 # Positive process count; values >1 require async_engine: true and expose_http_server: true.

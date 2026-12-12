@@ -578,6 +578,19 @@ def test_hf_overrides_non_mapping_generation_overrides_are_rejected() -> None:
 @pytest.mark.parametrize(
     "fields",
     [
+        {"tito_model": "unknown", "tito_interface": True},
+        {"tito_model": "qwen3", "tito_interface": False},
+        {"tito_model": "qwen3"},
+    ],
+)
+def test_tito_model_rejects_settings_that_cannot_serve_it(fields) -> None:
+    with pytest.raises(ValueError, match="tito_model"):
+        validate_vllm_async_actor_settings({"vllm_cfg": fields})
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
         {"async_engine": False, "expose_http_server": True},
         {"async_engine": True, "expose_http_server": False},
     ],

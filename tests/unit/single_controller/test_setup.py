@@ -6818,3 +6818,16 @@ def test_partition_warmup_registers_reducer_columns(patched_factories, normaliza
     assert (GROUP_TOKEN_MEAN_WEIGHT in warmup_fields) is (
         normalization == "group_token_mean"
     )
+
+
+@pytest.mark.parametrize("missing", ["enabled", "forest_enabled"])
+def test_tito_requires_source_history_capture(missing: str) -> None:
+    config = _make_forest_master_config()
+    config.policy["generation"]["vllm_cfg"]["tito_interface"] = True
+    config.policy["generation"]["vllm_cfg"]["tito_model"] = "qwen3"
+    if missing == "forest_enabled":
+        config.token_capture.forest.enabled = False
+    else:
+        config.token_capture.enabled = False
+    with pytest.raises(ValueError, match="tito_model requires"):
+        validate_single_controller_config(config)

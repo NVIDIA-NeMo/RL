@@ -6932,6 +6932,252 @@ def test_tito_chat_rejects_multimodal_prompts(monkeypatch):
         _tito_preprocess(monkeypatch, online, request, engine_prompt)
 
 
+def test_tito_model_qualifies_the_incremental_tokenizer_at_server_setup(monkeypatch):
+    qualify = MagicMock()
+    monkeypatch.setattr(
+        "nemo_rl.models.generation.tito.qualify_incremental_tokenizer", qualify
+    )
+
+    _setup_tito_interface(monkeypatch, vllm_cfg={"tito_model": "qwen3"})
+
+    assert qualify.call_args.args == ("qwen3",)
+    assert qualify.call_args.kwargs["chat_template"] == "chat-template"
+
+
+def test_tito_model_rejects_a_template_that_takes_content_parts(monkeypatch):
+    monkeypatch.setattr(
+        "nemo_rl.models.generation.tito.qualify_incremental_tokenizer", MagicMock()
+    )
+
+    with pytest.raises(ValueError, match="message content as a string"):
+        _setup_tito_interface(
+            monkeypatch,
+            vllm_cfg={
+                "tito_model": "qwen3",
+                "http_server_serving_chat_kwargs": {
+                    "chat_template_content_format": "openai"
+                },
+            },
+        )
+
+
+def _setup_tito_model(monkeypatch, continuation):
+    """Build the server with an incremental tokenizer that plans ``continuation``."""
+    monkeypatch.setattr(
+        "nemo_rl.models.generation.tito.qualify_incremental_tokenizer", MagicMock()
+    )
+    plan = AsyncMock(return_value=continuation)
+    monkeypatch.setattr(
+        "nemo_rl.models.generation.vllm.tito.plan_incremental_continuation", plan
+    )
+    worker, online, _, _ = _setup_tito_interface(
+        monkeypatch, vllm_cfg={"tito_model": "qwen3"}
+    )
+    return worker, online, plan
+
+
+def _incremental_continuation(admission):
+    from nemo_rl.models.generation.vllm.tito import IncrementalContinuation
+
+    decided = types.SimpleNamespace(
+        **{**vars(admission), "mode": "token_in", "prev_len": 3, "generation_cut": None}
+    )
+    return IncrementalContinuation(
+        decision=types.SimpleNamespace(
+            storage=decided,
+            serving=decided,
+            verify_retained_media=True,
+            rewritten_history=False,
+        ),
+        parent_token_ids=[1, 2, 9],
+        suffix_token_ids=[7, 8],
+    )
+
+
+@pytest.mark.parametrize("parallel_tool_calls", [None, False, True])
+def test_tito_model_submits_incremental_tokens_without_a_render(
+    monkeypatch, parallel_tool_calls
+):
+    admission = types.SimpleNamespace(
+        mode="candidate", request_replay=object(), root_reason=None
+    )
+    worker, online, plan = _setup_tito_model(
+        monkeypatch, _incremental_continuation(admission)
+    )
+    worker._capture_admission = MagicMock(return_value=admission)
+    online.model_config = types.SimpleNamespace(max_model_len=64)
+    request = types.SimpleNamespace(
+        required_prefix_token_ids=None,
+        parallel_tool_calls=parallel_tool_calls,
+        kv_transfer_params=None,
+    )
+    forwarded = []
+
+    async def native(self, *, request, **kwargs):
+        assert request.parallel_tool_calls is not False
+        forwarded.append(request.kv_transfer_params.pop("prompt_token_ids"))
+        return [], [{"prompt_token_ids": forwarded[-1]}]
+
+    monkeypatch.setattr(
+        sys.modules["vllm.renderers.online_renderer"].OnlineRenderer,
+        "preprocess_chat",
+        native,
+        raising=False,
+    )
+
+    _, (engine_prompt,) = asyncio.run(
+        online.preprocess_chat(
+            request, [{"role": "user", "content": "new"}], None, "string", None
+        )
+    )
+
+    assert forwarded == [[1, 2, 9, 7, 8]]
+    assert engine_prompt["prompt_token_ids"] == [1, 2, 9, 7, 8]
+    assert request.kv_transfer_params is None
+    assert request.parallel_tool_calls is parallel_tool_calls
+    assert plan.call_args.kwargs["messages"] == [{"role": "user", "content": "new"}]
+    worker._begin_request_capture.assert_called_once()
+    capture = worker._begin_request_capture.call_args
+    assert capture.args == (request, [1, 2, 9, 7, 8])
+    assert capture.kwargs["admission"].mode == "token_in"
+    assert capture.kwargs["prefix_token_ids"] == [1, 2, 9]
+    assert capture.kwargs["rewritten_history"] is False
+
+
+def test_tito_model_fails_when_vllm_renders_instead_of_reusing_tokens(monkeypatch):
+    admission = types.SimpleNamespace(
+        mode="candidate", request_replay=object(), root_reason=None
+    )
+    worker, online, _ = _setup_tito_model(
+        monkeypatch, _incremental_continuation(admission)
+    )
+    worker._capture_admission = MagicMock(return_value=admission)
+    request = types.SimpleNamespace(
+        required_prefix_token_ids=None,
+        parallel_tool_calls=None,
+        kv_transfer_params=None,
+    )
+
+    with pytest.raises(RuntimeError, match="rendered a chat request"):
+        _tito_preprocess(
+            monkeypatch, online, request, {"prompt_token_ids": [1, 5, 6, 9, 7, 8]}
+        )
+
+    worker._begin_request_capture.assert_not_called()
+
+
+def test_tito_model_rejects_an_incremental_prompt_that_fills_the_context(monkeypatch):
+    admission = types.SimpleNamespace(
+        mode="candidate", request_replay=object(), root_reason=None
+    )
+    worker, online, _ = _setup_tito_model(
+        monkeypatch, _incremental_continuation(admission)
+    )
+    worker._capture_admission = MagicMock(return_value=admission)
+    online.model_config = types.SimpleNamespace(max_model_len=5)
+    request = sys.modules[
+        "nemo_rl.models.generation.vllm.chat_server"
+    ].NeMoRLChatCompletionRequest(
+        messages=[{"role": "user", "content": "new"}],
+        max_tokens=None,
+        max_completion_tokens=None,
+        required_prefix_token_ids=None,
+        parallel_tool_calls=None,
+        kv_transfer_params=None,
+    )
+
+    with pytest.raises(
+        sys.modules["vllm.exceptions"].VLLMValidationError,
+        match="maximum context length",
+    ):
+        _tito_preprocess(
+            monkeypatch, online, request, {"prompt_token_ids": [1, 2, 9, 7, 8]}
+        )
+
+    worker._begin_request_capture.assert_not_called()
+
+
+def test_tito_model_bridges_a_continuation_it_cannot_build(monkeypatch):
+    worker, online, plan = _setup_tito_model(monkeypatch, None)
+    worker._capture_admission = MagicMock(return_value=None)
+    request = types.SimpleNamespace(
+        required_prefix_token_ids=[1, 2, 9], parallel_tool_calls=None
+    )
+    engine_prompt = {"prompt_token_ids": [1, 5, 6, 9, 7, 8]}
+
+    _tito_preprocess(monkeypatch, online, request, engine_prompt)
+
+    plan.assert_awaited_once()
+    assert engine_prompt["prompt_token_ids"] == [1, 2, 9, 7, 8]
+    worker._begin_request_capture.assert_called_once_with(
+        request,
+        [1, 2, 9, 7, 8],
+        admission=None,
+        prefix_token_ids=None,
+        rewritten_history=False,
+        media=None,
+        generation_cut=None,
+        generation_cut_routed_experts=None,
+        generation_cut_sampler_topk=None,
+        resumed_generation_token_ids=None,
+    )
+
+
+def test_tito_model_reasoning_state_uses_only_the_new_turn(monkeypatch):
+    admission = types.SimpleNamespace(
+        mode="candidate", request_replay=object(), root_reason=None
+    )
+    worker, online, _ = _setup_tito_model(
+        monkeypatch, _incremental_continuation(admission)
+    )
+    worker._capture_admission = MagicMock(return_value=admission)
+    request = sys.modules[
+        "nemo_rl.models.generation.vllm.chat_server"
+    ].NeMoRLChatCompletionRequest(
+        messages=[{"role": "user", "content": "new"}],
+        max_tokens=16,
+        max_completion_tokens=None,
+        required_prefix_token_ids=None,
+        parallel_tool_calls=None,
+        kv_transfer_params=None,
+    )
+    parser = types.SimpleNamespace(
+        reasoning_parser=object(), is_reasoning_end=MagicMock(return_value=False)
+    )
+    monkeypatch.setattr(online, "_request_parser", lambda request, kwargs: parser)
+
+    _tito_preprocess(
+        monkeypatch, online, request, {"prompt_token_ids": [1, 2, 9, 7, 8]}
+    )
+
+    parser.is_reasoning_end.assert_called_once_with([7, 8])
+    assert request._template_reasoning_ended is False
+    assert request.max_tokens == 16
+
+
+def test_tito_model_measure_only_counts_an_overflowing_prompt(monkeypatch):
+    admission = types.SimpleNamespace(
+        mode="candidate", request_replay=object(), root_reason=None
+    )
+    worker, online, _ = _setup_tito_model(
+        monkeypatch, _incremental_continuation(admission)
+    )
+    worker._capture_admission = MagicMock(return_value=admission)
+    online.model_config = types.SimpleNamespace(max_model_len=5)
+    request = types.SimpleNamespace(
+        required_prefix_token_ids=None,
+        parallel_tool_calls=None,
+        kv_transfer_params=None,
+        ng_measure_only=True,
+    )
+
+    result = _tito_preprocess(
+        monkeypatch, online, request, {"prompt_token_ids": [1, 2, 9, 7, 8]}
+    )
+
+    assert result[1][0]["prompt_token_ids"] == [1, 2, 9, 7, 8]
+
+
 def test_sync_worker_finishes_queued_batches_before_resetting_the_prefix_cache():
     events = []
 
