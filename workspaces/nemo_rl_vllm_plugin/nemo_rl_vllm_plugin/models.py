@@ -19,7 +19,8 @@ Each fix is always applied; it changes only the model it names.
 
 from typing import Any
 
-from nemo_rl_vllm_plugin.patching import rewrite, when_imported, wrap
+from nemo_rl_vllm_plugin.patching import on_import, rewrite, wrap
+from nemo_rl_vllm_plugin.versions import Change
 
 
 def _wrap_eagle3_init(original: Any) -> Any:
@@ -433,15 +434,54 @@ def keep_glm_moe_local_sequence_parallel() -> None:
 
 MODELS = "vllm.model_executor.models"
 
-
-def apply() -> None:
-    """Apply each model fix when vLLM imports that model's module."""
-    when_imported(f"{MODELS}.llama_eagle3", keep_eagle3_draft_lm_head)
-    when_imported(f"{MODELS}.radio", fill_radio_layerscale)
-    when_imported(f"{MODELS}.radio", load_native_radio_names)
-    when_imported(
-        f"{MODELS}.nano_nemotron_vl", route_native_radio_names_to_vision_model
-    )
-    when_imported(f"{MODELS}.nano_nemotron_vl", match_final_vision_layernorm)
-    when_imported(f"{MODELS}.nano_nemotron_vl", load_nano_vl_projector_through_hooks)
-    when_imported(f"{MODELS}.deepseek_v2", keep_glm_moe_local_sequence_parallel)
+# Each fix runs when vLLM imports its model's module.
+CHANGES = (
+    Change(
+        "keep a truncated Eagle3 draft's own lm_head",
+        by_vllm={
+            ">=0.33,<0.34": on_import(
+                f"{MODELS}.llama_eagle3", keep_eagle3_draft_lm_head
+            )
+        },
+    ),
+    Change(
+        "fill RADIO LayerScale weights",
+        by_vllm={">=0.33,<0.34": on_import(f"{MODELS}.radio", fill_radio_layerscale)},
+    ),
+    Change(
+        "load transformers-native RADIO weight names",
+        by_vllm={">=0.33,<0.34": on_import(f"{MODELS}.radio", load_native_radio_names)},
+    ),
+    Change(
+        "route native RADIO names to Nano VL's vision tower",
+        by_vllm={
+            ">=0.33,<0.34": on_import(
+                f"{MODELS}.nano_nemotron_vl", route_native_radio_names_to_vision_model
+            )
+        },
+    ),
+    Change(
+        "match Super Omni's final vision LayerNorm to Megatron",
+        by_vllm={
+            ">=0.33,<0.34": on_import(
+                f"{MODELS}.nano_nemotron_vl", match_final_vision_layernorm
+            )
+        },
+    ),
+    Change(
+        "load the Nano VL projector through weight loaders",
+        by_vllm={
+            ">=0.33,<0.34": on_import(
+                f"{MODELS}.nano_nemotron_vl", load_nano_vl_projector_through_hooks
+            )
+        },
+    ),
+    Change(
+        "keep MoE-local sequence parallelism for GLM DSA",
+        by_vllm={
+            ">=0.33,<0.34": on_import(
+                f"{MODELS}.deepseek_v2", keep_glm_moe_local_sequence_parallel
+            )
+        },
+    ),
+)

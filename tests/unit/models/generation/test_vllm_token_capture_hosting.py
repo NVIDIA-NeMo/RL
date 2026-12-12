@@ -393,7 +393,7 @@ def test_setup_packed_capture_installs_on_engine_loop(
         return MagicMock()
 
     monkeypatch.setattr(
-        "nemo_rl.models.generation.vllm.vllm_worker_async.PackedCaptureLogprobs",
+        "nemo_rl.models.generation.vllm.vllm_worker_async.install_packed_capture",
         install_hook,
     )
     worker._http_engine_client = SimpleNamespace(

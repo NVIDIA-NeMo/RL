@@ -26,7 +26,7 @@ import types
 from types import SimpleNamespace
 
 import pytest
-from nemo_rl_vllm_plugin import actor
+from nemo_rl_vllm_plugin import actor, versions
 
 
 class _FakeAsyncMPClient:
@@ -52,7 +52,13 @@ class _FakeSocket:
 
 
 @pytest.fixture
-def fake_core_client(monkeypatch):
+def vllm_0_33(monkeypatch):
+    """Pick each change's code as if vLLM 0.33.0 were installed."""
+    monkeypatch.setattr(versions, "installed_vllm", lambda: "0.33.0")
+
+
+@pytest.fixture
+def fake_core_client(monkeypatch, vllm_0_33):
     """Stand-in for vllm.v1.engine.core_client with a fresh AsyncMPClient class."""
     client_cls = type("AsyncMPClient", (_FakeAsyncMPClient,), {})
     module = types.ModuleType("vllm.v1.engine.core_client")
@@ -145,7 +151,7 @@ async def test_reader_budget_restarts_after_a_real_wait(fake_core_client, monkey
     assert sleeps == []
 
 
-def test_missing_vllm_internals_fail_loudly(monkeypatch):
+def test_missing_vllm_internals_fail_loudly(monkeypatch, vllm_0_33):
     monkeypatch.setitem(
         sys.modules,
         "vllm.v1.engine.core_client",
@@ -163,6 +169,13 @@ def test_missing_output_socket_fails_loudly(fake_core_client):
 def test_non_positive_budget_is_rejected(fake_core_client):
     with pytest.raises(ValueError, match="positive"):
         actor.install_output_loop_yield(_fake_llm()[0], reader_budget_s=0)
+
+
+def test_untested_vllm_is_refused(fake_core_client, monkeypatch):
+    monkeypatch.setattr(versions, "installed_vllm", lambda: "0.99.0")
+    with pytest.raises(versions.UnsupportedVllmError, match="output loops"):
+        actor.install_output_loop_yield(_fake_llm()[0], reader_budget_s=0.02)
+    assert "_nrl_output_loop_yield" not in vars(fake_core_client)
 
 
 @pytest.mark.vllm

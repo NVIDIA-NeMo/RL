@@ -15,13 +15,14 @@
 """Shared helpers for changing vLLM: wrap(), rewrite() and when_imported()."""
 
 import ast
+import contextlib
 import functools
 import importlib.abc
 import inspect
 import sys
 import textwrap
 import types
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any
 
 # Set on every function wrap() or rewrite() installs; holds the function it replaced.
@@ -238,6 +239,21 @@ class _PostImportHooks(importlib.abc.MetaPathFinder):
 
 
 _HOOKS = _PostImportHooks()
+_import_now = False
+
+
+@contextlib.contextmanager
+def import_now() -> Iterator[None]:
+    """Inside this block, ``when_imported()`` imports its module and applies at once.
+
+    The check uses it so that each change runs, and fails, right where it is applied.
+    """
+    global _import_now
+    _import_now = True
+    try:
+        yield
+    finally:
+        _import_now = False
 
 
 def when_imported(module_name: str, apply: Callable[[], None]) -> None:
@@ -247,9 +263,16 @@ def when_imported(module_name: str, apply: Callable[[], None]) -> None:
     plugin changes them as they load instead of importing them all in every process.
     An error ``apply()`` raises surfaces from that import.
     """
+    if _import_now:
+        importlib.import_module(module_name)
     if module_name in sys.modules:
         apply()
         return
     if _HOOKS not in sys.meta_path:
         sys.meta_path.insert(0, _HOOKS)
     _HOOKS.callbacks.setdefault(module_name, []).append(apply)
+
+
+def on_import(module_name: str, apply: Callable[[], None]) -> Callable[[], None]:
+    """The code for a ``Change`` that runs ``apply()`` when vLLM imports ``module_name``."""
+    return functools.partial(when_imported, module_name, apply)

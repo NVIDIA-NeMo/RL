@@ -17,7 +17,7 @@ import inspect
 from types import SimpleNamespace
 
 import pytest
-from nemo_rl_vllm_plugin import speculative
+from nemo_rl_vllm_plugin import envs, speculative
 from nemo_rl_vllm_plugin.patching import ORIGINAL_ATTR
 
 
@@ -72,9 +72,16 @@ def test_targets_match_what_the_replacements_assume(spec_decode):
     )
 
 
+def _apply_all() -> None:
+    for change in speculative.CHANGES:
+        assert change.env == envs.DRAFT_DISABLE_MODULE_SHARING
+        for apply in change.by_vllm.values():
+            apply()
+
+
 @pytest.mark.vllm
 def test_apply_replaces_every_target_once(spec_decode):
-    speculative.apply()
+    _apply_all()
     targets = [
         (spec_decode.eagle, "_should_share"),
         (spec_decode.dflash, "_should_share"),
@@ -87,5 +94,5 @@ def test_apply_replaces_every_target_once(spec_decode):
         assert module._should_share(None, "has_own_embed_tokens", None, None) is False
     assert spec_decode.proposer._maybe_share_embeddings(None, None) is None
 
-    speculative.apply()
+    _apply_all()
     assert [getattr(owner, name) for owner, name in targets] == installed

@@ -21,7 +21,7 @@ from importlib.metadata import entry_points
 
 import nemo_rl_vllm_plugin
 import pytest
-from nemo_rl_vllm_plugin import envs
+from nemo_rl_vllm_plugin import versions
 
 
 def _run(code: str, **env: str) -> subprocess.CompletedProcess:
@@ -60,6 +60,7 @@ def test_package_imports_nothing_from_nemo_rl_or_heavy_deps():
         import nemo_rl_vllm_plugin.distributed, nemo_rl_vllm_plugin.models
         import nemo_rl_vllm_plugin.speculative
         import nemo_rl_vllm_plugin.actor, nemo_rl_vllm_plugin.refit
+        import nemo_rl_vllm_plugin.versions, nemo_rl_vllm_plugin.check
         bad = sorted(
             m for m in sys.modules
             if m.split(".")[0] in {"nemo_rl", "vllm", "torch", "ray"}
@@ -71,38 +72,33 @@ def test_package_imports_nothing_from_nemo_rl_or_heavy_deps():
     assert result.returncode == 0, result.stderr + result.stdout
 
 
-@pytest.mark.parametrize("installed", ["0.33.0", "0.33.0+cu130"])
-def test_version_check_accepts_the_supported_vllm(monkeypatch, installed):
-    monkeypatch.setattr(nemo_rl_vllm_plugin, "SUPPORTED_VLLM_VERSION", "0.33.0")
-    monkeypatch.setattr(nemo_rl_vllm_plugin, "version", lambda _: installed)
-    nemo_rl_vllm_plugin.check_vllm_version()
-
-
-def test_version_check_rejects_another_vllm(monkeypatch):
-    monkeypatch.setattr(nemo_rl_vllm_plugin, "SUPPORTED_VLLM_VERSION", "0.33.0")
-    monkeypatch.setattr(nemo_rl_vllm_plugin, "version", lambda _: "0.34.1")
-    monkeypatch.delenv(envs.ALLOW_ANY_VLLM, raising=False)
-    with pytest.raises(RuntimeError, match="supports vLLM 0.33.0, but vLLM 0.34.1"):
-        nemo_rl_vllm_plugin.check_vllm_version()
-    # register() runs the check first, before any change is applied.
-    with pytest.raises(RuntimeError, match="supports vLLM 0.33.0"):
+def test_register_refuses_an_untested_vllm_before_applying_anything(monkeypatch):
+    """An enabled change with no range for the installed vLLM stops register() before
+    any change is applied, and the error names it; a change that is off does not."""
+    applied = []
+    fakes = [
+        versions.Change("tested fix", {">=0.99,<1": lambda: applied.append("fix")}),
+        versions.Change(
+            "untested feature",
+            {">=0.33,<0.34": lambda: applied.append("feature")},
+            env="NRL_TEST_FEATURE",
+        ),
+    ]
+    monkeypatch.setattr(nemo_rl_vllm_plugin, "changes", lambda: fakes)
+    monkeypatch.setattr(versions, "installed_vllm", lambda: "0.99.0")
+    monkeypatch.delenv("NRL_TEST_FEATURE", raising=False)
+    nemo_rl_vllm_plugin.register()
+    assert applied == ["fix"]
+    monkeypatch.setenv("NRL_TEST_FEATURE", "1")
+    with pytest.raises(versions.UnsupportedVllmError, match="untested feature"):
         nemo_rl_vllm_plugin.register()
-
-
-def test_version_check_allows_a_custom_build_on_request(monkeypatch):
-    monkeypatch.setattr(
-        nemo_rl_vllm_plugin, "version", lambda _: "0.0.1.dev1+g69d5add74"
-    )
-    monkeypatch.setenv(envs.ALLOW_ANY_VLLM, "1")
-    nemo_rl_vllm_plugin.check_vllm_version()
+    assert applied == ["fix"]
 
 
 @pytest.mark.vllm
-def test_supported_version_is_the_installed_vllm():
-    """Bumping vLLM without updating the plugin fails here, not at every engine start."""
-    from importlib.metadata import version
-
-    assert version("vllm").split("+")[0] == nemo_rl_vllm_plugin.SUPPORTED_VLLM_VERSION
+def test_every_change_has_a_range_for_the_installed_vllm():
+    """A vLLM bump fails here, naming every change to update, not at every engine start."""
+    versions.implementations(nemo_rl_vllm_plugin.changes())
 
 
 @pytest.mark.vllm

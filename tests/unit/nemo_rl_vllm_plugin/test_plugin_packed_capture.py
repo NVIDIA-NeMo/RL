@@ -29,7 +29,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from nemo_rl_vllm_plugin import actor
+from nemo_rl_vllm_plugin import actor, versions
 
 from nemo_rl.models.generation.score_centering import (
     extract_output_score_centering_samples,
@@ -47,10 +47,7 @@ class _PackedLogprob:
 
 
 def _installed_vllm(monkeypatch: pytest.MonkeyPatch, version: str = "0.33.0") -> None:
-    monkeypatch.setattr(
-        "nemo_rl_vllm_plugin.actor.importlib.metadata.version",
-        lambda name: version,
-    )
+    monkeypatch.setattr(versions, "installed_vllm", lambda: version)
 
 
 @pytest.mark.parametrize(
@@ -301,8 +298,8 @@ def test_packed_capture_refuses_an_unchecked_vllm(
     _installed_vllm(monkeypatch, version)
     original_add = lambda request: None
     processor = SimpleNamespace(add_request=original_add)
-    with pytest.raises(RuntimeError, match=f"vLLM {version} is installed"):
-        actor.PackedCaptureLogprobs(
+    with pytest.raises(versions.UnsupportedVllmError, match=f"not vLLM {version}"):
+        actor.install_packed_capture(
             processor, lambda: True, history_factory=PackedSelectedLogprobs
         )
     assert processor.add_request is original_add
