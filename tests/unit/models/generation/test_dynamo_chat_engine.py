@@ -384,6 +384,21 @@ def _dynamos_media_marker():
     return namespace["mark_forwarded_mm_hashes_for_routing"]
 
 
+@pytest.mark.parametrize(
+    "mm_hash,media_id",
+    [
+        (CAT, CAT_ID),
+        # vLLM 0.35 tags the digest of an item's content...
+        ("content:" + CAT, CAT_ID),
+        # ...and a caller's own ID, which the router does not know, even a hex one.
+        ("uuid:" + CAT, None),
+        ("0123456789abcdef-photo", None),
+    ],
+)
+def test_the_router_reads_a_media_id_from_vllms_hash(mm_hash, media_id) -> None:
+    assert chat_engine.media_router_id(mm_hash) == media_id
+
+
 def _named(*media_ids: int) -> dict:
     """A block of the prompt, as the router is told it holds these images."""
     return {"mm_objects": [{"mm_hash": i, "offsets": []} for i in media_ids]}
