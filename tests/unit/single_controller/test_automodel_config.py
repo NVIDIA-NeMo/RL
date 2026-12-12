@@ -24,7 +24,7 @@ from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.single_controller_utils.config import (
     MasterConfig,
     _validate_automodel_single_controller_config,
-    resolve_automodel_grpo_chunk_alignment,
+    resolve_chunk_alignment,
     validate_single_controller_config,
 )
 from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
@@ -115,13 +115,15 @@ def test_megatron_unchanged(config):
 
 
 @pytest.mark.parametrize(
-    "prompts,generations,min_groups,error",
+    "prompts,generations,min_groups,chunk_cap,expected,error",
     [
-        (8, 4, 1, None),
-        (8, 4, 4, None),
-        (6, 4, 4, "divisible by 4"),
-        (8, 2, 4, "fills the entire step"),
-        (8, 4, 6, "fills the entire step"),
+        (8, 4, 4, None, (4, 2), None),
+        (8, 4, 6, None, (4, 3), None),
+        (8, 4, 8, None, (4, 0), None),
+        (8, 4, 1, None, None, "min_groups_for_streaming_train"),
+        (6, 4, 4, None, None, "num_prompts_per_step"),
+        (8, 2, 4, None, None, "min_groups_for_streaming_train"),
+        (8, 4, 4, 6, None, "max_groups_for_streaming_train"),
     ],
 )
 def test_streaming_aligns_whole_prompt_groups(
@@ -129,6 +131,8 @@ def test_streaming_aligns_whole_prompt_groups(
     prompts: int,
     generations: int,
     min_groups: int,
+    chunk_cap: int | None,
+    expected: tuple[int, int] | None,
     error: str | None,
 ) -> None:
     config["grpo"].update(
@@ -136,12 +140,13 @@ def test_streaming_aligns_whole_prompt_groups(
     )
     config["policy"].update(train_micro_batch_size=1, logprob_batch_size=1)
     config["async_rl"]["min_groups_for_streaming_train"] = min_groups
+    config["async_rl"]["max_groups_for_streaming_train"] = chunk_cap
     master = MasterConfig(**config)
     if error:
         with pytest.raises(ValueError, match=error):
-            resolve_automodel_grpo_chunk_alignment(master, policy_dp=16)
+            resolve_chunk_alignment(master, policy_dp=16)
     else:
-        assert resolve_automodel_grpo_chunk_alignment(master, policy_dp=16) == 4
+        assert resolve_chunk_alignment(master, policy_dp=16) == expected
 
 
 @pytest.mark.parametrize("option,value", [("positive_example_nll_weight", 0.1)])

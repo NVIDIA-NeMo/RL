@@ -5584,6 +5584,8 @@ def _setup_master_config(checkpoint_dir: str) -> MasterConfig:
         logger=LoggerConfig.model_construct(),
         policy={
             "train_global_batch_size": 8,
+            "train_micro_batch_size": 1,
+            "dynamic_batching": {"enabled": False},
             "max_total_sequence_length": 32,
             "tokenizer": {"use_fastokens": False},
             "megatron_cfg": {"enabled": False},

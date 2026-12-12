@@ -185,6 +185,8 @@ def _make_master_config(
     }
     policy_config: dict = {
         "train_global_batch_size": num_prompts_per_step * 2,
+        "train_micro_batch_size": 1,
+        "dynamic_batching": {"enabled": False},
         "max_total_sequence_length": 32,
         "tokenizer": {"use_fastokens": False},
         "megatron_cfg": {"enabled": megatron_enabled},
@@ -297,6 +299,7 @@ def patched_factories():
     # Real return objects; _build_generation and _build_trainer return (obj, elapsed_s) tuples.
     fake_gen = MagicMock(name="gen")
     fake_policy = MagicMock(name="policy")
+    fake_policy.sharding_annotations.get_axis_size.return_value = 1
 
     with (
         patch.object(
@@ -3073,6 +3076,7 @@ class TestSetup:
         )
         train_iters_at_build: list[int] = []
         stale_policy = MagicMock(name="stale_policy")
+        stale_policy.sharding_annotations.get_axis_size.return_value = 1
         final_policy = patched_factories["fake_policy"]
         policies = iter([stale_policy, final_policy])
         trainer_started = threading.Event()
@@ -4566,7 +4570,7 @@ def test_grpo_setup_rejects_a_chunk_cap_that_cannot_shard_across_policy_dp(
     """
     mc = _make_master_config(megatron_enabled=True)
     mc.grpo.num_generations_per_prompt = 2
-    mc.async_rl.min_groups_for_streaming_train = 1
+    mc.async_rl.min_groups_for_streaming_train = 2
     # 3 groups x 2 generations is 6 samples, which DP 4 cannot shard.
     mc.async_rl.max_groups_for_streaming_train = 3
     # The guard reads the batching mode, which the shared fixture leaves out.
@@ -4583,6 +4587,28 @@ def test_grpo_setup_rejects_a_chunk_cap_that_cannot_shard_across_policy_dp(
         pytest.raises(ValueError, match="max_groups_for_streaming_train"),
     ):
         setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+
+def test_grpo_setup_rejects_min_groups_below_group_multiple_and_sets_actor_args(
+    patched_factories,
+) -> None:
+    """Setup validates GRPO min_groups against policy DP and forwards alignment args."""
+    mc = _make_master_config(megatron_enabled=True, num_prompts_per_step=8)
+    mc.grpo.num_generations_per_prompt = 2
+    mc.policy["dynamic_batching"] = {"enabled": True}
+    mc.async_rl.min_groups_for_streaming_train = 1
+    trainer = patched_factories["fake_policy"]
+    trainer.cfg = mc.policy
+    trainer.sharding_annotations.get_axis_size.return_value = 4
+
+    with pytest.raises(ValueError, match="min_groups_for_streaming_train"):
+        setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+    mc.async_rl.min_groups_for_streaming_train = 2
+    mc.async_rl.max_groups_for_streaming_train = 4
+    actor_args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+    assert (actor_args.group_multiple, actor_args.min_remaining_groups) == (2, 1)
 
 
 @pytest.mark.parametrize("forest_training", [False, True])
