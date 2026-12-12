@@ -108,6 +108,17 @@ def test_disabled_opd_block_supported(config):
     _validate_automodel_single_controller_config(MasterConfig(**config))
 
 
+def test_sglang_disaggregated_supported_and_colocated_rejected(config):
+    config["policy"]["generation"]["backend"] = "sglang"
+    validate_single_controller_config(MasterConfig(**config))
+
+    config["policy"]["generation"]["colocated"]["enabled"] = True
+    with pytest.raises(
+        ValueError, match=r"Unsupported: .*policy\.generation\.colocated\.enabled"
+    ):
+        _validate_automodel_single_controller_config(MasterConfig(**config))
+
+
 def test_megatron_unchanged(config):
     config["policy"]["automodel_cfg"]["enabled"] = False
     config["policy"]["sequence_packing"]["enabled"] = True

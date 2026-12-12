@@ -1362,7 +1362,7 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         target_precision: str = "bf16",
         sglang_quantization_cfg: Optional[dict[str, Any]] = None,
     ) -> list[ray.ObjectRef]:
-        """Send Megatron-restored HF tensors to colocated SGLang via Ray IPC."""
+        """Send HF tensors to colocated SGLang via Ray IPC."""
         futures = self.worker_group.run_all_workers_single_data(
             "update_weights_to_sglang_colocated",
             rollout_engines=rollout_engines,
@@ -1397,7 +1397,7 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         target_precision: str = "bf16",
         sglang_quantization_cfg: Optional[dict[str, Any]] = None,
     ) -> list[ray.ObjectRef]:
-        """Broadcast Megatron-restored HF tensors to SGLang via NCCL (rank 0 only)."""
+        """Broadcast HF tensors to SGLang via NCCL (rank 0 only)."""
         futures = self.worker_group.run_all_workers_single_data(
             "update_weights_to_sglang_distributed",
             rollout_engines=rollout_engines,

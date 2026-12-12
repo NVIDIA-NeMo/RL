@@ -1,0 +1,38 @@
+defaults: ../../grpo_math_1B_automodel_sglang_single_controller.yaml
+grpo:
+  max_num_steps: 450
+loss_fn:
+  use_importance_sampling_correction: true
+async_rl:
+  sampler:
+    max_lookahead_versions: 1
+  max_inflight_prompts: ${mul:2,${grpo.num_prompts_per_step}}
+  max_buffered_rollouts: ${mul:2,${grpo.num_prompts_per_step}}
+checkpointing:
+  checkpoint_dir: results/grpo-qwen2.5-math-1.5b-instruct-2n4g-automodel-sglang-noncolocated-single-controller
+policy:
+  model_name: Qwen/Qwen2.5-Math-1.5B-Instruct
+  tokenizer:
+    name: Qwen/Qwen2.5-Math-1.5B-Instruct
+  make_sequence_length_divisible_by: 1
+  generation:
+    max_new_tokens: 512
+    colocated:
+      resources:
+        gpus_per_node: 4
+    sglang_cfg:
+      tp_size: 2
+      sglang_server_config:
+        num_gpus: 4
+      sglang_router_config:
+        use_distributed_post: true
+data:
+  max_input_seq_length: 512
+logger:
+  log_dir: logs/grpo-qwen2.5-math-1.5b-instruct-2n4g-automodel-sglang-noncolocated-single-controller
+  wandb:
+    project: nemo-rl
+    name: grpo-qwen2.5-math-1.5b-instruct-2n4g-automodel-sglang-noncolocated-single-controller
+cluster:
+  gpus_per_node: 4
+  num_nodes: 2
