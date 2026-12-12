@@ -1382,17 +1382,33 @@ def ensure_vllm_source_compat() -> None:
     from vllm.logger import init_logger
 
     patch_logger = init_logger("vllm_patch")
-    _patch_vllm_radio_layerscale_loader(patch_logger)
-    _patch_vllm_radio_native_loader(patch_logger)
-    _patch_vllm_radio_final_layernorm(patch_logger)
-    _patch_vllm_nano_vl_projector_loader(patch_logger)
+    _patch_vllm_vision_refit(patch_logger)
     _patch_vllm_glm_decoder_sequence_parallel_moe(patch_logger)
+
+
+def _patch_vllm_vision_refit(logger) -> None:
+    """Apply the Nemotron VL vision patches that refit and the train/generation match need."""
+    _patch_vllm_radio_layerscale_loader(logger)
+    _patch_vllm_radio_native_loader(logger)
+    _patch_vllm_radio_final_layernorm(logger)
+    _patch_vllm_nano_vl_projector_loader(logger)
 
 
 def _apply_vllm_patches(
     *,
     extra_env_vars: list[str] | None = None,
+    vision_refit_patches: bool = True,
 ) -> None:
+    """Apply NeMo-RL's vLLM patches before vLLM imports the patched modules.
+
+    Args:
+        extra_env_vars: Extra environment variables to copy to vLLM's Ray workers.
+        vision_refit_patches: Apply the Nemotron VL vision loader patches. Refit
+            and the train/generation match need them, and some of them raise on
+            a vLLM source they do not know. tools/external_gym_vllm/serve_vllm_on_ray.py
+            turns them off: its servers load a checkpoint, are never refit, and
+            can run in images that pin another vLLM version.
+    """
     # Import lazily so importing the worker module does not import vLLM.
     from vllm.logger import init_logger
 
@@ -1402,8 +1418,6 @@ def _apply_vllm_patches(
     _patch_vllm_llama_eagle3_own_lm_head(patch_logger)
     _patch_vllm_ray_executor_v2_tcpstore_port(patch_logger)
     _patch_vllm_shm_broadcast_bind_retry(patch_logger)
-    _patch_vllm_radio_layerscale_loader(patch_logger)
-    _patch_vllm_radio_native_loader(patch_logger)
-    _patch_vllm_radio_final_layernorm(patch_logger)
-    _patch_vllm_nano_vl_projector_loader(patch_logger)
+    if vision_refit_patches:
+        _patch_vllm_vision_refit(patch_logger)
     _patch_vllm_glm_decoder_sequence_parallel_moe(patch_logger)
