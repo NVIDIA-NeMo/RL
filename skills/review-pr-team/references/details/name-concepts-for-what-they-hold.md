@@ -10,7 +10,7 @@ A name that stands for a concept in the repo must say what the thing holds or do
 
 **Suffixes and words.** `Meta`/`Metadata` is for objects that point at data elsewhere (TQ keys, lengths, tags), like `KVBatchMeta`; an object holding real tensors next to `PackedSeqParams` is `…Params`. Prefer plain words over shape metaphors. Version numbers and library nicknames in a name are a smell: name what it is, not which release.
 
-**Why:** On #5123, `request_replay` held per-message hashes, not a replay; it took several rounds of review to learn that. It became `request_message_hashes`, `candidate_replay` → `parent_history_hash`, `render_digest` → `chat_template_options_hash`, `mode="candidate"` → `"maybe_continues"`. A sketch on #4979 renamed `plan_chat_call` / `ChatCallPlan` → `prepare_prompt` / `PreparedPrompt` and `to_wire` → `to_json`.
+**Why:** Reviewing #4506, it took several rounds to learn that `request_replay` held per-message hashes, not a replay. Issue #5123 renames it to `request_message_hashes`, along with `candidate_replay` → `parent_history_hash`, `render_digest` → `chat_template_options_hash`, `mode="candidate"` → `"maybe_continues"`. A sketch on #4979 renamed `plan_chat_call` / `ChatCallPlan` → `prepare_prompt` / `PreparedPrompt` and `to_wire` → `to_json`.
 
 **How to apply:**
 1. List the new concept names in the diff. Skip everything else.

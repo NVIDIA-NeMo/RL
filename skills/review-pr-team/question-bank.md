@@ -1,8 +1,8 @@
-# Review question bank (local only)
+# Review question bank
 
 These are questions that led to a **published** review comment. A rule-based review does not catch everything: many real bugs turn up because someone asks "did you think about this case?" This file writes those questions down, so that any model or harness can ask them.
 
-This file stays local. `review-skills-sync push` never moves it upstream.
+New questions are added here locally during reviews, like the local review memories, and stay local until a sync. `review-skills-sync push` scrubs them and sends them upstream; both `push` and `pull` dedupe them against the other side's questions.
 
 ## How the review uses it
 
@@ -54,7 +54,7 @@ See `SKILL.md`, **3.0 Question pass** and **Phase 6b**.
 ## A fallback quietly accepts input the sender did not mean
 (A new root, a default, a skip or a retry that makes the call "work" when a template, parser or upstream changed what was sent.)
 
-- `[silent-fallback-hides-conflict]` When the fallback fires, did a component (a chat template, a parser) drop or move something the sender put there? If so, should the call fail with a clear, stable-coded error instead, even though the result stays on-policy? How would anyone find out today? · by: user · found: 1 · Seen: #5138 C4, C5
+- `[silent-fallback-hides-conflict]` When the fallback fires, did a component (a chat template, a parser) drop or move something the sender put there? If so, should the call fail with a clear, stable-coded error instead, even though the result stays on-policy? How would anyone find out today? · by: user · found: 2 · Seen: #5138 C4, C5
 - `[unsupported-input-fallback-reachable]` When the PR skips or defaults a value for an input it cannot support (an `msc://` path, a missing setting), can that branch ever run given the earlier checks? What does the user see today if they try, and does the error name their setting, the fix and its cost? If the branch were removed, would the code then guess a wrong value instead of raising? · by: user · found: 1 · Seen: #5452 C6
 
 ## The PR adds a feature whose effect lands in a service CI does not run

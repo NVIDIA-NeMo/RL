@@ -116,7 +116,7 @@ Discover installed GitHub tools first and prefer them when they provide the need
 
 Use GraphQL to obtain `mergeable`/`mergeStateStatus`, review requests, full review threads, and pending-review comment counts as required by the shared phases. Follow pagination; do not silently review only the first page. Use the current checkout's credential setup in the same shell, without printing credentials. Generate request bodies with `json.dump` and submit files/structured arguments; do not expand markdown or credentials through shell interpolation. Use a unique temporary directory for the review rather than shared `/tmp/q.json` filenames.
 
-The approval gates apply equally to connectors and HTTP clients: the review request authorizes reading, not posting messages. Show the reviewed draft before creating a pending review, then get separate explicit approval before publishing. Do not overwrite an existing user-owned pending review to make room for yours. Before publishing, read the pending review back and check that its body's last line starts with `` `nemo-rl-review: ``; if not, stop and add the footer first.
+The approval gates apply equally to connectors and HTTP clients: the review request authorizes reading, not posting messages. Stage the pending review without asking; get explicit approval before publishing, except for a bot account (Phase 5, **The one exception**). Do not overwrite an existing user-owned pending review to make room for yours. Before publishing, read the pending review back and check that its body's last line starts with `` `nemo-rl-review: ``; if not, stop and add the footer first.
 
 ## Teardown
 

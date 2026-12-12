@@ -57,10 +57,12 @@ folder" means that folder. It holds:
 | `review-skills-sync/` (this skill) | `review-skills-sync/` |
 | the memory folder's `*.md` (local lessons) | `review-pr-team/references/`, `contributing/references/` |
 
-**The question bank is synced like the rest.** `review-pr-team/question-bank.md` and the
-`SKILL.md` sections that use it (the 1.4 leader-only bullets, the `ask-bank-questions` task, **3.0
-Question pass**, the **Question bank** preview line, **Phase 6b**) move both ways. Its questions
-are scrubbed like any other text before a push.
+**The question bank works like the local memories.** New questions go into the local
+`review-pr-team/question-bank.md` during reviews and stay local until a sync. `push` scrubs them and
+sends them upstream, together with the `SKILL.md` sections that use the bank (the 1.4 leader-only
+bullets, the `ask-bank-questions` task, **3.0 Question pass**, the **Question bank** preview line,
+**Phase 6b**); `pull` brings upstream's questions back. Both modes dedupe the bank: when a local and
+an upstream question ask the same thing, keep one, with both Seen lists and the higher `found`.
 
 **Never synced: personal files.** A file that exists only locally and that you mean to keep
 personal stays local: a `pull` leaves it alone, and a `push` never offers it once it is listed
@@ -252,7 +254,7 @@ review point: maintainers read it there. Only items marked keep-local (step 2) s
 
 6. **Scrub again, then read.**
    ```bash
-   $SYNC scrub skills/
+   $SYNC scrub $(git diff --name-only --diff-filter=d origin/main...HEAD)
    ```
    It must print `CLEAN` (also scrub the PR body file). Then read the full `git diff origin/main`
    yourself. A hit here means step 3 missed it: fix it locally too, not only in the PR.

@@ -36,8 +36,8 @@ author resolved).
 ## Rules that apply to every step
 
 - **Load the same review rules as `/review-pr-team` before step 2.** Read every
-  `~/.agents/skills/review-pr-team/references/*.md` (and a `details/` file when its rule applies),
-  `~/.agents/skills/review-pr-team/question-bank.md`, and every `~/.claude/review-memory/<repo>/*.md`
+  `../review-pr-team/references/*.md` next to this skill's folder (and a `details/` file when its rule applies),
+  `../review-pr-team/question-bank.md`, and every `~/.claude/review-memory/<repo>/*.md`
   that exists (an empty glob is fine). They bind steps 2, 3 and 6: judging a fix, reviewing new code,
   and answering an author's question. A rule beats copying nearby code: on #4979 (2026-11-13) this
   skill answered "keep the new test line full tier" by copying the native line, against the rule
@@ -448,7 +448,7 @@ Skip step 1b on GitLab for now: the whitelist and its push steps are written for
 (never the GitLab MCP), **with the sandbox off** (sandboxed `glab` cannot reach the trust store).
 "You" = `glab api user --jq .username`. The record file is
 `~/.cache/review-pr-team-verify-followup/<project-with-dashes>-<iid>.json`
-(`dl-nemo-rl-464.json`). It has one more field, `judged`: `{discussion_id: {"verdict", "head"}}`,
+(for example `mygroup-myproject-42.json`). It has one more field, `judged`: `{discussion_id: {"verdict", "head"}}`,
 so a resolved thread already judged fixed is not re-checked every run.
 
 | GitHub | GitLab |
