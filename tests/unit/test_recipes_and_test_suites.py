@@ -26,14 +26,12 @@ configs_dir = os.path.join(project_root, "examples", "configs")
 recipes_dir = os.path.join(project_root, "examples", "configs", "recipes")
 test_suites_dir = os.path.join(project_root, "tests", "test_suites")
 
-nightly_test_suite_path = os.path.join(test_suites_dir, "nightly.txt")
-release_test_suite_path = os.path.join(test_suites_dir, "release.txt")
-nightly_gb200_test_suite_path = os.path.join(test_suites_dir, "nightly_gb200.txt")
-release_gb200_test_suite_path = os.path.join(test_suites_dir, "release_gb200.txt")
-h100_performance_test_suite_path = os.path.join(test_suites_dir, "performance.txt")
-gb200_performance_test_suite_path = os.path.join(
-    test_suites_dir, "performance_gb200.txt"
-)
+nightly_test_suite_path = os.path.join(test_suites_dir, "nightly_8g.txt")
+release_test_suite_path = os.path.join(test_suites_dir, "release_8g.txt")
+nightly_gb200_test_suite_path = os.path.join(test_suites_dir, "nightly_4g.txt")
+release_gb200_test_suite_path = os.path.join(test_suites_dir, "release_4g.txt")
+h100_performance_test_suite_path = os.path.join(test_suites_dir, "performance_8g.txt")
+gb200_performance_test_suite_path = os.path.join(test_suites_dir, "performance_4g.txt")
 disabled_test_suite_path = os.path.join(test_suites_dir, "disabled.txt")
 
 # Relative to project root
