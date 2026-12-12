@@ -122,6 +122,7 @@ from nemo_rl.utils.config import (
     load_config,
     register_omegaconf_resolvers,
 )
+from nemo_rl.utils.length_penalty import LengthPenaltyConfig
 from nemo_rl.utils.logger import LoggerConfig, WandbConfig
 
 # Captured at import, before the patched_factories fixture swaps it for a mock.
@@ -854,6 +855,89 @@ def test_generation_top_logprobs_requires_capture():
         validate_single_controller_config(mc)
     mc.token_capture.enabled = True
     validate_single_controller_config(mc)
+
+
+def test_gdpo_requires_non_capture_rollouts():
+    mc = _make_master_config(megatron_enabled=True)
+    mc.grpo.adv_estimator = AdvEstimatorConfig(name="gdpo")
+    validate_single_controller_config(mc)
+    mc.token_capture.enabled = True
+    with pytest.raises(NotImplementedError, match="token_capture.enabled=false"):
+        validate_single_controller_config(mc)
+
+
+@pytest.mark.parametrize(
+    ("use_kl_in_reward", "coefficient"), [(True, 0.01), (False, 0.01), (True, 0.0)]
+)
+def test_gdpo_reward_side_kl(use_kl_in_reward, coefficient):
+    mc = _make_master_config(
+        megatron_enabled=True,
+        loss_cfg=ClippedPGLossConfig(
+            use_kl_in_reward=use_kl_in_reward, reference_policy_kl_penalty=coefficient
+        ),
+    )
+    mc.grpo.adv_estimator = AdvEstimatorConfig(name="gdpo")
+    if use_kl_in_reward and coefficient:
+        with pytest.raises(NotImplementedError, match="use_kl_in_reward=false"):
+            validate_single_controller_config(mc)
+    else:
+        validate_single_controller_config(mc)
+
+
+def test_gdpo_rejects_reward_shaping():
+    mc = _make_master_config(megatron_enabled=True)
+    mc.grpo.adv_estimator = AdvEstimatorConfig(name="gdpo")
+    mc.grpo.reward_shaping = RewardShapingConfig(
+        enabled=True,
+        overlong_buffer_length=512,
+        overlong_buffer_penalty=1,
+        max_response_length=4096,
+    )
+    with pytest.raises(NotImplementedError, match="reward_shaping.enabled=false"):
+        validate_single_controller_config(mc)
+
+
+def test_gdpo_rejects_length_penalty():
+    mc = _make_master_config(megatron_enabled=True, env={"should_use_nemo_gym": True})
+    mc.policy["generation"]["vllm_cfg"] = {
+        "async_engine": True,
+        "expose_http_server": True,
+    }
+    mc.grpo.adv_estimator = AdvEstimatorConfig(name="gdpo")
+    mc.grpo.length_penalty = LengthPenaltyConfig()
+    with pytest.raises(NotImplementedError, match="Remove grpo.length_penalty"):
+        validate_single_controller_config(mc)
+
+
+def test_gdpo_rejects_reward_penalties():
+    mc = _make_master_config(megatron_enabled=True, env={"should_use_nemo_gym": True})
+    mc.policy["generation"]["vllm_cfg"] = {
+        "async_engine": True,
+        "expose_http_server": True,
+    }
+    mc.grpo.adv_estimator = AdvEstimatorConfig(name="gdpo")
+    mc.reward_penalties = RewardPenaltyConfig(penalize_empty_final_answer=True)
+    with pytest.raises(NotImplementedError, match="reward_penalties.penalize_"):
+        validate_single_controller_config(mc)
+
+
+def test_gdpo_rejects_effort_shaping():
+    mc = _make_master_config(
+        megatron_enabled=True,
+        env={
+            "should_use_nemo_gym": True,
+            "nemo_gym": {
+                "effort_levels": {"low_weight": 1.0, "low_string": "<budget>"}
+            },
+        },
+    )
+    mc.policy["generation"]["vllm_cfg"] = {
+        "async_engine": True,
+        "expose_http_server": True,
+    }
+    mc.grpo.adv_estimator = AdvEstimatorConfig(name="gdpo")
+    with pytest.raises(NotImplementedError, match="env.nemo_gym.effort_levels"):
+        validate_single_controller_config(mc)
 
 
 def test_token_capture_top_logprobs_rejects_megatron_generation():
