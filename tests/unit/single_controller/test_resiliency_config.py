@@ -71,6 +71,7 @@ def _all_sampler_names() -> list[str]:
 def _master_config(*, num_prompts_per_step: int = 8, **async_kwargs) -> MasterConfig:
     """A config the SC validator accepts, with the fields under test overridable."""
     return MasterConfig.model_construct(
+        data={"max_input_seq_length": None, "shuffle": False, "train": []},
         async_rl=AsyncRLConfig(
             min_groups_for_streaming_train=num_prompts_per_step,
             **async_kwargs,
@@ -555,6 +556,7 @@ class TestWrongPathFaultToleranceIsRejected:
     @staticmethod
     def _master_config(*, use_nemo_gym: bool, rollout_failure: dict) -> MasterConfig:
         return MasterConfig.model_construct(
+            data={"max_input_seq_length": None, "shuffle": False, "train": []},
             async_rl=AsyncRLConfig(
                 min_groups_for_streaming_train=2,
                 max_inflight_prompts=2,

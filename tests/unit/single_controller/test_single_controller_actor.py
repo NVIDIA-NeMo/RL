@@ -211,6 +211,7 @@ def _checkpointing_config(tmp_path) -> CheckpointingConfig:
 def _grpo_master_config(tmp_path) -> MasterConfig:
     """A minimal GRPO MasterConfig the real __init__ accepts."""
     return MasterConfig.model_construct(
+        data={"max_input_seq_length": None, "shuffle": False, "train": []},
         data_plane=_data_plane_config(),
         policy={
             "train_global_batch_size": 8,
