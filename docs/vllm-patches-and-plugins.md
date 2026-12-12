@@ -54,11 +54,14 @@ A patch fits when the change goes before the function, after it, or on its resul
 When the change is a few lines inside a function, a wrapper cannot reach it. Take the function's source, replace text that must appear exactly once, compile it, and swap it in, like a patch. Nothing on disk changes, so it works on read-only images and whatever was imported first: the live function on the loaded class is replaced.
 
 ```python
-rewrite(VllmBackend, "__call__",
-        old='f"rank_{rank}_{dp_rank}"',
-        new='f"rank_{rank}_{dp_rank}_dev{torch.cuda.current_device()}"',
-        source_sha256="…")  # hash of the original function in the pinned vLLM
+rewrite(VllmBackend, "__call__", edits=(
+    # (old text, new text)
+    ('f"rank_{rank}_{dp_rank}"',
+     'f"rank_{rank}_{dp_rank}_dev{torch.cuda.current_device()}"'),
+))
 ```
+
+Its test pins a hash of vLLM's function for each vLLM range, so any vLLM edit to that function fails the test on the bump.
 
 The edit is the change you send to vLLM as a PR. Its docstring links that PR and says when to remove it ("Remove once vLLM includes …"). Only code inside a function or method can be rewritten; a change to top-level module code goes to vLLM first.
 
@@ -75,15 +78,18 @@ Answer in order:
 People run NeMo RL with different vLLM versions, including forks built between releases, so each change says which vLLM versions it was tested on. A change is a `Change` (`nemo_rl_vllm_plugin.versions`) in its module's `CHANGES`; each module is listed in `CHANGE_MODULES`. It maps vLLM version ranges to the code for that range:
 
 ```python
+EAGLE3 = "vllm.model_executor.models.llama_eagle3"
 Change(
     "keep the eagle3 drafter's lm_head",
     by_vllm={
-        ">=0.33,<0.34": keep_eagle3_draft_lm_head,
-        ">=0.34,<0.35": keep_eagle3_draft_lm_head_v034,  # vLLM moved the code
+        ">=0.33,<0.34": on_import(EAGLE3, keep_eagle3_draft_lm_head),
+        ">=0.34,<0.35": on_import(EAGLE3, keep_eagle3_draft_lm_head_v034),  # vLLM moved the code
         ">=0.35": None,  # vLLM fixed it (vllm-project/vllm#NNNNN): nothing to apply
     },
 )
 ```
+
+`on_import(module, fix)` (`nemo_rl_vllm_plugin.patching`) runs the fix when vLLM imports that module, so the plugin does not import every model in every process. The check imports the module right away instead, so each change runs and fails where it is listed.
 
 - A range is a PEP 440 specifier. A dev or fork build uses the range its version is in: `0.33.1.dev5+gabc` is in `>=0.33,<0.34`.
 - A range with code has an upper bound, because later vLLM is untested. `None` (nothing to apply) may be open-ended. Ranges do not overlap.

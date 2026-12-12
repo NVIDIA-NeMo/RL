@@ -21,7 +21,7 @@ from importlib.metadata import entry_points
 
 import nemo_rl_vllm_plugin
 import pytest
-from nemo_rl_vllm_plugin import envs, versions
+from nemo_rl_vllm_plugin import versions
 
 
 def _run(code: str, **env: str) -> subprocess.CompletedProcess:
@@ -56,8 +56,9 @@ def test_package_imports_nothing_from_nemo_rl_or_heavy_deps():
         """
         import sys
         import nemo_rl_vllm_plugin, nemo_rl_vllm_plugin.envs, nemo_rl_vllm_plugin.patching
-        import nemo_rl_vllm_plugin.nsight, nemo_rl_vllm_plugin.versions
-        import nemo_rl_vllm_plugin.check
+        import nemo_rl_vllm_plugin.nsight, nemo_rl_vllm_plugin.compile_cache
+        import nemo_rl_vllm_plugin.distributed, nemo_rl_vllm_plugin.models
+        import nemo_rl_vllm_plugin.versions, nemo_rl_vllm_plugin.check
         bad = sorted(
             m for m in sys.modules
             if m.split(".")[0] in {"nemo_rl", "vllm", "torch", "ray"}
@@ -70,14 +71,26 @@ def test_package_imports_nothing_from_nemo_rl_or_heavy_deps():
 
 
 def test_register_refuses_an_untested_vllm_before_applying_anything(monkeypatch):
-    """An enabled change with no range for the installed vLLM stops register(), and the
-    error names the change; a change that is off does not."""
+    """An enabled change with no range for the installed vLLM stops register() before
+    any change is applied, and the error names it; a change that is off does not."""
+    applied = []
+    fakes = [
+        versions.Change("tested fix", {">=0.99,<1": lambda: applied.append("fix")}),
+        versions.Change(
+            "untested feature",
+            {">=0.33,<0.34": lambda: applied.append("feature")},
+            env="NRL_TEST_FEATURE",
+        ),
+    ]
+    monkeypatch.setattr(nemo_rl_vllm_plugin, "changes", lambda: fakes)
     monkeypatch.setattr(versions, "installed_vllm", lambda: "0.99.0")
-    monkeypatch.delenv(envs.NSYS_WORKER_PATTERNS, raising=False)
+    monkeypatch.delenv("NRL_TEST_FEATURE", raising=False)
     nemo_rl_vllm_plugin.register()
-    monkeypatch.setenv(envs.NSYS_WORKER_PATTERNS, "*vllm*")
-    with pytest.raises(versions.UnsupportedVllmError, match="nsight.*not vLLM 0.99.0"):
+    assert applied == ["fix"]
+    monkeypatch.setenv("NRL_TEST_FEATURE", "1")
+    with pytest.raises(versions.UnsupportedVllmError, match="untested feature"):
         nemo_rl_vllm_plugin.register()
+    assert applied == ["fix"]
 
 
 @pytest.mark.vllm
@@ -93,16 +106,38 @@ def test_vllm_loader_applies_every_change():
     import error vLLM would only log, and changes that break each other."""
     result = _run(
         """
+        import importlib
         from vllm.plugins import load_general_plugins
-        from vllm.v1.executor.ray_executor_v2 import RayExecutorV2
         from nemo_rl_vllm_plugin.patching import ORIGINAL_ATTR
 
         load_general_plugins()
-        assert hasattr(RayExecutorV2._build_runtime_env, ORIGINAL_ATTR), "nsight"
+        # Most changes apply when vLLM imports their module, so import each one now.
+        targets = [
+            ("vllm.v1.executor.ray_executor_v2", "RayExecutorV2", "_build_runtime_env"),
+            ("vllm.compilation.backends", "VllmBackend", "__call__"),
+            ("vllm.compilation.decorators", "", "_support_torch_compile"),
+            ("vllm.model_executor.models.llama_eagle3", "Eagle3LlamaForCausalLM", "__init__"),
+            ("vllm.model_executor.models.radio", "RadioModel", "load_weights"),
+            ("vllm.model_executor.models.nano_nemotron_vl", "NemotronH_Nano_VL_V2", "load_weights"),
+            ("vllm.model_executor.models.nano_nemotron_vl", "NemotronH_Nano_VL_V2", "__init__"),
+            ("vllm.model_executor.models.nano_nemotron_vl", "NemotronH_Nano_VL_V2", "extract_feature"),
+            ("vllm.model_executor.models.nano_nemotron_vl", "NemotronH_Nano_VL_V2", "extract_feature_dynamic"),
+            ("vllm.model_executor.models.deepseek_v2", "DeepseekV2DecoderLayer", "__init__"),
+            ("vllm.distributed.device_communicators.shm_broadcast", "MessageQueue", "__init__"),
+        ]
+        missing = []
+        for module_name, owner, name in targets:
+            holder = importlib.import_module(module_name)
+            if owner:
+                holder = getattr(holder, owner)
+            if not hasattr(getattr(holder, name), ORIGINAL_ATTR):
+                missing.append(f"{module_name}:{owner}.{name}")
+        assert not missing, missing
         print("ok")
         """,
         VLLM_PLUGINS="nemo_rl",
         NRL_NSYS_WORKER_PATTERNS="*vllm*",
         NRL_NSYS_PROFILE_STEP_RANGE="1:2",
+        NRL_VLLM_COMPILE_CACHE_PER_DEVICE="1",
     )
     assert result.returncode == 0 and "ok" in result.stdout, result.stderr

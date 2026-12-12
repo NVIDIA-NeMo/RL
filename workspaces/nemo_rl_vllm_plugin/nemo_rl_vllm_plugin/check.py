@@ -22,8 +22,9 @@ the repository root, e.g.::
 
 ``--as`` picks each change's code for another vLLM version: the usual first step of a
 vLLM bump is to try the current code on the new vLLM. Every change is applied,
-features too. A change NeMo RL applies to an object it built cannot be applied here;
-the check only shows its range, and its tests show whether it still works.
+features too, and the vLLM module each change edits is imported right away. A change
+NeMo RL applies to an object it built cannot be applied here; the check only shows its
+range, and its tests show whether it still works.
 """
 
 import argparse
@@ -31,6 +32,7 @@ import sys
 import traceback
 
 from nemo_rl_vllm_plugin import changes
+from nemo_rl_vllm_plugin.patching import import_now
 from nemo_rl_vllm_plugin.versions import (
     UnsupportedVllmError,
     implementation,
@@ -63,7 +65,8 @@ def run(as_version: str | None = None) -> list[tuple[str, str, str]]:
             rows.append((change.name, where, "NOT APPLIED HERE: run its tests"))
         else:
             try:
-                apply()
+                with import_now():  # import the vLLM module the change edits
+                    apply()
             except Exception as e:  # report every change, not just the first failure
                 last = traceback.extract_tb(e.__traceback__)[-1]
                 rows.append(
