@@ -1204,6 +1204,218 @@ def test_prepare_refit_info_preserves_fp32_router_correction_bias():
 
 @pytest.mark.automodel
 @pytest.mark.skipif(not NEMO_AUTOMODEL_AVAILABLE, reason="nemo_automodel not available")
+class TestModelOwnedDTensorRefit:
+    """Tests for model-owned DTensor (e.g. owner-sharded Engram) refit."""
+
+    @staticmethod
+    def _make_fake_model_owned_dtensor(
+        local_tensor: torch.Tensor,
+        *,
+        owner_group: object,
+        mesh_ndim: int = 1,
+    ) -> nn.Parameter:
+        class _FakeModelOwnedDTensor(worker_mod.DTensor):
+            @staticmethod
+            def __new__(cls, data: torch.Tensor):
+                return torch.Tensor._make_subclass(cls, data, require_grad=True)
+
+            def full_tensor(self, *args, **kwargs):
+                raise AssertionError(
+                    "full_tensor() must not be called on model-owned DTensors"
+                )
+
+        param = _FakeModelOwnedDTensor(local_tensor)
+        param._nemo_model_owned_grad_divisor = 2.0  # type: ignore[attr-defined]
+        mesh = MagicMock()
+        mesh.ndim = mesh_ndim
+        mesh.get_group.return_value = owner_group
+        param._spec = SimpleNamespace(mesh=mesh)  # type: ignore[attr-defined]
+        # Bypass DTensor.device_mesh property descriptor on the synthetic subclass.
+        type(param).device_mesh = property(lambda self: self._spec.mesh)  # type: ignore[assignment]
+        return param  # type: ignore[return-value]
+
+    def test_prepare_refit_info_and_generator_stream_without_full_tensor(
+        self, monkeypatch
+    ):
+        owner_group = object()
+        rank0_shard = torch.tensor([[1.0, 2.0]], dtype=torch.bfloat16)
+        rank1_shard = torch.tensor([[3.0, 4.0]], dtype=torch.bfloat16)
+        table_param = self._make_fake_model_owned_dtensor(
+            rank0_shard, owner_group=owner_group
+        )
+        canonical_key = "layers.1.ple.ngram_embedding.weight"
+        wrapped_key = "layers.1._checkpoint_wrapped_module.ple.ngram_embedding.weight"
+
+        class _Adapter:
+            def convert_single_tensor_to_hf(self, fqn, tensor, **_kwargs):
+                assert fqn == canonical_key
+                return [("layers.1.ple.ngram_embedding.shard_0.weight", rank0_shard)]
+
+        class _Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.state_dict_adapter = _Adapter()
+
+            def named_parameters(
+                self,
+                prefix: str = "",
+                recurse: bool = True,
+                remove_duplicate: bool = True,
+            ):
+                yield wrapped_key, table_param
+
+            def state_dict(self, *args, **kwargs):
+                return {canonical_key: table_param}
+
+        model = _Model()
+
+        def fake_all_gather_object(output_list, obj, group=None):
+            assert group is owner_group
+            if isinstance(obj, dict):
+                output_list[0] = obj
+                output_list[1] = {
+                    "layers.1.ple.ngram_embedding.shard_1.weight": (
+                        rank1_shard.shape,
+                        torch.bfloat16,
+                    )
+                }
+            else:
+                output_list[0] = obj
+                output_list[1] = [
+                    (
+                        "layers.1.ple.ngram_embedding.shard_1.weight",
+                        tuple(rank1_shard.shape),
+                        torch.bfloat16,
+                    )
+                ]
+
+        broadcast_srcs: list[int] = []
+
+        def fake_broadcast(tensor, src, group=None):
+            assert group is owner_group
+            broadcast_srcs.append(src)
+            if src == 11:
+                tensor.copy_(rank1_shard)
+
+        monkeypatch.setattr(torch.distributed, "get_world_size", lambda g=None: 2)
+        monkeypatch.setattr(torch.distributed, "get_rank", lambda g=None: 0)
+        monkeypatch.setattr(
+            torch.distributed, "get_process_group_ranks", lambda g=None: [10, 11]
+        )
+        monkeypatch.setattr(
+            torch.distributed, "all_gather_object", fake_all_gather_object
+        )
+        monkeypatch.setattr(torch.distributed, "broadcast", fake_broadcast)
+
+        worker = object.__new__(AutomodelPolicyWorkerImpl)
+        worker.model = model
+        worker.pipeline = None
+        worker._weight_exporter = None
+        worker.dtype = torch.bfloat16
+        worker.draft_model = None
+        worker.lora_enabled = False
+
+        refit_info = AutomodelPolicyWorkerImpl.prepare_refit_info(worker)
+        assert list(refit_info.keys()) == [
+            "layers.1.ple.ngram_embedding.shard_0.weight",
+            "layers.1.ple.ngram_embedding.shard_1.weight",
+        ]
+
+        streamed = list(automodel_params_generator(model, torch.bfloat16))
+        assert [name for name, _ in streamed] == list(refit_info.keys())
+        assert torch.equal(streamed[0][1], rank0_shard)
+        assert torch.equal(streamed[1][1], rank1_shard)
+        assert broadcast_srcs == [10, 11]
+
+    def test_duplicate_owner_view_raises(self, monkeypatch):
+        owner_group = object()
+        shard = torch.tensor([[1.0, 2.0]], dtype=torch.bfloat16)
+        table_param = self._make_fake_model_owned_dtensor(
+            shard, owner_group=owner_group
+        )
+
+        class _Adapter:
+            def convert_single_tensor_to_hf(self, fqn, tensor, **_kwargs):
+                return [("ple.shard_0.weight", shard)]
+
+        class _Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.state_dict_adapter = _Adapter()
+
+            def named_parameters(
+                self,
+                prefix: str = "",
+                recurse: bool = True,
+                remove_duplicate: bool = True,
+            ):
+                yield "ple.weight", table_param
+
+            def state_dict(self, *args, **kwargs):
+                return {"ple.weight": table_param}
+
+        model = _Model()
+
+        def fake_all_gather_object(output_list, obj, group=None):
+            output_list[0] = obj
+            output_list[1] = obj
+
+        monkeypatch.setattr(torch.distributed, "get_world_size", lambda g=None: 2)
+        monkeypatch.setattr(torch.distributed, "get_rank", lambda g=None: 0)
+        monkeypatch.setattr(
+            torch.distributed, "get_process_group_ranks", lambda g=None: [0, 1]
+        )
+        monkeypatch.setattr(
+            torch.distributed, "all_gather_object", fake_all_gather_object
+        )
+
+        worker = object.__new__(AutomodelPolicyWorkerImpl)
+        worker.model = model
+        worker.pipeline = None
+        worker._weight_exporter = None
+        worker.dtype = torch.bfloat16
+        worker.draft_model = None
+        worker.lora_enabled = False
+
+        with pytest.raises(ValueError, match="Duplicate HF refit key"):
+            AutomodelPolicyWorkerImpl.prepare_refit_info(worker)
+
+        with pytest.raises(ValueError, match="exported by multiple owner ranks"):
+            list(automodel_params_generator(model, torch.bfloat16))
+
+    def test_adapter_returning_dtensor_raises(self):
+        owner_group = object()
+        shard = torch.tensor([[1.0, 2.0]], dtype=torch.bfloat16)
+        table_param = self._make_fake_model_owned_dtensor(
+            shard, owner_group=owner_group
+        )
+
+        class _BadAdapter:
+            def convert_single_tensor_to_hf(self, fqn, tensor, **_kwargs):
+                return [(fqn, tensor)]
+
+        class _Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.state_dict_adapter = _BadAdapter()
+
+            def named_parameters(
+                self,
+                prefix: str = "",
+                recurse: bool = True,
+                remove_duplicate: bool = True,
+            ):
+                yield "ple.weight", table_param
+
+            def state_dict(self, *args, **kwargs):
+                return {"ple.weight": table_param}
+
+        with pytest.raises(TypeError, match="rank-local tensors"):
+            list(automodel_params_generator(_Model(), torch.bfloat16))
+
+
+@pytest.mark.automodel
+@pytest.mark.skipif(not NEMO_AUTOMODEL_AVAILABLE, reason="nemo_automodel not available")
 class TestAutocastContext:
     """Tests for the precision context retained by the policy worker."""
 
