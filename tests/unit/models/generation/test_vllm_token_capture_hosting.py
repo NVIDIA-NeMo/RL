@@ -959,7 +959,7 @@ class _OutputProcessor:
         self.processed_under_lock: list[bool] = []
 
     def process_outputs(self, reader) -> None:
-        self.processed_under_lock.append(reader._lock._is_owned())
+        self.processed_under_lock.append(reader._reads._lock._is_owned())
 
     def _finish_request(self, req_state) -> None:
         self.request_states.pop(req_state.request_id)
@@ -981,8 +981,7 @@ def _progress_reader(
     monkeypatch, client: _AsyncLLMHTTPClient, *, vllm_version: str = "0.33.0"
 ) -> VllmProgressReader:
     monkeypatch.setattr(
-        "nemo_rl.models.generation.vllm.progress_reader.importlib.metadata.version",
-        lambda name: vllm_version,
+        "nemo_rl_vllm_plugin.versions.installed_vllm", lambda: vllm_version
     )
     return VllmProgressReader(client)
 
@@ -1012,7 +1011,7 @@ def test_finished_request_stays_readable_until_its_consumer_is_done(monkeypatch)
     assert (finished.token_ids, finished.finish_reason) == ([21], "stop")
     # Only captured requests are kept after they finish.
     assert "c2" not in read.progress
-    assert "offline-1" not in reader._finished_requests
+    assert "offline-1" not in reader._reads._finished_requests
 
 
 def test_finished_request_is_released_once_its_consumer_has_the_output(monkeypatch):
@@ -1033,16 +1032,16 @@ def test_finished_request_is_released_once_its_consumer_has_the_output(monkeypat
         _CAPTURED_MODEL_CALL.set("c1")
         async for output in client._generate("prompt", None, "chatcmpl-1", {}):
             # The consumer records the output while vLLM's state is still kept.
-            seen.append(reader._finished_requests["chatcmpl-1"].finish_reason)
+            seen.append(reader._reads._finished_requests["chatcmpl-1"].finish_reason)
         return seen
 
     assert asyncio.run(consume()) == ["length"]
-    assert reader._finished_requests == {}
+    assert reader._reads._finished_requests == {}
     assert client._captured_requests == {}
 
 
 def test_progress_reads_refuse_an_unchecked_vllm(monkeypatch):
-    with pytest.raises(RuntimeError, match="checked on vLLM 0.33.x"):
+    with pytest.raises(RuntimeError, match="was tested on vLLM >=0.33,<0.34"):
         _progress_reader(
             monkeypatch, _progress_client(_OutputProcessor()), vllm_version="0.34.1"
         )
@@ -1129,7 +1128,7 @@ def test_cut_past_its_deadline_skips_reading_vllm_progress(monkeypatch, caplog):
     vllm_busy, release = threading.Event(), threading.Event()
 
     def process_a_long_chunk():
-        with reader._lock:
+        with reader._reads._lock:
             vllm_busy.set()
             release.wait(timeout=5)
 
