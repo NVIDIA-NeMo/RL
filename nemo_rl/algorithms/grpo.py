@@ -5805,6 +5805,10 @@ def async_grpo_train(
     # collecting. In particular, vLLM starts with dummy weights when
     # the first refit supplies model parameters.
     ray.get(trajectory_collector.set_weight_version.remote(weight_version))
+    # Baseline the engine counters once; each refit reads and rebases them, so no
+    # read waits behind a generation worker that is taking in a new batch.
+    if hasattr(policy_generation, "snapshot_step_metrics"):
+        policy_generation.snapshot_step_metrics()
     ray.get(trajectory_collector.start_collection.remote(CyclingDataLoader(dataloader)))
     print("📦 Started continuous background trajectory collection")
 
@@ -6155,12 +6159,6 @@ def async_grpo_train(
 
                 print(f"Got trajectory batch (size: {repeated_batch.size})")
 
-                # Baseline spec-decode counters; the delta read at metrics time gives
-                # MTP acceptance over this step's generation window (async generation
-                # runs continuously in the background collector).
-                if hasattr(policy_generation, "snapshot_step_metrics"):
-                    policy_generation.snapshot_step_metrics()
-
                 print("▶ Processing rewards...")
                 with (
                     timer.time("reward_calculation"),
@@ -6241,11 +6239,16 @@ def async_grpo_train(
                     train_data.to("cpu")
 
                 generation_logger_metrics = None
+                generation_step_metrics = None
                 if policy_generation.blocks_training():
                     print("⏸️ Pausing colocated engine + collector for training...")
                     with timer.time("exposed_generation"):
                         ray.get(trajectory_collector.prepare_for_refit.remote())
                     generation_logger_metrics = policy_generation.get_logger_metrics()
+                    if hasattr(policy_generation, "get_step_metrics"):
+                        generation_step_metrics = policy_generation.get_step_metrics(
+                            keep_snapshot=True
+                        )
                     policy_generation.finish_generation(release_gpu=True)
 
                 # Training phase (same as sync version)
@@ -6509,6 +6512,14 @@ def async_grpo_train(
                             generation_logger_metrics = (
                                 policy_generation.get_logger_metrics()
                             )
+                        # Engine counters since the previous refit, read before
+                        # resume_after_refit lets the next batch dispatch.
+                        if generation_step_metrics is None and hasattr(
+                            policy_generation, "get_step_metrics"
+                        ):
+                            generation_step_metrics = (
+                                policy_generation.get_step_metrics(keep_snapshot=True)
+                            )
 
                         # Only the actual refit/weight transfer should be counted as weight_sync
                         print("🔄 Performing policy generation refit...")
@@ -6699,9 +6710,10 @@ def async_grpo_train(
                 # Always log sequence-level error metrics (useful for deciding threshold)
                 metrics.update(seq_logprob_error_metrics)
 
-                # Speculative-decoding (MTP) acceptance metrics for this step.
-                if hasattr(policy_generation, "get_step_metrics"):
-                    metrics.update(policy_generation.get_step_metrics())
+                # Engine metrics (MTP acceptance, tokens, lengths) of the
+                # generation between the previous refit and this one.
+                if generation_step_metrics is not None:
+                    metrics.update(generation_step_metrics)
 
                 # Checkpointing (same as sync version)
                 consumed_samples += master_config.grpo.num_prompts_per_step
