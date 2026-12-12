@@ -89,9 +89,9 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     forest_execution_row_multiple,
     is_ppo_run,
     resolve_automodel_grpo_chunk_alignment,
+    resolve_grpo_chunk_alignment,
     resolve_ppo_chunk_alignment,
     rollout_snapshots_enabled,
-    validate_grpo_chunk_cap_alignment,
     validate_single_controller_config,
 )
 from nemo_rl.algorithms.single_controller_utils.simulator import (
@@ -255,6 +255,7 @@ class SingleControllerActorArgs:
     # warmup_first_pass's arguments when the controller runs the trainer warm-up;
     # None when setup already ran it or it does not run.
     trainer_warmup_kwargs: Optional[dict[str, Any]] = None
+    grpo_group_multiple: int = 1
 
 
 # Checkpoints written before loss_normalization was recorded could only have
@@ -2209,6 +2210,7 @@ def setup_single_controller(
     weight_synchronizer: Optional[WeightSynchronizer] = None
     automodel_grpo_group_multiple = 1
     ppo_group_multiple, ppo_min_remaining_groups = (1, 0)
+    grpo_group_multiple = 1
     if megatron_backend:
         generation_config["model_name"] = master_config.policy["model_name"]
 
@@ -2230,7 +2232,7 @@ def setup_single_controller(
             times keyed as "trainer_time" and "value_time").
         """
         nonlocal automodel_grpo_group_multiple
-        nonlocal ppo_group_multiple, ppo_min_remaining_groups
+        nonlocal ppo_group_multiple, ppo_min_remaining_groups, grpo_group_multiple
         # Only the no-op trainer runs without a training cluster, and it
         # never calls this builder.
         assert train_cluster is not None, "building a trainer needs a train cluster"
@@ -2254,7 +2256,7 @@ def setup_single_controller(
         )
         if not is_ppo_run(master_config):
             policy_dp = trainer.sharding_annotations.get_axis_size("data_parallel")
-            validate_grpo_chunk_cap_alignment(master_config, policy_dp)
+            grpo_group_multiple = resolve_grpo_chunk_alignment(master_config, policy_dp)
             automodel_grpo_group_multiple = resolve_automodel_grpo_chunk_alignment(
                 master_config, policy_dp
             )
@@ -3133,6 +3135,7 @@ def setup_single_controller(
         simulator=simulator,
         ppo_group_multiple=ppo_group_multiple,
         ppo_min_remaining_groups=ppo_min_remaining_groups,
+        grpo_group_multiple=grpo_group_multiple,
         forest_step_row_multiple=forest_row_multiple,
         privilege_store=privilege_store,
     )
