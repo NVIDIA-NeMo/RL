@@ -4247,6 +4247,11 @@ class SingleControllerActor:
                                 await asyncio.to_thread(
                                     self._gen.prepare_for_generation
                                 )
+                                if self._master_config.token_capture.enabled:
+                                    await asyncio.to_thread(
+                                        self._gen.set_rollout_weight_version,
+                                        self._trainer_version,
+                                    )
                                 self._rollout_permitted.set()
                                 self._rollout_manager.resume_request_deadlines()
 
