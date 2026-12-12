@@ -123,6 +123,116 @@ def ordinary(replies: list[dict], *, terminal: str | None = None) -> dict:
     }
 
 
+@pytest.mark.parametrize("policy", ["returned_history", "all_captured"])
+@pytest.mark.parametrize("mode", ["poison", "ignore"])
+@pytest.mark.parametrize(
+    "failure,terminal_evidence,expected_ignore_mask",
+    [
+        ("engine_refused_request", "served", False),
+        ("request_finished_without_staged_coordinates", "served", False),
+        ("request_finished_without_staged_coordinates", "absent", True),
+        ("request_finished_without_staged_coordinates", "missing", True),
+        ("request_finished_without_staged_coordinates", "contradictory", True),
+        ("worker_capture_failed", "served", True),
+        ("invalid_worker_commit_coordinates", "served", True),
+        ("unresolved_parent", "served", True),
+        ("mixed", "served", True),
+    ],
+)
+def test_unserved_failure_requires_terminal_evidence(
+    forest: ForestCapture,
+    policy: str,
+    mode: str,
+    failure: str,
+    terminal_evidence: str,
+    expected_ignore_mask: bool,
+) -> None:
+    records, replies = forest.capture([None, 0])
+    reasons = (
+        ["request_finished_without_staged_coordinates", "worker_capture_failed"]
+        if failure == "mixed"
+        else [failure]
+    )
+    for reason in reasons:
+        asyncio.run(forest.harness.ledger.record_failure("attempt", "unserved", reason))
+    manifest = forest.harness.manifest("attempt")
+    assert not manifest.pending_call_ids
+    env = _env(forest.harness)
+    env._selection_policy = policy
+    env._unserved_call_failure = mode
+    output = {"reward": 1.0}
+    if terminal_evidence != "absent":
+        output.update(ordinary(replies))
+    if terminal_evidence == "missing":
+        output["terminal_response_id"] = "unserved-response"
+    elif terminal_evidence == "contradictory":
+        output["terminal_response_id"] = replies[0]["id"]
+    processed = asyncio.run(
+        env._postprocess_receipt_mode({"_ng_rollout_id": "attempt"}, output)
+    )
+    masked = mode == "poison" or expected_ignore_mask
+    owner_receipt = processed["receipt"]
+    assert owner_receipt["capture_poisoned"] is masked
+    assert len(owner_receipt["manifest"]) == len(records)
+    assert forest.harness.manifest("attempt").failures == manifest.failures
+    finalized = forest.finalizer.finalize_group(
+        "group",
+        ["attempt"],
+        [owner_receipt],
+        [1.0],
+        mask_sample=[False],
+        fallback_weight_version=7,
+        prompt_idx=99,
+        canonical_sample_ids=["group_g0"],
+        logical_selections=[processed["logical_selection"]],
+    )
+    assert finalized.valid_row_count == (0 if masked else 1)
+    assert_loss_once(forest, [] if masked else records, records)
+
+
+def test_unserved_failure_masks_when_custom_policy_terminal_disagrees_with_witness(
+    forest: ForestCapture,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    records, replies = forest.capture([None, 0])
+    asyncio.run(
+        forest.harness.ledger.record_failure(
+            "attempt", "unserved", "engine_refused_request"
+        )
+    )
+    (tmp_path / "wrong_terminal_policy.py").write_text(
+        "def choose(records, result):\n"
+        "    if result.get('duplicate'):\n"
+        "        return [records[0], records[0]], records[0].response_id\n"
+        "    return list(records), records[0].response_id\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    env = _env(forest.harness)
+    env._selection_policy = "wrong_terminal_policy:choose"
+    env._unserved_call_failure = "ignore"
+    output = ordinary(replies) | {"reward": 1.0}
+
+    processed = asyncio.run(
+        env._postprocess_receipt_mode({"_ng_rollout_id": "attempt"}, output)
+    )
+    owner_receipt = processed["receipt"]
+    assert owner_receipt["capture_poisoned"] is True
+    assert owner_receipt["failure_reason"] == "terminal_not_identified"
+    assert owner_receipt["terminal_model_call_id"] is None
+    assert processed["logical_selection"].response_ids == ()
+    assert processed["logical_selection"].truncated is False
+
+    with pytest.raises(
+        ValueError, match="Selection must contain unique captured calls"
+    ):
+        asyncio.run(
+            env._postprocess_receipt_mode(
+                {"_ng_rollout_id": "attempt"}, output | {"duplicate": True}
+            )
+        )
+
+
 def receipt(records: list, *, terminal: Any) -> dict:
     return {
         "capture_key": "attempt",
@@ -398,6 +508,7 @@ def test_forest_restart_retains_selection_terminal_and_once_only_loss(
 
 @pytest.mark.parametrize("policy", ["returned_history", "all_captured"])
 @pytest.mark.parametrize("reverse_manifest", [False, True])
+@pytest.mark.parametrize("unserved_call_failure", ["poison", "ignore"])
 @pytest.mark.parametrize(
     "failure",
     [
@@ -427,6 +538,7 @@ def test_subagent_failures_reach_final_training_rows(
     policy: str,
     reverse_manifest: bool,
     failure: str,
+    unserved_call_failure: str,
 ) -> None:
     from nemo_gym.token_id_capture import UNCOMMITTED_CALL_REASON
 
@@ -514,6 +626,7 @@ def test_subagent_failures_reach_final_training_rows(
         monkeypatch.setattr("nemo_rl.environments.nemo_gym._CAPTURE_DRAIN_TIMEOUT_S", 0)
     env = _env(forest.harness)
     env._selection_policy = policy
+    env._unserved_call_failure = unserved_call_failure
     control = env._control
 
     async def capture_control(method: str, path: str) -> dict:
@@ -544,8 +657,11 @@ def test_subagent_failures_reach_final_training_rows(
             "failed_terminal",
             "selected_parent_capture_failure",
             "selected_terminal_capture_failure",
-            "uncommitted_without_record",
             "settled_capture_lost",
+        )
+        or (
+            failure == "uncommitted_without_record"
+            and unserved_call_failure == "poison"
         )
         or (failure == "cancel_after_commit" and policy == "all_captured")
     )

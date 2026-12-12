@@ -502,6 +502,7 @@ def test_spinup_passes_parent_resolution_to_gym(
                 "forest": {
                     "enabled": forest_training,
                     "selection_policy": "returned_history",
+                    "unserved_call_failure": "poison",
                     "max_rows_per_rollout": None,
                 },
                 "generation_backend": generation_backend,

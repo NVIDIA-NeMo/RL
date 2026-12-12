@@ -264,6 +264,7 @@ token_capture:
     enabled: false
     # returned_history (default) or all_captured, including discarded attempts.
     selection_policy: returned_history
+    unserved_call_failure: poison
     # Cap physical rows, retaining a scored-call row; null keeps all.
     max_rows_per_rollout: null
     # Segments the token penalties check: scored_segment or all_segments.

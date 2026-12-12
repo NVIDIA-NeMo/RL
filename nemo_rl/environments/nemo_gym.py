@@ -1287,6 +1287,11 @@ class NemoGym(EnvironmentInterface):
             if capture_config and self._forest_training
             else None
         )
+        self._unserved_call_failure = (
+            capture_config["forest"]["unserved_call_failure"]
+            if capture_config and self._forest_training
+            else None
+        )
         # Populated by _spinup. Declared here so a restarted actor -- Ray recreates it
         # through __init__, which does not start the Gym servers -- reports what
         # actually happened instead of an AttributeError from deep inside a rollout.
@@ -2376,7 +2381,10 @@ Depending on your data shape, you may want to change these values."""
         """Select capture paths while retaining the scored terminal's identity."""
         # Optional Gym dependencies remain confined to the Gym adapter.
         from nemo_gym.rollout_correlation import maybe_rollout_id_from_run_body
-        from nemo_gym.token_id_capture import UNCOMMITTED_CALL_REASON
+        from nemo_gym.token_id_capture import (
+            UNCOMMITTED_CALL_REASON,
+            UNSERVED_CALL_FAILURE_REASONS,
+        )
         from nemo_gym.token_id_capture.staging.records import RolloutManifest
 
         from nemo_rl.environments.call_selection import (
@@ -2406,20 +2414,37 @@ Depending on your data shape, you may want to change these values."""
         if parsed.capture_key != owner:
             raise ValueError("Capture manifest belongs to another dispatched attempt")
         by_call = {r.model_call_id: r for r in parsed.records}
-        # Cancellation can follow a durable commit. Only that settled failure
-        # may reach selection; pending writes and missing custody still mask.
-        capture_failed = bool(
-            parsed.pending_call_ids
-            or any(
-                f.reason != UNCOMMITTED_CALL_REASON or f.model_call_id not in by_call
-                for f in parsed.failures
-            )
-        )
+        ignored_unserved = False
+        capture_failed = bool(parsed.pending_call_ids)
+        for failure in parsed.failures:
+            if (
+                self._unserved_call_failure == "ignore"
+                and failure.reason in UNSERVED_CALL_FAILURE_REASONS
+                and failure.model_call_id not in by_call
+            ):
+                ignored_unserved = True
+                continue
+            if (
+                failure.reason == UNCOMMITTED_CALL_REASON
+                and failure.model_call_id in by_call
+            ):
+                continue
+            capture_failed = True
+            break
         selected = []
         terminal_response_id = None
         terminal_failure = None
         if not capture_failed:
             try:
+                witnessed_terminal = None
+                if ignored_unserved:
+                    witnessed_terminal, terminal_method, _ = resolve_scored_terminal(
+                        list(parsed.records), result
+                    )
+                    if terminal_method == "heuristic":
+                        raise TerminalNotIdentified(
+                            "Ignoring unserved calls requires a witnessed scored terminal"
+                        )
                 assert self._selection_policy is not None
                 select = resolve_selection_policy(self._selection_policy)
                 selected, terminal_response_id = select(
@@ -2434,12 +2459,21 @@ Depending on your data shape, you may want to change these values."""
                     )
                 if terminal_response_id not in {r.response_id for r in selected}:
                     raise ValueError("Selection must identify its scored terminal")
+                if (
+                    witnessed_terminal is not None
+                    and witnessed_terminal.response_id != terminal_response_id
+                ):
+                    raise TerminalNotIdentified(
+                        "Selected terminal disagrees with the witnessed scored call"
+                    )
                 if any(f.model_call_id in selected_call_ids for f in parsed.failures):
                     capture_failed = True
                     selected = []
             except TerminalNotIdentified as error:
                 # Mask the owner rather than fail the run; reported per step.
                 print(f"⚠️ Rollout {owner!r} masked: {error}", file=sys.stderr)
+                selected = []
+                terminal_response_id = None
                 terminal_failure = str(error)
             except ValueError as error:
                 raise ValueError(f"Rollout {owner!r}: {error}") from error
