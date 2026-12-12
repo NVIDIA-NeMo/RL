@@ -50,7 +50,10 @@ else
     MEGATRON_CKPT_BASE="$HOME/.cache/huggingface/nemo_rl"
 fi
 # Conversions are keyed by the Megatron-Bridge build (see get_megatron_conversion_cache_tag()).
-MBRIDGE_TAG=$(cd "$PROJECT_ROOT" && uv run --no-sync python -c \
+# The driver environment has no Megatron-Bridge, so point it at the checked-out source.
+MBRIDGE_TAG=$(cd "$PROJECT_ROOT" && \
+    PYTHONPATH="$PROJECT_ROOT/3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/src:${PYTHONPATH:-}" \
+    uv run --no-sync python -c \
     "from nemo_rl.models.policy.utils import get_megatron_conversion_cache_tag as t; print(t())")
 BRIDGE_CKPT="${MEGATRON_CKPT_BASE}/${MODEL_NAME}__${MBRIDGE_TAG}/iter_0000000"
 
