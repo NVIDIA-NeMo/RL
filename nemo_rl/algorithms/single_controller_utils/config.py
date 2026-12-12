@@ -79,6 +79,7 @@ from nemo_rl.distributed.virtual_cluster import (
 )
 from nemo_rl.environments.call_selection import resolve_selection_policy
 from nemo_rl.environments.nemo_gym import (
+    reject_turn_priority_without_nemo_gym,
     should_use_nemo_gym,
     validate_rewritten_history_compaction,
 )
@@ -1681,6 +1682,8 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
         raise ValueError(
             "grpo.length_penalty requires env.should_use_nemo_gym=true on SingleController"
         )
+
+    reject_turn_priority_without_nemo_gym(master_config)
 
     if (
         master_config.grpo is not None
