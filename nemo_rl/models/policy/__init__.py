@@ -480,6 +480,9 @@ class MegatronConfig(TypedDict):
     vision_recompute_num_layers: NotRequired[int | None]
     pipeline_dtype: str
     sequence_parallel: bool
+    # Freeze the decoder MoE router weights. Global-batch quantile-balancing
+    # routers (decoder and MTP) also stop updating their expert bias. The bias of
+    # other routers still follows moe_router_bias_update_rate.
     freeze_moe_router: bool
     # Optional multimodal provider controls. These map legacy Omni recipe
     # names onto the canonical NemotronOmniModel provider fields.
