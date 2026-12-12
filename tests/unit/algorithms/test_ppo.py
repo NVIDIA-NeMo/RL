@@ -1820,7 +1820,9 @@ def test_ppo_rejects_real_quant_before_cluster_creation(
     config.policy["generation"].update(quant_cfg=None, real_quant=True)
     config.policy["generation"]["colocated"]["enabled"] = colocated
 
-    with pytest.raises(ValueError, match="real-quant.*PPO.*GRPO or distillation"):
+    with pytest.raises(
+        ValueError, match="real-quant.*legacy PPO.*run_grpo_single_controller"
+    ):
         ppo_mod.setup(config, MagicMock(), _setup_dataset(), None)
 
     cluster_cls.assert_not_called()

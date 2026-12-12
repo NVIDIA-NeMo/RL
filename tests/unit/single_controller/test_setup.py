@@ -124,6 +124,7 @@ from nemo_rl.utils.config import (
 )
 from nemo_rl.utils.length_penalty import LengthPenaltyConfig
 from nemo_rl.utils.logger import LoggerConfig, WandbConfig
+from tests.unit.single_controller.test_ppo_setup import _ppo_master_config
 
 # Captured at import, before the patched_factories fixture swaps it for a mock.
 _REAL_BUILD_GENERATION = sc_setup_mod._build_generation
@@ -5016,6 +5017,211 @@ class TestStartupOverlap:
             "run_logprobs": True,
             "seqlens": None,
         }
+
+
+_REAL_QUANT_CONFIG = {"quant_method": "modelopt", "quant_algo": "NVFP4"}
+
+
+class TestRealQuantSetup:
+    """Real-quant vLLM is built after the trainer, from its ModelOpt export config."""
+
+    @staticmethod
+    def _real_quant(mc: MasterConfig, fake_policy: Any) -> MasterConfig:
+        mc.policy["model_name"] = "test-model"
+        mc.policy["quant_cfg"] = "NVFP4_DEFAULT_CFG"
+        mc.policy["generation"].update(quant_cfg=None, real_quant=True)
+        mc.policy["generation"]["vllm_cfg"].update(
+            kv_cache_dtype="auto", load_format="dummy"
+        )
+        fake_policy.get_real_quantization_config.return_value = dict(_REAL_QUANT_CONFIG)
+        return mc
+
+    @staticmethod
+    def _record_order(patched_factories) -> list[tuple[str, Any]]:
+        order: list[tuple[str, Any]] = []
+
+        def build_trainer(*args: Any, **kwargs: Any):
+            order.append(("trainer", None))
+            return patched_factories["fake_policy"], 0.0
+
+        def build_generation(*args: Any, **kwargs: Any):
+            order.append(("generation", kwargs))
+            return patched_factories["fake_gen"], 0.0
+
+        patched_factories["_build_trainer"].side_effect = build_trainer
+        patched_factories["_build_generation"].side_effect = build_generation
+        return order
+
+    def test_without_gym_vllm_is_built_after_the_trainer_with_its_config(
+        self, patched_factories
+    ):
+        mc = self._real_quant(
+            _make_master_config(backend="vllm", megatron_enabled=True),
+            patched_factories["fake_policy"],
+        )
+        order = self._record_order(patched_factories)
+
+        setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+        assert [name for name, _ in order] == ["trainer", "generation"]
+        assert order[1][1]["quantization_config"] == _REAL_QUANT_CONFIG
+
+    def test_with_gym_the_vllm_reserve_follows_the_trainer(self, patched_factories):
+        mc = self._real_quant(
+            _gym_vllm_config(megatron_enabled=True), patched_factories["fake_policy"]
+        )
+        patched_factories["setup_response_data"].return_value = (list(range(8)), None)
+        order = self._record_order(patched_factories)
+
+        with TestSetup._gym_patches():
+            actor_args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+        assert [name for name, _ in order] == ["trainer", "generation"]
+        reserve_kwargs = order[1][1]
+        assert reserve_kwargs["defer_model_load"] is True
+        assert reserve_kwargs["quantization_config"] == _REAL_QUANT_CONFIG
+        patched_factories["fake_gen"].load_and_start.assert_called_once_with()
+        assert actor_args.trainer_handle is patched_factories["fake_policy"]
+
+    def test_a_failed_trainer_build_fails_setup_before_vllm(self, patched_factories):
+        mc = self._real_quant(
+            _gym_vllm_config(megatron_enabled=True), patched_factories["fake_policy"]
+        )
+        patched_factories["setup_response_data"].return_value = (list(range(8)), None)
+        patched_factories["_build_trainer"].side_effect = RuntimeError(
+            "trainer build failed"
+        )
+
+        with (
+            TestSetup._gym_patches(),
+            pytest.raises(RuntimeError, match="trainer build failed"),
+        ):
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+        patched_factories["_build_generation"].assert_not_called()
+
+    def test_a_failed_generation_load_shuts_down_the_started_gym(
+        self, patched_factories
+    ):
+        mc = self._real_quant(
+            _gym_vllm_config(megatron_enabled=True), patched_factories["fake_policy"]
+        )
+        patched_factories["setup_response_data"].return_value = (list(range(8)), None)
+        patched_factories["fake_gen"].load_and_start.side_effect = RuntimeError(
+            "vLLM load failed"
+        )
+        gym_shards = MagicMock(name="nemo_gym_shards")
+
+        with (
+            TestSetup._gym_patches(gym_shards),
+            pytest.raises(RuntimeError, match="vLLM load failed"),
+        ):
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+        gym_shards.shutdown.assert_called_once()
+
+    @pytest.mark.parametrize("early_trainer_build", [False, True])
+    def test_with_gym_the_dataset_loads_before_the_only_trainer_build(
+        self, patched_factories, early_trainer_build: bool
+    ):
+        """Real quant turns off the dataset-load overlap: a clamp found after the
+        trainer build would rebuild it, and an early build would build it twice."""
+        # 8 steps over the patched 4-batch dataloader, so the clamp binds.
+        mc = self._real_quant(
+            _gym_vllm_config(megatron_enabled=True, max_num_steps=8),
+            patched_factories["fake_policy"],
+        )
+        mc.async_rl.early_trainer_build = early_trainer_build
+        mc.cluster.segment_size = 1
+        order: list[str] = []
+
+        def build_trainer(*args: Any, **kwargs: Any):
+            order.append("trainer")
+            return patched_factories["fake_policy"], 0.0
+
+        def setup_response_data(*args: Any, **kwargs: Any):
+            order.append("dataset")
+            return list(range(8)), None
+
+        patched_factories["_build_trainer"].side_effect = build_trainer
+        patched_factories["setup_response_data"].side_effect = setup_response_data
+
+        with TestSetup._gym_patches():
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+        assert order == ["dataset", "trainer"]
+
+    def test_ppo_reads_the_config_from_the_trainer_on_gpu(self, patched_factories):
+        """A shared critic offloads the trainer while it builds."""
+        mc = self._real_quant(
+            _ppo_master_config(megatron_enabled=True),
+            patched_factories["fake_policy"],
+        )
+        order = self._record_order(patched_factories)
+        policy = patched_factories["fake_policy"]
+        on_gpu = [True]
+        policy.offload_to_cpu.side_effect = lambda: on_gpu.__setitem__(0, False)
+        policy.prepare_for_training.side_effect = lambda: on_gpu.__setitem__(0, True)
+
+        def get_real_quantization_config() -> dict[str, Any]:
+            assert on_gpu[0], "read from an offloaded trainer"
+            return dict(_REAL_QUANT_CONFIG)
+
+        policy.get_real_quantization_config.side_effect = get_real_quantization_config
+
+        with (
+            patch.object(sc_setup_mod, "_build_value", return_value=(MagicMock(), 0.0)),
+            patch.object(
+                sc_setup_mod, "resolve_ppo_chunk_alignment", return_value=(1, 0)
+            ),
+        ):
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+        policy.offload_to_cpu.assert_called()
+        assert [name for name, _ in order] == ["trainer", "generation"]
+        assert order[1][1]["quantization_config"] == _REAL_QUANT_CONFIG
+
+    @staticmethod
+    def _vllm_config_with_user_quantization_config(
+        user_config: Optional[dict[str, Any]],
+    ) -> MasterConfig:
+        mc = _make_master_config(backend="vllm")
+        mc.policy["model_name"] = "test-model"
+        if user_config is not None:
+            mc.policy["hf_config_overrides"] = {"quantization_config": user_config}
+        return mc
+
+    @pytest.mark.parametrize("user_config", [None, _REAL_QUANT_CONFIG])
+    def test_injection_survives_the_policy_override_merge(
+        self, user_config: Optional[dict[str, Any]]
+    ):
+        mc = self._vllm_config_with_user_quantization_config(user_config)
+
+        with patch.object(sc_setup_mod, "VllmGeneration") as vllm_generation:
+            sc_setup_mod._build_generation(
+                MagicMock(), mc, quantization_config=dict(_REAL_QUANT_CONFIG)
+            )
+
+        hf_overrides = vllm_generation.call_args.kwargs["config"]["vllm_kwargs"][
+            "hf_overrides"
+        ]
+        assert hf_overrides["quantization_config"] == _REAL_QUANT_CONFIG
+
+    def test_a_conflicting_policy_override_is_rejected(self):
+        """The merge copies policy hf_config_overrides into vLLM's hf_overrides, so a
+        differing user quantization_config must fail rather than be deep-merged into
+        the trainer's config."""
+        mc = self._vllm_config_with_user_quantization_config({"x": 1})
+
+        with (
+            patch.object(sc_setup_mod, "VllmGeneration") as vllm_generation,
+            pytest.raises(ValueError, match="conflicts"),
+        ):
+            sc_setup_mod._build_generation(
+                MagicMock(), mc, quantization_config=dict(_REAL_QUANT_CONFIG)
+            )
+
+        vllm_generation.assert_not_called()
 
 
 class TestTrainerWarmupKwargs:

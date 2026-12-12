@@ -426,8 +426,9 @@ def setup(
     if generation_config["backend"] == "vllm":
         if generation_config.get("real_quant"):
             raise ValueError(
-                "ModelOpt real-quant rollout is not supported by PPO: setup "
-                "requires policy-first initialization. Use GRPO or distillation."
+                "ModelOpt real-quant rollout is not supported by the legacy PPO "
+                "entrypoint: setup requires policy-first initialization. Run PPO "
+                "with examples/run_grpo_single_controller.py instead."
             )
         normalize_nvfp4_pertoken_policy_config(policy_config, entry_point="ppo")
         vllm_config = cast(VllmConfig, generation_config)
