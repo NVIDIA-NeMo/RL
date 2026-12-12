@@ -4678,20 +4678,6 @@
       "severity": "error"
     },
     {
-      "column": 33,
-      "path": "nemo_rl/models/generation/vllm/quantization/fp8.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `Module | Size | Tensor` is not assignable to parameter `iterable` with type `Iterable[Any]` in function `tuple.__new__`",
-      "severity": "error"
-    },
-    {
-      "column": 37,
-      "path": "nemo_rl/models/generation/vllm/quantization/fp8.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `Module | Tensor` is not assignable to parameter `iterable` with type `Iterable[Any]` in function `tuple.__new__`",
-      "severity": "error"
-    },
-    {
       "column": 12,
       "path": "nemo_rl/models/generation/vllm/utils.py",
       "name": "bad-return",

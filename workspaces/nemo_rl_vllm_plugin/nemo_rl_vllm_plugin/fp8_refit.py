@@ -20,9 +20,9 @@ workers import it.
 """
 
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
-from typing import Any
+from typing import Any, cast
 
 import torch
 from vllm.logger import init_logger
@@ -87,7 +87,7 @@ def maybe_post_process_fp8_weight_block(layer: torch.nn.Module):
     # requantize the weight and input to the specific scale
     # at the same time.
     should_use_deepgemm = should_use_deepgemm_for_fp8_linear(
-        layer.orig_dtype, tuple(layer.weight.shape)
+        layer.orig_dtype, tuple(cast(torch.Tensor, layer.weight).shape)
     )
     if should_use_deepgemm:
         # vLLM 0.25 keeps the block scale under weight_scale_inv (see
@@ -96,7 +96,7 @@ def maybe_post_process_fp8_weight_block(layer: torch.nn.Module):
         dg_weight, dg_weight_scale = deepgemm_post_process_fp8_weight_block(
             wq=layer.weight.data,
             ws=layer.weight_scale_inv.data,
-            quant_block_shape=tuple(layer.weight_block_size),
+            quant_block_shape=tuple(cast(Sequence[int], layer.weight_block_size)),
             use_e8m0=is_deep_gemm_e8m0_used(),
             is_bmm=is_bmm,
             bmm_batch_size=bmm_batch_size,
