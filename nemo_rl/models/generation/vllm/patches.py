@@ -18,7 +18,6 @@ import importlib.metadata
 import json
 import os
 import time
-import weakref
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from importlib.util import find_spec
@@ -37,7 +36,7 @@ if TYPE_CHECKING:
 
 # PackedCaptureLogprobs replaces private OutputProcessor/LogprobsProcessor state
 # that was checked on this vLLM release.
-_PACKED_CAPTURE_VLLM_RELEASE = (0, 33)
+_PACKED_CAPTURE_VLLM_RELEASE = (0, 35)
 
 
 class PackedCaptureLogprobs:
@@ -84,25 +83,11 @@ class PackedCaptureLogprobs:
                 return result
             if len(lp.logprobs):
                 raise RuntimeError("Install packed capture before the first token")
-            width = lp.num_logprobs + 1
-            history = history_factory(Logprob, width=width)
-            lp.logprobs = history
-            reference = weakref.ref(lp)
-
-            def update(lists: Any) -> None:
-                current = reference()
-                if current is None:
-                    raise RuntimeError("Captured logprob processor was released")
-                token_ids, values, ranks, _ = lists
-                before = len(history)
-                # vLLM pads every row to the step's widest top-k; native vLLM keeps
-                # the sampled token and this request's own top-k, the first columns.
-                history.append_arrays(token_ids[:, :width], values[:, :width], ranks)
-                current.cumulative_logprob = history.cumulative_after(
-                    current.cumulative_logprob, start=before
-                )
-
-            lp._update_sample_logprobs = update
+            lp.logprobs = history_factory(Logprob, width=lp.num_logprobs + 1)
+            # vLLM 0.35's LogprobsProcessor is a slotted dataclass, so a method
+            # cannot be set on one instance. Swap the class in place instead: the
+            # subclass adds no slots, so the object keeps its layout and identity.
+            lp.__class__ = _packed_logprobs_processor(type(lp))
             return result
 
         self._wrapper = add_request
@@ -112,6 +97,30 @@ class PackedCaptureLogprobs:
         if not self._closed and self._processor.add_request is self._wrapper:
             self._processor.add_request = self._original
         self._closed = True
+
+
+@functools.cache
+def _packed_logprobs_processor(base: type) -> type:
+    """Return a subclass of ``base`` whose sample update appends to a packed history."""
+
+    def _update_sample_logprobs(self: Any, logprobs_lists: Any) -> None:
+        history = self.logprobs
+        width = history.width
+        token_ids, values, ranks, _ = logprobs_lists
+        before = len(history)
+        # vLLM pads every row to the step's widest top-k; native vLLM keeps
+        # the sampled token and this request's own top-k, the first columns.
+        history.append_arrays(token_ids[:, :width], values[:, :width], ranks)
+        self.cumulative_logprob = history.cumulative_after(
+            self.cumulative_logprob, start=before
+        )
+
+    # No new slots, so instances of ``base`` can switch to this class in place.
+    return type(
+        f"Packed{base.__name__}",
+        (base,),
+        {"__slots__": (), "_update_sample_logprobs": _update_sample_logprobs},
+    )
 
 
 def _get_vllm_file(relative_path: str) -> str:
