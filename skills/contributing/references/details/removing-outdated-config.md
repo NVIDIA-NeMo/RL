@@ -44,6 +44,8 @@ Add a section for the new function (the file is grouped by function, with banner
 
 The `outdated_config` subtest of `tests/unit/test_config_validation.py::test_shipped_config` runs `check_outdated_config` over every shipped config, so step 1 automatically constrains `examples/` and `research/` too — no second implementation, and no way for the two to drift.
 
+Any other test of a config value across recipes (a list that must match a code default, a value an upstream package owns) belongs there too: write a `_check_<name>(config)` helper that skips configs without the key, and add one `subtests.test(check=...)` line to `test_shipped_config`. A test that loads one exemplar YAML misses every recipe that overrides the key (#4968).
+
 ### 3. Run the tests, then sweep the repo for leftovers
 
 ```bash

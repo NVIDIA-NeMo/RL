@@ -2,7 +2,7 @@
 
 How the leader weighs teammates' claims, agreement and the adversarial pass.
 
-- ★ **Before you accept, relay or repeat any teammate claim (including a devil-advocate kill or a "this matters because" reason), check the one fact it rests on.** A relayed misread parametrize list nearly killed a real finding on #3813.
+- ★ **Before you accept, relay or repeat any teammate claim (including a devil-advocate kill or a "this matters because" reason), check the one fact it rests on.** A relayed misread parametrize list nearly killed a real finding on #3813. A dispute that the one named path is already dead must first list every other caller of the mechanism, including libraries that run inside actors (#4809).
 - **Agreement counts only if lanes used different evidence; same diff, same brief is one data point.** Neither lane had read the next PR in the stack on #3371.
 - **A score rising as two lanes re-check the same premise measures care, not truth; check that something reads the value.** (#4108)
 - **When one lane says "can't be computed" and another gives a number, compute it yourself.** The "unparseable" lane had missed `GPUS_PER_NODE` defaulting to 8 (#2884).

@@ -12,6 +12,7 @@ The rules live in `references/`, one file per theme. Before writing or changing 
 
 | File | Covers |
 |------|--------|
+| [code-placement](references/code-placement.md) | where new code goes: backend-neutral modules, worker classes, packing, Gym |
 | [comments-docstrings-and-docs](references/comments-docstrings-and-docs.md) | comments, docstrings and docs a change adds, edits or moves |
 | [config](references/config.md) | config a change adds, reads or overrides, and config models built in tests |
 | [config-validation](references/config-validation.md) | validation of user configs loaded from YAML |
