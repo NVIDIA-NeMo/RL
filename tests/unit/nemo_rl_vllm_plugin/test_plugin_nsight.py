@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 import nemo_rl_vllm_plugin
 import pytest
+from nemo_rl_vllm_plugin import versions
 from nemo_rl_vllm_plugin.nsight import (
     _WorkerGpuMetricsRay,
     apply_nsys_extra_options,
@@ -26,7 +27,6 @@ from nemo_rl_vllm_plugin.nsight import (
     set_worker_gpu_metrics_device,
     worker_gpu_metrics_flag,
 )
-from nemo_rl_vllm_plugin import versions
 from nemo_rl_vllm_plugin.patching import ORIGINAL_ATTR
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
