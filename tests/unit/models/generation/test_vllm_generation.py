@@ -1723,6 +1723,7 @@ def _setup_fake_vllm_app(
     if hf_tokenizer is not None:
         renderer = sys.modules["vllm.renderers.hf"].HfRenderer()
         renderer.get_tokenizer = lambda: hf_tokenizer
+        renderer.tokenizer = hf_tokenizer
         worker.llm.renderer = renderer
         worker.llm_async_engine_args.enable_return_routed_experts = False
 
@@ -5155,6 +5156,83 @@ def test_vllm_http_server(cluster, tokenizer):
         )
 
 
+def test_vllm_http_server_tito_interface(cluster, tokenizer):
+    """The chat adapter and the token-only route feed the engine the same tokens."""
+    generation_config = configure_http_server_config(tokenizer)
+    generation_config["vllm_cfg"]["tito_interface"] = True
+    # Greedy, so the chat path and the token-only route can be compared.
+    generation_config["temperature"] = 0.0
+    vllm_generation = VllmGeneration(cluster, generation_config)
+    base_url = vllm_generation.dp_openai_server_base_urls[0]
+    _wait_for_vllm_http_server_spinup(base_url)
+    sampling = dict(
+        temperature=generation_config["temperature"],
+        top_p=generation_config["top_p"],
+        max_tokens=8,
+    )
+
+    def chat(messages: list[dict], **extra) -> dict:
+        response = requests.post(
+            url=f"{base_url}/chat/completions",
+            json=dict(
+                model=generation_config["model_name"],
+                messages=messages,
+                logprobs=True,
+                **sampling,
+                **extra,
+            ),
+        )
+        assert response.status_code == 200, response.text
+        return response.json()["choices"][0]["message"]
+
+    history = [{"role": "user", "content": "count to 5"}]
+    first = chat(history)
+    parent = first["prompt_token_ids"] + first["generation_token_ids"]
+    # The eight-token reply is cut short, so its text does not re-tokenize into
+    # the sampled tokens and only the bridge keeps them in the next prompt.
+    history += [
+        {"role": "assistant", "content": first["content"]},
+        {"role": "user", "content": "now count to 10"},
+    ]
+    second = chat(history, required_prefix_token_ids=parent)
+
+    prompt = second["prompt_token_ids"]
+    assert prompt[: len(parent)] == parent
+    assert tokenizer.decode(prompt[len(parent) :]) == (
+        "<|im_end|>\n<|im_start|>user\nnow count to 10<|im_end|>\n"
+        "<|im_start|>assistant\n"
+    )
+
+    response = requests.post(
+        url=f"{base_url}/tito/generate", json=dict(token_ids=prompt, **sampling)
+    )
+    assert response.status_code == 200, response.text
+    generated = response.json()
+    assert generated["prompt_token_count"] == len(prompt)
+    assert generated["token_ids"] == second["generation_token_ids"]
+    assert generated["logprobs"] == pytest.approx(
+        second["generation_log_probs"], abs=1e-3
+    )
+    assert generated["call_id"] is None
+
+    # Incremental tokenization hands vLLM its finished prompt in this field.
+    reused = chat(
+        [{"role": "user", "content": "not rendered"}],
+        kv_transfer_params={"prompt_token_ids": prompt},
+    )
+    assert reused["prompt_token_ids"] == prompt
+    assert reused["generation_token_ids"] == second["generation_token_ids"]
+
+    response = requests.post(
+        url=f"{base_url}/tito/generate",
+        json=dict(token_ids=[1] * 1024, **sampling),
+    )
+    assert response.status_code == 400
+    assert "maximum context length" in response.json()["error"]["message"]
+
+    vllm_generation.shutdown()
+
+
 def test_vllm_deferred_model_load(cluster, tokenizer):
     """Test deferred model loading for overlapped initialization.
 
@@ -5349,12 +5427,14 @@ def test_VllmAsyncGenerationWorker_replace_prefix_tokens(tokenizer):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tito_interface", [False, True])
 async def test_vllm_http_server_correct_merged_tokens_matches_baseline(
-    cluster, tokenizer
+    cluster, tokenizer, tito_interface
 ):
     """Test that vLLM http server works."""
 
     generation_config = configure_http_server_config(tokenizer)
+    generation_config["vllm_cfg"]["tito_interface"] = tito_interface
 
     # Ensure we can get same output
     assert generation_config["model_name"] == "Qwen/Qwen3-0.6B", (
@@ -6616,6 +6696,7 @@ def _setup_tito_interface(monkeypatch, *, reject_root_reasons=(), vllm_cfg=None)
     """
     qualify = MagicMock()
     register = MagicMock()
+    monkeypatch.setattr("nemo_rl.models.generation.tito.qualify_bridge", qualify)
     monkeypatch.setattr(f"{_WORKER_MODULE}.register_tito_route", register)
     worker, serving_chat, _ = _setup_fake_vllm_app(
         monkeypatch,
@@ -6628,7 +6709,33 @@ def _setup_tito_interface(monkeypatch, *, reject_root_reasons=(), vllm_cfg=None)
     )
     worker._capture_media = False
     worker._begin_request_capture = MagicMock()
+    serving_chat.kwargs["online_renderer"].model_config = types.SimpleNamespace(
+        max_model_len=64
+    )
     return worker, serving_chat.kwargs["online_renderer"], qualify, register
+
+
+def _tito_preprocess(monkeypatch, online, request, engine_prompt):
+    """Run the chat preprocessing over a stubbed full-history rendering."""
+    monkeypatch.setattr(
+        sys.modules["vllm.renderers.online_renderer"].OnlineRenderer,
+        "preprocess_chat",
+        AsyncMock(return_value=([{"role": "user", "content": "new"}], [engine_prompt])),
+        raising=False,
+    )
+    return asyncio.run(
+        online.preprocess_chat(
+            request, [{"role": "user", "content": "new"}], None, "string", None
+        )
+    )
+
+
+def test_tito_interface_qualifies_the_template_and_serves_the_core_route(monkeypatch):
+    worker, _, qualify, register = _setup_tito_interface(monkeypatch)
+
+    assert qualify.call_args.kwargs["turn_close_token_ids"] == {9}
+    assert qualify.call_args.kwargs["chat_template"] == "chat-template"
+    assert register.call_args.kwargs["worker"] is worker
 
 
 def test_tito_interface_rejects_routed_experts_at_server_setup(monkeypatch):
@@ -6640,6 +6747,16 @@ def test_tito_interface_rejects_routed_experts_at_server_setup(monkeypatch):
 
     with pytest.raises(ValueError, match="does not support returning routed experts"):
         _setup_tito_interface(monkeypatch)
+
+
+def test_tito_interface_rejects_unsupported_renderer_at_server_setup(monkeypatch):
+    monkeypatch.setattr(
+        VllmAsyncGenerationWorkerImpl,
+        "_return_routed_experts_enabled",
+        lambda self: False,
+    )
+    with pytest.raises(ValueError, match="requires vLLM's Hugging Face renderer"):
+        _setup_fake_vllm_app(monkeypatch, vllm_cfg={"tito_interface": True})
 
 
 @pytest.mark.parametrize(
@@ -6671,10 +6788,148 @@ def test_tito_interface_rejects_capture_features_it_does_not_carry(unsupported):
         )
 
 
+def test_tito_chat_root_submits_the_full_rendering(monkeypatch):
+    worker, online, _, _ = _setup_tito_interface(monkeypatch)
+    worker._capture_admission = MagicMock(return_value=None)
+    request = types.SimpleNamespace(
+        required_prefix_token_ids=None, parallel_tool_calls=None
+    )
+    engine_prompt = {"prompt_token_ids": [1, 5, 9, 7, 8]}
+
+    _tito_preprocess(monkeypatch, online, request, engine_prompt)
+
+    assert engine_prompt["prompt_token_ids"] == [1, 5, 9, 7, 8]
+    worker._begin_request_capture.assert_called_once_with(
+        request,
+        [1, 5, 9, 7, 8],
+        admission=None,
+        prefix_token_ids=None,
+        rewritten_history=False,
+        media=None,
+        generation_cut=None,
+        generation_cut_routed_experts=None,
+        generation_cut_sampler_topk=None,
+        resumed_generation_token_ids=None,
+    )
+
+
+@pytest.mark.parametrize("captured", [True, False])
+def test_tito_chat_continuation_bridges_onto_the_parent_tokens(monkeypatch, captured):
+    """Captured and inline parents both replace the re-rendered history."""
+    worker, online, _, _ = _setup_tito_interface(monkeypatch)
+    admission = types.SimpleNamespace(
+        mode="token_in",
+        request_replay=None,
+        root_reason=None,
+        parent_call_id="call-1",
+        prev_len=3,
+        generation_cut=None,
+    )
+    worker._capture_admission = MagicMock(return_value=admission if captured else None)
+    worker._resolve_admission_prefix = MagicMock(return_value=[1, 2, 9])
+    request = types.SimpleNamespace(
+        required_prefix_token_ids=None if captured else [1, 2, 9],
+        parallel_tool_calls=None,
+    )
+    engine_prompt = {"prompt_token_ids": [1, 5, 6, 9, 7, 8]}
+
+    _tito_preprocess(monkeypatch, online, request, engine_prompt)
+
+    assert engine_prompt["prompt_token_ids"] == [1, 2, 9, 7, 8]
+    worker._begin_request_capture.assert_called_once_with(
+        request,
+        [1, 2, 9, 7, 8],
+        admission=admission if captured else None,
+        prefix_token_ids=[1, 2, 9] if captured else None,
+        rewritten_history=False,
+        media=None,
+        generation_cut=None,
+        generation_cut_routed_experts=None,
+        generation_cut_sampler_topk=None,
+        resumed_generation_token_ids=None,
+    )
+
+
+def test_tito_chat_rejects_a_history_that_does_not_reach_the_parent(monkeypatch):
+    from nemo_rl.models.generation.tito import TitoBridgeError
+
+    worker, online, _, _ = _setup_tito_interface(monkeypatch)
+    worker._capture_admission = MagicMock(return_value=None)
+    request = types.SimpleNamespace(
+        required_prefix_token_ids=[1, 9, 2, 9], parallel_tool_calls=None
+    )
+
+    with pytest.raises(TitoBridgeError):
+        _tito_preprocess(monkeypatch, online, request, {"prompt_token_ids": [1, 9, 7]})
+
+    worker._begin_request_capture.assert_not_called()
+
+
+@pytest.mark.nemo_gym
+@pytest.mark.parametrize("measure_only", [False, True])
+def test_tito_chat_refuses_a_configured_root_reason(monkeypatch, measure_only):
+    from nemo_rl.models.generation.tito import TitoRootRejected
+
+    worker, online, _, _ = _setup_tito_interface(
+        monkeypatch, reject_root_reasons=["no_prefix_match"]
+    )
+    worker._capture_admission = MagicMock(
+        return_value=types.SimpleNamespace(
+            mode="text",
+            request_replay=None,
+            root_reason="no_prefix_match",
+            generation_cut=None,
+        )
+    )
+    request = types.SimpleNamespace(
+        required_prefix_token_ids=None,
+        parallel_tool_calls=None,
+        ng_measure_only=measure_only,
+    )
+    engine_prompt = {"prompt_token_ids": [1, 9]}
+
+    if measure_only:
+        _tito_preprocess(monkeypatch, online, request, engine_prompt)
+        assert engine_prompt["prompt_token_ids"] == [1, 9]
+    else:
+        with pytest.raises(TitoRootRejected, match="no_prefix_match"):
+            _tito_preprocess(monkeypatch, online, request, engine_prompt)
+        worker._begin_request_capture.assert_not_called()
+
+
 @pytest.mark.nemo_gym
 def test_tito_interface_rejects_unknown_root_reasons_at_server_setup(monkeypatch):
     with pytest.raises(ValueError, match="unknown Gym root reasons"):
         _setup_tito_interface(monkeypatch, reject_root_reasons=["compacted"])
+
+
+def test_chat_route_answers_a_refused_root_with_a_stable_code(monkeypatch):
+    from nemo_rl.models.generation.tito import TitoRootRejected
+
+    _, serving_chat, chat_handler = _setup_fake_vllm_chat_handler(monkeypatch)
+    serving_chat.create_chat_completion = AsyncMock(
+        side_effect=TitoRootRejected("no_prefix_match")
+    )
+
+    response = asyncio.run(chat_handler(_fake_chat_request(), MagicMock()))
+
+    assert response.status_code == 400
+    assert json.loads(response.body)["error"]["code"] == "tito_root_rejected"
+
+
+def test_tito_chat_rejects_multimodal_prompts(monkeypatch):
+    worker, online, _, _ = _setup_tito_interface(monkeypatch)
+    worker._capture_admission = MagicMock(return_value=None)
+    request = types.SimpleNamespace(
+        required_prefix_token_ids=None, parallel_tool_calls=None
+    )
+    engine_prompt = {"prompt_token_ids": [1, 9], "mm_placeholders": {"image": [0]}}
+
+    with pytest.raises(
+        sys.modules["vllm.exceptions"].VLLMValidationError,
+        match="does not support multimodal prompts",
+    ):
+        _tito_preprocess(monkeypatch, online, request, engine_prompt)
 
 
 def test_sync_worker_finishes_queued_batches_before_resetting_the_prefix_cache():
@@ -6708,8 +6963,3 @@ def test_sync_worker_finishes_queued_batches_before_resetting_the_prefix_cache()
     worker.reset_prefix_cache()
 
     assert events == ["step", "reset with 0 queued"]
-
-
-def test_tito_interface_serves_the_core_route(monkeypatch):
-    worker, _, _, register = _setup_tito_interface(monkeypatch)
-    assert register.call_args.kwargs["worker"] is worker

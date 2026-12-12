@@ -72,6 +72,7 @@ from nemo_rl.models.generation.capture_context import (
     resolve_capture_input,
 )
 from nemo_rl.models.generation.gym_call import GymCallResult, GymRequestFields
+from nemo_rl.models.generation.tito import TitoRootRejected, qualify_bridge
 from nemo_rl.models.generation.openai_server_utils import turn_end_token_ids
 from nemo_rl.models.generation.prefix_recovery.restore import (
     _full_generator_signature,
@@ -298,7 +299,13 @@ class NeMoRLOpenAIServingMixin:
             )
 
     async def _render_chat_call(
-        self, request, messages, render_kwargs: dict[str, Any], *, admission
+        self,
+        request,
+        messages,
+        render_kwargs: dict[str, Any],
+        *,
+        admission,
+        bridge=False,
     ) -> "RenderedChat":
         """Render a chat call and decide how its capture prefix is served.
 
@@ -363,9 +370,21 @@ class NeMoRLOpenAIServingMixin:
         if managed_capture:
             request.required_prefix_token_ids = None
 
+        last_assistant = next(
+            (
+                index
+                for index in reversed(range(len(messages)))
+                if messages[index]["role"] == "assistant"
+            ),
+            -1,
+        )
+        needs_history = not bridge or any(
+            message["role"] == "system" for message in messages[last_assistant + 1 :]
+        )
         history_token_ids = None
-        if getattr(request, "required_prefix_token_ids", None) is not None or (
-            admission is not None and admission.mode in ("candidate", "token_in")
+        if needs_history and (
+            getattr(request, "required_prefix_token_ids", None) is not None
+            or (admission is not None and admission.mode in ("candidate", "token_in"))
         ):
             # The splice cuts the full render at the turn this history ends.
             last_assistant_message_idx = None
@@ -468,6 +487,7 @@ class NeMoRLOpenAIServingMixin:
         if host._capture_media and admission is not None:
             skip_mm_cache = True
 
+        bridge = bool(host.cfg["vllm_cfg"].get("tito_interface"))
         rendered = await self._render_chat_call(
             request,
             messages,
@@ -480,7 +500,28 @@ class NeMoRLOpenAIServingMixin:
                 skip_mm_cache=skip_mm_cache,
             ),
             admission=admission,
+            bridge=bridge,
         )
+        if bridge:
+            root_reason = None if admission is None else admission.root_reason
+            if (
+                admission is not None
+                and admission.mode == "candidate"
+                and rendered.admission.mode == "text"
+            ):
+                root_reason = "worker_rooted"
+            if (
+                root_reason is not None
+                and root_reason
+                in (host.cfg["vllm_cfg"].get("tito_reject_root_reasons") or ())
+                and not getattr(request, "ng_measure_only", False)
+            ):
+                raise TitoRootRejected(root_reason)
+            if rendered.engine_prompt.get("mm_placeholders"):
+                raise VLLMValidationError(
+                    "The token-in/token-out interface does not support multimodal prompts",
+                    parameter="messages",
+                )
         if isinstance(request, NeMoRLChatCompletionRequest):
             # The request's SamplingParams carry it to the engine client.
             request._template_reasoning_ended = rendered.reasoning_ended
@@ -494,6 +535,7 @@ class NeMoRLOpenAIServingMixin:
             # /tokenize counts a prompt of any length, so only chat calls clamp.
             measure_only=not isinstance(request, NeMoRLChatCompletionRequest),
             tokenizer=self.renderer.tokenizer,
+            bridge=bridge,
         )
         await start_capture(
             host,
@@ -909,6 +951,28 @@ def build_chat_server(
     openai_serving_models = OpenAIServingModels(**openai_serving_models_kwargs)
 
     serving_chat_kwargs, renderer_kwargs = serving_chat_settings(cfg)
+    if cfg["vllm_cfg"].get("tito_interface"):
+        if type(engine_client.renderer) is not HfRenderer:
+            raise ValueError(
+                "vllm_cfg.tito_interface requires vLLM's Hugging Face renderer"
+            )
+        from vllm.renderers.hf import resolve_chat_template
+
+        tokenizer = engine_client.renderer.get_tokenizer()
+        template = resolve_chat_template(
+            tokenizer,
+            chat_template=serving_chat_kwargs["chat_template"],
+            tools=None,
+            model_config=engine_client.model_config,
+        )
+        qualify_bridge(
+            tokenizer=tokenizer,
+            chat_template=template,
+            template_kwargs=renderer_kwargs["default_chat_template_kwargs"],
+            turn_close_token_ids=turn_end_token_ids(
+                model_stop_token_ids(model_config, cfg), tokenizer
+            ),
+        )
     online_renderer = NeMoRLOnlineRenderer(
         model_config=engine_client.model_config,
         renderer=engine_client.renderer,
