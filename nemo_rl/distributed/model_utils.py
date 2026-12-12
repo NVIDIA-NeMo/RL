@@ -36,6 +36,19 @@ if TYPE_CHECKING:
     )
 
 
+def _get_world_size_or_1(group: Optional[torch.distributed.ProcessGroup]) -> int:
+    """Return the process-group world size, defaulting to 1 before dist init.
+
+    Delegates to ``torch.distributed.get_world_size(group)``; ``group=None``
+    resolves to the default process group's size, matching the semantics of the
+    collectives being guarded.
+    """
+    if not torch.distributed.is_available() or not torch.distributed.is_initialized():
+        return 1
+
+    return torch.distributed.get_world_size(group)
+
+
 def _compute_distributed_log_softmax_with_grad(
     vocab_parallel_logits: torch.Tensor, group: torch.distributed.ProcessGroup
 ) -> torch.Tensor:
@@ -53,22 +66,25 @@ def _compute_distributed_log_softmax_with_grad(
             the all-reduces).
     """
     logits_max = torch.amax(vocab_parallel_logits, dim=-1, keepdim=True).detach()
-    torch.distributed.all_reduce(
-        logits_max,
-        op=torch.distributed.ReduceOp.MAX,
-        group=group,
-    )
+    world_size = _get_world_size_or_1(group)
+    if world_size > 1:
+        torch.distributed.all_reduce(
+            logits_max,
+            op=torch.distributed.ReduceOp.MAX,
+            group=group,
+        )
 
     # Subtract the maximum value.
     vocab_parallel_logits = vocab_parallel_logits - logits_max
 
     sum_exp_logits = vocab_parallel_logits.exp().sum(-1, keepdim=True).float()
 
-    sum_exp_logits = torch.distributed.nn.functional.all_reduce(
-        sum_exp_logits,
-        op=torch.distributed.ReduceOp.SUM,
-        group=group,
-    )
+    if world_size > 1:
+        sum_exp_logits = torch.distributed.nn.functional.all_reduce(
+            sum_exp_logits,
+            op=torch.distributed.ReduceOp.SUM,
+            group=group,
+        )
 
     return vocab_parallel_logits - sum_exp_logits.log().to(vocab_parallel_logits.dtype)
 
@@ -102,11 +118,13 @@ def _compute_distributed_selected_logprobs(
     ``False``, the caller owns the final sum-reduction across vocabulary partitions.
     """
     logits_max = torch.amax(vocab_parallel_logits, dim=-1, keepdim=True)
-    torch.distributed.all_reduce(
-        logits_max,
-        op=torch.distributed.ReduceOp.MAX,
-        group=group,
-    )
+    world_size = _get_world_size_or_1(group)
+    if world_size > 1:
+        torch.distributed.all_reduce(
+            logits_max,
+            op=torch.distributed.ReduceOp.MAX,
+            group=group,
+        )
 
     shifted_logits = vocab_parallel_logits - logits_max
     selected_logits = torch.gather(
@@ -117,17 +135,18 @@ def _compute_distributed_selected_logprobs(
     # shifted buffer can be reused for exp/sum instead of allocating another
     # [batch, sequence, local_vocab] tensor.
     sum_exp_logits = shifted_logits.exp_().sum(-1, keepdim=True).float()
-    torch.distributed.all_reduce(
-        sum_exp_logits,
-        op=torch.distributed.ReduceOp.SUM,
-        group=group,
-    )
+    if world_size > 1:
+        torch.distributed.all_reduce(
+            sum_exp_logits,
+            op=torch.distributed.ReduceOp.SUM,
+            group=group,
+        )
     selected_logprobs = selected_logits - sum_exp_logits.log().squeeze(-1).to(
         selected_logits.dtype
     )
     selected_logprobs[target_mask] = 0.0
 
-    if reduce_output:
+    if reduce_output and world_size > 1:
         torch.distributed.all_reduce(
             selected_logprobs,
             op=torch.distributed.ReduceOp.SUM,
@@ -168,11 +187,12 @@ class DistributedLogprob(torch.autograd.Function):
         ).squeeze(-1)
         log_probs[target_mask] = 0.0
 
-        torch.distributed.all_reduce(
-            log_probs,
-            op=torch.distributed.ReduceOp.SUM,
-            group=group,
-        )
+        if _get_world_size_or_1(group) > 1:
+            torch.distributed.all_reduce(
+                log_probs,
+                op=torch.distributed.ReduceOp.SUM,
+                group=group,
+            )
 
         if not inference_only:
             # only save for backward when we have inference only=False. The
@@ -256,6 +276,7 @@ class ChunkedDistributedLogprob(torch.autograd.Function):
 
         seq_size = int(vocab_parallel_logits.shape[1])
         num_chunks = (seq_size + chunk_size - 1) // chunk_size
+        tp_world_size = _get_world_size_or_1(tp_group)
         all_log_probs = []
 
         for chunk_idx in range(num_chunks):
@@ -276,11 +297,12 @@ class ChunkedDistributedLogprob(torch.autograd.Function):
             all_log_probs.append(log_probs)
 
         log_probs = torch.cat(all_log_probs, dim=1)
-        torch.distributed.all_reduce(
-            log_probs,
-            op=torch.distributed.ReduceOp.SUM,
-            group=tp_group,
-        )
+        if tp_world_size > 1:
+            torch.distributed.all_reduce(
+                log_probs,
+                op=torch.distributed.ReduceOp.SUM,
+                group=tp_group,
+            )
 
         if not inference_only:
             # only save for backward when we have inference only=False
@@ -300,6 +322,7 @@ class ChunkedDistributedLogprob(torch.autograd.Function):
         vocab_parallel_logits, target_mask, masked_target = ctx.saved_tensors
         chunk_size = ctx.chunk_size
         tp_group = ctx.tp_group
+        tp_world_size = _get_world_size_or_1(tp_group)
 
         seq_size = int(vocab_parallel_logits.shape[1])
         num_chunks = (seq_size + chunk_size - 1) // chunk_size
@@ -325,14 +348,16 @@ class ChunkedDistributedLogprob(torch.autograd.Function):
                 dtype=torch.float32, copy=True
             )
             logits_max = softmax_output.amax(dim=-1, keepdim=True)
-            torch.distributed.all_reduce(
-                logits_max, op=torch.distributed.ReduceOp.MAX, group=tp_group
-            )
+            if tp_world_size > 1:
+                torch.distributed.all_reduce(
+                    logits_max, op=torch.distributed.ReduceOp.MAX, group=tp_group
+                )
             softmax_output.sub_(logits_max).exp_()
             sum_exp_logits = softmax_output.sum(dim=-1, keepdim=True)
-            torch.distributed.all_reduce(
-                sum_exp_logits, op=torch.distributed.ReduceOp.SUM, group=tp_group
-            )
+            if tp_world_size > 1:
+                torch.distributed.all_reduce(
+                    sum_exp_logits, op=torch.distributed.ReduceOp.SUM, group=tp_group
+                )
             softmax_output.div_(sum_exp_logits).neg_()
 
             # Add the chosen-token term directly, avoiding an int64 [B, S, V]
@@ -910,6 +935,7 @@ class ChunkedDistributedGatherLogprob(torch.autograd.Function):
     ) -> torch.Tensor:
         B, S, V_local = vocab_parallel_logits.shape
         num_chunks = (int(S) + chunk_size - 1) // chunk_size
+        tp_world_size = _get_world_size_or_1(tp_group)
         out_chunks: list[torch.Tensor] = []
 
         for chunk_idx in range(num_chunks):
@@ -927,9 +953,10 @@ class ChunkedDistributedGatherLogprob(torch.autograd.Function):
             local_vals = torch.gather(log_probs, dim=-1, index=li)
             local_vals = local_vals * in_range.to(dtype=local_vals.dtype)
 
-            torch.distributed.all_reduce(
-                local_vals, op=torch.distributed.ReduceOp.SUM, group=tp_group
-            )
+            if tp_world_size > 1:
+                torch.distributed.all_reduce(
+                    local_vals, op=torch.distributed.ReduceOp.SUM, group=tp_group
+                )
 
             out_chunks.append(local_vals)
 
@@ -2205,6 +2232,7 @@ def gather_logits_at_global_indices(
     B, S, V_local = vocab_parallel_logits.shape
     if chunk_size is None:
         chunk_size = S
+    tp_world_size = _get_world_size_or_1(tp_group) if tp_group is not None else 1
 
     out_chunks: list[torch.Tensor] = []
     for s0 in range(0, S, chunk_size):
@@ -2221,7 +2249,7 @@ def gather_logits_at_global_indices(
         local_vals = torch.gather(logits_chunk, dim=-1, index=li)
         local_vals = local_vals * in_range.to(dtype=local_vals.dtype)
 
-        if tp_group is not None:
+        if tp_world_size > 1:
             torch.distributed.all_reduce(
                 local_vals, op=torch.distributed.ReduceOp.SUM, group=tp_group
             )
@@ -2631,6 +2659,8 @@ def _chunked_distributed_student_teacher_reduction(
     num_chunks = (seq_len + chunk_size - 1) // chunk_size
     out_chunks: list[torch.Tensor] = []
 
+    tp_world_size = _get_world_size_or_1(tp_group)
+
     for chunk_idx in range(num_chunks):
         s0 = chunk_idx * chunk_size
         s1 = min(seq_len, (chunk_idx + 1) * chunk_size)
@@ -2645,9 +2675,10 @@ def _chunked_distributed_student_teacher_reduction(
         reduction_local = (
             student_log_probs.exp() * weight_fn(student_log_probs, teacher_log_probs)
         ).sum(dim=-1)
-        torch.distributed.all_reduce(
-            reduction_local, op=torch.distributed.ReduceOp.SUM, group=tp_group
-        )
+        if tp_world_size > 1:
+            torch.distributed.all_reduce(
+                reduction_local, op=torch.distributed.ReduceOp.SUM, group=tp_group
+            )
         out_chunks.append(reduction_local)
 
         del student_log_probs, teacher_log_probs
@@ -2689,6 +2720,8 @@ def _chunked_distributed_student_teacher_backward(
     num_chunks = (seq_len + chunk_size - 1) // chunk_size
     grad_input: torch.Tensor = torch.empty_like(student_vocab_parallel_logits)
 
+    tp_world_size = _get_world_size_or_1(tp_group)
+
     for chunk_idx in range(num_chunks):
         s0 = chunk_idx * chunk_size
         s1 = min(seq_len, (chunk_idx + 1) * chunk_size)
@@ -2703,9 +2736,10 @@ def _chunked_distributed_student_teacher_backward(
         weight = weight_fn(student_log_probs, teacher_log_probs)
         student_probs = student_log_probs.exp()
         reduction_local = (student_probs * weight).sum(dim=-1)
-        torch.distributed.all_reduce(
-            reduction_local, op=torch.distributed.ReduceOp.SUM, group=tp_group
-        )
+        if tp_world_size > 1:
+            torch.distributed.all_reduce(
+                reduction_local, op=torch.distributed.ReduceOp.SUM, group=tp_group
+            )
 
         # Both multiplies happen in fp32, before the copy_ narrows to the logits'
         # dtype: multiplying after the cast costs an extra rounding in bf16.
@@ -2809,7 +2843,7 @@ class ChunkedDistributedHiddenStatesToLogprobs(torch.autograd.Function):
         target_mask = (target < vocab_start_index) | (target >= vocab_end_index)
         masked_target = target - vocab_start_index
         masked_target[target_mask] = 0
-        tp_group_size = torch.distributed.get_world_size(tp_group)
+        tp_group_size = _get_world_size_or_1(tp_group)
         if tp_group_size > 1:
             original_tensor_parallel_hidden_states = (
                 tensor_parallel_hidden_states.clone()
@@ -2846,11 +2880,12 @@ class ChunkedDistributedHiddenStatesToLogprobs(torch.autograd.Function):
             all_log_probs.append(log_probs)
 
         log_probs = torch.cat(all_log_probs, dim=1)
-        torch.distributed.all_reduce(
-            log_probs,
-            op=torch.distributed.ReduceOp.SUM,
-            group=tp_group,
-        )
+        if tp_group_size > 1:
+            torch.distributed.all_reduce(
+                log_probs,
+                op=torch.distributed.ReduceOp.SUM,
+                group=tp_group,
+            )
         if not inference_only:
             # only save for backward when we have inference only=False
             # save tensor_parallel_hidden_states and the output_layer to the context
@@ -2878,7 +2913,7 @@ class ChunkedDistributedHiddenStatesToLogprobs(torch.autograd.Function):
             output_weight_layer,
         ) = ctx.saved_tensors
         tp_group = ctx.tp_group
-        tp_group_size = torch.distributed.get_world_size(tp_group)
+        tp_group_size = _get_world_size_or_1(tp_group)
         if tp_group_size > 1:
             all_hidden_states = [
                 torch.zeros_like(tensor_parallel_hidden_states)
@@ -2948,12 +2983,15 @@ class ChunkedDistributedHiddenStatesToLogprobs(torch.autograd.Function):
         grad_input_hidden_states_list = list(
             torch.chunk(grad_input_hidden_states, chunks=tp_group_size, dim=0)
         )
-        torch.distributed.reduce_scatter(
-            sharded_grad_hidden_states,
-            grad_input_hidden_states_list,
-            op=torch.distributed.ReduceOp.SUM,
-            group=tp_group,
-        )
+        if tp_group_size > 1:
+            torch.distributed.reduce_scatter(
+                sharded_grad_hidden_states,
+                grad_input_hidden_states_list,
+                op=torch.distributed.ReduceOp.SUM,
+                group=tp_group,
+            )
+        else:
+            sharded_grad_hidden_states.copy_(grad_input_hidden_states_list[0])
 
         return (
             sharded_grad_hidden_states,
