@@ -49,6 +49,8 @@ from megatron.core.distributed.fsdp.mcore_fsdp_adapter import (
     FullyShardedDataParallelV2,
 )
 from megatron.core.optimizer import ChainedOptimizer
+from megatron.core.optimizer import optimizer as mcore_optimizer
+from megatron.core.optimizer.optimizer import GRAD_NORM_GROUP_ATTR
 from megatron.core.rerun_state_machine import get_rerun_state_machine
 from megatron.core.tensor_parallel.random import get_cuda_rng_tracker
 from megatron.core.transformer.moe.moe_utils import clear_aux_losses_tracker
@@ -64,6 +66,7 @@ from nemo_rl.algorithms.logits_sampling_utils import (
 )
 from nemo_rl.algorithms.loss.interfaces import (
     SEQ_LOGPROB_KEEP_MASK_KEY,
+    GroupTokenMeanReduction,
     LossFunction,
     get_objective_reduction,
 )
@@ -2389,7 +2392,8 @@ class MegatronPolicyWorkerImpl(
             _raise_if_no_survivors(global_valid_toks)
 
         # Under in-loss filtering the token and sequence counts are survivors.
-        n_true = state["objective_reduction"].loss_divisor(
+        objective_reduction = state["objective_reduction"]
+        n_true = objective_reduction.loss_divisor(
             global_valid_toks=global_valid_toks,
             global_valid_seqs=global_valid_seqs,
             global_objective_denominator=to_reduce[2],
@@ -2415,6 +2419,17 @@ class MegatronPolicyWorkerImpl(
         if state["mtp_enabled"] and state["mtp_detach_heads"]:
             self._scale_mtp_param_grads(
                 float((n_safe / global_valid_toks.clamp(min=1)).item())
+            )
+        # The shared rescale divides the summed indexer gradient by prompt-group count.
+        # Use weighted response-token mass for the indexer, as in streaming global_token_mean.
+        if isinstance(objective_reduction, GroupTokenMeanReduction) and getattr(
+            self._get_model_config(), "experimental_attention_variant", None
+        ) in ("dsa", "dsv4_hybrid", "ssa"):
+            indexer_denominator = torch.where(
+                global_valid_toks > 0, global_valid_toks, 1.0
+            )
+            self._scale_dsa_indexer_param_grads(
+                float((n_safe / indexer_denominator).item())
             )
         # No more forward/backward calls remain in this step. Clear the
         # callable before optimizer/scheduler/checkpoint state can serialize it.
@@ -3668,6 +3683,21 @@ class MegatronPolicyWorkerImpl(
             return
         for param in self.model.parameters():
             if getattr(param, "grad_norm_group", None) != "mtp":
+                continue
+            main_grad = getattr(param, "main_grad", None)
+            if main_grad is not None:
+                main_grad.mul_(factor)
+
+    def _scale_dsa_indexer_param_grads(self, factor: float) -> None:
+        """Scale sparse attention indexer gradients to the response-token denominator."""
+        if factor == 1.0:
+            return
+        # SSA backends with separate indexer clipping can tag the indexer's own group.
+        indexer_group = getattr(mcore_optimizer, "DSA_INDEXER_GRAD_NORM_GROUP", None)
+        for name, param in self.model.named_parameters():
+            if "indexer" not in name.split(".") or not param.requires_grad:
+                continue
+            if getattr(param, GRAD_NORM_GROUP_ATTR, None) not in (None, indexer_group):
                 continue
             main_grad = getattr(param, "main_grad", None)
             if main_grad is not None:
