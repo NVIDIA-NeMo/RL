@@ -5208,8 +5208,9 @@ class TestRealQuantSetup:
         assert hf_overrides["quantization_config"] == _REAL_QUANT_CONFIG
 
     def test_a_conflicting_policy_override_is_rejected(self):
-        """Policy hf_config_overrides win the merge, so a conflicting user config
-        must fail rather than silently replace the trainer's config."""
+        """The merge copies policy hf_config_overrides into vLLM's hf_overrides, so a
+        differing user quantization_config must fail rather than be deep-merged into
+        the trainer's config."""
         mc = self._vllm_config_with_user_quantization_config({"x": 1})
 
         with (

@@ -864,7 +864,8 @@ def _build_generation(
         _apply_vllm_generation_config(master_config)
         vllm_config = cast(VllmConfig, generation_config)
         if quantization_config is not None:
-            # After the merge above, so policy hf_config_overrides cannot replace it.
+            # After the merge above: merged later, a user quantization_config would be
+            # deep-merged into this one without an error; injected now, any difference raises.
             prepare_real_quant_generation_config(vllm_config, quantization_config)
         gen = VllmGeneration(
             cluster=inference_cluster,
