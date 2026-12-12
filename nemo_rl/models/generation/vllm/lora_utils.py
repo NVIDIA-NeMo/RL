@@ -69,6 +69,12 @@ def validate_vllm_lora_refit(policy_config: Mapping[str, Any]) -> None:
             "Native LoRA refit does not yet support vLLM's exposed HTTP server "
             "because every request must carry the in-memory LoRARequest."
         )
+    if generation_config["vllm_cfg"].get("discard_weights_on_sleep") is True:
+        raise ValueError(
+            "Native LoRA refit does not support vllm_cfg.discard_weights_on_sleep=true "
+            "because it streams only adapter tensors and cannot restore discarded "
+            "base weights."
+        )
     if generation_config.get("real_quant") or generation_config.get("quant_cfg"):
         raise ValueError(
             "Native LoRA refit does not yet support quantized rollout models."

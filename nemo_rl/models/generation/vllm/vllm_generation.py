@@ -378,6 +378,20 @@ class VllmGeneration(GenerationInterface):
             f"Please update your configuration to include all required VLLM parameters."
         )
 
+        discard_weights_on_sleep = self.cfg["vllm_cfg"].get("discard_weights_on_sleep")
+        if discard_weights_on_sleep is True:
+            if not self.cfg["colocated"]["enabled"]:
+                raise ValueError(
+                    "generation.vllm_cfg.discard_weights_on_sleep has no effect "
+                    "when generation.colocated.enabled is false."
+                )
+            if self._speculation_blocks_weight_discard():
+                raise ValueError(
+                    "generation.vllm_cfg.discard_weights_on_sleep is not supported "
+                    "with this speculative decoding method and policy refit "
+                    "configuration. Disable discard for this configuration. See #2646."
+                )
+
         assert_reload_refit_config_supported(self.cfg)
 
         if self.cfg["vllm_cfg"]["async_engine"]:
@@ -1789,8 +1803,19 @@ class VllmGeneration(GenerationInterface):
             print(f"Error during policy preparation: {e}")
             return False
 
-    def finish_generation(self, *args: Any, **kwargs: Any) -> bool:
-        """Sleep workers and reset prefix cache."""
+    def finish_generation(
+        self,
+        *args: Any,
+        discard_weights: bool = False,
+        **kwargs: Any,
+    ) -> bool:
+        """Sleep workers and reset prefix cache.
+
+        Args:
+            discard_weights: Use vLLM sleep level 2 to release weight storage.
+                Set this only when a full refit is guaranteed before the next
+                generation.
+        """
         try:
             # Choose the appropriate method based on setting
             # non-colocated only needs reset prefix cache, no need to sleep.
@@ -1804,10 +1829,15 @@ class VllmGeneration(GenerationInterface):
                     if self.cfg["vllm_cfg"]["async_engine"]
                     else "reset_prefix_cache"
                 )
+            worker_kwargs = {"sleep_level": 2 if discard_weights else 1}
+            if not self.cfg["colocated"]["enabled"]:
+                worker_kwargs = {}
+
             # Use run_all_workers_single_data for methods that don't need data
             futures = self.worker_group.run_all_workers_single_data(
                 method_name,
                 run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
+                **worker_kwargs,
             )
             # Wait for all futures to complete
             results = ray.get(futures)
@@ -1815,6 +1845,29 @@ class VllmGeneration(GenerationInterface):
         except Exception as e:
             print(f"Error during policy preparation: {e}")
             return False
+
+    def _speculation_blocks_weight_discard(self) -> bool:
+        """Return whether the speculative decoding and refit setup blocks discard."""
+        vllm_kwargs = self.cfg.get("vllm_kwargs")
+        if not vllm_kwargs:
+            return False
+
+        speculative_config = vllm_kwargs.get("speculative_config")
+        if (
+            not speculative_config
+            or speculative_config.get("num_speculative_tokens") == 0
+        ):
+            return False
+
+        method = speculative_config.get("method")
+        if method in ("deepseek_mtp", "mtp"):
+            return self.cfg.get("_mtp_weights_from_refit") is not True
+
+        # Partial streams can omit draft-private parameters such as embeddings.
+        return (
+            self.cfg.get("_draft_weights_from_refit") is not True
+            or self.cfg.get("_draft_full_refit") is not True
+        )
 
     def shutdown(self) -> bool:
         """Shut down all vLLM workers and clean up resources."""
