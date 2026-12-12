@@ -112,6 +112,24 @@ With `tito_model` set, the server also requires that:
 - the template takes message content as a string,
 - on the same conversations, the incremental suffix equals the tail of the template's rendering, token for token, and the parent ends on the turn-close token.
 
+## Megatron backend
+
+The Megatron inference server's `POST /v1/completions` accepts `prompt` as a list of token IDs and returns `prompt_token_ids`, `generation_token_ids`, and `generation_log_probs`. To continue a captured parent, send only the tokens after it and mark the request:
+
+| Field | Value |
+| --- | --- |
+| `prompt` | Tokens to append after the parent. |
+| `offload_params.ng_capture` | The `token_in` capture admission. |
+| `offload_params.ng_tito_append` | `true`. |
+
+The worker prepends the parent's tokens. A request with `ng_tito_append` that also carries chat splice metadata is rejected.
+
+| Key | Values | Behavior |
+| --- | --- | --- |
+| `policy.generation.mcore_generation_config.tito_interface` | `false` (default), `true` | Continue a captured chat request with the shared bridge instead of the prefix splice. |
+
+Both were checked against a Megatron inference server with Qwen3-0.6B, not on a Gym recipe.
+
 ## Measuring roots
 
 These finalize metrics are reported whenever token capture is on, with or without the interface:
@@ -123,6 +141,6 @@ These finalize metrics are reported whenever token capture is on, with or withou
 
 ## Limits
 
-- The route, the chat adapter, and `tito_reject_root_reasons` are on the vLLM backend.
+- The route, the chat adapter, and `tito_reject_root_reasons` are on the vLLM backend. On the Megatron backend, see below.
 - Text prompts only.
 - Parent matching, root reasons, and training rows are unchanged; see the [token capture ledger](../design-docs/token-capture-ledger.md).
