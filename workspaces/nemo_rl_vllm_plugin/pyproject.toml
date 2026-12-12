@@ -7,14 +7,15 @@ packages = ["nemo_rl_vllm_plugin"]
 
 [project]
 name = "nemo-rl-vllm-plugin"
-# NeMo RL's version, plus the one vLLM version this package supports.
-version = "0.8.0+vllm0.33.0"
+# NeMo RL's version. The vLLM versions each change supports are in the code
+# (nemo_rl_vllm_plugin.versions).
+version = "0.8.0"
 description = "Every change NeMo RL makes to vLLM, as a vLLM plugin that loads in every vLLM process."
 requires-python = ">=3.10"
 license = { text = "Apache 2.0" }
 # No dependencies on purpose. The code imports only the standard library, vLLM and vLLM's
 # own dependencies (torch, ray). Listing vllm here would let `pip install` swap the vLLM
-# of a stock vLLM image; register() checks the vLLM version instead.
+# of a stock vLLM image; register() refuses a vLLM a change has no range for instead.
 dependencies = []
 
 # vLLM calls register() in every process it starts, including the EngineCore process the

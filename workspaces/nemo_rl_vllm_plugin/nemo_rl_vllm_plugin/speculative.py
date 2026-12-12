@@ -44,7 +44,9 @@ graphs, which ``register()`` ensures.
 from collections.abc import Callable
 from typing import Any
 
-from nemo_rl_vllm_plugin.patching import when_imported, wrap
+from nemo_rl_vllm_plugin import envs
+from nemo_rl_vllm_plugin.patching import on_import, wrap
+from nemo_rl_vllm_plugin.versions import Change
 
 EAGLE_UTILS = "vllm.v1.worker.gpu.spec_decode.eagle.utils"
 DFLASH_UTILS = "vllm.v1.worker.gpu.spec_decode.dflash.utils"
@@ -86,8 +88,22 @@ def keep_base_proposer_embeddings() -> None:
     wrap(SpecDecodeBaseProposer, "_maybe_share_embeddings", _never_share_embeddings)
 
 
-def apply() -> None:
-    """Apply each change when vLLM imports the module it changes."""
-    when_imported(EAGLE_UTILS, keep_eagle_utils_modules)
-    when_imported(DFLASH_UTILS, keep_dflash_utils_modules)
-    when_imported(BASE_PROPOSER, keep_base_proposer_embeddings)
+CHANGES = (
+    Change(
+        "drafter keeps its modules (eagle utils, dspark)",
+        by_vllm={">=0.33,<0.34": on_import(EAGLE_UTILS, keep_eagle_utils_modules)},
+        env=envs.DRAFT_DISABLE_MODULE_SHARING,
+    ),
+    Change(
+        "drafter keeps its modules (dflash utils)",
+        by_vllm={">=0.33,<0.34": on_import(DFLASH_UTILS, keep_dflash_utils_modules)},
+        env=envs.DRAFT_DISABLE_MODULE_SHARING,
+    ),
+    Change(
+        "drafter keeps its embed_tokens (base proposer)",
+        by_vllm={
+            ">=0.33,<0.34": on_import(BASE_PROPOSER, keep_base_proposer_embeddings)
+        },
+        env=envs.DRAFT_DISABLE_MODULE_SHARING,
+    ),
+)

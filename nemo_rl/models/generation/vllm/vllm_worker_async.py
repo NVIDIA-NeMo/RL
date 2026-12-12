@@ -32,7 +32,7 @@ import torch
 import uvicorn
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
-from nemo_rl_vllm_plugin.actor import PackedCaptureLogprobs
+from nemo_rl_vllm_plugin.actor import PackedCaptureLogprobs, install_packed_capture
 from ray.util.queue import Queue as RayQueue
 
 from nemo_rl.data.captured_media import (
@@ -1079,16 +1079,18 @@ class VllmAsyncGenerationWorkerImpl(
             self._prefix_writer = writer
         if packed_logprobs:
 
-            async def install_packed_capture() -> None:
+            async def install_packed_capture_hook() -> None:
                 if self._packed_capture_hook is not None:
                     self._packed_capture_hook.close()
-                self._packed_capture_hook = PackedCaptureLogprobs(
+                self._packed_capture_hook = install_packed_capture(
                     self._http_engine_client.output_processor,
                     lambda: _CAPTURED_MODEL_CALL.get() is not None,
                     history_factory=PackedSelectedLogprobs,
                 )
 
-            await self._http_engine_client._run_on_engine_loop(install_packed_capture)
+            await self._http_engine_client._run_on_engine_loop(
+                install_packed_capture_hook
+            )
         if self._api_server_pool is not None:
             await self._api_server_pool.command(
                 "capture",

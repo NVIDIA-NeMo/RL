@@ -22,7 +22,9 @@ folder name, each placement compiles and caches its own copy.
 Remove once vLLM puts the device index in the folder name or cache key.
 """
 
-from nemo_rl_vllm_plugin.patching import rewrite, when_imported
+from nemo_rl_vllm_plugin import envs
+from nemo_rl_vllm_plugin.patching import on_import, rewrite
+from nemo_rl_vllm_plugin.versions import Change
 
 BACKENDS = "vllm.compilation.backends"
 DECORATORS = "vllm.compilation.decorators"
@@ -57,7 +59,19 @@ def name_aot_compile_cache_per_device() -> None:
             rewrite(cls, "__call__", PER_DEVICE_FOLDER_EDITS)
 
 
-def apply() -> None:
-    """Apply both edits when vLLM imports its compilation modules."""
-    when_imported(BACKENDS, name_torch_compile_cache_per_device)
-    when_imported(DECORATORS, name_aot_compile_cache_per_device)
+CHANGES = (
+    Change(
+        "torch.compile cache folder per GPU",
+        by_vllm={
+            ">=0.33,<0.34": on_import(BACKENDS, name_torch_compile_cache_per_device)
+        },
+        env=envs.COMPILE_CACHE_PER_DEVICE,
+    ),
+    Change(
+        "AOT compile cache folder per GPU",
+        by_vllm={
+            ">=0.33,<0.34": on_import(DECORATORS, name_aot_compile_cache_per_device)
+        },
+        env=envs.COMPILE_CACHE_PER_DEVICE,
+    ),
+)

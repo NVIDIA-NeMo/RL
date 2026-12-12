@@ -30,6 +30,3 @@ COMPILE_CACHE_PER_DEVICE = "NRL_VLLM_COMPILE_CACHE_PER_DEVICE"
 # NeMo RL sets it for full-stream draft co-training
 # (nemo_rl/models/generation/vllm/draft_utils.py).
 DRAFT_DISABLE_MODULE_SHARING = "NRL_DRAFT_DISABLE_MODULE_SHARING"
-
-# Escape hatch for check_vllm_version(), for a custom vLLM build.
-ALLOW_ANY_VLLM = "NRL_VLLM_PLUGIN_ALLOW_ANY_VLLM"

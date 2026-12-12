@@ -14,20 +14,59 @@
 
 """Changes to vLLM objects that live in NeMo RL's generation actor.
 
-Not applied by ``register()``: NeMo RL calls them on the engine it built.
+Not applied by ``register()``: NeMo RL calls them on the engine it built. Each public
+function picks the code for the installed vLLM from its ``Change``.
 """
 
 import asyncio
 import functools
-import importlib.metadata
 import os
 import time
 import weakref
 from collections.abc import Callable
 from typing import Any
 
+from nemo_rl_vllm_plugin.versions import Change, implementation
+
 
 def install_output_loop_yield(llm: Any, *, reader_budget_s: float) -> None:
+    """Make ``llm``'s output loops yield to other tasks on the event loop.
+
+    See ``_install_output_loop_yield_v0_33`` for what it changes.
+
+    Raises:
+        ValueError: If ``reader_budget_s`` is not positive.
+        UnsupportedVllmError: The change has no range for the installed vLLM.
+    """
+    if reader_budget_s <= 0:
+        raise ValueError(f"reader_budget_s must be positive, got {reader_budget_s}")
+    install = implementation(OUTPUT_LOOP_YIELD)
+    if install is not None:
+        install(llm, reader_budget_s=reader_budget_s)
+
+
+def install_packed_capture(
+    processor: Any,
+    is_captured: Callable[[], bool],
+    *,
+    history_factory: Callable[..., Any],
+) -> "PackedCaptureLogprobs | None":
+    """Store captured logprob histories packed, on ``processor`` (vLLM's OutputProcessor).
+
+    Returns:
+        The installed hook; call ``close()`` to remove it. None if the installed vLLM
+        needs no change.
+
+    Raises:
+        UnsupportedVllmError: The change has no range for the installed vLLM.
+    """
+    install = implementation(PACKED_CAPTURE)
+    if install is None:
+        return None
+    return install(processor, is_captured, history_factory=history_factory)
+
+
+def _install_output_loop_yield_v0_33(llm: Any, *, reader_budget_s: float) -> None:
     """Make ``llm``'s output loops yield to other tasks on the event loop.
 
     AsyncLLM runs two loops on the generation actor's event loop: the socket
@@ -48,11 +87,8 @@ def install_output_loop_yield(llm: Any, *, reader_budget_s: float) -> None:
         reader_budget_s: How long the socket reader may run without yielding.
 
     Raises:
-        ValueError: If ``reader_budget_s`` is not positive.
         RuntimeError: If the installed vLLM does not have the internals this patches.
     """
-    if reader_budget_s <= 0:
-        raise ValueError(f"reader_budget_s must be positive, got {reader_budget_s}")
     try:
         from vllm.v1.engine.core_client import AsyncMPClient
 
@@ -115,13 +151,11 @@ def forward_env_vars_to_ray_workers(extra_env_vars: list[str] | None) -> None:
     os.environ["VLLM_RAY_EXTRA_ENV_VARS_TO_COPY"] = ",".join(sorted(merged))
 
 
-# PackedCaptureLogprobs replaces private OutputProcessor/LogprobsProcessor state
-# that was checked on this vLLM release.
-_PACKED_CAPTURE_VLLM_RELEASE = (0, 33)
-
-
 class PackedCaptureLogprobs:
-    """Install packed histories for captured FINAL_ONLY requests, with or without top-k."""
+    """Install packed histories for captured FINAL_ONLY requests, with or without top-k.
+
+    Replaces private OutputProcessor/LogprobsProcessor state, checked on vLLM 0.33.
+    """
 
     def __init__(
         self,
@@ -130,16 +164,6 @@ class PackedCaptureLogprobs:
         *,
         history_factory: Callable[..., Any],
     ) -> None:
-        from packaging.version import Version
-
-        installed = importlib.metadata.version("vllm")
-        if Version(installed).release[:2] != _PACKED_CAPTURE_VLLM_RELEASE:
-            expected = ".".join(map(str, _PACKED_CAPTURE_VLLM_RELEASE))
-            raise RuntimeError(
-                "packed_capture_logprobs replaces vLLM's private request state, "
-                f"checked on vLLM {expected}.x; vLLM {installed} is installed. "
-                "Re-check nemo_rl_vllm_plugin.actor.PackedCaptureLogprobs."
-            )
         # vLLM is optional outside the generation worker's environment.
         from vllm.logprobs import FlatLogprobs, Logprob
         from vllm.sampling_params import RequestOutputKind
@@ -194,3 +218,16 @@ class PackedCaptureLogprobs:
         if not self._closed and self._processor.add_request is self._wrapper:
             self._processor.add_request = self._original
         self._closed = True
+
+
+OUTPUT_LOOP_YIELD = Change(
+    "yield in AsyncLLM's output loops",
+    by_vllm={">=0.33,<0.34": _install_output_loop_yield_v0_33},
+    at_startup=False,
+)
+PACKED_CAPTURE = Change(
+    "packed captured logprob histories",
+    by_vllm={">=0.33,<0.34": PackedCaptureLogprobs},
+    at_startup=False,
+)
+CHANGES = (OUTPUT_LOOP_YIELD, PACKED_CAPTURE)

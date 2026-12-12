@@ -15,66 +15,56 @@
 """NeMo RL's vLLM plugin: every change NeMo RL makes to vLLM.
 
 vLLM calls ``register()`` (entry point ``nemo_rl`` of ``vllm.general_plugins``) in every
-process it starts. ``register()`` checks the vLLM version, then applies each change that
-must run inside vLLM's processes. Fixes are always applied; features are applied only
-when their env var (``nemo_rl_vllm_plugin.envs``) turns them on.
+process it starts. ``register()`` picks, for the installed vLLM, the code of each change
+that must run inside vLLM's processes (``nemo_rl_vllm_plugin.versions``) and applies it.
+Fixes are always applied; features are applied only when their env var
+(``nemo_rl_vllm_plugin.envs``) turns them on.
 
 This package imports only the standard library at the top of each module, and only
-vLLM and vLLM's own dependencies (torch, ray) inside functions. It never imports
-``nemo_rl``, so it also installs into a stock vLLM image. See
+vLLM and vLLM's own dependencies (torch, ray, packaging) inside functions. It never
+imports ``nemo_rl``, so it also installs into a stock vLLM image. See
 docs/vllm-patches-and-plugins.md.
 """
 
+import importlib
 import os
-from importlib.metadata import version
 
-from nemo_rl_vllm_plugin import envs
+from nemo_rl_vllm_plugin.versions import Change, implementations
 
-SUPPORTED_VLLM_VERSION = "0.33.0"
+# Every module that lists its changes in a CHANGES tuple.
+CHANGE_MODULES = (
+    "distributed",
+    "models",
+    "compile_cache",
+    "speculative",
+    "nsight",
+    "actor",
+)
 
 
-def check_vllm_version() -> None:
-    """Raise unless the installed vLLM is the one version this package was tested with.
-
-    Every patch and rewrite here targets that version's code. Set
-    ``NRL_VLLM_PLUGIN_ALLOW_ANY_VLLM=1`` to run on another build, such as a custom vLLM;
-    each change still raises at startup if it cannot apply.
-    """
-    installed = version("vllm")
-    if installed.split("+")[0] == SUPPORTED_VLLM_VERSION:
-        return
-    if os.environ.get(envs.ALLOW_ANY_VLLM) == "1":
-        return
-    raise RuntimeError(
-        f"nemo-rl-vllm-plugin supports vLLM {SUPPORTED_VLLM_VERSION}, but vLLM {installed} "
-        "is installed. Use the plugin version that matches this vLLM, or set "
-        f"{envs.ALLOW_ANY_VLLM}=1 to try it on this build."
-    )
+def changes() -> list[Change]:
+    """Every change NeMo RL makes to vLLM, both those applied at startup and the rest."""
+    return [
+        change
+        for name in CHANGE_MODULES
+        for change in importlib.import_module(f"nemo_rl_vllm_plugin.{name}").CHANGES
+    ]
 
 
 def register() -> None:
     """Apply NeMo RL's changes to vLLM in this process. Safe to call more than once.
 
-    Most changes are attached to the vLLM module they edit and run when vLLM imports
-    it (``patching.when_imported``), so this does not import vLLM's model code.
+    Checks that every enabled change has a range for the installed vLLM before applying
+    any, so an untested vLLM fails at startup and the error names every change it
+    lacks.
+
+    Raises:
+        UnsupportedVllmError: A change has no range for the installed vLLM.
     """
-    check_vllm_version()
-    from nemo_rl_vllm_plugin import distributed, models
-
-    distributed.apply()
-    models.apply()
-    if os.environ.get(envs.COMPILE_CACHE_PER_DEVICE) == "1":
-        from nemo_rl_vllm_plugin import compile_cache
-
-        compile_cache.apply()
-    if os.environ.get(envs.DRAFT_DISABLE_MODULE_SHARING) == "1":
-        from nemo_rl_vllm_plugin import speculative
-
-        speculative.apply()
-    if os.environ.get(envs.NSYS_WORKER_PATTERNS):
-        from nemo_rl_vllm_plugin.nsight import install_inner_worker_nsight
-
-        install_inner_worker_nsight()
+    startup = [change for change in changes() if change.at_startup and change.enabled()]
+    for _, apply in implementations(startup):
+        if apply is not None:
+            apply()
 
 
 ENTRY_POINT = "nemo_rl"

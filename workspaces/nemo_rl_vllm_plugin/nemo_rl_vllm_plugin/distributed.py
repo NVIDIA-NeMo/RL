@@ -14,7 +14,8 @@
 
 """Keep vLLM's message-queue sockets in NeMo RL's reserved port band (always applied)."""
 
-from nemo_rl_vllm_plugin.patching import rewrite, when_imported
+from nemo_rl_vllm_plugin.patching import on_import, rewrite
+from nemo_rl_vllm_plugin.versions import Change
 
 SHM_BROADCAST = "vllm.distributed.device_communicators.shm_broadcast"
 
@@ -81,6 +82,11 @@ def bind_message_queue_in_port_band() -> None:
     rewrite(MessageQueue, "__init__", MESSAGE_QUEUE_BIND_EDITS)
 
 
-def apply() -> None:
-    """Apply the fix when vLLM imports its shared-memory broadcast module."""
-    when_imported(SHM_BROADCAST, bind_message_queue_in_port_band)
+CHANGES = (
+    Change(
+        "bind MessageQueue in the VLLM_PORT band",
+        by_vllm={
+            ">=0.33,<0.34": on_import(SHM_BROADCAST, bind_message_queue_in_port_band)
+        },
+    ),
+)
