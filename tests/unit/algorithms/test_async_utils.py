@@ -49,8 +49,10 @@ from nemo_rl.algorithms.grpo import (
     add_grpo_token_loss_masks_and_generation_logprobs,
     extract_initial_prompt_messages,
 )
+from nemo_rl.data.dataloader import AsyncGRPODataloaderSpec, CyclingDataLoader
 from nemo_rl.data.interfaces import DatumSpec, LLMMessageLogType
 from nemo_rl.data.multimodal_utils import PackedTensor
+from nemo_rl.data.utils import save_dataloader_state
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.environments.interfaces import (
     EnvironmentInterface,
@@ -3540,6 +3542,35 @@ class TestAsyncTrajectoryCollector:
         collector = self.create_local_collector(next_nemo_gym_task_index=123)
 
         assert collector.get_rollouts_state() == {"next_ng_task_index": 123}
+
+    def test_start_collection_restores_actor_local_cycling_loader(
+        self, monkeypatch, tmp_path
+    ):
+        collector = self.create_local_collector()
+        collector.master_config.data = {}
+        thread = mock.Mock()
+        monkeypatch.setattr(trajectory_collector_mod._threading, "Thread", thread)
+        spec = AsyncGRPODataloaderSpec(
+            dataset=list(range(6)),
+            batch_size=2,
+            shuffle=False,
+            drop_last=True,
+            num_workers=0,
+            collate_fn=torch.utils.data.default_collate,
+            checkpoint_path=str(tmp_path),
+        )
+        baseline = CyclingDataLoader(spec.build())
+        uninterrupted = iter(baseline)
+        next(uninterrupted)
+        save_dataloader_state(baseline.state_dict(), tmp_path)
+
+        collector.start_collection(spec)
+
+        resumed = iter(collector.dataloader)
+        for _ in range(4):
+            torch.testing.assert_close(next(resumed), next(uninterrupted))
+        assert collector.get_dataloader_state()["_num_yielded"] == 2
+        thread.return_value.start.assert_called_once_with()
 
     def test_dataloader_state_retrieval(self):
         """Test getting dataloader state for checkpointing."""
