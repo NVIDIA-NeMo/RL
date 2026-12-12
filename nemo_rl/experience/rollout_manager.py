@@ -2116,7 +2116,7 @@ class AsyncNemoGymRolloutImpl:
         component_columns = build_reward_component_columns(
             [
                 None
-                if "receipt" in result
+                if self._forest_training and "receipt" in result
                 else extract_reward_components(result["full_result"])
                 for result in results
             ]
@@ -2156,6 +2156,11 @@ class AsyncNemoGymRolloutImpl:
                         # (nemo_gym._postprocess_receipt_mode): a gym result with
                         # no reward finalizes as 0.0 rather than a KeyError.
                         reward=float(result["full_result"].get("reward") or 0.0),
+                        reward_components={
+                            name: float(column[index])
+                            for name, column in component_columns.items()
+                        }
+                        or None,
                     )
                 )
                 continue
@@ -3528,6 +3533,9 @@ class RolloutManager:
                     reward_log_context=env_extras.get("ng_reward_log_context"),
                     failure_kind=failure_kind,
                     logical_selection=selection,
+                    reward_components=(
+                        None if self._forest_training else completion.reward_components
+                    ),
                 )
                 previous = pending_group_results.get(generation_index)
                 if previous is not None:
@@ -3563,6 +3571,9 @@ class RolloutManager:
                     reward_log_context=env_extras.get("ng_reward_log_context"),
                     failure_kind=failure_kind,
                     logical_selection=selection,
+                    reward_components=(
+                        None if self._forest_training else completion.reward_components
+                    ),
                 )
 
         try:
@@ -3662,6 +3673,11 @@ class RolloutManager:
                     )
                     if self._forest_training
                     else None
+                ),
+                reward_components=(
+                    None
+                    if self._forest_training
+                    else self._recovery_ledger.finalization_reward_components(group_id)
                 ),
                 resolved_agent_name=resolved_agent_name,
                 attribution_key=attribution_key,
