@@ -1271,23 +1271,14 @@ class TestModelOwnedDTensorRefit:
 
         def fake_all_gather_object(output_list, obj, group=None):
             assert group is owner_group
-            if isinstance(obj, dict):
-                output_list[0] = obj
-                output_list[1] = {
-                    "layers.1.ple.ngram_embedding.shard_1.weight": (
-                        rank1_shard.shape,
-                        torch.bfloat16,
-                    )
-                }
-            else:
-                output_list[0] = obj
-                output_list[1] = [
-                    (
-                        "layers.1.ple.ngram_embedding.shard_1.weight",
-                        tuple(rank1_shard.shape),
-                        torch.bfloat16,
-                    )
-                ]
+            output_list[0] = obj
+            output_list[1] = [
+                (
+                    "layers.1.ple.ngram_embedding.shard_1.weight",
+                    rank1_shard.shape,
+                    torch.bfloat16,
+                )
+            ]
 
         broadcast_srcs: list[int] = []
 
@@ -1377,10 +1368,10 @@ class TestModelOwnedDTensorRefit:
         worker.draft_model = None
         worker.lora_enabled = False
 
-        with pytest.raises(ValueError, match="Duplicate HF refit key"):
+        with pytest.raises(ValueError, match="Duplicate model-owned HF refit key"):
             AutomodelPolicyWorkerImpl.prepare_refit_info(worker)
 
-        with pytest.raises(ValueError, match="exported by multiple owner ranks"):
+        with pytest.raises(ValueError, match="Duplicate model-owned HF refit key"):
             list(automodel_params_generator(model, torch.bfloat16))
 
     def test_adapter_returning_dtensor_raises(self):

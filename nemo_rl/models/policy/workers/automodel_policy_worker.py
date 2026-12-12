@@ -155,93 +155,47 @@ def _get_model_owned_process_group(
     return parameter.device_mesh.get_group()
 
 
-def _adapt_model_owned_tensor(
-    model: nn.Module, name: str, tensor: torch.Tensor
-) -> list[tuple[str, torch.Tensor]]:
-    """Export rank-local HF views for a model-owned DTensor without gathering."""
-    if not isinstance(tensor, DTensor):
-        raise TypeError(
-            f"Model-owned parameter {name!r} must remain a DTensor in state_dict()"
-        )
-    adapted_fqn_tensors = _maybe_adapt_tensor_to_hf(model, name, tensor)
-    if any(
-        isinstance(adapted_tensor, DTensor) for _, adapted_tensor in adapted_fqn_tensors
-    ):
+def _gather_model_owned_views(
+    model: nn.Module,
+    name: str,
+    tensor: torch.Tensor,
+    *,
+    process_group: torch.distributed.ProcessGroup,
+    target_dtype: torch.dtype,
+) -> tuple[
+    dict[str, torch.Tensor],
+    list[tuple[int, str, torch.Size, torch.dtype]],
+]:
+    """Export rank-local HF views and gather ordered owner specs without full_tensor()."""
+    adapted_views = _maybe_adapt_tensor_to_hf(model, name, tensor)
+    if any(isinstance(view, DTensor) for _, view in adapted_views):
         raise TypeError(
             f"State-dict adapter must export model-owned parameter {name!r} as "
             "rank-local tensors"
         )
-    return adapted_fqn_tensors
 
-
-def _iter_replicated_model_owned_hf_tensors(
-    local_tensors: list[tuple[str, torch.Tensor]],
-    *,
-    process_group: torch.distributed.ProcessGroup,
-    target_dtype: torch.dtype,
-    device: torch.device,
-) -> Generator[tuple[str, torch.Tensor], None, None]:
-    """Broadcast disjoint model-owned checkpoint views one at a time across owners."""
-    local_by_name = dict(local_tensors)
-    if len(local_by_name) != len(local_tensors):
-        raise ValueError("Model-owned HF checkpoint view names must be unique per rank")
-
-    local_metadata = [
-        (fqn, tuple(tensor.shape), _refit_tensor_dtype(fqn, tensor, target_dtype))
-        for fqn, tensor in local_tensors
+    local_specs = [
+        (fqn, view.shape, _refit_tensor_dtype(fqn, view, target_dtype))
+        for fqn, view in adapted_views
     ]
     owner_world_size = torch.distributed.get_world_size(process_group)
-    gathered_metadata: list[list[tuple[str, tuple[int, ...], torch.dtype]] | None] = [
+    gathered: list[list[tuple[str, torch.Size, torch.dtype]] | None] = [
         None
     ] * owner_world_size
-    torch.distributed.all_gather_object(
-        gathered_metadata, local_metadata, group=process_group
-    )
+    torch.distributed.all_gather_object(gathered, local_specs, group=process_group)
 
-    owner_global_ranks = torch.distributed.get_process_group_ranks(process_group)
-    owner_group_rank = torch.distributed.get_rank(process_group)
     seen_names: set[str] = set()
-    ordered_metadata: list[tuple[int, str, tuple[int, ...], torch.dtype]] = []
-    for source_group_rank, source_metadata in enumerate(gathered_metadata):
-        assert source_metadata is not None
-        for fqn, shape, refit_dtype in source_metadata:
+    ordered_specs: list[tuple[int, str, torch.Size, torch.dtype]] = []
+    for source_rank, source_specs in enumerate(gathered):
+        assert source_specs is not None
+        for fqn, shape, refit_dtype in source_specs:
             if fqn in seen_names:
                 raise ValueError(
-                    f"Model-owned HF view {fqn!r} was exported by multiple owner ranks"
+                    f"Duplicate model-owned HF refit key {fqn!r} across owner ranks"
                 )
             seen_names.add(fqn)
-            ordered_metadata.append((source_group_rank, fqn, shape, refit_dtype))
-
-    if owner_group_rank == 0:
-        tensor_bytes = [
-            torch.Size(shape).numel() * refit_dtype.itemsize
-            for _, _, shape, refit_dtype in ordered_metadata
-        ]
-        logger.info(
-            f"Model-owned refit: broadcasting {len(ordered_metadata)} views "
-            f"({sum(tensor_bytes) / 1024**3:.2f} GiB total, "
-            f"{max(tensor_bytes, default=0) / 1024**2:.2f} MiB max) across "
-            f"{owner_world_size} owner ranks"
-        )
-
-    for source_group_rank, fqn, shape, refit_dtype in ordered_metadata:
-        if source_group_rank == owner_group_rank:
-            tensor = local_by_name[fqn].to(refit_dtype, non_blocking=True).contiguous()
-            if tuple(tensor.shape) != shape:
-                raise ValueError(
-                    f"Local model-owned tensor shape changed for {fqn!r}: "
-                    f"{tuple(tensor.shape)} != {shape}"
-                )
-        else:
-            tensor = torch.empty(shape, dtype=refit_dtype, device=device)
-
-        torch.distributed.broadcast(
-            tensor,
-            src=owner_global_ranks[source_group_rank],
-            group=process_group,
-        )
-        yield fqn, tensor
-        del tensor
+            ordered_specs.append((source_rank, fqn, shape, refit_dtype))
+    return dict(adapted_views), ordered_specs
 
 
 def _validate_streaming_moe_aux_loss(gates: Iterable[Gate]) -> None:
@@ -425,14 +379,43 @@ def _module_params_generator(
             continue
         owner_group = _get_model_owned_process_group(parameter_map.get(name))
         if owner_group is not None:
-            adapted_fqn_tensors = _adapt_model_owned_tensor(model, name, tensor)
-            yield from _iter_replicated_model_owned_hf_tensors(
-                adapted_fqn_tensors,
+            local_by_name, ordered_specs = _gather_model_owned_views(
+                model,
+                name,
+                tensor,
                 process_group=owner_group,
                 target_dtype=target_dtype,
-                device=tensor.device,
             )
-            del adapted_fqn_tensors
+            owner_global_ranks = torch.distributed.get_process_group_ranks(owner_group)
+            owner_group_rank = torch.distributed.get_rank(owner_group)
+            if owner_group_rank == 0:
+                tensor_bytes = [
+                    shape.numel() * refit_dtype.itemsize
+                    for _, _, shape, refit_dtype in ordered_specs
+                ]
+                logger.info(
+                    f"Model-owned refit: broadcasting {len(ordered_specs)} views "
+                    f"({sum(tensor_bytes) / 1024**3:.2f} GiB total, "
+                    f"{max(tensor_bytes, default=0) / 1024**2:.2f} MiB max) across "
+                    f"{len(owner_global_ranks)} owner ranks"
+                )
+            for source_rank, fqn, shape, refit_dtype in ordered_specs:
+                if source_rank == owner_group_rank:
+                    view = (
+                        local_by_name[fqn]
+                        .to(refit_dtype, non_blocking=True)
+                        .contiguous()
+                    )
+                else:
+                    view = torch.empty(shape, dtype=refit_dtype, device=tensor.device)
+                torch.distributed.broadcast(
+                    view,
+                    src=owner_global_ranks[source_rank],
+                    group=owner_group,
+                )
+                yield fqn, view
+                del view
+            del local_by_name
             continue
 
         full_tensor = tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
@@ -1999,31 +1982,15 @@ class AutomodelPolicyWorkerImpl(
                 continue
             owner_group = _get_model_owned_process_group(parameter_map.get(name))
             if owner_group is not None:
-                adapted_fqn_tensors = _adapt_model_owned_tensor(
-                    self.model, name, tensor
+                _, ordered_specs = _gather_model_owned_views(
+                    self.model,
+                    name,
+                    tensor,
+                    process_group=owner_group,
+                    target_dtype=self.dtype,
                 )
-                local_manifest = {
-                    adapted_fqn: (
-                        adapted_tensor.shape,
-                        _refit_tensor_dtype(adapted_fqn, adapted_tensor, self.dtype),
-                    )
-                    for adapted_fqn, adapted_tensor in adapted_fqn_tensors
-                }
-                gathered: list[dict[str, tuple[torch.Size, torch.dtype]] | None] = [
-                    None
-                ] * torch.distributed.get_world_size(owner_group)
-                torch.distributed.all_gather_object(
-                    gathered, local_manifest, group=owner_group
-                )
-                for manifest in gathered:
-                    assert manifest is not None
-                    for adapted_fqn, metadata in manifest.items():
-                        if adapted_fqn in state_dict_info:
-                            raise ValueError(
-                                "Duplicate HF refit key exported by policy: "
-                                f"{adapted_fqn!r}"
-                            )
-                        state_dict_info[adapted_fqn] = metadata
+                for _, adapted_fqn, shape, refit_dtype in ordered_specs:
+                    state_dict_info[adapted_fqn] = (shape, refit_dtype)
                 continue
 
             full_tensor = (
