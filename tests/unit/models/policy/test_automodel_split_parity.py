@@ -87,6 +87,8 @@ def _make_policy(
     logprob_chunk_size: int | None,
     precision: str = "bfloat16",
     torch_moe: bool = False,
+    pipeline_parallel_size: int = 1,
+    microbatches_per_step: int | None = None,
 ) -> tuple[Policy, RayVirtualCluster]:
     cluster = RayVirtualCluster(
         name=cluster_name,
@@ -99,6 +101,14 @@ def _make_policy(
         model_name, precision=precision, expert_parallel_size=expert_parallel_size
     )
     automodel_cfg = config["automodel_cfg"]
+    if pipeline_parallel_size > 1:
+        automodel_cfg["pipeline_parallel_size"] = pipeline_parallel_size
+        automodel_cfg["defer_fsdp_grad_sync"] = False
+        automodel_cfg["pipeline"] = {
+            "microbatches_per_step": microbatches_per_step or pipeline_parallel_size
+        }
+        config["logprob_batch_size"] = config["train_micro_batch_size"]
+        config["max_total_sequence_length"] = SEQ_LEN
     if expert_parallel_size == 1:
         # Shipped dense recipes omit the key; setup treats that as EP=1.
         del automodel_cfg["expert_parallel_size"]
@@ -228,12 +238,17 @@ def _dispatch_batch(policy: Policy, data: BatchedDataDict) -> None:
 
 
 def _run_split(
-    policy: Policy, data: BatchedDataDict, *, partial_dispatch: bool = False
+    policy: Policy,
+    data: BatchedDataDict,
+    *,
+    partial_dispatch: bool = False,
+    interleaved_logprobs: bool = True,
 ) -> list[dict[str, Any]]:
     """Drive the worker split API the way TQPolicy does, minus the TQ data plane.
 
     The first step of each loss is opened, dispatched and aborted once.
-    Every step runs logprob inference before committing the accumulated gradients.
+    When ``interleaved_logprobs`` is True, every step runs logprob inference
+    before committing the accumulated gradients (exercising streaming SC).
     """
     worker_group = policy.worker_group
     gbs = policy.cfg["train_global_batch_size"]
@@ -265,9 +280,10 @@ def _run_split(
                             "abort_train_step_presharded"
                         )
                     )
-            policy.prepare_for_lp_inference(keep_train_buffers=True)
-            policy.get_logprobs(_logprob_inputs(data))
-            policy.prepare_for_training()
+            if interleaved_logprobs:
+                policy.prepare_for_lp_inference(keep_train_buffers=True)
+                policy.get_logprobs(_logprob_inputs(data))
+                policy.prepare_for_training()
             finish_results = ray.get(
                 worker_group.run_all_workers_single_data("finish_train_step_presharded")
             )
@@ -392,6 +408,7 @@ def tiny_fp32_model_path(tmp_path):
         num_hidden_layers=2,
         num_attention_heads=2,
         pad_token_id=0,
+        tie_word_embeddings=False,
     )
     LlamaForCausalLM(config).save_pretrained(tmp_path)
     tokenizer = PreTrainedTokenizerFast(
@@ -471,3 +488,55 @@ def test_partial_dispatch_moe_ep2(tiny_moe_model_path) -> None:
         math.isfinite(result["grad_norm"]) and result["grad_norm"] > 0
         for result in results
     )
+
+
+@pytest.mark.timeout(900)
+def test_pipeline_parallel_full_batch_split_matches_sync_train(
+    tiny_fp32_model_path,
+) -> None:
+    """Full-batch SC split lifecycle matches sync ``train()`` under PP=2."""
+    if torch.cuda.device_count() < NUM_GPUS:
+        pytest.skip("Requires two CUDA GPUs")
+    model_path = str(tiny_fp32_model_path)
+    policy, cluster = _make_policy(
+        model_path,
+        "automodel-parity-pp2-sync",
+        expert_parallel_size=1,
+        logprob_chunk_size=None,
+        precision="float32",
+        pipeline_parallel_size=2,
+        microbatches_per_step=2,
+    )
+    data = _make_grpo_batch(policy.cfg["train_global_batch_size"])
+    try:
+        _add_logprobs(policy, data)
+        sync_results = _run_sync(policy, data)
+        sync_weights = _local_weights(policy)
+    finally:
+        policy.shutdown()
+        cluster.shutdown()
+
+    policy, cluster = _make_policy(
+        model_path,
+        "automodel-parity-pp2-split",
+        expert_parallel_size=1,
+        logprob_chunk_size=None,
+        precision="float32",
+        pipeline_parallel_size=2,
+        microbatches_per_step=2,
+    )
+    try:
+        # Full-batch SC runs logprobs before begin_train_step, never interleaved
+        # with an open PP step (where schedule.eval() would clear FSDP grads).
+        split_results = _run_split(
+            policy, data, partial_dispatch=False, interleaved_logprobs=False
+        )
+        split_weights = _local_weights(policy)
+    finally:
+        policy.shutdown()
+        cluster.shutdown()
+
+    assert all(result["grad_norm"] > 0 for result in sync_results)
+    _assert_step_metrics_match(sync_results, split_results)
+    for expected, actual in zip(sync_weights, split_weights, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=RTOL, atol=ATOL)

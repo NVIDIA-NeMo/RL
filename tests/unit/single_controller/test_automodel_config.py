@@ -75,6 +75,7 @@ def test_lookahead_supported(
         ("policy.dynamic_batching.enabled", True),
         ("policy.automodel_cfg.tensor_parallel_size", 2),
         ("policy.automodel_cfg.context_parallel_size", 2),
+        ("policy.automodel_cfg.pipeline_parallel_size", 0),
         ("policy.automodel_cfg.dp_replicate_size", 2),
         ("policy.automodel_cfg.cpu_offload", True),
         ("policy.automodel_cfg.custom_parallel_plan", "my.plan"),
@@ -150,3 +151,62 @@ def test_streaming_rejects_independent_loss_normalization(config, option, value)
     config["loss_fn"][option] = value
     with pytest.raises(ValueError, match=r"loss_fn\.positive_example_nll_weight"):
         _validate_automodel_single_controller_config(MasterConfig(**config))
+
+
+def test_pipeline_parallel_full_batch_supported_and_streaming_rejected(config):
+    config["policy"]["automodel_cfg"]["pipeline_parallel_size"] = 2
+    config["policy"]["automodel_cfg"]["defer_fsdp_grad_sync"] = False
+    config["policy"]["automodel_cfg"]["pipeline"] = {"microbatches_per_step": 2}
+    validate_single_controller_config(MasterConfig(**config))
+
+    config["async_rl"]["min_groups_for_streaming_train"] = 1
+    with pytest.raises(
+        ValueError, match=r"Unsupported: .*async_rl\.min_groups_for_streaming_train"
+    ):
+        _validate_automodel_single_controller_config(MasterConfig(**config))
+
+
+@pytest.mark.parametrize(
+    ("mutate", "match"),
+    [
+        (
+            lambda c: c["policy"]["automodel_cfg"].pop("pipeline"),
+            r"pipeline\.microbatches_per_step",
+        ),
+        (
+            lambda c: c["policy"]["automodel_cfg"].update(
+                pipeline={"microbatches_per_step": 1}
+            ),
+            r"microbatches_per_step=1 must be >= pipeline_parallel_size=2",
+        ),
+        (
+            lambda c: c["policy"]["automodel_cfg"].pop("defer_fsdp_grad_sync"),
+            r"defer_fsdp_grad_sync",
+        ),
+        (
+            lambda c: c["policy"].update(logprob_batch_size=8),
+            r"logprob_batch_size",
+        ),
+        (
+            lambda c: c["policy"]["automodel_cfg"].update(clear_cache_every_n_steps=1),
+            r"clear_cache_every_n_steps",
+        ),
+        (
+            lambda c: c["policy"].update(router_replay={"enabled": True}),
+            r"router_replay\.enabled",
+        ),
+        (
+            lambda c: c["policy"]["generation"].update(
+                refit_transport="checkpoint_engine"
+            ),
+            r"generation\.refit_transport",
+        ),
+    ],
+)
+def test_pipeline_parallel_preallocation_checks(config, mutate, match):
+    config["policy"]["automodel_cfg"]["pipeline_parallel_size"] = 2
+    config["policy"]["automodel_cfg"]["defer_fsdp_grad_sync"] = False
+    config["policy"]["automodel_cfg"]["pipeline"] = {"microbatches_per_step": 2}
+    mutate(config)
+    with pytest.raises(ValueError, match=match):
+        validate_single_controller_config(MasterConfig(**config))

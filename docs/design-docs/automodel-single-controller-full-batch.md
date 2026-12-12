@@ -7,7 +7,7 @@ This lets the shared controller own rollout admission, training dispatch, and we
 The [single-controller guide](../guides/single-controller.md) describes the controller, sampler, and rollout architecture shared with the Megatron backend.
 This document describes the AutoModel worker contract and its full-batch execution.
 
-Supported scope is text GRPO, full-parameter FSDP2, TP=CP=1, fixed microbatches, disaggregated async vLLM, and `in_order` sampling at any lookahead.
+Supported scope is text GRPO, full-parameter FSDP2, TP=CP=1 (PP >= 1 for full-batch; PP=1 only for streaming), fixed microbatches, disaggregated async vLLM, and `in_order` sampling at any lookahead.
 Lookahead zero and one are covered by nightly recipes; lookahead four has been exercised in a 50-step functional run (see [Enabling lookahead](#enabling-lookahead)).
 Dense and MoE models use the same lifecycle.
 Expert parallelism uses AutoModel's existing MoE mesh, dispatcher, gradient synchronization, and distributed clipping.
@@ -147,7 +147,7 @@ The dispatch uses `num_global_batches=1` and known global denominators.
 It may perform many forward/backward passes.
 Gradient clipping, optimizer and scheduler each happen once at finish.
 Learning-rate metrics record the pre-update rate, matching V1.
-Retained-gradient logprob phases are allowed; finish restores training mode before the model's gate-bias update hook.
+Retained-gradient logprob phases are allowed for `PP=1` streaming; full-batch runs compute logprobs before `begin_train_step`, and finish restores training mode before the model's gate-bias update hook.
 
 AutoModel's `Gate` accumulates `_cumulative_expert_load` outside registered buffers.
 Snapshot and restore that counter explicitly, so aborted samples do not affect the next successful bias update.
@@ -322,3 +322,16 @@ The single-seed training curves provide behavioral evidence, with held-out evalu
 ### Gemma4 E2B IT and Qwen3-8B
 
 ![Full-batch LA0 versus LA1 for Gemma4 E2B IT at batch 512 over 900 updates and Qwen3-8B at batch 32 over 600 updates. Each model shows reward, generated length, loss, generation KL error, entropy, and training step time; faint raw curves and trailing 10-update means retain all plotted updates.](../assets/automodel-sc/la0-vs-la1-gemma4-qwen3.png)
+
+## Full-batch pipeline-parallel validation
+
+Matched 50-update full-batch SC runs (`max_lookahead_versions=0`, disaggregated async vLLM TP=8 on 8 rollout H100 GPUs, 16 training H100 GPUs) compare `PP=1, EP=16` against `PP=2, EP=8` (`microbatches_per_step=2`, `defer_fsdp_grad_sync=false`) on Qwen3.5-35B-A3B Base:
+
+| Layout | Updates | Reward, last 10 | Mean `gen_kl_error` | Median step time (s) | Median weight sync (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `PP=1, EP=16` | 1–50 | 0.216 | 9.5e-4 | 133.3 | 2.33 |
+| `PP=2, EP=8` | 1–50 | 0.175 | 9.5e-4 | 134.9 | 3.68 |
+
+Both runs completed 50 updates with zero skipped steps and matching generation KL error (`9.5e-4`).
+
+![AutoModel Single-Controller Full-Batch GRPO: PP=1 vs PP=2 on Qwen3.5-35B-A3B](../assets/automodel-pp/pp1-vs-pp2-sc-full-batch-qwen35.png)

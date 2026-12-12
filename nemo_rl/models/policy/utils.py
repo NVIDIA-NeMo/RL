@@ -172,13 +172,20 @@ def configure_lora_refit(policy_config: "PolicyConfig") -> None:
     configure_vllm_lora_refit(policy_config)
 
 
-def validate_automodel_pipeline_config(
+def validate_automodel_pipeline_policy_config(
     config: "PolicyConfig",
     *,
     is_vlm: bool,
-    model_config: "PretrainedConfig",
 ) -> None:
-    """Reject unsupported PP settings on the driver before creating workers."""
+    """Reject unsupported PP policy settings before allocating workers.
+
+    Args:
+        config: Policy configuration dictionary.
+        is_vlm: Whether multimodal/VLM processing is enabled.
+
+    Raises:
+        ValueError: If ``pipeline_parallel_size`` or an associated PP setting is invalid.
+    """
     from nemo_rl.models.policy import AutomodelPipelineConfig
     from nemo_rl.models.policy.draft_config import draft_refit_enabled
 
@@ -238,14 +245,24 @@ def validate_automodel_pipeline_config(
         and config["reward_model_cfg"]["enabled"],
         "quant_cfg": config.get("quant_cfg") is not None,
         "multimodal (VLM) models": is_vlm,
-        "generation.colocated.enabled=false": generation_cfg is not None
-        and not generation_cfg["colocated"]["enabled"],
         "generation.refit_transport": generation_cfg is not None
         and generation_cfg.get("refit_transport") is not None,
     }
     enabled_unsupported = [name for name, enabled in unsupported.items() if enabled]
     if enabled_unsupported:
         raise ValueError(f"PP > 1 does not support: {', '.join(enabled_unsupported)}.")
+
+
+def validate_automodel_pipeline_config(
+    config: "PolicyConfig",
+    *,
+    is_vlm: bool,
+    model_config: "PretrainedConfig",
+) -> None:
+    """Reject unsupported PP settings on the driver before creating workers."""
+    validate_automodel_pipeline_policy_config(config, is_vlm=is_vlm)
+    if cast("AutomodelConfig", config["automodel_cfg"])["pipeline_parallel_size"] == 1:
+        return
 
     text_config = getattr(model_config, "text_config", None) or model_config
     if getattr(text_config, "tie_word_embeddings", False):

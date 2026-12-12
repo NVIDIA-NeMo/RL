@@ -99,6 +99,7 @@ from nemo_rl.models.generation.vllm.config import (
     resolve_vllm_logprobs_mode,
 )
 from nemo_rl.models.policy import AutomodelConfig, MegatronConfig, PolicyConfig
+from nemo_rl.models.policy.utils import validate_automodel_pipeline_policy_config
 from nemo_rl.models.value import ValueConfig
 from nemo_rl.models.value.config import PrivilegedValueConfig
 from nemo_rl.telemetry.config import TelemetryConfig
@@ -2215,6 +2216,7 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
     async_cfg = master_config.async_rl
     sampler = async_cfg.sampler
     streaming = async_cfg.min_groups_for_streaming_train < algo_cfg.num_prompts_per_step
+    pp_size = automodel["pipeline_parallel_size"]
     generation = policy["generation"]
     lora = automodel.get("lora_cfg")
     draft = policy.get("draft")
@@ -2232,6 +2234,7 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
             not 1
             <= async_cfg.min_groups_for_streaming_train
             <= algo_cfg.num_prompts_per_step
+            or (streaming and pp_size != 1)
         ),
         "async_rl.rollout_failure.max_skipped_prompts": bool(
             async_cfg.rollout_failure.max_skipped_prompts
@@ -2253,6 +2256,7 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
         "policy.automodel_cfg.context_parallel_size": (
             automodel["context_parallel_size"] != 1
         ),
+        "policy.automodel_cfg.pipeline_parallel_size": pp_size < 1,
         "policy.automodel_cfg.dp_replicate_size": (
             automodel.get("dp_replicate_size") not in (None, 1)
         ),
@@ -2274,10 +2278,17 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
     if rejected:
         raise ValueError(
             "AutoModel SC supports text GRPO on in_order sampling, full-batch or "
-            "streaming, no prompt drops, disaggregated async vLLM, fixed "
-            "microbatches, FSDP2 with "
+            "streaming (PP=1 only for streaming), no prompt drops, disaggregated "
+            "async vLLM, fixed microbatches, FSDP2 with "
             "TP=CP=1, and unquantized bf16/fp32 full-parameter training. "
             f"Unsupported: {', '.join(rejected)}"
+        )
+    if pp_size > 1:
+        validate_automodel_pipeline_policy_config(
+            policy,
+            is_vlm=bool(
+                policy.get("is_vlm") or policy["tokenizer"].get("use_processor")
+            ),
         )
 
 

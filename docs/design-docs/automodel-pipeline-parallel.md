@@ -38,7 +38,7 @@ The Ray worker layout is `[PP, DP, CP, TP]` and Automodel's mesh is `(pp, dp_rep
 `validate_automodel_pipeline_config` (`nemo_rl/models/policy/utils.py`) runs in `Policy.__init__` before workers start. With PP > 1 it rejects:
 
 - A missing `pipeline` block or `defer_fsdp_grad_sync`, `M < pipeline_parallel_size`, or `logprob_batch_size != train_micro_batch_size`.
-- Sequence packing, dynamic batching, sequence parallelism, CPU offload, `clear_cache_every_n_steps`, LoRA, draft co-training, router replay, reward models, ModelOpt quantization, VLMs, non-colocated generation, and `refit_transport`.
+- Sequence packing, dynamic batching, sequence parallelism, CPU offload, `clear_cache_every_n_steps`, LoRA, draft co-training, router replay, reward models, ModelOpt quantization, VLMs, and non-default `refit_transport` (non-colocated generation uses the default NCCL collective transport).
 - Models with `tie_word_embeddings=true`.
 - Models with MTP: `num_nextn_predict_layers > 0`, or for Qwen3.5, which has no `num_nextn_predict_layers`, `mtp_num_hidden_layers > 0`. The Qwen3.5 PP recipes set `policy.hf_config_overrides.text_config.mtp_num_hidden_layers: 0`.
 
@@ -103,12 +103,25 @@ Clipping uses `scale_grads_and_clip_grad_norm(pp_enabled=True, num_label_tokens=
 
 - **Logprobs** run `schedule.eval()`. The last stage broadcasts the result, so every PP rank returns the same tensor.
 - **Checkpoints** pass the PP rank, PP group and stage indices (`optimizer_part_ids`) to Automodel's checkpointer, as its pipeline recipe does.
-- **Refit.** `PipelineWeightExporter` gathers each stage's tensor list once, then broadcasts each tensor from its owning stage, so every PP rank yields the full model's `(name, tensor)` stream with Hugging Face names. It backs `prepare_refit_info` and the colocated CUDA IPC and SGLang refit paths. Every PP rank must consume the whole stream.
+- **Refit.** `PipelineWeightExporter` gathers each stage's tensor list once, then broadcasts each tensor from its owning stage, so every PP rank yields the full model's `(name, tensor)` stream with Hugging Face names. It backs `prepare_refit_info`, colocated CUDA IPC and SGLang refit, and non-colocated NCCL collective refit (`CollectiveWeightSynchronizer` with `packed_broadcast_producer`). Every PP rank must consume the whole stream.
 - **Offload.** `offload_before_refit` releases the stage's forward cache and receive buffers before rollout; the next schedule call reallocates them.
 - **TransferQueue.** The replica group is the flattened `(pp, cp, tp)` sub-mesh, so one rank per DP replica writes back.
+
+## Non-Colocated Refit Validation
+
+Matched 50-update runs on H100 8-GPU nodes compare `PP=1` against `PP=2` with non-colocated NCCL collective refit (`generation.colocated.enabled=false`, `generation.refit_transport=null`), including mid-run checkpoint save and resume:
+
+| Model (layout) | Algorithm | Step 50 val accuracy (`PP=1` / `PP=2`) | Mean `gen_kl_error` (`PP=1` / `PP=2`) | Median step time s (`PP=1` / `PP=2`) | Median weight sync s (`PP=1` / `PP=2`) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Qwen3.5-35B-A3B Base (16t + 8g, vLLM TP=8; EP=16 vs EP=8) | V1 Non-coloc GRPO | 0.590 / 0.609 | 8.6e-4 / 8.5e-4 | 302.6 / 317.2 | 2.93 / 3.82 |
+| Nemotron-3.5-Lightning-30B-A3B (16t + 16g, vLLM TP=4; EP=8) | V1 Non-coloc DAPO | 0.613 / 0.637 | 1.58e-3 / 1.60e-3 | 360.7 / 362.0 | 2.75 / 3.17 |
+
+For full-batch SingleController `PP=1` versus `PP=2` results, see [automodel-single-controller-full-batch.md](./automodel-single-controller-full-batch.md#full-batch-pipeline-parallel-validation).
+
+![AutoModel Non-Colocated Collective Refit: PP=1 vs PP=2 on Qwen3.5-35B-A3B GRPO and Nemotron-3.5-Lightning-30B-A3B DAPO](../assets/automodel-pp/pp1-vs-pp2-noncoloc-qwen35-nemotron35.png)
 
 ## Limitations
 
 - Only 1F1B. Interleaved and V-shaped schedules place several stages on one rank and would need per-rank lists of stages, optimizers, and schedulers.
 - Inputs that a model's `get_pipeline_kwargs_chunk_dims` hook splits along a non-batch dimension, such as multimodal M-RoPE `position_ids`, are rejected when a batch is planned.
-- SingleController streaming updates need an upstream fix that preserves gradients across stage re-initialization.
+- SingleController full-batch PP training (`min_groups_for_streaming_train == num_prompts_per_step`) is supported through the split lifecycle (`begin_train_step` / `train_microbatch` / `finish_train_step` / `abort_train_step`). SingleController streaming PP updates remain rejected because they need an upstream fix that preserves gradients across stage re-initialization.
