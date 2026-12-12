@@ -175,6 +175,9 @@ policy:
   train_micro_batch_size: 4
   generation_batch_size: 32 # Only used when generating using HF backend
   logprob_batch_size: ${policy.train_micro_batch_size}
+  # Optional TransferQueue caps; leave the logprob key absent to inherit the training cap.
+  # train_max_physical_rows_per_dispatch: null  # Uncapped; set an aligned positive row count to cap.
+  # logprob_max_physical_rows_per_dispatch: null  # Uncomment to disable the logprob cap independently.
   max_total_sequence_length: 512
   precision: "bfloat16"
   logprob_chunk_size: null

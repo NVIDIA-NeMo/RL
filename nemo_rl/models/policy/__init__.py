@@ -759,7 +759,26 @@ class OnPolicyDistillationFullTransport(TypedDict):
     teacher_index_field: str | None
 
 
-class PolicyConfig(TypedDict):
+class PolicyDispatchLimits(TypedDict):
+    """Dispatch caps shared by the YAML schema and direct TQPolicy callers."""
+
+    # Bound the physical data-plane rows one split training dispatch
+    # materializes. Must be a multiple of DP world size (and of
+    # DP * train_micro_batch_size under static batching) so every partition
+    # remains aligned for sharding. The optimizer step and its normalization
+    # still span the whole batch, since dispatches accumulate into one open
+    # train step.
+    train_max_physical_rows_per_dispatch: NotRequired[
+        Annotated[int, Field(strict=True, gt=0)] | None
+    ]
+    # Omission inherits the training bound; explicit null disables this cap.
+    # Must satisfy the same DP (and static logprob_batch_size) alignment.
+    logprob_max_physical_rows_per_dispatch: NotRequired[
+        Annotated[int, Field(strict=True, gt=0)] | None
+    ]
+
+
+class PolicyConfig(PolicyDispatchLimits):
     model_name: str
     tokenizer: TokenizerConfig
     train_global_batch_size: int

@@ -23,6 +23,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from omegaconf import DictConfig, OmegaConf
+from pydantic import ValidationError
 
 from examples import run_grpo_single_controller, run_single_controller_simulator
 from nemo_rl.algorithms.grpo import GRPOConfig
@@ -38,12 +39,64 @@ from nemo_rl.algorithms.single_controller_utils.watchdog import (
 )
 from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
 from nemo_rl.utils.checkpoint import CheckpointingConfig
+from nemo_rl.utils.config import register_omegaconf_resolvers
 from nemo_rl.utils.logger import LoggerConfig
 
 _RECIPE_PATH = "config.yaml"
 _SIMULATOR_PATH = "simulator.yaml"
 # Both launchers share one launch path; a test parametrized over them holds for each.
 _ENTRYPOINTS = [run_grpo_single_controller, run_single_controller_simulator]
+
+
+@pytest.fixture
+def dispatch_limit_recipe(tmp_path: Path) -> str:
+    register_omegaconf_resolvers()
+    base = (
+        Path(__file__).resolve().parents[3]
+        / "examples/configs/grpo_math_1B_automodel_single_controller.yaml"
+    )
+    recipe = tmp_path / "config.yaml"
+    recipe.write_text(
+        f"defaults: {base}\npolicy:\n  train_max_physical_rows_per_dispatch: 64\n"
+    )
+    return str(recipe)
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["train_max_physical_rows_per_dispatch", "logprob_max_physical_rows_per_dispatch"],
+)
+@pytest.mark.parametrize("value", ["true", "2.0", "'2'", "0", "-1"])
+def test_load_config_rejects_invalid_dispatch_limit_overrides(
+    dispatch_limit_recipe: str, field: str, value: str
+) -> None:
+    # The training cap is inherited from the recipe; the logprob override
+    # adds its optional key. Neither override should be coerced to an int.
+    with pytest.raises(ValidationError) as exc_info:
+        entrypoint_utils._load_config(
+            dispatch_limit_recipe, [f"++policy.{field}={value}"], simulator=None
+        )
+    assert [error["loc"] for error in exc_info.value.errors()] == [("policy", field)]
+
+
+def test_load_config_keeps_missing_dispatch_limit_distinct_from_null(
+    dispatch_limit_recipe: str,
+) -> None:
+    train_key = "train_max_physical_rows_per_dispatch"
+    logprob_key = "logprob_max_physical_rows_per_dispatch"
+    inherited = entrypoint_utils._load_config(
+        dispatch_limit_recipe, [], simulator=None
+    ).policy
+    assert inherited[train_key] == 64
+    assert logprob_key not in inherited
+
+    uncapped = entrypoint_utils._load_config(
+        dispatch_limit_recipe,
+        [f"policy.{train_key}=null", f"+policy.{logprob_key}=null"],
+        simulator=None,
+    ).policy
+    assert uncapped[train_key] is None
+    assert uncapped[logprob_key] is None
 
 
 @pytest.fixture
