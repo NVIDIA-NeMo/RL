@@ -43,6 +43,9 @@ class SimpleLoraMock(nn.Module):
         self.lora_A = nn.Linear(in_features, lora_dim, bias=False)
         self.lora_B = nn.Linear(lora_dim, out_features, bias=False)
 
+    def _adapter_weights(self):
+        return self.lora_A.weight, self.lora_B.weight
+
 
 def test_lora_init_statistical_properties():
     """
