@@ -46,8 +46,8 @@ REWRITES = [
         "__call__",
         compile_cache.name_torch_compile_cache_per_device,
         {
-            V0_33: "5d2e0bdf704337c1948fe0d673ef0d7646a3e1302335a2168e5a7ae965e32667"
-        },  # pragma: allowlist secret
+            V0_33: "5d2e0bdf704337c1948fe0d673ef0d7646a3e1302335a2168e5a7ae965e32667",  # pragma: allowlist secret
+        },
     ),
     (
         "vllm.compilation.decorators",
@@ -55,8 +55,8 @@ REWRITES = [
         "_support_torch_compile",
         compile_cache.name_aot_compile_cache_per_device,
         {
-            V0_33: "c785b3c0c4259e483b7c2a4adb3f0e032d3993bb07eb15a71b27b179994704fb"
-        },  # pragma: allowlist secret
+            V0_33: "c785b3c0c4259e483b7c2a4adb3f0e032d3993bb07eb15a71b27b179994704fb",  # pragma: allowlist secret
+        },
     ),
     (
         f"{M}.radio",
@@ -64,8 +64,8 @@ REWRITES = [
         "load_weights",
         models.fill_radio_layerscale,
         {
-            V0_33: "de3eca20ad866f9e8b47e0959f1e0f524dcc8bc4b889b453d8807051c9cfa77b"
-        },  # pragma: allowlist secret
+            V0_33: "de3eca20ad866f9e8b47e0959f1e0f524dcc8bc4b889b453d8807051c9cfa77b",  # pragma: allowlist secret
+        },
     ),
     (
         f"{M}.radio",
@@ -73,8 +73,8 @@ REWRITES = [
         "load_weights",
         models.load_native_radio_names,
         {
-            V0_33: "de3eca20ad866f9e8b47e0959f1e0f524dcc8bc4b889b453d8807051c9cfa77b"
-        },  # pragma: allowlist secret
+            V0_33: "de3eca20ad866f9e8b47e0959f1e0f524dcc8bc4b889b453d8807051c9cfa77b",  # pragma: allowlist secret
+        },
     ),
     (
         f"{M}.nano_nemotron_vl",
@@ -82,8 +82,8 @@ REWRITES = [
         "load_weights",
         models.route_native_radio_names_to_vision_model,
         {
-            V0_33: "834c46a822f5f2175fbabd545effa15f1721cb55e7c3f696b8615393ba4f8668"
-        },  # pragma: allowlist secret
+            V0_33: "834c46a822f5f2175fbabd545effa15f1721cb55e7c3f696b8615393ba4f8668",  # pragma: allowlist secret
+        },
     ),
     (
         f"{M}.nano_nemotron_vl",
@@ -91,8 +91,8 @@ REWRITES = [
         "load_weights",
         models.load_nano_vl_projector_through_hooks,
         {
-            V0_33: "834c46a822f5f2175fbabd545effa15f1721cb55e7c3f696b8615393ba4f8668"
-        },  # pragma: allowlist secret
+            V0_33: "834c46a822f5f2175fbabd545effa15f1721cb55e7c3f696b8615393ba4f8668",  # pragma: allowlist secret
+        },
     ),
     (
         f"{M}.nano_nemotron_vl",
@@ -100,8 +100,8 @@ REWRITES = [
         "__init__",
         models.match_final_vision_layernorm,
         {
-            V0_33: "d619ee4742f9808455149da28e50d1be0e2d0deb7351a2524020940bb2835980"
-        },  # pragma: allowlist secret
+            V0_33: "d619ee4742f9808455149da28e50d1be0e2d0deb7351a2524020940bb2835980",  # pragma: allowlist secret
+        },
     ),
     (
         f"{M}.nano_nemotron_vl",
@@ -109,8 +109,8 @@ REWRITES = [
         "extract_feature_dynamic",
         models.match_final_vision_layernorm,
         {
-            V0_33: "312115ea5974956486b385c858546b785dc09fa71d69640d82f9a98a933a37a8"
-        },  # pragma: allowlist secret
+            V0_33: "312115ea5974956486b385c858546b785dc09fa71d69640d82f9a98a933a37a8",  # pragma: allowlist secret
+        },
     ),
     (
         f"{M}.nano_nemotron_vl",
@@ -118,8 +118,8 @@ REWRITES = [
         "extract_feature",
         models.match_final_vision_layernorm,
         {
-            V0_33: "afbbdb6f2b09c91784db9c656b2f6809e2d860a87ed6cb39d890ea831d86711c"
-        },  # pragma: allowlist secret
+            V0_33: "afbbdb6f2b09c91784db9c656b2f6809e2d860a87ed6cb39d890ea831d86711c",  # pragma: allowlist secret
+        },
     ),
     (
         f"{M}.deepseek_v2",
@@ -127,8 +127,8 @@ REWRITES = [
         "__init__",
         models.keep_glm_moe_local_sequence_parallel,
         {
-            V0_33: "bfbe4abc03a31f475a6a954a1ddaf53958afe5c59d200019d43502eac5c1cc1d"
-        },  # pragma: allowlist secret
+            V0_33: "bfbe4abc03a31f475a6a954a1ddaf53958afe5c59d200019d43502eac5c1cc1d",  # pragma: allowlist secret
+        },
     ),
     (
         "vllm.distributed.device_communicators.shm_broadcast",
@@ -136,8 +136,8 @@ REWRITES = [
         "__init__",
         distributed.bind_message_queue_in_port_band,
         {
-            V0_33: "4e4b88d58ea26f0d08525543bdbbb28cb72df9f99b599ab45e5785eca076daf9"
-        },  # pragma: allowlist secret
+            V0_33: "4e4b88d58ea26f0d08525543bdbbb28cb72df9f99b599ab45e5785eca076daf9",  # pragma: allowlist secret
+        },
     ),
 ]
 IDS = [
