@@ -74,7 +74,7 @@ def test_lookahead_supported(
         ("policy.sequence_packing.enabled", True),
         ("policy.dynamic_batching.enabled", True),
         ("policy.automodel_cfg.tensor_parallel_size", 2),
-        ("policy.automodel_cfg.context_parallel_size", 2),
+        ("policy.automodel_cfg.context_parallel_size", 0),
         ("policy.automodel_cfg.dp_replicate_size", 2),
         ("policy.automodel_cfg.cpu_offload", True),
         ("policy.automodel_cfg.custom_parallel_plan", "my.plan"),
@@ -150,3 +150,11 @@ def test_streaming_rejects_independent_loss_normalization(config, option, value)
     config["loss_fn"][option] = value
     with pytest.raises(ValueError, match=r"loss_fn\.positive_example_nll_weight"):
         _validate_automodel_single_controller_config(MasterConfig(**config))
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
+def test_context_parallel_supported(config: dict[str, Any], streaming: bool) -> None:
+    config["policy"]["automodel_cfg"]["context_parallel_size"] = 2
+    if streaming:
+        config["async_rl"]["min_groups_for_streaming_train"] = 1
+    validate_single_controller_config(MasterConfig(**config))
