@@ -118,5 +118,9 @@ run_quant_rollout_case() {
 
 run_quant_rollout_case w4a16_real_quant examples/modelopt/quant_configs/nvfp4_a16_mlp_only.yaml true 0.003 1.05 Qwen/Qwen2.5-0.5B "$@"
 run_quant_rollout_case w4a8_fake_quant examples/modelopt/quant_configs/nvfp4_w4a8_fp8.yaml false 0.02 1.15 Qwen/Qwen2.5-0.5B "$@"
+# Native FP8 KV storage with CUDA graphs, so the refit runs through vLLM's graph-captured attention.
+run_quant_rollout_case kv_fp8_real_quant examples/modelopt/quant_configs/kv_cache_fp8.yaml true 0.08 2.0 Qwen/Qwen2.5-0.5B \
+    policy.generation.vllm_cfg.enforce_eager=false "$@"
+assert_grep "Using fp8_e4m3 data type to store kv cache" "$EXP_DIR/kv_fp8_real_quant/run.log"
 
-echo "[PASS] ModelOpt W4A16 real-quant and W4A8 fake-quant rollout functional test"
+echo "[PASS] ModelOpt W4A16 real-quant, W4A8 fake-quant and native FP8 KV rollout functional test"
