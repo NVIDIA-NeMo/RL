@@ -815,7 +815,7 @@ class TokenCaptureConfig(BaseModel, extra="allow"):
     # (policy.generation.dynamo): same workers and capture code, but Gym's
     # dynamo_worker handler sends capture fields in nvext, because the frontend
     # carries only OpenAI fields plus nvext.
-    generation_backend: Optional[Literal["vllm", "megatron", "dynamo"]] = None
+    generation_backend: Optional[Literal["vllm", "megatron", "dynamo", "trtllm"]] = None
     # Keep routed_experts out of canonical rows and assemble them on policy
     # workers from strict staged-fragment plans.
     defer_routed_experts_to_policy: bool = False

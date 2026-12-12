@@ -1,0 +1,40 @@
+defaults: ./grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1.yaml
+checkpointing:
+  checkpoint_dir: results/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1-single-controller
+  metric_name: null
+  save_data_plane: true
+grpo:
+  async_grpo: null
+  val_period: 0
+  invalid_tool_call_advantage: null
+  malformed_thinking_advantage: null
+loss_fn:
+  force_on_policy_ratio: false
+policy:
+  generation:
+    trtllm_cfg:
+      in_flight_weight_updates: true
+      recompute_kv_cache_after_weight_updates: ${async_rl.recompute_kv_cache_after_weight_updates}
+token_capture:
+  enabled: true
+data_plane:
+  enabled: true
+  impl: transfer_queue
+  backend: simple
+  claim_meta_poll_interval_s: 0.5
+  simple:
+    num_storage_units: ${mul:2, ${cluster.num_nodes}}
+async_rl:
+  recompute_kv_cache_after_weight_updates: true
+  generation_fleet_health:
+    refit_timeout_s: null
+  sampler:
+    name: ready_first
+    max_staleness_versions: 1
+  min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
+  max_inflight_prompts: ${grpo.num_prompts_per_step}
+  max_buffered_rollouts: ${mul:${grpo.num_prompts_per_step}, 2}
+logger:
+  log_dir: logs/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1-single-controller
+  wandb:
+    name: grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1-single-controller
