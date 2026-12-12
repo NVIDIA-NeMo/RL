@@ -25,6 +25,3 @@ NSYS_WORKER_PATTERNS = "NRL_NSYS_WORKER_PATTERNS"
 # Opt-in feature ("1"): one compile-cache folder per GPU. NeMo RL sets it when
 # persistent compile caches are on (nemo_rl/utils/compile_cache.py).
 COMPILE_CACHE_PER_DEVICE = "NRL_VLLM_COMPILE_CACHE_PER_DEVICE"
-
-# Escape hatch for check_vllm_version(), for a custom vLLM build.
-ALLOW_ANY_VLLM = "NRL_VLLM_PLUGIN_ALLOW_ANY_VLLM"

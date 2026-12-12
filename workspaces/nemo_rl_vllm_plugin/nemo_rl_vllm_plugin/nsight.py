@@ -35,7 +35,9 @@ import os
 import sys
 from typing import Any
 
+from nemo_rl_vllm_plugin import envs
 from nemo_rl_vllm_plugin.patching import wrap
+from nemo_rl_vllm_plugin.versions import Change
 
 logger = logging.getLogger(__name__)
 
@@ -327,3 +329,12 @@ def install_inner_worker_nsight() -> None:
         lambda original: _wrap_build_runtime_env(original, executor_module),
     ):
         logger.info("Installed NeMo-RL deferred-capture nsight config on RayExecutorV2")
+
+
+CHANGES = (
+    Change(
+        "deferred-capture nsight on vLLM's inner workers",
+        by_vllm={">=0.33,<0.34": install_inner_worker_nsight},
+        env=envs.NSYS_WORKER_PATTERNS,
+    ),
+)
