@@ -4772,6 +4772,8 @@ class TestSetupModelAndOptimizer:
         mock_pg_collection,
     ):
         """Test setup_model_and_optimizer with MoE router freezing."""
+        from megatron.core.transformer.module import Float16Module
+
         from nemo_rl.models.megatron.setup import setup_model_and_optimizer
 
         # Setup mocks
@@ -4808,22 +4810,111 @@ class TestSetupModelAndOptimizer:
         policy_cfg = {
             "megatron_cfg": {
                 "freeze_moe_router": True,  # Enable MoE router freezing
+                "freeze_config": {"unfreeze_indexer": True},
+                "freeze_params_regex": r"^decoder\.indexer\.",
             }
         }
+
+        def _replace_indexer(megatron_model):
+            chunks = (
+                megatron_model if isinstance(megatron_model, list) else [megatron_model]
+            )
+            for model_module in chunks:
+                target = (
+                    model_module.module
+                    if isinstance(model_module, Float16Module)
+                    else model_module
+                )
+                target.decoder.indexer = torch.nn.Linear(4, 4, bias=False)
 
         result = setup_model_and_optimizer(
             policy_cfg=policy_cfg,
             megatron_cfg=mock_megatron_cfg,
             load_optimizer=True,
+            additional_pre_wrap_hooks=[_replace_indexer],
         )
 
         # Verify get_model was called (the mixed_precision_wrapper should be CustomFloat16Module)
         mock_get_model.assert_called_once()
         call_kwargs = mock_get_model.call_args[1]
-        # Check that pre_wrap_hook is not empty when freeze_moe_router is True
-        assert len(call_kwargs.get("pre_wrap_hook", [])) > 0
+        hooks = call_kwargs.get("pre_wrap_hook", [])
+        assert len(hooks) == 4
+
+        # Verify hooks handle both production list-of-unwrapped-chunks and Float16Module
+        # inputs, unwrap inner_layer, and run freeze_params_regex last.
+        def _make_fake_model():
+            def _router_layer():
+                layer = torch.nn.Module()
+                layer.mlp = torch.nn.Module()
+                layer.mlp.router = torch.nn.Linear(4, 4, bias=False)
+                return layer
+
+            direct_layer = _router_layer()
+            wrapped_layer = torch.nn.Module()
+            wrapped_layer.inner_layer = _router_layer()
+            model = torch.nn.Module()
+            model.decoder = torch.nn.Module()
+            model.decoder.layers = torch.nn.ModuleList([direct_layer, wrapped_layer])
+            model.decoder.indexer = torch.nn.Linear(4, 4, bias=False)
+            model.proj = torch.nn.Linear(4, 4, bias=False)
+            model.freeze = lambda unfreeze_indexer=False: (
+                model.decoder.indexer.weight.requires_grad_(True)
+                if unfreeze_indexer
+                else None
+            )
+            return model, direct_layer, wrapped_layer
+
+        chunk_specs = [_make_fake_model(), _make_fake_model()]
+        chunk_list = [m for m, _, _ in chunk_specs]
+        for hook in hooks:
+            hook(chunk_list)
+        for model, direct_layer, wrapped_layer in chunk_specs:
+            assert direct_layer.mlp.router.weight.requires_grad is False
+            assert wrapped_layer.inner_layer.mlp.router.weight.requires_grad is False
+            assert model.decoder.indexer.weight.requires_grad is False
+            assert model.proj.weight.requires_grad is True
+
+        wrapped_model, direct_layer, wrapped_layer = _make_fake_model()
+        fp16_wrapped = Float16Module.__new__(Float16Module)
+        torch.nn.Module.__init__(fp16_wrapped)
+        fp16_wrapped.module = wrapped_model
+        for hook in hooks:
+            hook(fp16_wrapped)
+        assert direct_layer.mlp.router.weight.requires_grad is False
+        assert wrapped_layer.inner_layer.mlp.router.weight.requires_grad is False
+        assert wrapped_model.decoder.indexer.weight.requires_grad is False
+        assert wrapped_model.proj.weight.requires_grad is True
 
         assert result.param_sync_func == mock_model_chunk.start_param_sync
+
+    def test_moe_float16_module_re_enables_float32_bias_through_inner_layer(self):
+        """MoEFloat16Module.re_enable_float32_expert_bias handles direct and inner_layer-wrapped layers."""
+        from nemo_rl.models.megatron.setup import MoEFloat16Module
+
+        direct_maintain = MagicMock()
+        wrapped_maintain = MagicMock()
+        direct_layer = SimpleNamespace(
+            mlp=SimpleNamespace(
+                router=SimpleNamespace(_maintain_float32_expert_bias=direct_maintain)
+            )
+        )
+        wrapped_layer = SimpleNamespace(
+            inner_layer=SimpleNamespace(
+                mlp=SimpleNamespace(
+                    router=SimpleNamespace(
+                        _maintain_float32_expert_bias=wrapped_maintain
+                    )
+                )
+            )
+        )
+        fake_model = SimpleNamespace(
+            decoder=SimpleNamespace(layers=[direct_layer, wrapped_layer])
+        )
+        moe_fp16 = MoEFloat16Module.__new__(MoEFloat16Module)
+        moe_fp16.module = fake_model
+        moe_fp16.re_enable_float32_expert_bias()
+        direct_maintain.assert_called_once()
+        wrapped_maintain.assert_called_once()
 
 
 @pytest.mark.mcore

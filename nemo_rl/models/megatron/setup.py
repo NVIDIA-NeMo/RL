@@ -17,6 +17,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 import warnings
@@ -2402,6 +2403,33 @@ def _create_draft_pre_wrap_hook(
     return draft_pre_wrap_hook
 
 
+def _create_freeze_params_regex_hook(
+    freeze_params_regex: str,
+) -> Callable[[Any], None]:
+    """Build a pre-wrap hook that freezes parameters matching ``freeze_params_regex``."""
+    freeze_pattern = re.compile(freeze_params_regex)
+
+    def freeze_by_regex(megatron_model: Any) -> None:
+        model_chunks = (
+            megatron_model if isinstance(megatron_model, list) else [megatron_model]
+        )
+        matched_count = 0
+        for model_module in model_chunks:
+            if isinstance(model_module, Float16Module):
+                model_module = model_module.module
+            for name, param in model_module.named_parameters():
+                if freeze_pattern.search(name):
+                    param.requires_grad = False
+                    matched_count += 1
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        print(
+            f"freeze_params_regex={freeze_params_regex!r}: matched {matched_count} "
+            f"parameter tensors locally on rank {rank}"
+        )
+
+    return freeze_by_regex
+
+
 _BRIDGE_SIGNAL_HANDLER_PATCHED = False
 
 
@@ -2650,11 +2678,25 @@ def setup_model_and_optimizer(
                 if hasattr(model_module, "language_model"):
                     model_module = model_module.language_model
                 for layer in model_module.decoder.layers:
-                    if hasattr(layer, "mlp") and hasattr(layer.mlp, "router"):
-                        layer.mlp.router.weight.requires_grad = False
+                    # Hybrid/hyper-connection wrappers (e.g. HyperConnectionHybridLayer)
+                    # store the underlying transformer block under `.inner_layer`.
+                    inner = getattr(layer, "inner_layer", None)
+                    if inner is None:
+                        inner = layer
+                    if hasattr(inner, "mlp") and hasattr(inner.mlp, "router"):
+                        inner.mlp.router.weight.requires_grad = False
 
         mixed_precision_wrapper = MoEFloat16Module
         pre_wrap_hook.extend([freeze_moe_router])
+
+    freeze_params_regex = cast(MegatronConfig, policy_cfg["megatron_cfg"]).get(
+        "freeze_params_regex"
+    )
+    freeze_by_regex_hook = (
+        _create_freeze_params_regex_hook(freeze_params_regex)
+        if freeze_params_regex
+        else None
+    )
 
     freeze_config = policy_cfg["megatron_cfg"].get("freeze_config")
     if freeze_config:
@@ -2790,6 +2832,9 @@ def setup_model_and_optimizer(
 
     if additional_pre_wrap_hooks:
         pre_wrap_hook.extend(additional_pre_wrap_hooks)
+
+    if freeze_by_regex_hook is not None:
+        pre_wrap_hook.append(freeze_by_regex_hook)
 
     # Model, optimizer, and learning rate.
     pg_collection = ProcessGroupCollection.use_mpu_process_groups()
@@ -3370,7 +3415,10 @@ class MoEFloat16Module(Float16Module):
             module = module.language_model
         if hasattr(module, "decoder") and hasattr(module.decoder, "layers"):
             for layer in module.decoder.layers:
-                mlp = getattr(layer, "mlp", None)
+                inner = getattr(layer, "inner_layer", None)
+                if inner is None:
+                    inner = layer
+                mlp = getattr(inner, "mlp", None)
                 router = getattr(mlp, "router", None) if mlp is not None else None
                 if router is not None and hasattr(
                     router, "_maintain_float32_expert_bias"
