@@ -1,0 +1,9 @@
+skill: nemo-rl:approve-when-fixed
+starters:
+  low_risk: [NVIDIA-NeMo/rl_reviewers, NVIDIA-NeMo/rl_maintainers]
+  other: [NVIDIA-NeMo/rl_maintainers]
+low_risk_labels:
+  complexity: [low]
+  convergence-risk: [none]
+  proof: [none, functionality]
+author_orgs: [NVIDIA, NVIDIA-NeMo]
