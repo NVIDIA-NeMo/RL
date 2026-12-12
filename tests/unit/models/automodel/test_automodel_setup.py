@@ -2052,7 +2052,7 @@ class TestSetupModelAndOptimizer:
     @patch("nemo_rl.models.automodel.setup.torch.optim.lr_scheduler.LambdaLR")
     @patch("nemo_rl.models.automodel.setup.torch.distributed.get_rank")
     @patch("nemo_rl.models.automodel.setup.get_class")
-    @patch("nemo_rl.models.automodel.setup.PeftConfig")
+    @patch("nemo_rl.models.automodel.setup.PeftConfig", wraps=None)
     @pytest.mark.parametrize(
         "weights_path,restore_from",
         [(None, None), (None, "/donor"), ("/resume", "/donor")],
@@ -2074,12 +2074,17 @@ class TestSetupModelAndOptimizer:
         restore_from,
     ):
         """Test model setup with LoRA enabled."""
+        from dataclasses import fields as dataclass_fields
+
+        from nemo_automodel.components._peft.lora import PeftConfig as RealPeftConfig
+
         mock_get_rank.return_value = 0
         mock_lambda_lr.return_value = MagicMock()
 
+        mock_peft_config.__dataclass_fields__ = RealPeftConfig.__dataclass_fields__
         mock_peft_config_instance = MagicMock()
         mock_peft_config_instance.lora_A_init = "kaiming"
-        mock_peft_config.from_dict.return_value = mock_peft_config_instance
+        mock_peft_config.return_value = mock_peft_config_instance
 
         mock_model = MagicMock()
         mock_model.state_dict.return_value = {}
@@ -2094,7 +2099,7 @@ class TestSetupModelAndOptimizer:
         mock_config["automodel_cfg"]["lora_cfg"] = {
             "enabled": True,
             "use_triton": False,
-            "rank": 8,
+            "dim": 8,
             "restore_from": restore_from,
         }
 
@@ -2107,7 +2112,11 @@ class TestSetupModelAndOptimizer:
             weights_path=weights_path,
         )
 
-        mock_peft_config.from_dict.assert_called_once()
+        expected_fields = {f.name for f in dataclass_fields(RealPeftConfig)}
+        assert "enabled" not in expected_fields
+        mock_peft_config.assert_called_once_with(
+            use_triton=False, dim=8, lora_dtype="torch.float32"
+        )
         # Verify peft_config was passed to from_pretrained
         call_kwargs = mock_runtime_config.model_class.from_pretrained.call_args[1]
         assert call_kwargs["peft_config"] == mock_peft_config_instance
