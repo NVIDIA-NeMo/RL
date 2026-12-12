@@ -120,7 +120,7 @@ def main() -> None:
         )
     if config.ppo.value_training_mode != "whole_batch":
         raise ValueError(
-            "ppo.value_training_mode=split is only supported by the "
+            f"ppo.value_training_mode={config.ppo.value_training_mode} is only supported by the "
             "SingleController PPO entrypoint (run_grpo_single_controller.py); "
             "the legacy PPO entrypoint requires whole_batch."
         )

@@ -371,7 +371,7 @@ value_loss_fn:
 **PPO-specific parameters:**
 - **`ppo.ppo_epochs`**: Number of actor training updates per rollout batch
 - **`ppo.critic_ppo_epochs`**: Number of critic training updates per rollout batch. It can differ from `ppo_epochs`; the exemplar defaults it to `${ppo.ppo_epochs}`.
-- **`ppo.value_training_mode`**: SingleController critic execution: `whole_batch` (default) trains each epoch on the assembled batch; `split` replays its chunks and performs one optimizer update per epoch. Split mode does not currently overlap critic training with policy work.
+- **`ppo.value_training_mode`**: SingleController critic execution: `whole_batch` (default) trains each epoch on the assembled batch; `split` uses the per-chunk API with one optimizer update per critic epoch. `streamed` accumulates the first critic epoch as chunks arrive.
 - **`ppo.policy_training_start_step`**: Number of critic-only warmup steps before policy training begins
 - **`ppo.warm_start_value_checkpoint`**: Checkpoint step directory whose `value/` seeds the critic on a fresh run. See [Warm-Starting the Critic](#warm-starting-the-critic)
 - **`ppo.seq_logprob_error_threshold`**: Nullable sequence-level multiplicative probability-error threshold. PPO always logs sequence-level train/generation mismatch metrics; when this is set, sequences above the threshold are excluded from loss and, by default (`masked_reward_policy: exclude`), advantage computation. With SingleController PPO's `masked_reward_policy: include`, verified real response tokens remain in GAE and whitening; policy and critic loss masks and execution-padding exclusion are unchanged.
@@ -384,6 +384,14 @@ value_loss_fn:
 - **`loss_fn.positive_example_nll_weight`**: VAPO NLL auxiliary loss weight on correct samples (0 = disabled)
 
 For synchronous PPO, the remaining clipping, KL, sampling, and reward options work as documented in the [GRPO Guide](grpo.md). Async PPO has the limitations listed above.
+
+### Streaming critic training
+
+| SingleController option | Default | Behavior and requirements |
+| --- | --- | --- |
+| `ppo.value_training_mode: streamed` | `whole_batch` | Accumulates the first critic epoch alongside policy backward, then overlaps critic commit and remaining epochs with policy commit/refit. Requires dedicated Megatron value GPUs (`value.dedicated: true`), a Megatron policy, non-colocated generation, `async_rl.min_groups_for_streaming_train < ppo.num_prompts_per_step`, `ppo.ppo_epochs: 1`, and `ppo.adv_estimator.normalize_advantages: false`. Uses classic Megatron DDP rather than FSDP. Both models finish before sample cleanup, metrics, and checkpointing. Use the SingleController entrypoint for this mode. |
+
+For a matched performance comparison, switch only `ppo.value_training_mode` between `split` and `streamed` and keep the hardware, placement, selected samples, token counts, and chunk sizes/counts fixed across repeated multi-chunk updates. Compare steady-step wall time or valid tokens/sec/GPU. Critic phase timing spans both `timing/train/value_training_streamed` (chunk backward) and `timing/train/value_training` (commit and remaining epochs); comparing only the latter would omit streamed work. Overlapping phase times are not additive wall time.
 
 ## Metrics
 
