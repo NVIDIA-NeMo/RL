@@ -479,6 +479,18 @@ class TimeoutChecker:
         remaining = self.seconds_until_save()
         return remaining is not None and remaining <= 0
 
+    def elapsed_s(self) -> float:
+        """Return the seconds since the clock started (job start when known)."""
+        return time.time() - self.start_time
+
+    def remaining_s(self) -> float:
+        """Return the seconds left before the deadline; ``inf`` without one.
+
+        Unlike ``seconds_until_save``, no iteration time is subtracted and the
+        value keeps counting after the guard has fired.
+        """
+        return self.last_save_time - self.elapsed_s()
+
     def check_save(self):
         # Flush
         sys.stdout.flush()

@@ -662,6 +662,33 @@ class TestTimeoutChecker:
     def test_seconds_until_save_without_a_deadline(self):
         assert TimeoutChecker(timeout=None).seconds_until_save() is None
 
+    def test_elapsed_and_remaining_s(self, monkeypatch):
+        now = [1_000.0]
+        monkeypatch.setattr("nemo_rl.utils.timer.time.time", lambda: now[0])
+        monkeypatch.setenv("NRL_JOB_START_EPOCH", "1000")
+        checker = TimeoutChecker(timeout="00:00:01:00", fit_last_save_time=True)
+        checker.start_iterations()
+
+        assert checker.elapsed_s() == 0.0
+        assert checker.remaining_s() == 60.0
+
+        now[0] += 45.0
+        checker.mark_iteration()
+        assert checker.elapsed_s() == 45.0
+        # No iteration time is subtracted, unlike seconds_until_save.
+        assert checker.remaining_s() == 15.0
+        assert checker.seconds_until_save() == -30.0
+
+        # It keeps counting after the guard fired.
+        assert checker.check_save() is True
+        now[0] += 16.0
+        assert checker.remaining_s() == -1.0
+
+    def test_remaining_s_is_infinite_without_a_deadline(self):
+        checker = TimeoutChecker(timeout=None)
+
+        assert checker.remaining_s() == float("inf")
+
     def test_fit_last_save_time_enabled(self):
         # Create a TimeoutChecker with a 3-second timeout and enable fit_last_save_time logic
         checker = TimeoutChecker(timeout="00:00:00:03", fit_last_save_time=True)
