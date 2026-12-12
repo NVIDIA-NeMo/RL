@@ -302,6 +302,7 @@ def fix_gemma3_vision_weight_name(key: str) -> str:
 
 _GEMMA4_UNIFIED_MULTIMODAL_WEIGHT_MARKERS = (
     "model.embed_vision.",
+    "model.vision_embedder.",
     "model.embed_audio.",
 )
 
