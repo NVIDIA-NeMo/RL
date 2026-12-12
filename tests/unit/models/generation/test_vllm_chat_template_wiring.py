@@ -1073,9 +1073,14 @@ def test_setup_refuses_a_full_generator_without_the_restored_call_arguments():
 
 @pytest.mark.nemo_gym
 @pytest.mark.parametrize("rewrite_history", [False, True])
-@pytest.mark.parametrize("render_only", [False, True])
+@pytest.mark.parametrize(
+    "render_only,bridge", [(False, False), (False, True), (True, False)]
+)
 def test_system_suffix_checks_rendered_prefix_before_capture(
-    monkeypatch: pytest.MonkeyPatch, rewrite_history: bool, render_only: bool
+    monkeypatch: pytest.MonkeyPatch,
+    rewrite_history: bool,
+    render_only: bool,
+    bridge: bool,
 ) -> None:
     """A harmless history rewrite must root without rejecting the instruction."""
     from nemo_gym.token_id_capture.replay import replay_context, summarize_replay
@@ -1132,6 +1137,7 @@ def test_system_suffix_checks_rendered_prefix_before_capture(
     monkeypatch.setattr(VllmAsyncGenerationWorkerImpl, "_begin_request_capture", begin)
     renderers, _, _ = _build_server(monkeypatch, {})
     renderer = renderers[0]
+    renderer._host.cfg["vllm_cfg"]["tito_interface"] = bridge
     renderer.renderer = SimpleNamespace(tokenizer=SimpleNamespace(eos_token_id=2))
     renderer.model_config = SimpleNamespace(max_model_len=64)
     request = SimpleNamespace(required_prefix_token_ids=None)
@@ -1154,6 +1160,7 @@ def test_system_suffix_checks_rendered_prefix_before_capture(
             "text" if rewrite_history else "token_in"
         )
         assert resolve.call_count == int(not rewrite_history)
+        assert begin.call_args.kwargs["rewritten_history"] == rewrite_history
     assert renders == [3, 3, 2]
 
 
