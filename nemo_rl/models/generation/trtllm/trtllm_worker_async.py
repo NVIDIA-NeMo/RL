@@ -41,7 +41,11 @@ from nemo_rl.models.generation.interfaces import (
     GenerationOutputSpec,
     verify_right_padding,
 )
-from nemo_rl.models.generation.trtllm.config import TrtllmConfig, role_engine_config
+from nemo_rl.models.generation.trtllm.config import (
+    TrtllmConfig,
+    resolve_trtllm_logprobs_mode,
+    role_engine_config,
+)
 
 
 def _tag_nsys_output(output_spec: str, tag: str) -> str:
@@ -847,12 +851,13 @@ class TrtllmAsyncGenerationWorkerImpl:
         top_k_cfg = self.cfg["top_k"]
         top_k_val = 1 if greedy else (top_k_cfg if top_k_cfg is not None else 0)
         temperature = 0.0 if greedy else self.cfg["temperature"]
+        top_p = self.cfg["top_p"]
 
         stop_ids = list(self.cfg.get("stop_token_ids") or [])
 
         return self.TrtSamplingParams(
             temperature=temperature,
-            top_p=self.cfg["top_p"],
+            top_p=top_p,
             top_k=top_k_val,
             max_tokens=self.cfg["max_new_tokens"],
             stop_token_ids=stop_ids or None,
@@ -861,6 +866,11 @@ class TrtllmAsyncGenerationWorkerImpl:
             # logprob alignment with training-side Megatron.
             include_stop_str_in_output=True,
             logprobs=True,
+            logprobs_mode=resolve_trtllm_logprobs_mode(
+                temperature=float(temperature),
+                top_p=float(top_p),
+                top_k=int(top_k_val),
+            ),
             logprobs_simple_format=True,
         )
 

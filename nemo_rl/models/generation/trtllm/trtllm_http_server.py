@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 from nemo_rl.models.generation.openai_server_utils import (
     replace_prefix_tokens,
 )
+from nemo_rl.models.generation.trtllm.config import resolve_trtllm_logprobs_mode
 
 logger = logging.getLogger(__name__)
 
@@ -368,16 +369,22 @@ def _build_sampling_params(
     """
     # TRT-LLM spells "no top-k restriction" as 0, the generation config as null.
     top_k_cfg = sampling_config["top_k"]
+    temperature = float(sampling_config["temperature"])
+    top_p = float(sampling_config["top_p"])
+    top_k = int(top_k_cfg) if top_k_cfg is not None else 0
     stop_ids = list(stop_token_ids or [])
     return sampling_params_cls(
-        temperature=float(sampling_config["temperature"]),
-        top_p=float(sampling_config["top_p"]),
-        top_k=int(top_k_cfg) if top_k_cfg is not None else 0,
+        temperature=temperature,
+        top_p=top_p,
+        top_k=top_k,
         max_tokens=int(max_tokens),
         stop_token_ids=stop_ids or None,
         # Include generated stop tokens so generation_token_ids stays contiguous with the next turn's prompt.
         include_stop_str_in_output=True,
         logprobs=True,
+        logprobs_mode=resolve_trtllm_logprobs_mode(
+            temperature=temperature, top_p=top_p, top_k=top_k
+        ),
         logprobs_simple_format=True,
     )
 

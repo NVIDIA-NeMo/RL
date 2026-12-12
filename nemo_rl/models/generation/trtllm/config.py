@@ -259,3 +259,24 @@ def resolve_disagg_server_config(config: TrtllmConfig) -> TrtllmDisaggServerConf
             f"layout belongs in generation.disaggregation."
         )
     return TrtllmDisaggServerConfig.model_validate(raw)
+
+
+def resolve_trtllm_logprobs_mode(
+    *,
+    temperature: float,
+    top_p: float,
+    top_k: int,
+) -> Literal["processed", "raw"]:
+    """Select TRT-LLM ``logprobs_mode`` matching the trainer's sampling distribution.
+
+    Returns ``"processed"`` whenever non-greedy sampling alters the logit
+    distribution (``temperature != 1.0``, ``top_p < 1.0``, or ``top_k > 1``),
+    and ``"raw"`` for greedy decoding or unit temperature without filters
+    (where raw logprobs match the distribution without materializing full-vocab
+    softmax buffers in TRT-LLM's ``TorchSampler``).
+    """
+    if temperature <= 0.0 or top_k == 1:
+        return "raw"
+    if temperature != 1.0 or top_p < 1.0 or top_k > 1:
+        return "processed"
+    return "raw"
