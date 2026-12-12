@@ -16,6 +16,7 @@ import copy
 import datetime
 import hashlib
 import json
+import math
 import os
 import threading
 import time
@@ -76,7 +77,8 @@ from megatron.core.transformer.enums import AttnBackend, InferenceCudaGraphScope
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import get_model_config
-from transformers import PreTrainedTokenizerBase
+from megatron.training.models.base import ModelConfig as BuilderModelConfig
+from transformers import AutoConfig, PreTrainedTokenizerBase
 
 from nemo_rl.distributed.model_utils import patch_gpt_model_forward_for_linear_ce_fusion
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
@@ -1003,6 +1005,73 @@ def validate_megatron_config(megatron_cfg: Any, config: Mapping[str, Any]) -> No
         megatron_cfg.model.moe_hybridep_pad_uneven_dispatch_inputs = False
 
 
+_BUILDER_CKPT_NUMERIC_FIELDS = (
+    "layernorm_epsilon",
+    "rotary_base",
+    "rotary_percent",
+    "qk_layernorm",
+)
+_MISSING = object()
+
+
+def _arch_values_match(lhs: Any, rhs: Any) -> bool:
+    """Compare checkpoint and model scalar or sequence architecture values."""
+    if isinstance(lhs, (list, tuple)) or isinstance(rhs, (list, tuple)):
+        if not (isinstance(lhs, (list, tuple)) and isinstance(rhs, (list, tuple))):
+            return False
+        return len(lhs) == len(rhs) and all(
+            _arch_values_match(x, y) for x, y in zip(lhs, rhs)
+        )
+    if (
+        isinstance(lhs, (int, float))
+        and isinstance(rhs, (int, float))
+        and not isinstance(lhs, bool)
+        and not isinstance(rhs, bool)
+    ):
+        return math.isclose(lhs, rhs, rel_tol=1e-9, abs_tol=0.0)
+    return type(lhs) is type(rhs) and lhs == rhs
+
+
+def _warn_on_builder_checkpoint_mismatch(
+    *,
+    checkpoint_cfg: Any,
+    model_cfg: Any,
+    run_config_path: str,
+) -> None:
+    """Warn when the HF-rebuilt provider differs from the builder checkpoint on numeric fields."""
+    mismatches = []
+    for name in _BUILDER_CKPT_NUMERIC_FIELDS:
+        ckpt_value = getattr(checkpoint_cfg, name, _MISSING)
+        model_value = getattr(model_cfg, name, _MISSING)
+        if ckpt_value is _MISSING or model_value is _MISSING:
+            continue
+        if not _arch_values_match(ckpt_value, model_value):
+            mismatches.append(
+                f"{name}: checkpoint={ckpt_value!r}, policy={model_value!r}"
+            )
+    if mismatches:
+        warnings.warn(
+            f"Builder checkpoint config at {run_config_path} differs from the provider "
+            f"rebuilt from policy.model_name ({'; '.join(mismatches)}). Checkpoint "
+            "weights still load, while model numerics use the policy config; set "
+            "policy.hf_config_overrides or policy.megatron_cfg.model_overrides to "
+            "match the checkpoint.",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
+def _build_provider_from_hf(hf_model_name: str, config: PolicyConfig) -> Any:
+    """Build a weightless Megatron Bridge model provider from a HuggingFace config."""
+    hf_config_overrides = cast(
+        Mapping[str, Any], config.get("hf_config_overrides") or {}
+    )
+    hf_cfg = AutoConfig.from_pretrained(
+        hf_model_name, trust_remote_code=True, **hf_config_overrides
+    )
+    return AutoBridge.from_hf_config(hf_cfg).to_megatron_provider(load_weights=False)
+
+
 def setup_model_config(
     config: PolicyConfig,
     rank,
@@ -1033,16 +1102,11 @@ def setup_model_config(
     derive_provider_from_hf = fmt == "megatron_lm" or (
         skip_weight_load and fmt != "megatron_bridge"
     )
+    builder_ckpt_cfg: Any = None
+    pretrained_run_config: Optional[str] = None
 
     if derive_provider_from_hf:
-        from transformers import AutoConfig
-
-        hf_config_overrides = config.get("hf_config_overrides", {}) or {}
-        hf_cfg = AutoConfig.from_pretrained(
-            hf_model_name, trust_remote_code=True, **hf_config_overrides
-        )
-        bridge_obj = AutoBridge.from_hf_config(hf_cfg)
-        model_cfg = bridge_obj.to_megatron_provider(load_weights=False)
+        model_cfg = _build_provider_from_hf(hf_model_name, config)
     else:
         # Locate the run_config.yaml.
         # - megatron_bridge: pretrained_path IS the iter dir, so run_config.yaml
@@ -1050,15 +1114,6 @@ def setup_model_config(
         # - HF (converted): pretrained_path is the cache root; the conversion
         #   always writes to iter_0000000/.
         if fmt == "megatron_bridge":
-            hf_config_overrides = config.get("hf_config_overrides", {}) or {}
-            if hf_config_overrides:
-                warnings.warn(
-                    "hf_config_overrides is set but will be ignored for megatron_bridge "
-                    "format. The model architecture is read directly from the checkpoint's "
-                    "run_config.yaml and cannot be overridden at load time.",
-                    UserWarning,
-                    stacklevel=2,
-                )
             pretrained_run_config = os.path.join(pretrained_path, "run_config.yaml")
         else:
             pretrained_run_config = os.path.join(
@@ -1091,6 +1146,28 @@ def setup_model_config(
                 f"{'=' * 80}"
             )
             raise
+
+        if isinstance(model_cfg, ModelProviderMixin):
+            if fmt == "megatron_bridge" and (config.get("hf_config_overrides") or {}):
+                warnings.warn(
+                    "hf_config_overrides is set but will be ignored because this "
+                    "megatron_bridge checkpoint contains a model provider. The model "
+                    "architecture is read directly from run_config.yaml and cannot be "
+                    "overridden at load time.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+        elif isinstance(model_cfg, BuilderModelConfig):
+            # Builder-format checkpoints load as a ModelConfig lacking provide(); rebuild from HF.
+            builder_ckpt_cfg = model_cfg
+            model_cfg = _build_provider_from_hf(hf_model_name, config)
+            derive_provider_from_hf = True
+        else:
+            raise TypeError(
+                f"Unsupported model config loaded from {pretrained_run_config}: "
+                "expected ModelProviderMixin or ModelConfig, "
+                f"got {type(model_cfg).__name__}."
+            )
 
     # Construct the final provider with model-only overrides before applying
     # NeMo-RL's first-class Megatron settings. Conflicts are rejected so the
@@ -1146,6 +1223,17 @@ def setup_model_config(
 
     # Validate chunking configuration
     _validate_chunking_config(config)
+
+    if (
+        builder_ckpt_cfg is not None
+        and pretrained_run_config is not None
+        and not skip_weight_load
+    ):
+        _warn_on_builder_checkpoint_mismatch(
+            checkpoint_cfg=builder_ckpt_cfg,
+            model_cfg=model_cfg,
+            run_config_path=pretrained_run_config,
+        )
 
     # Reconstructed providers must be finalized so derived fields reflect the
     # merged config. Without overrides, preserve the existing checkpoint-load

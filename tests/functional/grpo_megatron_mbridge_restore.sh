@@ -18,12 +18,15 @@
 #
 # Phase 1: run a standard GRPO step to force the HF→megatron-bridge conversion.
 # Phase 2: re-run with checkpointing.pretrained_checkpoint pointing at the bridge
-#          checkpoint produced in phase 1 (format=megatron_bridge).
+#          checkpoint produced in phase 1 (provider format, format=megatron_bridge).
 # Phase 3: convert the bridge iter dir to MLM format (drop run_config.yaml,
 #          inject args into common.pt) and re-run with format=megatron_lm.
+# Phase 4: import MODEL_NAME through Megatron-Bridge's builder path
+#          (run_config.yaml with _builder_) and re-run with format=megatron_bridge.
 
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd)
 PROJECT_ROOT=$(realpath $SCRIPT_DIR/../..)
+source "$SCRIPT_DIR/_mbridge_restore_helpers.sh"
 git config --global --add safe.directory $PROJECT_ROOT
 
 set -eou pipefail
@@ -96,6 +99,7 @@ run_restore_phase() {
     local metrics_json=$2
     local pretrained_path=$3
     local fmt=$4
+    local phase_log="$EXP_DIR/$(basename $log_subdir).log"
 
     # Place the temp config under EXP_DIR so it's cleaned up by the next run's rm -rf.
     local temp_config="$EXP_DIR/$(basename $log_subdir).yaml"
@@ -114,7 +118,9 @@ YAML
         logger.tensorboard_enabled=true \
         logger.log_dir=$log_subdir \
         "${EXTRA_OVERRIDES[@]}" \
-        2>&1 | tee -a $RUN_LOG
+        2>&1 | tee $phase_log | tee -a $RUN_LOG
+
+    assert_policy_and_ref_loaded_checkpoint "$phase_log" "$fmt" "$pretrained_path"
 
     uv run --no-sync tests/json_dump_tb_logs.py $log_subdir --output_path $metrics_json
 
@@ -143,7 +149,9 @@ run_restore_phase \
 # ---------------------------------------------------------------------------
 echo "[INFO] Phase 3: convert bridge → MLM and restore"
 MLM_CKPT="$EXP_DIR/mlm_ckpt/iter_0000000"
-trap "rm -rf $EXP_DIR/mlm_ckpt" EXIT
+BUILDER_CKPT_ROOT="$EXP_DIR/mbridge_builder_ckpt"
+BUILDER_CKPT="$BUILDER_CKPT_ROOT/iter_0000000"
+trap 'rm -rf "$EXP_DIR/mlm_ckpt" "$BUILDER_CKPT_ROOT"' EXIT
 # Current torch_dist checkpoints store common state through MCore, so the
 # converter needs the checked-out Megatron-LM package on its import path.
 MEGATRON_LM_SRC="$PROJECT_ROOT/3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM"
@@ -166,3 +174,15 @@ run_restore_phase \
     "$EXP_DIR/metrics_phase3_mlm.json" \
     "$MLM_CKPT" \
     "megatron_lm"
+
+# ---------------------------------------------------------------------------
+# Phase 4: import MODEL_NAME via Bridge's builder path and restore via format=megatron_bridge.
+# ---------------------------------------------------------------------------
+echo "[INFO] Phase 4: import builder-format bridge checkpoint and restore"
+import_mbridge_builder_checkpoint "$MODEL_NAME" "$BUILDER_CKPT_ROOT"
+
+run_restore_phase \
+    "$LOG_DIR/phase4_mbridge_builder" \
+    "$EXP_DIR/metrics_phase4_mbridge_builder.json" \
+    "$BUILDER_CKPT" \
+    "megatron_bridge"
