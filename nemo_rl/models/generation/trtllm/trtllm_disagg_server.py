@@ -646,7 +646,7 @@ class DisaggServerActorImpl:
 
     def set_rollout_weight_version(self, version: int) -> None:
         """Stamp calls this frontend admits from now on with ``version``."""
-        if self._capture is None:
+        if self._capture is None or not self._capture.installed:
             raise RuntimeError("token capture is not set up on this frontend")
         self._capture.set_rollout_weight_version(version)
 

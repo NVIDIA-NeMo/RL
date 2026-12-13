@@ -380,11 +380,13 @@ def maybe_configure_trtllm_nixl_env(
     uses_nixl = False
     for role in ("prefill", "decode"):
         role_kw = (trtllm_cfg.get(f"{role}_engine") or {}).get("trtllm_kwargs") or {}
-        tx = (
-            role_kw["cache_transceiver_config"]
-            if "cache_transceiver_config" in role_kw
-            else shared_tx
-        )
+        role_tx = role_kw.get("cache_transceiver_config")
+        if isinstance(shared_tx, Mapping) and isinstance(role_tx, Mapping):
+            tx: Any = _deep_merge(dict(shared_tx), dict(role_tx))
+        elif "cache_transceiver_config" in role_kw:
+            tx = role_tx
+        else:
+            tx = shared_tx
         if _uses_nixl_cache_transceiver(tx):
             uses_nixl = True
             break

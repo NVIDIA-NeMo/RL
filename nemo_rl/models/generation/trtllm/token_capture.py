@@ -37,13 +37,6 @@ logger = logging.getLogger(__name__)
 
 _CHAT_COMPLETIONS_PATH = "/v1/chat/completions"
 
-# Token arrays the capture stages to TransferQueue; they never travel to Gym.
-_STAGED_MESSAGE_FIELDS = (
-    "prompt_token_ids",
-    "generation_token_ids",
-    "generation_log_probs",
-)
-
 # ``payload -> prompt_token_ids_b64``, rendering with an explicit prefix.
 TokenizeFn = Callable[..., Awaitable[str]]
 
@@ -163,9 +156,7 @@ class TrtllmCaptureHost:
         admission = CaptureAdmission.model_validate(context)
         serving = admission
         if admission.mode == "candidate" or admission.request_replay is not None:
-            # allow_empty_tool_content stays False: no renderer here has proven
-            # null and empty tool content render alike, so such a cut roots a
-            # new segment instead of splicing.
+            # Keep allow_empty_tool_content=False: TRT-LLM's renderer has not proven null/empty tool content match.
             decision = decide_capture_input(
                 admission, messages=payload.get("messages") or []
             )
@@ -198,7 +189,7 @@ class TrtllmCaptureHost:
 
         Blocking (a TransferQueue write); call it off the event loop.
         """
-        from nemo_gym.token_id_capture import NG_COMMIT_COORDS_FIELD
+        from nemo_gym.token_id_capture import NG_COMMIT_COORDS_FIELD, TOKEN_FIELDS
 
         capture = self.token_capture
         if response.get("prompt_token_ids") != captured.prompt_token_ids:
@@ -213,7 +204,7 @@ class TrtllmCaptureHost:
             choice.pop("token_ids", None)
             message = choice.get("message")
             if isinstance(message, dict):
-                for field_name in _STAGED_MESSAGE_FIELDS:
+                for field_name in TOKEN_FIELDS:
                     message.pop(field_name, None)
         response[NG_COMMIT_COORDS_FIELD] = coords.model_dump(mode="json")
         return response
