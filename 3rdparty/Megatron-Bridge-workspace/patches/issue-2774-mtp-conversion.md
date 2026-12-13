@@ -23,7 +23,9 @@ To avoid publishing a submodule gitlink that points to an inaccessible commit, t
 
 ## How to apply (in Megatron-Bridge repo)
 
-From the `Megatron-Bridge` repository root:
+These commands target [Megatron-Bridge commit 823b951952e90092a5adc6864dda9631a748442c](https://github.com/NVIDIA-NeMo/Megatron-Bridge/commit/823b951952e90092a5adc6864dda9631a748442c).
+Newer versions may already implement parts of this fix and require porting the patch.
+From the repository root at that revision:
 
 ```bash
 git apply /path/to/nemo-rl/3rdparty/Megatron-Bridge-workspace/patches/issue-2774-mtp-conversion.patch
@@ -34,6 +36,12 @@ Or from a checked out `nemo-rl` repo where submodule is present:
 ```bash
 cd RL/3rdparty/Megatron-Bridge-workspace/Megatron-Bridge
 git apply ../patches/issue-2774-mtp-conversion.patch
+```
+
+The patch also updates the QKV mapping regression test. In a Bridge test environment, run:
+
+```bash
+pytest tests/unit_tests/models/nemotronh/test_nemotron_h_bridge.py::TestMTPFlatteningQKVMapping
 ```
 
 ## Validation summary

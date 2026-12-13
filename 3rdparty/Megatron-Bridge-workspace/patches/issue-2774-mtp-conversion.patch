@@ -77,3 +77,33 @@ index 8a42abc7..4b123989 100644
          resolved_q = _replace_wildcards(self.hf_param["q"], (str(flat),))
          resolved_k = _replace_wildcards(self.hf_param["k"], (str(flat),))
          resolved_v = _replace_wildcards(self.hf_param["v"], (str(flat),))
+diff --git a/tests/unit_tests/models/nemotronh/test_nemotron_h_bridge.py b/tests/unit_tests/models/nemotronh/test_nemotron_h_bridge.py
+--- a/tests/unit_tests/models/nemotronh/test_nemotron_h_bridge.py
++++ b/tests/unit_tests/models/nemotronh/test_nemotron_h_bridge.py
+@@ -870,17 +870,23 @@ class TestMTPFlatteningQKVMapping:
+         assert result.hf_param["q"] == "mtp.layers.7.mixer.q_proj.weight"
+         assert result.hf_param["k"] == "mtp.layers.7.mixer.k_proj.weight"
+         assert result.hf_param["v"] == "mtp.layers.7.mixer.v_proj.weight"
++
++        reverse = m.resolve(("7",))
++        assert isinstance(reverse, QKVMapping)
++        assert reverse.megatron_param == result.megatron_param
++        assert reverse.hf_param == result.hf_param
++        assert set(reverse.hf_param) == {"q", "k", "v"}
+
+-    def test_resolve_insufficient_captures_raises(self):
++    def test_resolve_empty_captures_raises(self):
+         m = _MTPFlatteningQKVMapping(
+             megatron_param="mtp.layers.*.mtp_model_layer.layers.*.weight",
+             q="mtp.layers.*.q.weight",
+             k="mtp.layers.*.k.weight",
+             v="mtp.layers.*.v.weight",
+             mtp_layers_per_block=2,
+         )
+-        with pytest.raises(ValueError, match="Expected \\(outer, inner\\) captures"):
+-            m.resolve(("0",))
++        with pytest.raises(ValueError, match=r"Expected 2 \(megatron side\) or 1 \(hf side\) captures"):
++            m.resolve(())
+
+     def test_hf_to_megatron_raises(self):
+         m = _MTPFlatteningQKVMapping(
