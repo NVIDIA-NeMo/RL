@@ -46,6 +46,7 @@ import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -682,6 +683,45 @@ def test_generation_config_eos_joins_the_stop_set(monkeypatch, tmp_path):
     params = SamplingParams(max_tokens=4, stop_token_ids=[3])
     params.update_from_generation_config({"eos_token_id": [7, 9]}, None)
     assert {3, 7, 9} <= params.stop_token_ids_set
+
+
+@pytest.mark.vllm
+def test_patched_sampling_params_source_refreshes_the_stop_set(monkeypatch, tmp_path):
+    """The file edit alone, without the in-process wrapper, fixes the stop set.
+
+    A vLLM process started after the patch (EngineCore, a new server) only gets
+    the edited ``sampling_params.py``, so run the method from that file.
+    """
+    source = tmp_path / "sampling_params.py"
+    source.write_text(Path(patches._get_vllm_file("sampling_params.py")).read_text())
+    monkeypatch.setattr(patches, "_get_vllm_file", lambda _relative: str(source))
+
+    patches._patch_vllm_generation_config_stop_set(logging.getLogger(__name__))
+
+    cls = next(
+        node
+        for node in ast.parse(source.read_text()).body
+        if isinstance(node, ast.ClassDef) and node.name == "SamplingParams"
+    )
+    method = next(
+        node
+        for node in cls.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "update_from_generation_config"
+    )
+    namespace: dict[str, Any] = {"Any": Any}
+    exec(
+        compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"),
+        namespace,
+    )
+    params = SimpleNamespace(
+        ignore_eos=False,
+        _all_stop_token_ids={3},
+        stop_token_ids=[3],
+        _stop_token_ids_set=frozenset({3}),
+    )
+    namespace["update_from_generation_config"](params, {"eos_token_id": [7, 9]}, None)
+    assert {3, 7, 9} <= params._stop_token_ids_set
 
 
 def _install_fake_vllm_modules(monkeypatch):
