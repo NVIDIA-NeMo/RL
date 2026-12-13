@@ -113,6 +113,10 @@ class _RecordingMonitor:
     def arm_first_wait(self):
         self.events.append("arm_first_wait")
 
+    def start(self) -> bool:
+        self.events.append("start")
+        return True
+
     def pause(self):
         self.events.append("pause")
 
@@ -121,6 +125,9 @@ class _RecordingMonitor:
 
     def stop(self):
         self.events.append("stop")
+
+    def shutdown_restarted_engines(self) -> None:
+        self.events.append("shutdown_restarted_engines")
 
     def check_liveness(self):
         self.events.append("check_liveness")
@@ -449,6 +456,21 @@ def test_none_engine_is_skipped(monitor_factory, fake_ray):
     assert fake_ray.killed == []
 
 
+def test_monitor_shuts_down_only_the_engines_its_process_restarted(
+    monitor_factory: Callable[..., RolloutHealthMonitor], fake_ray: _FakeRay
+) -> None:
+    startup, replacement = _FakeEngine(), _FakeEngine()
+    generation = _FakeGeneration([startup, replacement])
+    monitor = monitor_factory(generation)
+    monitor.record_restart_attempts([1])
+
+    monitor.shutdown_restarted_engines()
+
+    assert (startup.shutdown_count, replacement.shutdown_count) == (0, 1)
+    assert fake_ray.killed == [replacement]
+    assert generation.all_engines == [startup, None]
+
+
 # ---------------------------------------------------------------------------
 # SGLangGeneration monitor wiring
 # ---------------------------------------------------------------------------
@@ -562,6 +584,38 @@ def test_generation_lifecycle_is_a_noop_without_fault_tolerance():
     gen.prepare_for_generation()
     gen.finish_generation()
     assert gen.shutdown() is True
+
+
+def test_fault_tolerance_hooks_start_and_stop_the_monitor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bound_to: list[SGLangGeneration] = []
+
+    def build_monitor(
+        generation: SGLangGeneration, ft_cfg: SGLangFaultToleranceConfig
+    ) -> _RecordingMonitor:
+        bound_to.append(generation)
+        return _RecordingMonitor()
+
+    monkeypatch.setattr(sglang_generation, "RolloutHealthMonitor", build_monitor)
+    gen = _make_generation(None)
+    ft_block = {"use_fault_tolerance": False}
+    gen.sglang_cfg = {"sglang_cfg": {"sglang_fault_tolerance_config": ft_block}}
+
+    gen.start_fault_tolerance()
+    gen.stop_fault_tolerance()
+    assert bound_to == []
+    assert gen._health_monitor is None
+
+    ft_block["use_fault_tolerance"] = True
+    gen.start_fault_tolerance()
+    monitor = gen._health_monitor
+    assert bound_to == [gen]
+    gen.stop_fault_tolerance()
+    gen.stop_fault_tolerance()
+
+    assert monitor.events == ["start", "stop", "shutdown_restarted_engines"]
+    assert gen._health_monitor is None
 
 
 def test_monitor_uses_config_model_defaults() -> None:

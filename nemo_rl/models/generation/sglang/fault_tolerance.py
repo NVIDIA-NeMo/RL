@@ -36,7 +36,8 @@ class RolloutHealthMonitor:
     - start(): Start the monitor thread (called once during initialization)
     - pause(): Pause health checking (called when offloading engines)
     - resume(): Resume health checking (called when onloading engines)
-    - stop(): Stop the monitor thread completely (called during dispose)
+    - stop(): Stop the monitor thread completely (called by ``shutdown`` and
+      ``stop_fault_tolerance``)
     """
 
     def __init__(self, sglang_generation, ft_cfg: SGLangFaultToleranceConfig) -> None:
@@ -159,7 +160,7 @@ class RolloutHealthMonitor:
         return True
 
     def stop(self) -> None:
-        """Stop the health monitor thread completely. Called during dispose."""
+        """Stop the health monitor thread completely. Called by ``shutdown`` and ``stop_fault_tolerance``."""
         if not self._thread:
             return
 
@@ -274,6 +275,16 @@ class RolloutHealthMonitor:
             self._kill_engine(rollout_engine_id=rollout_engine_id)
         else:
             logger.debug(f"Health check passed for rollout engine {rollout_engine_id}")
+
+    def shutdown_restarted_engines(self) -> None:
+        """Shut down every engine this process restarted.
+
+        ``_recover`` reserves each restart on this monitor first, so its counters
+        name exactly the engines created in this process.
+        """
+        for rollout_engine_id, attempts in enumerate(self._restart_attempts):
+            if attempts > 0:
+                self._kill_engine(rollout_engine_id)
 
     def _kill_engine(self, rollout_engine_id: int):
         logger.info(f"Killing server group {rollout_engine_id}...")

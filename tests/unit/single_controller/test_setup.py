@@ -28,7 +28,7 @@ import warnings
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Optional
-from unittest.mock import ANY, MagicMock, patch
+from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
 import torch
@@ -382,8 +382,8 @@ def patched_factories():
         }
 
 
-def test_build_generation_passes_sglang_config():
-    """SGLangGeneration receives the complete generation config by keyword."""
+def test_build_generation_passes_sglang_config_and_stops_its_monitor() -> None:
+    """SGLangGeneration gets the full config by keyword; the driver runs no monitor."""
     master_config = _make_master_config(backend="sglang")
     master_config.policy["model_name"] = "Qwen/Qwen3-0.6B"
     inference_cluster = MagicMock(name="inference_cluster")
@@ -401,7 +401,10 @@ def test_build_generation_passes_sglang_config():
     assert master_config.policy["generation"]["sglang_cfg"]["model_path"] == (
         "Qwen/Qwen3-0.6B"
     )
-    generation.finish_generation.assert_called_once_with()
+    assert generation.mock_calls == [
+        call.stop_fault_tolerance(),
+        call.finish_generation(),
+    ]
 
 
 def test_build_generation_merges_vllm_hf_overrides():
@@ -420,16 +423,26 @@ def test_build_generation_merges_vllm_hf_overrides():
     assert vllm_kwargs["hf_overrides"] == {"generation_only": 1, "rope_theta": 10000}
 
 
-def test_setup_rejects_sglang_fault_tolerance_before_anything_builds(
-    patched_factories,
-):
-    """The health monitor cannot follow the handle into the SC actor."""
+def test_sglang_fault_tolerance_is_accepted() -> None:
+    """The controller actor runs the health monitor, so setup accepts it."""
     master_config = _make_master_config(backend="sglang")
     master_config.policy["generation"]["sglang_cfg"][
         "sglang_fault_tolerance_config"
     ] = {"use_fault_tolerance": True}
 
-    with pytest.raises(NotImplementedError, match="fault tolerance"):
+    sc_setup_mod.SGLangGeneration.validate_settings(master_config)
+
+
+def test_setup_rejects_bad_sglang_fault_tolerance_before_anything_builds(
+    patched_factories,
+):
+    """validate_settings checks the block, so a bad value fails before any cluster."""
+    master_config = _make_master_config(backend="sglang")
+    master_config.policy["generation"]["sglang_cfg"][
+        "sglang_fault_tolerance_config"
+    ] = {"use_fault_tolerance": True, "rollout_max_restart_attempts": -1}
+
+    with pytest.raises(ValidationError, match="rollout_max_restart_attempts"):
         setup_single_controller(master_config, MagicMock(pad_token_id=0))
 
     patched_factories["_build_clusters"].assert_not_called()

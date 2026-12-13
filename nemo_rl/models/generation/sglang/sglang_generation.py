@@ -126,8 +126,9 @@ class SGLangGeneration(GenerationInterface):
     router + [[p, ..., p] [d, ..., d]] or router + [[tp = 2, ... tp = 2], ..., [tp = 8, ..., tp = 8]]
     """
 
-    # The instance built here owns the engines, router and lock; a copy unpickled in
-    # another process does not (see ``__getstate__``). Class default for shutdown().
+    # The instance built here owns the startup engines, router and lock; a copy
+    # unpickled in another process does not (see ``__getstate__``) and ends the
+    # engines it restarted in ``stop_fault_tolerance``. Class default for shutdown().
     _owns_engines: bool = True
     # Logical engines ``_recover`` restarted that are not in the router yet.
     # ``__init__`` does not set it: every instance starts from this class default.
@@ -137,22 +138,14 @@ class SGLangGeneration(GenerationInterface):
     def validate_settings(cls, master_config: "MasterConfig") -> None:
         """Reject SingleController settings SGLang cannot honor.
 
-        The SingleController pickles this handle into its actor, and the
-        RolloutHealthMonitor thread cannot follow it (see ``__getstate__``).
         Fleet health tracks a worker group's shards, which SGLang does not have.
         SGLang workers cannot abort a refit, so a refit deadline is refused too.
         """
         generation_config = cast(SGLangConfig, master_config.policy["generation"])
-        fault_tolerance = SGLangFaultToleranceConfig.model_validate(
+        # Validate the block here so a bad value fails before anything builds.
+        SGLangFaultToleranceConfig.model_validate(
             generation_config["sglang_cfg"]["sglang_fault_tolerance_config"]
         )
-        if fault_tolerance.use_fault_tolerance:
-            raise NotImplementedError(
-                "SGLang fault tolerance is not supported on the SingleController: "
-                "set policy.generation.sglang_cfg.sglang_fault_tolerance_config."
-                "use_fault_tolerance to false. Support is tracked in "
-                "https://github.com/NVIDIA-NeMo/RL/issues/5354."
-            )
         if master_config.async_rl.generation_fleet_health.enabled:
             raise NotImplementedError(
                 "async_rl.generation_fleet_health.enabled=true is not supported with "
@@ -181,7 +174,8 @@ class SGLangGeneration(GenerationInterface):
         self._router_actor: ray.actor.ActorHandle | None = None
         self.rollout_engine_lock: ray.actor.ActorHandle | None = None
 
-        fault_tolerance_config = SGLangFaultToleranceConfig.model_validate(
+        # Validate before any resources are allocated; start_fault_tolerance reads it.
+        SGLangFaultToleranceConfig.model_validate(
             sglang_cfg["sglang_cfg"]["sglang_fault_tolerance_config"]
         )
         self.cluster = cluster
@@ -255,10 +249,7 @@ class SGLangGeneration(GenerationInterface):
         # rank 0 in policy/utils.py; nothing on the generation side takes it.
         self.rollout_engine_lock = Lock.options(num_cpus=0, num_gpus=0).remote()
 
-        if fault_tolerance_config.use_fault_tolerance:
-            monitor = RolloutHealthMonitor(self, fault_tolerance_config)
-            monitor.start()
-            self._health_monitor = monitor
+        self.start_fault_tolerance()
 
     # ------------------------------------------------------------------
     # Engine topology properties (formerly ``ServerGroup``)
@@ -493,6 +484,8 @@ class SGLangGeneration(GenerationInterface):
         """
         if not self._unregistered_engine_ids:
             return
+        # None only after stop_fault_tolerance: fail before registering an engine
+        # that teardown is shutting down.
         self._health_monitor.pause()
         engines = [self.engines[i] for i in sorted(self._unregistered_engine_ids)]
         ray.get(
@@ -564,6 +557,32 @@ class SGLangGeneration(GenerationInterface):
             return
         ray.get([e.end_weight_update.remote() for e in engines])
 
+    def start_fault_tolerance(self) -> None:
+        """Start the health monitor in this process if fault tolerance is on.
+
+        The constructor calls this. On the SingleController, setup stops the
+        driver's monitor and the controller actor starts one on its copy, since
+        that copy runs the refits that restart engines.
+        """
+        fault_tolerance_config = SGLangFaultToleranceConfig.model_validate(
+            self.sglang_cfg["sglang_cfg"]["sglang_fault_tolerance_config"]
+        )
+        if fault_tolerance_config.use_fault_tolerance:
+            monitor = RolloutHealthMonitor(self, fault_tolerance_config)
+            monitor.start()
+            self._health_monitor = monitor
+
+    def stop_fault_tolerance(self) -> None:
+        """Stop the health monitor and shut down the engines this process restarted.
+
+        A copy's replacements are out of reach of the driver's ``shutdown``, which
+        only holds the startup handles. A second call is a no-op.
+        """
+        monitor, self._health_monitor = self._health_monitor, None
+        if monitor is not None:
+            monitor.stop()
+            monitor.shutdown_restarted_engines()
+
     def shutdown(self) -> bool:
         if not self._owns_engines:
             return self._shutdown_client_copy()
@@ -630,10 +649,11 @@ class SGLangGeneration(GenerationInterface):
         self.shutdown()
 
     def _shutdown_client_copy(self) -> bool:
-        """Release only what this process created: the loop and HTTP client.
+        """Release the loop and HTTP client this process created.
 
-        The engines, router, lock and distributed POST actors belong to the
-        driver's instance, whose ``shutdown`` terminates them.
+        The startup engines, router, lock and distributed POST actors belong to
+        the driver's instance, whose ``shutdown`` terminates them. Engines this
+        copy restarted end in ``stop_fault_tolerance``.
         """
         ok = True
         if self._http_client is not None:
@@ -662,16 +682,16 @@ class SGLangGeneration(GenerationInterface):
 
         The engine, router and lock actor handles, the placement group and
         the config pickle as they are. ``HttpClient`` drops its own
-        loop-bound ``httpx`` client. The health monitor cannot cross
+        loop-bound ``httpx`` client. A running health monitor cannot cross
         processes: its thread would keep restarting engines in this
         process while the copy still holds the dead handles.
         """
         if self._health_monitor is not None:
             raise NotImplementedError(
-                "SGLangGeneration cannot be pickled with fault tolerance enabled: "
-                "the RolloutHealthMonitor thread and the engines it restarts would "
-                "stay in the driver process while the copy drives stale handles. "
-                "Set sglang_fault_tolerance_config.use_fault_tolerance to false."
+                "SGLangGeneration cannot be pickled while its fault tolerance monitor "
+                "runs: the thread and the engines it restarts would stay in this "
+                "process while the copy drives stale handles. Call "
+                "stop_fault_tolerance() first and start_fault_tolerance() on the copy."
             )
         state = self.__dict__.copy()
         state["_async_loop"] = None

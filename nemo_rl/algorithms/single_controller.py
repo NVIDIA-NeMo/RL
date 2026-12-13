@@ -693,6 +693,8 @@ class SingleControllerActor:
             if self._gen_fleet is not None and _fleet_health_cfg.restart_dead_shards
             else None
         )
+        # Refits run here, so this copy restarts dead engines and runs the monitor.
+        self._gen.start_fault_tolerance()
 
         # Built here, not on the driver: Logger backends (wandb/tb/...) hold
         # _thread.lock that Ray can't cloudpickle into the actor.
@@ -981,6 +983,13 @@ class SingleControllerActor:
             ):
                 result = await self._run_pumps()
         finally:
+            # Engines this actor restarted are unknown to the driver's handle.
+            try:
+                await asyncio.shield(asyncio.to_thread(self._gen.stop_fault_tolerance))
+            except asyncio.CancelledError:
+                pass
+            except Exception as e:  # teardown must not mask the original failure
+                print(f"Error stopping generation fault tolerance: {e}", flush=True)
             # Outside the span so the job span is flushed too, and off the
             # event loop because the exporter's flush blocks. Shielded, and a
             # cancel swallowed, because teardown is exactly when cancellation

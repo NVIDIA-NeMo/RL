@@ -2,7 +2,6 @@
 # The Megatron SC exemplar with the generation block of grpo_math_1B_sglang.yaml,
 # non-colocated: one trainer GPU plus one SGLang engine GPU on a 2-GPU allocation,
 # so the engine owns its memory and no offload runs around the refit.
-# SGLang fault tolerance is not supported on the SingleController (setup rejects it).
 defaults: grpo_math_1B_megatron_single_controller.yaml
 
 async_rl:

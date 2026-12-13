@@ -772,6 +772,12 @@ class _FakeGeneration:
         self._events.append("wake")  # type: ignore[union-attr]
         return True
 
+    def start_fault_tolerance(self) -> None:
+        pass
+
+    def stop_fault_tolerance(self) -> None:
+        pass
+
 
 class _FakeWeightSynchronizer:
     def __init__(self, events: Optional[list[str]] = None) -> None:

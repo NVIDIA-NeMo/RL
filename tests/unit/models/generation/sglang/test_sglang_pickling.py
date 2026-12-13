@@ -20,10 +20,12 @@ fakes, so these run in the base (unmarked) unit-test shard.
 
 import asyncio
 import pickle
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
 
+from nemo_rl.models.generation.sglang.fault_tolerance import RolloutHealthMonitor
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
 from nemo_rl.models.generation.sglang.utils.async_utils import AsyncLoopThread
 from nemo_rl.models.generation.sglang.utils.http_utils import HttpClient
@@ -52,6 +54,7 @@ def _make_driver_generation() -> SGLangGeneration:
     gen.sglang_cfg = {"sglang_cfg": {"model_path": "Qwen/Qwen3-0.6B"}}
     gen.pause_generation_mode = "retract"
     gen._engine_runtime_env = {"py_executable": "python", "env_vars": {}}
+    gen._issued_serving_ports = {("10.0.0.1", 3000), ("10.0.0.2", 3001)}
     gen._async_loop = AsyncLoopThread()
     gen._http_client = HttpClient()
     # A live httpx client is loop-bound and does not pickle on its own.
@@ -80,6 +83,8 @@ def test_round_trip_builds_a_client_copy_with_its_own_loop():
             assert copy.pause_generation_mode == "retract"
             # Engines the copy starts reuse the env built in the driver.
             assert copy._engine_runtime_env == gen._engine_runtime_env
+            # Its replacements skip every serving URL the driver issued.
+            assert copy._issued_serving_ports == gen._issued_serving_ports
             # The driver's instance is untouched by being pickled.
             assert gen._owns_engines is True
             assert gen._http_client._client is not None
@@ -116,6 +121,41 @@ def test_pickling_rejects_a_running_health_monitor():
             pickle.dumps(gen)
     finally:
         gen._health_monitor = None
+        _shutdown_driver(gen)
+
+
+def test_fault_tolerant_handle_pickles_once_its_monitor_stops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bound_to: list[SGLangGeneration] = []
+    monitors: list[MagicMock] = []
+
+    def build_monitor(generation: SGLangGeneration, ft_cfg: object) -> MagicMock:
+        bound_to.append(generation)
+        monitors.append(MagicMock(spec=RolloutHealthMonitor))
+        return monitors[-1]
+
+    monkeypatch.setattr(
+        "nemo_rl.models.generation.sglang.sglang_generation.RolloutHealthMonitor",
+        build_monitor,
+    )
+    gen = _make_driver_generation()
+    gen.sglang_cfg["sglang_cfg"]["sglang_fault_tolerance_config"] = {
+        "use_fault_tolerance": True
+    }
+    try:
+        gen.start_fault_tolerance()
+        gen.stop_fault_tolerance()
+        copy = pickle.loads(pickle.dumps(gen))
+        try:
+            copy.start_fault_tolerance()
+            assert bound_to == [gen, copy]
+            copy.stop_fault_tolerance()
+            monitors[-1].stop.assert_called_once_with()
+            monitors[-1].shutdown_restarted_engines.assert_called_once_with()
+        finally:
+            assert copy.shutdown() is True
+    finally:
         _shutdown_driver(gen)
 
 
