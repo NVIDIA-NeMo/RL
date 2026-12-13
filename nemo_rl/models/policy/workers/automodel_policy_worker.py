@@ -13,7 +13,6 @@
 # limitations under the License.
 
 import gc
-import logging
 import warnings
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
@@ -127,32 +126,41 @@ from nemo_rl.utils.packed_tensor import packed_broadcast_producer
 from nemo_rl.utils.tensor_ops import pad_and_concat
 from nemo_rl.utils.timer import Timer
 
-logger = logging.getLogger(__name__)
 _MODEL_OWNED_GRAD_DIVISOR_ATTR = "_nemo_model_owned_grad_divisor"
 
 
-def _get_model_owned_process_group(
-    parameter: nn.Parameter | None,
-) -> torch.distributed.ProcessGroup | None:
-    """Return the 1D owner process group for a model-owned DTensor parameter."""
-    # AutoModel stamps this marker on model-owned DTensors (e.g. Engram tables)
-    # whose global tensor must never be materialized via DTensor.full_tensor().
-    if (
-        parameter is None
-        or getattr(parameter, _MODEL_OWNED_GRAD_DIVISOR_ATTR, None) is None
-    ):
-        return None
-    if not isinstance(parameter, DTensor):
-        raise TypeError(
-            f"Parameter marked with {_MODEL_OWNED_GRAD_DIVISOR_ATTR} must be a "
-            f"DTensor, got {type(parameter).__name__}"
-        )
-    if parameter.device_mesh.ndim != 1:
-        raise ValueError(
-            "Model-owned DTensor refit requires a 1D owner mesh, "
-            f"got ndim={parameter.device_mesh.ndim}"
-        )
-    return parameter.device_mesh.get_group()
+@dataclass(frozen=True, kw_only=True)
+class _ModelOwnedRefitSpec:
+    """One HF view and its source rank within the owner group."""
+
+    source_rank: int
+    name: str
+    shape: torch.Size
+    dtype: torch.dtype
+
+
+def _refit_state_items(
+    state_dict: Mapping[str, torch.Tensor],
+) -> Iterator[tuple[str, torch.Tensor, torch.distributed.ProcessGroup | None]]:
+    """Read ownership before detaching entries from state_dict(keep_vars=True)."""
+    for name, value in state_dict.items():
+        if _is_lora_adapter_tensor(name):
+            continue
+        # AutoModel exposes ownership only through this optional parameter marker.
+        if getattr(value, _MODEL_OWNED_GRAD_DIVISOR_ATTR, None) is None:
+            owner_group = None
+        elif not isinstance(value, DTensor):
+            raise TypeError(f"Model-owned parameter {name!r} must be a DTensor")
+        elif value.device_mesh.ndim != 1:
+            raise ValueError(
+                f"Model-owned DTensor {name!r} requires a 1D owner mesh, "
+                f"got ndim={value.device_mesh.ndim}"
+            )
+        else:
+            owner_group = value.device_mesh.get_group()
+        # Module extra state can be a non-tensor that the HF adapter filters out.
+        tensor = value.detach() if isinstance(value, torch.Tensor) else value
+        yield name, tensor, owner_group
 
 
 def _gather_model_owned_views(
@@ -162,11 +170,8 @@ def _gather_model_owned_views(
     *,
     process_group: torch.distributed.ProcessGroup,
     target_dtype: torch.dtype,
-) -> tuple[
-    dict[str, torch.Tensor],
-    list[tuple[int, str, torch.Size, torch.dtype]],
-]:
-    """Export rank-local HF views and gather ordered owner specs without full_tensor()."""
+) -> tuple[dict[str, torch.Tensor], list[_ModelOwnedRefitSpec]]:
+    """Gather HF metadata in owner order while keeping the views rank-local."""
     adapted_views = _maybe_adapt_tensor_to_hf(model, name, tensor)
     if any(isinstance(view, DTensor) for _, view in adapted_views):
         raise TypeError(
@@ -174,27 +179,31 @@ def _gather_model_owned_views(
             "rank-local tensors"
         )
 
+    source_rank = torch.distributed.get_rank(process_group)
     local_specs = [
-        (fqn, view.shape, _refit_tensor_dtype(fqn, view, target_dtype))
+        _ModelOwnedRefitSpec(
+            source_rank=source_rank,
+            name=fqn,
+            shape=view.shape,
+            dtype=_refit_tensor_dtype(fqn, view, target_dtype),
+        )
         for fqn, view in adapted_views
     ]
     owner_world_size = torch.distributed.get_world_size(process_group)
-    gathered: list[list[tuple[str, torch.Size, torch.dtype]] | None] = [
-        None
-    ] * owner_world_size
+    gathered: list[list[_ModelOwnedRefitSpec] | None] = [None] * owner_world_size
     torch.distributed.all_gather_object(gathered, local_specs, group=process_group)
 
     seen_names: set[str] = set()
-    ordered_specs: list[tuple[int, str, torch.Size, torch.dtype]] = []
-    for source_rank, source_specs in enumerate(gathered):
+    ordered_specs: list[_ModelOwnedRefitSpec] = []
+    for source_specs in gathered:
         assert source_specs is not None
-        for fqn, shape, refit_dtype in source_specs:
-            if fqn in seen_names:
+        for spec in source_specs:
+            if spec.name in seen_names:
                 raise ValueError(
-                    f"Duplicate model-owned HF refit key {fqn!r} across owner ranks"
+                    f"Duplicate model-owned HF refit key {spec.name!r} across owner ranks"
                 )
-            seen_names.add(fqn)
-            ordered_specs.append((source_rank, fqn, shape, refit_dtype))
+            seen_names.add(spec.name)
+            ordered_specs.append(spec)
     return dict(adapted_views), ordered_specs
 
 
@@ -368,16 +377,9 @@ def _module_params_generator(
     module_map = {
         canonical_parameter_fqn(name): module for name, module in model.named_modules()
     }
-    parameter_map = {
-        canonical_parameter_fqn(name): parameter
-        for name, parameter in model.named_parameters()
-    }
-    state_dict = model.state_dict()
+    state_dict = model.state_dict(keep_vars=True)
     _assert_lora_modules_reachable(module_map, state_dict)
-    for name, tensor in state_dict.items():
-        if _is_lora_adapter_tensor(name):
-            continue
-        owner_group = _get_model_owned_process_group(parameter_map.get(name))
+    for name, tensor, owner_group in _refit_state_items(state_dict):
         if owner_group is not None:
             local_by_name, ordered_specs = _gather_model_owned_views(
                 model,
@@ -386,34 +388,21 @@ def _module_params_generator(
                 process_group=owner_group,
                 target_dtype=target_dtype,
             )
-            owner_global_ranks = torch.distributed.get_process_group_ranks(owner_group)
-            owner_group_rank = torch.distributed.get_rank(owner_group)
-            if owner_group_rank == 0:
-                tensor_bytes = [
-                    shape.numel() * refit_dtype.itemsize
-                    for _, _, shape, refit_dtype in ordered_specs
-                ]
-                logger.info(
-                    f"Model-owned refit: broadcasting {len(ordered_specs)} views "
-                    f"({sum(tensor_bytes) / 1024**3:.2f} GiB total, "
-                    f"{max(tensor_bytes, default=0) / 1024**2:.2f} MiB max) across "
-                    f"{len(owner_global_ranks)} owner ranks"
-                )
-            for source_rank, fqn, shape, refit_dtype in ordered_specs:
-                if source_rank == owner_group_rank:
+            for spec in ordered_specs:
+                if spec.name in local_by_name:
                     view = (
-                        local_by_name[fqn]
-                        .to(refit_dtype, non_blocking=True)
+                        local_by_name[spec.name]
+                        .to(spec.dtype, non_blocking=True)
                         .contiguous()
                     )
                 else:
-                    view = torch.empty(shape, dtype=refit_dtype, device=tensor.device)
+                    view = torch.empty(
+                        spec.shape, dtype=spec.dtype, device=tensor.device
+                    )
                 torch.distributed.broadcast(
-                    view,
-                    src=owner_global_ranks[source_rank],
-                    group=owner_group,
+                    view, group=owner_group, group_src=spec.source_rank
                 )
-                yield fqn, view
+                yield spec.name, view
                 del view
             del local_by_name
             continue
@@ -1973,14 +1962,8 @@ class AutomodelPolicyWorkerImpl(
                 )
             }
         state_dict_info = {}
-        parameter_map = {
-            canonical_parameter_fqn(name): parameter
-            for name, parameter in self.model.named_parameters()
-        }
-        for name, tensor in self.model.state_dict().items():
-            if _is_lora_adapter_tensor(name):
-                continue
-            owner_group = _get_model_owned_process_group(parameter_map.get(name))
+        state_dict = self.model.state_dict(keep_vars=True)
+        for name, tensor, owner_group in _refit_state_items(state_dict):
             if owner_group is not None:
                 _, ordered_specs = _gather_model_owned_views(
                     self.model,
@@ -1989,8 +1972,8 @@ class AutomodelPolicyWorkerImpl(
                     process_group=owner_group,
                     target_dtype=self.dtype,
                 )
-                for _, adapted_fqn, shape, refit_dtype in ordered_specs:
-                    state_dict_info[adapted_fqn] = (shape, refit_dtype)
+                for spec in ordered_specs:
+                    state_dict_info[spec.name] = (spec.shape, spec.dtype)
                 continue
 
             full_tensor = (
