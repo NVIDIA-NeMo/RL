@@ -13,8 +13,9 @@
 # limitations under the License.
 """CPU state-machine tests for MegatronPolicyWorkerImpl's split-API.
 
-These tests cover the lifecycle and call-order invariants — they do NOT
-exercise real distributed comms, the mcore scheduler, or the optimizer.
+These tests cover lifecycle and call-order invariants, including a CPU
+autograd/SGD regression for gradient preservation across model switches.
+They do not exercise real distributed comms or the mcore scheduler.
 Numerical equivalence vs sync ``train()`` lives in the GPU parity tests.
 
 The bugs these catch:
@@ -48,6 +49,7 @@ The bugs these catch:
 from __future__ import annotations
 
 import logging
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -89,6 +91,9 @@ def _make_mock_model():
     # hook need to be able to clear it to a real None.
     model.config.finalize_model_grads_func = MagicMock(name="ORIGINAL_FINALIZE")
     model.config.num_moe_experts = None  # disable MoE branch
+    model.config.moe_router_load_balancing_type = "none"
+    model.config.moe_aux_loss_coeff = 0.0
+    model.config.moe_z_loss_coeff = None
     model.config.mtp_num_layers = None  # disable MTP unless a test opts in
     model.config.mtp_grad_scale_func = None
     # Explicit values prevent MagicMock's auto-created attributes from making
@@ -152,7 +157,11 @@ def _make_worker(loss_type):
     }
     w.megatron_cfg = SimpleNamespace(
         optimizer=SimpleNamespace(reuse_grad_buf_for_mxfp8_param_ag=False),
-        ddp=SimpleNamespace(overlap_param_gather=False),
+        ddp=SimpleNamespace(
+            overlap_param_gather=False,
+            use_distributed_optimizer=True,
+            reuse_grad_buf_for_mxfp8_param_ag=False,
+        ),
     )
     w.dp_size = 2
     w.cp_size = 1
@@ -170,10 +179,12 @@ def _make_worker(loss_type):
     w._opd_full_lm_head_evicted = False
     w.media_placeholder_token_id = None
     # Model-capability flags __init__ derives from self.model, which
-    # object.__new__ skips. train_microbatch passes all four straight through
+    # object.__new__ skips. train_microbatch passes these straight through
     # to get_microbatch_iterator, so the plain-model defaults (NeMo-RL owns
     # packing and CP sharding, no MTP) have to be spelled out here.
     w.delegate_pack_to_model = False
+    w.create_router_padding_mask = False
+    w.allow_unmasked_chunkwise_cp = False
     w.delegate_mtp_loss_mask_to_model = False
     w.model_slices_context_parallel_inputs = False
     w.mtp_enabled = False
@@ -297,7 +308,49 @@ def _fake_batch():
 # ── BEGIN ────────────────────────────────────────────────────────────────
 
 
+def _normalization_loss_fn(normalization: str) -> Any:
+    # Keep optional mcore dependencies inside the marked tests.
+    from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
+
+    return ClippedPGLossFn(ClippedPGLossConfig(normalization=normalization))
+
+
 class TestBegin:
+    @pytest.mark.parametrize(
+        "normalization,balancing,aux,z_loss,allowed",
+        [
+            ("sequence_mean", "aux_loss", 0.1, None, False),
+            ("sequence_mean", "aux_loss", 0.0, None, True),
+            ("sequence_mean", "none", 0.1, None, True),
+            ("sequence_mean", "none", 0.0, 0.1, False),
+            ("global_token_mean", "aux_loss", 0.1, 0.1, True),
+            ("sequence_mean", ["aux_loss", "seq_aux_loss"], [0.0, 0.1], None, False),
+            ("sequence_mean", ["aux_loss", "seq_aux_loss"], [0.0, 0.0], None, True),
+        ],
+    )
+    def test_streaming_router_auxiliary_validation(
+        self,
+        mock_module_symbols,
+        normalization: str,
+        balancing: str | list[str],
+        aux: float | list[float],
+        z_loss: float | None,
+        allowed: bool,
+    ) -> None:
+        loss_fn = _normalization_loss_fn(normalization)
+        worker = _make_worker(loss_fn.loss_type)
+        worker.model.config.num_moe_experts = 8
+        worker.model.config.moe_router_load_balancing_type = balancing
+        worker.model.config.moe_aux_loss_coeff = aux
+        worker.model.config.moe_z_loss_coeff = z_loss
+        if allowed:
+            worker.begin_train_step(loss_fn=loss_fn)
+        else:
+            with pytest.raises(
+                ValueError, match="Streaming non-token objective normalization"
+            ):
+                worker.begin_train_step(loss_fn=loss_fn)
+
     def test_opens_state(self, mock_module_symbols):
         from nemo_rl.algorithms.loss.interfaces import LossType
 
@@ -427,13 +480,20 @@ class TestAssertStepOpen:
 
 
 class TestTrainMicrobatch:
-    def test_forwards_multimodal_iterator_capabilities(self, mock_module_symbols):
+    @pytest.mark.parametrize("create_router_padding_mask", [False, True])
+    def test_forwards_multimodal_iterator_capabilities(
+        self,
+        mock_module_symbols: dict[str, MagicMock],
+        create_router_padding_mask: bool,
+    ) -> None:
         from nemo_rl.algorithms.loss.interfaces import LossType
 
         w = _make_worker(LossType.TOKEN_LEVEL)
         w.media_placeholder_token_id = 42
         w.delegate_pack_to_model = True
         w.delegate_mtp_loss_mask_to_model = True
+        w.create_router_padding_mask = create_router_padding_mask
+        w.allow_unmasked_chunkwise_cp = not create_router_padding_mask
         batch = _fake_batch()
 
         with patch(
@@ -444,9 +504,15 @@ class TestTrainMicrobatch:
 
         attach_validity_mask.assert_called_once_with(batch, 42)
         iterator_kwargs = mock_module_symbols["gmi"].call_args.kwargs
+        assert iterator_kwargs["allow_unmasked_chunkwise_cp"] is (
+            not create_router_padding_mask
+        )
         assert iterator_kwargs["delegate_pack_to_model"] is True
         assert iterator_kwargs["delegate_mtp_loss_mask_to_model"] is True
         assert iterator_kwargs["model_slices_context_parallel_inputs"] is False
+        assert (
+            iterator_kwargs["create_router_padding_mask"] is create_router_padding_mask
+        )
 
     def test_wraps_forward_backward_in_no_sync(self, mock_module_symbols):
         """The single most important assertion in this file. Without the
@@ -658,11 +724,14 @@ class TestFinish:
         from nemo_rl.algorithms.loss.interfaces import LossType
 
         w = self._setup_open_step(mock_module_symbols, LossType.TOKEN_LEVEL)
+        device = w._train_step_state["local_valid_toks"].device
         w.finish_train_step()
-        # scale_gradients should have been called with some 1/N scalar < 1
         w.model.scale_gradients.assert_called_once()
         arg = w.model.scale_gradients.call_args.args[0]
-        assert 0 < arg <= 1.0
+        assert isinstance(arg, torch.Tensor)
+        torch.testing.assert_close(
+            arg, torch.tensor(1 / 2048, dtype=torch.float64, device=device)
+        )
 
     def test_restores_first_step_param_sync_after_success(self, mock_module_symbols):
         from nemo_rl.algorithms.loss.interfaces import LossType
@@ -763,7 +832,7 @@ class TestFinish:
         w.model.finish_grad_sync.assert_not_called()
         w.optimizer.step.assert_not_called()
 
-    def test_picks_global_valid_toks_for_token_level_loss(self, mock_module_symbols):
+    def test_picks_global_valid_toks_for_global_token_mean(self, mock_module_symbols):
         """N selection: TOKEN_LEVEL → N = global_valid_toks (not seqs)."""
         from nemo_rl.algorithms.loss.interfaces import LossType
 
@@ -772,7 +841,7 @@ class TestFinish:
         # local_valid_toks accumulated = 2048; with mocked all_reduce as no-op,
         # global_valid_toks == 2048 → inv_n = 1/2048
         arg = w.model.scale_gradients.call_args.args[0]
-        assert arg == pytest.approx(1.0 / 2048.0, rel=1e-4)
+        assert arg.item() == pytest.approx(1.0 / 2048.0, rel=1e-4)
 
     def test_picks_global_valid_seqs_for_sequence_level_loss(self, mock_module_symbols):
         from nemo_rl.algorithms.loss.interfaces import LossType
@@ -781,18 +850,92 @@ class TestFinish:
         w.finish_train_step()
         # local_valid_seqs = 8 → inv_n = 1/8
         arg = w.model.scale_gradients.call_args.args[0]
-        assert arg == pytest.approx(1.0 / 8.0, rel=1e-4)
+        assert arg.item() == pytest.approx(1.0 / 8.0, rel=1e-4)
 
-    def test_draft_uses_independent_denominator_and_existing_reduce(
+    def test_group_token_mean_preserves_detached_mtp_normalization_across_dp(
         self, mock_module_symbols
+    ) -> None:
+        # Keep optional MCore test dependencies inside the marked test.
+        from nemo_rl.algorithms.loss.interfaces import LossType
+        from nemo_rl.data_plane.schema import GROUP_TOKEN_MEAN_WEIGHT
+
+        worker = _make_worker(LossType.TOKEN_LEVEL)
+        worker.model.config.mtp_num_layers = 2
+        worker.mtp_enabled = True
+        mtp_param, policy_param = self._mtp_params()
+        worker.model.parameters.return_value = [mtp_param, policy_param]
+
+        def scale_gradients(factor: torch.Tensor) -> None:
+            scale = factor.item()
+            for param in (mtp_param, policy_param):
+                param.main_grad.mul_(scale)
+
+        worker.model.scale_gradients.side_effect = scale_gradients
+        loss_fn = _normalization_loss_fn("group_token_mean")
+        with pytest.raises(ValueError, match="mtp_detach_heads"):
+            worker.begin_train_step(loss_fn=loss_fn)
+        worker.model.config.mtp_detach_heads = True
+        worker.begin_train_step(loss_fn=loss_fn)
+        batch = _fake_batch()
+        # These two chunks are halves of the same complete group.
+        batch[GROUP_TOKEN_MEAN_WEIGHT] = torch.full((8,), 1 / 4096, dtype=torch.float32)
+        worker.train_microbatch(batch)
+        worker.train_microbatch(batch)
+        assert worker._train_step_state["local_objective_denominator"].item() == 1
+        grads_at_finalize = []
+        worker._train_step_state["saved_finalize_model_grads_func"] = (
+            lambda models, num_tokens: grads_at_finalize.append(
+                (mtp_param.main_grad.clone(), policy_param.main_grad.clone())
+            )
+        )
+
+        def reduce_counts(counts: torch.Tensor, *, group: Any) -> None:
+            assert (
+                group
+                is mock_module_symbols["pstate"].get_data_parallel_group.return_value
+            )
+            counts.add_(counts.new_tensor([4, 1024, 1]))
+
+        mock_module_symbols["all_reduce"].side_effect = reduce_counts
+        worker.finish_train_step()
+        mock_module_symbols["all_reduce"].assert_called_once()
+        worker.model.scale_gradients.assert_called_once()
+        assert worker.model.scale_gradients.call_args.args[0].item() == pytest.approx(
+            0.5
+        )
+        # Two chunks contribute 4096 tokens and one group; the other DP rank
+        # contributes 1024 tokens and one group. MTP still uses 1/T, policy 1/G.
+        expected_mtp = torch.full((4,), 1 / 5120)
+        expected_policy = torch.full((4,), 1 / 2)
+        torch.testing.assert_close(mtp_param.main_grad, expected_mtp)
+        torch.testing.assert_close(policy_param.main_grad, expected_policy)
+        torch.testing.assert_close(grads_at_finalize[0][0], expected_mtp)
+        torch.testing.assert_close(grads_at_finalize[0][1], expected_policy)
+
+    @pytest.mark.parametrize(
+        "normalization,draft_loss_weight",
+        [
+            ("global_token_mean", 0.0),
+            ("global_token_mean", 0.5),
+            ("sequence_mean", 0.5),
+            ("group_token_mean", 0.5),
+        ],
+    )
+    def test_draft_uses_independent_denominator_and_existing_reduce(
+        self, mock_module_symbols, normalization: str, draft_loss_weight: float
     ):
         from nemo_rl.algorithms.loss.draft import DraftLossStats
-        from nemo_rl.algorithms.loss.interfaces import LossType
+        from nemo_rl.data_plane.schema import GROUP_TOKEN_MEAN_WEIGHT
         from nemo_rl.models.megatron.draft.step_state import (
             DRAFT_STEP_PAYLOAD_KEY,
             DraftStepState,
         )
 
+        policy_count = {
+            "global_token_mean": 2048.0,
+            "sequence_mean": 8.0,
+            "group_token_mean": 2.0,
+        }[normalization]
         payload = DraftStepState.metric_payload(
             DraftLossStats(
                 numerators=torch.tensor([4096.0]),
@@ -802,32 +945,50 @@ class TestFinish:
         )
         mock_module_symbols["mfb"].return_value = [
             {
-                "loss": 2048.0,
+                "loss": policy_count,
                 "draft_loss": torch.tensor(4096.0),
                 DRAFT_STEP_PAYLOAD_KEY: payload,
             }
         ]
-        w = _make_worker(LossType.TOKEN_LEVEL)
+        loss_fn = _normalization_loss_fn(normalization)
+        w = _make_worker(loss_fn.loss_type)
+        w.cfg["draft"] = SimpleNamespace(enabled=True, loss_weight=draft_loss_weight)
         draft_param = torch.nn.Parameter(torch.tensor(1.0))
         draft_param.grad_norm_group = "draft"
         draft_param.main_grad = torch.tensor(3.0)
-        w.model.parameters.return_value = iter([draft_param])
+        policy_param = torch.nn.Parameter(torch.tensor(1.0))
+        policy_param.main_grad = torch.tensor(5.0)
+        w.model.parameters.return_value = [draft_param, policy_param]
+
+        def scale_gradients(factor: torch.Tensor) -> None:
+            # The worker's scale is on CUDA in CI, but these mock grads are on CPU.
+            scale = factor.item()
+            for param in (draft_param, policy_param):
+                param.main_grad.mul_(scale)
+
+        w.model.scale_gradients.side_effect = scale_gradients
         w.optimizer.grad_norms_by_group = {"draft": 0.25}
 
-        w.begin_train_step(loss_fn=w._test_loss_fn)
-        w.train_microbatch(_fake_batch())  # policy count = 2048
-        w.model.parameters.return_value = iter([draft_param])
+        w.begin_train_step(loss_fn=loss_fn)
+        batch = _fake_batch()
+        if normalization == "group_token_mean":
+            batch[GROUP_TOKEN_MEAN_WEIGHT] = torch.full((8,), 1 / 1024)
+        w.train_microbatch(batch)
         metrics = w.finish_train_step()
 
         reduced = mock_module_symbols["all_reduce"].call_args.args[0]
-        assert torch.equal(reduced, reduced.new_tensor([8.0, 2048.0, 1024.0]))
-        # policy scale 1/2048 followed by relative draft correction 2048/1024
-        assert draft_param.main_grad.item() == pytest.approx(6.0)
+        expected_counts = [8.0, 2048.0, policy_count]
+        expected_counts.append(1024.0)
+        assert torch.equal(reduced, reduced.new_tensor(expected_counts))
+        # Draft gradients use their own denominator after policy scaling.
+        assert draft_param.main_grad.item() == pytest.approx(3.0 / 1024)
+        assert policy_param.main_grad.item() == pytest.approx(5.0 / policy_count)
         mb = mock_module_symbols["agg"].call_args.kwargs["all_mb_metrics"][0]
         assert mb["draft_loss"].item() == pytest.approx(4.0)
         # Sync metrics report policy and draft losses separately. Preserve the
         # policy-only `loss` contract while normalizing draft_loss independently.
         assert mb["loss"] == pytest.approx(1.0)
+        assert mb["total_loss"].item() == pytest.approx(1.0 + draft_loss_weight * 4.0)
         assert mock_module_symbols["agg"].call_args.kwargs["losses"] == [1.0]
         assert metrics["draft_grad_norm"].item() == pytest.approx(0.25)
 
@@ -865,6 +1026,7 @@ class TestFinish:
             ],
         ]
         w = _make_worker(LossType.TOKEN_LEVEL)
+        w.cfg["draft"] = SimpleNamespace(enabled=True, loss_weight=0.5)
         draft_param = torch.nn.Parameter(torch.tensor(1.0))
         draft_param.grad_norm_group = "draft"
         draft_param.main_grad = torch.tensor(3.0)
@@ -878,11 +1040,13 @@ class TestFinish:
         w.finish_train_step()
 
         reduced = mock_module_symbols["all_reduce"].call_args.args[0]
-        assert torch.equal(reduced, reduced.new_tensor([16.0, 4096.0, 20.0]))
+        assert torch.equal(reduced, reduced.new_tensor([16.0, 4096.0, 4096.0, 20.0]))
         assert draft_param.main_grad.item() == pytest.approx(614.4)
         metrics = mock_module_symbols["agg"].call_args.kwargs["all_mb_metrics"]
         assert metrics[0]["draft_loss"].item() == pytest.approx(1.0)
         assert metrics[1]["draft_loss"].item() == pytest.approx(3.0)
+        assert metrics[0]["total_loss"].item() == pytest.approx(1.0)
+        assert metrics[1]["total_loss"].item() == pytest.approx(2.0)
 
     def test_zero_draft_count_zeroes_gradient_at_finish(self, mock_module_symbols):
         from nemo_rl.algorithms.loss.draft import DraftLossStats
@@ -906,6 +1070,7 @@ class TestFinish:
             }
         ]
         w = _make_worker(LossType.TOKEN_LEVEL)
+        w.cfg["draft"] = SimpleNamespace(enabled=True, loss_weight=0.5)
         draft_param = torch.nn.Parameter(torch.tensor(1.0))
         draft_param.grad_norm_group = "draft"
         draft_param.main_grad = torch.tensor(3.0)
@@ -920,6 +1085,7 @@ class TestFinish:
         assert draft_param.main_grad.item() == 0.0
         metrics = mock_module_symbols["agg"].call_args.kwargs["all_mb_metrics"]
         assert metrics[0]["draft_loss"].item() == 0.0
+        assert metrics[0]["total_loss"].item() == pytest.approx(metrics[0]["loss"])
 
     def test_without_draft_payload_reduces_only_policy_counts(
         self, mock_module_symbols
@@ -930,7 +1096,7 @@ class TestFinish:
         w.finish_train_step()
 
         reduced = mock_module_symbols["all_reduce"].call_args.args[0]
-        assert torch.equal(reduced, reduced.new_tensor([8.0, 2048.0]))
+        assert torch.equal(reduced, reduced.new_tensor([8.0, 2048.0, 2048.0]))
 
     def test_without_draft_payload_still_reduces_draft_grad_norm(
         self, mock_module_symbols
@@ -980,13 +1146,15 @@ class TestFinish:
         w.finish_train_step()
 
         # The main loss gets 1/8; MTP additionally gets 8/2048, for net 1/2048.
-        assert w.model.scale_gradients.call_args.args[0] == pytest.approx(1.0 / 8.0)
+        assert w.model.scale_gradients.call_args.args[0].item() == pytest.approx(
+            1.0 / 8.0
+        )
         expected_mtp_grad = torch.full((4,), 8.0 / 2048.0)
         torch.testing.assert_close(mtp_param.main_grad, expected_mtp_grad)
         torch.testing.assert_close(grad_seen_by_finalize[0], expected_mtp_grad)
         torch.testing.assert_close(other_param.main_grad, torch.ones(4))
 
-    def test_mtp_grads_need_no_correction_under_token_level_loss(
+    def test_mtp_grads_need_no_correction_under_global_token_mean(
         self, mock_module_symbols
     ):
         from nemo_rl.algorithms.loss.interfaces import LossType
@@ -1157,6 +1325,27 @@ class TestFinish:
         # unadvertised → inv_n of the loss_type (TOKEN_LEVEL → 1/2048)
         assert m["other_metric"] == pytest.approx(1.0)
 
+    @pytest.mark.parametrize(
+        "loss_type_name,expected", [("TOKEN_LEVEL", 1.0), ("SEQUENCE_LEVEL", 256.0)]
+    )
+    def test_loss_divisor_metric_uses_the_reduction_divisor(
+        self, mock_module_symbols, loss_type_name, expected
+    ):
+        """LOSS_DIVISOR → 1/objective_reduction.loss_divisor(): global valid
+        tokens for global_token_mean, global valid sequences for sequence_mean."""
+        from nemo_rl.algorithms.loss.interfaces import LossType, MetricNormalizer
+
+        w = _make_worker(LossType[loss_type_name])
+        w._test_loss_fn.metric_normalizations = {
+            "loss": MetricNormalizer.LOSS_DIVISOR,
+        }
+        mock_module_symbols["mfb"].return_value = [{"loss": 2048.0}]
+        w.begin_train_step(loss_fn=w._test_loss_fn)
+        w.train_microbatch(_fake_batch())  # 8 seqs / 2048 valid toks
+        w.finish_train_step()
+        m = mock_module_symbols["agg"].call_args.kwargs["all_mb_metrics"][0]
+        assert m["loss"] == pytest.approx(expected)
+
     def test_raw_count_metrics_not_rescaled_by_inv_n(self, mock_module_symbols):
         """Raw-count metrics (num_valid_samples, num_unmasked_tokens) are
         absolute counts the loss advertises as NONE; finish must leave them
@@ -1192,7 +1381,7 @@ class TestFinish:
 
         real_loss = ClippedPGLossFn(
             ClippedPGLossConfig(
-                token_level_loss=True,
+                normalization="global_token_mean",
                 use_importance_sampling_correction=True,
                 truncated_importance_sampling_type="seq-mask-tis",
                 truncated_importance_sampling_ratio=2.0,
@@ -1215,6 +1404,82 @@ class TestFinish:
         assert m["loss"] == pytest.approx(1.0)  # ÷ toks (loss_type)
         assert m["is_oob_ratio"] == pytest.approx(1.0)  # ÷ seqs, NOT toks
         assert m["sampling_importance_ratio"] == pytest.approx(1.0)  # ÷ toks
+
+
+def _in_loss_seq_filter_loss_fn():
+    from nemo_rl.algorithms.loss.loss_functions import (
+        ClippedPGLossConfig,
+        ClippedPGLossFn,
+    )
+
+    return ClippedPGLossFn(
+        ClippedPGLossConfig(
+            seq_logprob_error_in_loss=True,
+            force_on_policy_ratio=True,
+            normalization="global_token_mean",
+            reference_policy_kl_penalty=0,
+        ),
+        seq_logprob_error_threshold=2.0,
+    )
+
+
+class TestFinishInLossSeqFilter:
+    def test_divides_by_survivor_counts_summed_across_chunks(self, mock_module_symbols):
+        """Survivor counts from the loss, not the pre-filter masks, set 1/N."""
+        from nemo_rl.algorithms.loss.interfaces import LossType
+
+        w = _make_worker(LossType.TOKEN_LEVEL)
+        mock_module_symbols["mfb"].return_value = [
+            {
+                "loss": 3.0,
+                "seq_logprob_error_valid_seqs": 2.0,
+                "seq_logprob_error_valid_tokens": 300.0,
+                "num_masked_seqs_by_logprob_error": 6.0,
+                "unadvertised_metric": 300.0,
+            }
+        ]
+        w.begin_train_step(loss_fn=_in_loss_seq_filter_loss_fn())
+        # Each chunk has 8 seqs / 2048 tokens before filtering.
+        w.train_microbatch(_fake_batch())
+        w.train_microbatch(_fake_batch())
+        w.finish_train_step()
+
+        reduced = mock_module_symbols["all_reduce"].call_args_list[0].args[0]
+        # [survivor seqs, survivor toks, pre-filter objective denominator]
+        assert reduced.tolist()[:2] == [4.0, 600.0]
+        assert len(reduced) == 3
+        w.model.scale_gradients.assert_called_once()
+        assert w.model.scale_gradients.call_args.args[0].item() == pytest.approx(
+            1 / 600
+        )
+        metrics = mock_module_symbols["agg"].call_args.kwargs["all_mb_metrics"]
+        assert [m["loss"] for m in metrics] == pytest.approx([3 / 600] * 2)
+        assert [m["num_masked_seqs_by_logprob_error"] for m in metrics] == [6.0] * 2
+        assert [m["unadvertised_metric"] for m in metrics] == pytest.approx([0.5] * 2)
+        assert {m["global_valid_toks"] for m in metrics} == {600.0}
+        assert {m["global_valid_seqs"] for m in metrics} == {4.0}
+
+    def test_empty_survivor_step_raises_before_any_update(self, mock_module_symbols):
+        from nemo_rl.algorithms.loss.interfaces import LossType
+
+        w = _make_worker(LossType.TOKEN_LEVEL)
+        mock_module_symbols["mfb"].return_value = [
+            {
+                "loss": 0.0,
+                "seq_logprob_error_valid_seqs": 0.0,
+                "seq_logprob_error_valid_tokens": 0.0,
+                "num_masked_seqs_by_logprob_error": 8.0,
+            }
+        ]
+        w.begin_train_step(loss_fn=_in_loss_seq_filter_loss_fn())
+        w.train_microbatch(_fake_batch())
+        with pytest.raises(RuntimeError, match="No valid response tokens remain"):
+            w.finish_train_step()
+
+        w.model.scale_gradients.assert_not_called()
+        w.optimizer.step.assert_not_called()
+        w.scheduler.step.assert_not_called()
+        assert w.model.config.grad_sync_func == "ORIGINAL_GRAD_SYNC_FUNC"
 
 
 # ── abort_train_step ─────────────────────────────────────────────────────
@@ -1623,6 +1888,338 @@ class TestChunkRecordIsGuarded:
 # ── prepare_for_lp_inference ─────────────────────────────────────────────
 
 
+class _DiscardingGradBuffer:
+    """Reproduce Megatron offload/reload's destructive storage lifecycle on CPU."""
+
+    def __init__(self, values):
+        self.grad_data = torch.tensor(values, dtype=torch.float32)
+        self.param_data = torch.zeros_like(self.grad_data)
+        self.grad_bytes = 0
+        self.calls = []
+
+    def offload_to_cpu(self, *, move_params, move_grads):
+        self.calls.append(("offload", move_params, move_grads))
+        if move_grads:
+            self.grad_bytes = self.grad_data.untyped_storage().nbytes()
+            self.grad_data.untyped_storage().resize_(0)
+
+    def reload_from_cpu(self, *, move_params, move_grads):
+        self.calls.append(("reload", move_params, move_grads))
+        if move_grads and self.grad_bytes:
+            self.grad_data.untyped_storage().resize_(self.grad_bytes)
+            self.grad_data.zero_()
+            self.grad_bytes = 0
+
+
+class TestPauseTrainStepWithOffloading:
+    @staticmethod
+    def _worker():
+        from nemo_rl.algorithms.loss.interfaces import LossType
+
+        w = _make_worker(LossType.TOKEN_LEVEL)
+        w.model.buffers = [_DiscardingGradBuffer([1.0, 2.0, 3.0])]
+        w.model.expert_parallel_buffers = [_DiscardingGradBuffer([4.0, 5.0])]
+        w.model.zero_grad_buffer.side_effect = lambda: [
+            buffer.grad_data.zero_()
+            for buffer in (*w.model.buffers, *w.model.expert_parallel_buffers)
+        ]
+        w.finalize_async_save = MagicMock()
+        w.move_optimizer = MagicMock()
+        w.optimizer_cpu_offload = False
+        w.offload_optimizer_for_logprob = True
+        w._train_step_state = {
+            "offloaded": False,
+            "local_valid_toks": torch.tensor(7.0),
+            "num_chunks": 1,
+            "saved_grad_sync_func": "ORIGINAL_GRAD_SYNC_FUNC",
+            "saved_no_sync_func": "ORIGINAL_NO_SYNC_FUNC",
+            "saved_finalize_model_grads_func": "ORIGINAL_FINALIZE",
+        }
+        w.model.config.grad_sync_func = None
+        w.model.config.finalize_model_grads_func = None
+        return w
+
+    def test_uneven_chunks_match_full_batch_gradient_and_update(
+        self, mock_module_symbols: dict[str, MagicMock]
+    ) -> None:
+        """Real backward/SGD uses one token denominator across two detours.
+
+        The distributed backend and CUDA device operations are replaced.
+        The production begin/chunk/offload/prepare/finish methods drive the
+        lifecycle, including their accumulated token counts and normalization.
+        """
+        from nemo_rl.algorithms.loss.interfaces import LossType
+
+        inputs = torch.arange(36, dtype=torch.float32).reshape(6, 3, 2) / 10
+        targets = torch.linspace(-1.0, 2.0, 18).reshape(6, 3)
+        sample_mask = torch.tensor([1, 1, 0, 1, 1, 1], dtype=torch.float32)
+        token_mask = torch.tensor(
+            [
+                [0, 1, 1, 1],
+                [0, 1, 0, 1],
+                [0, 1, 1, 1],
+                [0, 1, 0, 0],
+                [0, 1, 1, 0],
+                [0, 1, 1, 1],
+            ],
+            dtype=torch.float32,
+        )
+        mask = token_mask[:, 1:] * sample_mask.unsqueeze(-1)
+        chunk_slices = (slice(0, 1), slice(1, 3), slice(3, 6))
+        assert [mask[part].sum().item() for part in chunk_slices] == [3, 2, 6]
+
+        reference_weight = torch.nn.Parameter(torch.tensor([0.25, -0.5]))
+        reference_bias = torch.nn.Parameter(torch.tensor([0.125]))
+        reference_parameters = (reference_weight, reference_bias)
+        reference_optimizer = torch.optim.SGD(reference_parameters, lr=0.05)
+        prediction = inputs @ reference_weight + reference_bias
+        full_loss = ((prediction - targets).square() * mask).sum() / mask.sum()
+        full_loss.backward()
+        reference_gradients = [p.grad.clone() for p in reference_parameters]
+        reference_optimizer.step()
+
+        weight = torch.nn.Parameter(torch.tensor([0.25, -0.5]))
+        bias = torch.nn.Parameter(torch.tensor([0.125]))
+        parameters = (weight, bias)
+        buffers = (_DiscardingGradBuffer([0, 0]), _DiscardingGradBuffer([0]))
+        # Parameter gradient views alias the persistent buffers, matching
+        # MCore's param.main_grad ownership.
+        for parameter, buffer in zip(parameters, buffers):
+            parameter.grad = buffer.grad_data.view_as(parameter)
+        optimizer = torch.optim.SGD(parameters, lr=0.05)
+        gradients_at_step: list[torch.Tensor] = []
+
+        def optimizer_step() -> tuple[bool, float, int]:
+            gradients_at_step.extend(p.grad.clone() for p in parameters)
+            norm = torch.cat([p.grad.flatten() for p in parameters]).norm().item()
+            optimizer.step()
+            return True, norm, 0
+
+        def zero_grad_buffers() -> None:
+            for buffer in buffers:
+                buffer.grad_data.zero_()
+
+        def scale_gradients(scale: float) -> None:
+            for buffer in buffers:
+                buffer.grad_data.mul_(scale)
+
+        def forward_backward(
+            *, data_iterator: Any, **kwargs: Any
+        ) -> list[dict[str, float]]:
+            data = next(data_iterator)
+            chunk_mask = data["token_mask"][:, 1:] * data["sample_mask"].unsqueeze(-1)
+            prediction = data["inputs"] @ weight + bias
+            # Production split training supplies N=1 and normalizes once at
+            # finish. A per-chunk mean would incorrectly weight these 3/2/6
+            # valid-token chunks equally.
+            assert kwargs["global_valid_toks"].item() == 1
+            loss = ((prediction - data["targets"]).square() * chunk_mask).sum()
+            loss.backward()
+            return [{"loss": loss.detach().item()}]
+
+        w = _make_worker(LossType.TOKEN_LEVEL)
+        w.model.buffers = [buffers[0]]
+        w.model.expert_parallel_buffers = [buffers[1]]
+        w.model.zero_grad_buffer.side_effect = zero_grad_buffers
+        w.model.scale_gradients.side_effect = scale_gradients
+        w.optimizer.zero_grad.side_effect = lambda: optimizer.zero_grad(
+            set_to_none=False
+        )
+        w.optimizer.step.side_effect = optimizer_step
+        w.optimizer.param_groups = optimizer.param_groups
+        w.finalize_async_save = MagicMock()
+        w.move_optimizer = MagicMock()
+        w.optimizer_cpu_offload = False
+        w.offload_optimizer_for_logprob = True
+        finalize_gradients = w.model.config.finalize_model_grads_func
+        mock_module_symbols["gmi"].side_effect = lambda data, *args, **kwargs: (
+            iter([data]),
+            1,
+            len(data["sample_mask"]),
+            4,
+            4,
+        )
+        mock_module_symbols["mfb"].side_effect = forward_backward
+
+        # Keep the worker's explicit CUDA scalar allocations on CPU. Buffer
+        # offload/reload itself uses the real production move_model branch.
+        original_zeros, original_tensor = torch.zeros, torch.tensor
+
+        def cpu_zeros(*args: Any, **kwargs: Any) -> torch.Tensor:
+            return original_zeros(*args, **{**kwargs, "device": "cpu"})
+
+        def cpu_tensor(*args: Any, **kwargs: Any) -> torch.Tensor:
+            return original_tensor(*args, **{**kwargs, "device": "cpu"})
+
+        with (
+            patch(f"{WORKER_MOD}.DistributedDataParallel", type(w.model)),
+            patch("torch.zeros", side_effect=cpu_zeros),
+            patch("torch.tensor", side_effect=cpu_tensor),
+            patch("torch.cuda.synchronize"),
+            patch("torch.randn"),
+        ):
+            w.begin_train_step(loss_fn=w._test_loss_fn, gbs=6, mbs=1)
+            state = w._train_step_state
+            no_sync_func = w.model.config.no_sync_func
+            for index, part in enumerate(chunk_slices):
+                w.train_microbatch(
+                    {
+                        "inputs": inputs[part],
+                        "targets": targets[part],
+                        "sample_mask": sample_mask[part],
+                        "token_mask": token_mask[part],
+                    }
+                )
+                if index < len(chunk_slices) - 1:
+                    saved = [p.grad.clone() for p in parameters]
+                    grad_views = [p.grad for p in parameters]
+                    storage_ids = [p.grad.data_ptr() for p in parameters]
+                    w.pause_train_step_with_offloading()
+                    assert state["offloaded"] is True
+                    for parameter, expected, pointer in zip(
+                        parameters, saved, storage_ids
+                    ):
+                        assert parameter.grad.data_ptr() == pointer
+                        torch.testing.assert_close(parameter.grad, expected)
+                    assert w._train_step_state is state
+                    w.prepare_for_training()
+                    w.prepare_for_lp_inference(keep_train_buffers=True)
+                    assert state["offloaded"] is False
+                    for parameter, expected, grad_view, pointer in zip(
+                        parameters, saved, grad_views, storage_ids
+                    ):
+                        assert parameter.grad is grad_view
+                        assert parameter.grad.data_ptr() == pointer
+                        torch.testing.assert_close(parameter.grad, expected)
+                    assert all(buffer.grad_bytes == 0 for buffer in buffers)
+                    assert w.model.config.grad_sync_func is None
+                    assert w.model.config.no_sync_func is no_sync_func
+                    assert w.model.config.finalize_model_grads_func is None
+                    w.model.zero_grad_buffer.assert_called_once()
+                    w.optimizer.step.assert_not_called()
+                    w.scheduler.step.assert_not_called()
+            assert state["num_chunks"] == 3
+            assert state["local_valid_toks"].item() == 11
+            assert [call.args[0] for call in w.move_optimizer.call_args_list] == [
+                "cpu",
+                "cuda",
+                "cpu",
+                "cuda",
+            ]
+            w.finish_train_step()
+
+        for buffer in buffers:
+            assert (
+                buffer.calls
+                == [
+                    ("offload", True, False),
+                    ("reload", True, True),
+                    ("reload", True, False),
+                ]
+                * 2
+            )
+        for gradient, reference in zip(gradients_at_step, reference_gradients):
+            torch.testing.assert_close(gradient, reference)
+        for parameter, reference in zip(parameters, reference_parameters):
+            torch.testing.assert_close(parameter, reference)
+        assert len(gradients_at_step) == len(reference_gradients)
+        w.model.scale_gradients.assert_called_once_with(1 / 11)
+        assert w.model.no_sync.call_count == 3
+        w.optimizer.step.assert_called_once()
+        finalize_gradients.assert_called_once_with([w.model], None)
+        w.scheduler.step.assert_called_once_with(increment=6)
+        assert w._train_step_state is None
+
+    def test_requires_open_step(self, mock_module_symbols):
+        w = self._worker()
+        w._train_step_state = None
+        with pytest.raises(RuntimeError, match="no train step open"):
+            w.pause_train_step_with_offloading()
+
+    def test_rejects_unsupported_model_without_mutating_state(
+        self, mock_module_symbols
+    ):
+        w = self._worker()
+        with pytest.raises(ValueError, match="requires Megatron DDP"):
+            w.pause_train_step_with_offloading()
+        assert w._train_step_state["offloaded"] is False
+
+    @pytest.mark.parametrize(
+        "use_distributed_optimizer,reuse_grad_buf,expected_error",
+        [
+            (False, False, None),
+            (False, True, None),
+            (True, False, None),
+            (True, True, "reuse_grad_buf_for_mxfp8_param_ag=False"),
+        ],
+    )
+    def test_offload_checks_distributed_grad_buffer_reuse(
+        self,
+        mock_module_symbols: dict[str, MagicMock],
+        use_distributed_optimizer: bool,
+        reuse_grad_buf: bool,
+        expected_error: str | None,
+    ) -> None:
+        w = self._worker()
+        w.megatron_cfg.ddp.use_distributed_optimizer = use_distributed_optimizer
+        w.megatron_cfg.ddp.reuse_grad_buf_for_mxfp8_param_ag = reuse_grad_buf
+        # The reuse flag is also enabled for unsharded MXFP8, where MCore does
+        # not allocate shared parameter storage. Neither case requires overlap.
+        buffers = (*w.model.buffers, *w.model.expert_parallel_buffers)
+        if not use_distributed_optimizer:
+            for buffer in buffers:
+                buffer.param_data = None
+        expected = [buffer.grad_data.clone() for buffer in buffers]
+        with patch(f"{WORKER_MOD}.DistributedDataParallel", type(w.model)):
+            if expected_error is not None:
+                with pytest.raises(ValueError, match=expected_error):
+                    w.pause_train_step_with_offloading()
+            else:
+                w.pause_train_step_with_offloading()
+        assert w._train_step_state["offloaded"] is (expected_error is None)
+        for buffer, gradient in zip(buffers, expected):
+            torch.testing.assert_close(buffer.grad_data, gradient)
+            assert buffer.calls == (
+                [] if expected_error is not None else [("offload", True, False)]
+            )
+        if expected_error is not None:
+            w.finalize_async_save.assert_not_called()
+            w.model.eval.assert_not_called()
+            w.move_optimizer.assert_not_called()
+        else:
+            w.finalize_async_save.assert_called_once()
+            w.model.eval.assert_called_once()
+            w.move_optimizer.assert_called_once_with("cpu")
+
+    @pytest.mark.parametrize("optimizer_cpu_offload", [False, True])
+    def test_offloaded_step_rejects_double_offload_train_and_finish(
+        self, mock_module_symbols, optimizer_cpu_offload
+    ):
+        w = self._worker()
+        w.optimizer_cpu_offload = optimizer_cpu_offload
+        with patch(f"{WORKER_MOD}.DistributedDataParallel", type(w.model)):
+            w.pause_train_step_with_offloading()
+            with pytest.raises(RuntimeError, match="already offloaded"):
+                w.pause_train_step_with_offloading()
+            with pytest.raises(RuntimeError, match="prepare_for_training"):
+                w.train_microbatch({})
+            with pytest.raises(RuntimeError, match="prepare_for_training"):
+                w.finish_train_step()
+            # Gradients stay allocated, so abort can clear them immediately.
+            w.abort_train_step()
+        assert w._train_step_state is None
+        assert w.model.config.grad_sync_func == "ORIGINAL_GRAD_SYNC_FUNC"
+        w.model.zero_grad_buffer.assert_called_once()
+        w.optimizer.zero_grad.assert_called_once()
+        for buffer in (*w.model.buffers, *w.model.expert_parallel_buffers):
+            assert buffer.calls == [("offload", True, False)]
+            assert torch.count_nonzero(buffer.grad_data) == 0
+        if optimizer_cpu_offload:
+            w.move_optimizer.assert_not_called()
+        else:
+            w.move_optimizer.assert_called_once_with("cpu")
+
+
 class TestPrepareForLpInference:
     """``keep_train_buffers`` decides whether an open step's accumulated
     gradients survive the logprob phase.
@@ -1707,3 +2304,105 @@ class TestPrepareForLpInference:
         w.finish_train_step()
         assert self._grad_offload_calls(w) == []
         assert sentinel.call_count == 1
+
+
+class TestReplicatedLogprobResult:
+    @staticmethod
+    def _worker():
+        from nemo_rl.algorithms.loss.interfaces import LossType
+
+        w = _make_worker(LossType.TOKEN_LEVEL)
+        w.cfg["logprob_batch_size"] = 1
+        w.timer = MagicMock()
+        return w
+
+    @pytest.mark.parametrize(
+        ("is_leader", "keep_on_gpu"), [(True, False), (False, False), (False, True)]
+    )
+    def test_only_replica_leader_copies_logprobs_to_cpu(self, is_leader, keep_on_gpu):
+        w = self._worker()
+        w._is_replica_leader = MagicMock(return_value=is_leader)
+        worker_logprobs = torch.tensor([[1.0, 2.0, 3.0]])
+
+        with (
+            patch(f"{WORKER_MOD}.attach_media_token_validity_mask"),
+            patch(
+                f"{WORKER_MOD}.get_microbatch_iterator",
+                return_value=(iter(()), 1, 1, 4, 4),
+            ),
+            patch(f"{WORKER_MOD}.LogprobsPostProcessor"),
+            patch(f"{WORKER_MOD}._should_use_router_replay", return_value=False),
+            patch(
+                f"{WORKER_MOD}.megatron_forward_backward",
+                return_value=[{"logprobs": worker_logprobs}],
+            ),
+            patch(
+                f"{WORKER_MOD}.parallel_state.is_pipeline_last_stage",
+                return_value=True,
+            ),
+            patch(
+                f"{WORKER_MOD}.broadcast_tensors_from_last_stage",
+                side_effect=lambda tensors: tensors,
+            ) as broadcast,
+            patch(f"{WORKER_MOD}.torch.empty_like") as empty_like,
+        ):
+            cpu_logprobs = MagicMock()
+            empty_like.return_value = cpu_logprobs
+            result = w.get_logprobs(data=MagicMock(), keep_on_gpu=keep_on_gpu)
+
+        broadcast.assert_called_once()
+        if keep_on_gpu:
+            # Warm-up trains on these on every rank, so a non-leader gets them too.
+            torch.testing.assert_close(
+                result["logprobs"], torch.tensor([[1.0, 2.0, 3.0, 0.0]])
+            )
+            empty_like.assert_not_called()
+        elif is_leader:
+            source_logprobs = empty_like.call_args.args[0]
+            torch.testing.assert_close(
+                source_logprobs, torch.tensor([[1.0, 2.0, 3.0, 0.0]])
+            )
+            empty_like.assert_called_once_with(
+                source_logprobs, device="cpu", pin_memory=True
+            )
+            cpu_logprobs.copy_.assert_called_once_with(
+                source_logprobs, non_blocking=False
+            )
+            assert result["logprobs"] is cpu_logprobs
+        else:
+            assert not result
+            empty_like.assert_not_called()
+
+    @pytest.mark.parametrize("is_leader", [False, True])
+    def test_reference_logprobs_follow_the_replica_leader(self, is_leader):
+        from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+
+        w = self._worker()
+        w._is_replica_leader = MagicMock(return_value=is_leader)
+        inner = BatchedDataDict()
+        if is_leader:
+            inner["logprobs"] = torch.tensor([[1.0, 2.0]])
+
+        with (
+            patch.object(w, "use_reference_model", return_value=nullcontext()),
+            patch.object(w, "get_logprobs", return_value=inner),
+        ):
+            result = w.get_reference_policy_logprobs(data=MagicMock())
+
+        if is_leader:
+            torch.testing.assert_close(result["reference_logprobs"], inner["logprobs"])
+        else:
+            assert not result
+
+    def test_reference_logprobs_missing_on_leader_raise(self):
+        from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+
+        w = self._worker()
+        w._is_replica_leader = MagicMock(return_value=True)
+
+        with (
+            patch.object(w, "use_reference_model", return_value=nullcontext()),
+            patch.object(w, "get_logprobs", return_value=BatchedDataDict()),
+            pytest.raises(KeyError, match="logprobs"),
+        ):
+            w.get_reference_policy_logprobs(data=MagicMock())

@@ -12,12 +12,58 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
+import os
+import warnings
 from pathlib import Path
-from typing import Optional, Union, cast
+from typing import TYPE_CHECKING, Optional, Union, cast
 
 from hydra._internal.config_loader_impl import ConfigLoaderImpl
 from hydra.core.override_parser.overrides_parser import OverridesParser
 from omegaconf import DictConfig, ListConfig, OmegaConf
+
+if TYPE_CHECKING:
+    from nemo_rl.models.generation.vllm.config import VllmConfig
+    from nemo_rl.models.policy import PolicyConfig
+
+
+def resolve_worker_cls(
+    default_cls: str,
+    config: PolicyConfig | VllmConfig,
+    *,
+    quantized_cls: str | None,
+) -> str:
+    """Resolve the worker from config, reconciling a quantization requirement.
+
+    Args:
+        default_cls: Backend worker used without an extension or quantization.
+        config: Worker config, updated in place for legacy quantization recipes.
+        quantized_cls: Required worker for quantization, or None when disabled.
+
+    Returns:
+        The configured worker FQN, or the backend default when unset.
+
+    Raises:
+        ValueError: The configured worker does not match the quantization worker.
+    """
+    configured_cls = config.get("worker_extension_cls_fqn")
+    if quantized_cls is not None:
+        if configured_cls is None:
+            warnings.warn(
+                "quantization requires "
+                f"worker_extension_cls_fqn={quantized_cls!r}; setting it automatically. "
+                "Set this field explicitly to silence this warning.",
+                stacklevel=3,
+            )
+            config["worker_extension_cls_fqn"] = quantized_cls
+        elif configured_cls != quantized_cls:
+            raise ValueError(
+                f"quantization requires worker_extension_cls_fqn={quantized_cls!r}, "
+                f"got {configured_cls!r}."
+            )
+    configured_cls = config.get("worker_extension_cls_fqn")
+    return configured_cls if configured_cls is not None else default_cls
 
 
 def resolve_path(base_path: Path, path: str) -> Path:
@@ -190,6 +236,39 @@ def parse_hydra_overrides(cfg: DictConfig, overrides: list[str]) -> DictConfig:
         return cfg
     except Exception as e:
         raise OverridesError(f"Failed to parse Hydra overrides: {str(e)}") from e
+
+
+def warn_if_config_path_overridden(
+    key: str,
+    *,
+    configured: Optional[str],
+    effective: Optional[str],
+    reason: str,
+) -> None:
+    """Emit a soft warning when a configured path is replaced at runtime.
+
+    A replaced path sends output somewhere other than where the config says, so
+    call sites that replace one report it here. Nothing is reported when the
+    path is unset (``None`` or empty) or both paths name the same location.
+
+    Args:
+        key: Dotted config key, e.g. ``"logger.log_dir"``.
+        configured: The path the config specifies.
+        effective: The path the run uses instead.
+        reason: Why the path is replaced; shown in parentheses.
+    """
+    if not configured:
+        return
+    same_location = effective is not None and (
+        os.path.abspath(str(configured)) == os.path.abspath(str(effective))
+    )
+    if same_location:
+        return
+    warnings.warn(
+        f"Config value {key}={configured!r} is overridden; using {effective!r} "
+        f"({reason}).",
+        stacklevel=2,
+    )
 
 
 def register_omegaconf_resolvers() -> None:

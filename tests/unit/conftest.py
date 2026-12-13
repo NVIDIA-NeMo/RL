@@ -16,6 +16,7 @@ import os
 import random
 import time
 import unittest.mock
+from collections.abc import Iterator
 from datetime import datetime
 from io import StringIO
 from typing import Callable, TypedDict
@@ -250,6 +251,26 @@ class UnitTestData(TypedDict):
 ###################################
 # Meta Session Fixtures and Hooks #
 ###################################
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _mm_coding_recipe_env() -> Iterator[None]:
+    """Provide deterministic bases and paths when any unit test loads coding recipes."""
+    repo_root = os.path.dirname(os.path.dirname(dir_path))
+    values = {
+        "MM_CODING_BASE_CONFIG": os.path.join(
+            repo_root,
+            "examples/configs/recipes/vlm",
+            "vlm_grpo-nemotron-omni-30ba3b-16n8g-megatron-tp4ep4-async-gym-video.v1.yaml",
+        ),
+        "MM_CODING_TRAIN_DATA": "/path/to/mm-coding-train.jsonl",
+        "MM_CODING_VALIDATION_DATA": "/path/to/mm-coding-validation.jsonl",
+    }
+    with pytest.MonkeyPatch.context() as patcher:
+        patcher.delenv("MM_CODING_MAX_NEW_TOKENS", raising=False)
+        for name, value in values.items():
+            patcher.setenv(name, value)
+        yield
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -560,7 +581,7 @@ def mock_2gpu_distributed_env():
     tp_mesh.device_type = "cuda"
     tp_mesh.size.return_value = 2  # Set tp_size to match your test case
 
-    # Create the 2D mesh that acts like a dictionary (this is so we can test the DTensor policy worker with TP > 1)
+    # Create the 2D mesh that acts like a dictionary (this is so we can test the Automodel policy worker with TP > 1)
     mesh_2d = unittest.mock.MagicMock()
     mesh_2d.__getitem__.side_effect = lambda key: (
         dp_mesh if key == "dp" else tp_mesh if key == "tp" else None

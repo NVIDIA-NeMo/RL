@@ -22,8 +22,22 @@ token-in/token-out via ``generate(input_ids)`` and never re-templates messages,
 so it has no retokenization drift to correct.
 """
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any
+
+
+def turn_end_token_ids(
+    stop_token_ids: Collection[int], tokenizer: Any
+) -> frozenset[int]:
+    """Every id a turn can end on, for :func:`splice_prefix_tokens`.
+
+    vLLM stops on the generation config's EOS as well as the configured stops,
+    and the chat template closes turns with the tokenizer's EOS, so a turn can
+    end on any of them. ``stop_token_ids`` is vLLM's
+    :func:`nemo_rl.models.generation.vllm.utils.model_stop_token_ids`.
+    """
+    return frozenset(stop_token_ids) | {tokenizer.eos_token_id}
 
 
 @dataclass(frozen=True)
@@ -41,7 +55,7 @@ def replace_prefix_tokens(
     template_prefix_token_ids: list[int],
     template_token_ids: list[int],
     *,
-    eos_token_id: int | None = None,
+    eos_token_id: int | Collection[int],
 ) -> list[int]:
     """Replace a rendered history with the exact previously generated tokens.
 
@@ -63,7 +77,7 @@ def splice_prefix_tokens(
     model_prefix_token_ids: list[int],
     template_prefix_token_ids: list[int],
     template_token_ids: list[int],
-    eos_token_id: int | None = None,
+    eos_token_id: int | Collection[int],
 ) -> PrefixSplice:
     """This is a subroutine used inside the OpenAI-compatible Chat Completion server.
 
@@ -123,32 +137,41 @@ def splice_prefix_tokens(
         resumes from the template after that EOS:
             output => [11,12,13,40,41,220,17,2,21,22,40,41]
 
-    ``eos_token_id`` overrides ``tokenizer.eos_token_id``; with it, ``tokenizer``
-    may be ``None`` (callers that only hold token ids, e.g. the Megatron prompt
-    preparer) and the failure message skips the detokenized reprs.
+    ``eos_token_id`` is every id a turn can end on (:func:`turn_end_token_ids`
+    for vLLM); the tokenizer's own EOS alone misses a turn that ended on another
+    stop (gpt-oss ``<|call|>``). ``tokenizer`` may be ``None`` (callers that only
+    hold token ids, e.g. the Megatron prompt preparer); the failure message then
+    skips the detokenized reprs. Any id in the set counts toward the boundary,
+    and when the model's prefix ends on one of them that exact id is kept in
+    place of the template's, so the spliced prompt still starts with the
+    model's tokens verbatim.
     """
     if not model_prefix_token_ids:
         return PrefixSplice(template_token_ids, 0, 0)
 
-    if eos_token_id is None:
-        eos_token_id = tokenizer.eos_token_id
-    assert eos_token_id is not None, "Tokenizer must have an EOS token ID"
+    eos_token_ids = (
+        frozenset([eos_token_id])
+        if isinstance(eos_token_id, int)
+        else frozenset(eos_token_id)
+    )
+    assert eos_token_ids, "EOS token id collection must not be empty"
 
     # The model isn't guaranteed to end on EOS (e.g. it hit max_tokens); chat
     # templates always add one, so cut the model input to just before its EOS.
     model_cut_end = len(model_prefix_token_ids)
-    if model_prefix_token_ids[-1] == eos_token_id:
+    model_ended_on_eos = model_prefix_token_ids[-1] in eos_token_ids
+    if model_ended_on_eos:
         model_cut_end -= 1
 
     # Locate the turn boundary by EOS count rather than token position. Qwen3
     # templates may strip prior reasoning blocks when re-rendering history;
     # EOS counting preserves the original generated reasoning tokens without
     # requiring a customized chat template.
-    count_needed = template_prefix_token_ids.count(eos_token_id)
+    count_needed = sum(tid in eos_token_ids for tid in template_prefix_token_ids)
     count_seen = 0
     template_cut_start = -1
     for pos, tid in enumerate(template_token_ids):
-        if tid == eos_token_id:
+        if tid in eos_token_ids:
             count_seen += 1
             if count_seen == count_needed:
                 template_cut_start = pos
@@ -168,9 +191,15 @@ def splice_prefix_tokens(
             )
         raise AssertionError(message)
 
+    boundary = (
+        [model_prefix_token_ids[model_cut_end]]
+        if model_ended_on_eos
+        else [template_token_ids[template_cut_start]]
+    )
     return PrefixSplice(
         model_prefix_token_ids[:model_cut_end]
-        + template_token_ids[template_cut_start:],
+        + boundary
+        + template_token_ids[template_cut_start + 1 :],
         model_cut_end,
         template_cut_start,
     )

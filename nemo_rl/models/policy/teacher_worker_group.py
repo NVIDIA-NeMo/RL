@@ -23,15 +23,17 @@ from __future__ import annotations
 import warnings
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 import numpy as np
 import ray
 from transformers import PreTrainedTokenizerBase
 
 from nemo_rl.algorithms.opd import TeacherResourceConfig
+from nemo_rl.data.multimodal_utils import teacher_multimodal_fields
 from nemo_rl.data_plane import DataPlaneConfig, KVBatchMeta
 from nemo_rl.data_plane.column_io import round_up
+from nemo_rl.data_plane.interfaces import backend_config, gdr_enabled
 from nemo_rl.data_plane.preshard import shard_meta_for_dp
 from nemo_rl.data_plane.schema import GLOBAL_FORWARD_PAD_SEQLEN, TEACHER_LP_FIELDS
 from nemo_rl.distributed.batched_data_dict import (
@@ -42,6 +44,10 @@ from nemo_rl.distributed.batched_data_dict import (
 from nemo_rl.distributed.named_sharding import NamedSharding
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
 from nemo_rl.models.generation.interfaces import GenerationDatumSpec
+from nemo_rl.models.generation.vllm.config import (
+    VllmConfig,
+    parse_nvfp4_pertoken_rollout,
+)
 from nemo_rl.models.policy.interfaces import ReferenceLogprobOutputSpec
 from nemo_rl.telemetry.instrumentation import trace_context_kwargs
 
@@ -69,7 +75,9 @@ def create_teacher_configs_from_opd_config(
     """Build per-teacher configs from on_policy_distillation config.
 
     Handles deduplication (multiple aliases sharing one checkpoint produce
-    one TeacherConfig) and per-teacher overrides on top of defaults.
+    one TeacherConfig) and per-teacher overrides on top of defaults. The merge
+    is shallow: a per-alias ``megatron_cfg_overrides`` replaces the default
+    dictionary; unknown top-level keys are merged individually.
     """
     teacher_model_by_agent_name: dict[str, str] = dict(
         opd_cfg.get("teacher_model_by_agent_name", {})
@@ -158,25 +166,42 @@ class TeacherWorkerGroup:
         cfg["megatron_cfg"]["expert_model_parallel_size"] = (
             teacher_cfg.expert_model_parallel_size
         )
+        # The student's manual_gc is for its training steps; a teacher never trains.
+        cfg["megatron_cfg"]["manual_gc"] = False
 
         # Apply any additional megatron config overrides from teacher config.
         for key, value in teacher_cfg.megatron_cfg_overrides.items():
             cfg["megatron_cfg"][key] = value
+        if cfg["megatron_cfg"]["manual_gc"]:
+            raise ValueError(
+                f"Teacher '{self.alias}': manual_gc is not supported on teachers. "
+                "They never run a training step, so GC would be disabled with "
+                "nothing ever collecting."
+            )
+
+        # Teacher architecture comes from its checkpoint, not the student's
+        # cloned config. Only explicit teacher overrides reach the provider,
+        # except that scoring disables unused MTP layers unless requested.
+        allowlist = set(teacher_cfg.megatron_cfg_overrides)
+        if "mtp_num_layers" not in allowlist:
+            cfg["megatron_cfg"]["mtp_num_layers"] = 0
+            allowlist.add("mtp_num_layers")
+        cfg["megatron_cfg"]["_provider_override_allowlist"] = sorted(allowlist)
 
         # Teachers run Megatron inference-only. Don't let the student's other
         # backend or parameter-adding features leak onto the frozen teacher.
-        if cfg.get("dtensor_cfg", {}).get("enabled", False):
+        if cfg.get("automodel_cfg", {}).get("enabled", False):
             raise ValueError(
                 f"Teacher '{self.alias}': only the Megatron backend is supported "
-                "for teachers, but the policy config has dtensor_cfg.enabled=True."
+                "for teachers, but the policy config has automodel_cfg.enabled=True."
             )
-        if "dtensor_cfg" in cfg:
-            cfg["dtensor_cfg"]["enabled"] = False
+        if "automodel_cfg" in cfg:
+            cfg["automodel_cfg"]["enabled"] = False
         if "peft" in cfg["megatron_cfg"]:
             cfg["megatron_cfg"]["peft"]["enabled"] = False
         cfg.pop("draft", None)
         # Router replay keeps the student's rollout and training logprobs
-        # consistent. A frozen teacher has no training pass, and its text-only
+        # consistent. A frozen teacher has no training pass, and its
         # TQ fetch does not carry routed_experts, so replay must stay off.
         if "router_replay" in cfg:
             cfg["router_replay"]["enabled"] = False
@@ -185,6 +210,19 @@ class TeacherWorkerGroup:
         # weights out of the config for the same reason (`weights_path=None`
         # below); this key has to be dropped explicitly.
         cfg.pop("pretrained_checkpoint", None)
+        # Per-token NVFP4 rollout is a student requirement; a frozen scoring
+        # teacher keeps its own precision unless it explicitly overrides FP4.
+        generation_cfg = cfg.get("generation")
+        if generation_cfg is not None:
+            if (
+                generation_cfg.get("backend", "vllm") == "vllm"
+                and parse_nvfp4_pertoken_rollout(cast(VllmConfig, generation_cfg))
+                is not None
+            ):
+                for fp4_key in ("fp4_cfg", "te_precision_config_file"):
+                    if fp4_key not in teacher_cfg.megatron_cfg_overrides:
+                        cfg["megatron_cfg"].pop(fp4_key, None)
+            generation_cfg.pop("nvfp4_pertoken_rollout", None)
         # The teacher uses the plain Megatron worker, so a student-side quant_cfg
         # would be silently ignored. Drop it explicitly and warn instead.
         if cfg.get("quant_cfg") is not None:
@@ -193,6 +231,9 @@ class TeacherWorkerGroup:
                 "running the teacher unquantized (ignoring the policy's quant_cfg)."
             )
             cfg["quant_cfg"] = None
+        # Teachers always use the plain Megatron worker, not the student's
+        # explicitly configured (or automatically filled) extension class.
+        cfg.pop("worker_extension_cls_fqn", None)
 
         tp = teacher_cfg.tensor_model_parallel_size
         pp = teacher_cfg.pipeline_model_parallel_size
@@ -262,6 +303,8 @@ class TeacherWorkerGroup:
         self._opd_full_teacher_index_field: Optional[str] = (
             opd_full_cfg["teacher_index_field"] if opd_full_cfg else None
         )
+        # Decided in setup_data_plane, once the data-plane transport is known.
+        self._keep_outputs_on_gpu = False
 
         # Set up sequence packing / dynamic batching (mirrors lm_policy.py)
         self.use_sequence_packing = cfg["sequence_packing"]["enabled"]
@@ -297,6 +340,12 @@ class TeacherWorkerGroup:
                 "setup_data_plane", cfg=dp_cfg
             )
         )
+        # Only a GDR PUT reads straight from GPU, so only then can the teacher
+        # skip copying what it writes (logprobs and any payload) to CPU.
+        self._keep_outputs_on_gpu = (
+            gdr_enabled(dp_cfg)
+            and backend_config(dp_cfg).gdr_keep_teacher_payload_on_gpu
+        )
 
     def get_logprobs_from_meta(self, meta: KVBatchMeta) -> None:
         """Dispatch a TQ metadata batch; workers fetch and write teacher logprobs."""
@@ -318,7 +367,7 @@ class TeacherWorkerGroup:
         teacher_meta = replace(
             meta,
             task_name=f"teacher_lp:{self.alias}",
-            fields=list(TEACHER_LP_FIELDS),
+            fields=[*TEACHER_LP_FIELDS, *teacher_multimodal_fields(meta)],
             extra_info={
                 **dict(meta.extra_info or {}),
                 GLOBAL_FORWARD_PAD_SEQLEN: round_up(
@@ -363,6 +412,7 @@ class TeacherWorkerGroup:
                 "micro_batch_size": self._micro_batch_size,
                 "opd_full_payload": self._opd_full_payload,
                 "opd_full_payload_dtype": self._opd_full_payload_dtype,
+                "keep_outputs_on_gpu": self._keep_outputs_on_gpu,
                 "opd_full_payload_field": self._opd_full_payload_field,
                 "opd_full_teacher_index": self.teacher_index,
                 "opd_full_teacher_index_field": self._opd_full_teacher_index_field,

@@ -28,6 +28,7 @@ monitor whose verdict arrives on a probe schedule.
 """
 
 import asyncio
+import concurrent.futures
 import threading
 import time
 from types import SimpleNamespace
@@ -49,6 +50,7 @@ from nemo_rl.models.generation.fleet_health import (
     ShardState,
 )
 from nemo_rl.utils.timer import Timer
+from nemo_rl.weight_sync.refit_actor import RemoteWeightSynchronizer
 
 
 async def _completed(value=None):
@@ -138,6 +140,8 @@ def _make_controller(
     ctrl._gen = SimpleNamespace(
         requires_kv_scale_sync=False,
         invalidate_kv_cache=MagicMock(),
+        pause_generation_for_refit=MagicMock(return_value=True),
+        resume_generation_after_refit=MagicMock(return_value=True),
         # The probe asks by shard index; the shard-to-worker layout stays in the backend.
         shard_liveness_ref=_liveness,
     )
@@ -162,6 +166,113 @@ def _make_controller(
 
 
 ABORTED = RefitAborted("refit broadcast exceeded 60.0s and was aborted")
+
+
+@pytest.mark.parametrize("failure", [ABORTED, ray.exceptions.ActorDiedError()])
+def test_failed_pause_recovers_and_pauses_survivors_before_refit(failure):
+    ctrl, monitor, sync = _make_controller(failure)
+    ctrl._async_cfg.generation_fleet_health.refit_timeout_s = 1.0
+    events = []
+    ctrl._trainer.sync_params_before_refit.side_effect = lambda: events.append("params")
+    serving_at_pause = []
+
+    def pause(**kwargs):
+        events.append("pause")
+        serving_at_pause.append(monitor.serving_shards())
+        if len(serving_at_pause) == 1:
+            raise failure
+        assert monitor.absent_shards() == [0]
+        return True
+
+    ctrl._gen.pause_generation_for_refit.side_effect = pause
+    sync.sync_weights = MagicMock(side_effect=lambda **_: events.append("sync"))
+
+    asyncio.run(ctrl._sync_weights())
+
+    assert events == ["params", "pause", "pause", "sync"]
+    ctrl._trainer.sync_params_before_refit.assert_called_once_with()
+    assert serving_at_pause == [[0, 1], [1]]
+    assert ctrl._gen.pause_generation_for_refit.call_args_list == [
+        mock.call(clear_cache=False, timeout_s=61.0),
+        mock.call(clear_cache=False, timeout_s=61.0),
+    ]
+    assert sync.reconciled_with[-1] == [0]
+    ctrl._gen.resume_generation_after_refit.assert_called_once_with(timeout_s=61.0)
+    assert ctrl._rollout_permitted.is_set()
+
+
+@pytest.mark.parametrize("failure", [ABORTED, ray.exceptions.ActorDiedError()])
+@pytest.mark.parametrize("with_monitor", [False, True])
+def test_unrecoverable_pause_stops_before_weight_transfer(failure, with_monitor):
+    ctrl, monitor, sync = _make_controller(failure, with_monitor=with_monitor)
+    ctrl._gen.pause_generation_for_refit.side_effect = failure
+
+    with pytest.raises(type(failure)):
+        asyncio.run(ctrl._sync_weights())
+
+    assert ctrl._gen.pause_generation_for_refit.call_count == (2 if with_monitor else 1)
+    assert sync.sync_calls == 0
+    if monitor is not None:
+        assert monitor.serving_shards() == [1]
+        assert monitor.snapshot()[1].weight_version == 0
+    ctrl._gen.resume_generation_after_refit.assert_not_called()
+    assert not ctrl._rollout_permitted.is_set()
+
+
+def test_pause_timeout_with_no_absent_shard_stops_without_withholding_survivors() -> (
+    None
+):
+    # A frozen-but-alive leader times out before any transfer. Without an absent
+    # or suspect shard, recovery must stop without marking healthy weights partial.
+    ctrl, monitor, sync = _make_controller(ABORTED, dead_shards=())
+    ctrl._gen.pause_generation_for_refit.side_effect = ABORTED
+
+    with pytest.raises(RuntimeError, match="could be identified as absent"):
+        asyncio.run(ctrl._sync_weights())
+
+    ctrl._gen.pause_generation_for_refit.assert_called_once()
+    assert sync.sync_calls == 0
+    assert monitor.serving_shards() == [0, 1]
+    assert [shard.state for shard in monitor.snapshot()] == [ShardState.HEALTHY] * 2
+    ctrl._gen.resume_generation_after_refit.assert_not_called()
+    assert not ctrl._rollout_permitted.is_set()
+
+
+@pytest.mark.parametrize("retry_failure", [ABORTED, ray.exceptions.ActorDiedError()])
+def test_retry_pause_failure_preserves_partial_weights(
+    retry_failure: BaseException,
+) -> None:
+    ctrl, monitor, sync = _make_controller(ABORTED)
+    ctrl._gen.pause_generation_for_refit.side_effect = [True, retry_failure]
+
+    with pytest.raises(type(retry_failure)):
+        asyncio.run(ctrl._sync_weights())
+
+    assert ctrl._gen.pause_generation_for_refit.call_count == 2  # no second recovery
+    assert sync.sync_calls == 1
+    assert monitor.state_of(1) is ShardState.STALE
+    assert monitor.serving_shards() == []
+    assert monitor.snapshot()[1].weight_version == 0
+    ctrl._gen.resume_generation_after_refit.assert_not_called()
+    assert not ctrl._rollout_permitted.is_set()
+
+
+@pytest.mark.parametrize("failure", [ABORTED, RuntimeError("resume failed")])
+def test_failed_resume_keeps_dispatch_closed_without_retrying_refit(failure):
+    ctrl, _, sync = _make_controller(failure)
+    sync.sync_weights = MagicMock()
+    ctrl._gen.resume_generation_after_refit.side_effect = failure
+
+    with pytest.raises(type(failure)):
+        asyncio.run(ctrl._sync_weights())
+
+    sync.sync_weights.assert_called_once_with(kv_scales=None)
+    ctrl._gen.pause_generation_for_refit.assert_called_once_with(
+        clear_cache=False, timeout_s=360.0
+    )
+    ctrl._gen.resume_generation_after_refit.assert_called_once_with(timeout_s=360.0)
+    ctrl._rollout_manager.resume_request_deadlines.assert_not_called()
+    assert not ctrl._rollout_permitted.is_set()
 
 
 class TestDeathInsideTheCollective:
@@ -194,6 +305,55 @@ class TestDeathInsideTheCollective:
         assert sync.sync_calls == 2
         assert sync.absent_at_retry == [0]
         ctrl._trainer.sync_params_before_refit.assert_called_once_with()
+
+    def test_generation_stays_paused_across_the_recovery_retry(self):
+        ctrl, _, sync = _make_controller(ABORTED)
+        sync_calls_when_resumed: list[int] = []
+        ctrl._gen.resume_generation_after_refit = MagicMock(
+            side_effect=lambda **_: sync_calls_when_resumed.append(sync.sync_calls)
+            or True
+        )
+
+        asyncio.run(ctrl._sync_weights())
+
+        assert sync.sync_calls == 2
+        assert ctrl._gen.pause_generation_for_refit.call_args_list == [
+            mock.call(clear_cache=False, timeout_s=360.0),
+            mock.call(clear_cache=False, timeout_s=360.0),
+        ]
+        assert sync_calls_when_resumed == [2]
+
+    @pytest.mark.parametrize("already_restarting", [False, True])
+    def test_restarted_engine_is_paused_before_the_retry(
+        self, already_restarting: bool
+    ) -> None:
+        ctrl, monitor, sync = _make_controller(ABORTED, shard_count=3)
+        if already_restarting:
+            monitor.record_actor_death(2)
+            monitor.mark_restarting(2)
+
+        original_sync = sync.sync_weights
+
+        def sync_weights(*, kv_scales: dict[str, object] | None = None) -> None:
+            assert (
+                ctrl._gen.pause_generation_for_refit.call_count == sync.sync_calls + 1
+            )
+            if sync.sync_calls == 0:
+                if not already_restarting:
+                    monitor.record_actor_death(2)
+                    monitor.mark_restarting(2)
+                monitor.mark_loaded(2)
+            original_sync(kv_scales=kv_scales)
+
+        sync.sync_weights = sync_weights
+
+        asyncio.run(ctrl._sync_weights())
+
+        assert sync.sync_calls == 2
+        assert sync.absent_at_retry == [0]
+        assert monitor.state_of(2) is ShardState.HEALTHY
+        assert monitor.snapshot()[2].weight_version == ctrl._trainer_version
+        ctrl._gen.resume_generation_after_refit.assert_called_once_with(timeout_s=360.0)
 
     def test_survivors_are_pulled_from_service_then_given_back(self):
         """Partial weights must not serve -- and must not be stranded either.
@@ -498,6 +658,53 @@ class TestTheControllerStopsWaitingForASilentRank:
         ctrl = self._ctrl(30.0, lambda **kw: calls.append(kw))
         asyncio.run(ctrl._sync_weights_within({"k": 1}, "first"))
         assert calls == [{"kv_scales": {"k": 1}}], "kv_scales must still reach the sync"
+
+    def _refit_actor_ctrl(self, refit_timeout_s, refit_done, calls):
+        # object.__new__ takes the isinstance branch without starting a RefitActor.
+        proxy = object.__new__(RemoteWeightSynchronizer)
+
+        def submit_sync_weights(kv_scales):
+            calls.append(kv_scales)
+            return SimpleNamespace(future=lambda: refit_done)
+
+        proxy.submit_sync_weights = submit_sync_weights
+        ctrl = self._ctrl(refit_timeout_s, sync_weights=None)
+        ctrl._weight_synchronizer = proxy
+        return ctrl
+
+    def test_a_refit_actor_that_never_returns_gives_up(self):
+        calls = []
+        ctrl = self._refit_actor_ctrl(0.2, concurrent.futures.Future(), calls)
+        ctrl._REFIT_UNWIND_GRACE_S = 0.3
+
+        started = time.monotonic()
+        with pytest.raises(
+            RefitAborted, match="did not return from the RefitActor within"
+        ):
+            asyncio.run(ctrl._sync_weights_within(None, "first"))
+        assert time.monotonic() - started < 10.0
+        assert calls == [None]
+
+    def test_a_refit_actor_that_succeeds_is_untouched(self):
+        done = concurrent.futures.Future()
+        done.set_result(None)
+        calls = []
+        ctrl = self._refit_actor_ctrl(30.0, done, calls)
+        asyncio.run(ctrl._sync_weights_within({"k": 1}, "first"))
+        assert calls == [{"k": 1}], "kv_scales must still reach the RefitActor"
+
+    def test_a_dead_refit_actor_stops_the_run_instead_of_recovering(self):
+        """RuntimeError is not in the recovery except, so the real cause surfaces."""
+        died = concurrent.futures.Future()
+        died.set_exception(ray.exceptions.RayActorError())
+        ctrl = self._refit_actor_ctrl(30.0, died, [])
+
+        def raise_if_actor_died(error):
+            raise RuntimeError("the RefitActor died") from error
+
+        ctrl._weight_synchronizer.raise_if_actor_died = raise_if_actor_died
+        with pytest.raises(RuntimeError, match="RefitActor died"):
+            asyncio.run(ctrl._sync_weights_within(None, "first"))
 
     def test_a_real_failure_propagates_rather_than_becoming_a_timeout(self):
         """A genuine refit bug must not be relabelled as a silent rank and retried."""

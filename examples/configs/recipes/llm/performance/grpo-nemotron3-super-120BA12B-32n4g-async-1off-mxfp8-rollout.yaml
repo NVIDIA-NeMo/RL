@@ -3,8 +3,10 @@ checkpointing:
   checkpoint_dir: results/grpo-nemotron3-super-120BA12B-32n4g-async-1off-mxfp8-rollout
 policy:
   generation:
+    refit_transport: nccl_reshard
     vllm_cfg:
       precision: "fp8"
+      expert_parallel_size: 1
       is_mx: true
       quantization_ignore_patterns:
         - model.layers.*.mixer.in_proj

@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import io
 import threading
+from pathlib import Path
 from typing import Any, cast
 
 import pytest
@@ -35,9 +36,25 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
     TQReplayBuffer,
     replay_manifest_digest,
 )
-from nemo_rl.algorithms.async_utils.staleness_sampler import InOrderSampler
+from nemo_rl.algorithms.async_utils.staleness_sampler import (
+    InOrderSampler,
+    ReadyFirstSampler,
+    WindowedSampler,
+)
+from nemo_rl.algorithms.grpo import GRPOConfig
+from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
+    AdvantageComputer,
+    AdvantageRequest,
+)
+from nemo_rl.algorithms.single_controller_utils.masking_stats import (
+    new_masking_stats_accumulator,
+    reduce_masking_stats,
+)
+from nemo_rl.algorithms.single_controller_utils.rollout_stats import (
+    merge_stats_accumulator,
+)
 from nemo_rl.data_plane import KVBatchMeta
-from nemo_rl.data_plane.schema import ROLLOUT_METRICS, ROUTE_PLAN_TAG
+from nemo_rl.data_plane.schema import GROUP_ID_TAG, ROLLOUT_METRICS, ROUTE_PLAN_TAG
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.experience.interfaces import Completion, PromptGroupRecord
 from nemo_rl.experience.rollout_manager import AsyncNemoGymRolloutImpl
@@ -47,6 +64,12 @@ from nemo_rl.experience.route_plan import (
     RouteSpan,
     encode_route_plan,
 )
+from tests.unit.single_controller.test_advantage_stage import (
+    _config,
+    _RecordingEstimator,
+    _RowStore,
+)
+from tests.unit.single_controller.test_logical_advantage import _batch as _logical_batch
 
 # Each record yields _N_GENS training rows.
 _N_GENS = 2
@@ -57,13 +80,22 @@ def _stub_record_to_train_batch(
     *,
     pad_value_dict: Any,
     include_message_violation_fields: bool,
+    per_token_multimodal_fields: tuple[str, ...] = (),
+    policy_failure_kinds: Any,
 ) -> BatchedDataDict[Any]:
-    del record, pad_value_dict, include_message_violation_fields
+    del (
+        record,
+        pad_value_dict,
+        include_message_violation_fields,
+        per_token_multimodal_fields,
+        policy_failure_kinds,
+    )
     return BatchedDataDict[Any](
         {
             "input_ids": torch.ones((_N_GENS, 3), dtype=torch.long),
             "input_lengths": torch.full((_N_GENS,), 3, dtype=torch.long),
             "total_reward": torch.zeros(_N_GENS, dtype=torch.float32),
+            "is_placeholder": torch.zeros(_N_GENS, dtype=torch.bool),
         }
     )
 
@@ -237,6 +269,7 @@ def _make_buffer(
     *,
     require_routed_experts: bool = False,
     checkpoint_barrier: DataPlaneCheckpointBarrier | None = None,
+    policy_failure_kinds: frozenset[str] | None = None,
 ) -> TQReplayBuffer:
     buffer = TQReplayBuffer(
         dp,
@@ -244,6 +277,7 @@ def _make_buffer(
         pad_value_dict={"token_ids": 0},
         include_message_violation_fields=False,
         require_routed_experts=require_routed_experts,
+        policy_failure_kinds=policy_failure_kinds,
     )
     buffer.set_data_plane_checkpoint_barrier(
         checkpoint_barrier or DataPlaneCheckpointBarrier()
@@ -500,6 +534,47 @@ class TestDataPlaneCheckpointBarrier:
 
 
 class TestTQReplayBufferReserveCommit:
+    def test_ready_version_is_stamped_after_post_write_enrichment(self) -> None:
+        async def exercise() -> None:
+            dp = FakeDataPlaneClient()
+            buf = _make_buffer(dp)
+            trainer_version = 1
+            buf.set_trainer_version_provider(lambda: trainer_version)
+            entered = asyncio.Event()
+            release = asyncio.Event()
+
+            async def enrich(
+                meta: KVBatchMeta, extra_env_info: dict | None
+            ) -> KVBatchMeta:
+                del extra_env_info
+                assert dp.depth() == _N_GENS
+                assert all("ready_weight_version" not in tag for tag in meta.tags)
+                entered.set()
+                await release.wait()
+                return meta
+
+            buf.add_post_write_enricher(enrich)
+            group_id = buf.reserve(weight_version=0)
+            commit = asyncio.create_task(
+                buf.commit(
+                    group_id,
+                    _make_record(),
+                    start_weight_version=0,
+                    end_weight_version=1,
+                )
+            )
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            assert buf.ready_list == [False]
+            trainer_version = 3
+            release.set()
+            meta = await asyncio.wait_for(commit, timeout=1)
+            assert buf.ready_list == [True]
+            assert [tag["ready_weight_version"] for tag in meta.tags] == [3] * _N_GENS
+            assert buf.end_weight_list == [1]
+            assert len(dp.put_calls) == 1
+
+        _run(exercise())
+
     def test_reserve_rejects_duplicate_live_group_id(self):
         buf = _make_buffer(FakeDataPlaneClient())
         buf.reserve(weight_version=0, group_id="group-0")
@@ -538,17 +613,39 @@ class TestTQReplayBufferReserveCommit:
         buf = _make_buffer(dp)
         observations = []
 
-        async def enrich(meta, record):
-            del record
+        async def enrich(meta, extra_env_info):
+            assert extra_env_info == {"agent_ref": {"name": "image_agent"}}
             observations.append((dp.depth(), list(buf.ready_list)))
             return meta.with_fields(["teacher_reference_logprobs"])
 
-        buf.set_post_write_enricher(enrich)
-        meta = _add_group(buf, weight=3)
+        buf.add_post_write_enricher(enrich)
+        record = _make_record()
+        record.extra_env_info = {"agent_ref": {"name": "image_agent"}}
+        group_id = buf.reserve(weight_version=3)
+        meta = _run(buf.commit(group_id, record, 3, 3))
 
         assert observations == [(_N_GENS, [False])]
         assert "teacher_reference_logprobs" in meta.fields
         assert buf.ready_list == [True]
+
+    def test_commit_chains_enrichers_in_registration_order(self):
+        buf = _make_buffer(FakeDataPlaneClient())
+        seen_by_second = []
+
+        async def first(meta, extra_env_info):
+            return meta.with_fields(["from_first"])
+
+        async def second(meta, extra_env_info):
+            seen_by_second.append(list(meta.fields))
+            return meta.with_fields(["from_second"])
+
+        buf.add_post_write_enricher(first)
+        buf.add_post_write_enricher(second)
+        group_id = buf.reserve(weight_version=3)
+        meta = _run(buf.commit(group_id, _make_record(), 3, 3))
+
+        assert "from_first" in seen_by_second[0]
+        assert {"from_first", "from_second"} <= set(meta.fields)
 
     def test_commit_rolls_back_when_post_write_enrichment_fails(self):
         dp = FakeDataPlaneClient()
@@ -558,7 +655,7 @@ class TestTQReplayBufferReserveCommit:
             del meta, record
             raise RuntimeError("teacher unavailable")
 
-        buf.set_post_write_enricher(fail_enrichment)
+        buf.add_post_write_enricher(fail_enrichment)
         group_id = buf.reserve(weight_version=3)
 
         with pytest.raises(PostWriteEnrichmentError, match="post-write enrichment"):
@@ -594,6 +691,45 @@ class TestTQReplayBufferReserveCommit:
         assert meta.extra_info[ROLLOUT_METRICS] == [
             {"gen_tokens/min": 3, "total_turns": 2}
         ]
+
+    @pytest.mark.parametrize(
+        "policy_failure_kinds, expected",
+        [
+            (frozenset({"agent_timeout"}), {"infra_failure_sample_rate": 0.5}),
+            (None, {}),
+        ],
+    )
+    def test_commit_reports_infra_failure_sample_rate(
+        self, policy_failure_kinds, expected
+    ):
+        """grpo.masked_reward_policy=exclude_infra: the native SingleController
+        path logs the share of infrastructure-failed rows, like the other
+        trainers. A mask with no failure_kind is one; a listed policy kind is
+        not."""
+        dp = FakeDataPlaneClient()
+        buf = _make_buffer(dp, policy_failure_kinds=policy_failure_kinds)
+        record = _make_record({"total_turns": 2})
+        record.completions = [
+            Completion(message_log=[], env_extras=extras, truncated=False, reward=0.0)
+            for extras in (
+                {"mask_sample": True},
+                {"mask_sample": True, "failure_kind": "agent_timeout"},
+            )
+        ]
+        group_id = buf.reserve(weight_version=3)
+
+        meta = _run(
+            buf.commit(
+                group_id,
+                record,
+                start_weight_version=3,
+                end_weight_version=3,
+            )
+        )
+
+        assert meta.extra_info[ROLLOUT_METRICS] == [{"total_turns": 2, **expected}]
+        # The record's own metrics are not rewritten in place.
+        assert record.rollout_metrics == {"total_turns": 2}
 
     def test_commit_clears_rows_when_put_raises_after_writing(self):
         dp = FailAfterPutDataPlaneClient()
@@ -667,10 +803,15 @@ class TestTQReplayBufferReserveCommit:
         )
 
         group_id = buf.reserve(weight_version=3)
+        record = _make_record(prompt_idx=418)
+        record.extra_env_info = {
+            "task_source": "ifbench",
+            "agent_ref": {"name": "instruction_following_simple_agent"},
+        }
         meta = _run(
             buf.commit(
                 group_id,
-                _make_record(prompt_idx=418),
+                record,
                 start_weight_version=3,
                 end_weight_version=4,
             )
@@ -687,9 +828,22 @@ class TestTQReplayBufferReserveCommit:
         assert buf.end_weight_list == [4]
         assert buf.ready_list == [True]
         assert buf.meta_list[0].sample_ids == meta.sample_ids
-        # TQ tags preserve both dispatch-time weight and dataset identity.
-        assert meta.tags == [{"weight_version": 3, "prompt_idx": 418}] * _N_GENS
+        # Preserve dispatch-time weight, dataset/category identity, and the
+        # prompt-group key the advantage stage reduces over.
+        assert (
+            meta.tags
+            == [
+                {
+                    "weight_version": 3,
+                    "prompt_idx": 418,
+                    "rollout_category": "ifbench",
+                    "group_id": group_id,
+                }
+            ]
+            * _N_GENS
+        )
         assert len(dp.put_calls) == 1
+        assert dp.put_calls[0]["tags"] == meta.tags
         assert len(trace_calls) == 1
         assert trace_calls[0]["keys"] == meta.sample_ids
         assert trace_calls[0]["data"]["input_lengths"].tolist() == [3, 3]
@@ -1098,7 +1252,7 @@ def _make_group_entry(
         partition_id=partition_id,
         task_name="train",
         sample_ids=sids,
-        fields=["input_ids", "input_lengths", "total_reward"],
+        fields=["input_ids", "input_lengths", "total_reward", "is_placeholder"],
         sequence_lengths=(
             sequence_lengths if sequence_lengths is not None else [3] * len(sids)
         ),
@@ -1130,6 +1284,20 @@ def _make_metadata_envelope(
     }
 
 
+def _make_forest_group_entry(
+    group_id: str, segments: list[int], *, padding: bool = True
+) -> dict[str, Any]:
+    meta, _ = _logical_batch(
+        [(group_id, [(float(slot), count) for slot, count in enumerate(segments)])],
+        padding=padding,
+    )
+    group = _make_group_entry(group_id, weight=3, target_step=4)
+    meta.partition_id = "rollout_data"
+    meta.sequence_lengths = [3] * meta.size
+    group["meta"] = meta.with_fields(["is_placeholder"])
+    return group
+
+
 def _load(
     buf: TQReplayBuffer,
     state: dict[str, Any],
@@ -1153,6 +1321,44 @@ def _load(
 
 
 class TestReplayManifestDigest:
+    @pytest.mark.parametrize("change", ["drop", "reorder", "advance_sequence"])
+    def test_binds_pending_recycle_fifo_and_sequence(self, change: str) -> None:
+        dp = FakeDataPlaneClient()
+        source = _make_buffer(dp)
+        source.enable_queue_recycle(1)
+        for idx, group_id in enumerate(("first", "second")):
+            source.reserve(group_id=group_id, weight_version=0)
+            _run(source.commit(group_id, _make_record(prompt_idx=idx), 0, 0))
+            _run(source.recycle_queue_group(group_id))
+        state = source.metadata_state_dict(saved_capacity=1)
+        expected_digest = state["manifest_digest"]
+        pending = state["queue_recycle"]
+        if change == "drop":
+            pending["recycled_prompts"].pop()
+        elif change == "reorder":
+            pending["recycled_prompts"].reverse()
+        else:
+            pending["next_sequence"] += 1
+        restored = _make_buffer(dp)
+        restored.enable_queue_recycle(1)
+        with pytest.raises(ValueError, match="digest"):
+            _load(restored, state, expected_manifest_digest=expected_digest)
+        assert restored.peek_recycled_prompt() is None
+
+    def test_rows_only_digest_rejects_an_unbound_retry_queue(self) -> None:
+        state = _make_metadata_envelope([])
+        state["queue_recycle"] = {
+            "next_sequence": 1,
+            "recycled_prompts": [
+                {"group_id": "retry", "sample_id": "7", "task_name": "math"}
+            ],
+        }
+        restored = _make_buffer(FakeDataPlaneClient())
+        restored.enable_queue_recycle(1)
+        with pytest.raises(ValueError, match="digest"):
+            _load(restored, state)
+        assert restored.peek_recycled_prompt() is None
+
     def test_rejects_non_json_metadata_with_field_path(self):
         group = _make_group_entry("group-1", weight=1)
         assert group["meta"].tags is not None
@@ -1185,6 +1391,100 @@ class TestReplayManifestDigest:
 
 
 class TestTQReplayBufferStateDict:
+    @pytest.mark.parametrize(
+        ("train", "dequeue"),
+        [(2, 1), (4, 3), (3, 3)],
+        ids=["same-step", "future-step", "bootstrap"],
+    )
+    def test_release_rejects_leftovers_outside_next_prefetch(self, train, dequeue):
+        buf = _make_buffer(FakeDataPlaneClient())
+        buf.enable_queue_recycle(1)
+        for group, train_at, dequeued_at in [
+            ("consumed", 2, 1),
+            ("leftover", train, dequeue),
+        ]:
+            buf.reserve(group_id=group, weight_version=1)
+            _run(buf.commit(group, _make_record(), 1, 1))
+            _run(
+                buf.claim_queue_group(
+                    group, train_version=train_at, dequeue_version=dequeued_at
+                )
+            )
+        with pytest.raises(ValueError, match="leftover"):
+            buf.release_training_claims(["consumed"], completed_version=2)
+        assert buf.training_owned_group_ids() == {"consumed", "leftover"}
+
+    def test_queue_capacity_excludes_prefetched_claims_on_restore(self) -> None:
+        async def exercise() -> None:
+            dp = FakeDataPlaneClient()
+            source = _make_buffer(dp)
+            source.enable_queue_recycle(1)
+            for name in ("prefetched", "waiting"):
+                source.reserve(group_id=name, weight_version=0)
+                await source.commit(name, _make_record(), 0, 0)
+                if name == "prefetched":
+                    await source.claim_queue_group(
+                        name, train_version=1, dequeue_version=0
+                    )
+            state = source.metadata_state_dict(
+                saved_capacity=1,
+                already_claimed_groups=source.training_owned_replay_groups(),
+            )
+            restored = _make_buffer(dp)
+            restored.enable_queue_recycle(1)
+            count = await restored.load_state_dict(
+                state,
+                max_groups=1,
+                expected_partition_id="rollout_data",
+                expected_group_size=_N_GENS,
+                expected_manifest_digest=state["manifest_digest"],
+            )
+            assert count == 2
+            assert restored.group_ids == ("waiting",)
+            assert restored.training_owned_group_ids() == {"prefetched"}
+            assert await restored.discard_queue_training_claims() == 1
+            assert dp.depth() == _N_GENS
+            assert not restored.training_owned_group_ids()
+            assert await restored.remove([0], remove_in_dp=True) == 1
+            assert dp.depth() == 0
+
+        asyncio.run(exercise())
+
+    def test_category_survives_checkpoint_and_selection(self) -> None:
+        async def exercise() -> None:
+            dp = FakeDataPlaneClient()
+            original = _make_buffer(dp)
+            original.set_trainer_version_provider(lambda: 0)
+            group_id = original.reserve(weight_version=0, target_step=0)
+            record = _make_record()
+            record.extra_env_info = {"task_source": "ifbench"}
+            await original.commit(
+                group_id, record, start_weight_version=0, end_weight_version=0
+            )
+            state = original.metadata_state_dict(saved_capacity=8)
+            restored = _make_buffer(dp)
+            restored.set_trainer_version_provider(lambda: 10)
+            await restored.load_state_dict(
+                state,
+                max_groups=8,
+                expected_partition_id="rollout_data",
+                expected_group_size=_N_GENS,
+                expected_manifest_digest=state["manifest_digest"],
+            )
+            selected, count = await InOrderSampler(
+                restored, max_lookahead_versions=1
+            ).select(current_train_weight=0, min_prompt_groups=1, max_prompt_groups=1)
+            assert count == 1
+            assert selected is not None
+            assert [tag["rollout_category"] for tag in selected.tags] == [
+                "ifbench"
+            ] * _N_GENS
+            assert [tag["ready_weight_version"] for tag in selected.tags] == [
+                0
+            ] * _N_GENS
+
+        _run(exercise())
+
     def test_borrow_and_repayment_remain_selectable_after_restore(self) -> None:
         async def exercise() -> None:
             dp = FakeDataPlaneClient()
@@ -1273,7 +1573,7 @@ class TestTQReplayBufferStateDict:
 
         periodic_state = buf.metadata_state_dict(
             saved_capacity=8,
-            additional_groups=claims,
+            already_claimed_groups=claims,
         )
         assert [group["meta"].sample_ids for group in periodic_state["groups"]] == [
             list(claimed_meta.sample_ids)
@@ -1300,6 +1600,139 @@ class TestTQReplayBufferStateDict:
         assert buf.size() == 1
         assert buf.training_owned_replay_groups() == []
         assert dp.depth() == _N_GENS
+
+    def test_snapshot_preserves_selection_order_across_training_chunks(self):
+        dp = FakeDataPlaneClient()
+        buf = _make_buffer(dp)
+        metas = [_add_group(buf, weight=3) for _ in range(6)]
+
+        async def exercise() -> None:
+            await buf.claim_for_training([2, 0])
+            await buf.claim_for_training([1])  # Original slot 3 after removal.
+            claims = buf.training_owned_replay_groups()
+            expected = [metas[i].sample_ids for i in (2, 0, 3, 1, 4, 5)]
+            state = buf.metadata_state_dict(
+                saved_capacity=6, already_claimed_groups=claims
+            )
+            assert [group["meta"].sample_ids for group in state["groups"]] == expected
+            assert state["manifest_digest"] == replay_manifest_digest(state["groups"])
+            assert buf.group_ids == tuple(_group_id_of(metas[i]) for i in (1, 4, 5))
+            # A snapshot must not mutate live ownership or alias claim metadata.
+            state["groups"][0]["meta"].sample_ids[0] = "mutated-copy"
+            assert (
+                buf.training_owned_replay_groups()[0]["meta"].sample_ids
+                == metas[2].sample_ids
+            )
+            assert dp.depth() == 6 * _N_GENS
+
+        asyncio.run(exercise())
+
+    def test_snapshot_digest_binds_training_priority_order(self):
+        buf = _make_buffer(FakeDataPlaneClient())
+        for _ in range(4):
+            _add_group(buf, weight=3)
+        _run(buf.claim_for_training([0, 1]))
+        state = buf.metadata_state_dict(
+            saved_capacity=8, already_claimed_groups=buf.training_owned_replay_groups()
+        )
+        state["groups"].reverse()
+        restored = _make_buffer(FakeDataPlaneClient())
+        with pytest.raises(ValueError, match="digest does not match its contents"):
+            _load(restored, state)
+        assert restored.size() == 0
+
+    @pytest.mark.parametrize("duplicate_id", [True, False])
+    def test_snapshot_rejects_duplicate_already_claimed_groups(self, duplicate_id):
+        buf = _make_buffer(FakeDataPlaneClient())
+        _add_group(buf, weight=3)
+        duplicate = buf.metadata_state_dict(saved_capacity=8)["groups"][0].copy()
+        if not duplicate_id:
+            duplicate["group_id"] = "different-group-same-samples"
+        with pytest.raises(ValueError, match="duplicates"):
+            buf.metadata_state_dict(
+                saved_capacity=8, already_claimed_groups=[duplicate]
+            )
+        assert buf.size() == 1
+        assert buf.training_owned_replay_groups() == []
+
+    @pytest.mark.parametrize("duplicate_id", [True, False])
+    def test_snapshot_rejects_duplicate_claimed_groups_without_ready_groups(
+        self, duplicate_id: bool
+    ) -> None:
+        buf = _make_buffer(FakeDataPlaneClient())
+        _add_group(buf, weight=3)
+        _run(buf.claim_for_training([0]))
+        claims = buf.training_owned_replay_groups()
+        duplicate = claims[0].copy()
+        if not duplicate_id:
+            duplicate["group_id"] = "different-group-same-samples"
+
+        with pytest.raises(ValueError, match="duplicates"):
+            buf.metadata_state_dict(
+                saved_capacity=8, already_claimed_groups=[*claims, duplicate]
+            )
+
+        assert buf.size() == 0
+        assert buf.training_owned_replay_groups() == claims
+
+    @pytest.mark.parametrize(
+        "ready_count,claimed_count", [(8, 2), (8, 5), (8, 8), (7, 5)]
+    )
+    def test_restore_prioritizes_claims_without_waiting_for_admission(
+        self, ready_count, claimed_count
+    ):
+        dp = FakeDataPlaneClient()
+        buf = _make_buffer(dp)
+        metas = [_add_group(buf, weight=3) for _ in range(ready_count)]
+        if ready_count < 8:
+            buf.reserve(weight_version=3, group_id="unfinished")
+
+        async def exercise() -> None:
+            # Full capacity, optionally including one unfinished reservation
+            # omitted from the snapshot. Selection must not wait for admission.
+            await buf.claim_for_training(list(range(claimed_count)))
+            state = buf.metadata_state_dict(
+                saved_capacity=8,
+                already_claimed_groups=buf.training_owned_replay_groups(),
+            )
+            restored = _make_buffer(dp)
+            await restored.load_state_dict(
+                state,
+                max_groups=8,
+                expected_partition_id="rollout_data",
+                expected_group_size=_N_GENS,
+                expected_manifest_digest=state["manifest_digest"],
+            )
+            assert restored.training_owned_replay_groups() == []
+            sampler = ReadyFirstSampler(restored, max_staleness_versions=1)
+            sampler.restore_dispatch_index(4)  # Dispatch is gated at weight 3.
+            admitted = asyncio.create_task(sampler.admit(trainer_version_fn=lambda: 3))
+            await asyncio.sleep(0)
+            assert not admitted.done()
+            try:
+                selected, count = await asyncio.wait_for(
+                    sampler.select(
+                        current_train_weight=3,
+                        min_prompt_groups=1,
+                        max_prompt_groups=claimed_count,
+                    ),
+                    timeout=1,
+                )
+                assert selected is not None
+                assert count == claimed_count
+                assert selected.sample_ids == [
+                    sid for meta in metas[:claimed_count] for sid in meta.sample_ids
+                ]
+                assert len(restored.training_owned_replay_groups()) == claimed_count
+                assert restored.size() == ready_count - claimed_count
+                assert len(dp.put_calls) == ready_count  # No restore-time re-put.
+                assert dp.depth() == ready_count * _N_GENS
+            finally:
+                admitted.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await admitted
+
+        asyncio.run(exercise())
 
     def test_training_claim_keeps_stable_selection_while_barrier_waits(self):
         async def exercise() -> None:
@@ -1393,6 +1826,94 @@ class TestTQReplayBufferStateDict:
         ]
         assert state["manifest_digest"] == replay_manifest_digest(state["groups"])
         assert dp.get_calls == []
+
+    @pytest.mark.parametrize("legacy", [False, True])
+    def test_restored_and_fresh_rows_reach_advantage_stage(self, legacy: bool) -> None:
+        saved_group = _make_group_entry("restored", weight=1)
+        saved_meta = saved_group["meta"]
+        fresh_group = _make_group_entry("fresh", weight=1)
+        fresh_meta = fresh_group["meta"]
+        for group in (saved_group, fresh_group):
+            for tag in group["meta"].tags:
+                tag[GROUP_ID_TAG] = group["group_id"]
+        rows = {}
+        for meta in (saved_meta, fresh_meta):
+            for index, sample_id in enumerate(meta.sample_ids):
+                placeholder = index == 0 and (meta is fresh_meta or not legacy)
+                rows[sample_id] = {
+                    "input_ids": torch.tensor([1, 2, 3]),
+                    "input_lengths": torch.tensor(3),
+                    "total_reward": torch.tensor(float(index)),
+                    "token_mask": torch.zeros(3) if placeholder else torch.ones(3),
+                    "sample_mask": torch.tensor(0.0 if placeholder else 1.0),
+                    "mask_sample": torch.tensor(False),
+                    "truncated": torch.tensor(False),
+                }
+                if meta is fresh_meta or not legacy:
+                    rows[sample_id]["is_placeholder"] = torch.tensor(placeholder)
+            meta.fields = list(rows[meta.sample_ids[0]])
+        state = _make_metadata_envelope([saved_group])
+        store = _RowStore(rows)
+        buffer = _make_buffer(store)
+        computer = AdvantageComputer(
+            store,
+            config=_config(
+                algo=GRPOConfig(
+                    num_generations_per_prompt=2,
+                    seq_logprob_error_threshold=None,
+                    masked_reward_policy="exclude_infra",
+                )
+            ),
+            advantage_estimator=_RecordingEstimator(),
+        )
+
+        async def exercise() -> None:
+            await buffer.load_state_dict(
+                state,
+                max_groups=8,
+                expected_partition_id="rollout_data",
+                expected_group_size=_N_GENS,
+                expected_manifest_digest=state["manifest_digest"],
+            )
+            assert replay_manifest_digest(state["groups"]) == state["manifest_digest"]
+            buffer.reserve(weight_version=1, group_id="fresh")
+            await _commit_finalized(buffer, "fresh", fresh_meta, 1, 1)
+            sampler = ReadyFirstSampler(buffer, max_staleness_versions=1)
+            selected, count = await sampler.select(
+                current_train_weight=1,
+                min_prompt_groups=2,
+                max_prompt_groups=2,
+            )
+            assert selected is not None
+            assert count == 2
+            outcome = await computer.run(AdvantageRequest(meta=selected))
+            assert outcome.has_valid_training_tokens
+            assert outcome.masking_stats is not None
+            masking = new_masking_stats_accumulator()
+            merge_stats_accumulator(masking, outcome.masking_stats)
+            metrics = reduce_masking_stats(masking)
+            assert metrics["masking/placeholder_rows"] == (1 if legacy else 2)
+            assert metrics["masking/trained_rows"] == (3 if legacy else 2)
+
+        _run(exercise())
+
+    def test_legacy_marker_write_failure_does_not_publish_metadata(self) -> None:
+        group = _make_group_entry("legacy", weight=1)
+        group["meta"].fields.remove("is_placeholder")
+        state = _make_metadata_envelope([group])
+        client = FailAfterPutDataPlaneClient()
+        buffer = _make_buffer(client)
+
+        with pytest.raises(RuntimeError, match="injected put failure"):
+            _load(buffer, state)
+
+        assert buffer.meta_list == []
+        assert "is_placeholder" not in group["meta"].fields
+        assert client.put_calls[0]["sample_ids"] == group["meta"].sample_ids
+        assert client.put_calls[0]["tags"] == group["meta"].tags
+        marker = client.put_calls[0]["fields"]["is_placeholder"]
+        assert marker.dtype == torch.bool
+        assert not marker.any()
 
     def test_native_tq_round_trip_restores_index_without_reputting_rows(self):
         dp = FakeDataPlaneClient()
@@ -1687,6 +2208,133 @@ class TestTQReplayBufferLoadPreflight:
         assert buf.target_step_list == [1, 2]
 
 
+class TestForestReplayRestore:
+    @pytest.mark.parametrize("segments", [[1], [3], [1, 1], [3, 1], [2, 1, 3]])
+    @pytest.mark.parametrize("padding", [False, True])
+    def test_serialized_round_trip_preserves_physical_rows_and_group_capacity(
+        self, segments: list[int], padding: bool, tmp_path: Path
+    ) -> None:
+        groups = [
+            _make_forest_group_entry(name, segments, padding=padding)
+            for name in ("first", "second")
+        ]
+        # Exercise physical order independently of logical slot/segment order.
+        groups[0]["meta"] = groups[0]["meta"].subset(
+            list(reversed(range(groups[0]["meta"].size)))
+        )
+        state = _make_metadata_envelope(groups, saved_capacity=2)
+        source = _make_buffer(FakeDataPlaneClient())
+        assert (
+            _load(source, state, max_groups=2, expected_group_size=len(segments)) == 2
+        )
+        path = tmp_path / "replay.pt"
+        torch.save(source.metadata_state_dict(saved_capacity=2), path)
+        restored_state = torch.load(path, weights_only=False)  # Trusted test bytes.
+        dp = FakeDataPlaneClient()
+        restored = _make_buffer(dp)
+        assert (
+            _load(
+                restored,
+                restored_state,
+                max_groups=2,
+                expected_group_size=len(segments),
+            )
+            == 2
+        )
+        assert restored.size() == 2  # Not the number of segments/padding rows.
+        assert restored.start_weight_list == [3, 3]
+        assert restored.end_weight_list == [3, 3]
+        assert restored.target_step_list == [4, 4]
+        assert restored.count_for_target_step(4) == 2
+        assert restored.meta_list == [group["meta"] for group in groups]
+        assert restored.metadata_state_dict(saved_capacity=2) == state
+        assert dp.put_calls == dp.get_calls == dp.clear_calls == []
+
+    @pytest.mark.parametrize(
+        "corruption",
+        [
+            "partial_tags",
+            "missing_owner",
+            "missing_segment",
+            "duplicate_segment",
+            "wrong_owner",
+            "wrong_row_id",
+            "wrong_group_size",
+            "wrong_group_id",
+            "segment_count",
+            "padding_owner",
+            "padding_segment",
+            "padding_count",
+            "padding_only",
+            "boolean_segment",
+            "boolean_group_size",
+            "duplicate_row_id",
+        ],
+    )
+    def test_invalid_metadata_is_rejected_before_index_mutation(
+        self, corruption: str
+    ) -> None:
+        group = _make_forest_group_entry("broken", [2, 1])
+        meta = group["meta"]
+        if corruption == "partial_tags":
+            del meta.tags[0]["segment_count"]
+        elif corruption == "missing_owner":
+            group["meta"] = meta.subset([0, 1, 3])
+        elif corruption == "missing_segment":
+            group["meta"] = meta.subset([0, 2, 3])
+        elif corruption == "duplicate_segment":
+            meta.tags[1]["segment_index"] = 0
+        elif corruption == "wrong_owner":
+            meta.tags[0]["logical_rollout_id"] = "foreign_g0"
+        elif corruption == "wrong_row_id":
+            meta.sample_ids[0] = "foreign_g0_s0"
+        elif corruption == "wrong_group_size":
+            meta.tags[0]["logical_group_size"] = 3
+        elif corruption == "wrong_group_id":
+            group["group_id"] = "foreign"
+        elif corruption == "segment_count":
+            meta.tags[0]["segment_count"] = 3
+        elif corruption == "padding_owner":
+            meta.tags[-1]["logical_rollout_id"] = "broken_g0"
+        elif corruption == "padding_segment":
+            meta.tags[-1]["segment_index"] = 0
+        elif corruption == "padding_count":
+            meta.tags[-1]["segment_count"] = 1
+        elif corruption == "padding_only":
+            group["meta"] = meta.subset([3])
+        elif corruption == "boolean_segment":
+            meta.tags[0]["segment_index"] = False
+        elif corruption == "boolean_group_size":
+            meta.tags[0]["logical_group_size"] = True
+        elif corruption == "duplicate_row_id":
+            meta.sample_ids[1] = meta.sample_ids[0]
+        # Recompute the digest so structural validation, not integrity mismatch,
+        # rejects the bad group, even after an earlier sound group was validated.
+        state = _make_metadata_envelope(
+            [_make_forest_group_entry("sound", [1, 1]), group]
+        )
+        dp = FakeDataPlaneClient()
+        buf = _make_buffer(dp)
+        with pytest.raises(ValueError, match="Forest"):
+            _load(buf, state)
+        assert buf.size() == 0 and buf.meta_list == []
+        assert dp.put_calls == dp.get_calls == dp.clear_calls == []
+
+    def test_forest_restore_preserves_digest_and_capacity_checks(self) -> None:
+        state = _make_metadata_envelope([_make_forest_group_entry("g", [3, 1])])
+        for kwargs, message in [
+            ({"max_groups": 0}, "more replay groups"),
+            ({"expected_manifest_digest": "wrong"}, "loaded TQ checkpoint"),
+        ]:
+            buf = _make_buffer(FakeDataPlaneClient())
+            with pytest.raises(ValueError, match=message):
+                _load(buf, state, **kwargs)
+            assert buf.size() == 0
+        state["groups"][0]["meta"].sequence_lengths[0] += 1
+        with pytest.raises(ValueError, match="digest does not match its contents"):
+            _load(_make_buffer(FakeDataPlaneClient()), state)
+
+
 class MultiPartitionFakeDataPlaneClient(FakeDataPlaneClient):
     """Fake DP client that tracks rows per partition (token-capture mode)."""
 
@@ -1775,6 +2423,7 @@ class TestTQReplayBufferTokenCaptureMode:
     def test_commit_finalized_fills_slot_with_group_min_wv(self):
         dp = MultiPartitionFakeDataPlaneClient()
         buf = self._make_capture_buffer(dp)
+        buf.set_trainer_version_provider(lambda: 8)
         group_id = buf.reserve(weight_version=4, rollout_ids=["r0", "r1"])
         # The finalizer published its own rows; commit_finalized only fills the slot.
         meta = KVBatchMeta(
@@ -1796,6 +2445,7 @@ class TestTQReplayBufferTokenCaptureMode:
         assert buf.ready_list == [True]
         assert buf.start_weight_list == [3]  # oldest call version, not reserve-time 4
         assert buf.end_weight_list == [5]
+        assert [tag["ready_weight_version"] for tag in meta.tags] == [8, 8]
         assert buf.meta_list[0] is meta
         assert buf._staging_keys_list == [["r0/c1", "r0/c2", "r1/c1"]]
         # No tensorize/put happened here.
@@ -1808,6 +2458,47 @@ class TestTQReplayBufferTokenCaptureMode:
         )
         with pytest.raises(ValueError, match="no live slot"):
             _run(_commit_finalized(buf, "ghost", meta, 0, 0))
+
+    @pytest.mark.parametrize("evict_target", [False, True])
+    def test_commit_finalized_rechecks_slot_after_enrichment(self, evict_target):
+        async def exercise():
+            buf = self._make_capture_buffer(MultiPartitionFakeDataPlaneClient())
+            previous = buf.reserve(weight_version=1)
+            target = buf.reserve(weight_version=2)
+            meta = KVBatchMeta(
+                partition_id="rollout_data",
+                task_name="train",
+                sample_ids=[f"{target}_g0"],
+                fields=["input_ids"],
+            )
+            started = asyncio.Event()
+            release = asyncio.Event()
+
+            async def enrich(meta, extra_env_info):
+                started.set()
+                await release.wait()
+                return meta.with_fields(["teacher_reference_logprobs"])
+
+            buf.add_post_write_enricher(enrich)
+            task = asyncio.create_task(_commit_finalized(buf, target, meta, 2, 3))
+            await asyncio.wait_for(started.wait(), timeout=1)
+            assert buf.ready_list == [False, False]
+            assert buf.abort(target if evict_target else previous)
+            release.set()
+            if evict_target:
+                with pytest.raises(ValueError, match="evicted during enrichment"):
+                    await task
+                assert buf.group_ids == (previous,)
+                assert buf.ready_list == [False]
+                assert buf.meta_list == [None]
+            else:
+                enriched = await task
+                assert buf.group_ids == (target,)
+                assert buf.meta_list == [enriched]
+                assert "teacher_reference_logprobs" in enriched.fields
+                assert buf.ready_list == [True]
+
+        _run(exercise())
 
     def test_commit_finalized_verifies_full_plan_manifest_ownership(self):
         dp = MultiPartitionFakeDataPlaneClient()
@@ -2003,3 +2694,160 @@ class TestTQReplayBufferEvictedCommit:
         # The written rows were un-written.
         assert dp.depth() == 0
         assert len(dp.clear_calls) == 1
+
+
+class RewardColumnDataPlaneClient(FakeDataPlaneClient):
+    """Keeps the ``reward/<name>`` value written for each sample."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reward_columns: dict[str, dict[str, float]] = {}
+
+    def put_samples(
+        self,
+        sample_ids: list[str],
+        partition_id: str,
+        fields: Any = None,
+        tags: list[dict[str, Any]] | None = None,
+    ) -> KVBatchMeta:
+        meta = super().put_samples(sample_ids, partition_id, fields, tags)
+        for name in fields.keys():
+            if name.startswith("reward/"):
+                column = self.reward_columns.setdefault(name, {})
+                column.update(zip(sample_ids, fields[name].tolist()))
+        return meta
+
+
+class TestTQReplayBufferRewardComponentFill:
+    """Groups claimed together end up with the same reward component columns."""
+
+    @pytest.fixture(autouse=True)
+    def _component_converter(self, monkeypatch):
+        def convert(record: PromptGroupRecord, **kwargs: Any) -> BatchedDataDict[Any]:
+            del kwargs
+            batch = BatchedDataDict[Any](
+                {
+                    "input_ids": torch.ones((2, 3), dtype=torch.long),
+                    "input_lengths": torch.full((2,), 3, dtype=torch.long),
+                    "total_reward": torch.zeros(2, dtype=torch.float32),
+                }
+            )
+            for name, values in record.metadata.items():
+                batch[name] = torch.tensor(values, dtype=torch.float32)
+            return batch
+
+        monkeypatch.setattr(_replay_buffer_module, "record_to_train_batch", convert)
+
+    @staticmethod
+    def _add(buf: TQReplayBuffer, components: dict[str, list[float]]) -> KVBatchMeta:
+        record = _make_record()
+        record.metadata.update(components)
+        group_id = buf.reserve(weight_version=0, target_step=None)
+        return _run(
+            buf.commit(group_id, record, start_weight_version=0, end_weight_version=0)
+        )
+
+    @staticmethod
+    def _column(
+        dp: RewardColumnDataPlaneClient, name: str, metas: list[KVBatchMeta]
+    ) -> list[float]:
+        return [
+            dp.reward_columns[name][sample_id]
+            for meta in metas
+            for sample_id in meta.sample_ids
+        ]
+
+    def test_claim_zero_fills_a_group_without_components(self):
+        dp = RewardColumnDataPlaneClient()
+        buf = _make_buffer(dp)
+        with_components = self._add(
+            buf, {"reward/a": [1.0, 0.0], "reward/b": [1.0, 0.0]}
+        )
+        without = self._add(buf, {})
+
+        assert _run(buf.claim_for_training([0, 1])) == 2
+
+        fill = dp.put_calls[-1]
+        assert len(dp.put_calls) == 3
+        assert fill["sample_ids"] == without.sample_ids
+        assert sorted(fill["fields"].keys()) == ["reward/a", "reward/b"]
+        assert fill["fields"]["reward/a"].dtype == torch.float32
+        metas = [with_components, without]
+        assert self._column(dp, "reward/a", metas) == [1.0, 0.0, 0.0, 0.0]
+        assert self._column(dp, "reward/b", metas) == [1.0, 0.0, 0.0, 0.0]
+        claimed_fields = [
+            group["meta"].fields for group in buf.training_owned_replay_groups()
+        ]
+        assert all({"reward/a", "reward/b"} <= set(fields) for fields in claimed_fields)
+
+    def test_claim_fills_the_union_of_differing_components(self):
+        dp = RewardColumnDataPlaneClient()
+        buf = _make_buffer(dp)
+        metas = [
+            self._add(buf, {"reward/a": [1.0, 2.0]}),
+            self._add(buf, {"reward/b": [3.0, 4.0]}),
+        ]
+
+        _run(buf.claim_for_training([0, 1]))
+
+        assert self._column(dp, "reward/a", metas) == [1.0, 2.0, 0.0, 0.0]
+        assert self._column(dp, "reward/b", metas) == [0.0, 0.0, 3.0, 4.0]
+
+    @pytest.mark.parametrize(
+        "components",
+        [{}, {"reward/a": [1.0, 0.0], "reward/b": [0.0, 1.0]}],
+        ids=["all_scalar", "all_complete"],
+    )
+    def test_claim_writes_nothing_when_no_column_is_missing(self, components):
+        dp = RewardColumnDataPlaneClient()
+        buf = _make_buffer(dp)
+        self._add(buf, components)
+        self._add(buf, components)
+
+        _run(buf.claim_for_training([0, 1]))
+
+        assert len(dp.put_calls) == 2
+
+    def test_selected_rows_all_have_the_selected_component_columns(self):
+        dp = RewardColumnDataPlaneClient()
+        buf = _make_buffer(dp)
+        self._add(buf, {"reward/a": [1.0, 0.0], "reward/b": [1.0, 0.0]})
+        self._add(buf, {})
+        sampler = WindowedSampler(buf, max_staleness_versions=0)
+
+        meta, num_groups = _run(
+            sampler.select(
+                current_train_weight=0, min_prompt_groups=2, max_prompt_groups=2
+            )
+        )
+
+        assert num_groups == 2
+        component_fields = [
+            field for field in meta.fields if field.startswith("reward/")
+        ]
+        assert component_fields == ["reward/a", "reward/b"]
+        for field in component_fields:
+            assert [dp.reward_columns[field][s] for s in meta.sample_ids] == [
+                1.0,
+                0.0,
+                0.0,
+                0.0,
+            ]
+
+    def test_failed_claim_does_not_write_phantom_reward_components_to_ready_siblings(
+        self,
+    ):
+        dp = RewardColumnDataPlaneClient()
+        buf = _make_buffer(dp)
+        self._add(buf, {"reward/a": [1.0, 0.0]})
+        without = self._add(buf, {})
+        buf.reserve(weight_version=0, target_step=None)
+
+        with pytest.raises(RuntimeError, match="only ready replay groups"):
+            _run(buf.claim_for_training([0, 1, 2]))
+
+        assert len(dp.put_calls) == 2
+        assert "reward/a" not in (buf.meta_list[1].fields or [])
+        assert not any(
+            s in dp.reward_columns.get("reward/a", {}) for s in without.sample_ids
+        )
