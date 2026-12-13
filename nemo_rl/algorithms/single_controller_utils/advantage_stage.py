@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING, Any, Literal, Optional, cast
 import torch
 
 from nemo_rl.algorithms.advantage_estimator import (
+    GDPOAdvantageEstimator,
     GeneralizedAdvantageEstimator,
     GRPOAdvantageEstimator,
     create_advantage_estimator,
@@ -113,15 +114,15 @@ if TYPE_CHECKING:
 
 
 def validate_forest_estimator(estimator: Any, *, is_ppo: bool) -> None:
-    """Forest owners support the standard GRPO estimator and PPO's GAE."""
+    """Forest owners support GRPO, GDPO and PPO's GAE."""
     if is_ppo:
         supported = isinstance(estimator, GeneralizedAdvantageEstimator)
     else:
-        supported = isinstance(estimator, GRPOAdvantageEstimator)
-    if not supported:
-        raise ValueError(
-            "Forest logical owners require the standard GRPO estimator or PPO's GAE"
+        supported = isinstance(
+            estimator, (GRPOAdvantageEstimator, GDPOAdvantageEstimator)
         )
+    if not supported:
+        raise ValueError("Forest logical owners require GRPO, GDPO or PPO's GAE")
 
 
 def _train_fields_for_step(
@@ -487,6 +488,7 @@ class AdvantageComputer:
         if meta.fields is not None and "is_placeholder" in meta.fields:
             input_fields.append("is_placeholder")
         repeated_batch_fields = list(adv_cfg.repeated_batch_fields)
+        component_fields: list[str] = []
         if not cfg.is_ppo and cfg.algo.adv_estimator.name == "gdpo":
             component_fields = get_gdpo_reward_component_keys(
                 dict.fromkeys(meta.fields or [])
@@ -535,6 +537,7 @@ class AdvantageComputer:
             repeated_batch[field_name] = squeeze_trailing_unit_dim(
                 tensor_field(data, field_name)
             )
+        reward_components = {name: repeated_batch[name] for name in component_fields}
         repeated_batch = scale_rewards(repeated_batch, cfg.algo.reward_scaling)
         rewards = repeated_batch["total_reward"]
         token_mask = tensor_field(data, adv_cfg.token_mask_field).float()
@@ -630,6 +633,7 @@ class AdvantageComputer:
                 expected_group_size=cfg.algo.num_generations_per_prompt,
                 live_mask=sample_mask if cfg.finalizer_masks_rows else None,
                 failure_scope=cfg.owner_failure_scope,
+                reward_components=reward_components,
             )
             # Any flagged segment filters its owner; padding has no owner.
             num_mask_sample_filtered = (
@@ -787,6 +791,12 @@ class AdvantageComputer:
                 rewards=rewards[rows],
                 mask=owner_batch.valid_mask.unsqueeze(-1),
                 valid_mask=owner_participation,
+                repeated_batch=BatchedDataDict(
+                    {
+                        name: repeated_batch[name][rows]
+                        for name in ("total_reward", *component_fields)
+                    }
+                ),
                 **owner_kwargs,
             )
             if (
@@ -794,7 +804,7 @@ class AdvantageComputer:
                 or not torch.isfinite(owner_advantages).all()
             ):
                 raise ValueError(
-                    "GRPO must return one finite advantage per Forest owner"
+                    "GRPO/GDPO must return one finite advantage per Forest owner"
                 )
             # Clip one value per rollout before fanout, preserving zero values
             # for filtered owners and ownerless execution padding.

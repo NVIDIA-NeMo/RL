@@ -1124,13 +1124,13 @@ def validate_forest_objective(
 ) -> None:
     """Keep the initial Forest objective identical at startup and before fanout.
 
-    GRPO uses one advantage per logical rollout; PPO runs GAE per physical row.
+    GRPO and GDPO use one advantage per logical rollout; PPO runs GAE per row.
     """
     is_ppo = isinstance(algo_cfg, PPOConfig)
     section = "ppo" if is_ppo else "grpo"
     unsupported = {
         f"{section}.adv_estimator.name": algo_cfg.adv_estimator.name
-        != ("gae" if is_ppo else "grpo"),
+        not in (("gae",) if is_ppo else ("grpo", "gdpo")),
         "loss_fn.normalization": loss.resolved_normalization != "global_token_mean",
         "loss_fn.sequence_level_importance_ratios": loss.sequence_level_importance_ratios,
         "loss_fn.truncated_importance_sampling_type": loss.truncated_importance_sampling_type
@@ -1155,7 +1155,7 @@ def validate_forest_objective(
     if bad:
         raise ValueError(
             "Forest training (token_capture.forest.enabled) requires token-level "
-            f"GRPO or PPO with GAE; unsupported settings: {', '.join(bad)}"
+            f"GRPO, GDPO or PPO with GAE; unsupported settings: {', '.join(bad)}"
         )
 
 

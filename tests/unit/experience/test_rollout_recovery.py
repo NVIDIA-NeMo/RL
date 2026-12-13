@@ -107,7 +107,9 @@ def test_forest_recovery_requires_saved_row_cap() -> None:
         RolloutRecoveryLedger.from_state_dict(state)
 
 
-def _forest_sealed_ledger() -> RolloutRecoveryLedger:
+def _forest_sealed_ledger(
+    *, reward_components: dict[str, float] | None = None
+) -> RolloutRecoveryLedger:
     from nemo_rl.experience.reward_penalties import RewardChecks, RewardLogContext
 
     ledger = RolloutRecoveryLedger()
@@ -137,6 +139,7 @@ def _forest_sealed_ledger() -> RolloutRecoveryLedger:
                 "attempted_call_ids": ["call0", "call1", "call2", "failed"],
             },
             reward=0.5,
+            reward_components=reward_components,
             mask_sample=True,
             reward_checks=RewardChecks(False, True, False),
             reward_log_context=RewardLogContext("agent", '{"answer":"empty"}'),
@@ -228,7 +231,8 @@ def test_narrow_identity_read_follows_replaced_dispatch(
 def test_forest_recovery_disk_round_trip_retains_completed_evidence(
     tmp_path: Path,
 ) -> None:
-    ledger = _forest_sealed_ledger()
+    components = {"reward/quality": 0.75, "reward/format": 1.0}
+    ledger = _forest_sealed_ledger(reward_components=components)
     state = ledger.state_dict()
     path = tmp_path / "recovery.pt"
     torch.save(state, path)
@@ -242,6 +246,7 @@ def test_forest_recovery_disk_round_trip_retains_completed_evidence(
     assert restored.expected_staging_keys() == {
         f"{owner}/{call}" for call in ("call0", "call1", "call2", "failed")
     }
+    assert restored.finalization_reward_components("g7") == (components, None)
     before = ledger.get_group("g7").siblings[0].current_attempt
     _mutate(lambda cut: restored.prepare_for_restart(cut))
     retried = _mutate(lambda cut: restored.prepare_incomplete_retry(cut, "g7"))

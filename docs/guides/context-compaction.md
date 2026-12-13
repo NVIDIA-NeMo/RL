@@ -1,6 +1,6 @@
 # Context compaction with framework-owned training rows
 
-This opt-in SingleController GRPO and PPO path lets a harness rewrite its semantic history while NeMo-RL owns the resulting training rows. It builds on the ordinary worker token/media capture path. It does not patch upstream vLLM.
+This opt-in SingleController GRPO, GDPO and PPO path lets a harness rewrite its semantic history while NeMo-RL owns the resulting training rows. It builds on the ordinary worker token/media capture path. It does not patch upstream vLLM.
 
 The underlying mechanism is **forest training**: selected captured calls become training paths with one reward per logical rollout. GRPO shares one advantage across the rollout's rows, while PPO runs GAE on each row. Compaction is one use case; branches and independent context roots use the same reconstruction.
 The walkthrough below uses the default `returned_history` selection policy.
@@ -97,7 +97,7 @@ Completed attempt receipts retain unselected records for cleanup. Before publica
 
 ## Configuration and supported scope
 
-Enable `token_capture.enabled: true` and `token_capture.forest.enabled: true` on a SingleController GRPO or PPO configuration. The Forest keys live in the `token_capture.forest` block and apply only while it is enabled. The former `token_capture.context_compaction` and `token_capture.forest_training` keys are now `token_capture.forest.enabled`, and `token_capture.selection_policy` is now `token_capture.forest.selection_policy`; the old keys are rejected with a migration message. For the included example, select Gym's `simple_agent_with_compaction` and configure its `context_history` policy/guards. RL sets Gym's internal `parent_resolution: source_history` with external `vllm_worker` staging and `rebuild_response: false`. RL also enables Gym's `allow_system_suffix` gate for this backend. This requires Gym's system-suffix support (Gym PR #5771); older Gym versions reject the automatically enabled gate at startup.
+Enable `token_capture.enabled: true` and `token_capture.forest.enabled: true` on a SingleController GRPO, GDPO or PPO configuration. The Forest keys live in the `token_capture.forest` block and apply only while it is enabled. The former `token_capture.context_compaction` and `token_capture.forest_training` keys are now `token_capture.forest.enabled`, and `token_capture.selection_policy` is now `token_capture.forest.selection_policy`; the old keys are rejected with a migration message. For the included example, select Gym's `simple_agent_with_compaction` and configure its `context_history` policy/guards. RL sets Gym's internal `parent_resolution: source_history` with external `vllm_worker` staging and `rebuild_response: false`. RL also enables Gym's `allow_system_suffix` gate for this backend. This requires Gym's system-suffix support (Gym PR #5771); older Gym versions reject the automatically enabled gate at startup.
 
 Appended system messages reuse captured tokens only when the full rendered prompt starts with the separately rendered historical prefix; otherwise capture starts a new root with the complete prompt. A harness that adds system messages after an answer needs a chat template that keeps them in place. Captured calls whose template drops or moves such an instruction are rejected with HTTP 400 and `system_message_reordered`, in both forest and ordinary token-in capture.
 
@@ -186,9 +186,26 @@ Two `token_capture.forest` options change which rows train when part of a rollou
 
 Captured-rollout length metrics are emitted after tensor verification, with one observation per logical rollout. `gen_tokens_per_sample` sums uniquely owned generated tokens across its rows; `max_gen_tokens_per_turn` is the largest actual model generation, and `total_tokens_per_sample` is its longest verified context chain. Rewritten input, shared-prefix copies, and execution padding do not count as generated output. Environment masking does not erase verified generations; unverifiable owners contribute zero. These are generation statistics before learner-side filtering, not counts of tokens ultimately used in the loss.
 
-The implementation supports concurrent capture through Responses and Chat, bounded resampling of definite responses, ordinary text/images supported by the foundation processor path, token-level GRPO, PPO with GAE, and direct route assembly. It retains existing forest-training guards on deferred route assembly, incompatible objectives, message-level advantage overrides and non-unit dataset loss multipliers. Buffered Responses SSE is supported through a non-streaming upstream call. Incremental engine streaming, provider-managed conversation state, assistant prefill, and engine prompt truncation are rejected. Ordinary capture keeps its existing path with the option disabled.
+The implementation supports concurrent capture through Responses and Chat, bounded resampling of definite responses, ordinary text/images supported by the foundation processor path, token-level GRPO and GDPO, PPO with GAE, and direct route assembly. It retains existing forest-training guards on deferred route assembly, incompatible objectives, message-level advantage overrides and non-unit dataset loss multipliers. Buffered Responses SSE is supported through a non-streaming upstream call. Incremental engine streaming, provider-managed conversation state, assistant prefill, and engine prompt truncation are rejected. Ordinary capture keeps its existing path with the option disabled.
 
 Both repositories must use the paired capture schema v3 revision, including the `ReplaySummary` representation on this route. Earlier experimental v3 ledgers that persisted `ReplayContext.items` are rejected, as are prior v2 staged checkpoints; there is no automatic migration of those older capture formats. Source normalization and token/media digest versions are unchanged by the summary representation.
+
+## GDPO reward components
+
+Set `grpo.adv_estimator.name: gdpo` to use Forest training with multiple named
+reward components. Each rollout's components survive capture and checkpoint
+recovery and are copied to all of its selected training rows. Missing components
+are filled with zero, as in ordinary capture; execution padding carries zeros.
+At least two named components are required.
+
+GDPO computes each component's baseline and normalization once per logical
+rollout, then combines the components using `grpo.adv_estimator.reward_weights`
+and normalizes across the valid logical rollouts in the complete training batch.
+The resulting advantage is shared by the rollout's segments. Segment counts and
+execution padding do not affect the statistics. Non-finite components or
+components that disagree between an owner's rows are rejected before reward
+scaling can hide the disagreement. GDPO requires the full training batch, so
+advantage sharding and streaming training chunks remain disabled for GDPO.
 
 ## Validation
 

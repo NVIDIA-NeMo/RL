@@ -650,8 +650,8 @@ The SC path is still under active development. Feature gaps are tracked in [issu
 - Multi-reward native environments (for example `math_multi_reward`) are supported: the rollout payload carries one `reward/<name>` column per reward component, and `total_reward` is their sum.
 - GDPO (`grpo.adv_estimator.name: gdpo`) is supported for multi-reward native environments and for NeMo Gym rollouts, with or without token capture. See [GDPO](grpo.md#gdpo-group-reward-decoupled-normalization-policy-optimization-for-multi-reward-rl-optimization).
   - Payload and batching: the rollout payload carries one `reward/<name>` column per reward component (for NeMo Gym, per entry of the verifier's `reward_components`), and the advantage stage reads every such column. SC preserves the verifier's scalar `reward` independently of the named scores. With token capture the components travel with each rollout's receipt through the recovery ledger, and the finalizer publishes them on every row, placeholders included. GDPO needs the full batch (see [Sampler modes](#sampler-modes)).
+  - Forest training supports GDPO with one component vector per logical rollout, shared across its segments. Execution padding does not participate in the reward statistics.
   - Setup rejections:
-    - `token_capture.forest.enabled: true` — forest training still requires the standard GRPO estimator.
     - Scalar-only reward adjustments (`grpo.reward_shaping.enabled: true`, `grpo.length_penalty`, any `reward_penalties.penalize_*` flag, and active `env.nemo_gym.effort_levels`) — these adjust only the scalar reward, which GDPO does not read.
     - `loss_fn.use_kl_in_reward: true` with positive `loss_fn.reference_policy_kl_penalty` — GDPO does not apply KL to reward.
 - Train backend: Megatron supports the configurations described in this guide.
