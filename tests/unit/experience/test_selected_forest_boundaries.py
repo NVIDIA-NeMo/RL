@@ -411,6 +411,7 @@ def test_forest_restart_retains_selection_terminal_and_once_only_loss(
         "failed_parent",
         "failed_terminal",
         "uncommitted",
+        "uncommitted_and_pending",
         "capture_lost",
         "pending",
         "cancel_after_commit",
@@ -443,9 +444,16 @@ def test_subagent_failures_reach_final_training_rows(
         "failed_parent": (3, "failed", "stop"),
         "failed_terminal": (6, "failed", "stop"),
     }.get(failure)
-    pending = failure in ("uncommitted", "capture_lost", "pending")
+    pending = failure in (
+        "uncommitted",
+        "uncommitted_and_pending",
+        "capture_lost",
+        "pending",
+    )
     if pending:
         asyncio.run(forest.harness.ledger.begin_call("attempt", "lost"))
+        if failure == "uncommitted_and_pending":
+            asyncio.run(forest.harness.ledger.begin_call("attempt", "open"))
         if failure != "pending":
             asyncio.run(
                 forest.harness.ledger.record_failure(
@@ -457,7 +465,9 @@ def test_subagent_failures_reach_final_training_rows(
                 )
             )
         # A failure does not acknowledge the worker's possible late write.
-        assert forest.harness.manifest("attempt").pending_call_ids == ["lost"]
+        assert forest.harness.manifest("attempt").pending_call_ids == (
+            ["lost", "open"] if failure == "uncommitted_and_pending" else ["lost"]
+        )
         forest.plane.rows["staged", "attempt/lost"] = forest.plane.rows[
             "staged", records[0].staging_key
         ].clone()
@@ -510,7 +520,7 @@ def test_subagent_failures_reach_final_training_rows(
         asyncio.run(forest.harness.ledger.begin_call("attempt", "refused"))
         asyncio.run(forest.harness.ledger.refuse_call("attempt", "refused"))
         assert not forest.harness.manifest("attempt").pending_call_ids
-    if failure == "pending":
+    if failure in ("pending", "uncommitted_and_pending"):
         monkeypatch.setattr("nemo_rl.environments.nemo_gym._CAPTURE_DRAIN_TIMEOUT_S", 0)
     env = _env(forest.harness)
     env._selection_policy = policy
@@ -536,20 +546,29 @@ def test_subagent_failures_reach_final_training_rows(
     processed = asyncio.run(
         env._postprocess_receipt_mode({"_ng_rollout_id": "attempt"}, output)
     )
+    # An uncommitted cancellation never reached the harness, so it does not mask.
     masked = (
         pending
+        and failure != "uncommitted"
         or failure
         in (
             "failed_parent",
             "failed_terminal",
             "selected_parent_capture_failure",
             "selected_terminal_capture_failure",
-            "uncommitted_without_record",
             "settled_capture_lost",
         )
         or (failure == "cancel_after_commit" and policy == "all_captured")
     )
     assert processed["receipt"]["capture_poisoned"] is masked
+    if failure in ("uncommitted", "uncommitted_without_record"):
+        # Cleanup must not claim the cancelled call's possible late write.
+        assert processed["receipt"]["pending_call_ids"] == []
+        assert not {"lost", "untracked"} & set(
+            processed["receipt"]["attempted_call_ids"]
+        )
+    elif failure == "uncommitted_and_pending":
+        assert processed["receipt"]["pending_call_ids"] == ["lost", "open"]
     truncated = policy == "all_captured" and failure in (
         "length_leaf",
         "max_tokens_leaf",

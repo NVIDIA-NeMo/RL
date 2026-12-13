@@ -2406,14 +2406,18 @@ Depending on your data shape, you may want to change these values."""
         if parsed.capture_key != owner:
             raise ValueError("Capture manifest belongs to another dispatched attempt")
         by_call = {r.model_call_id: r for r in parsed.records}
-        # Cancellation can follow a durable commit. Only that settled failure
-        # may reach selection; pending writes and missing custody still mask.
+        # Gym commits before a response leaves, so an uncommitted cancelled
+        # call never reached the harness and cannot be a parent.
+        unserved = {
+            f.model_call_id
+            for f in parsed.failures
+            if f.reason == UNCOMMITTED_CALL_REASON and f.model_call_id not in by_call
+        }
+        # Other pending calls, other failure reasons and an empty ledger mask.
         capture_failed = bool(
-            parsed.pending_call_ids
-            or any(
-                f.reason != UNCOMMITTED_CALL_REASON or f.model_call_id not in by_call
-                for f in parsed.failures
-            )
+            any(call_id not in unserved for call_id in parsed.pending_call_ids)
+            or any(f.reason != UNCOMMITTED_CALL_REASON for f in parsed.failures)
+            or (unserved and not by_call)
         )
         selected = []
         terminal_response_id = None
@@ -2514,6 +2518,20 @@ Depending on your data shape, you may want to change these values."""
         ):
             # Preserve selection membership; reject this owner before row planning.
             receipt.update(capture_poisoned=True, failure_reason="selection_not_closed")
+        if unserved and not receipt["capture_poisoned"]:
+            # A late write stays out of cleanup, for partition teardown.
+            receipt.update(
+                attempted_call_ids=[
+                    call_id
+                    for call_id in receipt["attempted_call_ids"]
+                    if call_id not in unserved
+                ],
+                pending_call_ids=[
+                    call_id
+                    for call_id in receipt["pending_call_ids"]
+                    if call_id not in unserved
+                ],
+            )
         selection = RolloutSelection(
             response_ids=tuple(r.response_id for r in selected),
             action_flags=tuple(
@@ -2620,7 +2638,9 @@ Depending on your data shape, you may want to change these values."""
         Pending IDs remain authoritative even beside a failure row: a
         worker may still write or its acknowledgement may have been lost.
         The caller masks such receipts; sealing excludes unresolved writes
-        from cleanup ownership.
+        from cleanup ownership. The Forest caller instead drops a cancelled
+        call without a ledger row from the pending and attempted IDs, so
+        cleanup still leaves its possible write alone.
         """
         # Deferred: nemo_gym is an optional extra absent in non-gym runs.
         from nemo_gym.token_id_capture import UNSERVED_CALL_FAILURE_REASONS
