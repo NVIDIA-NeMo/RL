@@ -628,6 +628,14 @@ def test_every_vllm_source_patch_applies_to_installed_vllm(
         return copies[relative_path]
 
     monkeypatch.setattr(patches, "_get_vllm_file", copy_of_installed)
+    from vllm.sampling_params import SamplingParams
+
+    # The stop-set patch also wraps the already-imported class; restore it afterwards.
+    monkeypatch.setattr(
+        SamplingParams,
+        "update_from_generation_config",
+        SamplingParams.update_from_generation_config,
+    )
     # _apply_vllm_patches extends this env var; setenv restores it afterwards.
     monkeypatch.setenv(
         "VLLM_RAY_EXTRA_ENV_VARS_TO_COPY",
