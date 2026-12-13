@@ -44,6 +44,51 @@ This implementation adds a correction to the existing clipped objective; it does
 
 ## Configuration
 
+### StableReinforce-inspired sampler KL
+
+The actor loss supports a separate sampler-to-learner penalty, `beta * KL(q || p)`, using the recorded `generation_logprobs` for `q` and differentiable current learner logprobs for `p`. It needs no reference-model forward and is independent of `reference_policy_kl_penalty`, `use_kl_in_reward`, advantage values, and actor importance weights.
+
+| Key | Values / default | Effect |
+|---|---|---|
+| `loss_fn.sampler_kl_coeff` | Finite float >= 0; default `0.0` | Penalty coefficient beta; zero disables the term and its metric. |
+| `loss_fn.sampler_kl_estimator` | `k1` (default), `k3` | `k1`: `log q - log p`. `k3`: `exp(log p - log q) - 1 - (log p - log q)`. |
+
+For REINFORCE plus the existing score-centering correction `C`, the minimized per-token loss is:
+
+```text
+L = -A * log p + A * C + beta * (log q - log p)    # k1
+```
+
+Sampler probabilities are detached. The penalty applies to valid response tokens, including zero-advantage tokens, before actor importance-sampling rejection. It uses the actor's configured objective reduction and global denominator. `train/sampler_kl` reports the reduced divergence without beta, including in minimal-metrics mode. A finite-batch `k1` estimate may be negative. Neither estimator is clamped; `k3` can have large gradients when the learner assigns much more probability than the sampler.
+
+Apply the following loss overrides to an otherwise working score-centering configuration:
+
+```yaml
+loss_fn:
+  disable_ppo_ratio: true
+  force_on_policy_ratio: false
+  use_cispo: false
+  ratio_clip_c: null
+  score_centering: true
+  normalization: global_token_mean
+  sequence_level_importance_ratios: false
+  use_importance_sampling_correction: false
+  truncated_importance_sampling_type: null
+  truncated_importance_sampling_ratio_min: null
+  truncated_importance_sampling_ratio: null
+  reference_policy_kl_penalty: 0.0
+  use_kl_in_reward: false
+  positive_example_nll_weight: 0.0
+  sampler_kl_coeff: 0.01
+  sampler_kl_estimator: k1
+```
+
+Keep the existing score-centering rollout setup and advantage estimator. This composes NeMo's centering estimator with the sampler KL documented by [Tinker's StableReinforce](https://tinker-docs.thinkingmachines.ai/tinker/losses/stable-reinforce/); it is not a claim of exact equivalence to Tinker's unpublished core implementation. Candidate collection and sampler replay are unchanged. The full-vocabulary distillation objective rejects a nonzero sampler KL coefficient.
+
+With exact centering and constant advantage, the reward-driven expected update is zero, but the KL contribution remains `-beta * grad KL(q || p)`. Compare beta zero against nonzero beta to measure this regularization tradeoff. The unit tests in `tests/unit/algorithms/test_sampler_kl.py` check analytic gradients, constant-advantage expectations, masking, and microbatch reductions; GPU training convergence remains to be validated.
+
+### Rollout setup
+
 Apply these settings to a SingleController NeMo Gym GRPO configuration with the TransferQueue data plane and async vLLM serving already configured:
 
 ```yaml
