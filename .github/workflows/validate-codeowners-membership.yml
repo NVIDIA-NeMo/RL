@@ -14,10 +14,8 @@ name: Validate CODEOWNERS Membership
 # unrelated failure categories.
 #
 # Implementation lives in NVIDIA-NeMo/FW-CI-templates. See that repo's
-# .github/workflows/_validate_codeowners_membership.yml. No PAT is
-# introduced here that isn't already used elsewhere in this repo --
-# NVIDIA_MANAGEMENT_ORG_PAT is the same secret cicd-approve-test-queue.yml
-# already relies on.
+# .github/workflows/_validate_codeowners_membership.yml. It uses the
+# existing org-scoped NVIDIA_MANAGEMENT_ORG_PAT repository secret.
 
 on:
   schedule:
