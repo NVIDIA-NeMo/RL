@@ -1485,19 +1485,27 @@ def test_sync_weights_rejects_unconfirmed_inflight_kv_recomputation() -> None:
     assert not ctrl._rollout_permitted.is_set()
 
 
-def test_sync_weights_calibrates_and_forwards_fp8_kv_scales() -> None:
+@pytest.mark.parametrize("strict", [False, True])
+def test_sync_weights_calibrates_and_forwards_fp8_kv_scales(strict) -> None:
     controller_cls = SingleControllerActor.__ray_metadata__.modified_class
     ctrl = object.__new__(controller_cls)
-    ctrl._async_cfg = AsyncRLConfig()
+    ctrl._async_cfg = AsyncRLConfig(strict_colocated_rollout=strict)
     ctrl._rollout_permitted = asyncio.Event()
-    ctrl._rollout_permitted.set()
+    if strict:
+        ctrl._colocated_rollout_gate = single_controller.RolloutVersionGate(
+            ctrl._rollout_permitted
+        )
+    else:
+        ctrl._rollout_permitted.set()
     # No fleet health: _sync_weights reconciles refit membership first, and with no
     # monitor there is nothing to reconcile.
     ctrl._gen_fleet = None
     ctrl._weight_synchronizer = SimpleNamespace(sync_weights=MagicMock())
-    ctrl._rollout_manager = SimpleNamespace(resume_request_deadlines=MagicMock())
+    ctrl._rollout_manager = SimpleNamespace(
+        resume_request_deadlines=MagicMock(), set_weight_version=MagicMock()
+    )
     ctrl._gen = SimpleNamespace(
-        invalidate_kv_cache=MagicMock(),
+        invalidate_kv_cache=MagicMock(return_value=True),
         pause_generation_for_refit=MagicMock(return_value=True),
         requires_kv_scale_sync=True,
         resume_generation_after_refit=MagicMock(return_value=True),
@@ -4319,6 +4327,91 @@ def test_train_pump_chunked_step_by_engine_regime(
         assert sampler.select_bounds[0] == (1, 2)
         ctrl._rollout_manager.suspend_request_deadlines.assert_not_called()
     ctrl._sync_weights.assert_awaited_once_with(calibration_data=None)
+
+
+@pytest.mark.parametrize("failure", [None, "sleep", "refit", "reset"])
+def test_strict_colocated_handoff(monkeypatch, failure) -> None:
+    """An admitted group owns the GPUs until it returns; failures keep them closed."""
+    meta = KVBatchMeta(
+        partition_id="rollout_data",
+        task_name="train",
+        sample_ids=["sample-0"],
+        fields=[],
+        sequence_lengths=[1],
+        tags=_one_group_tags(1),
+    )
+    ctrl = _train_pump_controller(
+        sampler=_ChunkedSampler(meta, chunks=1, groups_per_chunk=2)
+    )
+    ctrl._async_cfg.min_groups_for_streaming_train = 2
+    ctrl._async_cfg.rollout_drain_timeout_s = 2
+    ctrl._async_cfg.sampler.max_lookahead_versions = 0
+    ctrl._gen_fleet = None
+    ctrl._logger = MagicMock()
+    monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
+    calls = []
+    ctrl._trainer = _LpRecordingTrainer(calls)
+    ctrl._rollout_permitted = asyncio.Event()
+    gate = single_controller.RolloutVersionGate(ctrl._rollout_permitted)
+    ctrl._colocated_rollout_gate = gate
+    gate.publish(0)
+    active = asyncio.Event()
+    release = asyncio.Event()
+
+    async def generate(prompt):
+        active.set()
+        await release.wait()
+        calls.append("drained")
+        return single_controller.RolloutOutcome.COMMITTED
+
+    def phase(name):
+        assert not ctrl._rollout_permitted.is_set()
+        calls.append(name)
+        return name != failure
+
+    async def refit(scales, what):
+        assert what == "colocated"
+        if not phase("refit"):
+            raise RuntimeError("refit failed")
+
+    ctrl._rollout_manager.generate_and_push = generate
+    ctrl._gen.blocks_training = lambda: True
+    ctrl._gen.finish_generation = lambda: phase("sleep")
+    ctrl._gen.invalidate_kv_cache = lambda: phase("reset")
+    ctrl._sync_weights_within = refit
+
+    async def run():
+        group = asyncio.create_task(ctrl._generate_native_group({}))
+        await active.wait()
+        pump = asyncio.create_task(ctrl._train_pump())
+        while ctrl._rollout_permitted.is_set() and not pump.done():
+            await asyncio.sleep(0)
+        assert not calls and not pump.done()
+        release.set()
+        await group
+        if failure:
+            with pytest.raises(
+                RuntimeError, match="did not release|refit failed|did not reset"
+            ):
+                await pump
+            assert calls[-1] == failure
+            assert not ctrl._rollout_permitted.is_set()
+        else:
+            await pump
+            async with gate.admit() as version:
+                assert version == 1
+                calls.append("published")
+            assert calls == [
+                "drained",
+                "sleep",
+                "prepare_for_training",
+                "train",
+                "refit",
+                "reset",
+                "published",
+            ]
+
+    asyncio.run(asyncio.wait_for(run(), timeout=5))
 
 
 def test_train_pump_does_not_offload_the_policy_on_a_grpo_run(monkeypatch) -> None:

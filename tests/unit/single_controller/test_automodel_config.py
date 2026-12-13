@@ -42,6 +42,20 @@ def config():
     return OmegaConf.to_container(raw, resolve=True)
 
 
+def test_strict_colocated_recipe_passes_controller_validation():
+    register_omegaconf_resolvers()
+    recipe = (
+        Path(__file__).resolve().parents[3]
+        / "examples/configs/grpo_math_1B_vllm_colocated_single_controller.yaml"
+    )
+    config = MasterConfig(
+        **OmegaConf.to_container(load_config(str(recipe)), resolve=True)
+    )
+    assert config.async_rl.strict_colocated_rollout
+    assert config.policy["automodel_cfg"]["enabled"]
+    validate_single_controller_config(config)
+
+
 @pytest.mark.parametrize("lookahead", [0, 1, 2, 4])
 @pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
 def test_lookahead_supported(

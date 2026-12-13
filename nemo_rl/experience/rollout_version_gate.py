@@ -26,6 +26,11 @@ class RolloutVersionGate:
 
     @asynccontextmanager
     async def admit(self) -> AsyncIterator[int]:
+        """Hold a rollout-group admission until its scope exits.
+
+        Yields:
+            The installed policy version.
+        """
         # An Event can be cleared between waking a waiter and its next turn.
         while not self._permitted.is_set():
             await self._permitted.wait()
@@ -45,6 +50,11 @@ class RolloutVersionGate:
                 self._idle.set()
 
     async def close_and_drain(self, timeout_s: float) -> None:
+        """Close admissions and wait for every admitted group to complete.
+
+        Args:
+            timeout_s: Maximum seconds to wait for admitted groups.
+        """
         self._permitted.clear()
         try:
             async with asyncio.timeout(timeout_s):
@@ -58,6 +68,11 @@ class RolloutVersionGate:
             raise RuntimeError("Cannot hand off GPUs: rollout drain was not confirmed")
 
     def publish(self, version: int) -> None:
+        """Record a nondecreasing installed version and reopen admissions.
+
+        Args:
+            version: Policy version installed by the completed refit.
+        """
         if self._drain_failed:
             raise RuntimeError("Cannot publish weights after an unconfirmed drain")
         if self._active_groups or self._permitted.is_set():

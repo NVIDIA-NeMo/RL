@@ -302,8 +302,8 @@ class TestIPCWeightSynchronizer:
         ]
 
     @patch("nemo_rl.weight_sync.ipc_weight_synchronizer.ray")
-    def test_phase_restoration_on_transfer_failure(self, mock_ray):
-        """offload_after_refit and kv_cache prep run even when transfer raises."""
+    def test_transfer_failure_offloads_policy_without_waking_kv_cache(self, mock_ray):
+        """Do not resume generation with partially transferred weights."""
         mock_ray.get.side_effect = RuntimeError("IPC transfer exploded")
         policy = _mock_policy()
         gen = _mock_generation()
@@ -313,7 +313,7 @@ class TestIPCWeightSynchronizer:
             sync.sync_weights()
 
         policy.offload_after_refit.assert_called_once()
-        gen.prepare_for_generation.assert_any_call(tags=["kv_cache"])
+        gen.prepare_for_generation.assert_called_once_with(tags=["weights"])
         assert sync.is_stale
 
     def test_negative_buffer_size_raises(self):

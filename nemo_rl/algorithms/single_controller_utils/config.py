@@ -2281,7 +2281,10 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
             async_cfg.rollout_failure.max_consecutive_dropped_prompts
         ),
         "policy.generation.backend": generation["backend"] != "vllm",
-        "policy.generation.colocated.enabled": generation["colocated"]["enabled"],
+        "policy.generation.colocated.enabled": (
+            generation["colocated"]["enabled"]
+            and not async_cfg.strict_colocated_rollout
+        ),
         "policy.generation.vllm_cfg.async_engine": (
             generation["backend"] == "vllm"
             and not cast(VllmConfig, generation)["vllm_cfg"]["async_engine"]
@@ -2315,7 +2318,8 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
     if rejected:
         raise ValueError(
             "AutoModel SC supports text GRPO on in_order sampling, full-batch or "
-            "streaming, no prompt drops, disaggregated async vLLM, fixed "
+            "streaming, no prompt drops, async vLLM (disaggregated or strict "
+            "full-batch colocation), fixed "
             "microbatches, FSDP2 with "
             "TP=CP=1, and unquantized bf16/fp32 full-parameter training. "
             f"Unsupported: {', '.join(rejected)}"

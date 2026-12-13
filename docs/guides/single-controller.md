@@ -83,7 +83,7 @@ Qwen3.5 EP16 has not met the declared 1% gradient-difference limit; long-run rew
       enabled: true
     ```
 
-2. **Pick a generation backend**. With vLLM, **disable colocated inference** (setup rejects `colocated.enabled: true` for every backend except Megatron) and enable the async engine (SC drives rollout via `RolloutManager.generate_and_push`, which is only supported on the disaggregated async engine):
+2. **Pick a generation backend**. For ordinary vLLM serving, disable colocated inference and enable the async engine:
 
     ```yaml
     policy:
@@ -97,6 +97,10 @@ Qwen3.5 EP16 has not met the declared 1% gradient-difference limit; long-run rew
             num_nodes: 1
             gpus_per_node: 4  # inference GPUs; remainder go to training
     ```
+
+    For native GRPO sharing GPUs with async vLLM, see the [strict colocated example](../../examples/configs/grpo_math_1B_vllm_colocated_single_controller.yaml). Set both `async_rl.strict_colocated_rollout` and `policy.generation.colocated.enabled` to `true`. Use the `in_order` sampler with zero lookahead, set `async_rl.min_groups_for_streaming_train` to `grpo.num_prompts_per_step`, and set both rollout failure limits (`max_skipped_prompts` and `max_consecutive_dropped_prompts`) to zero. Disable checkpointing, rollout snapshots and token capture. This mode does not support PPO or NeMo-Gym.
+
+    The controller stops admitting groups and waits up to `async_rl.rollout_drain_timeout_s` (default 3600 seconds) for active groups to finish before putting vLLM to sleep. After training, IPC refit and a successful cache reset must finish before the next version opens for rollout. A drain timeout stops the run rather than handing the GPUs to the trainer.
 
     Megatron generation is also supported, colocated or non-colocated. It requires the Megatron trainer (`policy.megatron_cfg.enabled: true`) and NeMo-Gym rollouts additionally require `policy.generation.mcore_generation_config.expose_http_server: true`. Colocated (`colocated.enabled: true`) additionally requires `async_rl.min_groups_for_streaming_train == num_prompts_per_step`: the engine stands down for the whole train step, so each step must be assembled as one full batch before training takes the GPUs. Per-request deadlines (`generation_timeout_s`, `rollout_timeout_s`) exclude the time the engine is stood down: in-flight requests freeze with their clocks suspended, and the clocks resume on the post-step wake.
     The non-colocated exemplar — a NeMo-Gym run with the OpenAI server exposed — lives at [examples/nemo_gym/grpo_qwen3_0_6b_megatron_generation_single_controller.yaml](../../examples/nemo_gym/grpo_qwen3_0_6b_megatron_generation_single_controller.yaml); the colocated exemplar at [examples/configs/grpo_math_1B_megatron_generation_colocated_single_controller.yaml](../../examples/configs/grpo_math_1B_megatron_generation_colocated_single_controller.yaml):
@@ -657,7 +661,7 @@ The SC path is still under active development. Feature gaps are tracked in [issu
 - Train backend: Megatron supports the configurations described in this guide.
   AutoModel supports the [full-batch baseline](#automodel-full-batch-baseline) and [streaming GRPO](#automodel-streaming).
 - Generation backend: vLLM, Megatron and SGLang generation are supported.
-  - vLLM: non-colocated only. It can also serve through Dynamo (`policy.generation.dynamo: true`); see [Dynamo serving](dynamo-generation.md).
+  - vLLM: non-colocated by default, or strict colocated rollout for native GRPO. For non-colocated Dynamo serving (`policy.generation.dynamo: true`), see [Dynamo serving](dynamo-generation.md).
   - Megatron: both non-colocated and colocated modes.
   - SGLang: non-colocated, native rollout path only. Setup requires `sglang_fault_tolerance_config.use_fault_tolerance: false`, `async_rl.generation_fleet_health.enabled: false` and `async_rl.generation_fleet_health.refit_timeout_s: null`; see [grpo_math_1B_sglang_single_controller.yaml](../../examples/configs/grpo_math_1B_sglang_single_controller.yaml).
   - TRT-LLM has not been tested on SC.
@@ -671,7 +675,7 @@ The SC path is still under active development. Feature gaps are tracked in [issu
   - Environment-flagged sample masking — supported. A step in which every completion is filtered is rejected rather than skipped.
   - `use_dynamic_sampling` — supported for GRPO under the constraints in [Dynamic sampling](#dynamic-sampling).
 - The `windowed` sampler has no `over_sampling_ratio` cap — over-produced groups aged past the window are evicted, wasting rollout compute.
-- The drain gate in refit is not yet supported.
+- Only strict colocated vLLM drains complete rollout groups before refit.
 
 ### Full training-data dumps
 

@@ -5515,6 +5515,19 @@ class SingleControllerActor:
                 "reconciled and retried."
             ) from None
 
+    async def _calibrate_refit_kv_scales(
+        self, calibration_data: Optional[BatchedDataDict[Any]]
+    ) -> Optional[dict[str, float]]:
+        if calibration_data is None or not getattr(
+            self._gen, "requires_kv_scale_sync", False
+        ):
+            return None
+        print("▶ Computing KV cache scales...", flush=True)
+        result = await asyncio.to_thread(
+            self._trainer.calibrate_qkv_fp8_scales, calibration_data, include_q=True
+        )
+        return result["layers"]
+
     async def _sync_weights(
         self,
         *,
@@ -5522,14 +5535,18 @@ class SingleControllerActor:
     ) -> int:
         """Pause rollout dispatch and generation, synchronize weights, resume.
 
-        SC owns the rollout-dispatch gate and asks every generation backend to
+        Strict colocated vLLM drains whole groups before training. It calibrates
+        KV scales before IPC refit and reopens admission only after a successful
+        cache reset and publication of the new policy version.
+
+        Otherwise, SC owns the rollout-dispatch gate and asks the backend to
         pause in-flight work through the common refit lifecycle hooks. Backends
         without native pause support warn and retain their existing in-flight
         update behavior. Continuous-serving vLLM preserves request state while
         paused. A colocated engine is already stood down before training; the
         synchronizer's sync remains its weight-carrying wake.
 
-        Flow:
+        Non-strict flow:
           1. _rollout_permitted.clear()  — no new dispatches
           2. Reconcile refit membership and optionally calibrate FP8 KV-cache scales.
           3. Materialize deferred policy parameter all-gathers.
@@ -5551,8 +5568,9 @@ class SingleControllerActor:
             # The training boundary has already drained and put vLLM to sleep.
             # IPC wakes weights for transfer, offloads the trainer, then wakes KV.
             await gate.close_and_drain(self._async_cfg.rollout_drain_timeout_s)
+            kv_scales = await self._calibrate_refit_kv_scales(calibration_data)
             await asyncio.to_thread(self._trainer.sync_params_before_refit)
-            await self._sync_weights_within(None, "colocated")
+            await self._sync_weights_within(kv_scales, "colocated")
             if not await asyncio.to_thread(self._gen.invalidate_kv_cache):
                 raise RuntimeError(
                     "vLLM did not reset its prefix cache after colocated refit"
@@ -5576,7 +5594,7 @@ class SingleControllerActor:
             else await self._abort_stale_inflight()
         )
 
-        # TODO(#2625): Add drain-gate support during refit.
+        # TODO(#2625): Add drain-gate support for non-strict refits.
 
         # Reconcile before the refit, not on a death event. The refit group is provably
         # idle here and every rank is synchronized, which is required because the
@@ -5588,18 +5606,7 @@ class SingleControllerActor:
         await self._reconcile_refit_membership()
 
         t0 = time.monotonic()
-        kv_scales = None
-        if (
-            getattr(self._gen, "requires_kv_scale_sync", False)
-            and calibration_data is not None
-        ):
-            print("▶ Computing KV cache scales...", flush=True)
-            calibration_result = await asyncio.to_thread(
-                self._trainer.calibrate_qkv_fp8_scales,
-                calibration_data,
-                include_q=True,
-            )
-            kv_scales = calibration_result["layers"]
+        kv_scales = await self._calibrate_refit_kv_scales(calibration_data)
 
         # Reconcile once more, immediately before the collective.
         #
