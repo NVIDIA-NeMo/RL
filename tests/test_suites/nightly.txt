@@ -387,3 +387,6 @@ tests/test_suites/llm/gdpo-qwen2.5-1.5b-1n8g-megatron-vllm-gym-single-controller
 # GDPO over the native math_multi_reward environment (GSM8K; correctness / integer /
 # format), Qwen2.5-1.5B-Instruct, on the SingleController path.
 tests/test_suites/llm/gdpo-qwen2.5-1.5b-1n8g-megatron-vllm-single-controller-multireward.sh
+
+# Super VL HelpSteer3 Code LoRA DPO longest-pair smoke
+tests/test_suites/llm/dpo-nemotron3.5-super-vl-120BA12B-1n8g-automodel-ep8-lora-helpsteer3.sh
