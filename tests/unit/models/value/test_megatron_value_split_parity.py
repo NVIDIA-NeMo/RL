@@ -38,12 +38,13 @@ pytestmark = [pytest.mark.mcore, pytest.mark.hf_gated]
 
 @pytest.mark.timeout(600)
 @pytest.mark.parametrize(
-    "num_gpus,tp,pp,cp,updates",
+    "num_gpus,tp,pp,cp,updates,interleave_inference",
     [
-        pytest.param(1, 1, 1, 1, {}, id="single_gpu"),
-        (2, 1, 1, 1, {}),
-        (2, 2, 1, 1, {"sequence_parallel": True}),
-        (2, 1, 2, 1, {"sequence_packing": True}),
+        pytest.param(1, 1, 1, 1, {}, False, id="single_gpu"),
+        pytest.param(1, 1, 1, 1, {}, True, id="single_gpu_interleaved_inference"),
+        (2, 1, 1, 1, {}, False),
+        (2, 2, 1, 1, {"sequence_parallel": True}, False),
+        (2, 1, 2, 1, {"sequence_packing": True}, False),
         (
             2,
             1,
@@ -54,13 +55,21 @@ pytestmark = [pytest.mark.mcore, pytest.mark.hf_gated]
                 "context_parallel_size": 2,
                 "precision": "bfloat16",
             },
+            False,
         ),
-        (2, 1, 1, 1, {"dynamic_batching": True}),
+        (2, 1, 1, 1, {"dynamic_batching": True}, False),
     ],
 )
 def test_value_split_parity(
-    tiny_qwen2_model_path, tmp_path, num_gpus, tp, pp, cp, updates
-):
+    tiny_qwen2_model_path,
+    tmp_path,
+    num_gpus,
+    tp,
+    pp,
+    cp,
+    updates,
+    interleave_inference: bool,
+) -> None:
     cluster = RayVirtualCluster(
         name="value-split-parity",
         bundle_ct_per_node_list=[num_gpus],
@@ -72,6 +81,7 @@ def test_value_split_parity(
     try:
         config = _create_value_test_config(tiny_qwen2_model_path, tp=tp, pp=pp, cp=cp)
         _apply_config_updates(config, updates)
+        config["dedicated"] = interleave_inference
         tokenizer = get_tokenizer(config["tokenizer"])
         model = Value(cluster=cluster, config=config, tokenizer=tokenizer, seed=42)
         torch.manual_seed(42)
@@ -181,6 +191,10 @@ def test_value_split_parity(
                         output_is_replicated=replicas,
                     )
                 )
+                if interleave_inference and offset == 0:
+                    model.prepare_for_inference(preserve_train_step=True)
+                    assert torch.isfinite(model.get_values(data)["values"]).all()
+                    model.finish_inference(preserve_train_step=True)
             results = ray.get(
                 wg.run_all_workers_single_data("finish_train_step_presharded")
             )

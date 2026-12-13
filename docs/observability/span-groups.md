@@ -114,6 +114,8 @@ The controlling group is shown for each; a span is emitted whenever its group is
 
 `rl.<algo>.job` is a function-level span (via `umbrella_trace_fn`) wrapping the whole run. Both shipped presets enable it, so each `rl.<algo>.step` nests under it. Drop the `job` group from an explicit group list to make every step a root trace instead.
 
+SingleController emits `rl.sc.value_inference` and `rl.sc.value_training` in the unbucketed `step` group when they overlap policy work. Sequential critic spans keep their usual goodput buckets.
+
 ## Span tags (categorical attributes)
 
 These are set on spans for filtering — they answer "which one?" / "what kind?", not "how much?". Numerical values that change over time are **metrics**, not span tags (see [Metrics](metrics.md)).
