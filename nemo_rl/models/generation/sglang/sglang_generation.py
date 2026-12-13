@@ -73,6 +73,47 @@ logger = logging.getLogger(__name__)
 _ROUTER_REGISTRATION_TIMEOUT_S = 2 * ROUTER_LISTING_TIMEOUT_S
 
 
+def _build_engine_runtime_env() -> dict[str, Any]:
+    """Build the Ray runtime env for the SGLang engine actors from this process.
+
+    It copies this process's environment, so the constructor calls it once, in the
+    driver, and every engine start reuses it; built in the controller actor it would
+    carry that actor's RAY_RAYLET_PID.
+    """
+    # Resolve the SGLang venv ONCE (mirrors the once-per-node RayWorkerBuilder path).
+    runtime_env = make_actor_runtime_env(
+        "nemo_rl.models.generation.sglang.sglang_worker.SGLangGenerationWorker"
+    )
+    runtime_env.update(get_nsight_config_if_pattern_matches("sglang_generation_worker"))
+
+    env_vars = {name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST} | {
+        key: os.environ.get(key, default_val)
+        for key, default_val in {
+            "SGLANG_JIT_DEEPGEMM_PRECOMPILE": "false",
+            "SGL_DISABLE_TP_MEMORY_INBALANCE_CHECK": "true",
+            "SGLANG_DISABLE_TP_MEMORY_INBALANCE_CHECK": "true",
+            "SGLANG_MEMORY_SAVER_CUDA_GRAPH": "true",
+            "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT": "true",
+            "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "false",
+            "SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE": "false",
+        }.items()
+    }
+
+    # Trainer and engine must agree on the NCCL transport; sglang's
+    # scheduler subprocess defaults to NCCL_CUMEM_ENABLE=0.
+    env_vars["NCCL_CUMEM_ENABLE"] = "0"
+
+    # Explicitly pass CUDA_VISIBLE_DEVICES through to the engine actor so
+    # all engines see the same global value (Ray would otherwise remap it
+    # because we set the NOSET_* flags above).
+    global_cvd = os.environ.get("CUDA_VISIBLE_DEVICES", None)
+    if global_cvd:
+        env_vars["CUDA_VISIBLE_DEVICES"] = global_cvd
+
+    runtime_env["env_vars"] = {**runtime_env["env_vars"], **env_vars}
+    return runtime_env
+
+
 class SGLangGeneration(GenerationInterface):
     """The class to run rollout and convert rollout data to training data.
 
@@ -202,6 +243,9 @@ class SGLangGeneration(GenerationInterface):
         # can terminate it cleanly.
         self._router_actor = router_actor
 
+        # Built once, here in the driver; every engine start reuses it.
+        self._engine_runtime_env = _build_engine_runtime_env()
+
         # --- Start engines -----------------------------------------------
         init_handles, _ = self._start_engines({}, register_at_boot=True)
         if init_handles:
@@ -261,14 +305,6 @@ class SGLangGeneration(GenerationInterface):
         reordered_bundle_indices = self.pg_reordered_bundle_indices
         reordered_gpu_ids = self.pg_reordered_gpu_ids
 
-        # Resolve the SGLang venv ONCE (mirrors the once-per-node RayWorkerBuilder path).
-        sglang_runtime_env_base = make_actor_runtime_env(
-            "nemo_rl.models.generation.sglang.sglang_worker.SGLangGenerationWorker"
-        )
-        sglang_runtime_env_base.update(
-            get_nsight_config_if_pattern_matches("sglang_generation_worker")
-        )
-
         local_all_engines = []
         for i in range(len(self.all_engines)):
             if self.all_engines[i] is not None:
@@ -287,37 +323,13 @@ class SGLangGeneration(GenerationInterface):
                 placement_group_bundle_index=reordered_bundle_indices[gpu_index],
             )
 
-            env_vars = {name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST} | {
-                key: os.environ.get(key, default_val)
-                for key, default_val in {
-                    "SGLANG_JIT_DEEPGEMM_PRECOMPILE": "false",
-                    "SGL_DISABLE_TP_MEMORY_INBALANCE_CHECK": "true",
-                    "SGLANG_DISABLE_TP_MEMORY_INBALANCE_CHECK": "true",
-                    "SGLANG_MEMORY_SAVER_CUDA_GRAPH": "true",
-                    "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT": "true",
-                    "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "false",
-                    "SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE": "false",
-                }.items()
-            }
-
-            # Trainer and engine must agree on the NCCL transport; sglang's
-            # scheduler subprocess defaults to NCCL_CUMEM_ENABLE=0.
-            env_vars["NCCL_CUMEM_ENABLE"] = "0"
-
-            # Explicitly pass CUDA_VISIBLE_DEVICES through to the engine actor so
-            # all engines see the same global value (Ray would otherwise remap it
-            # because we set the NOSET_* flags above).
-            global_cvd = os.environ.get("CUDA_VISIBLE_DEVICES", None)
-            if global_cvd:
-                env_vars["CUDA_VISIBLE_DEVICES"] = global_cvd
-
             # Resolve the SGLang venv on every node and pin VIRTUAL_ENV /
             # UV_PROJECT_ENVIRONMENT so the actor (and its spawned children)
             # actually run inside the sglang venv instead of inheriting the
             # raylet's base venv (e.g. /opt/nemo_rl_venv inside the container).
             sglang_runtime_env = {
-                **sglang_runtime_env_base,
-                "env_vars": {**sglang_runtime_env_base["env_vars"], **env_vars},
+                **self._engine_runtime_env,
+                "env_vars": dict(self._engine_runtime_env["env_vars"]),
             }
 
             actor_options = {

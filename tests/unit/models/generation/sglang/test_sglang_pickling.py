@@ -51,6 +51,7 @@ def _make_driver_generation() -> SGLangGeneration:
     gen.all_engines = [_PicklableEngine(), _PicklableEngine()]
     gen.sglang_cfg = {"sglang_cfg": {"model_path": "Qwen/Qwen3-0.6B"}}
     gen.pause_generation_mode = "retract"
+    gen._engine_runtime_env = {"py_executable": "python", "env_vars": {}}
     gen._async_loop = AsyncLoopThread()
     gen._http_client = HttpClient()
     # A live httpx client is loop-bound and does not pickle on its own.
@@ -77,6 +78,8 @@ def test_round_trip_builds_a_client_copy_with_its_own_loop():
             assert copy._http_client._max_retries == gen._http_client._max_retries
             assert len(copy.all_engines) == 2
             assert copy.pause_generation_mode == "retract"
+            # Engines the copy starts reuse the env built in the driver.
+            assert copy._engine_runtime_env == gen._engine_runtime_env
             # The driver's instance is untouched by being pickled.
             assert gen._owns_engines is True
             assert gen._http_client._client is not None

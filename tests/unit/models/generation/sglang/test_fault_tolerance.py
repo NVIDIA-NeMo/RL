@@ -19,6 +19,7 @@ fakes and the ``ray`` module used by ``fault_tolerance`` is monkeypatched,
 so these run in the base (unmarked) unit-test shard.
 """
 
+import os
 import sys
 import threading
 import time
@@ -979,7 +980,9 @@ def _stub_engine_boot(
     monkeypatch.setattr(
         sglang_generation,
         "make_actor_runtime_env",
-        lambda fqn: {"py_executable": "python", "env_vars": {}},
+        MagicMock(
+            side_effect=AssertionError("the runtime env is built once, at construction")
+        ),
     )
     monkeypatch.setattr(
         sglang_generation, "PlacementGroupSchedulingStrategy", lambda **kwargs: kwargs
@@ -1003,6 +1006,7 @@ def _stub_engine_boot(
     gen.all_engines = [None, None]
     gen._engine_urls = [None, None]
     gen._issued_serving_ports = set()
+    gen._engine_runtime_env = {"py_executable": "python", "env_vars": {}}
     return flags
 
 
@@ -1024,3 +1028,36 @@ def test_replacements_never_reuse_a_serving_url(
 
     assert flags == [True, True, False, False]
     assert len(gen._issued_serving_ports) == 4
+
+
+def test_replacements_reuse_the_runtime_env_built_at_construction(
+    monkeypatch: pytest.MonkeyPatch, fake_ray: _FakeRay
+) -> None:
+    gen = _make_generation(None)
+    gen.needs_offload = False
+    _stub_engine_boot(monkeypatch, fake_ray, gen)
+    with monkeypatch.context() as driver:
+        # The venv lookup copies this process's environment, raylet included.
+        driver.setattr(
+            sglang_generation,
+            "make_actor_runtime_env",
+            lambda _cls: {"env_vars": {"RAY_RAYLET_PID": os.environ["RAY_RAYLET_PID"]}},
+        )
+        driver.setenv("RAY_RAYLET_PID", "driver")
+        driver.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+        gen._engine_runtime_env = sglang_generation._build_engine_runtime_env()
+    # Recovery runs in the controller actor, whose environment differs.
+    monkeypatch.setenv("RAY_RAYLET_PID", "actor")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2")
+    worker = MagicMock(wraps=sglang_generation.SGLangGenerationWorker)
+    monkeypatch.setattr(sglang_generation, "SGLangGenerationWorker", worker)
+
+    SGLangGeneration._recover(gen)
+
+    env_vars = [
+        options.kwargs["runtime_env"]["env_vars"]
+        for options in worker.options.call_args_list
+    ]
+    assert env_vars == [gen._engine_runtime_env["env_vars"]] * 2
+    assert env_vars[0]["RAY_RAYLET_PID"] == "driver"
+    assert env_vars[0]["CUDA_VISIBLE_DEVICES"] == "0,1"
