@@ -120,6 +120,21 @@ class TrtllmGeneration(GenerationInterface):
             )
         if use_nemo_gym and not trtllm_cfg.get("expose_http_server"):
             raise ValueError("SC NeMo-Gym requires trtllm_cfg.expose_http_server=true")
+        if trtllm_cfg.get("in_flight_weight_updates"):
+            trtllm_recompute = bool(
+                trtllm_cfg.get("recompute_kv_cache_after_weight_updates")
+            )
+            async_recompute = (
+                master_config.async_rl.recompute_kv_cache_after_weight_updates
+            )
+            if trtllm_recompute != async_recompute:
+                raise ValueError(
+                    "async_rl.recompute_kv_cache_after_weight_updates="
+                    f"{async_recompute} conflicts with "
+                    "policy.generation.trtllm_cfg."
+                    f"recompute_kv_cache_after_weight_updates={trtllm_recompute} "
+                    "when trtllm_cfg.in_flight_weight_updates=true: the two must agree."
+                )
 
     @staticmethod
     def init_cluster_placement_groups(
@@ -1209,6 +1224,9 @@ class TrtllmGeneration(GenerationInterface):
           * ``NcclExtension.update_weights_from_collective`` (NCCL path)
           * ``NcclExtension.update_weights_via_ipc_zmq`` (IPC-ZMQ path)
         """
+        trtllm_cfg = self.cfg["trtllm_cfg"]
+        if trtllm_cfg.get("in_flight_weight_updates"):
+            return bool(trtllm_cfg.get("recompute_kv_cache_after_weight_updates"))
         return True
 
     def setup_token_capture(

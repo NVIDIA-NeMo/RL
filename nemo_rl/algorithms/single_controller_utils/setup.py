@@ -2490,12 +2490,7 @@ def setup_single_controller(
             )
             gym_base_urls: list[Optional[str]] = list(megatron_reserved_urls)
         elif generation_config["backend"] == "trtllm":
-            # TRT-LLM publishes its server (or PD frontend) URLs only after engine
-            # startup and has no vLLM-style deferred load. The generation build is
-            # submitted with the trainer below, and the Gym task waits on that
-            # build's future for the URLs, so engine startup overlaps trainer init.
-            # TrtllmGeneration.validate_settings rejects the generation router,
-            # so no router URL is needed up front.
+            # Gym waits on the generation future for TRT-LLM's post-startup URLs (router rejected in validate_settings).
             gym_waits_for_generation = True
             gym_base_urls = []
         else:

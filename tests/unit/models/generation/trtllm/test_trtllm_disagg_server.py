@@ -444,3 +444,41 @@ def test_the_frontend_tokenizer_renders_the_history_tool_calls(monkeypatch):
 
     [tool_calls] = _dumped_tool_calls({"messages": rendered["messages"]})
     assert [c["function"]["name"] for c in tool_calls] == ["execute_bash"]
+
+
+def test_disagg_actor_setup_token_capture_guards_and_delegates() -> None:
+    from nemo_rl.models.generation.trtllm.trtllm_disagg_server import (
+        DisaggServerActorImpl,
+    )
+
+    actor = DisaggServerActorImpl.__new__(DisaggServerActorImpl)
+    actor._capture = None
+    with pytest.raises(RuntimeError, match="frontend_tokenize=true"):
+        actor.setup_token_capture({"backend": "simple"}, "staging")
+
+    capture = MagicMock()
+    actor._capture = capture
+    actor.setup_token_capture({"backend": "simple"}, "staging")
+    capture.setup.assert_called_once_with({"backend": "simple"}, "staging")
+
+
+def test_disagg_actor_set_rollout_weight_version_guards_and_delegates() -> None:
+    from nemo_rl.models.generation.trtllm.trtllm_disagg_server import (
+        DisaggServerActorImpl,
+    )
+
+    actor = DisaggServerActorImpl.__new__(DisaggServerActorImpl)
+    actor._capture = None
+    with pytest.raises(RuntimeError, match="not set up"):
+        actor.set_rollout_weight_version(3)
+
+    capture = MagicMock()
+    capture.installed = False
+    actor._capture = capture
+    with pytest.raises(RuntimeError, match="not set up"):
+        actor.set_rollout_weight_version(3)
+    capture.set_rollout_weight_version.assert_not_called()
+
+    capture.installed = True
+    actor.set_rollout_weight_version(3)
+    capture.set_rollout_weight_version.assert_called_once_with(3)
