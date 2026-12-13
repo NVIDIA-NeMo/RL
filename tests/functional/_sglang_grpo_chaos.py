@@ -14,8 +14,10 @@
 
 """Real GRPO fault injection; no replacement of the trainer or production methods.
 
-Two colocated GPUs host two TP=1 SGLang engines and the Automodel trainer. The
-observer attaches to whichever Ray cluster the training joined or started.
+In grpo_sglang_fault_tolerance_chaos.sh two colocated GPUs host two TP=1 SGLang
+engines and the Automodel trainer. In grpo_sc_sglang_fault_tolerance_chaos.sh the
+SingleController runs the Megatron trainer on one GPU and two TP=1 engines on two
+others. The observer attaches to whichever Ray cluster the training joined or started.
 The engine-only fault-tolerance pytest cases remain in L0.
 """
 
@@ -67,7 +69,12 @@ class ReplacementReceipt:
 
 
 def completed_steps(log: str) -> list[int]:
-    """Count actual training results, not the step banner before generation."""
+    """Count actual training results, not the step banner before generation.
+
+    The SingleController prints neither the banner nor the results block: its
+    actor prints ``train step N/M`` once step N has trained, and Ray forwards
+    that line to the driver's log.
+    """
     current = 0
     completed = []
     for line in log.splitlines():
@@ -76,6 +83,9 @@ def completed_steps(log: str) -> list[int]:
             current = int(banner[1])
         if "📊 Training Results:" in line and current:
             completed.append(current)
+        trained = re.search(r"\btrain step (\d+)/\d+\s+trainer_v=", line)
+        if trained:
+            completed.append(int(trained[1]))
     return completed
 
 
