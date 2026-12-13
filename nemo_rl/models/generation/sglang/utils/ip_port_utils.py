@@ -55,6 +55,7 @@ def _allocate_rollout_engine_addr_and_ports_normal(
     port_range_low: int = DEFAULT_GENERATION_PORT_RANGE_LOW,
     port_range_high: int = DEFAULT_GENERATION_PORT_RANGE_HIGH,
     node_port_cursor: dict[int, int] | None = None,
+    issued_serving_ports: set[tuple[str, int]],
 ):
     # get ports
     # there are 4 ports we need to allocate
@@ -120,9 +121,14 @@ def _allocate_rollout_engine_addr_and_ports_normal(
 
         for i in range(num_engines_on_this_node):
             current_rank = rank + i
+            host = addr()
+            serving_port = port()
+            # A router retry aimed at an earlier engine's URL must not reach this one.
+            while (host, serving_port) in issued_serving_ports:
+                serving_port = port()
             addr_and_ports.setdefault(current_rank, {})
-            addr_and_ports[current_rank]["host"] = addr()
-            addr_and_ports[current_rank]["port"] = port()
+            addr_and_ports[current_rank]["host"] = host
+            addr_and_ports[current_rank]["port"] = serving_port
             addr_and_ports[current_rank]["nccl_port"] = port()
 
         if _gpus_per_engine > num_gpus_per_node:

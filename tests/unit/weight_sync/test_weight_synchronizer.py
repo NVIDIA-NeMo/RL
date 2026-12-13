@@ -477,6 +477,58 @@ def test_sglang_recovery_failure_stops_refit_before_engine_rpcs(
     assert sync.is_stale
 
 
+@pytest.mark.parametrize(
+    "synchronizer_cls",
+    [SGLangColocatedWeightSynchronizer, SGLangDisaggregatedWeightSynchronizer],
+)
+@pytest.mark.parametrize(
+    "failure", [None, "transfer", "end_weight_update", "kv_cache", "register"]
+)
+@patch(_SGLANG_RAY)
+def test_sglang_replacements_join_the_router_only_after_a_successful_refit(
+    mock_ray: MagicMock,
+    synchronizer_cls: type[
+        SGLangColocatedWeightSynchronizer | SGLangDisaggregatedWeightSynchronizer
+    ],
+    failure: str | None,
+) -> None:
+    policy = _megatron_policy()
+    gen = _mock_sglang_generation(use_fault_tolerance=True)
+    lifecycle = MagicMock()
+    lifecycle.attach_mock(policy, "policy")
+    lifecycle.attach_mock(gen, "generation")
+    error = RuntimeError(f"{failure} failed")
+    if failure == "transfer":
+        mock_ray.get.side_effect = error
+    elif failure == "end_weight_update":
+        gen.end_weight_update.side_effect = error
+    elif failure == "kv_cache":
+
+        def prepare_for_generation(*, tags: list[str]) -> bool:
+            if tags == ["kv_cache"]:
+                raise error
+            return True
+
+        gen.prepare_for_generation.side_effect = prepare_for_generation
+    elif failure == "register":
+        gen.register_recovered_engines.side_effect = error
+    sync = synchronizer_cls(policy, gen)
+
+    if failure is None:
+        sync.sync_weights()
+        assert lifecycle.mock_calls[-2:] == [
+            call.generation.prepare_for_generation(tags=["kv_cache"]),
+            call.generation.register_recovered_engines(),
+        ]
+    else:
+        with pytest.raises(RuntimeError, match=f"{failure} failed"):
+            sync.sync_weights()
+        if failure == "register":
+            gen.register_recovered_engines.assert_called_once_with()
+        else:
+            gen.register_recovered_engines.assert_not_called()
+
+
 @patch(_SGLANG_RAY)
 class TestSGLangColocatedWeightSynchronizer:
     def test_sync_weights_calls_full_lifecycle(self, mock_ray):

@@ -42,7 +42,10 @@ from nemo_rl.models.generation.sglang.config import (
 )
 from nemo_rl.models.generation.sglang.fault_tolerance import RolloutHealthMonitor
 from nemo_rl.models.generation.sglang.sglang_router import _start_router
-from nemo_rl.models.generation.sglang.sglang_worker import SGLangGenerationWorker
+from nemo_rl.models.generation.sglang.sglang_worker import (
+    ROUTER_LISTING_TIMEOUT_S,
+    SGLangGenerationWorker,
+)
 from nemo_rl.models.generation.sglang.utils.async_utils import AsyncLoopThread
 from nemo_rl.models.generation.sglang.utils.http_utils import HttpClient
 from nemo_rl.models.generation.sglang.utils.ip_port_utils import (
@@ -65,6 +68,10 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 logger = logging.getLogger(__name__)
 
+# Bounds ``register_with_router``: the worker's listing wait, and as long again
+# for the POST before it.
+_ROUTER_REGISTRATION_TIMEOUT_S = 2 * ROUTER_LISTING_TIMEOUT_S
+
 
 class SGLangGeneration(GenerationInterface):
     """The class to run rollout and convert rollout data to training data.
@@ -81,6 +88,9 @@ class SGLangGeneration(GenerationInterface):
     # The instance built here owns the engines, router and lock; a copy unpickled in
     # another process does not (see ``__getstate__``). Class default for shutdown().
     _owns_engines: bool = True
+    # Logical engines ``_recover`` restarted that are not in the router yet.
+    # ``__init__`` does not set it: every instance starts from this class default.
+    _unregistered_engine_ids: frozenset[int] = frozenset()
 
     @classmethod
     def validate_settings(cls, master_config: "MasterConfig") -> None:
@@ -163,6 +173,9 @@ class SGLangGeneration(GenerationInterface):
         # Keep endpoints outside actors so a dead or wedged actor can still be
         # removed from the router. Entries follow all_engines, including peers.
         self._engine_urls: list[str | None] = [None] * num_engines
+        # Every serving (host, port) issued in this run. A replacement never reuses
+        # one, so a router retry aimed at a dead engine cannot reach it.
+        self._issued_serving_ports: set[tuple[str, int]] = set()
         # It will be useful for future features which involve pd disaggregation, mixture sglang config setup
         self.rank_offset: int = 0
         self.gpu_offset: int = 0
@@ -190,7 +203,7 @@ class SGLangGeneration(GenerationInterface):
         self._router_actor = router_actor
 
         # --- Start engines -----------------------------------------------
-        init_handles, _ = self._start_engines({})
+        init_handles, _ = self._start_engines({}, register_at_boot=True)
         if init_handles:
             ray.get(init_handles)
 
@@ -233,12 +246,13 @@ class SGLangGeneration(GenerationInterface):
         ]
 
     def _start_engines(
-        self, port_cursors: dict[int, int] | None = None
+        self, port_cursors: dict[int, int] | None = None, *, register_at_boot: bool
     ) -> tuple[list, dict[int, int]]:
         """Create Ray actors, allocate ports, and fire ``engine.init()`` without waiting.
 
         Returns ``(init_handles, port_cursors)`` where *init_handles* is a list
         of Ray ObjectRefs and *port_cursors* maps node index -> next free port.
+        Engines join the router in ``init`` only if *register_at_boot*.
         """
         if port_cursors is None:
             port_cursors = {}
@@ -350,10 +364,12 @@ class SGLangGeneration(GenerationInterface):
             port_range_low=gen_port_low,
             port_range_high=gen_port_high,
             node_port_cursor=port_cursors,
+            issued_serving_ports=self._issued_serving_ports,
         )
 
         for rank, _engine in local_all_engines:
             address = addr_and_ports[rank]
+            self._issued_serving_ports.add((address["host"], address["port"]))
             self._engine_urls[rank - self.rank_offset] = (
                 f"http://{_format_v6_uri(address['host'])}:{address['port']}"
             )
@@ -363,6 +379,7 @@ class SGLangGeneration(GenerationInterface):
                 **(addr_and_ports[rank]),
                 router_ip=self.router_ip,
                 router_port=self.router_port,
+                register_at_boot=register_at_boot,
             )
             for rank, engine in local_all_engines
         ]
@@ -402,8 +419,12 @@ class SGLangGeneration(GenerationInterface):
         if self._health_monitor is not None:
             self._health_monitor.record_restart_attempts(dead_indices)
 
+        # Pending until the refit that includes them succeeds.
+        self._unregistered_engine_ids |= {
+            i // self.nodes_per_engine for i in dead_indices
+        }
         port_cursors: dict[int, int] = {}
-        handles, _ = self._start_engines(port_cursors)
+        handles, _ = self._start_engines(port_cursors, register_at_boot=False)
         if handles:
             ray.get(handles)
 
@@ -448,6 +469,26 @@ class SGLangGeneration(GenerationInterface):
         self._health_monitor.pause()
 
         self._recover()
+
+    def register_recovered_engines(self) -> None:
+        """Add the engines ``_recover`` restarted to the router.
+
+        The weight synchronizers call this once a refit has transferred the
+        current weights and restored the KV cache, so no request or retry reaches
+        a replacement that still holds checkpoint weights. The monitor is paused
+        meanwhile so a probe queued behind the registration cannot kill a healthy
+        replacement. On failure the error propagates and the engines stay pending.
+        """
+        if not self._unregistered_engine_ids:
+            return
+        self._health_monitor.pause()
+        engines = [self.engines[i] for i in sorted(self._unregistered_engine_ids)]
+        ray.get(
+            [e.register_with_router.remote() for e in engines if e is not None],
+            timeout=_ROUTER_REGISTRATION_TIMEOUT_S,
+        )
+        self._health_monitor.resume()
+        self._unregistered_engine_ids = frozenset()
 
     def clear_updatable_num_new_engines(self):
         # Called by the refit dispatch once it has connected the new engines, so
