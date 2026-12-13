@@ -359,6 +359,38 @@ def test_radio_layerscale_patch_is_idempotent(patched_radio_source, monkeypatch)
     assert patched_radio_source.read_text() == before
 
 
+@pytest.mark.vllm
+def test_refit_finish_fills_vllms_radio_layerscale(monkeypatch):
+    """A refit that omits LayerScales fills vLLM's own RadioLayerScale params.
+
+    If vLLM renames the LayerScale parameter again, the finish step skips every
+    layer with no error; building the real class catches that here.
+    """
+    from vllm.model_executor.model_loader.reload import layerwise
+    from vllm.model_executor.models.radio import RadioLayerScale
+
+    scale = RadioLayerScale(SimpleNamespace(layerscale_value=0.5, hidden_size=4))
+    scale.lambda1.weight_loader = lambda param, weight: param.data.copy_(weight)
+    radio = torch.nn.Module()
+    radio.layer_scale1 = scale
+    radio._nemo_rl_loaded_layerscale = set()
+    monkeypatch.setattr(
+        layerwise,
+        "get_layerwise_info",
+        lambda _layer: SimpleNamespace(
+            kernel_tensors=[{"lambda1": torch.zeros(4)}], loaded_weights=[]
+        ),
+    )
+    monkeypatch.setattr(patches, "_radio_has_identity_checkpoint", lambda *_: True)
+
+    patches.finalize_radio_layerscale_loading(
+        SimpleNamespace(vision_model=radio), model_config=None
+    )
+
+    torch.testing.assert_close(scale.lambda1.data, torch.ones(4))
+    assert radio._nemo_rl_loaded_layerscale == {"layer_scale1.lambda1"}
+
+
 def test_radio_identity_requires_the_local_checkpoint_index(tmp_path):
     (tmp_path / "model.safetensors").touch()
     config = SimpleNamespace(
