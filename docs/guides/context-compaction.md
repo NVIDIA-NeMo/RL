@@ -198,6 +198,15 @@ recovery and are copied to all of its selected training rows. Missing components
 are filled with zero, as in ordinary capture; execution padding carries zeros.
 At least two named components are required.
 
+```mermaid
+flowchart LR
+    A[Verifier reward components] --> B[Captured result and recovery ledger]
+    B --> C[Forest rows grouped by rollout]
+    C --> D[GDPO on one representative per rollout]
+    D --> E[Shared advantage on selected segments]
+    C --> F[Zero components on execution padding]
+```
+
 GDPO computes each component's baseline and normalization once per logical
 rollout, then combines the components using `grpo.adv_estimator.reward_weights`
 and normalizes across the valid logical rollouts in the complete training batch.
@@ -216,3 +225,32 @@ The functional test is `tests/functional/grpo_async_gym_single_controller_contex
 A focused two-GPU run completed all ten steps: eight logical rollouts produced between eight and seventeen valid rows per step, peak TMPE was 1.02362, peak generation KL error was 0.001031, and reward reached 0.5. This qualifies the BrowseComp tool-result hiding path; it does not replace native-agent policy or multimodal validation.
 
 The capture smoke and BrowseComp compaction test run in both Lfast and L1. They use the committed Gym revision containing the merged shared capture infrastructure from Gym #4128, with matching lockfile metadata, and do not require the optional native compaction-agent migration in Gym #3368.
+
+### GDPO training validation
+
+A three-step functionality run used two RTX A6000 48 GB GPUs with `Qwen/Qwen2.5-1.5B-Instruct`: one GPU for Megatron training and one for vLLM rollouts. Token capture and Forest training were enabled. The run used two prompts per step, four generations per prompt, a maximum sequence length of 2,048 and a generation limit of 256 tokens. The three reward components were correctness, format and schema validity, with weights 1, 0.5 and 0.25. The training worker used PyTorch 2.13.0+cu130; generation used vLLM 0.33.0 with PyTorch 2.14.0+cu130 on Python 3.13.14.
+
+| Step | Training loss | Reward | Gradient norm | Valid logical rollouts |
+| --- | --- | --- | --- | --- |
+| 1 | 0 | 2 | 0 | 8 |
+| 2 | -0.0097918501 | 1.875 | 5.0790753 | 8 |
+| 3 | 0 | 2 | 0 | 8 |
+
+All five functional assertions passed: three loss records, finite losses, positive reward, valid training samples and nonzero capture-finalizer activity. Three model/optimizer and data-plane checkpoints saved on local NVMe storage. This is a functionality smoke run; GPU checkpoint reload and longer convergence were outside its scope.
+
+The selected CPU checks passed 1,295 cases initially. After installing Gym's optional `tenacity==9.1.4` dependency in the isolated test environment, all four previously skipped Aviary run-mode cases passed separately, bringing the selected scope to 1,299 passing cases with no remaining skips. Five GPU rollout integration cases also passed: asynchronous rollout, truncation, original-path agreement, NeMo Gym rollout and NeMo Gym original-path agreement. Ruff checks, import sorting, formatting, shell syntax, whitespace checks and Pyrefly passed; Pyrefly retained the existing baseline of 142 suppressed errors.
+
+The real-capture reward-component regression fails before the compact-result filter preserves `reward_components` and passes with the fix. Numerical owner-level tests cover weighted components, normalization, leave-one-out baselines, masking, reordered rows, unequal segment counts and execution padding.
+
+The Forest GDPO functional command is included in `L1_Functional_Tests_SingleController_2.sh`. To repeat the training and checkpoint-save check in a prepared environment, set `CHECKPOINT_DIR` to a fresh directory on fast local storage and run:
+
+```bash
+bash tests/functional/gdpo_gym_single_controller.sh \
+    ++token_capture.enabled=true \
+    ++token_capture.forest.enabled=true \
+    checkpointing.enabled=true \
+    checkpointing.checkpoint_dir="${CHECKPOINT_DIR}" \
+    checkpointing.save_period=1 \
+    checkpointing.metric_name=null \
+    ++checkpointing.save_data_plane=true
+```
