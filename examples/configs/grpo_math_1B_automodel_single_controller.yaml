@@ -2,7 +2,7 @@
 # uv run examples/run_grpo_single_controller.py --config examples/configs/grpo_math_1B_automodel_single_controller.yaml
 #
 # Supported scope: text GRPO, full-parameter FSDP2 with TP=CP=1,
-# fixed microbatches, and one full-batch SC dispatch per optimizer update.
+# fixed microbatches, and full-batch or streaming SC dispatch.
 # Expert parallelism uses AutoModel's existing MoE mesh and dispatcher.
 # Model-specific recipes inherit this file and override workload/resource sizes.
 defaults: grpo_math_1B.yaml
@@ -40,11 +40,13 @@ data_plane:
   enabled: true
 
 async_rl:
+  # Add detailed per-lag counts to the prompt-group staleness summaries.
+  log_staleness_buckets: false
   sampler:
     name: in_order
     max_lookahead_versions: 0
   recompute_kv_cache_after_weight_updates: true
-  # Wait for the entire prompt batch; partial/streaming dispatch is unsupported.
+  # Default to full-batch dispatch. A smaller value enables streaming.
   min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
   max_inflight_prompts: ${grpo.num_prompts_per_step}
   max_buffered_rollouts: ${grpo.num_prompts_per_step}

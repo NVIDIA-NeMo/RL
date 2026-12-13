@@ -1087,6 +1087,26 @@ def test_noncolocated_inference_requires_explicit_gpus_per_node_single_node():
         setup(master_config, tokenizer, dataset, None)
 
 
+def test_setup_rejects_mask_sample_rules_before_resource_initialization() -> None:
+    master_config = MasterConfig.model_construct(
+        policy={"generation": None},
+        teacher={},
+        loss_fn=DistillationLossConfig(),
+        data={},
+        env={"mask_sample_rules": [{"field": "evaluation_completed", "equals": False}]},
+    )
+    with (
+        patch.object(distil_mod, "Logger") as logger,
+        patch.object(distil_mod, "RayVirtualCluster") as cluster,
+        patch.object(distil_mod, "build_nemo_gym_actors") as gym,
+    ):
+        with pytest.raises(ValueError, match="mask_sample_rules.*SingleController"):
+            distil_mod.setup(master_config, MagicMock(), MagicMock(), None)
+        logger.assert_not_called()
+        cluster.assert_not_called()
+        gym.assert_not_called()
+
+
 def test_setup_rejects_teacher_automodel_pipeline_parallel(mock_components):
     from nemo_rl.algorithms.distillation import setup
 
@@ -1193,8 +1213,9 @@ def test_distillation_train_shuts_down_environments_after_success():
     ("refit_transport", "offload_policy_before_refit"),
     [(None, False), (None, True), ("nixl", False)],
 )
+@pytest.mark.parametrize("env_config", [{}, {"mask_sample_rules": []}])
 def test_distillation_setup_non_colocated_smoke(
-    monkeypatch, refit_transport, offload_policy_before_refit
+    monkeypatch, refit_transport, offload_policy_before_refit, env_config
 ):
     """Smoke test: calling setup with a non-colocated config should succeed."""
     from unittest.mock import MagicMock, patch
@@ -1331,6 +1352,7 @@ def test_distillation_setup_non_colocated_smoke(
         mock_ray.get = MagicMock(return_value=None)
 
         # Should not raise
+        master_config.env = env_config
         result = distil_mod.setup(master_config, tokenizer, dataset, None)
 
         # Basic shape check of returned tuple

@@ -22,6 +22,8 @@ reward_penalties:
   # token_ids: {unwanted: [2], think_open: 12, think_close: 13}
 
 async_rl:
+  # Add detailed per-lag counts to the prompt-group staleness summaries.
+  log_staleness_buckets: false
   sampler:
     name: in_order
     # How far generation may run ahead of the trainer.
@@ -266,6 +268,13 @@ token_capture:
     max_rows_per_rollout: null
     # Segments the token penalties check: scored_segment or all_segments.
     penalty_scope: scored_segment
+    # What a failed segment masks: owner (the whole rollout) or row (only itself,
+    # unless it holds the scored call).
+    owner_failure_scope: owner
+    # Mask an uncontinued root when a continued root started from the same prompt.
+    mask_uncontinued_roots: false
+    # vLLM only. Mask a rollout whose later call rewrites assistant history.
+    invalidate_rewritten_history: false
   staging_partition: rollout_staging
 
 

@@ -20,6 +20,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+import nemo_rl.algorithms.ppo as ppo_mod
 from nemo_rl.algorithms.advantage_estimator import (
     GAEConfig,
     GeneralizedAdvantageEstimator,
@@ -2410,9 +2411,29 @@ def test_ppo_setup_warm_start_takes_weights_but_not_the_seeds_optimizer(
     assert value_kwargs["optimizer_path"] is None
 
 
-def test_colocated_setup_keeps_single_cluster_and_skips_collective(monkeypatch):
+def test_setup_rejects_mask_sample_rules_before_resource_initialization() -> None:
+    config = ppo_mod.MasterConfig.model_construct(
+        policy={"generation": None},
+        value={},
+        env={"mask_sample_rules": [{"field": "evaluation_completed", "equals": False}]},
+    )
+    with (
+        patch.object(ppo_mod, "Logger") as logger,
+        patch.object(ppo_mod, "RayVirtualCluster") as cluster,
+    ):
+        with pytest.raises(ValueError, match="mask_sample_rules.*SingleController"):
+            ppo_mod.setup(config, MagicMock(), MagicMock(), None)
+        logger.assert_not_called()
+        cluster.assert_not_called()
+
+
+@pytest.mark.parametrize("env_config", [{}, {"mask_sample_rules": []}])
+def test_colocated_setup_keeps_single_cluster_and_skips_collective(
+    monkeypatch, env_config
+):
     """The default colocated setup remains unchanged by the cluster split."""
     config = _make_noncolocated_setup_config()
+    config.env = env_config
     config.policy["generation"]["colocated"] = {
         "enabled": True,
         "resources": {"num_nodes": None, "gpus_per_node": None},
@@ -2593,8 +2614,30 @@ def _validate_async_ppo_entry_config(
     _validate_async_ppo_config(master_config, generation)
 
 
-def test_legacy_ppo_entrypoint_rejects_split_value_training(
+def test_ppo_include_masked_rewards_requires_whitening() -> None:
+    with pytest.raises(ValueError, match="normalize_advantages=true"):
+        PPOConfig(
+            masked_reward_policy="include",
+            adv_estimator=GAEConfig(normalize_advantages=False),
+        )
+    with pytest.raises(ValueError, match="requires GAE"):
+        PPOConfig(
+            masked_reward_policy="include", adv_estimator=GAEConfig(name="raw_reward")
+        )
+
+
+@pytest.mark.parametrize(
+    "mode,policy,message",
+    [
+        ("split", "exclude", "value_training_mode=split.*SingleController"),
+        ("whole_batch", "include", "masked_reward_policy=include.*SingleController"),
+    ],
+)
+def test_legacy_ppo_entrypoint_rejects_single_controller_options(
     monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    policy: str,
+    message: str,
 ) -> None:
     from examples import run_ppo
 
@@ -2613,13 +2656,13 @@ def test_legacy_ppo_entrypoint_rejects_split_value_training(
         "MasterConfig",
         SimpleNamespace(
             model_validate=lambda _: SimpleNamespace(
-                ppo=SimpleNamespace(async_ppo={}, value_training_mode="split")
+                ppo=PPOConfig(value_training_mode=mode, masked_reward_policy=policy)
             )
         ),
     )
     monkeypatch.setattr(run_ppo, "init_ray", init_ray)
 
-    with pytest.raises(ValueError, match="value_training_mode=split.*SingleController"):
+    with pytest.raises(ValueError, match=message):
         run_ppo.main()
 
     init_ray.assert_not_called()

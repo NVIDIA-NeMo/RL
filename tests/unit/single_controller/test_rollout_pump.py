@@ -2685,12 +2685,12 @@ def test_rollout_pump_writes_expected_tq_data(
     for tag in tags:
         assert tag["weight_version"] == 0
         assert tag["prompt_idx"] == input_sample["idx"]
-        # Tag schema: recovery identity, the prompt-group key the advantage
-        # stage reduces over, and per-row violation counts.
+        assert tag["rollout_category"] == input_sample["task_name"]
         assert set(tag) == {
             "weight_version",
             "prompt_idx",
             "group_id",
+            "rollout_category",
             "num_invalid_tool_calls",
             "num_malformed_thinking",
             "num_assistant_messages",

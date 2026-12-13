@@ -88,6 +88,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     dedicated_value_enabled,
     forest_execution_row_multiple,
     is_ppo_run,
+    resolve_automodel_grpo_chunk_alignment,
     resolve_ppo_chunk_alignment,
     rollout_snapshots_enabled,
     validate_grpo_chunk_cap_alignment,
@@ -136,6 +137,7 @@ from nemo_rl.environments.nemo_gym import (
     validate_dataset_agent_coverage,
     validate_policy_failure_kinds,
 )
+from nemo_rl.experience.mask_sample_rules import parse_mask_sample_rules
 from nemo_rl.experience.rollout_manager import (
     RolloutManager,
     RolloutRetryPolicy,
@@ -167,6 +169,7 @@ from nemo_rl.models.generation.vllm import VllmGeneration
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
     merge_vllm_hf_overrides,
+    normalize_nvfp4_pertoken_policy_config,
 )
 from nemo_rl.models.megatron.router_replay import (
     configure_vllm_for_router_replay,
@@ -234,6 +237,7 @@ class SingleControllerActorArgs:
     # multiple agents share one deduplicated teacher checkpoint.
     teacher_worker_groups: Optional[dict[str, Any]] = None
     alias_to_group_alias: Optional[dict[str, str]] = None
+    automodel_grpo_group_multiple: int = 1
     # None on a GRPO run. Both are set together on the PPO path: the critic and
     # the MSE loss it trains under.
     value_handle: Optional[TQValue] = None
@@ -1031,6 +1035,23 @@ def _spinup_gym(
     policy_config = master_config.policy
     generation_config = policy_config["generation"]
     enable_router_replay = router_replay_enabled(policy_config)
+    checkpoint_dir = master_config.checkpointing.checkpoint_dir
+    turn_checkpointing = master_config.rollout_recovery.turn_checkpointing_enabled
+    if turn_checkpointing and is_msc_path(checkpoint_dir):
+        # Setup rejects this earlier; abspath of an msc:// URL would silently
+        # name a local folder that other nodes and restarts never see.
+        raise ValueError(
+            "Gym's checkpoint.state_dir needs checkpointing.checkpoint_dir on a "
+            f"local or shared filesystem, got {checkpoint_dir!r}"
+        )
+    # Gym keeps its record of sandbox snapshots in the run's own checkpoint
+    # directory: one per run, the same across restarts, and outside the step_N
+    # directories that checkpoint pruning deletes.
+    checkpoint_state_root = (
+        os.path.join(os.path.abspath(checkpoint_dir), "gym_checkpoint_state")
+        if turn_checkpointing
+        else None
+    )
     shard_set = build_nemo_gym_actors(
         master_config.env,
         base_urls=base_urls,
@@ -1039,9 +1060,7 @@ def _spinup_gym(
         enable_router_replay=enable_router_replay,
         use_fastokens=bool(policy_config["tokenizer"].get("use_fastokens")),
         policy_api_key=policy_api_key,
-        turn_checkpointing_enabled=(
-            master_config.rollout_recovery.turn_checkpointing_enabled
-        ),
+        turn_checkpointing_enabled=turn_checkpointing,
         generation_prefix_cuts_enabled=(
             master_config.rollout_recovery.generation_prefix_cuts_enabled
         ),
@@ -1054,6 +1073,7 @@ def _spinup_gym(
             if master_config.token_capture.enabled
             else None
         ),
+        checkpoint_state_root=checkpoint_state_root,
     )
     return shard_set, time.perf_counter() - t0
 
@@ -1482,6 +1502,14 @@ def setup_single_controller(
     # Validate every LoRA rollout representation and materialize native vLLM
     # settings before generation and trainer are constructed concurrently.
     configure_lora_refit(policy_config)
+    # Only GRPO has end-to-end coverage here; the other algorithms warn.
+    if is_ppo_run(master_config):
+        nvfp4_entry_point = "single_controller_ppo"
+    elif opd_module.is_opd_enabled(master_config):
+        nvfp4_entry_point = "single_controller_distillation"
+    else:
+        nvfp4_entry_point = "single_controller"
+    normalize_nvfp4_pertoken_policy_config(policy_config, entry_point=nvfp4_entry_point)
 
     # Every nccl_reshard precondition, checked once, here, before any GPU work.
     #
@@ -1717,6 +1745,26 @@ def setup_single_controller(
             f"data_plane.impl={None if dp_config is None else dp_config['impl']!r}"
         )
     if snapshots_enabled:
+        checkpoint_dir = master_config.checkpointing.checkpoint_dir
+        if is_msc_path(checkpoint_dir):
+            # Checked first: the save_data_plane checks below would each ask
+            # for the setting the other one forbids.
+            cause = (
+                "rollout_recovery.target_level="
+                f"{master_config.rollout_recovery.target_level.value!r}"
+                if master_config.rollout_recovery.turn_checkpointing_enabled
+                else "rollout_checkpointing.snapshot_attempt_interval_s"
+            )
+            raise ValueError(
+                f"{cause} needs rollout snapshots, which an msc:// "
+                f"checkpointing.checkpoint_dir ({checkpoint_dir!r}) does not "
+                "support yet. Use a local or shared-filesystem "
+                "checkpointing.checkpoint_dir, or turn rollout snapshots off with "
+                "rollout_recovery.target_level='sibling' and "
+                "rollout_checkpointing.snapshot_attempt_interval_s=null; a resume "
+                "then restores the dataloader position but drops buffered prompt "
+                "groups."
+            )
         if not master_config.checkpointing.enabled:
             raise ValueError(
                 "rollout checkpointing requires checkpointing.enabled=true"
@@ -1969,6 +2017,14 @@ def setup_single_controller(
     # ==========================
     # TODO: add validate dataset wiring.
     use_nemo_gym = should_use_nemo_gym(master_config)
+    mask_sample_rules = parse_mask_sample_rules(master_config.env)
+    if mask_sample_rules and not use_nemo_gym:
+        # The rules read fields of the NeMo-Gym response; the native rollout
+        # path has none, so they would silently mask nothing.
+        raise ValueError(
+            "env.mask_sample_rules requires the NeMo-Gym rollout path "
+            "(env.should_use_nemo_gym=true)."
+        )
     data_tokenizer = processor if processor is not None else tokenizer
     is_vlm = processor is not None
     if use_nemo_gym and generation_config["backend"] not in ("vllm", "megatron"):
@@ -2151,6 +2207,7 @@ def setup_single_controller(
     megatron_port_holders: list[Any] = []
     reserved_http_server_ports = None
     weight_synchronizer: Optional[WeightSynchronizer] = None
+    automodel_grpo_group_multiple = 1
     ppo_group_multiple, ppo_min_remaining_groups = (1, 0)
     if megatron_backend:
         generation_config["model_name"] = master_config.policy["model_name"]
@@ -2172,10 +2229,11 @@ def setup_single_controller(
             A tuple of (TQPolicy trainer, TQValue critic or None, per-phase wall
             times keyed as "trainer_time" and "value_time").
         """
+        nonlocal automodel_grpo_group_multiple
+        nonlocal ppo_group_multiple, ppo_min_remaining_groups
         # Only the no-op trainer runs without a training cluster, and it
         # never calls this builder.
         assert train_cluster is not None, "building a trainer needs a train cluster"
-        nonlocal ppo_group_multiple, ppo_min_remaining_groups
         time_metrics: dict[str, float] = {}
         trainer, time_metrics["trainer_time"] = _build_trainer(
             train_cluster,
@@ -2195,10 +2253,19 @@ def setup_single_controller(
             reserved_http_server_ports=reserved_http_server_ports,
         )
         if not is_ppo_run(master_config):
-            validate_grpo_chunk_cap_alignment(
-                master_config,
-                trainer.sharding_annotations.get_axis_size("data_parallel"),
+            policy_dp = trainer.sharding_annotations.get_axis_size("data_parallel")
+            validate_grpo_chunk_cap_alignment(master_config, policy_dp)
+            automodel_grpo_group_multiple = resolve_automodel_grpo_chunk_alignment(
+                master_config, policy_dp
             )
+            automodel = master_config.policy.get("automodel_cfg")
+            if (
+                automodel
+                and automodel["enabled"]
+                and master_config.async_rl.min_groups_for_streaming_train
+                < algo_cfg.num_prompts_per_step
+            ):
+                trainer.run_all_workers_single_data("validate_streaming_moe_aux_loss")
             return trainer, None, time_metrics
 
         if not dedicated_value:
@@ -2772,6 +2839,11 @@ def setup_single_controller(
             ),
             prefix_writers=master_config.rollout_recovery.prefix_writers,
             prefix_read_max_rows=master_config.rollout_recovery.prefix_read_max_rows,
+            invalidate_rewritten_history=(
+                token_capture_cfg.forest.invalidate_rewritten_history
+                if token_capture_cfg.forest.enabled
+                else False
+            ),
         )
         if capture_media and media_columns is None:
             raise RuntimeError(
@@ -2844,6 +2916,15 @@ def setup_single_controller(
                         token_capture_cfg.forest.penalty_scope
                         if token_capture_cfg.forest.enabled
                         else None
+                    ),
+                    owner_failure_scope=(
+                        token_capture_cfg.forest.owner_failure_scope
+                        if token_capture_cfg.forest.enabled
+                        else "owner"
+                    ),
+                    mask_uncontinued_roots=(
+                        token_capture_cfg.forest.enabled
+                        and token_capture_cfg.forest.mask_uncontinued_roots
                     ),
                     effort_config=_get_effort_config(
                         cast(GRPOMasterConfig, master_config)
@@ -2961,6 +3042,7 @@ def setup_single_controller(
         generation_config=generation_config,
         use_nemo_gym=use_nemo_gym,
         mask_env_flagged_samples=should_mask_flagged_samples(master_config.env),
+        mask_sample_rules=mask_sample_rules,
         policy_failure_kinds=policy_failure_kinds,
         log_full_result_tables=should_log_nemo_gym_full_result_tables(
             wandb_enabled=master_config.logger.wandb_enabled,
@@ -3044,6 +3126,7 @@ def setup_single_controller(
         teacher_worker_groups=teacher_worker_groups,
         alias_to_group_alias=alias_to_group_alias,
         trainer_warmup_kwargs=warmup_kwargs,
+        automodel_grpo_group_multiple=automodel_grpo_group_multiple,
         # PPO extras
         value_handle=value,
         value_loss_fn=value_loss_fn,

@@ -403,7 +403,7 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
 
         Returns:
             None before ``start_dynamo_endpoint`` or while the endpoint task
-            runs; ``"cancelled"`` after ``stop_dynamo_endpoint``; ``"exited"``
+            runs; ``"cancelled"`` when the task was cancelled; ``"exited"``
             when ``Worker.run`` returned; otherwise the ``repr`` of the
             exception the task raised.
         """
@@ -414,24 +414,6 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
             return "cancelled"
         error = future.exception()
         return "exited" if error is None else repr(error)
-
-    def stop_dynamo_endpoint(self) -> None:
-        """Cancel the Dynamo endpoint task and stop the engine's event reporter.
-
-        Cancelling drops Dynamo's ``Worker.run`` without its graceful path: no
-        request drain and no adapter cleanup. The engine's discovery entry
-        lapses when this process exits, so callers stop the engine next. The
-        stopped task stays recorded, so a later start is refused.
-        """
-        future = self._dynamo_endpoint_future
-        if future is not None:
-            future.cancel()
-        # Only rank zero's reporter runs a thread; stopping it closes the
-        # socket to the adapter.
-        reporter = self._dynamo_event_reporter
-        self._dynamo_event_reporter = None
-        if reporter is not None:
-            reporter.stop()
 
     def _start_dynamo_event_reporter(
         self, parent_event_address: str

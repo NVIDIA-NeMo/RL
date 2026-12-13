@@ -19,6 +19,7 @@ import inspect
 import json
 import logging
 import os
+import pickle
 import re
 import sys
 import threading
@@ -3080,6 +3081,15 @@ def test_nvfp4_pertoken_rejects_incompatible_generation_modes(mutation, message)
         )
 
 
+def test_nvfp4_pertoken_accepts_non_colocated_rollout():
+    """Non-colocated rollout refits through the collective native reload path."""
+    config = _make_nvfp4_pertoken_generation_config()
+    _deep_update(config, {"colocated": {"enabled": False}})
+    configure_generation_config(
+        config, MagicMock(pad_token_id=0, eos_token_id=1), is_eval=False
+    )
+
+
 def test_nvfp4_pertoken_rejects_standalone_eval():
     """Per-token rollout requires a refit before generation and cannot evaluate alone."""
     with pytest.raises(ValueError, match="standalone evaluation"):
@@ -3093,7 +3103,6 @@ def test_nvfp4_pertoken_rejects_standalone_eval():
 @pytest.mark.parametrize(
     "mutation",
     [
-        {"colocated": {"enabled": False}},
         {"vllm_cfg": {"pipeline_parallel_size": 2}},
         {"vllm_cfg": {"expert_parallel_size": 2}},
         {"vllm_cfg": {"kv_cache_dtype": "fp8"}},
@@ -3101,7 +3110,7 @@ def test_nvfp4_pertoken_rejects_standalone_eval():
     ],
 )
 def test_nvfp4_pertoken_rejects_unsupported_topology(mutation):
-    """The fused refit stream requires colocated rollout and vLLM EP=1."""
+    """The fused refit stream requires vLLM EP=1 and PP=1."""
     config = _make_nvfp4_pertoken_generation_config()
     _deep_update(config, mutation)
     with pytest.raises(ValueError, match="nvfp4_pertoken_rollout"):
@@ -4139,6 +4148,34 @@ def test_vllm_dynamo_output_cap_rejection_stops_async_rollout():
             )
         )
     assert isinstance(err.value.__cause__, UnsupportedOutputCap)
+
+
+def test_vllm_frontend_load_is_drained_from_a_pickled_copy(monkeypatch):
+    from nemo_rl.models.generation.dynamo import managed_runtime
+
+    load = {"dynamo_frontend_queued_requests": {0: [7.0]}}
+    asked = []
+    monkeypatch.setattr(
+        managed_runtime, "frontend_load", lambda urls: asked.append(urls) or load
+    )
+    monkeypatch.setattr(
+        VllmGeneration,
+        "drain_latest_vllm_logger_metrics",
+        lambda self: {"inflight_batch_sizes": {0: [1]}},
+    )
+    generation = object.__new__(VllmGeneration)
+    generation._dynamo_runtime = object()
+    generation.dynamo_frontend_urls = ("http://frontend-0/v1",)
+
+    # The SingleController's actor drains a pickled copy, which has no runtime.
+    copy = pickle.loads(pickle.dumps(generation))
+
+    assert copy._dynamo_runtime is None
+    assert copy.drain_latest_logger_metrics() == {
+        "inflight_batch_sizes": {0: [1]},
+        **load,
+    }
+    assert asked == [generation.dynamo_frontend_urls]
 
 
 def test_vllm_policy_generation(policy, test_input_data, tokenizer):

@@ -78,6 +78,8 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
 )
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
     BaseSampler,
+    CustomSamplerConfig,
+    QueueRecycleSampler,
     ReadyFirstSamplerConfig,
     TransactionalAdmissionSampler,
     create_sampler,
@@ -135,10 +137,20 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     is_ppo_run,
     rollout_snapshots_enabled,
     validate_forest_objective,
+    validate_queue_recycle_concurrency,
 )
 from nemo_rl.algorithms.single_controller_utils.debug_writer import (
     ChunkReceipt,
     make_debug_writer,
+)
+from nemo_rl.algorithms.single_controller_utils.masking_stats import (
+    new_masking_stats_accumulator,
+    reduce_masking_stats,
+)
+from nemo_rl.algorithms.single_controller_utils.rollout_stats import (
+    merge_stats_accumulator,
+    new_rollout_stats_accumulator,
+    reduce_rollout_stats,
 )
 from nemo_rl.algorithms.single_controller_utils.setup import (
     SingleControllerActorArgs,
@@ -171,7 +183,7 @@ from nemo_rl.data_plane.adapters.tq_mooncake_checkpoint import (
 )
 from nemo_rl.data_plane.async_utils import call_data_plane
 from nemo_rl.data_plane.checkpoint import checkpoint_io
-from nemo_rl.data_plane.grouping import prompt_group_ids
+from nemo_rl.data_plane.grouping import prompt_group_ids, row_owner_group_ids
 from nemo_rl.data_plane.mooncake_storage_unit import stop_storage_units
 from nemo_rl.data_plane.observability import (
     backend_health_metrics,
@@ -181,6 +193,8 @@ from nemo_rl.data_plane.observability import (
 from nemo_rl.data_plane.schema import (
     DP_CALIB_INPUT_FIELDS,
     DP_VALUE_TRAIN_FIELDS,
+    READY_WEIGHT_VERSION_TAG,
+    ROLLOUT_CATEGORY_TAG,
     ROLLOUT_METRICS,
     ROUTE_PLAN_TAG,
     ROUTER_EXCLUDED_ROWS,
@@ -194,6 +208,7 @@ from nemo_rl.environments.checkpointing.interfaces import (
 )
 from nemo_rl.environments.nemo_gym import as_nemo_gym_shard_set, should_use_nemo_gym
 from nemo_rl.experience.failures import RolloutStall
+from nemo_rl.experience.metric_utils import calculate_staleness_metrics
 from nemo_rl.experience.payload import VIOLATION_TAG_KEYS
 from nemo_rl.experience.reward_penalties import (
     FinalizedReward,
@@ -322,6 +337,32 @@ def _worker_group_snapshots(worker_group: Any) -> Callable[[], list[dict[str, An
     return fan_out
 
 
+def _selected_group_staleness_metrics(
+    metas: list[KVBatchMeta], *, train_weight_version: int, include_buckets: bool
+) -> dict[str, float]:
+    """Measure lag over the selected dispatch groups across all training chunks."""
+    versions: list[tuple[str, int]] = []
+    categories: dict[str, str | None] = {}
+    ready_versions: dict[str, int | None] = {}
+    group_ids: dict[str, str] = {}
+    for meta in metas:
+        tags = meta.tags or []
+        owners = row_owner_group_ids(meta)
+        for sample_id, tag, group_id in zip(meta.sample_ids, tags, owners, strict=True):
+            versions.append((sample_id, tag["weight_version"]))
+            categories[sample_id] = tag.get(ROLLOUT_CATEGORY_TAG)
+            ready_versions[sample_id] = tag.get(READY_WEIGHT_VERSION_TAG)
+            group_ids[sample_id] = group_id
+    return calculate_staleness_metrics(
+        versions,
+        train_weight_version=train_weight_version,
+        sample_categories=categories,
+        sample_ready_versions=ready_versions,
+        sample_group_ids=group_ids,
+        include_buckets=include_buckets,
+    )
+
+
 @ray.remote(num_cpus=1, num_gpus=0)  # pragma: no cover
 class SingleControllerActor:
     """CPU-only Ray actor that orchestrates the RL training loop.
@@ -418,6 +459,7 @@ class SingleControllerActor:
             and self._async_cfg.min_groups_for_streaming_train
             < self._algo_cfg.num_prompts_per_step
         )
+        self._automodel_grpo_group_multiple = actor_args.automodel_grpo_group_multiple
         self._ppo_group_multiple = actor_args.ppo_group_multiple
         self._ppo_min_remaining_groups = actor_args.ppo_min_remaining_groups
         self._value_dedicated: bool = dedicated_value_enabled(master_config)
@@ -696,6 +738,15 @@ class SingleControllerActor:
             self._async_cfg.sampler,
             min_groups_for_streaming_train=self._async_cfg.min_groups_for_streaming_train,
         )
+        if isinstance(self._async_cfg.sampler, CustomSamplerConfig) and isinstance(
+            self._sampler, QueueRecycleSampler
+        ):
+            # A custom constructor can choose its own staleness bound.
+            validate_queue_recycle_concurrency(
+                max_inflight_prompts=self._async_cfg.max_inflight_prompts,
+                num_prompts_per_step=self._algo_cfg.num_prompts_per_step,
+                max_staleness_versions=self._sampler.max_staleness_versions,
+            )
         restored_dispatch_index = actor_args.save_state.sampler_dispatch_index
         # The saved dispatch index counts groups dispatched ahead of training, which
         # only a data-plane snapshot can give back. Without one (e.g. msc://), those
@@ -730,7 +781,8 @@ class SingleControllerActor:
             is not None
         )
         self._rollout_recovery_enabled = bool(
-            restoring_rollout_recovery
+            isinstance(self._sampler, QueueRecycleSampler)
+            or restoring_rollout_recovery
             or (
                 self._master_config.checkpointing.enabled
                 and self._master_config.checkpointing.save_data_plane
@@ -809,6 +861,8 @@ class SingleControllerActor:
         self._buffer_capacity: asyncio.Semaphore = asyncio.Semaphore(
             self._async_cfg.max_buffered_rollouts
         )
+        if isinstance(self._sampler, QueueRecycleSampler):
+            self._buffer.enable_queue_recycle(self._async_cfg.max_buffered_rollouts)
 
         # Where running captured calls switched weights, for batch age.
         self._refit_cuts = RefitCuts()
@@ -837,6 +891,7 @@ class SingleControllerActor:
         )
 
         self._trainer_version: int = restored_trainer_version
+        self._buffer.set_trainer_version_provider(lambda: self._trainer_version)
         self._train_steps: int = actor_args.save_state.current_step
         self._current_epoch: int = actor_args.save_state.current_epoch
         self._step_log_dict: dict[str, list] = {
@@ -848,6 +903,17 @@ class SingleControllerActor:
             "sample_mask_metrics": [],
             **{key: [] for key in VIOLATION_TAG_KEYS},
         }
+        # Per-row masking reasons and rollout distributions (generated tokens,
+        # assistant turns, group reward mix, context use), merged from every
+        # advantage call and reduced once per step; see
+        # single_controller_utils/{masking_stats,rollout_stats}.py.
+        self._masking_stats_acc = new_masking_stats_accumulator()
+        self._rollout_stats_acc = new_rollout_stats_accumulator()
+        # Only the rollout_stats context-use metric reads it; without it that one
+        # metric is skipped rather than failing controller construction.
+        self._max_total_sequence_length = master_config.policy.get(
+            "max_total_sequence_length"
+        )
         self._opd_gap_sum = 0.0
         self._opd_stat_sum = 0.0
         self._opd_stat_sumsq = 0.0
@@ -1005,6 +1071,8 @@ class SingleControllerActor:
             if not stop_after_rollout_checkpoint:
                 await train_task
         finally:
+            if isinstance(self._sampler, QueueRecycleSampler):
+                await self._sampler.cancel_prefetch()
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -1048,6 +1116,11 @@ class SingleControllerActor:
             finally:
                 self._logger.finish()
                 await asyncio.to_thread(self._checkpointer.shutdown)
+                # After shutdown, which waits for old checkpoints to be pruned.
+                try:
+                    await self._rollout_snapshots.release_environment_state()
+                except Exception as e:  # teardown must not mask the original failure
+                    print(f"Error releasing environment state: {e}", flush=True)
 
         return {
             "train_steps": self._train_steps,
@@ -1863,6 +1936,125 @@ class SingleControllerActor:
         log_step_metrics(self._logger, metrics, self._train_steps, scope)
 
     # ── the three pumps + the inline advantage stage ───────────────────────
+
+    async def _wait_for_rollout_permit(self) -> None:
+        """Track workers blocked on the refit gate, including through cancellation."""
+        self._rollout_permitted_waiters += 1
+        try:
+            await self._rollout_permitted.wait()
+        finally:
+            self._rollout_permitted_waiters -= 1
+
+    async def _queue_recycle_rollout_pump(self) -> None:
+        """Publish completed groups continuously, prioritizing FIFO retries.
+
+        Workers retain an in-flight slot through publication backpressure.
+        Only completed queue entries consume the buffer's queue capacity;
+        prefetched batches and dataloader reservations have separate ownership.
+        """
+        pending: deque[tuple[DatumSpec, str, float]] = deque()
+        source_lock = asyncio.Lock()
+        iterator = iter(self._dataloader)
+        self._rollout_exhausted.clear()
+
+        async def restore_prompt(
+            prompt: DatumSpec, target_step: Optional[int], group_id: Optional[str]
+        ) -> None:
+            if target_step is not None or group_id is None:
+                raise ValueError(
+                    "queue_recycle cannot restore stamped or unowned prompts"
+                )
+            pending.append((prompt, group_id, time.monotonic()))
+
+        await self._rollout_restorer.redispatch_restored(
+            restore_prompt, self._admit_reserved_prompt_groups
+        )
+
+        async def next_prompt() -> tuple[DatumSpec, str, float]:
+            nonlocal iterator
+            async with source_lock:
+                recycled = self._buffer.peek_recycled_prompt()
+                if recycled is not None:
+                    # Wait for the original ledger owner to close before reserving
+                    # the retry under a new group ID.
+                    while recycled.group_id in self._rollout_manager.recovery_ledger:
+                        await asyncio.sleep(0.005)
+                    prompt = await self._rollout_restorer.load_recycled_prompt(recycled)
+                    async with self._data_plane_checkpoint_barrier.mutation(
+                        "prompt_reservations"
+                    ) as cut:
+                        group_id = self._rollout_manager.reserve_prompt_group(
+                            cut, prompt, target_step=None
+                        )
+                        if self._buffer.pop_recycled_prompt(cut) != recycled:
+                            raise RuntimeError(
+                                "Recycle FIFO ownership changed during dispatch"
+                            )
+                    return prompt, group_id, time.monotonic()
+                if not pending:
+                    async with self._data_plane_checkpoint_barrier.mutation(
+                        "prompt_reservations"
+                    ) as cut:
+                        try:
+                            batch = next(iterator)
+                        except StopIteration:
+                            self._current_epoch += 1
+                            iterator = iter(self._dataloader)
+                            try:
+                                batch = next(iterator)
+                            except StopIteration as error:
+                                raise RuntimeError(
+                                    "queue_recycle requires a nonempty dataset"
+                                ) from error
+                        if batch.size == 0:
+                            raise ValueError(
+                                "queue_recycle received an empty prompt batch"
+                            )
+                        for row in range(batch.size):
+                            prompt = cast(
+                                DatumSpec, {k: v[row] for k, v in batch.items()}
+                            )
+                            group_id = self._rollout_manager.reserve_prompt_group(
+                                cut, prompt, target_step=None
+                            )
+                            pending.append((prompt, group_id, time.monotonic()))
+                return pending.popleft()
+
+        async def worker() -> None:
+            while True:
+                await self._wait_for_rollout_permit()
+                prompt, group_id, work_started = await next_prompt()
+                await self._wait_for_rollout_permit()
+                task = asyncio.current_task()
+                assert task is not None
+                self._dispatched_rollouts.add(task)
+                self._inflight_rollouts += 1
+                dispatch_started = time.monotonic()
+                try:
+                    with per_prompt_scope():
+                        outcome = await self._rollout_manager.generate_and_push(
+                            prompt,
+                            target_step=None,
+                            lineage_group_id=group_id,
+                            inflight_registry=self._inflight_by_group_id,
+                        )
+                    if outcome is not RolloutOutcome.COMMITTED:
+                        raise RuntimeError(
+                            "queue_recycle requires failed prompts to raise, not silently skip"
+                        )
+                    self._record_rollout_timing(
+                        work_started=work_started, dispatch_started=dispatch_started
+                    )
+                    if self._async_cfg.diagnostics:
+                        print(f"  rollout done for group={group_id}", flush=True)
+                finally:
+                    self._inflight_rollouts -= 1
+                    self._dispatched_rollouts.discard(task)
+
+        async with asyncio.TaskGroup() as workers:
+            for _ in range(self._async_cfg.max_inflight_prompts):
+                workers.create_task(worker())
+
     async def _rollout_pump(self) -> None:
         """Continuously dispatch rollout tasks until cancellation.
 
@@ -1892,9 +2084,18 @@ class SingleControllerActor:
         Once every epoch is done, whatever is left in the spare pool is dispatched as
         ordinary steps rather than discarded (see _drain_reserve_into_steps).
         """
+        print("rollout_pump: starting", flush=True)
+        if isinstance(self._sampler, QueueRecycleSampler):
+            try:
+                await self._queue_recycle_rollout_pump()
+            finally:
+                print(
+                    f"rollout_pump: stopped after {self._current_epoch} completed epoch(s)",
+                    flush=True,
+                )
+            return
         sem = asyncio.Semaphore(self._async_cfg.max_inflight_prompts)
         self._rollout_exhausted.clear()
-        print("rollout_pump: starting", flush=True)
 
         async def _dispatch_one_prompt(
             prompt: DatumSpec,
@@ -2283,11 +2484,7 @@ class SingleControllerActor:
             finally:
                 self._rollout_slot_waiters -= 1
             # wait for rollout to be permitted
-            self._rollout_permitted_waiters += 1
-            try:
-                await self._rollout_permitted.wait()
-            finally:
-                self._rollout_permitted_waiters -= 1
+            await self._wait_for_rollout_permit()
             dispatch_started = time.monotonic()
 
             task_started_event = asyncio.Event()
@@ -2812,6 +3009,17 @@ class SingleControllerActor:
             )
         return target
 
+    def _streaming_selection_kwargs(self) -> dict[str, int]:
+        """Keep fixed AutoModel dispatches aligned before claiming prompt groups."""
+        if self._streaming_ppo:
+            return {
+                "group_multiple": self._ppo_group_multiple,
+                "min_remaining_groups": self._ppo_min_remaining_groups,
+            }
+        if self._automodel_grpo_group_multiple > 1:
+            return {"group_multiple": self._automodel_grpo_group_multiple}
+        return {}
+
     async def _train_pump(self) -> None:
         """Per-prompt-group streaming train loop.
 
@@ -2868,14 +3076,7 @@ class SingleControllerActor:
         no_op_trainer = (
             self._simulator is not None and self._simulator.uses_no_op_trainer
         )
-        selection_kwargs = (
-            {
-                "group_multiple": self._ppo_group_multiple,
-                "min_remaining_groups": self._ppo_min_remaining_groups,
-            }
-            if self._streaming_ppo
-            else {}
-        )
+        selection_kwargs = self._streaming_selection_kwargs()
 
         while self._train_steps < self._algo_cfg.max_num_steps:
             maybe_gpu_profile_step(self._trainer, self._train_steps + 1)
@@ -2891,6 +3092,7 @@ class SingleControllerActor:
             step_open = False
             value_inference_prepared = False
             chunks_dispatched = 0
+            policy_train_dispatches = 0
             calibration_batches: list[BatchedDataDict[Any]] = []
             selected_rollout_metrics: list[dict[str, Any]] = []
             # Only the final epoch's metrics are retained for each model.
@@ -3046,7 +3248,16 @@ class SingleControllerActor:
                         )
                         if train_meta is not None:
                             selected_group_ids = prompt_group_ids(train_meta)
-                            if new_training_claim_ids:
+                            if self._buffer.queue_recycle_enabled:
+                                if (
+                                    not set(selected_group_ids)
+                                    <= training_claim_ids_after
+                                ):
+                                    raise RuntimeError(
+                                        "Prefetched batch lost its training claims"
+                                    )
+                                selected_training_claim_ids = selected_group_ids
+                            elif new_training_claim_ids:
                                 if set(selected_group_ids) != new_training_claim_ids:
                                     raise RuntimeError(
                                         "sampler selection does not match its new "
@@ -3134,6 +3345,14 @@ class SingleControllerActor:
                         consumed_metas.append(train_meta)
                         consumed_training_claim_ids.extend(selected_training_claim_ids)
                         consumed_group_count += num_groups
+                        if (
+                            isinstance(self._sampler, QueueRecycleSampler)
+                            and self._train_steps + 1 < self._algo_cfg.max_num_steps
+                        ):
+                            self._sampler.start_prefetch(
+                                dequeue_version=version_during_step,
+                                num_groups=self._algo_cfg.num_prompts_per_step,
+                            )
                         if forest_training:
                             if (
                                 not has_logical_owners(train_meta)
@@ -3395,6 +3614,7 @@ class SingleControllerActor:
                                         train_meta,
                                         train_fields=self._train_fields,
                                     )
+                                    policy_train_dispatches += 1
                                     # Full-batch PPO closes each policy epoch;
                                     # streaming keeps accumulating across chunks.
                                     if self._is_ppo and not self._streaming_ppo:
@@ -3546,6 +3766,12 @@ class SingleControllerActor:
                     raise ValueError(
                         "Forest optimizer step requires complete retained logical groups"
                     )
+                queue_recycle_metrics = {}
+                if isinstance(self._sampler, QueueRecycleSampler):
+                    # Keep rollout snapshots available while waiting for the next batch.
+                    with self._timer.time("queue_prefetch_wait"):
+                        await self._sampler.finish_prefetch()
+                    queue_recycle_metrics = self._sampler.drain_metrics()
                 if skipped_step:
                     if step_open:
                         await asyncio.to_thread(self._trainer.abort_train_step)
@@ -3694,6 +3920,7 @@ class SingleControllerActor:
                     step_metrics["forest_padding_rows"] = forest_padding_rows
                 if policy_result is not None:
                     step_metrics.update(aggregate_step_metrics(policy_result))
+                    step_metrics["policy_train_dispatches"] = policy_train_dispatches
                     _update_adaptive_loss_state(self._loss_fn, step_metrics)
                 if value_result is not None:
                     step_metrics.update(_compute_critic_metrics(value_result))
@@ -3701,11 +3928,29 @@ class SingleControllerActor:
                     step_metrics.update(
                         self._privilege_store.step_metrics(consumed_metas)
                     )
+                try:
+                    staleness_metrics = _selected_group_staleness_metrics(
+                        consumed_metas,
+                        train_weight_version=version_during_step,
+                        include_buckets=self._async_cfg.log_staleness_buckets,
+                    )
+                except (KeyError, TypeError, ValueError) as error:
+                    log.warning(
+                        "Skipping staleness metrics at step %d: %s",
+                        self._train_steps,
+                        error,
+                    )
+                    staleness_metrics = {"staleness/skipped": 1.0}
+                else:
+                    staleness_metrics["staleness/skipped"] = 0.0
                 async with self._data_plane_checkpoint_barrier.mutation(
                     "sample_clears"
                 ) as cut:
                     await self._cleanup_consumed_metas_unlocked(cut, consumed_metas)
-                    self._buffer.release_training_claims(consumed_training_claim_ids)
+                    self._buffer.release_training_claims(
+                        consumed_training_claim_ids,
+                        completed_version=version_during_step,
+                    )
                     # Same cut as the claim release: a snapshot between them would
                     # re-persist groups whose prefixes are gone.
                     if self._privilege_store is not None:
@@ -3717,8 +3962,9 @@ class SingleControllerActor:
                         self._rollout_runtime.finalizer_rewards_by_group.pop(
                             group_id, None
                         )
-                for _ in range(consumed_group_count):
-                    self._buffer_capacity.release()
+                if not self._buffer.queue_recycle_enabled:
+                    for _ in range(consumed_group_count):
+                        self._buffer_capacity.release()
                 step_metrics.update(
                     {
                         name: statistics.fmean(values)
@@ -3763,6 +4009,16 @@ class SingleControllerActor:
                         step_finalizer_rewards
                     ).items():
                         step_metrics[name] = Table(data=data, columns=["Full result"])
+                step_metrics.update(reduce_masking_stats(self._masking_stats_acc))
+                step_metrics.update(
+                    reduce_rollout_stats(
+                        self._rollout_stats_acc,
+                        max_seq_len=self._max_total_sequence_length,
+                    )
+                )
+                step_metrics.update(self._rollout_manager.pop_mask_rule_metrics())
+                self._masking_stats_acc = new_masking_stats_accumulator()
+                self._rollout_stats_acc = new_rollout_stats_accumulator()
                 try:
                     step_metrics.update(
                         await asyncio.to_thread(
@@ -3802,6 +4058,8 @@ class SingleControllerActor:
                 self._opd_stat_count = 0
                 if self._teacher_coordinator is not None:
                     step_metrics.update(self._teacher_coordinator.drain_metrics())
+
+                step_metrics.update(queue_recycle_metrics)
 
                 if self._train_data_dump is not None:
                     with self._timer.time("train_data_dump"):
@@ -4041,6 +4299,7 @@ class SingleControllerActor:
             self._logger.log_metrics(
                 step_metrics, step=self._train_steps, prefix="train"
             )
+            self._logger.log_metrics(staleness_metrics, step=self._train_steps)
             # Must precede the step_finished=True log below. That log commits
             # the wandb step, and wandb silently discards anything logged
             # against a step it has already committed -- no exception, no
@@ -5654,6 +5913,10 @@ class SingleControllerActor:
         )
         self._step_log_dict["reward_partials"].append(outcome.reward_partial)
         self._step_log_dict["advantage_partials"].append(outcome.advantage_partial)
+        if outcome.masking_stats is not None:
+            merge_stats_accumulator(self._masking_stats_acc, outcome.masking_stats)
+        if outcome.rollout_stats is not None:
+            merge_stats_accumulator(self._rollout_stats_acc, outcome.rollout_stats)
         if outcome.seq_logprob_error_metrics is not None:
             self._step_log_dict["seq_logprob_error_metrics"].append(
                 outcome.seq_logprob_error_metrics

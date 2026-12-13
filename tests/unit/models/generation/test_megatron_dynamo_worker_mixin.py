@@ -289,6 +289,16 @@ def test_engine_state_reset_clears_the_event_reporter_and_endpoint():
     assert worker._dynamo_endpoint_future is None
     assert worker._dynamo_endpoint_metadata is None
     assert worker.dynamic_inference_engine is None
+    assert worker.coordinator_addr is None
+
+
+def test_attach_dynamo_events_needs_a_built_engine():
+    worker = _bare_worker(role="prefill")
+    worker._init_inference_engine_state()
+    worker._inference_engine_initialized = False
+
+    with pytest.raises(RuntimeError, match="engine to be built"):
+        worker.attach_dynamo_events(parent_event_address="tcp://10.0.0.5:4001")
 
 
 # ---------------------------------------------------------------------------
@@ -332,7 +342,6 @@ def dynamo_endpoint_env(monkeypatch):
         workers=[],
         fetched=[],
         run_started=None,
-        run_cancelled=False,
         reporters=[],
     )
     control = SimpleNamespace(finish=None, fail=None)
@@ -360,12 +369,8 @@ def dynamo_endpoint_env(monkeypatch):
 
         async def run(self):
             records.run_started = asyncio.get_running_loop()
-            try:
-                while control.finish is None and control.fail is None:
-                    await asyncio.sleep(0.01)
-            except asyncio.CancelledError:
-                records.run_cancelled = True
-                raise
+            while control.finish is None and control.fail is None:
+                await asyncio.sleep(0.01)
             if control.fail is not None:
                 raise control.fail
             return None
@@ -459,7 +464,8 @@ def dynamo_endpoint_env(monkeypatch):
     worker.dynamic_inference_engine = MagicMock()
     worker._inference_loop = loop_thread.loop
     yield SimpleNamespace(worker=worker, records=records, control=control)
-    worker.stop_dynamo_endpoint()
+    if worker._dynamo_endpoint_future is not None:
+        worker._dynamo_endpoint_future.cancel()
     loop_thread.close()
 
 
@@ -559,31 +565,6 @@ def test_dynamo_endpoint_registers_the_model_with_the_adapter(
     assert dynamo_worker.config == _WorkerConfig(
         "prefill", engine.registration_model, configure_logging=False
     )
-
-
-def test_stop_dynamo_endpoint_cancels_the_adapter_task(dynamo_endpoint_env):
-    env = dynamo_endpoint_env
-    metadata = _start(env)
-    future = env.worker._dynamo_endpoint_future
-    _wait_until(lambda: env.records.run_started is not None)
-
-    env.worker.attach_dynamo_events(
-        parent_event_address=metadata["parent_event_address"]
-    )
-    (reporter,) = env.records.reporters
-
-    env.worker.stop_dynamo_endpoint()
-
-    # Worker.run itself is cancelled on the inference loop.
-    _wait_until(lambda: env.records.run_cancelled)
-    assert reporter.stopped and env.worker._dynamo_event_reporter is None
-    assert env.worker.dynamo_endpoint_error() == "cancelled"
-    # The stopped task stays recorded: Dynamo's runtime serves one Worker per
-    # process, so a second start in this process is refused.
-    assert env.worker._dynamo_endpoint_future is future
-    with pytest.raises(RuntimeError, match=r"\(cancelled\).*restart the engine"):
-        _start(env, excluded_ports=[])
-    assert len(env.records.configs) == 1
 
 
 def test_a_failed_endpoint_reports_its_error_and_refuses_a_restart(

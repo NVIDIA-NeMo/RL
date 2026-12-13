@@ -32,6 +32,7 @@ from nemo_rl.algorithms.advantage_estimator import (
 )
 from nemo_rl.algorithms.grpo import (
     RewardScalingConfig,
+    _raise_if_single_controller_masking_options_set,
     aggregate_rollout_metrics,
     compute_and_apply_seq_logprob_error_masking,
     extract_initial_prompt_messages,
@@ -209,6 +210,10 @@ class PPOConfig(BaseModel, extra="allow"):
     skip_reference_policy_logprobs_calculation: bool = True
     seed: int = 42
     overlong_filtering: bool = False
+    masked_reward_policy: Literal["include", "exclude"] = Field(
+        default="exclude",
+        description="SingleController PPO whitening: exclude loss-masked rows or include all real response tokens; loss masks are unchanged.",
+    )
     # whether to enable dynamic sampling, i.e.
     # whether to discard prompts whose rewards have zero standard deviation
     use_dynamic_sampling: bool = False
@@ -247,6 +252,17 @@ class PPOConfig(BaseModel, extra="allow"):
     # Asynchronous PPO uses a replay buffer with non-colocated generation.
     # Legacy async config block; SC reads its async knobs from `async_rl` instead.
     async_ppo: AsyncPPOConfig | None = Field(default_factory=AsyncPPOConfig)
+
+    @model_validator(mode="after")
+    def validate_masked_reward_policy(self) -> "PPOConfig":
+        if self.masked_reward_policy == "include" and (
+            self.adv_estimator.name != "gae"
+            or not self.adv_estimator.normalize_advantages
+        ):
+            raise ValueError(
+                "ppo.masked_reward_policy=include requires GAE with normalize_advantages=true"
+            )
+        return self
 
     @model_validator(mode="after")
     def validate_epoch(self) -> "PPOConfig":
@@ -379,6 +395,7 @@ def setup(
         )
     generation_config = master_config.policy["generation"]
     env_configs = master_config.env
+    _raise_if_single_controller_masking_options_set(env_configs)
     loss_config: ClippedPGLossConfig = master_config.loss_fn
     if loss_config.score_centering or sampler_replay_enabled(generation_config):
         raise ValueError(

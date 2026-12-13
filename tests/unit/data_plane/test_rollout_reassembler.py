@@ -103,6 +103,7 @@ def partitions(tq_client):
             "generation_logprobs",
             "token_mask",
             "sample_mask",
+            "is_placeholder",
             "prompt_ids_for_adv",
             "total_reward",
             "mask_sample",
@@ -214,6 +215,7 @@ def _fetch_rows(tq_client, sample_ids):
         sample_ids=sample_ids,
         partition_id=CANONICAL_PARTITION,
         select_fields=[
+            "is_placeholder",
             "input_ids",
             "input_lengths",
             "generation_logprobs",
@@ -284,6 +286,7 @@ def test_finalize_group_publishes_n_rows_with_placeholder(tq_client, partitions)
     rows = _fetch_rows(tq_client, rollout_ids)
     sample_mask = torch.as_tensor(rows["sample_mask"]).flatten()
     assert sample_mask.tolist() == [0.25, 0.0]
+    assert torch.as_tensor(rows["is_placeholder"]).flatten().tolist() == [False, True]
     input_ids = torch.as_tensor(rows["input_ids"][0]).flatten()
     assert input_ids[:valid_len].tolist() == expected.token_ids
     # Placeholder borrows the valid sibling's prompt for baseline grouping.
@@ -341,6 +344,7 @@ def test_finalize_group_zeroes_infra_failure_weight(
     assert not finalized.dropped
     rows = _fetch_rows(tq_client, [f"{group_id}_g0"])
     assert torch.as_tensor(rows["sample_mask"]).flatten().tolist() == [expected]
+    assert torch.as_tensor(rows["is_placeholder"]).flatten().tolist() == [False]
     assert torch.as_tensor(rows["mask_sample"]).flatten().tolist() == [True]
     assert finalized.metrics.get("infra_failure_sample_rate") == expected_rate
     # The zero-variance check reads the same flag per reward row.

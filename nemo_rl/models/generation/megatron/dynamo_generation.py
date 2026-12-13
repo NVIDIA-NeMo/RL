@@ -26,10 +26,12 @@ side.
 
 import copy
 import dataclasses
+import functools
 import logging
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Optional, cast
 
 import ray
@@ -72,10 +74,6 @@ if TYPE_CHECKING:
     from nemo_rl.weight_sync.membership import RefitMembership
 
 LOGGER = logging.getLogger(__name__)
-
-# Bound on one engine's endpoint stop at shutdown: it only cancels a task and
-# stops a thread, so a longer wait means the worker is hung and gets killed.
-_ENDPOINT_STOP_TIMEOUT_S = 30.0
 
 
 def role_policy_config(
@@ -436,7 +434,9 @@ class MegatronDynamoGeneration(GenerationInterface):
     prepare the KV cache, resume) is fanned out over the engines' Ray workers
     in engine order. Engine ``i`` joins the refit group at the trainers plus
     the widths of the engines before it, so a prefill engine at TP 4 may sit
-    next to decode engines at TP 2. After a failed suspend the fleet resumes
+    next to decode engines at TP 2. Every engine suspends in one wave,
+    with no wait for the KV blocks prefill pins for decode, and resumes in one
+    wave. After a failed suspend the fleet resumes
     every engine, including one that stopped partway (each worker resumes from
     the state its engine is actually in); the original error still
     propagates, with any resume failure attached. The object owns no policy
@@ -665,27 +665,40 @@ class MegatronDynamoGeneration(GenerationInterface):
             raise RuntimeError("A copy of MegatronDynamoGeneration owns no engines")
         return str(self._engines[0].worker_group.py_executable)
 
-    def check_alive(self) -> None:
+    def check_alive(self, *, timeout_s: float | None = None) -> None:
         """Raise if any engine's leading worker has died or its endpoint stopped serving.
 
         Used while waiting for the engines to register with the frontend, so a
         dead engine, or an endpoint task that failed or exited on rank zero,
-        fails the wait at once instead of at the startup timeout. Endpoints are
-        checked only once ``start_endpoints`` started all of them. Each check
-        is bounded by ``dynamo_cfg.startup_timeout_s``, the wait's own budget.
+        fails the wait at once instead of at its timeout. Endpoints are
+        checked only once ``start_endpoints`` started all of them. A worker
+        whose actor died raises ``RayActorError`` on the probe; that counts as
+        dead, and the first such error is chained.
+
+        Args:
+            timeout_s: One deadline for every probe; ``None`` waits without
+                a deadline.
+
+        Raises:
+            RuntimeError: An engine died or its endpoint stopped serving.
+            ray.exceptions.GetTimeoutError: A probe ran past the deadline.
         """
-        timeout_s = self._dynamo_cfg.startup_timeout_s
-        alive = ray.get(
-            [handle.liveness_ref() for handle in self._engine_handles],
-            timeout=timeout_s,
-        )
-        dead = [
-            handle.instance_id
-            for handle, ok in zip(self._engine_handles, alive)
-            if not ok
-        ]
+        deadline = _deadline(timeout_s)
+        pending = [(handle, handle.liveness_ref()) for handle in self._engine_handles]
+        dead: list[str] = []
+        first_error: Exception | None = None
+        for handle, future in pending:
+            try:
+                alive = ray.get(future, timeout=_seconds_left(deadline))
+            except ray.exceptions.RayActorError as error:
+                first_error = first_error or error
+                alive = False
+            if not alive:
+                dead.append(handle.instance_id)
         if dead:
-            raise RuntimeError(f"Megatron engines died: {', '.join(dead)}")
+            raise RuntimeError(
+                f"Megatron engines died: {', '.join(dead)}"
+            ) from first_error
         if not self._endpoints_started:
             return
         errors = ray.get(
@@ -693,7 +706,7 @@ class MegatronDynamoGeneration(GenerationInterface):
                 handle.leader.dynamo_endpoint_error.remote()
                 for handle in self._engine_handles
             ],
-            timeout=timeout_s,
+            timeout=_seconds_left(deadline),
         )
         stopped = [
             f"{handle.instance_id}: {error}"
@@ -947,7 +960,7 @@ class MegatronDynamoGeneration(GenerationInterface):
         deadline: float | None,
         worker_timeout_s: float | None,
     ) -> list[str]:
-        """Resume ``indices`` and wait until ``deadline``; return the failures.
+        """Resume ``indices`` in one wave and wait until ``deadline``; return the failures.
 
         ``worker_timeout_s`` bounds each worker's own resume transition.
         """
@@ -962,10 +975,17 @@ class MegatronDynamoGeneration(GenerationInterface):
         return errors
 
     def suspend_for_refit(self, *, timeout_s: float | None = None) -> None:
-        """Suspend every engine before a weight update.
+        """Suspend every engine for the transfer, in one wave.
 
-        The caller prepares the weights afterwards, as the Megatron weight
-        synchronizer does for one dedicated engine.
+        No role goes first, and prefill does not wait for decode to pull the KV
+        blocks it still pins for handoffs. Prefill/decode engines run with the
+        ``persist`` KV cache (the config refuses anything else), where suspend
+        and resume leave the KV and recurrent-state memory, the block allocator
+        and the pinned blocks untouched, and the weight transfer writes only
+        parameters. A decode engine can therefore pull a pinned block before,
+        during or after the refit and read the same bytes. A prompt prefilled
+        before the refit is decoded with the new weights, as an aggregated
+        engine's in-flight request is.
 
         If any step fails or the deadline passes, the fleet resumes every
         engine and the original error still propagates, with any resume
@@ -989,6 +1009,8 @@ class MegatronDynamoGeneration(GenerationInterface):
                 names the engine.
         """
         deadline = _deadline(timeout_s)
+        # Every engine, even one whose call failed: the call may have taken
+        # effect anyway, so every engine is resumed after a failure.
         indices = list(range(self.num_engines))
         try:
             self._call_engines(
@@ -1036,10 +1058,17 @@ class MegatronDynamoGeneration(GenerationInterface):
         return True
 
     def resume_after_refit(self, *, timeout_s: float | None = None) -> None:
-        """Resume serving on every engine; the first resume is also the engines' startup.
+        """Resume every engine in one wave; the first resume is also the startup.
 
-        Every engine is attempted even if another fails, so one bad engine
-        does not keep the rest down. The first refit built the engines, so only
+        No role order is needed on the way back up. The engines keep their KV on
+        the GPU across suspend and resume (the persist cache mode the handoff
+        requires), and a handoff that reaches a decode engine still waking is
+        queued and read into buffers the resume does not touch, so prefill may
+        serve again before decode does. In the weight synchronizer's sequence the
+        ``kv_cache`` phase has already woken every engine at once, so this call
+        usually finds them serving and resumes only what that phase did not
+        reach. Every engine is attempted even if another fails, so one bad
+        engine does not keep the rest down. The first refit built the engines, so only
         now do their endpoints start and register with the frontend (as vLLM
         engines do once they serve), and this waits until the frontend routes
         the model before returning; that wait is bounded by
@@ -1048,6 +1077,10 @@ class MegatronDynamoGeneration(GenerationInterface):
         Args:
             timeout_s: One deadline for every engine's resume; ``None`` waits
                 indefinitely.
+
+        Args:
+            timeout_s: One deadline for every engine's resume; ``None`` waits
+                without a deadline.
 
         Raises:
             RuntimeError: Any engine failed to resume or missed the deadline.
@@ -1069,15 +1102,18 @@ class MegatronDynamoGeneration(GenerationInterface):
         if self._dynamo_fleet_ready:
             return
         model_name = str(self._policy_config["model_name"])
+        startup_timeout_s = self._dynamo_cfg.startup_timeout_s
         self.start_endpoints(
             namespace=self._dynamo_namespace,
             engine_env=self._dynamo_engine_env,
             model_name=model_name,
-            timeout_s=self._dynamo_cfg.startup_timeout_s,
+            timeout_s=startup_timeout_s,
         )
+        # A hung probe must not outlast the readiness wait it runs in.
+        check_alive = functools.partial(self.check_alive, timeout_s=startup_timeout_s)
         if self._dynamo_runtime is not None:
             self._dynamo_runtime.wait_for_engines(
-                self.expected_components(), check_engines=self.check_alive
+                self.expected_components(), check_engines=check_alive
             )
         else:
             # A copy without the service processes (the controller's) waits on
@@ -1087,8 +1123,8 @@ class MegatronDynamoGeneration(GenerationInterface):
                 namespace=self._dynamo_namespace,
                 expected_components=self.expected_components(),
                 model_name=model_name,
-                timeout_s=self._dynamo_cfg.startup_timeout_s,
-                check_alive=self.check_alive,
+                timeout_s=startup_timeout_s,
+                check_alive=check_alive,
             )
         self._dynamo_fleet_ready = True
 
@@ -1242,6 +1278,10 @@ class MegatronDynamoGeneration(GenerationInterface):
             )
             for role in ROLES
         }
+        # One call per engine, in launch order, that starts it.
+        starts: list[
+            Callable[[], tuple[MegatronGeneration, MegatronDynamoEngineHandle]]
+        ] = []
         role_counts: dict[str, int] = {}
         for engine_index, (role, width) in enumerate(zip(roles, widths, strict=True)):
             ordinal = role_counts.get(role, 0)
@@ -1267,36 +1307,100 @@ class MegatronDynamoGeneration(GenerationInterface):
                     else [constraints[node] for node in node_slots]
                 ),
             )
+            # Owned from here on, so a failed build still removes every
+            # placement group at shutdown.
             self._clusters.append(cluster)
-            # Reserved the way the engine will reserve them (always PACK,
-            # since Dynamo engines are never colocated; idempotent), so a
-            # split engine fails before any worker is scheduled.
-            MegatronGeneration.init_cluster_placement_groups(
-                cluster, engine_policy_config
-            )
-            node_ip = self._engine_node_ip(cluster, instance_id, len(node_slots))
-            engine = MegatronGeneration(
-                config=engine_policy_config,
-                tokenizer=self._tokenizer,
-                cluster=cluster,
-                name_prefix=f"dynamo_{instance_id}",
-                skip_weight_load=True,
-            )
-            self._engines.append(engine)
-            self._engine_handles.append(
-                MegatronDynamoEngineHandle.from_generation(
-                    engine,
+            starts.append(
+                functools.partial(
+                    self._start_engine,
+                    num_nodes=len(node_slots),
                     role=role,
-                    world_size=width,
                     instance_id=instance_id,
-                    node_ip=node_ip,
+                    width=width,
+                    config=engine_policy_config,
+                    cluster=cluster,
                 )
             )
+
+        # Every engine is built at once, as RayWorkerGroup starts the workers of
+        # a group: startup takes as long as the slowest engine.
+        started: dict[int, tuple[MegatronGeneration, MegatronDynamoEngineHandle]] = {}
+        first_error: Optional[BaseException] = None
+        with ThreadPoolExecutor(max_workers=max(1, len(starts))) as pool:
+            futures = {pool.submit(start): index for index, start in enumerate(starts)}
+            for future in as_completed(futures):
+                try:
+                    started[futures[future]] = future.result()
+                except BaseException as error:  # noqa: BLE001 - re-raised below
+                    first_error = first_error or error
+        # Registered in launch order (the refit rank order), including every
+        # engine that built while another failed, so shutdown stops it too.
+        for index in sorted(started):
+            engine, handle = started[index]
+            self._engines.append(engine)
+            self._engine_handles.append(handle)
             print(
-                f"  [Dynamo:{instance_id}] engine ready for refit on "
-                f"{node_ip} ({width} ranks)",
+                f"  [Dynamo:{handle.instance_id}] engine ready for refit on "
+                f"{handle.node_ip} ({handle.world_size} ranks)",
                 flush=True,
             )
+        if first_error is not None:
+            raise first_error
+
+    def _start_engine(
+        self,
+        *,
+        role: Role,
+        instance_id: str,
+        width: int,
+        num_nodes: int,
+        config: PolicyConfig,
+        cluster: RayVirtualCluster,
+    ) -> tuple[MegatronGeneration, MegatronDynamoEngineHandle]:
+        """Place one engine on its cluster and start it, without weights until the first refit.
+
+        Runs on a build thread of its own, one per engine; ``cluster`` belongs to
+        this engine alone.
+
+        Args:
+            role: ``prefill`` or ``decode``.
+            instance_id: ``<role>-<ordinal>``, the engine's name in logs and errors.
+            width: Ranks the engine spans.
+            num_nodes: Nodes the engine's ranks take.
+            config: The engine's role-specific policy config.
+            cluster: The engine's own cluster.
+
+        Returns:
+            The engine and its handle.
+
+        Raises:
+            RuntimeError: When the engine's ranks do not land node by node as
+                planned.
+        """
+        # Reserved as the engine will reserve them (PACK; idempotent), so a
+        # split engine fails before any worker is scheduled.
+        MegatronGeneration.init_cluster_placement_groups(cluster, config)
+        node_ip = self._engine_node_ip(cluster, instance_id, num_nodes)
+        engine = MegatronGeneration(
+            config=config,
+            tokenizer=self._tokenizer,
+            cluster=cluster,
+            name_prefix=f"dynamo_{instance_id}",
+            skip_weight_load=True,
+        )
+        try:
+            handle = MegatronDynamoEngineHandle.from_generation(
+                engine,
+                role=role,
+                world_size=width,
+                instance_id=instance_id,
+                node_ip=node_ip,
+            )
+        except Exception:
+            # Not registered yet, so shutdown() would never reach it.
+            self._stop_engine(engine)
+            raise
+        return engine, handle
 
     def _engine_node_ip(
         self, cluster: RayVirtualCluster, instance_id: str, num_nodes: int
@@ -1353,16 +1457,20 @@ class MegatronDynamoGeneration(GenerationInterface):
         )
 
     def shutdown(self) -> bool:
-        """Stop every engine's endpoint and policy, then the frontend, NATS and etcd.
+        """Stop every engine at once, then the frontend, NATS and etcd.
 
-        Best effort and idempotent: every failure is logged and the teardown
-        continues. A copy that owns neither engines nor services does nothing.
+        Like ``VllmGeneration.shutdown``: every engine's workers get one cleanup
+        call at the same time, bounded by the worker group's 30 s timeout, and
+        are then killed, which also ends each engine's Dynamo endpoint task and
+        event reporter. No role order is needed: stopping a prefill engine
+        releases the KV blocks it keeps for decode, since their owners live
+        only in its coordinator's memory. Best effort and safe to call twice:
+        every failure is logged and the teardown continues. A copy that owns
+        neither engines nor services does nothing.
         """
         if self._is_pickled_copy:
             return True
-        # Includes engines that failed before their handle existed.
-        for index in range(len(self._engines)):
-            self._stop_engine(index)
+        self._stop_engines(self._engines)
         for cluster in self._clusters:
             try:
                 cluster.shutdown()
@@ -1378,34 +1486,23 @@ class MegatronDynamoGeneration(GenerationInterface):
             runtime.shutdown()
         return True
 
-    def _stop_engine(self, index: int) -> bool:
-        """Stop one engine's Dynamo endpoint and policy; whether both stopped cleanly.
+    @staticmethod
+    def _stop_engine(engine: MegatronGeneration) -> None:
+        """Shut one engine's workers down (one cleanup call, then kill); log a failure."""
+        try:
+            stopped = engine.shutdown()
+        except Exception:
+            LOGGER.exception("Could not stop a Megatron engine")
+            return
+        if not stopped:
+            LOGGER.error("A Megatron engine did not shut down cleanly")
 
-        A hung or failed endpoint stop is logged and the engine is shut down
-        anyway, which kills its workers.
-        """
-        stopped = True
-        if index < len(self._engine_handles):
-            try:
-                ray.get(
-                    self._engine_handles[index].leader.stop_dynamo_endpoint.remote(),
-                    timeout=_ENDPOINT_STOP_TIMEOUT_S,
-                )
-            except Exception:
-                LOGGER.exception("Could not stop a Megatron engine's Dynamo endpoint")
-                stopped = False
-        if index < len(self._engines):
-            engine = self._engines[index]
-            try:
-                engine_stopped = engine.shutdown()
-            except Exception:
-                LOGGER.exception("Could not stop a Megatron engine")
-                stopped = False
-            else:
-                if not engine_stopped:
-                    LOGGER.error("A Megatron engine did not shut down cleanly")
-                    stopped = False
-        return stopped
+    def _stop_engines(self, engines: Sequence[MegatronGeneration]) -> None:
+        """Stop the listed engines at once; ``_stop_engine`` logs each failure."""
+        if not engines:
+            return
+        with ThreadPoolExecutor(max_workers=len(engines)) as pool:
+            list(pool.map(self._stop_engine, engines))
 
     def __del__(self) -> None:
         """Safety net so the engines and services do not outlive the object that built them."""

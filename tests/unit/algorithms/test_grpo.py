@@ -59,6 +59,7 @@ from nemo_rl.algorithms.grpo import (
     _needs_hf_refit_handshake,
     _raise_if_length_penalty_enabled_without_nemo_gym,
     _raise_if_reward_penalties_enabled_without_nemo_gym,
+    _raise_if_single_controller_masking_options_set,
     _resolve_logprob_skip_flags,
     _resolve_message_level_advantage_penalties,
     _restore_adaptive_loss_state,
@@ -1514,6 +1515,26 @@ def test_raise_if_reward_penalties_enabled_without_nemo_gym_allows_nemo_gym(
     _raise_if_reward_penalties_enabled_without_nemo_gym(
         master_config, enable_nemo_gym=True
     )
+
+
+def test_raise_if_single_controller_masking_options_set_noops_on_defaults(
+    mock_grpo_components,
+):
+    _raise_if_single_controller_masking_options_set(
+        mock_grpo_components["master_config"].env
+    )
+
+
+def test_raise_if_single_controller_masking_options_set_rejects_rules(
+    mock_grpo_components,
+):
+    master_config = mock_grpo_components["master_config"]
+    master_config.env["mask_sample_rules"] = [
+        {"field": "evaluation_completed", "equals": False}
+    ]
+
+    with pytest.raises(ValueError, match="SingleController"):
+        _raise_if_single_controller_masking_options_set(master_config.env)
 
 
 def test_raise_if_length_penalty_enabled_without_nemo_gym_noops_when_unset(
@@ -7468,7 +7489,7 @@ def test_gdpo_advantage_estimator_single_reward():
 
 
 def test_gdpo_advantage_estimator_reward_weights():
-    """GDPO per-reward weights: uniform weights match the default; non-uniform differ; wrong length raises."""
+    """GDPO per-reward weights: uniform weights match the default; non-uniform differ; missing key raises."""
     loss_config = ClippedPGLossConfig()
     prompt_ids = torch.tensor([[0], [0], [0]])
     mask = torch.ones(3, 2)
@@ -7489,14 +7510,42 @@ def test_gdpo_advantage_estimator_reward_weights():
     default = run(None)
 
     # Any positive uniform scaling is invariant after the final per-batch normalization.
-    assert torch.allclose(default, run([2.0, 2.0]), atol=1e-5)
+    assert torch.allclose(default, run({"correctness": 2.0, "format": 2.0}), atol=1e-5)
 
     # Non-uniform weights change the advantages.
-    assert not torch.allclose(default, run([1.0, 0.25]), atol=1e-3)
+    assert not torch.allclose(
+        default, run({"correctness": 1.0, "format": 0.25}), atol=1e-3
+    )
 
-    # Wrong number of weights -> ValueError.
-    with pytest.raises(ValueError):
-        run([1.0])
+    # Missing component weight -> ValueError.
+    with pytest.raises(ValueError, match="missing weights.*format"):
+        run({"correctness": 1.0})
+
+
+def test_gdpo_reward_weights_across_environments():
+    prompt_ids = torch.zeros(3, 1, dtype=torch.long)
+    mask = torch.ones(3, 2)
+    a = torch.tensor([1.0, 0.0, 1.0])
+    b = torch.tensor([1.0, 1.0, 0.0])
+    first = {"reward/format": b, "reward/correctness": a}
+    second = {"reward/safety": a, "reward/latency": b}
+
+    def estimator(weights):
+        return GDPOAdvantageEstimator(
+            AdvEstimatorConfig(name="gdpo", reward_weights=weights),
+            ClippedPGLossConfig(),
+        )
+
+    named = estimator(
+        {"correctness": 1.0, "format": 0.0, "latency": 0.0, "safety": 1.0}
+    )
+    first_adv = named.compute_advantage(prompt_ids, None, mask, first)
+    second_adv = named.compute_advantage(prompt_ids, None, mask, second)
+    torch.testing.assert_close(first_adv, second_adv)
+    with pytest.raises(ValueError, match="missing weights.*speed"):
+        named.compute_advantage(
+            prompt_ids, None, mask, {"reward/speed": a, "reward/safety": b}
+        )
 
 
 def test_gdpo_advantage_estimator_skips_trivial_leave_one_out_normalization():

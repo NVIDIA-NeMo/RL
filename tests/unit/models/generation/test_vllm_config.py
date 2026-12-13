@@ -22,6 +22,8 @@ from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.models.generation.interfaces import GenerationConfig
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
+    aged_turn_priority,
+    enable_vllm_turn_priority,
     merge_vllm_hf_overrides,
     resolve_vllm_kv_cache_dtype,
     validate_vllm_async_actor_settings,
@@ -315,10 +317,119 @@ def test_async_actor_settings_allow_omitted_vllm_cfg() -> None:
     validate_vllm_async_actor_settings(cast(VllmConfig, {}))
 
 
+def test_packed_capture_requires_flat_logprobs() -> None:
+    settings = {
+        "packed_capture_logprobs": True,
+        "flat_logprobs": False,
+        "async_engine": True,
+        "expose_http_server": True,
+    }
+    with pytest.raises(ValueError, match="packed_capture_logprobs requires"):
+        validate_vllm_async_actor_settings(cast(VllmConfig, {"vllm_cfg": settings}))
+
+
+@pytest.mark.parametrize("api_server_count", [1, 2])
+def test_packed_capture_accepts_async_http_frontends(api_server_count: int) -> None:
+    validate_vllm_async_actor_settings(
+        cast(
+            VllmConfig,
+            {
+                "vllm_cfg": {
+                    "packed_capture_logprobs": True,
+                    "flat_logprobs": True,
+                    "async_engine": True,
+                    "expose_http_server": True,
+                    "http_api_server_count": api_server_count,
+                }
+            },
+        )
+    )
+
+
 @pytest.mark.parametrize(
-    "policy_overrides", [{}, {"rope_theta": 10000, "shared": "policy"}]
+    "vllm_kwargs",
+    [
+        {},
+        {"scheduling_policy": "priority"},
+        {"scheduling_policy": "priority", "seed": 3},
+    ],
 )
-def test_hf_overrides_keep_generation_only_keys_and_policy_wins(
+def test_turn_priority_serves_the_priority_scheduling_policy(vllm_kwargs: dict) -> None:
+    config = cast(
+        VllmConfig,
+        {"vllm_cfg": {"prioritize_later_turns": True}, "vllm_kwargs": vllm_kwargs},
+    )
+
+    enable_vllm_turn_priority(config)
+
+    assert config["vllm_kwargs"] == {**vllm_kwargs, "scheduling_policy": "priority"}
+    validate_vllm_async_actor_settings(config)
+
+
+def test_turn_priority_creates_the_vllm_kwargs_block() -> None:
+    config = cast(VllmConfig, {"vllm_cfg": {"prioritize_later_turns": True}})
+
+    enable_vllm_turn_priority(config)
+
+    assert config["vllm_kwargs"] == {"scheduling_policy": "priority"}
+
+
+def test_turn_priority_rejects_another_scheduling_policy() -> None:
+    config = cast(
+        VllmConfig,
+        {
+            "vllm_cfg": {"prioritize_later_turns": True},
+            "vllm_kwargs": {"scheduling_policy": "fcfs"},
+        },
+    )
+
+    with pytest.raises(ValueError, match="scheduling_policy is 'fcfs'"):
+        enable_vllm_turn_priority(config)
+    assert config["vllm_kwargs"] == {"scheduling_policy": "fcfs"}
+
+
+def test_turn_priority_serves_dynamos_engines_the_priority_scheduling_policy() -> None:
+    config = cast(
+        VllmConfig, {"dynamo": True, "vllm_cfg": {"prioritize_later_turns": True}}
+    )
+
+    enable_vllm_turn_priority(config)
+
+    assert config["vllm_kwargs"] == {"scheduling_policy": "priority"}
+    validate_vllm_async_actor_settings(config)
+
+
+@pytest.mark.parametrize(
+    "vllm_kwargs, found",
+    [(None, "None"), ({}, "None"), ({"scheduling_policy": "fcfs"}, "'fcfs'")],
+)
+def test_turn_priority_without_the_priority_policy_is_rejected(
+    vllm_kwargs: dict | None, found: str
+) -> None:
+    config: dict = {"vllm_cfg": {"prioritize_later_turns": True}}
+    if vllm_kwargs is not None:
+        config["vllm_kwargs"] = vllm_kwargs
+
+    with pytest.raises(ValueError, match=f"scheduling_policy='priority'.*got {found}"):
+        validate_vllm_async_actor_settings(cast(VllmConfig, config))
+
+
+def test_turn_priority_off_leaves_the_scheduling_policy_alone() -> None:
+    validate_vllm_async_actor_settings(
+        cast(
+            VllmConfig,
+            {
+                "vllm_cfg": {"prioritize_later_turns": False},
+                "vllm_kwargs": {"scheduling_policy": "fcfs"},
+            },
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "policy_overrides", [{}, {"rope_theta": 10000, "shared": "generation"}]
+)
+def test_hf_overrides_keep_generation_only_keys(
     policy_overrides: dict,
 ) -> None:
     generation_only = {"output_dir": "/job/refit"}
@@ -332,7 +443,7 @@ def test_hf_overrides_keep_generation_only_keys_and_policy_wins(
 
     overrides = vllm_kwargs["hf_overrides"]
     assert overrides["generation_only"] == generation_only
-    assert overrides["shared"] == policy_overrides.get("shared", "generation")
+    assert overrides["shared"] == "generation"
     if policy_overrides:
         assert overrides["rope_theta"] == 10000
     assert vllm_kwargs["skip_mm_profiling"] is True
@@ -359,3 +470,106 @@ def test_hf_overrides_without_policy_key() -> None:
     vllm_kwargs = {}
     merge_vllm_hf_overrides(vllm_kwargs, {})
     assert vllm_kwargs == {"hf_overrides": {}}
+
+
+def test_turn_priority_aging_is_validated_with_turn_priority() -> None:
+    config = cast(
+        VllmConfig,
+        {
+            "vllm_cfg": {
+                "prioritize_later_turns": True,
+                "turn_priority_aging_s": 2.0,
+            },
+            "vllm_kwargs": {"scheduling_policy": "priority"},
+        },
+    )
+
+    validate_vllm_async_actor_settings(config)
+
+
+def test_turn_priority_aging_without_turn_priority_is_rejected() -> None:
+    config = cast(VllmConfig, {"vllm_cfg": {"turn_priority_aging_s": 2.0}})
+
+    with pytest.raises(ValueError, match="prioritize_later_turns, which is not set"):
+        validate_vllm_async_actor_settings(config)
+
+
+@pytest.mark.parametrize("aging_s", [0, -1.0])
+def test_turn_priority_aging_must_be_positive(aging_s: float) -> None:
+    config = cast(
+        VllmConfig,
+        {
+            "vllm_cfg": {
+                "prioritize_later_turns": True,
+                "turn_priority_aging_s": aging_s,
+            },
+            "vllm_kwargs": {"scheduling_policy": "priority"},
+        },
+    )
+
+    with pytest.raises(ValueError, match="must be positive"):
+        validate_vllm_async_actor_settings(config)
+
+
+def test_aged_turn_priority_orders_by_turns_then_time_waited() -> None:
+    def key(turns: int, arrival_s: float) -> int:
+        return aged_turn_priority(
+            -turns, aging_s=2.0, arrival_ms=round((1_700_000_000 + arrival_s) * 1000)
+        )
+
+    # Arriving together, the later turn goes first.
+    assert key(10, 0) < key(0, 0)
+    # A first turn that has waited 2 s per turn of difference ties a later turn
+    # arriving now; one that has waited longer goes first.
+    assert key(0, 0) == key(10, 20)
+    assert key(0, 0) < key(10, 21)
+    assert key(10, 21) < key(0, 22)
+    # It stays within vLLM's int64 priority bounds.
+    assert -(2**63) <= key(1000, 0) < key(0, 10**6) <= 2**63 - 1
+
+
+def test_hf_overrides_conflicting_values_raise() -> None:
+    vllm_kwargs = {"hf_overrides": {"rope_theta": 1.0, "other": "keep"}}
+
+    with pytest.raises(ValueError, match=r"\['rope_theta'\]"):
+        merge_vllm_hf_overrides(
+            vllm_kwargs, {"hf_config_overrides": {"rope_theta": 2.0}}
+        )
+
+
+def test_hf_overrides_disjoint_nested_sub_keys_merge() -> None:
+    vllm_kwargs = {"hf_overrides": {"text_config": {"max_position_embeddings": 8192}}}
+
+    merge_vllm_hf_overrides(
+        vllm_kwargs,
+        {"hf_config_overrides": {"text_config": {"router_aux_loss_coef": 0.0}}},
+    )
+
+    assert vllm_kwargs["hf_overrides"] == {
+        "text_config": {"max_position_embeddings": 8192, "router_aux_loss_coef": 0.0}
+    }
+
+
+def test_hf_overrides_conflicting_nested_leaf_raises_with_full_path() -> None:
+    vllm_kwargs = {"hf_overrides": {"text_config": {"rope_theta": 1.0, "other": 1}}}
+
+    with pytest.raises(ValueError, match=r"\['text_config\.rope_theta'\]"):
+        merge_vllm_hf_overrides(
+            vllm_kwargs,
+            {"hf_config_overrides": {"text_config": {"rope_theta": 2.0}}},
+        )
+
+
+def test_hf_overrides_policy_nested_mapping_is_not_aliased() -> None:
+    policy_overrides = {"text_config": {"router_aux_loss_coef": 0.0}}
+    vllm_kwargs = {}
+
+    merge_vllm_hf_overrides(vllm_kwargs, {"hf_config_overrides": policy_overrides})
+    vllm_kwargs["hf_overrides"]["text_config"]["extra"] = 1
+
+    assert policy_overrides == {"text_config": {"router_aux_loss_coef": 0.0}}
+
+
+def test_hf_overrides_non_mapping_generation_overrides_are_rejected() -> None:
+    with pytest.raises(ValueError, match="must be a mapping"):
+        merge_vllm_hf_overrides({"hf_overrides": "oops"}, {})

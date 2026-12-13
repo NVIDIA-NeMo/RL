@@ -118,6 +118,9 @@ from nemo_rl.models.generation.vllm.generation_cut_route import (  # noqa: E402
     held_acks,
     merge_cut_receipts,
 )
+from nemo_rl.models.generation.vllm.packed_logprobs import (  # noqa: E402
+    PackedSelectedLogprobs,
+)
 from nemo_rl.models.generation.vllm.progress_reader import (  # noqa: E402
     VllmProgressReader,
 )
@@ -347,6 +350,73 @@ def test_setup_token_capture_installs_capture_with_vllm_adapter(monkeypatch):
     assert payload["required_prefix_token_ids"] == [1, 2]
 
 
+def test_setup_packed_capture_requires_an_http_server() -> None:
+    worker = _fake_worker()
+    worker.cfg["vllm_cfg"]["packed_capture_logprobs"] = True
+    with pytest.raises(ValueError, match="Packed captured logprobs require"):
+        asyncio.run(worker.setup_token_capture({}, "staging", **_PREFIX_BATCH_LIMITS))
+
+
+@pytest.mark.parametrize("top_logprobs", [0, 4])
+@pytest.mark.parametrize("child_frontends", [False, True])
+def test_setup_packed_capture_installs_on_engine_loop(
+    monkeypatch: pytest.MonkeyPatch, child_frontends: bool, top_logprobs: int
+) -> None:
+    worker = _fake_worker()
+    worker.cfg["vllm_cfg"]["packed_capture_logprobs"] = True
+    sink = _MemorySink()
+    monkeypatch.setattr(
+        "nemo_rl.data_plane.build_data_plane_client",
+        lambda *args, **kwargs: MagicMock(),
+    )
+    monkeypatch.setattr(
+        "nemo_rl.data_plane.tq_token_sink.TQTokenSink", lambda *args, **kwargs: sink
+    )
+    processor = object()
+    installs = []
+
+    async def on_engine_loop(operation):
+        installs.append("engine_loop")
+        return await operation()
+
+    def install_hook(output_processor, is_captured, *, history_factory):
+        assert output_processor is processor
+        # Set both values here: an earlier test in the session may leave one set.
+        token = _CAPTURED_MODEL_CALL.set(None)
+        try:
+            assert not is_captured()
+            _CAPTURED_MODEL_CALL.set("captured-call")
+            assert is_captured()
+        finally:
+            _CAPTURED_MODEL_CALL.reset(token)
+        installs.append(history_factory)
+        return MagicMock()
+
+    monkeypatch.setattr(
+        "nemo_rl.models.generation.vllm.vllm_worker_async.PackedCaptureLogprobs",
+        install_hook,
+    )
+    worker._http_engine_client = SimpleNamespace(
+        output_processor=processor, _run_on_engine_loop=on_engine_loop
+    )
+    if child_frontends:
+        # Each child frontend runs this same setup on its own output processor.
+        worker._api_server_pool = SimpleNamespace(
+            command=AsyncMock(side_effect=lambda name, *args: installs.append(name))
+        )
+    assert (
+        asyncio.run(
+            worker.setup_token_capture(
+                {}, "staging", top_logprobs=top_logprobs, **_PREFIX_BATCH_LIMITS
+            )
+        )
+        is None
+    )
+    assert installs[:2] == ["engine_loop", PackedSelectedLogprobs]
+    assert installs[2:] == (["capture"] if child_frontends else [])
+    assert worker._packed_capture_hook is not None
+
+
 def test_setup_token_capture_skips_non_model_owners(monkeypatch):
     worker = _fake_worker(is_model_owner=False)
     installed = asyncio.run(
@@ -432,6 +502,7 @@ def test_owner_sends_child_frontends_every_capture_setting(monkeypatch):
         "prefix_write_max_tokens": 13,
         "prefix_writers": 19,
         "prefix_read_max_rows": 17,
+        "invalidate_rewritten_history": True,
     }
 
     asyncio.run(
@@ -491,6 +562,7 @@ def test_generation_setup_token_capture_fans_out(monkeypatch):
         generation_cut_control_token=None,
         generation_cut_control_timeout_s=60.0,
         **_PREFIX_BATCH_LIMITS,
+        invalidate_rewritten_history=False,
         run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
     )
 
@@ -1329,6 +1401,7 @@ def test_generation_setup_token_capture_keeps_its_arguments_for_restarts(
         "top_logprobs": top_logprobs,
         **cut_arguments,
         **_PREFIX_BATCH_LIMITS,
+        "invalidate_rewritten_history": False,
     }
     assert gen._token_capture_media is None
     gen.worker_group.run_all_workers_single_data.assert_called_once_with(
@@ -1628,6 +1701,88 @@ def test_request_capture_round_trip_stages_and_rides_coords(
     assert content["choices"] == [
         {"index": 0, "message": {"role": "assistant", "content": "x"}}
     ]
+    assert len(worker._capture_registry) == 0
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("root_cause", ["no_prefix_match", "boundary"])
+@pytest.mark.parametrize("wire_roundtrip", [False, True])
+@pytest.mark.asyncio
+async def test_rewritten_history_call_is_served_but_fails_its_capture(
+    monkeypatch, enabled: bool, root_cause: str, wire_roundtrip: bool
+) -> None:
+    from nemo_gym.token_id_capture.replay import replay_context
+
+    from tests.unit.experience.test_capture_context import candidate
+    from tests.unit.models.generation.test_vllm_chat_template_wiring import (
+        _build_server,
+        _OnlineRenderer,
+    )
+
+    renderer = _build_server(monkeypatch, {})[0][0]
+    from nemo_rl.models.generation.vllm import chat_server
+    from nemo_rl.models.generation.vllm.prompt_and_capture import PreparedPrompt
+
+    sink = _MemorySink()
+    worker = _worker_with_capture(sink)
+    worker._invalidate_rewritten_history = enabled
+    renderer._host = worker
+    renderer.renderer = SimpleNamespace(tokenizer=SimpleNamespace(eos_token_id=2))
+    renderer.model_config = SimpleNamespace(max_model_len=4096)
+    history = [
+        {"role": "user", "content": "task"},
+        {"role": "assistant", "content": "earlier answer"},
+        {"role": "user", "content": "next"},
+    ]
+    admission = CaptureAdmission(
+        capture_key="r0",
+        model_call_id="c2",
+        mode="text",
+        root_reason="no_prefix_match",
+        request_replay=replay_context(history, render_digest="b" * 64),
+    )
+    messages = history
+    if root_cause == "boundary":
+        admission = candidate()
+        messages = [{"role": "user", "content": "converted history and observation"}]
+    request = _FakeRequest(
+        ng_capture=admission.model_dump(mode="json"),
+        stream=False,
+    )
+    request.model_copy = lambda *, update: _FakeRequest(**(vars(request) | update))
+
+    async def render(self, **kwargs):
+        return messages, [{"prompt_token_ids": [10, 11]}]
+
+    monkeypatch.setattr(_OnlineRenderer, "preprocess_chat", render, raising=False)
+    start_capture = chat_server.start_capture
+
+    async def start_from_wire(host, request, engine_prompt, plan, **kwargs):
+        assert plan.rewritten_history
+        assert plan.admission.request_replay is None
+        assert plan.admission.root_reason is None
+        restored = PreparedPrompt.from_json(
+            json.loads(json.dumps(plan.to_json())),
+            prompt_token_ids=plan.prompt_token_ids,
+            parse_admission=lambda raw: (
+                None if raw is None else CaptureAdmission.model_validate(raw)
+            ),
+        )
+        await start_capture(host, request, engine_prompt, restored, **kwargs)
+
+    if wire_roundtrip:
+        monkeypatch.setattr(chat_server, "start_capture", start_from_wire)
+    await renderer.preprocess_chat(request, messages, None, "string", {})
+    content = VllmAsyncGenerationWorkerImpl._finish_request_capture(
+        worker, request, _served_content([12], [-0.1])
+    )
+    # The harness still gets the completion; with the option on the ledger
+    # records a failure, which masks the rollout.
+    assert content["choices"][0]["message"]["content"] == "x"
+    assert content["ng_commit_coords"]["disposition"] == (
+        "capture_failed" if enabled else "staged"
+    )
+    assert len(sink.records) == (0 if enabled else 1)
     assert len(worker._capture_registry) == 0
 
 
@@ -3106,6 +3261,7 @@ def _restore_through_start_capture(
         admission=admission,
         serving_admission=admission,
         verify_retained_media=False,
+        rewritten_history=False,
     )
     asyncio.run(
         start_capture(
@@ -4469,7 +4625,7 @@ def test_omni_capture_setup_rejects_video_pruning(
         worker._http_engine_client = MagicMock(name="http_engine_client")
         worker._progress_reader = MagicMock(name="progress_reader")
         # Setup checks whether cuts stage router-replay routes; this call has none.
-        worker.cfg = {}
+        worker.cfg = {"vllm_cfg": {}}
     if pruning_rate:
         with pytest.raises(ValueError, match="video token pruning"):
             asyncio.run(

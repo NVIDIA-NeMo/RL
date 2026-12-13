@@ -14,7 +14,10 @@ from nemo_gym.token_id_capture.staging.records import (
 )
 from pydantic import ValidationError
 
-from nemo_rl.models.generation.capture_context import decide_capture_input
+from nemo_rl.models.generation.capture_context import (
+    decide_capture_input,
+    rewrites_history,
+)
 
 pytestmark = pytest.mark.nemo_gym
 
@@ -46,6 +49,47 @@ def candidate(items=None, **overrides):
     return CaptureAdmission(**values)
 
 
+SUBAGENT_TASK = [
+    {"role": "system", "content": "subagent instructions"},
+    {"role": "user", "content": "delegated task"},
+]
+
+
+@pytest.mark.parametrize(
+    "items,root_reason,expected",
+    [
+        # Rewritten history: assistant output that matches no captured call.
+        (HISTORY + [OBSERVATION], "no_prefix_match", True),
+        (HISTORY + [OBSERVATION], "non_user_suffix", True),
+        (HISTORY + [OBSERVATION], "ambiguous_candidate", True),
+        # A subagent's first call and the rollout's first call are kept.
+        (SUBAGENT_TASK, "no_prefix_match", False),
+        (HISTORY + [OBSERVATION], "first_call", False),
+        (HISTORY + [OBSERVATION], None, False),
+    ],
+)
+def test_rewritten_history_is_a_later_root_with_assistant_output(
+    items, root_reason, expected
+):
+    admission = CaptureAdmission(
+        capture_key="a",
+        model_call_id="b",
+        mode="text",
+        request_replay=replay_context(items, render_digest="b" * 64),
+        root_reason=root_reason,
+    )
+    assert rewrites_history(admission) is expected
+    assert decide_capture_input(admission, messages=items).rewritten_history is expected
+
+
+def test_candidates_and_plain_admissions_do_not_rewrite_history():
+    assert not rewrites_history(None)
+    assert not rewrites_history(candidate())
+    assert not rewrites_history(
+        CaptureAdmission(capture_key="a", model_call_id="c", mode="text")
+    )
+
+
 def test_compatible_request_preserves_prefix_and_links_delta_capture():
     decision = decide_capture_input(candidate(), messages=HISTORY + [OBSERVATION])
     assert decision.storage is decision.serving
@@ -54,6 +98,7 @@ def test_compatible_request_preserves_prefix_and_links_delta_capture():
     assert decision.serving.parent_call_id == "previous"
     assert decision.serving.required_prefix_token_ids == [10, 11, 2]
     assert decision.verify_retained_media
+    assert not decision.rewritten_history
 
 
 def test_an_unproven_response_boundary_roots_a_new_segment():
@@ -307,8 +352,14 @@ def test_paired_root_append_root_append_keeps_exact_tokens(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "root_reason,expected",
+    [(None, False), ("first_call", False), ("no_prefix_match", True)],
+)
 async def test_worker_managed_root_clears_untrusted_prefix_and_keeps_media_check(
     monkeypatch,
+    root_reason,
+    expected,
 ):
     from types import SimpleNamespace
     from unittest.mock import MagicMock
@@ -352,6 +403,7 @@ async def test_worker_managed_root_clears_untrusted_prefix_and_keeps_media_check
         model_call_id="b",
         mode="text",
         request_replay=replay_context(HISTORY, render_digest="b" * 64),
+        root_reason=root_reason,
     )
     request = SimpleNamespace(
         ng_capture=admission.model_dump(), required_prefix_token_ids=[999]
@@ -365,6 +417,7 @@ async def test_worker_managed_root_clears_untrusted_prefix_and_keeps_media_check
     assert capture_media.call_args.kwargs["admission"].mode == "text"
     begin.assert_called_once()
     assert begin.call_args.args[1] == [10, 11]
+    assert begin.call_args.kwargs["rewritten_history"] is expected
 
 
 @pytest.mark.parametrize("stable", [False, True])
@@ -379,6 +432,7 @@ def test_system_suffix_requires_rendered_prefix_proof(
         rendered_prefix_is_stable=stable,
     )
     assert decision.storage.mode == ("token_in" if stable else "text")
+    assert decision.rewritten_history is not stable
     assert decision.storage.generation_cut == cut
     assert (decision.serving is not None) == (stable or cut is not None)
     if stable:
