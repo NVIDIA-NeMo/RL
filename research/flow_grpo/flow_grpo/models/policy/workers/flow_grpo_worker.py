@@ -151,7 +151,7 @@ def assert_lora_targets_hit(transformer: Any, target_modules: list[str]) -> None
     targets = 720 total).
     """
     from nemo_automodel.components._peft.lora import LinearLoRA
-    from nemo_automodel.components._peft.module_matcher import wildcard_match
+    from nemo_automodel.components._peft.module_matcher import _pattern_matches
 
     lora_names = [
         name
@@ -162,15 +162,16 @@ def assert_lora_targets_hit(transformer: Any, target_modules: list[str]) -> None
         pattern
         for pattern in target_modules
         if not any(
-            name == pattern or wildcard_match(pattern, name) for name in lora_names
+            _pattern_matches(pattern, name.rsplit(".", 1)[-1], name)
+            for name in lora_names
         )
     ]
     if not lora_names or missed:
         raise RuntimeError(
             f"LoRA injection hit {len(lora_names)} modules but these "
             f"target_modules matched nothing: {missed or target_modules}. "
-            "Automodel target_modules are full-path wildcard patterns "
-            "('*.attn.to_q'), not peft-style bare suffixes ('to_q')."
+            "Check that each target_modules pattern matches a Linear module "
+            "(either a plain trailing name like 'to_q' or a wildcard path like '*.attn.to_q')."
         )
 
 

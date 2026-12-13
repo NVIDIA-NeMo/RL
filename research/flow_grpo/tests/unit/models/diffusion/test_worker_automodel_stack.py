@@ -138,7 +138,7 @@ def test_full_path_targets_inject_and_pass_fail_loud_check():
     assert_lora_targets_hit(model, ["*.attn.to_q", "*.attn.to_k"])
 
 
-def test_bare_suffix_targets_match_nothing_and_fail_loud():
+def test_bare_suffix_targets_match_nested_modules():
     from flow_grpo.models.policy.workers.flow_grpo_worker import (
         assert_lora_targets_hit,
         build_peft_config,
@@ -146,14 +146,29 @@ def test_bare_suffix_targets_match_nothing_and_fail_loud():
     from nemo_automodel.components._peft.lora import apply_lora_to_linear_modules
 
     model = _TinyTransformer()
-    # peft-style bare suffixes: ModuleMatcher anchors the whole FQN, so this
-    # silently injects nothing — exactly the failure the check must catch.
+    # Automodel #5148 matches plain target_modules names against trailing
+    # dotted segments (HF PEFT convention).
     hits = apply_lora_to_linear_modules(
         model, build_peft_config(_lora_cfg_dict(target_modules=["to_q", "to_k"]))
     )
+    assert hits == 4
+    assert_lora_targets_hit(model, ["to_q", "to_k"])
+
+
+def test_unmatched_targets_hit_nothing_and_fail_loud():
+    from flow_grpo.models.policy.workers.flow_grpo_worker import (
+        assert_lora_targets_hit,
+        build_peft_config,
+    )
+    from nemo_automodel.components._peft.lora import apply_lora_to_linear_modules
+
+    model = _TinyTransformer()
+    hits = apply_lora_to_linear_modules(
+        model, build_peft_config(_lora_cfg_dict(target_modules=["nonexistent_proj"]))
+    )
     assert hits == 0
-    with pytest.raises(RuntimeError, match="full-path"):
-        assert_lora_targets_hit(model, ["to_q", "to_k"])
+    with pytest.raises(RuntimeError, match="matched nothing"):
+        assert_lora_targets_hit(model, ["nonexistent_proj"])
 
 
 def test_partially_missed_targets_fail_loud_and_name_offenders():
