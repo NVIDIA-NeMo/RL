@@ -807,6 +807,96 @@ def test_configure_generation_config_selects_trtllm_load_format() -> None:
     assert evaluation["trtllm_cfg"]["load_format"] == "auto"
 
 
+@pytest.mark.parametrize("backend_value", [None, "DEFAULT", "NIXL", "nixl"])
+def test_maybe_configure_trtllm_nixl_env_replaces_tcp_for_disagg(
+    monkeypatch, backend_value
+) -> None:
+    import os
+
+    from nemo_rl.models.generation.trtllm.config import maybe_configure_trtllm_nixl_env
+
+    monkeypatch.setenv("UCX_TLS", "tcp")
+    monkeypatch.setenv("UCX_NET_DEVICES", "all")
+    monkeypatch.delenv("UCX_MODULES", raising=False)
+
+    cfg = _disagg_config()
+    if backend_value is not None:
+        cfg["trtllm_kwargs"] = {"cache_transceiver_config": {"backend": backend_value}}
+
+    maybe_configure_trtllm_nixl_env(cfg)
+
+    assert os.environ["UCX_TLS"] == "rc,cuda_copy,cuda_ipc,self,sm"
+    assert os.environ["UCX_MODULES"] == "^fuse"
+    assert os.environ["UCX_NET_DEVICES"] == "all"
+
+
+def test_maybe_configure_trtllm_nixl_env_preserves_valid_rdma_tls(monkeypatch) -> None:
+    import os
+
+    from nemo_rl.models.generation.trtllm.config import maybe_configure_trtllm_nixl_env
+
+    monkeypatch.setenv("UCX_TLS", "rc_x,cuda_copy,cuda_ipc,self,sm")
+    monkeypatch.setenv("UCX_NET_DEVICES", "all")
+
+    maybe_configure_trtllm_nixl_env(_disagg_config())
+
+    assert os.environ["UCX_TLS"] == "rc_x,cuda_copy,cuda_ipc,self,sm"
+
+
+@pytest.mark.parametrize(
+    "cfg",
+    [
+        None,
+        {"backend": "vllm", "disaggregation": {"enabled": True}},
+        _config(),
+        {
+            **_disagg_config(),
+            "trtllm_kwargs": {"cache_transceiver_config": {"backend": "UCX"}},
+        },
+        {
+            **_disagg_config(
+                prefill_engine={"trtllm_kwargs": {"enable_chunked_prefill": True}}
+            ),
+            "trtllm_kwargs": {"cache_transceiver_config": {"backend": "MPI"}},
+        },
+    ],
+)
+def test_maybe_configure_trtllm_nixl_env_is_noop_when_not_trtllm_nixl_disagg(
+    monkeypatch, cfg
+) -> None:
+    import os
+
+    from nemo_rl.models.generation.trtllm.config import maybe_configure_trtllm_nixl_env
+
+    monkeypatch.setenv("UCX_TLS", "tcp")
+    monkeypatch.setenv("UCX_NET_DEVICES", "eth0")
+
+    maybe_configure_trtllm_nixl_env(cfg)
+
+    assert os.environ["UCX_TLS"] == "tcp"
+    assert os.environ["UCX_NET_DEVICES"] == "eth0"
+
+
+def test_maybe_configure_trtllm_nixl_env_honors_role_override(monkeypatch) -> None:
+    import os
+
+    from nemo_rl.models.generation.trtllm.config import maybe_configure_trtllm_nixl_env
+
+    monkeypatch.setenv("UCX_TLS", "tcp")
+    monkeypatch.setenv("UCX_NET_DEVICES", "all")
+
+    cfg = _disagg_config(
+        prefill_engine={
+            "trtllm_kwargs": {"cache_transceiver_config": {"backend": "NIXL"}}
+        }
+    )
+    cfg["trtllm_kwargs"] = {"cache_transceiver_config": {"backend": "UCX"}}
+
+    maybe_configure_trtllm_nixl_env(cfg)
+
+    assert os.environ["UCX_TLS"] == "rc,cuda_copy,cuda_ipc,self,sm"
+
+
 def test_configure_generation_config_forces_dummy_for_fp8() -> None:
     """An FP8 engine has no loadable checkpoint: the BF16 refit builds its weights."""
     from nemo_rl.models.generation import configure_generation_config
