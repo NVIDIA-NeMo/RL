@@ -122,6 +122,7 @@ from nemo_rl.utils.config import (
     load_config,
     register_omegaconf_resolvers,
 )
+from nemo_rl.utils.length_penalty import LengthPenaltyConfig
 from nemo_rl.utils.logger import LoggerConfig, WandbConfig
 
 # Captured at import, before the patched_factories fixture swaps it for a mock.
@@ -856,6 +857,89 @@ def test_generation_top_logprobs_requires_capture():
     validate_single_controller_config(mc)
 
 
+def test_gdpo_requires_non_capture_rollouts():
+    mc = _make_master_config(megatron_enabled=True)
+    mc.grpo.adv_estimator = AdvEstimatorConfig(name="gdpo")
+    validate_single_controller_config(mc)
+    mc.token_capture.enabled = True
+    with pytest.raises(NotImplementedError, match="token_capture.enabled=false"):
+        validate_single_controller_config(mc)
+
+
+@pytest.mark.parametrize(
+    ("use_kl_in_reward", "coefficient"), [(True, 0.01), (False, 0.01), (True, 0.0)]
+)
+def test_gdpo_reward_side_kl(use_kl_in_reward, coefficient):
+    mc = _make_master_config(
+        megatron_enabled=True,
+        loss_cfg=ClippedPGLossConfig(
+            use_kl_in_reward=use_kl_in_reward, reference_policy_kl_penalty=coefficient
+        ),
+    )
+    mc.grpo.adv_estimator = AdvEstimatorConfig(name="gdpo")
+    if use_kl_in_reward and coefficient:
+        with pytest.raises(NotImplementedError, match="use_kl_in_reward=false"):
+            validate_single_controller_config(mc)
+    else:
+        validate_single_controller_config(mc)
+
+
+def test_gdpo_rejects_reward_shaping():
+    mc = _make_master_config(megatron_enabled=True)
+    mc.grpo.adv_estimator = AdvEstimatorConfig(name="gdpo")
+    mc.grpo.reward_shaping = RewardShapingConfig(
+        enabled=True,
+        overlong_buffer_length=512,
+        overlong_buffer_penalty=1,
+        max_response_length=4096,
+    )
+    with pytest.raises(NotImplementedError, match="reward_shaping.enabled=false"):
+        validate_single_controller_config(mc)
+
+
+def test_gdpo_rejects_length_penalty():
+    mc = _make_master_config(megatron_enabled=True, env={"should_use_nemo_gym": True})
+    mc.policy["generation"]["vllm_cfg"] = {
+        "async_engine": True,
+        "expose_http_server": True,
+    }
+    mc.grpo.adv_estimator = AdvEstimatorConfig(name="gdpo")
+    mc.grpo.length_penalty = LengthPenaltyConfig()
+    with pytest.raises(NotImplementedError, match="Remove grpo.length_penalty"):
+        validate_single_controller_config(mc)
+
+
+def test_gdpo_rejects_reward_penalties():
+    mc = _make_master_config(megatron_enabled=True, env={"should_use_nemo_gym": True})
+    mc.policy["generation"]["vllm_cfg"] = {
+        "async_engine": True,
+        "expose_http_server": True,
+    }
+    mc.grpo.adv_estimator = AdvEstimatorConfig(name="gdpo")
+    mc.reward_penalties = RewardPenaltyConfig(penalize_empty_final_answer=True)
+    with pytest.raises(NotImplementedError, match="reward_penalties.penalize_"):
+        validate_single_controller_config(mc)
+
+
+def test_gdpo_rejects_effort_shaping():
+    mc = _make_master_config(
+        megatron_enabled=True,
+        env={
+            "should_use_nemo_gym": True,
+            "nemo_gym": {
+                "effort_levels": {"low_weight": 1.0, "low_string": "<budget>"}
+            },
+        },
+    )
+    mc.policy["generation"]["vllm_cfg"] = {
+        "async_engine": True,
+        "expose_http_server": True,
+    }
+    mc.grpo.adv_estimator = AdvEstimatorConfig(name="gdpo")
+    with pytest.raises(NotImplementedError, match="env.nemo_gym.effort_levels"):
+        validate_single_controller_config(mc)
+
+
 def test_token_capture_top_logprobs_rejects_megatron_generation():
     mc = _make_master_config(
         backend="megatron",
@@ -1071,35 +1155,58 @@ def _patched_gym_token_capture(finalizer_actors, *, router_replay: bool = False)
 class TestSetup:
     """setup arg validation + actor_args assembly."""
 
-    @pytest.mark.parametrize("colocated", [False, True])
-    def test_nvfp4_pertoken_rejected_before_setup_factories(
-        self, patched_factories: dict[str, Any], colocated: bool
+    @pytest.mark.parametrize(
+        ("algorithm", "entry_point"),
+        [
+            ("grpo", "single_controller"),
+            ("disabled_distillation", "single_controller"),
+            ("distillation", "single_controller_distillation"),
+            ("ppo", "single_controller_ppo"),
+        ],
+    )
+    def test_nvfp4_pertoken_entry_point_names_the_algorithm(
+        self, patched_factories: dict[str, Any], algorithm: str, entry_point: str
     ) -> None:
-        mc = _make_master_config(colocated=colocated, megatron_enabled=True)
-        mc.policy["generation"]["nvfp4_pertoken_rollout"] = {"enabled": True}
+        """Only plain GRPO is validated; PPO and enabled distillation must warn."""
 
-        with pytest.raises(
-            ValueError,
-            match="SingleController does not support generation.nvfp4_pertoken_rollout",
+        class _ReachedNormalization(Exception):
+            pass
+
+        mc = _make_master_config(
+            megatron_enabled=True,
+            env={"should_use_nemo_gym": algorithm == "distillation"},
+        )
+        mc.policy["generation"]["nvfp4_pertoken_rollout"] = {"enabled": True}
+        if algorithm == "ppo":
+            mc.ppo = PPOConfig.model_construct(**dict(mc.grpo))
+            mc.grpo = None
+            mc.value = {"megatron_cfg": {"enabled": True}, "train_global_batch_size": 8}
+            mc.value_loss_fn = MseValueLossConfig()
+        elif algorithm == "distillation":
+            mc.grpo.adv_estimator = AdvEstimatorConfig(name="opd")
+            mc.on_policy_distillation = OnPolicyDistillationConfig(
+                enabled=True,
+                teacher_model_by_agent_name={"teacher": "/ckpt/teacher"},
+                default_teacher_alias="teacher",
+                non_colocated_teachers={"enabled": True},
+            )
+        elif algorithm == "disabled_distillation":
+            mc.on_policy_distillation = OnPolicyDistillationConfig(enabled=False)
+
+        # Stop setup at the call: the builders must not have run before it.
+        with (
+            patch.object(
+                sc_setup_mod,
+                "normalize_nvfp4_pertoken_policy_config",
+                side_effect=_ReachedNormalization,
+            ) as normalize,
+            pytest.raises(_ReachedNormalization),
         ):
             setup_single_controller(mc, MagicMock(pad_token_id=0))
 
-        for factory in (
-            "setup_response_data",
-            "_build_clusters",
-            "_build_generation",
-            "_build_trainer",
-        ):
+        normalize.assert_called_once_with(mc.policy, entry_point=entry_point)
+        for factory in ("_build_clusters", "_build_generation", "_build_trainer"):
             patched_factories[factory].assert_not_called()
-
-    @pytest.mark.parametrize("rollout", [None, {"enabled": False}])
-    def test_nvfp4_pertoken_off_preserves_single_controller_validation(
-        self, rollout: dict[str, bool] | None
-    ) -> None:
-        mc = _make_master_config()
-        if rollout is not None:
-            mc.policy["generation"]["nvfp4_pertoken_rollout"] = rollout
-        validate_single_controller_config(mc)
 
     def test_materializes_native_lora_before_build_factories(self, patched_factories):
         mc = _make_master_config()

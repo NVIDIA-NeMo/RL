@@ -25,6 +25,7 @@ import asyncio
 import copy
 import logging
 import secrets
+import time
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -82,6 +83,7 @@ from nemo_rl.models.generation.prefix_recovery.restore import (
 from nemo_rl.models.generation.vllm.captured_chat_logprobs import (
     CapturedChatLogprobsMixin,
 )
+from nemo_rl.models.generation.vllm.config import aged_turn_priority
 from nemo_rl.models.generation.vllm.generation_cut_route import (
     register_generation_cut_route,
 )
@@ -157,6 +159,22 @@ class NeMoRLMeasureChatRequest(NeMoRLChatCompletionRequest):
 
     def build_tok_params(self, model_config: Any) -> Any:
         return replace(super().build_tok_params(model_config), max_total_tokens=None)
+
+
+def apply_scheduling_priority(request: Any, *, vllm_cfg: Mapping[str, Any]) -> None:
+    """Set the priority vLLM schedules a Gym call at, from the turn priority it brought.
+
+    With ``vllm_cfg.turn_priority_aging_s`` the priority is aged at the call's
+    arrival. The native route and the Dynamo engine adapter both call this, so a
+    call is scheduled the same way on either path.
+    """
+    aging_s = vllm_cfg.get("turn_priority_aging_s")
+    if aging_s is not None:
+        request.priority = aged_turn_priority(
+            request.priority,
+            aging_s=aging_s,
+            arrival_ms=time.time_ns() // 1_000_000,
+        )
 
 
 def chat_request_from_render(request: dict[str, Any]) -> NeMoRLChatCompletionRequest:
@@ -1024,6 +1042,7 @@ def register_routes(
                 )
                 for field, value in sampling.items():
                     setattr(request, field, value)
+            apply_scheduling_priority(request, vllm_cfg=generation_config["vllm_cfg"])
             generator = await openai_serving_chat.create_chat_completion(
                 request, raw_request
             )
