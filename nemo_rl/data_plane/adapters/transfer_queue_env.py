@@ -143,6 +143,46 @@ def _wanted_engine_env() -> dict[str, str]:
     return wanted
 
 
+def configure_nixl_ucx_env(*, reason: str = "NIXL data plane") -> None:
+    """Ensure ``UCX_MODULES``, ``UCX_TLS``, and ``UCX_NET_DEVICES`` are RDMA-safe for NIXL.
+
+    Shared by the NIXL data plane and TRT-LLM's NIXL KV cache transceiver so
+    both handle clusters that inject ``UCX_TLS=tcp`` or netdevs like ``eth0``
+    identically before ``init_ray()`` snapshots the driver environment.
+    """
+    from nemo_rl.data_plane.nixl.errors import TransportPolicyError
+    from nemo_rl.data_plane.nixl.nixl_io import check_rdma_only
+
+    # Before any UCX loads: HPC-X's libucs_fuse is dlopen'ed RTLD_GLOBAL
+    # and would capture NIXL's bundled UCX (design doc, "Images with HPC-X").
+    os.environ.setdefault("UCX_MODULES", "^fuse")
+    tls = os.environ.get("UCX_TLS", "")
+    try:
+        check_rdma_only({"UCX_TLS": tls})
+    except TransportPolicyError:
+        if tls:
+            log.warning("Replacing UCX_TLS=%s: %s requires RDMA/CUDA", tls, reason)
+        os.environ["UCX_TLS"] = "rc,cuda_copy,cuda_ipc,self,sm"
+    devs = os.environ.get("UCX_NET_DEVICES", "all").split(",")
+    if devs != ["all"] and any(d and ":" not in d for d in devs):
+        log.warning(
+            "Dropping network interfaces from UCX_NET_DEVICES=%s", ",".join(devs)
+        )
+        # Not ``all``: UCX could then pick the management port rdma_rails() skips.
+        rdma_devs = [d for d in devs if ":" in d] or [
+            f"{dev}:1" for dev in rdma_rails()
+        ]
+        if not rdma_devs:
+            raise TransportPolicyError(
+                f"UCX_NET_DEVICES={','.join(devs)} names no RDMA device and "
+                f"this host has no active RDMA rail; {reason} is RDMA-only."
+            )
+        # Set, never delete: init_ray() ships os.environ, so a deleted key
+        # never reaches the workers.
+        os.environ["UCX_NET_DEVICES"] = ",".join(rdma_devs)
+    check_rdma_only()  # asserts the swap above left UCX RDMA-only
+
+
 def configure_engine_env(cfg: DataPlaneConfig) -> None:
     """Set the engine knobs that must be identical in every process.
 
@@ -181,38 +221,7 @@ def configure_engine_env(cfg: DataPlaneConfig) -> None:
             purpose — the alternative is a run that looks configured and is not.
     """
     if cfg["backend"] == "nixl":
-        from nemo_rl.data_plane.nixl.errors import TransportPolicyError
-        from nemo_rl.data_plane.nixl.nixl_io import check_rdma_only
-
-        # Before any UCX loads: HPC-X's libucs_fuse is dlopen'ed RTLD_GLOBAL
-        # and would capture NIXL's bundled UCX (design doc, "Images with HPC-X").
-        os.environ.setdefault("UCX_MODULES", "^fuse")
-        tls = os.environ.get("UCX_TLS", "")
-        try:
-            check_rdma_only({"UCX_TLS": tls})
-        except TransportPolicyError:
-            if tls:
-                log.warning("Replacing UCX_TLS=%s: NIXL data plane is RDMA-only", tls)
-            os.environ["UCX_TLS"] = "rc,cuda_copy,cuda_ipc,self,sm"
-        devs = os.environ.get("UCX_NET_DEVICES", "all").split(",")
-        if devs != ["all"] and any(d and ":" not in d for d in devs):
-            log.warning(
-                "Dropping network interfaces from UCX_NET_DEVICES=%s", ",".join(devs)
-            )
-            # Not ``all``: UCX could then pick the management port rdma_rails() skips.
-            rdma_devs = [d for d in devs if ":" in d] or [
-                f"{dev}:1" for dev in rdma_rails()
-            ]
-            if not rdma_devs:
-                raise TransportPolicyError(
-                    f"UCX_NET_DEVICES={','.join(devs)} names no RDMA device and "
-                    "this host has no active RDMA rail; the NIXL data plane is "
-                    "RDMA-only."
-                )
-            # Set, never delete: init_ray() ships os.environ, so a deleted key
-            # never reaches the workers.
-            os.environ["UCX_NET_DEVICES"] = ",".join(rdma_devs)
-        check_rdma_only()  # asserts the swap above left UCX RDMA-only
+        configure_nixl_ucx_env(reason="NIXL data plane")
         return
     if cfg["backend"] != "mooncake_cpu":
         return

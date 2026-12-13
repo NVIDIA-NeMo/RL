@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Mapping
 from typing import Any, Literal, NotRequired, TypedDict, cast
 
 from pydantic import BaseModel
@@ -345,3 +346,51 @@ def resolve_disagg_server_config(config: TrtllmConfig) -> TrtllmDisaggServerConf
             f"layout belongs in generation.disaggregation."
         )
     return TrtllmDisaggServerConfig.model_validate(raw)
+
+
+def _uses_nixl_cache_transceiver(transceiver_cfg: Any) -> bool:
+    """Whether a ``cache_transceiver_config`` selects TRT-LLM's NIXL backend."""
+    backend = (
+        transceiver_cfg.get("backend") if isinstance(transceiver_cfg, Mapping) else None
+    )
+    if backend is None:
+        return True
+    return str(backend).upper() in ("DEFAULT", "NIXL")
+
+
+def maybe_configure_trtllm_nixl_env(
+    generation_cfg: Mapping[str, Any] | None,
+) -> None:
+    """Ensure UCX env vars are RDMA/CUDA-safe for TRT-LLM NIXL KV transfer.
+
+    Must run on the driver before ``init_ray()``, matching
+    :func:`nemo_rl.data_plane.factory.maybe_configure_data_plane_env`, so Ray
+    snapshots the updated variables into the job ``runtime_env`` inherited by
+    TRT-LLM's internal ``RayWorkerWrapper`` actors. No-op unless TRT-LLM PD
+    disaggregation is enabled with a NIXL (or default) cache transceiver.
+    """
+    if not generation_cfg or generation_cfg.get("backend") != "trtllm":
+        return
+    if not resolve_disagg_layout(cast(GenerationConfig, generation_cfg)).enabled:
+        return
+    trtllm_cfg = generation_cfg.get("trtllm_cfg") or {}
+    shared_tx = (generation_cfg.get("trtllm_kwargs") or {}).get(
+        "cache_transceiver_config"
+    )
+    uses_nixl = False
+    for role in ("prefill", "decode"):
+        role_kw = (trtllm_cfg.get(f"{role}_engine") or {}).get("trtllm_kwargs") or {}
+        tx = (
+            role_kw["cache_transceiver_config"]
+            if "cache_transceiver_config" in role_kw
+            else shared_tx
+        )
+        if _uses_nixl_cache_transceiver(tx):
+            uses_nixl = True
+            break
+    if not uses_nixl:
+        return
+
+    from nemo_rl.data_plane.adapters.transfer_queue_env import configure_nixl_ucx_env
+
+    configure_nixl_ucx_env(reason="TRT-LLM NIXL KV cache transceiver")
