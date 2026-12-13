@@ -880,6 +880,49 @@ def test_calculate_baseline_and_std_per_prompt_basic():
     assert torch.allclose(std, expected_std, rtol=1e-5)
 
 
+class TestRewardBaselineDtypes:
+    @pytest.mark.parametrize("reward_dtype", [torch.float32, torch.float64])
+    @pytest.mark.parametrize("std_dtype", [torch.float32, torch.float64])
+    @pytest.mark.parametrize("leave_one_out", [False, True])
+    @pytest.mark.parametrize("full_group_std", [False, True])
+    def test_calculate_baseline_and_std_per_prompt_reward_dtype(
+        self, reward_dtype, std_dtype, leave_one_out, full_group_std
+    ):
+        prompts = torch.zeros((4, 1), dtype=torch.long)
+        rewards = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=reward_dtype)
+        std_rewards = torch.tensor([-1.0, 1.0, 3.0, 5.0], dtype=std_dtype)
+        if std_dtype == torch.float64:
+            # A large offset exposes downcasts in the second moment.
+            std_rewards += 10_000.0
+        valid_mask = torch.ones(4, dtype=torch.bool)
+
+        baseline, std, trivial = calculate_baseline_and_std_per_prompt(
+            prompts,
+            rewards,
+            valid_mask,
+            leave_one_out_baseline=leave_one_out,
+            std_rewards=std_rewards,
+            full_group_std=full_group_std,
+        )
+
+        if leave_one_out:
+            expected_baseline = torch.tensor([3, 8 / 3, 7 / 3, 2], dtype=reward_dtype)
+        else:
+            expected_baseline = torch.full((4,), 2.5, dtype=reward_dtype)
+        if leave_one_out and not full_group_std:
+            interior_std = (28 / 3) ** 0.5
+            expected_std = torch.tensor(
+                [2, interior_std, interior_std, 2], dtype=reward_dtype
+            )
+        else:
+            expected_std = torch.full((4,), (20 / 3) ** 0.5, dtype=reward_dtype)
+
+        torch.testing.assert_close(baseline, expected_baseline)
+        # A separate FP32 std input still performs its moment reduction in FP32.
+        torch.testing.assert_close(std, expected_std, rtol=1e-6, atol=1e-6)
+        assert not trivial.any()
+
+
 def test_calculate_baseline_and_std_per_prompt_single_generation_per_prompt():
     """Test calculate_baseline_and_std_per_prompt when num_valid < 2 (single generation per prompt)."""
     # Case where each prompt has only 1 generation (num_valid = 1 < 2)

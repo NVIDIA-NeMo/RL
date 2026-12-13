@@ -164,7 +164,6 @@ def calculate_baseline_and_std_per_prompt(
     unique_prompts = torch.unique(prompts, dim=0)
 
     baseline = torch.zeros_like(rewards)
-    sq_baseline = torch.zeros_like(rewards)
     std = torch.zeros_like(rewards)
     is_trivial_distribution = torch.ones_like(rewards, dtype=torch.bool)
     device_ordinal = rewards.get_device()
@@ -180,10 +179,14 @@ def calculate_baseline_and_std_per_prompt(
         ]
 
         if leave_one_out_baseline:
-            baseline_mask_matrix = (1 - torch.eye(len(prompt_idx))).to(reward_device)
+            baseline_mask_matrix = 1 - torch.eye(
+                len(prompt_idx), dtype=rewards.dtype, device=reward_device
+            )
         else:
-            baseline_mask_matrix = torch.ones((len(prompt_idx), len(prompt_idx))).to(
-                reward_device
+            baseline_mask_matrix = torch.ones(
+                (len(prompt_idx), len(prompt_idx)),
+                dtype=rewards.dtype,
+                device=reward_device,
             )
 
         if valid_mask[prompt_idx].sum() <= 1:
@@ -191,12 +194,16 @@ def calculate_baseline_and_std_per_prompt(
             # to ignore it in the loss computation
             baseline[prompt_idx] = rewards[prompt_idx]
         else:
-            num_valid = valid_mask[prompt_idx].float().sum() - int(
-                leave_one_out_baseline
-            )
+            prompt_valid_mask = valid_mask[prompt_idx]
+            num_valid = prompt_valid_mask.float().sum() - int(leave_one_out_baseline)
+            std_count = num_valid.to(std_rewards.dtype)
+            std_mask_matrix = baseline_mask_matrix.to(std_rewards.dtype)
+            std_valid_mask = prompt_valid_mask.to(std_rewards.dtype)
+            prompt_std_rewards = std_rewards[prompt_idx]
             prompt_baseline = (
                 torch.matmul(
-                    baseline_mask_matrix, rewards[prompt_idx] * valid_mask[prompt_idx]
+                    baseline_mask_matrix,
+                    rewards[prompt_idx] * prompt_valid_mask.to(rewards.dtype),
                 )
                 / num_valid
             )
@@ -204,23 +211,23 @@ def calculate_baseline_and_std_per_prompt(
                 prompt_baseline
                 if std_rewards is rewards
                 else torch.matmul(
-                    baseline_mask_matrix,
-                    std_rewards[prompt_idx] * valid_mask[prompt_idx],
+                    std_mask_matrix,
+                    prompt_std_rewards * std_valid_mask,
                 )
-                / num_valid
+                / std_count
             )
             std_prompt_baseline_square = (
                 torch.matmul(
-                    baseline_mask_matrix,
-                    torch.pow(std_rewards[prompt_idx], 2) * valid_mask[prompt_idx],
+                    std_mask_matrix,
+                    prompt_std_rewards.square() * std_valid_mask,
                 )
-                / num_valid
+                / std_count
             )
-            comparison_mask = baseline_mask_matrix.bool() & valid_mask[
-                prompt_idx
-            ].bool().unsqueeze(0)
-            comparison_rewards = (
-                std_rewards[prompt_idx].unsqueeze(0).expand(len(prompt_idx), -1)
+            comparison_mask = (
+                baseline_mask_matrix.bool() & prompt_valid_mask.bool().unsqueeze(0)
+            )
+            comparison_rewards = prompt_std_rewards.unsqueeze(0).expand(
+                len(prompt_idx), -1
             )
             comparison_min = comparison_rewards.masked_fill(
                 ~comparison_mask, torch.inf
@@ -230,24 +237,24 @@ def calculate_baseline_and_std_per_prompt(
             ).amax(dim=1)
 
             baseline[prompt_idx] = prompt_baseline
-            sq_baseline[prompt_idx] = std_prompt_baseline_square
             is_trivial_distribution[prompt_idx] = comparison_min == comparison_max
             std[prompt_idx] = (
                 (
                     (std_prompt_baseline_square - std_prompt_baseline.square())
-                    * (num_valid / (num_valid - 1))
+                    * (std_count / (std_count - 1))
                 )
                 .sqrt()
                 .nan_to_num(0)
+                .to(std.dtype)
             )
 
             if full_group_std:
-                valid_rewards = std_rewards[prompt_idx][valid_mask[prompt_idx].bool()]
+                valid_rewards = prompt_std_rewards[prompt_valid_mask.bool()]
                 trivial = valid_rewards.amin() == valid_rewards.amax()
                 std[prompt_idx] = torch.where(
                     trivial,
                     torch.zeros((), dtype=std.dtype, device=std.device),
-                    valid_rewards.std(correction=1),
+                    valid_rewards.std(correction=1).to(std.dtype),
                 )
                 is_trivial_distribution[prompt_idx] = trivial
 
