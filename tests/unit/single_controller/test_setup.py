@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import copy
 import dataclasses
@@ -50,6 +51,7 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
 )
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
     CustomSamplerConfig,
+    InOrderSampler,
     InOrderSamplerConfig,
     ReadyFirstSamplerConfig,
     SamplerConfig,
@@ -111,6 +113,7 @@ from nemo_rl.data_plane.schema import (
     SC_ROLLOUT_SCHEMA_FIELDS,
 )
 from nemo_rl.data_plane.tq_token_sink import MEDIA_STAGING_FIELDS
+from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
 from nemo_rl.environments.nemo_gym import validate_dataset_agent_coverage
 from nemo_rl.experience.interfaces import DEFAULT_POLICY_FAILURE_KINDS
@@ -126,6 +129,7 @@ from nemo_rl.utils.config import (
 )
 from nemo_rl.utils.length_penalty import LengthPenaltyConfig
 from nemo_rl.utils.logger import LoggerConfig, WandbConfig
+from tests.unit.single_controller._dp_fakes import _ReadyGroupBuffer
 
 # Captured at import, before the patched_factories fixture swaps it for a mock.
 _REAL_BUILD_GENERATION = sc_setup_mod._build_generation
@@ -188,6 +192,7 @@ def _make_master_config(
     policy_config: dict = {
         "train_global_batch_size": num_prompts_per_step * 2,
         "max_total_sequence_length": 32,
+        "dynamic_batching": {"enabled": True},
         "tokenizer": {"use_fastokens": False},
         "megatron_cfg": {"enabled": megatron_enabled},
         "generation": generation_config,
@@ -299,6 +304,7 @@ def patched_factories():
     # Real return objects; _build_generation and _build_trainer return (obj, elapsed_s) tuples.
     fake_gen = MagicMock(name="gen")
     fake_policy = MagicMock(name="policy")
+    fake_policy.sharding_annotations.get_axis_size.return_value = 1
 
     with (
         patch.object(
@@ -580,6 +586,14 @@ def test_forest_retains_shared_checkpoint_requirements(
     patched_factories["setup_response_data"].assert_not_called()
     patched_factories["_build_generation"].assert_not_called()
     patched_factories["_build_trainer"].assert_not_called()
+
+
+def test_single_controller_rejects_discard_weights_on_sleep() -> None:
+    master_config = _make_master_config(colocated=True, backend="vllm")
+    master_config.policy["generation"]["vllm_cfg"]["discard_weights_on_sleep"] = True
+
+    with pytest.raises(NotImplementedError, match="#4659"):
+        validate_single_controller_config(master_config)
 
 
 @pytest.mark.parametrize("packing", [False, True])
@@ -2118,6 +2132,34 @@ class TestSetup:
             is patched_factories["build_data_plane_client"].return_value
         )
 
+    def test_grpo_streaming_chunk_shards_across_policy_dp(self, patched_factories):
+        """21 ready groups of 16 samples on policy DP 32 must not reach training as 336."""
+        patched_factories[
+            "fake_policy"
+        ].sharding_annotations.get_axis_size.return_value = 32
+        mc = _make_master_config(num_prompts_per_step=32)
+        mc.grpo.num_generations_per_prompt = 16
+        mc.policy["train_global_batch_size"] = 512
+        actor_args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
+        buffer = _ReadyGroupBuffer(generations=16)
+        buffer.add_groups(21)
+
+        chunk, _ = asyncio.run(
+            InOrderSampler(buffer, max_lookahead_versions=1).select(
+                current_train_weight=0,
+                min_prompt_groups=1,
+                max_prompt_groups=32,
+                group_multiple=actor_args.grpo_group_multiple,
+            )
+        )
+
+        assert actor_args.grpo_group_multiple == 2
+        assert len(chunk.sample_ids) == 20 * 16, (
+            "the 21st group waits for the next chunk"
+        )
+        batch = BatchedDataDict({"x": torch.zeros(len(chunk.sample_ids))})
+        assert len(batch.shard_by_batch_size(32)) == 32
+
     def test_rejects_windowed_checkpointing_without_native_tq(self):
         mc = _make_master_config()
         mc.checkpointing.enabled = True
@@ -2479,8 +2521,9 @@ class TestSetup:
         assert load_source.call_count == 2
 
     @pytest.mark.parametrize("checkpoint_enabled", [False, True])
+    @pytest.mark.parametrize("validation_enabled", [False, True])
     def test_setup_builds_two_sources_with_step_budget(
-        self, patched_factories, checkpoint_enabled: bool
+        self, patched_factories, checkpoint_enabled: bool, validation_enabled: bool
     ) -> None:
         mc = _make_master_config(
             use_multiple_dataloader=True,
@@ -2496,11 +2539,23 @@ class TestSetup:
             train=[{"dataset_name": "short"}, {"dataset_name": "long"}],
         )
         sources = {"short": list(range(2)), "long": list(range(6))}
-        patched_factories["setup_response_data"].return_value = (sources, None, {}, {})
-        patched_factories["StatefulDataLoader"].side_effect = [
-            MagicMock(__len__=lambda _: 1),
-            MagicMock(__len__=lambda _: 3),
-        ]
+        val_dataset = [42]
+        val_env_handles = {"validation": MagicMock()} if validation_enabled else {}
+        val_dataloader = MagicMock()
+        patched_factories["setup_response_data"].return_value = (
+            sources,
+            val_dataset if validation_enabled else None,
+            {},
+            val_env_handles,
+        )
+        loaders = [MagicMock(__len__=lambda _: 1), MagicMock(__len__=lambda _: 3)]
+        expected_datasets = [sources["short"], sources["long"]]
+        if validation_enabled:
+            mc.grpo.val_at_start = True
+            mc.grpo.val_batch_size = 1
+            loaders.append(val_dataloader)
+            expected_datasets.append(val_dataset)
+        patched_factories["StatefulDataLoader"].side_effect = loaders
 
         mc.checkpointing.enabled = checkpoint_enabled
         mc.checkpointing.load_replay_buffer = checkpoint_enabled
@@ -2513,7 +2568,10 @@ class TestSetup:
         assert [
             call.args[0]
             for call in patched_factories["StatefulDataLoader"].call_args_list
-        ] == [sources["short"], sources["long"]]
+        ] == expected_datasets
+        expected_val_dataloader = val_dataloader if validation_enabled else None
+        assert actor_args.val_dataloader is expected_val_dataloader
+        assert actor_args.val_env_handles == val_env_handles
         assert mc.grpo.max_num_steps == 5
 
     @pytest.mark.parametrize(
@@ -3371,6 +3429,7 @@ class TestSetup:
         )
         train_iters_at_build: list[int] = []
         stale_policy = MagicMock(name="stale_policy")
+        stale_policy.sharding_annotations.get_axis_size.return_value = 1
         final_policy = patched_factories["fake_policy"]
         policies = iter([stale_policy, final_policy])
         trainer_started = threading.Event()
@@ -4867,8 +4926,6 @@ def test_grpo_setup_rejects_a_chunk_cap_that_cannot_shard_across_policy_dp(
     mc.async_rl.min_groups_for_streaming_train = 1
     # 3 groups x 2 generations is 6 samples, which DP 4 cannot shard.
     mc.async_rl.max_groups_for_streaming_train = 3
-    # The guard reads the batching mode, which the shared fixture leaves out.
-    mc.policy["dynamic_batching"] = {"enabled": True}
     trainer = patched_factories["fake_policy"]
     trainer.cfg = mc.policy
     trainer.sharding_annotations.get_axis_size.return_value = 4
