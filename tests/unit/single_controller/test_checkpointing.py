@@ -5634,10 +5634,17 @@ class TestMetricName:
             validate_single_controller_config(mc)
 
     @pytest.mark.parametrize(
-        ("save_period", "periodic"), [(1, False), (4, False), (1, True), (4, True)]
+        ("save_period", "periodic", "blocking"),
+        [
+            (1, False, False),
+            (4, False, False),
+            (1, True, False),
+            (4, True, False),
+            (4, False, True),
+        ],
     )
     def test_late_rollout_exhaustion_validates_last_step_once(
-        self, tmp_path, save_period, periodic
+        self, tmp_path, save_period, periodic, blocking
     ):
         mc = _actor_master_config(
             tmp_path,
@@ -5647,8 +5654,15 @@ class TestMetricName:
         )
         mc.grpo.val_at_end = True
         mc.grpo.val_period = 1 if periodic else 0
-        trainer = _FakeTrainer()
-        validation = AsyncMock(return_value={"accuracy": 0.75})
+        events: list[str] = []
+        trainer = _RefitRecordingTrainer(events)
+
+        async def validate():
+            if blocking:
+                events.append("validate")
+            return {"accuracy": 0.75}
+
+        validation = AsyncMock(side_effect=validate)
 
         def seed(actor):
             class LateExhaustionSampler(_ExhaustingSampler):
@@ -5660,11 +5674,30 @@ class TestMetricName:
 
             actor._sampler = LateExhaustionSampler(steps=1)
             actor._run_validation = validation
+            if blocking:
+                trainer.set_gate_probe(actor._rollout_permitted.is_set)
 
-        actor = _run_train_pump(mc, _make_actor_args(trainer=trainer), seed=seed)
+        actor = _run_train_pump(
+            mc,
+            _make_actor_args(
+                trainer=trainer,
+                gen=_FakeGeneration(events if blocking else None),
+                rollout_manager=_FakeRolloutManager(events),
+            ),
+            seed=seed,
+        )
 
         assert actor._train_steps == 1
         validation.assert_awaited_once()
+        if blocking:
+            assert events[-4:] == [
+                "validate",
+                "suspend_deadlines",
+                "finish_generation",
+                "save",
+            ]
+            assert trainer.gate_open_during_save == [False]
+            assert not actor._rollout_permitted.is_set()
         assert _training_info(tmp_path / "checkpoints", 1)["val:accuracy"] == 0.75
         assert len(trainer.save_calls) == 1
 
