@@ -183,6 +183,15 @@ class AutomodelConfigDisabled(TypedDict):
     enabled: Literal[False]
 
 
+class MoEMixedPrecisionConfig(BaseModel, extra="forbid"):
+    """FSDP policy for EP models. A null output dtype preserves mixed outputs."""
+
+    param_dtype: Literal["float32", "bfloat16", "float16"]
+    reduce_dtype: Literal["float32", "bfloat16", "float16"]
+    output_dtype: Literal["float32", "bfloat16", "float16"] | None
+    cast_forward_inputs: bool
+
+
 class MoEParallelizerOptions(TypedDict):
     """MoE parallelizer config options (mirrors Automodel's MoEParallelizerConfig)."""
 
@@ -190,6 +199,8 @@ class MoEParallelizerOptions(TypedDict):
     reshard_after_forward: NotRequired[bool]
     lm_head_precision: NotRequired[str | None]
     wrap_outer_model: NotRequired[bool]
+    # Omit to inherit the training strategy's mixed precision policy.
+    mp_policy: NotRequired[MoEMixedPrecisionConfig]
 
 
 class AutomodelCheckpointConfig(TypedDict, total=False):

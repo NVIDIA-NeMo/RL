@@ -42,6 +42,7 @@ from nemo_rl.models.automodel.setup import (
     setup_reference_model_state,
     validate_and_prepare_config,
 )
+from nemo_rl.models.policy import MoEMixedPrecisionConfig
 
 
 @pytest.fixture
@@ -839,6 +840,44 @@ class TestSetupDistributed:
         assert result.moe_mesh == mock_moe_mesh
         assert result.fsdp2_config == mock_fsdp2_config_instance
         assert result.moe_config == mock_moe_config_instance
+        mock_moe_config.assert_called_once_with()
+
+    def test_explicit_moe_policy(
+        self,
+        mock_config: dict,
+        mock_runtime_config: RuntimeConfig,
+        mock_device_mesh: MagicMock,
+    ) -> None:
+        policy = MoEMixedPrecisionConfig(
+            param_dtype="bfloat16",
+            reduce_dtype="float32",
+            output_dtype=None,
+            cast_forward_inputs=False,
+        )
+        options = {"mp_policy": policy.model_dump(), "reshard_after_forward": True}
+        mock_config["automodel_cfg"]["moe_parallelizer"] = options
+        with pytest.raises(ValueError, match="expert_parallel_size > 1"):
+            setup_distributed(mock_config, mock_runtime_config)
+
+        mock_config["automodel_cfg"]["expert_parallel_size"] = 2
+        with (
+            patch("nemo_rl.models.automodel.setup.torch.distributed") as dist,
+            patch("nemo_rl.models.automodel.setup.MeshContext") as mesh,
+        ):
+            dist.get_world_size.return_value = 8
+            mesh.build.return_value = SimpleNamespace(
+                device_mesh=mock_device_mesh, moe_mesh=MagicMock()
+            )
+            context = setup_distributed(mock_config, mock_runtime_config)
+
+        mp_policy = context.moe_config.mp_policy
+        assert mp_policy.param_dtype == torch.bfloat16
+        assert mp_policy.reduce_dtype == torch.float32
+        assert mp_policy.output_dtype is None
+        assert not mp_policy.cast_forward_inputs
+        assert context.moe_config.reshard_after_forward
+        assert context.fsdp2_config.mp_policy.output_dtype == torch.float32
+        assert options["mp_policy"] == policy.model_dump()
 
     @pytest.mark.parametrize(
         "configured_dtype,expected_output_dtype",
