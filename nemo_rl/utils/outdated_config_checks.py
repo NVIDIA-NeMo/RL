@@ -15,7 +15,7 @@
 
 from typing import Any
 
-from nemo_rl.config.validation.utils import train_backend_configs
+from nemo_rl.config.validation.utils import get_train_backend_configs
 
 
 def reject_outdated_automodel_block(config: dict[str, Any]) -> None:
@@ -28,7 +28,7 @@ def reject_outdated_automodel_block(config: dict[str, Any]) -> None:
     Args:
         config: The config as the user wrote it, resolved to plain dicts.
     """
-    for path, backend_config in train_backend_configs(config):
+    for path, backend_config in get_train_backend_configs(config):
         megatron_cfg = backend_config.get("megatron_cfg")
         if isinstance(megatron_cfg, dict) and megatron_cfg.get("enabled"):
             continue
@@ -54,7 +54,7 @@ def reject_outdated_teacher_projection_matrix_path(config: dict[str, Any]) -> No
     Args:
         config: The config as the user wrote it, resolved to plain dicts.
     """
-    for path, teacher_config in train_backend_configs(config):
+    for path, teacher_config in get_train_backend_configs(config):
         if path.startswith("teachers.") and "projection_matrix_path" in teacher_config:
             raise ValueError(
                 f"{path}.projection_matrix_path is no longer supported; "

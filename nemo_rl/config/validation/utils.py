@@ -35,7 +35,7 @@ def get_generation_config(config: BaseModel) -> GenerationConfig | None:
     return getattr(config, "generation", None)
 
 
-def train_backend_configs(
+def get_train_backend_configs(
     config: BaseModel | dict[str, Any],
 ) -> Iterator[tuple[str, dict[str, Any]]]:
     """Yields (dotted path, config) for every block that selects a training backend.

@@ -22,7 +22,7 @@ from pydantic import BaseModel
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
-from nemo_rl.config.validation.utils import train_backend_configs
+from nemo_rl.config.validation.utils import get_train_backend_configs
 
 if TYPE_CHECKING:
     from nemo_rl.models.policy import PolicyConfig
@@ -102,7 +102,7 @@ def _check_megatron(backend: PolicyConfig, *, path: str) -> None:
 def check_policy(config: BaseModel) -> None:
     """Reject unsupported configurations for each training backend."""
     # resolve config
-    backends = train_backend_configs(config)
+    backends = get_train_backend_configs(config)
 
     for path, backend in backends:
         # resolve config
