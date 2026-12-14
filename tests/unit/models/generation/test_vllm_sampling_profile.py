@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""A per-call sampling profile on the vLLM workers (e.g. validation sampling)."""
+"""A per-request sampling profile on the vLLM workers (e.g. validation sampling)."""
 
 import asyncio
 
@@ -59,7 +59,7 @@ def test_configured_profile_is_the_default():
     assert _profile(params) == (1.0, 1.0, -1)
 
 
-def test_per_call_profile_replaces_the_configured_one_for_that_request_only():
+def test_per_request_profile_replaces_the_configured_one_for_that_request_only():
     worker = _sync_worker()
     cfg_before = dict(worker.cfg)
 
@@ -76,7 +76,7 @@ def test_per_call_profile_replaces_the_configured_one_for_that_request_only():
     )
 
 
-def test_greedy_overrides_temperature_and_top_k_of_a_per_call_profile():
+def test_greedy_overrides_temperature_and_top_k_of_a_per_request_profile():
     params = _sync_worker()._build_sampling_params(
         greedy=True, stop_strings=None, sampling_params=VAL_PROFILE
     )
@@ -94,19 +94,21 @@ def _capture_build_calls(worker):
     worker._build_sampling_params = build_sampling_params
 
 
-def test_sync_worker_generate_forwards_the_profile():
+def test_sync_worker_generate_forwards_the_profile_of_each_row():
     worker = _sync_worker()
     worker.llm = object()
     _capture_build_calls(worker)
     batch = BatchedDataDict(
         input_ids=torch.ones((1, 5), dtype=torch.long),
         input_lengths=torch.tensor([5]),
+        sampling_params=[VAL_PROFILE],
     )
 
     with pytest.raises(_StopBeforeGeneration):
-        worker.generate(batch, sampling_params=VAL_PROFILE)
+        worker.generate(batch)
 
     assert worker.build_calls[0]["sampling_params"] is VAL_PROFILE
+    assert worker.build_calls[0]["max_new_tokens"] == 16
 
 
 def test_async_worker_generate_forwards_the_profile():
@@ -121,10 +123,11 @@ def test_async_worker_generate_forwards_the_profile():
     batch = BatchedDataDict(
         input_ids=torch.ones((1, 5), dtype=torch.long),
         input_lengths=torch.tensor([5]),
+        sampling_params=[VAL_PROFILE],
     )
 
     async def consume():
-        async for _ in worker.generate_async(batch, sampling_params=VAL_PROFILE):
+        async for _ in worker.generate_async(batch):
             pass
 
     with pytest.raises(_StopBeforeGeneration):

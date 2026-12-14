@@ -716,15 +716,18 @@ def _effort_shaping_metrics(shaping: _EffortShapingMetrics) -> dict[str, float]:
     return metrics
 
 
-def _sampling_kwargs(
+def _attach_sampling_params(
+    generation_input_data: BatchedDataDict[GenerationDatumSpec],
     sampling_params: Optional[GenerationSamplingParams],
-) -> dict[str, GenerationSamplingParams]:
-    """Keyword arguments that carry a per-call sampling profile to a backend.
+) -> None:
+    """Give every row of a generation batch the rollout's sampling profile.
 
-    Only the vLLM backend takes one, so none is passed when there is none and
-    the backend samples with its configured profile.
+    Without one, the backend samples with its configured profile.
     """
-    return {} if sampling_params is None else {"sampling_params": sampling_params}
+    if sampling_params is not None:
+        generation_input_data["sampling_params"] = [sampling_params] * len(
+            generation_input_data["input_lengths"]
+        )
 
 
 def generate_responses(
@@ -745,10 +748,11 @@ def generate_responses(
         # Ensure the key exists even if it's None, matching GenerationDatumSpec
         generation_input_data["stop_strings"] = [None] * len(input_lengths)
     _attach_output_caps(generation_input_data, batch, policy_generation)
+    _attach_sampling_params(generation_input_data, sampling_params)
 
     # Always use synchronous generation
     generation_outputs = policy_generation.generate(
-        generation_input_data, greedy=greedy, **_sampling_kwargs(sampling_params)
+        generation_input_data, greedy=greedy
     )
 
     # Extract everything we need from the generation outputs
@@ -832,6 +836,7 @@ async def generate_responses_async(
         # Ensure the key exists even if it's None, matching GenerationDatumSpec
         generation_input_data["stop_strings"] = [None] * len(input_lengths)
     _attach_output_caps(generation_input_data, batch, policy_generation)
+    _attach_sampling_params(generation_input_data, sampling_params)
 
     # Check if this is a supported inference engine with async generation enabled.
     # SGLang exposes ``sglang_cfg`` and gates on ``use_async_rollouts``;
@@ -872,7 +877,7 @@ async def generate_responses_async(
         tuple[int, BatchedDataDict[GenerationOutputSpec]]
     ] = []
     async for original_idx, single_item_output in policy_generation.generate_async(
-        generation_input_data, greedy=greedy, **_sampling_kwargs(sampling_params)
+        generation_input_data, greedy=greedy
     ):
         collected_indexed_outputs.append((original_idx, single_item_output))
 
@@ -990,7 +995,7 @@ def calculate_rewards(
     task_names = batch["task_name"]
 
     # Group messages by task type
-    task_groups: dict[str, list[tuple[int, LLMMessageLogType]]] = {}
+    task_groups: dict[str, list[tuple[int, LLMMessageLogType | VLMMessageLogType]]] = {}
     for i, task_name in enumerate(task_names):
         if task_name not in task_groups:
             task_groups[task_name] = []

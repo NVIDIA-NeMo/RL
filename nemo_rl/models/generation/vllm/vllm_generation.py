@@ -56,7 +56,6 @@ from nemo_rl.models.generation.interfaces import (
     GenerationDatumSpec,
     GenerationInterface,
     GenerationOutputSpec,
-    GenerationSamplingParams,
     agreed_media_columns,
     verify_right_padding,
 )
@@ -378,6 +377,20 @@ class VllmGeneration(GenerationInterface):
             f"Provided keys: {', '.join(self.cfg.keys())}\n"
             f"Please update your configuration to include all required VLLM parameters."
         )
+
+        discard_weights_on_sleep = self.cfg["vllm_cfg"].get("discard_weights_on_sleep")
+        if discard_weights_on_sleep is True:
+            if not self.cfg["colocated"]["enabled"]:
+                raise ValueError(
+                    "generation.vllm_cfg.discard_weights_on_sleep has no effect "
+                    "when generation.colocated.enabled is false."
+                )
+            if self._speculation_blocks_weight_discard():
+                raise ValueError(
+                    "generation.vllm_cfg.discard_weights_on_sleep is not supported "
+                    "with this speculative decoding method and policy refit "
+                    "configuration. Disable discard for this configuration. See #2646."
+                )
 
         assert_reload_refit_config_supported(self.cfg)
 
@@ -1348,19 +1361,9 @@ class VllmGeneration(GenerationInterface):
 
     @trace_fn(RLSpanGroup.GENERATION, "rl.vllm.generate")
     def generate(
-        self,
-        data: BatchedDataDict[GenerationDatumSpec],
-        greedy: bool = False,
-        sampling_params: Optional[GenerationSamplingParams] = None,
+        self, data: BatchedDataDict[GenerationDatumSpec], greedy: bool = False
     ) -> BatchedDataDict[GenerationOutputSpec]:
-        """Generate a batch of data using vLLM.
-
-        Args:
-            data: Input data for generation.
-            greedy: Whether to use greedy decoding instead of sampling.
-            sampling_params: Sampling profile for this call; None uses the
-                configured ``temperature`` / ``top_p`` / ``top_k``.
-        """
+        """Generate a batch of data using vLLM."""
         assert isinstance(data, BatchedDataDict), (
             f"data must be a BatchedDataDict, got type: {type(data)}"
         )
@@ -1387,7 +1390,7 @@ class VllmGeneration(GenerationInterface):
             in_sharded_axes=["data_parallel"],
             replicate_on_axes=None,  # just run on tp rank 0
             output_is_replicated=None,
-            common_kwargs={"greedy": greedy, "sampling_params": sampling_params},
+            common_kwargs={"greedy": greedy},
         )
 
         # Get results from the workers, respecting tied worker groups (only one result per tied worker group)
@@ -1486,7 +1489,6 @@ class VllmGeneration(GenerationInterface):
         method_name: str,
         data_validation_fn,
         greedy: bool = False,
-        sampling_params: Optional[GenerationSamplingParams] = None,
     ) -> AsyncGenerator[tuple[int, BatchedDataDict[GenerationOutputSpec]], None]:
         """Base async generation method that handles common worker management logic.
 
@@ -1495,8 +1497,6 @@ class VllmGeneration(GenerationInterface):
             method_name: Name of the worker method to call ('generate_async' or 'generate_text_async')
             data_validation_fn: Function to validate input data
             greedy: Whether to use greedy decoding
-            sampling_params: Sampling profile for this call ('generate_async'
-                only); None uses the configured profile
 
         Yields:
             Tuple of (original_index, BatchedDataDict containing generation result)
@@ -1541,7 +1541,6 @@ class VllmGeneration(GenerationInterface):
                 data=data,
                 method_name=method_name,
                 greedy=greedy,
-                sampling_params=sampling_params,
                 dp_shard_idx=dp_shard_idx,
                 leader_worker_idx=leader_worker_idx,
             ):
@@ -1586,7 +1585,6 @@ class VllmGeneration(GenerationInterface):
         data: BatchedDataDict[GenerationDatumSpec],
         method_name: str,
         greedy: bool,
-        sampling_params: Optional[GenerationSamplingParams],
         dp_shard_idx: int,
         leader_worker_idx: int,
     ) -> AsyncGenerator[tuple[int, BatchedDataDict[GenerationOutputSpec]], None]:
@@ -1605,11 +1603,6 @@ class VllmGeneration(GenerationInterface):
             os.environ.get("NRL_VLLM_ASYNC_TIMEOUT_SECONDS", "900")
         )  # Default 15 minutes
 
-        # generate_text_async takes no sampling profile, so one is passed only
-        # when the caller gave one.
-        profile_kwargs = (
-            {} if sampling_params is None else {"sampling_params": sampling_params}
-        )
         # Propagate cancellation to the Ray worker and its vLLM request.
         try:
             worker_gen_proxy = self.worker_group.run_single_worker_single_data(
@@ -1617,7 +1610,6 @@ class VllmGeneration(GenerationInterface):
                 worker_idx=leader_worker_idx,
                 data=data,
                 greedy=greedy,
-                **profile_kwargs,
             )
 
             try:
@@ -1701,22 +1693,12 @@ class VllmGeneration(GenerationInterface):
             yield result
 
     async def generate_async(
-        self,
-        data: BatchedDataDict[GenerationDatumSpec],
-        greedy: bool = False,
-        sampling_params: Optional[GenerationSamplingParams] = None,
+        self, data: BatchedDataDict[GenerationDatumSpec], greedy: bool = False
     ) -> AsyncGenerator[tuple[int, BatchedDataDict[GenerationOutputSpec]], None]:
         """Generate responses asynchronously, yielding individual samples as they complete.
 
         This method provides per-sample streaming across all workers, yielding each
         sample result as soon as it's ready, regardless of which worker processed it.
-
-        Args:
-            data: Input data for generation.
-            greedy: Whether to use greedy decoding instead of sampling.
-            sampling_params: Sampling profile for this call; None uses the
-                configured ``temperature`` / ``top_p`` / ``top_k``. Not supported
-                for rollouts served through Dynamo.
         """
 
         def validate_generate_data(data):
@@ -1729,16 +1711,15 @@ class VllmGeneration(GenerationInterface):
             return True
 
         if self._dynamo_serves(data):
-            if sampling_params is not None:
-                raise NotImplementedError(
-                    "A per-call sampling profile is not supported for rollouts "
-                    "served through Dynamo."
+            if "sampling_params" in data:
+                raise ValueError(
+                    "Per-request sampling is unavailable with Dynamo generation"
                 )
             if validate_generate_data(data):
                 yield await self._generate_through_dynamo(data, greedy)
             return
         async for result in self._async_generate_base(
-            data, "generate_async", validate_generate_data, greedy, sampling_params
+            data, "generate_async", validate_generate_data, greedy
         ):
             yield result
 
@@ -1826,8 +1807,19 @@ class VllmGeneration(GenerationInterface):
             print(f"Error during policy preparation: {e}")
             return False
 
-    def finish_generation(self, *args: Any, **kwargs: Any) -> bool:
-        """Sleep workers and reset prefix cache."""
+    def finish_generation(
+        self,
+        *args: Any,
+        discard_weights: bool = False,
+        **kwargs: Any,
+    ) -> bool:
+        """Sleep workers and reset prefix cache.
+
+        Args:
+            discard_weights: Use vLLM sleep level 2 to release weight storage.
+                Set this only when a full refit is guaranteed before the next
+                generation.
+        """
         try:
             # Choose the appropriate method based on setting
             # non-colocated only needs reset prefix cache, no need to sleep.
@@ -1841,10 +1833,15 @@ class VllmGeneration(GenerationInterface):
                     if self.cfg["vllm_cfg"]["async_engine"]
                     else "reset_prefix_cache"
                 )
+            worker_kwargs = {"sleep_level": 2 if discard_weights else 1}
+            if not self.cfg["colocated"]["enabled"]:
+                worker_kwargs = {}
+
             # Use run_all_workers_single_data for methods that don't need data
             futures = self.worker_group.run_all_workers_single_data(
                 method_name,
                 run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
+                **worker_kwargs,
             )
             # Wait for all futures to complete
             results = ray.get(futures)
@@ -1852,6 +1849,29 @@ class VllmGeneration(GenerationInterface):
         except Exception as e:
             print(f"Error during policy preparation: {e}")
             return False
+
+    def _speculation_blocks_weight_discard(self) -> bool:
+        """Return whether the speculative decoding and refit setup blocks discard."""
+        vllm_kwargs = self.cfg.get("vllm_kwargs")
+        if not vllm_kwargs:
+            return False
+
+        speculative_config = vllm_kwargs.get("speculative_config")
+        if (
+            not speculative_config
+            or speculative_config.get("num_speculative_tokens") == 0
+        ):
+            return False
+
+        method = speculative_config.get("method")
+        if method in ("deepseek_mtp", "mtp"):
+            return self.cfg.get("_mtp_weights_from_refit") is not True
+
+        # Partial streams can omit draft-private parameters such as embeddings.
+        return (
+            self.cfg.get("_draft_weights_from_refit") is not True
+            or self.cfg.get("_draft_full_refit") is not True
+        )
 
     def shutdown(self) -> bool:
         """Shut down all vLLM workers and clean up resources."""
@@ -2187,9 +2207,13 @@ class VllmGeneration(GenerationInterface):
     def drain_latest_logger_metrics(self) -> dict[str, Any]:
         """Consume latest values without transferring full worker histories."""
         metrics = self.drain_latest_vllm_logger_metrics()
-        if metrics and self._dynamo_runtime is not None:
+        # From the URLs: the controller's pickled copy has no runtime object.
+        if metrics and self.dynamo_frontend_urls:
+            # Deferred: only a Dynamo run loads the managed runtime.
+            from nemo_rl.models.generation.dynamo.managed_runtime import frontend_load
+
             # A call waiting in a frontend is in no engine's counts.
-            metrics.update(self._dynamo_runtime.frontend_load())
+            metrics.update(frontend_load(self.dynamo_frontend_urls))
         return metrics
 
     def __del__(self) -> None:

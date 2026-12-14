@@ -897,20 +897,17 @@ class BaseVllmGenerationWorker:
         greedy: bool,
         stop_strings,
         max_new_tokens: Optional[int] = None,
-        sampling_params: Optional[GenerationSamplingParams] = None,
+        sampling_params: GenerationSamplingParams | None = None,
     ):
-        """Build the vLLM SamplingParams of one request.
+        profile = (
+            GenerationSamplingParams.from_generation_config(self.cfg)
+            if sampling_params is None
+            else sampling_params
+        )
+        top_k_cfg = profile.top_k
+        top_k_val = 1 if greedy else (top_k_cfg if top_k_cfg is not None else -1)
 
-        ``sampling_params`` replaces the configured temperature / top_p / top_k
-        for this request (e.g. the validation profile); ``greedy`` overrides
-        temperature and top_k either way.
-        """
-        if sampling_params is None:
-            sampling_params = GenerationSamplingParams.from_generation_config(self.cfg)
-        top_k = sampling_params.top_k
-        top_k_val = 1 if greedy else (top_k if top_k is not None else -1)
-
-        temperature = 0.0 if greedy else sampling_params.temperature
+        temperature = 0.0 if greedy else profile.temperature
 
         max_tokens = (
             max_new_tokens if max_new_tokens is not None else self.cfg["max_new_tokens"]
@@ -918,7 +915,7 @@ class BaseVllmGenerationWorker:
 
         return self.SamplingParams(
             temperature=temperature,
-            top_p=sampling_params.top_p,
+            top_p=profile.top_p,
             top_k=top_k_val,
             max_tokens=max_tokens,
             logprobs=0,
@@ -1158,18 +1155,13 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
 
     @wrap_with_nvtx_name("vllm_genertion_worker/generate")
     def generate(
-        self,
-        data: BatchedDataDict[GenerationDatumSpec],
-        greedy: bool = False,
-        sampling_params: Optional[GenerationSamplingParams] = None,
+        self, data: BatchedDataDict[GenerationDatumSpec], greedy: bool = False
     ) -> BatchedDataDict[GenerationOutputSpec]:
         """Generate a batch of data using vLLM generation.
 
         Args:
             data: BatchedDataDict containing input_ids and input_lengths tensors
             greedy: Whether to use greedy decoding instead of sampling
-            sampling_params: Sampling profile for this call; None uses the
-                configured temperature / top_p / top_k
 
         Returns:
             BatchedDataDict conforming to GenerationOutputSpec:
@@ -1221,7 +1213,13 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
         )
         cap_to_context = bool(self.cfg["vllm_cfg"].get("cap_max_tokens_to_context"))
         output_caps = data.get("max_new_tokens_for_sample")
-        if cap_to_context or spec_lookahead > 0 or output_caps is not None:
+        row_sampling_params = data.get("sampling_params")
+        if (
+            cap_to_context
+            or spec_lookahead > 0
+            or output_caps is not None
+            or row_sampling_params is not None
+        ):
             max_model_len = int(self.cfg["vllm_cfg"]["max_model_len"])
             configured_max_new_tokens = int(self.cfg["max_new_tokens"])
             row_input_lengths = input_lengths.tolist()
@@ -1247,20 +1245,21 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
                     )
                 )
 
-            vllm_sampling_params = [
+            sampling_params = [
                 self._build_sampling_params(
                     greedy=greedy,
                     stop_strings=stop_strings,
                     max_new_tokens=max_new_tokens,
-                    sampling_params=sampling_params,
+                    sampling_params=None
+                    if row_sampling_params is None
+                    else row_sampling_params[i],
                 )
-                for max_new_tokens in per_request_max_new_tokens
+                for i, max_new_tokens in enumerate(per_request_max_new_tokens)
             ]
         else:
-            vllm_sampling_params = self._build_sampling_params(
+            sampling_params = self._build_sampling_params(
                 greedy=greedy,
                 stop_strings=stop_strings,
-                sampling_params=sampling_params,
             )
 
         # Convert inputs to vLLM format and generate outputs.
@@ -1269,7 +1268,7 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
         use_tqdm = self.cfg["vllm_cfg"].get("use_tqdm", True)
         outputs = self.llm.generate(
             prompts,
-            vllm_sampling_params,
+            sampling_params,
             use_tqdm=use_tqdm,
             lora_request=self._native_lora_request,
         )
@@ -1708,7 +1707,7 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
         gc.collect()
         torch.cuda.empty_cache()
 
-    def sleep(self):
+    def sleep(self, sleep_level: int = 1) -> None:
         """Put the vLLM engine to sleep."""
         assert self.llm is not None, (
             "Attempting to sleep with either an uninitialized vLLM or non-model-owner"
@@ -1731,7 +1730,7 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
             self.llm.renderer, "clear_mm_cache"
         ):
             self.llm.renderer.clear_mm_cache()
-        self.llm.sleep(level=1)
+        self.llm.sleep(level=sleep_level)
 
         gc.collect()
         torch.cuda.empty_cache()

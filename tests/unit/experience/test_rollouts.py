@@ -4016,16 +4016,16 @@ def test_postprocess_nemo_gym_group_zeroes_infra_failure_weights(
 class _ProfileCapturingSyncVllmGeneration(_CapturingSyncVllmGeneration):
     sampling_params = None
 
-    def generate(self, data, greedy=False, sampling_params=None):
-        self.sampling_params = sampling_params
+    def generate(self, data, greedy=False):
+        self.sampling_params = data.get("sampling_params")
         return super().generate(data, greedy=greedy)
 
 
 class _ProfileCapturingAsyncVllmGeneration(_CapturingAsyncVllmGeneration):
     sampling_params = None
 
-    async def generate_async(self, data, greedy=False, sampling_params=None):
-        self.sampling_params = sampling_params
+    async def generate_async(self, data, greedy=False):
+        self.sampling_params = data.get("sampling_params")
         async for item in super().generate_async(data, greedy=greedy):
             yield item
 
@@ -4040,11 +4040,7 @@ class _ProfileCapturingAsyncVllmGeneration(_CapturingAsyncVllmGeneration):
 def test_native_rollout_forwards_a_sampling_profile_to_generation(
     monkeypatch, run_rollout, generation_cls
 ):
-    """The profile reaches the backend; without one the call is unchanged.
-
-    The other tests in this file run rollouts without a profile against
-    backends whose generate methods do not take one.
-    """
+    """The profile reaches the backend as a per-row ``sampling_params`` field."""
     generation = generation_cls()
     profile = GenerationSamplingParams(temperature=0.6, top_p=0.95, top_k=None)
     monkeypatch.setattr(
@@ -4079,4 +4075,4 @@ def test_native_rollout_forwards_a_sampling_profile_to_generation(
         sampling_params=profile,
     )
 
-    assert generation.sampling_params is profile
+    assert generation.sampling_params == [profile]

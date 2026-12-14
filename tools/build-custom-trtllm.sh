@@ -146,11 +146,10 @@ git submodule update --init --recursive --depth=1
 assert_patch_target requirements.txt 'setuptools<80'
 sed -i 's|^setuptools<80$|setuptools|' requirements.txt
 
-#   - drop PyNvVideoCodec. The pinned ~=2.1.0 range admits only 2.1.0, which
-#     ships no cp313 wheel on any platform and no sdist, so build_wheel.py's
-#     `pip install -r requirements-dev.txt` aborts before cmake ever runs.
-#     Nothing in this build path decodes video. Not asserted: the pin only
-#     appeared after 1.3.0rc21, so older refs legitimately lack the line.
+#   - drop PyNvVideoCodec. It bundles royalty-sensitive FFmpeg codecs (excluded
+#     globally in root pyproject.toml override-dependencies), and older pins
+#     (e.g. ~=2.1.0) also lacked cp313 wheels. Nothing in this build path
+#     decodes video. Not asserted: older refs legitimately lack the line.
 sed -i '/^PyNvVideoCodec/d' requirements.txt
 
 #   - drop nvidia-modelopt (preventive). build_wheel.py installs
@@ -197,6 +196,38 @@ assert_patch_target cpp/tensorrt_llm/deep_ep/CMakeLists.txt \
     '-DCMAKE_CUDA_ARCHITECTURES:STRING=${DEEP_EP_CUDA_ARCHITECTURES}'
 sed -i "s|-DCMAKE_CUDA_ARCHITECTURES:STRING=\${DEEP_EP_CUDA_ARCHITECTURES}|-DCMAKE_CUDA_ARCHITECTURES:STRING=${NVSHMEM_ARCHS//;/'\\;'}|" \
     cpp/tensorrt_llm/deep_ep/CMakeLists.txt
+
+# Guard CUDA 13.5-only oversized shared-memory attribute in SM107 megakernel
+# so CUDA 13.2 toolkits (e.g. cuda-dl-base:26.05-cuda13.2) compile cleanly.
+python3 - <<'PY'
+from pathlib import Path
+
+p = Path(
+    "tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa/"
+    "glm_5_2_nvfp4__sm_107__low_latency/csrc/glmMegakernel.cu"
+)
+if p.exists():
+    src = p.read_text()
+    old = (
+        "        return static_cast<int>(cudaFuncSetAttribute("
+        "glm52::glm52PlainLayerKernel, cudaFuncAttributeSharedMemoryMode,\n"
+        "            cudaSharedMemoryModePreferOversizedSharedMemory));"
+    )
+    if "cudaFuncAttributeSharedMemoryMode" in src and "CUDART_VERSION" not in src:
+        if old not in src:
+            raise SystemExit(
+                f"[ERROR] Expected patch target not found in {p} "
+                "(did TRT-LLM upstream reformat it?)"
+            )
+        new = (
+            "#if defined(CUDART_VERSION) && CUDART_VERSION >= 13050\n"
+            + old
+            + "\n#else\n"
+            "        return static_cast<int>(cudaErrorNotSupported);\n"
+            "#endif"
+        )
+        p.write_text(src.replace(old, new, 1))
+PY
 JOBS="${TRTLLM_BUILD_JOBS:-64}"
 NPROC=$(nproc 2>/dev/null || echo "$JOBS")
 if (( JOBS > NPROC )); then

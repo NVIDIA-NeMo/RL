@@ -99,6 +99,8 @@ from nemo_rl.models.generation.vllm.config import (
 )
 from nemo_rl.models.generation.vllm.multi_api import MultiAPIServerPool
 from nemo_rl.models.generation.vllm.output_limits import per_request_output_limits
+from nemo_rl.models.generation.vllm.packed_logprobs import PackedSelectedLogprobs
+from nemo_rl.models.generation.vllm.patches import PackedCaptureLogprobs
 from nemo_rl.models.generation.vllm.progress_reader import VllmProgressReader
 from nemo_rl.models.generation.vllm.request_pipeline import (
     rollout_output,
@@ -368,6 +370,7 @@ class VllmAsyncGenerationWorkerImpl(
     BaseVllmGenerationWorker,
 ):
     _prefix_writer: PrefixWriterPool | None
+    _packed_capture_hook: PackedCaptureLogprobs | None
     # token_capture.forest.invalidate_rewritten_history, set by
     # setup_token_capture: a rewritten-history call is served but fails capture.
     _invalidate_rewritten_history: bool = False
@@ -466,6 +469,7 @@ class VllmAsyncGenerationWorkerImpl(
         # In-flight captured calls, by request and by Gym's model-call ID.
         self._capture_registry = CaptureRegistry()
         self._capture_sink: Any | None = None
+        self._packed_capture_hook: PackedCaptureLogprobs | None = None
         # Generation-prefix cuts and restores; a no-op unless setup_token_capture
         # enables them.
         self._prefix_recovery: PrefixRecovery | NoPrefixRecovery = NoPrefixRecovery()
@@ -922,6 +926,11 @@ class VllmAsyncGenerationWorkerImpl(
             raise RuntimeError(
                 "Token capture with a prefix writer is already installed"
             )
+        packed_logprobs = self.cfg["vllm_cfg"].get("packed_capture_logprobs")
+        if packed_logprobs and self._http_engine_client is None:
+            raise ValueError(
+                "Packed captured logprobs require an async HTTP API server"
+            )
         # Deferred: nemo_gym is an optional extra absent in non-gym runs.
         from nemo_gym.token_id_capture.adapters.vllm import VLLMCaptureAdapter
         from nemo_gym.token_id_capture.staging import install_capture
@@ -1069,6 +1078,18 @@ class VllmAsyncGenerationWorkerImpl(
                 writer.close()
                 raise
             self._prefix_writer = writer
+        if packed_logprobs:
+
+            async def install_packed_capture() -> None:
+                if self._packed_capture_hook is not None:
+                    self._packed_capture_hook.close()
+                self._packed_capture_hook = PackedCaptureLogprobs(
+                    self._http_engine_client.output_processor,
+                    lambda: _CAPTURED_MODEL_CALL.get() is not None,
+                    history_factory=PackedSelectedLogprobs,
+                )
+
+            await self._http_engine_client._run_on_engine_loop(install_packed_capture)
         if self._api_server_pool is not None:
             await self._api_server_pool.command(
                 "capture",
@@ -1897,7 +1918,7 @@ class VllmAsyncGenerationWorkerImpl(
         request_id: str,
         device: torch.device,
         max_new_tokens_for_sample: Optional[int] = None,
-        sampling_params: Optional[GenerationSamplingParams] = None,
+        sampling_params: GenerationSamplingParams | None = None,
     ) -> tuple[RolloutResult, Optional[Any]]:
         """Serve one rollout from this engine: its budget, sampling, generation and result.
 
@@ -1911,8 +1932,7 @@ class VllmAsyncGenerationWorkerImpl(
             device: Where to place the routed-experts tensor.
             max_new_tokens_for_sample: The rollout's own response-token cap; None keeps
                 the configured limit.
-            sampling_params: The rollout's own sampling profile; None keeps the
-                configured temperature / top_p / top_k.
+            sampling_params: Per-request override for temperature, top-p, and top-k.
 
         Returns:
             The result, and vLLM's final RequestOutput (None when no new token fits).
@@ -1924,7 +1944,7 @@ class VllmAsyncGenerationWorkerImpl(
         )
         if max_new_tokens == 0:
             return RolloutResult.nothing_generated(), None
-        vllm_sampling_params = self._build_sampling_params(
+        sampling_params = self._build_sampling_params(
             greedy=greedy,
             stop_strings=self._merge_stop_strings(
                 [stop_strings] if stop_strings else None
@@ -1934,7 +1954,7 @@ class VllmAsyncGenerationWorkerImpl(
         )
         final_output = None
         async for output in self.llm.generate(
-            prompt=prompt, sampling_params=vllm_sampling_params, request_id=request_id
+            prompt=prompt, sampling_params=sampling_params, request_id=request_id
         ):
             final_output = output
         if final_output is None:
@@ -1957,15 +1977,12 @@ class VllmAsyncGenerationWorkerImpl(
         self,
         data: BatchedDataDict[GenerationDatumSpec],
         greedy: bool = False,
-        sampling_params: Optional[GenerationSamplingParams] = None,
     ) -> AsyncGenerator[tuple[int, BatchedDataDict[GenerationOutputSpec]], None]:
         """Generate one sample with vLLM's AsyncLLM, yielding it when it is ready.
 
         Args:
             data: BatchedDataDict with input_ids and input_lengths for one sample.
             greedy: Whether to use greedy decoding instead of sampling.
-            sampling_params: Sampling profile for this call; None uses the
-                configured temperature / top_p / top_k.
 
         Yields:
             (0, the sample's output conforming to GenerationOutputSpec).
@@ -2001,7 +2018,9 @@ class VllmAsyncGenerationWorkerImpl(
             request_id=str(uuid.uuid4()),
             device=input_ids.device,
             max_new_tokens_for_sample=max_new_tokens_for_sample,
-            sampling_params=sampling_params,
+            sampling_params=data["sampling_params"][0]
+            if "sampling_params" in data
+            else None,
         )
         yield 0, rollout_output(result, input_ids=input_ids, input_length=input_length)
 
@@ -2388,7 +2407,7 @@ class VllmAsyncGenerationWorkerImpl(
         await self.llm.resume_generation()
         return True
 
-    async def sleep_async(self):
+    async def sleep_async(self, sleep_level: int = 1) -> None:
         """Async version of sleep."""
         assert self.llm is not None, (
             "Attempting to sleep with either an uninitialized vLLM or non-model-owner"
@@ -2407,7 +2426,7 @@ class VllmAsyncGenerationWorkerImpl(
         # the receiver and sends data=None, causing an assertion error.
         if hasattr(self.llm, "reset_mm_cache"):
             await self.llm.reset_mm_cache()
-        await self.llm.sleep(level=1)
+        await self.llm.sleep(level=sleep_level)
 
         gc.collect()
         torch.cuda.empty_cache()
@@ -2439,6 +2458,10 @@ class VllmAsyncGenerationWorkerImpl(
             if prefix_writer is not None:
                 prefix_writer.close()
                 self._prefix_writer = None
+            packed_hook = getattr(self, "_packed_capture_hook", None)
+            if packed_hook is not None:
+                packed_hook.close()
+                self._packed_capture_hook = None
             # Waiting for a wedged TQ write here would make actor shutdown hang.
             prefix_recovery = getattr(self, "_prefix_recovery", None)
             if prefix_recovery is not None:
