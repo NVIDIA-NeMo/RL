@@ -16,7 +16,6 @@ loss_fn:
 
 policy:
   model_name: MiniMaxAI/MiniMax-M3.1-Flash
-  precision: bfloat16
   hf_config_overrides:
     # Forwarded to vLLM so rollout allocates BF16 weights instead of MXFP8/NVFP4.
     # AutoModel consumes this None as its optional quantization argument and
