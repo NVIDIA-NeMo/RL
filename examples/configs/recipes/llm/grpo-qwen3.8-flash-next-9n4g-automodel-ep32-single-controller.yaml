@@ -82,8 +82,8 @@ policy:
   generation:
     max_new_tokens: 3072
     vllm_cfg:
-      # Single-node TEP4 (TP=4, EP=4) is vLLM's recommended GB200/GB300 layout:
-      # 24 attention heads divide by 4, and EP == TP avoids sequence-parallel MoE.
+      # Validated single-node GB200 TEP4 layout (TP=4 divides 24 attention
+      # heads; EP == TP keeps a single vLLM data-parallel rank).
       tensor_parallel_size: 4
       expert_parallel_size: 4
       gpu_memory_utilization: 0.85

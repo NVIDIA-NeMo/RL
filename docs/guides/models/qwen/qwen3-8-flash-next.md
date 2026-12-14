@@ -37,7 +37,7 @@ Notes:
   On 4-GPU GB200 nodes, valid training pool sizes include 4 nodes (`EP=16`), 8 nodes (`EP=32`), or 16 nodes (`EP=64`).
   Eight training nodes (`EP=32`) are recommended so async DCP checkpointing and optimizer resume stay comfortably within GPU and host `/dev/shm` memory limits.
 - **Inference parallelism:** the model has 24 attention heads, so vLLM `TP` must divide 24.
-  Keep `expert_parallel_size == tensor_parallel_size` (`TEP4` per 4-GPU GB200 node) so vLLM does not enable the sequence-parallel MoE path rejected by `Qwen4Exp` HyperConnection layers.
+  The validated single-node GB200 setup uses `tensor_parallel_size=4` and `expert_parallel_size=4` (`TEP4`), which gives vLLM one data-parallel rank.
 - **Checkpoint storage:** each full checkpoint (BF16 weights + FusedAdam optimizer state) is ~1.6 TiB; the recipe defaults to `keep_top_k: 1`.
 
 ## Example Recipes

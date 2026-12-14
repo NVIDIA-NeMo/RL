@@ -37,10 +37,13 @@ uv run examples/run_grpo_single_controller.py \
     checkpointing.checkpoint_dir="$CKPT_DIR" \
     "$@" 2>&1 | tee "$RUN_LOG"
 
-uv run tests/json_dump_tb_logs.py "$LOG_DIR" --output_path "$JSON_METRICS"
+# WATCH reads the metric table for success. Retries use the final JSON file.
+test -d "$CKPT_DIR/step_$MAX_STEPS/policy/weights"
+test -d "$CKPT_DIR/step_$MAX_STEPS/policy/optimizer"
+uv run tests/json_dump_tb_logs.py "$LOG_DIR" --output_path "$JSON_METRICS.pending"
 # Thresholds calibrated from a 150-step GB200 9n4g run (steps 31-40 avg:
 # reward +0.43, unfiltered_reward 0.73, gen_kl_error 0.00088, ~108s/step).
-uv run tests/check_metrics.py "$JSON_METRICS" \
+uv run tests/check_metrics.py "$JSON_METRICS.pending" \
     "set(data[\"train/loss\"]) == {str(i) for i in range(1, $MAX_STEPS + 1)}" \
     'all_finite(data["train/loss"])' \
     'all_finite(data["train/grad_norm"])' \
@@ -49,8 +52,7 @@ uv run tests/check_metrics.py "$JSON_METRICS" \
     "data['train/token_mult_prob_error']['$MAX_STEPS'] < 1.1" \
     'mean(data["train/gen_kl_error"]) < 0.005' \
     'max(data["train/reward"]) > 0.25'
-test -d "$CKPT_DIR/step_$MAX_STEPS/policy/weights"
-test -d "$CKPT_DIR/step_$MAX_STEPS/policy/optimizer"
+mv "$JSON_METRICS.pending" "$JSON_METRICS"
 
 # Clean up checkpoint directory after successful run to save space.
 rm -rf "$CKPT_DIR"
