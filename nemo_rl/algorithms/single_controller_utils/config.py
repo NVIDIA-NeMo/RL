@@ -2536,7 +2536,7 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "Validation batch size and generations per prompt must be positive"
             )
         if algo_cfg.max_val_samples is not None and algo_cfg.max_val_samples < 1:
-            raise ValueError("max_val_samples must be positive or null")
+            raise ValueError("max_val_samples must be positive when set")
         allowed_metrics = {
             VALIDATION_ACCURACY_KEY,
             VALIDATION_NUM_SAMPLES_KEY,
