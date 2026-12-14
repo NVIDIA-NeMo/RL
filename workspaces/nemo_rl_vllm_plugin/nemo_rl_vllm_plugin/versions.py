@@ -17,8 +17,9 @@
 Every change lists vLLM version ranges, each with the code that applies the change on
 that range, or ``None`` where vLLM needs no change (for example, vLLM fixed the bug).
 A vLLM that no range of an applied change covers is refused, so the plugin never runs
-code it was not tested with. A range is a PEP 440 specifier, so a fork or dev build
-between releases (``0.33.1.dev5+gabc``) uses the range its version falls in.
+code it was not tested with. A range is a PEP 440 specifier, so a dev build from a
+release branch (``0.33.1.dev5+gabc``) uses the range its version falls in; a build from
+vLLM main (``0.33.0rc1.dev5+gabc``) is in no range.
 """
 
 import os
