@@ -17,6 +17,7 @@ import os
 import pickle
 import shutil
 import socket
+import stat
 import threading
 import time
 import uuid
@@ -28,6 +29,9 @@ from megatron.bridge import AutoBridge
 from megatron.core.transformer import ModuleSpec
 
 from nemo_rl.models.policy import MegatronConfig, provider_override_allowed
+
+# Hidden file naming the staging token of the publication that wrote the directory.
+_PUBLISH_TOKEN_FILE = ".publish_token"
 
 
 def iter_vlm_config_overrides(
@@ -88,17 +92,44 @@ def megatron_conversion_is_complete(pretrained_path: str) -> bool:
     if not storage_data:
         return False
     relative_paths = {item.relative_path for item in storage_data.values()}
-    return all(
-        os.path.isfile(path := os.path.join(iteration_path, relative_path))
-        and os.path.getsize(path) > 0
-        for relative_path in relative_paths
-    )
+    for relative_path in relative_paths:
+        try:
+            shard_stat = os.stat(os.path.join(iteration_path, relative_path))
+        except OSError:
+            return False
+        if not (stat.S_ISREG(shard_stat.st_mode) and shard_stat.st_size > 0):
+            return False
+    return True
+
+
+def _write_publish_token(staging_path: str, token: str) -> None:
+    """Record which publication produced a staged conversion."""
+    with open(os.path.join(staging_path, _PUBLISH_TOKEN_FILE), "w") as token_file:
+        token_file.write(token)
+
+
+def _publish_token_matches(pretrained_path: str, expected_token: str) -> bool:
+    try:
+        with open(os.path.join(pretrained_path, _PUBLISH_TOKEN_FILE)) as token_file:
+            return token_file.read() == expected_token
+    except OSError:
+        return False
 
 
 def _wait_for_published_conversion(
-    pretrained_path: str, *, timeout_seconds: float = 60.0
+    pretrained_path: str,
+    *,
+    expected_token: Optional[str] = None,
+    timeout_seconds: float = 60.0,
 ) -> None:
-    """Wait for all ranks to see the published config, metadata and tensor shards."""
+    """Wait for all ranks to see the published config, metadata and tensor shards.
+
+    Args:
+        pretrained_path: Published conversion-cache path.
+        expected_token: If set, also require the publication's token file to
+            match, so a cached view of a replaced directory is not accepted.
+        timeout_seconds: How long each rank retries an incomplete view.
+    """
     dist = torch.distributed
     start = time.monotonic()
     deadline = start + timeout_seconds
@@ -106,21 +137,17 @@ def _wait_for_published_conversion(
     local_error = None
     retries = 0
     while True:
-        try:
-            if megatron_conversion_is_complete(pretrained_path):
-                if retries:
-                    logging.getLogger(__name__).info(
-                        "Published checkpoint %s became visible on rank %d after %.2fs",
-                        pretrained_path,
-                        dist.get_rank(),
-                        time.monotonic() - start,
-                    )
-                break
-        except FileNotFoundError:
-            # A shard may disappear between the isfile and getsize checks.
-            pass
-        except OSError as exc:
-            local_error = str(exc)
+        if (
+            expected_token is None
+            or _publish_token_matches(pretrained_path, expected_token)
+        ) and megatron_conversion_is_complete(pretrained_path):
+            if retries:
+                logging.getLogger(__name__).info(
+                    "Published checkpoint %s became visible on rank %d after %.2fs",
+                    pretrained_path,
+                    dist.get_rank(),
+                    time.monotonic() - start,
+                )
             break
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -358,16 +385,22 @@ def import_model_from_hf_name(
 
     bridge.save_megatron_model(megatron_model, staging_path)
 
+    verify_on_peers = dist_active and torch.distributed.get_world_size() > 1
+    # Under overwrite, peers may still cache the directory being replaced.
+    publish_token = staging_token if verify_on_peers and overwrite else None
+
     # Every rank must finish writing before rank 0 publishes the staging dir,
     # and no rank may read output_path before the rename lands.
     if dist_active:
         torch.distributed.barrier()
     if not dist_active or torch.distributed.get_rank() == 0:
+        if publish_token is not None:
+            _write_publish_token(staging_path, publish_token)
         publish_megatron_conversion(staging_path, output_path, overwrite=overwrite)
     if dist_active:
         torch.distributed.barrier()
-        if torch.distributed.get_world_size() > 1:
-            _wait_for_published_conversion(output_path)
+    if verify_on_peers:
+        _wait_for_published_conversion(output_path, expected_token=publish_token)
 
     # resetting mcore state
     import megatron.core.rerun_state_machine

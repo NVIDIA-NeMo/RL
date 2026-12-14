@@ -14,9 +14,11 @@
 
 """Unit tests for community_import."""
 
+import errno
 import importlib
 import os
 import pickle
+import shutil
 import sys
 import time
 from datetime import timedelta
@@ -261,6 +263,8 @@ def test_publish_conversion(monkeypatch, tmp_path, occupant, overwrite, staged_w
         "empty_metadata",
         "missing_shard",
         "empty_shard",
+        "directory_shard",
+        "stale_shard_handle",
     ],
 )
 def test_conversion_requires_all_metadata_referenced_shards(
@@ -279,8 +283,21 @@ def test_conversion_requires_all_metadata_referenced_shards(
         )
     elif failure == "missing_shard":
         (iteration / "__0_0.distcp").unlink()
-    else:
+    elif failure == "empty_shard":
         (iteration / "__0_0.distcp").write_bytes(b"")
+    elif failure == "directory_shard":
+        (iteration / "__0_0.distcp").unlink()
+        (iteration / "__0_0.distcp").mkdir()
+    else:
+        shard = str(iteration / "__0_0.distcp")
+        real_stat = os.stat
+
+        def stat_with_stale_shard(path, *args, **kwargs):
+            if os.fspath(path) == shard:
+                raise OSError(errno.ESTALE, "Stale file handle", shard)
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(module.os, "stat", stat_with_stale_shard)
     assert not module.megatron_conversion_is_complete(str(tmp_path))
 
 
@@ -299,6 +316,27 @@ def test_conversion_requires_every_referenced_shard(monkeypatch, tmp_path):
         )
     )
     assert not module.megatron_conversion_is_complete(str(tmp_path))
+
+
+def test_conversion_check_stats_each_shard_once(monkeypatch, tmp_path):
+    """A shard that turns stale after its lookup cannot raise out of the check."""
+    module = _load_community_import_module(monkeypatch)
+    _stage_conversion(tmp_path)
+    shard = str(tmp_path / "iter_0000000" / "__0_0.distcp")
+    real_stat = os.stat
+    shard_lookups = 0
+
+    def stat_once_then_stale(path, *args, **kwargs):
+        nonlocal shard_lookups
+        if os.fspath(path) == shard:
+            shard_lookups += 1
+            if shard_lookups > 1:
+                raise OSError(errno.ESTALE, "Stale file handle", shard)
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(module.os, "stat", stat_once_then_stale)
+    assert module.megatron_conversion_is_complete(str(tmp_path))
+    assert shard_lookups == 1
 
 
 def _check_conversion_across_ranks(rank: int, tmp_path: Path) -> None:
@@ -360,4 +398,73 @@ def _check_conversion_across_ranks(rank: int, tmp_path: Path) -> None:
 def test_distributed_conversion_visibility(tmp_path: Path) -> None:
     torch.multiprocessing.spawn(
         _check_conversion_across_ranks, args=(tmp_path,), nprocs=2, join=True
+    )
+
+
+def _check_overwrite_rejects_stale_view(rank: int, tmp_path: Path) -> None:
+    dist = torch.distributed
+    dist.init_process_group(
+        "gloo",
+        init_method=(tmp_path / "rendezvous").as_uri(),
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            module = _load_community_import_module(mp)
+        module.torch = torch
+        published = tmp_path / "published"
+        iteration = "iter_0000000"
+        token = "0123abcd"
+        stale, fresh = torch.zeros(8, dtype=torch.int64), torch.arange(8)
+        for name, tensor in (("old", stale), ("new", fresh)):
+            staging = tmp_path / name
+            dcp.save({"weight": tensor}, checkpoint_id=staging / iteration)
+            if rank == 0:
+                (staging / iteration / "run_config.yaml").write_text("{}\n")
+                if name == "new":
+                    module._write_publish_token(str(staging), token)
+                module.publish_megatron_conversion(
+                    str(staging), str(published), overwrite=name == "new"
+                )
+            dist.barrier()
+            if rank == 1 and name == "old":
+                # Rank 1 keeps a cached view of the conversion replaced next.
+                shutil.copytree(published, tmp_path / "rank-1")
+            dist.barrier()
+
+        checkpoint = published if rank == 0 else tmp_path / "rank-1"
+        # The stale view is complete, so only the token can reject it.
+        assert module.megatron_conversion_is_complete(str(checkpoint))
+        with pytest.raises(RuntimeError, match=r"rank 1 on .*rank-1") as exc:
+            module._wait_for_published_conversion(
+                str(checkpoint), expected_token=token, timeout_seconds=0
+            )
+        assert "rank 0 on" not in str(exc.value)
+
+        def refresh_view(_: float) -> None:
+            shutil.rmtree(checkpoint)
+            checkpoint.symlink_to(published, target_is_directory=True)
+
+        with pytest.MonkeyPatch.context() as mp:
+            if rank == 1:
+                mp.setattr(
+                    module,
+                    "time",
+                    SimpleNamespace(monotonic=time.monotonic, sleep=refresh_view),
+                )
+            module._wait_for_published_conversion(
+                str(checkpoint), expected_token=token, timeout_seconds=5
+            )
+        restored = {"weight": torch.full_like(fresh, -1)}
+        dcp.load(restored, checkpoint_id=checkpoint / iteration)
+        torch.testing.assert_close(restored["weight"], fresh, rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_overwrite_rejects_stale_view_of_replaced_conversion(tmp_path: Path) -> None:
+    torch.multiprocessing.spawn(
+        _check_overwrite_rejects_stale_view, args=(tmp_path,), nprocs=2, join=True
     )
