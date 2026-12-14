@@ -1709,7 +1709,8 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         return fp8.is_fp8_model(self.model_runner.vllm_config)
 
     def _uses_glm5_next_cache_refresh(self) -> bool:
-        config = getattr(self.model_runner.model, "config", None)
+        model = getattr(getattr(self, "model_runner", None), "model", None)
+        config = getattr(model, "config", None)
         return getattr(config, "model_type", None) in {"glm5_next", "glm5_next_text"}
 
     def _validate_native_layerwise_refit(
