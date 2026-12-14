@@ -3953,6 +3953,7 @@ def test_run_pumps_snapshots_generation_before_dispatch(
     controller_cls = SingleControllerActor.__ray_metadata__.modified_class
     ctrl = controller_cls.__new__(controller_cls)
     ctrl._environment_checkpoint = SimpleNamespace(check_startup=AsyncMock())
+    ctrl._sampler = _EmptySampler()
     ctrl._weight_synchronizer = SimpleNamespace(is_stale=False)
     ctrl._rollout_manager = SimpleNamespace(
         set_weight_version=MagicMock(), set_tally_step_provider=MagicMock()
