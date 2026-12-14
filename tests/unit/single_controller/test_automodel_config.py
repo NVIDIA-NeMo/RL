@@ -58,6 +58,12 @@ def test_lookahead_supported(
     validate_single_controller_config(MasterConfig(**config))
 
 
+def test_full_batch_training_time_validation_supported(config: dict[str, Any]) -> None:
+    config["grpo"].update(val_at_start=True, val_period=10, val_at_end=True)
+    config["checkpointing"].update(enabled=True, metric_name="val:accuracy")
+    validate_single_controller_config(MasterConfig(**config))
+
+
 @pytest.mark.parametrize(
     "path,value",
     [

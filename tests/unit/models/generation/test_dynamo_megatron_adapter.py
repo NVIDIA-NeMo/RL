@@ -361,6 +361,7 @@ def _gym_request(modules, *, chat=None, admission=None, prefix_len=None):
         "extra_args": {
             chat_engine.CALL_KEY: {
                 "prepared_prompt": {
+                    "prompt_len": 6,
                     "splice": None,
                     "prefix_len": prefix_len,
                     "request_max_tokens": 20,

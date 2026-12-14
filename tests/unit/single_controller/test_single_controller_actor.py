@@ -19,6 +19,7 @@ import json
 import math
 import threading
 from collections import deque
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -41,10 +42,13 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
     REPLAY_BUFFER_METADATA_FILENAME,
     REPLAY_BUFFER_METADATA_SCHEMA_VERSION,
     DataPlaneCheckpointBarrier,
+    TQReplayBuffer,
 )
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
     BaseSampler,
+    CustomSamplerConfig,
     InOrderSampler,
+    QueueRecycleSampler,
     ReadyFirstSampler,
     ReadyFirstSamplerConfig,
     WindowedSampler,
@@ -161,6 +165,10 @@ class _InitBuffer:
 
     def __init__(self) -> None:
         self.checkpoint_barrier: DataPlaneCheckpointBarrier | None = None
+        self.trainer_version_fn: Callable[[], int] | None = None
+
+    def set_trainer_version_provider(self, provider: Callable[[], int]) -> None:
+        self.trainer_version_fn = provider
 
     def set_data_plane_checkpoint_barrier(
         self, barrier: DataPlaneCheckpointBarrier
@@ -251,6 +259,8 @@ def _actor_args_for_init(**overrides) -> SimpleNamespace:
         tq_buffer=tq_buffer,
         rollout_manager=_InitRolloutManager(tq_buffer),
         env_handles={},
+        val_dataloader=None,
+        val_env_handles=None,
         fleet_monitor=None,
         generation_router=None,
         train_cluster=None,
@@ -282,6 +292,55 @@ def _init_controller(master_config, actor_args):
         actor_args=actor_args,
         setup_timing_metrics=SetupTimingMetrics(),
     )
+
+
+class _TwoVersionQueueSampler(QueueRecycleSampler):
+    def __init__(self, buffer: TQReplayBuffer) -> None:
+        super().__init__(buffer, max_staleness_versions=2)
+
+
+@pytest.mark.parametrize(
+    "sampler",
+    [
+        CustomSamplerConfig(
+            target="nemo_rl.algorithms.async_utils.staleness_sampler:QueueRecycleSampler",
+            max_staleness_versions=2,
+        ),
+        CustomSamplerConfig(target=f"{__name__}:_TwoVersionQueueSampler"),
+    ],
+    ids=["explicit-bound", "constructor-bound"],
+)
+def test_custom_queue_concurrency_uses_effective_bound(
+    sampler: CustomSamplerConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(single_controller, "Logger", lambda _: MagicMock())
+    config = _grpo_master_config(tmp_path)
+    config.grpo.max_num_epochs = None
+    config.async_rl.sampler = sampler
+    config.async_rl.min_groups_for_streaming_train = config.grpo.num_prompts_per_step
+    args = _actor_args_for_init(tq_buffer=MagicMock(spec=TQReplayBuffer))
+    config.async_rl.max_inflight_prompts = 6
+    with pytest.warns(UserWarning, match="max_inflight_prompts"):
+        _init_controller(config, args)
+
+    config.async_rl.max_inflight_prompts = 9
+    with pytest.raises(ValueError, match="max_inflight_prompts"):
+        _init_controller(config, args)
+
+
+def test_ready_version_provider_uses_live_restored_trainer_clock(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setattr(single_controller, "Logger", lambda _: MagicMock())
+    args = _actor_args_for_init()
+    args.save_state.trainer_version = 7
+    args.save_state.current_step = 5
+    ctrl = _init_controller(_grpo_master_config(tmp_path), args)
+    provider = args.tq_buffer.trainer_version_fn
+    assert provider is not None
+    assert provider() == 7
+    ctrl._trainer_version = 8
+    assert provider() == 8
 
 
 @pytest.mark.parametrize(
@@ -2517,6 +2576,8 @@ class _SequenceSampler(_EmptySampler):
 
 
 class _EmptyBuffer:
+    queue_recycle_enabled = False
+
     def __len__(self) -> int:
         return 0
 
@@ -2527,7 +2588,9 @@ class _EmptyBuffer:
     def training_owned_group_ids(self) -> set[str]:
         return set()
 
-    def release_training_claims(self, group_ids: list[str]) -> None:
+    def release_training_claims(
+        self, group_ids: list[str], *, completed_version: int
+    ) -> None:
         assert not group_ids
 
 
@@ -2731,6 +2794,7 @@ def _train_pump_controller(*, sampler) -> object:
     ctrl._async_cfg = SimpleNamespace(
         min_groups_for_streaming_train=1,
         max_groups_for_streaming_train=None,
+        log_staleness_buckets=False,
         rollout_failure=SimpleNamespace(min_step_batch_fraction=0.9),
         sampler=SimpleNamespace(
             max_lookahead_versions=1,
@@ -3732,10 +3796,97 @@ def test_train_pump_logs_nonzero_stale_group_metrics(monkeypatch) -> None:
 
     asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
 
-    ctrl._sync_weights.assert_awaited_once_with(calibration_data=None)
+    ctrl._sync_weights.assert_awaited_once_with(
+        calibration_data=None, reopen_rollouts=True
+    )
     train_metrics = ctrl._logger.log_metrics.call_args_list[0].args[0]
     assert train_metrics["evicted_stale_prompt_groups"] == 2
     assert train_metrics["aborted_stale_inflight_groups"] == 1
+
+
+@pytest.mark.parametrize("valid_ready_version", [True, False])
+def test_train_pump_logs_group_staleness_before_the_weight_update(
+    monkeypatch, caplog, valid_ready_version: bool
+) -> None:
+    metas = [
+        KVBatchMeta(
+            partition_id="rollout_data",
+            task_name="train",
+            sample_ids=["fresh_g0", "fresh_g1", "fresh_g2"],
+            fields=[],
+            sequence_lengths=[1, 1, 1],
+            tags=[
+                {
+                    "weight_version": 5,
+                    GROUP_ID_TAG: "fresh",
+                    "rollout_category": "ifbench",
+                    "ready_weight_version": 5,
+                }
+            ]
+            * 3,
+        ),
+        KVBatchMeta(
+            partition_id="rollout_data",
+            task_name="train",
+            sample_ids=["old_g0"],
+            fields=[],
+            sequence_lengths=[1],
+            tags=[
+                {
+                    "weight_version": 3,
+                    GROUP_ID_TAG: "old",
+                    "rollout_category": "code",
+                    "ready_weight_version": 4 if valid_ready_version else 7,
+                }
+            ],
+        ),
+    ]
+    ctrl = _train_pump_controller(sampler=_SequenceSampler(metas))
+    ctrl._async_cfg.log_staleness_buckets = True
+    ctrl._trainer_version = 5
+    ctrl._sync_weights = AsyncMock(return_value=0)
+    ctrl._logger = MagicMock()
+    monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
+
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
+
+    calls = ctrl._logger.log_metrics.call_args_list
+    staleness_calls = [
+        (index, call)
+        for index, call in enumerate(calls)
+        if "staleness/skipped" in call.args[0]
+    ]
+    assert ctrl._trainer_version == 6
+    assert len(staleness_calls) == 1
+    index, call = staleness_calls[0]
+    metrics = call.args[0]
+    assert call.kwargs == {"step": 1}
+    if not valid_ready_version:
+        assert "Skipping staleness metrics" in caplog.text
+        assert metrics == {"staleness/skipped": 1.0}
+        ctrl._sync_weights.assert_awaited_once()
+        return
+    assert metrics["staleness/skipped"] == 0.0
+    assert metrics["staleness/total/mean"] == 1
+    assert metrics["staleness/total/variance"] == 1
+    assert metrics["staleness/total/num_groups"] == 2
+    assert metrics["staleness/total/count_0"] == 1
+    assert metrics["staleness/total/count_2"] == 1
+    assert metrics["staleness/category/ifbench/total/count_0"] == 1
+    assert metrics["staleness/category/ifbench/total/num_groups"] == 1
+    assert metrics["staleness/category/code/total/num_groups"] == 1
+    assert metrics["staleness/pre_queue/count_0"] == 1
+    assert metrics["staleness/pre_queue/count_1"] == 1
+    assert metrics["staleness/in_queue/count_0"] == 1
+    assert metrics["staleness/in_queue/count_1"] == 1
+    assert metrics["staleness/category/code/total/count_2"] == 1
+    assert metrics["staleness/category/code/pre_queue/count_1"] == 1
+    assert metrics["staleness/category/code/in_queue/count_1"] == 1
+    assert metrics["staleness/decomposition/frac_known"] == 1
+    assert not any(key.endswith("/distribution") for key in metrics)
+    assert index < next(
+        i for i, log_call in enumerate(calls) if log_call.kwargs.get("step_finished")
+    )
 
 
 def test_train_pump_aggregates_selected_rollout_metrics_across_chunks(
@@ -3802,6 +3953,7 @@ def test_run_pumps_snapshots_generation_before_dispatch(
     controller_cls = SingleControllerActor.__ray_metadata__.modified_class
     ctrl = controller_cls.__new__(controller_cls)
     ctrl._environment_checkpoint = SimpleNamespace(check_startup=AsyncMock())
+    ctrl._sampler = _EmptySampler()
     ctrl._weight_synchronizer = SimpleNamespace(is_stale=False)
     ctrl._rollout_manager = SimpleNamespace(
         set_weight_version=MagicMock(), set_tally_step_provider=MagicMock()
@@ -3809,6 +3961,17 @@ def test_run_pumps_snapshots_generation_before_dispatch(
     ctrl._trainer_version = 0
     ctrl._rollout_restorer = SimpleNamespace(restore=AsyncMock(return_value=False))
     ctrl._trainer_warmup_kwargs = None
+    ctrl._algo_cfg = GRPOConfig(val_period=0)
+    ctrl._train_steps = 0
+    ctrl._trainer_warmup_task = None
+    ctrl._engine_supervisor = None
+    ctrl._finalizer_actors = []
+    ctrl._storage_units = ()
+    ctrl._rollout_trace = MagicMock()
+    ctrl._train_data_dump = None
+    ctrl._finish_pending_save = AsyncMock()
+    ctrl._logger = MagicMock()
+    ctrl._checkpointer = MagicMock()
     events = []
 
     def snapshot() -> None:
@@ -3830,9 +3993,12 @@ def test_run_pumps_snapshots_generation_before_dispatch(
     assert events == ["snapshot", "dispatch"]
 
 
-@pytest.mark.parametrize("train_fails", [False, True])
+@pytest.mark.parametrize(
+    ("train_fails", "resume_step", "stop_at_start"),
+    [(False, 0, False), (True, 0, False), (False, 0, True), (False, 1, False)],
+)
 def test_run_pumps_releases_environment_state_after_checkpoint_shutdown(
-    monkeypatch, train_fails: bool
+    monkeypatch, train_fails: bool, resume_step: int, stop_at_start: bool
 ) -> None:
     """The last release must keep only the checkpoints left once pruning has finished."""
     controller_cls = SingleControllerActor.__ray_metadata__.modified_class
@@ -3850,12 +4016,16 @@ def test_run_pumps_releases_environment_state_after_checkpoint_shutdown(
         events.append("release")
 
     ctrl._environment_checkpoint = SimpleNamespace(check_startup=AsyncMock())
+    ctrl._sampler = _EmptySampler()
     ctrl._weight_synchronizer = SimpleNamespace(is_stale=False, shutdown=MagicMock())
     ctrl._rollout_manager = SimpleNamespace(
         set_weight_version=MagicMock(), set_tally_step_provider=MagicMock()
     )
     ctrl._trainer_version = 0
-    ctrl._train_steps = 0
+    ctrl._train_steps = resume_step
+    ctrl._algo_cfg = SimpleNamespace(val_at_start=stop_at_start or bool(resume_step))
+    ctrl._run_validation = AsyncMock(return_value={"accuracy": 1.0})
+    ctrl._should_early_stop = MagicMock(return_value=stop_at_start)
     ctrl._rollout_restorer = SimpleNamespace(restore=AsyncMock(return_value=False))
     ctrl._trainer_warmup_kwargs = None
     ctrl._trainer_warmup_task = None
@@ -3889,6 +4059,9 @@ def test_run_pumps_releases_environment_state_after_checkpoint_shutdown(
     else:
         asyncio.run(asyncio.wait_for(ctrl._run_pumps(), timeout=5))
 
+    assert ctrl._run_validation.await_count == int(stop_at_start)
+    if stop_at_start:
+        ctrl._should_early_stop.assert_called_once_with({"accuracy": 1.0}, initial=True)
     assert events == ["checkpointer shutdown", "release"]
 
 
@@ -4170,7 +4343,9 @@ def test_train_pump_chunked_step_by_engine_regime(
         assert ctrl._rollout_permitted.is_set()
         assert sampler.select_bounds[0] == (1, 2)
         ctrl._rollout_manager.suspend_request_deadlines.assert_not_called()
-    ctrl._sync_weights.assert_awaited_once_with(calibration_data=None)
+    ctrl._sync_weights.assert_awaited_once_with(
+        calibration_data=None, reopen_rollouts=True
+    )
 
 
 def test_train_pump_does_not_offload_the_policy_on_a_grpo_run(monkeypatch) -> None:
@@ -4402,6 +4577,7 @@ def _ppo_train_pump_controller(
     ctrl._value_loss_fn = MagicMock(name="value_loss_fn")
     ctrl._master_config.grpo = None
     ctrl._master_config.ppo = PPOConfig.model_construct(
+        val_period=0,
         num_prompts_per_step=1,
         max_num_steps=1,
         policy_training_start_step=policy_training_start_step,
@@ -4723,7 +4899,9 @@ def test_train_pump_freezes_the_policy_during_critic_warmup(
         # closed; the sync (mocked -- the real one reopens the gate) is the wake.
         assert stand_downs == [False]
         ctrl._rollout_manager.suspend_request_deadlines.assert_called_once()
-        ctrl._sync_weights.assert_awaited_once_with(calibration_data=None)
+        ctrl._sync_weights.assert_awaited_once_with(
+            calibration_data=None, reopen_rollouts=True
+        )
     else:
         ctrl._sync_weights.assert_not_awaited()
         ctrl._rollout_manager.suspend_request_deadlines.assert_not_called()
@@ -5207,6 +5385,8 @@ def test_streaming_ppo_tail_aware_wait_preserves_prep_and_full_batch_update(
     ]
 
     class ClaimBuffer:
+        queue_recycle_enabled = False
+
         def __init__(self) -> None:
             self.meta_list: list[KVBatchMeta] = []
             self.target_step_list: list[int] = []
@@ -5231,7 +5411,9 @@ def test_streaming_ppo_tail_aware_wait_preserves_prep_and_full_batch_update(
         def training_owned_group_ids(self) -> set[str]:
             return set(self.owned)
 
-        def release_training_claims(self, group_ids: list[str]) -> None:
+        def release_training_claims(
+            self, group_ids: list[str], *, completed_version: int
+        ) -> None:
             assert set(group_ids) == self.owned
             assert "critic.finish_training" in calls
             self.owned.clear()
@@ -5405,7 +5587,7 @@ def test_full_batch_ppo_keeps_shared_generation_asleep_until_critic_finishes(
     ctrl._rollout_permitted = asyncio.Event()
     ctrl._rollout_permitted.set()
 
-    async def wake_generation(*, calibration_data) -> int:
+    async def wake_generation(*, calibration_data, reopen_rollouts) -> int:
         assert calibration_data is None
         assert "critic.finish_training" in calls
         calls.append("generation_wake")
@@ -5453,6 +5635,7 @@ def test_ppo_checkpoint_saves_both_updates_without_repeating_early_refit(
             "is_policy_training_step": True,
             "is_final_checkpoint": True,
             "publish_now": False,
+            "val_metrics": None,
         }
         assert "critic.finish_training" in calls
         assert len(ctrl._dp_client.cleared_ids) == len(metas)
@@ -6511,9 +6694,7 @@ def test_advantage_stage_placeholders_never_vote(
         plane = _AdvantageDataPlane(data)
         ctrl = object.__new__(SingleControllerActor.__ray_metadata__.modified_class)
         ctrl._dp_client = plane
-        ctrl._advantage_cfg = AdvantageConfig(
-            repeated_batch_fields=["reward/a", "reward/b"]
-        )
+        ctrl._advantage_cfg = AdvantageConfig()
         ctrl._advantage_estimator = _create_advantage_estimator(master)
         ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
         ctrl._policy_logprobs_required = False
@@ -6602,9 +6783,7 @@ def test_advantage_stage_infra_masked_reward_never_moves_valid_siblings(
         estimator = MagicMock(wraps=_create_advantage_estimator(master))
         ctrl = object.__new__(SingleControllerActor.__ray_metadata__.modified_class)
         ctrl._dp_client = plane
-        ctrl._advantage_cfg = AdvantageConfig(
-            repeated_batch_fields=["reward/a", "reward/b"]
-        )
+        ctrl._advantage_cfg = AdvantageConfig()
         ctrl._advantage_estimator = estimator
         ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
         ctrl._policy_logprobs_required = False

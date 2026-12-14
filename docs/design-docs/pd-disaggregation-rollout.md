@@ -1,6 +1,6 @@
-# NemoRL<>TRTLLM Disaggregation Rollout (Experimental)
+# NemoRL<>TRTLLM Disaggregation Rollout
 
-> **Experimental**: PD disaggregation is wired for the TensorRT-LLM backend on the NeMo-Gym rollout path only.
+PD disaggregation is supported on the TensorRT-LLM generation backend over the NeMo-Gym HTTP rollout path. See [TensorRT-LLM Backend](generation.md#tensorrt-llm-backend) for general backend setup and configuration.
 
 NeMo RL owns the *replica* (which engines exist, how they are placed, and their lifecycle) and the *refit safety* (what happens when weights change mid-request). It delegates both the *KV handshake* and the *routing inside a replica* to the inference backend's own disaggregation front-end — for TensorRT-LLM, `OpenAIDisaggServer`.
 
@@ -155,3 +155,8 @@ inference GPUs = num_replicas * replica width
 Same-role engines are contiguous within a replica, which keeps each role's block of GPUs adjacent. The replica *count* is derived from the inference cluster's size rather than configured — `num_replicas = inference_GPUs / replica_width`, the same rule the DP-shard count follows without disaggregation — so `replica_width` must divide the inference GPU count.
 
 Each frontend's `DisaggServerConfig.node_id` must be set explicitly, and must be distinct across *all* of them — not just across replicas. Its default is `uuid.getnode() % 256`, documented as assuming one disagg server per machine, and we run N×F of them. It keys the snowflake request-id mint (`process_id` is hardwired to 0 without a coordinator, and `time.monotonic()` shares an origin across processes on one node), so a collision would let two frontends mint the same `ctx_request_id`. We use `replica_idx * num_frontend_workers + frontend_idx`; the field is 8 bits, hence the asserted `num_replicas * num_frontend_workers <= 256`.
+
+## Recipes
+
+- [`examples/configs/recipes/llm/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1.yaml`](../../examples/configs/recipes/llm/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1.yaml): 2-node (4 GPU/node) Qwen3-1.7B async GRPO with 1P+1D (TP2 each), 2 frontends, `frontend_tokenize: true`, and NIXL KV transfer on SWE1.
+- [`examples/configs/recipes/llm/grpo-qwen3-30ba3b-thinking-swe1-4n4g-megatron-trtllm-bf16-async-disagg-reshard-gym.yaml`](../../examples/configs/recipes/llm/grpo-qwen3-30ba3b-thinking-swe1-4n4g-megatron-trtllm-bf16-async-disagg-reshard-gym.yaml): 4-node (4 GPU/node) Qwen3-30B-A3B-Thinking async GRPO with 1P+3D (EP2 each), `nccl_reshard` MoE refit, 2 frontends, `frontend_tokenize: true`, and NIXL KV transfer on SWE1.

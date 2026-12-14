@@ -1028,6 +1028,7 @@ def test_noncolocated_inference_requires_explicit_gpus_per_node_single_node():
                     "val_top_p": 1.0,
                     "val_top_k": None,
                     "backend": "vllm",
+                    "vllm_cfg": {},
                     "colocated": {
                         "enabled": False,  # Non-colocated
                         "resources": {
@@ -1234,6 +1235,7 @@ def test_distillation_setup_non_colocated_smoke(
                     "val_top_p": 1.0,
                     "val_top_k": None,
                     "backend": "vllm",
+                    "vllm_cfg": {},
                     "refit_transport": refit_transport,
                     "refit_cfg": None,
                     "colocated": {
@@ -1785,6 +1787,7 @@ def test_noncolocated_inference_requires_explicit_gpus_per_node_multi_node():
                     "val_top_p": 1.0,
                     "val_top_k": None,
                     "backend": "vllm",
+                    "vllm_cfg": {},
                     "colocated": {
                         "enabled": False,  # Non-colocated
                         "resources": {

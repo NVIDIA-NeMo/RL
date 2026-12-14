@@ -31,8 +31,26 @@ import uuid
 from collections.abc import Callable, Mapping
 from typing import Any, Optional
 
-from nemo_rl.models.generation.dynamo.render_pool import RenderedCall, RestoredReply
+from nemo_rl.models.generation.dynamo.render_pool import (
+    MediaFeature,
+    RenderedCall,
+    RestoredReply,
+)
 from nemo_rl.models.generation.gym_prompt import PreparedPrompt
+
+
+def _media_features(engine_prompt: dict[str, Any]) -> dict[str, list[MediaFeature]]:
+    """A rendered prompt's media items, without the tensors vLLM keeps on them."""
+    hashes = engine_prompt.get("mm_hashes") or {}
+    return {
+        modality: [
+            MediaFeature(
+                mm_hash=mm_hash, offset=placeholder.offset, length=placeholder.length
+            )
+            for mm_hash, placeholder in zip(hashes[modality], ranges, strict=True)
+        ]
+        for modality, ranges in (engine_prompt.get("mm_placeholders") or {}).items()
+    }
 
 
 def _import_vllm() -> None:
@@ -203,6 +221,7 @@ class VllmRenderer:
             verify_retained_media=rendered.verify_retained_media,
             rewritten_history=rendered.rewritten_history,
             has_media=bool(rendered.engine_prompt.get("mm_kwargs")),
+            media_features=_media_features(rendered.engine_prompt),
             request=chat.model_dump(mode="json", exclude={"messages"}),
             request_max_tokens=rendered.request_max_tokens,
             reasoning_ended=rendered.reasoning_ended,

@@ -256,6 +256,7 @@ class MegatronRenderer:
             verify_retained_media=verify_retained_media,
             rewritten_history=rewritten_history,
             has_media=False,
+            media_features={},
             request={key: value for key, value in body.items() if key != "messages"},
             request_max_tokens=request_max_tokens,
             reasoning_ended=None,

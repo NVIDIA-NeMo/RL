@@ -73,6 +73,19 @@ class RestoredReply(TypedDict):
 
 
 @dataclass(frozen=True)
+class MediaFeature:
+    """One media item of a call.
+
+    The hash the backend's processor gave it, and the range of its placeholder
+    tokens in a prompt.
+    """
+
+    mm_hash: str
+    offset: int
+    length: int
+
+
+@dataclass(frozen=True)
 class RenderedCall:
     """What the frontend needs from a render to plan, route and serve a call.
 
@@ -91,6 +104,9 @@ class RenderedCall:
     rewritten_history: bool
     # Whether the call has media, which the engine then processes itself.
     has_media: bool
+    # Its media items by modality, placed in the template's ids; the chat
+    # engine tells the router which blocks of the prompt hold them.
+    media_features: dict[str, list[MediaFeature]]
     # The chat request as rendered (parsers may adjust it), without messages:
     # the engine builds its SamplingParams from it, as the native server does.
     request: dict[str, Any]
