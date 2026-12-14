@@ -75,7 +75,9 @@ from nemo_rl.environments.call_selection import LENGTH_FINISH_REASONS
 from nemo_rl.experience.metric_utils import calculate_single_metric, pct
 from nemo_rl.experience.payload import pack_payload
 from nemo_rl.experience.reward_penalties import (
+    CAPTURE_CALL_COUNT,
     CAPTURE_PENALTIES,
+    CAPTURE_ROOT_COUNT,
     FinalizedReward,
     RewardChecks,
     RewardLogContext,
@@ -1129,6 +1131,31 @@ class RolloutReassembler:
                 len(manifest_rows) - token_in_calls
             )
             metrics["finalize/token_in_rate"] = token_in_calls / len(manifest_rows)
+        # Why each chain started, overall and per agent: Gym stamps a
+        # root_reason on every text root ("unknown" on rows without one).
+        # Counts, pooled into step rates by pool_capture_root_metrics.
+        for receipt, context in zip(receipts, log_contexts, strict=True):
+            records = [
+                record
+                for record in (
+                    (receipt.get("manifest") or []) if isinstance(receipt, dict) else []
+                )
+                if isinstance(record, dict)
+            ]
+            if not records:
+                continue
+            roots = Counter(
+                str(record.get("root_reason") or "unknown")
+                for record in records
+                if record.get("mode") != "token_in"
+            )
+            scopes = ("",) if context is None else ("", f"/{context.agent_name}")
+            for scope in scopes:
+                key = f"{CAPTURE_CALL_COUNT}{scope}"
+                metrics[key] = metrics.get(key, 0.0) + len(records)
+                for reason, count in roots.items():
+                    key = f"{CAPTURE_ROOT_COUNT}/{reason}{scope}"
+                    metrics[key] = metrics.get(key, 0.0) + count
         metrics["finalize/capture_poisoned_rollouts"] = float(
             sum(
                 1
