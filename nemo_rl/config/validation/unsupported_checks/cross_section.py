@@ -74,8 +74,7 @@ def _check_validation_sampling(
         )
 
     # val_top_k
-    # NeMo-Gym sends only temperature and top_p, so servers use those
-    # values to select the training or validation top_k.
+    # Gym servers use temperature and top_p to select the top_k profile.
     if (
         generation["val_temperature"] == generation["temperature"]
         and generation["val_top_p"] == generation["top_p"]
@@ -98,7 +97,8 @@ def _check_draft_refit(config: BaseModel) -> None:
         generation = policy.get("generation")
         refit_transport = generation.get("refit_transport") if generation else None
 
-        # sparse and resharded refits bypass full draft weight transfer
+        # sparse refits skip draft weights and nccl_reshard misroutes draft FFN
+        # weights, leaving the serving draft stale
         if (
             refit_transport == "nccl_reshard"
             or refit_transport in VLLM_SPARSE_REFIT_TRANSPORTS

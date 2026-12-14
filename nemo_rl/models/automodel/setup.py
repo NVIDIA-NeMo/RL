@@ -893,9 +893,8 @@ def setup_model_and_optimizer(
     if "attn_implementation" in automodel_kwargs:
         requested = automodel_kwargs.pop("attn_implementation")
         # Sequence packing relies on flash_attention_2 to honor cu_seqlens; any
-        # other backend would silently run cross-document attention. Packing with
-        # cp_size > 1 is already rejected above (see the cp_size/enable_seq_packing
-        # check), so enable_seq_packing here implies cp_size == 1 -> flash_attention_2.
+        # other backend would silently run cross-document attention.
+        # Entrypoint validation rejects Automodel packing with cp_size > 1.
         if runtime_config.enable_seq_packing and requested != "flash_attention_2":
             raise ValueError(
                 "sequence_packing requires attn_implementation='flash_attention_2', "

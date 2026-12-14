@@ -2609,20 +2609,20 @@ def test_legacy_ppo_entrypoint_rejects_single_controller_options(
     monkeypatch.setattr(run_ppo, "load_config", lambda _: {})
     monkeypatch.setattr(run_ppo.OmegaConf, "to_container", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(run_ppo, "check_outdated_config", MagicMock())
-    monkeypatch.setattr(
-        run_ppo,
-        "MasterConfig",
-        SimpleNamespace(
-            model_validate=lambda _: SimpleNamespace(
-                ppo=PPOConfig(value_training_mode=mode, masked_reward_policy=policy)
-            )
-        ),
+    config = SimpleNamespace(
+        ppo=PPOConfig(value_training_mode=mode, masked_reward_policy=policy)
     )
+    monkeypatch.setattr(
+        run_ppo, "MasterConfig", SimpleNamespace(model_validate=lambda _: config)
+    )
+    check_features = MagicMock()
+    monkeypatch.setattr(run_ppo, "check_unsupported_feature", check_features)
     monkeypatch.setattr(run_ppo, "init_ray", init_ray)
 
     with pytest.raises(ValueError, match=message):
         run_ppo.main()
 
+    check_features.assert_called_once_with(config, entrypoint=EntryPoint.PPO)
     init_ray.assert_not_called()
 
 

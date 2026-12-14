@@ -481,7 +481,7 @@ class SFTSingleControllerActor:
         metric_name = self._master_config.checkpointing.metric_name
         if metric_name is None:
             return {}
-        # setup_sft_v2 already rejected anything but a train: name.
+        # Entrypoint validation guarantees the train: prefix.
         key = metric_name.split(":", 1)[1]
         if key not in metrics:
             raise ValueError(
@@ -606,13 +606,6 @@ def setup_sft_v2(
             )
         if packing.name not in {algorithm.value for algorithm in PackingAlgorithm}:
             raise ValueError("Energon SFT requires a supported packing algorithm.")
-    metric_name = master_config.checkpointing.metric_name
-    if metric_name is not None and not metric_name.startswith(("train:", "val:")):
-        raise ValueError(
-            "Set "
-            "checkpointing.metric_name to null, 'train:<metric>' or 'val:<metric>'; got "
-            f"{metric_name!r}."
-        )
     max_sequence_length = master_config.data["max_input_seq_length"]
     if max_sequence_length is None:
         raise ValueError("SFTv2 requires data.max_input_seq_length.")

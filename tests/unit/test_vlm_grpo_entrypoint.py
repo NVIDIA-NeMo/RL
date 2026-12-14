@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from examples import run_vlm_grpo
+from nemo_rl.config.validation import EntryPoint
 
 
 def test_vlm_entrypoint_materializes_video_contract(monkeypatch):
@@ -32,9 +33,12 @@ def test_vlm_entrypoint_materializes_video_contract(monkeypatch):
     monkeypatch.setattr(
         run_vlm_grpo, "MasterConfig", SimpleNamespace(model_validate=lambda _: config)
     )
+    check_features = MagicMock()
+    monkeypatch.setattr(run_vlm_grpo, "check_unsupported_feature", check_features)
     monkeypatch.setattr(run_vlm_grpo, "materialize_vllm_video_config", materialize)
 
     with pytest.raises(Materialized):
         run_vlm_grpo.main()
 
+    check_features.assert_called_once_with(config, entrypoint=EntryPoint.GRPO)
     materialize.assert_called_once_with(config.policy, config.data)

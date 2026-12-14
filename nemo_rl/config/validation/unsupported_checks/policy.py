@@ -52,7 +52,7 @@ def _check_automodel(
         hf_config_overrides.get("rope_scaling") if hf_config_overrides else None
     )
 
-    # single controller ppo critic backend
+    # only the Megatron critic implements setup_data_plane via TQWorkerMixin
     if entrypoint == EntryPoint.SINGLE_CONTROLLER and path == "value":
         raise_unsupported_feature(
             feature="an Automodel critic",
@@ -126,7 +126,10 @@ def _check_automodel(
         and sp_enabled
         and packing_enabled
     ):
-        who = "student" if path == "policy" else "teacher"
+        if path == "policy":
+            who = "student"
+        else:
+            who = "teacher"
         raise_unsupported_feature(
             feature="sequence parallel + sequence packing",
             condition=f"distilling with an Automodel {who}",
@@ -177,9 +180,13 @@ def _check_automodel(
                 and entrypoint == EntryPoint.XTOKEN_OFF_POLICY_DISTILLATION
             )
         ):
+            if path != "value":
+                condition = f"using {entrypoint.value}"
+            else:
+                condition = None
             raise_unsupported_feature(
                 feature=f"Automodel pipeline parallelism for {path}",
-                condition=f"using {entrypoint.value}" if path != "value" else None,
+                condition=condition,
                 suggestion=f"set {path}.automodel_cfg.pipeline_parallel_size=1.",
             )
 
@@ -234,7 +241,7 @@ def _check_megatron(
                 suggestion="use Automodel or switch to eagle3.",
             )
 
-        # context parallelism
+        # draft shifts need each complete sequence on one rank
         if megatron["context_parallel_size"] > 1:
             raise_unsupported_feature(
                 feature="draft training + context parallel",
@@ -260,7 +267,7 @@ def _check_megatron(
 
     # use_fused_linear_logprobs
     if use_fused_linear_logprobs:
-        # overlap_param_gather
+        # reading the weight directly skips the output layer's gather hook
         if ddp and ddp.get("overlap_param_gather"):
             raise_unsupported_feature(
                 feature="fused linear logprobs + overlap_param_gather",
@@ -347,24 +354,25 @@ def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
         # dynamic batching
         if dynamic_batching and dynamic_batching["enabled"]:
-            # dpo and mpo
+            # dpo and mpo rely on stable chosen/rejected pair ordering
             if path == "policy" and entrypoint in (EntryPoint.DPO, EntryPoint.MPO):
+                if entrypoint == EntryPoint.DPO:
+                    tracking_url = "https://github.com/NVIDIA-NeMo/RL/issues/719"
+                else:
+                    tracking_url = None
                 raise_unsupported_feature(
                     feature="dynamic batching",
                     condition=f"using {entrypoint.value.upper()}",
                     suggestion="set policy.dynamic_batching.enabled=false.",
-                    tracking_url="https://github.com/NVIDIA-NeMo/RL/issues/719"
-                    if entrypoint == EntryPoint.DPO
-                    else None,
+                    tracking_url=tracking_url,
                 )
 
             # pipeline parallelism
             if pp_enabled:
-                pp_key = (
-                    "megatron_cfg.pipeline_model_parallel_size"
-                    if megatron_enabled
-                    else "automodel_cfg.pipeline_parallel_size"
-                )
+                if megatron_enabled:
+                    pp_key = "megatron_cfg.pipeline_model_parallel_size"
+                else:
+                    pp_key = "automodel_cfg.pipeline_parallel_size"
                 raise_unsupported_feature(
                     feature="dynamic batching + pipeline parallel",
                     condition=f"training {path}",
@@ -373,7 +381,7 @@ def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
         # sequence packing
         if path == "policy" and packing and packing["enabled"]:
-            # dpo
+            # packing can separate chosen and rejected samples in dpo
             if entrypoint == EntryPoint.DPO:
                 raise_unsupported_feature(
                     feature="sequence packing",

@@ -80,7 +80,10 @@ def _check_data(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     if data.get("use_multiple_dataloader") and (
         async_grpo_enabled or entrypoint == EntryPoint.SINGLE_CONTROLLER
     ):
-        condition = "using async GRPO" if async_grpo_enabled else "using SingleController"
+        if async_grpo_enabled:
+            condition = "using async GRPO"
+        else:
+            condition = "using SingleController"
         raise_unsupported_feature(
             feature="data.use_multiple_dataloader",
             condition=condition,

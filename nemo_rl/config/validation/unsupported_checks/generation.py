@@ -48,7 +48,10 @@ def _check_vllm_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None
     async_grpo_enabled = (
         entrypoint == EntryPoint.GRPO and async_grpo is not None and async_grpo.enabled
     )
-    path = "generation" if entrypoint == EntryPoint.EVAL else "policy.generation"
+    if entrypoint == EntryPoint.EVAL:
+        path = "generation"
+    else:
+        path = "policy.generation"
 
     # real_quant
     if generation.get("real_quant") and entrypoint in (
@@ -76,9 +79,10 @@ def _check_vllm_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None
             EntryPoint.EVAL,
             EntryPoint.SINGLE_CONTROLLER,
         ):
-            condition = (
-                "using async GRPO" if async_grpo_enabled else f"using {entrypoint.value}"
-            )
+            if async_grpo_enabled:
+                condition = "using async GRPO"
+            else:
+                condition = f"using {entrypoint.value}"
             raise_unsupported_feature(
                 feature=f"{path}.vllm_cfg.discard_weights_on_sleep",
                 condition=condition,
@@ -206,10 +210,14 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # distillation backend
     if entrypoint == EntryPoint.DISTILLATION and backend not in ("vllm", "megatron"):
+        if enable_nemo_gym:
+            suggestion = "use vLLM."
+        else:
+            suggestion = "use vLLM or colocated Megatron generation."
         raise_unsupported_feature(
             feature=f"{backend} generation",
             condition="using distillation",
-            suggestion="use vLLM or colocated Megatron generation.",
+            suggestion=suggestion,
         )
 
     # single controller with nemo gym
@@ -239,7 +247,10 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         and colocated
         and colocated["enabled"]
     ):
-        condition = "using async GRPO" if async_grpo_enabled else "using SingleController"
+        if async_grpo_enabled:
+            condition = "using async GRPO"
+        else:
+            condition = "using SingleController"
         raise_unsupported_feature(
             feature="colocated generation",
             condition=f"{condition} without Megatron generation",
@@ -258,10 +269,14 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
         # megatron distillation
         if entrypoint == EntryPoint.DISTILLATION and backend == "megatron":
+            if enable_nemo_gym:
+                suggestion = "use vLLM."
+            else:
+                suggestion = "set policy.generation.colocated.enabled=true or use vLLM."
             raise_unsupported_feature(
                 feature="non-colocated Megatron generation",
                 condition="using distillation",
-                suggestion="set policy.generation.colocated.enabled=true or use vLLM.",
+                suggestion=suggestion,
             )
 
     # sampler_replay
@@ -270,11 +285,13 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         EntryPoint.PPO,
         EntryPoint.DISTILLATION,
     ):
+        if entrypoint == EntryPoint.DISTILLATION:
+            condition = "using distillation"
+        else:
+            condition = f"using legacy {entrypoint.value.upper()}"
         raise_unsupported_feature(
             feature="policy.generation.sampler_replay.enabled",
-            condition="using distillation"
-            if entrypoint == EntryPoint.DISTILLATION
-            else f"using legacy {entrypoint.value.upper()}",
+            condition=condition,
             suggestion="use SingleController with NeMo-Gym and vLLM.",
         )
 

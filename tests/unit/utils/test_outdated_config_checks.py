@@ -147,9 +147,6 @@ def test_every_entrypoint_checks_outdated_config(entrypoint):
         f"{rel} resolves a config but never calls check_outdated_config(). Add the "
         "call just after OmegaConf.to_container, before the config is used."
     )
-    # The rest is about ordering against the MasterConfig build, which this one has not.
-    if entrypoint == REPO_ROOT / "tools" / "refit_verifier.py":
-        return
 
     build_lines = _call_lines(tree, "MasterConfig")
     assert build_lines, (

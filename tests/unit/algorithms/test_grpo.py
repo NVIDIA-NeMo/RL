@@ -1162,7 +1162,10 @@ def mock_grpo_components():
                 use_importance_sampling_correction=True  # Required for async mode
             ),
             "checkpointing": CheckpointingConfig.model_construct(
-                enabled=False, checkpoint_must_save_by=None, save_period=10
+                enabled=False,
+                checkpoint_dir="results/test",
+                checkpoint_must_save_by=None,
+                save_period=10,
             ),
             "cluster": ClusterConfig(num_nodes=1, gpus_per_node=2),
             "logger": LoggerConfig.model_construct(num_val_samples_to_print=5),
@@ -8193,7 +8196,6 @@ class TestValidateFunction:
             "pipeline_model_parallel_size": 1,
         }
         config.policy["generation"]["trtllm_cfg"] = {"pipeline_parallel_size": 1}
-        config.checkpointing.checkpoint_dir = "results/test"
         return config
 
     def test_native_validation_sampling_overrides(self, sampling_config):
