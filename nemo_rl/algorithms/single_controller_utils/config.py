@@ -570,6 +570,8 @@ class AsyncRLConfig(BaseModel, extra="allow"):
     max_inflight_prompts: PositiveInt = 32
     # Cap on unconsumed rollout groups buffered in the DataPlane (backpressure).
     max_buffered_rollouts: int = 64
+    # Discard the first this-many prompt groups to finish after each (re)start. 0 disables.
+    rollout_warmup_discard_groups: NonNegativeInt = 0
     # Enable per-rollout diagnostic prints (prompt content / completion previews).
     diagnostics: bool = False
     # CPU actors that run the advantage stage. 0 keeps it in the controller
@@ -1822,6 +1824,28 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
                 "num_generations_per_prompt >= 2: a single generation has no "
                 "within-group spread, so every group would be filtered "
                 f"(got {algo_cfg.num_generations_per_prompt})."
+            )
+
+    if async_config.rollout_warmup_discard_groups > 0:
+        # A discarded group is replaced from the dynamic-sampling spare pool.
+        missing = [
+            requirement
+            for requirement, met in (
+                ("token_capture.enabled=true", master_config.token_capture.enabled),
+                ("grpo.use_dynamic_sampling=true", algo_cfg.use_dynamic_sampling),
+                (
+                    "a sampler with a spare pool ('in_order' or 'ready_first')",
+                    sampler_uses_pooled_replacements(async_config.sampler),
+                ),
+            )
+            if not met
+        ]
+        if missing:
+            raise ValueError(
+                "async_rl.rollout_warmup_discard_groups="
+                f"{async_config.rollout_warmup_discard_groups} requires "
+                + ", ".join(missing)
+                + ": without them a discarded group has no replacement."
             )
 
     estimator = create_advantage_estimator(

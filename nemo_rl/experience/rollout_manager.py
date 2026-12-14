@@ -345,6 +345,8 @@ class RolloutStats:
     # Kept apart from the failure counts: the rollout was healthy, so counting it as a
     # failure would make the fleet look sick.
     zero_variance_groups: int = 0
+    # Groups discarded by async_rl.rollout_warmup_discard_groups.
+    warmup_discarded_groups: int = 0
     # Infra re-dispatches: the fleet is degrading. Kept apart from data retries because
     # conflating them defeats the whole point of the two-budget split -- an operator
     # watching redispatch_total climb needs to know whether the cluster is sick or the
@@ -408,6 +410,9 @@ class RolloutStats:
             "rollout/committed_total": float(self.committed),
             "rollout/skipped_total": float(self.skipped),
             "rollout/zero_variance_groups_total": float(self.zero_variance_groups),
+            "rollout/warmup_discarded_groups_total": float(
+                self.warmup_discarded_groups
+            ),
             "rollout/redispatch_total": float(
                 sum(self.redispatches_by_reason.values())
             ),

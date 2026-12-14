@@ -1675,3 +1675,29 @@ def test_dynamic_sampling_rejects_weight_fifo():
         validate_single_controller_config(
             _dynamic_sampling_config(sampler="weight_fifo")
         )
+
+
+@pytest.mark.parametrize(
+    ("token_capture", "dynamic_sampling", "sampler", "missing"),
+    [
+        (True, True, "in_order", None),
+        (False, True, "in_order", "token_capture.enabled=true"),
+        (True, False, "in_order", "grpo.use_dynamic_sampling=true"),
+        (True, True, "windowed", "a sampler with a spare pool"),
+    ],
+)
+def test_rollout_warmup_discard_requires_a_replacement_path(
+    token_capture, dynamic_sampling, sampler, missing
+):
+    mc = _dynamic_sampling_config(sampler=sampler)
+    mc.token_capture.enabled = token_capture
+    mc.grpo.use_dynamic_sampling = dynamic_sampling
+    mc.async_rl.rollout_warmup_discard_groups = 128
+
+    if missing is None:
+        validate_single_controller_config(mc)
+        return
+    with pytest.raises(
+        ValueError, match=f"rollout_warmup_discard_groups=128 requires {missing}"
+    ):
+        validate_single_controller_config(mc)

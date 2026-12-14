@@ -398,6 +398,10 @@ def bootstrap_compatibility_identity(
         if forest is not None and forest.get("invalidate_rewritten_history") is False:
             forest.pop("invalidate_rewritten_history")
     _normalize_capture_reward_config(dumped)
+    # Dropped at its default so a snapshot from before the field existed still matches.
+    async_rl = dumped.get("async_rl")
+    if async_rl is not None and async_rl.get("rollout_warmup_discard_groups") == 0:
+        async_rl.pop("rollout_warmup_discard_groups")
     rollout_checkpointing = dumped.get("rollout_checkpointing", {})
     if not isinstance(rollout_checkpointing, Mapping):
         raise TypeError("rollout_checkpointing config must be a mapping")

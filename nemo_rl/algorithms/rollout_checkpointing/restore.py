@@ -196,6 +196,8 @@ class RolloutRestorer(_UsesRolloutParts):
         # generation, and whether only ledger-recorded dispatch can launch them.
         self._groups_to_regenerate: list[TQReplayGroupMetadata] = []
         self._requires_recovery_dispatch = False
+        # Whether a rollout snapshot restored groups that were unfinished when it was cut.
+        self.restored_unfinished_groups = False
 
     async def restore(self) -> bool:
         """Restore the parts listed in the module docstring.
@@ -538,6 +540,10 @@ class RolloutRestorer(_UsesRolloutParts):
                         additional_expected_staging_keys=set(restored.staging_keys),
                     )
                 await self._rehydrate_prompts(cut)
+                self.restored_unfinished_groups = (
+                    self._resume.from_rollout_snapshot
+                    and bool(recovery_ledger.groups())
+                )
                 await self._queue_replay_groups_for_regeneration(cut)
         self._rollout_runtime.sampler_stamps_target_steps = (
             parsed_state.sampler_stamps_target_steps

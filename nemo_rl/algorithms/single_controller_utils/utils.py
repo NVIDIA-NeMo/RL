@@ -219,6 +219,11 @@ class ZeroVarianceGroup(RejectedGroup):
     """
 
 
+@dataclass(frozen=True)
+class WarmupDiscardedGroup(RejectedGroup):
+    """Rejected by ``async_rl.rollout_warmup_discard_groups``: among the first to finish."""
+
+
 type FinalizeOutcome = FinalizedGroup | RejectedGroup | None
 """What ``_finalize_with_actor`` returns: the group committed, a group the controller
 rejected, or ``None`` when the finalizer dropped it as a structural outcome."""

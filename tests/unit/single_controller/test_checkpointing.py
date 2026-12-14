@@ -6372,6 +6372,8 @@ class TestReplayBufferPersistence:
             # What _run_pumps does with restore's answer: dispatch through the
             # ledger, the only dispatch that can launch the queued groups.
             assert actor._rollout_restorer._requires_recovery_dispatch
+            # Queued prompts generate afresh, so the warm-up discard still applies.
+            assert not actor._rollout_restorer.restored_unfinished_groups
             actor._rollout_recovery_enabled = True
             assert actor._buffer_capacity._value == 4
             actor._rollout_permitted.set()

@@ -173,6 +173,7 @@ from nemo_rl.algorithms.single_controller_utils.utils import (
     BelowValidFractionGroup,
     FinalizeOutcome,
     RejectedGroup,
+    WarmupDiscardedGroup,
     ZeroVarianceGroup,
     aggregate_step_metrics,
     reduce_advantage_pump_metrics,
@@ -426,6 +427,9 @@ class SingleControllerActor:
     # Declared on the class, like _tracer, so an instance built without __init__ can still time an admission.
     _admission_gate_wait_started: Optional[float] = None
     _admission_gate_wait_seconds: float = 0.0
+
+    # async_rl.rollout_warmup_discard_groups still to be discarded.
+    _rollout_warmup_discards_left: int = 0
 
     # Closed across training rollout drain, refit and validation.
     _validation_complete: asyncio.Event | None = None
@@ -871,6 +875,9 @@ class SingleControllerActor:
         self._filtered_prompts_by_step: dict[int, int] = {}
         # Filtered spares promised to groups that are still finalizing.
         self._filtered_spares_claimed: int = 0
+        self._rollout_warmup_discards_left = (
+            self._async_cfg.rollout_warmup_discard_groups
+        )
         # Set once the dataloader has nothing left, so waiters stop waiting.
         self._dataloader_exhausted: bool = False
 
@@ -1036,6 +1043,9 @@ class SingleControllerActor:
 
             if await self._rollout_restorer.restore():
                 self._rollout_recovery_enabled = True
+            if self._rollout_restorer.restored_unfinished_groups:
+                # Restored groups carry on from before the restart; none is an early finisher.
+                self._rollout_warmup_discards_left = 0
 
             # Capture the baseline before either pump can dispatch generation.
             try:
@@ -1910,6 +1920,32 @@ class SingleControllerActor:
                         total_count=counts[1],
                     )
                     committed = False
+                elif self._rollout_warmup_discards_left > 0:
+                    # Ahead of the zero-variance filter, which charges the step's allowance.
+                    self._rollout_warmup_discards_left -= 1
+                    try:
+                        await self._cleanup_known_finalization_request_unlocked(
+                            cut, request
+                        )
+                    except BaseException as cleanup_error:
+                        raise RuntimeError(
+                            "finalizer group was a rollout warm-up discard and "
+                            f"known-key cleanup failed for group {request.group_id}"
+                        ) from cleanup_error
+                    replacement = self._pop_filtered_replacement(
+                        target_step, charge_budget=False
+                    )
+                    lineage_group_id, replacement_step = self._substitute_dropped_group(
+                        cut, replacement, target_step, filtered=True
+                    )
+                    rejected = WarmupDiscardedGroup(
+                        replacement=replacement,
+                        lineage_group_id=lineage_group_id,
+                        target_step=replacement_step,
+                        reward_observations=list(finalized.reward_observations),
+                        zero_variance=zero_variance,
+                    )
+                    committed = False
                 elif self._dynamic_sampling_enabled and zero_variance:
                     try:
                         await self._cleanup_known_finalization_request_unlocked(
@@ -2271,6 +2307,12 @@ class SingleControllerActor:
         ordinary steps rather than discarded (see _drain_reserve_into_steps).
         """
         print("rollout_pump: starting", flush=True)
+        if self._rollout_warmup_discards_left > 0:
+            print(
+                "rollout_pump: discarding the first "
+                f"{self._rollout_warmup_discards_left} group(s) that finish",
+                flush=True,
+            )
         if isinstance(self._sampler, QueueRecycleSampler):
             try:
                 await self._queue_recycle_rollout_pump()
@@ -2372,12 +2414,18 @@ class SingleControllerActor:
                                 self._buffer_capacity.release()
                                 self._step_assembler.credit_shortfall(target_step)
                                 return
-                            self._rollout_manager.record_group_rewards(
-                                target_step,
-                                [row.reward for row in finalized.reward_observations],
-                                replacement_index=replacements + filtered_replacements,
-                                zero_variance=finalized.zero_variance,
-                            )
+                            # A warm-up discard stays out of the step's reward tally.
+                            if not isinstance(finalized, WarmupDiscardedGroup):
+                                self._rollout_manager.record_group_rewards(
+                                    target_step,
+                                    [
+                                        row.reward
+                                        for row in finalized.reward_observations
+                                    ],
+                                    replacement_index=replacements
+                                    + filtered_replacements,
+                                    zero_variance=finalized.zero_variance,
+                                )
                             if not isinstance(finalized, RejectedGroup):
                                 self._rollout_manager.stats.committed += 1
                                 ownership_transferred = True
@@ -2401,6 +2449,21 @@ class SingleControllerActor:
                                     self._buffer_capacity.release()
                                     return
                                 filtered_replacements += 1
+                            elif isinstance(finalized, WarmupDiscardedGroup):
+                                self._rollout_manager.stats.warmup_discarded_groups += 1
+                                print(
+                                    f"  rollout warm-up: discarded group "
+                                    f"{request.group_id} (target_step={target_step}); "
+                                    + (
+                                        "substituting a spare prompt"
+                                        if finalized.replacement is not None
+                                        else "no replacement; closing the step short"
+                                    ),
+                                    flush=True,
+                                )
+                                if finalized.replacement is None:
+                                    self._buffer_capacity.release()
+                                    return
                             else:
                                 # Too few rollouts verified to be worth training on.
                                 print(
@@ -3047,11 +3110,12 @@ class SingleControllerActor:
             await asyncio.sleep(0.1)
 
     def _pop_filtered_replacement(
-        self, target_step: Optional[int]
+        self, target_step: Optional[int], *, charge_budget: bool = True
     ) -> Optional[DatumSpec]:
         """Consume an available spare, or finish a step after data exhaustion."""
         if self._rollout_runtime.filtered_reserve:
-            self._charge_filtered_prompt(target_step)
+            if charge_budget:
+                self._charge_filtered_prompt(target_step)
             return self._rollout_runtime.filtered_reserve.popleft()
         if not self._dataloader_exhausted:
             raise RuntimeError("filtered replacement pool emptied before consumption")
@@ -4673,7 +4737,7 @@ class SingleControllerActor:
         """
         watchdog_cfg = self._async_cfg.stall_watchdog
         max_num_steps = self._algo_cfg.max_num_steps
-        last_progress = (-1, -1, -1)
+        last_progress = (-1, -1, -1, -1)
         last_progress_at = time.monotonic()
 
         while True:
@@ -4685,6 +4749,7 @@ class SingleControllerActor:
                 stats.committed,
                 self._train_steps,
                 self._validation_completed_prompts,
+                stats.warmup_discarded_groups,
             )
             if progress != last_progress:
                 last_progress = progress

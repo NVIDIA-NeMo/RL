@@ -1389,6 +1389,8 @@ def test_turn_recovery_restores_gym_before_redispatch(tmp_path: Path) -> None:
         await controller._rollout_restorer._restore_recovery_ledger(
             restored_replay_groups=0
         )
+        # A group carried over from the snapshot switches the warm-up discard off.
+        assert controller._rollout_restorer.restored_unfinished_groups
         return rollout_manager, gym_actor, manifest
 
     rollout_manager, gym_actor, manifest = asyncio.run(exercise())

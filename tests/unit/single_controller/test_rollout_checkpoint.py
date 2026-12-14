@@ -1215,6 +1215,27 @@ def test_old_forest_bootstrap_anchor_checks_rewritten_history(
     assert manifest_path.read_bytes() == saved
 
 
+@pytest.mark.parametrize("discard_groups", [0, 128])
+def test_old_bootstrap_anchor_checks_rollout_warmup_discard(
+    tmp_path: Path, discard_groups: int
+) -> None:
+    original = {"async_rl": {"max_inflight_prompts": 32}}
+    anchor = ensure_bootstrap_anchor(
+        tmp_path,
+        identity=bootstrap_compatibility_identity(
+            cast(Any, _DumpedConfig(deepcopy(original)))
+        ),
+    )
+    resumed = deepcopy(original)
+    resumed["async_rl"]["rollout_warmup_discard_groups"] = discard_groups
+    identity = bootstrap_compatibility_identity(cast(Any, _DumpedConfig(resumed)))
+    if discard_groups:
+        with pytest.raises(ValueError, match="rollout_warmup_discard_groups"):
+            validate_bootstrap_anchor(anchor, identity=identity)
+    else:
+        validate_bootstrap_anchor(anchor, identity=identity)
+
+
 @pytest.mark.parametrize("counter", [None, 0, 123])
 def test_manifest_round_trips_optional_gym_counter(counter: int | None) -> None:
     manifest = RolloutSnapshotManifest(

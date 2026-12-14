@@ -56,6 +56,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 from nemo_rl.algorithms.single_controller_utils.setup import SingleControllerActorArgs
 from nemo_rl.algorithms.single_controller_utils.utils import (
     BelowValidFractionGroup,
+    WarmupDiscardedGroup,
     ZeroVarianceGroup,
 )
 from nemo_rl.data.interfaces import DatumSpec
@@ -1930,19 +1931,20 @@ def test_below_valid_fraction_outcome_substitutes_or_closes_short(
     assert "(3/4 < 0.8)" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("warmup", [False, True])
 @pytest.mark.parametrize("has_spare", [False, True])
-def test_zero_variance_outcome_substitutes_from_the_filtered_pool_or_closes_short(
-    has_spare: bool, capsys: pytest.CaptureFixture[str]
+def test_filtered_outcome_substitutes_from_the_filtered_pool_or_closes_short(
+    has_spare: bool, warmup: bool, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A filtered group draws only the dynamic-sampling budget, never a failure retry."""
+    """A zero-variance or warm-up-discarded group never draws a failure retry."""
     spare = {"message_log": [[{"role": "user", "content": "spare"}]], "idx": 1}
     # Step 1 lent the finished group that filled step 0, so the spare repays step 1.
-    rejected = ZeroVarianceGroup(
+    rejected = (WarmupDiscardedGroup if warmup else ZeroVarianceGroup)(
         replacement=spare if has_spare else None,
         lineage_group_id="spare-group" if has_spare else None,
         target_step=1,
         reward_observations=[],
-        zero_variance=True,
+        zero_variance=not warmup,
     )
     committed = FinalizedGroup(
         meta=None, group_min_wv=0, group_max_wv=0, staging_keys=[]
@@ -1965,7 +1967,9 @@ def test_zero_variance_outcome_substitutes_from_the_filtered_pool_or_closes_shor
             generate_for_finalization=AsyncMock(return_value=(request, {})),
             record_finalizer_dropped_prompt=MagicMock(),
             record_group_rewards=MagicMock(),
-            stats=SimpleNamespace(committed=0, zero_variance_groups=0),
+            stats=SimpleNamespace(
+                committed=0, zero_variance_groups=0, warmup_discarded_groups=0
+            ),
         )
         _init_pump_ledgers(ctrl)
         ctrl._finalizer_actors = [object()]
@@ -1992,26 +1996,35 @@ def test_zero_variance_outcome_substitutes_from_the_filtered_pool_or_closes_shor
         assert [call.kwargs for call in ctrl._finalize_with_actor.await_args_list] == [
             {"target_step": 0, "replacements_used": 0}
         ] + ([{"target_step": 1, "replacements_used": 0}] if has_spare else [])
-        assert ctrl._rollout_manager.stats.zero_variance_groups == 1
-        assert ctrl._rollout_manager.stats.committed == int(has_spare)
+        stats = ctrl._rollout_manager.stats
+        assert stats.zero_variance_groups == int(not warmup)
+        assert stats.warmup_discarded_groups == int(warmup)
+        assert stats.committed == int(has_spare)
         assert ctrl._buffer_capacity._value == int(not has_spare)
         assert ctrl._inflight_rollouts == 0
         # A filtered group is a healthy rollout, not an infrastructure drop.
         ctrl._rollout_manager.record_finalizer_dropped_prompt.assert_not_called()
+        # A warm-up discard is not tallied, and its spare counts as a first attempt.
+        tallies = ctrl._rollout_manager.record_group_rewards.call_args_list
+        assert [call.kwargs["replacement_index"] for call in tallies] == (
+            [] if warmup else [0]
+        ) + ([0 if warmup else 1] if has_spare else [])
         generate = ctrl._rollout_manager.generate_for_finalization
         if has_spare:
             assert generate.await_count == 2
             assert generate.await_args.args == (spare,)
             assert generate.await_args.kwargs["lineage_group_id"] == "spare-group"
-            # Counted against the step that was repaid.
-            assert ctrl._batch_replacements == {1: 1}
-            tallies = ctrl._rollout_manager.record_group_rewards.call_args_list
-            assert [call.kwargs["replacement_index"] for call in tallies] == [0, 1]
+            # A zero-variance spare is counted against the step that was repaid.
+            assert ctrl._batch_replacements == ({} if warmup else {1: 1})
         else:
             assert generate.await_count == 1
 
     asyncio.run(run())
-    assert "its voting rewards carry no signal" in capsys.readouterr().out
+    assert (
+        "rollout warm-up: discarded group"
+        if warmup
+        else "its voting rewards carry no signal"
+    ) in capsys.readouterr().out
 
 
 def test_a_group_rejected_for_both_reasons_tallies_each_attempt_once(

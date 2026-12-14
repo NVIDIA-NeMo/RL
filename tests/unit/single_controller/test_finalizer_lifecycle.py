@@ -37,6 +37,7 @@ from nemo_rl.algorithms.single_controller import (
 )
 from nemo_rl.algorithms.single_controller_utils.utils import (
     BelowValidFractionGroup,
+    WarmupDiscardedGroup,
     ZeroVarianceGroup,
 )
 from nemo_rl.data_plane import KVBatchMeta
@@ -133,8 +134,8 @@ def _controller(actor: object) -> Any:
     ctrl._rollout_recovery_ledger.__contains__.return_value = False
     ctrl._rollout_manager = MagicMock()
     # Classify with real reward helpers instead of a truthy MagicMock.
-    ctrl._rollout_manager._is_zero_variance_finalized.side_effect = (
-        lambda finalized: rewards_carry_no_signal(
+    ctrl._rollout_manager._is_zero_variance_finalized.side_effect = lambda finalized: (
+        rewards_carry_no_signal(
             voting_rewards_from_finalized(
                 finalized,
                 masked_reward_policy=(
@@ -789,6 +790,55 @@ def test_group_with_reward_spread_commits_and_leaves_the_pool_alone() -> None:
     ctrl._buffer.commit_finalized.assert_awaited_once()
     assert len(ctrl._rollout_runtime.filtered_reserve) == 1
     assert ctrl._filtered_prompts_by_step == {}
+
+
+def test_rollout_warmup_discards_groups_until_the_count_runs_out() -> None:
+    """A group with reward spread is replaced without spending the filter budget."""
+    spare = {"idx": 7}
+    result = _signal_result([1.0, 0.0])
+    ctrl = _controller(SimpleNamespace(finalize=_RemoteFinalize(result=result)))
+    _dynamic_sampling(ctrl, spares=[spare, {"idx": 8}])
+    ctrl._rollout_warmup_discards_left = 1
+
+    async def finalize_two() -> tuple[Any, Any]:
+        first = await ctrl._finalize_with_actor(
+            _request(), {}, target_step=3, replacements_used=0
+        )
+        ctrl._buffer.commit_finalized.assert_not_awaited()
+        ctrl._buffer.abort.assert_called_once_with("group")
+        second = await ctrl._finalize_with_actor(
+            _request(), {}, target_step=3, replacements_used=0
+        )
+        return first, second
+
+    first, second = asyncio.run(finalize_two())
+
+    assert first == WarmupDiscardedGroup(
+        replacement=spare,
+        lineage_group_id=None,
+        target_step=3,
+        reward_observations=result.reward_observations,
+        zero_variance=False,
+    )
+    assert second is result
+    ctrl._buffer.commit_finalized.assert_awaited_once()
+    assert len(ctrl._rollout_runtime.filtered_reserve) == 1
+    assert ctrl._filtered_prompts_by_step == {}
+    assert ctrl._rollout_runtime.batch_shortfall == {}
+
+
+def test_zero_variance_group_within_rollout_warmup_count_skips_the_filter_budget() -> (
+    None
+):
+    ctrl = _controller(
+        SimpleNamespace(finalize=_RemoteFinalize(result=_signal_result([1.0, 1.0])))
+    )
+    _dynamic_sampling(ctrl, spares=[{"idx": 7}])
+    ctrl._rollout_warmup_discards_left = 1
+
+    assert isinstance(_finalize_for_step_3(ctrl), WarmupDiscardedGroup)
+    assert ctrl._filtered_prompts_by_step == {}
+    assert ctrl._rollout_warmup_discards_left == 0
 
 
 def test_zero_variance_group_commits_when_dynamic_sampling_is_off() -> None:
