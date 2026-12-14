@@ -213,6 +213,7 @@ def _install_fake_vllm(monkeypatch):
     )
     module("vllm.renderers.online_renderer", OnlineRenderer=_OnlineRenderer)
     module("vllm.renderers.hf", HfRenderer=placeholder("HfRenderer"))
+    module("vllm.renderers.params", ChatParams=SimpleNamespace)
 
     class ValidationError(ValueError):
         def __init__(self, message, **kwargs):
