@@ -65,6 +65,7 @@ class SGLangGenerationWorker:
         rank: int,
         base_gpu_id: int | None = None,
         num_gpus_per_engine: int | None = None,
+        engine_gpu_ids: list[int] | None = None,
     ):
         _apply_sglang_compat_patches()
         self.gpus_per_node = gpus_per_node
@@ -72,6 +73,14 @@ class SGLangGenerationWorker:
         self.rank = rank
         self.base_gpu_id = base_gpu_id
         self.num_gpus_per_engine = num_gpus_per_engine
+        self.engine_gpu_ids = list(engine_gpu_ids) if engine_gpu_ids else None
+
+    def _resolve_server_cuda_visible_devices(self) -> str | None:
+        """Return per-engine ``CUDA_VISIBLE_DEVICES`` for non-colocated subprocesses."""
+        engine_gpu_ids = getattr(self, "engine_gpu_ids", None)
+        if not engine_gpu_ids:
+            return None
+        return ",".join(str(gpu_id) for gpu_id in engine_gpu_ids)
 
     def init(
         self,
@@ -101,9 +110,17 @@ class SGLangGenerationWorker:
         self.server_port = server_args_dict["port"]
         self.server_base_url = f"http://{self.server_host}:{self.server_port}"
 
-        self._launch_server_process(server_args_dict)
+        self._launch_server_process(
+            server_args_dict,
+            server_cuda_visible_devices=self._resolve_server_cuda_visible_devices(),
+        )
 
-    def _launch_server_process(self, server_args_dict):
+    def _launch_server_process(
+        self,
+        server_args_dict,
+        *,
+        server_cuda_visible_devices: str | None = None,
+    ):
         from sglang.srt.server_args import ServerArgs
 
         logger.info(
@@ -117,7 +134,18 @@ class SGLangGenerationWorker:
             target=_launch_server_with_parent_guard,
             args=(server_args, os.getpid()),
         )
-        p.start()
+        if server_cuda_visible_devices is not None:
+            prev_cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+            os.environ["CUDA_VISIBLE_DEVICES"] = server_cuda_visible_devices
+            try:
+                p.start()
+            finally:
+                if prev_cvd is None:
+                    os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+                else:
+                    os.environ["CUDA_VISIBLE_DEVICES"] = prev_cvd
+        else:
+            p.start()
 
         if server_args.node_rank == 0:
             self._wait_server_healthy(
@@ -483,7 +511,14 @@ class SGLangGenerationWorker:
         )
         nnodes = max(1, _gpus_per_engine // self.gpus_per_node)
         node_rank = self.rank % nnodes
-        local_gpu_id = self._to_local_gpu_id(self.base_gpu_id)
+        if self._resolve_server_cuda_visible_devices() is not None:
+            # Pin non-colocated SGLang subprocesses to only this engine's
+            # placement-group GPUs (regardless of needs_offload) so tp_size > 1
+            # (gpu_id_step=1) maps local indices 0..tp_size-1 directly onto
+            # engine_gpu_ids without touching trainer GPUs or sibling engines.
+            local_gpu_id = 0
+        else:
+            local_gpu_id = self._to_local_gpu_id(self.base_gpu_id)
         cache_policy = SGLangOutlinesCachePolicy.model_validate(
             {
                 "disable_outlines_disk_cache": sglang_cfg_inner[
