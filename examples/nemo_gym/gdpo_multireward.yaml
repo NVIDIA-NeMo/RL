@@ -20,9 +20,9 @@ grpo:
     name: "gdpo"
     normalize_rewards: true
     use_leave_one_out_baseline: false
-    # Optional per-component weights, ordered alphabetically by component name.
-    # Omit for equal weighting; uncomment and size to your env's components to tune.
-    # reward_weights: [1.0, 0.5, 0.25]
+    # Optional per-component weights keyed by component name without the `reward/` prefix.
+    # Omit for equal weighting; uncomment and match your env's components to tune.
+    # reward_weights: {correctness: 1.0, format: 0.5, schema_valid: 0.25}
 
 checkpointing:
   checkpoint_dir: "results/gdpo_nemo_gym"
