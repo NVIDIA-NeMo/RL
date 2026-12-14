@@ -147,20 +147,7 @@ def _is_on_target_device(tensor_device: torch.device, target: torch.device) -> b
 def move_optimizer_state_to_device(
     optimizer: torch.optim.Optimizer, device: str | torch.device
 ) -> None:
-    """Move optimizer state tensors to ``device`` and invalidate stale plan caches.
-
-    Automodel's ``apply_te_patches()`` installs a ``FusedAdam.step`` wrapper
-    that caches direct references to per-parameter state tensors in
-    ``optimizer.__dict__["_nemo_fused_adam_plans"]``. When any state tensor
-    changes device, drop the cached plans before replacing tensors so the old
-    device buffers can be freed immediately and subsequent steps rebuild plans
-    against the new ``optimizer.state`` tensors. Calls that leave every tensor
-    on its current device keep the cached plans intact.
-
-    Args:
-        optimizer: Optimizer whose state tensors will be moved.
-        device: Target device (e.g. ``"cpu"`` or ``"cuda"``).
-    """
+    """Move optimizer state to ``device``, clearing Automodel FusedAdam plan caches on device change."""
     target = torch.device(device)
     needs_move = any(
         isinstance(v, (DTensor, Tensor)) and not _is_on_target_device(v.device, target)

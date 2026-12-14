@@ -202,12 +202,7 @@ def test_move_optimizer_to_device_invalidates_plans_only_when_device_changes(
 @pytest.mark.automodel
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for FusedAdam")
 def test_move_optimizer_state_to_device_keeps_te_fused_adam_state_updated() -> None:
-    """End-to-end check against Automodel's apply_te_patches() cached FusedAdam step.
-
-    Verifies that offloading to CPU and restoring to CUDA between steps neither
-    pins stale GPU state buffers nor freezes optimizer.state / state_dict() at
-    Step 2 values, while same-device("cuda") calls preserve the cached plan.
-    """
+    """Offload/restore keeps FusedAdam state synced and frees old GPU buffers."""
     try:
         import transformer_engine.pytorch.optimizers.fused_adam as te_optim
     except ImportError as exc:
@@ -245,8 +240,6 @@ def test_move_optimizer_state_to_device_keeps_te_fused_adam_state_updated() -> N
                 assert step2_gpu_exp_avg_ref() is None
             move_optimizer_state_to_device(opt_offload, "cuda")
 
-        # prepare_for_training() calls move_optimizer_to_device("cuda") unconditionally;
-        # when already on CUDA, an existing cached plan must stay intact.
         if step == 2:
             p_offload.grad = grad.clone()
             opt_offload.step()
