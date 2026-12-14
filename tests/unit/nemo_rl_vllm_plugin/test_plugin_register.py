@@ -54,17 +54,17 @@ def test_package_imports_nothing_from_nemo_rl_or_heavy_deps():
     at the top."""
     result = _run(
         """
-        import sys
-        import nemo_rl_vllm_plugin, nemo_rl_vllm_plugin.envs, nemo_rl_vllm_plugin.patching
-        import nemo_rl_vllm_plugin.nsight, nemo_rl_vllm_plugin.compile_cache
-        import nemo_rl_vllm_plugin.distributed, nemo_rl_vllm_plugin.models
-        import nemo_rl_vllm_plugin.speculative
-        import nemo_rl_vllm_plugin.actor, nemo_rl_vllm_plugin.refit
-        import nemo_rl_vllm_plugin.fp8, nemo_rl_vllm_plugin.modelopt_quant
-        import nemo_rl_vllm_plugin.versions, nemo_rl_vllm_plugin.check
+        import importlib, sys
+        import nemo_rl_vllm_plugin
+        # Every module register() imports, plus the ones it and NeMo RL use directly.
+        for name in (
+            *nemo_rl_vllm_plugin.CHANGE_MODULES,
+            "envs", "patching", "refit", "versions", "check",
+        ):
+            importlib.import_module(f"nemo_rl_vllm_plugin.{name}")
         bad = sorted(
             m for m in sys.modules
-            if m.split(".")[0] in {"nemo_rl", "vllm", "torch", "ray"}
+            if m.split(".")[0] in {"nemo_rl", "vllm", "torch", "ray", "modelopt"}
         )
         print(bad)
         assert not bad, bad
@@ -155,9 +155,7 @@ def test_vllm_loader_applies_every_change():
         NRL_VLLM_COMPILE_CACHE_PER_DEVICE="1",
         NRL_DRAFT_DISABLE_MODULE_SHARING="1",
         # Every fp8 refit change applies to this config.
-        NRL_VLLM_FP8_CONFIG=fp8.FP8Config(
-            is_mx=True, kv_cache_dtype="fp8", use_activation_pow2_scale=True
-        ).to_env(),
+        NRL_VLLM_FP8_CONFIG=fp8.FP8Config(is_mx=True, kv_cache_dtype="fp8").to_env(),
     )
     assert result.returncode == 0 and "ok" in result.stdout, result.stderr
 

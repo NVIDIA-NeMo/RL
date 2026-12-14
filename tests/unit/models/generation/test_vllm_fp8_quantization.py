@@ -1590,6 +1590,28 @@ def test_init_fp8_rejects_non_pow2_mxfp8_scales(fp8_module, monkeypatch, field, 
         )
 
 
+def test_init_fp8_rejects_pow2_activation_scales_for_block_fp8(fp8_module, monkeypatch):
+    """vLLM's CUDA activation quantization ignores pow2 scales, so refuse the setting."""
+    fp8 = fp8_module
+
+    monkeypatch.setattr(
+        fp8.AutoConfig,
+        "from_pretrained",
+        lambda *_args, **_kwargs: types.SimpleNamespace(num_hidden_layers=4),
+    )
+    with pytest.raises(ValueError, match="pow2_activation_scaling_factors=True"):
+        fp8.init_fp8(
+            {
+                "precision": "fp8",
+                "kv_cache_dtype": "auto",
+                "async_engine": False,
+                "pow2_activation_scaling_factors": True,
+            },
+            "dummy-model",
+            model_parallel_size=1,
+        )
+
+
 def test_get_module_from_param_name_resolves_vllm_025_routed_experts(
     fp8_module: types.ModuleType,
 ) -> None:

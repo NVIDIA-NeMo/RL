@@ -242,9 +242,11 @@ def init_fp8(vllm_cfg, model_name, model_parallel_size):
         fp8_config_kwargs["use_weight_pow2_scale"] = vllm_cfg.get(
             "pow2_weight_scaling_factors", False
         )
-        fp8_config_kwargs["use_activation_pow2_scale"] = vllm_cfg.get(
-            "pow2_activation_scaling_factors", False
-        )
+        if vllm_cfg.get("pow2_activation_scaling_factors"):
+            raise ValueError(
+                "pow2_activation_scaling_factors=True has no effect with vLLM's CUDA "
+                "activation quantization; unset it"
+            )
     fp8_config = FP8Config(**fp8_config_kwargs)
 
     # Keep existing DeepGEMM behavior unless a recipe explicitly opts into E8M0.

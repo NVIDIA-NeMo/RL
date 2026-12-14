@@ -24,8 +24,6 @@ place, so every refit loads into the same storage:
 - MXFP8: ModelOpt's linear post-load for MXFP8 layers, and the MXFP8 MoE weights,
   post-load and forward (``ModelOptMxFp8FusedMoE``).
 - fp8 KV cache: the post-load keeps ``k_scale``/``v_scale`` so refit can update them.
-- pow2 activation scales: vLLM's per-token-group fp8 quantization uses power-of-two
-  scales (a research option; no recipe turns it on).
 
 NeMo RL's ``init_fp8`` sets ``NRL_VLLM_FP8_CONFIG`` and forwards it to vLLM's Ray
 workers, so ``register()`` applies the changes the config needs in every vLLM process.
@@ -56,7 +54,6 @@ NATIVE_MXFP8_LINEAR_KERNELS = {
 FP8 = "vllm.model_executor.layers.quantization.fp8"
 MODELOPT = "vllm.model_executor.layers.quantization.modelopt"
 KV_CACHE = "vllm.model_executor.layers.quantization.kv_cache"
-FP8_UTILS = "vllm.model_executor.layers.quantization.utils.fp8_utils"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -64,7 +61,6 @@ class FP8Config:
     """How NeMo RL quantizes and refits an fp8 vLLM model (built by ``init_fp8``)."""
 
     use_weight_pow2_scale: bool = False
-    use_activation_pow2_scale: bool = False
     num_first_layers_in_bf16: int = 0
     num_last_layers_in_bf16: int = 0
     model_parallel_size: int | None = None
@@ -122,11 +118,6 @@ def _kv_scale_refit() -> bool:
     )
 
 
-def _pow2_activation_scales() -> bool:
-    cfg = config()
-    return cfg is not None and cfg.use_fp8_weights and cfg.use_activation_pow2_scale
-
-
 def _built_on_first_call(
     build: Callable[[Callable[..., Any]], Callable[..., Any]],
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
@@ -166,19 +157,6 @@ def _mxfp8_linear_router(original: Callable[..., Any]) -> Callable[..., Any]:
     from nemo_rl_vllm_plugin import fp8_refit
 
     return fp8_refit.route_mxfp8_linear_post_load(original)
-
-
-_POW2_KERNELS = ("_per_token_group_quant_fp8", "_per_token_group_quant_fp8_colmajor")
-
-
-def _pow2_quant(original: Callable[..., Any]) -> Callable[..., Any]:
-    from vllm.model_executor.layers.quantization.utils import fp8_utils
-
-    from nemo_rl_vllm_plugin import fp8_refit
-
-    for name in _POW2_KERNELS:
-        setattr(fp8_utils, name, getattr(fp8_refit, name))
-    return fp8_refit.checked_per_token_group_quant_fp8(original)
 
 
 def keep_fp8_parameters() -> None:
@@ -229,25 +207,6 @@ def keep_kv_cache_scales() -> None:
     )
 
 
-def use_pow2_activation_scales() -> None:
-    """VLLM's per-token-group fp8 quantization launches NeMo RL's pow2-scale kernels.
-
-    vLLM's ``per_token_group_quant_fp8`` launches the two kernels by their module-level
-    names, so those names are replaced with NeMo RL's kernels (Triton launches them as
-    ``kernel[grid](...)``, so a Python wrapper would not do). Only that function
-    launches them, so its first call swaps them in.
-    """
-    from vllm.model_executor.layers.quantization.utils import fp8_utils
-
-    for name in _POW2_KERNELS:
-        if not hasattr(fp8_utils, name):
-            raise RuntimeError(
-                f"nemo-rl-vllm-plugin replaces {FP8_UTILS}.{name}, which this vLLM "
-                "does not have"
-            )
-    wrap(fp8_utils, "per_token_group_quant_fp8", _built_on_first_call(_pow2_quant))
-
-
 CHANGES = (
     Change(
         "fp8 refit keeps linear and MoE parameters",
@@ -266,11 +225,5 @@ CHANGES = (
         by_vllm={">=0.33,<0.34": on_import(KV_CACHE, keep_kv_cache_scales)},
         env=envs.FP8_CONFIG,
         when=_kv_scale_refit,
-    ),
-    Change(
-        "fp8 activations use pow2 scales",
-        by_vllm={">=0.33,<0.34": on_import(FP8_UTILS, use_pow2_activation_scales)},
-        env=envs.FP8_CONFIG,
-        when=_pow2_activation_scales,
     ),
 )

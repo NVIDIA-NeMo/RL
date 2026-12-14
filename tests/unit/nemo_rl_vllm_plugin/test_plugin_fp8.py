@@ -26,7 +26,6 @@ from nemo_rl_vllm_plugin.patching import ORIGINAL_ATTR, import_now
 WEIGHTS = "fp8 refit keeps linear and MoE parameters"
 MXFP8 = "MXFP8 refit keeps linear and MoE parameters"
 KV_SCALES = "fp8 KV cache keeps k/v scales for refit"
-POW2 = "fp8 activations use pow2 scales"
 
 
 @pytest.fixture
@@ -61,18 +60,12 @@ def test_no_fp8_config_applies_nothing(fp8_env):
         # Dynamic caches have no per-tensor k/v scales to refit.
         ({"kv_cache_dtype": "fp8_ds_mla"}, {WEIGHTS}),
         ({"kv_cache_dtype": "fp8_per_token_head"}, {WEIGHTS}),
-        ({"use_activation_pow2_scale": True}, {WEIGHTS, POW2}),
         # vLLM's reload API runs the post-load steps itself.
         (
-            {
-                "refit_with_reload_api": True,
-                "is_mx": True,
-                "kv_cache_dtype": "fp8",
-                "use_activation_pow2_scale": True,
-            },
-            {POW2},
+            {"refit_with_reload_api": True, "is_mx": True, "kv_cache_dtype": "fp8"},
+            set(),
         ),
-        ({"use_fp8_weights": False, "use_activation_pow2_scale": True}, set()),
+        ({"use_fp8_weights": False, "is_mx": True, "kv_cache_dtype": "fp8"}, set()),
     ],
 )
 def test_each_config_applies_the_changes_it_needs(fp8_env, fields, expected):
@@ -103,9 +96,6 @@ _TARGETS = [
     (fp8.MODELOPT, "ModelOptMxFp8FusedMoE", "process_weights_after_loading"),
     (fp8.MODELOPT, "ModelOptMxFp8FusedMoE", "apply_monolithic"),
     (fp8.KV_CACHE, "BaseKVCacheMethod", "process_weights_after_loading"),
-    (fp8.FP8_UTILS, None, "per_token_group_quant_fp8"),
-    (fp8.FP8_UTILS, None, "_per_token_group_quant_fp8"),
-    (fp8.FP8_UTILS, None, "_per_token_group_quant_fp8_colmajor"),
 ]
 
 
@@ -124,8 +114,6 @@ def vllm_targets(monkeypatch):
 
 @pytest.mark.vllm
 def test_every_change_replaces_its_vllm_targets(vllm_targets):
-    from nemo_rl_vllm_plugin import fp8_refit
-
     originals = {(id(o), a): getattr(o, a) for o, a in vllm_targets}
     with import_now():
         for change in fp8.CHANGES:
@@ -133,20 +121,9 @@ def test_every_change_replaces_its_vllm_targets(vllm_targets):
             apply()
             apply()  # a second apply leaves the first in place
 
-    kernels = []
     for owner, attribute in vllm_targets:
         replaced = getattr(owner, attribute)
-        if attribute in fp8._POW2_KERNELS:
-            # Triton kernels are launched as kernel[grid](...): swapped, not wrapped,
-            # on the first call of the function that launches them.
-            assert replaced is originals[(id(owner), attribute)], attribute
-            kernels.append((owner, attribute))
-        else:
-            assert getattr(replaced, ORIGINAL_ATTR) is originals[(id(owner), attribute)]
-
-    fp8._pow2_quant(lambda *args, **kwargs: None)
-    for owner, attribute in kernels:
-        assert getattr(owner, attribute) is getattr(fp8_refit, attribute)
+        assert getattr(replaced, ORIGINAL_ATTR) is originals[(id(owner), attribute)]
 
 
 def test_wrappers_import_fp8_refit_on_their_first_call_not_before():
@@ -192,14 +169,10 @@ def test_applying_the_hooks_does_not_import_fp8_refit():
         fake(fp8.MODELOPT, ModelOptLinearMethod=method_class(),
              ModelOptMxFp8FusedMoE=method_class())
         fake(fp8.KV_CACHE, BaseKVCacheMethod=method_class())
-        fake(fp8.FP8_UTILS, per_token_group_quant_fp8=lambda *a: None,
-             _per_token_group_quant_fp8=object(),
-             _per_token_group_quant_fp8_colmajor=object())
 
         fp8.keep_fp8_parameters()
         fp8.keep_mxfp8_parameters()
         fp8.keep_kv_cache_scales()
-        fp8.use_pow2_activation_scales()
         assert "nemo_rl_vllm_plugin.fp8_refit" not in sys.modules
         print("ok")
         """
@@ -209,25 +182,3 @@ def test_applying_the_hooks_does_not_import_fp8_refit():
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "ok"
-
-
-@pytest.mark.vllm
-def test_pow2_quantization_calls_vllms_function_not_itself(monkeypatch):
-    """vLLM's per_token_group_quant_fp8 launches the swapped-in pow2 kernels; the
-    wrapper around it only checks that pow2 scales are on."""
-    from nemo_rl_vllm_plugin import fp8_refit
-
-    calls = []
-
-    def vllm_quant(*args, **kwargs):
-        calls.append((args, kwargs))
-        return "quantized"
-
-    quant = fp8_refit.checked_per_token_group_quant_fp8(vllm_quant)
-    monkeypatch.setattr(fp8, "current", fp8.FP8Config(use_activation_pow2_scale=True))
-    assert quant("x", group_size=128) == "quantized"
-    assert calls == [(("x",), {"group_size": 128})]
-
-    monkeypatch.setattr(fp8, "current", fp8.FP8Config())
-    with pytest.raises(AssertionError):
-        quant("x", group_size=128)
