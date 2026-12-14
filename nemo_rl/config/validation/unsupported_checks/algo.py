@@ -56,6 +56,15 @@ def check_grpo(config: GRPOMasterConfig) -> None:
     """Reject unsupported configurations for grpo."""
     # resolve config
     grpo = config.grpo
+    loss_fn = config.loss_fn
+
+    # score_centering
+    if loss_fn.score_centering:
+        raise_unsupported_feature(
+            feature="score centering",
+            condition="using legacy GRPO",
+            suggestion="use SingleController with NeMo-Gym, vLLM and policy.generation.top_logprobs > 0.",
+        )
 
     # async grpo
     if grpo.async_grpo.enabled:
@@ -87,12 +96,23 @@ def check_mpo(config: MPOMasterConfig) -> None:
 
 def check_ppo(config: PPOMasterConfig) -> None:
     """Reject unsupported configurations for ppo."""
+    # resolve config
+    loss_fn = config.loss_fn
+
     # seq_logprob_error_in_loss
-    if config.loss_fn.seq_logprob_error_in_loss:
+    if loss_fn.seq_logprob_error_in_loss:
         raise_unsupported_feature(
             feature="loss_fn.seq_logprob_error_in_loss",
             condition="using legacy PPO",
             suggestion="disable it or use SingleController with ppo.ppo_epochs=1.",
+        )
+
+    # score_centering
+    if loss_fn.score_centering:
+        raise_unsupported_feature(
+            feature="score centering",
+            condition="using legacy PPO",
+            suggestion="use SingleController with NeMo-Gym, vLLM and policy.generation.top_logprobs > 0.",
         )
 
 
@@ -104,16 +124,7 @@ def check_rm(config: RMMasterConfig) -> None:
 def check_sft(config: SFTMasterConfig) -> None:
     """Reject unsupported configurations for sft."""
     # resolve config
-    data = config.data
     sft = config.sft
-
-    # energon
-    if data.get("backend") == "energon":
-        raise_unsupported_feature(
-            feature="energon",
-            condition="using SFT v1",
-            suggestion="use SFT v2.",
-        )
 
     # defer_async_checkpoint_finalize
     if sft.defer_async_checkpoint_finalize:
@@ -127,9 +138,7 @@ def check_sft(config: SFTMasterConfig) -> None:
 def check_sft_v2(config: SFTV2MasterConfig) -> None:
     """Reject unsupported configurations for sft_v2."""
     # resolve config
-    data = config.data
     sft = config.sft
-    metric_name = config.checkpointing.metric_name
 
     # validation
     if sft.val_period != 0 or sft.val_at_start or sft.val_at_end:
@@ -137,22 +146,6 @@ def check_sft_v2(config: SFTV2MasterConfig) -> None:
             feature="validation",
             condition="using SFT v2",
             suggestion="set sft.val_period=0, sft.val_at_start=false and sft.val_at_end=false.",
-        )
-
-    # data.validation
-    if data.get("validation") is not None:
-        raise_unsupported_feature(
-            feature="validation data",
-            condition="using SFT v2",
-            suggestion="set data.validation=null.",
-        )
-
-    # checkpointing.metric_name
-    if metric_name is not None and metric_name.startswith("val:"):
-        raise_unsupported_feature(
-            feature=f"checkpointing.metric_name={metric_name!r}",
-            condition="using SFT v2",
-            suggestion="use 'train:<metric>' or null.",
         )
 
 

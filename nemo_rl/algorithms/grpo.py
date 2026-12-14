@@ -91,7 +91,6 @@ from nemo_rl.data.utils import (
     load_dataloader_state,
     save_dataloader_state,
 )
-from nemo_rl.data_plane.factory import data_plane_enabled
 from nemo_rl.data_plane.interfaces import DataPlaneConfig
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import (
@@ -890,15 +889,6 @@ def setup(
     policy_config = master_config.policy
     generation_config = policy_config["generation"]
     loss_config: ClippedPGLossConfig = master_config.loss_fn
-    if data_plane_enabled(master_config.data_plane):
-        raise ValueError(
-            "data_plane.enabled=true is only supported on the SingleController "
-            "runtime (examples/run_grpo_single_controller.py)."
-        )
-    if loss_config.score_centering:
-        raise ValueError(
-            "Score centering requires SingleController with NeMo Gym + vLLM and policy.generation.top_logprobs > 0; the legacy GRPO trainer does not capture sampler tensors."
-        )
     megatron_cfg = policy_config.get("megatron_cfg")
     make_objective_reduction(loss_config.resolved_normalization).validate_setup(
         trainer="grpo",

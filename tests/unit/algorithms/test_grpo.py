@@ -96,6 +96,7 @@ from nemo_rl.algorithms.utils import (
 )
 from nemo_rl.config.validation import EntryPoint, check_unsupported_feature
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
+from nemo_rl.config.validation.unsupported_checks.other import check_other
 from nemo_rl.data.dataloader import CyclingDataLoader
 from nemo_rl.data.interfaces import DatumSpec, LLMMessageLogType
 from nemo_rl.data.multimodal_utils import PackedTensor
@@ -4383,20 +4384,12 @@ def test_setup_rejects_agent_overrides_before_side_effects(mock_grpo_components)
 @pytest.mark.parametrize(
     "dp_cfg", [{"enabled": True}, {"enabled": True, "backend": "nixl"}]
 )
-def test_setup_rejects_data_plane_before_side_effects(mock_grpo_components, dp_cfg):
-    """data_plane.enabled=true runs only on the SingleController launcher."""
-    from nemo_rl.algorithms.grpo import setup
-
+def test_legacy_grpo_rejects_data_plane(mock_grpo_components, dp_cfg):
     master_config = mock_grpo_components["master_config"]
     master_config.data_plane = dp_cfg
 
-    with (
-        patch("nemo_rl.algorithms.grpo.Logger") as mock_logger,
-        pytest.raises(ValueError, match="run_grpo_single_controller.py"),
-    ):
-        setup(master_config, MagicMock(), MagicMock(), None)
-
-    mock_logger.assert_not_called()
+    with pytest.raises(ValueError, match="data_plane.enabled.*SingleController"):
+        check_other(master_config, entrypoint=EntryPoint.GRPO)
 
 
 def test_setup_restores_adaptive_ppo_clip_state_from_checkpoint(

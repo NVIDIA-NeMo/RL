@@ -53,7 +53,7 @@ def check_unsupported_feature(config: BaseModel, *, entrypoint: EntryPoint) -> N
     check_policy(config, entrypoint=entrypoint)
     check_generation(config, entrypoint=entrypoint)
     check_cross_section(config, entrypoint=entrypoint)
-    check_other(config)
+    check_other(config, entrypoint=entrypoint)
 
     # dispatch algorithm-specific checks
     if entrypoint == EntryPoint.DISTILLATION:

@@ -27,7 +27,7 @@ Keep dispatch in [unsupported_checks/__init__.py](../../../../nemo_rl/config/val
 ## Choose where to add a check
 
 1. **First determine whether the feature is shared across algorithms.** Keep its checks together in the common module that owns the feature, even when only one algorithm lacks support. Use the entrypoint and model role to express differences in support.
-2. **Reserve `algo.py` for algorithm-specific restrictions.** Add each restriction to the corresponding function, such as `check_grpo`, even if the rule reads several sections.
+2. **Reserve `algo.py` for algorithm-specific restrictions.** Add each restriction to the corresponding function, such as `check_grpo`, even if the rule reads several sections. Treat restrictions that read only `loss_fn` as algorithm-specific, even when several algorithms use the same loss. For example, check `loss_fn.score_centering` in both `check_grpo` and `check_ppo`.
 
 Choose the common module by feature. The rows below have no priority order.
 
