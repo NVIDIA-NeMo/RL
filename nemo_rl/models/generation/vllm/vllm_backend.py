@@ -151,6 +151,66 @@ def _rearm_router_output_multiplier(model: torch.nn.Module, model_config: Any) -
             module.moe_router.router_output_multiplier = multiplier
 
 
+def _unfold_router_output_multiplier(
+    model: torch.nn.Module, model_config: Any
+) -> list[torch.nn.Module]:
+    """Undo vLLM Muse Spark's router output-multiplier fold before a layerwise reload.
+
+    vLLM's layerwise finalizer (checked at vLLM 0c81a03) does not run the
+    model-level ``process_weights_after_loading`` hook that folds
+    ``output_multiplier`` into the router gate weight, so re-arming the
+    multiplier as ``_rearm_router_output_multiplier`` does is not enough on this
+    path: nothing folds afterwards. A refit that replaces the gate weight then
+    leaves it unfolded with no multiplier, ``1 / output_multiplier`` times too
+    large.
+
+    Dividing the multiplier back out and re-arming it returns every folded gate
+    to the state it had before its first load. vLLM applies an armed multiplier
+    at run time, so that state is correct whether or not the transport replaces
+    the gate weight, and ``_fold_router_output_multiplier`` restores the folded
+    layout once the reload has finished.
+
+    Args:
+        model: The vLLM model about to be refitted.
+        model_config: The vLLM model config. Read only when a folded gate exists.
+
+    Returns:
+        The modules whose fold was undone, to pass to
+        ``_fold_router_output_multiplier``. Empty for models without the folding
+        hook, before the first fold, and when the config names no multiplier.
+    """
+    folded = [
+        module
+        for module in model.modules()
+        if callable(getattr(module, "fold_router_output_multiplier", None))
+        and module.router_output_multiplier is None
+    ]
+    if not folded:
+        return []
+    multiplier = getattr(model_config.hf_text_config, "output_multiplier", None)
+    if multiplier is None:
+        return []
+    with torch.no_grad():
+        for module in folded:
+            module.router.weight.div_(multiplier)
+            module.router_output_multiplier = multiplier
+            module.moe_router.router_output_multiplier = multiplier
+    return folded
+
+
+def _fold_router_output_multiplier(modules: Sequence[torch.nn.Module]) -> None:
+    """Fold the router output multiplier back in after a layerwise reload.
+
+    vLLM's fold does nothing on a module whose multiplier is already cleared, so
+    this stays correct on a vLLM whose layerwise finalizer folds by itself.
+
+    Args:
+        modules: The modules ``_unfold_router_output_multiplier`` returned.
+    """
+    for module in modules:
+        module.fold_router_output_multiplier()
+
+
 def _unquantized_flashinfer_trtllm_modules(
     model: torch.nn.Module,
 ) -> list[torch.nn.Module]:
@@ -1691,6 +1751,8 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                 from nemo_rl.models.generation.vllm.quantization import deepseek_v4_fp8
 
                 added_skip_tensors = deepseek_v4_fp8.SkipNames()
+            # Muse Spark router gates whose fold is undone for the reload.
+            unfolded_routers: list[torch.nn.Module] = []
 
             def finalize() -> None:
                 with torch.device(self.device):
@@ -1702,14 +1764,26 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                             model, reloaded_module_ids
                         )
                     _refresh_hpc_modules_after_layerwise_reload(model)
+                    _fold_router_output_multiplier(unfolded_routers)
                     self._maybe_process_mtp_drafter_after_loading()
                 torch.cuda.synchronize()
+                if unfolded_routers:
+                    # One line per worker and refit, next to the rendezvous line:
+                    # it is the only sign in the job log that the fold ran.
+                    print(
+                        "  refit: router output multiplier folded into "
+                        f"{len(unfolded_routers)} gate weights [gen]",
+                        flush=True,
+                    )
 
             try:
                 with set_current_vllm_config(self.model_runner.vllm_config):
                     with torch.device(self.device):
                         if use_deepseek_v4_fp8:
                             added_skip_tensors = deepseek_v4_fp8.prepare_refit(model)
+                        unfolded_routers.extend(
+                            _unfold_router_output_multiplier(model, self.model_config)
+                        )
                         for reload_target in reload_targets:
                             initialize_layerwise_reload(reload_target)
                     self._nrl_layerwise_reload_active = True
