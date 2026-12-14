@@ -922,6 +922,40 @@ class TestRewardBaselineDtypes:
         torch.testing.assert_close(std, expected_std, rtol=1e-6, atol=1e-6)
         assert not trivial.any()
 
+    @pytest.mark.parametrize("std_dtype", [torch.float16, torch.bfloat16])
+    @pytest.mark.parametrize("full_group_std", [False, True])
+    def test_calculate_baseline_and_std_per_prompt_mixed_fp32_low_precision_std(
+        self, std_dtype, full_group_std
+    ):
+        prompts = torch.zeros((4, 1), dtype=torch.long)
+        rewards = torch.arange(4, dtype=torch.float32)
+        valid_mask = torch.ones(4, dtype=torch.float32)
+        # 1 + 2**-5 is exact in both FP16 and BF16, but squaring/accumulating
+        # moments in FP16 or BF16 collapses the leave-one-out variance to zero.
+        std_rewards = torch.tensor([1.0, 1.0, 1.0, 1.03125], dtype=std_dtype)
+
+        baseline, std, trivial = calculate_baseline_and_std_per_prompt(
+            prompts,
+            rewards,
+            valid_mask,
+            leave_one_out_baseline=True,
+            std_rewards=std_rewards,
+            full_group_std=full_group_std,
+        )
+        ref_baseline, ref_std, ref_trivial = calculate_baseline_and_std_per_prompt(
+            prompts,
+            rewards,
+            valid_mask,
+            leave_one_out_baseline=True,
+            std_rewards=std_rewards.float(),
+            full_group_std=full_group_std,
+        )
+
+        torch.testing.assert_close(baseline, ref_baseline)
+        torch.testing.assert_close(std, ref_std, rtol=1e-6, atol=1e-6)
+        assert torch.equal(trivial, ref_trivial)
+        assert (std[:3] > 0).all()
+
 
 def test_calculate_baseline_and_std_per_prompt_single_generation_per_prompt():
     """Test calculate_baseline_and_std_per_prompt when num_valid < 2 (single generation per prompt)."""
