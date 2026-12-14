@@ -17,11 +17,13 @@
 import asyncio
 import json
 import logging
+from dataclasses import asdict
 from typing import Any, Optional
 
 import aiohttp
 
 from nemo_rl.experience.failures import http_status_is_infra
+from nemo_rl.models.generation.interfaces import GenerationSamplingParams
 
 LOGGER = logging.getLogger(__name__)
 
@@ -96,15 +98,18 @@ def rollout_payload(
     max_model_len: int,
     greedy: bool,
     stop_strings: Optional[list[str]],
+    sampling_params: GenerationSamplingParams | None,
 ) -> dict[str, Any]:
     """The completion request for one rollout.
 
     Sampling is the engine's: the annotation tells it to build the request as
-    ``generate_async`` does, from the generation config. ``ignore_eos`` and a
+    ``generate_async`` does, including per-request overrides. ``ignore_eos`` and a
     context-sized ``max_tokens`` keep the frontend from ending the stream on
     its own stop rules before the engine reports the result.
     """
-    rollout = {"greedy": greedy, "stop_strings": stop_strings or None}
+    rollout: dict[str, Any] = {"greedy": greedy, "stop_strings": stop_strings or None}
+    if sampling_params is not None:
+        rollout["sampling_params"] = asdict(sampling_params)
     return {
         "model": model_name,
         "prompt": prompt_token_ids,

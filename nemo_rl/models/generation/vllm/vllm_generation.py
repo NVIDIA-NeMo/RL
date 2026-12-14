@@ -1644,10 +1644,6 @@ class VllmGeneration(GenerationInterface):
             return True
 
         if self._dynamo_serves(data):
-            if "sampling_params" in data:
-                raise ValueError(
-                    "Per-request sampling is unavailable with Dynamo generation"
-                )
             if validate_generate_data(data):
                 yield await self._generate_through_dynamo(data, greedy)
             return
@@ -1700,6 +1696,9 @@ class VllmGeneration(GenerationInterface):
             max_model_len=int(self.cfg["vllm_cfg"]["max_model_len"]),
             greedy=greedy,
             stop_strings=stop_strings,
+            sampling_params=data["sampling_params"][0]
+            if "sampling_params" in data
+            else None,
         )
         url = f"{random.choice(self.dynamo_frontend_urls)}/completions"
         try:

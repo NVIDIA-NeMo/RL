@@ -101,6 +101,7 @@ from nemo_rl.models.generation.vllm.utils import (
 LOGGER = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from nemo_rl.models.generation.interfaces import GenerationSamplingParams
     from nemo_rl.models.generation.vllm.chat_server import FrontendRenderer
     from nemo_rl.models.generation.vllm.vllm_worker_async import (
         VllmAsyncGenerationWorkerImpl,
@@ -281,6 +282,7 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
         *,
         greedy: bool,
         stop_strings: Optional[list[str]],
+        sampling_params: GenerationSamplingParams | None,
         request_id: str,
     ) -> ServedRollout:
         result, final_output = await self._host._serve_rollout(
@@ -288,6 +290,7 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
             prompt_token_ids=prompt_token_ids,
             greedy=greedy,
             stop_strings=stop_strings,
+            sampling_params=sampling_params,
             request_id=request_id,
             device=torch.device("cpu"),
         )
