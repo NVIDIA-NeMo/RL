@@ -31,6 +31,7 @@ from nemo_rl.models.generation.interfaces import (
 from nemo_rl.models.generation.trtllm.config import (
     TrtllmConfig,
     resolve_role_overrides,
+    validate_trtllm_kv_cache_config,
 )
 from nemo_rl.models.generation.vllm import VllmConfig
 from nemo_rl.models.generation.vllm.config import (
@@ -330,5 +331,6 @@ def configure_generation_config(
             "dummy" if trtllm_cfg.get("precision") == "fp8" or not is_eval else "auto",
         )
         config = resolve_role_overrides(cast(TrtllmConfig, config))
+        validate_trtllm_kv_cache_config(cast(TrtllmConfig, config))
 
     return config
