@@ -2189,7 +2189,8 @@ def resolve_grpo_chunk_alignment(master_config: MasterConfig, policy_dp: int) ->
 
     Raises:
         ValueError: ``num_prompts_per_step`` or the chunk cap is not a multiple
-            of the group multiple.
+            of the group multiple, or a streaming run with a multiple above 1
+            uses a sampler that selects from one weight version only.
     """
     if is_ppo_run(master_config) or master_config.token_capture.forest.enabled:
         return 1
@@ -2230,6 +2231,21 @@ def resolve_grpo_chunk_alignment(master_config: MasterConfig, policy_dp: int) ->
             f"ranks ({policy_dp}), and into complete microbatches when sequence "
             "packing and dynamic batching are both off -- so each capped chunk "
             "shards evenly"
+        )
+    async_cfg = master_config.async_rl
+    if (
+        group_multiple > 1
+        and async_cfg.min_groups_for_streaming_train < algo_cfg.num_prompts_per_step
+        and sampler_requires_single_weight_batch(async_cfg.sampler)
+    ):
+        # The sampler reads only the oldest weight version, so a group left there
+        # below the multiple can never be selected and the step never closes.
+        raise ValueError(
+            f"GRPO streaming with async_rl.sampler.name={async_cfg.sampler.name!r} "
+            f"cannot align chunks to {group_multiple} prompt groups: it takes groups "
+            "from the oldest weight version only, so a leftover group there never "
+            "pairs and the step stalls. Use 'in_order', 'ready_first' or 'windowed', "
+            "or set min_groups_for_streaming_train to num_prompts_per_step."
         )
     return group_multiple
 

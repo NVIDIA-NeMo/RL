@@ -51,6 +51,7 @@ from nemo_rl.algorithms.async_utils.staleness_sampler import (
     QueueRecycleSampler,
     ReadyFirstSampler,
     ReadyFirstSamplerConfig,
+    WeightFifoSamplerConfig,
     WindowedSampler,
 )
 from nemo_rl.algorithms.grpo import (
@@ -631,6 +632,27 @@ def test_grpo_accepts_shardable_and_nonbinding_chunk_caps(
     # 2 and 4 shard evenly across DP 4; 8 and 9 are at or above
     # num_prompts_per_step and so never bind; None is the unbounded default.
     assert resolve_grpo_chunk_alignment(_grpo_chunk_cap_config(chunk_cap), 4) == 2
+
+
+@pytest.mark.parametrize(
+    ("min_groups", "rejected"),
+    [
+        (2, True),
+        # A full batch takes the whole aligned step, so no group is left behind.
+        (8, False),
+    ],
+)
+def test_grpo_streaming_rejects_a_single_weight_sampler(
+    min_groups: int, rejected: bool
+) -> None:
+    config = _grpo_chunk_cap_config(None)
+    config.async_rl.sampler = WeightFifoSamplerConfig()
+    config.async_rl.min_groups_for_streaming_train = min_groups
+    if rejected:
+        with pytest.raises(ValueError, match="oldest weight version"):
+            resolve_grpo_chunk_alignment(config, 4)
+    else:
+        assert resolve_grpo_chunk_alignment(config, 4) == 2
 
 
 @pytest.mark.parametrize(

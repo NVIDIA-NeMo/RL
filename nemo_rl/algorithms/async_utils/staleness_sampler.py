@@ -1029,8 +1029,9 @@ class CustomSamplerConfig(BaseModel, extra="allow"):
     # attribute so setup can validate recovery requirements before allocating
     # cluster resources. Periodic rollout snapshots additionally require an
     # explicit boolean ``supports_training_claims = True`` declaration.
-    # Dynamic sampling and nonzero drop budgets require a boolean
-    # ``requires_single_weight_batch = False`` class declaration.
+    # Dynamic sampling, nonzero drop budgets, and GRPO streaming with a group
+    # multiple above 1 require a boolean ``requires_single_weight_batch = False``
+    # class declaration.
     target: str
 
 
