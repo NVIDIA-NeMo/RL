@@ -80,6 +80,64 @@ def test_register_refuses_an_untested_vllm_before_applying_anything(monkeypatch)
         nemo_rl_vllm_plugin.register()
 
 
+def test_register_checks_every_change_before_applying_any(monkeypatch):
+    """register() names every change the installed vLLM has no range for in one
+    error, and applies none, not even the supported ones."""
+    applied = []
+
+    def change(name, spec):
+        return versions.Change(name, by_vllm={spec: lambda: applied.append(name)})
+
+    fakes = [
+        change("new", ">=0.99,<1.0"),
+        change("old a", "<0.34"),
+        change("old b", "<0.34"),
+    ]
+    monkeypatch.setattr(nemo_rl_vllm_plugin, "changes", lambda: fakes)
+    monkeypatch.setattr(versions, "installed_vllm", lambda: "0.99.0")
+    with pytest.raises(versions.UnsupportedVllmError) as e:
+        nemo_rl_vllm_plugin.register()
+    assert "'old a'" in str(e.value) and "'old b'" in str(e.value)
+    assert applied == []
+
+
+def test_no_module_imports_nemo_rl_anywhere():
+    """The check above sees only top-level imports; an `import nemo_rl` inside a
+    function would pass CI and fail only in a stock vLLM image."""
+    import ast
+    from pathlib import Path
+
+    for path in Path(nemo_rl_vllm_plugin.__file__).parent.glob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                names = [node.module or ""]
+            else:
+                continue
+            bad = [n for n in names if n.split(".")[0] == "nemo_rl"]
+            assert not bad, f"{path.name}:{node.lineno} imports {bad}"
+
+
+def test_change_modules_lists_every_module_with_changes():
+    """A module with CHANGES that CHANGE_MODULES leaves out is never applied, checked
+    or tested; parsed, not imported, since some modules import vLLM at the top."""
+    import ast
+    from pathlib import Path
+
+    def defines_changes(path):
+        tree = ast.parse(path.read_text())
+        return any(
+            isinstance(node, ast.Assign)
+            and any(getattr(t, "id", None) == "CHANGES" for t in node.targets)
+            for node in tree.body
+        )
+
+    pkg = Path(nemo_rl_vllm_plugin.__file__).parent
+    found = {p.stem for p in pkg.glob("*.py") if defines_changes(p)}
+    assert found == set(nemo_rl_vllm_plugin.CHANGE_MODULES)
+
+
 @pytest.mark.vllm
 def test_every_change_has_a_range_for_the_installed_vllm():
     """A vLLM bump fails here, naming every change to update, not at every engine start."""
