@@ -93,6 +93,8 @@ def fill_radio_layerscale() -> None:
     with ``load_format=dummy`` because weights arrive by refit, so anything the loader
     does not fill keeps its random initialization and the vision tower multiplies every
     residual branch by noise: unchanged step time, a collapsed reward.
+    Remove once vLLM includes https://github.com/vllm-project/vllm/pull/58468 (loads
+    ``ls1``/``ls2``) and the fill drafted in https://github.com/terrykong/vllm/pull/1.
     """
     from vllm.model_executor.models.radio import RadioModel
 
@@ -222,6 +224,7 @@ def load_native_radio_names() -> None:
     ``layer_scale{1,2}.lambda1``, which stock vLLM silently drops, keeping stale vision
     weights once the vision tower is trained. Ported from the ``super_vl_rl_v0.25.1``
     fork loader (TomerBN-Nvidia/vllm commit 436aefb8).
+    Remove once vLLM includes https://github.com/vllm-project/vllm/pull/58468.
     """
     from vllm.model_executor.models.radio import RadioModel
 
@@ -229,7 +232,10 @@ def load_native_radio_names() -> None:
 
 
 def route_native_radio_names_to_vision_model() -> None:
-    """Send transformers-native RADIO names to the vision tower's loader (see above)."""
+    """Send transformers-native RADIO names to the vision tower's loader (see above).
+
+    Remove once vLLM includes https://github.com/vllm-project/vllm/pull/58468.
+    """
     from vllm.model_executor.models.nano_nemotron_vl import NemotronH_Nano_VL_V2
 
     rewrite(NemotronH_Nano_VL_V2, "load_weights", NANO_VL_NATIVE_NAME_EDITS)
@@ -361,7 +367,8 @@ def match_final_vision_layernorm() -> None:
 
     vLLM 0.33 runs the layer in the LLM dtype after the BF16 cast, applies it even
     when no checkpoint weights were loaded, and reads only the ``vision_projector.``
-    weight names. References: RL #4036.
+    weight names. References: RL #4036. Remove once vLLM includes the fix drafted in
+    https://github.com/terrykong/vllm/pull/2.
     """
     from vllm.model_executor.models.nano_nemotron_vl import NemotronH_Nano_VL_V2
 
@@ -391,7 +398,8 @@ def load_nano_vl_projector_through_hooks() -> None:
     """Load the Nano Nemotron VL projector through each parameter's weight loader.
 
     vLLM 0.33.0 writes ``mlp1`` through ``default_weight_loader``, which native
-    layerwise reload drops. The same fix upstream (vLLM #61287) was closed unmerged.
+    layerwise reload drops. Remove once vLLM includes
+    https://github.com/vllm-project/vllm/pull/71870.
     """
     from vllm.model_executor.models.nano_nemotron_vl import NemotronH_Nano_VL_V2
 

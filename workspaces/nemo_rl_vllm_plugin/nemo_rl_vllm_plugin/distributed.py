@@ -72,10 +72,12 @@ def bind_message_queue_in_port_band() -> None:
     that other services need (#2380, #3103). Picking a port from the band and then
     binding it races: every ``RayWorkerProc`` on a non-driver node builds its response
     queue at the same instant (``init_device()``'s collective releases them together),
-    all probe the same free port, and all but one die with ``EADDRINUSE`` (RL-1111).
+    all probe the same free port, and all but one die with ``EADDRINUSE``.
     So retry the bind, advancing past a port a peer took; a port a peer holds is
     visible to the next probe, so the search ends. This covers every ``MessageQueue``
     with a remote reader, including the executor's ``rpc_broadcast_mq``.
+    Remove once vLLM binds in the ``VLLM_PORT`` band itself; the fix is drafted in
+    https://github.com/terrykong/vllm/pull/4.
     """
     from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
 
