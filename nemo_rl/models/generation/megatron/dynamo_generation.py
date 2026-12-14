@@ -63,6 +63,7 @@ from nemo_rl.models.generation.megatron.dynamo_config import (
     DYNAMO_COMPONENT_BY_ROLE,
     plan_megatron_engines,
     role_overrides,
+    role_pipeline_parallel_size,
     validate_megatron_dynamo_generation,
 )
 from nemo_rl.models.generation.megatron.dynamo_rollouts import (
@@ -500,11 +501,27 @@ class MegatronDynamoGeneration(GenerationInterface):
                 "true; the frontend serves text prompts only."
             )
         if router_replay_enabled(policy_config):
-            raise ValueError(
-                "policy.router_replay.enabled must be false when "
-                "policy.generation.dynamo=true: the KV handoff does not transfer "
-                "the prompt's routing-replay buffers."
-            )
+            # The prefill engine hands the prompt's routes to the decode engine
+            # with the KV, and the decode engine's adapter stages every token's
+            # routes with a captured NeMo-Gym call. NeMo RL's own rollouts come
+            # back through the frontend's completions, which carry no routes.
+            if not master_config.env.get("should_use_nemo_gym"):
+                raise ValueError(
+                    "policy.router_replay.enabled=true with policy.generation.dynamo="
+                    "true needs env.should_use_nemo_gym=true: routes are staged with "
+                    "NeMo-Gym's captured calls, and rollouts posted to the frontend "
+                    "return none."
+                )
+            for role in ROLES:
+                pp = role_pipeline_parallel_size(policy_config, role)
+                if pp != 1:
+                    # Megatron-LM records routes per pipeline stage, so a handoff
+                    # would carry only the first stage's layers.
+                    raise ValueError(
+                        "policy.router_replay.enabled=true with policy.generation."
+                        f"dynamo=true needs pipeline_model_parallel_size=1 for the "
+                        f"{role} engines; got {pp}."
+                    )
         dp_config = master_config.data_plane
         placement = storage_unit_placement(dp_config)
         if placement is not None and (placement == "all" or "inference" in placement):

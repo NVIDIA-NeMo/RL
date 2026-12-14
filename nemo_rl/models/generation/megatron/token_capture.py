@@ -568,6 +568,35 @@ class TQMegatronTokenStager:
                 return self._stage_result(coords)
             return None
 
+    def _routed_experts_extras(
+        self, routing_indices: Any, *, total_tokens: int, prev_len: int
+    ) -> dict[str, Any] | None:
+        """The capture extras carrying a call's routes in Gym's delta-token layout.
+
+        Args:
+            routing_indices: MInf's ``[T - 1, L, K]`` routes, or None.
+            total_tokens: Prompt plus generated tokens (``T``).
+            prev_len: The admission's ``prev_len``.
+
+        Raises:
+            ValueError: Routes are missing while router replay is enabled, or
+                malformed.
+        """
+        if routing_indices is None:
+            if self._require_routed_experts:
+                raise ValueError(
+                    "MInf payload carries no routing_indices while router replay "
+                    "is enabled"
+                )
+            return None
+        routed_experts = _delta_align_minf_routing_indices(
+            routing_indices,
+            total_tokens=total_tokens,
+            prev_len=prev_len,
+            expected_route_dims=self._expected_route_dims,
+        )
+        return {"routed_experts": encode_routed_experts(routed_experts)}
+
     def stage_completed(
         self,
         admission: dict[str, Any],
@@ -576,6 +605,7 @@ class TQMegatronTokenStager:
         generated_token_ids: list[int],
         generated_log_probs: list[float],
         policy_epoch: Any,
+        routing_indices: Any,
     ) -> dict[str, Any]:
         """Stage a call the engine served outside its own stager; return its coords.
 
@@ -591,6 +621,9 @@ class TQMegatronTokenStager:
             generated_token_ids: The tokens it generated.
             generated_log_probs: Their log probabilities.
             policy_epoch: The final record's ``(token_index, epoch)`` boundaries.
+            routing_indices: The final record's ``[T - 1, L, K]`` routes, which
+                Megatron-LM's decode engine reports with the prompt's rows that
+                the prefill engine handed over; None with router replay off.
         """
         # Deferred: nemo_gym is an optional extra absent in non-gym runs.
         from nemo_gym.token_id_capture.staging.records import CaptureAdmission
@@ -602,14 +635,17 @@ class TQMegatronTokenStager:
             ),
         )
         try:
-            # DRAFT: routing_indices are not staged; router replay stays refused
-            # for Megatron engines behind Dynamo.
+            extras = self._routed_experts_extras(
+                routing_indices,
+                total_tokens=len(prompt_token_ids) + len(generated_token_ids),
+                prev_len=call.admission.prev_len,
+            )
             coords = self._capture.complete_call(
                 call,
                 prompt_token_ids=prompt_token_ids,
                 generated_token_ids=generated_token_ids,
                 generated_logprobs=generated_log_probs,
-                extras=None,
+                extras=extras,
                 attachments=None,
             )
         except (TypeError, ValueError, RuntimeError) as error:
@@ -655,21 +691,11 @@ class TQMegatronTokenStager:
         generated_token_ids, generated_logprobs = self._adapter.extract_generation(
             payload
         )
-        routing_indices = getattr(payload, "routing_indices", None)
-        if routing_indices is None and self._require_routed_experts:
-            raise ValueError(
-                "MInf offloaded payload carries no routing_indices while router "
-                "replay is enabled"
-            )
-        extras = None
-        if routing_indices is not None:
-            routed_experts = _delta_align_minf_routing_indices(
-                routing_indices,
-                total_tokens=len(prompt_token_ids) + len(generated_token_ids),
-                prev_len=call.admission.prev_len,
-                expected_route_dims=self._expected_route_dims,
-            )
-            extras = {"routed_experts": encode_routed_experts(routed_experts)}
+        extras = self._routed_experts_extras(
+            getattr(payload, "routing_indices", None),
+            total_tokens=len(prompt_token_ids) + len(generated_token_ids),
+            prev_len=call.admission.prev_len,
+        )
         try:
             media = _new_media_tensors(payload, minf_params)
         except (TypeError, ValueError, RuntimeError) as error:

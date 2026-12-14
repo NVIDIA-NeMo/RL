@@ -2248,8 +2248,8 @@ def test_validate_settings(settings, match) -> None:
         ),
         pytest.param(
             lambda policy: policy.update(router_replay={"enabled": True}),
-            "router_replay.enabled must be false",
-            id="router_replay",
+            "needs env.should_use_nemo_gym=true",
+            id="router_replay_without_gym",
         ),
         pytest.param(
             lambda policy: policy.update(quant_cfg={}),
@@ -2263,6 +2263,36 @@ def test_validate_settings_refuses_policy_features(set_key, match) -> None:
     set_key(master_config.policy)
     with pytest.raises(ValueError, match=match):
         MegatronDynamoGeneration.validate_settings(master_config)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("layout", "match"),
+    [
+        pytest.param({}, None, id="accepted"),
+        pytest.param(
+            {"decode_engine": {"pipeline_model_parallel_size": 2}},
+            "pipeline_model_parallel_size=1 for the decode engines; got 2",
+            id="decode_pp2",
+        ),
+        pytest.param(
+            {"pipeline_model_parallel_size": 2},
+            "pipeline_model_parallel_size=1 for the prefill engines; got 2",
+            id="shared_pp2",
+        ),
+    ],
+)
+def test_validate_settings_router_replay_with_gym(layout, match) -> None:
+    """Gym calls carry routes through the handoff, on single-stage engines only."""
+    master_config = _master_config(gym=True, token_capture=True)
+    master_config.policy["router_replay"] = {"enabled": True}
+    master_config.policy["megatron_cfg"]["pipeline_model_parallel_size"] = 1
+    mcore = master_config.policy["generation"]["mcore_generation_config"]
+    mcore.update(expose_http_server=True, **layout)
+    if match is None:
+        MegatronDynamoGeneration.validate_settings(master_config)  # type: ignore[arg-type]
+    else:
+        with pytest.raises(ValueError, match=match):
+            MegatronDynamoGeneration.validate_settings(master_config)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("token_capture", [False, True])

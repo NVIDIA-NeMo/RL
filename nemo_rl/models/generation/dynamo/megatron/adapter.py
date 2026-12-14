@@ -26,8 +26,9 @@ annotation. This adapter then:
    sends it to next, with the same annotations and ``extra_args``;
 2. on a decode engine, builds the engine's sampling from the rendered request,
    as Megatron-LM's chat endpoint does (:func:`gym_sampling_request`);
-3. runs Megatron-LM's decode leg, reads the request's ``policy_epoch`` from
-   its final chunk's ``engine_data``, stages a captured call in this process (the
+3. runs Megatron-LM's decode leg, reads the request's ``policy_epoch`` (and,
+   with router replay, its routes) from its final chunk's ``engine_data``,
+   stages a captured call in this process (the
    engine's rank zero, which holds its token-capture stager), and answers
    with one chunk whose ``engine_data`` carries the output the frontend builds
    the reply from and the call's
@@ -42,6 +43,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 from collections.abc import AsyncGenerator
+from contextvars import ContextVar
 from typing import Any, Optional, Protocol
 
 from dynamo.llm.exceptions import InvalidArgument
@@ -73,9 +75,19 @@ class GymCallHost(Protocol):
         generated_token_ids: list[int],
         generated_log_probs: list[float],
         policy_epoch: Optional[list[list[int]]],
+        routing_indices: Any,
     ) -> dict[str, Any]:
         """Stage a captured call in one TQ write; returns its commit coordinates."""
         ...
+
+
+# Set while a Gym call's decode leg runs in this task: its final chunk then
+# carries the request's routes, which stay in this process. Every other chunk
+# (NeMo RL's own rollouts, prefill legs) leaves the process for the frontend.
+_ROUTES_IN_FINAL_CHUNK: ContextVar[bool] = ContextVar(
+    "nemo_rl_megatron_routes_in_final_chunk", default=False
+)
+_ROUTES_KEY = "routing_indices"
 
 
 def gym_sampling_request(
@@ -122,6 +134,22 @@ class NemoRLMegatronLLMEngine(MegatronLLMEngine):
     def __init__(self, config: Any, registration_model: str, *, host: GymCallHost):
         super().__init__(config, registration_model)
         self._host = host
+
+    def _final_engine_data(self, final: dict[str, Any]) -> Optional[dict[str, Any]]:
+        """Megatron-LM's ``engine_data``, plus the routes while a Gym call reads them."""
+        engine_data = super()._final_engine_data(final)
+        if not _ROUTES_IN_FINAL_CHUNK.get():
+            return engine_data
+        # Deferred: only a Megatron-LM with handoff routing has it, and only
+        # router replay needs it.
+        from megatron.inference.integrations.dynamo.llm_engine import (
+            final_routing_indices,
+        )
+
+        routing = final_routing_indices(final)
+        if routing is None:
+            return engine_data
+        return {**(engine_data or {}), _ROUTES_KEY: routing}
 
     async def start(self, worker_id: int) -> Any:
         """Register as Megatron-LM does, with the chat settings the frontend renders with."""
@@ -192,10 +220,16 @@ class NemoRLMegatronLLMEngine(MegatronLLMEngine):
         token_ids: list[int] = []
         log_probs: list[float] = []
         last: dict[str, Any] = {}
-        async for chunk in super().generate(request, context):
-            token_ids += chunk.get("token_ids") or []
-            log_probs += chunk.get("log_probs") or []
-            last = chunk
+        # The decode leg runs in this task, so only its final chunk gets routes.
+        routes_token = _ROUTES_IN_FINAL_CHUNK.set(True)
+        try:
+            async for chunk in super().generate(request, context):
+                token_ids += chunk.get("token_ids") or []
+                log_probs += chunk.get("log_probs") or []
+                last = chunk
+        finally:
+            _ROUTES_IN_FINAL_CHUNK.reset(routes_token)
+        engine_data = last.get("engine_data") or {}
         finish_reason = last.get("finish_reason")
         if finish_reason == "cancelled":
             # Nothing was staged: capture begins and completes in one write.
@@ -221,14 +255,17 @@ class NemoRLMegatronLLMEngine(MegatronLLMEngine):
                 generated_log_probs=log_probs,
                 # Megatron-LM's final chunk carries the request's
                 # (token_index, epoch) boundaries in engine_data.
-                policy_epoch=(last.get("engine_data") or {}).get("policy_epoch"),
+                policy_epoch=engine_data.get("policy_epoch"),
+                # With router replay, every token's routes: the decode
+                # engine's own and the prompt's, handed over by prefill.
+                routing_indices=engine_data.get(_ROUTES_KEY),
             )
             result = GymCallResult(ng_commit_coords=coords)
         else:
             if wire["request"].get("logprobs"):
                 output["log_probs"] = log_probs
-            # DRAFT: router replay stays refused behind Dynamo
-            # (MegatronDynamoGeneration.validate_settings).
+            # An uncaptured call returns no routes, as on the native Megatron
+            # endpoint: Megatron stages routes only with a captured call.
             result = GymCallResult(
                 prompt_token_ids=prompt_token_ids,
                 generation_token_ids=token_ids,
