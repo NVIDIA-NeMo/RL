@@ -15,9 +15,10 @@ Two nodes train the policy with BF16 and FSDP2, with activation checkpointing an
 
 ## Training settings
 
-- **Sequence length.** The recipe allows up to 2,048 prompt tokens and 2,048 generated tokens within the 4,096-token context. Generation stops on either the end-of-turn token (200008) or the end-of-text token (200001).
+- **Sequence length.** Training uses prompts shorter than 2,048 tokens after chat formatting and generates up to 2,048 tokens within the 4,096-token context. Generation stops on either the end-of-turn token (200008) or the end-of-text token (200001).
 - **Text-only training.** The vision tower is frozen, and vLLM uses `language_model_only: true` for the math rollouts.
 - **GRPO update.** Each optimizer step uses 32 prompts with 16 completions each. The loss uses sequence-mean normalization. A k3 KL loss with coefficient `0.01` anchors the policy to the initial checkpoint and requires reference-policy log probabilities.
+- **Validation.** The recipe evaluates AIME-2024 every five optimizer steps and at the end of training. Each evaluation uses up to 960 prompts with one completion per prompt and logs `validation/accuracy`.
 
 ## Reference results
 

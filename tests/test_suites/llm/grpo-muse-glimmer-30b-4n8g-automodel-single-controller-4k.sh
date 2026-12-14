@@ -31,7 +31,10 @@ uv run examples/run_grpo_single_controller.py \
     grpo.max_num_steps="$MAX_STEPS" \
     grpo.num_prompts_per_step=8 \
     grpo.num_generations_per_prompt=4 \
+    grpo.max_val_samples=2 \
+    grpo.val_batch_size=2 \
     checkpointing.enabled=false \
+    checkpointing.checkpoint_dir="$run_log_dir/ckpts" \
     logger.log_dir="$run_log_dir" \
     logger.wandb.name="$EXP_NAME" \
     "$@" 2>&1 | tee "$RUN_LOG"
@@ -39,6 +42,8 @@ uv run examples/run_grpo_single_controller.py \
 uv run tests/json_dump_tb_logs.py "$run_log_dir" --output_path "$JSON_METRICS"
 uv run tests/check_metrics.py "$JSON_METRICS" \
     "set(data[\"train/loss\"]) == {str(i) for i in range(1, $MAX_STEPS + 1)}" \
+    "set(data[\"validation/accuracy\"]) == {\"$MAX_STEPS\"}" \
+    'all_finite(data["validation/accuracy"])' \
     'all_finite(data["train/loss"])' \
     'all_finite(data["train/grad_norm"])' \
     'all_finite(data["train/kl_penalty"])' \

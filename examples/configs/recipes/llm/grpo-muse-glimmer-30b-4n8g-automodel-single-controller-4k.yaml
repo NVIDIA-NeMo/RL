@@ -1,15 +1,16 @@
 # Two FSDP2 training nodes and two rollout nodes with TP4 vLLM replicas.
 defaults: ../../grpo_math_1B_automodel_single_controller.yaml
 grpo:
+  val_period: 5
+  val_at_end: true
+  max_val_samples: 960
+  val_batch_size: 960
   skip_reference_policy_logprobs_calculation: false
   use_leave_one_out_baseline: false
   reward_scaling:
     enabled: true
     target_min: -1.0
-  reward_shaping:
-    enabled: false
 loss_fn:
-  reference_policy_kl_penalty: 0.01
   use_importance_sampling_correction: true
   truncated_importance_sampling_type: tis
   truncated_importance_sampling_ratio: 2
@@ -18,13 +19,10 @@ loss_fn:
 checkpointing:
   enabled: true
   checkpoint_dir: results/grpo-muse-glimmer-30b-4n8g-automodel-single-controller-4k
-  save_period: 10
   keep_top_k: 0
   ft_keep_latest_k: 1
 policy:
   model_name: meta-models/Muse-Glimmer-30B
-  tokenizer:
-    name: ${policy.model_name}
   train_micro_batch_size: 1
   logprob_batch_size: 1
   max_total_sequence_length: 4096
@@ -96,7 +94,6 @@ env:
 logger:
   log_dir: logs/grpo-muse-glimmer-30b-4n8g-automodel-single-controller-4k
   wandb_enabled: true
-  tensorboard_enabled: true
   wandb:
     project: nemo-rl
     name: grpo-muse-glimmer-30b-4n8g-automodel-single-controller-4k
