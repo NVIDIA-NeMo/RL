@@ -24,6 +24,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import modelopt
 import ray
 import torch
 import zmq
@@ -66,6 +67,8 @@ def _quant_checkpoint_cache_suffix(config: Mapping[str, object]) -> str:
         "disable_modelopt_layer_spec",
     )
     payload = {key: config.get(key) for key in keys}
+    # Calibration can change between ModelOpt versions (e.g. MoE FC2 placement).
+    payload["modelopt_version"] = modelopt.__version__
     quant_cfg = payload["quant_cfg"]
     path = Path(quant_cfg).expanduser() if isinstance(quant_cfg, str) else None
     if path is not None and path.is_file():
