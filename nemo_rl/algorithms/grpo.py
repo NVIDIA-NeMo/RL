@@ -699,52 +699,6 @@ def uses_fused_linear_logprobs(policy_config: PolicyConfig) -> bool:
     )
 
 
-def _validate_fused_linear_logprobs_config(policy_config: PolicyConfig) -> None:
-    """Reject settings the fused linear-logprob forward cannot honor.
-
-    Shared by the GRPO and SingleController trainers.
-
-    Args:
-        policy_config: The ``policy`` block of the run.
-
-    Raises:
-        ValueError: If fused linear logprobs is combined with sequence packing,
-            with top-k/top-p training-time filtering, or with a sampling
-            temperature other than 1.0.
-    """
-    if not uses_fused_linear_logprobs(policy_config):
-        return
-    sequence_packing_config = policy_config.get("sequence_packing")
-    if sequence_packing_config is not None and sequence_packing_config["enabled"]:
-        raise ValueError(
-            "policy.megatron_cfg.use_fused_linear_logprobs is not supported with "
-            "policy.sequence_packing.enabled=true: the fused forward rolls labels "
-            "over the whole packed row and would score each sequence's last token "
-            "against the next sequence's first. Disable one of them."
-        )
-    generation_config = policy_config["generation"]
-    if need_top_k_or_top_p_filtering(
-        TrainingSamplingParams(
-            top_k=generation_config["top_k"], top_p=generation_config["top_p"]
-        )
-    ):
-        raise ValueError(
-            "policy.megatron_cfg.use_fused_linear_logprobs is not supported with "
-            "top-k/top-p training-time filtering: the fused forward gathers "
-            "logprobs from the unfiltered logits. Set "
-            "policy.megatron_cfg.use_fused_linear_logprobs=false, or "
-            "policy.generation.top_k=null and policy.generation.top_p=1.0."
-        )
-    if generation_config["temperature"] != 1.0:
-        raise ValueError(
-            "policy.megatron_cfg.use_fused_linear_logprobs is not supported with "
-            "policy.generation.temperature != 1.0: temperature scaling divides the "
-            "fused logprobs instead of the logits. Set "
-            "policy.megatron_cfg.use_fused_linear_logprobs=false or "
-            "policy.generation.temperature=1.0."
-        )
-
-
 def _validate_seq_logprob_error_in_loss(master_config: Any) -> None:
     """Validate the single-forward threshold path before allocating workers.
 
@@ -1092,7 +1046,6 @@ def setup(
     # [batch, seq_len, vocab_size] logit tensor, which significantly reduces peak
     # memory. It is only available on the Megatron backend.
     use_fused_linear_logprobs = uses_fused_linear_logprobs(policy_config)
-    _validate_fused_linear_logprobs_config(policy_config)
 
     loss_fn = ClippedPGLossFn(
         loss_config,

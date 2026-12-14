@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
 
+from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
 from nemo_rl.config.validation.interfaces import EntryPoint
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
@@ -26,6 +27,7 @@ from nemo_rl.config.validation.unsupported_checks.utils import (
 from nemo_rl.config.validation.utils import (
     get_env_config,
     get_generation_config,
+    get_policy_configs,
 )
 
 if TYPE_CHECKING:
@@ -85,6 +87,29 @@ def _check_validation_sampling(
         )
 
 
+def _check_draft_refit(config: BaseModel) -> None:
+    """Reject transports that cannot stream draft weights during refit."""
+    for path, policy in get_policy_configs(config):
+        draft = policy.get("draft")
+        if draft is None or not draft.enabled:
+            continue
+
+        # resolve config
+        generation = policy.get("generation")
+        refit_transport = generation.get("refit_transport") if generation else None
+
+        # sparse and resharded refits bypass full draft weight transfer
+        if (
+            refit_transport == "nccl_reshard"
+            or refit_transport in VLLM_SPARSE_REFIT_TRANSPORTS
+        ):
+            raise_unsupported_feature(
+                feature=f"{path}.generation.refit_transport={refit_transport}",
+                condition="co-training a draft model",
+                suggestion=f"set {path}.generation.refit_transport=null to refit all draft weights.",
+            )
+
+
 def check_cross_section(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Check shared features whose support depends on multiple config sections.
 
@@ -98,3 +123,4 @@ def check_cross_section(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # dispatch checks
     _check_validation_sampling(generation, env, entrypoint=entrypoint)
+    _check_draft_refit(config)

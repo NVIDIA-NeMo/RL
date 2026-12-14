@@ -49,7 +49,6 @@ from nemo_rl.algorithms.grpo import (
     _REWARD_PENALTY_FLAGS,
     GRPOConfig,
     RewardPenaltyConfig,
-    _validate_fused_linear_logprobs_config,
     _validate_seq_logprob_error_in_loss,
     uses_fused_linear_logprobs,
 )
@@ -2401,7 +2400,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
 
     _validate_algo_settings(master_config)
     _validate_automodel_single_controller_config(master_config)
-    _validate_fused_linear_logprobs_config(master_config.policy)
 
     # The sampler's drop-accounting members are read on the async SC path regardless
     # of dynamic sampling, so a custom sampler missing one must fail validation here.

@@ -107,6 +107,7 @@ from nemo_rl.config.validation import EntryPoint
 from nemo_rl.config.validation.unsupported_checks.algo import check_single_controller
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.config.validation.unsupported_checks.other import check_other
+from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from nemo_rl.data.multimodal_utils import WIRE_MULTIMODAL_FIELDS
 from nemo_rl.data_plane import DATA_PLANE_CHECKPOINT_SCHEMA_VERSION
 from nemo_rl.data_plane.schema import (
@@ -6782,29 +6783,32 @@ def test_score_centering_rejects_unsupported_trainer_logits(backend_cfg):
 
 def _fused_linear_logprobs_config() -> MasterConfig:
     mc = _make_master_config(megatron_enabled=True)
-    mc.policy["megatron_cfg"]["use_fused_linear_logprobs"] = True
+    mc.policy["megatron_cfg"].update(
+        pipeline_model_parallel_size=1, use_fused_linear_logprobs=True
+    )
     mc.policy["sequence_packing"] = {"enabled": False}
     mc.policy["generation"].update(top_k=None, top_p=1.0, temperature=1.0)
     return mc
 
 
 def test_fused_linear_logprobs_accepts_unpacked_unfiltered_run():
-    validate_single_controller_config(_fused_linear_logprobs_config())
+    mc = _fused_linear_logprobs_config()
+    check_policy(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_fused_linear_logprobs_rejects_sequence_packing():
     mc = _fused_linear_logprobs_config()
     mc.policy["sequence_packing"]["enabled"] = True
     with pytest.raises(ValueError, match="policy.sequence_packing.enabled"):
-        validate_single_controller_config(mc)
+        check_policy(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize(("top_k", "top_p"), [(20, 1.0), (None, 0.9)])
 def test_fused_linear_logprobs_rejects_training_time_filtering(top_k, top_p):
     mc = _fused_linear_logprobs_config()
     mc.policy["generation"].update(top_k=top_k, top_p=top_p)
-    with pytest.raises(ValueError, match="top-k/top-p training-time filtering"):
-        validate_single_controller_config(mc)
+    with pytest.raises(ValueError, match="top-k/top-p filtering"):
+        check_policy(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_fused_linear_logprobs_rejects_temperature_scaling():
@@ -6812,7 +6816,7 @@ def test_fused_linear_logprobs_rejects_temperature_scaling():
     mc = _fused_linear_logprobs_config()
     mc.policy["generation"].update(temperature=0.7)
     with pytest.raises(ValueError, match="policy.generation.temperature != 1.0"):
-        validate_single_controller_config(mc)
+        check_policy(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_fused_linear_logprobs_guards_skip_non_megatron_policy():
@@ -6821,7 +6825,7 @@ def test_fused_linear_logprobs_guards_skip_non_megatron_policy():
     mc.policy["megatron_cfg"]["enabled"] = False
     mc.policy["sequence_packing"]["enabled"] = True
     mc.policy["generation"].update(top_k=20, temperature=0.7)
-    validate_single_controller_config(mc)
+    check_policy(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize("cap", [None, 2, 8, -1])

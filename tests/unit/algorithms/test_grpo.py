@@ -67,7 +67,6 @@ from nemo_rl.algorithms.grpo import (
     _save_async_replay_buffer_checkpoint,
     _shutdown_completed_nemo_gym_startup,
     _startup_pipeline_ready,
-    _validate_fused_linear_logprobs_config,
     _validate_seq_logprob_error_in_loss,
     _validate_use_kl_in_reward_compat,
     aggregate_rollout_metrics,
@@ -97,6 +96,7 @@ from nemo_rl.config.validation import EntryPoint, check_unsupported_feature
 from nemo_rl.config.validation.unsupported_checks.algo import check_grpo
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.config.validation.unsupported_checks.other import check_other
+from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from nemo_rl.data.dataloader import CyclingDataLoader
 from nemo_rl.data.interfaces import DatumSpec, LLMMessageLogType
 from nemo_rl.data.multimodal_utils import PackedTensor
@@ -8996,7 +8996,11 @@ def test_single_forward_rejects_unsupported_configs(
 
 def _fused_linear_logprobs_policy(**generation: Any) -> dict[str, Any]:
     return {
-        "megatron_cfg": {"enabled": True, "use_fused_linear_logprobs": True},
+        "megatron_cfg": {
+            "enabled": True,
+            "pipeline_model_parallel_size": 1,
+            "use_fused_linear_logprobs": True,
+        },
         "sequence_packing": {"enabled": False},
         "generation": {"top_k": None, "top_p": 1.0, "temperature": 1.0, **generation},
     }
@@ -9022,15 +9026,16 @@ def test_uses_fused_linear_logprobs(megatron_cfg, expected):
 
 
 def test_fused_linear_logprobs_config_accepts_supported_settings():
-    _validate_fused_linear_logprobs_config(_fused_linear_logprobs_policy())
+    config = MasterConfig.model_construct(policy=_fused_linear_logprobs_policy())
+    check_policy(config, entrypoint=EntryPoint.GRPO)
 
 
 @pytest.mark.parametrize(
     ("generation", "packing", "message"),
     [
         ({}, True, "policy.sequence_packing.enabled"),
-        ({"top_k": 20}, False, "top-k/top-p training-time filtering"),
-        ({"top_p": 0.9}, False, "top-k/top-p training-time filtering"),
+        ({"top_k": 20}, False, "top-k/top-p filtering"),
+        ({"top_p": 0.9}, False, "top-k/top-p filtering"),
         ({"temperature": 0.7}, False, "policy.generation.temperature != 1.0"),
     ],
 )
@@ -9039,15 +9044,17 @@ def test_fused_linear_logprobs_config_rejects_unsupported_settings(
 ):
     policy = _fused_linear_logprobs_policy(**generation)
     policy["sequence_packing"]["enabled"] = packing
+    config = MasterConfig.model_construct(policy=policy)
     with pytest.raises(ValueError, match=message):
-        _validate_fused_linear_logprobs_config(policy)
+        check_policy(config, entrypoint=EntryPoint.GRPO)
 
 
 def test_fused_linear_logprobs_config_skips_unfused_policy():
     policy = _fused_linear_logprobs_policy(top_k=20, temperature=0.7)
     policy["megatron_cfg"]["use_fused_linear_logprobs"] = False
     policy["sequence_packing"]["enabled"] = True
-    _validate_fused_linear_logprobs_config(policy)
+    config = MasterConfig.model_construct(policy=policy)
+    check_policy(config, entrypoint=EntryPoint.GRPO)
 
 
 def test_validate_use_kl_in_reward_rejects_force_on_policy_ratio():

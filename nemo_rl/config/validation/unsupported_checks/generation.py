@@ -26,6 +26,7 @@ from nemo_rl.config.validation.unsupported_checks.utils import (
 from nemo_rl.config.validation.utils import get_generation_config, get_policy_config
 
 if TYPE_CHECKING:
+    from nemo_rl.models.generation.trtllm.config import TrtllmConfig
     from nemo_rl.models.generation.vllm.config import VllmConfig
 
 
@@ -106,6 +107,24 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
         )
 
 
+def _check_trtllm_generation(config: BaseModel) -> None:
+    """Reject unsupported TRT-LLM generation configurations."""
+    generation = get_generation_config(config)
+    if generation is None or generation.get("trtllm_cfg") is None:
+        raise ValueError("TRT-LLM generation requires generation.trtllm_cfg.")
+
+    # resolve config
+    trtllm = cast("TrtllmConfig", generation)["trtllm_cfg"]
+
+    # pipeline parallelism
+    if trtllm.get("pipeline_parallel_size", 1) > 1:
+        raise_unsupported_feature(
+            feature="pipeline parallelism",
+            condition="using TRT-LLM generation",
+            suggestion="set policy.generation.trtllm_cfg.pipeline_parallel_size=1.",
+        )
+
+
 def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported generation configurations."""
     generation = get_generation_config(config)
@@ -136,6 +155,8 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # dispatch checks
     if backend == "megatron":
         _check_megatron_generation(config, entrypoint=entrypoint)
+    elif backend == "trtllm":
+        _check_trtllm_generation(config)
     elif backend == "vllm":
         _check_vllm_generation(config, entrypoint=entrypoint)
 

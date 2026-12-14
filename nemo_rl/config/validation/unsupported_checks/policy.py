@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
 
+from nemo_rl.config.constants import BLOCK_DRAFT_ALGOS
 from nemo_rl.config.validation.interfaces import EntryPoint
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
@@ -43,6 +44,7 @@ def _check_automodel(
     generation = policy.get("generation")
     draft = policy.get("draft")
     lora = automodel.get("lora_cfg")
+    lora_enabled = bool(lora and lora["enabled"])
     router_replay = policy.get("router_replay")
     reward_model = policy.get("reward_model_cfg")
     hf_config_overrides = policy.get("hf_config_overrides")
@@ -107,6 +109,27 @@ def _check_automodel(
             tracking_url="https://github.com/NVIDIA/NeMo-RL/blob/main/docs/model-quirks.md#context-parallel-with-automodel",
         )
 
+    # draft training
+    if draft is not None and draft.enabled:
+        unsupported_draft_options = [
+            name
+            for name, enabled in (
+                # Capture hooks cannot gather sequence-sharded local tensors.
+                (f"{path}.automodel_cfg.sequence_parallel", sp_enabled),
+                (f"{path}.automodel_cfg.lora_cfg.enabled", lora_enabled),
+                (f"{path}.sequence_packing.enabled", packing_enabled),
+                # Offload leaves draft optimizer state on CPU and gradients on CUDA.
+                (f"{path}.automodel_cfg.cpu_offload", automodel["cpu_offload"]),
+            )
+            if enabled
+        ]
+        if unsupported_draft_options:
+            raise_unsupported_feature(
+                feature=", ".join(unsupported_draft_options),
+                condition=f"using Automodel draft training ({draft.speculator_type})",
+                suggestion=f"disable these options or set {path}.draft.enabled=false.",
+            )
+
     # pipeline_parallel_size
     if pp_enabled:
         # DPO and MPO double the microbatch size for chosen/rejected pairs.
@@ -134,7 +157,7 @@ def _check_automodel(
             "automodel_cfg.clear_cache_every_n_steps": automodel.get(
                 "clear_cache_every_n_steps"
             ),
-            "automodel_cfg.lora_cfg.enabled": lora and lora["enabled"],
+            "automodel_cfg.lora_cfg.enabled": lora_enabled,
             "draft.enabled": draft is not None and draft.enabled,
             "router_replay.enabled": router_replay and router_replay["enabled"],
             "reward_model_cfg.enabled": reward_model and reward_model["enabled"],
@@ -153,7 +176,9 @@ def _check_automodel(
             )
 
 
-def _check_megatron(policy: PolicyConfig, *, path: str) -> None:
+def _check_megatron(
+    policy: PolicyConfig, *, path: str, entrypoint: EntryPoint
+) -> None:
     """Reject unsupported Megatron training configurations."""
     # resolve config
     megatron = policy["megatron_cfg"]
@@ -161,17 +186,46 @@ def _check_megatron(policy: PolicyConfig, *, path: str) -> None:
     generation = policy.get("generation")
     draft = policy.get("draft")
     ddp = megatron.get("distributed_data_parallel_config")
+    pp_enabled = megatron["pipeline_model_parallel_size"] > 1
+    packing_enabled = bool(packing and packing["enabled"])
+    use_fused_linear_logprobs = megatron.get("use_fused_linear_logprobs", False)
 
-    # draft, context_parallel_size
-    if draft is not None and draft.enabled and megatron["context_parallel_size"] > 1:
-        raise_unsupported_feature(
-            feature="draft training + context parallel",
-            condition=f"using Megatron for {path}",
-            suggestion=f"set {path}.megatron_cfg.context_parallel_size=1 or disable {path}.draft.",
-        )
+    # draft training
+    if draft is not None and draft.enabled:
+        # block drafters
+        if draft.speculator_type in BLOCK_DRAFT_ALGOS:
+            raise_unsupported_feature(
+                feature=f"{path}.draft.speculator_type={draft.speculator_type}",
+                condition="using Megatron",
+                suggestion="use Automodel or switch to eagle3.",
+            )
+
+        # context parallelism
+        if megatron["context_parallel_size"] > 1:
+            raise_unsupported_feature(
+                feature="draft training + context parallel",
+                condition=f"using Megatron for {path}",
+                suggestion=f"set {path}.megatron_cfg.context_parallel_size=1 or disable {path}.draft.",
+            )
+
+        # packed drafts need the first stage's embedding on the last stage
+        if packing_enabled and pp_enabled:
+            raise_unsupported_feature(
+                feature="pipeline parallelism",
+                condition=f"training a packed Megatron draft for {path}",
+                suggestion=f"set {path}.megatron_cfg.pipeline_model_parallel_size=1 or disable {path}.sequence_packing.",
+            )
+
+        # the fused path never materializes the teacher logits
+        if use_fused_linear_logprobs:
+            raise_unsupported_feature(
+                feature="fused linear logprobs",
+                condition=f"training a Megatron draft for {path}",
+                suggestion=f"set {path}.megatron_cfg.use_fused_linear_logprobs=false.",
+            )
 
     # use_fused_linear_logprobs
-    if megatron.get("use_fused_linear_logprobs"):
+    if use_fused_linear_logprobs:
         # overlap_param_gather
         if ddp and ddp.get("overlap_param_gather"):
             raise_unsupported_feature(
@@ -180,7 +234,7 @@ def _check_megatron(policy: PolicyConfig, *, path: str) -> None:
             )
 
         # sequence_packing
-        if packing and packing["enabled"]:
+        if packing_enabled:
             raise_unsupported_feature(
                 feature="fused linear logprobs + sequence packing",
                 suggestion=f"set {path}.megatron_cfg.use_fused_linear_logprobs=false or {path}.sequence_packing.enabled=false.",
@@ -194,6 +248,19 @@ def _check_megatron(policy: PolicyConfig, *, path: str) -> None:
             raise_unsupported_feature(
                 feature="fused linear logprobs + top-k/top-p filtering",
                 suggestion=f"set {path}.megatron_cfg.use_fused_linear_logprobs=false or disable filtering ({path}.generation.top_k=null, {path}.generation.top_p=1.0).",
+            )
+
+        # temperature scaling would divide logprobs instead of logits
+        if (
+            path == "policy"
+            and entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
+            and generation is not None
+            and generation["temperature"] != 1.0
+        ):
+            raise_unsupported_feature(
+                feature="policy.generation.temperature != 1.0",
+                condition="using fused linear logprobs",
+                suggestion="set policy.generation.temperature=1.0 or policy.megatron_cfg.use_fused_linear_logprobs=false.",
             )
 
 
@@ -214,7 +281,7 @@ def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         # dispatch checks
         if megatron_enabled:
             pp_enabled = megatron["pipeline_model_parallel_size"] > 1
-            _check_megatron(policy, path=path)
+            _check_megatron(policy, path=path, entrypoint=entrypoint)
         elif automodel_enabled:
             pp_enabled = automodel.get("pipeline_parallel_size", 1) > 1
             _check_automodel(policy, path=path, entrypoint=entrypoint)
