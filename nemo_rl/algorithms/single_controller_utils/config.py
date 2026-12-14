@@ -2174,6 +2174,7 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
     generation = policy["generation"]
     lora = automodel.get("lora_cfg")
     draft = policy.get("draft")
+    router_replay = policy.get("router_replay")
     # The optimizer needs a complete batch across the step.
     unsupported = {
         "ppo": is_ppo_run(master_config),
@@ -2206,8 +2207,10 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
         "policy.automodel_cfg.tensor_parallel_size": (
             automodel["tensor_parallel_size"] != 1
         ),
-        "policy.automodel_cfg.context_parallel_size": (
-            automodel["context_parallel_size"] < 1
+        "policy.router_replay.enabled with context_parallel_size > 1": (
+            router_replay is not None
+            and router_replay["enabled"]
+            and automodel["context_parallel_size"] > 1
         ),
         "policy.automodel_cfg.dp_replicate_size": (
             automodel.get("dp_replicate_size") not in (None, 1)

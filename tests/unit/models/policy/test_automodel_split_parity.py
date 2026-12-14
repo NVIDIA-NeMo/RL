@@ -510,7 +510,7 @@ def test_partial_dispatch_moe_ep2(tiny_moe_model_path) -> None:
 @pytest.mark.timeout(900)
 @pytest.mark.parametrize("expert_parallel_size", [1, 2], ids=["dense", "moe_ep2"])
 def test_full_batch_split_cp2_matches_cp1(request, expert_parallel_size: int) -> None:
-    """Full-batch SC with CP=2 matches SC with CP=1 for dense and MoE/EP layouts."""
+    """Chunked CP=2 matches unchunked CP=1 for dense and MoE/EP full-batch SC."""
     if torch.cuda.device_count() < NUM_GPUS:
         pytest.skip("Requires two CUDA GPUs")
     model_path = str(
@@ -541,7 +541,7 @@ def test_full_batch_split_cp2_matches_cp1(request, expert_parallel_size: int) ->
         model_path,
         f"automodel-cp2-split-{case}",
         expert_parallel_size=expert_parallel_size,
-        logprob_chunk_size=None,
+        logprob_chunk_size=16,
         context_parallel_size=2,
     )
     try:
