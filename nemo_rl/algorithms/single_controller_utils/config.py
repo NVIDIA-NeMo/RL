@@ -1701,12 +1701,6 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
             "settings"
         )
 
-    if algo_cfg.adv_estimator.name == "gdpo" and master_config.token_capture.enabled:
-        raise NotImplementedError(
-            "GDPO requires per-component rewards, which token capture does not "
-            "preserve. Set token_capture.enabled=false to use GDPO."
-        )
-
     if (
         algo_cfg.adv_estimator.name == "gdpo"
         and master_config.loss_fn.use_kl_in_reward
@@ -2691,24 +2685,9 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             raise ValueError(
                 "token_capture.forest.enabled requires token_capture.enabled=true"
             )
-        if (
-            forest_algo_cfg.invalid_tool_call_advantage is not None
-            or forest_algo_cfg.malformed_thinking_advantage is not None
-        ):
-            raise ValueError(
-                "forest training does not support message-level advantage overrides"
-            )
-        # _validate_algo_settings already rejects ppo.length_penalty on every SingleController PPO run.
-        if (
-            master_config.grpo is not None
-            and master_config.grpo.length_penalty is not None
-        ):
-            raise ValueError("Forest training does not support grpo.length_penalty")
         if token_capture_config.defer_routed_experts_to_policy:
             raise ValueError("forest training requires direct routed-expert assembly")
         validate_forest_objective(forest_algo_cfg, master_config.loss_fn)
-        if opd_module.is_opd_enabled(master_config):
-            raise ValueError("Forest does not support on-policy distillation")
         # Validate the fixed-batch policy and critic shapes before
         # workers/generation start. Setup recomputes Q from the actual DP meshes.
         forest_execution_row_multiple(
@@ -2825,21 +2804,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         algo_cfg.invalid_tool_call_advantage is not None
         or algo_cfg.malformed_thinking_advantage is not None
     )
-    if penalties_enabled and token_capture_config.enabled:
-        # TODO(token-capture): thread the per-message violation flags through
-        # capture receipts/staging so RolloutReassembler can emit
-        # invalid_tool_call_mask/malformed_thinking_mask; then drop this guard.
-        # Checked before the gym-path validation: the conflict exists
-        # regardless of how the rollout path is configured.
-        raise NotImplementedError(
-            "invalid_tool_call_advantage/malformed_thinking_advantage require "
-            "the invalid_tool_call_mask/malformed_thinking_mask train-batch "
-            "columns, which the token-capture finalizer does not emit — the "
-            "first streamed group would crash the train pump with a KeyError "
-            "at the advantage stage. Set grpo.invalid_tool_call_advantage=null "
-            "and grpo.malformed_thinking_advantage=null to run with token "
-            "capture; mask support on the capture path is a follow-up."
-        )
     if penalties_enabled and not should_use_nemo_gym(master_config):
         raise ValueError(
             "invalid_tool_call_advantage and malformed_thinking_advantage on the "

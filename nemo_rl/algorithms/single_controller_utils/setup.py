@@ -1756,11 +1756,6 @@ def setup_single_controller(
                     stacklevel=2,
                 )
 
-    if data_config["use_multiple_dataloader"]:
-        raise NotImplementedError(
-            "single_controller_utils does not support "
-            "data.use_multiple_dataloader=True yet."
-        )
     if (
         opd_module.is_opd_enabled(master_config)
         and processor is not None

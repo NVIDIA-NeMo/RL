@@ -26,21 +26,34 @@ Keep dispatch in [unsupported_checks/__init__.py](../../../../nemo_rl/config/val
 
 ## Choose where to add a check
 
-1. **First determine whether the feature is shared across algorithms.** Keep its checks together in the common module that owns the feature, even when only one algorithm lacks support. Use the entrypoint and model role to express differences in support.
-2. **Reserve `algo.py` for algorithm-specific restrictions.** Add each restriction to the corresponding function, such as `check_grpo`, even if the rule reads several sections. Treat restrictions that read only `loss_fn` as algorithm-specific, even when several algorithms use the same loss. For example, check `loss_fn.score_centering` in both `check_grpo` and `check_ppo`.
+1. **First check whether a feature is specific to one entrypoint or an entrypoint lacks the entire feature.** Group the related checks directly in that entrypoint's `check_*` function in `algo.py`, even when they span multiple configuration sections or apply to several algorithms within that entrypoint.
+2. **Keep support differences for shared features in the common module that owns them.** A specific combination of backend, model role and entrypoint may be unsupported on just one path. Keep that restriction with the shared feature.
+3. **Keep algorithm-specific restrictions in the corresponding algorithm function in `algo.py`.** Treat restrictions that read only `loss_fn` as algorithm-specific, even when several algorithms use the same loss. For example, check `loss_fn.score_centering` in both `check_grpo` and `check_ppo`.
 
-Choose the common module by feature. The rows below have no priority order.
+**When ownership is unclear, ask which checks you would remove together after implementing the missing functionality.** Prefer to group those checks together. The number of affected entrypoints alone cannot determine where a check belongs.
+
+**Example — SFT v2 validation.** SFT v2 lacks a validation loop. Adding that loop would let us lift the restrictions on validation scheduling, `data.validation` and `val:` checkpoint metrics together. Keep all three in `check_sft_v2`.
+
+**Example — multiple dataloaders.** `data.use_multiple_dataloader` is a shared data feature. If SingleController adds support, remove its restriction and keep the async GRPO check in `_check_data` in `other.py`, even if async GRPO is the only remaining unsupported path.
+
+Choose the common module by the feature being checked. Reading another section to identify the algorithm or model role does not change which module owns the feature. The rows below have no priority order.
 
 | Shared feature | Where to put it |
 | --- | --- |
 | Training policy or backend | `policy.py`, in `check_policy` or a backend helper such as `_check_automodel` |
 | Generation settings or backend | `generation.py`, in `check_generation` or the backend helper |
-| Combination of sections | `cross_section.py`, with one private helper per feature |
+| Shared feature whose support depends on how multiple sections work together | `cross_section.py`, with one private helper per feature |
 | Checkpointing, data, data plane or environment | `other.py`, in the section helper called by `check_other`. Split out a module when a section grows large. |
 
 **Example — Automodel pipeline parallelism (PP).** PP is a shared training backend feature, so keep its checks together in `_check_automodel` in `policy.py`. For `pipeline_parallel_size > 1`, use `entrypoint` and `path` to reject the `policy` block for DPO and MPO and only the `teacher` block for distillation. This leaves the distillation student unaffected.
 
-**When multiple checks read the same section, reuse a getter from [validation/utils.py](../../../../nemo_rl/config/validation/utils.py)** such as `get_generation_config(config)` or `get_env_config(config)`. If no getter covers the shared lookup, add `get_<section>_config(config)` there so all callers resolve the section consistently.
+**Example — validation sampling.** Support for validation sampling overrides depends on both the generation backend and the rollout environment. Keep the NeMo-Gym restrictions and the native SingleController exception together in `_check_validation_sampling` in `cross_section.py`.
+
+**Example — Energon packing.** Only SFT v2 uses Energon packing. Keep its dynamic batching and HybridEP checks in `check_sft_v2` under `# energon packing`, even though they read both `data` and `policy`.
+
+**Examples — token capture and Forest.** Both features are specific to SingleController, even though they apply to both GRPO and PPO. Group their checks directly in `check_single_controller` under `# token capture` and `# forest`. Token capture limits GDPO and message-level advantage overrides. Forest adds restrictions on GRPO length penalties and on-policy distillation.
+
+**When multiple checks read the same general-purpose section, reuse a getter from [validation/utils.py](../../../../nemo_rl/config/validation/utils.py)** such as `get_generation_config(config)` or `get_env_config(config)`. If no getter covers the shared lookup, add `get_<section>_config(config)` there so all callers resolve the section consistently.
 
 `get_policy_configs(config)` yields the dotted path and block for policy, value, single or multiple teachers and the reward model environment. Apply the restriction only to the blocks it affects and use the actual path in suggestions.
 
@@ -58,16 +71,22 @@ For example, [`check_generation`](../../../../nemo_rl/config/validation/unsuppor
 
 Throughout `unsupported_checks/`, keep `config` for the top-level argument. Omit `_config`, `_configs`, `_cfg` and `_cfgs` from local variables and helper parameters. Preserve getter names, types, config keys and user-facing paths. For example, write `automodel = policy.get("automodel_cfg")`.
 
-**Only [cross_section.py](../../../../nemo_rl/config/validation/unsupported_checks/cross_section.py) requires a separate private helper for each new feature.** Keep checks for the same feature together in its helper. Resolve each section once in `check_cross_section` and pass each helper only the sections it needs. Keep early returns inside the helper so a missing generation section cannot skip unrelated checks.
+**Only [cross_section.py](../../../../nemo_rl/config/validation/unsupported_checks/cross_section.py) requires one private helper per feature.**
 
-```python
-def check_cross_section(config: BaseModel, *, entrypoint: EntryPoint) -> None:
+- Group all checks for one feature in its helper. Give each helper its own call under `# dispatch checks` in `check_cross_section`.
+- Resolve only general-purpose sections such as `policy`, `generation`, `data` and `env` in `check_cross_section` and pass them to the helpers that use them.
+- Pass `config` directly to helpers that need feature-specific or algorithm-specific settings. Read those settings inside the helper.
+- Keep early returns inside the helper so a missing generation section cannot skip unrelated checks.
+
+```text
+check_cross_section(config, entrypoint):
     # resolve config
-    generation = get_generation_config(config)
-    env = get_env_config(config)
+    section_a = get_section_a(config)
+    section_b = get_section_b(config)
 
     # dispatch checks
-    _check_validation_sampling(generation, env, entrypoint=entrypoint)
+    _check_feature_a(section_a, section_b, entrypoint)
+    _check_feature_b(config, entrypoint)
 ```
 
 Use `raise_unsupported_feature` from `unsupported_checks/utils.py`. Name the feature, specify the condition when needed, and suggest a supported alternative or an exact config change. Include a relevant issue link in `tracking_url` when available.

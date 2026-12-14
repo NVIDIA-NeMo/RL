@@ -60,6 +60,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     validate_single_controller_config,
 )
 from nemo_rl.config.validation import EntryPoint
+from nemo_rl.config.validation.unsupported_checks.algo import check_single_controller
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
 from nemo_rl.models.value.config import (
@@ -838,21 +839,13 @@ class TestPPOValidation:
         validate_single_controller_config(mc)
 
     def test_forest_rejects_length_penalty(self):
-        # Forest discards the scored response before length is measured, so
-        # grpo.length_penalty is deferred to a follow-up and rejected at setup.
+        # Forest discards the scored response before length is measured.
         mc = _make_master_config()
-        mc.env = {"should_use_nemo_gym": True}
-        mc.policy["generation"]["vllm_cfg"] = {
-            "async_engine": True,
-            "expose_http_server": True,
-        }
         mc.grpo.length_penalty = LengthPenaltyConfig()
         mc.token_capture.enabled = True
         mc.token_capture.forest = ForestConfig(enabled=True)
-        with pytest.raises(
-            ValueError, match="Forest training does not support grpo.length_penalty"
-        ):
-            validate_single_controller_config(mc)
+        with pytest.raises(ValueError, match="grpo.length_penalty.*Forest training"):
+            check_single_controller(mc)
 
     @pytest.mark.parametrize("algorithm", ["grpo", "ppo"])
     def test_accepts_overlong_filtering(self, algorithm: str):

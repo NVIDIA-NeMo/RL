@@ -88,17 +88,13 @@ def check_grpo(config: GRPOMasterConfig) -> None:
 
     # async grpo
     if grpo.async_grpo.enabled:
-        # sampling, rewards and dataloaders
+        # sampling and rewards
         unsupported = [
             name
             for name, enabled in (
                 ("grpo.use_dynamic_sampling", grpo.use_dynamic_sampling),
                 ("grpo.reward_scaling", grpo.reward_scaling.enabled),
                 ("grpo.reward_shaping", grpo.reward_shaping.enabled),
-                (
-                    "data.use_multiple_dataloader",
-                    config.data["use_multiple_dataloader"],
-                ),
             )
             if enabled
         ]
@@ -207,6 +203,36 @@ def check_sft_v2(config: SFTV2MasterConfig) -> None:
     """Reject unsupported configurations for sft_v2."""
     # resolve config
     sft = config.sft
+    policy = config.policy
+    dynamic_batching = policy["dynamic_batching"]
+    megatron = policy.get("megatron_cfg")
+    data = config.data
+    energon = data.get("energon")
+    data_validation = data.get("validation")
+    metric_name = config.checkpointing.metric_name
+
+    # energon packing
+    if energon is not None and energon.task_encoder.packing is not None:
+        # dynamic_batching
+        if dynamic_batching["enabled"]:
+            raise_unsupported_feature(
+                feature="dynamic batching",
+                condition="using Energon packing",
+                suggestion="set policy.dynamic_batching.enabled=false.",
+            )
+
+        # hybridep
+        if (
+            megatron
+            and megatron["enabled"]
+            and megatron.get("moe_token_dispatcher_type") == "flex"
+            and megatron.get("moe_flex_dispatcher_backend") == "hybridep"
+        ):
+            raise_unsupported_feature(
+                feature="hybridep flex dispatch",
+                condition="using Energon packing",
+                suggestion="disable Energon packing or use a different MoE dispatcher.",
+            )
 
     # validation
     if sft.val_period != 0 or sft.val_at_start or sft.val_at_end:
@@ -216,18 +242,74 @@ def check_sft_v2(config: SFTV2MasterConfig) -> None:
             suggestion="set sft.val_period=0, sft.val_at_start=false and sft.val_at_end=false.",
         )
 
+    # data.validation
+    if data_validation is not None:
+        raise_unsupported_feature(
+            feature="validation data",
+            condition="using SFT v2",
+            suggestion="set data.validation=null.",
+        )
+
+    # checkpointing.metric_name
+    if metric_name is not None and metric_name.startswith("val:"):
+        raise_unsupported_feature(
+            feature=f"checkpointing.metric_name={metric_name!r}",
+            condition="using SFT v2",
+            suggestion="use 'train:<metric>' or null.",
+        )
+
 
 def check_single_controller(config: SingleControllerMasterConfig) -> None:
     """Reject unsupported configurations for SingleController."""
-    ppo = config.ppo
-    if ppo is None:
-        return
-
     # resolve config
-    length_penalty = getattr(ppo, "length_penalty", None)
+    grpo = config.grpo
+    ppo = config.ppo
+    algo = ppo if ppo is not None else grpo
+    token_capture = config.token_capture
+    on_policy_distillation = config.on_policy_distillation
+    ppo_length_penalty = getattr(ppo, "length_penalty", None)
 
-    # length_penalty
-    if length_penalty is not None:
+    # token capture
+    if token_capture.enabled and algo is not None:
+        # gdpo
+        if algo.adv_estimator.name == "gdpo":
+            raise_unsupported_feature(
+                feature="GDPO",
+                condition="using token capture, which does not preserve per-component rewards",
+                suggestion="set token_capture.enabled=false.",
+            )
+
+        # message-level advantage overrides
+        if (
+            algo.invalid_tool_call_advantage is not None
+            or algo.malformed_thinking_advantage is not None
+        ):
+            raise_unsupported_feature(
+                feature="message-level advantage overrides",
+                condition="using token capture, which does not emit per-message masks",
+                suggestion="set invalid_tool_call_advantage and malformed_thinking_advantage to null in the active algorithm block.",
+            )
+
+    # forest
+    if token_capture.forest.enabled:
+        # length_penalty
+        if grpo is not None and grpo.length_penalty is not None:
+            raise_unsupported_feature(
+                feature="grpo.length_penalty",
+                condition="using Forest training",
+                suggestion="set grpo.length_penalty=null.",
+            )
+
+        # on_policy_distillation
+        if on_policy_distillation is not None and on_policy_distillation.enabled:
+            raise_unsupported_feature(
+                feature="on-policy distillation",
+                condition="using Forest training",
+                suggestion="set on_policy_distillation.enabled=false.",
+            )
+
+    # ppo length penalty
+    if ppo_length_penalty is not None:
         raise_unsupported_feature(
             feature="ppo.length_penalty",
             condition="using SingleController",

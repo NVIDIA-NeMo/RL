@@ -104,7 +104,9 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     validate_single_controller_config,
 )
 from nemo_rl.config.validation import EntryPoint
+from nemo_rl.config.validation.unsupported_checks.algo import check_single_controller
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
+from nemo_rl.config.validation.unsupported_checks.other import check_other
 from nemo_rl.data.multimodal_utils import WIRE_MULTIMODAL_FIELDS
 from nemo_rl.data_plane import DATA_PLANE_CHECKPOINT_SCHEMA_VERSION
 from nemo_rl.data_plane.schema import (
@@ -1168,10 +1170,10 @@ def test_generation_top_logprobs_requires_capture():
 def test_gdpo_requires_non_capture_rollouts():
     mc = _make_master_config(megatron_enabled=True)
     mc.grpo.adv_estimator = AdvEstimatorConfig(name="gdpo")
-    validate_single_controller_config(mc)
+    check_single_controller(mc)
     mc.token_capture.enabled = True
-    with pytest.raises(NotImplementedError, match="token_capture.enabled=false"):
-        validate_single_controller_config(mc)
+    with pytest.raises(ValueError, match="token_capture.enabled=false"):
+        check_single_controller(mc)
 
 
 @pytest.mark.parametrize(
@@ -1601,20 +1603,13 @@ class TestSetup:
         patched_factories["setup_response_data"].assert_not_called()
         patched_factories["_build_clusters"].assert_not_called()
 
-    def test_token_capture_rejects_message_level_advantage_penalties(
-        self, patched_factories
-    ):
+    def test_token_capture_rejects_message_level_advantage_penalties(self):
         mc = _make_master_config(env={"should_use_nemo_gym": True})
         mc.token_capture.enabled = True
         mc.grpo.invalid_tool_call_advantage = -5.0
 
-        with pytest.raises(
-            NotImplementedError, match="token-capture finalizer does not emit"
-        ):
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
-
-        patched_factories["setup_response_data"].assert_not_called()
-        patched_factories["_build_clusters"].assert_not_called()
+        with pytest.raises(ValueError, match="message-level advantage"):
+            check_single_controller(mc)
 
     def test_capture_allows_malformed_thinking_reward_penalty(self, patched_factories):
         mc = _make_master_config()
@@ -2551,8 +2546,8 @@ class TestSetup:
 
     def test_multiple_dataloader_not_supported(self):
         mc = _make_master_config(use_multiple_dataloader=True)
-        with pytest.raises(NotImplementedError, match="use_multiple_dataloader"):
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
+        with pytest.raises(ValueError, match="use_multiple_dataloader.*SingleController"):
+            check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize(
         (
@@ -6238,8 +6233,8 @@ def forest_config():
     "path,value,reason",
     [
         ("token_capture.enabled", False, "requires token_capture.enabled"),
-        ("grpo.invalid_tool_call_advantage", 0.0, "message-level advantage"),
-        ("grpo.malformed_thinking_advantage", 0.0, "message-level advantage"),
+        ("grpo.invalid_tool_call_advantage", 0.0, "invalid_tool_call_advantage"),
+        ("grpo.malformed_thinking_advantage", 0.0, "malformed_thinking_advantage"),
         ("token_capture.defer_routed_experts_to_policy", True, "direct routed-expert"),
         ("policy.megatron_cfg.enabled", False, "non-interleaved Megatron"),
         ("policy.dynamic_batching.enabled", True, "non-interleaved Megatron"),
@@ -6457,8 +6452,8 @@ def test_forest_startup_rejects_ppo_without_gae(forest_config):
 @pytest.mark.parametrize(
     "path,value,reason",
     [
-        ("ppo.invalid_tool_call_advantage", 0.0, "message-level advantage"),
-        ("ppo.malformed_thinking_advantage", 0.0, "message-level advantage"),
+        ("ppo.invalid_tool_call_advantage", 0.0, "invalid_tool_call_advantage"),
+        ("ppo.malformed_thinking_advantage", 0.0, "malformed_thinking_advantage"),
         ("loss_fn.use_kl_in_reward", True, "loss_fn.use_kl_in_reward"),
         # The PPO path needs a Megatron critic before Forest checks its shape.
         ("value.megatron_cfg.enabled", False, "requires a Megatron critic"),

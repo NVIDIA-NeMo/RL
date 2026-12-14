@@ -22,20 +22,7 @@ from nemo_rl.config.validation.utils import get_data_config
 
 
 def _check_checkpointing(config: BaseModel, *, entrypoint: EntryPoint) -> None:
-    if entrypoint != EntryPoint.SFT_V2:
-        return
-
-    # resolve config
-    checkpointing = getattr(config, "checkpointing", None)
-    metric_name = checkpointing.metric_name if checkpointing is not None else None
-
-    # checkpointing.metric_name
-    if metric_name is not None and metric_name.startswith("val:"):
-        raise_unsupported_feature(
-            feature=f"checkpointing.metric_name={metric_name!r}",
-            condition="using SFT v2",
-            suggestion="use 'train:<metric>' or null.",
-        )
+    pass
 
 
 def _check_data(config: BaseModel, *, entrypoint: EntryPoint) -> None:
@@ -45,7 +32,22 @@ def _check_data(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # resolve config
     data_backend = data.get("backend")
-    data_validation = data.get("validation")
+    grpo = getattr(config, "grpo", None)
+    async_grpo = getattr(grpo, "async_grpo", None)
+    async_grpo_enabled = (
+        entrypoint == EntryPoint.GRPO and async_grpo is not None and async_grpo.enabled
+    )
+
+    # use_multiple_dataloader
+    if data.get("use_multiple_dataloader") and (
+        async_grpo_enabled or entrypoint == EntryPoint.SINGLE_CONTROLLER
+    ):
+        condition = "using async GRPO" if async_grpo_enabled else "using SingleController"
+        raise_unsupported_feature(
+            feature="data.use_multiple_dataloader",
+            condition=condition,
+            suggestion="set data.use_multiple_dataloader=false.",
+        )
 
     # energon
     if entrypoint == EntryPoint.SFT and data_backend == "energon":
@@ -53,14 +55,6 @@ def _check_data(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             feature="energon",
             condition="using SFT v1",
             suggestion="use SFT v2.",
-        )
-
-    # data.validation
-    if entrypoint == EntryPoint.SFT_V2 and data_validation is not None:
-        raise_unsupported_feature(
-            feature="validation data",
-            condition="using SFT v2",
-            suggestion="set data.validation=null.",
         )
 
 
