@@ -40,6 +40,7 @@ from nemo_rl.models.generation.vllm.draft_utils import (
     _validate_draft_refit_info,
     disable_draft_module_sharing,
 )
+from nemo_rl.models.generation.vllm.engram_refit import load_engram_rows
 from nemo_rl.models.generation.vllm.lora_utils import (
     NATIVE_LORA_ADAPTER_ID,
     NativeLoraRefitSettings,
@@ -1493,7 +1494,23 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                 )
 
         policy_weights, draft_weights = self._split_policy_and_draft_weights(weights)
-        self._load_hf_weights(self._without_tied_embedding_aliases(policy_weights))
+        is_deepseek_v41 = "DeepseekV41ForCausalLM" in model_config.architectures
+        if is_deepseek_v41:
+            model = self.model_runner.model
+            remaining = []
+            for name, tensor in policy_weights:
+                if name.endswith(".ffn.gate.bias_vl"):
+                    # Text-only gates may have no visual router parameter.
+                    (mapped,) = model.hf_to_vllm_mapper.apply_list([name])
+                    gate = model.get_submodule(mapped.removesuffix(".bias_vl"))
+                    if "bias_vl" not in dict(gate.named_parameters(recurse=False)):
+                        continue
+                if not load_engram_rows(model, name, tensor):
+                    remaining.append((name, tensor))
+            policy_weights = remaining
+
+        if policy_weights or not is_deepseek_v41:
+            self._load_hf_weights(self._without_tied_embedding_aliases(policy_weights))
         if coverage is not None:
             coverage.record_loaded(policy_input_names)
         # Eagle3 draft weights are exported with the `draft.` prefix.
