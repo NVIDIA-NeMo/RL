@@ -61,7 +61,7 @@ Follow these steps in order and stop at the first match.
 
 ### Reuse config getters
 
-**When multiple checks read the same general-purpose section, reuse a getter from [validation/utils.py](../../../../nemo_rl/config/validation/utils.py)** such as `get_generation_config(config)` or `get_env_config(config)`. If no getter covers the shared lookup, add `get_<section>_config(config)` there so all callers resolve the section consistently.
+**When multiple checks read the same general-purpose section, reuse a getter from [config/utils.py](../../../../nemo_rl/config/utils.py)** such as `get_generation_config(config)` or `get_env_config(config)`. If no getter covers the shared lookup, add `get_<section>_config(config)` there so all callers resolve the section consistently.
 
 `get_policy_configs(config)` yields the dotted path and block for policy, value, single or multiple teachers and the reward model environment. Apply the restriction only to the blocks it affects and use the actual path in suggestions.
 

@@ -24,6 +24,11 @@ if TYPE_CHECKING:
     from nemo_rl.models.policy import PolicyConfig
 
 
+# =============================================================================
+# Shortcuts for reading config sections across entrypoints
+# =============================================================================
+
+
 def get_data_config(config: BaseModel) -> DataConfig | None:
     """Read data settings from the top-level config."""
     return getattr(config, "data", None)

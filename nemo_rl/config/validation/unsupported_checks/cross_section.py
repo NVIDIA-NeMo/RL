@@ -20,14 +20,14 @@ from typing import TYPE_CHECKING, Any
 from pydantic import BaseModel
 
 from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
-from nemo_rl.config.validation.interfaces import EntryPoint
-from nemo_rl.config.validation.unsupported_checks.utils import (
-    raise_unsupported_feature,
-)
-from nemo_rl.config.validation.utils import (
+from nemo_rl.config.utils import (
     get_env_config,
     get_generation_config,
     get_policy_configs,
+)
+from nemo_rl.config.validation.interfaces import EntryPoint
+from nemo_rl.config.validation.unsupported_checks.utils import (
+    raise_unsupported_feature,
 )
 
 if TYPE_CHECKING:

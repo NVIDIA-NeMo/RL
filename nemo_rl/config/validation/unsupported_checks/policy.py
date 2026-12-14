@@ -20,11 +20,11 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel
 
 from nemo_rl.config.constants import BLOCK_DRAFT_ALGOS
+from nemo_rl.config.utils import get_policy_configs
 from nemo_rl.config.validation.interfaces import EntryPoint
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
-from nemo_rl.config.validation.utils import get_policy_configs
 
 if TYPE_CHECKING:
     from nemo_rl.models.policy import PolicyConfig

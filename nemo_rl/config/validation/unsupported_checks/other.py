@@ -16,11 +16,11 @@ from typing import TYPE_CHECKING, cast
 
 from pydantic import BaseModel
 
+from nemo_rl.config.utils import get_data_config
 from nemo_rl.config.validation.interfaces import EntryPoint
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
-from nemo_rl.config.validation.utils import get_data_config
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.single_controller_utils.config import (

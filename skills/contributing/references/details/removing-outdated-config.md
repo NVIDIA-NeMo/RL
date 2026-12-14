@@ -34,7 +34,7 @@ def reject_outdated_<thing>(config: dict[str, Any]) -> None:
     )
 ```
 
-Training entrypoints in `examples/` and `research/`, along with `tools/refit_verifier.py`, call `check_outdated_config(config)` on the resolved dictionary before building `MasterConfig`. Evaluation skips this check. For keys in policy configuration blocks, import `get_policy_configs` from `nemo_rl.config.validation.utils` and iterate over `get_policy_configs(config)` to visit `policy`, `value`, `teacher`, `teachers[i]` and `env.reward_model`.
+Training entrypoints in `examples/` and `research/`, along with `tools/refit_verifier.py`, call `check_outdated_config(config)` on the resolved dictionary before building `MasterConfig`. Evaluation skips this check. For keys in policy configuration blocks, import `get_policy_configs` from `nemo_rl.config.utils` and iterate over `get_policy_configs(config)` to visit `policy`, `value`, `teacher`, `teachers[i]` and `env.reward_model`.
 
 The message is the whole point. State what is wrong and what to write instead — a user who only reads the exception should be able to fix their YAML. Do not write "deprecated" when you mean removed: nothing here warns, everything raises.
 

@@ -19,10 +19,10 @@ from typing import TYPE_CHECKING, cast
 
 from pydantic import BaseModel
 
+from nemo_rl.config.utils import get_generation_config
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
-from nemo_rl.config.validation.utils import get_generation_config
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig

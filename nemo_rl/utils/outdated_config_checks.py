@@ -15,7 +15,7 @@
 
 from typing import Any
 
-from nemo_rl.config.validation.utils import get_policy_configs
+from nemo_rl.config.utils import get_policy_configs
 
 
 def reject_outdated_automodel_block(config: dict[str, Any]) -> None:
