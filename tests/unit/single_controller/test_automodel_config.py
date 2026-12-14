@@ -24,7 +24,8 @@ from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.single_controller_utils.config import (
     MasterConfig,
     _validate_automodel_single_controller_config,
-    resolve_automodel_grpo_chunk_alignment,
+    resolve_grpo_chunk_alignment,
+    validate_automodel_grpo_chunk_alignment,
     validate_single_controller_config,
 )
 from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
@@ -145,9 +146,11 @@ def test_streaming_aligns_whole_prompt_groups(
     master = MasterConfig(**config)
     if error:
         with pytest.raises(ValueError, match=error):
-            resolve_automodel_grpo_chunk_alignment(master, policy_dp=16)
+            resolve_grpo_chunk_alignment(master, policy_dp=16)
+            validate_automodel_grpo_chunk_alignment(master, policy_dp=16)
     else:
-        assert resolve_automodel_grpo_chunk_alignment(master, policy_dp=16) == 4
+        assert resolve_grpo_chunk_alignment(master, policy_dp=16) == 4
+        validate_automodel_grpo_chunk_alignment(master, policy_dp=16)
 
 
 @pytest.mark.parametrize("option,value", [("positive_example_nll_weight", 0.1)])

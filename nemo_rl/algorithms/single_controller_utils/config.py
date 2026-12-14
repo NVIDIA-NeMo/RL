@@ -2234,10 +2234,10 @@ def resolve_grpo_chunk_alignment(master_config: MasterConfig, policy_dp: int) ->
     return group_multiple
 
 
-def resolve_automodel_grpo_chunk_alignment(
+def validate_automodel_grpo_chunk_alignment(
     master_config: MasterConfig, policy_dp: int
-) -> int:
-    """Resolve whole prompt-group alignment for static AutoModel streaming."""
+) -> None:
+    """Reject a static AutoModel streaming floor that aligns to the whole step."""
     policy = master_config.policy
     automodel = policy.get("automodel_cfg")
     grpo = master_config.grpo
@@ -2247,13 +2247,9 @@ def resolve_automodel_grpo_chunk_alignment(
         or not automodel["enabled"]
         or min_groups >= grpo.num_prompts_per_step
     ):
-        return 1
+        return
 
     group_multiple = resolve_grpo_group_multiple(master_config, policy_dp)
-    if grpo.num_prompts_per_step % group_multiple:
-        raise ValueError(
-            f"AutoModel streaming requires num_prompts_per_step divisible by {group_multiple}"
-        )
     aligned_floor = math.ceil(min_groups / group_multiple) * group_multiple
     if aligned_floor >= grpo.num_prompts_per_step:
         raise ValueError(
@@ -2262,7 +2258,6 @@ def resolve_automodel_grpo_chunk_alignment(
             f"({grpo.num_prompts_per_step} groups). Reduce the minimum or "
             "increase num_prompts_per_step."
         )
-    return group_multiple
 
 
 def _validate_automodel_single_controller_config(master_config: MasterConfig) -> None:

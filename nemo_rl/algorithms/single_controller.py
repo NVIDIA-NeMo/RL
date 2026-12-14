@@ -472,7 +472,6 @@ class SingleControllerActor:
             and self._async_cfg.min_groups_for_streaming_train
             < self._algo_cfg.num_prompts_per_step
         )
-        self._automodel_grpo_group_multiple = actor_args.automodel_grpo_group_multiple
         self._ppo_group_multiple = actor_args.ppo_group_multiple
         self._ppo_min_remaining_groups = actor_args.ppo_min_remaining_groups
         self._value_dedicated: bool = dedicated_value_enabled(master_config)
@@ -3222,14 +3221,14 @@ class SingleControllerActor:
         return target
 
     def _streaming_selection_kwargs(self) -> dict[str, int]:
-        """Keep fixed AutoModel dispatches aligned before claiming prompt groups."""
+        """Align each training chunk to whole policy shards before claiming groups."""
         if self._streaming_ppo:
             return {
                 "group_multiple": self._ppo_group_multiple,
                 "min_remaining_groups": self._ppo_min_remaining_groups,
             }
-        if self._automodel_grpo_group_multiple > 1:
-            return {"group_multiple": self._automodel_grpo_group_multiple}
+        if self._grpo_group_multiple > 1:
+            return {"group_multiple": self._grpo_group_multiple}
         return {}
 
     async def _train_pump(self) -> None:
@@ -3289,8 +3288,6 @@ class SingleControllerActor:
             self._simulator is not None and self._simulator.uses_no_op_trainer
         )
         selection_kwargs = self._streaming_selection_kwargs()
-        if not self._is_ppo and self._grpo_group_multiple > 1:
-            selection_kwargs["group_multiple"] = self._grpo_group_multiple
 
         last_completed_step_metrics: dict[str, Any] | None = None
         last_step_val_metrics: dict[str, Any] | None = None
