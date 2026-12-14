@@ -65,6 +65,18 @@ def role_overrides(generation_cfg: Mapping[str, Any], role: Role) -> dict[str, i
     }
 
 
+def role_pipeline_parallel_size(policy_config: Mapping[str, Any], role: Role) -> int:
+    """The pipeline-parallel size an engine of ``role`` is built with.
+
+    Read from the same merged layout as :func:`engine_width`.
+    """
+    layout = merged_inference_megatron_cfg(
+        policy_config,  # type: ignore[arg-type]
+        overrides=role_overrides(policy_config["generation"], role),
+    )
+    return int(layout["pipeline_model_parallel_size"])
+
+
 def engine_width(policy_config: Mapping[str, Any], role: Role) -> int:
     """Ranks one engine of ``role`` spans.
 

@@ -502,13 +502,23 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
             TQMegatronTokenStager,
         )
 
+        expected_route_dims = None
+        if self._router_replay_enabled:
+            from nemo_rl.models.megatron.router_replay import (
+                router_replay_dimensions_for_model,
+            )
+
+            expected_route_dims = router_replay_dimensions_for_model(self._gen_model())
+
         # Own no segment, as the base class's capture does.
         dp_client = build_data_plane_client(dp_cfg, bootstrap=False, segment_size=0)
         self._dynamo_gym_stager = TQMegatronTokenStager(
             TQTokenSink(dp_client, staging_partition=staging_partition),
-            # Router replay is refused behind Dynamo
-            # (MegatronDynamoGeneration.validate_settings).
-            require_routed_experts=False,
+            # The decode engine's final record carries every token's routes: its
+            # own, and the prompt's, which the prefill engine hands over with
+            # the KV (Megatron-LM's handoff routing).
+            require_routed_experts=self._router_replay_enabled,
+            expected_route_dims=expected_route_dims,
         )
         return None
 
@@ -520,6 +530,7 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
         generated_token_ids: list[int],
         generated_log_probs: list[float],
         policy_epoch: Optional[list[list[int]]],
+        routing_indices: Any,
     ) -> dict[str, Any]:
         """Stage a NeMo-Gym call this engine's Dynamo adapter served; return its coords.
 
@@ -541,6 +552,7 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
             generated_token_ids=generated_token_ids,
             generated_log_probs=generated_log_probs,
             policy_epoch=policy_epoch,
+            routing_indices=routing_indices,
         )
 
     def _start_dynamo_event_reporter(

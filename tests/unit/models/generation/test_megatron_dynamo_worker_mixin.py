@@ -988,6 +988,7 @@ def test_stage_dynamo_gym_call_uses_the_capture_stager():
             generated_token_ids=[2],
             generated_log_probs=[-0.1],
             policy_epoch=None,
+            routing_indices=None,
         )
 
     stager = MagicMock()
@@ -999,6 +1000,7 @@ def test_stage_dynamo_gym_call_uses_the_capture_stager():
         generated_token_ids=[2],
         generated_log_probs=[-0.1],
         policy_epoch=[[0, 7]],
+        routing_indices=[[[4]]],
     )
 
     assert coords == {"row": 3}
@@ -1008,6 +1010,7 @@ def test_stage_dynamo_gym_call_uses_the_capture_stager():
         generated_token_ids=[2],
         generated_log_probs=[-0.1],
         policy_epoch=[[0, 7]],
+        routing_indices=[[[4]]],
     )
 
 
@@ -1033,8 +1036,10 @@ def capture_env(monkeypatch):
     monkeypatch.setattr(tq_token_sink, "TQTokenSink", MagicMock(name="TQTokenSink"))
     monkeypatch.setattr(token_capture, "TQMegatronTokenStager", stager_cls)
 
-    def make(role, *, coordinator=True):
+    def make(role, *, coordinator=True, router_replay=False):
         worker = _bare_worker(role=role)
+        worker._router_replay_enabled = router_replay
+        worker._gen_model = lambda: "gen-model"
         worker._init_inference_engine_state()
         # A spec'd engine: an attribute the base class would set is visible.
         engine = types.SimpleNamespace(is_mp_coordinator=coordinator)
@@ -1064,6 +1069,29 @@ def test_token_capture_attaches_no_engine_hooks_behind_dynamo(capture_env):
     # A repeat call builds nothing more.
     worker.setup_token_capture({"dp": 1}, "staging")
     assert len(capture_env.stagers) == 1
+
+
+@pytest.mark.parametrize("router_replay", [False, True])
+def test_the_decode_stager_requires_routes_with_router_replay(
+    capture_env, monkeypatch, router_replay
+):
+    """Behind Dynamo the decode engine's record carries the prompt's routes too."""
+    import nemo_rl.models.megatron.router_replay as router_replay_module
+
+    monkeypatch.setattr(
+        router_replay_module,
+        "router_replay_dimensions_for_model",
+        lambda model: (4, 2) if model == "gen-model" else None,
+    )
+    worker, _ = capture_env.make("decode", router_replay=router_replay)
+
+    worker.setup_token_capture({"dp": 1}, "staging")
+
+    ((_, kwargs),) = capture_env.stagers
+    assert kwargs == {
+        "require_routed_experts": router_replay,
+        "expected_route_dims": (4, 2) if router_replay else None,
+    }
 
 
 @pytest.mark.parametrize(

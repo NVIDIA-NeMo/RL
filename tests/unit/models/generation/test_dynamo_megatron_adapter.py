@@ -84,7 +84,11 @@ class _Stream:
 
 
 class _MegatronLLMEngine:
-    """Megatron-LM's adapter: its final chunk carries policy_epoch in engine_data."""
+    """Megatron-LM's adapter: its final chunk carries policy_epoch in engine_data.
+
+    As in Megatron-LM, the final chunk's ``engine_data`` comes from the
+    ``_final_engine_data`` hook, which a subclass may extend.
+    """
 
     def __init__(self, config, registration_model=None):
         self.config = config
@@ -126,11 +130,20 @@ class _MegatronLLMEngine:
                         "completion_tokens": len(final["generated_tokens"])
                     },
                 }
-                if final.get("policy_epoch") is not None:
-                    chunk["engine_data"] = {
-                        "policy_epoch": [list(b) for b in final["policy_epoch"]]
-                    }
+                engine_data = self._final_engine_data(final)
+                if engine_data:
+                    chunk["engine_data"] = engine_data
                 yield chunk
+
+    def _final_engine_data(self, final):
+        if final.get("policy_epoch") is None:
+            return None
+        return {"policy_epoch": [list(b) for b in final["policy_epoch"]]}
+
+
+def _final_routing_indices(final):
+    """Megatron-LM's reader of a finished record's routes (already deserialized here)."""
+    return final.get("routing_indices")
 
 
 @pytest.fixture
@@ -177,6 +190,7 @@ def modules(monkeypatch):
     module(
         "megatron.inference.integrations.dynamo.llm_engine",
         MegatronLLMEngine=_MegatronLLMEngine,
+        final_routing_indices=_final_routing_indices,
     )
     names = (
         "nemo_rl.models.generation.dynamo.engine_adapter",
@@ -490,11 +504,55 @@ def test_a_captured_call_is_staged_with_the_final_chunks_policy_epoch(modules):
         "generated_token_ids": [9, EOS],
         "generated_log_probs": [-0.5, -0.1],
         "policy_epoch": [[0, 3]],
+        "routing_indices": None,
     }
     assert chunk["engine_data"]["result"] == {
         "ng_commit_coords": {"partition": "staging", "row": 4}
     }
     assert "log_probs" not in chunk["engine_data"]["output"]
+
+
+# Six prompt tokens and _ITEMS' two generated ones: [T - 1, L, K] = [7, 2, 1], the
+# prefill engine's six prompt rows plus the decode engine's row for its first token.
+_ROUTES = [[[row], [row + 100]] for row in range(7)]
+_ITEMS_WITH_ROUTES = [
+    *_ITEMS[:-1],
+    {
+        "final": {
+            "generated_tokens": [9, EOS],
+            "policy_epoch": [[0, 3]],
+            "routing_indices": _ROUTES,
+        }
+    },
+]
+
+
+def test_a_captured_call_is_staged_with_the_final_records_routes(modules):
+    """The decode engine's record holds every token's routes; the call stages them."""
+    host = _Host()
+    engine = _engine(modules, "decode", host)
+    engine.items = _ITEMS_WITH_ROUTES
+    (chunk,) = _run(engine, _gym_request(modules, admission=TOKEN_IN, prefix_len=4))
+
+    ((_, staged),) = host.staged
+    assert staged["routing_indices"] == _ROUTES
+    # The routes stay in this process: the reply the frontend reads has none.
+    assert "routing_indices" not in str(chunk)
+
+
+def test_routes_never_leave_with_a_chunk_for_the_frontend(modules):
+    """Only a Gym call's decode leg reads routes; every other chunk goes out as is."""
+    engine = _engine(modules, "decode")
+    engine.items = _ITEMS_WITH_ROUTES
+    rollout = _run(engine, {"token_ids": [1, 2], "annotations": []})
+    assert rollout[-1]["engine_data"] == {"policy_epoch": [[0, 3]]}
+
+    # An uncaptured call returns no routes, as on the native Megatron endpoint.
+    engine = _engine(modules, "decode")
+    engine.items = _ITEMS_WITH_ROUTES
+    (chunk,) = _run(engine, _gym_request(modules))
+    assert "routing_indices" not in str(chunk)
+    assert "routed_experts" not in chunk["engine_data"]["result"]
 
 
 def test_a_captured_call_without_policy_epoch_is_staged_without_one(modules):

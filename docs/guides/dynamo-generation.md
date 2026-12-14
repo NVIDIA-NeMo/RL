@@ -280,8 +280,8 @@ Limits:
 - NeMo-Gym through the frontend needs a Megatron-LM with `ChatRenderer` (NVIDIA/Megatron-LM#9579). The Megatron-LM pinned through Megatron-Bridge does not have it yet; the render workers fail to start until that pin is bumped.
 - Token capture (`token_capture.enabled`) reads each call's prefix from TQ in the frontend and stages the call on the decode engine that generated it, from that engine's rank zero. The engines get none of Megatron-LM's engine-side capture hooks (prompt preparer, payload stager), so no call carries `offload_params`; prefill engines open no TQ client. Text capture only: no media, no sampler top-k (`top_logprobs`), and no generation cuts (`rollout_recovery.target_level: prefix`).
 - A NeMo-Gym call's omitted `temperature`, `top_p` or `top_k` takes `policy.generation`'s, as Megatron-LM's endpoint does; a call that sets them keeps its own. Calls that ask for `top_logprobs` are refused.
-- Text prompts only (`policy.is_vlm` false); no router replay; no
-  `policy.quant_cfg`; no `policy.generation.ignore_eos`.
+- Router replay (`policy.router_replay.enabled`) needs NeMo-Gym with token capture and `pipeline_model_parallel_size: 1` for both engine roles. The prefill engine hands the prompt's routes to the decode engine with the KV (through the source coordinator's claim, not the frontend), and the decode engine's adapter stages every token's routes with each captured call. Rollouts posted to the frontend directly return no routes, so router replay needs NeMo-Gym. It also needs a Megatron-LM with handoff routing (NVIDIA/Megatron-LM#10601).
+- Text prompts only (`policy.is_vlm` false); no `policy.quant_cfg`; no `policy.generation.ignore_eos`.
 - `refit_transport` must be null or `mcore`
   (with `refit_backend` `nccl` or `gloo`);
   `recompute_kv_cache_after_weight_updates` must be false (the engines keep

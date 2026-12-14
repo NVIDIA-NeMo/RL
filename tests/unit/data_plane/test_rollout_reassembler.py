@@ -898,8 +898,23 @@ def test_finalize_group_publishes_routed_experts(tq_client, r3_partitions):
     assert bool(placeholder.eq(-1).all().item())
 
 
-def _stage_minf_call(stager, admission, *, prompt, generated, routes):
-    """Stage one MInf call the way the serving worker does and return its coords."""
+def _stage_minf_call(stager, admission, *, prompt, generated, routes, dynamo=False):
+    """Stage one MInf call the way the serving worker does and return its coords.
+
+    ``dynamo`` stages it as a Megatron engine behind Dynamo does: its adapter
+    stages the decode engine's finished call with ``stage_completed``.
+    """
+    if dynamo:
+        coords = stager.stage_completed(
+            admission.model_dump(mode="json"),
+            prompt_token_ids=prompt,
+            generated_token_ids=generated,
+            generated_log_probs=[-0.1] * len(generated),
+            policy_epoch=[[0, 4]],
+            routing_indices=routes,
+        )
+        assert coords["disposition"] == "staged", coords
+        return coords
     result = stager.stage(
         f"minf-{admission.model_call_id}",
         SimpleNamespace(
@@ -936,8 +951,9 @@ def _manifest_from_coords(coords: dict, *, mode: str) -> CallRecord:
     )
 
 
+@pytest.mark.parametrize("dynamo", [False, True], ids=["engine_stager", "dynamo"])
 def test_finalize_group_publishes_minf_routes_staged_through_the_stager(
-    tq_client, r3_partitions
+    tq_client, r3_partitions, dynamo
 ):
     """MInf ``[T - 1, L, K]`` routes survive stager -> TQ -> reassembler end to end.
 
@@ -945,9 +961,11 @@ def test_finalize_group_publishes_minf_routes_staged_through_the_stager(
     runs _delta_align_minf_routing_indices) and asserts the published
     ``[B, S, L, K]`` tensor. Call 1's last token is sampled but never fed in,
     so only call 2's prefill routes it; call 2's leading boundary row fills
-    that slot, leaving ``-1`` only on the row's final token.
+    that slot, leaving ``-1`` only on the row's final token. Behind Dynamo the
+    decode engine's adapter stages the same finished call with the same routes
+    (the prompt's rows came from the prefill engine with the KV).
     """
-    group_id = "grpr3minf"
+    group_id = f"grpr3minf{int(dynamo)}"
     rollout_id = f"{group_id}_g0"
     stager = TQMegatronTokenStager(
         TQTokenSink(tq_client, staging_partition=_R3_STAGING),
@@ -963,6 +981,7 @@ def test_finalize_group_publishes_minf_routes_staged_through_the_stager(
         prompt=[10, 11],
         generated=[12, 13],
         routes=routes_c1,
+        dynamo=dynamo,
     )
     # Call 2: continuation over the 4-token prefix plus a new user turn
     # [20, 21] and generated [22] -> 7 tokens, 6 routed, staged rows 3..6
@@ -982,6 +1001,7 @@ def test_finalize_group_publishes_minf_routes_staged_through_the_stager(
         prompt=[10, 11, 12, 13, 20, 21],
         generated=[22],
         routes=routes_c2,
+        dynamo=dynamo,
     )
     receipt = nemo_gym.RolloutReceipt(
         capture_key=rollout_id,
