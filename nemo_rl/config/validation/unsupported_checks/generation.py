@@ -23,7 +23,7 @@ from nemo_rl.config.validation.interfaces import EntryPoint
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
-from nemo_rl.config.validation.utils import get_generation_config
+from nemo_rl.config.validation.utils import get_generation_config, get_policy_config
 
 if TYPE_CHECKING:
     from nemo_rl.models.generation.vllm.config import VllmConfig
@@ -91,7 +91,7 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
         )
 
     # resolve config
-    policy = getattr(config, "policy", None)
+    policy = get_policy_config(config)
     router_replay = policy.get("router_replay") if policy is not None else None
 
     # router_replay
@@ -108,10 +108,11 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
 
 def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported generation configurations."""
-    # resolve config
     generation = get_generation_config(config)
     if generation is None:
         return
+
+    # resolve config
     backend = generation["backend"]
     colocated = generation.get("colocated")
     refit_transport = generation.get("refit_transport")

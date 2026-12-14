@@ -127,22 +127,9 @@ def check_sft(config: SFTMasterConfig) -> None:
 def check_sft_v2(config: SFTV2MasterConfig) -> None:
     """Reject unsupported configurations for sft_v2."""
     # resolve config
-    policy = config.policy
     data = config.data
     sft = config.sft
-    energon = data.get("energon")
-    packing = energon.task_encoder.packing if energon is not None else None
-    dynamic_batching = policy["dynamic_batching"]
     metric_name = config.checkpointing.metric_name
-    megatron = policy.get("megatron_cfg")
-
-    # dynamic_batching
-    if packing is not None and dynamic_batching["enabled"]:
-        raise_unsupported_feature(
-            feature="dynamic batching",
-            condition="using Energon packing",
-            suggestion="set policy.dynamic_batching.enabled=false.",
-        )
 
     # validation
     if sft.val_period != 0 or sft.val_at_start or sft.val_at_end:
@@ -168,30 +155,18 @@ def check_sft_v2(config: SFTV2MasterConfig) -> None:
             suggestion="use 'train:<metric>' or null.",
         )
 
-    # hybridep
-    if (
-        packing is not None
-        and megatron
-        and megatron["enabled"]
-        and megatron.get("moe_token_dispatcher_type") == "flex"
-        and megatron.get("moe_flex_dispatcher_backend") == "hybridep"
-    ):
-        raise_unsupported_feature(
-            feature="hybridep flex dispatch",
-            condition="using Energon packing",
-            suggestion="disable Energon packing or use a different MoE dispatcher.",
-        )
-
 
 def check_single_controller(config: SingleControllerMasterConfig) -> None:
     """Reject unsupported configurations for SingleController."""
-    # resolve config
     ppo = config.ppo
     if ppo is None:
         return
 
+    # resolve config
+    length_penalty = getattr(ppo, "length_penalty", None)
+
     # length_penalty
-    if getattr(ppo, "length_penalty", None) is not None:
+    if length_penalty is not None:
         raise_unsupported_feature(
             feature="ppo.length_penalty",
             condition="using SingleController",

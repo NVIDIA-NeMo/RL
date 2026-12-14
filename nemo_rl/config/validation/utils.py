@@ -19,7 +19,14 @@ from typing import TYPE_CHECKING, Any, Iterator
 from pydantic import BaseModel
 
 if TYPE_CHECKING:
+    from nemo_rl.data import DataConfig
     from nemo_rl.models.generation.interfaces import GenerationConfig
+    from nemo_rl.models.policy import PolicyConfig
+
+
+def get_data_config(config: BaseModel) -> DataConfig | None:
+    """Read data settings from the top-level config."""
+    return getattr(config, "data", None)
 
 
 def get_env_config(config: BaseModel) -> dict[str, Any] | None:
@@ -27,9 +34,14 @@ def get_env_config(config: BaseModel) -> dict[str, Any] | None:
     return getattr(config, "env", None)
 
 
+def get_policy_config(config: BaseModel) -> PolicyConfig | None:
+    """Read the top-level policy block."""
+    return getattr(config, "policy", None)
+
+
 def get_generation_config(config: BaseModel) -> GenerationConfig | None:
     """Read generation settings from the policy or the top-level config."""
-    policy_config = getattr(config, "policy", None)
+    policy_config = get_policy_config(config)
     if policy_config is not None:
         return policy_config.get("generation")
     return getattr(config, "generation", None)
