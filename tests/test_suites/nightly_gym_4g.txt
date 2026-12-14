@@ -1,5 +1,5 @@
 # Placeholder suite for the nightly Gym-bump validation lane (GB200, 4 GPUs per
-# node). GB200 counterpart of nightly_gym.txt; keep the two in sync.
+# node). GB200 counterpart of nightly_gym_8g.txt; keep the two in sync.
 
 ########
 # GRPO #

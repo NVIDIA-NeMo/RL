@@ -190,7 +190,7 @@ Recipes for the Qwen3-8B control arm plus its three drafter siblings, and a Qwen
 | `grpo-qwen3-30ba3b-2507-instruct-4n8g-automodel.yaml` | none |
 | `grpo-qwen3-30ba3b-2507-instruct-4n8g-automodel-eagle3.yaml` | EAGLE3 |
 
-The Qwen3-8B dspark/dflash/eagle3 recipes run nightly (`tests/test_suites/llm/grpo-qwen3-8b-4n8g-automodel-{dspark,dflash,eagle3}.sh`, registered in `tests/test_suites/nightly.txt`).
+The Qwen3-8B dspark/dflash/eagle3 recipes run nightly (`tests/test_suites/llm/grpo-qwen3-8b-4n8g-automodel-{dspark,dflash,eagle3}.sh`, registered in `tests/test_suites/nightly_8g.txt`).
 
 ### Results
 

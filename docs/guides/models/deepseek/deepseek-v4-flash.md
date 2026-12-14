@@ -60,7 +60,7 @@ The reference recipe enables W&B logging. If W&B is not configured, pass `logger
 | --- | --- | --- | --- | --- |
 | DeepSeek-V4-Flash-0731 | GRPO | AutoModel | 16n8g | [`grpo-deepseek-v4-flash-0731-16n8g-automodel-cp8ep128.yaml`](../../../../examples/configs/recipes/llm/grpo-deepseek-v4-flash-0731-16n8g-automodel-cp8ep128.yaml) |
 
-The associated [`grpo-deepseek-v4-flash-0731-16n8g-automodel-cp8ep128.sh`](../../../../tests/test_suites/llm/grpo-deepseek-v4-flash-0731-16n8g-automodel-cp8ep128.sh) test runs five training steps and is registered as a recurring nightly functional test in [`nightly.txt`](../../../../tests/test_suites/nightly.txt).
+The associated [`grpo-deepseek-v4-flash-0731-16n8g-automodel-cp8ep128.sh`](../../../../tests/test_suites/llm/grpo-deepseek-v4-flash-0731-16n8g-automodel-cp8ep128.sh) test runs five training steps and is registered as a recurring nightly functional test in [`nightly_8g.txt`](../../../../tests/test_suites/nightly_8g.txt).
 
 ### 3. Launch
 

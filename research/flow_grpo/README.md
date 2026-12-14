@@ -197,6 +197,6 @@ uv run --no-sync pytest tests/unit
 ```
 
 Unit and functional tests are discovered by the shared research CI runners.
-The OCR convergence script is listed in the root `tests/test_suites/nightly.txt`; its matching recipe remains in this project's `configs/recipes/`. Run suite scripts from the repository root, or use `tools/launch` with their repository-relative path.
+The OCR convergence script is listed in the root `tests/test_suites/nightly_8g.txt`; its matching recipe remains in this project's `configs/recipes/`. Run suite scripts from the repository root, or use `tools/launch` with their repository-relative path.
 
-Both YAML configurations live in `configs/recipes/`. The full GenRM recipe has a matching suite script in `disabled.txt` because it requires an external judge; the shorter PaddleOCR recipe remains in `nightly.txt`.
+Both YAML configurations live in `configs/recipes/`. The full GenRM recipe has a matching suite script in `disabled.txt` because it requires an external judge; the shorter PaddleOCR recipe remains in `nightly_8g.txt`.

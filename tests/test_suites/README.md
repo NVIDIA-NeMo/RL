@@ -4,16 +4,16 @@
 
 Test suites are defined in `.txt` files that list the test scripts to run:
 
-- `nightly.txt` - H100 tests for nightly CI (8 GPUs per node)
-- `release.txt` - H100 tests for release CI (8 GPUs per node)
-- `nightly_gb200.txt` - GB200 tests for nightly CI (4 GPUs per node)
-- `release_gb200.txt` - GB200 tests for release CI (4 GPUs per node)
-- `performance.txt` - Performance benchmarks for H100 (8 GPUs per node)
-- `performance_gb200.txt` - Performance benchmarks for GB200 (4 GPUs per node)
-- `nightly_mlm.txt` - H100 tests for the MLM nightly CI suite (8 GPUs per node)
-- `nightly_mlm_gb200.txt` - GB200 tests for the MLM nightly CI suite (4 GPUs per node)
-- `nightly_gym.txt` - H100 tests for the nightly Gym-bump CI lane (8 GPUs per node)
-- `nightly_gym_gb200.txt` - GB200 tests for the nightly Gym-bump CI lane (4 GPUs per node)
+- `nightly_8g.txt` - nightly CI tests for 8 GPUs per node (H100)
+- `release_8g.txt` - release CI tests for 8 GPUs per node (H100)
+- `performance_8g.txt` - performance benchmarks for 8 GPUs per node (H100)
+- `nightly_mlm_8g.txt` - MLM nightly CI tests for 8 GPUs per node (H100)
+- `nightly_gym_8g.txt` - nightly Gym-bump CI tests for 8 GPUs per node (H100)
+- `nightly_4g.txt` - nightly CI tests for 4 GPUs per node (GB200, GB300, Rubin)
+- `release_4g.txt` - release CI tests for 4 GPUs per node (GB200, GB300, Rubin)
+- `performance_4g.txt` - performance benchmarks for 4 GPUs per node (GB200, GB300, Rubin)
+- `nightly_mlm_4g.txt` - MLM nightly CI tests for 4 GPUs per node (GB200, GB300, Rubin)
+- `nightly_gym_4g.txt` - nightly Gym-bump CI tests for 4 GPUs per node (GB200, GB300, Rubin)
 
 ## Naming
 
@@ -53,7 +53,7 @@ Known exceptions currently present:
 Directory placement and naming parity:
 - Place driver scripts under `tests/test_suites/llm/` or `tests/test_suites/vlm/`.
 - The script filename should mirror the YAML recipe filename under `examples/configs/recipes/**` but with a `.sh` suffix.
-- Add the relative script path to `tests/test_suites/nightly.txt` for nightly execution.
+- Add the relative script path to `tests/test_suites/nightly_8g.txt` for nightly execution.
 
 ## Running manually
 

@@ -273,7 +273,7 @@ Instructions:
   where this rule usually gets violated:
     - **bare file paths** — `models/megatron/data.py`, `test_megatron_data.py`. A path is not a
       link. Link it to the exact line you mean.
-    - **`file:line` strings** — `nightly.txt:89`, `controller.py:1645`. These look precise and are
+    - **`file:line` strings** — `nightly_8g.txt:89`, `controller.py:1645`. These look precise and are
       still not clickable; they are the most common offender because they *feel* like citations.
     - **test names, suite entries, recipe/YAML names** you claim do or don't cover something.
     - **other comments in your own review** — "see the comment on the CLEVR recipe" must carry a
