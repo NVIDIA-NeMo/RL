@@ -12,9 +12,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Any, Iterator
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, Iterator
 
 from pydantic import BaseModel
+
+if TYPE_CHECKING:
+    from nemo_rl.models.generation.interfaces import GenerationConfig
+
+
+def get_env_config(config: BaseModel) -> dict[str, Any] | None:
+    """Read environment settings from the top-level config."""
+    return getattr(config, "env", None)
+
+
+def get_generation_config(config: BaseModel) -> GenerationConfig | None:
+    """Read generation settings from the policy or the top-level config."""
+    policy_config = getattr(config, "policy", None)
+    if policy_config is not None:
+        return policy_config.get("generation")
+    return getattr(config, "generation", None)
 
 
 def train_backend_configs(

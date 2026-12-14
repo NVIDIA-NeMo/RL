@@ -11,16 +11,32 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Run checks shared across entrypoints."""
 
 from pydantic import BaseModel
 
-from nemo_rl.config.validation.interfaces import EntryPoint
-from nemo_rl.config.validation.unsupported_checks.generation import check_generation
-from nemo_rl.config.validation.unsupported_checks.policy import check_policy
+
+def _check_checkpointing(config: BaseModel) -> None:
+    pass
 
 
-def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
-    """Reject unsupported configurations shared by all entrypoints."""
-    check_policy(config)
-    check_generation(config, entrypoint=entrypoint)
+def _check_data(config: BaseModel) -> None:
+    pass
+
+
+def _check_data_plane(config: BaseModel) -> None:
+    pass
+
+
+def _check_env(config: BaseModel) -> None:
+    pass
+
+
+def check_other(config: BaseModel) -> None:
+    """Check feature support in other configuration sections.
+
+    If the checks for a section grow too large, move them into a separate module.
+    """
+    _check_checkpointing(config)
+    _check_data(config)
+    _check_data_plane(config)
+    _check_env(config)

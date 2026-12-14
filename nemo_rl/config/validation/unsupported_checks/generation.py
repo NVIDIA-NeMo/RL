@@ -19,15 +19,14 @@ from nemo_rl.config.validation.interfaces import EntryPoint
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
+from nemo_rl.config.validation.utils import get_generation_config
 
 
 def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported Megatron generation configurations."""
     # resolve config
-    policy_config = getattr(config, "policy", None)
-    router_replay = (
-        policy_config.get("router_replay") if policy_config is not None else None
-    )
+    policy = getattr(config, "policy", None)
+    router_replay = policy.get("router_replay") if policy is not None else None
 
     # router_replay
     if (
@@ -44,44 +43,15 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
 def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported generation configurations."""
     # resolve config
-    policy_config = getattr(config, "policy", None)
-    generation = getattr(config, "generation", None)
-    env_config = getattr(config, "env", None)
-    if policy_config is not None:
-        generation = policy_config.get("generation")
+    generation = get_generation_config(config)
     if generation is None:
         return
     backend = generation["backend"]
-    enable_nemo_gym = bool(env_config and env_config.get("should_use_nemo_gym"))
     refit_transport = generation.get("refit_transport")
-    val_sampling_overridden = (
-        generation["val_temperature"] != generation["temperature"]
-        or generation["val_top_p"] != generation["top_p"]
-        or generation["val_top_k"] != generation["top_k"]
-    )
 
     # dispatch checks
     if backend == "megatron":
         _check_megatron_generation(config, entrypoint=entrypoint)
-
-    # validation sampling
-    if val_sampling_overridden:
-        if backend not in ("vllm", "trtllm") or not enable_nemo_gym:
-            raise_unsupported_feature(
-                feature="validation sampling overrides without vLLM or TRT-LLM NeMo-Gym rollouts",
-                suggestion="match validation sampling parameters to training or use vLLM or TRT-LLM NeMo-Gym rollouts.",
-            )
-
-        # val_top_k
-        if (
-            generation["val_temperature"] == generation["temperature"]
-            and generation["val_top_p"] == generation["top_p"]
-        ):
-            raise_unsupported_feature(
-                feature="generation.val_top_k overrides",
-                condition="using NeMo-Gym",
-                suggestion="match val_top_k to top_k or change val_temperature or val_top_p too.",
-            )
 
     # refit_transport
     if refit_transport is not None and not (

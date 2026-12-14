@@ -12,11 +12,31 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import TYPE_CHECKING, cast
+
 from pydantic import BaseModel
 
 from nemo_rl.config.validation.interfaces import EntryPoint
-from nemo_rl.config.validation.unsupported_checks.algo import check_algo
-from nemo_rl.config.validation.unsupported_checks.common import check_common
+from nemo_rl.config.validation.unsupported_checks import algo
+from nemo_rl.config.validation.unsupported_checks.cross_section import (
+    check_cross_section,
+)
+from nemo_rl.config.validation.unsupported_checks.generation import check_generation
+from nemo_rl.config.validation.unsupported_checks.other import check_other
+from nemo_rl.config.validation.unsupported_checks.policy import check_policy
+
+if TYPE_CHECKING:
+    from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
+    from nemo_rl.algorithms.dpo import MasterConfig as DPOMasterConfig
+    from nemo_rl.algorithms.grpo import MasterConfig as GRPOMasterConfig
+    from nemo_rl.algorithms.mpo import MasterConfig as MPOMasterConfig
+    from nemo_rl.algorithms.ppo import MasterConfig as PPOMasterConfig
+    from nemo_rl.algorithms.rm import MasterConfig as RMMasterConfig
+    from nemo_rl.algorithms.sft import MasterConfig as SFTMasterConfig
+    from nemo_rl.algorithms.sft_v2 import MasterConfig as SFTV2MasterConfig
+    from nemo_rl.algorithms.single_controller_utils.config import (
+        MasterConfig as SingleControllerMasterConfig,
+    )
 
 
 def check_unsupported_feature(config: BaseModel, *, entrypoint: EntryPoint) -> None:
@@ -29,5 +49,36 @@ def check_unsupported_feature(config: BaseModel, *, entrypoint: EntryPoint) -> N
         config: The validated MasterConfig.
         entrypoint: The execution entrypoint, or EntryPoint.NONE for common checks only.
     """
-    check_common(config, entrypoint=entrypoint)
-    check_algo(config, entrypoint=entrypoint)
+    # dispatch common checks
+    check_policy(config)
+    check_generation(config, entrypoint=entrypoint)
+    check_cross_section(config)
+    check_other(config)
+
+    # dispatch algorithm-specific checks
+    if entrypoint == EntryPoint.DISTILLATION:
+        algo.check_distillation(cast("DistillationMasterConfig", config))
+    elif entrypoint == EntryPoint.DPO:
+        algo.check_dpo(cast("DPOMasterConfig", config))
+    elif entrypoint == EntryPoint.EVAL:
+        algo.check_eval(config)
+    elif entrypoint == EntryPoint.GRPO:
+        algo.check_grpo(cast("GRPOMasterConfig", config))
+    elif entrypoint == EntryPoint.MPO:
+        algo.check_mpo(cast("MPOMasterConfig", config))
+    elif entrypoint == EntryPoint.PPO:
+        algo.check_ppo(cast("PPOMasterConfig", config))
+    elif entrypoint == EntryPoint.RM:
+        algo.check_rm(cast("RMMasterConfig", config))
+    elif entrypoint == EntryPoint.SFT:
+        algo.check_sft(cast("SFTMasterConfig", config))
+    elif entrypoint == EntryPoint.SFT_V2:
+        algo.check_sft_v2(cast("SFTV2MasterConfig", config))
+    elif entrypoint == EntryPoint.SINGLE_CONTROLLER:
+        algo.check_single_controller(cast("SingleControllerMasterConfig", config))
+    elif entrypoint == EntryPoint.XTOKEN_OFF_POLICY_DISTILLATION:
+        algo.check_xtoken_off_policy_distillation(config)
+    elif entrypoint == EntryPoint.NONE:
+        pass
+    else:
+        raise ValueError(f"Unknown entrypoint: {entrypoint}")
