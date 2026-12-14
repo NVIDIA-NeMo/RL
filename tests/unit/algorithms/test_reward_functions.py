@@ -110,7 +110,7 @@ class TestRewardShapingValidation:
     def test_warns_when_the_buffer_covers_the_response_length(
         self, max_response_length: int, recwarn: pytest.WarningsRecorder
     ) -> None:
-        RewardShapingConfig(
+        LengthRewardConfig(
             enabled=True,
             overlong_buffer_length=512,
             overlong_buffer_penalty=1,
@@ -177,7 +177,7 @@ class TestRewardShapingValidation:
     def test_truncation_mode_accepts_ignored_invalid_dapo_settings(
         self, coef: float, recwarn: pytest.WarningsRecorder
     ) -> None:
-        RewardShapingConfig(
+        LengthRewardConfig(
             enabled=True,
             stop_properly_penalty_coef=coef,
             overlong_buffer_length=0,
@@ -189,7 +189,7 @@ class TestRewardShapingValidation:
     def test_disabled_shaping_accepts_ignored_invalid_settings(
         self, recwarn: pytest.WarningsRecorder
     ) -> None:
-        RewardShapingConfig(
+        LengthRewardConfig(
             enabled=False,
             overlong_buffer_length=0,
             overlong_buffer_penalty=math.inf,
@@ -415,6 +415,20 @@ def test_reward_shaping_preserves_unshaped_reward_stop_properly():
     assert torch.allclose(
         result_batch["unshaped_total_reward"], torch.tensor(raw_rewards)
     )
+
+
+def test_only_legacy_length_settings_emit_a_deprecation_warning(
+    recwarn: pytest.WarningsRecorder,
+) -> None:
+    legacy = RewardShapingConfig(enabled=True, stop_properly_penalty_coef=0.5)
+    assert legacy.length_rewards.stop_properly_penalty_coef == 0.5
+    warning = recwarn.pop(FutureWarning)
+    assert "deprecated" in str(warning.message)
+    assert "reward_shaping.length_rewards" in str(warning.message)
+
+    RewardShapingConfig(length_rewards=legacy.length_rewards)
+    RewardShapingConfig(enabled=False, length_rewards=LengthRewardConfig(enabled=False))
+    assert not recwarn
 
 
 def test_loop_only_overrides_inherited_length_shaping() -> None:

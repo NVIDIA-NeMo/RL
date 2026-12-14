@@ -76,7 +76,7 @@ grpo:
 
 For a Gym recipe without these keys, use `++env.nemo_gym.assess_looping=true` on the command line. In a sharded run, set `assess_looping` in `common_overrides` to cover every shard. For metrics-only runs that assess a subset of shards, coverage includes responses from all shards.
 
-Existing flat settings under `reward_shaping` still configure length penalties. An explicit setting under `length_rewards` takes precedence. For PPO with Gym, use SingleController and put the same settings under `ppo.reward_shaping`. The legacy asynchronous PPO launcher rejects Gym.
+Flat length settings under `reward_shaping` are deprecated but still supported. Move them, including `enabled`, under `reward_shaping.length_rewards`. Explicit nested values take precedence. For PPO with Gym, use SingleController and put the same settings under `ppo.reward_shaping`. The legacy asynchronous PPO launcher rejects Gym.
 
 `looping/coverage` reports the fraction of completed outputs assessed. `looping/rate` reports the fraction of assessed outputs flagged. Each ratio is omitted when its denominator is zero. Counts include masked responses and groups dropped by dynamic sampling. SingleController skips restored steps with incomplete counts.
 
