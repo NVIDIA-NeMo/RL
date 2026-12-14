@@ -29,6 +29,9 @@ from nemo_automodel.components.distributed.tensor_utils import (
 from nemo_automodel.components.distributed.tp_replicas import (
     synchronize_tp_replica_gradients,
 )
+from nemo_automodel.components.models.deepseek_v41.state_dict_adapter import (
+    DeepseekV41StateDictAdapter,
+)
 from nemo_automodel.components.moe.layers import Gate
 from nemo_automodel.components.training.utils import scale_grads_and_clip_grad_norm
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
@@ -127,11 +130,13 @@ from nemo_rl.telemetry.setup import (
 )
 from nemo_rl.utils.grad_norm import warn_if_inf_grad_norm
 from nemo_rl.utils.nsys import wrap_with_nvtx_name
-from nemo_rl.utils.packed_tensor import packed_broadcast_producer
+from nemo_rl.utils.packed_tensor import packed_broadcast_producer, row_slice_name
 from nemo_rl.utils.tensor_ops import pad_and_concat
 from nemo_rl.utils.timer import Timer
 
 _MODEL_OWNED_GRAD_DIVISOR_ATTR = "_nemo_model_owned_grad_divisor"
+# Bound staging on non-owner ranks independently of embedding table size.
+_REFIT_ROW_CHUNK_BYTES = 64 * 1024**2
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -177,14 +182,36 @@ def _gather_model_owned_views(
     target_dtype: torch.dtype,
 ) -> tuple[dict[str, torch.Tensor], list[_ModelOwnedRefitSpec]]:
     """Gather HF metadata in owner order while keeping the views rank-local."""
-    adapted_views = _maybe_adapt_tensor_to_hf(model, name, tensor)
-    if any(isinstance(view, DTensor) for _, view in adapted_views):
-        raise TypeError(
-            f"State-dict adapter must export model-owned parameter {name!r} as "
-            "rank-local tensors"
-        )
-
     source_rank = torch.distributed.get_rank(process_group)
+    owner_world_size = torch.distributed.get_world_size(process_group)
+    adapted_views: list[tuple[str, torch.Tensor]] = []
+    for fqn, view in _maybe_adapt_tensor_to_hf(model, name, tensor):
+        if not isinstance(view, DTensor):
+            adapted_views.append((fqn, view))
+            continue
+        if (
+            not fqn.endswith(".engram.embed.weight")
+            or not isinstance(model.state_dict_adapter, DeepseekV41StateDictAdapter)
+            or view.ndim != 2
+            or view.placements != (Shard(0),)
+            or view.device_mesh.get_group() is not process_group
+        ):
+            raise TypeError(
+                f"Expected rank-local tensors or a Shard(0) Engram table on the "
+                f"owner mesh for {name!r}, got {view.placements}"
+            )
+        # The adapter exposes logical rows only; the last owner may have no rows.
+        local = view.to_local()
+        owner_rows = (view.size(0) + owner_world_size - 1) // owner_world_size
+        row_bytes = view.size(1) * target_dtype.itemsize
+        chunk_rows = max(1, _REFIT_ROW_CHUNK_BYTES // row_bytes)
+        for offset in range(0, local.size(0), chunk_rows):
+            chunk = local[offset : offset + chunk_rows]
+            key = row_slice_name(
+                fqn, start=source_rank * owner_rows + offset, count=chunk.size(0)
+            )
+            adapted_views.append((key, chunk))
+
     local_specs = [
         _ModelOwnedRefitSpec(
             source_rank=source_rank,
@@ -194,7 +221,6 @@ def _gather_model_owned_views(
         )
         for fqn, view in adapted_views
     ]
-    owner_world_size = torch.distributed.get_world_size(process_group)
     gathered: list[list[_ModelOwnedRefitSpec] | None] = [None] * owner_world_size
     torch.distributed.all_gather_object(gathered, local_specs, group=process_group)
 
@@ -250,8 +276,26 @@ class _TrainStepState:
     metrics: Optional[dict[str, Any]] = None
 
 
+def _refit_fp32_keys(
+    model: nn.Module, state_dict: dict[str, torch.Tensor]
+) -> frozenset[str]:
+    """Keep V4.1 mHC, sinks, router and head in the adapter's export precision."""
+    # Native HF modules have no AutoModel adapter.
+    adapter = getattr(model, "state_dict_adapter", None)
+    if not isinstance(adapter, DeepseekV41StateDictAdapter):
+        return frozenset()
+    return frozenset(
+        key
+        for key, dtype in adapter.forced_hf_dtype_mapping(state_dict).items()
+        if dtype == "float32"
+    )
+
+
 def _refit_tensor_dtype(
-    fqn: str, tensor: torch.Tensor, default_dtype: torch.dtype
+    fqn: str,
+    tensor: torch.Tensor,
+    default_dtype: torch.dtype,
+    fp32_keys: frozenset[str] = frozenset(),
 ) -> torch.dtype:
     """Preserve non-floating buffers and inference-critical FP32 state.
 
@@ -281,7 +325,7 @@ def _refit_tensor_dtype(
         "hc_ffn_base",
         "hc_ffn_scale",
     }
-    if preserve_fp32 and tensor.dtype == torch.float32:
+    if (preserve_fp32 or fqn in fp32_keys) and tensor.dtype == torch.float32:
         return tensor.dtype
     return default_dtype
 
@@ -410,6 +454,7 @@ def _module_params_generator(
     }
     state_dict = model.state_dict(keep_vars=True)
     _assert_lora_modules_reachable(module_map, state_dict)
+    fp32_keys = _refit_fp32_keys(model, state_dict)
     for name, tensor, owner_group in _refit_state_items(state_dict):
         if owner_group is not None:
             local_by_name, ordered_specs = _gather_model_owned_views(
@@ -441,7 +486,9 @@ def _module_params_generator(
         merged_tensor = _maybe_merge_lora_weight(module_map, name, tensor)
         adapted_fqn_tensors = _maybe_adapt_tensor_to_hf(model, name, merged_tensor)
         for adapted_fqn, adapted_tensor in adapted_fqn_tensors:
-            refit_dtype = _refit_tensor_dtype(adapted_fqn, adapted_tensor, target_dtype)
+            refit_dtype = _refit_tensor_dtype(
+                adapted_fqn, adapted_tensor, target_dtype, fp32_keys
+            )
             yield (
                 adapted_fqn,
                 adapted_tensor.to(refit_dtype, non_blocking=True).contiguous(),
@@ -2097,6 +2144,7 @@ class AutomodelPolicyWorkerImpl(
             }
         state_dict_info = {}
         state_dict = self.model.state_dict(keep_vars=True)
+        fp32_keys = _refit_fp32_keys(self.model, state_dict)
         for name, tensor, owner_group in _refit_state_items(state_dict):
             if owner_group is not None:
                 _, ordered_specs = _gather_model_owned_views(
@@ -2118,7 +2166,7 @@ class AutomodelPolicyWorkerImpl(
             )
             for adapted_fqn, adapted_tensor in adapted_fqn_tensors:
                 refit_dtype = _refit_tensor_dtype(
-                    adapted_fqn, adapted_tensor, self.dtype
+                    adapted_fqn, adapted_tensor, self.dtype, fp32_keys
                 )
                 state_dict_info[adapted_fqn] = (adapted_tensor.shape, refit_dtype)
 
