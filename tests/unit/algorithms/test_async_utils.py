@@ -1148,6 +1148,79 @@ class TestReplayBuffer:
 
         ray.kill(buffer)
 
+    def test_replay_buffer_restore_reages_against_current_training_step(self):
+        """Restored trajectories stale against current_training_step are dropped and watermark resets."""
+        buffer = ReplayBuffer.remote(
+            max_size=10, drop_incomplete_targets_on_restore=False
+        )
+        # t1 (v=0, target=2) was fresh at save step 2 (age 2 <= max_age_steps=2),
+        # but is stale when resuming at current_training_step=3 (age 3 > 2).
+        # t2 (v=1, target=3) remains fresh at step 3 (age 2 <= 2).
+        state = {
+            "trajectories": [
+                {"batch": {"data": "t1_stale_at_step3"}},
+                {"batch": {"data": "t2_fresh_at_step3"}},
+            ],
+            "trajectory_versions": [0, 1],
+            "target_weight_versions": [2, 3],
+            "last_target_weight_already_generated": 3,
+            "max_size": 10,
+        }
+
+        ray.get(
+            buffer.load_state_dict.remote(
+                state,
+                current_training_step=3,
+                max_age_steps=2,
+            )
+        )
+
+        debug_info = ray.get(buffer.get_debug_info.remote())
+        assert debug_info["trajectory_versions"] == [1]
+        assert debug_info["target_weight_versions"] == [3]
+        assert ray.get(buffer.get_last_target_weight_already_generated.remote()) == 2
+
+        ray.kill(buffer)
+
+    def test_replay_buffer_restore_reconciles_consumed_task_indices_and_resets_watermark(
+        self,
+    ):
+        """Age-valid current-target rows in consumed_task_indices are dropped and watermark resets."""
+        from nemo_rl.experience.interfaces import NEMO_GYM_TASK_INDEX_KEY
+
+        buffer = ReplayBuffer.remote(
+            max_size=10, drop_incomplete_targets_on_restore=False
+        )
+        # Both rows are age-valid (v=4 at step 5, max_age_steps=2) and target step 5,
+        # so task_index=100 can only be dropped by consumed_task_indices reconciliation.
+        state = {
+            "trajectories": [
+                {"batch": {"data": "already_trained"}, NEMO_GYM_TASK_INDEX_KEY: 100},
+                {"batch": {"data": "still_pending"}, NEMO_GYM_TASK_INDEX_KEY: 101},
+            ],
+            "trajectory_versions": [4, 4],
+            "target_weight_versions": [5, 5],
+            "last_target_weight_already_generated": 5,
+            "max_size": 10,
+        }
+
+        ray.get(
+            buffer.load_state_dict.remote(
+                state,
+                current_training_step=5,
+                max_age_steps=2,
+                consumed_task_indices=[100],
+            )
+        )
+
+        assert ray.get(buffer.size.remote()) == 1
+        assert ray.get(buffer.get_held_task_indices.remote()) == [101]
+        assert ray.get(buffer.get_last_target_weight_already_generated.remote()) == 4
+        assert not ray.get(buffer.has_complete_batch.remote(5, 2))
+        assert ray.get(buffer.get_trajectories_needed.remote(5, 2)) == 1
+
+        ray.kill(buffer)
+
     def test_replay_buffer_readiness_ignores_stale_trajectories(self):
         """Test readiness helpers match sample's age-window filtering."""
         buffer = ReplayBuffer.remote(

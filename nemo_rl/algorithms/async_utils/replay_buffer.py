@@ -869,6 +869,7 @@ class ReplayBufferImpl(ReplayBufferProtocol):
         num_prompts_per_step: int | None = None,
         current_training_step: int | None = None,
         max_age_steps: int | None = None,
+        consumed_task_indices: Iterable[int] | None = None,
     ) -> dict[str, Any]:
         """Restore inside the actor and return only compact coordination metadata.
 
@@ -896,6 +897,7 @@ class ReplayBufferImpl(ReplayBufferProtocol):
             num_prompts_per_step=num_prompts_per_step,
             current_training_step=current_training_step,
             max_age_steps=max_age_steps,
+            consumed_task_indices=consumed_task_indices,
         )
         del state
         gc.collect()
@@ -918,6 +920,7 @@ class ReplayBufferImpl(ReplayBufferProtocol):
         num_prompts_per_step: int | None = None,
         current_training_step: int | None = None,
         max_age_steps: int | None = None,
+        consumed_task_indices: Iterable[int] | None = None,
     ) -> None:
         """Restore replay buffer state from a checkpoint.
 
@@ -992,17 +995,36 @@ class ReplayBufferImpl(ReplayBufferProtocol):
                 "last_target_weight_already_generated"
             ]
 
-            # Filter stale rows before checking target completeness. Otherwise a
-            # target can look complete, lose stale rows, and remain partially
-            # restored even when incomplete targets should be dropped.
+            # Drop any trajectories already marked trained in rollout metadata
+            # before target-completeness checks.
+            if consumed_task_indices and self.trajectories:
+                self._remove_consumed_task_indices(
+                    {int(idx) for idx in consumed_task_indices}
+                )
+
+            # Re-age and filter stale rows against both their target step and
+            # the resumed current_training_step before checking target
+            # completeness. Otherwise a target can look complete, lose stale
+            # rows, and remain partially restored.
             if max_age_steps is not None and self.trajectories:
-                self._remove_stale_trajectories(max_age_steps)
+                self._remove_stale_trajectories(
+                    max_age_steps, current_training_step=current_training_step
+                )
 
             if current_training_step is not None and num_prompts_per_step is not None:
                 self._prepare_for_training_step(
                     current_step=current_training_step,
                     num_prompts_per_step=num_prompts_per_step,
                 )
+            elif current_training_step is not None:
+                past_indices = [
+                    i
+                    for i, target in enumerate(self.target_weight_versions)
+                    if target < current_training_step
+                ]
+                if past_indices:
+                    self._remove_indices(past_indices)
+                self.last_target_weight_already_generated = current_training_step - 1
             elif num_prompts_per_step is not None and self.trajectories:
                 self._remove_incomplete_target_steps(num_prompts_per_step)
 
@@ -1107,8 +1129,29 @@ class ReplayBufferImpl(ReplayBufferProtocol):
         min_valid_version = max(0, target_step - max_age_steps)
         return min_valid_version <= trajectory_version <= target_step
 
-    def _remove_stale_trajectories(self, max_age_steps: int) -> None:
-        """Remove restored trajectories that are stale for their target step.
+    def _remove_consumed_task_indices(self, consumed_indices: set[int]) -> None:
+        """Remove restored trajectories whose task index was already trained.
+
+        Must be called while holding ``self._lock``.
+        """
+        indices_to_remove = [
+            i
+            for i, trajectory in enumerate(self.trajectories)
+            if isinstance(trajectory, dict)
+            and trajectory.get(NEMO_GYM_TASK_INDEX_KEY) is not None
+            and int(trajectory[NEMO_GYM_TASK_INDEX_KEY]) in consumed_indices
+        ]
+        if not indices_to_remove:
+            return
+        print(
+            f"   Removing {len(indices_to_remove)} already-consumed restored trajectories"
+        )
+        self._remove_indices(indices_to_remove)
+
+    def _remove_stale_trajectories(
+        self, max_age_steps: int, current_training_step: int | None = None
+    ) -> None:
+        """Remove restored trajectories stale for their target or resumed step.
 
         Must be called while holding ``self._lock``.
         """
@@ -1118,13 +1161,17 @@ class ReplayBufferImpl(ReplayBufferProtocol):
                 zip(self.trajectory_versions, self.target_weight_versions)
             )
             if not self._is_valid_for_target(trajectory_version, target, max_age_steps)
+            or (
+                current_training_step is not None
+                and current_training_step - trajectory_version > max_age_steps
+            )
         ]
         if not indices_to_remove:
             return
 
         print(
             f"   Removing {len(indices_to_remove)} stale restored trajectories "
-            f"(max_age_steps={max_age_steps})"
+            f"(max_age_steps={max_age_steps}, current_training_step={current_training_step})"
         )
         self._remove_indices(indices_to_remove)
 
