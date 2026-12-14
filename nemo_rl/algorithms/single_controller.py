@@ -217,9 +217,12 @@ from nemo_rl.experience.reward_penalties import (
 )
 from nemo_rl.experience.rollout_manager import (
     RolloutOutcome,
+    use_gym_policy_pool,
+    use_native_rollout_generation,
 )
 from nemo_rl.experience.rollout_version_gate import RolloutVersionGate
 from nemo_rl.experience.route_plan import decode_route_plan
+from nemo_rl.experience.semi_async_rollout_gate import SemiAsyncRolloutGate
 from nemo_rl.models.generation.engine_supervisor import EngineSupervisor
 from nemo_rl.models.generation.fleet_health import ShardState
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
@@ -262,6 +265,7 @@ from nemo_rl.utils.path_utils import (
     is_msc_path,
 )
 from nemo_rl.utils.timer import TimeoutChecker, Timer
+from nemo_rl.weight_sync.interfaces import WeightSynchronizer
 from nemo_rl.weight_sync.refit_actor import RemoteWeightSynchronizer
 
 if TYPE_CHECKING:
@@ -400,6 +404,10 @@ class SingleControllerActor:
     # tick, and it must exist on any instance the watchdog can reach.
     _recovering_from_refit: bool = False
     _colocated_rollout_gate: RolloutVersionGate | None = None
+    _semi_async_gate: SemiAsyncRolloutGate | None = None
+    _semi_async_train_starving: bool = False
+    _tail_generation: VllmGeneration | None = None
+    _tail_synchronizer: WeightSynchronizer | None = None
 
     # Declared on the class for the same reason, and because every pump reaches
     # for it: ``None`` makes ``managed_span`` fall back to the process-global
@@ -626,6 +634,9 @@ class SingleControllerActor:
         # therefore degrades to the documented off state rather than to a broken one.
         self._gen_fleet = getattr(actor_args, "fleet_monitor", None)
         self._generation_router = getattr(actor_args, "generation_router", None)
+        self._tail_generation_router = getattr(
+            actor_args, "tail_generation_router", None
+        )
         self._finalizer_actors = list(actor_args.finalizer_actors)
         for actor in (*self._finalizer_actors, *self._advantage_actors):
             self._trainer.add_data_plane_snapshot_source(actor)
@@ -814,6 +825,24 @@ class SingleControllerActor:
             if self._async_cfg.strict_colocated_rollout
             else None
         )
+        self._tail_generation = actor_args.tail_generation
+        self._tail_synchronizer = actor_args.tail_synchronizer
+        self._semi_async_train_starving = False
+        if self._tail_generation is not None:
+            assert self._tail_synchronizer is not None
+            tail_cfg = getattr(self._tail_generation, "cfg", None)
+            continuous_tail = bool(
+                not self._master_config.token_capture.enabled
+                and isinstance(tail_cfg, dict)
+                and tail_cfg.get("vllm_cfg", {}).get("async_engine", False)
+            )
+            self._semi_async_gate = SemiAsyncRolloutGate(
+                self._rollout_permitted,
+                self._async_cfg.semi_async_tail_group_limit,
+                primary_group_limit=self._semi_async_primary_group_limit,
+                tail_training_group_limit=self._semi_async_primary_group_limit,
+                continuous_tail=continuous_tail,
+            )
 
         # Set only after _rollout_pump exhausts its configured epochs and all
         # dispatched tasks finish successfully. Rollout failures propagate
@@ -984,8 +1013,16 @@ class SingleControllerActor:
         await self._environment_checkpoint.check_startup()
         # Synchronize weights before starting the pumps, unless setup already delivered them.
         # The RefitActor proxy answers is_stale with blocking calls to the actor.
-        if await asyncio.to_thread(lambda: self._weight_synchronizer.is_stale):
+        if self._semi_async_gate is not None or await asyncio.to_thread(
+            lambda: self._weight_synchronizer.is_stale
+        ):
             await self._sync_weights()
+            if (
+                self._semi_async_gate is not None
+                or self._colocated_rollout_gate is not None
+            ):
+                # Initial population of generation weights is outside step timing.
+                self._timer.reset()
         elif self._colocated_rollout_gate is not None:
             self._colocated_rollout_gate.publish(self._trainer_version)
         self._rollout_manager.set_weight_version(self._trainer_version)
@@ -1123,6 +1160,8 @@ class SingleControllerActor:
             except Exception as e:  # teardown must not mask the original failure
                 print(f"Error during weight-synchronizer shutdown: {e}", flush=True)
             finally:
+                if self._tail_generation is not None:
+                    await asyncio.to_thread(self._tail_generation.shutdown)
                 self._logger.finish()
                 await asyncio.to_thread(self._checkpointer.shutdown)
                 # After shutdown, which waits for old checkpoints to be pruned.
@@ -1945,14 +1984,58 @@ class SingleControllerActor:
         log_step_metrics(self._logger, metrics, self._train_steps, scope)
 
     # ── the three pumps + the inline advantage stage ───────────────────────
+    def _semi_async_primary_group_limit(self) -> int:
+        if self._semi_async_train_starving:
+            return max(1, self._algo_cfg.num_prompts_per_step)
+        remaining = self._algo_cfg.num_prompts_per_step - len(self._buffer)
+        if remaining <= 0:
+            return 0
+        # When only 1 group is needed and tail already has >= 2 active groups
+        # in flight, let tail finish the step rather than launching a new
+        # primary prompt that immediately blocks close_primary() for ~0.75s.
+        if (
+            remaining == 1
+            and self._semi_async_gate is not None
+            and self._semi_async_gate.tail_active_groups >= 2
+        ):
+            return 0
+        return remaining
+
+    @contextlib.asynccontextmanager
+    async def _rollout_group_pool(self, prompt: DatumSpec) -> AsyncIterator[None]:
+        if self._semi_async_gate is not None:
+            threshold = self._async_cfg.semi_async_tail_min_estimated_decode_tokens
+            estimate = prompt.get("estimated_decode_tokens")
+            prefer_tail = threshold is None or (
+                estimate is not None and estimate >= threshold
+            )
+            async with self._semi_async_gate.admit(
+                prefer_tail=prefer_tail
+            ) as admission:
+                if should_use_nemo_gym(self._master_config):
+                    with use_gym_policy_pool(
+                        "tail" if admission.use_tail_pool else "primary"
+                    ):
+                        yield
+                elif admission.use_tail_pool:
+                    assert self._tail_generation is not None
+                    with use_native_rollout_generation(
+                        self._tail_generation,
+                        call_scope=self._semi_async_gate.track_tail_generation,
+                    ):
+                        yield
+                else:
+                    yield
+        elif self._colocated_rollout_gate is not None:
+            async with self._colocated_rollout_gate.admit():
+                yield
+        else:
+            yield
 
     async def _generate_native_group(
-        self, prompt: Any, **kwargs: Any
+        self, prompt: DatumSpec, **kwargs: Any
     ) -> RolloutOutcome:
-        gate = self._colocated_rollout_gate
-        if gate is None:
-            return await self._rollout_manager.generate_and_push(prompt, **kwargs)
-        async with gate.admit():
+        async with self._rollout_group_pool(prompt):
             return await self._rollout_manager.generate_and_push(prompt, **kwargs)
 
     async def _wait_for_rollout_permit(self) -> None:
@@ -2150,13 +2233,12 @@ class SingleControllerActor:
                             # the branch below, so the gym and data-plane
                             # spans under it must be gated on PER_PROMPT.
                             with per_prompt_scope():
-                                if lineage_group_id is None:
-                                    captured = await self._rollout_manager.generate_for_finalization(
-                                        prompt,
-                                        target_step=target_step,
-                                        inflight_registry=self._inflight_by_group_id,
-                                    )
-                                else:
+                                pool_scope = (
+                                    self._rollout_group_pool(prompt)
+                                    if self._semi_async_gate is not None
+                                    else contextlib.nullcontext()
+                                )
+                                async with pool_scope:
                                     captured = await self._rollout_manager.generate_for_finalization(
                                         prompt,
                                         target_step=target_step,
@@ -3173,6 +3255,30 @@ class SingleControllerActor:
                     with self._timer.time("exposed_generation"):
                         await asyncio.sleep(0)
 
+                        # Never let shorter v_t prompts overtake an in-flight
+                        # tail prompt at the staleness boundary (v_t - lag),
+                        # which would otherwise push that long prompt over the
+                        # staleness window and evict it on the next step.
+                        if (
+                            self._semi_async_gate is not None
+                            and self._semi_async_gate.continuous_tail
+                        ):
+                            max_staleness = getattr(
+                                self._async_cfg.sampler,
+                                "max_staleness_versions",
+                                None,
+                            )
+                            if max_staleness is not None:
+                                expiring_version = self._trainer_version - max_staleness
+                                if self._semi_async_gate.has_tail_at_or_older(
+                                    expiring_version
+                                ):
+                                    with self._timer.time("wait_expiring_tail_groups"):
+                                        await self._semi_async_gate.wait_for_tail_at_or_older(
+                                            expiring_version,
+                                            self._async_cfg.rollout_drain_timeout_s,
+                                        )
+
                         # Evict stale groups
                         # TQReplayBuffer.remove() owns the group-removal mutation
                         # cut. Acquiring another cut here would nest the same
@@ -3345,8 +3451,19 @@ class SingleControllerActor:
                                 )
                                 starvation_polls = 0
                             starvation_polls += 1
+                            if (
+                                self._semi_async_gate is not None
+                                and not self._semi_async_train_starving
+                                and len(self._buffer)
+                                >= self._algo_cfg.num_prompts_per_step
+                            ):
+                                self._semi_async_train_starving = True
+                                self._semi_async_gate.notify_capacity_changed()
                             await asyncio.sleep(0.005)
                             continue
+
+                        if self._semi_async_train_starving:
+                            self._semi_async_train_starving = False
 
                         # A batch is selectable, so the wait is over. Closing it
                         # here rather than after the loop keeps the span on the
@@ -3412,19 +3529,38 @@ class SingleControllerActor:
                     # Safe mid-loop: colocated steps are assembled whole, so the loop closes after this.
                     # The gate reopens at the post-step _sync_weights wake, or after the save on save-bound steps.
                     if self._gen.blocks_training():
-                        self._rollout_permitted.clear()
                         gate = self._colocated_rollout_gate
-                        if gate is not None:
+                        tail_gate = self._semi_async_gate
+                        if tail_gate is None or not tail_gate.continuous_tail:
+                            self._rollout_permitted.clear()
+                        if tail_gate is not None:
+                            with self._timer.time("drain_primary_rollout_groups"):
+                                await tail_gate.close_primary(
+                                    self._async_cfg.rollout_drain_timeout_s
+                                )
+                        elif gate is not None:
                             with self._timer.time("drain_rollout_groups"):
                                 await gate.close_and_drain(
                                     self._async_cfg.rollout_drain_timeout_s
                                 )
                         # Deadline clocks measure inference service time, not wall clock:
-                        # the switch to training must not tick them down.
-                        self._rollout_manager.suspend_request_deadlines()
-                        slept = await asyncio.to_thread(self._gen.finish_generation)
-                        if gate is not None and not slept:
+                        # the switch to training must not tick them down, except
+                        # when the remaining tail requests are still being served.
+                        if tail_gate is None:
+                            self._rollout_manager.suspend_request_deadlines()
+                        with self._timer.time("sleep_colocated_generation"):
+                            slept = await asyncio.to_thread(self._gen.finish_generation)
+                        if (gate is not None or tail_gate is not None) and not slept:
                             raise RuntimeError("vLLM did not release the shared GPUs")
+                        if tail_gate is not None:
+                            tail_gate.start_training()
+                            if self._tail_generation_router is not None:
+                                # Only the separate tail HTTP proxy sees the actual
+                                # model-call spans; Gym group time includes environment
+                                # and scoring waits and cannot stand in for generation.
+                                await self._ray_get(
+                                    self._tail_generation_router.start_training_window.remote()
+                                )
 
                     if self._forest_step_row_multiple > 1:
                         with self._timer.time("data_processing"):
@@ -3941,6 +4077,26 @@ class SingleControllerActor:
 
                 # Aggregate step metrics
                 step_metrics: dict[str, Any] = {"skipped_step": int(skipped_step)}
+                if self._semi_async_gate is not None:
+                    overlap = self._semi_async_gate.finish_training()
+                    generation_overlap_seconds = overlap.generation_overlap_seconds
+                    if self._tail_generation_router is not None:
+                        generation_overlap_seconds = await self._ray_get(
+                            self._tail_generation_router.finish_training_window.remote()
+                        )
+                    step_metrics.update(
+                        {
+                            "tail/groups_at_training_start": overlap.groups_at_training_start,
+                            "tail/groups_finished_during_training": overlap.groups_finished_during_training,
+                            "tail/group_overlap_seconds": overlap.group_overlap_seconds,
+                        }
+                    )
+                    if generation_overlap_seconds is not None:
+                        step_metrics["tail/generation_overlap_seconds"] = (
+                            generation_overlap_seconds
+                        )
+                    else:
+                        step_metrics["tail/generation_overlap_measurement_missing"] = 1
                 if self._forest_step_row_multiple > 1:
                     # Copies added to fill each training batch to the row multiple.
                     step_metrics["forest_padding_rows"] = forest_padding_rows
@@ -4147,6 +4303,20 @@ class SingleControllerActor:
                 is_last_step = self._train_steps >= self._algo_cfg.max_num_steps or (
                     self._rollout_exhausted.is_set() and len(self._buffer) == 0
                 )
+                export_dir = getattr(self._async_cfg, "final_policy_export_dir", None)
+                if (
+                    export_dir is not None
+                    and self._train_steps == self._algo_cfg.max_num_steps
+                ):
+                    if skipped_step or policy_result is None:
+                        raise RuntimeError(
+                            "Cannot export an untrained final policy step"
+                        )
+                    # The optimizer committed and the primary vLLM fleet is still
+                    # asleep. Keep trainer ownership through export, then refit as
+                    # usual. The tail remains on its previous version until refit.
+                    with self._timer.time("final_policy_export"):
+                        await self._export_final_policy(Path(export_dir))
                 ft_save_period = self._master_config.checkpointing.ft_save_period
                 # _train_steps was already incremented above, so it equals
                 # the legacy loop's 1-indexed `step + 1`.
@@ -5209,6 +5379,26 @@ class SingleControllerActor:
                 publish_now=publish_now,
             )
 
+    async def _export_final_policy(self, destination: Path) -> None:
+        if destination.exists():
+            raise FileExistsError(destination)
+        staging = destination.with_name(destination.name + ".tmp")
+        staging.mkdir(parents=True, exist_ok=False)
+        await asyncio.to_thread(
+            self._trainer.save_checkpoint,
+            weights_path=str(staging / "weights"),
+            optimizer_path=None,
+            tokenizer_path=str(staging / "tokenizer"),
+            is_final_checkpoint=True,
+        )
+        await asyncio.to_thread(self._trainer.finalize_async_save)
+        model = staging / "weights" / "model" / "consolidated"
+        if not (model / "config.json").is_file() or not any(
+            model.glob("*.safetensors")
+        ):
+            raise RuntimeError(f"Missing consolidated policy weights at {model}")
+        staging.rename(destination)
+
     async def _save_checkpoint_impl(
         self,
         step_metrics: dict[str, Any],
@@ -5424,7 +5614,9 @@ class SingleControllerActor:
         deadline = self._async_cfg.generation_fleet_health.refit_timeout_s
         return None if deadline is None else deadline + self._REFIT_UNWIND_GRACE_S
 
-    async def _sync_weights_within(self, kv_scales, what: str) -> None:
+    async def _sync_weights_within(
+        self, kv_scales, what: str, *, synchronizer: WeightSynchronizer | None = None
+    ) -> None:
         """Run the refit off-loop, and stop waiting if it outlives the deadline.
 
         WHY THIS IS NEEDED ON TOP OF EVERY WORKER-SIDE BOUND. A frozen-but-alive rank is a
@@ -5453,13 +5645,14 @@ class SingleControllerActor:
         is bounded-failure-first rather than resume-and-forget.
         """
         budget_s = self._refit_await_budget_s()
-        if isinstance(self._weight_synchronizer, RemoteWeightSynchronizer):
+        if synchronizer is None:
+            synchronizer = self._weight_synchronizer
+        if isinstance(synchronizer, RemoteWeightSynchronizer):
             await self._sync_weights_in_refit_actor(kv_scales, what, budget_s)
             return
+        sync_weights = synchronizer.sync_weights
         if budget_s is None:
-            await asyncio.to_thread(
-                self._weight_synchronizer.sync_weights, kv_scales=kv_scales
-            )
+            await asyncio.to_thread(sync_weights, kv_scales=kv_scales)
             return
 
         loop = asyncio.get_running_loop()
@@ -5473,7 +5666,7 @@ class SingleControllerActor:
 
         def _run() -> None:
             try:
-                self._weight_synchronizer.sync_weights(kv_scales=kv_scales)
+                sync_weights(kv_scales=kv_scales)
             except BaseException as exc:  # noqa: BLE001 - re-raised on the loop below
                 loop.call_soon_threadsafe(_settle, settled.set_exception, exc)
             else:
@@ -5563,18 +5756,116 @@ class SingleControllerActor:
             The number of stale in-flight rollout groups aborted before the
             weight synchronization.
         """
-        gate = self._colocated_rollout_gate
+        gate = self._semi_async_gate or self._colocated_rollout_gate
         if gate is not None:
+            continuous_tail = (
+                isinstance(gate, SemiAsyncRolloutGate)
+                and gate.continuous_tail
+                and self._tail_generation is not None
+            )
+            if continuous_tail:
+                assert self._tail_generation is not None
+                assert self._tail_synchronizer is not None
+                max_staleness = getattr(
+                    self._async_cfg.sampler, "max_staleness_versions", 1
+                )
+                min_keep_version = self._trainer_version - max_staleness
+                with self._timer.time("drain_rollouts_before_refit"):
+                    await gate.pause_tail(
+                        self._async_cfg.rollout_drain_timeout_s,
+                        drain_older_than=min_keep_version,
+                    )
+                with self._timer.time("prepare_colocated_refit"):
+                    kv_scales = await self._calibrate_refit_kv_scales(calibration_data)
+                    await asyncio.to_thread(self._trainer.sync_params_before_refit)
+                timeout_s = self._refit_await_budget_s()
+                if timeout_s is None:
+                    timeout_s = self._GENERATION_CONTROL_TIMEOUT_S
+                clear_cache = self._async_cfg.recompute_kv_cache_after_weight_updates
+                with self._timer.time("refit_tail_vllm"):
+                    tail_paused = await asyncio.to_thread(
+                        self._tail_generation.pause_generation_for_refit,
+                        clear_cache=clear_cache,
+                        timeout_s=timeout_s,
+                    )
+                    await self._sync_weights_within(
+                        kv_scales, "tail", synchronizer=self._tail_synchronizer
+                    )
+                    tail_resumed = await asyncio.to_thread(
+                        self._tail_generation.resume_generation_after_refit,
+                        timeout_s=timeout_s,
+                    )
+                    if tail_paused and not tail_resumed:
+                        raise RuntimeError(
+                            "Failed to resume tail generation after refit pause"
+                        )
+                    if not tail_paused and not await asyncio.to_thread(
+                        self._tail_generation.invalidate_kv_cache
+                    ):
+                        raise RuntimeError("Tail vLLM did not reset its prefix cache")
+                # Tail GPUs are disjoint from primary: publish the new version to
+                # tail immediately so it overlaps with primary's IPC refit.
+                self._rollout_manager.set_weight_version(self._trainer_version)
+                gate.resume_tail(self._trainer_version)
+                try:
+                    with self._timer.time("refit_colocated_vllm"):
+                        await self._sync_weights_within(kv_scales, "colocated")
+                        if not await asyncio.to_thread(self._gen.invalidate_kv_cache):
+                            raise RuntimeError(
+                                "vLLM did not reset its prefix cache after colocated refit"
+                            )
+                except BaseException:
+                    self._rollout_permitted.clear()
+                    raise
+                self._record_refit_landed(self._refit_participants())
+                self._rollout_trace.emit(
+                    "weights_synced", weight_version=self._trainer_version
+                )
+                self._rollout_manager.resume_request_deadlines()
+                gate.publish(self._trainer_version)
+                await asyncio.sleep(0)
+                return 0
+
             # The training boundary has already drained and put vLLM to sleep.
             # IPC wakes weights for transfer, offloads the trainer, then wakes KV.
-            await gate.close_and_drain(self._async_cfg.rollout_drain_timeout_s)
-            kv_scales = await self._calibrate_refit_kv_scales(calibration_data)
-            await asyncio.to_thread(self._trainer.sync_params_before_refit)
-            await self._sync_weights_within(kv_scales, "colocated")
-            if not await asyncio.to_thread(self._gen.invalidate_kv_cache):
-                raise RuntimeError(
-                    "vLLM did not reset its prefix cache after colocated refit"
+            with self._timer.time("drain_rollouts_before_refit"):
+                await gate.close_and_drain(self._async_cfg.rollout_drain_timeout_s)
+            with self._timer.time("prepare_colocated_refit"):
+                kv_scales = await self._calibrate_refit_kv_scales(calibration_data)
+                await asyncio.to_thread(self._trainer.sync_params_before_refit)
+            if self._tail_generation is not None:
+                assert self._tail_synchronizer is not None
+                # NCCL sends the resident policy to the disjoint tail nodes before
+                # the shared-GPU IPC path offloads it and wakes the primary vLLM.
+                with self._timer.time("refit_tail_vllm"):
+                    await self._sync_weights_within(
+                        kv_scales, "tail", synchronizer=self._tail_synchronizer
+                    )
+                    if not await asyncio.to_thread(
+                        self._tail_generation.invalidate_kv_cache
+                    ):
+                        raise RuntimeError("Tail vLLM did not reset its prefix cache")
+            with self._timer.time("refit_colocated_vllm"):
+                await self._sync_weights_within(kv_scales, "colocated")
+                if not await asyncio.to_thread(self._gen.invalidate_kv_cache):
+                    raise RuntimeError(
+                        "vLLM did not reset its prefix cache after colocated refit"
+                    )
+            if (
+                self._semi_async_gate is not None
+                and self._master_config.token_capture.enabled
+            ):
+                # All admitted episodes have drained. Publish capture metadata
+                # for both fleets only after both have received the new weights,
+                # and before any new Gym model call is allowed to run.
+                await asyncio.to_thread(
+                    self._gen.set_rollout_weight_version, self._trainer_version
                 )
+                if self._tail_generation is not None:
+                    await asyncio.to_thread(
+                        self._tail_generation.set_rollout_weight_version,
+                        self._trainer_version,
+                    )
             self._record_refit_landed(self._refit_participants())
             self._rollout_manager.set_weight_version(self._trainer_version)
             self._rollout_trace.emit(
@@ -5582,6 +5873,10 @@ class SingleControllerActor:
             )
             self._rollout_manager.resume_request_deadlines()
             gate.publish(self._trainer_version)
+            if self._semi_async_gate is not None:
+                # Let already-waiting tail prompts enter the tail pool before
+                # the next step closes primary (e.g. if the buffer is already full).
+                await asyncio.sleep(0)
             return 0
 
         self._rollout_permitted.clear()

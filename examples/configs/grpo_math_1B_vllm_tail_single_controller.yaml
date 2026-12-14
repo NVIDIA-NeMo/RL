@@ -1,0 +1,35 @@
+# Two-node text GRPO smoke. One whole node runs vLLM while the other alternates
+# between rollout and training. The tail node is included in the total budget.
+# Compare with grpo_math_1B_vllm_colocated_single_controller.yaml using the same
+# cluster, dataset, hyperparameters, and number of updates.
+defaults: grpo_math_1B_vllm_colocated_single_controller.yaml
+
+grpo:
+  num_prompts_per_step: 8
+  num_generations_per_prompt: 4
+  max_num_steps: 3
+
+loss_fn:
+  use_importance_sampling_correction: true
+
+cluster:
+  num_nodes: 2
+  gpus_per_node: 4
+
+async_rl:
+  strict_colocated_rollout: false
+  semi_async_tail_nodes: 1
+  semi_async_tail_group_limit: 8
+  rollout_drain_timeout_s: 120
+  max_inflight_prompts: 16
+  max_buffered_rollouts: 16
+  sampler:
+    name: windowed
+    max_staleness_versions: 1
+  generation_fleet_health:
+    refit_timeout_s: 300
+
+logger:
+  log_dir: logs/grpo-vllm-semi-async-tail-single-controller
+  wandb:
+    name: grpo-vllm-semi-async-tail-single-controller

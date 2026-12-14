@@ -136,6 +136,7 @@ from nemo_rl.experience.failures import (
 from nemo_rl.experience.interfaces import (
     NEMO_GYM_GROUP_ATTEMPT_KEY,
     NEMO_GYM_GROUP_ID_KEY,
+    NEMO_GYM_POLICY_POOL_KEY,
     NEMO_GYM_ROLLOUT_INDEX_KEY,
     NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY,
 )
@@ -796,6 +797,7 @@ class NemoGymConfig(TypedDict):
 # agent derives the id from the run body and stamps /ng-rollout/<id> on every
 # model call, so the TQ sample id IS the capture key end to end.
 _POLICY_SERVER_NAME = "policy_model"
+_TAIL_POLICY_SERVER_NAME = "policy_model_tail"
 _NG_ROLLOUT_ID_BODY_KEY = "_ng_rollout_id"
 _TOKEN_CAPTURE_CONTROL_PREFIX = "/training-token-capture/control"
 _TOKEN_CAPTURE_CONTROL_ENV = "NEMO_GYM_TOKEN_CAPTURE_CONTROL_TOKEN"
@@ -824,6 +826,15 @@ def _mask_undrained_receipt(receipt: dict) -> dict:
 # the token-capture secret: as an environment interpolation each server
 # resolves in its own process, never as a value in the serialized config.
 _POLICY_API_KEY_ENV = "NEMO_RL_POLICY_API_KEY"
+_TAIL_POLICY_API_KEY_ENV = "NEMO_RL_TAIL_POLICY_API_KEY"
+
+
+@dataclass(frozen=True)
+class NemoGymTailPolicyEndpoint:
+    """The run-local tail endpoint, passed separately from Gym's config."""
+
+    base_url: str
+    api_key: str = field(repr=False)
 
 
 def _reject_queued_environment_servers(global_config: Mapping[str, Any]) -> None:
@@ -1354,7 +1365,9 @@ class NemoGym(EnvironmentInterface):
         self._require_spinup()
         await asyncio.to_thread(self.rh.poll)
 
-    def _spinup(self) -> None:
+    def _spinup(
+        self, tail_policy_endpoint: NemoGymTailPolicyEndpoint | None = None
+    ) -> None:
         """Start the NeMo-Gym head server and rollout collection helper.
 
         Deferred from __init__ so the actor can be created cheaply (and
@@ -1403,6 +1416,14 @@ class NemoGym(EnvironmentInterface):
         else:
             initial_global_config_dict["policy_api_key"] = "dummy_key"
         initial_global_config_dict["policy_base_url"] = self.cfg["base_urls"]
+        if tail_policy_endpoint is not None:
+            os.environ[_TAIL_POLICY_API_KEY_ENV] = tail_policy_endpoint.api_key
+            initial_global_config_dict["tail_policy_api_key"] = (
+                f"${{oc.env:{_TAIL_POLICY_API_KEY_ENV}}}"
+            )
+            initial_global_config_dict["tail_policy_base_url"] = (
+                tail_policy_endpoint.base_url
+            )
         # In multinode runs, Gym-managed service configs must advertise a real node IP
         # rather than falling back to localhost, or remote workers will connect to
         # their own loopback interface instead of the actor-hosted service.
@@ -1477,6 +1498,11 @@ Depending on your data shape, you may want to change these values."""
             for name, block in initial_global_config_dict.items()
             if isinstance(block, Mapping) and block.get("_copy") == _POLICY_SERVER_NAME
         ]
+        if (
+            tail_policy_endpoint is not None
+            and _TAIL_POLICY_SERVER_NAME not in required
+        ):
+            required.append(_TAIL_POLICY_SERVER_NAME)
         for name in sampling_block.get("required_model_servers") or []:
             if name not in required:
                 required.append(name)
@@ -1789,12 +1815,19 @@ Depending on your data shape, you may want to change these values."""
             deadline_ts=deadline_ts,
         )
 
-    async def _control(self, method: str, path: str, **kwargs: Any) -> dict:
+    async def _control(
+        self,
+        method: str,
+        path: str,
+        *,
+        server_name: str = _POLICY_SERVER_NAME,
+        **kwargs: Any,
+    ) -> dict:
         headers = {**kwargs.pop("headers", {}), **self._control_headers}
         try:
             response = await asyncio.wait_for(
                 self._control_client().request(
-                    server_name=_POLICY_SERVER_NAME,
+                    server_name=server_name,
                     url_path=path,
                     method=method,
                     headers=headers,
@@ -2248,7 +2281,9 @@ Depending on your data shape, you may want to change these values."""
                 if close is not None:
                     await close()
 
-    async def _drained_manifest(self, rollout_id: str) -> dict:
+    async def _drained_manifest(
+        self, rollout_id: str, *, policy_pool: str | None = None
+    ) -> dict:
         """Fetch the terminal ledger manifest, draining in-flight capture calls.
 
         Ending a session at its budget can leave its final call still
@@ -2270,10 +2305,16 @@ Depending on your data shape, you may want to change these values."""
             if self._forest_training
             else ("GET", "manifest")
         )
+        # The named model servers have separate capture ledgers. A tail
+        # rollout's admission close and every read must go to the same ledger.
+        control_route = (
+            {"server_name": _TAIL_POLICY_SERVER_NAME} if policy_pool == "tail" else {}
+        )
         while True:
             manifest = await self._control(
                 method,
                 f"{_TOKEN_CAPTURE_CONTROL_PREFIX}/rollouts/{rollout_id}/{operation}",
+                **control_route,
             )
             method, operation = "GET", "manifest"
             failed = {
@@ -2350,7 +2391,9 @@ Depending on your data shape, you may want to change these values."""
             scored_response = None
         receipt = None
         try:
-            manifest = await self._drained_manifest(rollout_id)
+            manifest = await self._drained_manifest(
+                rollout_id, policy_pool=nemo_gym_row.get(NEMO_GYM_POLICY_POOL_KEY)
+            )
             receipt = _mask_undrained_receipt(
                 self._assemble_receipt(
                     rollout_id,
@@ -2401,7 +2444,9 @@ Depending on your data shape, you may want to change these values."""
             raise ValueError(
                 "Captured history requires an explicit finite verifier reward"
             )
-        manifest = await self._drained_manifest(owner)
+        manifest = await self._drained_manifest(
+            owner, policy_pool=row.get(NEMO_GYM_POLICY_POOL_KEY)
+        )
         parsed = RolloutManifest.model_validate(manifest)
         if parsed.capture_key != owner:
             raise ValueError("Capture manifest belongs to another dispatched attempt")
@@ -3936,6 +3981,7 @@ def build_nemo_gym_actors(
     generation_prefix_cuts_enabled: bool = False,
     token_capture: Optional[dict[str, Any]] = None,
     policy_api_key: Optional[str] = None,
+    tail_policy_endpoint: NemoGymTailPolicyEndpoint | None = None,
     pg_ready_timeout: float = DEFAULT_SHARD_PG_READY_TIMEOUT_SECONDS,
     spinup_timeout: float = DEFAULT_SHARD_SPINUP_TIMEOUT_SECONDS,
     checkpoint_state_root: Optional[str] = None,
@@ -3956,6 +4002,8 @@ def build_nemo_gym_actors(
         generation_prefix_cuts_enabled: Let Gym cut active model calls at a
             checkpoint so a restore resumes them from their decoded prefix.
             Requires ``turn_checkpointing_enabled``.
+        tail_policy_endpoint: Optional dedicated policy router; its URL and an
+            environment reference to its key are published as Gym globals.
         checkpoint_state_root: An absolute directory that belongs to this run
             and its restarts. With ``turn_checkpointing_enabled``, each actor's
             Gym servers record under it the external state their checkpoints
@@ -3989,6 +4037,7 @@ def build_nemo_gym_actors(
             mask_sample_rule_fields=mask_sample_rule_fields,
             token_capture=token_capture,
             policy_api_key=policy_api_key,
+            tail_policy_endpoint=tail_policy_endpoint,
             multi_harness=multi_harness,
             checkpoint_state_root=checkpoint_state_root,
         )
@@ -4006,6 +4055,7 @@ def build_nemo_gym_actors(
         mask_sample_rule_fields=mask_sample_rule_fields,
         token_capture=token_capture,
         policy_api_key=policy_api_key,
+        tail_policy_endpoint=tail_policy_endpoint,
         pg_ready_timeout=pg_ready_timeout,
         spinup_timeout=spinup_timeout,
         multi_harness=multi_harness,
@@ -4026,6 +4076,7 @@ def _build_single_gym_actor(
     mask_sample_rule_fields: tuple[str, ...],
     token_capture: Optional[dict[str, Any]],
     policy_api_key: Optional[str] = None,
+    tail_policy_endpoint: NemoGymTailPolicyEndpoint | None = None,
     multi_harness: MultiHarnessConfig | None = None,
     checkpoint_state_root: Optional[str] = None,
 ) -> NemoGymShardSet:
@@ -4060,7 +4111,8 @@ def _build_single_gym_actor(
     actor = NemoGym.options(**actor_options).remote(actor_config)
     shard_set = NemoGymShardSet(handles={DEFAULT_SHARD_NAME: [actor]})
     try:
-        ray.get(actor._spinup.remote())
+        spinup_args = (tail_policy_endpoint,) if tail_policy_endpoint else ()
+        ray.get(actor._spinup.remote(*spinup_args))
         _, routes = ray.get(
             [
                 actor.set_tokenizer.remote(tokenizer),
@@ -4104,6 +4156,7 @@ def _build_sharded_gym_actors(
     mask_sample_rule_fields: tuple[str, ...],
     token_capture: Optional[dict[str, Any]],
     policy_api_key: Optional[str] = None,
+    tail_policy_endpoint: NemoGymTailPolicyEndpoint | None = None,
     pg_ready_timeout: float,
     spinup_timeout: float,
     multi_harness: MultiHarnessConfig | None = None,
@@ -4225,6 +4278,7 @@ def _build_sharded_gym_actors(
             spinup_timeout,
             tokenizer=tokenizer,
             turn_checkpointing_enabled=turn_checkpointing_enabled,
+            tail_policy_endpoint=tail_policy_endpoint,
         )
         (
             shard_set.route_to_shard,
@@ -4250,6 +4304,7 @@ def _spinup_shards_concurrently(
     *,
     tokenizer: PreTrainedTokenizerBase,
     turn_checkpointing_enabled: bool = False,
+    tail_policy_endpoint: NemoGymTailPolicyEndpoint | None = None,
 ) -> None:
     """Start every shard at once, naming the shard behind any failure.
 
@@ -4271,8 +4326,9 @@ def _spinup_shards_concurrently(
     ]
     deadline = monotonic() + spinup_timeout
 
+    spinup_args = (tail_policy_endpoint,) if tail_policy_endpoint else ()
     pending = [
-        (shard_name, replica, handle._spinup.remote())
+        (shard_name, replica, handle._spinup.remote(*spinup_args))
         for shard_name, replica, handle in instance_handles
     ]
     for shard_name, replica, reference in pending:

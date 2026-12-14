@@ -2634,26 +2634,56 @@ def test_spinup_hands_gym_the_policy_api_key_through_the_environment(monkeypatch
     )
     monkeypatch.setattr(nemo_gym_mod, "_get_node_ip_local", lambda: "127.0.0.1")
     monkeypatch.delenv("NEMO_RL_POLICY_API_KEY", raising=False)
+    monkeypatch.delenv("NEMO_RL_TAIL_POLICY_API_KEY", raising=False)
 
-    def spin_up(policy_api_key):
+    def spin_up(policy_api_key, tail_policy_endpoint=None):
+        initial = (
+            {
+                "policy_model_tail": {
+                    "_copy": "policy_model",
+                    "responses_api_models": {
+                        "vllm_model": {
+                            "base_url": "${tail_policy_base_url}",
+                            "api_key": "${tail_policy_api_key}",
+                        }
+                    },
+                }
+            }
+            if tail_policy_endpoint is not None
+            else {}
+        )
         cfg = {
-            "initial_global_config_dict": {},
+            "initial_global_config_dict": initial,
             "model_name": "policy",
             "base_urls": ["http://127.0.0.1:1/v1"],
         }
         if policy_api_key is not None:
             cfg["policy_api_key"] = policy_api_key
-        NemoGym.__ray_metadata__.modified_class(cfg)._spinup()
+        NemoGym.__ray_metadata__.modified_class(cfg)._spinup(tail_policy_endpoint)
         return started[-1]
 
-    with_key = spin_up("per-job-key")
+    tail = nemo_gym_mod.NemoGymTailPolicyEndpoint(
+        base_url="http://127.0.0.1:2/v1", api_key="tail-test-key"
+    )
+    with_key = spin_up("per-job-key", tail)
     assert with_key["policy_api_key"] == "${oc.env:NEMO_RL_POLICY_API_KEY}"
     assert os.environ["NEMO_RL_POLICY_API_KEY"] == "per-job-key"
+    assert with_key["tail_policy_api_key"] == "${oc.env:NEMO_RL_TAIL_POLICY_API_KEY}"
+    assert tail.api_key not in repr(with_key)
+    assert tail.api_key not in repr(tail)
+    assert with_key["policy_base_url"] == ["http://127.0.0.1:1/v1"]
+    model = OmegaConf.create(with_key).policy_model_tail.responses_api_models.vllm_model
+    assert model.base_url == tail.base_url
+    assert model.api_key == tail.api_key
 
     monkeypatch.delenv("NEMO_RL_POLICY_API_KEY", raising=False)
+    monkeypatch.delenv("NEMO_RL_TAIL_POLICY_API_KEY", raising=False)
     without_key = spin_up(None)
     assert without_key["policy_api_key"] == "dummy_key"
     assert "NEMO_RL_POLICY_API_KEY" not in os.environ
+    assert "tail_policy_base_url" not in without_key
+    assert "tail_policy_api_key" not in without_key
+    assert "NEMO_RL_TAIL_POLICY_API_KEY" not in os.environ
 
 
 def _fake_gym_run_helper(monkeypatch, gym_mod, gym_cli, gym_rollout_collection):

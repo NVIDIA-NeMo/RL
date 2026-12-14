@@ -520,6 +520,13 @@ class WindowedSampler(BaseSampler):
                     i,
                 )
             )
+        else:
+            valid_idxs.sort(
+                key=lambda i: (
+                    self._buffer.start_weight_list[i],
+                    i,
+                )
+            )
         return await self._finalize_selection(
             valid_idxs,
             min_prompt_groups,

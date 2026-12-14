@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from time import monotonic
 from typing import Any, Optional
 
 import ray
@@ -60,6 +61,58 @@ _SKIPPED_RESPONSE_HEADERS = frozenset(
 # Body chunk size for the streaming pass-through. Large enough that a long completion
 # does not cost thousands of iterations, small enough not to buffer a whole response.
 _STREAM_CHUNK_BYTES = 64 * 1024
+_GENERATION_PATHS = frozenset({"/v1/chat/completions", "/v1/responses"})
+
+
+class _GenerationOverlap:
+    """Union of generation request time intersecting one training window.
+
+    Requests enter and leave on the HTTP server thread; the controller opens
+    and closes the window through Ray on the actor thread.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._inflight = 0
+        self._training = False
+        self._overlap_started: float | None = None
+        self._overlap_s = 0.0
+
+    def _update(self) -> None:
+        if self._training and self._inflight:
+            if self._overlap_started is None:
+                self._overlap_started = monotonic()
+        elif self._overlap_started is not None:
+            self._overlap_s += monotonic() - self._overlap_started
+            self._overlap_started = None
+
+    def request_started(self) -> None:
+        with self._lock:
+            self._inflight += 1
+            self._update()
+
+    def request_finished(self) -> None:
+        with self._lock:
+            self._inflight -= 1
+            self._update()
+
+    def start_training_window(self) -> None:
+        with self._lock:
+            if self._training:
+                raise RuntimeError("Generation overlap training window already open")
+            self._overlap_s = 0.0
+            self._training = True
+            self._update()
+
+    def finish_training_window(self) -> float | None:
+        with self._lock:
+            if not self._training:
+                # An actor restart can lose the open window. Report a missing
+                # measurement instead of silently treating it as zero overlap.
+                return None
+            self._training = False
+            self._update()
+            return self._overlap_s
 
 
 def _error_body(message: str, code: str) -> dict[str, Any]:
@@ -80,6 +133,7 @@ class GenerationRouterImpl:
         connect_timeout_s: float,
         no_healthy_backend_status: int,
         health_managed: bool = False,
+        track_generation_overlap: bool = False,
     ) -> None:
         if not backend_urls:
             raise ValueError("GenerationRouter requires at least one backend URL")
@@ -111,6 +165,19 @@ class GenerationRouterImpl:
         self._backend_error_total = 0
         self._thread: Optional[threading.Thread] = None
         self._socket: Any = None
+        self._generation_overlap = (
+            _GenerationOverlap() if track_generation_overlap else None
+        )
+
+    def start_training_window(self) -> None:
+        if self._generation_overlap is None:
+            raise RuntimeError("Generation overlap monitoring is disabled")
+        self._generation_overlap.start_training_window()
+
+    def finish_training_window(self) -> float | None:
+        if self._generation_overlap is None:
+            raise RuntimeError("Generation overlap monitoring is disabled")
+        return self._generation_overlap.finish_training_window()
 
     def base_url(self) -> str:
         """The single URL handed to NeMo-Gym. Stable for the life of the run.
@@ -223,6 +290,13 @@ class GenerationRouterImpl:
                 status=self._no_healthy_backend_status,
             )
 
+        overlap = (
+            self._generation_overlap
+            if request.method == "POST" and request.rel_url.path in _GENERATION_PATHS
+            else None
+        )
+        if overlap is not None:
+            overlap.request_started()
         self._inflight[backend] = self._inflight.get(backend, 0) + 1
         try:
             return await self._forward(request, backend)
@@ -254,6 +328,8 @@ class GenerationRouterImpl:
             return self._on_backend_error(backend, error)
         finally:
             self._inflight[backend] = max(0, self._inflight.get(backend, 0) - 1)
+            if overlap is not None:
+                overlap.request_finished()
 
     def _on_backend_error(self, backend: str, error: BaseException) -> Any:
         """Answer for a backend that failed, deliberately rather than by accident.

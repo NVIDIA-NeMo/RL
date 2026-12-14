@@ -27,6 +27,8 @@ import time
 import warnings
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from concurrent.futures import TimeoutError as FuturesTimeoutError
+from contextlib import ExitStack, suppress
+from copy import deepcopy
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -130,6 +132,7 @@ from nemo_rl.distributed.virtual_cluster import (
 from nemo_rl.environments.interfaces import EnvironmentInterface
 from nemo_rl.environments.nemo_gym import (
     NemoGymShardSet,
+    NemoGymTailPolicyEndpoint,
     build_nemo_gym_actors,
     collect_dataset_agent_names,
     set_nemo_gym_log_dir,
@@ -255,6 +258,9 @@ class SingleControllerActorArgs:
     # warmup_first_pass's arguments when the controller runs the trainer warm-up;
     # None when setup already ran it or it does not run.
     trainer_warmup_kwargs: Optional[dict[str, Any]] = None
+    tail_generation: Optional[VllmGeneration] = None
+    tail_synchronizer: Optional[WeightSynchronizer] = None
+    tail_generation_router: Optional[ray.actor.ActorHandle[GenerationRouterImpl]] = None
 
 
 # Checkpoints written before loss_normalization was recorded could only have
@@ -632,9 +638,9 @@ def _build_clusters(
 ]:
     """Allocate student clusters while leaving validated nodes for teachers.
 
-    Colocated (Megatron generation only) shares one cluster for policy and generation;
-    other backends split nodes into training and inference clusters. Dedicated value
-    resources reserve a third cluster.
+    Colocated policy and primary generation share one cluster. The opt-in tail pool
+    is allocated separately from the nodes subtracted here. Disaggregated generation
+    and dedicated value workers each receive their own cluster.
     """
     cluster_config = master_config.cluster
     generation_config = master_config.policy["generation"]
@@ -650,7 +656,12 @@ def _build_clusters(
     value_nodes = (
         cast(int, master_config.value["resources"].num_nodes) if dedicated_value else 0
     )
-    policy_nodes = num_nodes - teacher_nodes - value_nodes
+    policy_nodes = (
+        num_nodes
+        - teacher_nodes
+        - value_nodes
+        - master_config.async_rl.semi_async_tail_nodes
+    )
     if policy_nodes <= 0:
         raise ValueError(
             "cluster.num_nodes must leave at least one node for the student after "
@@ -815,6 +826,22 @@ def _build_clusters(
     return train_cluster, inference_cluster, value_cluster, teacher_topology
 
 
+def _build_tail_cluster(master_config: MasterConfig) -> RayVirtualCluster | None:
+    tail_nodes = master_config.async_rl.semi_async_tail_nodes
+    if not tail_nodes:
+        return None
+    config = master_config.cluster
+    return RayVirtualCluster(
+        name="sc_tail_inference_cluster",
+        bundle_ct_per_node_list=[config.gpus_per_node] * tail_nodes,
+        use_gpus=True,
+        num_gpus_per_node=config.gpus_per_node,
+        max_colocated_worker_groups=1,
+        port_range_low=config.master_port_range_low,
+        port_range_high=config.master_port_range_high,
+    )
+
+
 def _apply_vllm_generation_config(master_config: MasterConfig) -> None:
     """Write the generation-config keys vLLM derives from the policy (idempotent)."""
     generation_config = master_config.policy["generation"]
@@ -824,6 +851,26 @@ def _apply_vllm_generation_config(master_config: MasterConfig) -> None:
         vllm_config.setdefault("vllm_kwargs", {}), master_config.policy
     )
     configure_vllm_for_router_replay(master_config.policy)
+
+
+def _build_tail_generation(
+    tail_cluster: RayVirtualCluster,
+    generation_config: VllmConfig,
+    *,
+    defer_model_load: bool = False,
+) -> VllmGeneration:
+    tail_config = deepcopy(generation_config)
+    tail_config["colocated"]["enabled"] = False
+    if defer_model_load:
+        # vLLM generates a fresh key for this fleet without mutating the config.
+        tail_config["vllm_cfg"]["http_server_api_key_required"] = True
+    # Ray names actors by fleet prefix and rank, not by placement group.
+    return VllmGeneration(
+        cluster=tail_cluster,
+        config=tail_config,
+        name_prefix="vllm_tail",
+        defer_model_load=defer_model_load,
+    )
 
 
 def _build_generation(
@@ -1017,6 +1064,7 @@ def _spinup_gym(
     base_urls: list[str],
     tokenizer: PreTrainedTokenizerBase,
     policy_api_key: Optional[str],
+    tail_policy_endpoint: NemoGymTailPolicyEndpoint | None = None,
 ) -> tuple[NemoGymShardSet, float]:
     """Spin up the NeMo-Gym shard set against the reserved vLLM URLs.
 
@@ -1027,6 +1075,7 @@ def _spinup_gym(
             call. See NemoGym.set_tokenizer.
         policy_api_key: The bearer token the vLLM server requires on its OpenAI
             routes (VllmGeneration.http_server_api_key), or None when it checks none.
+        tail_policy_endpoint: Isolated Gym-facing tail router, when configured.
 
     Returns:
         A tuple of (NeMo-Gym shard set, wall time spent in this call).
@@ -1060,6 +1109,7 @@ def _spinup_gym(
         enable_router_replay=enable_router_replay,
         use_fastokens=bool(policy_config["tokenizer"].get("use_fastokens")),
         policy_api_key=policy_api_key,
+        tail_policy_endpoint=tail_policy_endpoint,
         turn_checkpointing_enabled=turn_checkpointing,
         generation_prefix_cuts_enabled=(
             master_config.rollout_recovery.generation_prefix_cuts_enabled
@@ -1208,13 +1258,18 @@ def _shard_base_urls(generation: Any) -> Optional[list[Optional[str]]]:
 
 
 def _maybe_start_generation_router(
-    base_urls: list[Optional[str]], master_config: MasterConfig
+    base_urls: list[Optional[str]],
+    master_config: MasterConfig,
+    *,
+    track_generation_overlap: bool = False,
 ) -> Any:
     """Start the NeMo-Gym-facing router, if enabled.
 
     Args:
         base_urls: OpenAI server URLs for the router.
         master_config: SingleController MasterConfig.
+        track_generation_overlap: Set only for the isolated tail router. The
+            primary fleet's health monitor does not manage its membership.
 
     Returns:
         The router actor handle, or None when the router is disabled.
@@ -1223,7 +1278,11 @@ def _maybe_start_generation_router(
     if not router_config.enabled:
         return None
 
-    if not master_config.async_rl.generation_fleet_health.enabled:
+    health_managed = (
+        master_config.async_rl.generation_fleet_health.enabled
+        and not track_generation_overlap
+    )
+    if not health_managed and not track_generation_overlap:
         # Legitimate, but the operator should know what they are not getting: nothing
         # ever calls set_serving_backends, so the router stays health-blind for the run.
         # It still delivers the stable URL Gym never re-resolves, a backend deadline Gym
@@ -1262,14 +1321,25 @@ def _maybe_start_generation_router(
         # Only a monitor-driven run ever pushes membership, and the router's reflex drop
         # of a failing backend is only safe because a later push restores it. Without
         # one, arming the reflex would retire backends permanently.
-        health_managed=master_config.async_rl.generation_fleet_health.enabled,
+        health_managed=health_managed,
+        track_generation_overlap=track_generation_overlap,
     )
     # Resolve the URL now so the driver fails here rather than inside Gym if the actor
     # could not start. The router binds its socket inside __init__, so a port conflict
     # fails actor construction and surfaces here with the port in the traceback.
-    base_url = ray.get(router.base_url.remote())
-    print(f"📡 Policy router fronting {len(backend_urls)} backend(s) at {base_url}")
+    try:
+        base_url = ray.get(router.base_url.remote())
+    except BaseException:
+        _cleanup_setup_endpoint(partial(ray.kill, router))
+        raise
+    pool = "Tail policy" if track_generation_overlap else "Policy"
+    print(f"📡 {pool} router fronting {len(backend_urls)} backend(s) at {base_url}")
     return router
+
+
+def _cleanup_setup_endpoint(shutdown: Callable[[], Any]) -> None:
+    with suppress(Exception):
+        shutdown()
 
 
 def _build_advantage_estimator(master_config: MasterConfig) -> Any:
@@ -1472,6 +1542,28 @@ def setup_single_controller(
         A tuple of (pre-built SC actor args, driver-side per-phase timings
         logged by the SC actor).
     """
+    with ExitStack() as endpoint_cleanup:
+        result = _setup_single_controller(
+            master_config,
+            tokenizer,
+            processor=processor,
+            partition_id=partition_id,
+            simulator=simulator,
+            endpoint_cleanup=endpoint_cleanup,
+        )
+        endpoint_cleanup.pop_all()
+        return result
+
+
+def _setup_single_controller(
+    master_config: MasterConfig,
+    tokenizer: PreTrainedTokenizerBase,
+    *,
+    processor: Optional[AutoProcessor],
+    partition_id: str,
+    simulator: Optional[SimulatorConfig],
+    endpoint_cleanup: ExitStack,
+) -> tuple[SingleControllerActorArgs, SetupTimingMetrics]:
     validate_single_controller_config(master_config)
     if simulator is not None:
         validate_simulator_config(master_config, simulator)
@@ -2139,6 +2231,20 @@ def setup_single_controller(
     dedicated_value = value_cluster is not None
     colocated = generation_config["colocated"]["enabled"]
     segment_size = master_config.cluster.segment_size
+    tail_cluster = _build_tail_cluster(master_config)
+    gym_tail = use_nemo_gym and tail_cluster is not None
+    tail_generation = None
+    tail_generation_router = None
+    if tail_cluster is not None:
+        if simulator is not None or train_cluster is None:
+            raise ValueError("The semi-async tail pool requires a real GRPO trainer")
+        if gym_tail:
+            endpoint_cleanup.callback(_cleanup_setup_endpoint, tail_cluster.shutdown)
+            if not master_config.async_rl.generation_router.enabled:
+                raise ValueError(
+                    "A NeMo-Gym tail pool requires generation_router.enabled"
+                )
+        reserve_disjoint_clusters(train_cluster, tail_cluster)
 
     # Claim constrained training nodes before unconstrained inference or Gym
     # tasks can consume them. This matters when inference topology alignment
@@ -2437,12 +2543,17 @@ def setup_single_controller(
             )
             defer_generation_model_load = True
             gym_base_urls = generation.client_base_urls
+            if gym_tail:
+                endpoint_cleanup.callback(_cleanup_setup_endpoint, generation.shutdown)
         # Before the Gym task is built, so Gym can be handed the router's single URL.
-        # These two statements are the only failable ones related to the port holder's creation.
         try:
             generation_router = _maybe_start_generation_router(
                 gym_base_urls, master_config
             )
+            if gym_tail and generation_router is not None:
+                endpoint_cleanup.callback(
+                    _cleanup_setup_endpoint, partial(ray.kill, generation_router)
+                )
             gym_spinup_base_urls = (
                 [ray.get(generation_router.base_url.remote())]
                 if generation_router is not None
@@ -2452,6 +2563,32 @@ def setup_single_controller(
             for megatron_port_holder in megatron_port_holders:
                 ray.kill(megatron_port_holder)
             raise
+        tail_policy_endpoint = None
+        if gym_tail:
+            assert tail_cluster is not None
+            tail_generation = _build_tail_generation(
+                tail_cluster, cast(VllmConfig, generation_config), defer_model_load=True
+            )
+            endpoint_cleanup.callback(_cleanup_setup_endpoint, tail_generation.shutdown)
+            tail_generation_router = _maybe_start_generation_router(
+                tail_generation.client_base_urls,
+                master_config,
+                track_generation_overlap=True,
+            )
+            assert tail_generation_router is not None
+            endpoint_cleanup.callback(
+                _cleanup_setup_endpoint, partial(ray.kill, tail_generation_router)
+            )
+            assert tail_generation.http_server_api_key is not None
+            tail_policy_endpoint = NemoGymTailPolicyEndpoint(
+                base_url=ray.get(tail_generation_router.base_url.remote()),
+                api_key=tail_generation.http_server_api_key,
+            )
+            # Both fleets must be able to answer Gym's startup requests. Complete
+            # the deferred load on the tail's own GPUs, alongside Gym/primary.
+            build_tasks["tail_generation"] = partial(
+                _finish_deferred_generation, generation=tail_generation
+            )
         # add nemo_gym spinup task
         build_tasks["nemo_gym"] = partial(
             _spinup_gym,
@@ -2463,6 +2600,7 @@ def setup_single_controller(
             policy_api_key=(
                 generation.http_server_api_key if generation is not None else None
             ),
+            tail_policy_endpoint=tail_policy_endpoint,
         )
 
     if megatron_backend and colocated:
@@ -2695,6 +2833,8 @@ def setup_single_controller(
                 weight_synchronizer.sync_weights()
                 setup_timing_metrics.weight_sync_time_s = time.perf_counter() - t0
             if use_nemo_gym:
+                if gym_tail:
+                    submitted["tail_generation"].result()
                 nemo_gym_shards, gym_time = submitted["nemo_gym"].result()
                 route_datasets = {"training": dataset, "validation": _val_dataset}
                 validate_dataset_agent_coverage(
@@ -2723,6 +2863,9 @@ def setup_single_controller(
             ray.kill(megatron_port_holder)
         if early_trainer_executor is not None:
             early_trainer_executor.shutdown(wait=True)
+
+    if gym_tail and nemo_gym_shards is not None:
+        endpoint_cleanup.callback(_cleanup_setup_endpoint, nemo_gym_shards.shutdown)
 
     setup_timing_metrics.generation_init_time_s = gen_reserve_time + gen_load_time
 
@@ -2824,9 +2967,7 @@ def setup_single_controller(
     # Mooncake memory owners when storage_unit_segment_size > 0.
     storage_units = start_storage_units(dp_config, storage_unit_node_ids)
     if token_capture_cfg.enabled:
-        media_columns = generation.setup_token_capture(
-            dp_config,
-            token_capture_cfg.staging_partition,
+        capture_kwargs = dict(
             capture_media=capture_media,
             media_family=media_family,
             top_logprobs=master_config.policy["generation"]["top_logprobs"],
@@ -2845,12 +2986,24 @@ def setup_single_controller(
                 else False
             ),
         )
+        media_columns = generation.setup_token_capture(
+            dp_config, token_capture_cfg.staging_partition, **capture_kwargs
+        )
         if capture_media and media_columns is None:
             raise RuntimeError(
                 "media capture is enabled but no serving worker reported the "
                 "media column spec it pinned the staging column to"
             )
         generation.set_rollout_weight_version(0)
+        if tail_generation is not None:
+            tail_media_columns = tail_generation.setup_token_capture(
+                dp_config, token_capture_cfg.staging_partition, **capture_kwargs
+            )
+            if tail_media_columns != media_columns:
+                raise RuntimeError(
+                    "Primary and tail generation report different capture media columns"
+                )
+            tail_generation.set_rollout_weight_version(0)
 
     # ==========================
     # Setup Algorithm + Rollout Wiring
@@ -2996,6 +3149,29 @@ def setup_single_controller(
     weight_synchronizer = communicator_future.result()
     finalizer_actors = finalizer_future.result()
     advantage_actors = advantage_future.result()
+    tail_synchronizer = None
+    if tail_cluster is not None:
+        if tail_generation is None:
+            tail_generation = _build_tail_generation(
+                tail_cluster, cast(VllmConfig, generation_config)
+            )
+        try:
+            tail_synchronizer = create_weight_synchronizer(
+                policy=trainer,
+                generation=tail_generation,
+                generation_backend="vllm",
+                colocated=False,
+                train_cluster=train_cluster,
+                inference_cluster=tail_cluster,
+                refit_buffer_size_gb=policy_config.get("refit_buffer_size_gb"),
+                refit_timeout_s=master_config.async_rl.generation_fleet_health.refit_timeout_s,
+            )
+            tail_generation.weight_synchronizer = tail_synchronizer
+            tail_synchronizer.init_communicator()
+        except BaseException:
+            if not gym_tail:
+                tail_generation.shutdown()
+            raise
     if tail_lane_secs:
         print(
             "  ✓ Setup tail: "
@@ -3106,6 +3282,9 @@ def setup_single_controller(
         dp_client=dp_client,
         dataloader=dataloader,
         weight_synchronizer=weight_synchronizer,
+        tail_generation=tail_generation,
+        tail_synchronizer=tail_synchronizer,
+        tail_generation_router=tail_generation_router,
         advantage_estimator=advantage_estimator,
         loss_fn=loss_fn,
         rollout_manager=rollout_manager,

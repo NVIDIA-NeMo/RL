@@ -231,8 +231,12 @@ def rl_collate_fn(
     # Extract stop_strings if present
     stop_strings = [datum.get("stop_strings", None) for datum in data_batch]
 
+    extra_args: dict[str, Any] = {}
+    if any("estimated_decode_tokens" in datum for datum in data_batch):
+        extra_args["estimated_decode_tokens"] = [
+            datum.get("estimated_decode_tokens") for datum in data_batch
+        ]
     # Preserve vLLM-ready prompt data without interpreting its modality keys.
-    extra_args = {}
     if any(
         "vllm_content" in datum_spec or "vllm_multi_modal_data" in datum_spec
         for datum_spec in data_batch

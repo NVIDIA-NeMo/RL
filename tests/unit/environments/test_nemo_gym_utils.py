@@ -1463,9 +1463,11 @@ def test_build_nemo_gym_config_keeps_the_policy_api_key_out_of_gyms_config(
 def test_build_nemo_gym_actors_hands_every_actor_the_policy_api_key(
     detected_uv_dirs, env_configs
 ):
-    """Both builders forward the key: a dropped line in either would leave Gym
-    sending the placeholder against workers that enforce the real key."""
+    """Both builders pass each fleet's credentials to every Gym actor."""
     cluster = _FakeGymCluster()
+    tail = nemo_gym_mod.NemoGymTailPolicyEndpoint(
+        base_url="http://tail-router/v1", api_key="tail-test-key"
+    )
 
     with _patched_cluster(cluster):
         nemo_gym_mod.build_nemo_gym_actors(
@@ -1477,10 +1479,14 @@ def test_build_nemo_gym_actors_hands_every_actor_the_policy_api_key(
             use_fastokens=False,
             turn_checkpointing_enabled=False,
             policy_api_key="per-job-key",
+            tail_policy_endpoint=tail,
         )
 
     assert cluster.actor_configs
     assert all(cfg["policy_api_key"] == "per-job-key" for cfg in cluster.actor_configs)
+    assert all(tail.api_key not in repr(cfg) for cfg in cluster.actor_configs)
+    for actor in cluster.actors:
+        actor._spinup.remote.assert_called_once_with(tail)
 
 
 def test_build_nemo_gym_actors_gives_every_actor_the_dynamo_dialect(

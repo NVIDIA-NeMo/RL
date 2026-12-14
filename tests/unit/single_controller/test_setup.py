@@ -408,6 +408,114 @@ def test_build_generation_merges_vllm_hf_overrides():
     assert vllm_kwargs["hf_overrides"] == {"generation_only": 1, "rope_theta": 10000}
 
 
+@pytest.mark.parametrize("capture_fails", [False, True])
+def test_gym_tail_sets_up_disjoint_routers_and_capture(
+    patched_factories, capture_fails
+):
+    mc = _make_master_config(colocated=True, env={"should_use_nemo_gym": True})
+    mc.async_rl.semi_async_tail_nodes = 1
+    mc.async_rl.generation_router.enabled = True
+    mc.token_capture = TokenCaptureConfig(enabled=True)
+    mc.policy["model_name"] = "test-model"
+    mc.policy["generation"].update(
+        model_name="test-model",
+        stop_strings=None,
+        stop_token_ids=None,
+        top_k=None,
+        vllm_cfg={"async_engine": True, "expose_http_server": True},
+    )
+    patched_factories["setup_response_data"].return_value = (list(range(8)), None)
+    primary = patched_factories["fake_gen"]
+    tail, gym = MagicMock(name="tail_generation"), MagicMock(name="gym_shards")
+    primary.client_base_urls = ["http://primary-worker/v1"]
+    tail.client_base_urls = ["http://tail-worker/v1"]
+    primary.http_server_api_key, tail.http_server_api_key = "primary-test", "tail-test"
+    primary.setup_token_capture.return_value = tail.setup_token_capture.return_value = (
+        None
+    )
+    if capture_fails:
+        tail.setup_token_capture.side_effect = RuntimeError("tail capture failed")
+    primary_router, tail_router = MagicMock(), MagicMock()
+    primary_router.base_url.remote.return_value = "http://primary-router/v1"
+    tail_router.base_url.remote.return_value = "http://tail-router/v1"
+    sync_factory = patched_factories["create_weight_synchronizer"]
+    primary_sync, tail_sync = MagicMock(), MagicMock()
+    sync_factory.side_effect = [primary_sync, tail_sync]
+
+    with (
+        # Exercise startup below the intentionally closed production config guard.
+        patch.object(sc_setup_mod, "validate_single_controller_config"),
+        patch.object(sc_setup_mod, "router_replay_enabled", return_value=False),
+        patch.object(sc_setup_mod, "_build_tail_cluster") as build_tail_cluster,
+        patch.object(sc_setup_mod, "reserve_disjoint_clusters"),
+        patch.object(sc_setup_mod, "VllmGeneration", return_value=tail) as build_tail,
+        patch.object(sc_setup_mod, "GenerationRouterActor") as router_actor,
+        patch.object(sc_setup_mod, "_get_free_port_local", side_effect=[9001, 9002]),
+        patch.object(sc_setup_mod, "_get_node_ip_local", return_value="10.0.0.1"),
+        patch.object(sc_setup_mod, "ray") as mock_ray,
+        patch.object(sc_setup_mod, "build_nemo_gym_actors", return_value=gym) as spinup,
+        patch(
+            "nemo_rl.experience.rollout_reassembler_actor.create_rollout_reassembler_actors",
+            return_value=[],
+        ),
+    ):
+        mock_ray.get.side_effect = lambda ref: ref
+        mock_ray.get_runtime_context.return_value.get_node_id.return_value = "ab" * 28
+        remote_router = router_actor.options.return_value.remote
+        remote_router.side_effect = [primary_router, tail_router]
+        if capture_fails:
+            with pytest.raises(RuntimeError, match="tail capture failed"):
+                setup_single_controller(mc, MagicMock(pad_token_id=0))
+        else:
+            args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+    router_kwargs = [invocation.kwargs for invocation in remote_router.call_args_list]
+    assert [kw["backend_urls"] for kw in router_kwargs] == [
+        primary.client_base_urls,
+        tail.client_base_urls,
+    ]
+    assert [kw["track_generation_overlap"] for kw in router_kwargs] == [False, True]
+    build_tail.assert_called_once()
+    tail_cfg = build_tail.call_args.kwargs["config"]
+    assert build_tail.call_args.kwargs["defer_model_load"] is True
+    assert build_tail.call_args.kwargs["name_prefix"] == "vllm_tail"
+    assert not tail_cfg["colocated"]["enabled"]
+    assert tail_cfg["vllm_cfg"]["http_server_api_key_required"]
+    assert "http_server_api_key_required" not in mc.policy["generation"]["vllm_cfg"]
+    assert spinup.call_args.kwargs["base_urls"] == ["http://primary-router/v1"]
+    assert spinup.call_args.kwargs["policy_api_key"] == primary.http_server_api_key
+    endpoint = spinup.call_args.kwargs["tail_policy_endpoint"]
+    assert endpoint.base_url == "http://tail-router/v1"
+    assert endpoint.api_key == tail.http_server_api_key
+    for generation in (primary, tail):
+        generation.load_and_start.assert_called_once_with()
+        generation.finish_generation.assert_called_once_with()
+        generation.setup_token_capture.assert_called_once()
+    assert primary.setup_token_capture.call_args == tail.setup_token_capture.call_args
+    if capture_fails:
+        assert [call.args for call in mock_ray.kill.call_args_list] == [
+            (tail_router,),
+            (primary_router,),
+        ]
+        for resource in (tail, primary, gym, build_tail_cluster.return_value):
+            resource.shutdown.assert_called_once_with()
+    else:
+        mock_ray.kill.assert_not_called()
+        gym.shutdown.assert_not_called()
+        assert args.generation_router is primary_router
+        assert args.tail_generation_router is tail_router
+        assert args.tail_generation is tail
+        assert args.tail_synchronizer is tail_sync
+        assert [call.kwargs["generation"] for call in sync_factory.call_args_list] == [
+            primary,
+            tail,
+        ]
+        primary_sync.init_communicator.assert_called_once_with()
+        tail_sync.init_communicator.assert_called_once_with()
+        for generation in (primary, tail):
+            generation.set_rollout_weight_version.assert_called_once_with(0)
+
+
 def test_setup_rejects_sglang_fault_tolerance_before_anything_builds(
     patched_factories,
 ):
@@ -3252,6 +3360,7 @@ class TestSetup:
             generation_prefix_cuts_enabled=False,
             # The vLLM server's bearer token, handed to the Gym model server.
             policy_api_key=patched_factories["fake_gen"].http_server_api_key,
+            tail_policy_endpoint=None,
             token_capture=None,
             # No Gym state directory without turn or prefix recovery.
             checkpoint_state_root=None,

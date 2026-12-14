@@ -61,6 +61,7 @@ from nemo_rl.experience.interfaces import (
     NEMO_GYM_GROUP_ATTEMPT_KEY,
     NEMO_GYM_GROUP_ID_KEY,
     NEMO_GYM_MODEL_SAMPLING_KEY,
+    NEMO_GYM_POLICY_POOL_KEY,
     NEMO_GYM_ROLLOUT_INDEX_KEY,
     NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY,
     NEMO_GYM_TASK_INDEX_KEY,
@@ -78,6 +79,7 @@ from nemo_rl.experience.rollout_manager import (
     RolloutStats,
     _nemo_gym_metric_namespace,
     _nemo_gym_task_indices,
+    use_gym_policy_pool,
 )
 from nemo_rl.experience.rollout_recovery import (
     PromptGroupPhase,
@@ -2265,6 +2267,41 @@ def test_nemo_gym_build_inputs_preserves_explicit_group_identity():
     ]
     assert [row[NEMO_GYM_GROUP_ATTEMPT_KEY] for row in rows] == [2, 2]
     assert [row[NEMO_GYM_ROLLOUT_INDEX_KEY] for row in rows] == [0, 1]
+
+
+def test_nemo_gym_pool_is_pinned_across_siblings_and_attempts():
+    impl = _nemo_gym_impl(True)
+    impl._num_generations_per_prompt = 2
+    row = {NEMO_GYM_POLICY_POOL_KEY: "untrusted", "responses_create_params": {}}
+
+    async def collect(pool):
+        with use_gym_policy_pool(pool):
+            expected_group = f"{pool}-group"
+            for attempt in range(2):
+                await asyncio.sleep(0)  # interleave groups in different pools
+                rows = impl._build_inputs(
+                    {
+                        "extra_env_info": {
+                            **row,
+                            NEMO_GYM_GROUP_ID_KEY: expected_group,
+                            NEMO_GYM_GROUP_ATTEMPT_KEY: attempt,
+                        },
+                    },
+                    task_index=7,
+                )
+                assert [r[NEMO_GYM_POLICY_POOL_KEY] for r in rows] == [pool, pool]
+                assert [r[NEMO_GYM_GROUP_ID_KEY] for r in rows] == [expected_group] * 2
+                assert [r[NEMO_GYM_GROUP_ATTEMPT_KEY] for r in rows] == [attempt] * 2
+
+    async def run():
+        await asyncio.gather(collect("primary"), collect("tail"))
+
+    asyncio.run(run())
+    assert row[NEMO_GYM_POLICY_POOL_KEY] == "untrusted"
+    assert all(
+        NEMO_GYM_POLICY_POOL_KEY not in r
+        for r in impl._build_inputs({"extra_env_info": row}, task_index=7)
+    )
 
 
 def test_nemo_gym_build_inputs_stamps_each_rows_own_task_index():

@@ -26,10 +26,18 @@ from collections.abc import (
     Callable,
     Collection,
     Coroutine,
+    Iterator,
     Mapping,
     Sequence,
 )
-from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
+from contextlib import (
+    AbstractAsyncContextManager,
+    AbstractContextManager,
+    asynccontextmanager,
+    contextmanager,
+    nullcontext,
+)
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Optional, Protocol
 
@@ -94,10 +102,12 @@ from nemo_rl.experience.interfaces import (
     NEMO_GYM_GROUP_ATTEMPT_KEY,
     NEMO_GYM_GROUP_ID_KEY,
     NEMO_GYM_MODEL_SAMPLING_KEY,
+    NEMO_GYM_POLICY_POOL_KEY,
     NEMO_GYM_ROLLOUT_INDEX_KEY,
     NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY,
     NEMO_GYM_TASK_INDEX_KEY,
     Completion,
+    GymPolicyPool,
     PromptGroupRecord,
 )
 from nemo_rl.experience.mask_sample_rules import (
@@ -634,6 +644,43 @@ class _Deadline:
         self._remaining = None
 
 
+_native_generation_override: ContextVar[GenerationInterface | None] = ContextVar(
+    "native_generation_override", default=None
+)
+_generation_call_scope: ContextVar[Callable[[], AbstractContextManager[None]]] = (
+    ContextVar("generation_call_scope", default=nullcontext)
+)
+_gym_policy_pool: ContextVar[GymPolicyPool | None] = ContextVar(
+    "gym_policy_pool", default=None
+)
+
+
+@contextmanager
+def use_gym_policy_pool(pool: GymPolicyPool) -> Iterator[None]:
+    """Pin all rows of one logical prompt group to a controller-selected pool."""
+    token = _gym_policy_pool.set(pool)
+    try:
+        yield
+    finally:
+        _gym_policy_pool.reset(token)
+
+
+@contextmanager
+def use_native_rollout_generation(
+    generation: GenerationInterface,
+    *,
+    call_scope: Callable[[], AbstractContextManager[None]] = nullcontext,
+) -> Iterator[None]:
+    """Pin a native prompt group (including sibling tasks and retries) to its pool."""
+    token = _native_generation_override.set(generation)
+    scope_token = _generation_call_scope.set(call_scope)
+    try:
+        yield
+    finally:
+        _generation_call_scope.reset(scope_token)
+        _native_generation_override.reset(token)
+
+
 class AsyncRolloutImpl:
     """Manages per-prompt multi-turn rollouts, producing a PromptGroupRecord per call.
 
@@ -661,6 +708,10 @@ class AsyncRolloutImpl:
         self._policy_generation = policy_generation
         self._timeouts = timeouts
         self._deadline_registry = deadline_registry
+
+    def _generation_for_group(self) -> GenerationInterface:
+        override = _native_generation_override.get()
+        return self._policy_generation if override is None else override
 
     def pop_mask_rule_metrics(self) -> dict[str, float]:
         """env.mask_sample_rules apply to NeMo-Gym responses only; nothing to report."""
@@ -782,7 +833,7 @@ class AsyncRolloutImpl:
                 turn_native_generation_data[VLLM_CONTENT_KEY] = None
 
             output_caps = _output_caps(
-                [current_extra_env_info], self._policy_generation
+                [current_extra_env_info], self._generation_for_group()
             )
             # Generate response for this sample using async generation.
             # A failure here must not be absorbed: returning a partial completion
@@ -974,10 +1025,11 @@ class AsyncRolloutImpl:
             "generation turn",
             registry=self._deadline_registry,
         ):
-            async for _idx, output in self._policy_generation.generate_async(
-                generation_input_data
-            ):
-                pass
+            with _generation_call_scope.get()():
+                async for _idx, output in self._generation_for_group().generate_async(
+                    generation_input_data
+                ):
+                    pass
 
         # Build assistant message
         input_len = int(input_lengths[0].item())
@@ -1341,6 +1393,11 @@ class AsyncNemoGymRolloutImpl:
             raise ValueError("pass exactly one of task_index and task_indices")
         # Build a template row from the input_sample's extra_env_info, applying generation params.
         template_row: dict = copy.deepcopy(input_sample["extra_env_info"])  # type: ignore
+        # Only the controller can assign a pool. Put it on the row because the
+        # local context does not travel across the Ray actor and Gym HTTP boundary.
+        template_row.pop(NEMO_GYM_POLICY_POOL_KEY, None)
+        if (policy_pool := _gym_policy_pool.get()) is not None:
+            template_row[NEMO_GYM_POLICY_POOL_KEY] = policy_pool
         # One fresh ID per run_rollout attempt, shared by all sibling rows.
         # Gym keys rollouts by task + rollout index (observability capture when
         # no _ng_rollout_id is set, Harbor job folders), so a repeated dataset

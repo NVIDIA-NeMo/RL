@@ -561,6 +561,11 @@ def math_hf_data_processor(
     user_message = datum_dict["messages"]
     problem = user_message[0]["content"]
     extra_env_info = {"ground_truth": user_message[1]["content"]}
+    cap = datum_dict.get("max_new_tokens_for_sample")
+    if cap is not None:
+        if type(cap) is not int or cap <= 0:
+            raise ValueError("max_new_tokens_for_sample must be a positive integer")
+        extra_env_info["max_new_tokens_for_sample"] = cap
 
     # merge system prompt and user prompt
     message_list = []
@@ -611,6 +616,11 @@ def math_hf_data_processor(
         "idx": idx,
         "task_name": datum_dict["task_name"],
     }
+    estimate = datum_dict.get("estimated_decode_tokens")
+    if estimate is not None:
+        if type(estimate) is not int or estimate <= 0:
+            raise ValueError("estimated_decode_tokens must be a positive integer")
+        output["estimated_decode_tokens"] = estimate
     return output
 
 

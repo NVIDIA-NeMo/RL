@@ -579,9 +579,11 @@ def test_an_undrained_receipt_masks_instead_of_wedging() -> None:
 
 
 @pytest.mark.parametrize("compaction", [False, True])
+@pytest.mark.parametrize("policy_pool", [None, "tail"])
 def test_the_terminal_manifest_read_drains_an_in_flight_call(
     monkeypatch: pytest.MonkeyPatch,
     compaction: bool,
+    policy_pool: str | None,
 ) -> None:
     """A session ended at its budget can leave its last call executing in the
     engine; the terminal manifest read polls until the call resolves."""
@@ -605,7 +607,7 @@ def test_the_terminal_manifest_read_drains_an_in_flight_call(
     }
     env._control = AsyncMock(side_effect=[pending, resolved])
     monkeypatch.setattr(env_module, "_CAPTURE_DRAIN_POLL_S", 0.0)
-    manifest = asyncio.run(env._drained_manifest("r0"))
+    manifest = asyncio.run(env._drained_manifest("r0", policy_pool=policy_pool))
     assert manifest["pending_call_ids"] == []
     assert env._control.await_count == 2
     assert env._control.await_args_list[0].args == (
@@ -616,6 +618,8 @@ def test_the_terminal_manifest_read_drains_an_in_flight_call(
         "GET",
         "/training-token-capture/control/rollouts/r0/manifest",
     )
+    route = {"server_name": "policy_model_tail"} if policy_pool == "tail" else {}
+    assert [call.kwargs for call in env._control.await_args_list] == [route, route]
 
 
 def test_the_drain_budget_bounds_the_wait(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -39,6 +39,7 @@ from nemo_rl.algorithms.async_utils.staleness_sampler import (
     QueueRecycleSamplerConfig,
     ReadyFirstSamplerConfig,
     SamplerConfig,
+    WindowedSamplerConfig,
     require_drop_accounting_members,
     required_buffer_capacity_for_config,
     sampler_requires_single_weight_batch,
@@ -512,7 +513,17 @@ class TrainerWarmupConfig(BaseModel, extra="allow"):
 class AsyncRLConfig(BaseModel, extra="allow"):
     # Opt in to whole-group rollout, then exclusive trainer use of the same GPUs.
     strict_colocated_rollout: bool = False
+    # Whole nodes, drawn from cluster.num_nodes, that retain vLLM while the
+    # primary colocated pool hands its GPUs to the trainer. Zero disables it.
+    semi_async_tail_nodes: NonNegativeInt = 0
+    semi_async_tail_group_limit: PositiveInt = 1
+    # When set, reserve tail slots for groups carrying a sufficient decode estimate.
+    # Without a threshold, groups use the tail pool first, up to its capacity.
+    semi_async_tail_min_estimated_decode_tokens: PositiveInt | None = None
     rollout_drain_timeout_s: PositiveFloat = 3600.0
+    # Optional evaluation-only policy export after the last optimizer update.
+    # This does not save optimizer or rollout state and cannot be used to resume.
+    final_policy_export_dir: str | None = None
 
     # Stream every consumed sample's untruncated token tensors to JSONL. Files
     # are published only after the optimizer step completes; disabled by default.
@@ -1776,6 +1787,22 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
 
     async_config = master_config.async_rl
     generation_config = master_config.policy["generation"]
+    if async_config.final_policy_export_dir is not None:
+        automodel = master_config.policy.get("automodel_cfg") or {}
+        checkpoint = automodel.get("checkpoint") or {}
+        if (
+            not (
+                async_config.strict_colocated_rollout
+                or async_config.semi_async_tail_nodes
+            )
+            or not automodel.get("enabled")
+            or checkpoint.get("model_save_format") != "safetensors"
+            or checkpoint.get("save_consolidated") not in ("final", "every")
+        ):
+            raise ValueError(
+                "final_policy_export_dir requires colocated text AutoModel GRPO "
+                "with consolidated safetensors."
+            )
     if async_config.strict_colocated_rollout:
         if (
             generation_config["backend"] != "vllm"
@@ -1809,10 +1836,60 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
             raise ValueError(
                 "strict_colocated_rollout requires fail-fast rollout exhaustion."
             )
+    if (
+        async_config.semi_async_tail_min_estimated_decode_tokens is not None
+        and not async_config.semi_async_tail_nodes
+    ):
+        raise ValueError("Decode-estimate routing requires a semi-async tail pool")
+    if async_config.semi_async_tail_nodes:
+        if (
+            async_config.strict_colocated_rollout
+            or generation_config["backend"] != "vllm"
+            or not generation_config["colocated"]["enabled"]
+            or not cast(VllmConfig, generation_config)["vllm_cfg"]["async_engine"]
+            or is_ppo_run(master_config)
+            or opd_module.is_opd_enabled(master_config)
+            or should_use_nemo_gym(master_config)
+            or master_config.token_capture.enabled
+        ):
+            raise ValueError(
+                "semi_async_tail_nodes requires native GRPO with colocated async "
+                "vLLM, without strict_colocated_rollout."
+            )
+        if not 0 < async_config.semi_async_tail_nodes < master_config.cluster.num_nodes:
+            raise ValueError("semi_async_tail_nodes must leave a node for the trainer")
+        if (
+            master_config.checkpointing.enabled
+            or rollout_snapshots_enabled(master_config)
+            or async_config.generation_fleet_health.enabled
+            or async_config.refit_actor.enabled
+            or generation_config.get("refit_transport") is not None
+            or (generation_config.get("dynamo") or {}).get("enabled", False)
+        ):
+            raise ValueError(
+                "The semi-async tail prototype supports native IPC/NCCL refit "
+                "without checkpointing, Dynamo, fleet recovery or a refit actor."
+            )
+        sampler = async_config.sampler
+        if (
+            not isinstance(sampler, WindowedSamplerConfig)
+            or sampler.max_staleness_versions != 1
+        ):
+            raise ValueError("The tail pool requires windowed sampling with lag <= 1")
+        if (
+            async_config.max_inflight_prompts
+            <= async_config.semi_async_tail_group_limit
+        ):
+            raise ValueError("Leave at least one rollout slot for the primary pool")
+        if async_config.max_buffered_rollouts <= algo_cfg.num_prompts_per_step:
+            raise ValueError(
+                "The tail pool needs buffer capacity beyond one train batch"
+            )
     if generation_config["colocated"]["enabled"]:
         if (
             generation_config["backend"] != "megatron"
             and not async_config.strict_colocated_rollout
+            and not async_config.semi_async_tail_nodes
         ):
             raise ValueError(
                 "The SingleController path requires policy.generation.colocated.enabled=false "
@@ -2268,7 +2345,13 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
         "on_policy_distillation.enabled": opd_module.is_opd_enabled(master_config),
         "grpo.use_dynamic_sampling": algo_cfg.use_dynamic_sampling,
         "token_capture.enabled": master_config.token_capture.enabled,
-        "async_rl.sampler.name": not isinstance(sampler, InOrderSamplerConfig),
+        "async_rl.sampler.name": not (
+            isinstance(sampler, InOrderSamplerConfig)
+            or (
+                async_cfg.semi_async_tail_nodes
+                and isinstance(sampler, WindowedSamplerConfig)
+            )
+        ),
         "async_rl.min_groups_for_streaming_train": (
             not 1
             <= async_cfg.min_groups_for_streaming_train
@@ -2283,7 +2366,9 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
         "policy.generation.backend": generation["backend"] != "vllm",
         "policy.generation.colocated.enabled": (
             generation["colocated"]["enabled"]
-            and not async_cfg.strict_colocated_rollout
+            and not (
+                async_cfg.strict_colocated_rollout or async_cfg.semi_async_tail_nodes
+            )
         ),
         "policy.generation.vllm_cfg.async_engine": (
             generation["backend"] == "vllm"
@@ -2317,9 +2402,8 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
     rejected = [key for key, is_unsupported in unsupported.items() if is_unsupported]
     if rejected:
         raise ValueError(
-            "AutoModel SC supports text GRPO on in_order sampling, full-batch or "
-            "streaming, no prompt drops, async vLLM (disaggregated or strict "
-            "full-batch colocation), fixed "
+            "AutoModel SC supports text GRPO with in_order sampling or the "
+            "bounded semi-async tail experiment, no prompt drops, async vLLM, fixed "
             "microbatches, FSDP2 with "
             "TP=CP=1, and unquantized bf16/fp32 full-parameter training. "
             f"Unsupported: {', '.join(rejected)}"

@@ -739,6 +739,19 @@ class TestWindowedSelect:
         assert n == 1
         assert buf.start_weight_list == [1]
 
+    def test_default_orders_oldest_version_first(self):
+        buf = FakeBuffer()
+        buf.add("new", weight=5)
+        buf.add("old", weight=4)
+        s = WindowedSampler(buf, max_staleness_versions=1, sample_freshest_first=False)
+        meta, n = _run(
+            s.select(current_train_weight=5, min_prompt_groups=1, max_prompt_groups=1)
+        )
+        # oldest eligible version (weight 4) picked before newer (weight 5)
+        # even when the newer group finished earlier.
+        assert n == 1
+        assert buf.start_weight_list == [5]
+
 
 class TestWeightFifoSelect:
     def test_drains_oldest_in_window_weight_first(self):

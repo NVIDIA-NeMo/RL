@@ -32,6 +32,7 @@ from typing import Any
 import pytest
 from aiohttp import ClientConnectionResetError, ClientSession, web
 
+from nemo_rl.models.generation import generation_router
 from nemo_rl.models.generation.generation_router import GenerationRouterImpl
 
 
@@ -180,6 +181,58 @@ class TestEndpointSurface:
             async with _Harness([backend]) as harness:
                 _, body, _ = await harness.call("/v1/chat/completions")
                 assert body == payload
+
+        asyncio.run(_main())
+
+
+class TestGenerationOverlap:
+    def test_counts_the_union_of_inflight_generation_during_training(self, monkeypatch):
+        backend = _Backend("tail")
+        now = 0.0
+        monkeypatch.setattr(generation_router, "monotonic", lambda: now)
+
+        async def _main():
+            nonlocal now
+            async with _Harness([backend], track_generation_overlap=True) as harness:
+                router = harness.router
+                entered = [asyncio.Event() for _ in range(3)]
+                release = [asyncio.Event() for _ in range(3)]
+
+                async def forward(request, backend_url):
+                    index = int(request.query["index"])
+                    entered[index].set()
+                    await release[index].wait()
+                    return web.Response(text="ok")
+
+                monkeypatch.setattr(router, "_forward", forward)
+                assert router.finish_training_window() is None
+
+                async def request(path, index):
+                    task = asyncio.create_task(harness.call(f"{path}?index={index}"))
+                    await asyncio.wait_for(entered[index].wait(), timeout=5)
+                    return task
+
+                # One generation starts before training and another ends after it.
+                first = await request("/v1/chat/completions", 0)
+                now = 1.0
+                router.start_training_window()
+                now = 2.0
+                second = await request("/v1/responses", 1)
+                now = 3.0
+                release[0].set()
+                assert (await first)[0] == 200
+                now = 4.0
+                assert router.finish_training_window() == 3.0
+                release[1].set()
+                assert (await second)[0] == 200
+
+                # An idle interval and non-generation traffic add no overlap.
+                router.start_training_window()
+                tokenize = await request("/tokenize", 2)
+                now = 9.0
+                assert router.finish_training_window() == 0.0
+                release[2].set()
+                assert (await tokenize)[0] == 200
 
         asyncio.run(_main())
 

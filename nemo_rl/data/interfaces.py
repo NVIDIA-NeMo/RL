@@ -72,6 +72,8 @@ class DatumSpec(TypedDict):
     # Raw tool schemas for native chat rendering.
     tools: NotRequired[list[dict[str, Any]]]
     stop_strings: NotRequired[list[str]]  # Optional stop strings for generation
+    # Optional scheduling hint; this never sets the actual generation budget.
+    estimated_decode_tokens: NotRequired[int | None]
     __extra__: NotRequired[Any]  # This allows additional fields of any type
 
 
