@@ -40,31 +40,7 @@ if TYPE_CHECKING:
 def check_distillation(config: DistillationMasterConfig) -> None:
     """Reject unsupported configurations for distillation."""
     # resolve config
-    backends = (
-        ("policy", "student", config.policy),
-        ("teacher", "teacher", config.teacher),
-    )
     generation = config.policy.get("generation")
-
-    for section, who, backend in backends:
-        # resolve config
-        automodel = backend.get("automodel_cfg")
-        packing = backend.get("sequence_packing")
-
-        # sequence parallel + sequence packing
-        if (
-            automodel
-            and automodel["enabled"]
-            and automodel["sequence_parallel"]
-            and packing
-            and packing["enabled"]
-        ):
-            raise_unsupported_feature(
-                feature="sequence parallel + sequence packing",
-                condition=f"distilling with an Automodel {who}",
-                suggestion=f"set {section}.automodel_cfg.sequence_parallel=false.",
-                tracking_url="https://github.com/NVIDIA-NeMo/RL/issues/1178",
-            )
 
     # non-colocated megatron generation
     if (
@@ -81,28 +57,7 @@ def check_distillation(config: DistillationMasterConfig) -> None:
 
 def check_dpo(config: DPOMasterConfig) -> None:
     """Reject unsupported configurations for dpo."""
-    # resolve config
-    policy = config.policy
-    dynamic_batching = policy["dynamic_batching"]
-    packing = policy.get("sequence_packing")
-
-    # dynamic_batching
-    if dynamic_batching["enabled"]:
-        raise_unsupported_feature(
-            feature="dynamic batching",
-            condition="using DPO",
-            suggestion="set policy.dynamic_batching.enabled=false.",
-            tracking_url="https://github.com/NVIDIA-NeMo/RL/issues/719",
-        )
-
-    # sequence_packing
-    if packing and packing["enabled"]:
-        raise_unsupported_feature(
-            feature="sequence packing",
-            condition="using DPO",
-            suggestion="set policy.sequence_packing.enabled=false.",
-            tracking_url="https://github.com/NVIDIA-NeMo/RL/issues/719",
-        )
+    pass
 
 
 def check_eval(config: BaseModel) -> None:
@@ -140,28 +95,7 @@ def check_grpo(config: GRPOMasterConfig) -> None:
 
 def check_mpo(config: MPOMasterConfig) -> None:
     """Reject unsupported configurations for mpo."""
-    # resolve config
-    policy = config.policy
-    dynamic_batching = policy["dynamic_batching"]
-    packing = policy.get("sequence_packing")
-    megatron = policy.get("megatron_cfg")
-
-    # dynamic_batching
-    if dynamic_batching["enabled"]:
-        raise_unsupported_feature(
-            feature="dynamic batching",
-            condition="using MPO",
-            suggestion="set policy.dynamic_batching.enabled=false.",
-        )
-
-    # sequence_packing
-    if packing and packing["enabled"]:
-        if not megatron or not megatron["enabled"]:
-            raise_unsupported_feature(
-                feature="sequence packing without Megatron",
-                condition="using MPO",
-                suggestion="use the Megatron backend or disable sequence packing.",
-            )
+    pass
 
 
 def check_ppo(config: PPOMasterConfig) -> None:
@@ -177,20 +111,7 @@ def check_ppo(config: PPOMasterConfig) -> None:
 
 def check_rm(config: RMMasterConfig) -> None:
     """Reject unsupported configurations for rm."""
-    # resolve config
-    policy = config.policy
-    automodel = policy.get("automodel_cfg")
-
-    # context_parallel_size
-    if not automodel or not automodel["enabled"]:
-        return
-    if automodel["context_parallel_size"] > 1:
-        raise_unsupported_feature(
-            feature="context parallelism",
-            condition="using Automodel RM",
-            suggestion="set policy.automodel_cfg.context_parallel_size=1.",
-            tracking_url="https://github.com/NVIDIA-NeMo/RL/issues/2482",
-        )
+    pass
 
 
 def check_sft(config: SFTMasterConfig) -> None:
@@ -281,7 +202,6 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     ppo = config.ppo
     if ppo is None:
         return
-    value = config.value
 
     # length_penalty
     if getattr(ppo, "length_penalty", None) is not None:
@@ -289,14 +209,6 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             feature="ppo.length_penalty",
             condition="using SingleController",
             suggestion="remove ppo.length_penalty.",
-        )
-
-    # automodel critic
-    if value is not None and not (value.get("megatron_cfg") or {}).get("enabled"):
-        raise_unsupported_feature(
-            feature="an Automodel critic",
-            condition="using SingleController PPO",
-            suggestion="set value.megatron_cfg.enabled=true.",
         )
 
 

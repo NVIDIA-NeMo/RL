@@ -15,7 +15,7 @@
 
 from typing import Any
 
-from nemo_rl.config.validation.utils import get_train_backend_configs
+from nemo_rl.config.validation.utils import get_policy_configs
 
 
 def reject_outdated_automodel_block(config: dict[str, Any]) -> None:
@@ -28,19 +28,19 @@ def reject_outdated_automodel_block(config: dict[str, Any]) -> None:
     Args:
         config: The config as the user wrote it, resolved to plain dicts.
     """
-    for path, backend_config in get_train_backend_configs(config):
-        megatron_cfg = backend_config.get("megatron_cfg")
+    for path, policy_config in get_policy_configs(config):
+        megatron_cfg = policy_config.get("megatron_cfg")
         if isinstance(megatron_cfg, dict) and megatron_cfg.get("enabled"):
             continue
 
-        if "dtensor_cfg" in backend_config:
+        if "dtensor_cfg" in policy_config:
             raise ValueError(
                 f"{path}.dtensor_cfg has been renamed to {path}.automodel_cfg. The "
                 f"contents are unchanged, only the key. Automodel is the old "
                 f"dtensor_cfg with _v2=true, which is the only mode left."
             )
 
-        automodel_cfg = backend_config.get("automodel_cfg")
+        automodel_cfg = policy_config.get("automodel_cfg")
         if isinstance(automodel_cfg, dict) and "_v2" in automodel_cfg:
             raise ValueError(
                 f"{path}.automodel_cfg._v2 has been removed. DTensor v1 (_v2=false) is "
@@ -54,7 +54,7 @@ def reject_outdated_teacher_projection_matrix_path(config: dict[str, Any]) -> No
     Args:
         config: The config as the user wrote it, resolved to plain dicts.
     """
-    for path, teacher_config in get_train_backend_configs(config):
+    for path, teacher_config in get_policy_configs(config):
         if path.startswith("teachers.") and "projection_matrix_path" in teacher_config:
             raise ValueError(
                 f"{path}.projection_matrix_path is no longer supported; "

@@ -516,6 +516,33 @@ def test_ft_save_period_triggers_periodic_saves(mock_dpo_components):
 
 
 @pytest.mark.parametrize("entrypoint", [EntryPoint.DPO, EntryPoint.MPO])
+def test_preference_policy_rejects_dynamic_batching(mock_dpo_components, entrypoint):
+    master_config = mock_dpo_components["master_config"]
+    master_config.policy["automodel_cfg"] = {"enabled": True, "context_parallel_size": 1}
+    master_config.policy["dynamic_batching"] = {"enabled": True}
+
+    with pytest.raises(ValueError, match="dynamic batching"):
+        check_policy(master_config, entrypoint=entrypoint)
+
+
+def test_preference_policy_sequence_packing(mock_dpo_components):
+    master_config = mock_dpo_components["master_config"]
+    master_config.policy["sequence_packing"] = {"enabled": True}
+    master_config.policy["automodel_cfg"] = {"enabled": True, "context_parallel_size": 1}
+    with pytest.raises(ValueError, match="sequence packing without Megatron"):
+        check_policy(master_config, entrypoint=EntryPoint.MPO)
+
+    master_config.policy["automodel_cfg"]["enabled"] = False
+    master_config.policy["megatron_cfg"] = {
+        "enabled": True,
+        "pipeline_model_parallel_size": 1,
+    }
+    check_policy(master_config, entrypoint=EntryPoint.MPO)
+    with pytest.raises(ValueError, match="sequence packing"):
+        check_policy(master_config, entrypoint=EntryPoint.DPO)
+
+
+@pytest.mark.parametrize("entrypoint", [EntryPoint.DPO, EntryPoint.MPO])
 def test_preference_policy_rejects_automodel_pipeline_parallel(
     mock_dpo_components, entrypoint
 ):

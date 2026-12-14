@@ -24,10 +24,13 @@ import pytest
 
 from nemo_rl.algorithms.sft_v2 import (
     SFT_V2_TEED_METRICS,
+    MasterConfig,
     SFTSingleControllerActor,
     SFTV2SaveState,
     _max_train_steps,
 )
+from nemo_rl.config.validation.interfaces import EntryPoint
+from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from nemo_rl.data.energon.config import EnergonLoaderConfig
 from nemo_rl.data.energon.sft_types import StepEnvelope
 from nemo_rl.data_plane import KVBatchMeta
@@ -484,14 +487,28 @@ def test_checkpoint_metric_rejects_a_metric_no_step_produces() -> None:
         controller._checkpoint_metric({"loss": 1.5})
 
 
+def test_sft_v2_rejects_non_megatron_policy() -> None:
+    policy = _valid_setup_config().policy
+    policy["megatron_cfg"]["enabled"] = False
+    policy["automodel_cfg"] = {"enabled": True, "context_parallel_size": 1}
+    config = MasterConfig.model_construct(policy=policy)
+    with pytest.raises(ValueError, match="non-Megatron training"):
+        check_policy(config, entrypoint=EntryPoint.SFT_V2)
+
+
+def test_sft_v2_rejects_policy_quantization() -> None:
+    policy = _valid_setup_config().policy
+    policy["megatron_cfg"]["pipeline_model_parallel_size"] = 1
+    policy["quant_cfg"] = "fp8"
+    config = MasterConfig.model_construct(policy=policy)
+    with pytest.raises(ValueError, match="policy.quant_cfg"):
+        check_policy(config, entrypoint=EntryPoint.SFT_V2)
+
+
 @pytest.mark.parametrize(
     ("config_overrides", "message"),
     [
         ({"data_overrides": {"backend": "hf"}}, "requires data.backend=energon"),
-        (
-            {"policy_overrides": {"megatron_cfg": {"enabled": False}}},
-            "only the Megatron policy",
-        ),
         (
             {"policy_overrides": {"sequence_packing": {"enabled": True}}},
             "fixed batching",
