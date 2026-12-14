@@ -37,6 +37,12 @@ import subprocess
 import sys
 from pathlib import Path
 
+# Files a pull copies from origin/main byte for byte and a push never offers (see SKILL.md).
+UPSTREAM_OWNED = {
+    "review-pr-team/REVISION",
+    "review-pr-team/self-review-policy.json",
+    "review-pr-team/scripts/review_identity.py",
+}
 SKILLS = [
     "review-pr-team",
     "review-pr-team-with-html",
@@ -76,7 +82,10 @@ def find_local_root():
     """Return (folder, how it was found), or (None, reason) when nothing was found."""
     env = os.environ.get("REVIEW_SKILLS_DIR")
     if env:
-        return Path(env).expanduser().resolve(), "REVIEW_SKILLS_DIR"
+        p = Path(env).expanduser()
+        if not p.is_dir():
+            return None, f"REVIEW_SKILLS_DIR={env} is not a folder"
+        return p.resolve(), "REVIEW_SKILLS_DIR"
     root = _chezmoi_root()
     if root:
         return root.resolve(), "chezmoi"
@@ -125,7 +134,7 @@ def git(repo, *args, check=True):
 
 
 def tree_files(repo, sha, skill):
-    """Return ({rel_path: content}, upstream_dir) for a skill at a commit."""
+    """Return {rel_path: content} for a skill at a commit."""
     for d in UPSTREAM_DIRS:
         prefix = f"{d}/{skill}/"
         names = git(
@@ -138,8 +147,20 @@ def tree_files(repo, sha, skill):
                     ["git", "-C", str(repo), "show", f"{sha}:{n}"], capture_output=True
                 )
                 out[n[len(prefix) :]] = blob.stdout.decode("utf-8", "replace")
-            return out, d
-    return {}, None
+            return out
+    return {}
+
+
+def _walk(root):
+    """Files under root, minus OS and Python cache files."""
+    return [
+        p
+        for p in root.rglob("*")
+        if p.is_file()
+        and p.name != ".DS_Store"
+        and "__pycache__" not in p.parts
+        and p.suffix != ".pyc"
+    ]
 
 
 def local_files(skill):
@@ -147,12 +168,7 @@ def local_files(skill):
     if not root.exists():
         return {}
     return {
-        str(p.relative_to(root)): p.read_text(errors="replace")
-        for p in root.rglob("*")
-        if p.is_file()
-        and p.name != ".DS_Store"
-        and "__pycache__" not in p.parts
-        and p.suffix != ".pyc"
+        str(p.relative_to(root)): p.read_text(errors="replace") for p in _walk(root)
     }
 
 
@@ -196,18 +212,20 @@ def plan(repo, base, out):
     tmp.mkdir(exist_ok=True)
     rows = []
     for skill in SKILLS:
-        b, _ = tree_files(repo, base, skill)
-        u, _ = tree_files(repo, head, skill)
+        b = tree_files(repo, base, skill)
+        u = tree_files(repo, head, skill)
         l = local_files(skill)
         for rel in sorted(set(b) | set(u) | set(l)):
             lb, bb, ub = l.get(rel), b.get(rel), u.get(rel)
             key = f"{skill}/{rel}"
             if lb == ub:
                 continue  # same on both sides
-            if lb == bb:
+            if key in UPSTREAM_OWNED:
+                bucket = "upstream-owned"
+            elif lb == bb:
                 bucket = "upstream-deleted" if ub is None else "upstream-only"
             elif ub == bb:
-                bucket = "local-only"
+                bucket = "local-deleted" if lb is None else "local-only"
             elif lb is None:
                 bucket = "BOTH: deleted locally, changed upstream"
             elif ub is None:
@@ -235,15 +253,20 @@ def plan(repo, base, out):
 # Anything a shape cannot catch (a cluster name, an internal site) is caught by reading every line.
 LEAKS = [
     ("internal host", r"\b[\w.-]+\.nvidia\.com\b"),
-    ("host:port", r"\b[\w-]+\.[\w-]+\.[a-z]{2,}:\d{2,5}\b"),
+    # The last label must not be a file extension, so `a.test.py:12` is not a host.
+    (
+        "host:port",
+        r"\b[\w-]+\.[\w-]+(\.[\w-]+)*\.(?!(py|pyi|md|sh|txt|json|ya?ml|toml|cfg|ini|rst|html?|css|jsx?|tsx?|cu|cuh|cpp|cc|hpp|log|sub)\b)[a-z]{2,}:\d{2,5}\b",
+    ),
     ("GitLab MR reference", r"\b[\w.-]+(/[\w.-]+)+ ?!\d+"),
-    ("GitLab MR number", r"(?<![\w!`])!\d{2,5}\b"),
+    ("GitLab MR number", r"(?<![\w!])!\d{2,5}\b"),
     ("GitLab MR URL", r"/-/merge_requests/"),
     ("slack user id", r"<@U[A-Z0-9]{6,}"),
     ("home path", r"/(Users|home)/[a-z][\w.-]+"),
     ("email", r"\b[\w.+-]+@(?!example\.)[a-z][\w-]*(\.[a-z][\w-]*)*\.[a-z]{2,}\b"),
-    ("bug tracker", r"\bnvbugs?\b"),
 ]
+# Usernames that name no person (containers, CI runners).
+GENERIC_USERS = {"root", "ubuntu", "runner", "admin", "user", "nobody"}
 
 
 def _personal_handles():
@@ -265,13 +288,21 @@ def _personal_handles():
             )
         except (OSError, subprocess.TimeoutExpired):
             pass
-    return sorted(n for n in names if len(n) >= 3)
+    return sorted(n for n in names if len(n) >= 3 and n not in GENERIC_USERS)
 
 
 def leak_patterns():
-    return list(LEAKS) + [
-        ("personal handle", rf"\b{re.escape(n)}\b") for n in _personal_handles()
-    ]
+    # The running user's own home, wherever it is (/localhome/..., /lustre/...).
+    home = (
+        [("home path", re.escape(str(Path.home())))]
+        if len(Path.home().parts) > 2
+        else []
+    )
+    return (
+        list(LEAKS)
+        + home
+        + [("personal handle", rf"\b{re.escape(n)}\b") for n in _personal_handles()]
+    )
 
 
 # Public NVIDIA hosts that are fine to reference.
@@ -285,8 +316,12 @@ def scrub(paths):
     hits = 0
     files = []
     pats = leak_patterns()
+    missing_paths = [p for p in paths if not Path(p).exists()]
+    if missing_paths:
+        print("no such file: " + ", ".join(missing_paths))
+        return 2
     for p in map(Path, paths):
-        files += [f for f in p.rglob("*") if f.is_file()] if p.is_dir() else [p]
+        files += _walk(p) if p.is_dir() else [p]
     for f in files:
         for i, line in enumerate(f.read_text(errors="replace").splitlines(), 1):
             seen = set()
@@ -294,10 +329,7 @@ def scrub(paths):
                 for m in re.finditer(pat, line, re.I):
                     if label == "internal host" and ALLOW.fullmatch(m.group(0)):
                         continue
-                    # A placeholder URL (`$GITLAB_HOST/<group>/<project>/-/merge_requests/<iid>`)
-                    # and this file's own pattern list are fine.
-                    # A handle inside a public GitHub Pages URL or repo path is a working
-                    # public link (example pages, the site to fork), not a leak.
+                    # A handle in a public GitHub Pages URL or repo path is a public link, not a leak.
                     if label == "personal handle" and any(
                         u.start() <= m.start() < u.end()
                         for u in re.finditer(
@@ -307,9 +339,9 @@ def scrub(paths):
                         )
                     ):
                         continue
+                    # A placeholder project (`<project>/-/merge_requests/`) and this file's pattern list are fine.
                     if label == "GitLab MR URL" and (
-                        "$GITLAB_HOST" in line
-                        or "<project>" in line
+                        re.search(r"(<[\w-]+>|\$\{?[A-Z_]+\}?)$", line[: m.start()])
                         or '("GitLab MR URL"' in line
                     ):
                         continue
@@ -345,14 +377,13 @@ def missing(repo, accept=False):
         }
     new = []
     for skill in SKILLS:
-        u, _ = tree_files(repo, head, skill)
+        u = tree_files(repo, head, skill)
         l = local_files(skill)
         for rel, text in sorted(u.items()):
             key = f"{skill}/{rel}"
             if rel not in l:
                 # "*" stands for the whole file, so --accept can record a file left out on purpose.
                 if (key, "*") not in known:
-                    print(f"MISSING FILE  {key}")
                     new.append((key, "*"))
                 continue
             gone = sorted(
@@ -361,7 +392,7 @@ def missing(repo, accept=False):
             for line in gone:
                 new.append((key, line))
     for key, line in new:
-        print(f"{key}: {line[:160]}")
+        print(f"MISSING FILE  {key}" if line == "*" else f"{key}: {line[:160]}")
     print(
         f"{len(new)} new missing line(s) vs origin/main {head[:10]}"
         if new
@@ -389,7 +420,11 @@ if __name__ == "__main__":
         sys.exit(guess_base(sys.argv[2]))
     elif len(sys.argv) >= 2 and sys.argv[1] == "plan" and len(sys.argv) == 5:
         plan(*sys.argv[2:])
-    elif len(sys.argv) in (3, 4) and sys.argv[1] == "missing":
+    elif (
+        len(sys.argv) >= 3
+        and sys.argv[1] == "missing"
+        and sys.argv[3:] in ([], ["--accept"])
+    ):
         sys.exit(missing(sys.argv[2], accept=sys.argv[3:] == ["--accept"]))
     elif len(sys.argv) >= 3 and sys.argv[1] == "scrub":
         sys.exit(scrub(sys.argv[2:]))

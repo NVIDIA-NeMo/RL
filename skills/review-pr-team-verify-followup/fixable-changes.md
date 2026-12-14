@@ -1,8 +1,6 @@
 # Changes verify may push itself
 
-Step 1b of `SKILL.md` reads this list. A review thread whose ask fits an **Allowed** row can be
-fixed by verify itself: it writes the change, checks it, and pushes it to the PR branch, instead
-of waiting for the author. Everything else stays the author's job.
+Step 1b of `SKILL.md` reads this list. A review thread whose ask fits an **Allowed** row can be fixed by verify itself: it writes the change, checks it, and pushes it to the PR branch, instead of waiting for the author. Everything else stays the author's job.
 
 This is a running list. Maintainers add rows over time; each row says when it was added and why.
 
@@ -13,9 +11,7 @@ Only when **all** of these hold:
 - the PR's head branch is in `NVIDIA-NeMo/RL` itself (not a fork: `isCrossRepository` is false);
 - the ask is still right after you check it against the code (see **Check before you push**);
 - the author has not replied disagreeing, and has not said they are fixing it themselves;
-- every part of the thread's ask fits a row. A test that proves a code fix verify may not push
-  waits for that fix: do not push the test alone, because it would fail CI. Leave the whole thread
-  to the author.
+- every part of the thread's ask fits a row. A test that proves a code fix verify may not push waits for that fix: do not push the test alone, because it would fail CI. Leave the whole thread to the author.
 
 | # | Kind | What may change | Added |
 |---|---|---|---|
@@ -26,33 +22,27 @@ Only when **all** of these hold:
 
 ## Never
 
-These need the author, and often a rerun on GPUs, so verify never pushes them, whatever the thread
-says:
+These need the author, and often a rerun on GPUs, so verify never pushes them, whatever the thread says:
 
-- any change to non-test code, even one line, except rows 3 and 4;
+- any change to non-test code that no **Allowed** row covers;
 - numerics, precision, dtypes, seeds, tolerances in non-test code, default values, config values;
 - CI files, Dockerfiles, `pyproject.toml`, `uv.lock`, `.gitmodules`, submodule pointers;
-- functional, nightly or recipe tests (`tests/functional/`, `tests/test_suites/`), and anything
-  only a GPU run can check;
+- functional, nightly or recipe tests (`tests/functional/`, `tests/test_suites/`), and anything only a GPU run can check;
 - anything on a fork's branch;
 - any force-push.
 
-Merge conflicts, failed lint and DCO are not review asks, so verify leaves them to whatever
-watches the PR (a person, or a babysit loop if you run one).
+Merge conflicts, failed lint and DCO are not review asks, so verify leaves them to whatever watches the PR (a person, or a babysit loop if you run one).
 
 ## Check before you push
 
 Do not just apply the comment. Treat the ask the way step 2 treats a fix: is it right?
 
-- **Docs:** every fact in the new text matches the code at the head (names, defaults, what it
-  does, which checks refuse it). Wrong or stale → write it correctly, or skip it.
+- **Docs:** every fact in the new text matches the code at the head (names, defaults, what it does, which checks refuse it). Wrong or stale → write it correctly, or skip it.
 - **Tests:**
-  - run the test here when it can run (one worker, with a timeout, per `CLAUDE.md`);
+  - run the test here when it can run (one worker, with a timeout);
   - when it guards a fix, show it fails without the fix if that is cheap;
   - when it cannot run here, say so in the report, and CI checks it.
-- **The ask is wrong** (the docs already say it, the test would assert the wrong thing, the
-  "redundant" test covers a case the other one does not):
+- **The ask is wrong** (the docs already say it, the test would assert the wrong thing, the "redundant" test covers a case the other one does not):
   - do not push;
-  - on your own or another reviewer's thread, stage a short reply saying why, with
-    evidence. That is a `needs reviewer` verdict, and the run ends `STOP`;
+  - on your own or another reviewer's thread, stage a short reply saying why, with evidence. That is a `needs reviewer` verdict, and the run ends `STOP`;
   - on the bot's thread, put it in the report for the reviewer.

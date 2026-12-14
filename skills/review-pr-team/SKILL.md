@@ -1,6 +1,6 @@
 ---
 name: review-pr-team
-description: Deep parallel review of NVIDIA-NeMo/RL pull requests using Claude Code agent teams or Codex collaboration agents. Coordinates specialist, adversarial, and comment-editing passes, then presents all surviving findings for approval before staging a pending GitHub review. Use for /review-pr-team, $review-pr-team, or a requested team review with a PR number.
+description: Deep parallel review of NVIDIA-NeMo/RL pull requests using Claude Code agent teams or Codex collaboration agents. Coordinates specialist, adversarial, and comment-editing passes, then stages the surviving findings as a pending GitHub review and asks for approval before publishing it. Use for /review-pr-team, $review-pr-team, or a requested team review with a PR number.
 when_to_use: Deep multi-agent review of a PR; '/review-pr-team <number>'; 'team review PR', 'thorough parallel review'. Requires CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1.
 argument-hint: "<pr-number>"
 allowed-tools:
@@ -41,16 +41,13 @@ gh pr view $PRNUM --repo NVIDIA-NeMo/RL --json number
 
 If invalid, ask the user for a valid PR number.
 
-**GitLab MR.** If `$ARGUMENTS` is a GitLab URL (`https://$GITLAB_HOST/<project>/-/merge_requests/<n>`),
-this is an MR, not a GitHub PR. Set `$MRNUM` to `<n>` and `$GL_PROJECT` to `<project>` (e.g. `<group>/<project>`). A
-GitLab MR number has nothing to do with the GitHub PR of the same number. Check it exists:
+**GitLab MR.** If `$ARGUMENTS` is a GitLab URL (`https://$GITLAB_HOST/<project>/-/merge_requests/<n>`), this is an MR, not a GitHub PR. Set `$MRNUM` to `<n>` and `$GL_PROJECT` to `<project>` (e.g. `<group>/<project>`). A GitLab MR number has nothing to do with the GitHub PR of the same number. Check it exists:
 
 ```bash
 glab mr view $MRNUM --repo $GL_PROJECT --output json
 ```
 
-For the rest of the skill, use `glab` (never the GitLab MCP) wherever it says `gh`, stage the review as
-GitLab draft notes rather than a GitHub pending review, and use 1.1b below in place of 1.1.
+For the rest of the skill, use `glab` (never the GitLab MCP) wherever it says `gh`, stage the review as GitLab draft notes rather than a GitHub pending review, and use 1.1b below in place of 1.1.
 
 ### 0.1 Preflight: who is reviewing (MANDATORY, before anything else)
 
@@ -60,7 +57,7 @@ Run this skill's own copy of the identity script (the one next to this file, nev
 python3 <this skill's directory>/scripts/review_identity.py preflight --pr $PRNUM
 ```
 
-On a GitLab MR, `preflight` does not work: it looks the number up as a GitHub PR. Import the script instead, as the footer step does. Call `detect()` and `not_allowed_reason()` on its result (a reason means exit 3 below); compare the MR author from `glab mr view $MRNUM` with `glab api user --jq .username` for self vs expert; and call `same_session_evidence(ident.transcript, <the MR's file paths>, <repo root>)` (any line means exit 2 below).
+On a GitLab MR, `preflight` does not work: it looks the number up as a GitHub PR. Import the script instead, as the footer step does, and set `ident = detect()`. Compare the MR author from `glab mr view $MRNUM --repo $GL_PROJECT --output json` with `glab api user --jq .username` for self vs expert. Call `same_session_evidence(ident.transcript, <the MR's file paths>, <repo root>)` (any line means exit 2 below). Only when `kind == "self"`, a reason from `not_allowed_reason(ident)` means exit 3 below. If `ident.transcript` is `None`, treat it as the `WARNING: no session log found` case under exit 0.
 
 - **Exit 2 — STOP.** This session wrote code in this PR (its transcript shows edits to the PR's files, by an edit tool or by a shell command, or a commit/push in this repo). A review from the session that wrote the code is biased. Do not review and do not post anything. Tell the user: "Open a fresh Claude Code or Codex session and run /review-pr-team $PRNUM there."
 - **Exit 3 — STOP.** The user is the PR author, so this is a self-review, and the harness, model or effort is not on the allow-list (`self-review-policy.json`; e.g. Sonnet, or effort below medium). Do not review. Show the script's message and tell the user to rerun in a fresh session with an allowed model.
@@ -84,11 +81,7 @@ The branch name is how the user tells sessions apart: the status line prints the
 
 ### 1.1b Checkout MR (GitLab)
 
-GitLab MRs get the same kind of branch name, `mr-$MRNUM-team-review`, so the status line shows which MR
-this session is on. But do **not** check out the MR head. MRs on an internal GitLab project often target a branch
-far from `main` (a long-lived product branch), and checking that out rewrites `skills/` and `.claude/skills`,
-which the sandbox blocks. Git then deletes hundreds of files and aborts halfway. So the branch is a
-label at the current commit, and the MR code is read from a separate ref.
+GitLab MRs get the same kind of branch name, `mr-$MRNUM-team-review`, so the status line shows which MR this session is on. But do **not** check out the MR head. MRs on an internal GitLab project often target a branch far from `main` (a long-lived product branch), and checking that out rewrites `skills/` and `.claude/skills`, which the sandbox blocks. Git then deletes hundreds of files and aborts halfway. So the branch is a label at the current commit, and the MR code is read from a separate ref.
 
 ```bash
 # 1. Find the remote for the project (the one whose URL contains $GL_PROJECT), e.g. `gitlab`.
@@ -96,7 +89,7 @@ git remote -v
 # If none matches, add one: git remote add <name> ssh://git@$GITLAB_HOST:<ssh-port>/$GL_PROJECT.git
 
 # 2. Fetch the MR head into its own ref (not checked out).
-git fetch <remote> refs/merge-requests/$MRNUM/head:mr-$MRNUM
+git fetch <remote> +refs/merge-requests/$MRNUM/head:mr-$MRNUM
 
 # 3. Label this session: new branch at the CURRENT commit. No files change.
 git switch -c mr-$MRNUM-team-review      # if it already exists: git switch mr-$MRNUM-team-review
@@ -107,8 +100,7 @@ Read the MR's code without touching the worktree:
 - one file: `git show mr-$MRNUM:<path>`
 - a tree to grep or run tests in: `git archive mr-$MRNUM <dirs...> | tar -x -C <scratchpad>/head`
 
-Tell every agent this: the worktree files are NOT the MR's code. Agents read `<scratchpad>/head` or use
-`git show mr-$MRNUM:<path>`, and never run `git checkout`/`git switch` themselves.
+Tell every agent this: the worktree files are NOT the MR's code. Agents read `<scratchpad>/head` or use `git show mr-$MRNUM:<path>`, and never run `git checkout`/`git switch` themselves.
 
 If the MR targets a recent `main`, a normal checkout is safe; still name the branch `mr-$MRNUM-team-review`.
 
@@ -1202,11 +1194,11 @@ Review comments represent our team — keep them constructive and helpful, espec
 
 ### 🚦 HARD GATE — do NOT stage anything until devil-advocate has reported
 
-**Blocking rule: you may not call `AskUserQuestion` to offer staging, and you may not POST a review, until `devil-advocate` has delivered its verdicts via SendMessage.** The `collate-review` blockedBy `challenge-findings` dependency exists for this; honour it in behaviour, not just in the task graph.
+**Blocking rule: you may not stage the pending review, and you may not POST a review, until `devil-advocate` has delivered its verdicts via SendMessage.** The `collate-review` blockedBy `challenge-findings` dependency exists for this; honour it in behaviour, not just in the task graph.
 
 **The gate covers EVERY adversarial pass you started, not just the first one to answer.** If you respawned devil-advocate on a second channel because the first went silent (see the respawn escape hatch below), and then the *original* delivers, you are NOT unblocked — the respawn is a genuine second opinion on exactly the findings that have already proven fragile, and it may overturn the first. Wait for both and reconcile them, or explicitly kill the extra pass with `TaskStop` and say in the preview that you did. Do not silently treat the redundant pass as noise because a report already arrived.
 
-Before calling `AskUserQuestion`, enumerate every agent you spawned and confirm each has either reported or been deliberately stopped. "I forgot it was still running" is the failure mode here; a spawned-agent checklist is the fix. Observed on PR #3490: the leader presented findings and offered staging while a second, deliberately-commissioned adversarial pass was still in flight — caught by the user, not by the leader.
+Before staging, enumerate every agent you spawned and confirm each has either reported or been deliberately stopped. "I forgot it was still running" is the failure mode here; a spawned-agent checklist is the fix. Observed on PR #3490: the leader presented findings and offered staging while a second, deliberately-commissioned adversarial pass was still in flight — caught by the user, not by the leader.
 
 **Two more gates sit in front of the POST, and neither has a bypass:**
 - `comment-editor` must have returned the wire-ready text (Wave 3). The leader does not author the final comments.
@@ -1268,7 +1260,7 @@ After all Wave 2 agents complete:
 
 ## Phase 4: Preview & Confirm
 
-> **Precondition check before you write a single line of this preview:** has `devil-advocate` delivered its verdicts via SendMessage? If not, go back to the Phase 3 hard gate. Do not present findings and do not offer staging. A preview built on un-challenged findings is how a review gets staged, deleted, and re-staged.
+> **Precondition check before you write a single line of this preview:** has `devil-advocate` delivered its verdicts via SendMessage? If not, go back to the Phase 3 hard gate. Do not present findings and do not stage the pending review. A preview built on un-challenged findings is how a review gets staged, deleted, and re-staged.
 
 #### Comment IDs: C1, C2, C3 … — never reused
 

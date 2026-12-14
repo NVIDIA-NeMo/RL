@@ -127,7 +127,7 @@ See `SKILL.md`, **3.0 Question pass** and **Phase 6b**.
 
 ## The PR wraps existing code in a new condition (a flag, a build arg, an `if` around old lines)
 
-- `[comments-above-still-true]` Do the comments right above or beside the wrapped code still say when it runs? Look for words like "always", "unconditional", "every", or "never". · by: agent · found: 1 · Seen: #5221 C1 C2 C3
+- `[comments-above-still-true]` Do the comments right above or beside the wrapped code still say when it runs? Look for words like "always", "unconditional", "every", or "never". · by: agent · found: 3 · Seen: #5221 C1, C2, C3
 
 ## The PR adds a metric or series to an existing family
 
