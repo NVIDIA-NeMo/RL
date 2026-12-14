@@ -98,9 +98,6 @@ loss_fn:
   # Can be set to k1, k2, k3
   # For more details, see http://joschu.net/blog/kl-approx.html
   reference_policy_kl_type: "k3"
-  # Sampler-to-learner KL on rollout tokens; 0 disables it. Estimator: k1 or k3.
-  sampler_kl_coeff: 0.0
-  sampler_kl_estimator: "k1"
   kl_input_clamp_value: 20.0
   kl_output_clamp_value: 10.0
   ratio_clip_min: 0.2
@@ -147,6 +144,9 @@ loss_fn:
   # Score centering (https://arxiv.org/abs/2609.20807): subtract the sampler-expected
   # score per token, using the captured top-k (needs policy.generation.top_logprobs > 0).
   score_centering: false
+  # Sampler-to-learner KL on rollout tokens; 0 disables it. Estimator: k1 or k3.
+  sampler_kl_coeff: 0.0
+  sampler_kl_estimator: "k1"
 
 checkpointing:
   enabled: true
