@@ -558,6 +558,8 @@ class AsyncRLConfig(BaseModel, extra="allow"):
     refit_actor: RefitActorConfig = Field(default_factory=RefitActorConfig)
     # Recompute generation KV caches after each weight update.
     recompute_kv_cache_after_weight_updates: bool = True
+    # Recompute only on every Nth refit; the others keep pre-update KV.
+    recompute_kv_cache_every_n_weight_updates: Annotated[int, Field(ge=1)] = 1
     # Min ready groups the streaming trainer waits for before dispatching a batch.
     min_groups_for_streaming_train: int = 32
     # Max groups the streaming trainer dispatches in one chunk. ``None`` leaves

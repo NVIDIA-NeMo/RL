@@ -1184,6 +1184,27 @@ def test_capture_bootstrap_compares_forest_penalty_scope_only_with_token_penalty
     ) is token_penalty
 
 
+@pytest.mark.parametrize("interval", [1, 4])
+def test_old_bootstrap_anchor_checks_kv_cache_recompute_interval(
+    tmp_path: Path, interval: int
+) -> None:
+    original = {"async_rl": {}, "reward_penalties": {}, "env": {}}
+    anchor = ensure_bootstrap_anchor(
+        tmp_path,
+        identity=bootstrap_compatibility_identity(
+            cast(Any, _DumpedConfig(deepcopy(original)))
+        ),
+    )
+    resumed = deepcopy(original)
+    resumed["async_rl"]["recompute_kv_cache_every_n_weight_updates"] = interval
+    identity = bootstrap_compatibility_identity(cast(Any, _DumpedConfig(resumed)))
+    if interval > 1:
+        with pytest.raises(ValueError, match="recompute_kv_cache_every_n"):
+            validate_bootstrap_anchor(anchor, identity=identity)
+    else:
+        validate_bootstrap_anchor(anchor, identity=identity)
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_old_forest_bootstrap_anchor_checks_rewritten_history(
     tmp_path: Path, enabled: bool
