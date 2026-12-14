@@ -11,16 +11,18 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Checks configuration for unsupported features before worker startup."""
+"""Check feature support for each algorithm."""
 
 from __future__ import annotations
 
-from enum import Enum
-from typing import TYPE_CHECKING, NoReturn, cast
+from typing import TYPE_CHECKING, cast
 
 from pydantic import BaseModel
 
-from nemo_rl.config.validation.utils import train_backend_configs
+from nemo_rl.config.validation.interfaces import EntryPoint
+from nemo_rl.config.validation.unsupported_checks.utils import (
+    raise_unsupported_feature,
+)
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
@@ -34,236 +36,6 @@ if TYPE_CHECKING:
     from nemo_rl.algorithms.single_controller_utils.config import (
         MasterConfig as SingleControllerMasterConfig,
     )
-    from nemo_rl.models.policy import PolicyConfig
-
-
-class EntryPoint(str, Enum):
-    """Execution entrypoints with distinct feature support."""
-
-    DISTILLATION = "distillation"
-    DPO = "dpo"
-    EVAL = "eval"
-    GRPO = "grpo"
-    MPO = "mpo"
-    PPO = "ppo"
-    RM = "rm"
-    SFT = "sft"
-    SFT_V2 = "sft_v2"
-    SINGLE_CONTROLLER = "single_controller"
-    XTOKEN_OFF_POLICY_DISTILLATION = "xtoken_off_policy_distillation"
-
-
-def _raise_unsupported_feature(
-    *,
-    feature: str,
-    condition: str | None = None,
-    suggestion: str | None = None,
-    tracking_url: str | None = None,
-) -> NoReturn:
-    """Raise ValueError with the feature, context, workaround, and tracking link."""
-    message = f"Currently, {feature} is not supported"
-    if condition:
-        message += f" when {condition}"
-    parts = [f"{message}."]
-    if suggestion:
-        parts.append(f"Please {suggestion}")
-    if tracking_url:
-        parts.append(f"Tracking: {tracking_url}")
-    else:
-        parts.append(
-            "Please file an issue at https://github.com/NVIDIA-NeMo/RL if needed."
-        )
-    raise ValueError(" ".join(parts))
-
-
-def _check_automodel(backend_config: PolicyConfig, *, path: str) -> None:
-    """Reject unsupported Automodel training configurations."""
-    # resolve config
-    automodel_cfg = backend_config["automodel_cfg"]
-    packing = backend_config.get("sequence_packing")
-    hf_config_overrides = backend_config.get("hf_config_overrides")
-    rope_scaling = (
-        hf_config_overrides.get("rope_scaling") if hf_config_overrides else None
-    )
-
-    # yarn
-    if rope_scaling and rope_scaling.get("rope_type") == "yarn":
-        _raise_unsupported_feature(
-            feature="YaRN RoPE scaling",
-            condition=f"using Automodel for {path}",
-            suggestion="use the Megatron backend.",
-        )
-
-    # context_parallel_size, sequence_packing
-    if automodel_cfg["context_parallel_size"] > 1 and packing and packing["enabled"]:
-        _raise_unsupported_feature(
-            feature="context parallel + sequence packing",
-            condition=f"using Automodel for {path}",
-            suggestion=f"set {path}.automodel_cfg.context_parallel_size=1 or disable sequence packing.",
-            tracking_url="https://github.com/NVIDIA/NeMo-RL/blob/main/docs/model-quirks.md#context-parallel-with-automodel",
-        )
-
-
-def _check_megatron(backend_config: PolicyConfig, *, path: str) -> None:
-    """Reject unsupported Megatron training configurations."""
-    # resolve config
-    megatron_cfg = backend_config["megatron_cfg"]
-    packing = backend_config.get("sequence_packing")
-    generation = backend_config.get("generation")
-    draft = backend_config.get("draft")
-    ddp_config = megatron_cfg.get("distributed_data_parallel_config")
-
-    # draft, context_parallel_size
-    if (
-        draft is not None
-        and draft.enabled
-        and megatron_cfg["context_parallel_size"] > 1
-    ):
-        _raise_unsupported_feature(
-            feature="draft training + context parallel",
-            condition=f"using Megatron for {path}",
-            suggestion=f"set {path}.megatron_cfg.context_parallel_size=1 or disable {path}.draft.",
-        )
-
-    if megatron_cfg.get("use_fused_linear_logprobs"):
-        # overlap_param_gather
-        if ddp_config and ddp_config.get("overlap_param_gather"):
-            _raise_unsupported_feature(
-                feature="fused linear logprobs + overlap_param_gather",
-                suggestion=f"set {path}.megatron_cfg.distributed_data_parallel_config.overlap_param_gather=false.",
-            )
-
-        # sequence_packing
-        if packing and packing["enabled"]:
-            _raise_unsupported_feature(
-                feature="fused linear logprobs + sequence packing",
-                suggestion=f"set {path}.megatron_cfg.use_fused_linear_logprobs=false or {path}.sequence_packing.enabled=false.",
-            )
-
-        # top_k, top_p
-        if generation is not None and (
-            (generation["top_k"] is not None and generation["top_k"] > 0)
-            or (generation["top_p"] is not None and generation["top_p"] != 1.0)
-        ):
-            _raise_unsupported_feature(
-                feature="fused linear logprobs + top-k/top-p filtering",
-                suggestion=f"set {path}.megatron_cfg.use_fused_linear_logprobs=false or disable filtering ({path}.generation.top_k=null, {path}.generation.top_p=1.0).",
-            )
-
-
-def _check_policy(config: BaseModel) -> None:
-    """Reject unsupported configurations for each training backend."""
-    # resolve config
-    backend_configs = train_backend_configs(config)
-
-    for path, backend_config in backend_configs:
-        # resolve config
-        megatron_cfg = backend_config.get("megatron_cfg")
-        automodel_cfg = backend_config.get("automodel_cfg")
-        dynamic_batching = backend_config.get("dynamic_batching")
-
-        # dispatch checks
-        if megatron_cfg and megatron_cfg["enabled"]:
-            pp_size = megatron_cfg["pipeline_model_parallel_size"]
-            pp_key = "megatron_cfg.pipeline_model_parallel_size"
-            _check_megatron(backend_config, path=path)
-        elif automodel_cfg and automodel_cfg["enabled"]:
-            pp_size = automodel_cfg.get("pipeline_parallel_size", 1)
-            pp_key = "automodel_cfg.pipeline_parallel_size"
-            _check_automodel(backend_config, path=path)
-        else:
-            continue
-
-        # dynamic_batching, pipeline_model_parallel_size
-        if dynamic_batching and dynamic_batching["enabled"] and pp_size > 1:
-            _raise_unsupported_feature(
-                feature="dynamic batching + pipeline parallel",
-                condition=f"training {path}",
-                suggestion=f"disable {path}.dynamic_batching or set {path}.{pp_key}=1.",
-            )
-
-
-def _check_megatron_generation(
-    config: BaseModel, *, entrypoint: EntryPoint | None
-) -> None:
-    """Reject unsupported Megatron generation configurations."""
-    # resolve config
-    policy_config = getattr(config, "policy", None)
-    router_replay = (
-        policy_config.get("router_replay") if policy_config is not None else None
-    )
-
-    # router_replay
-    if (
-        router_replay
-        and router_replay.get("enabled")
-        and entrypoint != EntryPoint.SINGLE_CONTROLLER
-    ):
-        _raise_unsupported_feature(
-            feature="Megatron-generation router replay outside SingleController",
-            suggestion="use the SingleController token-capture path.",
-        )
-
-
-def _check_generation(config: BaseModel, *, entrypoint: EntryPoint | None) -> None:
-    """Reject unsupported generation configurations."""
-    # resolve config
-    policy_config = getattr(config, "policy", None)
-    generation = getattr(config, "generation", None)
-    env_config = getattr(config, "env", None)
-    if policy_config is not None:
-        generation = policy_config.get("generation")
-    if generation is None:
-        return
-    backend = generation["backend"]
-    enable_nemo_gym = bool(env_config and env_config.get("should_use_nemo_gym"))
-    refit_transport = generation.get("refit_transport")
-    val_sampling_overridden = (
-        generation["val_temperature"] != generation["temperature"]
-        or generation["val_top_p"] != generation["top_p"]
-        or generation["val_top_k"] != generation["top_k"]
-    )
-
-    # dispatch checks
-    if backend == "megatron":
-        _check_megatron_generation(config, entrypoint=entrypoint)
-
-    # validation sampling
-    if val_sampling_overridden:
-        if backend not in ("vllm", "trtllm") or not enable_nemo_gym:
-            _raise_unsupported_feature(
-                feature="validation sampling overrides without vLLM or TRT-LLM NeMo-Gym rollouts",
-                suggestion="match validation sampling parameters to training or use vLLM or TRT-LLM NeMo-Gym rollouts.",
-            )
-
-        # val_top_k
-        if (
-            generation["val_temperature"] == generation["temperature"]
-            and generation["val_top_p"] == generation["top_p"]
-        ):
-            _raise_unsupported_feature(
-                feature="generation.val_top_k overrides",
-                condition="using NeMo-Gym",
-                suggestion="match val_top_k to top_k or change val_temperature or val_top_p too.",
-            )
-
-    # refit_transport
-    if refit_transport is not None and not (
-        backend == "vllm"
-        or (backend == "trtllm" and refit_transport == "nccl_reshard")
-        or (backend == "megatron" and refit_transport in ("mcore", "nccl_reshard"))
-    ):
-        _raise_unsupported_feature(
-            feature=f"refit_transport={refit_transport!r}",
-            condition=f"using generation backend={backend!r}",
-            suggestion="set policy.generation.refit_transport=null, or use vLLM, TRT-LLM (nccl_reshard) or Megatron (mcore/nccl_reshard).",
-        )
-
-
-def check_common(config: BaseModel, *, entrypoint: EntryPoint | None = None) -> None:
-    """Reject unsupported configurations shared by all entrypoints."""
-    _check_policy(config)
-    _check_generation(config, entrypoint=entrypoint)
 
 
 def _check_algo_distillation(config: DistillationMasterConfig) -> None:
@@ -286,7 +58,7 @@ def _check_algo_distillation(config: DistillationMasterConfig) -> None:
             and packing
             and packing["enabled"]
         ):
-            _raise_unsupported_feature(
+            raise_unsupported_feature(
                 feature="sequence parallel + sequence packing",
                 condition=f"distilling with an Automodel {who}",
                 suggestion=f"set {section}.automodel_cfg.sequence_parallel=false.",
@@ -299,7 +71,7 @@ def _check_algo_distillation(config: DistillationMasterConfig) -> None:
         and generation["backend"] == "megatron"
         and not generation["colocated"]["enabled"]
     ):
-        _raise_unsupported_feature(
+        raise_unsupported_feature(
             feature="non-colocated Megatron generation",
             condition="using distillation",
             suggestion="set policy.generation.colocated.enabled=true or use vLLM.",
@@ -315,7 +87,7 @@ def _check_algo_dpo(config: DPOMasterConfig) -> None:
 
     # dynamic_batching
     if dynamic_batching["enabled"]:
-        _raise_unsupported_feature(
+        raise_unsupported_feature(
             feature="dynamic batching",
             condition="using DPO",
             suggestion="set policy.dynamic_batching.enabled=false.",
@@ -324,7 +96,7 @@ def _check_algo_dpo(config: DPOMasterConfig) -> None:
 
     # sequence_packing
     if packing and packing["enabled"]:
-        _raise_unsupported_feature(
+        raise_unsupported_feature(
             feature="sequence packing",
             condition="using DPO",
             suggestion="set policy.sequence_packing.enabled=false.",
@@ -358,7 +130,7 @@ def _check_algo_grpo(config: GRPOMasterConfig) -> None:
             if enabled
         ]
         if unsupported:
-            _raise_unsupported_feature(
+            raise_unsupported_feature(
                 feature=", ".join(unsupported),
                 condition="using async GRPO",
                 suggestion="disable these options.",
@@ -375,7 +147,7 @@ def _check_algo_mpo(config: MPOMasterConfig) -> None:
 
     # dynamic_batching
     if dynamic_batching["enabled"]:
-        _raise_unsupported_feature(
+        raise_unsupported_feature(
             feature="dynamic batching",
             condition="using MPO",
             suggestion="set policy.dynamic_batching.enabled=false.",
@@ -384,7 +156,7 @@ def _check_algo_mpo(config: MPOMasterConfig) -> None:
     if packing and packing["enabled"]:
         # sequence_packing
         if not megatron_cfg or not megatron_cfg["enabled"]:
-            _raise_unsupported_feature(
+            raise_unsupported_feature(
                 feature="sequence packing without Megatron",
                 condition="using MPO",
                 suggestion="use the Megatron backend or disable sequence packing.",
@@ -394,7 +166,7 @@ def _check_algo_mpo(config: MPOMasterConfig) -> None:
 def _check_algo_ppo(config: PPOMasterConfig) -> None:
     """Reject unsupported configurations for ppo."""
     if config.loss_fn.seq_logprob_error_in_loss:
-        _raise_unsupported_feature(
+        raise_unsupported_feature(
             feature="loss_fn.seq_logprob_error_in_loss",
             condition="using legacy PPO",
             suggestion="disable it or use SingleController with ppo.ppo_epochs=1.",
@@ -411,7 +183,7 @@ def _check_algo_rm(config: RMMasterConfig) -> None:
     if not automodel_cfg or not automodel_cfg["enabled"]:
         return
     if automodel_cfg["context_parallel_size"] > 1:
-        _raise_unsupported_feature(
+        raise_unsupported_feature(
             feature="context parallelism",
             condition="using Automodel RM",
             suggestion="set policy.automodel_cfg.context_parallel_size=1.",
@@ -427,7 +199,7 @@ def _check_algo_sft(config: SFTMasterConfig) -> None:
 
     # energon
     if data_config.get("backend") == "energon":
-        _raise_unsupported_feature(
+        raise_unsupported_feature(
             feature="energon",
             condition="using SFT v1",
             suggestion="use SFT v2.",
@@ -435,7 +207,7 @@ def _check_algo_sft(config: SFTMasterConfig) -> None:
 
     # defer_async_checkpoint_finalize
     if sft_config.defer_async_checkpoint_finalize:
-        _raise_unsupported_feature(
+        raise_unsupported_feature(
             feature="sft.defer_async_checkpoint_finalize",
             condition="using SFT v1",
             suggestion="disable it or use SFT v2.",
@@ -456,7 +228,7 @@ def _check_algo_sft_v2(config: SFTV2MasterConfig) -> None:
 
     # dynamic_batching
     if packing is not None and dynamic_batching["enabled"]:
-        _raise_unsupported_feature(
+        raise_unsupported_feature(
             feature="dynamic batching",
             condition="using Energon packing",
             suggestion="set policy.dynamic_batching.enabled=false.",
@@ -464,7 +236,7 @@ def _check_algo_sft_v2(config: SFTV2MasterConfig) -> None:
 
     # validation
     if sft_config.val_period != 0 or sft_config.val_at_start or sft_config.val_at_end:
-        _raise_unsupported_feature(
+        raise_unsupported_feature(
             feature="validation",
             condition="using SFT v2",
             suggestion="set sft.val_period=0, sft.val_at_start=false and sft.val_at_end=false.",
@@ -472,7 +244,7 @@ def _check_algo_sft_v2(config: SFTV2MasterConfig) -> None:
 
     # data.validation
     if data_config.get("validation") is not None:
-        _raise_unsupported_feature(
+        raise_unsupported_feature(
             feature="validation data",
             condition="using SFT v2",
             suggestion="set data.validation=null.",
@@ -480,7 +252,7 @@ def _check_algo_sft_v2(config: SFTV2MasterConfig) -> None:
 
     # checkpointing.metric_name
     if metric_name is not None and metric_name.startswith("val:"):
-        _raise_unsupported_feature(
+        raise_unsupported_feature(
             feature=f"checkpointing.metric_name={metric_name!r}",
             condition="using SFT v2",
             suggestion="use 'train:<metric>' or null.",
@@ -494,7 +266,7 @@ def _check_algo_sft_v2(config: SFTV2MasterConfig) -> None:
         and megatron_cfg.get("moe_token_dispatcher_type") == "flex"
         and megatron_cfg.get("moe_flex_dispatcher_backend") == "hybridep"
     ):
-        _raise_unsupported_feature(
+        raise_unsupported_feature(
             feature="hybridep flex dispatch",
             condition="using Energon packing",
             suggestion="disable Energon packing or use a different MoE dispatcher.",
@@ -508,7 +280,7 @@ def _check_algo_single_controller(config: SingleControllerMasterConfig) -> None:
 
     # length_penalty
     if getattr(config.ppo, "length_penalty", None) is not None:
-        _raise_unsupported_feature(
+        raise_unsupported_feature(
             feature="ppo.length_penalty",
             condition="using SingleController",
             suggestion="remove ppo.length_penalty.",
@@ -518,7 +290,7 @@ def _check_algo_single_controller(config: SingleControllerMasterConfig) -> None:
     if config.value is not None and not (config.value.get("megatron_cfg") or {}).get(
         "enabled"
     ):
-        _raise_unsupported_feature(
+        raise_unsupported_feature(
             feature="an Automodel critic",
             condition="using SingleController PPO",
             suggestion="set value.megatron_cfg.enabled=true.",
@@ -559,21 +331,7 @@ def check_algo(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         _check_algo_single_controller(cast("SingleControllerMasterConfig", config))
     elif entrypoint == EntryPoint.XTOKEN_OFF_POLICY_DISTILLATION:
         _check_algo_xtoken_off_policy_distillation(config)
-
-
-def check_unsupported_feature(
-    config: BaseModel, *, entrypoint: EntryPoint | None = None
-) -> None:
-    """Reject unsupported features and configuration combinations at startup.
-
-    Call this after building MasterConfig. Common checks always run;
-    entrypoint checks run when an entrypoint is provided. Each check
-    should name the unsupported configuration and explain how to adjust it.
-
-    Args:
-        config: The validated MasterConfig.
-        entrypoint: The execution entrypoint, or None for entrypoint-independent checks.
-    """
-    check_common(config, entrypoint=entrypoint)
-    if entrypoint is not None:
-        check_algo(config, entrypoint=entrypoint)
+    elif entrypoint == EntryPoint.NONE:
+        pass
+    else:
+        raise ValueError(f"Unknown entrypoint: {entrypoint}")

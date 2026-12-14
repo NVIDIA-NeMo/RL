@@ -38,7 +38,7 @@ from template_project.data_utils import create_batch_from
 from nemo_rl.algorithms.grpo import MasterConfig, refit_policy_generation
 from nemo_rl.algorithms.loss import NLLLossFn
 from nemo_rl.algorithms.utils import get_tokenizer
-from nemo_rl.config.validation import check_unsupported_feature
+from nemo_rl.config.validation import EntryPoint, check_unsupported_feature
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.ray_actor_environment_registry import (
     ACTOR_ENVIRONMENT_REGISTRY,
@@ -230,7 +230,7 @@ if __name__ == "__main__":
     config = OmegaConf.to_container(config, resolve=True)
     check_outdated_config(config)
     config = MasterConfig(**config)
-    check_unsupported_feature(config)
+    check_unsupported_feature(config, entrypoint=EntryPoint.NONE)
     print("Applied CLI overrides")
 
     pprint(config)

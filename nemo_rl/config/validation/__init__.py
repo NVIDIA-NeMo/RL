@@ -12,9 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from nemo_rl.config.validation.unsupported_checks import (
-    EntryPoint,
-    check_unsupported_feature,
-)
+from nemo_rl.config.validation.interfaces import EntryPoint
+from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 
 __all__ = ["EntryPoint", "check_unsupported_feature"]
