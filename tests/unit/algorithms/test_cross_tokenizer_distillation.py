@@ -805,6 +805,7 @@ def test_teacher_forwards_run_with_student_optimizer_offloaded(
         ("draft_lr", 0.5),
         ("kl_loss", 2.0),
         ("kl_loss_t0", 2.0),
+        ("teacher_0/weighted_kl", 2.0),
         ("total_loss", 2.0),
         ("draft_loss", 2.0),
         ("draft_accept_rate_num@1", 2.0),
@@ -1331,7 +1332,7 @@ def test_averaged_logits_cross_tokenizer_skips_direct_kl_fast_path(monkeypatch):
     teacher_full = {0: teacher_logits, 1: teacher_logits.clone()}
     student_logits = torch.zeros(2, 10, 32)
 
-    total_kd, _ = fn._averaged_logits_kd(
+    total_kd, metrics = fn._averaged_logits_kd(
         student_logits,
         {},
         teacher_full,
@@ -1343,12 +1344,16 @@ def test_averaged_logits_cross_tokenizer_skips_direct_kl_fast_path(monkeypatch):
     assert fallback_calls == [0, 1]  # per-teacher fallback path, one call each
     # total_kd = Σ_i weight_i * kd_i = 2*1 + 3*2 = 8.
     assert total_kd.item() == pytest.approx(2.0 * 1.0 + 3.0 * 2.0)
+    assert metrics["teacher_0/weighted_kl"] == pytest.approx(2.0)
+    assert metrics["teacher_1/weighted_kl"] == pytest.approx(6.0)
 
 
 def test_averaged_logits_same_tokenizer_takes_direct_kl_fast_path(monkeypatch):
     # All-null projection paths => genuine same-tokenizer teachers, so the
     # averaging + single direct-KL fast path is the correct branch.
     fn = _bare_averaged_logits_loss_fn([None, None])
+    # Distinct and not summing to 1, so w_i / sum(w) is checked.
+    fn.teacher_weights = [1.0, 3.0]
     fn.temperature = 2.0
     fn.reverse_kl = True
     fn.student_vocab_size = 30
@@ -1389,6 +1394,8 @@ def test_averaged_logits_same_tokenizer_takes_direct_kl_fast_path(monkeypatch):
     assert (kwargs["temperature"], kwargs["reverse_kl"]) == (2.0, True)
     assert "kl_loss" in metrics
     assert kd.item() == pytest.approx(1.23)
+    assert metrics["teacher_0/weighted_kl"] == pytest.approx(1.23 * 1.0 / 4.0)
+    assert metrics["teacher_1/weighted_kl"] == pytest.approx(1.23 * 3.0 / 4.0)
 
 
 # ---------------------------------------------------------------------------
@@ -1641,7 +1648,7 @@ def test_select_teacher_picks_lowest_ce_teacher(better):
 
     def _fake_kd(i, *args, **kwargs):
         selected.append(i)
-        return torch.tensor(0.0), {"kl_loss": 0.0}
+        return torch.tensor(2.5), {"kl_loss": 2.5}
 
     fn._compute_teacher_kd = _fake_kd
 
@@ -1659,6 +1666,8 @@ def test_select_teacher_picks_lowest_ce_teacher(better):
     assert metrics[f"selected_t{better}"] == 1.0
     assert metrics[f"selected_t{1 - better}"] == 0.0
     assert selected == [better]  # KD computed only for the selected teacher
+    assert metrics[f"teacher_{better}/weighted_kl"] == pytest.approx(2.5)
+    assert metrics[f"teacher_{1 - better}/weighted_kl"] == 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -1714,6 +1723,8 @@ def test_sum_kd_weighted_sum_of_per_teacher_kd():
     assert per_metrics["kl_loss_t1"] == 2.0
     assert per_metrics["weight_t0"] == 2.0
     assert per_metrics["weight_t1"] == 3.0
+    assert per_metrics["teacher_0/weighted_kl"] == pytest.approx(2.0)
+    assert per_metrics["teacher_1/weighted_kl"] == pytest.approx(6.0)
 
 
 def test_sum_kd_normalize_teacher_by_vocab_rescales_by_log_ratio():
