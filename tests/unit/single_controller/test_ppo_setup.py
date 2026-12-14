@@ -374,6 +374,41 @@ class TestPPOValidation:
         check_single_controller_compatibility(mc)
         validate_single_controller_config(mc)
 
+    def test_ppo_validation_allows_only_reported_checkpoint_metrics(self) -> None:
+        mc = _ppo_master_config(megatron_enabled=True)
+        mc.ppo.val_period = 10
+        mc.checkpointing.enabled = True
+        mc.checkpointing.metric_name = "val:accuracy"
+        validate_single_controller_config(mc)
+
+        mc.checkpointing.metric_name = "val:pass_k"
+        with pytest.raises(ValueError, match="pass_k"):
+            validate_single_controller_config(mc)
+
+    @pytest.mark.parametrize("mode", ["megatron", "dynamo", "gym"])
+    def test_ppo_validation_requires_native_direct_vllm(self, mode: str) -> None:
+        mc = _ppo_master_config(megatron_enabled=True)
+        mc.ppo.val_at_end = True
+        if mode == "gym":
+            mc.policy["generation"]["vllm_cfg"].update(
+                async_engine=True, expose_http_server=True
+            )
+            mc.env["should_use_nemo_gym"] = True
+        elif mode == "megatron":
+            mc.policy["generation"]["backend"] = "megatron"
+        else:
+            mc.policy["generation"]["dynamo"] = True
+
+        with pytest.raises(NotImplementedError, match="validation requires"):
+            validate_single_controller_config(mc)
+
+    def test_ppo_validation_rejects_grpo_only_settings(self) -> None:
+        mc = _ppo_master_config(megatron_enabled=True)
+        mc.ppo.val_at_start = True
+        mc.ppo.val_num_generations_per_prompt = 4
+        with pytest.raises(ValueError, match="ppo.val_num_generations_per_prompt"):
+            validate_single_controller_config(mc)
+
     def test_rejects_message_penalties_without_nemo_gym(self):
         mc = _ppo_master_config()
         assert mc.ppo is not None
