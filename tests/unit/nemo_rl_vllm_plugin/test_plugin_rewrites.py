@@ -284,3 +284,69 @@ def test_stacked_load_weights_rewrites_compose():
     ):
         for _, new in edits:
             assert new in source
+
+
+def test_every_rewritten_function_has_a_hash_pin():
+    """A rewrite left off REWRITES would run with no hash pin, so a vLLM bump that
+    changed its function would go unnoticed. Load the plugin the way vLLM does, with
+    every feature on, apply every change, and compare the functions it rewrote with
+    REWRITES. Runs in a fresh process, so no earlier test's changes are in place."""
+    import json
+    import os
+    import subprocess
+    import sys
+    import textwrap
+
+    program = textwrap.dedent(
+        """
+        import importlib, inspect, json, sys
+        from vllm.compilation.decorators import TorchCompileWithNoGuardsWrapper
+        from vllm.plugins import load_general_plugins
+        from nemo_rl_vllm_plugin import patching
+
+        load_general_plugins()
+        # Apply the changes that wait for vLLM to import their module.
+        for module_name in list(patching._HOOKS.callbacks):
+            importlib.import_module(module_name)
+
+        def is_rewritten(value):
+            return inspect.isfunction(value) and patching._SOURCE_ATTR in vars(value)
+
+        found = set()
+        for module_name, module in list(sys.modules.items()):
+            if module is None or module_name.partition(".")[0] != "vllm":
+                continue
+            for attr, value in list(vars(module).items()):
+                if is_rewritten(value) and value.__module__ == module_name:
+                    found.add((module_name, "", attr))
+                if not inspect.isclass(value) or value.__module__ != module_name:
+                    continue
+                # A model class's __call__ comes from _support_torch_compile, which
+                # has its own row.
+                try:
+                    if issubclass(value, TorchCompileWithNoGuardsWrapper):
+                        continue
+                except TypeError:
+                    pass
+                for name, member in vars(value).items():
+                    if is_rewritten(member):
+                        found.add((module_name, value.__qualname__, name))
+        print(json.dumps(sorted(found)))
+        """
+    )
+    env = {k: v for k, v in os.environ.items() if k != "BASH_ENV"}
+    env.update(VLLM_PLUGINS="nemo_rl", NRL_VLLM_COMPILE_CACHE_PER_DEVICE="1")
+    result = subprocess.run(
+        [sys.executable, "-c", program],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=600,
+    )
+    assert result.returncode == 0, result.stderr
+    found = {tuple(t) for t in json.loads(result.stdout.strip().splitlines()[-1])}
+    pinned = {(module, owner, name) for module, owner, name, _, _ in REWRITES}
+    assert found == pinned, (
+        f"rewritten but not in REWRITES: {sorted(found - pinned)}; "
+        f"in REWRITES but not rewritten: {sorted(pinned - found)}"
+    )
