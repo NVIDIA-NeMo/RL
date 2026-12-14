@@ -6,7 +6,7 @@ logger:
   wandb:
     name: grpo-qwen2.5-math-1.5b-instruct-1n8g-automodel-single-controller
 
-# SC does not support validation yet.
+# Periodic validation is disabled for this recipe.
 grpo:
   # Null out the legacy async_grpo block inherited from grpo_math_1B.yaml:
   # SC reads async_rl instead, and the entrypoint raises if this block is set.

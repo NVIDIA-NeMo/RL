@@ -430,8 +430,13 @@ def setup(
                 "entrypoint: setup requires policy-first initialization. Run PPO "
                 "with examples/run_grpo_single_controller.py instead."
             )
-        normalize_nvfp4_pertoken_policy_config(policy_config, entry_point="ppo")
         vllm_config = cast(VllmConfig, generation_config)
+        if vllm_config["vllm_cfg"].get("discard_weights_on_sleep") is True:
+            raise ValueError(
+                "vllm_cfg.discard_weights_on_sleep is not supported by PPO. "
+                "It requires legacy synchronous GRPO."
+            )
+        normalize_nvfp4_pertoken_policy_config(policy_config, entry_point="ppo")
         normalize_vllm_refit_config(vllm_config)
         refit_transport = vllm_config.get("refit_transport")
         if refit_transport in VLLM_SPARSE_REFIT_TRANSPORTS:

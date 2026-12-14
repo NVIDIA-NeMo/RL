@@ -23,6 +23,7 @@ from nemo_rl.data.interfaces import (
     FlatMessagesType,
     LLMMessageLogType,
     TaskDataSpec,
+    VLMMessageLogType,
 )
 from nemo_rl.data.multimodal_utils import (
     PackedTensor,
@@ -148,16 +149,16 @@ def message_log_to_flat_messages(
 
 
 def get_keys_from_message_log(
-    message_log: LLMMessageLogType, keys: list[str]
-) -> LLMMessageLogType:
-    """Return a new LLMMessageLogType containing only the specified keys from each message.
+    message_log: LLMMessageLogType | VLMMessageLogType, keys: list[str]
+) -> LLMMessageLogType | VLMMessageLogType:
+    """Return a new message log containing only the specified keys from each message.
 
     Args:
         message_log: Original message log to extract keys from
         keys: List of keys to keep in each message
 
     Returns:
-        LLMMessageLogType: New list with only specified keys
+        New list with only specified keys
     """
     return [{k: msg[k] for k in keys if k in msg} for msg in message_log]
 
