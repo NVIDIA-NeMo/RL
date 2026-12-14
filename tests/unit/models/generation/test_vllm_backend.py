@@ -5263,3 +5263,45 @@ def test_vllm_exposes_the_tied_embedding_detector_the_refit_filter_relies_on():
     )
 
     assert hasattr(AutoWeightsLoader, "_check_skipped_aliases")
+
+
+@pytest.mark.vllm
+@pytest.mark.parametrize(
+    ("model_type", "expected"),
+    [
+        ("glm5_next", True),
+        ("glm5_next_text", True),
+        ("glm_moe_dsa", False),
+        ("qwen2", False),
+        (None, False),
+    ],
+)
+def test_reload_model_runner_weights_gates_glm5_next_cache_refresh(
+    monkeypatch: pytest.MonkeyPatch, model_type: str | None, expected: bool
+) -> None:
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    refreshed: list[object] = []
+    model = (
+        SimpleNamespace(config=SimpleNamespace(model_type=model_type))
+        if model_type is not None
+        else object()
+    )
+    ext = vllm_backend.VllmInternalWorkerExtension.__new__(
+        vllm_backend.VllmInternalWorkerExtension
+    )
+    ext.model_runner = SimpleNamespace(
+        model=model,
+        vllm_config=object(),
+        reload_weights=lambda **_: None,
+    )
+    monkeypatch.setattr(
+        "vllm.config.set_current_vllm_config", lambda _: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        vllm_backend, "refresh_glm_weight_caches", lambda m: refreshed.append(m)
+    )
+
+    ext._reload_model_runner_weights(weights_iterator=iter(()))
+
+    assert refreshed == ([model] if expected else [])
