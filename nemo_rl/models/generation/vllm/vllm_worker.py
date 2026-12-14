@@ -672,6 +672,10 @@ class BaseVllmGenerationWorker:
             and not mtp_weights_from_refit
         )
 
+        # NeMo RL's vLLM fixes (and nsight profiling of the inner TP workers) run only
+        # from the plugin, and vLLM would run without it silently.
+        self._check_vllm_plugin_loaded()
+
         if (
             len(get_nsight_config_if_pattern_matches("vllm_generation_worker")) > 0
             and vllm_kwargs["distributed_executor_backend"] == "ray"
@@ -683,7 +687,6 @@ class BaseVllmGenerationWorker:
                 "is called."
             )
             vllm_kwargs["ray_workers_use_nsight"] = True
-            self._check_vllm_nsight_plugin()
 
         # Call init_fp8 when precision is fp8
         # (kv_cache_dtype can be fp8/fp8_e4m3 or auto, validated in init_fp8)
@@ -967,18 +970,16 @@ class BaseVllmGenerationWorker:
         return max_new_tokens
 
     @staticmethod
-    def _check_vllm_nsight_plugin() -> None:
+    def _check_vllm_plugin_loaded() -> None:
         """Fail at engine startup unless vLLM loads NeMo RL's vLLM plugin (``nemo_rl``).
 
-        vLLM's RayExecutorV2._build_runtime_env applies an always-on nsight config
-        (no capture-range, cuda-graph-trace=node). The ``vllm.general_plugins`` entry
-        point ``nemo_rl`` (``nemo_rl_vllm_plugin.register``) installs NeMo RL's
-        config, which uses capture-range=cudaProfilerApi so tracing waits until
-        start_gpu_profiling() triggers cudaProfilerStart() on each internal worker via
-        collective_rpc. vLLM loads the plugin in every process it starts, including a
-        spawned EngineCore, which runs in this worker's venv: this checks the same entry
-        points and ``VLLM_PLUGINS`` that vLLM's plugin loader reads, then imports the
-        plugin, since vLLM only logs a plugin that fails to import.
+        NeMo RL's vLLM fixes (RADIO, Nano VL, GLM, Eagle3, ...) are changes the plugin
+        (``nemo_rl_vllm_plugin.register``) applies, and so is the deferred-capture
+        nsight config for the inner TP workers. vLLM loads the plugin in every process
+        it starts, including a spawned EngineCore, which runs in this worker's venv, but
+        only logs a plugin that fails to import and then runs without it. So this checks
+        the same entry points and ``VLLM_PLUGINS`` that vLLM's plugin loader reads, then
+        imports the plugin.
         """
         from nemo_rl_vllm_plugin import check_loaded_by_vllm
 

@@ -91,7 +91,7 @@ Change(
 
 `on_import(module, fix)` (`nemo_rl_vllm_plugin.patching`) runs the fix when vLLM imports that module, so the plugin does not import every model in every process. The check imports the module right away instead, so each change runs and fails where it is listed.
 
-- A range is a PEP 440 specifier. A dev or fork build uses the range its version is in: `0.33.1.dev5+gabc` is in `>=0.33,<0.34`.
+- A range is a PEP 440 specifier. A dev build from a vLLM release branch uses the range its version is in (`0.33.1.dev5+gabc` is in `>=0.33,<0.34`). A build from vLLM `main` reports a release candidate (`0.33.0rc1.dev5+gabc`) and is in no range; see [Use a custom vLLM](guides/use-custom-vllm.md).
 - A range with code has an upper bound, because later vLLM is untested. `None` (nothing to apply) may be open-ended. Ranges do not overlap.
 - If any enabled change has no range for the installed vLLM, `register()` raises before it applies anything, naming every such change. There is no switch to skip this: an untested vLLM gets a clear error instead of a half-applied plugin.
 - One feature env var can turn on several changes, each only for some of its values: fp8 refit's `NRL_VLLM_FP8_CONFIG` turns on the MXFP8 change only for an MXFP8 config. Give each such change a `when` test of the value.
