@@ -2409,11 +2409,29 @@ def _create_freeze_params_regex_hook(
                 if freeze_pattern.search(name):
                     param.requires_grad = False
                     matched_count += 1
-        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
-        print(
-            f"freeze_params_regex={freeze_params_regex!r}: matched {matched_count} "
-            f"parameter tensors locally on rank {rank}"
-        )
+        if torch.distributed.is_initialized():
+            device = "cuda" if "nccl" in torch.distributed.get_backend() else "cpu"
+            matched_tensor = torch.tensor(
+                [matched_count], dtype=torch.long, device=device
+            )
+            torch.distributed.all_reduce(
+                matched_tensor, op=torch.distributed.ReduceOp.SUM
+            )
+            global_matched = int(matched_tensor.item())
+            rank = torch.distributed.get_rank()
+        else:
+            global_matched = matched_count
+            rank = 0
+        if global_matched == 0:
+            raise ValueError(
+                f"freeze_params_regex={freeze_params_regex!r} matched 0 parameters "
+                "across all ranks; check the pattern against Megatron parameter names."
+            )
+        if rank == 0:
+            print(
+                f"freeze_params_regex={freeze_params_regex!r}: matched "
+                f"{global_matched} parameter tensors across all ranks"
+            )
 
     return freeze_by_regex
 
@@ -3397,21 +3415,9 @@ class MoEFloat16Module(Float16Module):
         `_maintain_float32_expert_bias()` helper which recreates or casts the
         expert bias tensors to float32 as required by Megatron-LM.
         """
-        module = self.module
-        # Handle VLM models where language model is nested
-        if hasattr(module, "language_model"):
-            module = module.language_model
-        if hasattr(module, "decoder") and hasattr(module.decoder, "layers"):
-            for layer in module.decoder.layers:
-                inner = getattr(layer, "inner_layer", None)
-                if inner is None:
-                    inner = layer
-                mlp = getattr(inner, "mlp", None)
-                router = getattr(mlp, "router", None) if mlp is not None else None
-                if router is not None and hasattr(
-                    router, "_maintain_float32_expert_bias"
-                ):
-                    router._maintain_float32_expert_bias()
+        for submodule in self.module.modules():
+            if hasattr(submodule, "_maintain_float32_expert_bias"):
+                submodule._maintain_float32_expert_bias()
 
 
 def make_policy_like_config(config: ValueConfig) -> dict:

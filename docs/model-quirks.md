@@ -91,4 +91,4 @@ policy:
     freeze_params_regex: '\.indexer\.'
 ```
 
-`freeze_params_regex` uses `re.search` against each chunk's Megatron parameter names (with the `Float16Module` wrapper stripped, while keeping nested model prefixes such as `language_model.` or `vision_model.`). Omitted, `null`, or empty-string values disable it. The regex hook runs last among pre-wrap hooks — after `freeze_config`, PEFT/draft setup, and `additional_pre_wrap_hooks` — and before DDP wrapping and optimizer creation, so frozen parameters are excluded from gradient buffers and optimizer state.
+`freeze_params_regex` uses `re.search` against each chunk's Megatron parameter names (with the `Float16Module` wrapper stripped, while keeping nested model prefixes such as `language_model.` or `vision_model.`). Omitted, `null`, or empty-string values disable it; a non-empty pattern that matches zero parameters across all ranks raises `ValueError`. The regex hook runs last among pre-wrap hooks — after `freeze_config`, PEFT/draft setup, and `additional_pre_wrap_hooks` — and before DDP wrapping and optimizer creation, so frozen parameters are excluded from gradient buffers and optimizer state.

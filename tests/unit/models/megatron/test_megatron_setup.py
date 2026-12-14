@@ -4964,36 +4964,53 @@ class TestSetupModelAndOptimizer:
         assert wrapped_model.decoder.indexer.weight.requires_grad is False
         assert wrapped_model.proj.weight.requires_grad is True
 
+        # A pattern matching zero parameters across all ranks fails loud.
+        from nemo_rl.models.megatron.setup import _create_freeze_params_regex_hook
+
+        no_match_hook = _create_freeze_params_regex_hook(r"^does_not_exist\.")
+        with pytest.raises(ValueError, match="matched 0 parameters across all ranks"):
+            no_match_hook([wrapped_model])
+
         assert result.param_sync_func == mock_model_chunk.start_param_sync
 
     def test_moe_float16_module_re_enables_float32_bias_through_inner_layer(self):
-        """MoEFloat16Module.re_enable_float32_expert_bias handles direct and inner_layer-wrapped layers."""
+        """MoEFloat16Module.re_enable_float32_expert_bias reaches direct, wrapped, VLM, and MTP routers."""
         from nemo_rl.models.megatron.setup import MoEFloat16Module
 
-        direct_maintain = MagicMock()
-        wrapped_maintain = MagicMock()
-        direct_layer = SimpleNamespace(
-            mlp=SimpleNamespace(
-                router=SimpleNamespace(_maintain_float32_expert_bias=direct_maintain)
-            )
+        def _make_router():
+            router = torch.nn.Module()
+            router._maintain_float32_expert_bias = MagicMock()
+            return router
+
+        def _make_layer():
+            layer = torch.nn.Module()
+            layer.mlp = torch.nn.Module()
+            layer.mlp.router = _make_router()
+            return layer
+
+        direct_layer = _make_layer()
+        wrapped_layer = torch.nn.Module()
+        wrapped_layer.inner_layer = _make_layer()
+        mtp_router = _make_router()
+
+        fake_model = torch.nn.Module()
+        fake_model.thinker = torch.nn.Module()
+        fake_model.thinker.language_model = torch.nn.Module()
+        fake_model.thinker.language_model.decoder = torch.nn.Module()
+        fake_model.thinker.language_model.decoder.layers = torch.nn.ModuleList(
+            [direct_layer, wrapped_layer]
         )
-        wrapped_layer = SimpleNamespace(
-            inner_layer=SimpleNamespace(
-                mlp=SimpleNamespace(
-                    router=SimpleNamespace(
-                        _maintain_float32_expert_bias=wrapped_maintain
-                    )
-                )
-            )
-        )
-        fake_model = SimpleNamespace(
-            decoder=SimpleNamespace(layers=[direct_layer, wrapped_layer])
-        )
+        fake_model.thinker.language_model.mtp = torch.nn.Module()
+        fake_model.thinker.language_model.mtp.router = mtp_router
+
         moe_fp16 = MoEFloat16Module.__new__(MoEFloat16Module)
+        torch.nn.Module.__init__(moe_fp16)
         moe_fp16.module = fake_model
         moe_fp16.re_enable_float32_expert_bias()
-        direct_maintain.assert_called_once()
-        wrapped_maintain.assert_called_once()
+        direct_layer.mlp.router._maintain_float32_expert_bias.assert_called_once()
+        wrapped_router = wrapped_layer.inner_layer.mlp.router
+        wrapped_router._maintain_float32_expert_bias.assert_called_once()
+        mtp_router._maintain_float32_expert_bias.assert_called_once()
 
 
 @pytest.mark.mcore
