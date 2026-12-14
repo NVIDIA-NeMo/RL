@@ -140,8 +140,12 @@ uv run coverage run -a --data-file=$PROJECT_ROOT/tests/.coverage --source=$PROJE
     grpo.num_prompts_per_step=4 \
     grpo.num_generations_per_prompt=2 \
     grpo.max_num_steps=10 \
-    grpo.val_period=-1 \
-    grpo.val_at_start=false \
+    grpo.val_period=5 \
+    grpo.val_at_start=true \
+    grpo.val_at_end=true \
+    grpo.max_val_samples=2 \
+    grpo.val_batch_size=2 \
+    policy.generation.val_temperature=0.0 \
     grpo.async_grpo=null \
     policy.train_global_batch_size=8 \
     policy.train_micro_batch_size=1 \
@@ -186,6 +190,8 @@ uv run tests/json_dump_tb_logs.py $LOG_DIR --output_path $JSON_METRICS
 # finalized row carried MInf-recorded routes: the capture, staging, and route
 # assembly path ran end to end rather than falling back to the trainer's router.
 uv run tests/check_metrics.py $JSON_METRICS \
+    'set(data["validation/accuracy"]) == {"0", "5", "10"}' \
+    'all_finite(data["validation/accuracy"])' \
     'max(data["train/token_mult_prob_error"]) < 1.05' \
     'median(data["train/gen_kl_error"]) < 1.3' \
     'min(data["train/finalize/routed_experts_row_coverage"]) == 1' \

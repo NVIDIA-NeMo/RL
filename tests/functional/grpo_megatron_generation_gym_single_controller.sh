@@ -61,6 +61,10 @@ jq -c '.responses_create_params.tools |= (.[0:1])' 3rdparty/Gym-workspace/Gym/da
 uv run coverage run -a --data-file=$PROJECT_ROOT/tests/.coverage --source=$PROJECT_ROOT/nemo_rl \
     $SC_ENTRYPOINT \
     --config $PROJECT_ROOT/examples/nemo_gym/grpo_qwen3_0_6b_megatron_generation_single_controller.yaml \
+    grpo.val_period=4 \
+    grpo.max_val_samples=2 \
+    grpo.val_batch_size=2 \
+    policy.generation.val_temperature=0.0 \
     policy.generation.max_new_tokens=128 \
     policy.max_total_sequence_length=512 \
     logger.tensorboard_enabled=true \
@@ -77,6 +81,8 @@ if [[ "${RUN_CONVERGENCE_CHECKS:-1}" == "1" ]]; then
 
     # Lag-0 run: strict engine/trainer token parity on top of the standard gym gates
     uv run tests/check_metrics.py $JSON_METRICS \
+        'set(data["validation/accuracy"]) == {"4", "8"}' \
+        'all_finite(data["validation/accuracy"])' \
         'max(data["train/token_mult_prob_error"]) < 1.05' \
         'median(data["train/gen_kl_error"]) < 1.3' \
         'max(data["train/reward"]) > 0'

@@ -645,15 +645,15 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     # validation
     if validation_enabled and (
         grpo is None
-        or backend not in ("vllm", "sglang")
+        or backend not in ("vllm", "sglang", "megatron")
         or (backend == "sglang" and config.env.get("should_use_nemo_gym"))
-        or generation["colocated"]["enabled"]
+        or (backend != "megatron" and generation["colocated"]["enabled"])
         or generation.get("dynamo")
     ):
         raise_unsupported_feature(
             feature="SingleController validation",
-            condition="using PPO, colocated generation, Dynamo, SGLang with Gym or an unsupported generation backend",
-            suggestion="use GRPO with direct, non-colocated vLLM generation or non-colocated SGLang with native environments.",
+            condition="using PPO, colocated vLLM or SGLang, Dynamo, SGLang with Gym or an unsupported generation backend",
+            suggestion="use GRPO with direct, non-colocated vLLM, Megatron generation, or non-colocated SGLang with native environments.",
         )
 
     # token capture

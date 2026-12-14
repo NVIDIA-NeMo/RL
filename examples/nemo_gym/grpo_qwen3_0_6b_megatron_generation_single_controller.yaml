@@ -14,7 +14,6 @@ grpo:
   num_prompts_per_step: 4
   num_generations_per_prompt: 2
   max_num_steps: 10  # short demo; raise for a real run
-  # SC does not support validation yet (setup raises when it is enabled).
   val_period: 0
   val_at_start: false
   # The KL term below needs reference logprobs; the base skips them.
