@@ -75,7 +75,7 @@ policy:
         linear: torch
         rms_norm: torch_fp32
         experts: torch_mm
-        dispatcher: torch
+        dispatcher: hybridep
         rope_fusion: false
         fake_balanced_gate: false
         gate_precision: float32
