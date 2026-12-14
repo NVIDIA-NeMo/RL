@@ -31,6 +31,7 @@ from nemo_rl.distributed.virtual_cluster import (
 from nemo_rl.distributed.worker_group_utils import get_nsight_config_if_pattern_matches
 from nemo_rl.models.generation.interfaces import (
     GenerationDatumSpec,
+    GenerationSamplingParams,
     GenerationInterface,
     GenerationOutputSpec,
     reject_unenforceable_refit_deadline,
@@ -665,6 +666,7 @@ class SGLangGeneration(GenerationInterface):
         greedy: bool,
         max_new_tokens: int,
         stop_strings: list[str] | None = None,
+        override: GenerationSamplingParams | None = None,
     ) -> dict[str, Any]:
         """Build sampling parameters dictionary for SGLang API.
 
@@ -673,26 +675,34 @@ class SGLangGeneration(GenerationInterface):
             max_new_tokens: Max new tokens for this sample (already clamped by caller
                 against ``context_length - input_length - 1``).
             stop_strings: Merged stop strings for this sample.
+            override: Request-local sampling profile for validation.
 
         Returns:
             Dictionary of sampling parameters compatible with SGLang API.
         """
-        temperature = 0.0 if greedy else self.sglang_cfg["temperature"]
-        top_k_cfg = self.sglang_cfg.get("top_k")
-        top_k_val = 1 if greedy else (top_k_cfg if top_k_cfg is not None else -1)
+        if override is None:
+            temperature = self.sglang_cfg["temperature"]
+            top_p = self.sglang_cfg.get("top_p", 1.0)
+            top_k = self.sglang_cfg.get("top_k")
+        else:
+            temperature, top_p, top_k = (
+                override.temperature,
+                override.top_p,
+                override.top_k,
+            )
 
-        # Build sampling params dict first, then patch in optional fields so we
-        # never reference ``sampling_params`` before it's bound.
         sampling_params: dict[str, Any] = {
-            "temperature": temperature,
-            "top_p": self.sglang_cfg.get("top_p", 1.0),
+            "temperature": 0.0 if greedy else temperature,
+            "top_p": top_p,
             "max_new_tokens": max_new_tokens,
             "no_stop_trim": True,
             "spaces_between_special_tokens": False,
         }
 
-        if top_k_val != -1:
-            sampling_params["top_k"] = top_k_val
+        if greedy:
+            sampling_params["top_k"] = 1
+        elif top_k is not None and top_k != -1:
+            sampling_params["top_k"] = top_k
 
         stop_token_ids = self.sglang_cfg.get("stop_token_ids")
         if stop_token_ids is not None:
@@ -769,6 +779,9 @@ class SGLangGeneration(GenerationInterface):
                 continue
 
             sample_sampling_params = self._build_sampling_params(
+                override=data["sampling_params"][i]
+                if "sampling_params" in data
+                else None,
                 greedy=greedy,
                 max_new_tokens=max_new_tokens,
                 stop_strings=stop_strings[i] if i < len(stop_strings) else None,
@@ -960,6 +973,9 @@ class SGLangGeneration(GenerationInterface):
         )
 
         sampling_params = self._build_sampling_params(
+            override=data["sampling_params"][sample_idx]
+            if "sampling_params" in data
+            else None,
             greedy=greedy,
             max_new_tokens=max_new_tokens,
             stop_strings=per_sample_stop_strings,

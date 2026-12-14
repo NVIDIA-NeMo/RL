@@ -371,7 +371,7 @@ class GenerationDatumSpec(TypedDict):
     - stop_strings: Optional list of strings to stop generation (per sample)
     - max_new_tokens_for_sample: Optional per-sample cap on generated tokens (vLLM
       only); None keeps the configured max_new_tokens for that sample
-    - sampling_params: Optional per-sample override for native vLLM async generation
+    - sampling_params: Optional per-sample override for native vLLM async or SGLang generation
     - __extra__: Additional model-specific data fields
 
     Example of a batch with 4 entries with different sequence lengths:
