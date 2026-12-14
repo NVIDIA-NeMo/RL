@@ -54,7 +54,7 @@ export NRL_FORCE_REBUILD_VENVS=true
 uv pip install setuptools_scm
 ```
 
-NeMo RL's vLLM plugin applies, for each change it makes to vLLM, the code for the version range your vLLM's version falls in, and refuses a version no range covers. A build from a vLLM checkout with its git tags reports a version like `0.33.1.dev5+g69d5add74`, which uses the ranges for 0.33. A checkout without tags reports `0.0.1.dev1+g…`, which no range covers: fetch the tags (`git fetch --tags`) before building, or set `SETUPTOOLS_SCM_PRETEND_VERSION` to the vLLM release your build is based on. If your build changed code a plugin change touches, run the plugin's check (`python -m nemo_rl_vllm_plugin.check`, see [vLLM Patches and Plugins](../vllm-patches-and-plugins.md#when-vllm-is-bumped)).
+NeMo RL's vLLM plugin applies, for each change it makes to vLLM, the code for the version range your vLLM's version falls in, and refuses a version no range covers. vLLM takes its version from its git tags. A build from a vLLM release branch reports a version like `0.33.1.dev5+g69d5add74`, which uses the ranges for 0.33. A build from vLLM `main` reports the release candidate it follows, like `0.33.0rc1.dev120+g…`, and a checkout without tags reports `0.0.1.dev1+g…`; no range covers either. For those builds, set `SETUPTOOLS_SCM_PRETEND_VERSION` to the vLLM release your build's code is closest to before building. Then, and whenever your build changed code a plugin change touches, run the plugin's check (`python -m nemo_rl_vllm_plugin.check`, see [vLLM Patches and Plugins](../vllm-patches-and-plugins.md#when-vllm-is-bumped)).
 
 Then run your application:
 ```sh
