@@ -21,6 +21,7 @@ from nemo_rl.config.utils import get_data_config, is_async_grpo_enabled
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
+from nemo_rl.utils.path_utils import is_msc_path
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.single_controller_utils.config import (
@@ -34,7 +35,7 @@ def _check_checkpointing(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         return
 
     # resolve config
-    is_msc = str(checkpointing.checkpoint_dir).startswith("msc://")
+    is_msc = is_msc_path(checkpointing.checkpoint_dir)
     snapshot_cause = None
     if entrypoint == EntryPoint.SINGLE_CONTROLLER:
         config = cast("SingleControllerMasterConfig", config)
