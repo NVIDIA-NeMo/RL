@@ -3182,6 +3182,10 @@ class SingleControllerActor:
         step it was stamped for, the step being assembled, or none. Without this the
         pump waits on a group no one is generating.
 
+        A shrunk GRPO target is rounded down to whole multiples of the group
+        multiple, because a remainder cannot shard evenly across the policy. Up to
+        ``multiple - 1`` ready groups of such a step stay in the buffer.
+
         Steps explicitly allowed to close short return their remaining target even
         below the floor, letting the train pump drain their groups and abort
         accumulated gradients. The final floor check decides whether to train or
@@ -3199,7 +3203,8 @@ class SingleControllerActor:
         """
         num_prompts_per_step = self._algo_cfg.num_prompts_per_step
         dropped = self._rollout_runtime.batch_shortfall.get(step, 0)
-        target = num_prompts_per_step - dropped
+        kept = num_prompts_per_step - dropped
+        target = kept - kept % self._grpo_group_multiple
         fraction = self._async_cfg.rollout_failure.min_step_batch_fraction
         # ceil, so the floor is never rounded down into allowing one more drop than the
         # fraction states. With fraction > 0 this is always >= 1, which also rules out
@@ -3210,10 +3215,17 @@ class SingleControllerActor:
             # gradients must be aborted if the final count falls below the floor.
             return target
         if target < floor:
+            unaligned = ""
+            if target < kept:
+                unaligned = (
+                    f"Groups train in multiples of {self._grpo_group_multiple}, "
+                    f"so {kept - target} more cannot train. "
+                )
             raise RuntimeError(
                 f"training step {step} lost {dropped} of {num_prompts_per_step} prompt "
                 f"group(s), leaving {target}, below the floor of {floor} set by "
                 f"async_rl.rollout_failure.min_step_batch_fraction={fraction}. "
+                f"{unaligned}"
                 "Either the generation fleet is failing a whole step's worth of "
                 "prompts, or the drop budgets are set too high to catch it: they are "
                 "run-scoped and cannot bound how short a single step gets."

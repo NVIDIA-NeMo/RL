@@ -2212,10 +2212,9 @@ def resolve_grpo_chunk_alignment(master_config: MasterConfig, policy_dp: int) ->
     if group_multiple > 1 and drop_budget:
         warnings.warn(
             f"GRPO chunks are selected in multiples of {group_multiple} prompt groups, "
-            "but async_rl.rollout_failure permits dropped prompts. A step shrunk by a "
-            f"drop that is not a multiple of {group_multiple} fails with "
-            "'No multiple of N fits selection bounds'. Set both drop budgets to 0, or "
-            "use on_dropped_prompt='replace' with enough spare prompts.",
+            "and async_rl.rollout_failure permits dropped prompts. A step shrunk by a "
+            f"drop closes on the largest multiple of {group_multiple} groups left, "
+            "which can fall below min_step_batch_fraction and stop the run.",
             stacklevel=2,
         )
     chunk_cap = master_config.async_rl.max_groups_for_streaming_train

@@ -129,6 +129,7 @@ from nemo_rl.weight_sync.sglang_weight_synchronizer import (
     SGLangColocatedWeightSynchronizer,
     SGLangDisaggregatedWeightSynchronizer,
 )
+from tests.unit.single_controller._dp_fakes import _ReadyGroupBuffer
 from tests.unit.single_controller._rollout_checkpoints import (
     attach_rollout_checkpointing,
 )
@@ -570,7 +571,7 @@ def test_grpo_rejects_a_step_size_that_cannot_shard_across_policy_dp() -> None:
 def test_grpo_warns_when_a_drop_budget_can_break_chunk_alignment() -> None:
     config = _grpo_chunk_cap_config(None)
     config.async_rl.rollout_failure.max_skipped_prompts = 1
-    with pytest.warns(UserWarning, match="No multiple of N fits"):
+    with pytest.warns(UserWarning, match="permits dropped prompts"):
         resolve_grpo_chunk_alignment(config, 4)
 
 
@@ -3167,6 +3168,41 @@ def test_windowed_tail_under_dynamic_sampling_trains_or_skips_by_the_floor(
     assert ctrl._trainer.abort_train_step.call_count == int(skipped)
     assert ctrl._trainer.finish_train_step.call_count == int(not skipped)
     assert ctrl._consumed_samples == int(not skipped)
+    metrics = ctrl._logger.log_metrics.call_args_list[0].args[0]
+    assert metrics["skipped_step"] == int(skipped)
+
+
+@pytest.mark.parametrize(
+    ("step_size", "trained", "skipped"),
+    [
+        (4, 2, False),
+        # Nothing is left after rounding, so the step is skipped.
+        (2, 0, True),
+    ],
+)
+def test_allowed_short_step_closes_on_whole_group_multiples(
+    monkeypatch, step_size: int, trained: int, skipped: bool
+) -> None:
+    """A step short by one group trains whole multiples of 2 and leaves 1 buffered."""
+    buffer = _ReadyGroupBuffer(generations=2)
+    buffer.add_groups(step_size - 1)
+    ctrl = _train_pump_controller(
+        sampler=InOrderSampler(buffer, max_lookahead_versions=1)
+    )
+    ctrl._grpo_group_multiple = 2
+    ctrl._master_config.grpo.num_prompts_per_step = step_size
+    ctrl._async_cfg.min_groups_for_streaming_train = 1
+    ctrl._async_cfg.rollout_failure.min_step_batch_fraction = 0.5
+    ctrl._rollout_runtime.batch_shortfall[0] = 1
+    # Dynamic sampling found no spare for a filtered prompt.
+    ctrl._rollout_runtime.steps_allowed_short.add(0)
+    ctrl._sync_weights = AsyncMock(return_value=0)
+    ctrl._logger = MagicMock()
+    monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=2.0))
+    assert ctrl._train_steps == 1
+    assert ctrl._consumed_samples == trained
+    assert len(buffer.meta_list) == 1
     metrics = ctrl._logger.log_metrics.call_args_list[0].args[0]
     assert metrics["skipped_step"] == int(skipped)
 
