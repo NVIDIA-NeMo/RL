@@ -19,7 +19,8 @@ the cache folder after the rank only, and since vllm#61211 (vLLM >= 0.33) the ca
 ignores placement. So with a persistent cache, an engine on GPUs 2-3 loads code an
 engine on GPUs 0-1 compiled and fails with a CUDA error. With the device index in the
 folder name, each placement compiles and caches its own copy.
-Remove once vLLM puts the device index in the folder name or cache key.
+Remove once vLLM puts the device index in the folder name or cache key; the fix is
+drafted in https://github.com/terrykong/vllm/pull/3.
 """
 
 from nemo_rl_vllm_plugin import envs
