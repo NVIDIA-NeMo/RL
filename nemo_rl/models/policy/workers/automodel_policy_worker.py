@@ -91,7 +91,6 @@ from nemo_rl.models.automodel.train import (
     prepare_model_forward,
 )
 from nemo_rl.models.automodel.utils import (
-    move_optimizer_state_to_device,
     reference_model_state_items,
     release_moe_dispatcher_state,
 )
@@ -2182,9 +2181,10 @@ class AutomodelPolicyWorkerImpl(
         )
 
     def move_optimizer_to_device(self, device: str | torch.device) -> None:
-        if self.optimizer is None:
-            return
-        move_optimizer_state_to_device(self.optimizer, device)
+        for state in self.optimizer.state.values():
+            for k, v in state.items():
+                if isinstance(v, (DTensor, torch.Tensor)):
+                    state[k] = v.to(device)
 
     def move_to_device(self, model: nn.Module, device: str | torch.device) -> nn.Module:
         model = self.move_buffer_to_device(model, device)

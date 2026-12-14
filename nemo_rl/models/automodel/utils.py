@@ -18,7 +18,6 @@ from typing import Any, Dict
 # configs to Mistral3FP8VLM. Without it, HF's stock FP8Linear path runs and produces
 # 0-d weight_scale_inv params that FSDP2 rejects.
 import nemo_automodel.components.models.mistral3_vlm  # noqa: F401
-import torch
 from nemo_automodel._transformers.auto_model import (
     NeMoAutoModelForCausalLM,
     NeMoAutoModelForImageTextToText,
@@ -28,7 +27,6 @@ from nemo_automodel.components.moe.megatron.token_dispatcher import (
     MoEFlexTokenDispatcher,
 )
 from torch import Tensor, nn
-from torch.distributed.tensor import DTensor
 
 from nemo_rl.models.policy.utils import is_shared_frozen_lora_param
 
@@ -136,28 +134,3 @@ def release_moe_dispatcher_state(model: nn.Module) -> int:
                 setattr(manager, attr, None)
                 cleared += 1
     return cleared
-
-
-def _is_on_target_device(tensor_device: torch.device, target: torch.device) -> bool:
-    if tensor_device.type != target.type:
-        return False
-    return target.index is None or tensor_device.index == target.index
-
-
-def move_optimizer_state_to_device(
-    optimizer: torch.optim.Optimizer, device: str | torch.device
-) -> None:
-    """Move optimizer state to ``device``, clearing Automodel FusedAdam plan caches on device change."""
-    target = torch.device(device)
-    needs_move = any(
-        isinstance(v, (DTensor, Tensor)) and not _is_on_target_device(v.device, target)
-        for state in optimizer.state.values()
-        for v in state.values()
-    )
-    if needs_move:
-        optimizer.__dict__.pop("_nemo_fused_adam_plans", None)
-
-    for state in optimizer.state.values():
-        for k, v in state.items():
-            if isinstance(v, (DTensor, Tensor)):
-                state[k] = v.to(target)

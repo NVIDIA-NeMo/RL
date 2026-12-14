@@ -29,15 +29,8 @@ from nemo_automodel.components.moe.megatron.token_dispatcher import (
 )
 
 from nemo_rl.models.automodel.utils import (
-    move_optimizer_state_to_device,
     release_moe_dispatcher_state,
     resolve_model_class,
-)
-from nemo_rl.models.policy.workers.automodel_policy_worker import (
-    AutomodelPolicyWorkerImpl,
-)
-from nemo_rl.models.value.workers.automodel_value_worker import (
-    AutomodelValueWorkerImpl,
 )
 
 
@@ -167,105 +160,3 @@ def test_release_moe_dispatcher_state_ignores_dense_models():
     model = nn.Sequential(nn.Linear(2, 2), nn.ReLU())
     model[0].token_dispatcher = None
     assert release_moe_dispatcher_state(model) == 0
-
-
-@pytest.mark.automodel
-@pytest.mark.parametrize(
-    "worker_cls", [AutomodelPolicyWorkerImpl, AutomodelValueWorkerImpl]
-)
-def test_move_optimizer_to_device_invalidates_plans_only_when_device_changes(
-    worker_cls: type,
-) -> None:
-    """No-op same-device calls keep cached plans; cross-device moves drop them first."""
-    param = nn.Parameter(torch.ones(4))
-    optimizer = torch.optim.AdamW([param], lr=1e-2)
-    param.grad = torch.ones_like(param)
-    optimizer.step()
-
-    sentinel_plan = [object()]
-    optimizer.__dict__["_nemo_fused_adam_plans"] = sentinel_plan
-
-    worker = object.__new__(worker_cls)
-    worker.optimizer = optimizer
-
-    # Same-device move (e.g. prepare_for_training when offload is disabled) keeps plan.
-    worker.move_optimizer_to_device("cpu")
-    assert optimizer.__dict__.get("_nemo_fused_adam_plans") is sentinel_plan
-    assert optimizer.state[param]["exp_avg"].device.type == "cpu"
-
-    # Cross-device move drops cached plan before replacing state tensors.
-    worker.move_optimizer_to_device("meta")
-    assert "_nemo_fused_adam_plans" not in optimizer.__dict__
-    assert optimizer.state[param]["exp_avg"].device.type == "meta"
-
-
-@pytest.mark.automodel
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for FusedAdam")
-def test_move_optimizer_state_to_device_keeps_te_fused_adam_state_updated() -> None:
-    """Offload/restore keeps FusedAdam state synced and frees old GPU buffers."""
-    try:
-        import transformer_engine.pytorch.optimizers.fused_adam as te_optim
-    except ImportError as exc:
-        pytest.skip(f"Transformer Engine FusedAdam unavailable: {exc}")
-    from nemo_automodel.shared.te_patches import apply_te_patches
-
-    apply_te_patches()
-
-    def _make_pair() -> tuple[nn.Parameter, torch.optim.Optimizer]:
-        torch.manual_seed(0)
-        p = nn.Parameter(torch.randn(64, 64, device="cuda", dtype=torch.bfloat16))
-        opt = te_optim.FusedAdam(
-            [p],
-            lr=1e-2,
-            master_weights=True,
-            store_param_remainders=True,
-            exp_avg_dtype=torch.bfloat16,
-            exp_avg_sq_dtype=torch.bfloat16,
-        )
-        return p, opt
-
-    p_offload, opt_offload = _make_pair()
-    p_ref, opt_ref = _make_pair()
-    step2_gpu_exp_avg_ref: weakref.ReferenceType[torch.Tensor] | None = None
-
-    for step in range(1, 4):
-        torch.manual_seed(100 + step)
-        grad = torch.randn_like(p_ref)
-
-        if step > 1:
-            move_optimizer_state_to_device(opt_offload, "cpu")
-            gc.collect()
-            if step == 3:
-                assert step2_gpu_exp_avg_ref is not None
-                assert step2_gpu_exp_avg_ref() is None
-            move_optimizer_state_to_device(opt_offload, "cuda")
-
-        if step == 2:
-            p_offload.grad = grad.clone()
-            opt_offload.step()
-            plan_after_step2 = opt_offload.__dict__.get("_nemo_fused_adam_plans")
-            assert plan_after_step2 is not None and plan_after_step2[0] is not None
-            plan_after_step2_id = id(plan_after_step2)
-            del plan_after_step2
-            move_optimizer_state_to_device(opt_offload, "cuda")
-            assert (
-                id(opt_offload.__dict__.get("_nemo_fused_adam_plans"))
-                == plan_after_step2_id
-            )
-            step2_gpu_exp_avg_ref = weakref.ref(opt_offload.state[p_offload]["exp_avg"])
-        else:
-            p_offload.grad = grad.clone()
-            opt_offload.step()
-
-        p_ref.grad = grad.clone()
-        opt_ref.step()
-
-    torch.testing.assert_close(p_offload, p_ref)
-    for key in ("exp_avg", "exp_avg_sq", "master_param"):
-        torch.testing.assert_close(
-            opt_offload.state[p_offload][key], opt_ref.state[p_ref][key]
-        )
-        torch.testing.assert_close(
-            opt_offload.state_dict()["state"][0][key],
-            opt_ref.state_dict()["state"][0][key],
-        )

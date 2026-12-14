@@ -53,7 +53,6 @@ from nemo_rl.models.automodel.train import (
     forward_with_post_processing_fn,
     prepare_model_forward,
 )
-from nemo_rl.models.automodel.utils import move_optimizer_state_to_device
 from nemo_rl.models.policy import AutomodelConfig
 from nemo_rl.models.policy.utils import get_runtime_env_for_policy_worker
 from nemo_rl.models.policy.workers.base_policy_worker import AbstractPolicyWorker
@@ -543,9 +542,12 @@ class AutomodelValueWorkerImpl(AbstractPolicyWorker):
 
     def move_optimizer_to_device(self, device: str | torch.device) -> None:
         """Move optimizer state to specified device."""
-        if self.optimizer is None:
-            return
-        move_optimizer_state_to_device(self.optimizer, device)
+        from torch.distributed.tensor import DTensor
+
+        for state in self.optimizer.state.values():
+            for k, v in state.items():
+                if isinstance(v, (DTensor, torch.Tensor)):
+                    state[k] = v.to(device)
 
     def move_to_device(self, model: nn.Module, device: str | torch.device) -> nn.Module:
         """Move model to specified device."""
