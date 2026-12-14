@@ -218,9 +218,10 @@ class XTokenLossFn(CrossTokenizerDistillationLossFn):
         ``(loss, metrics)``. Aggregate metrics: ``loss``, ``kl_loss`` (the
         aggregated KD term), ``ce_loss``, ``kl_loss_scale``, ``accuracy``,
         ``num_valid_samples``. Per-teacher metrics are suffixed ``_t{i}`` (e.g.
-        ``kl_loss_t0``, ``proj_accuracy_t0``, ``weight_t0``); ``select_teacher``
-        additionally reports ``selected_teacher`` and, per teacher, ``selected_t{i}``
-        (1.0 if teacher ``i`` was chosen, else 0.0).
+        ``kl_loss_t0``, ``proj_accuracy_t0``, ``weight_t0``). Every mode also
+        reports teacher ``i``'s share of ``kl_loss`` as ``teacher_{i}/weighted_kl``;
+        ``select_teacher`` additionally reports ``selected_teacher`` and, per
+        teacher, ``selected_t{i}`` (1.0 if teacher ``i`` was chosen, else 0.0).
     """
 
     loss_type = LossType.TOKEN_LEVEL
