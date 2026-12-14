@@ -140,7 +140,6 @@ from nemo_rl.models.generation.interfaces import (
     GenerationConfig,
     GenerationInterface,
     GenerationSamplingParams,
-    sampler_replay_enabled,
     should_use_async_rollouts,
 )
 from nemo_rl.models.generation.megatron import MegatronGeneration
@@ -896,9 +895,9 @@ def setup(
             "data_plane.enabled=true is only supported on the SingleController "
             "runtime (examples/run_grpo_single_controller.py)."
         )
-    if loss_config.score_centering or sampler_replay_enabled(generation_config):
+    if loss_config.score_centering:
         raise ValueError(
-            "Score centering and policy.generation.sampler_replay.enabled require SingleController with NeMo Gym + vLLM and policy.generation.top_logprobs > 0; the legacy GRPO trainer does not capture sampler tensors."
+            "Score centering requires SingleController with NeMo Gym + vLLM and policy.generation.top_logprobs > 0; the legacy GRPO trainer does not capture sampler tensors."
         )
     megatron_cfg = policy_config.get("megatron_cfg")
     make_objective_reduction(loss_config.resolved_normalization).validate_setup(
@@ -5443,24 +5442,6 @@ def _raise_if_collector_stopped(
     )
 
 
-def _raise_if_async_grpo_discard_weights_on_sleep_enabled(
-    master_config: MasterConfig,
-) -> None:
-    """Reject vLLM weight-discard sleeps on the unsupported async trainer."""
-    generation_config = master_config.policy["generation"]
-    if (
-        generation_config["backend"] == "vllm"
-        and cast(VllmConfig, generation_config)["vllm_cfg"].get(
-            "discard_weights_on_sleep"
-        )
-        is True
-    ):
-        raise NotImplementedError(
-            "generation.vllm_cfg.discard_weights_on_sleep is not supported by "
-            "async_grpo_train. See #4659."
-        )
-
-
 @umbrella_trace_fn(RLSpanGroup.U_JOB, "rl.grpo.job")
 def async_grpo_train(
     policy: ColocatablePolicyInterface,
@@ -5499,15 +5480,7 @@ def async_grpo_train(
         processor: Optional multimodal processor used to attach compact policy
             media to NeMo Gym prompt rows.
     """
-    # Ensure we are running with a compatible async generation backend.
-    # Async GRPO supports vLLM, Megatron, and TRT-LLM;
-    # SGLang async rollouts do not support the async GRPO replay path.
     generation_config = master_config.policy["generation"]
-    backend = generation_config.get("backend", "") if generation_config else ""
-    assert backend in ("vllm", "megatron", "trtllm"), (
-        "Async GRPO supports the vLLM, Megatron, and TRT-LLM generation backends; "
-        f"got policy.generation.backend={backend!r}."
-    )
     assert should_use_async_rollouts(generation_config), (
         "Async GRPO requires Megatron, or an async vLLM or TRT-LLM "
         "generation engine. Set "
@@ -5572,11 +5545,6 @@ def async_grpo_train(
     refit_buffer_size_gb = master_config.policy.get("refit_buffer_size_gb")
     stop_at_validation_threshold = master_config.grpo.stop_at_validation_threshold
     stop_at_validation_metric = master_config.grpo.stop_at_validation_metric
-
-    _raise_if_async_grpo_discard_weights_on_sleep_enabled(master_config)
-    assert (not colocated_inference) or (
-        isinstance(policy_generation, MegatronGeneration)
-    ), "Colocated async GRPO is only supported for the Megatron generation backend."
 
     # Initialize advantage estimator
     adv_estimator = _create_advantage_estimator(master_config)

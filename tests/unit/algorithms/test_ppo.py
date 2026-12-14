@@ -34,6 +34,8 @@ from nemo_rl.algorithms.loss.loss_functions import (
 from nemo_rl.algorithms.metric_utils import TOTAL_FLOPS_KEY
 from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.reward_functions import RewardShapingConfig
+from nemo_rl.config.validation import EntryPoint
+from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.data import DataConfig
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
@@ -1803,16 +1805,7 @@ def test_ppo_rejects_explicit_vllm_refit_transport_before_cluster_creation(
 
 
 @pytest.mark.parametrize("colocated", [False, True])
-def test_ppo_rejects_real_quant_before_cluster_creation(
-    monkeypatch: pytest.MonkeyPatch, colocated: bool
-) -> None:
-    ppo_mod = _patch_ppo_setup_prerequisites(monkeypatch)
-    cluster_cls = MagicMock()
-    monkeypatch.setattr(ppo_mod, "RayVirtualCluster", cluster_cls)
-    generation_cls = MagicMock(
-        side_effect=AssertionError("must reject before generation construction")
-    )
-    monkeypatch.setattr(ppo_mod, "VllmGeneration", generation_cls)
+def test_ppo_rejects_real_quant(colocated: bool) -> None:
     config = _make_noncolocated_setup_config()
     config.policy["megatron_cfg"]["enabled"] = True
     config.policy["automodel_cfg"]["enabled"] = False
@@ -1821,26 +1814,16 @@ def test_ppo_rejects_real_quant_before_cluster_creation(
     config.policy["generation"]["colocated"]["enabled"] = colocated
 
     with pytest.raises(ValueError, match="real-quant.*PPO.*GRPO or distillation"):
-        ppo_mod.setup(config, MagicMock(), _setup_dataset(), None)
-
-    cluster_cls.assert_not_called()
-    generation_cls.assert_not_called()
+        check_generation(config, entrypoint=EntryPoint.PPO)
 
 
-def test_ppo_rejects_sampler_support_replay_before_cluster_creation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_ppo_rejects_sampler_support_replay() -> None:
     """Replay reads the captured sampler head, which only SingleController stages."""
-    ppo_mod = _patch_ppo_setup_prerequisites(monkeypatch)
-    cluster_cls = MagicMock()
-    monkeypatch.setattr(ppo_mod, "RayVirtualCluster", cluster_cls)
     config = _make_noncolocated_setup_config()
     config.policy["generation"]["sampler_replay"] = SamplerReplayConfig(enabled=True)
 
-    with pytest.raises(ValueError, match="sampler_replay.*legacy PPO trainer"):
-        ppo_mod.setup(config, MagicMock(), _setup_dataset(), None)
-
-    cluster_cls.assert_not_called()
+    with pytest.raises(ValueError, match="sampler_replay.*legacy PPO"):
+        check_generation(config, entrypoint=EntryPoint.PPO)
 
 
 def test_ppo_forced_ratio_requires_one_policy_epoch(
@@ -1882,22 +1865,12 @@ def test_ppo_rejects_adaptive_ppo_clip_before_cluster_creation(
     cluster_cls.assert_not_called()
 
 
-def test_noncolocated_sglang_is_rejected_before_cluster_creation(monkeypatch):
-    """SGLang has no cross-cluster refit path, so setup must reject it early."""
-    from unittest.mock import MagicMock
-
-    ppo_mod = _patch_ppo_setup_prerequisites(monkeypatch)
-    cluster_cls = MagicMock()
-    monkeypatch.setattr(ppo_mod, "RayVirtualCluster", cluster_cls)
+def test_ppo_rejects_noncolocated_sglang():
+    """SGLang has no cross-cluster refit path."""
     config = _make_noncolocated_setup_config(backend="sglang")
 
-    with pytest.raises(
-        NotImplementedError,
-        match="Non-colocated PPO generation currently supports only vLLM",
-    ):
-        ppo_mod.setup(config, MagicMock(), _setup_dataset(), None)
-
-    cluster_cls.assert_not_called()
+    with pytest.raises(ValueError, match="non-colocated generation.*PPO"):
+        check_generation(config, entrypoint=EntryPoint.PPO)
 
 
 def test_noncolocated_inference_must_leave_training_gpus_single_node(monkeypatch):

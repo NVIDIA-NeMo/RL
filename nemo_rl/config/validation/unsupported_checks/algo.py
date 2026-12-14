@@ -39,20 +39,7 @@ if TYPE_CHECKING:
 
 def check_distillation(config: DistillationMasterConfig) -> None:
     """Reject unsupported configurations for distillation."""
-    # resolve config
-    generation = config.policy.get("generation")
-
-    # non-colocated megatron generation
-    if (
-        generation is not None
-        and generation["backend"] == "megatron"
-        and not generation["colocated"]["enabled"]
-    ):
-        raise_unsupported_feature(
-            feature="non-colocated Megatron generation",
-            condition="using distillation",
-            suggestion="set policy.generation.colocated.enabled=true or use vLLM.",
-        )
+    pass
 
 
 def check_dpo(config: DPOMasterConfig) -> None:

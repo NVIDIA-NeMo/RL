@@ -103,6 +103,8 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     logprob_passes_required,
     validate_single_controller_config,
 )
+from nemo_rl.config.validation import EntryPoint
+from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.data.multimodal_utils import WIRE_MULTIMODAL_FIELDS
 from nemo_rl.data_plane import DATA_PLANE_CHECKPOINT_SCHEMA_VERSION
 from nemo_rl.data_plane.schema import (
@@ -590,8 +592,8 @@ def test_single_controller_rejects_discard_weights_on_sleep() -> None:
     master_config = _make_master_config(colocated=True, backend="vllm")
     master_config.policy["generation"]["vllm_cfg"]["discard_weights_on_sleep"] = True
 
-    with pytest.raises(NotImplementedError, match="#4659"):
-        validate_single_controller_config(master_config)
+    with pytest.raises(ValueError, match="discard_weights_on_sleep.*4659"):
+        check_generation(master_config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize("packing", [False, True])

@@ -72,7 +72,6 @@ from nemo_rl.experience.rollouts import (
 )
 from nemo_rl.models.generation.interfaces import (
     GenerationInterface,
-    sampler_replay_enabled,
     should_use_async_rollouts,
 )
 from nemo_rl.models.generation.megatron.dynamo_config import (
@@ -255,11 +254,6 @@ def setup(
     # Extract configuration
     policy_config = master_config.policy
     generation_config = policy_config["generation"]
-    if generation_config is not None and sampler_replay_enabled(generation_config):
-        raise ValueError(
-            "policy.generation.sampler_replay.enabled requires SingleController with "
-            "NeMo Gym + vLLM; distillation does not capture sampler tensors."
-        )
     teacher_config = master_config.teacher
     loss_config = master_config.loss_fn
     data_config = master_config.data
@@ -287,11 +281,6 @@ def setup(
     reject_turn_priority_without_nemo_gym(master_config)
     if generation_config["backend"] == "vllm":
         vllm_config = cast(VllmConfig, generation_config)
-        if vllm_config["vllm_cfg"].get("discard_weights_on_sleep") is True:
-            raise ValueError(
-                "vllm_cfg.discard_weights_on_sleep is not supported by distillation. "
-                "It requires legacy synchronous GRPO."
-            )
         normalize_nvfp4_pertoken_policy_config(
             policy_config, entry_point="distillation"
         )

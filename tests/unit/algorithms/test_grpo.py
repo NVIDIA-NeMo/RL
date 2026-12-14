@@ -95,6 +95,7 @@ from nemo_rl.algorithms.utils import (
     mask_filtered_logprobs_outside_tokens,
 )
 from nemo_rl.config.validation import EntryPoint, check_unsupported_feature
+from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.data.dataloader import CyclingDataLoader
 from nemo_rl.data.interfaces import DatumSpec, LLMMessageLogType
 from nemo_rl.data.multimodal_utils import PackedTensor
@@ -1577,6 +1578,18 @@ def test_raise_if_length_penalty_enabled_without_nemo_gym_allows_nemo_gym(
     _raise_if_length_penalty_enabled_without_nemo_gym(
         master_config, enable_nemo_gym=True
     )
+
+
+def test_async_grpo_rejects_discard_weights_on_sleep(mock_grpo_components):
+    config = mock_grpo_components["master_config"]
+    generation = config.policy["generation"]
+    generation["colocated"]["enabled"] = False
+    generation["vllm_cfg"]["discard_weights_on_sleep"] = True
+
+    check_generation(config, entrypoint=EntryPoint.GRPO)
+    config.grpo.async_grpo.enabled = True
+    with pytest.raises(ValueError, match="discard_weights_on_sleep.*async GRPO"):
+        check_generation(config, entrypoint=EntryPoint.GRPO)
 
 
 def test_multimodal_dedup_rejects_unqualified_transfer_paths(
@@ -8183,12 +8196,14 @@ class TestValidateFunction:
 
     def test_grpo_rejects_val_sampling_outside_gym(self, mock_grpo_components):
         config = mock_grpo_components["master_config"]
-        config.policy["generation"].update(backend="megatron", val_temperature=0.1)
+        config.policy["generation"].update(
+            backend="megatron", mcore_generation_config={}, val_temperature=0.1
+        )
 
         with pytest.raises(ValueError, match="validation sampling overrides"):
             check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
 
-    def test_setup_rejects_sampler_support_replay(self, mock_grpo_components):
+    def test_legacy_grpo_rejects_sampler_support_replay(self, mock_grpo_components):
         """Replay reads the captured sampler head, which only SingleController stages."""
         master_config = mock_grpo_components["master_config"]
         master_config.policy["generation"]["sampler_replay"] = SamplerReplayConfig(
@@ -8196,7 +8211,7 @@ class TestValidateFunction:
         )
 
         with pytest.raises(ValueError, match="sampler_replay.*legacy GRPO"):
-            setup(master_config, MagicMock(), MagicMock(), None)
+            check_generation(master_config, entrypoint=EntryPoint.GRPO)
 
     @pytest.mark.parametrize("backend", ["vllm", "trtllm"])
     @pytest.mark.parametrize(

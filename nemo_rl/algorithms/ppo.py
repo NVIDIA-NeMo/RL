@@ -95,7 +95,6 @@ from nemo_rl.experience.rollouts import (
 )
 from nemo_rl.models.generation.interfaces import (
     GenerationInterface,
-    sampler_replay_enabled,
     should_use_async_rollouts,
 )
 from nemo_rl.models.generation.sglang.config import SGLangConfig
@@ -397,9 +396,9 @@ def setup(
     env_configs = master_config.env
     _raise_if_single_controller_masking_options_set(env_configs)
     loss_config: ClippedPGLossConfig = master_config.loss_fn
-    if loss_config.score_centering or sampler_replay_enabled(generation_config):
+    if loss_config.score_centering:
         raise ValueError(
-            "Score centering and policy.generation.sampler_replay.enabled require SingleController with NeMo Gym + vLLM and policy.generation.top_logprobs > 0; the legacy PPO trainer does not capture sampler tensors."
+            "Score centering requires SingleController with NeMo Gym + vLLM and policy.generation.top_logprobs > 0; the legacy PPO trainer does not capture sampler tensors."
         )
     megatron_cfg = policy_config.get("megatron_cfg")
     make_objective_reduction(loss_config.resolved_normalization).validate_setup(
@@ -418,17 +417,7 @@ def setup(
     )
     configure_lora_refit(policy_config)
     if generation_config["backend"] == "vllm":
-        if generation_config.get("real_quant"):
-            raise ValueError(
-                "ModelOpt real-quant rollout is not supported by PPO: setup "
-                "requires policy-first initialization. Use GRPO or distillation."
-            )
         vllm_config = cast(VllmConfig, generation_config)
-        if vllm_config["vllm_cfg"].get("discard_weights_on_sleep") is True:
-            raise ValueError(
-                "vllm_cfg.discard_weights_on_sleep is not supported by PPO. "
-                "It requires legacy synchronous GRPO."
-            )
         normalize_nvfp4_pertoken_policy_config(policy_config, entry_point="ppo")
         normalize_vllm_refit_config(vllm_config)
         refit_transport = vllm_config.get("refit_transport")
@@ -594,12 +583,6 @@ def setup(
         colocated=colocated_inference,
         refit_transport=generation_config.get("refit_transport"),
     )
-    if not colocated_inference and backend != "vllm":
-        raise NotImplementedError(
-            "Non-colocated PPO generation currently supports only vLLM; "
-            f"got backend={backend!r}. SGLang does not yet implement the "
-            "cross-cluster collective weight update path."
-        )
 
     reward_model_enabled = "reward_model" in extract_necessary_env_names(data_config)
     segment_size = cluster_config.segment_size
@@ -962,11 +945,6 @@ def setup(
         print(f"  ✓ Value model initialized in {value_time:.2f}s", flush=True)
 
         return policy_generation, policy, value_model
-
-    assert backend in ("vllm", "sglang"), (
-        f"PPO requires vllm or sglang generation backend; got {backend!r}. "
-        "The megatron generation backend is not supported."
-    )
 
     if backend == "vllm":
         # vLLM generation: setup config, then initialize with policy

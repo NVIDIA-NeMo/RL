@@ -13,6 +13,10 @@
 # limitations under the License.
 """Check feature support for generation backends."""
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, cast
+
 from pydantic import BaseModel
 
 from nemo_rl.config.validation.interfaces import EntryPoint
@@ -21,9 +25,71 @@ from nemo_rl.config.validation.unsupported_checks.utils import (
 )
 from nemo_rl.config.validation.utils import get_generation_config
 
+if TYPE_CHECKING:
+    from nemo_rl.models.generation.vllm.config import VllmConfig
+
+
+def _check_vllm_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
+    """Reject unsupported vLLM generation configurations."""
+    generation = get_generation_config(config)
+    if generation is None or generation.get("vllm_cfg") is None:
+        raise ValueError("vLLM generation requires generation.vllm_cfg.")
+
+    # resolve config
+    generation = cast("VllmConfig", generation)
+    vllm = generation["vllm_cfg"]
+    grpo = getattr(config, "grpo", None)
+    async_grpo = getattr(grpo, "async_grpo", None)
+    async_grpo_enabled = (
+        entrypoint == EntryPoint.GRPO and async_grpo is not None and async_grpo.enabled
+    )
+    path = "generation" if entrypoint == EntryPoint.EVAL else "policy.generation"
+
+    # real_quant
+    if generation.get("real_quant") and entrypoint in (
+        EntryPoint.PPO,
+        EntryPoint.SINGLE_CONTROLLER,
+    ):
+        if entrypoint == EntryPoint.PPO:
+            condition = "using legacy PPO"
+            tracking_url = None
+        else:
+            condition = "using SingleController"
+            tracking_url = "https://github.com/NVIDIA-NeMo/RL/issues/5415"
+        raise_unsupported_feature(
+            feature="ModelOpt real-quant rollout",
+            condition=condition,
+            suggestion="use GRPO or distillation.",
+            tracking_url=tracking_url,
+        )
+
+    # discard_weights_on_sleep
+    if vllm.get("discard_weights_on_sleep") is True:
+        if async_grpo_enabled or entrypoint in (
+            EntryPoint.PPO,
+            EntryPoint.DISTILLATION,
+            EntryPoint.EVAL,
+            EntryPoint.SINGLE_CONTROLLER,
+        ):
+            condition = (
+                "using async GRPO" if async_grpo_enabled else f"using {entrypoint.value}"
+            )
+            raise_unsupported_feature(
+                feature=f"{path}.vllm_cfg.discard_weights_on_sleep",
+                condition=condition,
+                suggestion=f"set {path}.vllm_cfg.discard_weights_on_sleep=false.",
+                tracking_url="https://github.com/NVIDIA-NeMo/RL/issues/4659",
+            )
+
 
 def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported Megatron generation configurations."""
+    generation = get_generation_config(config)
+    if generation is None or generation.get("mcore_generation_config") is None:
+        raise ValueError(
+            "Megatron generation requires generation.mcore_generation_config."
+        )
+
     # resolve config
     policy = getattr(config, "policy", None)
     router_replay = policy.get("router_replay") if policy is not None else None
@@ -47,11 +113,89 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     if generation is None:
         return
     backend = generation["backend"]
+    colocated = generation.get("colocated")
     refit_transport = generation.get("refit_transport")
+    replay = generation.get("sampler_replay")
+    replay_enabled = replay is not None and replay.enabled
+    grpo = getattr(config, "grpo", None)
+    async_grpo = getattr(grpo, "async_grpo", None)
+    async_grpo_enabled = (
+        entrypoint == EntryPoint.GRPO and async_grpo is not None and async_grpo.enabled
+    )
 
     # dispatch checks
     if backend == "megatron":
         _check_megatron_generation(config, entrypoint=entrypoint)
+    elif backend == "vllm":
+        _check_vllm_generation(config, entrypoint=entrypoint)
+
+    # async grpo backend
+    if async_grpo_enabled and backend not in ("vllm", "megatron", "trtllm"):
+        raise_unsupported_feature(
+            feature=f"{backend} generation",
+            condition="using async GRPO",
+            suggestion="use vLLM, Megatron or TRT-LLM.",
+        )
+
+    # legacy ppo backend
+    if entrypoint == EntryPoint.PPO and backend not in ("vllm", "sglang"):
+        raise_unsupported_feature(
+            feature=f"{backend} generation",
+            condition="using legacy PPO",
+            suggestion="use vLLM or SGLang.",
+        )
+
+    # evaluation backend
+    if entrypoint == EntryPoint.EVAL and backend != "vllm":
+        raise_unsupported_feature(
+            feature=f"{backend} generation",
+            condition="running evaluation",
+            suggestion="set generation.backend=vllm.",
+        )
+
+    # colocated async grpo
+    if (
+        async_grpo_enabled
+        and backend != "megatron"
+        and generation["colocated"]["enabled"]
+    ):
+        raise_unsupported_feature(
+            feature="colocated generation",
+            condition="using async GRPO without Megatron generation",
+            suggestion="set policy.generation.colocated.enabled=false.",
+        )
+
+    # non-colocated generation
+    if colocated is not None and not colocated["enabled"]:
+        # legacy ppo without vllm
+        if entrypoint == EntryPoint.PPO and backend != "vllm":
+            raise_unsupported_feature(
+                feature="non-colocated generation",
+                condition="using legacy PPO without vLLM",
+                suggestion="use vLLM or set policy.generation.colocated.enabled=true.",
+            )
+
+        # megatron distillation
+        if entrypoint == EntryPoint.DISTILLATION and backend == "megatron":
+            raise_unsupported_feature(
+                feature="non-colocated Megatron generation",
+                condition="using distillation",
+                suggestion="set policy.generation.colocated.enabled=true or use vLLM.",
+            )
+
+    # sampler_replay
+    if replay_enabled and entrypoint in (
+        EntryPoint.GRPO,
+        EntryPoint.PPO,
+        EntryPoint.DISTILLATION,
+    ):
+        raise_unsupported_feature(
+            feature="policy.generation.sampler_replay.enabled",
+            condition="using distillation"
+            if entrypoint == EntryPoint.DISTILLATION
+            else f"using legacy {entrypoint.value.upper()}",
+            suggestion="use SingleController with NeMo-Gym and vLLM.",
+        )
 
     # refit_transport
     if refit_transport is not None and not (

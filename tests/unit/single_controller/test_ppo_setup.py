@@ -59,6 +59,8 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     logprob_passes_required,
     validate_single_controller_config,
 )
+from nemo_rl.config.validation import EntryPoint
+from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
 from nemo_rl.models.value.config import (
     PrivilegedValueConfig,
@@ -264,9 +266,9 @@ def test_single_controller_real_quant_support(make_config, real_quant: bool) -> 
         with pytest.raises(
             ValueError, match="real-quant.*SingleController.*GRPO or distillation"
         ):
-            validate_single_controller_config(mc)
+            check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     else:
-        validate_single_controller_config(mc)
+        check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 class TestPPOValidation:

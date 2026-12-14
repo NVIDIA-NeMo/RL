@@ -2331,30 +2331,6 @@ def _validate_rewritten_history_compaction(master_config: MasterConfig) -> None:
 
 def validate_single_controller_config(master_config: MasterConfig) -> None:
     """Validate cross-section SingleController constraints before setup."""
-    generation_config = master_config.policy.get("generation")
-    if (
-        generation_config is not None
-        and generation_config["backend"] == "vllm"
-        and generation_config.get("real_quant")
-    ):
-        raise ValueError(
-            "ModelOpt real-quant rollout is not supported by SingleController: "
-            "setup requires policy-first initialization. Use the non-streaming "
-            "GRPO or distillation entrypoint. Tracked in "
-            "https://github.com/NVIDIA-NeMo/RL/issues/5415."
-        )
-    if (
-        generation_config is not None
-        and generation_config["backend"] == "vllm"
-        and cast(VllmConfig, generation_config)["vllm_cfg"].get(
-            "discard_weights_on_sleep"
-        )
-        is True
-    ):
-        raise NotImplementedError(
-            "generation.vllm_cfg.discard_weights_on_sleep is not supported by "
-            "SingleController. See #4659."
-        )
     forest = master_config.token_capture.forest
     if forest.enabled and forest.invalidate_rewritten_history:
         _validate_rewritten_history_compaction(master_config)
