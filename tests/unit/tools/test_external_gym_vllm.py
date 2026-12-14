@@ -44,20 +44,29 @@ REPO_ROOT = Path(__file__).parents[3]
 
 
 def _run_serve_wrapper_check(
-    entry_point_value: str | None,
+    entry_point_value: str | None, *, hide_package: bool = False
 ) -> subprocess.CompletedProcess:
     """Start serve_vllm_on_ray.py's checks with a fake ray and fake installed plugins."""
     script = REPO_ROOT / "tools/external_gym_vllm/serve_vllm_on_ray.py"
     program = textwrap.dedent(
         f"""
         import importlib.metadata
+        import os
         import runpy
         import sys
         import types
 
         ray = types.ModuleType("ray")
-        ray.init = lambda **kwargs: sys.exit(0)  # the checks passed
+        # Exit 0 only once the checks passed and the env forwarding ran.
+        ray.init = lambda **kwargs: sys.exit(
+            0
+            if "RAY_ENABLE_UV_RUN_RUNTIME_ENV"
+            in os.environ.get("VLLM_RAY_EXTRA_ENV_VARS_TO_COPY", "")
+            else 3
+        )
         sys.modules["ray"] = ray
+        if {hide_package!r}:  # a stock image: the package is not installed at all
+            sys.modules["nemo_rl_vllm_plugin"] = None
         value = {entry_point_value!r}
         importlib.metadata.entry_points = lambda group: (
             [] if value is None else
@@ -86,6 +95,13 @@ def test_serve_wrapper_checks_the_plugin_without_importing_nemo_rl():
 def test_serve_wrapper_fails_without_the_plugin():
     """Without the plugin vLLM would serve without NeMo RL's fixes, so fail first."""
     result = _run_serve_wrapper_check(None)
+    assert result.returncode != 0
+    assert "pip install --no-deps" in result.stderr
+
+
+def test_serve_wrapper_fails_without_the_plugin_package():
+    """A stock vLLM image without the plugin layer cannot import the package."""
+    result = _run_serve_wrapper_check(None, hide_package=True)
     assert result.returncode != 0
     assert "pip install --no-deps" in result.stderr
 

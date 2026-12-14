@@ -20,8 +20,6 @@ from __future__ import annotations
 import sys
 
 import ray
-from nemo_rl_vllm_plugin import check_loaded_by_vllm
-from nemo_rl_vllm_plugin.actor import forward_env_vars_to_ray_workers
 
 # The serving image needs NeMo RL's vLLM plugin installed (not NeMo RL itself); vLLM
 # then applies NeMo RL's changes in every process it starts.
@@ -29,6 +27,15 @@ INSTALL_PLUGIN = (
     "Install it in this image: pip install --no-deps "
     "<NeMo RL checkout>/workspaces/nemo_rl_vllm_plugin"
 )
+
+try:
+    from nemo_rl_vllm_plugin import check_loaded_by_vllm
+    from nemo_rl_vllm_plugin.actor import forward_env_vars_to_ray_workers
+except ImportError as e:
+    # A stock vLLM image without the plugin fails here, before check_loaded_by_vllm.
+    raise SystemExit(
+        f"NeMo RL's vLLM plugin is not installed for {sys.executable}. {INSTALL_PLUGIN}"
+    ) from e
 
 
 def main() -> None:
