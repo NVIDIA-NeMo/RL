@@ -25,7 +25,11 @@ from nemo_rl.data.llm_message_utils import (
     get_formatted_message_log,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
-from nemo_rl.distributed.virtual_cluster import PY_EXECUTABLES, RayVirtualCluster
+from nemo_rl.distributed.virtual_cluster import (
+    PY_EXECUTABLES,
+    RayVirtualCluster,
+    prepare_segment_topology,
+)
 from nemo_rl.environments.interfaces import EnvironmentInterface, EnvironmentReturn
 from nemo_rl.models.generation.interfaces import GenerationDatumSpec
 from nemo_rl.models.generation.vllm import VllmConfig
@@ -146,13 +150,49 @@ class RewardModelEnvironment(EnvironmentInterface):
 
         # Remove CUDA_VISIBLE_DEVICES to let ray fully control the GPU allocation
         os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+        rm_num_nodes = self.config["resources"]["num_nodes"]
+        rm_gpus_per_node = self.config["resources"]["gpus_per_node"]
+        node_resource_constraints = self.config["resources"].get(
+            "node_resource_constraints"
+        )
+        if node_resource_constraints is not None:
+            for constraint in node_resource_constraints:
+                reserved_keys = set(constraint) & {"CPU", "GPU"}
+                if reserved_keys:
+                    raise ValueError(
+                        "RewardModelEnvironment resources.node_resource_constraints "
+                        f"must not override reserved Ray keys {sorted(reserved_keys)}."
+                    )
+        else:
+            segment_size = self.config["resources"].get("segment_size")
+            if segment_size is not None:
+                if (
+                    isinstance(segment_size, bool)
+                    or not isinstance(segment_size, int)
+                    or segment_size <= 0
+                ):
+                    raise ValueError(
+                        "RewardModelEnvironment resources.segment_size must be a "
+                        f"positive integer, got {segment_size!r}."
+                    )
+                if rm_num_nodes % segment_size != 0:
+                    raise ValueError(
+                        f"RewardModelEnvironment resources.num_nodes ({rm_num_nodes}) "
+                        f"must be divisible by resources.segment_size ({segment_size})."
+                    )
+                node_resource_constraints, _, _ = prepare_segment_topology(
+                    segment_size,
+                    rm_num_nodes,
+                    role="reward_model",
+                    min_free_gpus=float(rm_gpus_per_node),
+                )
         self.virtual_cluster = RayVirtualCluster(
             name="grpo_reward_model_cluster",
-            bundle_ct_per_node_list=[self.config["resources"]["gpus_per_node"]]
-            * self.config["resources"]["num_nodes"],
+            bundle_ct_per_node_list=[rm_gpus_per_node] * rm_num_nodes,
             use_gpus=True,
-            num_gpus_per_node=self.config["resources"]["gpus_per_node"],
+            num_gpus_per_node=rm_gpus_per_node,
             max_colocated_worker_groups=1,
+            node_resource_constraints=node_resource_constraints,
         )
         print(
             f"🔧 Virtual cluster created with {self.virtual_cluster.get_placement_groups()} "
@@ -328,6 +368,10 @@ class RewardModelEnvironment(EnvironmentInterface):
                 )
 
         return batch, metrics
+
+    def wait_until_ready(self) -> bool:
+        """Barrier confirming __init__ (and GPU placement-group reservation) completed."""
+        return True
 
     def shutdown(self):
         """Shutdown the reward model worker and virtual cluster.
