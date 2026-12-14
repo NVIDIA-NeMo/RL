@@ -106,12 +106,11 @@ jobs:
   release:
     needs: [previous-tag]
     if: ${{ !cancelled() && needs.previous-tag.result == 'success' }}
-    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_release_library.yml@d98ebd557712eeff155f3ab8e411abab629f4b0c # v1.6.0
+    uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_release_library.yml@ef5bdc50a769fa69c86be05782f8c03233268d38
     with:
       release-ref: ${{ inputs.release-ref || github.sha }}
       python-package: nemo_rl
       library-name: NeMo-RL
-      app-id: ${{ vars.BOT_ID }}
       validate-only: ${{ github.event_name != 'workflow_dispatch' }}
       dry-run: ${{ inputs.dry-run || false }}
       version-bump-branch: ${{ inputs.version-bump-branch || github.ref_name }}

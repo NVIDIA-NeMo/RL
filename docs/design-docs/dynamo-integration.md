@@ -89,6 +89,7 @@ What a Dynamo upgrade has to re-check:
 - the request fields of Dynamo's preprocessed request, and `extra_args` reaching the engine;
 - the custom chat processor contract: `--dyn-chat-processor`, its config, and the `chat_engine_factory` the provider returns;
 - the route extension contract: `--frontend-route-extension`, `FrontendRoute`, and the `body`, `headers` and `runtime` of the context a handler receives;
+- the KV router renewing a call in its books on every item that carries output tokens (`DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS`), which is why a NeMo-Gym call is answered in pieces;
 - the `vllm.general_plugins` entry point ai-dynamo installs: vLLM loads and calls it in every vLLM engine and worker process, native runs included, and does not catch an error the call raises. Today it is `dynamo.vllm.nixl_telemetry`, which imports no vLLM and acts only when `NIXL_TELEMETRY_ENABLE` is set to a false value (it then removes that variable and `NIXL_TELEMETRY_DIR` and sets `NIXL_TELEMETRY_EXPORTER=NOP`). With the pinned `nixl` 1.5.2 that changes one log line; re-check it when `nixl` moves;
 - where the KV router reads a media item's ID: `mm_routing_info` on the request, and the extra keys of vLLM's KV events in the form `router_media_key` copies (`test_dynamo_chat_engine.py` compares that form with Dynamo's own);
 - the Python chat request the hook receives, its `nvext` and annotation fields, and `EngineConfig.runtime_data` reaching the frontend.
