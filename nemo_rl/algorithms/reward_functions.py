@@ -165,6 +165,14 @@ class RewardShapingConfig(BaseModel, extra="allow", revalidate_instances="always
             nested = nested.model_dump(exclude_unset=True)
         if not isinstance(nested, Mapping):
             return data
+        # Base recipes mirror flat defaults into length_rewards for Hydra overrides.
+        if flat.keys() - nested.keys():
+            warnings.warn(
+                "Flat length settings under reward_shaping are deprecated. "
+                "Move them under reward_shaping.length_rewards, including enabled.",
+                FutureWarning,
+                stacklevel=2,
+            )
         for key in flat.keys() & nested.keys():
             if nested[key] != flat[key]:
                 warnings.warn(
