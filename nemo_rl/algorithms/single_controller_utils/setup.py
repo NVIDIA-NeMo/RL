@@ -653,9 +653,8 @@ def _reward_model_reservation(master_config: MasterConfig) -> tuple[int, int]:
             f"env.reward_model.resources.gpus_per_node={rm_gpus_per_node} exceeds "
             f"cluster.gpus_per_node={master_config.cluster.gpus_per_node}."
         )
-    # SC steps the environment one sample at a time, so data-parallel copies of the
-    # reward model would only score padding. Read the parallel sizes the way the
-    # AutoModel worker does (setup_distributed) so this agrees with what it builds.
+    # SC scores one sample at a time, so extra DP copies add no throughput.
+    # Read parallel sizes like setup_distributed so this matches the worker.
     automodel_cfg = master_config.env["reward_model"]["automodel_cfg"]
     model_parallel_size = (
         automodel_cfg.get("tensor_parallel_size", 1)
