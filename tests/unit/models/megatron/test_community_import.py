@@ -468,3 +468,91 @@ def test_overwrite_rejects_stale_view_of_replaced_conversion(tmp_path: Path) -> 
     torch.multiprocessing.spawn(
         _check_overwrite_rejects_stale_view, args=(tmp_path,), nprocs=2, join=True
     )
+
+
+def _import_across_ranks(rank: int, tmp_path: Path, overwrite: bool) -> None:
+    dist = torch.distributed
+    dist.init_process_group(
+        "gloo",
+        init_method=(tmp_path / "rendezvous").as_uri(),
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            module = _load_community_import_module(mp)
+            _install_runtime_stubs_for_hf_import(mp)
+            module.torch = torch
+            output_path = tmp_path / "out"
+            saved_paths = []
+
+            class FakeProvider:
+                tensor_model_parallel_size = pipeline_model_parallel_size = 1
+                context_parallel_size = expert_model_parallel_size = 1
+                expert_tensor_parallel_size = 1
+                num_layers_in_first_pipeline_stage = None
+                num_layers_in_last_pipeline_stage = None
+                pipeline_dtype = "fp32"
+
+                def finalize(self):
+                    pass
+
+                def initialize_model_parallel(self, seed):
+                    pass
+
+                def provide_distributed_model(self, wrap_with_ddp, post_wrap_hook):
+                    return [SimpleNamespace(config=SimpleNamespace())]
+
+            class FakeBridge:
+                def to_megatron_provider(self, load_weights):
+                    return FakeProvider()
+
+                def save_megatron_model(self, megatron_model, staging_path):
+                    saved_paths.append(staging_path)
+                    if rank == 0:
+                        _stage_conversion(staging_path)
+
+            mp.setattr(
+                module,
+                "AutoBridge",
+                SimpleNamespace(from_hf_pretrained=lambda *a, **k: FakeBridge()),
+            )
+            waits = []
+            real_wait = module._wait_for_published_conversion
+
+            def recording_wait(path, *, expected_token):
+                waits.append(expected_token)
+                real_wait(path, expected_token=expected_token, timeout_seconds=5)
+
+            mp.setattr(module, "_wait_for_published_conversion", recording_wait)
+            # A complete conversion already occupies the cache path.
+            if rank == 0:
+                _stage_conversion(output_path)
+                (output_path / "previous_marker").touch()
+            dist.barrier()
+
+            module.import_model_from_hf_name(
+                "fake/hf-model", str(output_path), overwrite=overwrite
+            )
+
+            token = saved_paths[0].rsplit("staging-", 1)[1]
+            token_file = output_path / ".publish_token"
+            assert waits == [token if overwrite else None]
+            if overwrite:
+                # Both ranks used the broadcast token and accepted the new copy.
+                assert token_file.read_text() == token
+                assert not (output_path / "previous_marker").exists()
+            else:
+                # The existing complete artifact wins and needs no token.
+                assert not token_file.exists()
+                assert (output_path / "previous_marker").exists()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_import_model_verifies_publication_on_every_rank(tmp_path, overwrite):
+    torch.multiprocessing.spawn(
+        _import_across_ranks, args=(tmp_path, overwrite), nprocs=2, join=True
+    )
