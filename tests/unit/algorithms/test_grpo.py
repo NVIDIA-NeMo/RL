@@ -86,6 +86,8 @@ from nemo_rl.algorithms.reward_functions import (
 )
 from nemo_rl.algorithms.single_controller_utils.config import (
     AsyncRLConfig,
+)
+from nemo_rl.algorithms.single_controller_utils.config import (
     MasterConfig as SingleControllerMasterConfig,
 )
 from nemo_rl.algorithms.utils import (

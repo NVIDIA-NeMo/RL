@@ -2510,7 +2510,9 @@ class TestSetup:
 
     def test_multiple_dataloader_not_supported(self):
         mc = _make_master_config(use_multiple_dataloader=True)
-        with pytest.raises(ValueError, match="use_multiple_dataloader.*SingleController"):
+        with pytest.raises(
+            ValueError, match="use_multiple_dataloader.*SingleController"
+        ):
             check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize(

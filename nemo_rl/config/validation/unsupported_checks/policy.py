@@ -216,9 +216,7 @@ def _check_automodel(
             )
 
 
-def _check_megatron(
-    policy: PolicyConfig, *, path: str, entrypoint: EntryPoint
-) -> None:
+def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) -> None:
     """Reject unsupported Megatron training configurations."""
     # resolve config
     megatron = policy["megatron_cfg"]
