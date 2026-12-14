@@ -31,9 +31,9 @@ from nemo_rl.distributed.virtual_cluster import (
 from nemo_rl.distributed.worker_group_utils import get_nsight_config_if_pattern_matches
 from nemo_rl.models.generation.interfaces import (
     GenerationDatumSpec,
-    GenerationSamplingParams,
     GenerationInterface,
     GenerationOutputSpec,
+    GenerationSamplingParams,
     reject_unenforceable_refit_deadline,
     verify_right_padding,
 )
