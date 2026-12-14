@@ -11,7 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Check feature support for generation backends."""
 
 from __future__ import annotations
 
@@ -19,12 +18,13 @@ from typing import TYPE_CHECKING, cast
 
 from pydantic import BaseModel
 
+from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_env_config,
     get_generation_config,
     get_policy_config,
+    is_async_grpo_enabled,
 )
-from nemo_rl.config.validation.interfaces import EntryPoint
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
@@ -43,11 +43,7 @@ def _check_vllm_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None
     # resolve config
     generation = cast("VllmConfig", generation)
     vllm = generation["vllm_cfg"]
-    grpo = getattr(config, "grpo", None)
-    async_grpo = getattr(grpo, "async_grpo", None)
-    async_grpo_enabled = (
-        entrypoint == EntryPoint.GRPO and async_grpo is not None and async_grpo.enabled
-    )
+    async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
     if entrypoint == EntryPoint.EVAL:
         path = "generation"
     else:
@@ -154,11 +150,7 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     refit_transport = generation.get("refit_transport")
     replay = generation.get("sampler_replay")
     replay_enabled = replay is not None and replay.enabled
-    grpo = getattr(config, "grpo", None)
-    async_grpo = getattr(grpo, "async_grpo", None)
-    async_grpo_enabled = (
-        entrypoint == EntryPoint.GRPO and async_grpo is not None and async_grpo.enabled
-    )
+    async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
     policy = get_policy_config(config)
     automodel = policy.get("automodel_cfg") if policy else None
     automodel_enabled = bool(automodel and automodel["enabled"])

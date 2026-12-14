@@ -27,7 +27,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     validate_automodel_grpo_chunk_alignment,
     validate_single_controller_config,
 )
-from nemo_rl.config.validation import EntryPoint, check_unsupported_feature
+from nemo_rl.config import EntryPoint, check_unsupported_feature
 from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
 
 

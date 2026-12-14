@@ -29,7 +29,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from nemo_rl.config.validation import EntryPoint
+from nemo_rl.config import EntryPoint
 
 REPO = pathlib.Path(__file__).resolve().parents[3]
 

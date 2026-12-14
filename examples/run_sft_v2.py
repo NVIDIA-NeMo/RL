@@ -30,7 +30,7 @@ from nemo_rl.algorithms.sft_v2 import (
     setup_sft_v2,
 )
 from nemo_rl.algorithms.utils import get_tokenizer
-from nemo_rl.config.validation import EntryPoint, check_unsupported_feature
+from nemo_rl.config import EntryPoint, check_unsupported_feature
 from nemo_rl.distributed.virtual_cluster import init_ray
 from nemo_rl.telemetry.instrumentation import (
     current_trace_carrier,

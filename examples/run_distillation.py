@@ -19,7 +19,7 @@ from omegaconf import OmegaConf
 
 from nemo_rl.algorithms.distillation import MasterConfig, distillation_train, setup
 from nemo_rl.algorithms.utils import get_tokenizer
-from nemo_rl.config.validation import EntryPoint, check_unsupported_feature
+from nemo_rl.config import EntryPoint, check_unsupported_feature
 from nemo_rl.data.utils import setup_response_data
 from nemo_rl.distributed.virtual_cluster import init_ray
 from nemo_rl.models.generation import configure_generation_config

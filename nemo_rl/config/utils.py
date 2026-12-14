@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Iterator
 
 from pydantic import BaseModel
 
+from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.models.policy.draft_config import coerce_draft_config
 
 if TYPE_CHECKING:
@@ -101,3 +102,18 @@ def get_policy_configs(
             block = dict(block)
         if isinstance(block, dict):
             yield path, block
+
+
+# =============================================================================
+# Feature flags
+# =============================================================================
+
+
+def is_async_grpo_enabled(config: BaseModel, *, entrypoint: EntryPoint) -> bool:
+    """Return whether the GRPO entrypoint runs asynchronous training."""
+    if entrypoint != EntryPoint.GRPO:
+        return False
+
+    grpo = getattr(config, "grpo", None)
+    async_grpo = getattr(grpo, "async_grpo", None)
+    return async_grpo is not None and async_grpo.enabled

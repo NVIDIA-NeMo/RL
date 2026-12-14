@@ -44,7 +44,7 @@ from nemo_rl.algorithms.single_controller_utils.watchdog import (
     run_with_controller_liveness_watch,
 )
 from nemo_rl.algorithms.utils import get_tokenizer
-from nemo_rl.config.validation import EntryPoint, check_unsupported_feature
+from nemo_rl.config import EntryPoint, check_unsupported_feature
 from nemo_rl.data_plane.factory import maybe_configure_data_plane_env
 from nemo_rl.distributed.virtual_cluster import init_ray
 from nemo_rl.environments.nemo_gym import setup_nemo_gym_config

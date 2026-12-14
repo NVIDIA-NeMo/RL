@@ -20,7 +20,7 @@ import pytest
 import torch
 from pydantic import ValidationError
 
-from nemo_rl.config.validation import EntryPoint
+from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.evals.eval import (

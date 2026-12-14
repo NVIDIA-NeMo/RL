@@ -15,7 +15,7 @@
 import pytest
 
 from nemo_rl.algorithms.grpo import MasterConfig
-from nemo_rl.config.validation import EntryPoint
+from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from nemo_rl.models.policy.draft_config import DSparkDraftConfig, Eagle3DraftConfig
 

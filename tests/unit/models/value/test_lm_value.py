@@ -17,7 +17,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from nemo_rl.algorithms.ppo import MasterConfig
-from nemo_rl.config.validation import EntryPoint
+from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from nemo_rl.models.value.config import ValueConfig
 from nemo_rl.models.value.lm_value import Value

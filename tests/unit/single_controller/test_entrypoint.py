@@ -36,7 +36,7 @@ from nemo_rl.algorithms.single_controller_utils.watchdog import (
     WatchdogConfig,
     run_with_controller_liveness_watch,
 )
-from nemo_rl.config.validation import EntryPoint
+from nemo_rl.config import EntryPoint
 from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
 from nemo_rl.utils.checkpoint import CheckpointingConfig
 from nemo_rl.utils.logger import LoggerConfig

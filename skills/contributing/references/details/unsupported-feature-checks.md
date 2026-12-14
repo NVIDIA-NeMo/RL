@@ -20,7 +20,7 @@ check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
 
 **Treat the validated config and its nested sections as read-only.** Checks must not change values, fill in defaults or normalize settings. Leave defaults and normalization to the schema or the code that prepares the config.
 
-Import `EntryPoint` and `check_unsupported_feature` from `nemo_rl.config.validation`. Select the entrypoint by the execution path. A tool that reuses the GRPO schema solely to verify refitting passes `EntryPoint.NONE` and still runs all common checks. Add an enum member in `validation/interfaces.py` only for a distinct support path and handle it explicitly in the dispatcher. Unknown entrypoints raise `ValueError`.
+Import `EntryPoint` and `check_unsupported_feature` from `nemo_rl.config`. Select the entrypoint by the execution path. A tool that reuses the GRPO schema solely to verify refitting passes `EntryPoint.NONE` and still runs all common checks. Add an enum member in `config/interfaces.py` only for a distinct support path and handle it explicitly in the dispatcher. Unknown entrypoints raise `ValueError`.
 
 Keep dispatch in [unsupported_checks/__init__.py](../../../../nemo_rl/config/validation/unsupported_checks/__init__.py). Run common checks first, then call the selected algorithm check. **Do not call these validators from backend setup or workers.** Keep training module imports used only for annotations under `TYPE_CHECKING` so importing validation stays lightweight.
 

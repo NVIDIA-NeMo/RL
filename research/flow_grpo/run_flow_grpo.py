@@ -32,7 +32,7 @@ from omegaconf import OmegaConf
 from torch.utils.data import DataLoader
 
 from nemo_rl.algorithms.utils import set_seed
-from nemo_rl.config.validation import EntryPoint, check_unsupported_feature
+from nemo_rl.config import EntryPoint, check_unsupported_feature
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster, init_ray
 from nemo_rl.utils.checkpoint import CheckpointManager
 from nemo_rl.utils.config import (

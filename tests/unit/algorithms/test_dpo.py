@@ -33,7 +33,7 @@ from nemo_rl.algorithms.metric_utils import (
     TRAIN_FLOPS_PER_GPU_KEY,
     TRAIN_FP_UTILIZATION_KEY,
 )
-from nemo_rl.config.validation import EntryPoint
+from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.named_sharding import NamedSharding

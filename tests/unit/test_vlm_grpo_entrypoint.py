@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from examples import run_vlm_grpo
-from nemo_rl.config.validation import EntryPoint
+from nemo_rl.config import EntryPoint
 
 
 def test_vlm_entrypoint_materializes_video_contract(monkeypatch):

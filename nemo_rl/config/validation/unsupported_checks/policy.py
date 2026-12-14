@@ -11,7 +11,6 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Check feature support for training backends."""
 
 from __future__ import annotations
 
@@ -20,8 +19,8 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel
 
 from nemo_rl.config.constants import BLOCK_DRAFT_ALGOS
+from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import get_draft_config, get_policy_configs
-from nemo_rl.config.validation.interfaces import EntryPoint
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )

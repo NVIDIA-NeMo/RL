@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, cast
 
 from pydantic import BaseModel
 
-from nemo_rl.config.validation.interfaces import EntryPoint
+from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.validation.unsupported_checks import algo
 from nemo_rl.config.validation.unsupported_checks.cross_section import (
     check_cross_section,
