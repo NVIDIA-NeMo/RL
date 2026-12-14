@@ -1364,6 +1364,47 @@ async def test_sync_weights_honors_recompute_kv_cache_config(
     assert ctrl._rollout_permitted.is_set()
 
 
+@pytest.mark.asyncio
+async def test_sync_weights_recomputes_kv_cache_every_n_weight_updates() -> None:
+    controller_cls = SingleControllerActor.__ray_metadata__.modified_class
+    ctrl = object.__new__(controller_cls)
+    ctrl._async_cfg = AsyncRLConfig(recompute_kv_cache_every_n_weight_updates=3)
+    ctrl._rollout_permitted = asyncio.Event()
+    ctrl._rollout_permitted.set()
+    ctrl._gen_fleet = None
+    ctrl._weight_synchronizer = SimpleNamespace(sync_weights=MagicMock())
+    ctrl._trainer = SimpleNamespace(sync_params_before_refit=MagicMock())
+    ctrl._timer = Timer()
+    ctrl._rollout_manager = SimpleNamespace(resume_request_deadlines=MagicMock())
+    ctrl._gen = SimpleNamespace(
+        invalidate_kv_cache=MagicMock(return_value=True),
+        pause_generation_for_refit=MagicMock(return_value=True),
+        requires_kv_scale_sync=False,
+        resume_generation_after_refit=MagicMock(return_value=True),
+    )
+    ctrl._rollout_recovery_enabled = False
+    ctrl._master_config = SimpleNamespace(
+        env={"should_use_nemo_gym": True},
+        policy={
+            "generation": {
+                "backend": "vllm",
+                "vllm_cfg": {"async_engine": True, "expose_http_server": True},
+            }
+        },
+        token_capture=SimpleNamespace(enabled=False),
+    )
+    ctrl._inflight_by_group_id = {}
+    ctrl._trainer_version = 1
+
+    for _ in range(6):
+        await ctrl._sync_weights()
+
+    assert [
+        call.kwargs["clear_cache"]
+        for call in ctrl._gen.pause_generation_for_refit.call_args_list
+    ] == [False, False, True, False, False, True]
+
+
 @pytest.mark.parametrize(
     "synchronizer_cls",
     [SGLangColocatedWeightSynchronizer, SGLangDisaggregatedWeightSynchronizer],

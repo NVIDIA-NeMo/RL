@@ -4102,6 +4102,26 @@ def test_vllm_validate_settings_accepts_default_non_colocated_reload_refit():
     VllmGeneration.validate_settings(master_config)
 
 
+@pytest.mark.parametrize("interval", [1, 4])
+def test_vllm_validate_settings_rejects_kv_recompute_interval_with_fp8_kv_scales(
+    interval: int,
+):
+    vllm_config = deepcopy(basic_vllm_test_config)
+    vllm_config["vllm_cfg"]["kv_cache_dtype"] = "fp8"
+    master_config = types.SimpleNamespace(
+        policy={"generation": vllm_config},
+        async_rl=types.SimpleNamespace(
+            recompute_kv_cache_every_n_weight_updates=interval
+        ),
+    )
+
+    if interval > 1:
+        with pytest.raises(ValueError, match="recompute_kv_cache_every_n"):
+            VllmGeneration.validate_settings(master_config)
+    else:
+        VllmGeneration.validate_settings(master_config)
+
+
 def test_vllm_validate_settings_accepts_missing_vllm_cfg_as_refit_disabled():
     vllm_config = {
         "backend": "vllm",

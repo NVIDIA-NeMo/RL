@@ -5690,6 +5690,7 @@ class SingleControllerActor:
     _REFIT_UNWIND_GRACE_S = 60.0
     # Pause/resume remain bounded even when the collective watchdog is disabled.
     _GENERATION_CONTROL_TIMEOUT_S = 360.0
+    _refits_since_kv_recompute = 0
 
     def _refit_await_budget_s(self) -> Optional[float]:
         """How long to wait for the refit before giving up, or None to wait forever."""
@@ -5874,7 +5875,15 @@ class SingleControllerActor:
         with self._timer.time("prepare_for_generation/sync_policy_params"):
             await asyncio.to_thread(self._trainer.sync_params_before_refit)
 
-        clear_cache = self._async_cfg.recompute_kv_cache_after_weight_updates
+        # Count refits, not versions: a version can advance without a refit.
+        self._refits_since_kv_recompute += 1
+        clear_cache = (
+            self._async_cfg.recompute_kv_cache_after_weight_updates
+            and self._refits_since_kv_recompute
+            >= self._async_cfg.recompute_kv_cache_every_n_weight_updates
+        )
+        if clear_cache:
+            self._refits_since_kv_recompute = 0
         timeout_s = self._refit_await_budget_s()
         if timeout_s is None:
             timeout_s = self._GENERATION_CONTROL_TIMEOUT_S

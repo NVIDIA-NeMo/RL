@@ -235,6 +235,18 @@ class VllmGeneration(GenerationInterface):
         """Reject pure-config vLLM settings the SC entrypoint cannot honor."""
         generation_config = cast(VllmConfig, master_config.policy["generation"])
         assert_reload_refit_config_supported(generation_config)
+        kv_cache_dtype = (generation_config.get("vllm_cfg") or {}).get("kv_cache_dtype")
+        if (
+            kv_cache_dtype in REFITTABLE_FP8_KV_CACHE_DTYPES
+            and master_config.async_rl.recompute_kv_cache_every_n_weight_updates > 1
+        ):
+            # Every refit transfers new K/V scales; retained blocks keep the old ones.
+            raise ValueError(
+                "async_rl.recompute_kv_cache_every_n_weight_updates > 1 is not "
+                f"supported with vllm_cfg.kv_cache_dtype={kv_cache_dtype!r}: KV blocks "
+                "kept across a refit would be decoded with the recalibrated scales. "
+                "Leave the interval at 1."
+            )
         if dynamo_enabled(generation_config):
             if master_config.async_rl.generation_router.enabled:
                 raise ValueError(

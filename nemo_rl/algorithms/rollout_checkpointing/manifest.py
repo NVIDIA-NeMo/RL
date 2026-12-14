@@ -397,6 +397,13 @@ def bootstrap_compatibility_identity(
         forest = capture.get("forest")
         if forest is not None and forest.get("invalidate_rewritten_history") is False:
             forest.pop("invalidate_rewritten_history")
+    async_rl = dumped.get("async_rl")
+    if (
+        async_rl is not None
+        and async_rl.get("recompute_kv_cache_every_n_weight_updates") == 1
+    ):
+        # The default matches snapshots written before the field existed.
+        async_rl.pop("recompute_kv_cache_every_n_weight_updates")
     _normalize_capture_reward_config(dumped)
     rollout_checkpointing = dumped.get("rollout_checkpointing", {})
     if not isinstance(rollout_checkpointing, Mapping):
