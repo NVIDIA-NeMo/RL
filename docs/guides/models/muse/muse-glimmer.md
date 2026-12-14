@@ -1,10 +1,10 @@
 # Muse Glimmer
 
-The [Muse Glimmer 30B 4k GRPO recipe](../../../examples/configs/recipes/llm/grpo-muse-glimmer-30b-4n8g-automodel-single-controller-4k.yaml) post-trains the language model on DAPO-Math-17K. It starts from the released [Muse-Glimmer-30B checkpoint](https://huggingface.co/meta-models/Muse-Glimmer-30B) and uses the SingleController to coordinate AutoModel training and vLLM generation.
+The [Muse Glimmer 30B 4k GRPO recipe](../../../../examples/configs/recipes/llm/grpo-muse-glimmer-30b-4n8g-automodel-single-controller-4k.yaml) post-trains the language model on DAPO-Math-17K. It starts from the released [Muse-Glimmer-30B checkpoint](https://huggingface.co/meta-models/Muse-Glimmer-30B) and uses the SingleController to coordinate AutoModel training and vLLM generation.
 
 ## Run the recipe
 
-Start a Ray cluster on four nodes with eight H100 80 GB GPUs per node using the [cluster guide](../../cluster.md). Run the following command on the head node from the repository root:
+Start a Ray cluster on four nodes with eight H100 80 GB GPUs per node using the [cluster guide](../../../cluster.md). Run the following command on the head node from the repository root:
 
 ```bash
 uv run examples/run_grpo_single_controller.py \
@@ -23,6 +23,6 @@ Two nodes train the policy with BF16 and FSDP2, with activation checkpointing an
 
 The figure compares the legacy GRPO run (blue) and SingleController run (orange) at the same 4k context length. The horizontal axis counts optimizer updates across job restarts. The training panels show raw measurements and a trailing ten-step mean.
 
-![Six panels comparing 4k GRPO validation accuracy, training reward, generation KL error, reference KL penalty, generated tokens per sample and truncation rate.](../../assets/muse-glimmer/muse_glimmer_4k_grpo_curve.png)
+![Six panels comparing 4k GRPO validation accuracy, training reward, generation KL error, reference KL penalty, generated tokens per sample and truncation rate.](../../../assets/muse-glimmer/muse_glimmer_4k_grpo_curve.png)
 
 SingleController completed 276 training steps. At step 275, AIME-2024 accuracy was 38.96% for SingleController and 41.25% for legacy GRPO.

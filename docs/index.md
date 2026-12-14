@@ -115,7 +115,7 @@ Post-train Nemotron 3 Ultra with RLVR, teacher training, and MOPD stages on GB20
 :::
 
 :::{grid-item-card} {octicon}`rocket` Muse Glimmer
-:link: guides/models/muse-glimmer
+:link: guides/models/muse/muse-glimmer
 :link-type: doc
 
 Train Muse Glimmer 30B on math problems with the 4k AutoModel SingleController GRPO recipe.
