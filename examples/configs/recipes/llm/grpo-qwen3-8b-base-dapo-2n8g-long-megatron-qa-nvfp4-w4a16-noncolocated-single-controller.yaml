@@ -7,8 +7,6 @@
 #     --config examples/configs/recipes/llm/grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-nvfp4-w4a16-noncolocated-single-controller.yaml
 defaults: grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-nvfp4-w4a16.yaml
 grpo:
-  # SC does not support validation yet.
-  val_period: 0
   # SC reads async_rl instead of the legacy async_grpo block.
   async_grpo: null
   # SC samples replacement groups itself.
@@ -24,7 +22,6 @@ policy:
         num_nodes: 1
 checkpointing:
   checkpoint_dir: checkpoints/grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-nvfp4-w4a16-noncolocated-single-controller
-  metric_name: null
   save_data_plane: true
 # TransferQueue is mandatory for SingleController.
 data_plane:
