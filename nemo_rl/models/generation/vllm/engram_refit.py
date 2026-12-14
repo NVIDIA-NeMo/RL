@@ -1,0 +1,94 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Stream DeepSeek V4.1 Engram rows into vLLM's local MXFP8 tables."""
+
+import re
+from typing import TYPE_CHECKING, cast
+
+import torch
+
+from nemo_rl.models.generation.vllm.quantization.fp8_train_utils import (
+    MXFP8_BLOCK_SIZE,
+    MXFP8_SCALE_DTYPE,
+    MXFP8_VALUE_DTYPE,
+)
+from nemo_rl.utils.packed_tensor import parse_row_slice_name
+
+if TYPE_CHECKING:
+    # Avoid importing the CUDA model stack outside the vLLM worker.
+    from vllm.models.deepseek_v41.common.engram import ParallelEngramEmbedding
+    from vllm.models.deepseek_v41.nvidia.vl_model import DeepseekV41ForCausalLM
+
+
+@torch.no_grad()
+def load_engram_rows(
+    model: "DeepseekV41ForCausalLM", name: str, payload: torch.Tensor
+) -> bool:
+    """Consume a row slice on every TP rank, quantizing only locally owned rows."""
+    decoded = parse_row_slice_name(name)
+    if decoded is None:
+        return False
+
+    base, start, count = decoded
+    if not re.fullmatch(r"layers\.\d+\.engram\.embed\.weight", base):
+        raise ValueError(f"Unsupported DeepSeek V4.1 row slice: {name}")
+    (mapped,) = model.hf_to_vllm_mapper.apply_list([base])
+    table = cast(
+        "ParallelEngramEmbedding", model.get_submodule(mapped.removesuffix(".weight"))
+    )
+    if not 0 <= start < start + count <= table.num_embeddings:
+        raise ValueError(f"Engram row slice exceeds table bounds: {name}")
+    if payload.shape != (count, table.dim) or payload.dtype != torch.bfloat16:
+        raise ValueError(
+            f"Invalid Engram payload: {name} {payload.shape} {payload.dtype}"
+        )
+
+    lo, hi = table.vocab_start_idx, table.vocab_end_idx
+    # Peer and DP-shared tables do not have one private shard per lookup range.
+    if (
+        table.peer_rows
+        or table.dp_shared_memory
+        or not 0 <= lo < hi <= table.num_embeddings
+        or table.block_size != MXFP8_BLOCK_SIZE
+        or table.dim % MXFP8_BLOCK_SIZE
+    ):
+        raise ValueError(f"Unsupported Engram shard layout: {name}")
+
+    first, last = max(start, lo), min(start + count, hi)
+    if first >= last:
+        return True
+
+    weight, scale = table.weight, table.weight_scale_inv
+    if (
+        weight.is_meta
+        or scale.is_meta
+        or weight.dtype != MXFP8_VALUE_DTYPE
+        or scale.dtype != MXFP8_SCALE_DTYPE
+        or weight.shape != (hi - lo, table.dim)
+        or scale.shape != (hi - lo, table.dim // MXFP8_BLOCK_SIZE)
+    ):
+        raise ValueError(f"Unsupported Engram MXFP8 storage: {name}")
+
+    # Keep the optional vLLM quantization backend off unrelated refit paths.
+    from nemo_rl.models.generation.vllm.quantization.fp8 import quantize_mxfp8_weight
+
+    rows = payload[first - start : last - start].contiguous()
+    # Packed BF16 views can be contiguous without the kernel's 16-byte alignment.
+    if rows.data_ptr() % 16:
+        rows = rows.clone()
+    values, scales = quantize_mxfp8_weight(rows)
+    weight[first - lo : last - lo].copy_(values)
+    scale[first - lo : last - lo].copy_(scales)
+    return True
