@@ -18,10 +18,13 @@ from typing import TYPE_CHECKING, Any, Iterator
 
 from pydantic import BaseModel
 
+from nemo_rl.models.policy.draft_config import coerce_draft_config
+
 if TYPE_CHECKING:
     from nemo_rl.data import DataConfig
     from nemo_rl.models.generation.interfaces import GenerationConfig
     from nemo_rl.models.policy import PolicyConfig
+    from nemo_rl.models.policy.draft_config import DraftConfig
 
 
 # =============================================================================
@@ -31,17 +34,29 @@ if TYPE_CHECKING:
 
 def get_data_config(config: BaseModel) -> DataConfig | None:
     """Read data settings from the top-level config."""
-    return getattr(config, "data", None)
+    data = getattr(config, "data", None)
+    return dict(data) if isinstance(data, BaseModel) else data
 
 
 def get_env_config(config: BaseModel) -> dict[str, Any] | None:
     """Read environment settings from the top-level config."""
-    return getattr(config, "env", None)
+    env = getattr(config, "env", None)
+    return dict(env) if isinstance(env, BaseModel) else env
 
 
 def get_policy_config(config: BaseModel) -> PolicyConfig | None:
     """Read the top-level policy block."""
-    return getattr(config, "policy", None)
+    policy = getattr(config, "policy", None)
+    return dict(policy) if isinstance(policy, BaseModel) else policy
+
+
+def get_draft_config(policy: PolicyConfig) -> DraftConfig | None:
+    """Read a validated draft or a raw draft mapping from an XToken teacher."""
+    draft = policy.get("draft")
+    if draft is None:
+        return None
+
+    return coerce_draft_config(draft)
 
 
 def get_generation_config(config: BaseModel) -> GenerationConfig | None:

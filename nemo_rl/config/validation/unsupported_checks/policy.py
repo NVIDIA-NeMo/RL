@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel
 
 from nemo_rl.config.constants import BLOCK_DRAFT_ALGOS
-from nemo_rl.config.utils import get_policy_configs
+from nemo_rl.config.utils import get_draft_config, get_policy_configs
 from nemo_rl.config.validation.interfaces import EntryPoint
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
@@ -42,7 +42,7 @@ def _check_automodel(
     packing = policy.get("sequence_packing")
     packing_enabled = bool(packing and packing["enabled"])
     generation = policy.get("generation")
-    draft = policy.get("draft")
+    draft = get_draft_config(policy)
     lora = automodel.get("lora_cfg")
     lora_enabled = bool(lora and lora["enabled"])
     router_replay = policy.get("router_replay")
@@ -225,7 +225,7 @@ def _check_megatron(
     megatron = policy["megatron_cfg"]
     packing = policy.get("sequence_packing")
     generation = policy.get("generation")
-    draft = policy.get("draft")
+    draft = get_draft_config(policy)
     ddp = megatron.get("distributed_data_parallel_config")
     pp_enabled = megatron["pipeline_model_parallel_size"] > 1
     packing_enabled = bool(packing and packing["enabled"])

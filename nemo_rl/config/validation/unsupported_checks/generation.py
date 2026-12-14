@@ -183,9 +183,13 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 suggestion="set policy.generation.backend=vllm.",
             )
 
-        # dynamo enables the async engine during generation setup
+        # gym and dynamo enable the async engine during setup
         vllm = cast("VllmConfig", generation)["vllm_cfg"]
-        if not generation.get("dynamo") and not vllm["async_engine"]:
+        if (
+            not enable_nemo_gym
+            and not generation.get("dynamo")
+            and not vllm["async_engine"]
+        ):
             raise_unsupported_feature(
                 feature="policy.generation.vllm_cfg.async_engine=false",
                 condition="using SingleController with Automodel",

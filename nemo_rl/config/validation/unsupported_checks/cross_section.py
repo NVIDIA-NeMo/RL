@@ -21,6 +21,7 @@ from pydantic import BaseModel
 
 from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
 from nemo_rl.config.utils import (
+    get_draft_config,
     get_env_config,
     get_generation_config,
     get_policy_configs,
@@ -89,7 +90,7 @@ def _check_validation_sampling(
 def _check_draft_refit(config: BaseModel) -> None:
     """Reject transports that cannot stream draft weights during refit."""
     for path, policy in get_policy_configs(config):
-        draft = policy.get("draft")
+        draft = get_draft_config(policy)
         if draft is None or not draft.enabled:
             continue
 

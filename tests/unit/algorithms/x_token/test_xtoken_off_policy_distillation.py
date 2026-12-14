@@ -55,7 +55,7 @@ from nemo_rl.algorithms.xtoken_off_policy_distillation import (
     xtoken_non_student_seq_keys,
     xtoken_off_policy_distillation_train,
 )
-from nemo_rl.config.validation import EntryPoint
+from nemo_rl.config.validation import EntryPoint, check_unsupported_feature
 from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from nemo_rl.data.cross_tokenizer.cross_tokenizer_collate import (
     CrossTokenizerCollator,
@@ -950,6 +950,27 @@ def test_setup_rejects_same_vocab_teacher_with_mismatched_vocab():
         )
     # The check fires before any cluster/policy construction.
     assert mock_cluster.call_count == 0
+
+
+@pytest.mark.parametrize("draft", [{}, {"enabled": False}])
+def test_xtoken_accepts_disabled_teacher_draft(draft):
+    cfg = _make_master_config()
+    cfg.checkpointing.checkpoint_dir = "results/test"
+    cfg.teachers[0].draft = draft
+    check_unsupported_feature(cfg, entrypoint=EntryPoint.XTOKEN_OFF_POLICY_DISTILLATION)
+
+
+def test_xtoken_checks_teacher_draft_refit():
+    cfg = _make_master_config()
+    teacher = cfg.teachers[0]
+    teacher.draft = {"enabled": True}
+    teacher.automodel_cfg["cpu_offload"] = False
+    teacher.generation = {"refit_transport": "nccl_reshard"}
+
+    with pytest.raises(ValueError, match=r"teachers\.0\.generation\.refit_transport"):
+        check_unsupported_feature(
+            cfg, entrypoint=EntryPoint.XTOKEN_OFF_POLICY_DISTILLATION
+        )
 
 
 def test_xtoken_rejects_teacher_automodel_pipeline_parallel():

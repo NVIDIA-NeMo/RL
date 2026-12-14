@@ -69,6 +69,14 @@ def test_full_batch_training_time_validation_supported(config: dict[str, Any]) -
     validate_single_controller_config(master)
 
 
+def test_gym_allows_async_engine_to_be_enabled_during_setup(config):
+    config["env"]["should_use_nemo_gym"] = True
+    config["policy"]["generation"]["vllm_cfg"]["async_engine"] = False
+    check_unsupported_feature(
+        MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+    )
+
+
 @pytest.mark.parametrize(
     "path,value",
     [

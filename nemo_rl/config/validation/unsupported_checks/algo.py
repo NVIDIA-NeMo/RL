@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, cast
 
 from pydantic import BaseModel
 
-from nemo_rl.config.utils import get_generation_config
+from nemo_rl.config.utils import get_draft_config, get_generation_config
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
@@ -143,7 +143,7 @@ def check_sft(config: SFTMasterConfig) -> None:
     # resolve config
     sft = config.sft
     policy = config.policy
-    draft = policy.get("draft")
+    draft = get_draft_config(policy)
     draft_enabled = draft is not None and draft.enabled
     dynamic_batching_enabled = policy["dynamic_batching"]["enabled"]
     router_replay = policy.get("router_replay")
