@@ -32,6 +32,7 @@ def _check_validation_sampling(
     generation: GenerationConfig | None, env: dict[str, Any] | None
 ) -> None:
     """Reject validation sampling overrides the rollout environment cannot honor."""
+    # resolve config
     if generation is None:
         return
     backend = generation["backend"]
@@ -41,7 +42,10 @@ def _check_validation_sampling(
         or generation["val_top_p"] != generation["top_p"]
         or generation["val_top_k"] != generation["top_k"]
     )
+
+    # validation sampling
     if val_sampling_overridden:
+        # backend, should_use_nemo_gym
         if backend not in ("vllm", "trtllm") or not enable_nemo_gym:
             raise_unsupported_feature(
                 feature="validation sampling overrides without vLLM or TRT-LLM NeMo-Gym rollouts",

@@ -46,10 +46,12 @@ def check_distillation(config: DistillationMasterConfig) -> None:
     )
     generation = config.policy.get("generation")
 
-    # sequence parallel + sequence packing
     for section, who, backend in backends:
+        # resolve config
         automodel = backend.get("automodel_cfg")
         packing = backend.get("sequence_packing")
+
+        # sequence parallel + sequence packing
         if (
             automodel
             and automodel["enabled"]
@@ -152,8 +154,8 @@ def check_mpo(config: MPOMasterConfig) -> None:
             suggestion="set policy.dynamic_batching.enabled=false.",
         )
 
+    # sequence_packing
     if packing and packing["enabled"]:
-        # sequence_packing
         if not megatron or not megatron["enabled"]:
             raise_unsupported_feature(
                 feature="sequence packing without Megatron",
@@ -164,6 +166,7 @@ def check_mpo(config: MPOMasterConfig) -> None:
 
 def check_ppo(config: PPOMasterConfig) -> None:
     """Reject unsupported configurations for ppo."""
+    # seq_logprob_error_in_loss
     if config.loss_fn.seq_logprob_error_in_loss:
         raise_unsupported_feature(
             feature="loss_fn.seq_logprob_error_in_loss",
@@ -274,21 +277,22 @@ def check_sft_v2(config: SFTV2MasterConfig) -> None:
 
 def check_single_controller(config: SingleControllerMasterConfig) -> None:
     """Reject unsupported configurations for SingleController."""
-    if config.ppo is None:
+    # resolve config
+    ppo = config.ppo
+    if ppo is None:
         return
+    value = config.value
 
     # length_penalty
-    if getattr(config.ppo, "length_penalty", None) is not None:
+    if getattr(ppo, "length_penalty", None) is not None:
         raise_unsupported_feature(
             feature="ppo.length_penalty",
             condition="using SingleController",
             suggestion="remove ppo.length_penalty.",
         )
 
-    # Automodel critic
-    if config.value is not None and not (config.value.get("megatron_cfg") or {}).get(
-        "enabled"
-    ):
+    # automodel critic
+    if value is not None and not (value.get("megatron_cfg") or {}).get("enabled"):
         raise_unsupported_feature(
             feature="an Automodel critic",
             condition="using SingleController PPO",

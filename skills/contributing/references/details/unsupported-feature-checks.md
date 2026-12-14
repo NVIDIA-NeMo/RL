@@ -41,7 +41,13 @@ Keep dispatch in [unsupported_checks/__init__.py](../../../../nemo_rl/config/val
 
 **Add new checks directly to the existing algorithm, backend or section function in `algo.py`, `policy.py`, `generation.py` and `other.py`.** Do not create a separate helper for each feature in these modules.
 
-Define helpers before callers. Use `# resolve config` for local bindings and `# dispatch checks` for helper calls. Start each independent check block with a short lowercase comment naming the feature or key, without a final period. Separate blocks with a blank line.
+Define helpers before callers. Within each function, use the following order and omit any step that does not apply.
+
+1. `# resolve config` — Read the settings the checks need into local variables.
+2. `# dispatch checks` — Call the relevant helpers.
+3. Check the features handled directly by this function. Start each independent block with a short lowercase comment naming the feature or config key, without a final period. Separate blocks with a blank line.
+
+For example, [`check_generation`](../../../../nemo_rl/config/validation/unsupported_checks/generation.py) resolves the generation settings, dispatches Megatron checks when applicable, then checks `refit_transport` directly.
 
 Throughout `unsupported_checks/`, keep `config` for the top-level argument. Omit `_config`, `_configs`, `_cfg` and `_cfgs` from local variables and helper parameters. Preserve getter names, types, config keys and user-facing paths. For example, write `automodel = policy.get("automodel_cfg")`.
 

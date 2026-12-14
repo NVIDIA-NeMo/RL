@@ -73,6 +73,7 @@ def _check_megatron(backend: PolicyConfig, *, path: str) -> None:
             suggestion=f"set {path}.megatron_cfg.context_parallel_size=1 or disable {path}.draft.",
         )
 
+    # use_fused_linear_logprobs
     if megatron.get("use_fused_linear_logprobs"):
         # overlap_param_gather
         if ddp and ddp.get("overlap_param_gather"):

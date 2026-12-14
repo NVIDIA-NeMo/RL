@@ -36,6 +36,7 @@ def check_other(config: BaseModel) -> None:
 
     If the checks for a section grow too large, move them into a separate module.
     """
+    # dispatch checks
     _check_checkpointing(config)
     _check_data(config)
     _check_data_plane(config)
