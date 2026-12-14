@@ -430,6 +430,8 @@ class SingleControllerActor:
 
     # async_rl.rollout_warmup_discard_groups still to be discarded.
     _rollout_warmup_discards_left: int = 0
+    # Groups a restart continued from environment state; never discarded.
+    _rollout_warmup_exempt_groups: frozenset[str] = frozenset()
 
     # Closed across training rollout drain, refit and validation.
     _validation_complete: asyncio.Event | None = None
@@ -1043,9 +1045,9 @@ class SingleControllerActor:
 
             if await self._rollout_restorer.restore():
                 self._rollout_recovery_enabled = True
-            if self._rollout_restorer.restored_unfinished_groups:
-                # Restored groups carry on from before the restart; none is an early finisher.
-                self._rollout_warmup_discards_left = 0
+            self._rollout_warmup_exempt_groups = (
+                self._rollout_restorer.continued_group_ids
+            )
 
             # Capture the baseline before either pump can dispatch generation.
             try:
@@ -1807,7 +1809,10 @@ class SingleControllerActor:
         or ``ZeroVarianceGroup`` in that case. A zero-variance group takes its
         spare from the filtered pool, which cannot be waited on inside the cut:
         the caller holds ``_claim_filtered_spare`` across this call so the pool
-        is not empty when the group is rejected.
+        is not empty when the group is rejected. A group within
+        ``async_rl.rollout_warmup_discard_groups`` is rejected the same way,
+        after the valid-fraction check and ahead of the zero-variance one, and
+        returns a ``WarmupDiscardedGroup``.
         """
         self._finalizer_waiters += 1
         queue_depth = max(
@@ -1920,7 +1925,10 @@ class SingleControllerActor:
                         total_count=counts[1],
                     )
                     committed = False
-                elif self._rollout_warmup_discards_left > 0:
+                elif (
+                    self._rollout_warmup_discards_left > 0
+                    and request.group_id not in self._rollout_warmup_exempt_groups
+                ):
                     # Ahead of the zero-variance filter, which charges the step's allowance.
                     self._rollout_warmup_discards_left -= 1
                     try:

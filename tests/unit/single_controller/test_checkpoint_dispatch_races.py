@@ -1389,8 +1389,6 @@ def test_turn_recovery_restores_gym_before_redispatch(tmp_path: Path) -> None:
         await controller._rollout_restorer._restore_recovery_ledger(
             restored_replay_groups=0
         )
-        # A group carried over from the snapshot switches the warm-up discard off.
-        assert controller._rollout_restorer.restored_unfinished_groups
         return rollout_manager, gym_actor, manifest
 
     rollout_manager, gym_actor, manifest = asyncio.run(exercise())
@@ -1580,6 +1578,10 @@ def test_turn_recovery_counts_continued_and_restarted_siblings(
         attach_rollout_checkpointing(controller)
         await controller._rollout_restorer._restore_recovery_ledger(
             restored_replay_groups=0
+        )
+        # Only a group continued from Gym state is exempt from the warm-up discard.
+        assert controller._rollout_restorer.continued_group_ids == (
+            {"batch-7-prompt-0"} if continued else set()
         )
 
         async def _recover(

@@ -841,6 +841,28 @@ def test_zero_variance_group_within_rollout_warmup_count_skips_the_filter_budget
     assert ctrl._rollout_warmup_discards_left == 0
 
 
+def test_rollout_warmup_leaves_a_continued_group_alone() -> None:
+    result = _signal_result([1.0, 0.0])
+    ctrl = _controller(SimpleNamespace(finalize=_RemoteFinalize(result=result)))
+    _dynamic_sampling(ctrl, spares=[{"idx": 7}])
+    ctrl._rollout_warmup_discards_left = 1
+    ctrl._rollout_warmup_exempt_groups = frozenset({"group"})
+
+    assert _finalize_for_step_3(ctrl) is result
+    assert ctrl._rollout_warmup_discards_left == 1
+
+
+def test_valid_fraction_rejection_runs_ahead_of_rollout_warmup() -> None:
+    ctrl = _controller(
+        SimpleNamespace(finalize=_RemoteFinalize(result=_below_threshold_result()))
+    )
+    _below_threshold(ctrl, spares=[])
+    ctrl._rollout_warmup_discards_left = 1
+
+    assert isinstance(_finalize_for_step_3(ctrl), BelowValidFractionGroup)
+    assert ctrl._rollout_warmup_discards_left == 1
+
+
 def test_zero_variance_group_commits_when_dynamic_sampling_is_off() -> None:
     result = _signal_result([1.0, 1.0])
     ctrl = _controller(SimpleNamespace(finalize=_RemoteFinalize(result=result)))

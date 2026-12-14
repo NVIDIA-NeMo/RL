@@ -192,7 +192,7 @@ class RejectedGroup:
     ``lineage_group_id`` its ledger reservation when rollout recovery is enabled.
     ``reward_observations`` are the valid rows' rewards and ``zero_variance``
     whether the rows that vote carried no signal; the pump still tallies both
-    into the step's reward metrics.
+    into the step's reward metrics, except for a ``WarmupDiscardedGroup``.
     """
 
     replacement: Optional[DatumSpec]
@@ -221,7 +221,11 @@ class ZeroVarianceGroup(RejectedGroup):
 
 @dataclass(frozen=True)
 class WarmupDiscardedGroup(RejectedGroup):
-    """Rejected by ``async_rl.rollout_warmup_discard_groups``: among the first to finish."""
+    """Rejected by ``async_rl.rollout_warmup_discard_groups``: among the first to finish.
+
+    Its rewards stay out of the step's reward metrics: they describe the shortest
+    rollouts, not the step.
+    """
 
 
 type FinalizeOutcome = FinalizedGroup | RejectedGroup | None

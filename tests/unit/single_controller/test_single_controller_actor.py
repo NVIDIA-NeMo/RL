@@ -4128,7 +4128,7 @@ def test_run_pumps_snapshots_generation_before_dispatch(
     )
     ctrl._trainer_version = 0
     ctrl._rollout_restorer = SimpleNamespace(
-        restore=AsyncMock(return_value=False), restored_unfinished_groups=False
+        restore=AsyncMock(return_value=False), continued_group_ids=frozenset()
     )
     ctrl._trainer_warmup_kwargs = None
     ctrl._algo_cfg = GRPOConfig(val_period=0)
@@ -4197,7 +4197,7 @@ def test_run_pumps_releases_environment_state_after_checkpoint_shutdown(
     ctrl._run_validation = AsyncMock(return_value={"accuracy": 1.0})
     ctrl._should_early_stop = MagicMock(return_value=stop_at_start)
     ctrl._rollout_restorer = SimpleNamespace(
-        restore=AsyncMock(return_value=False), restored_unfinished_groups=False
+        restore=AsyncMock(return_value=False), continued_group_ids=frozenset()
     )
     ctrl._trainer_warmup_kwargs = None
     ctrl._trainer_warmup_task = None

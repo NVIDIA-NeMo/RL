@@ -1827,6 +1827,13 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
             )
 
     if async_config.rollout_warmup_discard_groups > 0:
+        if is_ppo_run(master_config):
+            raise ValueError(
+                "async_rl.rollout_warmup_discard_groups="
+                f"{async_config.rollout_warmup_discard_groups} is GRPO-only: it "
+                "replaces a discarded group from the dynamic-sampling spare pool, "
+                "which PPO does not have. Set it to 0."
+            )
         # A discarded group is replaced from the dynamic-sampling spare pool.
         missing = [
             requirement

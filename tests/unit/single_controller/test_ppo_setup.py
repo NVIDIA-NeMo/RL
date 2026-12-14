@@ -1701,3 +1701,13 @@ def test_rollout_warmup_discard_requires_a_replacement_path(
         ValueError, match=f"rollout_warmup_discard_groups=128 requires {missing}"
     ):
         validate_single_controller_config(mc)
+
+
+def test_rollout_warmup_discard_is_rejected_for_ppo():
+    mc = _ppo_master_config()
+    mc.async_rl.rollout_warmup_discard_groups = 128
+
+    with pytest.raises(
+        ValueError, match="rollout_warmup_discard_groups=128 is GRPO-only"
+    ):
+        validate_single_controller_config(mc)
