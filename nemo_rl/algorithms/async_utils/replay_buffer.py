@@ -67,6 +67,7 @@ from nemo_rl.experience.interfaces import (
 from nemo_rl.experience.metric_utils import resolve_rollout_category
 from nemo_rl.experience.payload import pack_payload, record_to_train_batch
 from nemo_rl.experience.rollout_recovery import PromptRef
+from nemo_rl.experience.rollouts import looping_counts_from_flags, pop_looping_counts
 from nemo_rl.utils.path_utils import load_checkpoint_object, save_checkpoint_object
 from nemo_rl.utils.r3_trace import trace_rollout_payload
 
@@ -533,6 +534,8 @@ class ReplayBufferImpl(ReplayBufferProtocol):
         self,
         max_size: int,
         drop_incomplete_targets_on_restore: bool,
+        *,
+        report_looping: bool = False,
     ) -> None:
         if max_size <= 0:
             raise ValueError(f"max_size must be positive, got {max_size}")
@@ -540,6 +543,7 @@ class ReplayBufferImpl(ReplayBufferProtocol):
         # True discards partial restored rows. The dataloader is not rewound,
         # so replacement rollouts come from subsequent prompts.
         self._drop_incomplete_targets_on_restore = drop_incomplete_targets_on_restore
+        self._report_looping = report_looping
         self.trajectories = []  # List[dict[str, Any]]
         # If trajectory_version is 1 and target_weight_version is 4 it means that weight version 1 was used for generating a trajectory and this trajectory will be used for training when weight version is 4.
         self.trajectory_versions = []  # it is the weight-version used for generation of a trajectory
@@ -976,10 +980,12 @@ class ReplayBufferImpl(ReplayBufferProtocol):
                     ]
                 num_rows = len(batch["agent_ref"])
                 batch.setdefault("is_looping", [None] * num_rows)
-                # Replayed groups without assessments still count toward coverage
-                # when a resumed run enables assessment.
+                # A whole step can come from replay, with no fresh group to signal assessment.
                 metrics = trajectory.setdefault("rollout_metrics", {})
-                metrics.setdefault("looping/completed_total", num_rows)
+                if self._report_looping:
+                    metrics.update(looping_counts_from_flags(batch["is_looping"]))
+                else:
+                    pop_looping_counts(metrics)
                 if "verifier_reward" not in batch:
                     batch["verifier_reward"] = torch.full_like(
                         batch["total_reward"], float("nan"), dtype=torch.float64

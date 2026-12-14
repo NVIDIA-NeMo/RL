@@ -227,9 +227,17 @@ class RolloutRestorer(_UsesRolloutParts):
         if self._resume.path is not None and self._master_config.env.get(
             "should_use_nemo_gym"
         ):
-            self._rollout_manager.suppress_restored_looping_metrics(
-                max(self._read_progress().trainer_version, self._sampler.dispatch_index)
-            )
+            version = self._read_progress().trainer_version
+            dispatched = self._sampler.dispatch_index
+            # A weights-only restart begins with a fully observable new step.
+            if (
+                restored_replay_groups
+                or self._rollout_recovery_ledger
+                or dispatched >= version
+            ):
+                self._rollout_manager.suppress_restored_looping_metrics(
+                    max(version, dispatched)
+                )
         recovery_prepare_seconds = time.monotonic() - recovery_prepare_started
         self._log_restore_metrics(
             replay_metadata_load_seconds=replay_restore_seconds,

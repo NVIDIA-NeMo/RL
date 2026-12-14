@@ -1572,6 +1572,32 @@ class TestCounterRestore:
         attach_rollout_checkpointing(actor)
         actor._rollout_restorer._validate_sampler_cursor()
 
+    @pytest.mark.parametrize("dispatch_index", [1, 3])
+    def test_looping_coverage_skips_only_previously_dispatched_steps(
+        self, tmp_path: Path, dispatch_index: int
+    ) -> None:
+        mc = _actor_master_config(tmp_path)
+        mc.env = {"should_use_nemo_gym": True, "nemo_gym": {"assess_looping": True}}
+        state = _initial_grpo_save_state()
+        state.current_step = 2
+        state.trainer_version = 2
+        actor = _ACTOR_CLS(
+            mc,
+            _make_actor_args(save_state=state, last_checkpoint_path=str(tmp_path)),
+            SetupTimingMetrics(),
+        )
+        try:
+            actor._sampler.restore_dispatch_index(dispatch_index)
+            manager = actor._rollout_manager
+            manager.suppress_restored_looping_metrics = MagicMock()
+            asyncio.run(actor._rollout_restorer.restore())
+            if dispatch_index == 1:
+                manager.suppress_restored_looping_metrics.assert_not_called()
+            else:
+                manager.suppress_restored_looping_metrics.assert_called_once_with(3)
+        finally:
+            actor._checkpointer.shutdown()
+
     def test_restore_from_step_n(self, tmp_path):
         save_state = _initial_grpo_save_state()
         save_state.current_step = 7
