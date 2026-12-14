@@ -190,7 +190,7 @@ def make_processed_microbatch_iterator(
             if key in data_dict:
                 data_dict[key] = pad_field(
                     key, data_dict[key], pad, data_dict["input_ids"].shape[1]
-                )
+                ).to(data_dict["input_ids"].device)
 
         # Store original shapes before processing
         original_batch_size = data_dict.get("input_ids").shape[0]
