@@ -1910,6 +1910,72 @@ class TestSaveTrigger:
         assert trainer.gate_open_during_save == [False] * len(expected_dirs)
         assert not actor._rollout_permitted.is_set()
 
+    @pytest.mark.parametrize("early_stop", [False, True])
+    def test_blocking_engine_refits_for_validation_before_save(
+        self, tmp_path: Path, early_stop: bool
+    ) -> None:
+        mc = _actor_master_config(
+            tmp_path,
+            max_num_steps=2,
+            save_period=3 if early_stop else 1,
+            metric_name="val:accuracy",
+        )
+        mc.grpo.val_period = 1
+        if early_stop:
+            mc.grpo.stop_at_validation_metric = "accuracy"
+            mc.grpo.stop_at_validation_threshold = 0.5
+        events: list[str] = []
+        trainer = _RefitRecordingTrainer(events)
+
+        def seed(actor: Any) -> None:
+            trainer.set_gate_probe(actor._rollout_permitted.is_set)
+
+            async def validate() -> dict[str, float]:
+                assert not actor._rollout_permitted.is_set()
+                assert not actor._validation_complete.is_set()
+                events.append("validate")
+                return {"accuracy": 0.75}
+
+            async def lookahead() -> None:
+                while actor._validation_complete.is_set():
+                    await asyncio.sleep(0)
+                assert actor._rollout_permitted.is_set()
+                events.append("drain")
+
+            actor._run_validation = validate
+            actor._dispatched_rollouts.add(asyncio.create_task(lookahead()))
+
+        actor = _run_train_pump(
+            mc,
+            _make_actor_args(
+                trainer=trainer,
+                gen=_FakeGeneration(events),
+                weight_synchronizer=_FakeWeightSynchronizer(events),
+                rollout_manager=_FakeRolloutManager(events),
+            ),
+            seed=seed,
+        )
+        cycle = [
+            "suspend_deadlines",
+            "finish_generation",
+            "sync",
+            "resume_deadlines",
+            "validate",
+            "suspend_deadlines",
+            "finish_generation",
+            "save",
+        ]
+        expected = ["drain", *cycle]
+        if not early_stop:
+            expected.extend(["offload_after_refit", "wake", "resume_deadlines", *cycle])
+        assert events == expected
+        assert trainer.gate_open_during_save == [False] * actor._train_steps
+        assert not actor._rollout_permitted.is_set()
+        assert (
+            _training_info(tmp_path / "checkpoints", actor._train_steps)["val:accuracy"]
+            == 0.75
+        )
+
     def test_last_step_saves_off_period_boundary(self, tmp_path):
         mc = _actor_master_config(tmp_path, max_num_steps=3, save_period=2)
 

@@ -85,6 +85,7 @@ from nemo_rl.distributed.held_port import receive_held_socket
 from nemo_rl.models.generation.interfaces import (
     GenerationDatumSpec,
     GenerationOutputSpec,
+    GenerationSamplingParams,
     verify_right_padding,
 )
 from nemo_rl.models.generation.megatron.config import (
@@ -1496,20 +1497,18 @@ class MegatronGenerationMixin:
         stop_words: Optional[list[str]],
         *,
         return_prompt_tokens: bool = False,
+        sampling_params: GenerationSamplingParams | None = None,
     ) -> SamplingParams:
-        """Build mcore SamplingParams for a single request."""
-        top_k_cfg = self.cfg["generation"]["top_k"]
-        top_k_val = 1 if greedy else (int(top_k_cfg) if top_k_cfg is not None else 0)
-
-        top_p_cfg = self.cfg["generation"]["top_p"]
-        top_p_val = (
-            0.0 if greedy else (float(top_p_cfg) if top_p_cfg is not None else 0.0)
+        """Build MCore sampling parameters for a single request."""
+        profile = sampling_params or GenerationSamplingParams.from_generation_config(
+            self.cfg["generation"]
         )
-
+        # Match MCore's HTTP endpoint for zero-temperature validation.
+        greedy = greedy or profile.temperature == 0
         return SamplingParams(
-            temperature=self.cfg["generation"]["temperature"] if not greedy else 0,
-            top_k=top_k_val,
-            top_p=top_p_val,
+            temperature=0 if greedy else profile.temperature,
+            top_k=1 if greedy else int(profile.top_k or 0),
+            top_p=0.0 if greedy else float(profile.top_p or 0.0),
             skip_prompt_log_probs=True,
             return_log_probs=True,
             num_tokens_to_generate=self.cfg["generation"]["max_new_tokens"],
@@ -1568,6 +1567,7 @@ class MegatronGenerationMixin:
                     f"Input to Megatron Generation worker is not properly right-padded: {error_msg}"
                 )
 
+        profiles = data.get("sampling_params")
         batch_stop_strings = data.get("stop_strings", [])
         prompts: list[list[int]] = []
         multi_modal_data_list: list[Optional[Any]] = []
@@ -1587,6 +1587,7 @@ class MegatronGenerationMixin:
                     greedy,
                     stop_words,
                     return_prompt_tokens=multi_modal_data is not None,
+                    sampling_params=profiles[i] if profiles is not None else None,
                 )
             )
 

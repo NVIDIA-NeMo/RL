@@ -673,7 +673,7 @@ The SC path is still under active development. Feature gaps are tracked in [issu
   - Megatron: both non-colocated and colocated modes.
   - SGLang: non-colocated, native rollout path only. Setup requires `sglang_fault_tolerance_config.use_fault_tolerance: false`, `async_rl.generation_fleet_health.enabled: false` and `async_rl.generation_fleet_health.refit_timeout_s: null`; see [grpo_math_1B_sglang_single_controller.yaml](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/grpo_math_1B_sglang_single_controller.yaml).
   - TRT-LLM has not been tested on SC.
-- [Training-time validation](#training-time-validation) is supported for GRPO with native environments or NeMo Gym and direct, non-colocated vLLM generation.
+- [Training-time validation](#training-time-validation) is supported for GRPO with native environments or NeMo Gym using direct non-colocated vLLM or Megatron generation (colocated or non-colocated).
 - (PPO without `token_capture.forest.enabled`) Rollout drop budgets — `async_rl.rollout_failure.max_skipped_prompts` and `max_consecutive_dropped_prompts` must both be `0`. A drop shortens the step, but each critic epoch must contain exactly `value.train_global_batch_size` samples in either value-training mode, so setup rejects a non-zero budget. A Forest PPO critic trains on the step's actual row count, so a non-zero budget is accepted there. The resiliency layer stays available on GRPO.
 - Reward shaping and sample filtering — setup rejects what is unimplemented rather than silently skipping it.
   - `reward_scaling` — supported. The advantage stage applies it ahead of the baseline and the logged `reward`, as v1 does. Under GDPO it rescales each `reward/<name>` component as well as `total_reward`. Configuration rejects non-finite bounds and requires `source_min < source_max`.
@@ -693,9 +693,11 @@ Enable validation with a separate `data.validation` dataset or a dataset-provide
 | --- | --- |
 | `grpo.val_at_start`, `grpo.val_period`, `grpo.val_start_at`, `grpo.val_at_end` | Evaluate at step zero, on absolute multiples of the period at or above the start step, or at the final step. |
 | `grpo.max_val_samples`, `grpo.val_batch_size`, `grpo.val_num_generations_per_prompt` | Set the prompt cap, evaluation batch size, and completions per prompt. |
-| `policy.generation.val_temperature`, `val_top_p`, `val_top_k` | Set validation sampling. With NeMo Gym, changing `val_top_k` also requires changing `val_temperature` or `val_top_p` from the training value. Use temperature zero and one completion for greedy evaluation. With multiple sampled completions, `validation/pass_k` reports the fraction of prompts with a positive reward among their completions. |
+| `policy.generation.val_temperature`, `val_top_p`, `val_top_k` | Set validation sampling. With NeMo Gym and Megatron generation, `val_top_k` must equal `top_k` because the HTTP server uses one top-k default. With NeMo Gym and vLLM, changing `val_top_k` also requires changing `val_temperature` or `val_top_p` from the training value. Use temperature zero and one completion for greedy evaluation. With multiple sampled completions, `validation/pass_k` reports the fraction of prompts with a positive reward among their completions. |
 | `grpo.stop_at_validation_metric`, `grpo.stop_at_validation_threshold` | Stop when the selected validation metric meets or exceeds the threshold. If checkpointing is enabled, a stop after a training update saves that step. |
 | `checkpointing.metric_name` | Set `val:accuracy` or `val:pass_k` to rank checkpoints by validation. A checkpoint records the score from its own step. Align the save and validation periods to rank periodic checkpoints. |
+
+With colocated Megatron generation, validation steps drain admitted rollouts before training takes the GPUs. If the same step saves a checkpoint, the engine wakes with the updated weights for validation, releases GPU memory for the save, and wakes again only if training continues.
 
 Periodic and final validation require a sampler other than `queue_recycle`, whose completed queue may need trainer consumption before in-flight rollouts can finish.
 Validation logs its metrics under `validation/` and writes completion records to `val_data_step{N}.jsonl`.

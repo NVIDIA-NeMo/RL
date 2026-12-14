@@ -76,6 +76,16 @@ def _check_validation_sampling(
             suggestion="set them equal to temperature, top_p and top_k, respectively.",
         )
 
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER and backend == "megatron":
+        # The Megatron HTTP server uses one top-k default for all Gym calls.
+        if enable_nemo_gym and generation["val_top_k"] != generation["top_k"]:
+            raise_unsupported_feature(
+                feature="generation.val_top_k overrides",
+                condition="using Megatron generation with NeMo Gym",
+                suggestion="set val_top_k to match top_k.",
+            )
+        return
+
     # native singlecontroller validation supports validation sampling
     if (
         entrypoint == EntryPoint.SINGLE_CONTROLLER

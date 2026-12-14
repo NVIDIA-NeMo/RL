@@ -1212,6 +1212,12 @@ class SingleControllerActor:
         self._validation_complete.clear()
         await asyncio.gather(*tuple(self._dispatched_rollouts))
 
+    async def _stand_down_generation(self) -> None:
+        """Yield shared GPUs to training or checkpointing without aging requests."""
+        self._rollout_permitted.clear()
+        self._rollout_manager.suspend_request_deadlines()
+        await asyncio.to_thread(self._gen.finish_generation)
+
     async def _validate_current_step(self) -> dict[str, Any]:
         """Keep the watchdog active until the validation pass finishes."""
         self._validation_in_progress = True
@@ -3637,11 +3643,15 @@ class SingleControllerActor:
                     # Safe mid-loop: colocated steps are assembled whole, so the loop closes after this.
                     # The gate reopens at the post-step _sync_weights wake, or after the save on save-bound steps.
                     if self._gen.blocks_training():
-                        self._rollout_permitted.clear()
-                        # Deadline clocks measure inference service time, not wall clock:
-                        # the switch to training must not tick them down.
-                        self._rollout_manager.suspend_request_deadlines()
-                        await asyncio.to_thread(self._gen.finish_generation)
+                        # Lookahead requests cannot finish once training takes the GPUs.
+                        next_step = self._train_steps + 1
+                        if self._should_validate(
+                            step=next_step,
+                            is_last_step=next_step >= self._algo_cfg.max_num_steps,
+                        ):
+                            with self._timer.time("validation_rollout_drain"):
+                                await self._drain_training_rollouts_for_validation()
+                        await self._stand_down_generation()
 
                     if self._forest_step_row_multiple > 1:
                         with self._timer.time("data_processing"):
@@ -4369,8 +4379,10 @@ class SingleControllerActor:
                 val_metrics = None
                 early_stop = False
                 if should_validate:
-                    with self._timer.time("validation_rollout_drain"):
-                        await self._drain_training_rollouts_for_validation()
+                    # Colocated generation drained before training or reached EOF with no requests left.
+                    if not self._gen.blocks_training():
+                        with self._timer.time("validation_rollout_drain"):
+                            await self._drain_training_rollouts_for_validation()
                     step_metrics.update(await self._read_generation_step_metrics())
 
                 ft_save_period = self._master_config.checkpointing.ft_save_period
@@ -4390,11 +4402,10 @@ class SingleControllerActor:
                 will_save_checkpoint = self._master_config.checkpointing.enabled and (
                     should_save_by_step or should_save_by_timeout
                 )
-                # A colocated Megatron wake is itself the refit (prepare_for_generation reshards or
-                # shares the trainer's tensors), so a save-bound step skips _sync_weights and
-                # splits it: offload before the save, wake after it.
+                # A colocated wake is the refit. Only validation needs updated weights before saving.
                 defer_refit_for_save = (
                     will_save_checkpoint
+                    and not should_validate
                     and self._gen.blocks_training()
                     and self._gen.wake_carries_weight_updates()
                 )
@@ -4485,7 +4496,9 @@ class SingleControllerActor:
                     will_save_checkpoint |= (
                         early_stop and self._master_config.checkpointing.enabled
                     )
-                    if not (early_stop or is_last_step or should_save_by_timeout):
+                    if will_save_checkpoint and self._gen.blocks_training():
+                        await self._stand_down_generation()
+                    elif not (early_stop or is_last_step or should_save_by_timeout):
                         self._rollout_permitted.set()
                         assert self._validation_complete is not None
                         self._validation_complete.set()
@@ -4507,10 +4520,14 @@ class SingleControllerActor:
                             publish_now=should_save_by_timeout,
                             val_metrics=val_metrics,
                         )
-                    if defer_refit_for_save:
+                    if defer_refit_for_save or (
+                        should_validate and self._gen.blocks_training()
+                    ):
                         # The save is done; wake the engine unless the loop is about to exit.
                         # Deliberately a bare wake, not `_sync_weights`.
-                        loop_will_exit = is_last_step or should_save_by_timeout
+                        loop_will_exit = (
+                            is_last_step or should_save_by_timeout or early_stop
+                        )
                         if not loop_will_exit:
                             with self._timer.time("weight_sync"):
                                 # The save onloaded model+optimizer; generation needs offload.
@@ -4522,6 +4539,9 @@ class SingleControllerActor:
                                 )
                                 self._rollout_permitted.set()
                                 self._rollout_manager.resume_request_deadlines()
+                                if should_validate:
+                                    assert self._validation_complete is not None
+                                    self._validation_complete.set()
 
             timing_metrics: dict[str, float] = self._timer.get_timing_metrics(
                 reduction_op="sum"
@@ -4633,6 +4653,8 @@ class SingleControllerActor:
             if updated:
                 await asyncio.to_thread(self._checkpointer.remove_old_checkpoints)
                 return
+        if self._gen.blocks_training():
+            await self._stand_down_generation()
         await self._save_checkpoint(
             step_metrics,
             is_policy_training_step=True,
