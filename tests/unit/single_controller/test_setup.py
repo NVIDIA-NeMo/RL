@@ -580,6 +580,14 @@ def test_forest_retains_shared_checkpoint_requirements(
     patched_factories["_build_trainer"].assert_not_called()
 
 
+def test_single_controller_rejects_discard_weights_on_sleep() -> None:
+    master_config = _make_master_config(colocated=True, backend="vllm")
+    master_config.policy["generation"]["vllm_cfg"]["discard_weights_on_sleep"] = True
+
+    with pytest.raises(NotImplementedError, match="#4659"):
+        validate_single_controller_config(master_config)
+
+
 @pytest.mark.parametrize("packing", [False, True])
 def test_forest_ppo_restores_discovered_checkpoint(
     tmp_path: Path, patched_factories: dict[str, Any], packing: bool
