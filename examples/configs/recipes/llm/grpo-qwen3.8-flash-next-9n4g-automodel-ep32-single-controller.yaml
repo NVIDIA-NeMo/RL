@@ -1,7 +1,6 @@
 defaults: ../../grpo_math_1B_automodel_single_controller.yaml
 grpo:
   max_num_steps: 10000
-  num_prompts_per_step: 32
   num_generations_per_prompt: 8
   use_leave_one_out_baseline: false
   reward_scaling:
@@ -26,7 +25,6 @@ checkpointing:
 policy:
   model_name: Qwen/Qwen3.8-Flash-Next
   tokenizer:
-    name: ${policy.model_name}
     chat_template_kwargs:
       enable_thinking: false
   hf_config_overrides:
@@ -37,7 +35,6 @@ policy:
   logprob_batch_size: 1
   max_total_sequence_length: 4096
   logprob_chunk_size: 2048
-  offload_optimizer_for_logprob: false
   optimizer:
     name: transformer_engine.pytorch.optimizers.fused_adam.FusedAdam
     kwargs:
@@ -91,16 +88,13 @@ policy:
       expert_parallel_size: 4
       gpu_memory_utilization: 0.85
       max_model_len: 4096
-      enforce_eager: false
       enable_prefix_caching: true
     vllm_kwargs:
       language_model_only: true
       mamba_cache_mode: align
       max_num_seqs: 256
     colocated:
-      enabled: false
       resources:
-        num_nodes: 1
         gpus_per_node: 4
 async_rl:
   generation_fleet_health:
@@ -118,8 +112,6 @@ env:
 logger:
   log_dir: logs/grpo-qwen3.8-flash-next-9n4g-automodel-ep32-single-controller
   wandb_enabled: true
-  tensorboard_enabled: true
-  monitor_gpus: true
   wandb:
     name: grpo-qwen3.8-flash-next-9n4g-automodel-ep32-single-controller
 cluster:
