@@ -67,6 +67,7 @@ from nemo_rl.models.generation.dynamo.config import dynamo_cfg, dynamo_enabled
 from nemo_rl.models.generation.interfaces import (
     GenerationDatumSpec,
     GenerationOutputSpec,
+    GenerationSamplingParams,
     verify_right_padding,
 )
 from nemo_rl.models.generation.openai_server_utils import (
@@ -1917,6 +1918,7 @@ class VllmAsyncGenerationWorkerImpl(
         request_id: str,
         device: torch.device,
         max_new_tokens_for_sample: Optional[int] = None,
+        sampling_params: GenerationSamplingParams | None = None,
     ) -> tuple[RolloutResult, Optional[Any]]:
         """Serve one rollout from this engine: its budget, sampling, generation and result.
 
@@ -1930,6 +1932,7 @@ class VllmAsyncGenerationWorkerImpl(
             device: Where to place the routed-experts tensor.
             max_new_tokens_for_sample: The rollout's own response-token cap; None keeps
                 the configured limit.
+            sampling_params: Per-request override for temperature, top-p, and top-k.
 
         Returns:
             The result, and vLLM's final RequestOutput (None when no new token fits).
@@ -1947,6 +1950,7 @@ class VllmAsyncGenerationWorkerImpl(
                 [stop_strings] if stop_strings else None
             ),
             max_new_tokens=max_new_tokens,
+            sampling_params=sampling_params,
         )
         final_output = None
         async for output in self.llm.generate(
@@ -2014,6 +2018,9 @@ class VllmAsyncGenerationWorkerImpl(
             request_id=str(uuid.uuid4()),
             device=input_ids.device,
             max_new_tokens_for_sample=max_new_tokens_for_sample,
+            sampling_params=data["sampling_params"][0]
+            if "sampling_params" in data
+            else None,
         )
         yield 0, rollout_output(result, input_ids=input_ids, input_length=input_length)
 
