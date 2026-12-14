@@ -308,9 +308,12 @@ class ClippedPGLossFn(LossFunction):
     - PPO (Clipped) - https://arxiv.org/abs/1707.06347
     - GRPO - https://arxiv.org/abs/2402.03300
     - REINFORCE/RLOO (set disable_ppo_ratio = True and ignores ratio_clip_min/ratio_clip_max) - https://arxiv.org/abs/2402.14740
+    - StableReinforce-style (set disable_ppo_ratio = True,force_on_policy_ratio = False, score_centering = True, and sampler_kl_coeff > 0) 
+        -https://tinker-docs.thinkingmachines.ai/tinker/losses/stable-reinforce/
     - GSPO (set sequence_level_importance_ratios = True and normalization = "sequence_mean") - https://arxiv.org/abs/2507.18071
     - CISPO (set use_cispo = True) - https://arxiv.org/abs/2506.13585
     - Truly on-policy (set force_on_policy_ratio = True to force ratio = 1.0, requires one update per rollout)
+
 
     Formula:
     L(θ) = E_t [ min(r_t(θ) * A_t, clip(r_t(θ), 1-ε, 1+ε) * A_t) ] - β * KL(π_θ || π_ref)
@@ -328,6 +331,18 @@ class ClippedPGLossFn(LossFunction):
 
     For REINFORCE/RLOO (when disable_ppo_ratio=True), the formula simplifies to:
     L(θ) = E_t [ log π_θ(a_t|s_t) * A_t ] - β * KL(π_θ || π_ref)
+
+    For Stable-reinforce style formulation using NeMo RL's existing score-centering estimator.
+    The minimized per-token loss is: L(θ) = -A_t * [log p_θ(a_t|s_t) - C_t] + β_s * KL(q_sampler || p_θ)
+    where:
+    - C_t estimates E_{v ~ q_sampler}[log p_θ(v|s_t)] using captured sampler top-k probabilities and a tail approximation.
+    - q_sampler is the rollout generation policy.
+    - β_s is the sampler KL coefficient (sampler_kl_coeff).
+    - sampler_kl_estimator selects k1 or k3.
+
+    Score centering removes the sampler-expected score from the policy gradient, while sampler KL regularizes the learner
+    toward the rollout generation policy. The sampler KL term is independent of advantages, actor importance weights,
+    and reference-policy KL regularization.
 
     Formula (CISPO):
     L(θ) = E_t [ sg(clip(r_t(θ), 1-ε_low, 1+ε_high)) * A_t * log π_θ(a_t|s_t) ]
