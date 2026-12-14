@@ -151,11 +151,9 @@ class AutomodelBackendConfig(TypedDict):
 
 
 class AutomodelFreezeConfig(TypedDict):
-    """Which sub-modules of a multi-modal Automodel to freeze during training.
+    """Module selectors and legacy modality switches for AutoModel training."""
 
-    Used when setting freeze_config in automodel_kwargs in your config.
-    """
-
+    freeze_modules: NotRequired[list[dict[Literal["path", "glob"], str]]]
     freeze_vision_tower: NotRequired[bool]
     freeze_audio_tower: NotRequired[bool]
     freeze_language_model: NotRequired[bool]

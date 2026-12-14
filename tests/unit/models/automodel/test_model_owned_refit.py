@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CPU refit of a small owner-sharded Qwen3.8-Flash-Next embedding."""
+"""CPU refit of owner-sharded Qwen3.8 and DeepSeek V4.1 embeddings."""
 
 from datetime import timedelta
 from pathlib import Path
@@ -26,6 +26,11 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from nemo_automodel.components.models.common import BackendConfig
+from nemo_automodel.components.models.deepseek_v41.config import DeepseekV41Config
+from nemo_automodel.components.models.deepseek_v41.engram import DeepseekV41Engram
+from nemo_automodel.components.models.deepseek_v41.state_dict_adapter import (
+    DeepseekV41StateDictAdapter,
+)
 from nemo_automodel.components.models.qwen3_8_flash_next.config import (
     Qwen3_8_FlashNextTextConfig,
 )
@@ -36,6 +41,7 @@ from nemo_automodel.components.models.qwen3_8_flash_next.state_dict_adapter impo
     Qwen3_8_FlashNextStateDictAdapter,
 )
 from nemo_automodel.components.moe.config import MoEConfig
+from nemo_automodel.components.utils.model_utils import apply_parameter_freezing
 from torch import nn
 from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
     checkpoint_wrapper,
@@ -49,6 +55,76 @@ from nemo_rl.models.policy.workers.automodel_policy_worker import (
 )
 
 pytestmark = pytest.mark.automodel
+
+
+def _check_deepseek_refit(rank: int) -> None:
+    config = DeepseekV41Config(
+        text_config={
+            "engram_layer_ids": [1],
+            "engram_num_embeddings": [7],
+            "engram_head_dim": 32,
+            "engram_n_heads": 1,
+        }
+    )
+    backend = BackendConfig(linear="torch", attn="sdpa", rms_norm="torch")
+    layer = nn.Module()
+    layer.engram = DeepseekV41Engram(
+        config.text_config, layer_idx=1, backend=backend, process_group=dist.group.WORLD
+    )
+    table = layer.engram.embed
+    table.parallelize_weight(init_device_mesh("cpu", (2,)))
+    layer.attn_hc = nn.Module()
+    layer.attn_hc.fn = nn.Parameter(torch.tensor([1.001], dtype=torch.float32))
+    model = nn.Module()
+    model.model = nn.Module()
+    model.model.layers = nn.ModuleList([nn.Identity(), checkpoint_wrapper(layer)])
+    model.state_dict_adapter = DeepseekV41StateDictAdapter(
+        config=config,
+        moe_config=Mock(
+            spec=MoEConfig,
+            n_routed_experts=config.text_config.n_routed_experts,
+            moe_inter_dim=config.text_config.moe_intermediate_size,
+        ),
+        backend=backend,
+    )
+    worker = object.__new__(AutomodelPolicyWorkerImpl)
+    worker.model = model
+    worker._weight_exporter = None
+    worker.dtype = torch.bfloat16
+    worker.draft_model = None
+    worker.lora_enabled = False
+
+    prefix = "layers.1.engram.embed.weight.__nrl_rows_"
+    keys = [prefix + suffix for suffix in ("0_2", "2_2", "4_2", "6_1")]
+    with (
+        patch.object(DTensor, "full_tensor", side_effect=AssertionError("full_tensor")),
+        patch(
+            "nemo_rl.models.policy.workers.automodel_policy_worker._REFIT_ROW_CHUNK_BYTES",
+            128,
+        ),
+    ):
+        for is_frozen in (False, True):
+            selectors = [{"glob": "model.layers.*.engram.embed"}] if is_frozen else []
+            apply_parameter_freezing(model, {"freeze_modules": selectors})
+            assert table.weight.requires_grad != is_frozen
+            assert layer.engram.wkv.weight.requires_grad
+            info = worker.prepare_refit_info()
+            assert [key for key in info if key.startswith(prefix)] == keys
+            for step in range(2):
+                rows = torch.arange(256).reshape(8, 32).bfloat16()
+                if not is_frozen:
+                    rows += step * 256
+                with torch.no_grad():
+                    table.weight.to_local().copy_(rows.chunk(2)[rank])
+                stream = dict(automodel_params_generator(model, worker.dtype))
+                assert list(stream) == list(info)
+                assert info == {k: (v.shape, v.dtype) for k, v in stream.items()}
+                torch.testing.assert_close(
+                    torch.cat([stream[k] for k in keys]), rows[:7]
+                )
+                torch.testing.assert_close(
+                    stream["layers.1.hc_attn_fn"], layer.attn_hc.fn
+                )
 
 
 def _check_model_owned_refit(rank: int, init_method: str) -> None:
@@ -119,6 +195,8 @@ def _check_model_owned_refit(rank: int, init_method: str) -> None:
         model.state_dict_adapter = None
         with pytest.raises(TypeError, match="rank-local tensors"):
             list(automodel_params_generator(model, worker.dtype))
+
+        _check_deepseek_refit(rank)
     finally:
         dist.destroy_process_group()
 
