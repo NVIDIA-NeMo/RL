@@ -11,7 +11,7 @@ Run this when the author has pushed since your review. It:
 
 1. checks every thread you started against the code, **open or resolved**, and closes the open
    ones that are fixed;
-2. does the same for threads from other reviewers **who approved the PR**, and from the repo's
+2. does the same for threads from **other reviewers**, approved or not, and from the repo's
    **review bot** (see **The review bot**);
 3. reviews the new code since the last check, not just the old threads;
 4. publishes short follow-ups for partial fixes;
@@ -47,7 +47,7 @@ author resolved).
   `/review-pr-team` refuses that session. This skill checks asks that review already made, against
   the code, so it may run there, and in the babysit loop.
 - **No questions. Running this skill is the go-ahead for exactly these, without asking:**
-  - close threads it judges fixed or moot (yours, and those of reviewers who approved);
+  - close threads it judges fixed or moot (yours, and any other reviewer's);
   - publish follow-ups on **your own earlier asks** (partial fixes);
   - edit or trim the comments it staged on an earlier run;
   - push fixes for asks on the whitelist (step 1b, `fixable-changes.md`), fast-forward only, and
@@ -67,11 +67,16 @@ author resolved).
   login, mine included, so authorship cannot tell them apart: only the record file (below) can. A
   comment not in the record is yours: leave it alone. A recorded comment that is gone was deleted on
   purpose: drop it from the record and do not raise the same point again.
-- **Never touch threads from reviewers who have not approved.** Don't reply, don't resolve, don't
-  @-mention them anywhere. Only count them in the report. The review bot is the one exception.
-  Step 1b may still push a whitelisted fix for their ask; their thread stays theirs to close.
+- **Other reviewers' threads are handled too, approved or not.** Reviewers often leave a review and
+  go, and one person runs this per PR, so closing their fixed threads is fine: push the allowed fix
+  (step 1b), reply `fixed in <sha>` and resolve it. One that is not fixed stays open with no reply:
+  it is the author's work, so the run cannot end `CLEAN`. Never @-mention them. (Seen on #5676: a
+  reviewer's 24 threads waited a day because this rule used to say hands off.)
+- **Check for someone else's work right before you write.** Another person may run their own loop
+  on the same PR. Re-read the PR head just before a push, and the thread just before a reply or
+  resolve. If either changed since you read it, drop that write and redo that part at the new state.
 - **A resolved thread is not a fixed thread.** Anyone can click resolve. Check every resolved
-  thread of yours, of an approved reviewer, and of the review bot against the code, unless you
+  thread of yours, of any other reviewer, and of the review bot against the code, unless you
   already judged it fixed or moot (`judged` in the record). An author resolving it, or replying
   "Fixed in <sha>", is a claim to check, not proof (step 2a).
 
@@ -141,7 +146,8 @@ still starts with `body_start`. If you edited it, it is yours now: leave it.
    - **bot** — first comment is the review bot's (see **The review bot**);
    - **approved reviewer's** — the starter's latest review is `APPROVED`, or was an approval that a
      later push dismissed (timeline `review_dismissed` with `dismissed_review.state == "approved"`);
-   - **others** — everyone else. Count the open ones, nothing more.
+   - **others** — everyone else. Validate their threads like yours (step 2); what follows a verdict
+     is in **Other reviewers' threads are handled too** above.
 3. Your PENDING review, if any (`reviews(states: PENDING)`), read live. Split its comments into this
    skill's (per the record file) and yours.
 4. Leftovers from an earlier run: if `resolve_after_publish` is not empty and the review those
@@ -170,15 +176,16 @@ author is clearly still pushing to (a commit in the last 15 minutes).
       their work email (`git config user.email`), so DCO passes. The message is
       `<type>(<scope>): <what> (review follow-up)`, then `Signed-off-by:` with the same name and
       email.
-   4. `PATCH git/refs/heads/<branch>` with `force: false`.
+   4. Re-read the PR head. If it is no longer the head you built on, someone else pushed: drop the
+      commit and go on at the new head. Otherwise `PATCH git/refs/heads/<branch>` with
+      `force: false`.
 
    If the ref update fails because the author pushed meanwhile, drop the commit, mark nothing
    fixed, and carry on with the run at the new head. The next run tries again.
 4. Record the sha in `self_pushed`. On each thread it fixed:
-   - yours, the bot's, or an approved reviewer's: reply `fixed in <sha>`, resolve it, mark it
-     `fixed_by_us`, and add it to `judged` as fixed;
-   - any other reviewer's: mark it `fixed_by_us`. Leave their thread alone (see the rules), and
-     list it in the report.
+   - anyone's (yours, the bot's, any reviewer's): re-read the thread; if nobody else replied or
+     resolved it meanwhile, reply `fixed in <sha>`, resolve it, mark it `fixed_by_us`, and add it to
+     `judged` as fixed.
 5. Post `/ok to test <full-new-head-sha>` once, after the round's push (single space after `ok`,
    per copy-pr-bot), unless the branch is `DIRTY`. One trigger per run, not one per fix.
 6. Write the record, then run the rest of this skill **at the new head**. Step 3 reviews the
@@ -187,7 +194,7 @@ author is clearly still pushing to (a commit in the last 15 minutes).
 A run that pushed fixes can still end `CLEAN`. These are small by design, and auto-merge waits for
 CI on the new head anyway.
 
-### 2. Validate each thread (mine, the bot's, and approved reviewers')
+### 2. Validate each thread (mine, the bot's, and other reviewers')
 
 For each thread, do these four things **before** looking at diffs. Skipping them is how a quick
 grep sweep produces wrong verdicts in both directions (on #3380 one pass called a fixed thread "not
@@ -246,12 +253,16 @@ evidence you confirmed. These get closed without a second look, so when in doubt
 is **partial** or **not addressed** is a **new finding**: the reviewer may think it was fixed when
 it was not. Stage a comment on it (step 6) and the run ends with `STOP`.
 
+**A thread of a reviewer who has not approved** that is fixed or moot is closed like yours (step 5).
+One that is **partial** or **not addressed** stays open with no reply: it is the author's work, and it
+keeps the run from `CLEAN`.
+
 If a PR rebase changed the SHAs, map each SHA the author cites to its new SHA by subject or content,
 and reply with the new one.
 
 ### 2a. Re-check resolved threads
 
-Take every **resolved** thread of yours, the bot's, and an approved reviewer's that is not already
+Take every **resolved** thread of yours, the bot's, and any other reviewer's that is not already
 in `judged` as **fixed** or **moot**. This includes threads the author resolved with a "Fixed in
 <sha>" reply: check that commit's change yourself. Validate each exactly as in step 2. Then:
 
@@ -260,8 +271,8 @@ in `judged` as **fixed** or **moot**. This includes threads the author resolved 
   the thread shows it was checked. Otherwise skip the reply.
 - **partial / not addressed / needs reviewer**, your thread → reopen it (`unresolveReviewThread`)
   and treat it as an open thread with that verdict.
-- **the same, on a bot or approved reviewer's thread** → reopen it and handle it as a new finding
-  (approved reviewer, step 6) or a line for the reviewer (bot). Either way the run ends with `STOP`.
+- **the same, on a bot or another reviewer's thread** → reopen it and handle it as a new finding
+  (reviewer, step 6) or a line for the reviewer (bot). Either way the run ends with `STOP`.
 
 Seen on #5266 (2026-12-10): the author resolved both bot threads with "Fixed in 068d392", and no
 one checked those fixes before the babysit asked for approval.
@@ -311,7 +322,7 @@ empty body, re-read it live; if it is still empty, delete it (nothing of yours c
 
 ### 5. Close the fixed threads
 
-For each open **fixed** or **moot** thread (yours, the bot's, or an approved reviewer's):
+For each open **fixed** or **moot** thread (yours, the bot's, or any other reviewer's):
 
 - **No pending review on the PR** → reply directly, then resolve:
   ```bash
@@ -387,8 +398,8 @@ Publish: `gh api repos/$R/pulls/$N/reviews/$REVIEW_ID/events --method POST -f ev
 passing `-f body=...` in that same call if the review has a body (a pending body can be lost at
 submit). Confirm the review state is `COMMENTED`.
 
-`CLEAN` ignores threads from reviewers who have not approved: they block the merge, not the
-approval, and asking them is the human's job.
+`CLEAN` needs every open thread closed, other reviewers' included: `main` will not merge while any
+thread is open.
 
 `CLEAN` means **nothing is left for the reviewer**. If your report would say "left for you",
 "your call", "open question" or similar anywhere, the result is `STOP` with that question as the
@@ -416,13 +427,13 @@ Set `last_verified_head` to the head you checked and write the record. Then tell
 - a table: thread link, one-line finding, **what the author's reply claims**, verdict, evidence
   (permalinks at the new head), the commit that did it. Putting the claim next to the verdict makes
   any disagreement visible;
-- which threads were closed (and by which commit), including approved reviewers' and the bot's;
+- which threads were closed (and by which commit), including other reviewers' and the bot's;
 - which resolved threads you re-checked (step 2a), and the verdict for each;
 - which follow-ups were published, and which comments are staged (with links) and why;
 - which threads were **not addressed** (no reply posted on those, by design);
-- open threads from reviewers who have not approved: who, and how many;
+- other reviewers' threads left open (not fixed): who, and how many;
 - what step 1b pushed (sha, which threads, how each was checked), what it pushed back on and
-  why, and any fixed thread of a reviewer who has not approved that they still need to close;
+  why;
 - the CI status on the new head.
 
 The `head=` in the result line is the head **after** any step 1b push, so the babysit treats the
@@ -468,7 +479,7 @@ so a resolved thread already judged fixed is not re-checked every run.
 
 **Extra check in step 1: threads the author resolved.** Authors here often resolve threads
 themselves without a word from you (all 8 on one internal MR). So besides open threads, collect every thread
-of yours, and of a reviewer who approved, that is **resolved by someone other than you** and not in
+of yours, and of any other reviewer, that is **resolved by someone other than you** and not in
 `judged` with verdict `fixed`/`moot`. Validate each like an open one in step 2. Then:
 
 - **fixed / moot** → leave it resolved, post nothing (the author already closed it), record it in
@@ -476,12 +487,10 @@ of yours, and of a reviewer who approved, that is **resolved by someone other th
 - **partial or not addressed** → reopen it (`resolved=false`), so it counts as open again, then
   treat it exactly as GitHub treats an open thread with that verdict: **partial** gets a
   follow-up in step 6 and, after publishing, the step 8 reply and resolve; **not addressed** stays
-  open with no reply. For an approved reviewer's thread it is a **new finding**: stage it and end
+  open with no reply. For another reviewer's thread it is a **new finding**: stage it and end
   with `STOP`.
 
-Never reopen, reply on, or resolve a thread from a reviewer who has not approved. Count them only.
-
-**`CLEAN` on GitLab** means: every thread of yours (and of approved reviewers) is resolved and
+**`CLEAN` on GitLab** means: every thread of yours (and of other reviewers) is resolved and
 judged fixed or moot at this head, no reply hands the reviewer a decision (**needs reviewer**),
 the new code had no finding, and you have no draft notes. The
 babysit loop, if you run one, then approves and arms auto-merge (only while CI is still running); this skill never

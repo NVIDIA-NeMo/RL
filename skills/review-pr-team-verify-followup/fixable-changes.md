@@ -53,6 +53,6 @@ Do not just apply the comment. Treat the ask the way step 2 treats a fix: is it 
 - **The ask is wrong** (the docs already say it, the test would assert the wrong thing, the
   "redundant" test covers a case the other one does not):
   - do not push;
-  - on your own or an approved reviewer's thread, stage a short reply saying why, with
+  - on your own or another reviewer's thread, stage a short reply saying why, with
     evidence. That is a `needs reviewer` verdict, and the run ends `STOP`;
-  - on the bot's or another reviewer's thread, put it in the report for the reviewer.
+  - on the bot's thread, put it in the report for the reviewer.
