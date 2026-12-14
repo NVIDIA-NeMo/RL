@@ -350,12 +350,11 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
         grpo is None
         or backend != "vllm"
         or generation["colocated"]["enabled"]
-        or generation.get("dynamo")
     ):
         raise_unsupported_feature(
             feature="SingleController validation",
-            condition="using PPO, colocated generation, Dynamo or a non-vLLM backend",
-            suggestion="use GRPO with direct, non-colocated vLLM generation or disable validation.",
+            condition="using PPO, colocated generation or a non-vLLM backend",
+            suggestion="use GRPO with non-colocated vLLM generation or disable validation.",
         )
 
     # token capture

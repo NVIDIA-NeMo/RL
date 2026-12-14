@@ -59,6 +59,8 @@ The etcd and nats-server binaries are found in `NEMO_RL_DYNAMO_BIN_DIR` when it 
 
 A rollout through the frontend has the same `GenerationOutputSpec` as the native path: token IDs, log probabilities, truncation, routed experts with their `r3_routed_experts_*` counts, and `gen_leader_worker_idx`. Both paths build it with `nemo_rl/models/generation/vllm/request_pipeline.py`.
 
+SingleController GRPO uses the same [training-time validation settings](single-controller.md#training-time-validation) with Dynamo as with direct vLLM. The frontend routes validation requests to the refitted training fleet. Each request carries its own sampling profile, so the engines keep their training defaults. NeMo Gym validation skips token capture even when training uses it.
+
 ## NeMo-Gym
 
 NeMo-Gym's policy model calls the frontend. Setup turns on Gym's Dynamo dialect (`dynamo_frontend` in Gym's [`vllm_model`](https://github.com/NVIDIA-NeMo/Gym/tree/main/responses_api_models/vllm_model) config). The frontend takes only OpenAI fields plus `nvext`, so Gym sends the native request's extra fields (`ng_capture`, `required_prefix_token_ids`), vLLM's `priority` (`policy.generation.vllm_cfg.prioritize_later_turns`; the engine ages it with `turn_priority_aging_s` as the native endpoint does), and `ng_measure` for the measure call it makes in place of `/tokenize`, in one `nemo_rl:gym:` annotation, and reads the call's token fields (`prompt_token_ids`, `generation_token_ids`, `generation_log_probs`, `routed_experts`, `ng_commit_coords`) from `nvext.nemo_rl`.
