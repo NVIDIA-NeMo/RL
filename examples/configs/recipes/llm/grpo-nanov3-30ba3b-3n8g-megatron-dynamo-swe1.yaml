@@ -94,7 +94,6 @@ policy:
       gpu_memory_utilization: 0.85
       enable_vllm_metrics_logger: true
       vllm_metrics_logger_interval: 0.5
-      env_vars: null
     vllm_kwargs:
       attention_backend: FLASH_ATTN
       moe_backend: triton
