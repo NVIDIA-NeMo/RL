@@ -428,7 +428,7 @@ def test_sampling_override_is_request_local(use_async: bool) -> None:
     async def record(
         sampling_params: dict, input_ids: list[int], original_idx: int
     ) -> tuple:
-        calls.append(sampling_params)
+        calls.append((original_idx, sampling_params))
         return original_idx, [99], [-0.1], False
 
     generation.generate_one_sample = record
@@ -440,20 +440,34 @@ def test_sampling_override_is_request_local(use_async: bool) -> None:
         async for _ in generation.generate_async(request):
             pass
 
-    for profile in (
+    profiles = [
         GenerationSamplingParams(temperature=0.7, top_p=0.8, top_k=5),
         GenerationSamplingParams(temperature=0.0, top_p=1.0, top_k=None),
-        None,
-    ):
-        request = BatchedDataDict(dict(data))
-        if profile is not None:
+    ]
+    if use_async:
+        for profile in profiles:
+            request = BatchedDataDict(dict(data))
             request["sampling_params"] = [profile]
-        if use_async:
             asyncio.run(run(request))
-        else:
-            generation.generate(request)
+    else:
+        request = BatchedDataDict(
+            {
+                "input_ids": torch.tensor([[1, 2, 3], [4, 5, 6]]),
+                "input_lengths": torch.tensor([3, 3]),
+                "sampling_params": profiles,
+            }
+        )
+        generation.generate(request)
+        assert sorted(idx for idx, _ in calls) == [0, 1]
 
-    assert [(p["temperature"], p["top_p"], p.get("top_k")) for p in calls] == [
+    ordered = [p for _, p in sorted(calls, key=lambda call: call[0])]
+    calls.clear()
+    if use_async:
+        asyncio.run(run(data))
+    else:
+        generation.generate(data)
+    ordered.extend(p for _, p in calls)
+    assert [(p["temperature"], p["top_p"], p.get("top_k")) for p in ordered] == [
         (0.7, 0.8, 5),
         (0.0, 1.0, None),
         (1.0, 1.0, 12),
