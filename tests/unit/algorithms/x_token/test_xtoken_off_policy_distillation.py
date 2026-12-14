@@ -55,6 +55,8 @@ from nemo_rl.algorithms.xtoken_off_policy_distillation import (
     xtoken_non_student_seq_keys,
     xtoken_off_policy_distillation_train,
 )
+from nemo_rl.config.validation import EntryPoint
+from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from nemo_rl.data.cross_tokenizer.cross_tokenizer_collate import (
     CrossTokenizerCollator,
     CrossTokenizerCollatorConfig,
@@ -950,21 +952,15 @@ def test_setup_rejects_same_vocab_teacher_with_mismatched_vocab():
     assert mock_cluster.call_count == 0
 
 
-def test_setup_rejects_teacher_automodel_pipeline_parallel():
+def test_xtoken_rejects_teacher_automodel_pipeline_parallel():
     cfg = _make_master_config()
-    cfg.teachers[0].automodel_cfg["pipeline_parallel_size"] = 2
-    with (
-        patch.object(xt_mod, "RayVirtualCluster") as mock_cluster,
-        pytest.raises(ValueError, match="xtoken distillation does not support"),
+    cfg.teachers.append(cfg.teachers[0].model_copy(deep=True))
+    cfg.teachers[1].automodel_cfg["pipeline_parallel_size"] = 2
+
+    with pytest.raises(
+        ValueError, match=r"teachers\.1\.automodel_cfg\.pipeline_parallel_size"
     ):
-        setup(
-            cfg,
-            student_tokenizer=_make_tokenizer(32),
-            teacher_tokenizers=[_make_tokenizer(24)],
-            train_dataset=MagicMock(),
-            val_dataset=None,
-        )
-    assert mock_cluster.call_count == 0
+        check_policy(cfg, entrypoint=EntryPoint.XTOKEN_OFF_POLICY_DISTILLATION)
 
 
 @pytest.mark.parametrize(

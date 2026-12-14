@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
 
+from nemo_rl.config.validation.interfaces import EntryPoint
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
@@ -28,11 +29,18 @@ if TYPE_CHECKING:
     from nemo_rl.models.policy import PolicyConfig
 
 
-def _check_automodel(backend: PolicyConfig, *, path: str) -> None:
+def _check_automodel(
+    backend: PolicyConfig, *, path: str, entrypoint: EntryPoint, pp_enabled: bool
+) -> None:
     """Reject unsupported Automodel training configurations."""
     # resolve config
     automodel = backend["automodel_cfg"]
     packing = backend.get("sequence_packing")
+    generation = backend.get("generation")
+    draft = backend.get("draft")
+    lora = automodel.get("lora_cfg")
+    router_replay = backend.get("router_replay")
+    reward_model = backend.get("reward_model_cfg")
     hf_config_overrides = backend.get("hf_config_overrides")
     rope_scaling = (
         hf_config_overrides.get("rope_scaling") if hf_config_overrides else None
@@ -54,6 +62,51 @@ def _check_automodel(backend: PolicyConfig, *, path: str) -> None:
             suggestion=f"set {path}.automodel_cfg.context_parallel_size=1 or disable sequence packing.",
             tracking_url="https://github.com/NVIDIA/NeMo-RL/blob/main/docs/model-quirks.md#context-parallel-with-automodel",
         )
+
+    # pipeline_parallel_size
+    if pp_enabled:
+        # DPO and MPO double the microbatch size for chosen/rejected pairs.
+        # Teachers need get_topk_logits or get_full_logits_ipc, which lack PP support.
+        if (
+            path == "value"
+            or (path == "policy" and entrypoint in (EntryPoint.DPO, EntryPoint.MPO))
+            or (path == "teacher" and entrypoint == EntryPoint.DISTILLATION)
+            or (
+                path.startswith("teachers.")
+                and entrypoint == EntryPoint.XTOKEN_OFF_POLICY_DISTILLATION
+            )
+        ):
+            raise_unsupported_feature(
+                feature=f"Automodel pipeline parallelism for {path}",
+                condition=f"using {entrypoint.value}" if path != "value" else None,
+                suggestion=f"set {path}.automodel_cfg.pipeline_parallel_size=1.",
+            )
+
+        # unsupported features with pipeline parallelism
+        unsupported = {
+            "sequence_packing.enabled": packing and packing["enabled"],
+            "automodel_cfg.sequence_parallel": automodel["sequence_parallel"],
+            "automodel_cfg.cpu_offload": automodel["cpu_offload"],
+            "automodel_cfg.clear_cache_every_n_steps": automodel.get(
+                "clear_cache_every_n_steps"
+            ),
+            "automodel_cfg.lora_cfg.enabled": lora and lora["enabled"],
+            "draft.enabled": draft is not None and draft.enabled,
+            "router_replay.enabled": router_replay and router_replay["enabled"],
+            "reward_model_cfg.enabled": reward_model and reward_model["enabled"],
+            "quant_cfg": backend.get("quant_cfg") is not None,
+            "generation.colocated.enabled=false": generation is not None
+            and not generation["colocated"]["enabled"],
+            "generation.refit_transport": generation is not None
+            and generation.get("refit_transport") is not None,
+        }
+        enabled = [f"{path}.{key}" for key, active in unsupported.items() if active]
+        if enabled:
+            raise_unsupported_feature(
+                feature=", ".join(enabled),
+                condition="using Automodel pipeline parallelism",
+                suggestion=f"set {path}.automodel_cfg.pipeline_parallel_size=1 or disable these options.",
+            )
 
 
 def _check_megatron(backend: PolicyConfig, *, path: str) -> None:
@@ -100,7 +153,7 @@ def _check_megatron(backend: PolicyConfig, *, path: str) -> None:
             )
 
 
-def check_policy(config: BaseModel) -> None:
+def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported configurations for each training backend."""
     # resolve config
     backends = get_train_backend_configs(config)
@@ -113,18 +166,20 @@ def check_policy(config: BaseModel) -> None:
 
         # dispatch checks
         if megatron and megatron["enabled"]:
-            pp_size = megatron["pipeline_model_parallel_size"]
+            pp_enabled = megatron["pipeline_model_parallel_size"] > 1
             pp_key = "megatron_cfg.pipeline_model_parallel_size"
             _check_megatron(backend, path=path)
         elif automodel and automodel["enabled"]:
-            pp_size = automodel.get("pipeline_parallel_size", 1)
+            pp_enabled = automodel.get("pipeline_parallel_size", 1) > 1
             pp_key = "automodel_cfg.pipeline_parallel_size"
-            _check_automodel(backend, path=path)
+            _check_automodel(
+                backend, path=path, entrypoint=entrypoint, pp_enabled=pp_enabled
+            )
         else:
             continue
 
         # dynamic_batching, pipeline_model_parallel_size
-        if dynamic_batching and dynamic_batching["enabled"] and pp_size > 1:
+        if dynamic_batching and dynamic_batching["enabled"] and pp_enabled:
             raise_unsupported_feature(
                 feature="dynamic batching + pipeline parallel",
                 condition=f"training {path}",

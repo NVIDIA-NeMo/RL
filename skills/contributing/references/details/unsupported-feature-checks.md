@@ -4,7 +4,8 @@
 
 Use `nemo_rl/config/validation/unsupported_checks/` when a feature or combination is valid in principle but NeMo-RL has no implementation for the selected path. The final config must contain enough information to decide. For example, DPO cannot use dynamic batching.
 
-- Use the schema for types, names and value ranges. Validate prerequisites, required inputs, metadata and shape or batch alignment where the schema or setup code defines them. Check conditions that depend on actual data, hardware or initialized objects at runtime.
+- **Keep incompatible configuration checks out of `unsupported_checks/`.** Conflicting settings and missing prerequisites belong to compatibility validation. For example, Automodel PP lacks LoRA support, so check that combination here. A pipeline schedule with fewer microbatches than stages violates a scheduling requirement, so validate it separately.
+- Use the schema for types, names and value ranges. Validate required inputs, metadata and shape or batch alignment where the schema or setup code defines them. Check conditions that depend on actual data, hardware or initialized objects at runtime.
 - For a feature with both a support restriction and a prerequisite, check each in its own place. For example, `generation.py` checks that Megatron generation uses router replay only on SingleController. SingleController setup checks that token capture is enabled for router replay.
 
 ## Call from the entrypoint
@@ -23,15 +24,21 @@ Import `EntryPoint` and `check_unsupported_feature` from `nemo_rl.config.validat
 
 Keep dispatch in [unsupported_checks/__init__.py](../../../../nemo_rl/config/validation/unsupported_checks/__init__.py). Run common checks first, then call the selected algorithm check. **Do not call these validators from backend setup or workers.** Keep training module imports used only for annotations under `TYPE_CHECKING` so importing validation stays lightweight.
 
-## Choose the narrowest scope
+## Choose where to add a check
 
-| When the restriction applies | Where to put it |
+1. **First determine whether the feature is shared across algorithms.** Keep its checks together in the common module that owns the feature, even when only one algorithm lacks support. Use the entrypoint and model role to express differences in support.
+2. **Reserve `algo.py` for algorithm-specific restrictions.** Add each restriction to the corresponding function, such as `check_grpo`, even if the rule reads several sections.
+
+Choose the common module by feature. The rows below have no priority order.
+
+| Shared feature | Where to put it |
 | --- | --- |
-| Only on a particular algorithm or execution path, even if it reads several sections | `algo.py`, in the corresponding function such as `check_grpo` or `check_single_controller` |
-| Across training backends or within one backend | `policy.py`, in `check_policy` or a backend helper such as `_check_automodel` |
-| To generation settings or a generation backend | `generation.py`, in `check_generation` or the backend helper |
-| Across sections for multiple entrypoints | `cross_section.py`, with one private helper per feature |
-| Within another shared section such as checkpointing, data, data plane or environment | `other.py`, in the section helper called by `check_other`. Split out a module when a section grows large. |
+| Training policy or backend | `policy.py`, in `check_policy` or a backend helper such as `_check_automodel` |
+| Generation settings or backend | `generation.py`, in `check_generation` or the backend helper |
+| Combination of sections | `cross_section.py`, with one private helper per feature |
+| Checkpointing, data, data plane or environment | `other.py`, in the section helper called by `check_other`. Split out a module when a section grows large. |
+
+**Example — Automodel pipeline parallelism (PP).** PP is a shared training backend feature, so keep its checks together in `_check_automodel` in `policy.py`. For `pipeline_parallel_size > 1`, use `entrypoint` and `path` to reject the `policy` block for DPO and MPO and only the `teacher` block for distillation. This leaves the distillation student unaffected.
 
 **When multiple checks read the same section, reuse a getter from [validation/utils.py](../../../../nemo_rl/config/validation/utils.py)** such as `get_generation_config(config)` or `get_env_config(config)`. If no getter covers the shared lookup, add `get_<section>_config(config)` there so all callers resolve the section consistently.
 

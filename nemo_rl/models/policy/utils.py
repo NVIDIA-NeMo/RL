@@ -180,7 +180,6 @@ def validate_automodel_pipeline_config(
 ) -> None:
     """Reject unsupported PP settings on the driver before creating workers."""
     from nemo_rl.models.policy import AutomodelPipelineConfig
-    from nemo_rl.models.policy.draft_config import draft_refit_enabled
 
     automodel_cfg = cast("AutomodelConfig", config["automodel_cfg"])
     pp_size = automodel_cfg["pipeline_parallel_size"]
@@ -219,33 +218,8 @@ def validate_automodel_pipeline_config(
             f"policy.train_micro_batch_size ({config['train_micro_batch_size']})."
         )
 
-    generation_cfg = config.get("generation")
-    unsupported = {
-        "sequence_packing.enabled": "sequence_packing" in config
-        and config["sequence_packing"]["enabled"],
-        "dynamic_batching.enabled": config["dynamic_batching"]["enabled"],
-        "automodel_cfg.sequence_parallel": automodel_cfg["sequence_parallel"],
-        "automodel_cfg.cpu_offload": automodel_cfg["cpu_offload"],
-        "automodel_cfg.clear_cache_every_n_steps": automodel_cfg.get(
-            "clear_cache_every_n_steps"
-        ),
-        "automodel_cfg.lora_cfg.enabled": "lora_cfg" in automodel_cfg
-        and automodel_cfg["lora_cfg"]["enabled"],
-        "draft.enabled": draft_refit_enabled(config.get("draft")),
-        "router_replay.enabled": "router_replay" in config
-        and config["router_replay"]["enabled"],
-        "reward_model_cfg.enabled": "reward_model_cfg" in config
-        and config["reward_model_cfg"]["enabled"],
-        "quant_cfg": config.get("quant_cfg") is not None,
-        "multimodal (VLM) models": is_vlm,
-        "generation.colocated.enabled=false": generation_cfg is not None
-        and not generation_cfg["colocated"]["enabled"],
-        "generation.refit_transport": generation_cfg is not None
-        and generation_cfg.get("refit_transport") is not None,
-    }
-    enabled_unsupported = [name for name, enabled in unsupported.items() if enabled]
-    if enabled_unsupported:
-        raise ValueError(f"PP > 1 does not support: {', '.join(enabled_unsupported)}.")
+    if is_vlm:
+        raise ValueError("PP > 1 does not support multimodal (VLM) models.")
 
     text_config = getattr(model_config, "text_config", None) or model_config
     if getattr(text_config, "tie_word_embeddings", False):

@@ -37,6 +37,8 @@ from nemo_rl.algorithms.metric_utils import (
     TRAIN_FLOPS_PER_GPU_KEY,
     TRAIN_FP_UTILIZATION_KEY,
 )
+from nemo_rl.config.validation import EntryPoint
+from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from nemo_rl.data.interfaces import DatumSpec
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
@@ -1108,22 +1110,22 @@ def test_setup_rejects_mask_sample_rules_before_resource_initialization() -> Non
         gym.assert_not_called()
 
 
-def test_setup_rejects_teacher_automodel_pipeline_parallel(mock_components):
-    from nemo_rl.algorithms.distillation import setup
-
+def test_distillation_rejects_teacher_automodel_pipeline_parallel(mock_components):
     master_config = mock_components["master_config"]
-    master_config.teacher["automodel_cfg"] = {
+    master_config.policy["generation"]["colocated"]["enabled"] = True
+    master_config.policy["automodel_cfg"] = {
         "enabled": True,
+        "context_parallel_size": 1,
         "pipeline_parallel_size": 2,
+        "sequence_parallel": False,
+        "cpu_offload": False,
     }
+    check_policy(master_config, entrypoint=EntryPoint.DISTILLATION)
 
-    with patch.object(
-        distil_mod,
-        "Logger",
-        side_effect=AssertionError("setup continued into logger initialization"),
-    ):
-        with pytest.raises(ValueError, match="Distillation does not support"):
-            setup(master_config, mock_components["tokenizer"], MagicMock(), None)
+    master_config.teacher["automodel_cfg"] = master_config.policy["automodel_cfg"]
+
+    with pytest.raises(ValueError, match="pipeline parallelism.*teacher"):
+        check_policy(master_config, entrypoint=EntryPoint.DISTILLATION)
 
 
 def test_megatron_engines_behind_dynamo_are_refused_outside_the_single_controller(

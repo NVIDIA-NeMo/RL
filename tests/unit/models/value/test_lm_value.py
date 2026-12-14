@@ -16,6 +16,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from nemo_rl.algorithms.ppo import MasterConfig
+from nemo_rl.config.validation import EntryPoint
+from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from nemo_rl.models.value.config import ValueConfig
 from nemo_rl.models.value.lm_value import Value
 
@@ -54,16 +57,17 @@ def test_value_rejects_policy_only_deterministic_option():
 
 
 def test_value_rejects_automodel_pipeline_parallel():
-    config = cast(
-        ValueConfig,
-        {
-            "megatron_cfg": {"enabled": False},
-            "automodel_cfg": {"enabled": True, "pipeline_parallel_size": 2},
-        },
+    config = MasterConfig.model_construct(
+        value={
+            "automodel_cfg": {
+                "enabled": True,
+                "context_parallel_size": 1,
+                "pipeline_parallel_size": 2,
+            }
+        }
     )
 
     with pytest.raises(
-        ValueError,
-        match=r"value\.automodel_cfg\.pipeline_parallel_size > 1 is not supported",
+        ValueError, match=r"value\.automodel_cfg\.pipeline_parallel_size"
     ):
-        Value(cluster=MagicMock(), config=config, tokenizer=MagicMock(), seed=42)
+        check_policy(config, entrypoint=EntryPoint.PPO)

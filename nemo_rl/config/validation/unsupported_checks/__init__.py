@@ -50,7 +50,7 @@ def check_unsupported_feature(config: BaseModel, *, entrypoint: EntryPoint) -> N
         entrypoint: The execution entrypoint, or EntryPoint.NONE for common checks only.
     """
     # dispatch common checks
-    check_policy(config)
+    check_policy(config, entrypoint=entrypoint)
     check_generation(config, entrypoint=entrypoint)
     check_cross_section(config, entrypoint=entrypoint)
     check_other(config)
