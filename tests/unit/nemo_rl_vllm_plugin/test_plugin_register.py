@@ -161,35 +161,61 @@ def test_every_change_has_a_range_for_the_installed_vllm():
 def test_vllm_loader_applies_every_change():
     """Layer 2: load the plugin the way vLLM does, with every feature on, in a fresh
     process, then check every change is in place. Catches a missing entry point, an
-    import error vLLM would only log, and changes that break each other."""
+    import error vLLM would only log, and changes that break each other. A function
+    several changes rewrite must hold every change's edits, so one missing change
+    fails even when another already rewrote the function."""
     result = _run(
         """
         import importlib
         from vllm.plugins import load_general_plugins
-        from nemo_rl_vllm_plugin.patching import ORIGINAL_ATTR
+        from nemo_rl_vllm_plugin import compile_cache, distributed, models
+        from nemo_rl_vllm_plugin.patching import _EDITS_ATTR, ORIGINAL_ATTR
 
         load_general_plugins()
         # Most changes apply when vLLM imports their module, so import each one now.
-        targets = [
+        wrapped = [
             ("vllm.v1.executor.ray_executor_v2", "RayExecutorV2", "_build_runtime_env"),
-            ("vllm.compilation.backends", "VllmBackend", "__call__"),
-            ("vllm.compilation.decorators", "", "_support_torch_compile"),
             ("vllm.model_executor.models.llama_eagle3", "Eagle3LlamaForCausalLM", "__init__"),
-            ("vllm.model_executor.models.radio", "RadioModel", "load_weights"),
-            ("vllm.model_executor.models.nano_nemotron_vl", "NemotronH_Nano_VL_V2", "load_weights"),
-            ("vllm.model_executor.models.nano_nemotron_vl", "NemotronH_Nano_VL_V2", "__init__"),
-            ("vllm.model_executor.models.nano_nemotron_vl", "NemotronH_Nano_VL_V2", "extract_feature"),
-            ("vllm.model_executor.models.nano_nemotron_vl", "NemotronH_Nano_VL_V2", "extract_feature_dynamic"),
-            ("vllm.model_executor.models.deepseek_v2", "DeepseekV2DecoderLayer", "__init__"),
-            ("vllm.distributed.device_communicators.shm_broadcast", "MessageQueue", "__init__"),
         ]
-        missing = []
-        for module_name, owner, name in targets:
+        nano = "vllm.model_executor.models.nano_nemotron_vl"
+        layernorm = models.NANO_VL_FINAL_LAYERNORM_EDITS
+        rewritten = {  # (module, owner, name) -> every edit the plugin makes to it
+            ("vllm.compilation.backends", "VllmBackend", "__call__"):
+                compile_cache.PER_DEVICE_FOLDER_EDITS,
+            ("vllm.compilation.decorators", "", "_support_torch_compile"):
+                compile_cache.PER_DEVICE_FOLDER_EDITS,
+            ("vllm.model_executor.models.radio", "RadioModel", "load_weights"):
+                models.RADIO_LAYERSCALE_EDITS + models.RADIO_NATIVE_NAME_EDITS,
+            (nano, "NemotronH_Nano_VL_V2", "load_weights"):
+                models.NANO_VL_NATIVE_NAME_EDITS
+                + layernorm["load_weights"]
+                + models.NANO_VL_PROJECTOR_EDITS,
+            (nano, "NemotronH_Nano_VL_V2", "__init__"): layernorm["__init__"],
+            (nano, "NemotronH_Nano_VL_V2", "extract_feature"):
+                layernorm["extract_feature"],
+            (nano, "NemotronH_Nano_VL_V2", "extract_feature_dynamic"):
+                layernorm["extract_feature_dynamic"],
+            ("vllm.model_executor.models.deepseek_v2", "DeepseekV2DecoderLayer", "__init__"):
+                models.GLM_SEQUENCE_PARALLEL_MOE_EDITS,
+            ("vllm.distributed.device_communicators.shm_broadcast", "MessageQueue", "__init__"):
+                distributed.MESSAGE_QUEUE_BIND_EDITS,
+        }
+
+        def target(module_name, owner, name):
             holder = importlib.import_module(module_name)
-            if owner:
-                holder = getattr(holder, owner)
-            if not hasattr(getattr(holder, name), ORIGINAL_ATTR):
+            return getattr(getattr(holder, owner) if owner else holder, name)
+
+        missing = []
+        for module_name, owner, name in wrapped:
+            if not hasattr(target(module_name, owner, name), ORIGINAL_ATTR):
                 missing.append(f"{module_name}:{owner}.{name}")
+        for (module_name, owner, name), edits in rewritten.items():
+            applied = getattr(target(module_name, owner, name), _EDITS_ATTR, ())
+            missing += [
+                f"{module_name}:{owner}.{name}: {new[:40]!r}"
+                for edit in edits if edit not in applied
+                for _, new in [edit]
+            ]
         assert not missing, missing
         print("ok")
         """,
