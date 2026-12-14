@@ -16,7 +16,7 @@
 import os
 import shutil
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 
 def is_msc_path(path: str | os.PathLike[str]) -> bool:
@@ -90,7 +90,8 @@ def as_path(path: str | os.PathLike[str]) -> Path:
     if is_msc_path(path):
         import multistorageclient as msc
 
-        return msc.Path(path)
+        # MSC implements the pathlib operations used by checkpoint callers.
+        return cast(Path, msc.Path(path))
     return Path(path)
 
 

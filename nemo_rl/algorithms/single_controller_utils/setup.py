@@ -1878,14 +1878,15 @@ def setup_single_controller(
                 "their own media"
             )
         generation_config_dict = cast(dict[str, Any], generation_config)
-        if generation_config["backend"] == "vllm":
+        generation_backend = generation_config["backend"]
+        if generation_backend == "vllm":
             if not generation_config_dict["vllm_cfg"]["async_engine"]:
                 raise ValueError(
                     "token_capture.enabled requires "
                     "policy.generation.vllm_cfg.async_engine=true (the capture "
                     "host is the worker's in-process HTTP server)"
                 )
-        if generation_config["backend"] == "megatron":
+        elif generation_backend == "megatron":
             if not generation_config_dict["mcore_generation_config"][
                 "expose_http_server"
             ]:
@@ -1893,15 +1894,17 @@ def setup_single_controller(
                     "Megatron token capture requires policy.generation."
                     "mcore_generation_config.expose_http_server=true"
                 )
+        else:
+            raise AssertionError(
+                f"Unexpected token capture backend: {generation_backend}"
+            )
 
         # Fill the derived ledger-hosting fields (see TokenCaptureConfig):
         # a per-run control-plane bearer token,
         # the capture directory each Gym actor's servers share on its node,
         # and the capture-host backend.
         token_capture_cfg.generation_backend = (
-            "dynamo"
-            if dynamo_enabled(generation_config)
-            else generation_config["backend"]
+            "dynamo" if dynamo_enabled(generation_config) else generation_backend
         )
         if token_capture_cfg.control_auth_token is None:
             # Deferred import: only needed on the capture path.

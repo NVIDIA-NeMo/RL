@@ -725,7 +725,9 @@ def main_sglang():
         config = parse_hydra_overrides(config, overrides)
     master_config = OmegaConf.to_container(config, resolve=True)
     check_outdated_config(master_config)
-    check_unsupported_feature(MasterConfig(**master_config), entrypoint=EntryPoint.NONE)
+    check_unsupported_feature(
+        MasterConfig.model_validate(master_config), entrypoint=EntryPoint.NONE
+    )
 
     init_ray()
 

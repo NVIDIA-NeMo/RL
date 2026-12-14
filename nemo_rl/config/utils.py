@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator, TypeIs, cast
 
 from pydantic import BaseModel
 
@@ -24,7 +24,13 @@ from nemo_rl.models.policy.draft_config import coerce_draft_config
 if TYPE_CHECKING:
     from nemo_rl.data import DataConfig
     from nemo_rl.models.generation.interfaces import GenerationConfig
-    from nemo_rl.models.policy import PolicyConfig
+    from nemo_rl.models.policy import (
+        AutomodelConfig,
+        AutomodelConfigDisabled,
+        MegatronConfig,
+        MegatronConfigDisabled,
+        PolicyConfig,
+    )
     from nemo_rl.models.policy.draft_config import DraftConfig
 
 
@@ -36,7 +42,7 @@ if TYPE_CHECKING:
 def get_data_config(config: BaseModel) -> DataConfig | None:
     """Read data settings from the top-level config."""
     data = getattr(config, "data", None)
-    return dict(data) if isinstance(data, BaseModel) else data
+    return cast("DataConfig", dict(data)) if isinstance(data, BaseModel) else data
 
 
 def get_env_config(config: BaseModel) -> dict[str, Any] | None:
@@ -48,7 +54,9 @@ def get_env_config(config: BaseModel) -> dict[str, Any] | None:
 def get_policy_config(config: BaseModel) -> PolicyConfig | None:
     """Read the top-level policy block."""
     policy = getattr(config, "policy", None)
-    return dict(policy) if isinstance(policy, BaseModel) else policy
+    return (
+        cast("PolicyConfig", dict(policy)) if isinstance(policy, BaseModel) else policy
+    )
 
 
 def get_draft_config(policy: PolicyConfig) -> DraftConfig | None:
@@ -70,7 +78,7 @@ def get_generation_config(config: BaseModel) -> GenerationConfig | None:
 
 def get_policy_configs(
     config: BaseModel | dict[str, Any],
-) -> Iterator[tuple[str, dict[str, Any]]]:
+) -> Iterator[tuple[str, PolicyConfig]]:
     """Yields (dotted path, config) for every block that selects a training backend.
 
     The policy, the value model, the teachers and the reward-model environment. A check
@@ -101,12 +109,26 @@ def get_policy_configs(
         if isinstance(block, BaseModel):
             block = dict(block)
         if isinstance(block, dict):
-            yield path, block
+            yield path, cast("PolicyConfig", block)
 
 
 # =============================================================================
 # Feature flags
 # =============================================================================
+
+
+def is_megatron_enabled(
+    megatron: MegatronConfig | MegatronConfigDisabled | None,
+) -> TypeIs[MegatronConfig]:
+    """Return whether the Megatron training backend is enabled."""
+    return megatron is not None and megatron["enabled"] is True
+
+
+def is_automodel_enabled(
+    automodel: AutomodelConfig | AutomodelConfigDisabled | None,
+) -> TypeIs[AutomodelConfig]:
+    """Return whether the Automodel training backend is enabled."""
+    return automodel is not None and automodel["enabled"] is True
 
 
 def is_async_grpo_enabled(config: BaseModel, *, entrypoint: EntryPoint) -> bool:

@@ -20,7 +20,12 @@ from pydantic import BaseModel
 
 from nemo_rl.config.constants import BLOCK_DRAFT_ALGOS
 from nemo_rl.config.interfaces import EntryPoint
-from nemo_rl.config.utils import get_draft_config, get_policy_configs
+from nemo_rl.config.utils import (
+    get_draft_config,
+    get_policy_configs,
+    is_automodel_enabled,
+    is_megatron_enabled,
+)
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
@@ -33,8 +38,10 @@ def _check_automodel(
     policy: PolicyConfig, *, path: str, entrypoint: EntryPoint
 ) -> None:
     """Reject unsupported Automodel training configurations."""
-    # resolve config
     automodel = policy["automodel_cfg"]
+    assert is_automodel_enabled(automodel)
+
+    # resolve config
     pp_enabled = automodel.get("pipeline_parallel_size", 1) > 1
     cp_enabled = automodel["context_parallel_size"] > 1
     sp_enabled = automodel.get("sequence_parallel", False)
@@ -218,8 +225,10 @@ def _check_automodel(
 
 def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) -> None:
     """Reject unsupported Megatron training configurations."""
-    # resolve config
     megatron = policy["megatron_cfg"]
+    assert is_megatron_enabled(megatron)
+
+    # resolve config
     packing = policy.get("sequence_packing")
     generation = policy.get("generation")
     draft = get_draft_config(policy)
@@ -317,8 +326,8 @@ def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         ):
             continue
 
-        megatron_enabled = bool(megatron and megatron["enabled"])
-        automodel_enabled = bool(automodel and automodel["enabled"])
+        megatron_enabled = is_megatron_enabled(megatron)
+        automodel_enabled = is_automodel_enabled(automodel)
         if megatron_enabled == automodel_enabled:
             raise ValueError(
                 f"Exactly one of {path}.megatron_cfg.enabled or "

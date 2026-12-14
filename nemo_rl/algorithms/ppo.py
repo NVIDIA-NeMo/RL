@@ -455,7 +455,7 @@ def setup(
     value_megatron = value_config.get("megatron_cfg")
     if (
         value_megatron
-        and value_megatron["enabled"]
+        and value_megatron["enabled"] is True
         and value_megatron["context_parallel_size"] > 1
     ):
         assert value_config["sequence_packing"]["enabled"], (
@@ -990,6 +990,9 @@ def setup(
             f"  ✓ Using SGLang backend for generation with {policy_config['model_name']}",
             flush=True,
         )
+
+    else:
+        raise AssertionError(f"Unexpected PPO generation backend: {backend}")
 
     # Record when worker initialization completes (for calculating other setup time)
     worker_init_complete_time = time.perf_counter() - setup_start_time

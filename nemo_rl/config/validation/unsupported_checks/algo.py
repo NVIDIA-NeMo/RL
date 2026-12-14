@@ -18,7 +18,12 @@ from typing import TYPE_CHECKING, cast
 
 from pydantic import BaseModel
 
-from nemo_rl.config.utils import get_draft_config, get_generation_config
+from nemo_rl.config.utils import (
+    get_draft_config,
+    get_generation_config,
+    is_automodel_enabled,
+    is_megatron_enabled,
+)
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
@@ -150,7 +155,7 @@ def check_sft(config: SFTMasterConfig) -> None:
     packing = policy.get("sequence_packing")
     fuse_loss = bool(packing and packing.get("fuse_loss"))
     megatron = policy.get("megatron_cfg")
-    megatron_enabled = bool(megatron and megatron["enabled"])
+    megatron_enabled = is_megatron_enabled(megatron)
     use_fused_linear_logprobs = bool(
         megatron_enabled and megatron.get("use_fused_linear_logprobs")
     )
@@ -206,7 +211,7 @@ def check_sft_v2(config: SFTV2MasterConfig) -> None:
     policy = config.policy
     dynamic_batching = policy["dynamic_batching"]
     megatron = policy.get("megatron_cfg")
-    megatron_enabled = bool(megatron and megatron["enabled"])
+    megatron_enabled = is_megatron_enabled(megatron)
     data = config.data
     energon = data.get("energon")
     data_validation = data.get("validation")
@@ -270,9 +275,9 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     ppo_length_penalty = getattr(ppo, "length_penalty", None)
     policy = config.policy
     automodel = policy.get("automodel_cfg")
-    automodel_enabled = bool(automodel and automodel["enabled"])
+    automodel_enabled = is_automodel_enabled(automodel)
     megatron = policy.get("megatron_cfg")
-    megatron_enabled = bool(megatron and megatron["enabled"])
+    megatron_enabled = is_megatron_enabled(megatron)
     generation = policy["generation"]
     backend = generation["backend"]
     router_replay = policy.get("router_replay")

@@ -24,6 +24,7 @@ from nemo_rl.config.utils import (
     get_generation_config,
     get_policy_config,
     is_async_grpo_enabled,
+    is_automodel_enabled,
 )
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
@@ -153,7 +154,7 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
     policy = get_policy_config(config)
     automodel = policy.get("automodel_cfg") if policy else None
-    automodel_enabled = bool(automodel and automodel["enabled"])
+    automodel_enabled = is_automodel_enabled(automodel)
     env = get_env_config(config)
     enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
 
