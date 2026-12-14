@@ -1200,6 +1200,7 @@ def test_recovery_replays_step_7_without_readmitting_the_batch(
         controller = object.__new__(controller_cls)
         controller._rollout_runtime = RolloutRuntimeState()
         _init_recovery_telemetry(controller, train_steps=7)
+        controller._grpo_group_multiple = 1
         controller._sampler = sampler
         controller._rollout_manager = rollout_manager
         controller._master_config = SimpleNamespace(
@@ -1229,6 +1230,7 @@ def test_recovery_replays_step_7_without_readmitting_the_batch(
             collate_fn=rl_collate_fn,
         )
         controller._buffer = SimpleNamespace(
+            queue_recycle_enabled=False,
             count_for_target_step=lambda _target_step: 0,
             metadata_state_dict=lambda *, saved_capacity: {
                 "groups": [],
@@ -1367,6 +1369,7 @@ async def _turn_recovery_restart(
         collate_fn=rl_collate_fn,
     )
     controller._buffer = SimpleNamespace(
+        queue_recycle_enabled=False,
         count_for_target_step=lambda _target_step: 0,
         metadata_state_dict=lambda *, saved_capacity: {
             "groups": [],
@@ -1712,6 +1715,7 @@ def test_recovery_readmits_one_reserved_batch_only_once(tmp_path) -> None:
             }
         )
         controller._buffer = SimpleNamespace(
+            queue_recycle_enabled=False,
             count_for_target_step=lambda _target_step: 0,
             metadata_state_dict=lambda *, saved_capacity: {
                 "groups": [],
@@ -1879,11 +1883,13 @@ def test_recovery_load_does_not_require_every_unfinished_group_to_fit_at_once(
             }
         )
         controller._buffer = SimpleNamespace(
+            queue_recycle_enabled=False,
             metadata_state_dict=lambda *, saved_capacity: {
                 "groups": [{"group_id": f"canonical-{idx}"} for idx in range(3)],
                 "saved_capacity": saved_capacity,
-            }
+            },
         )
+        controller._sampler = _CountingInOrderSampler()
 
         # Three canonical groups plus two unfinished groups exceed capacity four,
         # but only the canonical groups occupy slots at restore time. Recovery is

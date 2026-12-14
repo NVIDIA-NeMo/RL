@@ -22,6 +22,7 @@ generation:
   vllm_cfg:
     http_api_server_count: 1 # Positive process count; values >1 require async_engine: true and expose_http_server: true.
     async_engine: false
+    discard_weights_on_sleep: false
     precision: "bfloat16"
     fp32_lm_head: false # Compute vLLM logits with an fp32 LM head.
     tensor_parallel_size: 1
