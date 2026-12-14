@@ -85,6 +85,7 @@ from nemo_rl.algorithms.reward_functions import (
     apply_reward_shaping,
 )
 from nemo_rl.algorithms.single_controller_utils.config import (
+    AsyncRLConfig,
     MasterConfig as SingleControllerMasterConfig,
 )
 from nemo_rl.algorithms.utils import (
@@ -8190,7 +8191,10 @@ class TestValidateFunction:
         generation["colocated"]["enabled"] = False
         generation["val_top_k"] = 5
         sc = SingleControllerMasterConfig.model_construct(
-            policy=config.policy, grpo=config.grpo, env=config.env
+            policy=config.policy,
+            grpo=config.grpo,
+            env=config.env,
+            async_rl=AsyncRLConfig(),
         )
 
         check_unsupported_feature(sc, entrypoint=EntryPoint.SINGLE_CONTROLLER)

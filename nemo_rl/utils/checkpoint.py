@@ -307,10 +307,6 @@ class CheckpointManager:
                 "internally."
             )
 
-        if is_msc_path(config.checkpoint_dir) and config.save_data_plane:
-            raise ValueError(
-                "MSC checkpoints do not yet support data-plane snapshots; set save_data_plane=false."
-            )
         self.checkpoint_dir = as_path(config.checkpoint_dir)
         self._storage = make_storage(config.checkpoint_dir)
         self.metric_name: str | None = config.metric_name

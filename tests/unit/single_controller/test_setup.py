@@ -1924,36 +1924,13 @@ class TestSetup:
         # The flag is a typed keyword, not an undeclared key in the capture config.
         assert "generation_prefix_cuts_enabled" not in kwargs["token_capture"]
 
-    @pytest.mark.parametrize(
-        "target_level", [RecoveryTargetLevel.TURN, RecoveryTargetLevel.PREFIX]
-    )
-    def test_gym_spinup_rejects_an_msc_checkpoint_dir(
-        self, target_level: RecoveryTargetLevel
-    ):
-        """abspath of an msc:// URL would give Gym a local, per-node folder."""
-        mc = _make_master_config(env={"should_use_nemo_gym": True})
-        mc.policy["generation"]["model_name"] = "test-model"
-        mc.token_capture.enabled = True
-        mc.rollout_recovery.target_level = target_level
+    def test_data_plane_snapshots_reject_an_msc_checkpoint_dir(self):
+        mc = _make_master_config()
         mc.checkpointing.checkpoint_dir = "msc://bucket/run/checkpoints"
+        mc.checkpointing.save_data_plane = True
 
-        with (
-            patch.object(
-                sc_setup_mod, "build_nemo_gym_actors", return_value=MagicMock()
-            ) as mock_spinup,
-            pytest.raises(
-                ValueError,
-                match="needs checkpointing.checkpoint_dir on a local or shared",
-            ),
-        ):
-            sc_setup_mod._spinup_gym(
-                mc,
-                ["http://generation"],
-                MagicMock(name="tokenizer"),
-                policy_api_key=None,
-            )
-
-        mock_spinup.assert_not_called()
+        with pytest.raises(ValueError, match="checkpointing.save_data_plane.*msc://"):
+            check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize(
         "target_level", [RecoveryTargetLevel.TURN, RecoveryTargetLevel.PREFIX]
@@ -2005,13 +1982,8 @@ class TestSetup:
         cause: str,
         save_data_plane: bool,
     ):
-        """One error naming the cause, not two that each ask for what the other forbids."""
-        mc = _make_master_config(env={"should_use_nemo_gym": True})
-        mc.policy["generation"]["vllm_cfg"] = {
-            "async_engine": True,
-            "expose_http_server": True,
-        }
-        mc.token_capture.enabled = True
+        """Report the rollout setting even when data-plane snapshots are enabled."""
+        mc = _make_master_config()
         mc.rollout_recovery.target_level = target_level
         mc.rollout_checkpointing = RolloutCheckpointConfig(
             snapshot_attempt_interval_s=snapshot_attempt_interval_s
@@ -2020,13 +1992,10 @@ class TestSetup:
         mc.checkpointing.checkpoint_dir = "msc://bucket/run/checkpoints"
         mc.checkpointing.save_data_plane = save_data_plane
 
-        with pytest.raises(
-            ValueError,
-            match="needs rollout snapshots, which an msc:// checkpointing.checkpoint_dir",
-        ) as raised:
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
+        with pytest.raises(ValueError, match="rollout snapshots.*msc://") as raised:
+            check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
-        assert str(raised.value).startswith(f"{cause} needs rollout snapshots")
+        assert cause in str(raised.value)
 
     # Every feature `prefix` cannot do yet; the PR that adds one deletes its case.
     @pytest.mark.parametrize(

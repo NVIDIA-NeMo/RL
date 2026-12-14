@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import TYPE_CHECKING, cast
+
 from pydantic import BaseModel
 
 from nemo_rl.config.validation.interfaces import EntryPoint
@@ -20,9 +22,45 @@ from nemo_rl.config.validation.unsupported_checks.utils import (
 )
 from nemo_rl.config.validation.utils import get_data_config
 
+if TYPE_CHECKING:
+    from nemo_rl.algorithms.single_controller_utils.config import (
+        MasterConfig as SingleControllerMasterConfig,
+    )
+
 
 def _check_checkpointing(config: BaseModel, *, entrypoint: EntryPoint) -> None:
-    pass
+    checkpointing = getattr(config, "checkpointing", None)
+    if checkpointing is None:
+        return
+
+    # resolve config
+    is_msc = str(checkpointing.checkpoint_dir).startswith("msc://")
+    snapshot_cause = None
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+        config = cast("SingleControllerMasterConfig", config)
+        recovery = config.rollout_recovery
+        if recovery.turn_checkpointing_enabled:
+            snapshot_cause = (
+                f"rollout_recovery.target_level='{recovery.target_level.value}'"
+            )
+        elif config.rollout_checkpointing.snapshot_attempt_interval_s is not None:
+            snapshot_cause = "rollout_checkpointing.snapshot_attempt_interval_s"
+
+    # rollout snapshots
+    if is_msc and snapshot_cause:
+        raise_unsupported_feature(
+            feature=f"rollout snapshots required by {snapshot_cause}",
+            condition="using an msc:// checkpointing.checkpoint_dir",
+            suggestion="use a local or shared filesystem for checkpointing.checkpoint_dir.",
+        )
+
+    # data-plane snapshots
+    if is_msc and checkpointing.save_data_plane:
+        raise_unsupported_feature(
+            feature="checkpointing.save_data_plane=true",
+            condition="using an msc:// checkpointing.checkpoint_dir",
+            suggestion="set checkpointing.save_data_plane=false or use a local or shared filesystem.",
+        )
 
 
 def _check_data(config: BaseModel, *, entrypoint: EntryPoint) -> None:
