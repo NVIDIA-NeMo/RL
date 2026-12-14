@@ -25,10 +25,13 @@ import tempfile
 
 import pytest
 
+from nemo_rl.distributed import numa_utils
 from nemo_rl.distributed.numa_utils import (
     _get_numa_node,
     _load_libnuma,
+    _normalize_pci_bus_id,
     _parse_cpulist,
+    _resolve_gpu_cpulist_from_sysfs,
     _set_numa_preferred,
     bind_to_gpu_numa,
     resolve_visible_gpu_id,
@@ -243,14 +246,127 @@ class TestBindToGpuNuma:
         monkeypatch.setenv("NRL_DISABLE_NUMA_BINDING", "1")
         assert bind_to_gpu_numa(0) is False
 
-    def test_missing_affinity_file(self, monkeypatch):
+    def test_missing_affinity_file_without_sysfs_fallback_logs_info(
+        self, monkeypatch, caplog
+    ):
         monkeypatch.delenv("NRL_DISABLE_NUMA_BINDING", raising=False)
+        monkeypatch.setattr(
+            numa_utils, "_resolve_gpu_cpulist_from_sysfs", lambda gpu_id: None
+        )
 
         old_path = _patch_affinity_path("/nonexistent/path")
         try:
-            assert bind_to_gpu_numa(0) is False
+            with caplog.at_level("INFO", logger="nemo_rl.distributed.numa_utils"):
+                assert bind_to_gpu_numa(0) is False
+            assert "NUMA binding skipped for GPU 0" in caplog.text
         finally:
             _patch_affinity_path(old_path)
+
+    def test_missing_affinity_file_falls_back_to_sysfs(self, monkeypatch):
+        monkeypatch.delenv("NRL_DISABLE_NUMA_BINDING", raising=False)
+        monkeypatch.setenv("NRL_DISABLE_NUMA_PREFERRED", "1")
+
+        group0, group1 = _split_available_cpus()
+        if group1 is None:
+            pytest.skip("need >= 2 available CPUs to exercise NUMA CPU binding")
+        cpus1 = ",".join(map(str, group1))
+        monkeypatch.setattr(
+            numa_utils,
+            "_resolve_gpu_cpulist_from_sysfs",
+            lambda gpu_id: cpus1 if gpu_id == 4 else None,
+        )
+
+        old_path = _patch_affinity_path("/nonexistent/path")
+        try:
+            assert bind_to_gpu_numa(4) is True
+            assert os.sched_getaffinity(0) == set(group1)
+        finally:
+            _patch_affinity_path(old_path)
+            _reset_all_bindings()
+
+    def test_sysfs_fallback_preserves_inherited_cpu_mask(self, monkeypatch):
+        monkeypatch.delenv("NRL_DISABLE_NUMA_BINDING", raising=False)
+        monkeypatch.setenv("NRL_DISABLE_NUMA_PREFERRED", "1")
+
+        group0, group1 = _split_available_cpus()
+        if group1 is None:
+            pytest.skip("need >= 2 available CPUs to exercise NUMA CPU binding")
+        # Restrict inherited mask to a single CPU from group1, while sysfs
+        # advertises all CPUs in group0 + group1.
+        restricted = {group1[0]}
+        wide_cpulist = ",".join(map(str, group0 + group1))
+        monkeypatch.setattr(
+            numa_utils,
+            "_resolve_gpu_cpulist_from_sysfs",
+            lambda gpu_id: wide_cpulist,
+        )
+
+        old_path = _patch_affinity_path("/nonexistent/path")
+        try:
+            os.sched_setaffinity(0, restricted)
+            assert bind_to_gpu_numa(0) is True
+            assert os.sched_getaffinity(0) == restricted
+        finally:
+            _patch_affinity_path(old_path)
+            _reset_all_bindings()
+
+    def test_sysfs_fallback_skips_disjoint_inherited_cpu_mask(
+        self, monkeypatch, caplog
+    ):
+        monkeypatch.delenv("NRL_DISABLE_NUMA_BINDING", raising=False)
+        monkeypatch.setenv("NRL_DISABLE_NUMA_PREFERRED", "1")
+
+        group0, group1 = _split_available_cpus()
+        if group1 is None:
+            pytest.skip("need >= 2 available CPUs to exercise NUMA CPU binding")
+        cpus1 = ",".join(map(str, group1))
+        monkeypatch.setattr(
+            numa_utils,
+            "_resolve_gpu_cpulist_from_sysfs",
+            lambda gpu_id: cpus1,
+        )
+
+        old_path = _patch_affinity_path("/nonexistent/path")
+        try:
+            os.sched_setaffinity(0, set(group0))
+            with caplog.at_level("INFO", logger="nemo_rl.distributed.numa_utils"):
+                assert bind_to_gpu_numa(0) is False
+            assert os.sched_getaffinity(0) == set(group0)
+            assert "disjoint" in caplog.text
+        finally:
+            _patch_affinity_path(old_path)
+            _reset_all_bindings()
+
+    def test_affinity_file_takes_priority_over_sysfs_fallback(self, monkeypatch):
+        monkeypatch.delenv("NRL_DISABLE_NUMA_BINDING", raising=False)
+        monkeypatch.setenv("NRL_DISABLE_NUMA_PREFERRED", "1")
+
+        group0, group1 = _split_available_cpus()
+        if group1 is None:
+            pytest.skip("need >= 2 available CPUs to exercise NUMA CPU binding")
+        cpus0 = ",".join(map(str, group0))
+        cpus1 = ",".join(map(str, group1))
+
+        def _unexpected_fallback(gpu_id):
+            raise AssertionError(
+                "sysfs fallback must not run when affinity file exists"
+            )
+
+        monkeypatch.setattr(
+            numa_utils, "_resolve_gpu_cpulist_from_sysfs", _unexpected_fallback
+        )
+
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
+            f.write(f"0:{cpus0}\n1:{cpus1}\n")
+            f.flush()
+            old_path = _patch_affinity_path(f.name)
+            try:
+                assert bind_to_gpu_numa(0) is True
+                assert os.sched_getaffinity(0) == set(group0)
+            finally:
+                _patch_affinity_path(old_path)
+                os.unlink(f.name)
+                _reset_all_bindings()
 
     def test_gpu_not_in_file(self, monkeypatch):
         monkeypatch.delenv("NRL_DISABLE_NUMA_BINDING", raising=False)
@@ -329,6 +445,116 @@ class TestBindToGpuNuma:
                 _patch_affinity_path(old_path)
                 os.unlink(f.name)
                 _reset_all_bindings()
+
+
+class TestSysfsNumaFallback:
+    """Test in-process NVML + sysfs NUMA discovery helpers."""
+
+    @pytest.mark.parametrize(
+        "raw,expected",
+        [
+            (b"00000000:03:00.0", "0000:03:00.0"),
+            ("00000000:84:00.0\n", "0000:84:00.0"),
+            ("0000:B6:00.0", "0000:b6:00.0"),
+            ("00010002:03:00.0", "00010002:03:00.0"),
+        ],
+    )
+    def test_normalize_pci_bus_id(self, raw, expected):
+        assert _normalize_pci_bus_id(raw) == expected
+
+    def test_resolves_cpulist_from_sysfs(self, monkeypatch, tmp_path):
+        pci_root = tmp_path / "pci"
+        node_root = tmp_path / "node"
+        (pci_root / "0000:84:00.0").mkdir(parents=True)
+        (pci_root / "0000:84:00.0" / "numa_node").write_text("1\n")
+        (node_root / "node1").mkdir(parents=True)
+        (node_root / "node1" / "cpulist").write_text("96-191,288-383\n")
+
+        monkeypatch.setattr(
+            numa_utils,
+            "_get_gpu_pci_bus_id",
+            lambda gpu_id: "0000:84:00.0" if gpu_id == 4 else None,
+        )
+        assert (
+            _resolve_gpu_cpulist_from_sysfs(
+                4, pci_root=str(pci_root), node_root=str(node_root)
+            )
+            == "96-191,288-383"
+        )
+        assert (
+            _resolve_gpu_cpulist_from_sysfs(
+                0, pci_root=str(pci_root), node_root=str(node_root)
+            )
+            is None
+        )
+
+    @pytest.mark.parametrize(
+        "numa_text,cpulist_text", [("-1\n", "0-3\n"), ("0\n", "\n")]
+    )
+    def test_skips_invalid_numa_node_or_empty_cpulist(
+        self, monkeypatch, tmp_path, numa_text, cpulist_text
+    ):
+        pci_root = tmp_path / "pci"
+        node_root = tmp_path / "node"
+        (pci_root / "0000:03:00.0").mkdir(parents=True)
+        (pci_root / "0000:03:00.0" / "numa_node").write_text(numa_text)
+        (node_root / "node0").mkdir(parents=True)
+        (node_root / "node0" / "cpulist").write_text(cpulist_text)
+
+        monkeypatch.setattr(
+            numa_utils, "_get_gpu_pci_bus_id", lambda gpu_id: "0000:03:00.0"
+        )
+        assert (
+            _resolve_gpu_cpulist_from_sysfs(
+                0, pci_root=str(pci_root), node_root=str(node_root)
+            )
+            is None
+        )
+
+    def test_get_gpu_pci_bus_id_prefers_cuda_uuid_when_initialized(self, monkeypatch):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+
+        import pynvml
+
+        from nemo_rl.utils import nvml as nvml_mod
+
+        called: list[tuple[str, object]] = []
+
+        def _by_uuid(uuid_str):
+            called.append(("uuid", uuid_str))
+            return "handle_uuid"
+
+        def _by_index(idx):
+            called.append(("index", idx))
+            return "handle_index"
+
+        monkeypatch.setattr(nvml_mod, "nvml_context", lambda: nullcontext())
+        monkeypatch.setattr(
+            numa_utils,
+            "_get_initialized_cuda_device_uuid",
+            lambda: "GPU-11111111-2222-3333-4444-555555555555",
+        )
+        monkeypatch.setattr(pynvml, "nvmlDeviceGetHandleByUUID", _by_uuid)
+        monkeypatch.setattr(pynvml, "nvmlDeviceGetHandleByIndex", _by_index)
+        monkeypatch.setattr(
+            pynvml,
+            "nvmlDeviceGetPciInfo",
+            lambda h: SimpleNamespace(
+                busId=b"00000000:84:00.0" if h == "handle_uuid" else b"00000000:03:00.0"
+            ),
+        )
+
+        assert numa_utils._get_gpu_pci_bus_id(0) == "0000:84:00.0"
+        assert called == [("uuid", "GPU-11111111-2222-3333-4444-555555555555")]
+
+        # When CUDA is not initialized, fall back to NVML index lookup.
+        called.clear()
+        monkeypatch.setattr(
+            numa_utils, "_get_initialized_cuda_device_uuid", lambda: None
+        )
+        assert numa_utils._get_gpu_pci_bus_id(0) == "0000:03:00.0"
+        assert called == [("index", 0)]
 
 
 class TestSetNumaPreferred:
