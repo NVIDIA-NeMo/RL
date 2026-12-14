@@ -122,6 +122,24 @@ def queue_sampler(request: pytest.FixtureRequest) -> SamplerConfig:
     return request.param
 
 
+def test_sglang_validation_requires_native_noncolocated_rollouts() -> None:
+    cfg = _master_config()
+    cfg.grpo.val_period = 1
+    cfg.env["should_use_nemo_gym"] = False
+    generation = cfg.policy["generation"]
+    generation["backend"] = "sglang"
+    validate_single_controller_config(cfg)
+
+    generation["colocated"]["enabled"] = True
+    with pytest.raises(ValueError, match="colocated.enabled=false"):
+        validate_single_controller_config(cfg)
+
+    generation["colocated"]["enabled"] = False
+    cfg.env["should_use_nemo_gym"] = True
+    with pytest.raises(NotImplementedError, match="native environments"):
+        validate_single_controller_config(cfg)
+
+
 def test_queue_recycle_rejects_dynamic_filtering(queue_sampler: SamplerConfig) -> None:
     cfg = _master_config(sampler=queue_sampler)
     cfg.grpo.max_num_epochs = None
