@@ -2249,14 +2249,7 @@ def resolve_automodel_grpo_chunk_alignment(
     ):
         return 1
 
-    sample_alignment = sample_multiple(
-        policy,
-        policy_dp,
-        logprob_required=any(logprob_passes_required(master_config, grpo)),
-    )
-    group_multiple = sample_alignment // math.gcd(
-        sample_alignment, grpo.num_generations_per_prompt
-    )
+    group_multiple = resolve_grpo_group_multiple(master_config, policy_dp)
     if grpo.num_prompts_per_step % group_multiple:
         raise ValueError(
             f"AutoModel streaming requires num_prompts_per_step divisible by {group_multiple}"
