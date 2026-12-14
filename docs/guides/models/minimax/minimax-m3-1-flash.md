@@ -43,7 +43,6 @@ See the [SingleController guide](../../single-controller.md) and [Cluster Setup]
 ## Key Recipe Settings
 
 - `policy.hf_config_overrides.quantization_config: null` makes vLLM allocate BF16 weights for refit, while AutoModel still dequantizes the mixed MXFP8/NVFP4 base checkpoint from `config.json` into BF16 training weights.
-- `policy.automodel_cfg.moe_parallelizer.reshard_after_forward: true` reshards expert parameters after each forward pass to fit full-parameter BF16 training at `CP=1, EP=128`.
 - `policy.make_sequence_length_divisible_by: 128` aligns padded forward batches with the 128-token sparse-attention block size and HybridEP's chunk granularity.
 - Transformer Engine `FusedAdam` runs with `master_weights: true`, `store_param_remainders: true`, and BF16 moments, paired with `policy.offload_optimizer_for_logprob: true`.
 - `async_rl.generation_fleet_health.refit_timeout_s: 900.0` accommodates the ~330 s full-parameter BF16 NCCL weight broadcast across 256 GPUs (above the 300 s default).
