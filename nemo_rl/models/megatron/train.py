@@ -14,6 +14,7 @@
 
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from functools import partial
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union, cast
 
@@ -41,6 +42,7 @@ from megatron.core.utils import (
 
 from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
+    apply_temperature_scaling,
     need_top_k_or_top_p_filtering,
     replays_sampler_support,
 )
@@ -281,23 +283,6 @@ def model_forward(
     return output_tensor
 
 
-def apply_temperature_scaling(
-    logits: torch.Tensor, sampling_params: Optional[TrainingSamplingParams]
-) -> torch.Tensor:
-    """Apply temperature scaling to logits.
-
-    Args:
-        logits: Logits tensor to scale
-        sampling_params: Sampling parameters
-
-    Returns:
-        torch.Tensor: Temperature-scaled logits
-    """
-    if sampling_params is not None and sampling_params.temperature != 1.0:
-        logits.div_(sampling_params.temperature)
-    return logits
-
-
 def forward_with_post_processing_fn(
     data_iterator: Iterator[ProcessedMicrobatch],
     model: GPTModel,
@@ -447,27 +432,9 @@ def forward_with_post_processing_fn(
             packed_seq_params=packed_seq_params,
         )
 
-    # Non-last pipeline stages output inter-stage hidden states, not logits.
-    # Only scale logits for sampling-oriented post-processors (not direct SFT labels).
-    if (
-        (not model_parallel_is_initialized() or is_pipeline_last_stage())
-        and labels_cp_sharded is None
-        and isinstance(
-            post_processing_fn,
-            (
-                LossPostProcessor,
-                LogprobsPostProcessor,
-                TeacherFullPayloadPostProcessor,
-                TopkLogitsPostProcessor,
-            ),
-        )
-    ):
-        # Temperature scaling is element-wise, directly applying it here.
-        # Other sampling parameters like top-k and top-p need the logits from whole vocabulary,
-        # so applying them when gathering logits from vocab parallel (called in LossPostProcessor and LogprobsPostProcessor).
-        apply_temperature_scaling(output_tensor, sampling_params)
-
     # Use type checking to dispatch to the correct post-processing method
+    # (temperature scaling and top-k/top-p filtering live in loss_input.py
+    # and the sampling-oriented post-processors so raw logits enter the path).
     if isinstance(post_processing_fn, LossPostProcessor):
         post_processing_fn_wrapped = post_processing_fn(
             data_dict=data_dict,
@@ -475,6 +442,7 @@ def forward_with_post_processing_fn(
             global_valid_seqs=global_valid_seqs,
             global_valid_toks=global_valid_toks,
             prepacked_loss_mask=loss_mask_cp_sharded,
+            sampling_params=sampling_params,
         )
     elif isinstance(post_processing_fn, LogprobsPostProcessor):
         assert original_seq_length is not None
@@ -486,6 +454,7 @@ def forward_with_post_processing_fn(
             cu_seqlens=(
                 None if packed_seq_params is None else packed_seq_params.cu_seqlens_q
             ),
+            sampling_params=sampling_params,
         )
     elif isinstance(post_processing_fn, TeacherFullPayloadPostProcessor):
         assert original_seq_length is not None
@@ -499,6 +468,7 @@ def forward_with_post_processing_fn(
                 if opd_full_capture is None
                 else opd_full_capture.get_hidden_states()
             ),
+            sampling_params=sampling_params,
         )
     elif isinstance(post_processing_fn, TopkLogitsPostProcessor):
         assert original_seq_length is not None
@@ -506,6 +476,7 @@ def forward_with_post_processing_fn(
             data_dict=data_dict,
             cu_seqlens_padded=cu_seqlens_padded,
             original_seq_length=original_seq_length,
+            sampling_params=sampling_params,
         )
     else:
         raise TypeError(
@@ -659,6 +630,7 @@ class LossPostProcessor:
         global_valid_seqs: Optional[torch.Tensor] = None,
         global_valid_toks: Optional[torch.Tensor] = None,
         prepacked_loss_mask: Optional[torch.Tensor] = None,
+        sampling_params: Optional[TrainingSamplingParams] = None,
     ) -> Callable[[torch.Tensor], Tuple[torch.Tensor, Dict[str, Any]]]:
         """Create a loss post-processing function for training.
 
@@ -729,6 +701,11 @@ class LossPostProcessor:
 
             return _counteract_direct_mcore_loss_averaging
 
+        effective_sampling_params = (
+            self.sampling_params
+            if self.sampling_params is not None
+            else sampling_params
+        )
         # A custom prepare_fn (e.g. value models) overrides the default logit prep.
         logprob_chunk_size = self.cfg.get("logprob_chunk_size", None)
         if self.prepare_fn is not None:
@@ -736,7 +713,7 @@ class LossPostProcessor:
         else:
             prepare_loss_input_wrapped = partial(
                 prepare_loss_input,
-                sampling_params=self.sampling_params,
+                sampling_params=effective_sampling_params,
                 d2t=self.d2t,
                 chunk_size=logprob_chunk_size,
                 teacher_output_layer_weight_by_index=self.teacher_output_layer_weight_by_index,
@@ -759,7 +736,7 @@ class LossPostProcessor:
                 wrapper_cls = SequencePackingFusionLossWrapper
                 prepare_fn = partial(
                     prepare_packed_loss_input,
-                    sampling_params=self.sampling_params,
+                    sampling_params=effective_sampling_params,
                     chunk_size=logprob_chunk_size,
                     reuse_logits_storage=bool(
                         self.cfg["megatron_cfg"].get("reuse_logits_storage")
@@ -905,6 +882,7 @@ class LogprobsPostProcessor:
         cu_seqlens_padded: Optional[torch.Tensor | CpuIntTuple],
         original_seq_length: int,
         cu_seqlens: Optional[torch.Tensor | CpuIntTuple] = None,
+        sampling_params: Optional[TrainingSamplingParams] = None,
     ) -> Callable[[torch.Tensor], Tuple[torch.Tensor, Dict[str, torch.Tensor]]]:
         """Create a post-processing function that computes token log probabilities.
 
@@ -928,59 +906,69 @@ class LogprobsPostProcessor:
             assert cu_seqlens_padded is not None
             cu_seqlens_padded_cpu = to_cpu_int_tuple(cu_seqlens_padded)
 
+        effective_sampling_params = (
+            self.sampling_params
+            if self.sampling_params is not None
+            else sampling_params
+        )
+
         def processor_fn_inner(output_tensor):
             if self.use_fused_linear_logprobs:
                 token_logprobs = output_tensor.to(torch.float32)
                 token_logprobs = token_logprobs[:, : original_seq_length - 1]
-            elif replays_sampler_support(self.sampling_params):
-                # Same support-renormalized log-probs as the actor loss.
-                packed = self.cfg["sequence_packing"]["enabled"]
-                assert not packed or cu_seqlens is not None
-                token_logprobs, _ = sampler_support_logprobs(
-                    output_tensor,
-                    data_dict,
-                    self.sampling_params,
-                    vocab_parallel_rank=get_tensor_model_parallel_rank(),
-                    vocab_parallel_group=get_tensor_model_parallel_group(),
-                    context_parallel_group=(
-                        get_context_parallel_group() if packed else None
-                    ),
-                    chunk_size=self.cfg.get("logprob_chunk_size", None),
-                    cu_seqlens_q=to_cpu_int_tuple(cu_seqlens) if packed else None,
-                    cu_seqlens_q_padded=cu_seqlens_padded_cpu,
-                )
-            elif self.cfg["sequence_packing"]["enabled"]:
-                assert cu_seqlens_padded_cpu is not None
-                tp_grp = get_tensor_model_parallel_group()
-                tp_rank = get_tensor_model_parallel_rank()
-                logprob_chunk_size = self.cfg.get("logprob_chunk_size", None)
-                token_logprobs = from_parallel_logits_to_logprobs_packed_sequences(
-                    output_tensor,
-                    target=input_ids,
-                    cu_seqlens_padded=cu_seqlens_padded_cpu,
-                    unpacked_seqlen=original_seq_length,
-                    vocab_start_index=tp_rank * output_tensor.shape[-1],
-                    vocab_end_index=(tp_rank + 1) * output_tensor.shape[-1],
-                    group=tp_grp,
-                    inference_only=True,
-                    cp_group=get_context_parallel_group(),
-                    chunk_size=logprob_chunk_size,
-                    sampling_params=self.sampling_params,
-                )
             else:
-                tp_grp = get_tensor_model_parallel_group()
-                tp_rank = get_tensor_model_parallel_rank()
-                logprob_chunk_size = self.cfg.get("logprob_chunk_size", None)
-                token_logprobs = from_parallel_logits_to_logprobs(
-                    output_tensor,
-                    target=unpacked_input_ids,
-                    vocab_start_index=tp_rank * output_tensor.shape[-1],
-                    vocab_end_index=(tp_rank + 1) * output_tensor.shape[-1],
-                    tp_group=tp_grp,
-                    inference_only=True,
-                    chunk_size=logprob_chunk_size,
-                    sampling_params=self.sampling_params,
+                output_tensor = apply_temperature_scaling(
+                    output_tensor, effective_sampling_params
                 )
+                if replays_sampler_support(effective_sampling_params):
+                    # Same support-renormalized log-probs as the actor loss.
+                    packed = self.cfg["sequence_packing"]["enabled"]
+                    assert not packed or cu_seqlens is not None
+                    token_logprobs, _ = sampler_support_logprobs(
+                        output_tensor,
+                        data_dict,
+                        effective_sampling_params,
+                        vocab_parallel_rank=get_tensor_model_parallel_rank(),
+                        vocab_parallel_group=get_tensor_model_parallel_group(),
+                        context_parallel_group=(
+                            get_context_parallel_group() if packed else None
+                        ),
+                        chunk_size=self.cfg.get("logprob_chunk_size", None),
+                        cu_seqlens_q=to_cpu_int_tuple(cu_seqlens) if packed else None,
+                        cu_seqlens_q_padded=cu_seqlens_padded_cpu,
+                    )
+                elif self.cfg["sequence_packing"]["enabled"]:
+                    assert cu_seqlens_padded_cpu is not None
+                    tp_grp = get_tensor_model_parallel_group()
+                    tp_rank = get_tensor_model_parallel_rank()
+                    logprob_chunk_size = self.cfg.get("logprob_chunk_size", None)
+                    token_logprobs = from_parallel_logits_to_logprobs_packed_sequences(
+                        output_tensor,
+                        target=input_ids,
+                        cu_seqlens_padded=cu_seqlens_padded_cpu,
+                        unpacked_seqlen=original_seq_length,
+                        vocab_start_index=tp_rank * output_tensor.shape[-1],
+                        vocab_end_index=(tp_rank + 1) * output_tensor.shape[-1],
+                        group=tp_grp,
+                        inference_only=True,
+                        cp_group=get_context_parallel_group(),
+                        chunk_size=logprob_chunk_size,
+                        sampling_params=effective_sampling_params,
+                    )
+                else:
+                    tp_grp = get_tensor_model_parallel_group()
+                    tp_rank = get_tensor_model_parallel_rank()
+                    logprob_chunk_size = self.cfg.get("logprob_chunk_size", None)
+                    token_logprobs = from_parallel_logits_to_logprobs(
+                        output_tensor,
+                        target=unpacked_input_ids,
+                        vocab_start_index=tp_rank * output_tensor.shape[-1],
+                        vocab_end_index=(tp_rank + 1) * output_tensor.shape[-1],
+                        tp_group=tp_grp,
+                        inference_only=True,
+                        chunk_size=logprob_chunk_size,
+                        sampling_params=effective_sampling_params,
+                    )
 
             # Prepend 0 logprob for first token to maintain same sequence length as input
             token_logprobs = torch.cat(
@@ -989,7 +977,7 @@ class LogprobsPostProcessor:
 
             # Preserve -inf only on valid tokens outside the policy support. The
             # actor loss excludes these positions before sanitizing logprobs.
-            if need_top_k_or_top_p_filtering(self.sampling_params):
+            if need_top_k_or_top_p_filtering(effective_sampling_params):
                 mask = data_dict["token_mask"] * data_dict["sample_mask"].unsqueeze(-1)
                 token_logprobs = mask_filtered_logprobs_outside_tokens(
                     token_logprobs, mask
@@ -1036,7 +1024,7 @@ class TeacherFullPayloadPostProcessor:
         self.sampling_params = sampling_params
         self.keep_payload_on_gpu = keep_payload_on_gpu
         self._logprobs_post_processor = LogprobsPostProcessor(
-            cfg=cfg, sampling_params=sampling_params
+            cfg=cfg, sampling_params=None
         )
 
     def __call__(
@@ -1046,6 +1034,7 @@ class TeacherFullPayloadPostProcessor:
         cu_seqlens_padded: Optional[torch.Tensor | CpuIntTuple],
         original_seq_length: int,
         hidden_states: Optional[torch.Tensor] = None,
+        sampling_params: Optional[TrainingSamplingParams] = None,
     ) -> Callable[[torch.Tensor], Tuple[torch.Tensor, Dict[str, torch.Tensor]]]:
         """Create the post-processing function for a teacher full-payload forward.
 
@@ -1069,18 +1058,35 @@ class TeacherFullPayloadPostProcessor:
             cu_seqlens_padded_cpu = to_cpu_int_tuple(cu_seqlens_padded)
             seq_lengths_cpu = to_cpu_int_tuple(data_dict["input_lengths"])
 
+        effective_sampling_params = (
+            self.sampling_params
+            if self.sampling_params is not None
+            else sampling_params
+        )
+        # Scale once in processor_fn_inner and share the scaled logits between
+        # logprobs and the logits payload; pass temperature=1.0 to the inner
+        # logprob processor so it keeps any top-k/top-p filters without scaling twice.
+        inner_sp = (
+            replace(effective_sampling_params, temperature=1.0)
+            if effective_sampling_params is not None
+            else None
+        )
         logprobs_fn = self._logprobs_post_processor(
             data_dict=data_dict,
             input_ids=input_ids,
             cu_seqlens_padded=cu_seqlens_padded_cpu,
             original_seq_length=original_seq_length,
+            sampling_params=inner_sp,
         )
         cp_size = self.cfg["megatron_cfg"]["context_parallel_size"]
         batch_size = data_dict["input_ids"].shape[0]
         unpacked_seqlen = data_dict["input_ids"].shape[1]
 
         def processor_fn_inner(output_tensor):
-            _, logprob_outputs = logprobs_fn(output_tensor)
+            scaled_logits = apply_temperature_scaling(
+                output_tensor, effective_sampling_params
+            )
+            _, logprob_outputs = logprobs_fn(scaled_logits)
 
             if self.payload == "hidden_states":
                 if hidden_states is None:
@@ -1099,7 +1105,7 @@ class TeacherFullPayloadPostProcessor:
                 )
 
                 payload_local = gather_from_tensor_model_parallel_region(
-                    output_tensor, get_tensor_model_parallel_group()
+                    scaled_logits, get_tensor_model_parallel_group()
                 )
 
             if payload_local.shape[1] != output_tensor.shape[1]:
@@ -1186,15 +1192,22 @@ class TeacherFullPayloadPostProcessor:
 
 
 class TopkLogitsPostProcessor:
-    def __init__(self, cfg: PolicyConfig, k: int):
+    def __init__(
+        self,
+        cfg: PolicyConfig,
+        k: int,
+        sampling_params: Optional[TrainingSamplingParams] = None,
+    ):
         self.cfg = cfg
         self.k = k
+        self.sampling_params = sampling_params
 
     def __call__(
         self,
         data_dict: BatchedDataDict[Any],
         cu_seqlens_padded: Optional[torch.Tensor | CpuIntTuple],
         original_seq_length: int,
+        sampling_params: Optional[TrainingSamplingParams] = None,
     ) -> Callable[[torch.Tensor], Tuple[torch.Tensor, Dict[str, torch.Tensor]]]:
         """Create a post-processing function that computes top-k logits and indices.
 
@@ -1221,7 +1234,16 @@ class TopkLogitsPostProcessor:
             cu_seqlens_padded_cpu = to_cpu_int_tuple(cu_seqlens_padded)
             seq_lengths_cpu = to_cpu_int_tuple(data_dict["input_lengths"])
 
+        effective_sampling_params = (
+            self.sampling_params
+            if self.sampling_params is not None
+            else sampling_params
+        )
+
         def processor_fn_inner(output_tensor):
+            output_tensor = apply_temperature_scaling(
+                output_tensor, effective_sampling_params
+            )
             tp_grp = get_tensor_model_parallel_group()
             tp_rank = get_tensor_model_parallel_rank()
             vocab_shard_size = output_tensor.shape[-1]

@@ -114,11 +114,11 @@ class _DraftRuntimeBase:
         if self.capture is None:
             self.capture = DSparkHiddenCapture(policy_model, self._capture_layer_ids())
 
-    def stash_teacher_logits(self, logits: torch.Tensor, need_clone: bool) -> None:
-        """Record the policy's raw logits before any in-place temperature scaling.
+    def stash_teacher_logits(self, logits: torch.Tensor) -> None:
+        """Record a detached view of the policy's raw logits for draft distillation.
 
-        With temperature 1.0 no scaling happens and a detached view is exact and
-        free; otherwise the in-place div would corrupt the view, so clone first.
+        Temperature scaling is applied out-of-place in ``loss_input.py``, so
+        raw logits are never mutated and no defensive clone is needed.
 
         Under TP the logits arrive as a vocab-sharded DTensor; it is stashed
         as-is and gathered to the full vocab lazily in ``compute_loss`` so the
@@ -132,8 +132,7 @@ class _DraftRuntimeBase:
                     f"but got a plain {type(logits).__name__}; a bare local "
                     "shard cannot be gathered safely."
                 )
-        raw = logits.detach()
-        self._teacher_logits = raw.clone() if need_clone else raw
+        self._teacher_logits = logits.detach()
 
     def _require_capture_and_teacher(self) -> torch.Tensor:
         """Common compute_loss preamble: guards plus the stashed teacher."""

@@ -20,6 +20,7 @@ import torch
 
 from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
+    apply_temperature_scaling,
     need_top_k_or_top_p_filtering,
     replays_sampler_support,
 )
@@ -368,6 +369,17 @@ def prepare_loss_input(
     """
     if getattr(loss_fn, "score_centering", False):
         _validate_score_centering_data(data)
+
+    # Apply temperature scaling here (right before top-k / top-p, matching the
+    # vLLM sampler order) so all backends hand raw logits to the loss path.
+    # Draft distillation always consumes raw teacher logits, and fused linear
+    # logprobs already receives 2D precomputed log-probabilities.
+    if loss_fn.input_type != LossInputType.DRAFT and not (
+        loss_fn.input_type == LossInputType.LOGPROB
+        and getattr(loss_fn, "use_fused_linear_logprobs", False)
+    ):
+        logits = apply_temperature_scaling(logits, sampling_params)
+
     if loss_fn.input_type == LossInputType.LOGIT:
         loss_input = {"logits": logits}
 
@@ -692,6 +704,18 @@ def prepare_packed_loss_input(
     # top-k/top-p kernels filter in the dtype they get, so they take float32.
     keeps_logits_dtype = chunk_size is not None and (
         replay or not need_top_k_or_top_p_filtering(sampling_params)
+    )
+    # Apply temperature scaling right before top-k / top-p filtering (same
+    # order as the vLLM sampler). When reuse_logits_storage is enabled, the
+    # caller guarantees exclusive ownership of logits, so scaling in-place
+    # avoids materializing an extra full packed logits copy before chunking.
+    can_scale_in_place = (
+        reuse_logits_storage
+        and keeps_logits_dtype
+        and not (logits.requires_grad and logits.is_leaf)
+    )
+    logits = apply_temperature_scaling(
+        logits, sampling_params, in_place=can_scale_in_place
     )
     logits_for_logprobs = logits if keeps_logits_dtype else logits.to(torch.float32)
 

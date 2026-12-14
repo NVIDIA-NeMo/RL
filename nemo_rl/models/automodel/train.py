@@ -44,6 +44,7 @@ from transformers.models.gemma3.modeling_gemma3 import (
 
 from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
+    apply_temperature_scaling,
     apply_top_k_top_p,
     need_top_k_or_top_p_filtering,
     replays_sampler_support,
@@ -266,30 +267,6 @@ def extract_logits(
         return outputs.logits
 
 
-def need_temperature_scaling(
-    sampling_params: Optional[TrainingSamplingParams],
-) -> bool:
-    """Whether apply_temperature_scaling will mutate the logits in place."""
-    return sampling_params is not None and sampling_params.temperature != 1.0
-
-
-def apply_temperature_scaling(
-    logits: torch.Tensor, sampling_params: Optional[TrainingSamplingParams]
-) -> torch.Tensor:
-    """Apply temperature scaling to logits.
-
-    Args:
-        logits: Logits tensor to scale
-        sampling_params: Sampling parameters
-
-    Returns:
-        torch.Tensor: Temperature-scaled logits
-    """
-    if need_temperature_scaling(sampling_params):
-        logits.div_(sampling_params.temperature)
-    return logits
-
-
 def apply_top_k_top_p_filtering_for_local_logits(
     logits: torch.Tensor, sampling_params: Optional[TrainingSamplingParams]
 ) -> torch.Tensor:
@@ -406,39 +383,24 @@ def post_process_logits(
     sampling_params: Optional[TrainingSamplingParams],
     sequence_dim: int,
 ) -> Tuple[Any, dict[str, Any]]:
-    """Apply sampling parameters and compute (result, metrics) from logits.
+    """Compute (result, metrics) from raw model logits.
 
     Shared by the regular forward path and the pipeline loss callback.
-    Temperature scaling modifies logits in place.
+    Temperature scaling and top-k/top-p filtering are applied inside
+    ``loss_input.py`` and the sampling-oriented post-processors so the loss
+    path always receives raw logits.
     """
     data_dict = processed_mb.data_dict
     processed_inputs = processed_mb.processed_inputs
 
-    # Draft co-training distills against the policy's raw logits; stash them
-    # before the (in-place) temperature scaling below mutates the tensor.
+    # Draft co-training distills against the policy's raw logits. Temperature
+    # scaling is applied out-of-place in loss_input.py, so a detached view
+    # suffices without cloning.
     if (
         isinstance(post_processing_fn, LossPostProcessor)
         and post_processing_fn.draft_runtime is not None
     ):
-        post_processing_fn.draft_runtime.stash_teacher_logits(
-            logits, need_clone=need_temperature_scaling(sampling_params)
-        )
-
-    # Apply temperature scaling only for sampling-oriented post-processors
-    # Score computations should use unscaled logits
-    if isinstance(
-        post_processing_fn,
-        (
-            LossPostProcessor,
-            LogprobsPostProcessor,
-            TopkLogitsPostProcessor,
-            FullLogitsPostProcessor,
-        ),
-    ):
-        # Temperature scaling is element-wise, directly applying it here.
-        # Other sampling parameters like top-k and top-p need the logits from whole vocabulary,
-        # so applying them when gathering logits from vocab parallel (called in LossPostProcessor and LogprobsPostProcessor).
-        logits = apply_temperature_scaling(logits, sampling_params)
+        post_processing_fn.draft_runtime.stash_teacher_logits(logits)
 
     # Apply the post-processing function directly based on type
     if isinstance(post_processing_fn, LossPostProcessor):
@@ -450,6 +412,7 @@ def post_process_logits(
             global_valid_toks=global_valid_toks,
             cp_sharder=cp_sharder,
             sequence_dim=sequence_dim,
+            sampling_params=sampling_params,
         )
     elif isinstance(
         post_processing_fn,
@@ -463,6 +426,7 @@ def post_process_logits(
             original_seq_len=processed_mb.original_seq_len,
             cp_sharder=cp_sharder,
             sequence_dim=sequence_dim,
+            sampling_params=sampling_params,
         )
         if isinstance(post_processing_fn, LogprobsPostProcessor):
             metrics = {"logprobs": result}
@@ -478,6 +442,7 @@ def post_process_logits(
             original_seq_len=processed_mb.original_seq_len,
             cp_sharder=cp_sharder,
             sequence_dim=sequence_dim,
+            sampling_params=sampling_params,
         )
         metrics = {"full_logits": result}
     elif isinstance(post_processing_fn, ScorePostProcessor):
@@ -736,6 +701,7 @@ class LossPostProcessor:
         *,
         cp_sharder: Optional[ContextParallelSharder],
         sequence_dim: int = 1,
+        sampling_params: Optional[TrainingSamplingParams] = None,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Compute loss from logits.
 
@@ -778,12 +744,17 @@ class LossPostProcessor:
         # ``_tp_target_logprobs`` already chunks a local vocabulary, but it is
         # plain autograd and so keeps every chunk's FP32 log_softmax alive for
         # backward; ``ChunkedDistributedLogprob`` recomputes per chunk instead.
+        effective_sampling_params = (
+            self.sampling_params
+            if self.sampling_params is not None
+            else sampling_params
+        )
         chunk_size = self.cfg.get("logprob_chunk_size")
         local_vocab_group = None
         if (
             chunk_size is not None
             and self.loss_fn.input_type == LossInputType.LOGPROB
-            and not need_top_k_or_top_p_filtering(self.sampling_params)
+            and not need_top_k_or_top_p_filtering(effective_sampling_params)
             and not isinstance(logits, DTensor)
         ):
             if chunk_size <= 0:
@@ -798,7 +769,7 @@ class LossPostProcessor:
         # Wrap prepare_loss_input with sampling_params
         prepare_loss_input_wrapped = partial(
             prepare_loss_input,
-            sampling_params=self.sampling_params,
+            sampling_params=effective_sampling_params,
             chunk_size=chunk_size if local_vocab_group is not None else None,
             vocab_parallel_group=local_vocab_group,
             vocab_parallel_rank=0 if local_vocab_group is not None else None,
@@ -889,6 +860,7 @@ class LogprobsPostProcessor:
         *,
         cp_sharder: Optional[ContextParallelSharder],
         sequence_dim: int = 1,
+        sampling_params: Optional[TrainingSamplingParams] = None,
     ) -> torch.Tensor:
         """Compute token log probabilities from logits.
 
@@ -901,14 +873,22 @@ class LogprobsPostProcessor:
             cp_sharder: Per-microbatch Automodel sequence-layout owner, or None
                 when context parallelism is inactive.
             sequence_dim: Sequence dimension
+            sampling_params: Optional fallback sampling parameters if not set on
+                the post-processor.
 
         Returns:
             Token log probabilities [batch_size, seq_length]. Filtering leaves
             policy support information in logprobs for the actor loss.
         """
+        effective_sampling_params = (
+            self.sampling_params
+            if self.sampling_params is not None
+            else sampling_params
+        )
         input_lengths = data_dict["input_lengths"]
+        logits = apply_temperature_scaling(logits, effective_sampling_params)
 
-        if replays_sampler_support(self.sampling_params):
+        if replays_sampler_support(effective_sampling_params):
             # Same support-renormalized log-probs as the actor loss (score
             # centering runs Automodel with TP=1, CP=1).
             cu_seqlens = None
@@ -919,7 +899,7 @@ class LogprobsPostProcessor:
             token_logprobs, _ = sampler_support_logprobs(
                 logits,
                 data_dict,
-                self.sampling_params,
+                effective_sampling_params,
                 chunk_size=self.logprob_chunk_size,
                 cp_sharder=cp_sharder,
                 cu_seqlens_q=cu_seqlens,
@@ -948,7 +928,7 @@ class LogprobsPostProcessor:
                 canonical_input_ids,
                 cp_sharder,
                 chunk_size=self.logprob_chunk_size,
-                sampling_params=self.sampling_params,  # top-k and top-p filtering
+                sampling_params=effective_sampling_params,  # top-k and top-p filtering
             )
 
             assert token_logprobs.shape[1] == seq_len - 1
@@ -960,12 +940,14 @@ class LogprobsPostProcessor:
                     logits,
                     processed_inputs.input_ids,
                     chunk_size=self.logprob_chunk_size,
-                    sampling_params=self.sampling_params,  # top-k and top-p filtering
+                    sampling_params=effective_sampling_params,  # top-k and top-p filtering
                 )
             else:
                 # Non-DTensor path (no TP sharding)
                 token_logprobs = self._compute_local_logprobs(
-                    logits, processed_inputs.input_ids
+                    logits,
+                    processed_inputs.input_ids,
+                    sampling_params=effective_sampling_params,
                 )
 
         # Prepend 0 for first token to maintain sequence length
@@ -1006,7 +988,7 @@ class LogprobsPostProcessor:
 
         # Preserve -inf only on valid tokens outside the policy support. The
         # actor loss excludes these positions before sanitizing logprobs.
-        if need_top_k_or_top_p_filtering(self.sampling_params):
+        if need_top_k_or_top_p_filtering(effective_sampling_params):
             mask = data_dict["token_mask"] * data_dict["sample_mask"].unsqueeze(-1)
             token_logprobs = mask_filtered_logprobs_outside_tokens(token_logprobs, mask)
 
@@ -1016,6 +998,8 @@ class LogprobsPostProcessor:
         self,
         logits: torch.Tensor,
         input_ids: torch.Tensor,
+        *,
+        sampling_params: Optional[TrainingSamplingParams] = None,
     ) -> torch.Tensor:
         """Compute logprobs locally without distributed processing.
 
@@ -1045,10 +1029,13 @@ class LogprobsPostProcessor:
 
         logits = logits[:, :target_seq_len, :]
 
+        effective_sampling_params = (
+            sampling_params if sampling_params is not None else self.sampling_params
+        )
         if self.logprob_chunk_size is None:
             logits = logits.to(torch.float32).contiguous()
             logits = apply_top_k_top_p_filtering_for_local_logits(
-                logits, self.sampling_params
+                logits, effective_sampling_params
             )
             log_probs = torch.nn.functional.log_softmax(logits, dim=-1)
             token_logprobs = log_probs.gather(
@@ -1063,7 +1050,7 @@ class LogprobsPostProcessor:
             chunk_logits = logits[:, chunk_start:chunk_end, :].to(torch.float32)
             chunk_logits = chunk_logits.contiguous()
             chunk_logits = apply_top_k_top_p_filtering_for_local_logits(
-                chunk_logits, self.sampling_params
+                chunk_logits, effective_sampling_params
             )
             chunk_log_probs = torch.nn.functional.log_softmax(chunk_logits, dim=-1)
             chunk_token_logprobs = chunk_log_probs.gather(
@@ -1088,6 +1075,7 @@ class TopkLogitsPostProcessor:
         tp_mesh: Any,
         k: int,
         enable_seq_packing: bool = False,
+        sampling_params: Optional[TrainingSamplingParams] = None,
     ):
         """Initialize TopkLogitsPostProcessor.
 
@@ -1098,11 +1086,13 @@ class TopkLogitsPostProcessor:
                 ``cp_sharder``.
             k: Number of top logits to return
             enable_seq_packing: Whether sequence packing is enabled
+            sampling_params: Optional sampling parameters for temperature scaling
         """
         self.cfg = cfg
         self.tp_mesh = tp_mesh
         self.k = k
         self.enable_seq_packing = enable_seq_packing
+        self.sampling_params = sampling_params
 
     def __call__(
         self,
@@ -1114,6 +1104,7 @@ class TopkLogitsPostProcessor:
         *,
         cp_sharder: Optional[ContextParallelSharder],
         sequence_dim: int = 1,
+        sampling_params: Optional[TrainingSamplingParams] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute top-k logits and indices from model outputs.
 
@@ -1126,11 +1117,19 @@ class TopkLogitsPostProcessor:
             cp_sharder: Per-microbatch Automodel sequence-layout owner, or None
                 when context parallelism is inactive.
             sequence_dim: Sequence dimension
+            sampling_params: Optional fallback sampling parameters if not set on
+                the post-processor.
 
         Returns:
             Tuple of (top-k values, top-k indices) tensors
         """
+        effective_sampling_params = (
+            self.sampling_params
+            if self.sampling_params is not None
+            else sampling_params
+        )
         input_lengths = data_dict["input_lengths"]
+        logits = apply_temperature_scaling(logits, effective_sampling_params)
 
         if cp_sharder is not None:
             # Deal with TP first; the logits are already this rank's CP shard.
@@ -1231,6 +1230,7 @@ class FullLogitsPostProcessor:
         cp_mesh: Any,
         cp_size: int,
         enable_seq_packing: bool = False,
+        sampling_params: Optional[TrainingSamplingParams] = None,
     ):
         """Initialize FullLogitsPostProcessor.
 
@@ -1241,11 +1241,13 @@ class FullLogitsPostProcessor:
                 to the per-microbatch ``cp_sharder``.
             cp_size: Context parallel size
             enable_seq_packing: Whether sequence packing is enabled
+            sampling_params: Optional sampling parameters for temperature scaling
         """
         self.cfg = cfg
         self.cp_mesh = cp_mesh
         self.cp_size = cp_size
         self.enable_seq_packing = enable_seq_packing
+        self.sampling_params = sampling_params
 
     def __call__(
         self,
@@ -1257,6 +1259,7 @@ class FullLogitsPostProcessor:
         *,
         cp_sharder: Optional[ContextParallelSharder],
         sequence_dim: int = 1,
+        sampling_params: Optional[TrainingSamplingParams] = None,
     ) -> torch.Tensor:
         if self.enable_seq_packing:
             raise NotImplementedError(
@@ -1264,6 +1267,12 @@ class FullLogitsPostProcessor:
             )
         if isinstance(logits, DTensor):
             logits = logits.to_local()
+        effective_sampling_params = (
+            self.sampling_params
+            if self.sampling_params is not None
+            else sampling_params
+        )
+        logits = apply_temperature_scaling(logits, effective_sampling_params)
         # fp32 for the consumer's precision-sensitive log_softmax / top-k /
         # projection (KL math), and a dtype-consistent IPC buffer producer<->consumer.
         logits = logits.to(torch.float32)

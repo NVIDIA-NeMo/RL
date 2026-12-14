@@ -459,7 +459,7 @@ def test_eagle3_runtime_compute_loss_applies_the_proposer_shift():
         dp_group=None,
     )
     runtime.capture = _StubCapture(fused_hidden)
-    runtime.stash_teacher_logits(logits, need_clone=False)
+    runtime.stash_teacher_logits(logits)
     runtime.begin_global_batch(1)
 
     data_dict = {
