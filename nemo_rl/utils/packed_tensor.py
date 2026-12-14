@@ -20,6 +20,24 @@ from typing import Any, List, Tuple
 
 import torch
 
+_ROW_SLICE_MARKER = ".__nrl_rows_"
+
+
+def row_slice_name(name: str, *, start: int, count: int) -> str:
+    """Encode a global row range in a refit key shared by metadata and payloads."""
+    return f"{name}{_ROW_SLICE_MARKER}{start}_{count}"
+
+
+def parse_row_slice_name(name: str) -> tuple[str, int, int] | None:
+    """Decode a sliced refit key, leaving ordinary HF names untouched."""
+    base, marker, suffix = name.rpartition(_ROW_SLICE_MARKER)
+    if not marker:
+        return None
+    start, _, count = suffix.partition("_")
+    if not base or not start.isdecimal() or not count.isdecimal() or int(count) == 0:
+        raise ValueError(f"Invalid row slice: {name}")
+    return base, int(start), int(count)
+
 
 @lru_cache(maxsize=1)
 def get_target_packed_tensor_size():
