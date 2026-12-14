@@ -336,6 +336,7 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
     ) -> AsyncGenerator[GenerateChunk, None]:
         # Deferred: chat_server imports vLLM's OpenAI server stack.
         from nemo_rl.models.generation.vllm.chat_server import (
+            apply_scheduling_priority,
             chat_request_from_render,
         )
 
@@ -353,6 +354,7 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
             parse_admission=host._parse_capture_admission,
         )
         chat = chat_request_from_render(wire["request"])
+        apply_scheduling_priority(chat, vllm_cfg=host.cfg["vllm_cfg"])
         # The tokens the call has generated, in pieces, then the finished call.
         events: asyncio.Queue[Any] = asyncio.Queue()
         call = asyncio.ensure_future(
@@ -603,6 +605,7 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
             context.id(),
             reasoning_ended=wire["reasoning_ended"],
             reasoning_parser_kwargs=wire["reasoning_parser_kwargs"],
+            priority=chat.priority,
             # As the native server does with the call's traceparent, so vLLM's
             # span joins the caller's trace.
             trace_headers=context.trace_headers(),

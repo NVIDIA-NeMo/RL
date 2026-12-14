@@ -22,6 +22,8 @@ from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.models.generation.interfaces import GenerationConfig
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
+    aged_turn_priority,
+    enable_vllm_turn_priority,
     merge_vllm_hf_overrides,
     resolve_vllm_kv_cache_dtype,
     validate_vllm_async_actor_settings,
@@ -345,6 +347,86 @@ def test_packed_capture_accepts_async_http_frontends(api_server_count: int) -> N
 
 
 @pytest.mark.parametrize(
+    "vllm_kwargs",
+    [
+        {},
+        {"scheduling_policy": "priority"},
+        {"scheduling_policy": "priority", "seed": 3},
+    ],
+)
+def test_turn_priority_serves_the_priority_scheduling_policy(vllm_kwargs: dict) -> None:
+    config = cast(
+        VllmConfig,
+        {"vllm_cfg": {"prioritize_later_turns": True}, "vllm_kwargs": vllm_kwargs},
+    )
+
+    enable_vllm_turn_priority(config)
+
+    assert config["vllm_kwargs"] == {**vllm_kwargs, "scheduling_policy": "priority"}
+    validate_vllm_async_actor_settings(config)
+
+
+def test_turn_priority_creates_the_vllm_kwargs_block() -> None:
+    config = cast(VllmConfig, {"vllm_cfg": {"prioritize_later_turns": True}})
+
+    enable_vllm_turn_priority(config)
+
+    assert config["vllm_kwargs"] == {"scheduling_policy": "priority"}
+
+
+def test_turn_priority_rejects_another_scheduling_policy() -> None:
+    config = cast(
+        VllmConfig,
+        {
+            "vllm_cfg": {"prioritize_later_turns": True},
+            "vllm_kwargs": {"scheduling_policy": "fcfs"},
+        },
+    )
+
+    with pytest.raises(ValueError, match="scheduling_policy is 'fcfs'"):
+        enable_vllm_turn_priority(config)
+    assert config["vllm_kwargs"] == {"scheduling_policy": "fcfs"}
+
+
+def test_turn_priority_serves_dynamos_engines_the_priority_scheduling_policy() -> None:
+    config = cast(
+        VllmConfig, {"dynamo": True, "vllm_cfg": {"prioritize_later_turns": True}}
+    )
+
+    enable_vllm_turn_priority(config)
+
+    assert config["vllm_kwargs"] == {"scheduling_policy": "priority"}
+    validate_vllm_async_actor_settings(config)
+
+
+@pytest.mark.parametrize(
+    "vllm_kwargs, found",
+    [(None, "None"), ({}, "None"), ({"scheduling_policy": "fcfs"}, "'fcfs'")],
+)
+def test_turn_priority_without_the_priority_policy_is_rejected(
+    vllm_kwargs: dict | None, found: str
+) -> None:
+    config: dict = {"vllm_cfg": {"prioritize_later_turns": True}}
+    if vllm_kwargs is not None:
+        config["vllm_kwargs"] = vllm_kwargs
+
+    with pytest.raises(ValueError, match=f"scheduling_policy='priority'.*got {found}"):
+        validate_vllm_async_actor_settings(cast(VllmConfig, config))
+
+
+def test_turn_priority_off_leaves_the_scheduling_policy_alone() -> None:
+    validate_vllm_async_actor_settings(
+        cast(
+            VllmConfig,
+            {
+                "vllm_cfg": {"prioritize_later_turns": False},
+                "vllm_kwargs": {"scheduling_policy": "fcfs"},
+            },
+        )
+    )
+
+
+@pytest.mark.parametrize(
     "policy_overrides", [{}, {"rope_theta": 10000, "shared": "generation"}]
 )
 def test_hf_overrides_keep_generation_only_keys(
@@ -388,6 +470,62 @@ def test_hf_overrides_without_policy_key() -> None:
     vllm_kwargs = {}
     merge_vllm_hf_overrides(vllm_kwargs, {})
     assert vllm_kwargs == {"hf_overrides": {}}
+
+
+def test_turn_priority_aging_is_validated_with_turn_priority() -> None:
+    config = cast(
+        VllmConfig,
+        {
+            "vllm_cfg": {
+                "prioritize_later_turns": True,
+                "turn_priority_aging_s": 2.0,
+            },
+            "vllm_kwargs": {"scheduling_policy": "priority"},
+        },
+    )
+
+    validate_vllm_async_actor_settings(config)
+
+
+def test_turn_priority_aging_without_turn_priority_is_rejected() -> None:
+    config = cast(VllmConfig, {"vllm_cfg": {"turn_priority_aging_s": 2.0}})
+
+    with pytest.raises(ValueError, match="prioritize_later_turns, which is not set"):
+        validate_vllm_async_actor_settings(config)
+
+
+@pytest.mark.parametrize("aging_s", [0, -1.0])
+def test_turn_priority_aging_must_be_positive(aging_s: float) -> None:
+    config = cast(
+        VllmConfig,
+        {
+            "vllm_cfg": {
+                "prioritize_later_turns": True,
+                "turn_priority_aging_s": aging_s,
+            },
+            "vllm_kwargs": {"scheduling_policy": "priority"},
+        },
+    )
+
+    with pytest.raises(ValueError, match="must be positive"):
+        validate_vllm_async_actor_settings(config)
+
+
+def test_aged_turn_priority_orders_by_turns_then_time_waited() -> None:
+    def key(turns: int, arrival_s: float) -> int:
+        return aged_turn_priority(
+            -turns, aging_s=2.0, arrival_ms=round((1_700_000_000 + arrival_s) * 1000)
+        )
+
+    # Arriving together, the later turn goes first.
+    assert key(10, 0) < key(0, 0)
+    # A first turn that has waited 2 s per turn of difference ties a later turn
+    # arriving now; one that has waited longer goes first.
+    assert key(0, 0) == key(10, 20)
+    assert key(0, 0) < key(10, 21)
+    assert key(10, 21) < key(0, 22)
+    # It stays within vLLM's int64 priority bounds.
+    assert -(2**63) <= key(1000, 0) < key(0, 10**6) <= 2**63 - 1
 
 
 def test_hf_overrides_conflicting_values_raise() -> None:
