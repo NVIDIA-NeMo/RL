@@ -151,6 +151,9 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     async_grpo_enabled = (
         entrypoint == EntryPoint.GRPO and async_grpo is not None and async_grpo.enabled
     )
+    policy = get_policy_config(config)
+    automodel = policy.get("automodel_cfg") if policy else None
+    automodel_enabled = bool(automodel and automodel["enabled"])
 
     # dispatch checks
     if backend == "megatron":
@@ -159,6 +162,25 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         _check_trtllm_generation(config)
     elif backend == "vllm":
         _check_vllm_generation(config, entrypoint=entrypoint)
+
+    # single controller with automodel
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER and automodel_enabled:
+        # generation backend
+        if backend != "vllm":
+            raise_unsupported_feature(
+                feature=f"policy.generation.backend={backend}",
+                condition="using SingleController with Automodel",
+                suggestion="set policy.generation.backend=vllm.",
+            )
+
+        # dynamo enables the async engine during generation setup
+        vllm = cast("VllmConfig", generation)["vllm_cfg"]
+        if not generation.get("dynamo") and not vllm["async_engine"]:
+            raise_unsupported_feature(
+                feature="policy.generation.vllm_cfg.async_engine=false",
+                condition="using SingleController with Automodel",
+                suggestion="set policy.generation.vllm_cfg.async_engine=true.",
+            )
 
     # async grpo backend
     if async_grpo_enabled and backend not in ("vllm", "megatron", "trtllm"):
@@ -184,15 +206,17 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             suggestion="set generation.backend=vllm.",
         )
 
-    # colocated async grpo
+    # colocated generation
     if (
-        async_grpo_enabled
+        (async_grpo_enabled or entrypoint == EntryPoint.SINGLE_CONTROLLER)
         and backend != "megatron"
-        and generation["colocated"]["enabled"]
+        and colocated
+        and colocated["enabled"]
     ):
+        condition = "using async GRPO" if async_grpo_enabled else "using SingleController"
         raise_unsupported_feature(
             feature="colocated generation",
-            condition="using async GRPO without Megatron generation",
+            condition=f"{condition} without Megatron generation",
             suggestion="set policy.generation.colocated.enabled=false.",
         )
 

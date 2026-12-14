@@ -1894,11 +1894,6 @@ def setup_single_controller(
                 "(env.should_use_nemo_gym=true) — the ledger lives in Gym's "
                 "policy model server"
             )
-        if generation_config["backend"] not in ("vllm", "megatron"):
-            raise NotImplementedError(
-                "token_capture.enabled supports vllm or megatron; got "
-                f"{generation_config['backend']!r}"
-            )
         if (
             capture_media
             and not is_ppo_run(master_config)
@@ -1924,15 +1919,6 @@ def setup_single_controller(
                 raise ValueError(
                     "Megatron token capture requires policy.generation."
                     "mcore_generation_config.expose_http_server=true"
-                )
-            if (
-                router_replay_enabled(master_config.policy)
-                and token_capture_cfg.defer_routed_experts_to_policy
-            ):
-                raise NotImplementedError(
-                    "Megatron token capture does not support "
-                    "token_capture.defer_routed_experts_to_policy yet; MInf "
-                    "routing indices are aligned in the canonical stager"
                 )
 
         # Fill the derived ledger-hosting fields (see TokenCaptureConfig):

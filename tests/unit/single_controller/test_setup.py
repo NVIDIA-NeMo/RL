@@ -1557,13 +1557,7 @@ class TestSetup:
 
         patched_factories["_build_generation"].side_effect = build_generation
 
-        # Automodel SC rejects LoRA; bypass that check to test the shared LoRA
-        # setup ordering.
-        with patch(
-            "nemo_rl.algorithms.single_controller_utils.config."
-            "_validate_automodel_single_controller_config"
-        ):
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
+        setup_single_controller(mc, MagicMock(pad_token_id=0))
 
         assert captured == {"load_format": "auto", "enable_lora": True}
         generation_config = mc.policy["generation"]
@@ -2694,6 +2688,17 @@ class TestSetup:
         assert timings.teacher_model_init_time_s is not None
 
     @pytest.mark.parametrize(
+        ("backend", "megatron_enabled"), [("megatron", True), ("vllm", False)]
+    )
+    def test_rejects_unsupported_deferred_routes(self, backend, megatron_enabled):
+        mc = _make_master_config(backend=backend, megatron_enabled=megatron_enabled)
+        mc.token_capture.enabled = True
+        mc.token_capture.defer_routed_experts_to_policy = True
+        mc.policy["router_replay"] = {"enabled": True}
+        with pytest.raises(ValueError, match="defer_routed_experts_to_policy"):
+            check_single_controller(mc)
+
+    @pytest.mark.parametrize(
         ("invalid_case", "expected_error", "match"),
         [
             ("min_groups", ValueError, "must be >="),
@@ -2711,16 +2716,10 @@ class TestSetup:
                 ValueError,
                 "min_groups_for_streaming_train",
             ),
-            ("colocated_vllm", ValueError, "supported only with backend='megatron'"),
             (
                 "megatron_routes_without_capture",
                 ValueError,
                 "router replay requires token_capture.enabled",
-            ),
-            (
-                "megatron_deferred_routes",
-                NotImplementedError,
-                "defer_routed_experts_to_policy",
             ),
             ("gym_on_sglang", NotImplementedError, "vllm and megatron"),
             (
@@ -2737,11 +2736,6 @@ class TestSetup:
                 "prefix_writers_on_local_data_plane",
                 ValueError,
                 "prefix_writers > 1 applies only.*data_plane.impl='local'",
-            ),
-            (
-                "deferred_routes_on_automodel_policy",
-                NotImplementedError,
-                "only wired for the Megatron",
             ),
             (
                 "prompt_group_recovery_without_capture",
@@ -2768,7 +2762,6 @@ class TestSetup:
         patched_factories,
     ):
         use_gym = invalid_case in (
-            "megatron_deferred_routes",
             "gym_on_sglang",
             "prefix_writers_on_local_data_plane",
         )
@@ -2800,10 +2793,6 @@ class TestSetup:
             )
             mc.data_plane["impl"] = "local"
             mc.rollout_recovery.prefix_writers = 2
-        elif invalid_case == "deferred_routes_on_automodel_policy":
-            mc = _make_master_config()
-            mc.token_capture.enabled = True
-            mc.token_capture.defer_routed_experts_to_policy = True
         elif invalid_case == "megatron_automodel_trainer":
             mc = _make_master_config(
                 colocated=False, backend="megatron", megatron_enabled=False
@@ -2828,18 +2817,10 @@ class TestSetup:
             mc.async_rl.min_groups_for_streaming_train = (
                 mc.grpo.num_prompts_per_step - 1
             )
-        elif invalid_case == "colocated_vllm":
-            # Colocated generation is rejected for every backend but megatron.
-            mc = _make_master_config(colocated=True)
         elif invalid_case == "megatron_routes_without_capture":
             mc = _make_master_config(
                 colocated=False, backend="megatron", megatron_enabled=True
             )
-            mc.policy["router_replay"] = {"enabled": True}
-        elif invalid_case == "megatron_deferred_routes":
-            mc = self._make_gym_megatron_config()
-            mc.token_capture.enabled = True
-            mc.token_capture.defer_routed_experts_to_policy = True
             mc.policy["router_replay"] = {"enabled": True}
         elif invalid_case == "gym_on_sglang":
             mc = _make_master_config(colocated=False, backend="sglang")
@@ -6385,10 +6366,10 @@ def test_forest_rewritten_history_invalidation_requires_vllm(forest_config, back
     forest_config.token_capture.forest.invalidate_rewritten_history = True
     forest_config.policy["generation"]["backend"] = backend
     if backend == "vllm":
-        validate_single_controller_config(forest_config)
+        check_single_controller(forest_config)
         return
-    with pytest.raises(ValueError, match="requires the vllm generation backend"):
-        validate_single_controller_config(forest_config)
+    with pytest.raises(ValueError, match="invalidate_rewritten_history.*vLLM"):
+        check_single_controller(forest_config)
 
 
 @pytest.mark.parametrize(

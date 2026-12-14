@@ -277,7 +277,7 @@ class TestPPOValidation:
         ("invalid_setting", "message"),
         [
             ("policy_backend", "policy.megatron_cfg.enabled=true"),
-            ("colocated", "colocated.enabled=false"),
+            ("colocated", "non-colocated generation"),
             ("missing_value_nodes", "value.resources.num_nodes >= 1"),
             ("missing_resources", "value.resources.num_nodes >= 1"),
             ("partial_generation_node", "generation to use full nodes"),
@@ -560,7 +560,7 @@ class TestPPOValidation:
         mc.policy["megatron_cfg"]["distributed_data_parallel_config"] = {fsdp_key: True}
 
         with pytest.raises(ValueError, match="classic Megatron DDP"):
-            validate_single_controller_config(mc)
+            check_single_controller(mc)
 
     @pytest.mark.parametrize(
         ("use_distributed_optimizer", "overlap_param_gather", "fp8_param"),
@@ -592,9 +592,9 @@ class TestPPOValidation:
 
         if use_distributed_optimizer and fp8_param:
             with pytest.raises(ValueError, match="MXFP8.*distributed optimizer"):
-                validate_single_controller_config(mc)
+                check_single_controller(mc)
         else:
-            validate_single_controller_config(mc)
+            check_single_controller(mc)
 
     def test_rejects_value_global_batch_size_mismatch(self):
         mc = _ppo_master_config(value=_value_config(train_global_batch_size=4))
@@ -898,7 +898,7 @@ class TestPPOValidation:
         mc.policy["generation"]["colocated"]["enabled"] = True
 
         with pytest.raises(ValueError, match="colocated.enabled=false"):
-            validate_single_controller_config(mc)
+            check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize(
         "make_config", [_ppo_master_config, _make_master_config], ids=["ppo", "grpo"]

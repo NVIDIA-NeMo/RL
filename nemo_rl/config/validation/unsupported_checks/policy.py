@@ -60,6 +60,40 @@ def _check_automodel(
             suggestion="set value.megatron_cfg.enabled=true.",
         )
 
+    # single controller policy
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER and path == "policy":
+        unsupported = {
+            "policy.sequence_packing.enabled": packing_enabled,
+            "policy.dynamic_batching.enabled": policy["dynamic_batching"]["enabled"],
+            "policy.automodel_cfg.tensor_parallel_size": (
+                automodel["tensor_parallel_size"] != 1
+            ),
+            "policy.router_replay.enabled with context_parallel_size > 1": (
+                router_replay is not None and router_replay["enabled"] and cp_enabled
+            ),
+            "policy.automodel_cfg.dp_replicate_size": (
+                automodel.get("dp_replicate_size") not in (None, 1)
+            ),
+            "policy.automodel_cfg.cpu_offload": automodel["cpu_offload"],
+            "policy.automodel_cfg.custom_parallel_plan": (
+                automodel.get("custom_parallel_plan") is not None
+            ),
+            "policy.automodel_cfg.sequence_parallel": sp_enabled,
+            "policy.automodel_cfg.lora_cfg.enabled": lora_enabled,
+            "policy.is_vlm": policy.get("is_vlm"),
+            "policy.tokenizer.use_processor": policy["tokenizer"].get("use_processor"),
+            "policy.draft.enabled": draft is not None and draft.enabled,
+            "policy.quant_cfg": policy.get("quant_cfg") is not None,
+            "policy.precision": policy["precision"] not in ("bfloat16", "float32"),
+        }
+        enabled = [name for name, active in unsupported.items() if active]
+        if enabled:
+            raise_unsupported_feature(
+                feature=", ".join(enabled),
+                condition="using an Automodel policy with SingleController",
+                suggestion="use full-parameter text training in bf16 or fp32 with fixed microbatches and TP=1; disable router replay when CP>1.",
+            )
+
     # sft v2 policy backend
     if entrypoint == EntryPoint.SFT_V2 and path == "policy":
         raise_unsupported_feature(
