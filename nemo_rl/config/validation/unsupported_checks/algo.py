@@ -96,7 +96,14 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 for name, enabled in (
                     (f"{path}.use_dynamic_sampling", algo.use_dynamic_sampling),
                     (f"{path}.reward_scaling", algo.reward_scaling.enabled),
-                    (f"{path}.reward_shaping", algo.reward_shaping.enabled),
+                    (
+                        f"{path}.reward_shaping.length_rewards",
+                        algo.reward_shaping.length_rewards.enabled,
+                    ),
+                    (
+                        f"{path}.reward_shaping.looping_rewards",
+                        async_ppo_enabled and algo.reward_shaping.looping_rewards.enabled,
+                    ),
                 )
                 if enabled
             ]

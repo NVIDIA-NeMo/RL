@@ -50,48 +50,39 @@ The response length is the total number of tokens over all generated assistant t
 
 For a detailed explanation of the overlong reward shaping mechanism, please refer to Section 3.4 of the [DAPO paper](https://arxiv.org/pdf/2503.14476). For implementation details, see the [`apply_reward_shaping`](../../nemo_rl/algorithms/reward_functions.py) function.
 
-### Severe text looping diagnostics
+### Severe text looping
 
-NeMo Gym can check assistant and reasoning text for severe repetition. For loop-only reward shaping, enable assessment and the shaping stage, and leave the existing length settings unset:
+Enable `env.nemo_gym.assess_looping` to measure severe repetition in assistant and reasoning text. For metrics alone, this is the only setting you need. To also zero the learning reward for confirmed loops, enable `looping_rewards` as shown below.
 
 ```yaml
 env:
   should_use_nemo_gym: true
   nemo_gym:
     assess_looping: true
-    looping_workers: 4
 grpo:
   reward_shaping:
-    enabled: true
-    zero_looping_rewards: true
-    stop_properly_penalty_coef: null
-    overlong_buffer_length: null
-    overlong_buffer_penalty: null
-    max_response_length: null
+    length_rewards:
+      enabled: false
+    looping_rewards:
+      enabled: true
 ```
 
-| Setting | Type and default | Behavior |
+| Setting | Default | Behavior |
 | --- | --- | --- |
-| `env.nemo_gym.assess_looping` | Boolean, `false` | Assess returned assistant/reasoning text. Disabled runs create no diagnostic worker and do not scan text. |
-| `env.nemo_gym.looping_workers` | Positive integer, Gym default `4` | CPU processes per Gym actor for assessment. Startup checks the nominal in-flight responses per worker and the CPU budget on sharded actors. The 30-second deadline includes waiting for a worker. |
-| `grpo.reward_shaping.enabled` | Boolean, `false` | Master switch for the configured length penalties and loop zeroing. |
-| `grpo.reward_shaping.zero_looping_rewards` | Boolean, `false` | Zero learning rewards for detected loops after other configured reward adjustments. Requires the master switch and assessment on every Gym shard. |
+| `env.nemo_gym.assess_looping` | `false` | Check each completed response for severe text repetition. |
+| `env.nemo_gym.looping_workers` | Gym default (4) | Number of CPU processes per Gym actor for assessment. |
+| `grpo.reward_shaping.looping_rewards.enabled` | `false` | Zero the total and component rewards for confirmed loops after any length adjustments. Requires assessment on every Gym shard. |
+| `grpo.reward_shaping.length_rewards.enabled` | `false` | Apply length penalties. Set this to `false` to disable a recipe's inherited length penalty while keeping its parameters. |
 
-PPO uses the same settings under `ppo.reward_shaping`. For metrics only, enable assessment and leave both reward-shaping switches off. Loop zeroing with either the master switch or assessment off is rejected at startup. When inheriting a recipe, explicitly clear any existing length settings as shown above to select loop-only shaping. Configure either the truncation coefficient or all three DAPO parameters to add a length penalty.
+For a Gym recipe without these keys, use `++env.nemo_gym.assess_looping=true` on the command line. In a sharded run, set `assess_looping` in `common_overrides` to cover every shard. For metrics-only runs that assess a subset of shards, coverage includes responses from all shards.
 
-Rows retain `is_looping` through normal results, recovery contexts and metadata tags: `true` means severe looping was detected, `false` means the text was checked without finding a loop, and `null` means it could not be checked. Incomplete or length-limited responses remain assessable when their text is readable.
+Existing flat settings under `reward_shaping` still configure length penalties. An explicit setting under `length_rewards` takes precedence. For PPO with Gym, use SingleController and put the same settings under `ppo.reward_shaping`. The legacy asynchronous PPO launcher rejects Gym.
 
-Classic GRPO training JSONL includes `is_looping` under `metadata` and records the original grades in `verifier_rewards` alongside the training objective's `rewards`. Synchronous PPO uses the same shaping settings but does not provide this JSONL writer; asynchronous PPO does not support Gym. Restored replay batches with missing assessments retain `null` labels, and unavailable original verifier grades are written as JSON `null`. Those completed outputs remain in the assessment-coverage denominator.
+`looping/coverage` reports the fraction of completed outputs assessed. `looping/rate` reports the fraction of assessed outputs flagged. Each ratio is omitted when its denominator is zero. Counts include masked responses and groups dropped by dynamic sampling. SingleController skips restored steps with incomplete counts.
 
-Training logs report worker assessment counts, timeouts and p95 queue waits as diagnostics, independently of the optimizer step cohort. First-attempt timeouts above 1% mark assessment as degraded in the log. Detected loops can zero the reward, and an unavailable label leaves the existing reward adjustments in place.
+Classic GRPO saves `metadata.is_looping` and the original `verifier_rewards` alongside the learning `rewards` in JSONL. Only `true` triggers zeroing. A checked response with no loop (`false`) or an unavailable assessment (`null`) keeps its reward. Missing grades in older replay data are saved as `null`.
 
-Training reports `looping/rate = flagged / assessed` when any output was assessed and `looping/coverage = assessed / completed`. The population includes completed outputs before dynamic sampling, including retained masked outputs, independently of verifier grade. Internal completed, assessed and flagged counts pool groups with unequal denominators before computing the two reported ratios. Execution padding and failed requests contribute no completed output.
-
-SingleController omits looping ratios for restored steps whose complete pre-filter counts were not checkpointed and logs the affected step range. Reporting resumes on the next fully observed step; saved row labels still control objective zeroing throughout recovery.
-
-When the shaping stage is enabled, loop zeroing applies only to rows with `is_looping: true`. Rows marked `false` or `null` retain their existing reward adjustments. Raw verifier observations, published validation scores and sample/token masks retain their existing behavior.
-
-Dynamic sampling keeps its existing raw/unshaped reward signal, so enabling loop zeroing does not change which groups it retains. Learning baselines and advantage normalization use the adjusted rewards of the retained rows. For example, verifier grades `[1, 0, 1, 0]` with a detected loop in the first row produce learning rewards `[0, 0, 1, 0]`, while the verifier grades and DS input remain `[1, 0, 1, 0]`. A raw-uniform group such as `[1, 1, 1, 1]` is still filtered out when dynamic sampling is enabled, even if one row loops.
+Dynamic sampling still uses the unshaped reward. For example, a group with four identical verifier grades is still dropped even if one response loops.
 
 ## Configuration
 
@@ -110,12 +101,13 @@ grpo:
     target_max: 1.0
   
   reward_shaping:
-    enabled: true
-    overlong_buffer_length: 4096     # Threshold before penalties apply (paper uses 4096)
-    overlong_buffer_penalty: 1.0     # Penalty per excess token
-    max_response_length: 20480       # Hard maximum generation length
-    clamp_overlong_penalty: false    # Optional: floor the penalty at -overlong_buffer_penalty
-    combine_stop_properly_and_overlong: false  # Optional: also apply it after stop_properly_penalty_coef
+    length_rewards:
+      enabled: true
+      overlong_buffer_length: 4096     # Threshold before penalties apply (paper uses 4096)
+      overlong_buffer_penalty: 1.0     # Penalty per excess token
+      max_response_length: 20480       # Hard maximum generation length
+      clamp_overlong_penalty: false    # Optional: floor the penalty at -overlong_buffer_penalty
+      combine_stop_properly_and_overlong: false  # Optional: also apply it after stop_properly_penalty_coef
 ```
 
 **Key Parameters:**
@@ -123,7 +115,7 @@ grpo:
 - **`batch_multiplier`**: Factor that scales the initial prompt pool size for sampling.
 - **`dynamic_sampling_max_gen_batches`**: Maximum number of batches to be used for accumulating nonzero standard deviation prompts.
 - **`reward_scaling`**: When enabled, clamps each reward in the batch to [source_min, source_max] and linearly rescales it to [target_min, target_max]. Defaults: source_min=0.0, source_max=1.0, target_min=0.0, target_max=1.0.
-- **`reward_shaping`**: When enabled, applies the overlong penalty mechanism described in the Reward Shaping section above. Responses whose total generated assistant-turn length exceeds `max_response_length - overlong_buffer_length` receive penalties proportional to their excess length, helping to reduce reward noise and stabilize training.
+- **`reward_shaping.length_rewards`**: When enabled, applies the overlong penalty mechanism described in the Reward Shaping section above. Responses whose total generated assistant-turn length exceeds `max_response_length - overlong_buffer_length` receive penalties proportional to their excess length, helping to reduce reward noise and stabilize training.
   - **`clamp_overlong_penalty`** (default `false`): floors the overlong penalty at `-overlong_buffer_penalty`. A single long reply or the combined length of several assistant turns can exceed `max_response_length`. Beyond that threshold, the penalty stays at the floor when clamping is enabled and continues to grow in magnitude otherwise.
   - **`combine_stop_properly_and_overlong`** (default `false`): when `stop_properly_penalty_coef` is set, the overlong settings are ignored by default. Set this to `true` to scale truncated rows by `stop_properly_penalty_coef` first and then apply the overlong penalty; the overlong settings are then validated as well.
 

@@ -65,7 +65,6 @@ from nemo_rl.experience.interfaces import (
     PromptGroupRecord,
 )
 from nemo_rl.experience.metric_utils import resolve_rollout_category
-from nemo_rl.experience.metric_utils import looping_metrics_from_flags
 from nemo_rl.experience.payload import pack_payload, record_to_train_batch
 from nemo_rl.experience.rollout_recovery import PromptRef
 from nemo_rl.utils.path_utils import load_checkpoint_object, save_checkpoint_object
@@ -977,13 +976,14 @@ class ReplayBufferImpl(ReplayBufferProtocol):
                     ]
                 num_rows = len(batch["agent_ref"])
                 batch.setdefault("is_looping", [None] * num_rows)
+                # Replayed groups without assessments still count toward coverage
+                # when a resumed run enables assessment.
+                metrics = trajectory.setdefault("rollout_metrics", {})
+                metrics.setdefault("looping/completed_total", num_rows)
                 if "verifier_reward" not in batch:
                     batch["verifier_reward"] = torch.full_like(
                         batch["total_reward"], float("nan"), dtype=torch.float64
                     )
-                metrics = trajectory["rollout_metrics"]
-                if "looping/completed_total" not in metrics:
-                    metrics.update(looping_metrics_from_flags(batch["is_looping"]))
 
             if "max_size" in state and state["max_size"] != self.max_size:
                 print(

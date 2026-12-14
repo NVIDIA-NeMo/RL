@@ -20,7 +20,6 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from nemo_rl.data_plane.schema import MASK_SAMPLE
 from nemo_rl.experience.interfaces import PromptGroupRecord
-from nemo_rl.experience.metric_utils import looping_metrics
 
 if TYPE_CHECKING:
     from nemo_rl.experience.rollout_reassembler import FinalizedGroup
@@ -120,14 +119,13 @@ def voting_rewards_from_record(
     infra_failure: Optional[Sequence[bool]] = None,
 ) -> list[float]:
     """The rewards that vote in a group's baseline, read from its ``Completion`` rows."""
-    rewards = [
-        completion.reward
-        if completion.reward_original is None
-        else completion.reward_original
-        for completion in record.completions
-    ]
     return voting_rewards(
-        rewards,
+        [
+            completion.reward
+            if completion.reward_original is None
+            else completion.reward_original
+            for completion in record.completions
+        ],
         mask_sample=[
             mask_sample_flagged(completion.env_extras)
             for completion in record.completions
@@ -147,9 +145,8 @@ def voting_rewards_from_finalized(
     overlong_filtering: bool,
 ) -> list[float]:
     """The rewards that vote in a group's baseline, read from a finalized capture group."""
-    rewards = finalized.reward_original
     return voting_rewards(
-        rewards,
+        finalized.reward_original,
         mask_sample=finalized.reward_mask_sample,
         truncated=finalized.reward_truncated,
         loss_multiplier=finalized.loss_multiplier,
@@ -178,20 +175,6 @@ class StepRewardStats:
     looping_completed: int = 0
     looping_assessed: int = 0
     looping_flagged: int = 0
-
-
-def record_looping_flags(
-    step_rewards: dict[int, StepRewardStats],
-    target_step: int | None,
-    flags: Sequence[object],
-) -> None:
-    """Tally completed outputs before dynamic sampling, including masked rows."""
-    if target_step is None:
-        return
-    tally = step_rewards.setdefault(target_step, StepRewardStats())
-    tally.looping_completed += len(flags)
-    tally.looping_assessed += sum(type(flag) is bool for flag in flags)
-    tally.looping_flagged += sum(flag is True for flag in flags)
 
 
 def record_group_rewards(
@@ -228,6 +211,16 @@ def record_group_rewards(
         tally.first_attempt_samples += len(rewards)
 
 
+def looping_ratios(*, completed: int, assessed: int, flagged: int) -> dict[str, float]:
+    """Report each looping ratio only when its denominator is nonzero."""
+    metrics: dict[str, float] = {}
+    if completed:
+        metrics["looping/coverage"] = assessed / completed
+    if assessed:
+        metrics["looping/rate"] = flagged / assessed
+    return metrics
+
+
 def drain_step_reward_metrics(
     step_rewards: dict[int, StepRewardStats], step: int
 ) -> dict[str, float]:
@@ -249,7 +242,7 @@ def drain_step_reward_metrics(
             del step_rewards[old_step]
     if tally is None:
         return {}
-    metrics = looping_metrics(
+    metrics = looping_ratios(
         completed=tally.looping_completed,
         assessed=tally.looping_assessed,
         flagged=tally.looping_flagged,
