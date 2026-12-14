@@ -51,7 +51,11 @@ from nemo_rl.data.multimodal_utils import VLLM_CONTENT_KEY, VLLM_PROMPT_KEYS
 from nemo_rl.data_plane.schema import MASK_SAMPLE
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.environments.interfaces import EnvironmentInterface
-from nemo_rl.environments.nemo_gym import as_nemo_gym_shard_set
+from nemo_rl.environments.nemo_gym import (
+    as_nemo_gym_shard_set,
+    build_reward_component_columns,
+    extract_reward_components,
+)
 from nemo_rl.environments.nemo_gym_multi_harness import (
     HARNESS_RESULT_KEY,
     MultiHarnessRoutes,
@@ -2107,8 +2111,18 @@ class AsyncNemoGymRolloutImpl:
         penalty_counts = apply_reward_penalties(
             token_results, self._reward_penalty_config
         )
+        # A sample without components gets zeros, as on the legacy path, so a
+        # verify result that omits them does not fail the group's payload.
+        component_columns = build_reward_component_columns(
+            [
+                None
+                if "receipt" in result
+                else extract_reward_components(result["full_result"])
+                for result in results
+            ]
+        )
         completions = []
-        for result, matched in zip(results, rule_matches):
+        for index, (result, matched) in enumerate(zip(results, rule_matches)):
             env_extras = dict(completion_extras(result["full_result"]))
             if matched:
                 env_extras["instance_config"] = {
@@ -2157,6 +2171,11 @@ class AsyncNemoGymRolloutImpl:
                     truncated=truncated,
                     reward=float(result["full_result"]["reward"]),
                     reward_original=result.get("reward_original"),
+                    reward_components={
+                        name: float(column[index])
+                        for name, column in component_columns.items()
+                    }
+                    or None,
                 )
             )
         return completions, penalty_counts, mask_rule_stats
