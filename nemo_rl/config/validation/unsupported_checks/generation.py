@@ -109,7 +109,16 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
 def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported generation configurations."""
     generation = get_generation_config(config)
-    if generation is None:
+    if generation is None or not generation.get("backend"):
+        if entrypoint == EntryPoint.EVAL:
+            raise ValueError("generation.backend is required.")
+        if entrypoint in (
+            EntryPoint.GRPO,
+            EntryPoint.PPO,
+            EntryPoint.DISTILLATION,
+            EntryPoint.SINGLE_CONTROLLER,
+        ):
+            raise ValueError("policy.generation.backend is required.")
         return
 
     # resolve config

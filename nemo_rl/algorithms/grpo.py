@@ -461,7 +461,7 @@ class GRPOConfig(BaseModel, extra="allow"):
     # grpo.length_penalty.agent_overrides: the Gym agent name for flat rows
     # (e.g. rubric_judge_agent), the task_id.taskset for materialized task rows
     # (e.g. "rubric_judge:train"). See AgentOverrideConfig.
-    # SingleController with token capture only: the legacy ``setup()`` rejects it.
+    # Supported only by SingleController with token capture enabled.
     agent_overrides: dict[str, AgentOverrideConfig] | None = None
     # whether to enable dynamic sampling, i.e.
     # whether to discard prompts whose rewards have zero standard deviation
@@ -816,19 +816,6 @@ def _validate_seq_logprob_error_in_loss(master_config: Any) -> None:
         )
 
 
-def _validate_multimodal_dedup_capability(master_config: MasterConfig) -> None:
-    """Reject configurations whose media transfer path is not qualified."""
-    if not master_config.grpo.deduplicate_multimodal_data:
-        return
-
-    generation_config = master_config.policy["generation"]
-    if generation_config.get("backend") != "vllm":
-        raise NotImplementedError(
-            "grpo.deduplicate_multimodal_data=true is currently qualified "
-            "only with policy.generation.backend=vllm."
-        )
-
-
 def _needs_hf_refit_handshake(
     generation_backend: str,
     nccl_reshard_refit_enabled: bool,
@@ -948,7 +935,6 @@ def setup(
         )
     reject_turn_priority_without_nemo_gym(master_config)
 
-    _validate_multimodal_dedup_capability(master_config)
     _validate_seq_logprob_error_in_loss(master_config)
     enable_nemo_gym = should_use_nemo_gym(master_config)
 
@@ -976,13 +962,6 @@ def setup(
             "This entry point never reads it, so leaving it enabled here would "
             "silently train the sampled-token top-k objective instead of the "
             "full-vocabulary reverse KL."
-        )
-    if grpo_config.agent_overrides:
-        raise NotImplementedError(
-            "grpo.agent_overrides is applied by the SingleController advantage "
-            "stage (examples/run_grpo_single_controller.py); this path does not "
-            "apply it. Use the run-wide grpo.overlong_filtering / "
-            "grpo.adv_estimator.normalize_rewards here, or the SingleController path."
         )
 
     # Set seed for all random number generators

@@ -68,7 +68,6 @@ from nemo_rl.algorithms.grpo import (
     _shutdown_completed_nemo_gym_startup,
     _startup_pipeline_ready,
     _validate_fused_linear_logprobs_config,
-    _validate_multimodal_dedup_capability,
     _validate_seq_logprob_error_in_loss,
     _validate_use_kl_in_reward_compat,
     aggregate_rollout_metrics,
@@ -95,6 +94,7 @@ from nemo_rl.algorithms.utils import (
     mask_filtered_logprobs_outside_tokens,
 )
 from nemo_rl.config.validation import EntryPoint, check_unsupported_feature
+from nemo_rl.config.validation.unsupported_checks.algo import check_grpo
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.config.validation.unsupported_checks.other import check_other
 from nemo_rl.data.dataloader import CyclingDataLoader
@@ -1581,6 +1581,30 @@ def test_raise_if_length_penalty_enabled_without_nemo_gym_allows_nemo_gym(
     )
 
 
+@pytest.mark.parametrize(
+    "entrypoint",
+    [
+        EntryPoint.GRPO,
+        EntryPoint.PPO,
+        EntryPoint.DISTILLATION,
+        EntryPoint.SINGLE_CONTROLLER,
+    ],
+)
+@pytest.mark.parametrize("generation", [None, {}, {"backend": ""}])
+def test_generation_backend_required(mock_grpo_components, entrypoint, generation):
+    config = mock_grpo_components["master_config"]
+    config.policy["generation"] = generation
+
+    with pytest.raises(ValueError, match="policy.generation.backend"):
+        check_generation(config, entrypoint=entrypoint)
+
+
+def test_generation_optional_for_common_checks(mock_grpo_components):
+    config = mock_grpo_components["master_config"]
+    del config.policy["generation"]
+    check_generation(config, entrypoint=EntryPoint.NONE)
+
+
 def test_async_grpo_rejects_discard_weights_on_sleep(mock_grpo_components):
     config = mock_grpo_components["master_config"]
     generation = config.policy["generation"]
@@ -1600,17 +1624,15 @@ def test_multimodal_dedup_rejects_unqualified_transfer_paths(
     master_config.grpo.deduplicate_multimodal_data = True
     master_config.policy["generation"]["backend"] = "sglang"
 
-    with pytest.raises(NotImplementedError, match="backend=vllm"):
-        _validate_multimodal_dedup_capability(master_config)
+    with pytest.raises(ValueError, match="backend=vllm"):
+        check_grpo(master_config)
 
     master_config.policy["generation"]["backend"] = "vllm"
-    _validate_multimodal_dedup_capability(master_config)
+    check_grpo(master_config)
 
-    # With dedup off, nothing is gated — the guard returns before it looks
-    # at the backend.
     master_config.grpo.deduplicate_multimodal_data = False
     master_config.policy["generation"]["backend"] = "sglang"
-    _validate_multimodal_dedup_capability(master_config)
+    check_grpo(master_config)
 
 
 # ============================================================================
@@ -4363,22 +4385,15 @@ def test_setup_automodel_fp8_kv_cache_guard(
     policy_init.assert_not_called()
 
 
-def test_setup_rejects_agent_overrides_before_side_effects(mock_grpo_components):
+def test_legacy_grpo_rejects_agent_overrides(mock_grpo_components):
     """Only the SingleController advantage stage applies grpo.agent_overrides."""
-    from nemo_rl.algorithms.grpo import setup
-
     master_config = mock_grpo_components["master_config"]
     master_config.grpo.agent_overrides = {
         "rubric_judge_agent": AgentOverrideConfig(overlong_filtering=True)
     }
 
-    with (
-        patch("nemo_rl.algorithms.grpo.Logger") as mock_logger,
-        pytest.raises(NotImplementedError, match="grpo.agent_overrides"),
-    ):
-        setup(master_config, MagicMock(), MagicMock(), None)
-
-    mock_logger.assert_not_called()
+    with pytest.raises(ValueError, match="grpo.agent_overrides"):
+        check_grpo(master_config)
 
 
 @pytest.mark.parametrize(

@@ -44,11 +44,11 @@ def _check_data(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         return
 
     # resolve config
-    backend = data.get("backend")
-    validation = data.get("validation")
+    data_backend = data.get("backend")
+    data_validation = data.get("validation")
 
     # energon
-    if entrypoint == EntryPoint.SFT and backend == "energon":
+    if entrypoint == EntryPoint.SFT and data_backend == "energon":
         raise_unsupported_feature(
             feature="energon",
             condition="using SFT v1",
@@ -56,7 +56,7 @@ def _check_data(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         )
 
     # data.validation
-    if entrypoint == EntryPoint.SFT_V2 and validation is not None:
+    if entrypoint == EntryPoint.SFT_V2 and data_validation is not None:
         raise_unsupported_feature(
             feature="validation data",
             condition="using SFT v2",

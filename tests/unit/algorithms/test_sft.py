@@ -35,9 +35,11 @@ from nemo_rl.algorithms.sft import (
     sft_train,
     validate,
 )
+from nemo_rl.config.validation.unsupported_checks.algo import check_sft
 from nemo_rl.data.multimodal_utils import PackedTensor
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
+from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
 from nemo_rl.utils.checkpoint import CheckpointingConfig
 from nemo_rl.utils.timer import Timer
 
@@ -403,39 +405,35 @@ def test_setup_checks_val_micro_batch_size_for_automodel_pipeline_parallel(
             setup(master_config, mock_components["tokenizer"], MagicMock(), None)
 
 
-def test_setup_rejects_only_unmask_final_for_direct_packed_sft_before_side_effects(
-    mock_components,
+@pytest.mark.parametrize(
+    ("section", "value", "message"),
+    [
+        ("draft", Eagle3DraftConfig(enabled=True), "policy.draft.enabled"),
+        ("dynamic_batching", {"enabled": True}, "dynamic_batching"),
+        ("router_replay", {"enabled": True}, "router_replay"),
+        ("sequence_packing", {"fuse_loss": True}, "fuse_loss"),
+        (
+            "megatron_cfg",
+            {"enabled": True, "use_fused_linear_logprobs": True},
+            "policy.megatron_cfg.use_fused_linear_logprobs",
+        ),
+        ("only_unmask_final", True, "sft.only_unmask_final"),
+    ],
+)
+def test_direct_packed_sft_rejects_unsupported_options(
+    mock_components, section, value, message
 ):
-    master_config = mock_components["master_config"]
-    master_config.sft.only_unmask_final = True
-    master_config.data = {"shuffle": False, "num_workers": 0}
-    master_config.logger = {}
-    master_config.policy["megatron_cfg"] = {
-        "enabled": True,
-        "context_parallel_size": 1,
-    }
-    master_config.policy["train_micro_batch_size"] = 1
-    master_config.policy["dynamic_batching"] = {"enabled": False}
-    master_config.policy["sequence_packing"] = {"enabled": False}
-    master_config.policy["draft"] = {"enabled": False}
-    master_config.policy["router_replay"] = {"enabled": False}
-    train_dataset = MagicMock()
-    train_dataset.task_data_processors = {"megatron_sft_packed": MagicMock()}
+    config = mock_components["master_config"]
+    train = {"dataset_name": "megatron_sft_packed"}
+    config.data = {"train": train}
+    config.policy["dynamic_batching"] = {"enabled": False}
+    if section == "only_unmask_final":
+        config.sft.only_unmask_final = value
+    else:
+        config.policy[section] = value
 
-    with patch(
-        "nemo_rl.algorithms.sft.Logger",
-        side_effect=AssertionError("setup continued into logger initialization"),
-    ):
-        with pytest.raises(
-            ValueError,
-            match=r"sft\.only_unmask_final=true.*direct Megatron-LM prepacked SFT",
-        ):
-            setup(
-                master_config,
-                mock_components["tokenizer"],
-                train_dataset,
-                None,
-            )
+    with pytest.raises(ValueError, match=message):
+        check_sft(config)
 
 
 def test_setup_rejects_missing_megatron_config_for_direct_packed_sft(
@@ -465,21 +463,10 @@ def test_setup_rejects_missing_megatron_config_for_direct_packed_sft(
     ("policy_update", "sft_update", "message"),
     [
         ({"megatron_cfg": {"enabled": False}}, {}, "requires the Megatron backend"),
-        ({"draft": {"enabled": True}}, {}, "does not support draft training"),
-        (
-            {"dynamic_batching": {"enabled": True}},
-            {},
-            "requires dynamic batching to be disabled",
-        ),
         (
             {"train_micro_batch_size": 2},
             {},
             "requires policy.train_micro_batch_size=1",
-        ),
-        (
-            {"router_replay": {"enabled": True}},
-            {},
-            "does not support router replay",
         ),
         ({}, {"val_micro_batch_size": 2}, "requires sft.val_micro_batch_size=1"),
     ],

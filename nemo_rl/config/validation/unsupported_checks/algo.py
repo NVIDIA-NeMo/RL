@@ -15,13 +15,14 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from pydantic import BaseModel
 
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
+from nemo_rl.config.validation.utils import get_generation_config
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
@@ -35,6 +36,7 @@ if TYPE_CHECKING:
     from nemo_rl.algorithms.single_controller_utils.config import (
         MasterConfig as SingleControllerMasterConfig,
     )
+    from nemo_rl.models.generation.interfaces import GenerationConfig
 
 
 def check_distillation(config: DistillationMasterConfig) -> None:
@@ -57,6 +59,24 @@ def check_grpo(config: GRPOMasterConfig) -> None:
     # resolve config
     grpo = config.grpo
     loss_fn = config.loss_fn
+    generation = cast("GenerationConfig", get_generation_config(config))
+    backend = generation["backend"]
+
+    # deduplicate_multimodal_data
+    if grpo.deduplicate_multimodal_data and backend != "vllm":
+        raise_unsupported_feature(
+            feature="grpo.deduplicate_multimodal_data",
+            condition=f"using {backend} generation",
+            suggestion="set policy.generation.backend=vllm.",
+        )
+
+    # agent_overrides
+    if grpo.agent_overrides:
+        raise_unsupported_feature(
+            feature="grpo.agent_overrides",
+            condition="using legacy GRPO",
+            suggestion="use SingleController or configure overlong filtering and reward normalization for the entire run.",
+        )
 
     # score_centering
     if loss_fn.score_centering:
@@ -68,6 +88,7 @@ def check_grpo(config: GRPOMasterConfig) -> None:
 
     # async grpo
     if grpo.async_grpo.enabled:
+        # sampling, rewards and dataloaders
         unsupported = [
             name
             for name, enabled in (
@@ -125,6 +146,28 @@ def check_sft(config: SFTMasterConfig) -> None:
     """Reject unsupported configurations for sft."""
     # resolve config
     sft = config.sft
+    policy = config.policy
+    draft = policy.get("draft")
+    draft_enabled = draft is not None and draft.enabled
+    dynamic_batching_enabled = policy["dynamic_batching"]["enabled"]
+    router_replay = policy.get("router_replay")
+    router_replay_enabled = bool(router_replay and router_replay["enabled"])
+    packing = policy.get("sequence_packing")
+    fuse_loss = bool(packing and packing.get("fuse_loss"))
+    megatron = policy.get("megatron_cfg")
+    use_fused_linear_logprobs = bool(
+        megatron and megatron["enabled"] and megatron.get("use_fused_linear_logprobs")
+    )
+    # data
+    data = config.data
+    data_default = data.get("default")
+    default_dataset_name = data_default.get("dataset_name") if data_default else None
+    direct_packing = any(
+        dict(dataset).get("dataset_name", default_dataset_name) == "megatron_sft_packed"
+        for split in (data["train"], data.get("validation"))
+        if split is not None
+        for dataset in (split if isinstance(split, list) else [split])
+    )
 
     # defer_async_checkpoint_finalize
     if sft.defer_async_checkpoint_finalize:
@@ -133,6 +176,31 @@ def check_sft(config: SFTMasterConfig) -> None:
             condition="using SFT v1",
             suggestion="disable it or use SFT v2.",
         )
+
+    # direct megatron-lm prepacked sft
+    if direct_packing:
+        unsupported = [
+            name
+            for name, enabled in (
+                ("policy.draft.enabled", draft_enabled),
+                ("policy.dynamic_batching.enabled", dynamic_batching_enabled),
+                ("policy.router_replay.enabled", router_replay_enabled),
+                # Offline packing has already materialized assistant-token loss masks.
+                ("sft.only_unmask_final", sft.only_unmask_final),
+                ("policy.sequence_packing.fuse_loss", fuse_loss),
+                (
+                    "policy.megatron_cfg.use_fused_linear_logprobs",
+                    use_fused_linear_logprobs,
+                ),
+            )
+            if enabled
+        ]
+        if unsupported:
+            raise_unsupported_feature(
+                feature=", ".join(unsupported),
+                condition="using direct Megatron-LM prepacked SFT",
+                suggestion="disable these options or use online SFT data processing.",
+            )
 
 
 def check_sft_v2(config: SFTV2MasterConfig) -> None:
