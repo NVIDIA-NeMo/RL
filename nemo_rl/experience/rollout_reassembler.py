@@ -959,6 +959,7 @@ class RolloutReassembler:
         mask_sample: list[bool],
         fallback_weight_version: int,
         prompt_idx: int,
+        rollout_category: str | None = None,
         loss_multiplier: float = 1.0,
         infra_failure: Optional[list[bool]] = None,
         canonical_sample_ids: Optional[list[str]] = None,
@@ -983,6 +984,8 @@ class RolloutReassembler:
         sequence length and scored terminal output-token cap. Forest row scope
         keeps per-path truncation flags; owner scope broadcasts rollout-wide
         truncation, including the dispatcher's selection length-stop flag.
+        ``rollout_category`` carries the prompt's telemetry category onto every
+        canonical row, including masked placeholders.
         """
         assert len(rollout_ids) == len(receipts) == len(rewards) == len(mask_sample), (
             "rollout_ids, receipts, rewards, and mask_sample must be parallel"
@@ -1281,6 +1284,7 @@ class RolloutReassembler:
             infra_failure=row_infra_failure,
             fallback_weight_version=fallback_weight_version,
             prompt_idx=prompt_idx,
+            rollout_category=rollout_category,
             staging_keys=staging_keys,
             metrics=metrics,
             rollouts_ms=_rollouts_ms,
@@ -1365,6 +1369,7 @@ class RolloutReassembler:
         infra_failure: Optional[list[bool]],
         fallback_weight_version: int,
         prompt_idx: int,
+        rollout_category: str | None,
         staging_keys: list[str],
         metrics: dict[str, float],
         rollouts_ms: float,
@@ -1539,6 +1544,7 @@ class RolloutReassembler:
             weight_version=group_min_wv,
             group_id=group_id,
             prompt_idx=prompt_idx,
+            rollout_category=rollout_category,
         )
         if self._defer_routed_experts_to_policy:
             encoded_sizes = 0
