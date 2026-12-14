@@ -166,6 +166,14 @@ so that refitted (unfolded) router weights are scaled correctly. Without it, the
 router weights end up `sqrt(32)` times too large after the first refit, and the
 generation KL error rises from about `1e-3` to about `0.25`.
 
+Re-arming is enough only where the refit ends with vLLM's model-wide
+post-load pass, which performs the fold. The native layerwise refit, used by
+the unquantized FlashInfer TRT-LLM MoE backend (BF16 experts on Blackwell),
+ends with vLLM's layerwise finalizer instead, which does not fold at the pinned
+vLLM revision. On that path NeMo RL undoes the fold before the reload and folds
+again after it, and each vLLM worker prints
+`refit: router output multiplier folded into <N> gate weights [gen]`.
+
 ## GB200 Async Configuration
 
 [`grpo-muse-spark-816b-48n4g-async.yaml`](../../../../exp/grpo-muse-spark-816b-48n4g-async.yaml)
