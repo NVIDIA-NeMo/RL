@@ -21,9 +21,8 @@ from nemo_rl.config.validation.utils import get_policy_configs
 def reject_outdated_automodel_block(config: dict[str, Any]) -> None:
     """Fail when a config still uses the old name or the removed _v2 key for the Automodel block.
 
-    Blocks that select Megatron are skipped: the run reads neither. If such a config
-    relied on the old key to disable Automodel, Policy/Value.__init__ reports the rename
-    when both backends end up enabled.
+    Blocks that select Megatron are skipped because the run reads neither key.
+    The entrypoint checks that exactly one training backend is enabled.
 
     Args:
         config: The config as the user wrote it, resolved to plain dicts.

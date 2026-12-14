@@ -8185,8 +8185,19 @@ class TestValidateFunction:
         assert val_metrics["accuracy"] == pytest.approx(0.25)
         assert val_metrics["pass_k"] == pytest.approx(0.5)
 
-    def test_native_validation_sampling_overrides(self, mock_grpo_components):
+    @pytest.fixture
+    def sampling_config(self, mock_grpo_components) -> MasterConfig:
         config = mock_grpo_components["master_config"]
+        config.policy["megatron_cfg"] = {
+            "enabled": True,
+            "pipeline_model_parallel_size": 1,
+        }
+        config.policy["generation"]["trtllm_cfg"] = {"pipeline_parallel_size": 1}
+        config.checkpointing.checkpoint_dir = "results/test"
+        return config
+
+    def test_native_validation_sampling_overrides(self, sampling_config):
+        config = sampling_config
         generation = config.policy["generation"]
         generation["colocated"]["enabled"] = False
         generation["val_top_k"] = 5
@@ -8206,8 +8217,8 @@ class TestValidateFunction:
         with pytest.raises(ValueError, match="val_top_k overrides"):
             check_unsupported_feature(sc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
-    def test_grpo_rejects_val_sampling_outside_gym(self, mock_grpo_components):
-        config = mock_grpo_components["master_config"]
+    def test_grpo_rejects_val_sampling_outside_gym(self, sampling_config):
+        config = sampling_config
         config.policy["generation"].update(
             backend="megatron", mcore_generation_config={}, val_temperature=0.1
         )
@@ -8235,10 +8246,10 @@ class TestValidateFunction:
         ],
     )
     def test_val_top_k_on_the_gym_path(
-        self, mock_grpo_components, backend, val_temperature, val_top_k, rejected
+        self, sampling_config, backend, val_temperature, val_top_k, rejected
     ):
         """The server pins top_k per sampling profile, told apart by temperature/top_p."""
-        config = mock_grpo_components["master_config"]
+        config = sampling_config
         config.policy["generation"].update(
             backend=backend,
             temperature=1.0,

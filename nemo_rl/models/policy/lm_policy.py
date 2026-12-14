@@ -159,19 +159,6 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
             config["draft"] = draft_config
         generation_config = config.get("generation") or {}
         nvfp4_pertoken_rollout = generation_config.get("nvfp4_pertoken_rollout") or {}
-        if megatron_enabled and automodel_enabled:
-            raise ValueError(
-                "Configure either Megatron (policy.megatron_cfg.enabled=true) or "
-                "Automodel (policy.automodel_cfg.enabled=true), not both. A config "
-                "that used to set policy.dtensor_cfg.enabled=false must now set "
-                "policy.automodel_cfg.enabled=false: dtensor_cfg has been renamed "
-                "and no longer disables anything."
-            )
-        if not megatron_enabled and not automodel_enabled:
-            raise ValueError(
-                "Please either set policy.megatron_cfg.enabled=true to use Megatron training backend "
-                "or set policy.automodel_cfg.enabled=true to use the Automodel training backend."
-            )
         if nvfp4_pertoken_rollout.get("enabled", False) and not megatron_enabled:
             raise ValueError(
                 "generation.nvfp4_pertoken_rollout requires the Megatron "
@@ -217,8 +204,6 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                 )
 
         else:
-            # automodel_enabled is guaranteed here: both-enabled and
-            # neither-enabled are already rejected above.
             worker_builder_cls_fqn = resolve_policy_worker_cls(
                 "nemo_rl.models.policy.workers.automodel_policy_worker.AutomodelPolicyWorker",
                 config,

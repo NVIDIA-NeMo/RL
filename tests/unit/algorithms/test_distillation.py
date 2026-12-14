@@ -1128,9 +1128,13 @@ def test_distillation_rejects_teacher_automodel_pipeline_parallel(mock_component
         "sequence_parallel": False,
         "cpu_offload": False,
     }
+    master_config.teacher["automodel_cfg"] = {
+        **master_config.policy["automodel_cfg"],
+        "pipeline_parallel_size": 1,
+    }
     check_policy(master_config, entrypoint=EntryPoint.DISTILLATION)
 
-    master_config.teacher["automodel_cfg"] = master_config.policy["automodel_cfg"]
+    master_config.teacher["automodel_cfg"]["pipeline_parallel_size"] = 2
 
     with pytest.raises(ValueError, match="pipeline parallelism.*teacher"):
         check_policy(master_config, entrypoint=EntryPoint.DISTILLATION)

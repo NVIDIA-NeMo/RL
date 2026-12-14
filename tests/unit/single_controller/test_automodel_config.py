@@ -128,6 +128,7 @@ def test_disabled_opd_block_supported(config):
 
 def test_megatron_unchanged(config):
     config["policy"]["automodel_cfg"]["enabled"] = False
+    config["policy"]["megatron_cfg"]["enabled"] = True
     config["policy"]["sequence_packing"]["enabled"] = True
     check_unsupported_feature(
         MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER

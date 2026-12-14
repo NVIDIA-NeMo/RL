@@ -6373,6 +6373,16 @@ def test_forest_startup_accepts_ppo_with_gae(forest_config):
     validate_single_controller_config(_forest_ppo_config(forest_config))
 
 
+@pytest.mark.parametrize("enabled", [False, True], ids=["neither", "both"])
+def test_forest_ppo_requires_one_critic_backend(forest_config, enabled):
+    mc = _forest_ppo_config(forest_config)
+    mc.policy["megatron_cfg"]["pipeline_model_parallel_size"] = 1
+    mc.value["megatron_cfg"]["enabled"] = enabled
+    mc.value["automodel_cfg"] = {"enabled": enabled}
+    with pytest.raises(ValueError, match="Exactly one of value.megatron_cfg.enabled"):
+        check_policy(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
 def test_forest_startup_rejects_split_value_training(forest_config):
     mc = _forest_ppo_config(forest_config)
     mc.ppo.value_training_mode = "split"
@@ -6410,8 +6420,6 @@ def test_forest_startup_rejects_ppo_without_gae(forest_config):
         ("ppo.invalid_tool_call_advantage", 0.0, "invalid_tool_call_advantage"),
         ("ppo.malformed_thinking_advantage", 0.0, "malformed_thinking_advantage"),
         ("loss_fn.use_kl_in_reward", True, "loss_fn.use_kl_in_reward"),
-        # The PPO path needs a Megatron critic before Forest checks its shape.
-        ("value.megatron_cfg.enabled", False, "requires a Megatron critic"),
         (
             "value.megatron_cfg.virtual_pipeline_model_parallel_size",
             2,
@@ -6777,7 +6785,14 @@ def test_fused_linear_logprobs_guards_skip_non_megatron_policy():
     """The flag only takes effect on the Megatron backend, like legacy GRPO."""
     mc = _fused_linear_logprobs_config()
     mc.policy["megatron_cfg"]["enabled"] = False
-    mc.policy["sequence_packing"]["enabled"] = True
+    mc.policy["automodel_cfg"] = {
+        "enabled": True,
+        "tensor_parallel_size": 1,
+        "context_parallel_size": 1,
+        "cpu_offload": False,
+    }
+    mc.policy["dynamic_batching"] = {"enabled": False}
+    mc.policy["precision"] = "bfloat16"
     mc.policy["generation"].update(top_k=20, temperature=0.7)
     check_policy(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 

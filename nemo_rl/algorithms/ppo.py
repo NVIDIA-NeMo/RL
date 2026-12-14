@@ -451,18 +451,16 @@ def setup(
             "ppo.policy_training_start_step=0, or checkpointing.save_optimizer=false."
         )
 
-    if value_config["megatron_cfg"]["enabled"]:
-        # Context parallelism for the Megatron value model requires sequence packing,
-        # matching Megatron-Core (CP shards are produced/reassembled per packed sequence).
-        if value_config["megatron_cfg"]["context_parallel_size"] > 1:
-            assert value_config["sequence_packing"]["enabled"], (
-                "Context parallelism (CP>1) for the Megatron PPO value model requires "
-                "value.sequence_packing.enabled=true."
-            )
-    else:
-        assert (value_config.get("automodel_cfg") or {}).get("enabled"), (
-            "Exactly one of value.megatron_cfg.enabled or value.automodel_cfg.enabled "
-            "must be true for the PPO value model."
+    # Megatron-Core produces and reassembles CP shards per packed sequence.
+    value_megatron = value_config.get("megatron_cfg")
+    if (
+        value_megatron
+        and value_megatron["enabled"]
+        and value_megatron["context_parallel_size"] > 1
+    ):
+        assert value_config["sequence_packing"]["enabled"], (
+            "Context parallelism (CP>1) for the Megatron PPO value model requires "
+            "value.sequence_packing.enabled=true."
         )
 
     # Set seed for all random number generators

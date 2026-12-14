@@ -79,16 +79,6 @@ class Value(ValueInterface):
 
         # Value models use the same backend configuration as policy models
         megatron_enabled = bool(config.get("megatron_cfg", {}).get("enabled", False))
-        automodel_enabled = bool(config.get("automodel_cfg", {}).get("enabled", False))
-        if megatron_enabled and automodel_enabled:
-            raise ValueError(
-                "Configure either Megatron (value.megatron_cfg.enabled=true) or "
-                "Automodel (value.automodel_cfg.enabled=true), not both. A config "
-                "that used to set value.dtensor_cfg.enabled=false must now set "
-                "value.automodel_cfg.enabled=false: dtensor_cfg has been renamed "
-                "and no longer disables anything."
-            )
-
         if megatron_enabled:
             worker_builder_cls = (
                 "nemo_rl.models.value.workers.megatron_value_worker.MegatronValueWorker"
@@ -100,12 +90,6 @@ class Value(ValueInterface):
 
             env_vars = config["megatron_cfg"].get("env_vars", {})
         else:
-            if not automodel_enabled:
-                raise ValueError(
-                    "Please set value.automodel_cfg.enabled=true to use the Automodel "
-                    "training backend (or value.megatron_cfg.enabled=true for "
-                    "Megatron-Core)."
-                )
             if config["automodel_cfg"].get("deterministic"):
                 raise ValueError(
                     "value.automodel_cfg.deterministic is not supported; "

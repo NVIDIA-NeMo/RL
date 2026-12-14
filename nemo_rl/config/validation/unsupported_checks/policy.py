@@ -57,7 +57,7 @@ def _check_automodel(
         raise_unsupported_feature(
             feature="an Automodel critic",
             condition="using SingleController PPO",
-            suggestion="set value.megatron_cfg.enabled=true.",
+            suggestion="set value.automodel_cfg.enabled=false and value.megatron_cfg.enabled=true.",
         )
 
     # single controller policy
@@ -304,23 +304,34 @@ def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     policies = get_policy_configs(config)
 
     for path, policy in policies:
-        # resolve config
         megatron = policy.get("megatron_cfg")
         automodel = policy.get("automodel_cfg")
-        dynamic_batching = policy.get("dynamic_batching")
-        packing = policy.get("sequence_packing")
+        if (
+            entrypoint in (EntryPoint.EVAL, EntryPoint.NONE)
+            and megatron is None
+            and automodel is None
+        ):
+            continue
+
         megatron_enabled = bool(megatron and megatron["enabled"])
         automodel_enabled = bool(automodel and automodel["enabled"])
+        if megatron_enabled == automodel_enabled:
+            raise ValueError(
+                f"Exactly one of {path}.megatron_cfg.enabled or "
+                f"{path}.automodel_cfg.enabled must be true."
+            )
+
+        # resolve config
+        dynamic_batching = policy.get("dynamic_batching")
+        packing = policy.get("sequence_packing")
 
         # dispatch checks
         if megatron_enabled:
             pp_enabled = megatron["pipeline_model_parallel_size"] > 1
             _check_megatron(policy, path=path, entrypoint=entrypoint)
-        elif automodel_enabled:
+        else:
             pp_enabled = automodel.get("pipeline_parallel_size", 1) > 1
             _check_automodel(policy, path=path, entrypoint=entrypoint)
-        else:
-            continue
 
         # quant_cfg
         if (

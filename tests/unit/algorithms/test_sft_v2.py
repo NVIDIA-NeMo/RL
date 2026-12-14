@@ -487,6 +487,16 @@ def test_checkpoint_metric_rejects_a_metric_no_step_produces() -> None:
         controller._checkpoint_metric({"loss": 1.5})
 
 
+@pytest.mark.parametrize("enabled", [False, True], ids=["neither", "both"])
+def test_sft_v2_requires_one_policy_backend(enabled: bool) -> None:
+    policy = _valid_setup_config().policy
+    policy["megatron_cfg"]["enabled"] = enabled
+    policy["automodel_cfg"] = {"enabled": enabled}
+    config = MasterConfig.model_construct(policy=policy)
+    with pytest.raises(ValueError, match="Exactly one of policy.megatron_cfg.enabled"):
+        check_policy(config, entrypoint=EntryPoint.SFT_V2)
+
+
 def test_sft_v2_rejects_non_megatron_policy() -> None:
     policy = _valid_setup_config().policy
     policy["megatron_cfg"]["enabled"] = False
