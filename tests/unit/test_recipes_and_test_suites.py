@@ -193,6 +193,11 @@ def all_recipe_yaml_rel_paths():
         h100_performance_test_suite_path,
         gb200_performance_test_suite_path,
         disabled_test_suite_path,
+        *(
+            os.path.join(test_suites_dir, f"{suite}_{shape}.txt")
+            for suite in ("nightly_gym", "nightly_mcore", "nightly_mlm")
+            for shape in ("8g", "4g")
+        ),
     ],
     ids=[
         "nightly_test_suite",
@@ -202,6 +207,11 @@ def all_recipe_yaml_rel_paths():
         "h100_performance_test_suite",
         "gb200_performance_test_suite",
         "disabled_test_suite",
+        *(
+            f"{suite}_{shape}_test_suite"
+            for suite in ("nightly_gym", "nightly_mcore", "nightly_mlm")
+            for shape in ("8g", "4g")
+        ),
     ],
 )
 def test_test_suites_exist(test_suite_path):
