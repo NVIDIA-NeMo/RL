@@ -657,6 +657,12 @@ class BaseVllmGenerationWorker:
             os.environ.update(env_updates)
             vllm_kwargs.update(kwarg_updates)
 
+        # ModelFlag uses Transformers before vLLM registers its own V4.1 config.
+        from vllm.transformers_utils.configs.deepseek_v41 import DeepseekV41Config
+
+        AutoConfig.register(
+            DeepseekV41Config.model_type, DeepseekV41Config, exist_ok=True
+        )
         load_format = self.cfg["vllm_cfg"]["load_format"]
         # Real-quant refit fills the packed runtime from dummy weights; a BF16
         # checkpoint cannot populate packed parameters.
@@ -716,6 +722,13 @@ class BaseVllmGenerationWorker:
         # Override HF config for gpt-oss models to ensure compatibility with megatron
         # The megatron --> hf export is done in bf16, so we disable quantization
         hf_config = AutoConfig.from_pretrained(self.model_name, trust_remote_code=True)
+        if isinstance(hf_config, DeepseekV41Config):
+            # vLLM flattens V4.1 text fields; a partial text_config would shadow them.
+            overrides = vllm_kwargs["hf_overrides"]
+            if "text_config" in overrides:
+                for key, value in overrides.pop("text_config").items():
+                    if key != "model_type":
+                        overrides.setdefault(key, value)
         self.routed_experts_dtype = resolve_routed_experts_dtype(
             get_num_routed_experts(hf_config)
         )
