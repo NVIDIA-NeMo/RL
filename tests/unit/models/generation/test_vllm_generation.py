@@ -3846,6 +3846,21 @@ def test_configure_generation_config_accepts_real_quant_refit_sync_every() -> No
     assert configured["real_quant_refit_sync_every"] == 64
 
 
+@pytest.mark.parametrize("present", [False, True], ids=["omitted", "null"])
+def test_configure_generation_config_defaults_real_quant_refit_sync_every(
+    present,
+) -> None:
+    """The key is optional: omitted or null means a rendezvous before every group."""
+    vllm_config = deepcopy(basic_vllm_test_config)
+    vllm_config["real_quant"] = True
+    vllm_config["real_quant_export_cpu_offload"] = True
+    vllm_config.pop("real_quant_refit_sync_every", None)
+    if present:
+        vllm_config["real_quant_refit_sync_every"] = None
+
+    configure_generation_config(vllm_config, MagicMock(pad_token_id=0, eos_token_id=1))
+
+
 def test_configure_generation_config_rejects_gpu_export_without_colocated_config() -> (
     None
 ):
