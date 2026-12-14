@@ -5402,6 +5402,36 @@ class TestPPOWarmupCheckpoint:
 # ── metric_name behavior ─────────────────────────────────────────────────────
 
 
+def test_generation_metrics_preserve_rollout_admission_order(tmp_path, monkeypatch):
+    mc = _actor_master_config(tmp_path, max_num_steps=2)
+    mc.grpo.val_period = 2
+    gen = _FakeGeneration()
+    events: list[tuple[str, int]] = []
+
+    def seed(actor):
+        def get_step_metrics(*, keep_snapshot: bool) -> dict[str, float]:
+            assert keep_snapshot
+            assert actor._validation_complete.is_set() == (actor._trainer_version == 0)
+            events.append(("metrics", actor._trainer_version))
+            return {}
+
+        async def validate() -> dict[str, float]:
+            events.append(("validation", actor._trainer_version))
+            return {"accuracy": 0.75}
+
+        monkeypatch.setattr(gen, "get_step_metrics", get_step_metrics)
+        monkeypatch.setattr(actor, "_run_validation", validate)
+
+    _run_train_pump(mc, _make_actor_args(gen=gen), seed=seed)
+
+    assert events == [
+        ("metrics", 0),
+        ("metrics", 2),
+        ("validation", 2),
+        ("metrics", 2),
+    ]
+
+
 class TestMetricName:
     def test_val_metric_rejected_at_validation(self, tmp_path):
         mc = _actor_master_config(

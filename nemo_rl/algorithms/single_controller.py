@@ -1174,13 +1174,24 @@ class SingleControllerActor:
             "trainer_version": self._trainer_version,
         }
 
-    def _should_validate(self, *, is_last_step: bool) -> bool:
+    def _should_validate(self, *, step: int, is_last_step: bool) -> bool:
         cfg = self._algo_cfg
+        if not isinstance(cfg, GRPOConfig):
+            return False
         return (
             cfg.val_period > 0
-            and self._train_steps >= cfg.val_start_at
-            and self._train_steps % cfg.val_period == 0
+            and step >= cfg.val_start_at
+            and step % cfg.val_period == 0
         ) or (cfg.val_at_end and is_last_step)
+
+    async def _read_generation_step_metrics(self) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                self._gen.get_step_metrics, keep_snapshot=True
+            )
+        except RayActorError as error:
+            log.warning("Skipping generation step metrics: %s", error)
+            return {}
 
     def _should_early_stop(
         self, metrics: dict[str, Any], *, initial: bool = False
@@ -4276,9 +4287,21 @@ class SingleControllerActor:
                         )
                     self._train_data_dump_receipts = []
 
+                completed_step = self._train_steps + 1
+                is_last_step = completed_step >= self._algo_cfg.max_num_steps or (
+                    self._rollout_exhausted.is_set() and len(self._buffer) == 0
+                )
+                should_validate = self._should_validate(
+                    step=completed_step, is_last_step=is_last_step
+                )
+                if not should_validate:
+                    # Advancing the trainer version admits the next batch. Read
+                    # metrics first so that batch cannot start before refit.
+                    step_metrics.update(await self._read_generation_step_metrics())
+
                 if not early_refit_done:
                     self._trainer_version += 1
-                self._train_steps += 1
+                self._train_steps = completed_step
                 self._rollout_trace.emit(
                     "step_trained",
                     step=self._train_steps,
@@ -4321,24 +4344,12 @@ class SingleControllerActor:
                     self._total_valid_tokens += step_metrics.get("global_valid_toks", 0)
                 self._timeout.mark_iteration()
 
-                is_last_step = self._train_steps >= self._algo_cfg.max_num_steps or (
-                    self._rollout_exhausted.is_set() and len(self._buffer) == 0
-                )
-                should_validate = self._should_validate(is_last_step=is_last_step)
                 val_metrics = None
                 early_stop = False
                 if should_validate:
                     with self._timer.time("validation_rollout_drain"):
                         await self._drain_training_rollouts_for_validation()
-
-                try:
-                    step_metrics.update(
-                        await asyncio.to_thread(
-                            self._gen.get_step_metrics, keep_snapshot=True
-                        )
-                    )
-                except RayActorError as error:
-                    log.warning("Skipping generation step metrics: %s", error)
+                    step_metrics.update(await self._read_generation_step_metrics())
 
                 ft_save_period = self._master_config.checkpointing.ft_save_period
                 # _train_steps was already incremented above, so it equals
