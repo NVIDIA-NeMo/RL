@@ -52,7 +52,6 @@ from nemo_rl.algorithms.grpo import (
     _validate_fused_linear_logprobs_config,
     _validate_seq_logprob_error_in_loss,
     uses_fused_linear_logprobs,
-    validate_gym_val_sampling,
 )
 from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
@@ -2684,9 +2683,7 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             VALIDATION_ACCURACY_KEY,
             VALIDATION_NUM_SAMPLES_KEY,
         }
-        if should_use_nemo_gym(master_config):
-            validate_gym_val_sampling(generation_cfg)
-        else:
+        if not should_use_nemo_gym(master_config):
             allowed_metrics.add(VALIDATION_AVG_LENGTH_KEY)
         if algo_cfg.val_num_generations_per_prompt > 1:
             allowed_metrics.add(VALIDATION_PASS_K_KEY)

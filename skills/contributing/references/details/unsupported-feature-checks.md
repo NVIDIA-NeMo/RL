@@ -54,13 +54,13 @@ Throughout `unsupported_checks/`, keep `config` for the top-level argument. Omit
 **Only [cross_section.py](../../../../nemo_rl/config/validation/unsupported_checks/cross_section.py) requires a separate private helper for each new feature.** Keep checks for the same feature together in its helper. Resolve each section once in `check_cross_section` and pass each helper only the sections it needs. Keep early returns inside the helper so a missing generation section cannot skip unrelated checks.
 
 ```python
-def check_cross_section(config: BaseModel) -> None:
+def check_cross_section(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # resolve config
     generation = get_generation_config(config)
     env = get_env_config(config)
 
     # dispatch checks
-    _check_validation_sampling(generation, env)
+    _check_validation_sampling(generation, env, entrypoint=entrypoint)
 ```
 
 Use `raise_unsupported_feature` from `unsupported_checks/utils.py`. Name the feature, specify the condition when needed, and suggest a supported alternative or an exact config change. Include a relevant issue link in `tracking_url` when available.

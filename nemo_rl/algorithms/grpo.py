@@ -678,47 +678,6 @@ class MasterConfig(BaseModel, extra="allow"):
 # ===============================================================================
 
 
-def _validate_val_sampling(master_config: MasterConfig) -> None:
-    """Reject validation sampling params that rollouts cannot honor.
-
-    Validation-only sampling is honored only on the NeMo-Gym vLLM and TRT-LLM
-    rollout paths; everywhere else validation must sample exactly like training.
-    """
-    generation_config = master_config.policy["generation"]
-    val_sampling_overridden = (
-        generation_config["val_temperature"] != generation_config["temperature"]
-        or generation_config["val_top_p"] != generation_config["top_p"]
-        or generation_config["val_top_k"] != generation_config["top_k"]
-    )
-    if not val_sampling_overridden:
-        return
-    assert generation_config["backend"] in ("vllm", "trtllm") and should_use_nemo_gym(
-        master_config
-    ), (
-        "generation.val_temperature/val_top_p/val_top_k differing from the "
-        "train sampling params is only supported for vLLM and TRT-LLM "
-        "NeMo-Gym rollouts."
-    )
-    validate_gym_val_sampling(generation_config)
-
-
-def validate_gym_val_sampling(generation_config: GenerationConfig) -> None:
-    """Ensure Gym HTTP requests distinguish train and validation top-k."""
-    # NeMo-Gym requests carry only temperature/top_p; the vLLM and TRT-LLM
-    # servers pin top_k to the train or validation profile, telling them apart
-    # by those two.
-    assert (
-        generation_config["val_top_k"] == generation_config["top_k"]
-        or generation_config["val_temperature"] != generation_config["temperature"]
-        or generation_config["val_top_p"] != generation_config["top_p"]
-    ), (
-        "generation.val_top_k differs from top_k while val_temperature/val_top_p "
-        "equal the train values: the Gym server cannot tell validation requests "
-        "apart and would sample them with top_k. Change val_temperature or "
-        "val_top_p too, or keep val_top_k equal to top_k."
-    )
-
-
 def uses_fused_linear_logprobs(policy_config: PolicyConfig) -> bool:
     """Whether the Megatron policy returns fused per-token logprobs instead of logits.
 
@@ -1004,7 +963,6 @@ def setup(
     _validate_seq_logprob_error_in_loss(master_config)
     enable_nemo_gym = should_use_nemo_gym(master_config)
 
-    _validate_val_sampling(master_config)
     assert grpo_config.val_num_generations_per_prompt >= 1, (
         "grpo.val_num_generations_per_prompt must be >= 1"
     )

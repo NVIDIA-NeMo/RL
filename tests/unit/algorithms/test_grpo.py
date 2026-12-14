@@ -71,7 +71,6 @@ from nemo_rl.algorithms.grpo import (
     _validate_multimodal_dedup_capability,
     _validate_seq_logprob_error_in_loss,
     _validate_use_kl_in_reward_compat,
-    _validate_val_sampling,
     aggregate_rollout_metrics,
     async_grpo_train,
     compute_and_apply_seq_logprob_error_masking,
@@ -87,11 +86,15 @@ from nemo_rl.algorithms.reward_functions import (
     RewardShapingConfig,
     apply_reward_shaping,
 )
+from nemo_rl.algorithms.single_controller_utils.config import (
+    MasterConfig as SingleControllerMasterConfig,
+)
 from nemo_rl.algorithms.utils import (
     calculate_baseline_and_std_per_prompt,
     calculate_trivial_reward_distributions,
     mask_filtered_logprobs_outside_tokens,
 )
+from nemo_rl.config.validation import EntryPoint, check_unsupported_feature
 from nemo_rl.data.dataloader import CyclingDataLoader
 from nemo_rl.data.interfaces import DatumSpec, LLMMessageLogType
 from nemo_rl.data.multimodal_utils import PackedTensor
@@ -8160,39 +8163,30 @@ class TestValidateFunction:
         assert val_metrics["accuracy"] == pytest.approx(0.25)
         assert val_metrics["pass_k"] == pytest.approx(0.5)
 
-    def test_setup_rejects_val_sampling_outside_gym_vllm_path(
-        self, mock_grpo_components
-    ):
-        master_config = mock_grpo_components["master_config"]
-        # Non-gym rollouts (env has no nemo_gym) with validation sampling
-        # different from training must be rejected at setup time.
-        master_config.policy["generation"].update(
-            {"backend": "megatron", "val_temperature": 0.1}
-        )
-        master_config.env = {}
-
-        with pytest.raises(
-            AssertionError, match="only supported for vLLM and TRT-LLM NeMo-Gym"
-        ):
-            setup(master_config, MagicMock(), MagicMock(), None)
-
-    @pytest.mark.parametrize("backend", ["vllm", "trtllm"])
-    def test_setup_accepts_val_sampling_on_gym_path(
-        self, mock_grpo_components, backend
-    ):
-        master_config = mock_grpo_components["master_config"]
-        # A val_top_k change alone trips the check right after the backend/Gym
-        # one, so reaching it proves this backend was accepted.
-        generation_config = master_config.policy["generation"]
-        generation_config.update(
-            {"backend": backend, "val_top_k": (generation_config["top_k"] or 0) + 5}
+    def test_native_validation_sampling_overrides(self, mock_grpo_components):
+        config = mock_grpo_components["master_config"]
+        generation = config.policy["generation"]
+        generation["colocated"]["enabled"] = False
+        generation["val_top_k"] = 5
+        sc = SingleControllerMasterConfig.model_construct(
+            policy=config.policy, grpo=config.grpo, env=config.env
         )
 
-        with (
-            patch("nemo_rl.algorithms.grpo.should_use_nemo_gym", return_value=True),
-            pytest.raises(AssertionError, match="val_top_k differs from top_k"),
-        ):
-            setup(master_config, MagicMock(), MagicMock(), None)
+        check_unsupported_feature(sc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+        with pytest.raises(ValueError, match="validation sampling overrides"):
+            check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
+
+        sc.env["should_use_nemo_gym"] = True
+        with pytest.raises(ValueError, match="val_top_k overrides"):
+            check_unsupported_feature(sc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+    def test_grpo_rejects_val_sampling_outside_gym(self, mock_grpo_components):
+        config = mock_grpo_components["master_config"]
+        config.policy["generation"].update(backend="megatron", val_temperature=0.1)
+
+        with pytest.raises(ValueError, match="validation sampling overrides"):
+            check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
 
     def test_setup_rejects_sampler_support_replay(self, mock_grpo_components):
         """Replay reads the captured sampler head, which only SingleController stages."""
@@ -8204,6 +8198,7 @@ class TestValidateFunction:
         with pytest.raises(ValueError, match="sampler_replay.*legacy GRPO"):
             setup(master_config, MagicMock(), MagicMock(), None)
 
+    @pytest.mark.parametrize("backend", ["vllm", "trtllm"])
     @pytest.mark.parametrize(
         "val_temperature,val_top_k,rejected",
         [
@@ -8213,12 +8208,12 @@ class TestValidateFunction:
         ],
     )
     def test_val_top_k_on_the_gym_path(
-        self, mock_grpo_components, val_temperature, val_top_k, rejected
+        self, mock_grpo_components, backend, val_temperature, val_top_k, rejected
     ):
-        """The vLLM server pins top_k per sampling profile, told apart by temperature/top_p."""
+        """The server pins top_k per sampling profile, told apart by temperature/top_p."""
         config = mock_grpo_components["master_config"]
         config.policy["generation"].update(
-            backend="vllm",
+            backend=backend,
             temperature=1.0,
             top_p=1.0,
             top_k=50,
@@ -8226,12 +8221,12 @@ class TestValidateFunction:
             val_top_p=1.0,
             val_top_k=val_top_k,
         )
-        with patch("nemo_rl.algorithms.grpo.should_use_nemo_gym", return_value=True):
-            if rejected:
-                with pytest.raises(AssertionError, match="val_top_k"):
-                    _validate_val_sampling(config)
-            else:
-                _validate_val_sampling(config)
+        config.env["should_use_nemo_gym"] = True
+        if rejected:
+            with pytest.raises(ValueError, match="val_top_k overrides"):
+                check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
+        else:
+            check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
 
     def test_validate_returns_empty_when_no_dataloader(self, mock_grpo_components):
         """Test that validate returns empty dicts when no dataloader is provided."""

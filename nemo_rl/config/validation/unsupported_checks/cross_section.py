@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
 
+from nemo_rl.config.validation.interfaces import EntryPoint
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
@@ -29,7 +30,10 @@ if TYPE_CHECKING:
 
 
 def _check_validation_sampling(
-    generation: GenerationConfig | None, env: dict[str, Any] | None
+    generation: GenerationConfig | None,
+    env: dict[str, Any] | None,
+    *,
+    entrypoint: EntryPoint,
 ) -> None:
     """Reject validation sampling overrides the rollout environment cannot honor."""
     # resolve config
@@ -45,6 +49,16 @@ def _check_validation_sampling(
 
     # validation sampling
     if val_sampling_overridden:
+        # native singlecontroller validation supports validation sampling
+        if (
+            entrypoint == EntryPoint.SINGLE_CONTROLLER
+            and backend == "vllm"
+            and not generation["colocated"]["enabled"]
+            and not generation.get("dynamo")
+            and not enable_nemo_gym
+        ):
+            return
+
         # backend, should_use_nemo_gym
         if backend not in ("vllm", "trtllm") or not enable_nemo_gym:
             raise_unsupported_feature(
@@ -53,6 +67,8 @@ def _check_validation_sampling(
             )
 
         # val_top_k
+        # NeMo-Gym sends only temperature and top_p, so servers use those
+        # values to select the training or validation top_k.
         if (
             generation["val_temperature"] == generation["temperature"]
             and generation["val_top_p"] == generation["top_p"]
@@ -64,7 +80,7 @@ def _check_validation_sampling(
             )
 
 
-def check_cross_section(config: BaseModel) -> None:
+def check_cross_section(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported combinations that span multiple configuration sections.
 
     Resolve each section once here. Group checks by feature and pass each
@@ -75,4 +91,4 @@ def check_cross_section(config: BaseModel) -> None:
     env = get_env_config(config)
 
     # dispatch checks
-    _check_validation_sampling(generation, env)
+    _check_validation_sampling(generation, env, entrypoint=entrypoint)
