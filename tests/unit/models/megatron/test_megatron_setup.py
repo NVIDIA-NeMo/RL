@@ -4618,6 +4618,46 @@ class TestSetupModelConfig:
         mock_load_model_config.assert_called_once_with(str(iteration_dir))
 
 
+def _handle_import_with_one_rank_seeing_cache(rank: int, tmp_path: Path) -> None:
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=(tmp_path / "rendezvous").as_uri(),
+        rank=rank,
+        world_size=2,
+        timeout=datetime.timedelta(seconds=30),
+    )
+    try:
+        from nemo_rl.models.megatron.setup import handle_model_import
+
+        pretrained_path = tmp_path / "model"
+        iter_dir = pretrained_path / "iter_0000000"
+        if rank == 0:
+            iter_dir.mkdir(parents=True)
+            (iter_dir / "run_config.yaml").write_text("{}\n")
+            (iter_dir / "__0_0.distcp").write_bytes(b"model shard")
+            metadata = SimpleNamespace(
+                storage_data={"weight": SimpleNamespace(relative_path="__0_0.distcp")}
+            )
+            (iter_dir / ".metadata").write_bytes(pickle.dumps(metadata))
+        torch.distributed.barrier()
+
+        def reconvert(*args, **kwargs):
+            raise AssertionError(f"rank {rank} re-converted a visible checkpoint")
+
+        with patch(
+            "nemo_rl.models.megatron.setup.import_model_from_hf_name", reconvert
+        ):
+            # Rank 1 probed the cache before the conversion became visible to it.
+            handle_model_import(
+                {"model_name": "test-model", "megatron_cfg": {}},
+                "test-model",
+                str(pretrained_path),
+                pt_checkpoint_exists=rank == 0,
+            )
+    finally:
+        torch.distributed.destroy_process_group()
+
+
 @pytest.mark.mcore
 class TestHandleModelImport:
     """Tests for handle_model_import function."""
@@ -4736,6 +4776,15 @@ class TestHandleModelImport:
             },
         )
         mock_ps.destroy_model_parallel.assert_not_called()
+
+    def test_ranks_agree_when_one_rank_sees_existing_checkpoint(self, tmp_path):
+        """A rank that does not see the cache yet waits for it instead of importing."""
+        torch.multiprocessing.spawn(
+            _handle_import_with_one_rank_seeing_cache,
+            args=(tmp_path,),
+            nprocs=2,
+            join=True,
+        )
 
 
 @pytest.mark.mcore
