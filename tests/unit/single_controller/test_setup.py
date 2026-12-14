@@ -2667,6 +2667,16 @@ class TestSetup:
         with pytest.raises(ValueError, match="defer_routed_experts_to_policy"):
             check_single_controller(mc)
 
+    def test_sglang_generation_requires_non_gym_rollouts(self):
+        mc = _make_master_config(backend="sglang")
+        check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+        mc.env["should_use_nemo_gym"] = True
+        with pytest.raises(
+            ValueError, match="sglang generation.*SingleController with NeMo Gym"
+        ):
+            check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
     @pytest.mark.parametrize(
         ("invalid_case", "expected_error", "match"),
         [
@@ -2690,7 +2700,6 @@ class TestSetup:
                 ValueError,
                 "router replay requires token_capture.enabled",
             ),
-            ("gym_on_sglang", NotImplementedError, "vllm and megatron"),
             (
                 "deferred_routes_without_capture",
                 ValueError,
@@ -2730,10 +2739,7 @@ class TestSetup:
         match: str,
         patched_factories,
     ):
-        use_gym = invalid_case in (
-            "gym_on_sglang",
-            "prefix_writers_on_local_data_plane",
-        )
+        use_gym = invalid_case == "prefix_writers_on_local_data_plane"
         if invalid_case == "min_groups":
             mc = _make_master_config()
             mc.async_rl.min_groups_for_streaming_train = 5
@@ -2791,8 +2797,6 @@ class TestSetup:
                 colocated=False, backend="megatron", megatron_enabled=True
             )
             mc.policy["router_replay"] = {"enabled": True}
-        elif invalid_case == "gym_on_sglang":
-            mc = _make_master_config(colocated=False, backend="sglang")
         elif invalid_case == "prompt_group_recovery_without_capture":
             mc = _make_master_config()
             mc.rollout_recovery.target_level = RecoveryTargetLevel.PROMPT_GROUP

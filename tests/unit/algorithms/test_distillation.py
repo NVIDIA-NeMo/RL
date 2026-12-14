@@ -38,6 +38,7 @@ from nemo_rl.algorithms.metric_utils import (
     TRAIN_FP_UTILIZATION_KEY,
 )
 from nemo_rl.config.validation import EntryPoint
+from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from nemo_rl.data.interfaces import DatumSpec
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -1108,6 +1109,13 @@ def test_setup_rejects_mask_sample_rules_before_resource_initialization() -> Non
         logger.assert_not_called()
         cluster.assert_not_called()
         gym.assert_not_called()
+
+
+def test_distillation_rejects_sglang_generation(mock_components):
+    master_config = mock_components["master_config"]
+    master_config.policy["generation"]["backend"] = "sglang"
+    with pytest.raises(ValueError, match="sglang generation.*distillation"):
+        check_generation(master_config, entrypoint=EntryPoint.DISTILLATION)
 
 
 def test_distillation_rejects_teacher_automodel_pipeline_parallel(mock_components):

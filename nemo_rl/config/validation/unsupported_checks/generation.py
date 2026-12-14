@@ -23,7 +23,11 @@ from nemo_rl.config.validation.interfaces import EntryPoint
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
-from nemo_rl.config.validation.utils import get_generation_config, get_policy_config
+from nemo_rl.config.validation.utils import (
+    get_env_config,
+    get_generation_config,
+    get_policy_config,
+)
 
 if TYPE_CHECKING:
     from nemo_rl.models.generation.trtllm.config import TrtllmConfig
@@ -154,6 +158,8 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     policy = get_policy_config(config)
     automodel = policy.get("automodel_cfg") if policy else None
     automodel_enabled = bool(automodel and automodel["enabled"])
+    env = get_env_config(config)
+    enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
 
     # dispatch checks
     if backend == "megatron":
@@ -196,6 +202,26 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             feature=f"{backend} generation",
             condition="using legacy PPO",
             suggestion="use vLLM or SGLang.",
+        )
+
+    # distillation backend
+    if entrypoint == EntryPoint.DISTILLATION and backend not in ("vllm", "megatron"):
+        raise_unsupported_feature(
+            feature=f"{backend} generation",
+            condition="using distillation",
+            suggestion="use vLLM or colocated Megatron generation.",
+        )
+
+    # single controller with nemo gym
+    if (
+        entrypoint == EntryPoint.SINGLE_CONTROLLER
+        and enable_nemo_gym
+        and backend not in ("vllm", "megatron")
+    ):
+        raise_unsupported_feature(
+            feature=f"{backend} generation",
+            condition="using SingleController with NeMo Gym",
+            suggestion="use vLLM or Megatron generation.",
         )
 
     # evaluation backend
