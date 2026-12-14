@@ -19,7 +19,8 @@ checkpointing:
   enabled: true
   checkpoint_dir: results/grpo-muse-glimmer-30b-4n8g-automodel-single-controller-4k
   save_period: 10
-  keep_top_k: 2
+  keep_top_k: 0
+  ft_keep_latest_k: 1
 policy:
   model_name: meta-models/Muse-Glimmer-30B
   tokenizer:
