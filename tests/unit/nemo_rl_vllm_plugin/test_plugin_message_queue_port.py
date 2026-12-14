@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Regression tests for the MessageQueue remote-socket bind fix (RL-1111).
+"""Regression tests for the MessageQueue remote-socket bind fix.
 
 vLLM binds port zero directly and ignores the engine's reserved band. The fix
 restores band selection with retries. Older versions picked a port with
