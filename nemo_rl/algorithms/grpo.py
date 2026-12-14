@@ -53,6 +53,9 @@ from nemo_rl.algorithms.metric_utils import (
     PERFORMANCE_PREFIX,
     REWARD_KEY,
     SETUP_TIMING_PREFIX,
+    VALIDATION_ACCURACY_KEY,
+    VALIDATION_AVG_LENGTH_KEY,
+    VALIDATION_PASS_K_KEY,
     SetupTimingMetrics,
     print_setup_timing_summary,
 )
@@ -102,6 +105,7 @@ from nemo_rl.environments.interfaces import EnvironmentInterface
 from nemo_rl.environments.nemo_gym import (
     NemoGymShardSet,
     build_nemo_gym_actors,
+    reject_turn_priority_without_nemo_gym,
     set_nemo_gym_log_dir,
     should_use_nemo_gym,
     validate_dataset_agent_coverage,
@@ -695,6 +699,11 @@ def _validate_val_sampling(master_config: MasterConfig) -> None:
         "train sampling params is only supported for vLLM and TRT-LLM "
         "NeMo-Gym rollouts."
     )
+    validate_gym_val_sampling(generation_config)
+
+
+def validate_gym_val_sampling(generation_config: GenerationConfig) -> None:
+    """Ensure Gym HTTP requests distinguish train and validation top-k."""
     # NeMo-Gym requests carry only temperature/top_p; the vLLM and TRT-LLM
     # servers pin top_k to the train or validation profile, telling them apart
     # by those two.
@@ -997,6 +1006,7 @@ def setup(
             "rollouts (env.should_use_nemo_gym=true). Set it to false, or run "
             "through the NeMo-Gym entrypoint."
         )
+    reject_turn_priority_without_nemo_gym(master_config)
 
     _validate_multimodal_dedup_capability(master_config)
     _validate_seq_logprob_error_in_loss(master_config)
@@ -1592,6 +1602,13 @@ def setup(
 
     # vllm model loading prefers clean environment, initialize policy_generation before policy in colocated mode
     backend = generation_config["backend"]
+    discard_vllm_weights_on_sleep = (
+        backend == "vllm"
+        and cast(VllmConfig, generation_config)["vllm_cfg"].get(
+            "discard_weights_on_sleep"
+        )
+        is True
+    )
     offload_policy_before_refit = policy_config["offload_policy_before_refit"]
     validate_offload_policy_before_refit(
         enabled=offload_policy_before_refit,
@@ -1695,7 +1712,7 @@ def setup(
         """Initialize vLLM generation workers."""
         t0 = time.perf_counter()
         pg = VllmGeneration(cluster=inference_cluster, config=generation_config)
-        pg.finish_generation()
+        pg.finish_generation(discard_weights=discard_vllm_weights_on_sleep)
         return pg, time.perf_counter() - t0
 
     def init_sglang():
@@ -2000,7 +2017,9 @@ def setup(
                 """Complete the deferred vLLM model load started above."""
                 t0 = time.perf_counter()
                 deferred_vllm.load_and_start()
-                deferred_vllm.finish_generation()
+                deferred_vllm.finish_generation(
+                    discard_weights=discard_vllm_weights_on_sleep
+                )
                 return deferred_vllm, time.perf_counter() - t0
 
             def init_nemo_gym():
@@ -3838,6 +3857,13 @@ def _grpo_train_impl(
     val_period = master_config.grpo.val_period
     val_start_at = master_config.grpo.val_start_at
     colocated_inference = master_config.policy["generation"]["colocated"]["enabled"]
+    discard_weights_on_sleep = (
+        master_config.policy["generation"]["backend"] == "vllm"
+        and cast(VllmConfig, master_config.policy["generation"])["vllm_cfg"].get(
+            "discard_weights_on_sleep"
+        )
+        is True
+    )
     refit_buffer_size_gb = master_config.policy.get("refit_buffer_size_gb")
     stop_at_validation_threshold = master_config.grpo.stop_at_validation_threshold
     stop_at_validation_metric = master_config.grpo.stop_at_validation_metric
@@ -3871,7 +3897,9 @@ def _grpo_train_impl(
             logger=logger,
             processor=processor,
         )
-        policy_generation.finish_generation()
+        policy_generation.finish_generation(discard_weights=discard_weights_on_sleep)
+        if discard_weights_on_sleep:
+            POLICY_GENERATION_STALE = True
         logger.log_metrics(val_metrics, current_step, prefix="validation")
         logger.log_metrics(validation_timings, current_step, prefix="timing/validation")
         if master_config.grpo.debug_payload_metrics:
@@ -4158,7 +4186,6 @@ def _grpo_train_impl(
                         )
                     repeated_batch[PROMPT_GROUP_IDS_KEY] = prompt_group_ids
                     del prompt_group_ids
-                    policy_generation.finish_generation()
                     # Collect generation logger metrics for performance reporting after each generation step
                     # inflight batch sizes and num pending samples are collected from each worker
                     if policy_generation is not None:
@@ -4294,6 +4321,13 @@ def _grpo_train_impl(
                     )
                     baseline = repeated_batch["baseline"]
                     std = repeated_batch["std"]
+
+                    with timer.time("generation_finalize"):
+                        policy_generation.finish_generation(
+                            discard_weights=(
+                                discard_weights_on_sleep and is_batch_complete
+                            )
+                        )
 
                     # If the current batch is not enough to fill the buffer during dynamic sampling, we update the cache and process the next batch.
                     if not is_batch_complete:
@@ -4643,7 +4677,11 @@ def _grpo_train_impl(
                         logger=logger,
                         processor=processor,
                     )
-                    policy_generation.finish_generation()
+                    policy_generation.finish_generation(
+                        discard_weights=discard_weights_on_sleep
+                    )
+                    if discard_weights_on_sleep and not is_last_step:
+                        POLICY_GENERATION_STALE = True
                     logger.log_metrics(
                         validation_timings, total_steps + 1, prefix="timing/validation"
                     )
@@ -5103,6 +5141,32 @@ def grpo_train(
         shutdown_environments(task_to_env, val_task_to_env)
 
 
+def aggregate_validation_metrics(
+    rewards: list[float], total_length_tokens: float | None, generations_per_prompt: int
+) -> dict[str, float]:
+    """Compute rollout-weighted means and the fraction of prompts solved at K."""
+    num_samples = len(rewards)
+    if num_samples == 0:
+        return {VALIDATION_ACCURACY_KEY: 0.0, VALIDATION_AVG_LENGTH_KEY: 0.0}
+
+    rewards_tensor = torch.tensor(rewards, dtype=torch.float32)
+    metrics = {VALIDATION_ACCURACY_KEY: rewards_tensor.mean().item()}
+    if total_length_tokens is not None:
+        metrics[VALIDATION_AVG_LENGTH_KEY] = total_length_tokens / num_samples
+    if generations_per_prompt > 1:
+        assert num_samples % generations_per_prompt == 0, (
+            "Validation rewards must be divisible by grpo.val_num_generations_per_prompt"
+        )
+        metrics[VALIDATION_PASS_K_KEY] = (
+            (rewards_tensor.view(-1, generations_per_prompt) > 0)
+            .any(dim=1)
+            .float()
+            .mean()
+            .item()
+        )
+    return metrics
+
+
 def validate(
     policy_generation: GenerationInterface,
     val_dataloader: Optional[StatefulDataLoader],
@@ -5136,6 +5200,7 @@ def validate(
         # Sum of per-batch mean length x rollouts, so a partial batch weighs less.
         total_length_tokens = 0.0
         all_message_logs = []  # Collect all message logs
+        additional_metrics_to_report: dict[str, Any] = {}
 
         max_val_samples = master_config.grpo.max_val_samples
         val_batch_size = master_config.grpo.val_batch_size
@@ -5151,7 +5216,6 @@ def validate(
             if val_num_generations_per_prompt > 1:
                 val_batch = val_batch.repeat_interleave(val_num_generations_per_prompt)
 
-            additional_metrics_to_report = dict()
             # Generate responses (updates the LLMMessageLogType in batch_with_msg_logs)
             # Use async rollouts when enabled by config/backend defaults.
             # We cascade NeMo-Gym first since NeMo-Gym also uses async rollouts.
@@ -5251,38 +5315,15 @@ def validate(
 
             all_message_logs.extend(to_env)
 
-        # Calculate validation metrics. accuracy is the mean reward over all
-        # rollouts; grouped validation (val_num_generations_per_prompt > 1)
-        # additionally reports pass@k over each prompt's k rollouts as pass_k.
-        num_samples = len(total_rewards)
-        pass_k = None
-        if num_samples > 0:
-            rewards_t = torch.tensor(total_rewards, dtype=torch.float32)
-            accuracy = rewards_t.mean().item()
-            if val_num_generations_per_prompt > 1:
-                assert num_samples % val_num_generations_per_prompt == 0, (
-                    "Validation rewards must be divisible by "
-                    "grpo.val_num_generations_per_prompt"
-                )
-                pass_k = (
-                    (rewards_t.view(-1, val_num_generations_per_prompt) > 0)
-                    .any(dim=1)
-                    .float()
-                    .mean()
-                    .item()
-                )
-        else:
-            accuracy = 0.0
-
-        avg_length = total_length_tokens / num_samples if num_samples > 0 else 0.0
-
-        val_metrics = {
-            "accuracy": accuracy,
-            "avg_length": avg_length,
-            **additional_metrics_to_report,
-        }
+        val_metrics = aggregate_validation_metrics(
+            total_rewards, total_length_tokens, val_num_generations_per_prompt
+        )
+        accuracy = val_metrics[VALIDATION_ACCURACY_KEY]
+        avg_length = val_metrics[VALIDATION_AVG_LENGTH_KEY]
+        pass_k = val_metrics.get(VALIDATION_PASS_K_KEY)
+        val_metrics.update(additional_metrics_to_report)
         if pass_k is not None:
-            val_metrics["pass_k"] = pass_k
+            val_metrics[VALIDATION_PASS_K_KEY] = pass_k
 
         # Print sample conversations only once at the end of validation
         try:
@@ -5466,6 +5507,24 @@ def _raise_if_collector_stopped(
     )
 
 
+def _raise_if_async_grpo_discard_weights_on_sleep_enabled(
+    master_config: MasterConfig,
+) -> None:
+    """Reject vLLM weight-discard sleeps on the unsupported async trainer."""
+    generation_config = master_config.policy["generation"]
+    if (
+        generation_config["backend"] == "vllm"
+        and cast(VllmConfig, generation_config)["vllm_cfg"].get(
+            "discard_weights_on_sleep"
+        )
+        is True
+    ):
+        raise NotImplementedError(
+            "generation.vllm_cfg.discard_weights_on_sleep is not supported by "
+            "async_grpo_train. See #4659."
+        )
+
+
 @umbrella_trace_fn(RLSpanGroup.U_JOB, "rl.grpo.job")
 def async_grpo_train(
     policy: ColocatablePolicyInterface,
@@ -5578,6 +5637,7 @@ def async_grpo_train(
     stop_at_validation_threshold = master_config.grpo.stop_at_validation_threshold
     stop_at_validation_metric = master_config.grpo.stop_at_validation_metric
 
+    _raise_if_async_grpo_discard_weights_on_sleep_enabled(master_config)
     assert (not colocated_inference) or (
         isinstance(policy_generation, MegatronGeneration)
     ), "Colocated async GRPO is only supported for the Megatron generation backend."
