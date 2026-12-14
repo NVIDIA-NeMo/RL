@@ -21,10 +21,12 @@
 #
 #   bash tools/install_gym_vllm_deps.sh
 #
-# Safe to call multiple times.
+# The versions come from NeMo Gym's opt-in set (docker/excluded_deps/pyproject.toml in the
+# Gym checkout next to this script). Safe to call multiple times.
 set -euo pipefail
 
 NEMO_GYM_VENV_DIR="${NEMO_GYM_VENV_DIR:-/opt/gym_venvs}"
+NEMO_GYM_DIR="${NEMO_GYM_DIR:-$(dirname "${BASH_SOURCE[0]}")/../3rdparty/Gym-workspace/Gym}"
 
 shopt -s nullglob
 pythons=("$NEMO_GYM_VENV_DIR"/responses_api_models/*/.venv/bin/python)
@@ -34,6 +36,22 @@ if [[ ${#pythons[@]} -eq 0 ]]; then
     echo "[gym-vllm-deps] Run this in the Gym container, or set NEMO_GYM_VENV_DIR." >&2
     exit 1
 fi
+
+requirements=$("${pythons[0]}" -c '
+import re
+import sys
+import tomllib
+
+with open(sys.argv[1], "rb") as f:
+    dependencies = tomllib.load(f)["project"]["dependencies"]
+names = ("pycountry", "torchvision")
+found = {re.match(r"[\w.-]+", d).group(): d for d in dependencies}
+missing = [name for name in names if name not in found]
+if missing:
+    sys.exit(f"{sys.argv[1]} does not list {missing}")
+print("\n".join(found[name] for name in names))
+' "$NEMO_GYM_DIR/docker/excluded_deps/pyproject.toml")
+mapfile -t requirements <<<"$requirements"
 
 for python in "${pythons[@]}"; do
     if "$python" -c '
@@ -55,11 +73,9 @@ print(version("torch").partition("+")[2])
             index_args=(--extra-index-url "https://download.pytorch.org/whl/$torch_build")
         fi
         # `--no-config` keeps the working directory's uv config (the RL checkout's [tool.uv]) out of
-        # this install; the pins match NeMo Gym's opt-in set (docker/excluded_deps/pyproject.toml).
-        echo "[gym-vllm-deps] Installing pycountry and torchvision for $python..."
-        uv pip install --no-config "${index_args[@]}" --python "$python" \
-            "pycountry==26.2.16" \
-            "torchvision==0.28.0"
+        # this install.
+        echo "[gym-vllm-deps] Installing ${requirements[*]} for $python..."
+        uv pip install --no-config "${index_args[@]}" --python "$python" "${requirements[@]}"
     fi
 done
 
