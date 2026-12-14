@@ -38,6 +38,8 @@ if TYPE_CHECKING:
 # PackedCaptureLogprobs replaces private OutputProcessor/LogprobsProcessor state
 # that was checked on this vLLM release.
 _PACKED_CAPTURE_VLLM_RELEASE = (0, 33)
+_GLM_WEIGHT_CACHE_VLLM_RELEASE = (0, 33)
+_MISSING_ATTR = object()
 
 
 class PackedCaptureLogprobs:
@@ -1368,6 +1370,97 @@ def install_output_loop_yield(llm: Any, *, reader_budget_s: float) -> None:
         return frames
 
     socket.recv_multipart = recv_multipart
+
+
+# Removable on vLLM >= 0.34.0 (https://github.com/vllm-project/vllm/pull/60991,
+# https://github.com/vllm-project/vllm/pull/64692).
+def refresh_glm_weight_caches(model: "torch.nn.Module") -> None:
+    """Refresh GLM-5.3 weight-derived caches in place so CUDA graphs keep valid addresses.
+
+    vLLM 0.33.x populates ``Glm5NextLinearAttention._merged_conv_weight`` and
+    ``Indexer._wp_fp32`` lazily on the first forward pass and offers no
+    ``process_weights_after_loading`` hook to invalidate or rebuild them on refit.
+    """
+    installed = importlib.metadata.version("vllm")
+    if Version(installed).release[:2] != _GLM_WEIGHT_CACHE_VLLM_RELEASE:
+        expected = ".".join(map(str, _GLM_WEIGHT_CACHE_VLLM_RELEASE))
+        raise RuntimeError(
+            "refresh_glm_weight_caches updates vLLM's private GLM-5.3 weight caches, "
+            f"checked on vLLM {expected}.x; vLLM {installed} is installed. "
+            "Re-check or remove nemo_rl.models.generation.vllm.patches.refresh_glm_weight_caches."
+        )
+
+    import logging
+
+    import torch
+
+    with torch.inference_mode():
+        refreshed = {"kda": 0, "indexer": 0}
+        for name, module in model.named_modules():
+            cls_name = type(module).__name__
+            if cls_name == "Glm5NextLinearAttention":
+                cache_attr = "_merged_conv_weight"
+                cached = getattr(module, cache_attr, _MISSING_ATTR)
+                if cached is _MISSING_ATTR:
+                    raise RuntimeError(
+                        f"Expected {cache_attr} attribute on {name} ({cls_name}); "
+                        "vLLM GLM-5.3 KDA cache layout changed"
+                    )
+                if cached is None:
+                    continue
+                if not isinstance(cached, torch.Tensor):
+                    raise TypeError(
+                        f"Expected {name}.{cache_attr} to be Tensor or None, got {type(cached).__name__}"
+                    )
+                conv_weights = [
+                    getattr(module, f"{kind}_conv1d").weight for kind in ("q", "k", "v")
+                ]
+                updated = torch.cat(
+                    [w.view(w.size(0), w.size(2)) for w in conv_weights], dim=0
+                )
+                cache_name = f"{name}.{cache_attr}"
+                bucket = "kda"
+            elif cls_name == "Indexer" and type(module).__module__.startswith(
+                "vllm.models.glm5next."
+            ):
+                cache_attr = "_wp_fp32"
+                cached = getattr(module, cache_attr, _MISSING_ATTR)
+                if cached is _MISSING_ATTR:
+                    raise RuntimeError(
+                        f"Expected {cache_attr} attribute on {name} ({cls_name}); "
+                        "vLLM GLM-5.3 indexer cache layout changed"
+                    )
+                if cached is None:
+                    continue
+                if not isinstance(cached, torch.Tensor):
+                    raise TypeError(
+                        f"Expected {name}.{cache_attr} to be Tensor or None, got {type(cached).__name__}"
+                    )
+                updated = (
+                    module.wk_weights_proj.weight[module.head_dim :, :]
+                    .t()
+                    .contiguous()
+                    .float()
+                )
+                cache_name = f"{name}.{cache_attr}"
+                bucket = "indexer"
+            else:
+                continue
+
+            if cached.shape != updated.shape:
+                raise ValueError(
+                    f"GLM weight cache shape changed for {cache_name}: "
+                    f"{cached.shape} vs {updated.shape}"
+                )
+            cached.copy_(updated)
+            refreshed[bucket] += 1
+
+        if any(refreshed.values()):
+            logging.getLogger(__name__).info(
+                "Refreshed %d GLM KDA convolution and %d DSA indexer weight caches",
+                refreshed["kda"],
+                refreshed["indexer"],
+            )
 
 
 def ensure_vllm_source_compat() -> None:

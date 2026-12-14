@@ -30,6 +30,9 @@ source-sensitive compatibility patches:
 * ``install_output_loop_yield`` patches AsyncLLM's output loops at runtime. Its
   yield and reader-budget behavior is checked against a stand-in client, and a
   canary fails if the pinned vLLM moves the calls it relies on.
+* ``refresh_glm_weight_caches`` updates GLM-5.3's private KDA and DSA indexer
+  caches in place after refit on vLLM 0.33.x, failing loudly on version or
+  cache-attribute drift.
 """
 
 import ast
@@ -1195,3 +1198,116 @@ def test_packed_capture_refuses_an_unchecked_vllm(
             processor, lambda: True, history_factory=PackedSelectedLogprobs
         )
     assert processor.add_request is original_add
+
+
+def _build_glm_cache_modules() -> tuple[type[torch.nn.Module], type[torch.nn.Module]]:
+    class Glm5NextLinearAttention(torch.nn.Module):
+        def __init__(self, cached: bool = True) -> None:
+            super().__init__()
+            for idx, kind in enumerate(("q", "k", "v"), start=2):
+                conv = torch.nn.Module()
+                conv.weight = torch.nn.Parameter(torch.full((2, 1, 4), float(idx)))
+                setattr(self, f"{kind}_conv1d", conv)
+            with torch.inference_mode():
+                self._merged_conv_weight = torch.zeros(6, 4) if cached else None
+
+    class Indexer(torch.nn.Module):
+        def __init__(self, cached: bool = True) -> None:
+            super().__init__()
+            self.head_dim = 2
+            self.wk_weights_proj = torch.nn.Module()
+            self.wk_weights_proj.weight = torch.nn.Parameter(
+                torch.tensor(
+                    [
+                        [1.0, 2.0, 3.0, 4.0],
+                        [5.0, 6.0, 7.0, 8.0],
+                        [9.0, 10.0, 11.0, 12.0],
+                    ],
+                    dtype=torch.bfloat16,
+                )
+            )
+            with torch.inference_mode():
+                self._wp_fp32 = (
+                    torch.zeros(4, 1, dtype=torch.float32) if cached else None
+                )
+
+    Indexer.__module__ = "vllm.models.glm5next.common.attention"
+    return Glm5NextLinearAttention, Indexer
+
+
+def test_refresh_glm_weight_caches_in_place_and_twice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _installed_vllm(monkeypatch)
+    Glm5NextLinearAttention, Indexer = _build_glm_cache_modules()
+
+    kda = Glm5NextLinearAttention()
+    uncached_kda = Glm5NextLinearAttention(cached=False)
+    indexer = Indexer()
+    uncached_indexer = Indexer(cached=False)
+    unrelated = torch.nn.Module()
+    unrelated._merged_conv_weight = torch.ones(1)
+    unrelated._wp_fp32 = torch.ones(1)
+    model = torch.nn.Sequential(kda, uncached_kda, indexer, uncached_indexer, unrelated)
+    kda_ptr = kda._merged_conv_weight.data_ptr()
+    wp_ptr = indexer._wp_fp32.data_ptr()
+
+    assert patches.refresh_glm_weight_caches(model) is None
+
+    assert kda._merged_conv_weight.data_ptr() == kda_ptr
+    assert indexer._wp_fp32.data_ptr() == wp_ptr
+    assert torch.equal(
+        kda._merged_conv_weight,
+        torch.cat([torch.full((2, 4), v) for v in (2.0, 3.0, 4.0)], dim=0),
+    )
+    assert uncached_kda._merged_conv_weight is None
+    assert uncached_indexer._wp_fp32 is None
+    assert indexer._wp_fp32.dtype == torch.float32
+    assert torch.equal(indexer._wp_fp32, torch.tensor([[9.0], [10.0], [11.0], [12.0]]))
+    assert torch.equal(unrelated._merged_conv_weight, torch.ones(1))
+    assert torch.equal(unrelated._wp_fp32, torch.ones(1))
+
+    with torch.no_grad():
+        for idx, kind in enumerate(("q", "k", "v"), start=5):
+            getattr(kda, f"{kind}_conv1d").weight.fill_(float(idx))
+        indexer.wk_weights_proj.weight[2].copy_(
+            torch.tensor([13.0, 14.0, 15.0, 16.0], dtype=torch.bfloat16)
+        )
+
+    assert patches.refresh_glm_weight_caches(model) is None
+
+    assert kda._merged_conv_weight.data_ptr() == kda_ptr
+    assert indexer._wp_fp32.data_ptr() == wp_ptr
+    assert torch.equal(
+        kda._merged_conv_weight,
+        torch.cat([torch.full((2, 4), v) for v in (5.0, 6.0, 7.0)], dim=0),
+    )
+    assert torch.equal(indexer._wp_fp32, torch.tensor([[13.0], [14.0], [15.0], [16.0]]))
+
+
+@pytest.mark.parametrize("version", ["0.32.1", "0.34.0"])
+def test_refresh_glm_weight_caches_refuses_unchecked_vllm(
+    monkeypatch: pytest.MonkeyPatch, version: str
+) -> None:
+    _installed_vllm(monkeypatch, version)
+    with pytest.raises(RuntimeError, match=f"vLLM {version} is installed"):
+        patches.refresh_glm_weight_caches(torch.nn.Module())
+
+
+@pytest.mark.parametrize("target", ["kda", "indexer"])
+def test_refresh_glm_weight_caches_rejects_missing_cache_attribute(
+    monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    _installed_vllm(monkeypatch)
+    Glm5NextLinearAttention, Indexer = _build_glm_cache_modules()
+    if target == "kda":
+        module = Glm5NextLinearAttention()
+        del module._merged_conv_weight
+        expected_attr = "_merged_conv_weight"
+    else:
+        module = Indexer()
+        del module._wp_fp32
+        expected_attr = "_wp_fp32"
+
+    with pytest.raises(RuntimeError, match=expected_attr):
+        patches.refresh_glm_weight_caches(torch.nn.Sequential(module))
