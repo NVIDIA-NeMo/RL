@@ -25,4 +25,4 @@ The figure compares the legacy GRPO run (blue) and SingleController run (orange)
 
 ![Six panels comparing 4k GRPO validation accuracy, training reward, generation KL error, reference KL penalty, generated tokens per sample and truncation rate.](../../assets/muse-glimmer/muse_glimmer_4k_grpo_curve.png)
 
-SingleController completed 276 training steps. At step 275, AIME-2024 accuracy was 38.96% for SingleController and 41.25% for legacy GRPO. For this comparison the SingleController experiment used [training-time validation from PR #5423](https://github.com/NVIDIA-NeMo/RL/pull/5423) every five steps. The published recipe runs with training-time validation disabled.
+SingleController completed 276 training steps. At step 275, AIME-2024 accuracy was 38.96% for SingleController and 41.25% for legacy GRPO.
