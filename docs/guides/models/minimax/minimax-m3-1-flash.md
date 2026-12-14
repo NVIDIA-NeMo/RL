@@ -51,7 +51,7 @@ See the [SingleController guide](../../single-controller.md) and [Cluster Setup]
 
 ## Reference Training Curves
 
-The curves below were produced by running [`grpo-minimax-m3-1-32n8g-automodel-ep128-single-controller-full-batch.yaml`](../../../../examples/configs/recipes/llm/grpo-minimax-m3-1-32n8g-automodel-ep128-single-controller-full-batch.yaml) for 100 steps on 32 H100 nodes (256 GPUs) across chained Slurm jobs resuming from checkpoints at steps 21, 43, 64, and 85. Over 100 steps:
+The EMA-smoothed curves below were produced by running [`grpo-minimax-m3-1-32n8g-automodel-ep128-single-controller-full-batch.yaml`](../../../../examples/configs/recipes/llm/grpo-minimax-m3-1-32n8g-automodel-ep128-single-controller-full-batch.yaml) for 100 steps on 32 H100 nodes (256 GPUs) across chained Slurm jobs resuming from checkpoints at steps 21, 43, 64, and 85. Over 100 steps:
 
 - `train/reward` increases from `0.505` (steps 1–10 mean) to `0.727` (steps 91–100 mean), while `train/mean_gen_tokens_per_sample` decreases from `1,565` to `1,052`.
 - Train/inference numerical alignment stays tight throughout: `train/gen_kl_error` averages `0.0025` (`0.0019`–`0.0036`), median `train/token_mult_prob_error` is `1.033`, `train/grad_norm` stays within `0.06`–`0.18`, and `train/weight_version_lag_max` remains `0` at every step.
