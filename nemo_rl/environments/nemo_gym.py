@@ -154,6 +154,7 @@ from nemo_rl.models.generation.interfaces import (
 from nemo_rl.models.generation.score_centering import (
     build_score_centering_request_overrides,
 )
+from nemo_rl.models.generation.vllm.config import enable_vllm_turn_priority
 from nemo_rl.models.policy import PolicyConfig, TokenizerConfig
 from nemo_rl.telemetry.instrumentation import (
     accepts_trace_context,
@@ -365,13 +366,18 @@ def _require_nemo_gym_response_without_capture(
 
 
 def _normalize_nemo_gym_episode_result(
-    row: dict, reply: Any, *, token_capture_enabled: bool = False
+    row: dict,
+    reply: Any,
+    *,
+    token_capture_enabled: bool = False,
+    skip_postprocess: bool = False,
 ) -> dict:
     """Validate an episode reply and retain its training result and IDs.
 
     Replies to flat rows and successful flat compatibility-server replies are
     opaque and must not be unwrapped just because a verifier returns a field
     called ``result``. Reported episode failures are exceptions, never scored rollouts.
+    Validation skips the response requirement for reconstructing training tokens.
     """
     if not is_nemo_gym_task(row):
         return reply
@@ -399,9 +405,10 @@ def _normalize_nemo_gym_episode_result(
             if reply.get("_ng_failure_terminal"):
                 raise GymTerminalEpisodeFailure(detail)
             raise GymTransportError(detail)
-        _require_nemo_gym_response_without_capture(
-            row, reply, token_capture_enabled=token_capture_enabled
-        )
+        if not skip_postprocess:
+            _require_nemo_gym_response_without_capture(
+                row, reply, token_capture_enabled=token_capture_enabled
+            )
         return reply
 
     # Gym is only installed in the rollout worker's optional environment.
@@ -451,9 +458,10 @@ def _normalize_nemo_gym_episode_result(
         raise RolloutDataFailure(
             "NeMo-Gym episode training results must contain a finite scalar reward"
         )
-    _require_nemo_gym_response_without_capture(
-        row, result, token_capture_enabled=token_capture_enabled
-    )
+    if not skip_postprocess:
+        _require_nemo_gym_response_without_capture(
+            row, result, token_capture_enabled=token_capture_enabled
+        )
     return {
         **result,
         "_ng_episode_id": response.episode_id.model_dump(),
@@ -543,6 +551,25 @@ def should_use_nemo_gym(master_config: NemoGymCompatibleConfig) -> bool:
     )
 
     return True
+
+
+def reject_turn_priority_without_nemo_gym(
+    master_config: NemoGymCompatibleConfig,
+) -> None:
+    """Refuse ``prioritize_later_turns`` when NeMo Gym does not run the rollouts.
+
+    Only Gym's policy model server sends a per-call priority; NeMo RL's own
+    rollouts send none, so every request would get 0 and the switch would do nothing.
+    """
+    generation_config = master_config.policy["generation"]
+    if not (generation_config.get("vllm_cfg") or {}).get("prioritize_later_turns"):
+        return
+    if not should_use_nemo_gym(master_config):
+        raise ValueError(
+            "policy.generation.vllm_cfg.prioritize_later_turns requires NeMo-Gym "
+            "rollouts (env.should_use_nemo_gym=true). Set it to false, or set "
+            "policy.generation.vllm_kwargs.scheduling_policy=priority on its own."
+        )
 
 
 def set_nemo_gym_log_dir(env_config: dict[str, Any], log_dir: str) -> None:
@@ -1935,6 +1962,8 @@ Depending on your data shape, you may want to change these values."""
         timer_prefix: str,
         deduplicate_multimodal_data: bool = False,
         per_prompt: bool = False,
+        *,
+        skip_postprocess: bool = False,
     ) -> AsyncGenerator[
         tuple[int, dict | None, dict, dict | None] | GymAdmissionClosed | GymRowFailure,
         None,
@@ -1956,6 +1985,7 @@ Depending on your data shape, you may want to change these values."""
         wall clock they happened in.
 
         Args:
+            skip_postprocess: Return scored Gym responses without training postprocessing.
             per_prompt: Whether the caller dispatches this once per prompt.
                 Decided by the caller because ``in_per_prompt_scope`` reads a
                 ``ContextVar`` in the calling process, and this is a separate
@@ -1994,6 +2024,7 @@ Depending on your data shape, you may want to change these values."""
                 nemo_gym_examples,
                 timer_prefix,
                 deduplicate_multimodal_data,
+                skip_postprocess=skip_postprocess,
             )
             try:
                 while True:
@@ -2011,6 +2042,8 @@ Depending on your data shape, you may want to change these values."""
         nemo_gym_examples: list[dict],
         timer_prefix: str,
         deduplicate_multimodal_data: bool = False,
+        *,
+        skip_postprocess: bool = False,
     ) -> AsyncGenerator[
         tuple[int, dict | None, dict, dict | None] | GymAdmissionClosed | GymRowFailure,
         None,
@@ -2117,6 +2150,7 @@ Depending on your data shape, you may want to change these values."""
                         nemo_gym_row,
                         nemo_gym_result,
                         token_capture_enabled=capture_mode,
+                        skip_postprocess=skip_postprocess,
                     )
                 except (GymTransportError, RolloutDataFailure) as error:
                     return nemo_gym_row, error
@@ -2138,7 +2172,9 @@ Depending on your data shape, you may want to change these values."""
             # they keep streaming, and the caller unwinds this one row.
             return nemo_gym_row, failure
 
-        capture_mode = self._forest_training or self._token_capture_enabled
+        capture_mode = (
+            self._forest_training or self._token_capture_enabled
+        ) and not skip_postprocess
         active_postprocessors = 0
 
         async def finish_capture(
@@ -2193,7 +2229,11 @@ Depending on your data shape, you may want to change these values."""
                         finish_row(attribution_key),
                     )
                     continue
-                if not capture_mode:
+                if skip_postprocess:
+                    nemo_rl_result = self._skipped_capture_result(
+                        nemo_gym_row, nemo_rl_result
+                    )
+                elif not capture_mode:
                     with timer.time(label=f"{timer_prefix}/postprocess_results"):
                         nemo_rl_result = self._postprocess_nemo_gym_to_nemo_rl_result(
                             nemo_gym_row,
@@ -2222,6 +2262,7 @@ Depending on your data shape, you may want to change these values."""
                 task.cancel()
             if capture_tasks:
                 await asyncio.gather(*capture_tasks, return_exceptions=True)
+            if capture_tasks or skip_postprocess:
                 # Older Gym returns a plain iterator; newer versions expose
                 # client-task cleanup. Neither acknowledges server-side writes.
                 close = getattr(nemo_gym_result_iterator, "aclose", None)
@@ -2281,7 +2322,7 @@ Depending on your data shape, you may want to change these values."""
         """Return a skipped rollout's Gym result with no tokens and ``receipt=None``.
 
         Gym captured none of its model calls, so there is no manifest to read.
-        Nothing reads this yet; single-controller validation (#5044) must use ``full_result``.
+        SingleController validation reads the reward from ``full_result``.
         """
         return {
             "message_log": [],
@@ -3226,6 +3267,10 @@ def setup_nemo_gym_config(config, tokenizer) -> None:
     if generation_config["backend"] == "vllm":
         generation_config["vllm_cfg"]["async_engine"] = True
         generation_config["vllm_cfg"]["expose_http_server"] = True
+        if generation_config["vllm_cfg"].get("prioritize_later_turns"):
+            enable_vllm_turn_priority(generation_config)
+            # Each actor applies it to its own composed config (_apply_turn_priority).
+            config.env.setdefault("nemo_gym", {})["turn_priority"] = True
     elif generation_config["backend"] == "megatron":
         # Megatron Inference is always async; should_use_async_rollouts rejects
         # an explicit mcore_generation_config.async_engine key.
@@ -3375,6 +3420,37 @@ def _apply_dynamo_dialect(nemo_gym_dict: dict[str, Any], *, frontends: int) -> N
     nemo_gym_dict["policy_model"] = policy_model
 
 
+def _apply_turn_priority(nemo_gym_dict: dict[str, Any]) -> None:
+    """Have Gym's `policy_model` server in one NemoGym actor's config send each call's vLLM priority.
+
+    Set for ``policy.generation.vllm_cfg.prioritize_later_turns``, whose engine
+    runs the priority scheduling policy. Sets ``policy_model`` on
+    ``nemo_gym_dict`` in place, so pass a per-actor copy; the nested
+    policy_model levels are copied, so dicts shared with the user's config are
+    not mutated.
+    """
+    policy_model = dict(nemo_gym_dict.get("policy_model") or {})
+    models = dict(policy_model.get("responses_api_models") or {})
+    vllm_model = dict(models.get("vllm_model") or {})
+    if vllm_model.get("priority_by_turn") is False:
+        raise ValueError(
+            "policy.generation.vllm_cfg.prioritize_later_turns turns on Gym's "
+            "vllm_model.priority_by_turn, but env.nemo_gym.policy_model sets it to "
+            "false. Remove one of the two."
+        )
+    if "priority" in (vllm_model.get("extra_body") or {}):
+        raise ValueError(
+            "policy.generation.vllm_cfg.prioritize_later_turns sends each model "
+            "call's priority from its turn, but env.nemo_gym.policy_model's "
+            "vllm_model.extra_body sets one priority for every call. Remove "
+            "extra_body.priority."
+        )
+    vllm_model["priority_by_turn"] = True
+    models["vllm_model"] = vllm_model
+    policy_model["responses_api_models"] = models
+    nemo_gym_dict["policy_model"] = policy_model
+
+
 def _build_gym_actor_config(
     nemo_gym_dict: dict[str, Any],
     *,
@@ -3431,6 +3507,8 @@ def _build_gym_actor_config(
     nemo_gym_dict.pop(MULTI_HARNESS_CONFIG_KEY, None)
     if nemo_gym_dict.pop("dynamo_dialect", False):
         _apply_dynamo_dialect(nemo_gym_dict, frontends=len(base_urls))
+    if nemo_gym_dict.pop("turn_priority", False):
+        _apply_turn_priority(nemo_gym_dict)
     external_service_readiness = extract_external_service_readiness(nemo_gym_dict)
     port_range = {
         key: value
