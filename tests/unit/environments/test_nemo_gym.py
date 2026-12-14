@@ -2879,11 +2879,11 @@ def test_sampling_names_match_gym():
 
 
 @pytest.mark.nemo_gym
-def test_spinup_keeps_score_centering_on_the_required_policy_model(
-    monkeypatch, tmp_path
+@pytest.mark.parametrize(("backend", "top_logprobs"), [("vllm", 4), ("megatron", 0)])
+def test_spinup_keeps_logprob_reporting_on_the_required_policy_model(
+    monkeypatch, tmp_path, backend, top_logprobs
 ):
-    """Score centering pins logprobs and top_logprobs on policy_model, which the run
-    also lists as required: Gym must still start that model server."""
+    """Gym accepts reporting overrides for score centering and Megatron validation."""
     from unittest.mock import MagicMock
 
     import nemo_gym.cli as gym_cli
@@ -2925,8 +2925,8 @@ def test_spinup_keeps_score_centering_on_the_required_policy_model(
         "base_urls": ["http://127.0.0.1:1/v1"],
         "token_capture": {
             "enabled": True,
-            "generation_backend": "vllm",
-            "top_logprobs": 4,
+            "generation_backend": backend,
+            "top_logprobs": top_logprobs,
             "capture_dir": str(tmp_path),
             "control_auth_token": "test-token",
             "forest": {"enabled": False},
@@ -2938,6 +2938,8 @@ def test_spinup_keeps_score_centering_on_the_required_policy_model(
         "sampling_overrides"
     ]
     assert pins and set(pins) <= {"logprobs", "top_logprobs"}
+    if backend == "megatron":
+        assert pins == {"logprobs": True}
     VLLMModel(
         config=VLLMModelConfig(
             host="127.0.0.1",
