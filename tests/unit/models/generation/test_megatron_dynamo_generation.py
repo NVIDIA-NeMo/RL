@@ -651,6 +651,28 @@ def test_builds_one_cluster_and_engine_per_role(env):
     assert generation.shard_liveness_ref(1).value is True
 
 
+def test_builds_aggregated_engines_that_register_as_the_backend(env):
+    """Without disaggregation every engine is aggregated, built from the shared layout."""
+    generation_config = _megatron_config()
+    generation_config["disaggregation"] = {"enabled": False}
+    generation = env.generation(generation_config)
+
+    handles = generation.engine_handles
+    assert [h.role for h in handles] == ["aggregated"] * 3
+    assert [h.instance_id for h in handles] == [
+        "aggregated-0",
+        "aggregated-1",
+        "aggregated-2",
+    ]
+    assert generation.shard_widths == (2, 2, 2)
+    # One component: the frontend serves whole requests from the backend.
+    assert generation.expected_components() == {"backend": 3}
+    for engine in env.engines:
+        assert engine.kwargs["config"] == _with_role(
+            generation._policy_config, "aggregated"
+        )
+
+
 def _layout(engine_config: dict) -> tuple[int, int]:
     """(TP, PP) the Megatron workers of a policy config are built with."""
     from nemo_rl.models.generation.megatron.config import (

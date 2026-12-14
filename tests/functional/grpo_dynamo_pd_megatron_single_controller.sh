@@ -13,8 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Three-GPU SingleController run: one Megatron trainer GPU, one Megatron
-# prefill engine, and one Megatron decode engine behind a Dynamo frontend.
+# Three-GPU SingleController run: one Megatron trainer GPU and two Megatron
+# engines behind a Dynamo frontend, one prefill and one decode. With
+# policy.generation.disaggregation.enabled=false the two engines are aggregated.
 
 set -euo pipefail
 
@@ -89,7 +90,7 @@ if [[ "${sync_count}" -lt 2 || "${pause_count}" -lt $(( 2 * (sync_count - 1) )) 
   echo "Expected every weight sync after the first to pause and resume both engines; syncs=${sync_count}, pauses=${pause_count}, resumes=${resume_count}" >&2
   exit 1
 fi
-# The frontend saw both roles register before the first rollout.
+# The frontend saw every engine register before the first rollout.
 if ! grep -Fq "routes to 2 engine(s)" "${RUN_LOG}"; then
   echo "Expected the Dynamo frontend to route to both engines" >&2
   exit 1

@@ -239,17 +239,18 @@ class MCoreGenerationConfig(GenerationConfig):
     # refit, and nccl_reshard selects the non-colocated NCCL M-to-N transport.
     refit_transport: NotRequired[Literal["mcore", "nccl_reshard"] | None]
     mcore_generation_config: MCoreGenerationSpecificArgs
-    # Serve prefill/decode engines through a managed Dynamo frontend. The
-    # engines are dedicated inference policies, one per role per replica, laid
-    # out by `disaggregation` and sized by mcore_generation_config's
-    # prefill_engine / decode_engine; `dynamo_cfg` tunes the frontend and the
-    # timeouts.
+    # Serve the engines through a managed Dynamo frontend. The engines are
+    # dedicated inference policies: aggregated engines sized by
+    # mcore_generation_config, or, with `disaggregation` on, one per role per
+    # replica sized by mcore_generation_config's prefill_engine /
+    # decode_engine; `dynamo_cfg` tunes the frontend and the timeouts.
     dynamo: NotRequired[bool]
     dynamo_cfg: NotRequired["DynamoCfg"]
     # Not a user key: MegatronDynamoGeneration sets it on each engine's own copy
     # of the config, as TrtllmGeneration injects trtllm_cfg._engine_roles. A
-    # worker whose config carries it builds the prefill/decode handoff engine.
-    _disaggregation_role: NotRequired[Literal["prefill", "decode"]]
+    # worker whose config carries it serves its engine through Dynamo, and a
+    # prefill or decode one builds the handoff engine.
+    _disaggregation_role: NotRequired[Literal["aggregated", "prefill", "decode"]]
 
 
 def merged_inference_megatron_cfg(

@@ -16,7 +16,7 @@
 
 :data:`CHAT_BACKEND` is what the frontend's chat engine
 (:mod:`~nemo_rl.models.generation.dynamo.chat_engine`) runs for Megatron
-prefill/decode engines, and :class:`MegatronRenderer` its render-pool worker.
+engines behind Dynamo, and :class:`MegatronRenderer` its render-pool worker.
 Both are thin wrappers over Megatron-LM's ``ChatRenderer``, the render and
 reply half of Megatron-LM's own chat endpoint
 (``dynamic_text_gen_server/endpoints/chat_completions.py``), so a Gym call is
@@ -57,7 +57,7 @@ _CHAT_RENDERER_MODULE = (
     "megatron.core.inference.text_generation_server.dynamic_text_gen_server"
 )
 # The policy.generation keys the frontend renders, checks and replies with. Only
-# these are published, so prefill and decode engines (whose own configs carry
+# these are published, so engines of every role (whose own configs carry
 # their role and layout) publish identical settings.
 _CHAT_GENERATION_KEYS = (
     "model_name",

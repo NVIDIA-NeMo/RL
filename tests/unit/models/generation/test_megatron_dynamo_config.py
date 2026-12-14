@@ -232,6 +232,61 @@ def test_prefill_and_decode_may_differ_in_layout(
     assert roles == ["prefill", "decode", "decode"] * (roles_for_gpus // replica)
 
 
+def _aggregated_config(**mcore_overrides) -> dict:
+    """``_megatron_config`` with disaggregation off: every engine aggregated."""
+    generation = _megatron_config()
+    generation["disaggregation"] = {"enabled": False}
+    generation["mcore_generation_config"].update(mcore_overrides)
+    return generation
+
+
+def _aggregated_with_prefill_layout(config: dict) -> None:
+    """Mutator: aggregated engines plus a prefill layout they cannot use."""
+    config["disaggregation"]["enabled"] = False
+    config["mcore_generation_config"]["prefill_engine"] = {
+        "tensor_model_parallel_size": 4
+    }
+
+
+def test_aggregated_engines_are_planned_from_the_shared_layout() -> None:
+    """Without disaggregation, engines of the shared layout's width tile the GPUs."""
+    policy = _policy(_aggregated_config())
+    validate_megatron_dynamo_generation(policy["generation"])
+    assert role_overrides(policy["generation"], "aggregated") == {}
+    assert engine_width(policy, "aggregated") == 2
+
+    roles, widths = plan_megatron_engines(policy, 6)
+
+    assert roles == ["aggregated"] * 3
+    assert widths == [2] * 3
+    with pytest.raises(ValueError, match=r"world_size \(5\) must be divisible"):
+        plan_megatron_engines(policy, 5)
+
+
+def test_aggregated_engines_accept_role_blocks_left_null() -> None:
+    """All-null prefill_engine / decode_engine blocks keep the shared layout."""
+    null_layout = {
+        "tensor_model_parallel_size": None,
+        "pipeline_model_parallel_size": None,
+        "max_requests": None,
+    }
+    generation = _aggregated_config(
+        prefill_engine=dict(null_layout), decode_engine=dict(null_layout)
+    )
+    validate_megatron_dynamo_generation(generation)
+    assert plan_megatron_engines(_policy(generation), 4) == (
+        ["aggregated"] * 2,
+        [2] * 2,
+    )
+
+
+@pytest.mark.parametrize("role_key", ["prefill_engine", "decode_engine"])
+def test_aggregated_engines_refuse_a_role_layout(role_key) -> None:
+    generation = _aggregated_config(**{role_key: {"max_requests": 8}})
+    with pytest.raises(ValueError, match="sized by the shared mcore_generation_config"):
+        validate_megatron_dynamo_generation(generation)
+
+
 def test_plan_megatron_engines_lists_each_engine_in_replica_order() -> None:
     """One (role, width) per engine: each replica's prefill engines, then its decode."""
     generation = _megatron_config(prefill_engine={"tensor_model_parallel_size": 4})
@@ -300,9 +355,10 @@ def test_engine_width_must_hold_the_expert_parallel_grid(layout, decode, match) 
     ("mutate", "match"),
     [
         pytest.param(
-            _set("disaggregation", "enabled", value=False),
-            "requires policy.generation.disaggregation.enabled=true",
-            id="needs_disaggregation",
+            _aggregated_with_prefill_layout,
+            "with policy.generation.disaggregation.enabled=false every engine is "
+            "aggregated",
+            id="aggregated_role_layout",
         ),
         pytest.param(
             _set("disaggregation", "num_decode_engines", value=0),
@@ -424,7 +480,7 @@ def _master_config(generation: dict) -> SimpleNamespace:
 
 def test_megatron_generation_names_an_unservable_shape_first() -> None:
     generation = _megatron_config()
-    generation["disaggregation"]["enabled"] = False
+    _aggregated_with_prefill_layout(generation)
     with pytest.raises(ValueError, match="disaggregation.enabled=true"):
         resolve_generation_class(generation).validate_settings(
             _master_config(generation)

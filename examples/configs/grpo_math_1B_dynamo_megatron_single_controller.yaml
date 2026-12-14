@@ -1,0 +1,22 @@
+# SingleController variant with aggregated Megatron engines behind Dynamo.
+#
+# The same run as grpo_math_1B_dynamo_pd_megatron_single_controller.yaml with
+# disaggregation off: every engine prefills and decodes its own requests, and
+# the Dynamo frontend's KV router picks an engine per request. The engines are
+# sized by mcore_generation_config (the inherited prefill_engine /
+# decode_engine blocks must stay null) and need no NIXL.
+defaults: grpo_math_1B_dynamo_pd_megatron_single_controller.yaml
+
+policy:
+  generation:
+    disaggregation:
+      enabled: false
+
+logger:
+  log_dir: results/grpo-math-1b-dynamo-megatron-single-controller
+  wandb:
+    name: grpo-dynamo-megatron-single-controller-dev
+  swanlab:
+    name: grpo-dynamo-megatron-single-controller-dev
+  mlflow:
+    run_name: grpo-dynamo-megatron-single-controller-dev

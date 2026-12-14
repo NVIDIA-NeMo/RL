@@ -12,18 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Configuration for serving Megatron prefill/decode engines behind Dynamo.
+"""Configuration for serving Megatron engines behind Dynamo.
 
 ``policy.generation.dynamo: true`` on a ``backend: megatron`` config is the
 switch. ``policy.generation.dynamo_cfg`` is the same block as for vLLM
 (``nemo_rl.models.generation.dynamo.config.DynamoCfg``): it tunes the frontend
-and the timeouts, and every field carries its default. The replica shape comes
-from the backend-neutral ``policy.generation.disaggregation`` block, and each role's
-engine layout from ``mcore_generation_config.prefill_engine`` / ``decode_engine``.
+and the timeouts, and every field carries its default. The backend-neutral
+``policy.generation.disaggregation`` block picks the engines: with it off, every
+engine is an aggregated engine that prefills and decodes its own requests and
+is sized by the shared ``mcore_generation_config``; with it on, each replica is
+prefill and decode engines, each role sized by
+``mcore_generation_config.prefill_engine`` / ``decode_engine``.
 """
 
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, Literal, cast
 
 from nemo_rl.models.generation.disagg_layout import (
     ROLES,
@@ -38,26 +41,39 @@ from nemo_rl.models.generation.megatron.config import (
     merged_inference_megatron_cfg,
 )
 
+# What a Megatron engine behind Dynamo serves: a whole request (aggregated), or
+# one leg of a prefill/decode request.
+EngineRole = Literal["aggregated", "prefill", "decode"]
+
 # Dynamo component each role registers under: the frontend's prefill router
-# sends the prefill leg to "prefill" and the decode leg to "backend".
-DYNAMO_COMPONENT_BY_ROLE: dict[Role, str] = {"prefill": "prefill", "decode": "backend"}
+# sends the prefill leg to "prefill" and the decode leg to "backend"; with no
+# "prefill" component registered it sends whole requests to "backend".
+DYNAMO_COMPONENT_BY_ROLE: dict[EngineRole, str] = {
+    "aggregated": "backend",
+    "prefill": "prefill",
+    "decode": "backend",
+}
 
 # How the engines take new weights. None is NeMo RL's packed collective: train
 # rank zero exports HF tensors and broadcasts them to every engine rank, which
 # imports them into Megatron. "mcore" is Megatron-Core's native refit, where
 # each training rank sends its own shards straight to the engine ranks that
-# hold them, as the aggregated Megatron engines do.
+# hold them, as Megatron engines without Dynamo do.
 DYNAMO_REFIT_TRANSPORTS: tuple[str | None, ...] = (None, "mcore")
 # Copy services the native refit may use behind Dynamo.
 DYNAMO_MCORE_REFIT_BACKENDS: tuple[str, ...] = ("nccl", "gloo")
 
 
-def role_overrides(generation_cfg: Mapping[str, Any], role: Role) -> dict[str, int]:
+def role_overrides(
+    generation_cfg: Mapping[str, Any], role: EngineRole
+) -> dict[str, int]:
     """Keys an engine of ``role`` sets on top of ``mcore_generation_config``.
 
     Read from ``mcore_generation_config.{role}_engine``; an absent block keeps
-    the shared values.
+    the shared values. Aggregated engines have no block of their own.
     """
+    if role == "aggregated":
+        return {}
     raw = generation_cfg["mcore_generation_config"].get(f"{role}_engine")
     overrides = EngineLayoutOverrides.model_validate(raw or {})
     return {
@@ -65,14 +81,14 @@ def role_overrides(generation_cfg: Mapping[str, Any], role: Role) -> dict[str, i
     }
 
 
-def engine_width(policy_config: Mapping[str, Any], role: Role) -> int:
+def engine_width(policy_config: Mapping[str, Any], role: EngineRole) -> int:
     """Ranks one engine of ``role`` spans.
 
     Engines are dedicated inference policies, so their width is the layout
     those policies are built with: ``policy.megatron_cfg`` with the
-    ``mcore_generation_config`` overrides applied, then the role's
-    ``mcore_generation_config.prefill_engine`` / ``decode_engine`` overrides.
-    This is the only place
+    ``mcore_generation_config`` overrides applied, then, for a prefill or decode
+    engine, the role's ``mcore_generation_config.prefill_engine`` /
+    ``decode_engine`` overrides. This is the only place
     that computes an engine width.
 
     Raises:
@@ -168,12 +184,13 @@ def reject_role_layouts_without_dynamo(generation_config: Mapping[str, Any]) -> 
 
 def plan_megatron_engines(
     policy_config: Mapping[str, Any], world_size: int
-) -> tuple[list[Role], list[int]]:
+) -> tuple[list[EngineRole], list[int]]:
     """Role and width of every engine, in launch (refit rank) order.
 
-    Each replica contributes its prefill engines, then its decode engines, as
-    ``disagg_layout.plan_engines`` lays them out; the replica count follows
-    from ``world_size``.
+    As ``disagg_layout.plan_engines`` lays them out: without disaggregation,
+    aggregated engines of the shared layout's width tile ``world_size``; with
+    it, each replica contributes its prefill engines, then its decode engines,
+    and the replica count follows from ``world_size``.
 
     Args:
         policy_config: The full ``policy`` config, already checked by
@@ -187,28 +204,29 @@ def plan_megatron_engines(
         ValueError: When the engines do not tile ``world_size`` GPUs.
     """
     layout = resolve_disagg_layout(policy_config["generation"])
-    # validate_megatron_dynamo_generation refuses aggregated engines, so the
-    # planner never returns its "aggregated" role here.
-    assert layout.enabled, "Megatron engines behind Dynamo are always disaggregated"
-    widths = engine_widths(policy_config)
+    if layout.enabled:
+        widths = engine_widths(policy_config)
+        # The planner reads only the role widths under disaggregation.
+        aggregated_width = widths["prefill"]
+    else:
+        aggregated_width = engine_width(policy_config, "aggregated")
+        # The planner reads only the aggregated width without disaggregation.
+        widths = {"prefill": aggregated_width, "decode": aggregated_width}
     roles, per_engine_widths, _ = plan_engines(
         world_size,
         layout=layout,
-        # Unused with disaggregation enabled.
-        aggregated_width=widths["prefill"],
+        aggregated_width=aggregated_width,
         prefill_width=widths["prefill"],
         decode_width=widths["decode"],
         backend_cfg_key="policy.generation.mcore_generation_config",
     )
-    planned_roles: list[Role] = []
     for role in roles:
-        assert role == "prefill" or role == "decode", role
-        planned_roles.append(role)
-    return planned_roles, per_engine_widths
+        assert role in DYNAMO_COMPONENT_BY_ROLE, role
+    return cast(list[EngineRole], roles), per_engine_widths
 
 
 def validate_megatron_dynamo_generation(generation_cfg: Mapping[str, Any]) -> None:
-    """What prefill/decode Megatron engines behind Dynamo can and cannot carry.
+    """What Megatron engines behind Dynamo can and cannot carry.
 
     Raises:
         ValueError: For a config whose shape the engines cannot serve.
@@ -216,16 +234,21 @@ def validate_megatron_dynamo_generation(generation_cfg: Mapping[str, Any]) -> No
     assert generation_cfg["backend"] == "megatron" and dynamo_enabled(generation_cfg)
     # The same schema as vLLM behind Dynamo: one managed frontend for both.
     dynamo_cfg(generation_cfg)
-    for role in ROLES:
-        role_overrides(generation_cfg, role)
+    # Validates both blocks; one whose fields are all null keeps the shared layout.
+    role_layouts_set = any([role_overrides(generation_cfg, role) for role in ROLES])
     disaggregation = resolve_disagg_layout(generation_cfg)
     if not disaggregation.enabled:
-        raise ValueError(
-            "policy.generation.dynamo=true requires "
-            "policy.generation.disaggregation.enabled=true; aggregated Megatron "
-            "engines behind Dynamo are not supported (leave dynamo false)"
-        )
-    if disaggregation.num_prefill_engines < 1 or disaggregation.num_decode_engines < 1:
+        if role_layouts_set:
+            raise ValueError(
+                "policy.generation.mcore_generation_config.prefill_engine / "
+                "decode_engine size prefill/decode engines; with "
+                "policy.generation.disaggregation.enabled=false every engine is "
+                "aggregated and sized by the shared mcore_generation_config. Set "
+                "disaggregation.enabled=true, or remove them."
+            )
+    elif (
+        disaggregation.num_prefill_engines < 1 or disaggregation.num_decode_engines < 1
+    ):
         raise ValueError(
             "policy.generation.disaggregation needs at least one prefill and one "
             "decode engine per replica when policy.generation.dynamo=true"
@@ -272,12 +295,14 @@ def validate_megatron_dynamo_generation(generation_cfg: Mapping[str, Any]) -> No
     if not mcore["enable_prefix_caching"]:
         raise ValueError(
             "mcore_generation_config.enable_prefix_caching must be true for "
-            "Megatron prefill/decode engines: decode admission reuses the "
-            "prefix-cache allocator"
+            "Megatron engines behind Dynamo: the engines publish the KV events "
+            "the frontend's KV router routes by only with it on, and decode "
+            "admission reuses the prefix-cache allocator"
         )
     if mcore["kv_cache_management_mode"] != "persist":
         raise ValueError(
             "mcore_generation_config.kv_cache_management_mode must be 'persist' "
-            "for Megatron prefill/decode engines; offload and recompute "
-            "invalidate the registered KV transfer buffers"
+            "for Megatron engines behind Dynamo: offload and recompute invalidate "
+            "the registered KV transfer buffers of prefill/decode engines, and "
+            "are not supported yet for aggregated engines behind Dynamo"
         )
