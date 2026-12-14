@@ -78,7 +78,7 @@ from nemo_rl.environments.nemo_gym_task import (
 from nemo_rl.environments.nemotron_utils import (
     verify_static_video_media_alignment,
 )
-from nemo_rl.experience.dynamic_sampling import mask_sample_flagged
+from nemo_rl.experience.dynamic_sampling import looping_ratios, mask_sample_flagged
 from nemo_rl.experience.failures import GymRowFailure, UnsupportedOutputCap
 from nemo_rl.experience.interfaces import (
     FAILURE_KIND,
@@ -89,11 +89,7 @@ from nemo_rl.experience.interfaces import (
     NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY,
     NEMO_GYM_TASK_INDEX_KEY,
 )
-from nemo_rl.experience.metric_utils import (
-    calculate_single_metric,
-    looping_metrics_from_flags,
-    pct,
-)
+from nemo_rl.experience.metric_utils import calculate_single_metric, pct
 from nemo_rl.experience.reward_penalties import (
     effort_shaping_enabled,
     has_duplicated_reasoning,
@@ -3267,6 +3263,49 @@ def _group_reward_diagnostics(
     return metrics
 
 
+LOOPING_COUNT_KEYS = (
+    "looping/completed_total",
+    "looping/assessed_total",
+    "looping/flagged_total",
+)
+
+
+def looping_counts_from_flags(flags: Sequence[object]) -> dict[str, int]:
+    """Count all completed outputs, including masked and unassessed rows."""
+    return {
+        "looping/completed_total": len(flags),
+        "looping/assessed_total": sum(type(flag) is bool for flag in flags),
+        "looping/flagged_total": sum(flag is True for flag in flags),
+    }
+
+
+def gym_looping_counts(results: Sequence[dict]) -> dict[str, int]:
+    """An absent label disables reporting, while a null label is unassessed."""
+    if not any("is_looping" in result["full_result"] for result in results):
+        return {}
+    return looping_counts_from_flags(
+        [result["full_result"].get("is_looping") for result in results]
+    )
+
+
+def pop_looping_counts(metrics: dict[str, Any]) -> dict[str, int]:
+    """Collect counts before logging a batch or filtering its rows."""
+    return {key: metrics.pop(key) for key in LOOPING_COUNT_KEYS if key in metrics}
+
+
+def finalize_looping_metrics(metrics: dict[str, Any]) -> None:
+    """Replace the pooled counts in a rollout or step with its public ratios."""
+    totals = pop_looping_counts(metrics)
+    if "looping/assessed_total" in totals:
+        metrics.update(
+            looping_ratios(
+                completed=totals["looping/completed_total"],
+                assessed=totals["looping/assessed_total"],
+                flagged=totals["looping/flagged_total"],
+            )
+        )
+
+
 def _nemo_gym_group_metrics(
     results: list[dict], group_size: int | None = None
 ) -> dict[str, Any]:
@@ -3281,11 +3320,7 @@ def _nemo_gym_group_metrics(
         return {}
 
     metrics: dict[str, Any] = _group_reward_diagnostics(results, group_size)
-    metrics.update(
-        looping_metrics_from_flags(
-            [result["full_result"].get("is_looping") for result in results]
-        )
-    )
+    metrics.update(gym_looping_counts(results))
     valid_token_counts = [
         result
         for result in results

@@ -2109,7 +2109,7 @@ def setup_single_controller(
             "(env.should_use_nemo_gym=true)."
         )
     validate_looping_reward_safeguard(
-        master_config.env, enabled=algo_cfg.reward_shaping.zero_looping_rewards
+        master_config.env, enabled=algo_cfg.reward_shaping.looping_rewards.enabled
     )
     data_tokenizer = processor if processor is not None else tokenizer
     is_vlm = processor is not None

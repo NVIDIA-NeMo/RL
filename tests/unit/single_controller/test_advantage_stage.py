@@ -46,6 +46,7 @@ from nemo_rl.algorithms.metric_utils import REWARD_KEY
 from nemo_rl.algorithms.opd import OnPolicyDistillationConfig
 from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.reward_functions import (
+    LoopingRewardConfig,
     RewardShapingConfig,
     apply_reward_shaping,
 )
@@ -629,7 +630,10 @@ def _pool_meta() -> KVBatchMeta:
 
 
 @pytest.mark.parametrize("scaling", [False, True])
-def test_gdpo_discovers_components_and_matches_legacy(scaling: bool) -> None:
+@pytest.mark.parametrize("looping", [False, True])
+def test_gdpo_discovers_components_and_matches_legacy(
+    scaling: bool, looping: bool
+) -> None:
     rows = _rows()
     for i, row in enumerate(rows.values()):
         row["reward/a"] = torch.tensor(float(i % 3))
@@ -640,6 +644,9 @@ def test_gdpo_discovers_components_and_matches_legacy(scaling: bool) -> None:
         seq_logprob_error_threshold=None,
         adv_estimator=AdvEstimatorConfig(
             name="gdpo", reward_weights={"a": 0.5, "b": 2.0}
+        ),
+        reward_shaping=RewardShapingConfig(
+            looping_rewards=LoopingRewardConfig(enabled=looping)
         ),
         reward_scaling=RewardScalingConfig(
             enabled=scaling,
@@ -657,6 +664,10 @@ def test_gdpo_discovers_components_and_matches_legacy(scaling: bool) -> None:
     }
     if scaling:
         batch = {key: value.clamp(0, 1) * 2 - 1 for key, value in batch.items()}
+    meta.tags[2]["is_looping"] = True
+    if looping:
+        for column in batch.values():
+            column[2] = 0
     expected = estimator.compute_advantage(
         prompt_ids=torch.arange(NUM_GROUPS).repeat_interleave(GROUP_SIZE).unsqueeze(-1),
         rewards=batch["total_reward"],

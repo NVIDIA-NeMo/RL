@@ -37,7 +37,11 @@ from nemo_rl.algorithms.grpo import AgentOverrideConfig, GRPOConfig
 from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.loss.interfaces import make_objective_reduction
 from nemo_rl.algorithms.ppo import PPOConfig
-from nemo_rl.algorithms.reward_functions import RewardShapingConfig
+from nemo_rl.algorithms.reward_functions import (
+    LengthRewardConfig,
+    LoopingRewardConfig,
+    RewardShapingConfig,
+)
 from nemo_rl.algorithms.single_controller import SingleControllerActor
 from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
     AdvantageComputer,
@@ -1190,32 +1194,22 @@ def test_forest_objective_accepts_ppo_gae_only() -> None:
 
 
 @pytest.mark.parametrize("algorithm_type", [GRPOConfig, PPOConfig])
-def test_forest_loop_zeroing_rejects_inherited_length_settings(
+def test_forest_loop_zeroing_allows_inactive_length_settings(
     algorithm_type: type[GRPOConfig] | type[PPOConfig],
 ) -> None:
     config = algorithm_type(
-        reward_shaping=RewardShapingConfig(enabled=True, zero_looping_rewards=True)
+        reward_shaping=RewardShapingConfig(
+            looping_rewards=LoopingRewardConfig(enabled=True),
+            length_rewards=LengthRewardConfig(
+                enabled=False, stop_properly_penalty_coef=0.5
+            ),
+        )
     )
     validate_forest_objective(config, ClippedPGLossConfig())
 
-    config.reward_shaping = RewardShapingConfig(
-        enabled=True,
-        zero_looping_rewards=True,
-        stop_properly_penalty_coef=0.5,
-        overlong_buffer_length=4,
-        overlong_buffer_penalty=1.0,
-        max_response_length=8,
-    )
-    with pytest.raises(ValueError, match="reward_shaping length penalties") as error:
+    config.reward_shaping.length_rewards.enabled = True
+    with pytest.raises(ValueError, match="reward_shaping.length_rewards.enabled"):
         validate_forest_objective(config, ClippedPGLossConfig())
-    assert "keep enabled=true and zero_looping_rewards=true" in str(error.value)
-    for field in (
-        "stop_properly_penalty_coef",
-        "overlong_buffer_length",
-        "overlong_buffer_penalty",
-        "max_response_length",
-    ):
-        assert field in str(error.value)
 
 
 @pytest.mark.parametrize("forest", [False, True])
@@ -1400,8 +1394,7 @@ def test_looping_labels_adjust_learning_rewards(
         ctrl = _ppo_controller(meta, data, normalize_advantages=False)
     else:
         ctrl = _controller(meta, data)
-    cfg = RewardShapingConfig(enabled=True, zero_looping_rewards=True)
-    ctrl._algo_cfg.reward_shaping = cfg
+    ctrl._algo_cfg.reward_shaping.looping_rewards.enabled = True
     raw = data["total_reward"].clone()
     token_mask = data["token_mask"].clone()
     _, valid = asyncio.run(ctrl._advantage_stage(meta))

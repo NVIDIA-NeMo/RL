@@ -58,6 +58,7 @@ from nemo_rl.distributed.virtual_cluster import (
 )
 from nemo_rl.environments.interfaces import EnvironmentInterface
 from nemo_rl.environments.nemo_gym import (
+    GymLoopingWorkload,
     build_nemo_gym_actors,
     reject_turn_priority_without_nemo_gym,
     set_nemo_gym_log_dir,
@@ -66,6 +67,7 @@ from nemo_rl.environments.nemo_gym import (
 )
 from nemo_rl.environments.utils import shutdown_environments
 from nemo_rl.experience.rollouts import (
+    finalize_looping_metrics,
     run_async_multi_turn_rollout,
     run_multi_turn_rollout,
     run_nemo_gym_rollout_sync,
@@ -601,6 +603,10 @@ def setup(
                     # one, so Gym's model server must send the same key.
                     policy_api_key=deferred_vllm.http_server_api_key,
                     turn_checkpointing_enabled=False,
+                    looping_workload=GymLoopingWorkload(
+                        inflight_prompt_groups=distillation_config.num_prompts_per_step,
+                        generations_per_prompt=distillation_config.num_generations_per_prompt,
+                    ),
                 )
                 try:
                     validate_dataset_agent_coverage(
@@ -896,6 +902,7 @@ def _distillation_train_impl(
                         )
                         repeated_batch = nemo_gym_rollout_result.final_batch
                         rollout_metrics = nemo_gym_rollout_result.rollout_metrics
+                        finalize_looping_metrics(rollout_metrics)
                         del nemo_gym_rollout_result
 
                     # Use async rollouts if vLLM async engine is enabled

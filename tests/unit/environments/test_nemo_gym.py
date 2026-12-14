@@ -172,40 +172,11 @@ def test_looping_actor_rejects_an_undersized_pool_before_startup(
     assert actor._looping_assessor is None
 
 
-@pytest.mark.nemo_gym
-def test_looping_replica_report_merges_counts_before_checking_timeout_budget() -> None:
-    actor_class = NemoGym.__ray_metadata__.modified_class
-    actors = [object.__new__(actor_class) for _ in range(2)]
-    for actor in actors:
-        actor._looping_assessor = None
-        actor.cfg = {"assess_looping": True}
-    for _ in range(99):
-        actors[0]._get_looping_assessor().stats.record("assessed", queue_wait_ms=2)
-    actors[1]._get_looping_assessor().stats.record(
-        "queue_timeout", queue_wait_ms=30_000
-    )
-
-    report = actors[0].merge_looping_assessment_stats(
-        *(actor.drain_looping_assessment_stats() for actor in actors)
-    )
-    assert report is not None
-    metrics, summary = report
-    assert metrics["looping/attempted_total"] == 100
-    assert metrics["looping/queue_timeout_total"] == 1
-    assert metrics["looping/timeout_rate"] == pytest.approx(0.01)
-    assert metrics["looping/timeout_budget_exceeded"] == 0
-    assert "ok" in summary
-    assert (
-        actors[0].merge_looping_assessment_stats(
-            *(actor.drain_looping_assessment_stats() for actor in actors)
-        )
-        is None
-    )
-
-
 def test_loop_zeroing_requires_gym() -> None:
     env = {"should_use_nemo_gym": False}
-    with pytest.raises(ValueError, match="requires NeMo Gym"):
+    with pytest.raises(
+        ValueError, match=r"reward_shaping\.looping_rewards\.enabled requires NeMo Gym"
+    ):
         validate_looping_reward_safeguard(env, enabled=True)
     validate_looping_reward_safeguard(env, enabled=False)
 
@@ -248,14 +219,8 @@ def test_rollout_progress_counter_is_built_after_gym_resolves_task_source(
 
         class _RolloutCollectionHelper:
             def run_examples(
-                self,
-                examples,
-                head_server_config,
-                route_failures_to_sidecar=False,
-                *,
-                enrich_results: bool = False,
+                self, examples, head_server_config, route_failures_to_sidecar=False
             ):
-                assert enrich_results is False
                 del head_server_config, route_failures_to_sidecar
                 for row in examples:
                     row["agent_ref"] = {"name": "resolved_agent"}
@@ -267,6 +232,7 @@ def test_rollout_progress_counter_is_built_after_gym_resolves_task_source(
 
         class _MockSelf:
             cfg = {}
+            _looping_assessor = None
             rch = _RolloutCollectionHelper()
             head_server_config = object()
             _token_capture_enabled = False
@@ -2269,7 +2235,10 @@ def test_nemo_gym_dedup_keeps_authoritative_changed_seed_media(
 
 
 @pytest.mark.parametrize("capture", [False, True])
-def test_validation_skips_training_postprocess_without_trainable_tokens(capture):
+@pytest.mark.parametrize("report_looping", [False, True])
+def test_validation_skips_training_postprocess_without_trainable_tokens(
+    capture, report_looping
+):
     async def check():
         row = {
             "_rowidx": 0,
@@ -2288,8 +2257,9 @@ def test_validation_skips_training_postprocess_without_trainable_tokens(capture)
 
         gym_class = NemoGym.__ray_metadata__.modified_class
         env = SimpleNamespace(
-            cfg={},
+            cfg={"report_looping": report_looping},
             _require_spinup=lambda: None,
+            _looping_assessor=None,
             _tokenizer=object(),
             _forest_training=False,
             _token_capture_enabled=capture,
@@ -2306,6 +2276,8 @@ def test_validation_skips_training_postprocess_without_trainable_tokens(capture)
         _, _, result, _ = results[0]
         assert result["message_log"] == []
         assert result["receipt"] is None
+        assert ("is_looping" in result["full_result"]) is report_looping
+        assert result["full_result"].get("is_looping") is None
         assert result["full_result"] == scored
 
     asyncio.run(check())
@@ -2345,14 +2317,8 @@ def test_nemo_gym_run_rollouts_normalizes_mixed_media_before_dispatch(tmp_path):
 
         class _RolloutCollectionHelper:
             def run_examples(
-                self,
-                examples,
-                head_server_config,
-                route_failures_to_sidecar=False,
-                *,
-                enrich_results: bool = False,
+                self, examples, head_server_config, route_failures_to_sidecar=False
             ):
-                assert enrich_results is False
                 del head_server_config, route_failures_to_sidecar
                 content = examples[0]["responses_create_params"]["input"][0]["content"]
                 assert content[0]["video_url"].startswith("data:video/mp4;base64,")
@@ -2365,6 +2331,7 @@ def test_nemo_gym_run_rollouts_normalizes_mixed_media_before_dispatch(tmp_path):
 
         class _MockSelf:
             cfg = {}
+            _looping_assessor = None
             rch = _RolloutCollectionHelper()
             head_server_config = object()
             _token_capture_enabled = False
@@ -2461,14 +2428,8 @@ def test_nemo_gym_megatron_multimodal_response_round_trip(tmp_path, modality):
 
         class _RolloutCollectionHelper:
             def run_examples(
-                self,
-                examples,
-                head_server_config,
-                route_failures_to_sidecar=False,
-                *,
-                enrich_results: bool = False,
+                self, examples, head_server_config, route_failures_to_sidecar=False
             ):
-                assert enrich_results is False
                 del route_failures_to_sidecar
                 assert head_server_config.backend == "megatron"
                 dispatched_row = examples[0]
@@ -2506,6 +2467,7 @@ def test_nemo_gym_megatron_multimodal_response_round_trip(tmp_path, modality):
 
         class _MockSelf:
             cfg = {}
+            _looping_assessor = None
             rch = _RolloutCollectionHelper()
             head_server_config = SimpleNamespace(backend="megatron")
             _tokenizer = _Tokenizer()

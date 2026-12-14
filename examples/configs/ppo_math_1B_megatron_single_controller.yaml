@@ -13,7 +13,7 @@ ppo:
   # penalty is subtracted from the reward, so its magnitude is only meaningful
   # against the scaled range. reward_scaling needs source_min < source_max;
   # Length reward shaping needs either the three DAPO overlong fields or
-  # stop_properly_penalty_coef; loop-only zeroing leaves all four unset.
+  # stop_properly_penalty_coef. Loop zeroing has its own switch.
   reward_shaping:
     enabled: false
   reward_scaling:

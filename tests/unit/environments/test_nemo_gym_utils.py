@@ -74,33 +74,6 @@ def test_looping_workload_uses_busiest_replica_and_cpu_budget() -> None:
     ).validate(2)
 
 
-def test_worker_looping_diagnostics_are_logged_separately(capsys) -> None:
-    actor = MagicMock()
-    environment = nemo_gym_mod.NemoGymShardSet(
-        handles={"assessed": [actor]}, looping_shards={"assessed"}
-    )
-    diagnostics = {
-        "looping/attempted_total": 100,
-        "looping/assessed_total": 97,
-        "looping/coverage": 0.97,
-        "looping/queue_timeout_total": 3,
-        "looping/p95_queue_wait_ms": 10,
-    }
-    with patch.object(nemo_gym_mod.ray, "get", return_value=(diagnostics, "degraded")):
-        nemo_gym_mod.report_looping_assessment_stats({"nemo_gym": environment})
-
-    actor.drain_looping_assessment_stats.remote.assert_called_once_with()
-    actor.merge_looping_assessment_stats.remote.assert_called_once_with(
-        actor.drain_looping_assessment_stats.remote.return_value
-    )
-    summary, report = capsys.readouterr().out.splitlines()
-    assert summary == "degraded"
-    assert (
-        json.loads(report.removeprefix("Looping assessment diagnostics: "))
-        == diagnostics
-    )
-
-
 @pytest.mark.parametrize("backend", ["vllm", "megatron", "trtllm"])
 def test_setup_nemo_gym_config_enables_http_server(backend: str) -> None:
     generation = {
@@ -2347,11 +2320,19 @@ def test_every_replica_gets_the_tokenizer_installed(detected_uv_dirs):
         actor.set_tokenizer.remote.assert_called_once_with(_TOKENIZER)
 
 
-def test_actor_cpus_override_sizes_that_shards_bundle(detected_uv_dirs):
+@pytest.mark.parametrize("actor_cpus", [64, 8.5])
+def test_actor_cpus_override_sizes_that_shards_bundle(
+    detected_uv_dirs, actor_cpus: float
+):
     cluster = _FakeGymCluster()
     env_configs = _shard_env_configs(
         shards=[
-            {"name": "code_gen", "config_paths": ["code.yaml"], "actor_cpus": 64},
+            {
+                "name": "code_gen",
+                "config_paths": ["code.yaml"],
+                "actor_cpus": actor_cpus,
+                "overrides": {"assess_looping": True},
+            },
             {"name": "tools", "config_paths": ["tools.yaml"]},
         ]
     )
@@ -2365,13 +2346,21 @@ def test_actor_cpus_override_sizes_that_shards_bundle(detected_uv_dirs):
             enable_router_replay=False,
             use_fastokens=False,
             turn_checkpointing_enabled=False,
+            looping_workload=GymLoopingWorkload(
+                inflight_prompt_groups=1, generations_per_prompt=1
+            ),
         )
 
     (pg_kwargs,) = cluster.placement_group_calls
     assert pg_kwargs["bundles"] == [
-        {"CPU": 64.0},
+        {"CPU": float(actor_cpus)},
         {"CPU": float(nemo_gym_mod.DEFAULT_SHARD_CPUS)},
     ]
+    assert [cfg["assess_looping"] for cfg in cluster.actor_configs] == [True, False]
+    assert all(cfg["report_looping"] for cfg in cluster.actor_configs)
+    workload = cluster.actor_configs[0]["looping_workload"]
+    assert workload.assessment_cpus == int(actor_cpus)
+    assert type(workload.assessment_cpus) is int
 
 
 def test_shard_spinup_timeout_is_one_global_deadline():

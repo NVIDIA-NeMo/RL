@@ -83,6 +83,7 @@ from nemo_rl.algorithms.grpo import (
 from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
 from nemo_rl.algorithms.ppo import MasterConfig as PPOMasterConfig
 from nemo_rl.algorithms.reward_functions import (
+    LoopingRewardConfig,
     RewardShapingConfig,
     apply_reward_shaping,
 )
@@ -124,7 +125,11 @@ from nemo_rl.experience.interfaces import (
     RETAINED_TASK_INDICES_KEY,
     TRAINED_TASK_INDICES_KEY,
 )
-from nemo_rl.experience.rollouts import calculate_rewards
+from nemo_rl.experience.rollouts import (
+    LOOPING_COUNT_KEYS,
+    calculate_rewards,
+    looping_counts_from_flags,
+)
 from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.models.generation.interfaces import (
     SamplerReplayConfig,
@@ -5507,7 +5512,13 @@ def test_grpo_train_waits_for_dynamic_sampling_before_finishing_generation(
     policy_generation.get_logger_metrics.return_value = {}
     mock_batch = next(iter(mock_grpo_components["train_dataloader"]))
     rollout_metrics = {"gen_kl_error": 0.0, "mean_gen_tokens_per_sample": 2.0}
-    mock_rollout = MagicMock(return_value=(mock_batch, rollout_metrics))
+    mock_rollout = MagicMock(
+        side_effect=[
+            (mock_batch, {**rollout_metrics, **looping_counts_from_flags(flags)})
+            for flags in ([True, None, None], [False, False, False])
+        ]
+    )
+    monkeypatch.setattr(grpo_mod, "MemoryTracker", MagicMock)
     mock_refit = MagicMock()
     sampling_round = 0
     calls_before_advantages = []
@@ -5588,6 +5599,12 @@ def test_grpo_train_waits_for_dynamic_sampling_before_finishing_generation(
     assert calls_before_advantages == expected_calls_before_advantages
     assert mock_refit.call_count == 1
     assert mock_rollout.call_count == 2
+    logger = mock_grpo_components["logger"]
+    for call in logger.log_metrics.call_args_list:
+        assert call.args[0].keys().isdisjoint(LOOPING_COUNT_KEYS)
+    metrics = _logged_train_metrics_with_key(logger, "looping/rate")
+    assert metrics["looping/rate"] == 1 / 4
+    assert metrics["looping/coverage"] == 4 / 6
 
 
 @pytest.mark.parametrize("val_at_start", [True, False], ids=["initial", "periodic"])
@@ -8148,9 +8165,10 @@ class TestValidateFunction:
             }
         )
         mock_dataloader = MagicMock(spec=StatefulDataLoader)
-        mock_dataloader.__iter__ = MagicMock(return_value=iter([mock_batch]))
+        mock_dataloader.__iter__ = MagicMock(return_value=iter([mock_batch] * 2))
         mock_config = mock_grpo_components["master_config"]
-        mock_config.grpo.max_val_samples = 2
+        mock_config.grpo.max_val_samples = 4
+        flags = iter(([True, None, None, None], [False, False, False, None]))
         mock_config.grpo.val_batch_size = 2
         mock_config.grpo.val_num_generations_per_prompt = 2
         # Train samples at 1.0/1.0; validation runs near-greedy.
@@ -8168,7 +8186,10 @@ class TestValidateFunction:
             repeated_batch["total_reward"] = torch.tensor([1.0, 0.0, 0.0, 0.0])
             return MagicMock(
                 final_batch=repeated_batch,
-                rollout_metrics={"mean_gen_tokens_per_sample": 1.0},
+                rollout_metrics={
+                    "mean_gen_tokens_per_sample": 1.0,
+                    **looping_counts_from_flags(next(flags)),
+                },
             )
 
         with (
@@ -8188,6 +8209,9 @@ class TestValidateFunction:
                 master_config=mock_config,
             )
 
+        assert val_metrics.keys().isdisjoint(LOOPING_COUNT_KEYS)
+        assert val_metrics["looping/coverage"] == 0.5
+        assert val_metrics["looping/rate"] == 0.25
         sampling_params = mock_rollout.call_args.kwargs["sampling_params"]
         assert sampling_params.temperature == pytest.approx(0.1)
         assert sampling_params.top_p == pytest.approx(0.9)
@@ -8841,6 +8865,22 @@ class TestComputeAndApplySeqLogprobErrorMasking:
 class TestAggregateRolloutMetrics:
     """Tests for aggregate_rollout_metrics which aggregates per-group metrics by semantic type."""
 
+    def test_looping_ratios_use_pooled_denominators(self) -> None:
+        metrics = {
+            "looping/completed_total": [2, 6],
+            "looping/assessed_total": [1, 3],
+            "looping/flagged_total": [1, 0],
+            "looping/rate": [1.0, 0.0],
+            "looping/other_total": [1, 3],
+        }
+        assert aggregate_rollout_metrics(metrics) == {
+            "looping/rate": 0.25,
+            "looping/coverage": 0.5,
+            "looping/other_total": 2.0,
+        }
+        empty = {k: [0] for k in LOOPING_COUNT_KEYS}
+        assert aggregate_rollout_metrics(empty) == {}
+
     def test_min_metrics_take_minimum(self):
         metrics = {
             "gen_tokens/min": [10, 5, 8],
@@ -9458,7 +9498,7 @@ def test_async_looping_labels_reach_estimator_and_logger(
     components = mock_grpo_components
     cfg = components["master_config"]
     cfg.grpo.reward_shaping = RewardShapingConfig(
-        enabled=True, zero_looping_rewards=True
+        looping_rewards=LoopingRewardConfig(enabled=True)
     )
     cfg.loss_fn.use_kl_in_reward = False
     batch = _two_row_rollout_batch(

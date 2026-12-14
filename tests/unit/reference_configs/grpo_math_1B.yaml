@@ -39,13 +39,22 @@ grpo:
   batch_multiplier: 1
   reward_shaping:
     enabled: false
-    zero_looping_rewards: false
     overlong_buffer_length: 128
     overlong_buffer_penalty: 1
     max_response_length: ${policy.max_total_sequence_length}
     stop_properly_penalty_coef: null
     clamp_overlong_penalty: false
     combine_stop_properly_and_overlong: false
+    length_rewards:
+      enabled: ${oc.select:..enabled,false}
+      overlong_buffer_length: ${oc.select:..overlong_buffer_length,null}
+      overlong_buffer_penalty: ${oc.select:..overlong_buffer_penalty,null}
+      max_response_length: ${oc.select:..max_response_length,null}
+      stop_properly_penalty_coef: ${oc.select:..stop_properly_penalty_coef,null}
+      clamp_overlong_penalty: ${oc.select:..clamp_overlong_penalty,false}
+      combine_stop_properly_and_overlong: ${oc.select:..combine_stop_properly_and_overlong,false}
+    looping_rewards:
+      enabled: false
 
   # Advantage Estimator Configuration
   # Options: "grpo" (default) or "reinforce_plus_plus"

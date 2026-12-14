@@ -13,27 +13,25 @@
 # limitations under the License.
 import math
 import warnings
-from collections.abc import Sequence
-from typing import TypeVar
+from collections.abc import Mapping
+from typing import Any
 
 import torch
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, Field, model_validator
 
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
-Tensor = TypeVar("Tensor", bound=torch.Tensor)
 
-
-class RewardShapingConfig(BaseModel, extra="allow"):
-    """Configuration for reward function processing.
-
-    The master switch enables configured length penalties and severe-loop zeroing.
-    Loop-only shaping requires no length-penalty parameters.
-    """
+class LoopingRewardConfig(BaseModel, extra="allow"):
+    """Zero learning rewards for confirmed Gym loops when enabled."""
 
     enabled: bool = False
-    # Requires the master switch; only confirmed text loops are zeroed.
-    zero_looping_rewards: bool = False
+
+
+class LengthRewardConfig(BaseModel, extra="allow"):
+    """Apply truncation and DAPO overlong penalties when enabled."""
+
+    enabled: bool = False
 
     # The length of the buffer to penalize responses that exceed the maximum response length threshold.
     # Responses of length greater than overlong_buffer_length + max_response_length will
@@ -60,38 +58,23 @@ class RewardShapingConfig(BaseModel, extra="allow"):
     # ignoring the overlong settings when stop_properly_penalty_coef is set.
     combine_stop_properly_and_overlong: bool = False
 
-    @property
-    def length_shaping_enabled(self) -> bool:
-        """Whether the stage selects a length penalty, including its default DAPO mode."""
-        return self.enabled and (
-            not self.zero_looping_rewards
-            or self.stop_properly_penalty_coef is not None
-            or self.overlong_buffer_length is not None
-            or self.overlong_buffer_penalty is not None
-            or self.max_response_length is not None
-        )
-
     @model_validator(mode="after")
-    def validate_settings(self) -> "RewardShapingConfig":
+    def validate_settings(self) -> "LengthRewardConfig":
         """Validate active shaping parameters before any backend consumes them."""
-        if self.zero_looping_rewards and not self.enabled:
-            raise ValueError(
-                "reward_shaping.zero_looping_rewards requires reward_shaping.enabled=true"
-            )
-        if not self.length_shaping_enabled:
+        if not self.enabled:
             return self
 
         coef = self.stop_properly_penalty_coef
         if coef is not None:
             if not 0 <= coef <= 1:
                 raise ValueError(
-                    f"reward_shaping.stop_properly_penalty_coef={coef} must be in "
+                    f"reward_shaping.length_rewards.stop_properly_penalty_coef={coef} must be in "
                     "[0, 1]. It scales a truncated row's reward."
                 )
             if not self.combine_stop_properly_and_overlong:
                 if self.clamp_overlong_penalty:
                     raise ValueError(
-                        "reward_shaping.clamp_overlong_penalty=true has no effect "
+                        "reward_shaping.length_rewards.clamp_overlong_penalty=true has no effect "
                         "while stop_properly_penalty_coef is set and "
                         "combine_stop_properly_and_overlong is false, because the "
                         "overlong penalty is skipped. Set "
@@ -101,7 +84,7 @@ class RewardShapingConfig(BaseModel, extra="allow"):
                 return self
         elif self.combine_stop_properly_and_overlong:
             raise ValueError(
-                "reward_shaping.combine_stop_properly_and_overlong=true needs "
+                "reward_shaping.length_rewards.combine_stop_properly_and_overlong=true needs "
                 "stop_properly_penalty_coef to be set; there is no truncation "
                 "penalty to combine with the overlong penalty."
             )
@@ -124,7 +107,7 @@ class RewardShapingConfig(BaseModel, extra="allow"):
                 if value is None
             ]
             raise ValueError(
-                f"reward_shaping is enabled but {', '.join(missing)} "
+                f"reward_shaping.length_rewards is enabled but {', '.join(missing)} "
                 f"{'is' if len(missing) == 1 else 'are'} unset. DAPO overlong "
                 "shaping needs all three"
                 + (
@@ -138,21 +121,21 @@ class RewardShapingConfig(BaseModel, extra="allow"):
         # The buffer is the divisor; non-positive values crash or invert the penalty.
         if buffer_length <= 0:
             raise ValueError(
-                f"reward_shaping.overlong_buffer_length={buffer_length} must be "
+                f"reward_shaping.length_rewards.overlong_buffer_length={buffer_length} must be "
                 "positive. The overlong penalty divides by it."
             )
         # NaN fails only at consumption, while infinity produces non-finite rewards.
         if not math.isfinite(buffer_penalty) or buffer_penalty < 0:
             raise ValueError(
-                f"reward_shaping.overlong_buffer_penalty={buffer_penalty} must be "
+                f"reward_shaping.length_rewards.overlong_buffer_penalty={buffer_penalty} must be "
                 "finite and >= 0. It is subtracted from the reward, so a negative "
                 "one rewards overlong responses and a non-finite one makes every "
                 "overlong row's reward non-finite."
             )
         if max_response_length <= buffer_length:
             warnings.warn(
-                f"reward_shaping.max_response_length={max_response_length} is not "
-                f"greater than reward_shaping.overlong_buffer_length={buffer_length}. "
+                f"reward_shaping.length_rewards.max_response_length={max_response_length} is not "
+                f"greater than reward_shaping.length_rewards.overlong_buffer_length={buffer_length}. "
                 "The overlong penalty starts at a non-positive response length; "
                 "check whether these values were swapped.",
                 stacklevel=2,
@@ -160,49 +143,77 @@ class RewardShapingConfig(BaseModel, extra="allow"):
         return self
 
 
-def zero_looping_rewards(
-    rewards: torch.Tensor, flags: Sequence[object] | None
-) -> torch.Tensor:
-    """Zero only known boolean True labels, leaving unknown rows unchanged."""
-    if flags is None:
-        return rewards
-    looping = torch.tensor(
-        [flag is True for flag in flags], device=rewards.device, dtype=torch.bool
-    )
-    return rewards.masked_fill(looping, 0)
+class RewardShapingConfig(BaseModel, extra="allow", revalidate_instances="always"):
+    """Configure length penalties and loop zeroing independently."""
+
+    length_rewards: LengthRewardConfig = Field(default_factory=LengthRewardConfig)
+    looping_rewards: LoopingRewardConfig = Field(default_factory=LoopingRewardConfig)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _inherit_flat_length_settings(cls, data: Any) -> Any:
+        """Use flat recipe settings as defaults for explicit length overrides."""
+        if not isinstance(data, Mapping):
+            return data
+        flat = {
+            key: data[key] for key in LengthRewardConfig.model_fields if key in data
+        }
+        if not flat:
+            return data
+        nested = data.get("length_rewards", {})
+        if isinstance(nested, LengthRewardConfig):
+            nested = nested.model_dump(exclude_unset=True)
+        if not isinstance(nested, Mapping):
+            return data
+        for key in flat.keys() & nested.keys():
+            if nested[key] != flat[key]:
+                warnings.warn(
+                    f"reward_shaping.length_rewards.{key} overrides reward_shaping.{key}.",
+                    stacklevel=2,
+                )
+        return {**data, "length_rewards": {**flat, **nested}}
 
 
 def apply_reward_shaping(
     batch: BatchedDataDict, cfg: RewardShapingConfig
 ) -> BatchedDataDict:
     """Apply length adjustments, then zero confirmed loops in learning rewards."""
-    if not cfg.enabled:
+    if not (cfg.length_rewards.enabled or cfg.looping_rewards.enabled):
         return batch
-    batch = _apply_length_shaping(batch, cfg)
-    if cfg.zero_looping_rewards:
-        if "unshaped_total_reward" not in batch:
-            batch["unshaped_total_reward"] = batch["total_reward"].clone()
-        for key in batch:
-            if key == "total_reward" or key.startswith("reward/"):
-                batch[key] = zero_looping_rewards(batch[key], batch.get("is_looping"))
+
+    # DAPO dynamic sampling filters prompt groups on the raw task metric.
+    batch["unshaped_total_reward"] = batch["total_reward"].clone()
+    batch = _apply_length_shaping(batch, cfg.length_rewards)
+    return _apply_looping_shaping(batch, cfg.looping_rewards)
+
+
+def _apply_looping_shaping(
+    batch: BatchedDataDict, cfg: LoopingRewardConfig
+) -> BatchedDataDict:
+    """Zero total and component rewards only for confirmed boolean True labels."""
+    flags = batch.get("is_looping")
+    if not cfg.enabled or flags is None:
+        return batch
+    if len(flags) != len(batch["total_reward"]):
+        raise ValueError("Expected one is_looping label per reward.")
+    looping = torch.tensor(
+        [flag is True for flag in flags],
+        device=batch["total_reward"].device,
+        dtype=torch.bool,
+    )
+    for key in batch:
+        if key == "total_reward" or key.startswith("reward/"):
+            batch[key] = batch[key].masked_fill(looping.to(batch[key].device), 0)
     return batch
 
 
 def _apply_length_shaping(
-    batch: BatchedDataDict, cfg: RewardShapingConfig
+    batch: BatchedDataDict, cfg: LengthRewardConfig
 ) -> BatchedDataDict:
-    """Process rewards by applying penalties for responses exceeding max_response_length. Currently, this function only supports DAPO reward shaping as illustrated in the DAPO paper : https://arxiv.org/pdf/2503.14476.
-
-    Nonetheless, it can be potentially extended to support any custom reward logic.
-    """
-    rewards = batch["total_reward"]
-    if not cfg.length_shaping_enabled:
+    """Apply truncation scaling and DAPO overlong shaping (https://arxiv.org/abs/2503.14476)."""
+    if not cfg.enabled:
         return batch
-
-    # Preserve the pre-shaping reward so downstream consumers (e.g. DAPO
-    # dynamic sampling) can filter prompt groups on the raw task metric
-    # rather than on length-dependent shaped rewards.
-    batch["unshaped_total_reward"] = rewards.clone()
+    rewards = batch["total_reward"]
 
     # Apply stop properly penalty if configured
     if cfg.stop_properly_penalty_coef is not None:

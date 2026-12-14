@@ -50,7 +50,7 @@ import threading
 import time
 import uuid
 import warnings
-from collections import deque
+from collections import Counter, deque
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import replace
 from functools import cached_property, partial
@@ -211,15 +211,10 @@ from nemo_rl.environments.checkpointing import build_environment_checkpoint
 from nemo_rl.environments.checkpointing.interfaces import (
     EnvironmentCheckpoint,
 )
-from nemo_rl.environments.nemo_gym import (
-    as_nemo_gym_shard_set,
-    report_looping_assessment_stats,
-    should_use_nemo_gym,
-)
+from nemo_rl.environments.nemo_gym import as_nemo_gym_shard_set, should_use_nemo_gym
 from nemo_rl.experience.failures import RolloutStall
 from nemo_rl.experience.interfaces import PromptGroupRecord
 from nemo_rl.experience.metric_utils import calculate_staleness_metrics
-from nemo_rl.experience.metric_utils import LOOPING_METRIC_KEYS
 from nemo_rl.experience.payload import VIOLATION_TAG_KEYS
 from nemo_rl.experience.reward_penalties import (
     FinalizedReward,
@@ -230,6 +225,7 @@ from nemo_rl.experience.rollout_manager import (
     RolloutOutcome,
     ValidationRollout,
 )
+from nemo_rl.experience.rollouts import finalize_looping_metrics, pop_looping_counts
 from nemo_rl.experience.route_plan import decode_route_plan
 from nemo_rl.models.generation.engine_supervisor import EngineSupervisor
 from nemo_rl.models.generation.fleet_health import ShardState
@@ -1243,6 +1239,7 @@ class SingleControllerActor:
         rewards: list[float] = []
         message_logs = []
         total_length: float | None = 0.0
+        looping_totals: Counter[str] = Counter()
         prompts_seen = 0
         max_inflight = self._async_cfg.max_inflight_prompts
         started_at = time.monotonic()
@@ -1276,6 +1273,7 @@ class SingleControllerActor:
                     rewards.extend(
                         float(completion.reward) for completion in record.completions
                     )
+                    looping_totals.update(pop_looping_counts(record.rollout_metrics))
                     mean_length = record.rollout_metrics.get(
                         "mean_gen_tokens_per_sample"
                     )
@@ -1298,7 +1296,9 @@ class SingleControllerActor:
                 rewards, total_length, cfg.val_num_generations_per_prompt
             ),
             VALIDATION_NUM_SAMPLES_KEY: len(rewards),
+            **looping_totals,
         }
+        finalize_looping_metrics(metrics)
         step = self._train_steps
         print(f"Validation step {step}: {metrics}", flush=True)
         samples_to_print = self._master_config.logger.num_val_samples_to_print
@@ -2367,15 +2367,10 @@ class SingleControllerActor:
                                     target_step=target_step,
                                     replacements_used=replacements,
                                 )
-                            self._rollout_manager.record_looping_flags(
-                                target_step,
-                                [
-                                    context.is_looping if context is not None else None
-                                    for context in request.reward_log_contexts
-                                ]
-                                if request.reward_log_contexts is not None
-                                else [None] * len(request.rollout_ids),
-                            )
+                            if "looping/assessed_total" in rollout_metrics:
+                                self._rollout_manager.record_looping_counts(
+                                    target_step, rollout_metrics
+                                )
                             if finalized is None:
                                 # Finalizer dropped the group as a structural
                                 # outcome (e.g. router replay with no routed
@@ -4497,7 +4492,7 @@ class SingleControllerActor:
                 reward_metrics = self._rollout_manager.drain_step_reward_metrics(
                     version_during_step
                 )
-                for key in LOOPING_METRIC_KEYS:
+                for key in ("looping/coverage", "looping/rate"):
                     step_metrics.pop(key, None)
                 step_metrics.update(reward_metrics)
 
@@ -4593,10 +4588,6 @@ class SingleControllerActor:
             # TODO: vllm metrics logger,
             #   histogram log, pretty-print "Training Results" block,
             #   print_performance_metrics.
-            if "nemo_gym" in self._env_handles:
-                await asyncio.to_thread(
-                    report_looping_assessment_stats, self._env_handles
-                )
             printable_step_metrics = {
                 name: value
                 for name, value in step_metrics.items()

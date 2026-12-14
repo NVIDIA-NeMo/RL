@@ -604,7 +604,6 @@ class AdvantageComputer:
                 tensor_field(data, field_name)
             )
         repeated_batch = scale_rewards(repeated_batch, cfg.algo.reward_scaling)
-        rewards = repeated_batch["total_reward"]
         token_mask = tensor_field(data, adv_cfg.token_mask_field).float()
         sample_mask = squeeze_trailing_unit_dim(
             tensor_field(data, adv_cfg.sample_mask_field)
@@ -616,20 +615,15 @@ class AdvantageComputer:
             tensor_field(data, adv_cfg.truncated_field)
         ).bool()
 
-        # Shape after scaling; token_mask counts generated tokens on both producers.
-        rewards = apply_reward_shaping(
-            BatchedDataDict(
-                {
-                    "total_reward": rewards,
-                    "response_token_lengths": token_mask.sum(dim=-1).long(),
-                    "truncated": truncated,
-                    "is_looping": [tag.get("is_looping") for tag in meta.tags]
-                    if meta.tags is not None
-                    else None,
-                }
-            ),
-            cfg.algo.reward_shaping,
-        )["total_reward"]
+        # Shape the scaled components too, since GDPO computes advantages from them.
+        shaping = cfg.algo.reward_shaping
+        if shaping.length_rewards.enabled:
+            repeated_batch["response_token_lengths"] = token_mask.sum(dim=-1).long()
+            repeated_batch["truncated"] = truncated
+        if shaping.looping_rewards.enabled and meta.tags is not None:
+            repeated_batch["is_looping"] = [tag.get("is_looping") for tag in meta.tags]
+        repeated_batch = apply_reward_shaping(repeated_batch, shaping)
+        rewards = repeated_batch["total_reward"]
 
         has_response_tokens = token_mask[:, 1:].bool().any(dim=-1)
         # A context-only segment has no physical loss row, but its empty mask

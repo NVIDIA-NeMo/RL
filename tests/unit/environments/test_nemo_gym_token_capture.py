@@ -51,6 +51,7 @@ def _capture_stream_env(
     env = _capture_env()
     env._forest_training = forest_training
     env._token_capture_enabled = True
+    env._looping_assessor = None
     env._tokenizer = object()
     env.cfg = {}
     env.head_server_config = object()
@@ -128,11 +129,11 @@ def test_capture_stream_yields_ready_sibling_before_slow_drain(
 
         env, rows = _capture_stream_env(forest_training, completed)
         env.cfg.update(assess_looping=True, looping_workers=2)
-        env._looping_assessor = None
         assessor_factory = MagicMock(
             return_value=MagicMock(assess=AsyncMock(return_value=True))
         )
         monkeypatch.setattr("nemo_gym.rollouts.LoopingAssessor", assessor_factory)
+        env._init_looping_assessor()
 
         async def postprocess(row: dict, result: dict) -> dict:
             result.pop("response")

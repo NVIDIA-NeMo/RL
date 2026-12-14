@@ -70,7 +70,6 @@ from nemo_rl.experience.dynamic_sampling import (
     drain_step_reward_metrics,
     mask_sample_flagged,
     record_group_rewards,
-    record_looping_flags,
     rewards_carry_no_signal,
     voting_rewards_from_finalized,
     voting_rewards_from_record,
@@ -110,7 +109,6 @@ from nemo_rl.experience.mask_sample_rules import (
 )
 from nemo_rl.experience.metric_utils import (
     calculate_single_metric,
-    looping_metrics_from_flags,
     pct,
     resolve_rollout_category,
 )
@@ -141,7 +139,9 @@ from nemo_rl.experience.rollouts import (
     attach_static_multimodal_payload,
     calculate_rewards,
     compute_reward_penalty_metrics,
+    gym_looping_counts,
     infra_failure_flags,
+    looping_counts_from_flags,
     nemo_gym_rollout_hit_max_tokens,
 )
 from nemo_rl.models.generation.interfaces import (
@@ -1392,7 +1392,9 @@ class AsyncNemoGymRolloutImpl:
                     reward=float(full_result["reward"]),
                 )
             )
-        metrics = {}
+        metrics: dict[str, Any] = gym_looping_counts(
+            [result for result in results if result is not None]
+        )
         if len(lengths) == count:
             metrics["mean_gen_tokens_per_sample"] = sum(lengths) / count
         return PromptGroupRecord(
@@ -1737,6 +1739,7 @@ class AsyncNemoGymRolloutImpl:
                         )
                     result["reward_log_context"] = RewardLogContext(
                         is_looping=result["full_result"].get("is_looping"),
+                        report_looping="is_looping" in result["full_result"],
                         agent_name=harness_metric_namespace(
                             _nemo_gym_metric_namespace(inputs_by_rowidx[rowidx]),
                             result["full_result"],
@@ -2089,14 +2092,6 @@ class AsyncNemoGymRolloutImpl:
             )
             # Receipt metrics come from their manifests, not token-bearing results.
             receipt_mode = bool(completed_results) and "receipt" in completed_results[0]
-            rollout_metrics.update(
-                looping_metrics_from_flags(
-                    [
-                        result["full_result"].get("is_looping")
-                        for result in completed_results
-                    ]
-                )
-            )
             if not receipt_mode:
                 rollout_metrics.update(_nemo_gym_group_metrics(completed_results))
             # Same helper the batched path uses, so the two cannot drift apart.
@@ -2624,6 +2619,7 @@ class RolloutManager:
     # under. A class attribute so a manager built without a controller tallies only the
     # stamped groups.
     _tally_step_provider: Optional[Callable[[], int]] = None
+    _looping_metrics_incomplete_through: int | None = None
 
     def __init__(
         self,
@@ -2673,7 +2669,6 @@ class RolloutManager:
         # Keyed by the step a group was generated for; the controller pops a step's
         # entry when that step closes.
         self._step_rewards: dict[int, StepRewardStats] = {}
-        self._looping_metrics_incomplete_through: int | None = None
         # Shared with the impl's request deadlines so the controller can pause their clocks
         # while a colocated engine is in training mode.
         self._request_deadlines = RequestDeadlineRegistry()
@@ -2994,13 +2989,19 @@ class RolloutManager:
             )
         )
 
-    def record_looping_flags(
-        self, target_step: int | None, flags: Sequence[object]
+    def record_looping_counts(
+        self, target_step: int | None, rollout_metrics: dict[str, Any]
     ) -> None:
-        """Count the completed population before any dynamic-sampling rejection."""
+        """Pool completed groups, including those rejected by dynamic sampling."""
+        if "looping/assessed_total" not in rollout_metrics:
+            return
         if target_step is None and self._tally_step_provider is not None:
             target_step = self._tally_step_provider()
-        record_looping_flags(self._step_rewards, target_step, flags)
+        if target_step is not None:
+            tally = self._step_rewards.setdefault(target_step, StepRewardStats())
+            tally.looping_completed += rollout_metrics["looping/completed_total"]
+            tally.looping_assessed += rollout_metrics["looping/assessed_total"]
+            tally.looping_flagged += rollout_metrics["looping/flagged_total"]
 
     def record_group_rewards(
         self,
@@ -3036,11 +3037,8 @@ class RolloutManager:
             self._looping_metrics_incomplete_through is not None
             and step <= self._looping_metrics_incomplete_through
         ):
-            metrics = {
-                key: value
-                for key, value in metrics.items()
-                if not key.startswith("looping/")
-            }
+            metrics.pop("looping/coverage", None)
+            metrics.pop("looping/rate", None)
         return metrics
 
     async def generate_and_push(
@@ -3193,13 +3191,7 @@ class RolloutManager:
                         replacement_index=replacement_index,
                         zero_variance=True,
                     )
-                    self.record_looping_flags(
-                        target_step,
-                        [
-                            (c.env_extras or {}).get("is_looping")
-                            for c in record.completions
-                        ],
-                    )
+                    self.record_looping_counts(target_step, record.rollout_metrics)
                     # Report the voting rows; under exclude they differ from the group size.
                     scored = voting[0] if voting else float("nan")
                     print(
@@ -3225,13 +3217,7 @@ class RolloutManager:
                     replacement_index=replacement_index,
                     zero_variance=is_zero_variance,
                 )
-                self.record_looping_flags(
-                    target_step,
-                    [
-                        (c.env_extras or {}).get("is_looping")
-                        for c in record.completions
-                    ],
-                )
+                self.record_looping_counts(target_step, record.rollout_metrics)
             except Exception as error:
                 # A failed rollout must not leave an unready slot that can block an
                 # in-order sampler. commit() rolls back any DataPlane rows it wrote.
@@ -3398,7 +3384,7 @@ class RolloutManager:
         """Capture siblings with stable lineage and configured retry granularity.
 
         Returns the metadata-only request and the group's rollout metrics, which
-        are empty unless the successful attempt dispatched every sibling. Returns
+        include only recoverable counts when some siblings were sealed earlier. Returns
         ``None`` when infrastructure retries are exhausted within the configured
         drop budget. The caller then owns the backpressure permit and
         target-step shortfall.
@@ -3818,6 +3804,19 @@ class RolloutManager:
                 reward_log_contexts,
                 failure_kinds,
             ) = self._recovery_ledger.finalization_inputs(group_id)
+            if any(
+                ctx is not None and (ctx.report_looping or ctx.is_looping is not None)
+                for ctx in reward_log_contexts
+            ):
+                # The ledger covers both previously sealed and retried siblings.
+                rollout_metrics.update(
+                    looping_counts_from_flags(
+                        [
+                            ctx.is_looping if ctx is not None else None
+                            for ctx in reward_log_contexts
+                        ]
+                    )
+                )
             infra_failure = (
                 tuple(
                     infra_failure_flags(

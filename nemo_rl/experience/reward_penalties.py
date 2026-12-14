@@ -448,10 +448,15 @@ class RewardLogContext:
     agent_name: str
     full_result_json: str | None
     is_looping: bool | None = None
+    report_looping: bool = (
+        False  # Distinguish an unavailable label from disabled assessment.
+    )
 
     def __post_init__(self) -> None:
         if not isinstance(self.agent_name, str) or not self.agent_name:
             raise ValueError("reward log agent_name must be a nonempty string")
+        if type(self.report_looping) is not bool:
+            raise ValueError("report_looping must be a boolean")
         if self.is_looping is not None and type(self.is_looping) is not bool:
             raise ValueError("is_looping must be a boolean or None")
         if self.full_result_json is not None:
@@ -501,13 +506,15 @@ def parse_reward_log_context(value: object) -> RewardLogContext | None:
     if (
         not isinstance(value, dict)
         or not {"agent_name", "full_result_json"} <= set(value)
-        or set(value) - {"agent_name", "full_result_json", "is_looping"}
+        or set(value)
+        - {"agent_name", "full_result_json", "is_looping", "report_looping"}
     ):
         raise ValueError("invalid reward log context")
     return RewardLogContext(
         value["agent_name"],
         value["full_result_json"],
-        value.get("is_looping"),
+        is_looping=value.get("is_looping"),
+        report_looping=value.get("report_looping", False),
     )
 
 

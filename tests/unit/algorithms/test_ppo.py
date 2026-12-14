@@ -2701,7 +2701,7 @@ def test_async_ppo_training_loop_rejects_skipped_reference_logprobs_with_kl_pena
             "Reward scaling",
         ),
         (
-            lambda cfg: setattr(cfg.ppo.reward_shaping, "enabled", True),
+            lambda cfg: setattr(cfg.ppo.reward_shaping.length_rewards, "enabled", True),
             "Reward shaping",
         ),
         (

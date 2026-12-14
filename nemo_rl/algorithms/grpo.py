@@ -17,6 +17,7 @@ import math
 import os
 import time
 import warnings
+from collections import Counter
 from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
@@ -63,7 +64,6 @@ from nemo_rl.algorithms.opd import OnPolicyDistillationConfig
 from nemo_rl.algorithms.reward_functions import (
     RewardShapingConfig,
     apply_reward_shaping,
-    zero_looping_rewards,
 )
 from nemo_rl.algorithms.utils import (
     WALL_CLOCK_EFFICIENCY_CATEGORIES,
@@ -107,7 +107,6 @@ from nemo_rl.environments.nemo_gym import (
     NemoGymShardSet,
     build_nemo_gym_actors,
     reject_turn_priority_without_nemo_gym,
-    report_looping_assessment_stats,
     set_nemo_gym_log_dir,
     should_use_nemo_gym,
     validate_dataset_agent_coverage,
@@ -126,18 +125,17 @@ from nemo_rl.experience.interfaces import (
     TRAINED_TASK_INDICES_KEY,
 )
 from nemo_rl.experience.mask_sample_rules import ENV_MASK_SAMPLE_RULES_KEY
-from nemo_rl.experience.metric_utils import (
-    LOOPING_METRIC_KEYS,
-    is_histogram_metric,
-    looping_metrics,
-)
+from nemo_rl.experience.metric_utils import is_histogram_metric
 from nemo_rl.experience.rollouts import (
+    LOOPING_COUNT_KEYS,
     EffortLevelsConfig,
     attach_initial_nemo_gym_image_payloads,
     backfill_missing_routed_experts,
+    finalize_looping_metrics,
     get_effort_config,
     get_nemo_gym_thinking_tags,
     nemo_gym_logging_metadata,
+    pop_looping_counts,
     run_async_multi_turn_rollout,
     run_multi_turn_rollout,
     run_nemo_gym_rollout_sync,
@@ -901,7 +899,7 @@ def setup(
     _validate_seq_logprob_error_in_loss(master_config)
     enable_nemo_gym = should_use_nemo_gym(master_config)
     validate_looping_reward_safeguard(
-        master_config.env, enabled=grpo_config.reward_shaping.zero_looping_rewards
+        master_config.env, enabled=grpo_config.reward_shaping.looping_rewards.enabled
     )
 
     assert grpo_config.val_num_generations_per_prompt >= 1, (
@@ -3821,7 +3819,7 @@ def _grpo_train_impl(
         batch_cache: BatchedDataDict[DatumSpec] = None
         # This is the number of batches we processed so far at each step to generate responses whose std is non-zero. Maximum threshold is set by dynamic_sampling_max_gen_batches. Used in the case of dynamic sampling.
         dynamic_sampling_num_gen_batches = 0
-        looping_batches: dict[str, list] = {}
+        looping_totals: Counter[str] = Counter()
         next_prompt_group_id = 0
 
         # Run grpo/dapo training loop (single-turn)
@@ -4078,10 +4076,7 @@ def _grpo_train_impl(
                     metrics_logging_data[MEAN_GEN_TOKENS_PER_SAMPLE_KEY] = (
                         rollout_metrics[MEAN_GEN_TOKENS_PER_SAMPLE_KEY]
                     )
-                    for key, value in rollout_metrics.items():
-                        if key.startswith("looping/") and key.endswith("_total"):
-                            looping_batches.setdefault(key, []).append(value)
-                    rollout_metrics.update(aggregate_rollout_metrics(looping_batches))
+                    looping_totals.update(pop_looping_counts(rollout_metrics))
                     logger.log_metrics(rollout_metrics, total_steps + 1, prefix="train")
 
                 repeated_batch = scale_rewards(
@@ -4669,6 +4664,8 @@ def _grpo_train_impl(
 
                 _update_adaptive_loss_state(loss_fn, metrics)
                 metrics.update(rollout_metrics)
+                metrics.update(looping_totals)
+                finalize_looping_metrics(metrics)
                 metrics["generation_logger_metrics"] = generation_logger_metrics
                 total_valid_tokens += metrics["global_valid_toks"]
 
@@ -4930,7 +4927,6 @@ def _grpo_train_impl(
 
             if refit_metrics:
                 logger.log_metrics(refit_metrics, total_steps + 1, prefix="refit")
-            report_looping_assessment_stats(task_to_env)
             logger.log_metrics(metrics, total_steps + 1, prefix="train")
             logger.log_metrics(
                 performance_metrics, total_steps + 1, prefix=PERFORMANCE_PREFIX
@@ -4946,7 +4942,7 @@ def _grpo_train_impl(
             # Reset the batch and set dynamic_sampling_num_gen_batches to 0
             batch_cache = None
             dynamic_sampling_num_gen_batches = 0
-            looping_batches.clear()
+            looping_totals.clear()
 
             # Clear mem
             memory_tracker.snapshot_start_of_stage("After CPU memory clear", dir())
@@ -5089,6 +5085,7 @@ def validate(
         total_length_tokens = 0.0
         all_message_logs = []  # Collect all message logs
         additional_metrics_to_report: dict[str, Any] = {}
+        looping_totals: Counter[str] = Counter()
 
         max_val_samples = master_config.grpo.max_val_samples
         val_batch_size = master_config.grpo.val_batch_size
@@ -5159,6 +5156,7 @@ def validate(
                 )
                 val_batch = nemo_gym_rollout_result.final_batch
                 gen_metrics = nemo_gym_rollout_result.rollout_metrics
+                looping_totals.update(pop_looping_counts(gen_metrics))
                 additional_metrics_to_report = gen_metrics
             elif should_use_async_rollouts(master_config.policy["generation"]):
                 val_batch, gen_metrics = run_async_multi_turn_rollout(
@@ -5210,6 +5208,8 @@ def validate(
         avg_length = val_metrics[VALIDATION_AVG_LENGTH_KEY]
         pass_k = val_metrics.get(VALIDATION_PASS_K_KEY)
         val_metrics.update(additional_metrics_to_report)
+        val_metrics.update(looping_totals)
+        finalize_looping_metrics(val_metrics)
         if pass_k is not None:
             val_metrics[VALIDATION_PASS_K_KEY] = pass_k
 
@@ -5284,9 +5284,11 @@ def aggregate_rollout_metrics(
     """
     aggregated = {}
     for k, v in per_group_metrics.items():
-        if k in LOOPING_METRIC_KEYS:
-            if k.endswith("_total"):
-                aggregated[k] = sum(v)
+        if k in LOOPING_COUNT_KEYS:
+            aggregated[k] = sum(v)
+        elif k in ("looping/coverage", "looping/rate"):
+            # Restored groups may carry per-group ratios alongside the counts.
+            continue
         elif is_histogram_metric(k):
             aggregated[k] = [observation for group in v for observation in group]
         elif not isinstance(v[0], (int, float)):
@@ -5312,14 +5314,7 @@ def aggregate_rollout_metrics(
             )
         else:
             aggregated[k] = sum(v) / len(v)
-    if "looping/completed_total" in aggregated:
-        aggregated.update(
-            looping_metrics(
-                completed=aggregated["looping/completed_total"],
-                assessed=aggregated["looping/assessed_total"],
-                flagged=aggregated["looping/flagged_total"],
-            )
-        )
+    finalize_looping_metrics(aggregated)
     return aggregated
 
 
@@ -6105,17 +6100,9 @@ def async_grpo_train(
                             f"groups account for {prompt_ids_for_adv.shape[0]}"
                         )
 
-                    if (
-                        master_config.grpo.reward_shaping.enabled
-                        and master_config.grpo.reward_shaping.zero_looping_rewards
-                    ):
-                        for key in (
-                            "total_reward",
-                            *get_gdpo_reward_component_keys(repeated_batch),
-                        ):
-                            repeated_batch[key] = zero_looping_rewards(
-                                repeated_batch[key], repeated_batch.get("is_looping")
-                            )
+                    repeated_batch = apply_reward_shaping(
+                        repeated_batch, master_config.grpo.reward_shaping
+                    )
                     rewards = repeated_batch["total_reward"]
 
                     print(
@@ -6922,7 +6909,6 @@ def async_grpo_train(
             if refit_metrics:
                 logger.log_metrics(refit_metrics, step + 1, prefix="refit")
             logger.log_metrics(performance_metrics, step + 1, prefix=PERFORMANCE_PREFIX)
-            report_looping_assessment_stats(task_to_env)
             logger.log_metrics(metrics, step + 1, prefix="train")
             logger.log_metrics(efficiency_loggable, step + 1, prefix="")
             # step_finished=True here since this is the final log of our current step.

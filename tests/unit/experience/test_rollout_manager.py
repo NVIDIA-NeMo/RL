@@ -91,6 +91,7 @@ from nemo_rl.experience.rollout_recovery import (
     RolloutSiblingRecord,
 )
 from nemo_rl.experience.rollouts import (
+    looping_counts_from_flags,
     run_async_multi_turn_rollout,
     run_async_nemo_gym_rollout,
 )
@@ -498,7 +499,6 @@ def _make_manager(
     mgr._masked_reward_policy = None
     mgr._overlong_filtering = False
     mgr._step_rewards = {}
-    mgr._looping_metrics_incomplete_through = None
     return mgr
 
 
@@ -2333,6 +2333,7 @@ def test_nemo_gym_validation_reads_reward_without_capture():
                         "message_log": [],
                         "full_result": {
                             "reward": row_index,
+                            "is_looping": True if row_index else None,
                             "response": {
                                 "usage": {"output_tokens": row_index + 2},
                                 "output": [{"text": "scored"}],
@@ -2369,6 +2370,9 @@ def test_nemo_gym_validation_reads_reward_without_capture():
     assert impl.get_next_nemo_gym_task_index() == 1
     assert all("scored" in c.message_log[0]["content"] for c in record.completions)
     assert record.rollout_metrics["mean_gen_tokens_per_sample"] == 2.5
+    assert record.rollout_metrics["looping/completed_total"] == 2
+    assert record.rollout_metrics["looping/assessed_total"] == 1
+    assert record.rollout_metrics["looping/flagged_total"] == 1
 
 
 def test_nemo_gym_build_inputs_preserves_explicit_group_identity():
@@ -3906,7 +3910,11 @@ class TestGenerateForFinalizationFlow:
         assert second_ids[1] != first_ids[1]
         assert request.rollout_ids == (second_ids[0], second_ids[1])
 
-    def test_partial_sibling_retry_drops_the_groups_rollout_metrics(self):
+    @pytest.mark.parametrize("fail_after", [0, 1])
+    @pytest.mark.parametrize("flags", [None, [True, None], [None, None]])
+    def test_partial_sibling_retry_keeps_only_recoverable_metrics(
+        self, fail_after: int, flags: list[bool | None] | None
+    ) -> None:
         buf = _FakeCaptureBuffer()
         mgr = _make_capture_manager(buf)
         mgr._retry_policy = RolloutRetryPolicy.single_attempt(
@@ -3914,7 +3922,7 @@ class TestGenerateForFinalizationFlow:
             backoff_base_s=0.0,
         )
 
-        class _SealOneThenFailImpl:
+        class _SealThenFailImpl:
             def __init__(self):
                 self.generation_indices: list[list[int]] = []
 
@@ -3937,8 +3945,19 @@ class TestGenerateForFinalizationFlow:
                         "manifest": [{"staging_key": f"{rollout_id}/call"}],
                     }
                     completion = _receipt_record([rollout_id], [receipt]).completions[0]
+                    completion.env_extras["ng_reward_log_context"] = RewardLogContext(
+                        "agent",
+                        None,
+                        is_looping=flags[generation_index]
+                        if flags is not None
+                        else None,
+                        report_looping=flags is not None,
+                    )
                     await on_completion(generation_index, completion)
-                    if len(self.generation_indices) == 1:
+                    if (
+                        len(self.generation_indices) == 1
+                        and generation_index == fail_after
+                    ):
                         raise GenerationUnavailable("worker disappeared")
                 return PromptGroupRecord(
                     prompt_idx=0,
@@ -3949,17 +3968,19 @@ class TestGenerateForFinalizationFlow:
                     rollout_metrics={"agent/rollout_time_taken/mean": 12.5},
                 )
 
-        impl = _SealOneThenFailImpl()
+        impl = _SealThenFailImpl()
         mgr._impl = impl
 
         _, rollout_metrics = _run(
             mgr.generate_for_finalization({"prompt": "p", "idx": 9})
         )
 
-        # Sibling 0 sealed before the failure, so the retry ran only sibling 1;
-        # its metrics would under-report the group and are dropped.
-        assert impl.generation_indices == [[0, 1], [1]]
-        assert rollout_metrics == {}
+        assert impl.generation_indices == (
+            [[0, 1], [1]] if fail_after == 0 else [[0, 1]]
+        )
+        assert rollout_metrics == (
+            looping_counts_from_flags(flags) if flags is not None else {}
+        )
 
     def test_prompt_group_restore_redispatches_every_sibling(self):
         recovery_config = RolloutRecoveryConfig(
@@ -4189,7 +4210,9 @@ def test_capture_manager_seals_checks_and_forwards_them_to_reassembly(
     from nemo_rl.experience.reward_penalties import RewardChecks, RewardLogContext
 
     checks = RewardChecks(True, True, True)
-    log_context = RewardLogContext("agent", '{"answer":"ok"}', True)
+    log_context = RewardLogContext(
+        "agent", '{"answer":"ok"}', is_looping=True, report_looping=True
+    )
     original = _receipt_record
 
     def with_checks(*args, **kwargs):
@@ -4206,7 +4229,8 @@ def test_capture_manager_seals_checks_and_forwards_them_to_reassembly(
             target_level=RecoveryTargetLevel(granularity.value)
         ),
     )
-    request, _ = _run(mgr.generate_for_finalization({"prompt": "p", "idx": 0}))
+    request, metrics = _run(mgr.generate_for_finalization({"prompt": "p", "idx": 0}))
+    assert metrics["looping/flagged_total"] == 2
     assert request.rewards == (0.5, 0.5)
     assert request.reward_checks == (checks, checks)
     assert request.reward_log_contexts == (log_context, log_context)
@@ -4257,6 +4281,7 @@ def _scored_record(*rewards: float) -> PromptGroupRecord:
 def test_looping_labels_preserve_raw_dynamic_sampling(rewards):
     record = _scored_record(*rewards)
     flags = [True, False, None, False]
+    record.rollout_metrics.update(looping_counts_from_flags(flags))
     for completion, flag in zip(record.completions, flags, strict=True):
         completion.env_extras = {"is_looping": flag, "mask_sample": True}
     manager = _make_manager(_FakeBuffer(), _FakeImpl(record=record))
@@ -4266,11 +4291,13 @@ def test_looping_labels_preserve_raw_dynamic_sampling(rewards):
     assert outcome is expected
     assert manager._voting_rewards(record) == rewards
     metrics = manager.drain_step_reward_metrics(0)
-    assert metrics["looping/rate"] == 1 / 3
-    assert metrics["looping/coverage"] == 3 / 4
+    assert {k: v for k, v in metrics.items() if k.startswith("looping/")} == {
+        "looping/rate": 1 / 3,
+        "looping/coverage": 3 / 4,
+    }
     assert metrics["unfiltered_reward"] == sum(rewards) / 4
     manager.suppress_restored_looping_metrics(0)
-    manager.record_looping_flags(0, flags)
+    manager.record_looping_counts(0, record.rollout_metrics)
     assert "looping/rate" not in manager.drain_step_reward_metrics(0)
 
 
