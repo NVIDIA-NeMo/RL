@@ -5744,6 +5744,89 @@ def test_full_batch_ppo_keeps_shared_generation_asleep_until_critic_finishes(
     ctrl._sync_weights.assert_awaited_once()
 
 
+@pytest.mark.parametrize("warmup", [False, True])
+def test_ppo_validates_once_after_critic_and_before_checkpoint(
+    monkeypatch: pytest.MonkeyPatch, warmup: bool
+) -> None:
+    ctrl, _, calls = _full_batch_ppo_controller(monkeypatch, warmup=warmup)
+    ctrl._algo_cfg.val_period = 1
+    ctrl._algo_cfg.val_at_end = True
+    ctrl._master_config.checkpointing.enabled = True
+    ctrl._validation_complete = asyncio.Event()
+    ctrl._validation_complete.set()
+    ctrl._dispatched_rollouts = set()
+    ctrl._save_checkpoint = AsyncMock()
+
+    async def validate() -> dict[str, float]:
+        assert not ctrl._validation_complete.is_set()
+        assert ctrl._trainer_version == ctrl._train_steps == 1
+        assert calls.count("refit") == int(not warmup)
+        assert "critic.finish_training" in calls
+        ctrl._save_checkpoint.assert_not_awaited()
+        return {"accuracy": 0.5}
+
+    ctrl._run_validation = AsyncMock(side_effect=validate)
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
+    ctrl._run_validation.assert_awaited_once()
+    ctrl._save_checkpoint.assert_awaited_once()
+    assert ctrl._save_checkpoint.await_args.kwargs["val_metrics"] == {"accuracy": 0.5}
+
+
+@pytest.mark.parametrize("step", [2, 3])
+def test_ppo_final_validation_at_late_eof_respects_critic_warmup(step: int) -> None:
+    ctrl, _ = _ppo_train_pump_controller(
+        sampler=_EmptySampler(), policy_training_start_step=2
+    )
+    ctrl._master_config.checkpointing.enabled = True
+    ctrl._master_config.checkpointing.metric_name = "val:accuracy"
+    ctrl._checkpointer = MagicMock()
+    ctrl._checkpointer.update_published_training_info.return_value = False
+    ctrl._save_checkpoint = AsyncMock()
+    ctrl._train_steps = step
+    metrics = {"accuracy": 0.5}
+    asyncio.run(ctrl._validate_at_rollout_exhaustion({}, metrics))
+    ctrl._save_checkpoint.assert_awaited_once_with(
+        {},
+        is_policy_training_step=step > 2,
+        is_final_checkpoint=True,
+        val_metrics=metrics,
+    )
+
+
+def test_ppo_validation_scores_one_completion_per_prompt() -> None:
+    ctrl, _ = _ppo_train_pump_controller(sampler=_EmptySampler())
+    ctrl._algo_cfg.num_generations_per_prompt = 4
+    ctrl._algo_cfg.val_period = 2
+    ctrl._algo_cfg.val_at_end = True
+    assert not ctrl._should_validate(step=1, is_last_step=False)
+    assert ctrl._should_validate(step=2, is_last_step=False)
+    assert ctrl._should_validate(step=3, is_last_step=True)
+    ctrl._master_config.policy = {
+        "generation": {"val_temperature": 0.0, "val_top_p": 1.0, "val_top_k": None}
+    }
+    ctrl._master_config.logger = LoggerConfig.model_construct(
+        num_val_samples_to_print=0
+    )
+    ctrl._async_cfg.max_inflight_prompts = 2
+    ctrl._val_dataloader = [BatchedDataDict({"idx": [0, 1]})]
+    ctrl._val_env_handles = {}
+    ctrl._validation_completed_prompts = 0
+
+    async def rollout(sample, *, validation):
+        assert validation.num_generations_per_prompt == 1
+        assert validation.task_to_env is ctrl._val_env_handles
+        assert validation.sampling_params.temperature == 0.0
+        return SimpleNamespace(
+            completions=[SimpleNamespace(reward=sample["idx"], message_log=[])],
+            rollout_metrics={"mean_gen_tokens_per_sample": 2 + sample["idx"]},
+        )
+
+    ctrl._rollout_manager.run_rollout = rollout
+    metrics = asyncio.run(ctrl._run_validation())
+    assert metrics == {"accuracy": 0.5, "avg_length": 2.5, "num_samples": 2}
+    assert not ctrl._should_early_stop(metrics, initial=True)
+
+
 @pytest.mark.parametrize("streaming", [False, True])
 def test_ppo_checkpoint_saves_both_updates_without_repeating_early_refit(
     monkeypatch: pytest.MonkeyPatch, streaming: bool

@@ -2527,7 +2527,10 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         if (
             algo_cfg.val_batch_size is None
             or algo_cfg.val_batch_size < 1
-            or algo_cfg.val_num_generations_per_prompt < 1
+            or (
+                isinstance(algo_cfg, GRPOConfig)
+                and algo_cfg.val_num_generations_per_prompt < 1
+            )
         ):
             raise ValueError(
                 "Validation batch size and generations per prompt must be positive"
@@ -2540,7 +2543,10 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         }
         if not should_use_nemo_gym(master_config):
             allowed_metrics.add(VALIDATION_AVG_LENGTH_KEY)
-        if algo_cfg.val_num_generations_per_prompt > 1:
+        if (
+            isinstance(algo_cfg, GRPOConfig)
+            and algo_cfg.val_num_generations_per_prompt > 1
+        ):
             allowed_metrics.add(VALIDATION_PASS_K_KEY)
         for metric in (val_rank_metric, stop_metric):
             if metric is not None and metric not in allowed_metrics:

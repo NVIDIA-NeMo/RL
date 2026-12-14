@@ -1176,11 +1176,9 @@ class SingleControllerActor:
 
     def _should_validate(self, *, step: int, is_last_step: bool) -> bool:
         cfg = self._algo_cfg
-        if not isinstance(cfg, GRPOConfig):
-            return False
         return (
             cfg.val_period > 0
-            and step >= cfg.val_start_at
+            and (not isinstance(cfg, GRPOConfig) or step >= cfg.val_start_at)
             and step % cfg.val_period == 0
         ) or (cfg.val_at_end and is_last_step)
 
@@ -1196,7 +1194,9 @@ class SingleControllerActor:
     def _should_early_stop(
         self, metrics: dict[str, Any], *, initial: bool = False
     ) -> bool:
-        cfg = cast(GRPOConfig, self._algo_cfg)
+        cfg = self._algo_cfg
+        if not isinstance(cfg, GRPOConfig):
+            return False
         message = _validation_early_stop_message(
             metrics,
             cfg.stop_at_validation_threshold,
@@ -1226,11 +1226,14 @@ class SingleControllerActor:
             raise RuntimeError(
                 "SingleController validation data and environments are required"
             )
-        cfg = cast(GRPOConfig, self._algo_cfg)
+        cfg = self._algo_cfg
         generation = self._master_config.policy["generation"]
         validation = ValidationRollout(
             task_to_env=self._val_env_handles,
-            num_generations_per_prompt=cfg.val_num_generations_per_prompt,
+            # PPO evaluates each prompt once regardless of its training group size.
+            num_generations_per_prompt=(
+                cfg.val_num_generations_per_prompt if isinstance(cfg, GRPOConfig) else 1
+            ),
             sampling_params=GenerationSamplingParams(
                 temperature=generation["val_temperature"],
                 top_p=generation["val_top_p"],
@@ -1292,7 +1295,7 @@ class SingleControllerActor:
 
         metrics = {
             **aggregate_validation_metrics(
-                rewards, total_length, cfg.val_num_generations_per_prompt
+                rewards, total_length, validation.num_generations_per_prompt
             ),
             VALIDATION_NUM_SAMPLES_KEY: len(rewards),
         }
@@ -4635,7 +4638,11 @@ class SingleControllerActor:
                 return
         await self._save_checkpoint(
             step_metrics,
-            is_policy_training_step=True,
+            # At late EOF the step counter already includes the last critic update.
+            is_policy_training_step=(
+                not self._is_ppo
+                or self._train_steps > self._algo_cfg.policy_training_start_step
+            ),
             is_final_checkpoint=True,
             val_metrics=val_metrics,
         )
