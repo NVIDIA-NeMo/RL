@@ -85,6 +85,8 @@ class DFlashForwardOutput:
     # True only for a drafter-owned head (LiLiCorr has_own_lm_head), which trains
     # through the draft loss; the policy head never does.
     train_output_weight: bool = False
+    # Detached target taps the body read; LiLiCorr projects them for its anchor row.
+    target_taps: Tensor | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -712,6 +714,7 @@ class DFlashSpeculator:
             output_weight=output_weight,
             sequence_layout=sequence_layout,
             selected_teacher_logits=selected_teacher_logits,
+            target_taps=target_taps,
         )
 
     @staticmethod
@@ -1149,6 +1152,40 @@ class DSparkSpeculator:
         ]
 
 
+def _lilicorr_anchor_rows(
+    target_hidden: Tensor,
+    plan: DFlashBatchPlan,
+    *,
+    sequence_layout: DraftSequenceLayout | None,
+    context_parallel_group: torch.distributed.ProcessGroup | None,
+) -> tuple[Tensor, Tensor]:
+    """The reranker's anchor row, built the way vLLM and ModelOpt serve it.
+
+    One projected target row per block, at ``anchor - 1``: the newest row the target
+    has committed when the block is drafted. Packed and CP batches index the global
+    packed order, since ``anchor - 1`` is often owned by another CP rank. Rows whose
+    anchor starts its sample are invalid and zeroed. Returns ``([rows, 1, H],
+    [rows, 1])``.
+    """
+    from nemo_rl.models.megatron.draft.context_parallel import gather_projected_kv
+
+    if sequence_layout is None:
+        rows = target_hidden[plan.sample_rows, (plan.anchor_positions - 1).clamp_min(0)]
+    else:
+        packed = gather_projected_kv(
+            target_hidden,
+            sequence_layout=sequence_layout,
+            cp_group=context_parallel_group,
+            sequence_dim=1,
+        )
+        rows = packed[0, (plan.global_anchor_positions - 1).clamp_min(0)]
+    anchor_valid = (plan.logical_anchor_positions >= 1)[:, None] & plan.slot_valid[
+        :, :1
+    ]
+    anchor_hidden = rows * anchor_valid.to(rows.dtype)
+    return anchor_hidden.unsqueeze(1), anchor_valid
+
+
 @dataclass(frozen=True)
 class LiLiCorrSpeculator(DFlashSpeculator):
     """Co-train a pretrained LiLiCorr drafter: DFlash backbone + candidate lattice.
@@ -1236,7 +1273,16 @@ class LiLiCorrSpeculator(DFlashSpeculator):
             data["dflash_output"] = output
         plan = output.plan
         policy = unwrap_policy_language_model(kwargs["policy_model"])
-        anchor_hidden = output.hidden[:, :1]
+        if output.target_taps is None:
+            raise RuntimeError(
+                "LiLiCorr needs the DFlash target taps for its anchor row"
+            )
+        anchor_hidden, anchor_valid = _lilicorr_anchor_rows(
+            draft_model.project_target_hidden(output.target_taps),
+            plan,
+            sequence_layout=output.sequence_layout,
+            context_parallel_group=kwargs["context_parallel_group"],
+        )
         # loss_stats does not receive draft_model, so hand the head over here.
         data["lilicorr_head"] = draft_model.lilicorr
         word_embeddings = policy.embedding.word_embeddings
@@ -1252,18 +1298,32 @@ class LiLiCorrSpeculator(DFlashSpeculator):
             output_weight=output.output_weight,
             embed_tokens=embed_candidates,
             anchor_hidden=anchor_hidden,
-            anchor_valid=plan.slot_valid[:, :1],
+            anchor_valid=anchor_valid,
         )
 
-    def loss_stats(self, **kwargs: Any) -> DraftLossStats:
-        """Backbone soft-CE from DFlash, plus the lattice path NLL as an aux term.
+    def normalization_counts(
+        self,
+        data: BatchedDataDict[Any],
+        *,
+        optimizer_step: int,
+        sequence_layout: DraftSequenceLayout | None = None,
+    ) -> Tensor:
+        """DFlash's per-slot counts plus a zero count for the lattice bin."""
+        counts = super().normalization_counts(
+            data, optimizer_step=optimizer_step, sequence_layout=sequence_layout
+        )
+        return torch.cat([counts, counts.new_zeros(1)])
 
-        The backbone objective is DFlashSpeculator's, untouched. The lattice term is one
-        scalar per block rather than one value per slot, so it cannot live in
-        DraftLossStats (whose numerators/counts/weights are per-slot). It goes through
-        DRAFT_AUX_LOSS_KEY instead, which DraftLossWrapper adds INSIDE the draft
-        weighting -- so policy.draft.loss_weight scales the whole draft contribution and
-        not just the backbone half.
+    def loss_stats(self, **kwargs: Any) -> DraftLossStats:
+        """Backbone soft-CE from DFlash, plus the lattice path NLL as one extra bin.
+
+        The lattice NLL sum rides as a trailing bin with count 0 and weight
+        ``reranker_ce_alpha * sum(slot weights)``, so both training paths normalize it
+        by the same global denominator as the backbone: the precomputed DP x CP counts
+        on ``train()``, and ``DraftStepState`` at ``finish_train_step`` on the split
+        path. With every block fully in the loss that denominator is
+        ``blocks * sum(slot weights)``, so the term is ``alpha * lattice_sum / blocks``.
+        The zero count leaves the backbone's normalization exactly DFlash's.
         """
         from nemo_rl.models.megatron.draft.lilicorr import (
             gold_index_from_candidates,
@@ -1327,11 +1387,19 @@ class LiLiCorrSpeculator(DFlashSpeculator):
                 "LiLiCorr loss_stats could not reach the reranker head; forward() "
                 "must have stashed it in data['lilicorr_head']."
             )
-        lattice = lilicorr_lattice_nll(
+        lattice_sum = lilicorr_lattice_nll(
             head, output.start_scores, output.pair_scores, gold
         )
-        data[DRAFT_AUX_LOSS_KEY] = self.config.reranker_ce_alpha * lattice
-        return stats
+        lattice_weight = self.config.reranker_ce_alpha * stats.weights.sum()
+        # Raw weighted numerator, already inside the stats; the wrapper only logs it.
+        data[DRAFT_AUX_LOSS_KEY] = lattice_weight.detach() * lattice_sum.detach()
+        return DraftLossStats(
+            numerators=torch.cat(
+                [stats.numerators, lattice_sum.reshape(1).to(stats.numerators.dtype)]
+            ),
+            counts=torch.cat([stats.counts, stats.counts.new_zeros(1)]),
+            weights=torch.cat([stats.weights, lattice_weight.reshape(1).detach()]),
+        )
 
     def export_weights(self, model: MegatronModule) -> list[tuple[str, Tensor]]:
         from nemo_rl.models.megatron.draft.lilicorr_model import (

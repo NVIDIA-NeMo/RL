@@ -156,6 +156,9 @@ def lilicorr_lattice_nll(
     contribute nothing: a partial path has no well-defined gold transition, and scoring it
     against an arbitrary candidate would train the lattice toward a wrong answer exactly
     where the backbone already failed.
+
+    Returns the NLL *sum* over complete blocks, not a mean: the caller normalizes it with
+    a global count so every microbatch, DP rank and CP rank contributes in proportion.
     """
     log_start, log_pair = head.compose_log_factors(
         start_scores=start_scores, pair_scores=pair_scores
@@ -186,7 +189,7 @@ def lilicorr_lattice_nll(
     log_z = torch.logsumexp(alpha, dim=-1)
 
     nll = (log_z - path)[complete]
-    return nll.mean()
+    return nll.sum()
 
 
 @dataclass

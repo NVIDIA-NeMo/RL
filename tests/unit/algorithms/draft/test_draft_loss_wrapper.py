@@ -519,12 +519,10 @@ def test_packed_eagle3_deferred_payload_matches_synchronous_loss():
 
 def _run_cp_draft_metrics_are_averaged(rank: int, world_size: int) -> None:
     from nemo_rl.algorithms.loss.wrapper import DraftLossWrapper
-    from nemo_rl.models.megatron.draft.step_state import DRAFT_AUX_LOSS_KEY
 
     # Each CP rank owns different draft windows, so its local draft loss differs.
     local_draft = torch.tensor(2.0 + 4.0 * rank, requires_grad=True)
-    local_aux = torch.tensor(1.0 + 2.0 * rank)
-    data = BatchedDataDict({DRAFT_AUX_LOSS_KEY: local_aux})
+    data = BatchedDataDict({})
     with patch(
         "nemo_rl.algorithms.loss.wrapper.DraftCrossEntropyLossFn",
         return_value=MagicMock(return_value=local_draft),
@@ -543,12 +541,11 @@ def _run_cp_draft_metrics_are_averaged(rank: int, world_size: int) -> None:
             global_valid_toks=torch.tensor(1.0),
         )
 
-    # Metrics average over CP (ranks: draft 2+1 and 6+3; aux 1 and 3) ...
-    assert metrics["draft_loss"] == pytest.approx(6.0)
-    assert metrics["draft_aux_loss"] == pytest.approx(2.0)
-    assert metrics["total_loss"] == pytest.approx(3.0)
+    # Metrics average over CP (ranks: draft 2 and 6) ...
+    assert metrics["draft_loss"] == pytest.approx(4.0)
+    assert metrics["total_loss"] == pytest.approx(2.0)
     # ... but the backward loss stays this rank's own.
-    assert combined_loss.item() == pytest.approx(0.5 * (local_draft + local_aux).item())
+    assert combined_loss.item() == pytest.approx(0.5 * local_draft.item())
 
 
 def test_draft_loss_wrapper_averages_draft_metrics_over_context_parallel(

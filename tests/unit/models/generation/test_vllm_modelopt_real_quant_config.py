@@ -807,6 +807,61 @@ def test_validate_real_quant_policy_config_allows_disabled_speculation():
     )
 
 
+def _co_trained_draft(speculator_type: str, *, enabled: bool = True):
+    from nemo_rl.models.policy.draft_config import (
+        Eagle3DraftConfig,
+        MegatronDFlashDraftConfig,
+        MegatronDSparkDraftConfig,
+    )
+
+    if speculator_type == "eagle3":
+        return Eagle3DraftConfig(enabled=enabled)
+    common = dict(
+        enabled=enabled,
+        anchors_per_sample=1,
+        mask_token_id=0,
+        target_hidden_state_layer_ids=[0],
+    )
+    if speculator_type == "dflash":
+        return MegatronDFlashDraftConfig(gamma=2, **common)
+    return MegatronDSparkDraftConfig(block_size=3, **common)
+
+
+def _speculating(draft):
+    cfg = _with_generation(
+        vllm_kwargs={
+            "speculative_config": {"method": "dflash", "num_speculative_tokens": 7}
+        }
+    )
+    cfg["draft"] = draft
+    return cfg
+
+
+@pytest.mark.parametrize("speculator_type", ["dflash", "dspark"])
+def test_validate_real_quant_policy_config_allows_a_co_trained_drafter(
+    speculator_type,
+):
+    # The policy is real-quant; the co-trained BF16 drafter is refit after the
+    # ModelOpt groups, so speculation with it is supported.
+    modelopt_utils.validate_real_quant_policy_config(
+        _speculating(_co_trained_draft(speculator_type))
+    )
+
+
+@pytest.mark.parametrize(
+    "draft",
+    [None, "eagle3", "disabled-dflash"],
+    ids=["no-draft", "eagle3", "disabled-draft"],
+)
+def test_validate_real_quant_policy_config_rejects_drafters_it_cannot_refit(draft):
+    if draft == "eagle3":
+        draft = _co_trained_draft("eagle3")
+    elif draft == "disabled-dflash":
+        draft = _co_trained_draft("dflash", enabled=False)
+    with pytest.raises(ValueError, match="co-trained dflash, dspark or lilicorr"):
+        modelopt_utils.validate_real_quant_policy_config(_speculating(draft))
+
+
 @pytest.mark.parametrize("llm_kwargs", [{}, {"moe_backend": "flashinfer_trtllm"}])
 def test_configure_quant_engine_kwargs_for_fake_quant_without_quant_cfg(
     monkeypatch, llm_kwargs

@@ -403,6 +403,10 @@ class LiLiCorrDraftModel(MegatronModule):
             context_parallel_group=context_parallel_group,
         )
 
+    def project_target_hidden(self, target_taps: Tensor) -> Tensor:
+        """The backbone's target projection (``hidden_norm(fc(taps))``)."""
+        return self.body.project_target_hidden(target_taps)
+
     def score_candidates(
         self,
         *,

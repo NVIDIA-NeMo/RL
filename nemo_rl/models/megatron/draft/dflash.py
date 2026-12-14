@@ -715,6 +715,10 @@ class DFlashBody(_ShardedModule):
                 raise TypeError(message)
             raise ValueError(message)
 
+    def project_target_hidden(self, target_taps: Tensor) -> Tensor:
+        """Project target hidden-state taps ``[..., taps, hidden]`` to the draft width."""
+        return self.hidden_norm(self.fc(target_taps.flatten(start_dim=-2)))
+
     def forward(
         self,
         *,
@@ -733,7 +737,7 @@ class DFlashBody(_ShardedModule):
         )
         config = self.config
         batch_size, sequence_length = target_taps.shape[:2]
-        target_hidden = self.hidden_norm(self.fc(target_taps.flatten(start_dim=2)))
+        target_hidden = self.project_target_hidden(target_taps)
         hidden_states = torch.where(
             plan.slot_valid[..., None],
             block_embeddings,

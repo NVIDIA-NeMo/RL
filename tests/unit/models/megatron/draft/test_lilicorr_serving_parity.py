@@ -222,3 +222,95 @@ def test_policy_head_is_found_inside_a_vl_wrapper():
     assert unwrap_policy_language_model(omni) is language_model
     assert get_policy_lm_head_weight(omni) is weight
     assert unwrap_policy_language_model(language_model) is language_model
+
+
+def _modelopt_build_anchor_rows(project, target_hidden, anchor_positions):
+    """ModelOpt LiLiCorrModule.build_anchor_rows: project the row at anchor - 1."""
+    bsz, seq_len, capture_dim = target_hidden.shape
+    indices = anchor_positions - 1
+    valid = (indices >= 0) & (indices < seq_len)
+    safe = indices.clamp(min=0, max=max(seq_len - 1, 0)).long()
+    rows = torch.gather(
+        target_hidden, 1, safe.unsqueeze(-1).expand(-1, -1, capture_dim)
+    )
+    anchor_hidden = project(rows)
+    anchor_hidden = torch.where(
+        valid.unsqueeze(-1), anchor_hidden, torch.zeros_like(anchor_hidden)
+    )
+    return anchor_hidden.unsqueeze(-2), valid.unsqueeze(-1)
+
+
+def _anchor_projection(hidden=8, taps=2, out=6):
+    torch.manual_seed(0)
+    fc = torch.nn.Linear(taps * hidden, out, bias=False)
+    norm = torch.nn.RMSNorm(out, eps=1e-6)
+    # NeMo RL projects [.., taps, hidden]; ModelOpt gets the taps already concatenated.
+    return (
+        lambda taps_rows: norm(fc(taps_rows.flatten(start_dim=-2))),
+        lambda capture_rows: norm(fc(capture_rows)),
+    )
+
+
+def test_anchor_row_matches_modelopt_unpacked():
+    from types import SimpleNamespace
+
+    from nemo_rl.models.megatron.draft.training import _lilicorr_anchor_rows
+
+    project, modelopt_project = _anchor_projection()
+    target_taps = torch.randn(2, 10, 2, 8)
+    anchors = torch.tensor([[0, 3, 7], [1, 5, 9]])
+    plan = SimpleNamespace(
+        sample_rows=torch.tensor([0, 0, 0, 1, 1, 1]),
+        anchor_positions=anchors.reshape(-1),
+        global_anchor_positions=anchors.reshape(-1),
+        logical_anchor_positions=anchors.reshape(-1),
+        slot_valid=torch.ones(6, 4, dtype=torch.bool),
+    )
+    ours, ours_valid = _lilicorr_anchor_rows(
+        project(target_taps), plan, sequence_layout=None, context_parallel_group=None
+    )
+    ref, ref_valid = _modelopt_build_anchor_rows(
+        modelopt_project, target_taps.flatten(start_dim=-2), anchors
+    )
+    torch.testing.assert_close(ours, ref.reshape(6, 1, -1))
+    assert torch.equal(ours_valid, ref_valid.reshape(6, 1))
+    # The block anchored at a sample's first token has no committed row before it.
+    assert not ours_valid[0].item() and torch.count_nonzero(ours[0]) == 0
+
+
+def test_anchor_row_matches_modelopt_packed_cp1():
+    from types import SimpleNamespace
+
+    from nemo_rl.models.megatron.draft.training import _lilicorr_anchor_rows
+
+    project, modelopt_project = _anchor_projection()
+    # Two samples of lengths 6 and 4 packed into one sequence of 10.
+    per_sample = [torch.randn(1, 6, 2, 8), torch.randn(1, 4, 2, 8)]
+    packed_taps = torch.cat(per_sample, dim=1)
+    logical = [torch.tensor([[0, 4]]), torch.tensor([[1, 3]])]
+    plan = SimpleNamespace(
+        sample_rows=torch.tensor([0, 0, 1, 1]),
+        anchor_positions=torch.tensor([0, 4, 7, 9]),
+        global_anchor_positions=torch.tensor([0, 4, 7, 9]),
+        logical_anchor_positions=torch.tensor([0, 4, 1, 3]),
+        slot_valid=torch.ones(4, 4, dtype=torch.bool),
+    )
+    layout = SimpleNamespace(
+        cp_size=1,
+        cp_rank=0,
+        cp_global_positions=torch.arange(10),
+        owner_cp_rank=torch.zeros(10, dtype=torch.int64),
+    )
+    ours, ours_valid = _lilicorr_anchor_rows(
+        project(packed_taps), plan, sequence_layout=layout, context_parallel_group=None
+    )
+    refs = [
+        _modelopt_build_anchor_rows(
+            modelopt_project, taps.flatten(start_dim=-2), anchors
+        )
+        for taps, anchors in zip(per_sample, logical)
+    ]
+    ref = torch.cat([r[0].reshape(2, 1, -1) for r in refs])
+    ref_valid = torch.cat([r[1].reshape(2, 1) for r in refs])
+    torch.testing.assert_close(ours, ref)
+    assert torch.equal(ours_valid, ref_valid)

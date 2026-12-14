@@ -2662,6 +2662,22 @@ class MegatronPolicyWorkerImpl(
                 draft_metric_numerator,
                 group=parallel_state.get_context_parallel_group(),
             )
+        # A draft term carried as its own stats bin (LiLiCorr's lattice) logs its raw
+        # weighted numerator per microbatch; normalize it like draft_loss, not by the
+        # policy denominator.
+        draft_aux_numerator = None
+        if draft_step_state.active and any(
+            "draft_aux_loss" in m for m in state["all_mb_metrics"]
+        ):
+            draft_aux_numerator = policy_counts.new_tensor(
+                sum(
+                    float(m.get("draft_aux_loss", 0.0)) for m in state["all_mb_metrics"]
+                )
+            )
+            torch.distributed.all_reduce(
+                draft_aux_numerator,
+                group=parallel_state.get_context_parallel_group(),
+            )
         if in_loss_filter:
             _raise_if_no_survivors(global_valid_toks)
 
@@ -2892,6 +2908,12 @@ class MegatronPolicyWorkerImpl(
             else None
         )
         emitted_draft_metric = False
+        normalized_aux_metric = (
+            draft_step_state.normalize_metric(draft_aux_numerator)
+            if draft_aux_numerator is not None
+            else None
+        )
+        emitted_aux_metric = False
         # curr_lr/curr_wd captured pre-scheduler.step above.
         global_valid_seqs_f = float(global_valid_seqs.item())
         global_valid_toks_f = float(global_valid_toks.item())
@@ -2909,6 +2931,13 @@ class MegatronPolicyWorkerImpl(
                         else torch.zeros_like(normalized_draft_metric)
                     )
                     emitted_draft_metric = True
+                elif k == "draft_aux_loss" and normalized_aux_metric is not None:
+                    out[k] = (
+                        normalized_aux_metric
+                        if not emitted_aux_metric
+                        else torch.zeros_like(normalized_aux_metric)
+                    )
+                    emitted_aux_metric = True
                 elif "_min" in k or "_max" in k:
                     out[k] = v
                 else:

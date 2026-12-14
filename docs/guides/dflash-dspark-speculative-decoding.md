@@ -1,7 +1,7 @@
-# Train DFlash and DSpark Online
+# Train DFlash, DSpark, and LiLiCorr Online
 
-DFlash and DSpark are block-parallel speculative decoders. NeMo RL trains either
-draft model with a Megatron policy. It then refits both models into vLLM for
+DFlash, DSpark, and LiLiCorr are block-parallel speculative decoders. NeMo RL
+trains any of these draft models with a Megatron policy. It then refits both models into vLLM for
 rollout generation.
 
 This guide covers the supported online co-training path. For GRPO setup, see
@@ -147,7 +147,7 @@ DFlash as follows (`LiLiCorrDraftConfig`):
 | `num_layers` | Only checked against the checkpoint; the depth comes from the checkpoint. |
 | `learning_rate` | Sets the draft optimizer learning rate when `optimizer` is unset. |
 | `anchors_per_sample` | Anchor blocks per sample (default `64`). |
-| `reranker_ce_alpha` | Weight of the reranker lattice NLL added to the backbone loss (default `1.0`). |
+| `reranker_ce_alpha` | Weight of the reranker lattice NLL relative to the backbone loss (default `1.0`). The lattice term is normalized with the backbone's global draft denominator, so with every block fully in the loss it is `alpha` times the per-block mean NLL, on every training path. |
 
 vLLM serves a LiLiCorr drafter under the `dflash` speculative method:
 

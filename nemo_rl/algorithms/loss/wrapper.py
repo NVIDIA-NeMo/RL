@@ -390,9 +390,15 @@ class DraftLossWrapper:
                 vocab_parallel_group=self.vocab_parallel_group,
                 context_parallel_group=self.context_parallel_group,
             )
+        # A provider whose objective has an extra term (LiLiCorr's lattice NLL) carries
+        # it inside the stats as its own bin; this raw weighted numerator only feeds
+        # the draft_aux_loss metric.
+        aux_numerator = data.get(DRAFT_AUX_LOSS_KEY)
+        aux_metric = None
         if self.defer_normalization:
             assert stats is not None
             draft_loss = (stats.numerators * stats.weights).sum()
+            aux_metric = aux_numerator
             # Deferred payloads are only consumed by the Megatron split API.
             metrics[DRAFT_STEP_PAYLOAD_KEY] = DraftStepState.metric_payload(stats)
         else:
@@ -416,35 +422,36 @@ class DraftLossWrapper:
                 draft_loss = stats.normalized(
                     normalization_counts=normalization_counts,
                 )
-        return self._combine(
-            policy_loss, draft_loss, metrics, aux_loss=data.get(DRAFT_AUX_LOSS_KEY)
-        )
+                if aux_numerator is not None:
+                    denominator = (
+                        normalization_counts.detach().to(
+                            device=stats.weights.device, dtype=torch.float32
+                        )
+                        * stats.weights
+                    ).sum()
+                    aux_metric = aux_numerator / (denominator + 1e-8)
+        return self._combine(policy_loss, draft_loss, metrics, aux_metric=aux_metric)
 
     def _combine(
         self,
         policy_loss: torch.Tensor,
         draft_loss: torch.Tensor,
         metrics: dict[str, Any],
-        aux_loss: torch.Tensor | None = None,
+        aux_metric: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         from nemo_rl.models.megatron.draft.step_state import DRAFT_LOSS_METRIC_KEY
 
-        # A drafter whose objective is not just next-token CE (LiLiCorr's candidate
-        # lattice, say) contributes an extra term the draft forward computed, since only
-        # it holds the lattice tensors and the head. Added INSIDE the draft weighting so
-        # policy.draft.loss_weight scales the whole draft contribution, not just part of
-        # it -- otherwise turning the weight down would leave the extra term at full
-        # strength and quietly keep perturbing the policy.
-        if aux_loss is not None:
-            draft_loss = draft_loss + aux_loss
+        # Any extra draft term is already inside draft_loss (as its own stats bin), so
+        # policy.draft.loss_weight scales the whole draft contribution; aux_metric only
+        # reports that term's share.
 
         combined_loss = policy_loss + self.loss_weight * draft_loss
         draft_metrics = torch.stack(
             [
                 draft_loss.detach().float().reshape(()),
                 (
-                    aux_loss.detach().float().reshape(())
-                    if aux_loss is not None
+                    aux_metric.detach().float().reshape(())
+                    if aux_metric is not None
                     else draft_loss.detach().new_zeros((), dtype=torch.float32)
                 ),
             ]
@@ -462,7 +469,7 @@ class DraftLossWrapper:
             torch.distributed.all_reduce(draft_metrics, group=cp_group)
             draft_metrics /= torch.distributed.get_world_size(cp_group)
         draft_loss_value = float(draft_metrics[0].item())
-        if aux_loss is not None:
+        if aux_metric is not None:
             metrics["draft_aux_loss"] = float(draft_metrics[1].item())
         if not self.defer_normalization:
             metrics["total_loss"] = (
