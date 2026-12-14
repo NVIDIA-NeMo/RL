@@ -579,7 +579,9 @@ class TestReplayBufferImplCheckpointing:
         source.save_to_path(str(checkpoint_path))
 
         restored = ReplayBufferImpl(
-            max_size=10, drop_incomplete_targets_on_restore=False
+            max_size=10,
+            drop_incomplete_targets_on_restore=False,
+            report_looping=assessment != "disabled",
         )
         restored.load_from_path(
             str(checkpoint_path), num_prompts_per_step=2, current_training_step=2
@@ -588,11 +590,12 @@ class TestReplayBufferImplCheckpointing:
             restored_metrics = restored.state_dict()["trajectories"][0][
                 "rollout_metrics"
             ]
-            assert (
-                aggregate_rollout_metrics(
-                    {key: [value] for key, value in restored_metrics.items()}
-                )
-                == {}
+            # A fully restored step has no fresh metrics to signal assessment.
+            metrics = aggregate_rollout_metrics(
+                {key: [value] for key, value in restored_metrics.items()}
+            )
+            assert metrics == (
+                {} if assessment == "disabled" else {"looping/coverage": 0.0}
             )
         # The collector fills the rest of the resumed step with a new group.
         assert (

@@ -109,6 +109,7 @@ from nemo_rl.environments.nemo_gym import (
     GymLoopingWorkload,
     NemoGymShardSet,
     build_nemo_gym_actors,
+    looping_assessment_by_shard,
     set_nemo_gym_log_dir,
     should_use_nemo_gym,
     validate_dataset_agent_coverage,
@@ -5067,6 +5068,7 @@ def async_grpo_train(
     replay_buffer = ReplayBuffer.options(runtime_env=_replay_runtime_env).remote(
         max_size=optimal_buffer_size,
         drop_incomplete_targets_on_restore=False,
+        report_looping=any(looping_assessment_by_shard(master_config.env)),
     )
 
     last_checkpoint_path = checkpointer.get_latest_checkpoint_path()

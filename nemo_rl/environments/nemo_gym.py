@@ -334,14 +334,10 @@ class NemoGymPostprocessConfig(BaseModel):
     looping_workers: int | None = Field(default=None, ge=1)
 
 
-def validate_looping_reward_safeguard(env: dict[str, Any], *, enabled: bool) -> None:
-    """Require diagnostic labels on every Gym shard before objective zeroing."""
-    if not enabled:
-        return
+def looping_assessment_by_shard(env: dict[str, Any]) -> tuple[bool, ...]:
+    """Resolve the current run's assessment settings, including shard overrides."""
     if not env.get("should_use_nemo_gym"):
-        raise ValueError(
-            "reward_shaping.looping_rewards.enabled requires NeMo Gym with assess_looping=true"
-        )
+        return ()
     gym_config = env["nemo_gym"]
     plan = parse_shard_plan(gym_config)
     configs = (
@@ -349,10 +345,22 @@ def validate_looping_reward_safeguard(env: dict[str, Any], *, enabled: bool) -> 
         if plan is not None
         else [gym_config]
     )
-    if not all(
+    return tuple(
         NemoGymPostprocessConfig.model_validate(config).assess_looping
         for config in configs
-    ):
+    )
+
+
+def validate_looping_reward_safeguard(env: dict[str, Any], *, enabled: bool) -> None:
+    """Require diagnostic labels on every Gym shard before objective zeroing."""
+    if not enabled:
+        return
+    assessments = looping_assessment_by_shard(env)
+    if not assessments:
+        raise ValueError(
+            "reward_shaping.looping_rewards.enabled requires NeMo Gym with assess_looping=true"
+        )
+    if not all(assessments):
         raise ValueError(
             "reward_shaping.looping_rewards.enabled requires env.nemo_gym.assess_looping=true on every shard"
         )
