@@ -159,7 +159,7 @@ from nemo_rl.models.generation.vllm.config import (
     normalize_nvfp4_pertoken_policy_config,
     normalize_vllm_refit_config,
 )
-from nemo_rl.models.megatron.router_replay import (
+from nemo_rl.router_replay.config import (
     configure_vllm_for_router_replay,
     router_replay_enabled,
 )

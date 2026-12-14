@@ -74,7 +74,7 @@ from nemo_rl.models.automodel.pipeline_parallel import (
     pipeline_loss_fn,
     pipeline_optimizer_part_ids,
 )
-from nemo_rl.models.automodel.router_replay import (
+from nemo_rl.router_replay.automodel import (
     enable_routing_replay_in_automodel_kwargs,
     require_automodel_moe_model,
     validate_automodel_router_replay_config,
@@ -84,7 +84,7 @@ from nemo_rl.models.automodel.utils import (
     resolve_model_class,
 )
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
-from nemo_rl.models.megatron.router_replay import router_replay_enabled
+from nemo_rl.router_replay.config import router_replay_enabled
 from nemo_rl.models.policy import (
     AutomodelConfig,
     AutomodelPipelineConfig,

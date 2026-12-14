@@ -69,7 +69,7 @@ from nemo_rl.models.automodel.pipeline_parallel import (
     plan_execution_batches,
     release_pipeline_runtime_state,
 )
-from nemo_rl.models.automodel.router_replay import (
+from nemo_rl.router_replay.automodel import (
     microbatch_replay_context,
     router_replay_gates,
 )
@@ -94,7 +94,7 @@ from nemo_rl.models.automodel.utils import (
     reference_model_state_items,
     release_moe_dispatcher_state,
 )
-from nemo_rl.models.megatron.router_replay import router_replay_enabled
+from nemo_rl.router_replay.config import router_replay_enabled
 from nemo_rl.models.policy import AutomodelConfig, PolicyConfig
 from nemo_rl.models.policy.interfaces import (
     ColocatablePolicyInterface,

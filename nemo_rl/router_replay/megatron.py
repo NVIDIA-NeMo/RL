@@ -22,12 +22,11 @@ from typing import Any, Optional
 
 import torch
 
-from nemo_rl.experience.route_assembly import RouteLayout
 from nemo_rl.models.generation.interfaces import (
     ROUTED_EXPERTS_MISSING_ROUTE_SENTINEL,
 )
-from nemo_rl.models.policy import PolicyConfig
-from nemo_rl.utils.r3_trace import (
+from nemo_rl.router_replay.route_assembly import RouteLayout
+from nemo_rl.router_replay.trace import (
     trace_router_replay_action,
     trace_router_replay_assignment,
 )
@@ -36,73 +35,6 @@ _ROUTER_REPLAY_VALIDATE_ENV = "NRL_ROUTER_REPLAY_VALIDATE"
 _ROUTER_REPLAY_EXCLUDE_MTP_ENV = "NRL_ROUTER_REPLAY_EXCLUDE_MTP"
 _MISSING_ROUTE_SENTINEL = ROUTED_EXPERTS_MISSING_ROUTE_SENTINEL
 _MISSING_ROUTE_FALLBACK_PATCH_ATTR = "_nrl_missing_route_fallback_patch"
-
-
-def router_replay_enabled(config: PolicyConfig) -> bool:
-    return bool((config.get("router_replay") or {}).get("enabled", False))
-
-
-def configure_vllm_for_router_replay(config: PolicyConfig) -> None:
-    """Apply vLLM settings required for Megatron router replay correctness."""
-    if not router_replay_enabled(config):
-        return
-
-    generation = config.setdefault("generation", {})
-    vllm_kwargs = generation.setdefault("vllm_kwargs", {})
-    vllm_kwargs["enable_return_routed_experts"] = True
-
-
-def validate_router_replay_config(config: PolicyConfig) -> None:
-    if not router_replay_enabled(config):
-        return
-
-    generation = config.get("generation") or {}
-    megatron_cfg = config.get("megatron_cfg") or {}
-
-    if generation.get("backend") not in ("vllm", "megatron"):
-        raise ValueError("router_replay.enabled requires vLLM or Megatron generation.")
-    if not megatron_cfg.get("enabled", False):
-        raise ValueError("router_replay.enabled requires the Megatron policy backend.")
-
-    vpp_size = megatron_cfg.get("virtual_pipeline_model_parallel_size")
-    if vpp_size not in (None, 1):
-        raise ValueError(
-            "router_replay.enabled does not support virtual pipeline parallelism yet."
-        )
-    if generation.get("backend") == "megatron":
-        _validate_megatron_generation_router_replay_config(config)
-    _install_missing_route_fallback_patch()
-
-
-def _validate_megatron_generation_router_replay_config(config: PolicyConfig) -> None:
-    """Reject MInf layouts that cannot record whole-model routes.
-
-    Kept inside the ``backend == "megatron"`` branch: ``merged_inference_megatron_cfg``
-    raises on unrelated ``inference_optimized`` combinations that vLLM configs
-    never see.
-    """
-    # Deferred: nemo_rl.models.generation.megatron.config imports this module's
-    # package siblings; importing lazily keeps the pair cycle-free.
-    from nemo_rl.models.generation.megatron.config import (
-        merged_inference_megatron_cfg,
-    )
-
-    # MInf records routes into RouterReplay.global_router_replay_instances, which
-    # is rank-local, and only ever all-gathers them across TP. With inference
-    # PP > 1 the payload's layer axis covers one pipeline stage, and the
-    # RouteLayout column check rejects it a full rollout later. Inference
-    # PP defaults to training PP, so this is not opt-in.
-    inference_pp = merged_inference_megatron_cfg(config).get(
-        "pipeline_model_parallel_size", 1
-    )
-    if inference_pp != 1:
-        raise ValueError(
-            "router_replay.enabled with Megatron generation requires "
-            "pipeline_model_parallel_size=1 on the generation model (got "
-            f"{inference_pp}); MInf routing indices are recorded per pipeline "
-            "stage and are never gathered across PP. Set policy.generation."
-            "mcore_generation_config.pipeline_model_parallel_size=1."
-        )
 
 
 def _iter_model_modules_with_mtp_ancestry(
@@ -394,7 +326,7 @@ def _install_missing_route_fallback_patch() -> None:
             "NeMo RL missing-route fallback patch: "
             f"expected_non_receiver_params={expected_non_receiver_params}, "
             f"actual={actual_params}. "
-            "Update nemo_rl.models.megatron.router_replay before enabling "
+            "Update nemo_rl.router_replay.megatron before enabling "
             "policy.router_replay.enabled."
         )
 

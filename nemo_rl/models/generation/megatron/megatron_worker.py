@@ -620,7 +620,7 @@ class MegatronGenerationMixin:
             # and sizes its route buffer from the registry length. A colocated
             # worker that built a reference model has already had the registry
             # cleared (or double-filled) by setup_reference_model_state.
-            from nemo_rl.models.megatron.router_replay import (
+            from nemo_rl.router_replay.megatron import (
                 reset_global_router_replay_instances_for_model,
             )
 
@@ -1445,7 +1445,7 @@ class MegatronGenerationMixin:
         self._request_prompt_preparer = prompt_preparer
         expected_route_dims = None
         if self._router_replay_enabled:
-            from nemo_rl.models.megatron.router_replay import (
+            from nemo_rl.router_replay.megatron import (
                 router_replay_dimensions_for_model,
             )
 

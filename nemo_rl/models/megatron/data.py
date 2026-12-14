@@ -51,7 +51,7 @@ from nemo_rl.models.megatron.hybridep import (
     pad_packed_seq_for_hybridep,
     uses_hybridep_flex_dispatcher,
 )
-from nemo_rl.utils.r3_trace import (
+from nemo_rl.router_replay.trace import (
     r3_trace_verify_forward_enabled,
     trace_cp_routed_experts,
 )

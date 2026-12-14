@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import torch
 
-from nemo_rl.experience.route_assembly import verify_route_fragment_integrity
+from nemo_rl.router_replay.route_assembly import verify_route_fragment_integrity
 
 if TYPE_CHECKING:
     from nemo_rl.data_plane.tq_token_sink import FetchedStagedCall, StagedMediaTensors

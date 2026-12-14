@@ -71,7 +71,7 @@ from nemo_rl.models.generation.prefix_recovery.write_pipeline import (
     WriteSettled,
 )
 from nemo_rl.models.generation.score_centering import extract_score_centering_slice
-from nemo_rl.utils.routed_experts_codec import routed_experts_tensor_metadata
+from nemo_rl.router_replay.codec import routed_experts_tensor_metadata
 
 LOGGER = logging.getLogger(__name__)
 

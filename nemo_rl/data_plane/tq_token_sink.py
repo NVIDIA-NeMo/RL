@@ -85,7 +85,7 @@ from nemo_rl.data_plane.schema import (
     SAMPLER_TOPK_LOGPROBS_FIELD,
     SAMPLER_TOPK_TOKEN_IDS_FIELD,
 )
-from nemo_rl.experience.route_assembly import RouteFragment, boundary_route_rows
+from nemo_rl.router_replay.route_assembly import RouteFragment, boundary_route_rows
 
 # These names come from nemo_gym.token_id_capture.staging.records.StagedCallRecord,
 # transformed by stage() below. Adding a field means editing both this list and
@@ -725,7 +725,7 @@ class TQTokenSink:
                 experts = router_attachment
                 routed_encoding = ROUTE_ENCODING_TENSOR
             elif isinstance(routed, str):
-                from nemo_rl.utils.routed_experts_codec import (
+                from nemo_rl.router_replay.codec import (
                     decode_routed_experts,
                 )
 

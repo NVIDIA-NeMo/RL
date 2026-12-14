@@ -62,7 +62,7 @@ from nemo_rl.distributed.virtual_cluster import (
     _get_node_ip_local,
 )
 from nemo_rl.distributed.worker_group_utils import get_nsight_config_if_pattern_matches
-from nemo_rl.experience.route_assembly import boundary_route_rows
+from nemo_rl.router_replay.route_assembly import boundary_route_rows
 from nemo_rl.models.generation.dynamo.config import dynamo_cfg, dynamo_enabled
 from nemo_rl.models.generation.interfaces import (
     GenerationDatumSpec,
@@ -113,7 +113,7 @@ from nemo_rl.models.generation.vllm.utils import (
 )
 from nemo_rl.models.generation.vllm.vllm_worker import BaseVllmGenerationWorker
 from nemo_rl.telemetry.setup import shutdown_telemetry
-from nemo_rl.utils.routed_experts_codec import routed_experts_tensor_metadata
+from nemo_rl.router_replay.codec import routed_experts_tensor_metadata
 
 LOGGER = logging.getLogger(__name__)
 

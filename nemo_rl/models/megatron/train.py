@@ -70,7 +70,7 @@ from nemo_rl.models.megatron.draft.hidden_capture import (
     get_capture_context,
 )
 from nemo_rl.models.megatron.opd_full_capture import get_opd_full_capture_context
-from nemo_rl.models.megatron.router_replay import (
+from nemo_rl.router_replay.megatron import (
     clear_router_replay,
     set_router_replay_backward,
     set_router_replay_forward,

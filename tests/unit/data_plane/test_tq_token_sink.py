@@ -2167,7 +2167,7 @@ def test_generation_prefix_batch_round_trips_ragged_rows(tq_client, staging_part
 def test_generation_prefix_batch_matches_single_rows_with_routes_and_topk(
     tq_client, media_partition
 ):
-    from nemo_rl.utils.routed_experts_codec import encode_routed_experts
+    from nemo_rl.router_replay.codec import encode_routed_experts
 
     client = _RecordingClient(tq_client)
     sink = TQTokenSink(
@@ -2259,7 +2259,7 @@ def test_generation_prefix_batch_matches_single_rows_with_routes_and_topk(
     ],
 )
 def test_generation_prefix_batch_rejects_mixed_layouts_before_writing(second_routes):
-    from nemo_rl.utils.routed_experts_codec import encode_routed_experts
+    from nemo_rl.router_replay.codec import encode_routed_experts
 
     class UnexpectedClient:
         def put_samples(self, **kwargs):

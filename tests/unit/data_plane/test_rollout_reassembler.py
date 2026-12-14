@@ -70,7 +70,7 @@ from nemo_rl.data_plane.tq_token_sink import (  # noqa: E402
 from nemo_rl.data_plane.worker_mixin import TQWorkerMixin  # noqa: E402
 from nemo_rl.experience.reward_penalties import RewardLogContext  # noqa: E402
 from nemo_rl.experience.rollout_reassembler import RolloutReassembler  # noqa: E402
-from nemo_rl.experience.route_assembly import RouteLayout  # noqa: E402
+from nemo_rl.router_replay.route_assembly import RouteLayout  # noqa: E402
 from nemo_rl.experience.route_plan import decode_route_plan  # noqa: E402
 from nemo_rl.models.generation.megatron.token_capture import (  # noqa: E402
     TQMegatronTokenStager,
@@ -1265,7 +1265,7 @@ def test_direct_and_deferred_build_identical_plans_and_tensors(
 ):
     """Both modes construct byte-identical plans; the shared executor driven
     from the worker's inputs reproduces the direct-mode tensor exactly."""
-    from nemo_rl.experience.route_assembly import RouteLayout, execute_route_plan
+    from nemo_rl.router_replay.route_assembly import RouteLayout, execute_route_plan
     from nemo_rl.experience.route_plan import encode_route_plan
 
     rollout_id = "unified_g0"

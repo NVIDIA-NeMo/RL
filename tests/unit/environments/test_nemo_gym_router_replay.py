@@ -20,7 +20,7 @@ import ray.cloudpickle
 import torch
 
 from nemo_rl.environments.nemo_gym import NemoGym
-from nemo_rl.utils.routed_experts_codec import decode_routed_experts
+from nemo_rl.router_replay.codec import decode_routed_experts
 
 
 class _Tokenizer:

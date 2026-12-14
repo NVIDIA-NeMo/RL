@@ -71,7 +71,7 @@ from nemo_rl.models.generation.vllm.utils import R3_MISSING_ROUTE_SENTINEL  # no
 from nemo_rl.models.generation.vllm.vllm_worker_async import (  # noqa: E402
     VllmAsyncGenerationWorkerImpl,
 )
-from nemo_rl.utils.routed_experts_codec import decode_routed_experts  # noqa: E402
+from nemo_rl.router_replay.codec import decode_routed_experts  # noqa: E402
 
 MAX_MODEL_LEN = 16
 EOS = 2

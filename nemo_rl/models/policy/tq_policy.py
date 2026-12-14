@@ -42,6 +42,7 @@ import ray
 
 from nemo_rl.algorithms.loss.interfaces import LossFunction
 from nemo_rl.algorithms.metric_utils import TOTAL_FLOPS_KEY
+from nemo_rl.router_replay.config import router_replay_enabled
 from nemo_rl.data_plane import (
     KVBatchMeta,
     build_data_plane_client,
@@ -160,9 +161,7 @@ class TQPolicy(TQDriverMixin, Policy):
             checkpointing=checkpointing,
             storage_unit_node_ids=storage_unit_node_ids,
         )
-        self._router_replay_enabled = bool(
-            (self.cfg.get("router_replay") or {}).get("enabled", False)
-        )
+        self._router_replay_enabled = router_replay_enabled(self.cfg)
         # Per-token teacher payload column read by the full-vocabulary MOPD loss,
         # plus (on the hidden-state path) a per-sample teacher-identity column.
         # Resolved by the driver in setup; absent means the feature is off and

@@ -17,7 +17,7 @@ import hashlib
 import pytest
 import torch
 
-from nemo_rl.utils.routed_experts_codec import (
+from nemo_rl.router_replay.codec import (
     decode_routed_experts,
     encode_routed_experts,
     routed_experts_tensor_metadata,

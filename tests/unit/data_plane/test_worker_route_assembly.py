@@ -38,14 +38,14 @@ from nemo_rl.data_plane.schema import (  # noqa: E402
 )
 from nemo_rl.data_plane.worker_mixin import TQWorkerMixin  # noqa: E402
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict  # noqa: E402
-from nemo_rl.experience.route_assembly import RouteLayout  # noqa: E402
+from nemo_rl.router_replay.route_assembly import RouteLayout  # noqa: E402
 from nemo_rl.experience.route_plan import (  # noqa: E402
     ROUTE_PLAN_SCHEMA_VERSION,
     RouteAssemblyPlan,
     RouteSpan,
     encode_route_plan,
 )
-from nemo_rl.utils.routed_experts_codec import (  # noqa: E402
+from nemo_rl.router_replay.codec import (  # noqa: E402
     encode_routed_experts,
     routed_experts_tensor_metadata,
 )

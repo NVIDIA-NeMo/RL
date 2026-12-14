@@ -31,7 +31,7 @@ from nemo_gym.token_id_capture.staging.digest import (  # noqa: E402
 )
 
 from nemo_rl.data_plane.schema import ROUTE_ENCODING_TENSOR  # noqa: E402
-from nemo_rl.experience.route_assembly import (  # noqa: E402
+from nemo_rl.router_replay.route_assembly import (  # noqa: E402
     RouteFragment,
     RouteLayout,
     boundary_route_rows,
@@ -115,13 +115,13 @@ def test_turn_boundary_gets_the_next_calls_route(monkeypatch) -> None:
         pytest.fail("native route capture must not encode or decode route tensors")
 
     monkeypatch.setattr(
-        "nemo_rl.utils.routed_experts_codec.encode_routed_experts", reject_codec
+        "nemo_rl.router_replay.codec.encode_routed_experts", reject_codec
     )
     monkeypatch.setattr(
-        "nemo_rl.utils.routed_experts_codec.decode_routed_experts", reject_codec
+        "nemo_rl.router_replay.codec.decode_routed_experts", reject_codec
     )
     monkeypatch.setattr(
-        "nemo_rl.experience.route_assembly.encode_routed_experts", reject_codec
+        "nemo_rl.router_replay.route_assembly.encode_routed_experts", reject_codec
     )
 
     # Call 1: prompt 2 tokens, generates 2 (positions 2-3).

@@ -171,7 +171,7 @@ from nemo_rl.telemetry.setup import (
 )
 from nemo_rl.telemetry.span_groups import RLSpanGroup
 from nemo_rl.utils.config import warn_if_config_path_overridden
-from nemo_rl.utils.routed_experts_codec import (
+from nemo_rl.router_replay.codec import (
     decode_routed_experts,
     slice_routed_experts,
 )

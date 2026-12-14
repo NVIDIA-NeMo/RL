@@ -68,7 +68,7 @@ from nemo_rl.models.automodel.data import (
     drop_explicit_only_kwargs_not_in_forward,
     filter_multimodal_kwargs_for_model,
 )
-from nemo_rl.models.automodel.router_replay import (
+from nemo_rl.router_replay.automodel import (
     ReplayGate,
     microbatch_replay_context,
 )

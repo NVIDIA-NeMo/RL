@@ -61,7 +61,7 @@ from nemo_rl.models.generation.megatron.dynamo_config import (
     validate_megatron_dynamo_generation,
 )
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
-from nemo_rl.models.megatron.router_replay import router_replay_enabled
+from nemo_rl.router_replay.config import router_replay_enabled
 from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.weight_sync.interfaces import WeightSynchronizer
 

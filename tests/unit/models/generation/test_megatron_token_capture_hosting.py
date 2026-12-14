@@ -229,7 +229,7 @@ def test_worker_installs_prompt_preparer_and_stager_only_on_mp_coordinator(
     # served model; the model itself is not built here.
     gen_model = object()
     monkeypatch.setattr(
-        "nemo_rl.models.megatron.router_replay.router_replay_dimensions_for_model",
+        "nemo_rl.router_replay.megatron.router_replay_dimensions_for_model",
         lambda model: (4, 2) if model is gen_model else pytest.fail("wrong model"),
     )
 
@@ -441,7 +441,7 @@ def test_initialize_inference_engine_repoints_router_registry_before_engine_setu
         raise _StopBeforeEngine
 
     monkeypatch.setattr(
-        "nemo_rl.models.megatron.router_replay.reset_global_router_replay_instances_for_model",
+        "nemo_rl.router_replay.megatron.reset_global_router_replay_instances_for_model",
         lambda model: calls.append(("reset", model)),
     )
     monkeypatch.setattr(

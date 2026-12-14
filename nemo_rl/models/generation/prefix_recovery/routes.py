@@ -22,7 +22,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from nemo_rl.experience.route_assembly import (
+from nemo_rl.router_replay.route_assembly import (
     ROUTE_MISSING_SENTINEL,
     verify_route_fragment_integrity,
 )

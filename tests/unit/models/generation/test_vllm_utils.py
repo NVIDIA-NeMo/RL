@@ -47,7 +47,7 @@ from nemo_rl.models.generation.vllm.utils import (
     pad_and_align_routed_expert_indices,
     remap_multimodal_placeholders,
 )
-from nemo_rl.utils.routed_experts_codec import decode_routed_experts
+from nemo_rl.router_replay.codec import decode_routed_experts
 
 
 def _decoded_routes(payload: str) -> list:

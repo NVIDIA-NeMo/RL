@@ -75,7 +75,7 @@ from nemo_rl.models.generation.vllm.generation_cut_route import (  # noqa: E402
     CUT_REPLY_MARGIN_S,
 )
 from nemo_rl.models.generation.vllm.utils import R3_MISSING_ROUTE_SENTINEL  # noqa: E402
-from nemo_rl.utils.routed_experts_codec import (  # noqa: E402
+from nemo_rl.router_replay.codec import (  # noqa: E402
     routed_experts_tensor_metadata,
 )
 from tests.unit.models.generation.test_dynamo_vllm_adapter import (  # noqa: E402

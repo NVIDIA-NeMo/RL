@@ -158,7 +158,7 @@ from nemo_rl.utils.length_penalty import (
     generated_token_count,
     prepare_length_penalty_input,
 )
-from nemo_rl.utils.routed_experts_codec import slice_routed_experts
+from nemo_rl.router_replay.codec import slice_routed_experts
 from nemo_rl.utils.rpc_guard import assert_metadata_only
 from nemo_rl.utils.timer import Timer
 

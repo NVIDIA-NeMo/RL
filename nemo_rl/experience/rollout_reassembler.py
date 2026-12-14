@@ -86,7 +86,7 @@ from nemo_rl.experience.rollout_recovery import (
     _owned_staging_key,
     _receipt_staging_keys,
 )
-from nemo_rl.experience.route_assembly import (
+from nemo_rl.router_replay.route_assembly import (
     ROUTE_MISSING_SENTINEL,
     RouteFragment,
     RouteLayout,
