@@ -8,7 +8,7 @@ title: "Features and Roadmap"
 - **Worker Isolation** - Process isolation between RL Actors (no worries about global state).
 - **Learning Algorithms** - GRPO/GSPO/DAPO, SFT (with LoRA), DPO, and on-policy distillation.
 - **Multi-Turn RL** - Multi-turn generation and training for RL with tool use, games, etc.
-- **Advanced Parallelism with Automodel** - PyTorch FSDP2, TP, CP, SP, and EP for efficient training (through NeMo AutoModel).
+- **Advanced Parallelism with Automodel** - PyTorch FSDP2, TP, CP, SP, EP, and PP for efficient training (through NeMo AutoModel). See [Automodel Pipeline Parallelism](/design-docs/automodel-pipeline-parallel) for the supported PP combinations.
 - **Larger Model Support with Longer Sequences** - Performant parallelism with Megatron Core (TP/PP/CP/SP/EP/FSDP) through NeMo Megatron Bridge.
 - **Sequence Packing** - Sequence packing in both Automodel and Megatron Core for large training performance gains.
 - **Fast Generation** - vLLM backend for optimized inference.
@@ -21,6 +21,7 @@ title: "Features and Roadmap"
 - **GB200** - Container support for GB200.
 - **Muon Optimizer** - Muon optimizer support for SFT/RL. See the [Muon guide](/guides/muon-optimizer).
 - **SGLang Inference** - SGLang rollout backend. See the [Generation design doc](/design-docs/generation).
+- **TensorRT-LLM Inference** - TensorRT-LLM rollout backend with colocated/non-colocated GRPO, online FP8/MXFP8 MoE refit, `nccl_reshard`, NeMo-Gym HTTP serving, and PD disaggregation. See the [Generation design doc](/design-docs/generation#tensorrt-llm-backend).
 - **Speculative Decoding** - Eagle3 draft models for rollout acceleration. See the [Eagle3 guide](/guides/eagle3-speculative-decoding).
 - **GDPO** - See [Multi-reward support (GDPO)](/guides/environments#multi-reward-support-gdpo) and `examples/configs/gdpo_math_1B.yaml`.
 - **Nemotron-Super** - See the [Nemotron 3 Super guide](/guides/model-guides/nemotron/nemotron-3-super).
