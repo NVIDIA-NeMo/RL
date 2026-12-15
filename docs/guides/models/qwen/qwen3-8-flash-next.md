@@ -91,7 +91,7 @@ uv run examples/run_grpo_single_controller.py \
 
 The curves below compare two 150-step SingleController runs on 9 GB200 nodes (thin lines: raw per-step metrics; bold lines: EMA with `alpha=0.15`):
 
-- **LA=0 full-batch (default):** steps 1–148 plus a checkpoint-resume verification through step 150 with default async DCP checkpointing (~95–105 s/step steady state; ~18.6–20.5 s for full 180B + PLE collective refit).
+- **LA=0 full-batch (default):** The run completed steps 1–148 and resumed from the default async DCP checkpoint through step 150. Steady-state steps took ~95–105 s. Collective refit of the text model, including its 128 PLE shards, took ~18.6–20.5 s.
 - **LA=1 streaming-8:** the same recipe launched with the `max_lookahead_versions=1` and 8-group streaming CLI overrides above (including checkpoint resume from step 30 through step 150). Rollout latency is almost completely hidden behind training (`exposed_generation ~0.01 s/step`), reducing median steady-state step time to **~65.8 s/step** while tracking the same reward and KL trajectory (`gen_kl_error` ~0.0007–0.0011).
 
 ![150-step 4K GRPO SingleController training curves for Qwen3.8-Flash-Next comparing LA=0 full-batch and LA=1 streaming-8: unfiltered pass rate, mean generated tokens per sample, approximate entropy, training loss, generation KL error, and shaped training reward](../../../assets/qwen3-8/qwen3.8-flash-next-4k-grpo-sc-training-curves.png)
