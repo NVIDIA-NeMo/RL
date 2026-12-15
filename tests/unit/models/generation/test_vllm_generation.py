@@ -3209,33 +3209,47 @@ def test_configure_generation_config_respects_explicit_training_load_format():
 
 @pytest.mark.vllm
 @pytest.mark.parametrize(
-    ("real_quant", "family_matches", "requested", "expected"),
+    ("real_quant", "model_type", "requested", "expected"),
     [
-        (True, True, "dummy", "dummy"),
-        (False, True, "dummy", "auto"),
-        (False, True, "auto", "auto"),
-        (True, False, "dummy", "dummy"),
-        (False, False, "dummy", "dummy"),
-        (False, False, "auto", "auto"),
+        (True, "gemma2", "dummy", "dummy"),
+        (False, "gemma2", "dummy", "auto"),
+        (False, "gemma2", "auto", "auto"),
+        (True, "qwen3", "dummy", "dummy"),
+        (False, "qwen3", "dummy", "dummy"),
+        (False, "qwen3", "auto", "auto"),
+        (False, "flint", "dummy", "dummy"),
+        pytest.param(False, None, "dummy", None, id="missing-model-type"),
     ],
 )
-def test_load_model_preserves_native_quant_loader(
-    monkeypatch, real_quant, family_matches, requested, expected
-):
+def test_load_model_resolves_checkpoint_format(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    real_quant: bool,
+    model_type: str | None,
+    requested: str,
+    expected: str | None,
+) -> None:
     cfg = deepcopy(basic_vllm_test_config)
     cfg["real_quant"] = real_quant
     cfg["vllm_cfg"]["load_format"] = requested
+    cfg["vllm_cfg"]["enable_prefix_caching"] = True
     cfg["vllm_kwargs"]["speculative_config"] = {
         "method": "mtp",
         "num_speculative_tokens": 1,
     }
-    hf_config = types.SimpleNamespace(
-        model_type="nemotron_h_omni" if family_matches else "qwen3",
-        architectures=[],
-    )
-    monkeypatch.setattr(
-        "transformers.AutoConfig.from_pretrained", lambda *args, **kwargs: hf_config
-    )
+    if model_type != "flint":
+        monkeypatch.setattr(
+            "vllm.transformers_utils.config.get_config",
+            MagicMock(side_effect=AssertionError("Unexpected vLLM config fallback")),
+        )
+    if model_type is None:
+        checkpoint = {}
+    else:
+        checkpoint = {
+            "model_type": model_type,
+            "architectures": [f"{model_type.capitalize()}ForCausalLM"],
+        }
+    (tmp_path / "config.json").write_text(json.dumps(checkpoint))
     monkeypatch.setattr(
         "nemo_rl.models.generation.vllm.vllm_worker.log_gpu_memory_diagnostics",
         lambda **kwargs: None,
@@ -3247,7 +3261,7 @@ def test_load_model_preserves_native_quant_loader(
     engines = []
     worker = types.SimpleNamespace(
         cfg=cfg,
-        model_name="test-model",
+        model_name=str(tmp_path),
         tensor_parallel_size=1,
         pipeline_parallel_size=1,
         expert_parallel_size=1,
@@ -3257,11 +3271,19 @@ def test_load_model_preserves_native_quant_loader(
         _create_engine=engines.append,
     )
 
+    if expected is None:
+        with pytest.raises(ValueError, match="Unrecognized model in"):
+            BaseVllmGenerationWorker._load_model(worker, bundle_indices=[], seed=42)
+        return
+
     BaseVllmGenerationWorker._load_model(worker, bundle_indices=[], seed=42)
 
     assert len(engines) == 1
     assert engines[0]["load_format"] == expected
     assert worker._mtp_load_from_disk is (expected == "dummy")
+    if model_type == "flint":
+        # Flint's 256 expert IDs and the -1 padding sentinel do not fit in int8.
+        assert worker.routed_experts_dtype == torch.int16
 
 
 @pytest.mark.parametrize(
