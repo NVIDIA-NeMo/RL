@@ -1158,3 +1158,36 @@ def test_finalize_uses_activation_specific_alignment(
     assert len(captured) == 1
     torch.testing.assert_close(layer.w13_input_scale, torch.ones(2))
     torch.testing.assert_close(layer.w2_input_scale, torch.ones(2))
+
+
+def test_trace_registers_real_vllm_capturer_once(monkeypatch):
+    """vLLM constructs the capturer with two named arguments during profiling."""
+    from vllm.model_executor.layers.fused_moe import routed_experts_capturer as routed
+
+    from nemo_rl.models.generation.vllm.quantization import trace_capture
+
+    class Capturer(routed.RoutedExpertsCapturer):
+        pass
+
+    monkeypatch.setattr(routed, "RoutedExpertsCapturer", Capturer)
+    monkeypatch.setenv("NRL_TRACE_LAYERS", "1")
+    registered = []
+    monkeypatch.setattr(
+        trace_capture, "register_capturer", lambda c, cfg: registered.append((c, cfg))
+    )
+    cfg = types.SimpleNamespace(
+        model_config=types.SimpleNamespace(
+            hf_text_config=types.SimpleNamespace(model_type="qwen3_moe"),
+            get_total_num_hidden_layers=lambda: 2,
+            get_num_experts=lambda: 8,
+            get_num_experts_per_tok=lambda: 2,
+        ),
+        parallel_config=types.SimpleNamespace(
+            data_parallel_rank=0, tensor_parallel_size=1
+        ),
+    )
+    trace_capture.register_vllm_plugin()
+    trace_capture.register_vllm_plugin()
+    capturer = Capturer(max_num_batched_tokens=4, vllm_config=cfg)
+    assert capturer.device_buffer.shape == (4, 2, 2)
+    assert registered == [(capturer, cfg)]

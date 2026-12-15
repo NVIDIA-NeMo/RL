@@ -1024,8 +1024,8 @@ def register_vllm_plugin() -> None:
         return
     orig_init = RoutedExpertsCapturer.__init__
 
-    def _init(self, vllm_config, *args, **kwargs):
-        orig_init(self, vllm_config, *args, **kwargs)
+    def _init(self, max_num_batched_tokens, vllm_config):
+        orig_init(self, max_num_batched_tokens, vllm_config)
         register_capturer(self, vllm_config)
 
     RoutedExpertsCapturer.__init__ = _init  # type: ignore[method-assign]
