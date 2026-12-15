@@ -2378,7 +2378,7 @@ def setup_single_controller(
                     or master_config.policy["dynamic_batching"]["enabled"]
                 )
             ):
-                trainer.run_all_workers_single_data("validate_streaming_moe_aux_loss")
+                trainer.run_all_workers_single_data("validate_sc_moe_gates")
             return trainer, None, time_metrics
 
         if not dedicated_value:

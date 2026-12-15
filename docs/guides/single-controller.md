@@ -20,7 +20,10 @@ uv run examples/run_grpo_single_controller.py --config <your-sc.yaml>
 
 AutoModel supports the initial text GRPO baseline: dense and MoE full-parameter FSDP2, TP=1, CP>=1, fixed or dynamic microbatches, disaggregated async vLLM, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step` for full-batch execution.
 AutoModel SC dynamic batching is supported for both full-batch and streaming execution. Packing, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, dynamic sampling, and token capture remain gated.
-Both prompt-drop budgets must be zero.
+Set both prompt-drop budgets and `loss_fn.positive_example_nll_weight` to zero for all AutoModel SC runs.
+Streaming and dynamic batching both require zero MoE auxiliary-loss coefficients.
+Dynamic batching also requires disabled MoE router bias updates (`bias_update_factor: 0`) because padding tokens affect expert loads.
+Set `policy.dynamic_batching.train_mb_tokens` to fit the longest sequence after rounding. The same requirement applies to `logprob_mb_tokens` when either the policy or reference logprob pass runs.
 Explicit unsupported settings fail at setup.
 
 Expert parallelism uses the existing AutoModel MoE path; SC does not impose EP=1.
@@ -42,7 +45,7 @@ The script runs the AutoModel SC exemplar with a small batch on one training GPU
 It saves after step 1 and resumes through step 4.
 Append normal config overrides for a local model path or W&B logging; set the `EXP_DIR` environment variable to a fresh parent directory to choose where both launches write logs and checkpoints.
 
-For numerical parity against `train()`, run the two-GPU unit test in the AutoModel environment:
+For numerical parity against `train()`, run the full suite in the AutoModel environment with four GPUs. With two GPUs, pytest skips the four dynamic CP2 cases.
 
 ```bash
 cd tests
@@ -64,7 +67,7 @@ Setup rejects a streaming floor that rounds up to the whole step.
 The sampler may return the entire step when it is already ready.
 `train/policy_train_dispatches` records the number of actual policy backward dispatches, including a value of one when the entire step is selected together.
 
-Streaming retains the full-batch restrictions above and additionally requires `loss_fn.positive_example_nll_weight: 0`. Both streaming and dynamic batching require zero auxiliary-loss coefficients on the actual AutoModel MoE gates.
+Streaming retains the full-batch restrictions above.
 Token-level and sequence-level losses use the total valid counts across all dispatches; gradients normalize once before clipping.
 FSDP continues synchronizing each backward and retains reduced gradient shards between dispatches.
 This changes floating-point rounding; BF16 full-batch and streaming updates are not expected to be bitwise identical.

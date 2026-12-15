@@ -211,13 +211,20 @@ def _gather_model_owned_views(
     return dict(adapted_views), ordered_specs
 
 
-def _validate_streaming_moe_aux_loss(gates: Iterable[Gate]) -> None:
-    if any(gate.aux_loss_coeff != 0 for gate in gates):
-        raise ValueError(
-            "AutoModel streaming or dynamic batching requires MoE auxiliary loss coefficient=0. "
-            "For Qwen3.5, set "
-            "policy.hf_config_overrides.text_config.router_aux_loss_coef: 0.0."
-        )
+def _validate_sc_moe_gates(gates: Iterable[Gate], *, dynamic: bool) -> None:
+    for gate in gates:
+        if gate.aux_loss_coeff != 0:
+            raise ValueError(
+                "AutoModel streaming or dynamic batching requires MoE auxiliary loss coefficient=0. "
+                "For Qwen3.5, set "
+                "policy.hf_config_overrides.text_config.router_aux_loss_coef: 0.0."
+            )
+        if dynamic and gate.bias_update_factor > 0:
+            raise ValueError(
+                "AutoModel SC dynamic batching requires MoE gate bias_update_factor=0 "
+                "because routing counts padding tokens. Disable dynamic batching "
+                "or use a model without router bias updates."
+            )
 
 
 @dataclass
@@ -851,10 +858,11 @@ class AutomodelPolicyWorkerImpl(
             _runtime_is_reward_model,  # Duplicate, already set as _is_reward_model
         ) = runtime_config
 
-    def validate_streaming_moe_aux_loss(self) -> None:
-        """Validate the auxiliary-loss configuration of the loaded MoE gates."""
-        _validate_streaming_moe_aux_loss(
-            module for module in self.model.modules() if isinstance(module, Gate)
+    def validate_sc_moe_gates(self) -> None:
+        """Check loaded MoE gates for streaming and dynamic batching."""
+        _validate_sc_moe_gates(
+            (module for module in self.model.modules() if isinstance(module, Gate)),
+            dynamic=self.cfg["dynamic_batching"]["enabled"],
         )
 
     def _update_moe_gate_bias_if_supported(self) -> None:
@@ -1220,7 +1228,7 @@ class AutomodelPolicyWorkerImpl(
             else {},
         )
         if dynamic:
-            _validate_streaming_moe_aux_loss(gate for gate, _ in state.gates)
+            _validate_sc_moe_gates((gate for gate, _ in state.gates), dynamic=True)
         self.optimizer.zero_grad()
         self.model.train()
         self._train_step_state = state
@@ -1259,10 +1267,11 @@ class AutomodelPolicyWorkerImpl(
         )
         minimum, negative_maximum = sizes.tolist()
         local_gbs = state.gbs // self.dp_size
+        dynamic = self.cfg["dynamic_batching"]["enabled"]
         if (
             minimum != -negative_maximum
             or minimum <= 0
-            or (not self.cfg["dynamic_batching"]["enabled"] and minimum % state.mbs)
+            or (not dynamic and minimum % state.mbs)
             or state.local_rows + minimum > local_gbs
         ):
             raise ValueError(
@@ -1273,8 +1282,8 @@ class AutomodelPolicyWorkerImpl(
             )
         if not state.dispatched:
             state.deferred_normalization = minimum < local_gbs
-            if state.deferred_normalization:
-                _validate_streaming_moe_aux_loss(gate for gate, _ in state.gates)
+            if state.deferred_normalization and not dynamic:
+                _validate_sc_moe_gates((gate for gate, _ in state.gates), dynamic=False)
         state.dispatched = True
         with self.timer.time("train"):
             sequence_dim, _ = check_sequence_dim(data)

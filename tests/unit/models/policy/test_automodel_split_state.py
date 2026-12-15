@@ -265,9 +265,21 @@ def route(gate: Gate, tokens: int) -> None:
     gate(torch.ones(tokens, 2), torch.ones(tokens, dtype=torch.bool), None)
 
 
-@pytest.mark.parametrize("dynamic", [False, True])
-def test_moe_abort_restores_router_load_and_finish_updates_bias_once(worker, dynamic):
-    worker.cfg["dynamic_batching"]["enabled"] = dynamic
+def test_dynamic_rejects_router_bias_updates_at_setup_and_step_start(
+    worker: Any,
+) -> None:
+    worker.cfg["dynamic_batching"]["enabled"] = True
+    worker.model.add_module("gate", _real_gate())
+    with pytest.raises(ValueError, match="bias_update_factor"):
+        worker.validate_sc_moe_gates()
+    with pytest.raises(ValueError, match="bias_update_factor"):
+        worker.begin_train_step(Mock())
+    assert worker._train_step_state is None
+
+
+def test_moe_abort_restores_router_load_and_finish_updates_bias_once(
+    worker: Any,
+) -> None:
     gate = _real_gate()
     worker.model.add_module("gate", gate)
     worker.model.update_moe_gate_bias = gate.update_bias
@@ -678,7 +690,7 @@ def test_streaming_rejects_aux_before_forward(
     gate.aux_loss_coeff = 0.01
     worker.model.add_module("gate", gate)
     with pytest.raises(ValueError, match="router_aux_loss_coef"):
-        worker.validate_streaming_moe_aux_loss()
+        worker.validate_sc_moe_gates()
     forward = Mock()
     monkeypatch.setattr(implementation, "automodel_forward_backward", forward)
     worker.begin_train_step(ClippedPGLossFn(ClippedPGLossConfig()))

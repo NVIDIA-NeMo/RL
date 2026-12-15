@@ -750,8 +750,12 @@ def test_dynamic_tq_matches_fixed_updates(
             num_samples=6,
             consumer_tasks=["train", "prev_lp", "ref_lp"],
         )
+        logprob_fields = ("prev_logprobs", "reference_policy_logprobs")
+        # Seeding these columns would hide missed worker writes.
         meta = kv_first_write(
-            data,
+            BatchedDataDict(
+                {key: value for key, value in data.items() if key not in logprob_fields}
+            ),
             sample_ids=[f"row{row}" for row in range(6)],
             dp_client=policy.dp_client,
             partition_id="dynamic-parity",
@@ -770,18 +774,16 @@ def test_dynamic_tq_matches_fixed_updates(
         for dispatch in dispatches:
             policy.get_logprobs_from_meta(dispatch)
             policy.get_reference_policy_logprobs_from_meta(dispatch)
-        scored = policy.read_from_dataplane(
-            meta, select_fields=["prev_logprobs", "reference_policy_logprobs"]
-        )
+        scored = policy.read_from_dataplane(meta, select_fields=list(logprob_fields))
         valid = data["attention_mask"].bool()
-        for key in ("prev_logprobs", "reference_policy_logprobs"):
+        for key in logprob_fields:
             torch.testing.assert_close(
                 scored[key][valid], expected_logprobs[valid], rtol=RTOL, atol=ATOL
             )
         write_columns(
             policy.dp_client,
             meta,
-            {key: data[key] for key in ("prev_logprobs", "reference_policy_logprobs")},
+            {key: data[key] for key in logprob_fields},
         )
         dynamic_results = []
         policy.prepare_for_training()

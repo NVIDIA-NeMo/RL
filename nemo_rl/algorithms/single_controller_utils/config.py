@@ -2222,11 +2222,18 @@ def _validate_automodel_dynamic_batching(master_config: MasterConfig) -> None:
             "divisible by make_sequence_length_divisible_by"
         )
     padded_max = (
-        math.ceil(policy["max_total_sequence_length"] / sequence_round)
-        * sequence_round
+        math.ceil(policy["max_total_sequence_length"] / sequence_round) * sequence_round
     )
     for budget_key in ("train_mb_tokens", "logprob_mb_tokens"):
-        if dynamic[budget_key] <= 0 or dynamic[budget_key] < padded_max:
+        if budget_key == "logprob_mb_tokens" and not any(
+            logprob_passes_required(master_config, algo_config(master_config))
+        ):
+            continue
+        if (
+            budget_key not in dynamic
+            or dynamic[budget_key] <= 0
+            or dynamic[budget_key] < padded_max
+        ):
             raise ValueError(
                 f"AutoModel SC dynamic {budget_key} must fit the padded "
                 f"max_total_sequence_length ({padded_max})"
