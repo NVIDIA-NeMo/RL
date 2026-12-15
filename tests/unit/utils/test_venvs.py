@@ -160,6 +160,41 @@ def test_force_rebuild_tolerates_another_node_replacing_the_link_first(
     assert (shared / "bin" / "python").exists()
 
 
+def _fake_uv_run(cmd: list[str], **kwargs: Any) -> None:
+    if cmd[:2] == ["uv", "venv"]:
+        os.makedirs(cmd[-1], exist_ok=True)
+
+
+def test_dangling_link_is_replaced_by_a_venv(tmp_path: Path) -> None:
+    """A link whose shared venv is gone gets a venv of its own; a valid link stays."""
+    shared = tmp_path / "extras-vllm"
+    (shared / "bin").mkdir(parents=True)
+    (tmp_path / "valid.Worker").symlink_to("extras-vllm")
+    (tmp_path / "dangling.Worker").symlink_to("extras-gone")
+    (tmp_path / "dangling.Builder").symlink_to("extras-gone")
+
+    with (
+        patch.dict(os.environ, {"NEMO_RL_VENV_DIR": str(tmp_path)}),
+        patch.object(venv_module.subprocess, "run", side_effect=_fake_uv_run),
+        patch.object(venv_module.time, "sleep"),
+        patch.object(
+            venv_module, "create_local_venv", venv_module.create_local_venv.__wrapped__
+        ),
+    ):
+        for name in ("valid.Worker", "dangling.Worker"):
+            venv_module.create_local_venv(
+                py_executable="uv run --extra vllm", venv_name=name
+            )
+        venv_module._env_builder._function(
+            "uv run --extra vllm", "dangling.Builder", 0, False
+        )
+
+    assert (tmp_path / "valid.Worker").is_symlink()
+    for name in ("dangling.Worker", "dangling.Builder"):
+        assert not (tmp_path / name).is_symlink(), name
+        assert (tmp_path / name).is_dir(), name
+
+
 def test_add_hf_modules_cache_to_pythonpath():
     result = add_hf_modules_cache_to_pythonpath(
         {

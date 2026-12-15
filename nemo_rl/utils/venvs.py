@@ -115,6 +115,14 @@ def create_local_venv(
         else:
             shutil.rmtree(venv_path)
 
+    # A link whose shared venv is gone would make `uv venv` fail. Drop it and build
+    # a venv of its own. Another node may remove it first.
+    if os.path.islink(venv_path) and not os.path.exists(venv_path):
+        try:
+            os.unlink(venv_path)
+        except FileNotFoundError:
+            pass
+
     logger.info(f"Creating new venv at {venv_path}")
 
     # Create the virtual environment
@@ -179,6 +187,11 @@ def _env_builder(
             # with its own folder; the marker check below then waits for that build.
             if venv_path.is_symlink():
                 raise
+
+    # A link whose shared venv is gone: drop it so the marker and the build below
+    # land in this actor's own folder.
+    if venv_path.is_symlink() and not venv_path.exists():
+        venv_path.unlink(missing_ok=True)
 
     if started_file.exists():
         # Another node is already building, wait for completion
