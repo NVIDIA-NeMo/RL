@@ -1783,7 +1783,7 @@ def setup_single_controller(
     if native_sampler and (
         not generation_config["top_logprobs"]
         or generation_config["backend"] != "vllm"
-        or not generation_config["vllm_cfg"]["async_engine"]
+        or not cast(VllmConfig, generation_config)["vllm_cfg"]["async_engine"]
         or dynamo_enabled(generation_config)
     ):
         raise ValueError(

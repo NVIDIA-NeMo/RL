@@ -811,6 +811,7 @@ class AsyncRolloutImpl:
             if turn_count > 1 and VLLM_CONTENT_KEY in turn_native_generation_data:
                 turn_native_generation_data[VLLM_CONTENT_KEY] = None
 
+            staging_key = None
             if sampler_keys is not None:
                 # Own the key before dispatch: a timeout may lose the reply after a put.
                 staging_key = uuid.uuid4().hex
@@ -847,7 +848,7 @@ class AsyncRolloutImpl:
                     e, prompt_idx=input_sample["idx"], traj_idx=traj_idx
                 ) from e
 
-            if sampler_keys is not None:
+            if staging_key is not None:
                 assistant_message["sampler_staging_key"] = staging_key
             current_message_log.append(assistant_message)
 

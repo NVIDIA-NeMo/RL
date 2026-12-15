@@ -787,9 +787,10 @@ class TokenCaptureConfig(BaseModel, extra="allow"):
     """Stage per-call tokens for Gym or just sampler candidates for native vLLM."""
 
     enabled: bool = False
-    # TQ partition holding per-call staged token deltas (cleared by the
-    # finalizer; distinct from the canonical rollout partition).
+    # The Gym finalizer or native rollout manager clears these temporary rows.
     staging_partition: str = "rollout_staging"
+
+    # The remaining settings apply only to NeMo Gym capture.
     # Drop the whole group when fewer than this fraction of its rollouts
     # produced valid rows (None keeps every group).
     min_valid_fraction_per_group: Optional[float] = None
