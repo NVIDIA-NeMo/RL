@@ -150,7 +150,7 @@ Any non-empty value turns it on, including `0` and `false`.
 
 ## NeMo Gym Source From Another Directory
 
-NeMo Gym is installed from `3rdparty/Gym-workspace/Gym` inside the NeMo RL source. To build with a Gym tree that lives somewhere else, pass it as the `nemo-gym` build context. It is copied to the same path in the image, so `pyproject.toml` and `uv.lock` do not change:
+NeMo Gym is installed from `3rdparty/Gym-workspace/Gym` inside the NeMo RL source. To build with a Gym tree that lives somewhere else, pass it as the `nemo-gym` build context. It is copied to the same path in the image, so `pyproject.toml` and `uv.lock` do not change, as long as that Gym has the same dependencies as the pinned one:
 
 ```sh
 docker buildx build -f docker/Dockerfile \
@@ -158,6 +158,10 @@ docker buildx build -f docker/Dockerfile \
     --tag <registry>/nemo-rl:latest \
     .
 ```
+
+If its dependencies differ, put that Gym at `3rdparty/Gym-workspace/Gym` in a NeMo RL checkout, relock NeMo RL there, and pass that checkout with `--build-context nemo-rl=<path-to-nemo-rl>`. It already holds the Gym, so `nemo-gym` is then optional. Otherwise the build fails late, at `uv lock --check`.
+
+The image records which Gym it holds in `/opt/nemo_rl_gym_source`: `pinned` when it matches the Gym in the NeMo RL source, or `external (differs from the pinned Gym)` with the number of differing files.
 
 ## Example: a Smaller Image for One Setup
 
@@ -167,7 +171,7 @@ The build arguments above can be combined. This builds only the Megatron, vLLM a
 docker buildx build -f docker/Dockerfile \
     --build-arg NRL_EXTRAS="mcore vllm nemo_gym" \
     --build-arg TORCH_CUDA_ARCH_LIST=10.3 \
-    --build-arg NVTE_CUDA_ARCHS=103 \
+    --build-arg NVTE_CUDA_ARCHS=100 \
     --build-arg FLASH_ATTN_CUDA_ARCHS=100 \
     --build-arg FLASH_MLA_DISABLE_SM90=1 \
     --build-arg ROOT_ONLY=1 \

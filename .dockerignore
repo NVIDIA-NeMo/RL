@@ -31,8 +31,7 @@ tests/functional/*/
 
 # Gym
 /3rdparty/Gym-workspace/Gym/cache/uv/
-/3rdparty/Gym-workspace/Gym/res*/*/.venv/
-/3rdparty/Gym-workspace/Gym/res*/*/.venv/
+/3rdparty/Gym-workspace/Gym/*/*/.venv/
 /3rdparty/Gym-workspace/Gym/.venv/
 
 # Cache

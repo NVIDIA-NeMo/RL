@@ -342,7 +342,7 @@ COPY --from=nemo-rl --link \
 COPY --from=nemo-gym --link \
     --exclude=.venv --exclude=.venv/** \
     --exclude=cache/uv --exclude=cache/uv/** \
-    --exclude=res*/*/.venv --exclude=res*/*/.venv/** \
+    --exclude=*/*/.venv --exclude=*/*/.venv/** \
     . ./3rdparty/Gym-workspace/Gym/
 
 RUN --mount=type=ssh \
@@ -856,6 +856,27 @@ if [ -z "${STRIP_UV_CACHE:-}" ]; then
 fi
 EOF
 USER root
+
+# Record whether the image's NeMo Gym is the one pinned in the NeMo RL source or came from
+# another nemo-gym build context. diff exits 1 when the trees differ; that is not an error.
+RUN --mount=type=bind,from=nemo-rl,source=3rdparty/Gym-workspace/Gym,target=/tmp/pinned-gym <<"EOF" bash -exu
+# Skip what the hermetic stage's Gym COPY leaves out (.venv, cache/uv), git metadata, and
+# what installing and importing Gym adds (Gym puts its egg-info under cache/).
+rc=0
+diff -rq --exclude=.git --exclude=.venv --exclude=uv --exclude='*.egg-info' --exclude=__pycache__ \
+    /tmp/pinned-gym /opt/nemo-rl/3rdparty/Gym-workspace/Gym > /tmp/gym-diff.txt || rc=$?
+if [ "${rc}" -gt 1 ]; then
+    exit "${rc}"
+fi
+differing=$(wc -l < /tmp/gym-diff.txt)
+rm -f /tmp/gym-diff.txt
+if [ "${differing}" -eq 0 ]; then
+    echo "pinned" > /opt/nemo_rl_gym_source
+else
+    echo "external (differs from the pinned Gym): ${differing} differing files" > /opt/nemo_rl_gym_source
+fi
+cat /opt/nemo_rl_gym_source
+EOF
 
 # Copy in source from build context (defaults to cloned repo, can be overridden)
 # Exclude pyproject.toml and uv.lock since those may be altered by build-custom-vllm.sh
