@@ -35,7 +35,6 @@ import numpy as np
 import torch
 from tensordict import TensorDict
 
-from nemo_rl.data.llm_message_utils import attach_message_log_view
 from nemo_rl.data.multimodal_utils import (
     PACKED_MULTIMODAL_FIELDS,
     PER_TOKEN_MULTIMODAL_FIELDS,
@@ -150,7 +149,6 @@ def read_columns(
     select_fields: Sequence[str],
     *,
     layout: Layout = "padded",
-    pad_value_dict: dict[str, Any] | None = None,
 ) -> BatchedDataDict[Any]:
     """``fetch_columns → materialize``, with fetches grouped by row set.
 
@@ -164,8 +162,6 @@ def read_columns(
         meta: ``KVBatchMeta`` describing the keys to fetch.
         select_fields: Fields to fetch.
         layout: Materialization layout (``"padded"`` or ``"jagged"``).
-        pad_value_dict: Per-field pad value for jagged tensors (e.g.
-            ``input_ids → pad_token_id``); defaults to 0.
 
     Returns:
         ``BatchedDataDict`` with the requested fields, materialized.
@@ -176,15 +172,12 @@ def read_columns(
     """
     td = fetch_columns(dp_client, meta, select_fields)
     pad_to_seqlen = int((meta.extra_info or {}).get(GLOBAL_FORWARD_PAD_SEQLEN, 0))
-    data = materialize(
+    return materialize(
         td,
         layout=layout,
-        pad_value_dict=pad_value_dict,
         pad_to_seqlen=pad_to_seqlen,
         tags=meta.tags,
     )
-    attach_message_log_view(data)
-    return data
 
 
 def write_columns(

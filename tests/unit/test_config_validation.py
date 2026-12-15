@@ -45,10 +45,12 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 from nemo_rl.algorithms.single_controller_utils.config import (
     validate_single_controller_config,
 )
+from nemo_rl.algorithms.single_controller_utils.simulator import SimulatorConfig
 from nemo_rl.algorithms.xtoken_off_policy_distillation import (
     MasterConfig as XTokenOffPolicyDistillationMasterConfig,
 )
 from nemo_rl.evals.eval import MasterConfig as EvalMasterConfig
+from nemo_rl.experience.interfaces import DEFAULT_POLICY_FAILURE_KINDS
 from nemo_rl.models.megatron.zero_train_gen_mismatch import (
     validate_zero_train_gen_kl,
 )
@@ -72,9 +74,8 @@ configs_dir = Path(
 config_files = glob.glob(str(configs_dir / "**/*.yaml"), recursive=True)
 assert len(config_files) > 0, "No config files found"
 
-# Every shipped config tree. Configs outside examples/configs receive only the
-# outdated-config and local-path checks; their manifests and templates
-# may lack the training schema or contain unset environment interpolations.
+# Every shipped config tree. Training configs and MM-coding recipes get full
+# schema checks. Other manifests and templates get local-path and outdated checks.
 repo_root = Path(os.path.join(os.path.dirname(absolute_path), "../..")).resolve()
 full_config_files = config_files + [
     path
@@ -129,28 +130,6 @@ def _validate_config_section(
         ) from e
 
 
-def _sync_trainer_names(tree: ast.Module) -> set[str]:
-    """Names this launcher may call its synchronous trainer by.
-
-    Two shapes ship: ``run_grpo_nemo_gym.py`` calls ``grpo_train`` directly,
-    while ``run_vlm_grpo.py`` binds whatever ``select_sync_trainer`` returned
-    and calls that. Return one or the other, never their union -- a launcher
-    that calls the factory and then ignores it in favour of ``grpo_train`` is
-    the silent-legacy-trainer bug, and a union would pass it.
-    """
-    bound = {
-        target.id
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Assign)
-        and isinstance(node.value, ast.Call)
-        and isinstance(node.value.func, ast.Name)
-        and node.value.func.id == "select_sync_trainer"
-        for target in node.targets
-        if isinstance(target, ast.Name)
-    }
-    return bound or {"grpo_train"}
-
-
 def _check_no_local_paths(path: str) -> None:
     text = Path(path).read_text().lower()
     for local_prefix in ("/lustre/", "/scratch/", "/home/"):
@@ -169,6 +148,10 @@ def _check_outdated_config(config_file: str, config: DictConfig) -> None:
     # checks do not apply to them. run_eval.py skips them for the same reason.
     if "/evals/" in config_file:
         pytest.skip("eval configs have a different structure from training configs")
+    # Loaded next to a recipe by run_single_controller_simulator.py; the entrypoint
+    # checks run on the recipe, not on the simulator config.
+    if "/simulator/" in config_file:
+        pytest.skip("simulator configs are not training configs")
 
     print(f"\nValidating config file: {config_file}")
 
@@ -199,6 +182,9 @@ def _check_required_keys(config_file: str, config: DictConfig) -> None:
     if "/evals/" in config_file:
         master_config_class = EvalMasterConfig
         config_type = "eval"
+    elif "/simulator/" in config_file:
+        master_config_class = SimulatorConfig
+        config_type = "simulator"
     elif "async_rl" in config_dict:
         # SingleController configs also carry a grpo or ppo block, so match them first.
         master_config_class = SingleControllerMasterConfig
@@ -362,6 +348,17 @@ def _check_zero_train_gen_kl(config: DictConfig) -> None:
     validate_zero_train_gen_kl(policy, check_environment=False)
 
 
+def _check_policy_failure_kinds(config: DictConfig) -> None:
+    kinds = OmegaConf.select(config, "grpo.policy_failure_kinds")
+    if kinds is None:
+        pytest.skip("No grpo.policy_failure_kinds")
+    missing = set(DEFAULT_POLICY_FAILURE_KINDS) - set(kinds)
+    assert not missing, (
+        f"grpo.policy_failure_kinds is missing default kinds {sorted(missing)}; "
+        "a config that sets this list must also list the defaults"
+    )
+
+
 @pytest.mark.parametrize("config_file", full_config_files)
 def test_shipped_config(config_file: str, subtests: pytest.Subtests) -> None:
     """Load each shipped config once and report each applicable check separately."""
@@ -369,6 +366,11 @@ def test_shipped_config(config_file: str, subtests: pytest.Subtests) -> None:
     with subtests.test(check="local_paths"):
         _check_no_local_paths(config_file)
 
+    coding_recipe = Path(
+        config_file
+    ).parent == repo_root / "examples/nemo_gym/mm_coding" and Path(
+        config_file
+    ).name.startswith("mm_coding_")
     # Load the config
     config = load_config_with_inheritance(config_file)
 
@@ -376,8 +378,8 @@ def test_shipped_config(config_file: str, subtests: pytest.Subtests) -> None:
     with subtests.test(check="outdated_config"):
         _check_outdated_config(config_file, deepcopy(config))
 
-    # Check each applicable check separately if the config is in examples/configs.
-    if config_file in config_files:
+    # Training configs and MM-coding overlays share the full schema checks.
+    if config_file in config_files or coding_recipe:
         with subtests.test(check="required_keys"):
             _check_required_keys(config_file, deepcopy(config))
         with subtests.test(check="tp_size_accuracy"):
@@ -390,6 +392,8 @@ def test_shipped_config(config_file: str, subtests: pytest.Subtests) -> None:
             _check_nccl_reshard_refit_support(deepcopy(config))
         with subtests.test(check="zero_train_gen_kl"):
             _check_zero_train_gen_kl(deepcopy(config))
+        with subtests.test(check="policy_failure_kinds"):
+            _check_policy_failure_kinds(deepcopy(config))
 
 
 @pytest.mark.parametrize(
@@ -405,9 +409,7 @@ def test_multimodal_launchers_forward_processor_to_both_trainers(
     """Keep sync and async multimodal processing wired to the processor."""
     launcher = Path(__file__).parents[2] / launcher_relpath
     tree = ast.parse(launcher.read_text())
-    dispatch_names = {"async_grpo_train": "async"} | dict.fromkeys(
-        _sync_trainer_names(tree), "sync"
-    )
+    dispatch_names = {"async_grpo_train": "async", "grpo_train": "sync"}
     trainer_calls = {
         dispatch_names[node.func.id]: node
         for node in ast.walk(tree)
@@ -458,10 +460,7 @@ def test_vlm_launcher_dispatches_on_async_grpo_enabled():
     }
 
     assert "async_grpo_train" in async_calls
-    # Which trainer the else-branch ends up in is data_plane.enabled's decision,
-    # made inside select_sync_trainer at runtime; all this can see is that the
-    # branch calls whatever the factory handed back.
-    assert sync_calls & _sync_trainer_names(tree)
+    assert "grpo_train" in sync_calls
 
 
 def test_reward_penalty_config_requires_explicit_unwanted_token_ids():

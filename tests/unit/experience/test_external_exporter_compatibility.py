@@ -20,8 +20,10 @@ import pytest
 
 pytest.importorskip("nemo_gym", reason="requires the paired Gym checkout")
 
-from nemo_gym import openai_utils, rollout_observability
+from nemo_gym import rollout_observability
+from nemo_gym.client import openai_client
 from nemo_gym.config_types import ModelServerRef
+from nemo_gym.core import responses_api_types
 from nemo_gym.openai_utils import (
     NeMoGymResponse,
     NeMoGymResponseCreateParamsNonStreaming,
@@ -72,7 +74,7 @@ def response(index: int, text: str, **updates: Any) -> NeMoGymResponse:
 def namespace() -> dict:
     return {
         name: value
-        for module in (openai_utils, rollout_observability)
+        for module in (openai_client, responses_api_types, rollout_observability)
         for name, value in vars(module).items()
         if not name.startswith("_")
     }
@@ -258,7 +260,8 @@ def test_gym_opencode_real_sqlite_export_and_episode(
     async def launch(*args: Any, **kwargs: Any) -> tuple:
         observations = _parse_opencode_session(db, "test", kwargs["trajectory"])
         items, usage = parse_opencode_session(db)
-        return items, usage, "test", observations
+        # The last element is Gym's run failure; None means the run completed.
+        return items, usage, "test", observations, None
 
     shell = SimpleNamespace(config=_config(), _run_opencode=launch)
     episode = asyncio.run(

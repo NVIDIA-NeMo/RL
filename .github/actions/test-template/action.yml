@@ -25,10 +25,6 @@ inputs:
     description: "Failure will cancel all other tests if set to true"
     required: false
     default: "false"
-  is_doc_test:
-    description: "Upload coverage as doc test"
-    required: false
-    default: "false"
   is_unit_test:
     description: "Upload coverage as unit test"
     required: false
@@ -84,8 +80,10 @@ runs:
 
     - name: Docker pull image
       shell: bash
+      env:
+        IMAGE_REF: ${{ inputs.registry }}/${{ inputs.image }}:${{ inputs.image-tag || github.run_id }}
       run: |
-        docker pull ${{ inputs.registry }}/${{ inputs.image }}:${{ inputs.image-tag || github.run_id }}
+        docker pull "$IMAGE_REF"
 
     - name: Create UUID
       id: uuid
@@ -96,13 +94,14 @@ runs:
     - name: Checkout NeMo
       id: checkout
       continue-on-error: true
-      uses: actions/checkout@v6
+      uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       env:
         DIR: ${{ github.run_id }}
       with:
         submodules: "recursive"
         path: ${{ github.run_id }}/${{steps.uuid.outputs.id }}/nemo-rl
         ref: ${{ inputs.test-commit-sha }}
+        persist-credentials: false
 
     - name: Wait before retrying checkout
       if: steps.checkout.outcome == 'failure'
@@ -113,13 +112,14 @@ runs:
 
     - name: Retry checkout NeMo
       if: steps.checkout.outcome == 'failure'
-      uses: actions/checkout@v6
+      uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       env:
         DIR: ${{ github.run_id }}
       with:
         submodules: "recursive"
         path: ${{ github.run_id }}/${{steps.uuid.outputs.id }}/nemo-rl
         ref: ${{ inputs.test-commit-sha }}
+        persist-credentials: false
 
     - name: Override Megatron-LM commit
       if: inputs.megatron-lm-commit != ''
@@ -127,6 +127,7 @@ runs:
       working-directory: ${{ github.workspace }}/${{ github.run_id }}/${{ steps.uuid.outputs.id }}/nemo-rl
       env:
         MEGATRON_LM_COMMIT: ${{ inputs.megatron-lm-commit }}
+        GH_TOKEN: ${{ github.token }}
       run: |
         megatron_lm_dir="3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM"
         bash .github/scripts/checkout-megatron-lm-commit.sh "$megatron_lm_dir" "$MEGATRON_LM_COMMIT"
@@ -145,22 +146,30 @@ runs:
       env:
         MEGATRON_LM_COMMIT: ${{ inputs.megatron-lm-commit }}
         TEST_COMMIT_SHA: ${{ inputs.test-commit-sha }}
+        UUID: ${{ steps.uuid.outputs.id }}
       run: |
         bash .github/scripts/install-megatron-lock-artifact.sh \
-          "$RUNNER_TEMP/megatron-lock-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-${{ steps.uuid.outputs.id }}" \
+          "$RUNNER_TEMP/megatron-lock-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$UUID" \
           "." "$TEST_COMMIT_SHA" "$MEGATRON_LM_COMMIT"
 
     - name: Run tests
       id: test
       shell: bash
+      env:
+        IS_UNIT_TEST: ${{ inputs.is_unit_test }}
+        SCRIPT: ${{ inputs.script }}
+        TEST_RUNNER: ${{ inputs.runner }}
+        IMAGE_REF: ${{ inputs.registry }}/${{ inputs.image }}:${{ inputs.image-tag || github.run_id }}
+        TEST_DATA_PATH: ${{ inputs.test_data_path }}
+        UUID: ${{ steps.uuid.outputs.id }}
       run: |
-        COVERAGE_PREFIX=$([[ "${{ inputs.is_doc_test }}" == "true" ]] && echo "doc-test" || ([[ "${{ inputs.is_unit_test }}" == "true" ]] && echo "unit-test" || echo "e2e"))
+        COVERAGE_PREFIX=$([[ "$IS_UNIT_TEST" == "true" ]] && echo "unit-test" || echo "e2e")
         echo "coverage-prefix=$COVERAGE_PREFIX" | tee -a "$GITHUB_OUTPUT"
 
         echo -e "\033[1;34m┌─ launching test ─────────────────────────────────────────────────────────┐\033[0m"
-        echo -e "\033[1;34m│  script    : ${{ inputs.script }}\033[0m"
-        echo -e "\033[1;34m│  runner    : ${{ inputs.runner }}\033[0m"
-        echo -e "\033[1;34m│  container : ${{ inputs.registry }}/${{ inputs.image }}:${{ inputs.image-tag || github.run_id }}\033[0m"
+        echo -e "\033[1;34m│  script    : ${SCRIPT}\033[0m"
+        echo -e "\033[1;34m│  runner    : ${TEST_RUNNER}\033[0m"
+        echo -e "\033[1;34m│  container : ${IMAGE_REF}\033[0m"
         # Expose the host's RDMA devices so mooncake_cpu tests exercise the real
         # transport instead of finding no verbs device and skipping. A container
         # sees the host's /sys/class/infiniband but does NOT inherit
@@ -177,7 +186,7 @@ runs:
         # --device against a missing path makes docker run itself fail, which
         # would break every test rather than only the RDMA ones — hence the
         # host-side check (see detect_rdma.sh for what it gates on).
-        source "${{ github.workspace }}/${{ github.run_id }}/${{ steps.uuid.outputs.id }}/nemo-rl/tests/scripts/detect_rdma.sh"
+        source "${{ github.workspace }}/${{ github.run_id }}/${UUID}/nemo-rl/tests/scripts/detect_rdma.sh"
         RDMA_FLAGS=()
         # MC_ENABLE_DEST_DEVICE_AFFINITY is normally decided by
         # configure_engine_env in nemo_rl/data_plane/adapters/transfer_queue_env.py,
@@ -189,7 +198,7 @@ runs:
         # devices but not their RoCE netdevs (gpuNrdma0), so UCX's default
         # "route" check fails on if_nametoindex and nixl finds no transport
         # (NIXL_ERR_BACKEND). Mooncake reads the netdev name from sysfs only.
-        if [[ "${{ inputs.is_doc_test }}" != "true" ]] && rdma_device_available; then
+        if rdma_device_available; then
           RDMA_FLAGS=(--device=/dev/infiniband --cap-add=IPC_LOCK --ulimit memlock=-1
                       --env NEMO_RL_REQUIRE_MOONCAKE=1
                       --env MC_ENABLE_DEST_DEVICE_AFFINITY=1
@@ -208,7 +217,7 @@ runs:
           --shm-size=64g \
           "${RDMA_FLAGS[@]}" \
           --env TRANSFORMERS_OFFLINE=0 \
-          --env GHA_RUNNER=${{ inputs.runner }} \
+          --env GHA_RUNNER="$TEST_RUNNER" \
           --env NEMO_RL_REQUIRE_ALLOY=1 \
           --env HYDRA_FULL_ERROR=1 \
           --env HF_HOME=/home/TestData/nemo-rl/hf_home \
@@ -217,13 +226,13 @@ runs:
           --env HF_TOKEN \
           ${{ inputs.is_fork_pr == 'true' && '--env HF_HUB_OFFLINE=1' || '' }} \
           ${{ inputs.image-tag != '' && '--env FAST=1' || '' }} \
-          --volume $(pwd)/${{ github.run_id }}/${{steps.uuid.outputs.id }}/nemo-rl:/opt/nemo-rl \
+          --volume "$(pwd)/${{ github.run_id }}/${UUID}/nemo-rl:/opt/nemo-rl" \
           --volume $GITHUB_ACTION_DIR:$GITHUB_ACTION_DIR \
-          --volume ${{ inputs.test_data_path }}/nemo-rl/datasets:/opt/nemo-rl/datasets:ro \
-          --volume ${{ inputs.test_data_path }}/nemo-rl/checkpoints:/home/TestData/nemo-rl/checkpoints:ro \
-          --volume ${{ inputs.test_data_path }}/nemo-rl/hf_home/hub:/home/TestData/nemo-rl/hf_home/hub \
-          --volume ${{ inputs.test_data_path }}/nemo-rl/hf_datasets_cache:/home/TestData/nemo-rl/hf_datasets_cache \
-          ${{ inputs.registry }}/${{ inputs.image }}:${{ inputs.image-tag || github.run_id }} bash -eux -o pipefail -c '\
+          --volume "${TEST_DATA_PATH}/nemo-rl/datasets:/opt/nemo-rl/datasets:ro" \
+          --volume "${TEST_DATA_PATH}/nemo-rl/checkpoints:/home/TestData/nemo-rl/checkpoints:ro" \
+          --volume "${TEST_DATA_PATH}/nemo-rl/hf_home/hub:/home/TestData/nemo-rl/hf_home/hub" \
+          --volume "${TEST_DATA_PATH}/nemo-rl/hf_datasets_cache:/home/TestData/nemo-rl/hf_datasets_cache" \
+          "$IMAGE_REF" bash -eux -o pipefail -c '\
             git config --global --add safe.directory /opt/nemo-rl
             git config --global --add safe.directory /opt/nemo-rl/3rdparty/Gym-workspace/Gym
             # This is needed since we create virtualenvs in the workspace, so this allows it to be cleaned up if necessary
@@ -232,25 +241,21 @@ runs:
             # fingerprint once upfront instead of using NRL_FORCE_REBUILD_VENVS=true which
             # rebuilds on every Ray remote call.
             if [[ "${FAST:-0}" == "1" ]]; then
-              if [[ "${{ inputs.is_doc_test }}" == "true" ]]; then
-                UV_LINK_MODE=symlink uv sync --inexact
-              else
-                UV_LINK_MODE=symlink uv run nemo_rl/utils/prefetch_venvs.py
-              fi
+              UV_LINK_MODE=symlink uv run nemo_rl/utils/prefetch_venvs.py
               python tools/generate_fingerprint.py > /opt/nemo_rl_container_fingerprint
             fi
-            bash tests/${{ inputs.is_doc_test == 'true' && 'docs' || (inputs.is_unit_test == 'true' && 'unit' || 'functional') }}/${{ inputs.script }}.sh && \
+            bash tests/${{ inputs.is_unit_test == 'true' && 'unit' || 'functional' }}/'"${SCRIPT}"'.sh && \
             echo "Finished successfully." || echo "Did not finish."' 2>&1 | tee err.log
         echo "::endgroup::"
         }
 
         run_shard
         if ! tail -n 1 err.log | grep -q "Finished successfully."; then
-          patterns_file="${{ github.workspace }}/${{ github.run_id }}/${{ steps.uuid.outputs.id }}/nemo-rl/.github/scripts/known-flake-patterns.txt"
+          patterns_file="${{ github.workspace }}/${{ github.run_id }}/${UUID}/nemo-rl/.github/scripts/known-flake-patterns.txt"
           flake_line=$(grep -m 1 -E -f <(grep -vE '^[[:space:]]*(#|$)' "$patterns_file") err.log | cut -c1-300 || true)
           if [[ -n "$flake_line" ]]; then
-            echo "::warning title=Known flake, re-running ${{ inputs.script }}::${flake_line}"
-            echo "Re-ran \`${{ inputs.script }}\` once after a known flake: \`${flake_line}\`" >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning title=Known flake, re-running ${SCRIPT}::${flake_line}"
+            echo "Re-ran \`${SCRIPT}\` once after a known flake: \`${flake_line}\`" >> "$GITHUB_STEP_SUMMARY"
             mv err.log err.attempt1.log
             run_shard
           fi
@@ -260,13 +265,17 @@ runs:
       id: check
       shell: bash -e -u -o pipefail {0}
       if: always()
+      env:
+        COVERAGE_PREFIX: ${{ steps.test.outputs.coverage-prefix }}
+        IS_OPTIONAL: ${{ inputs.is_optional }}
+        SCRIPT: ${{ inputs.script }}
       run: |
-        coverage_report=coverage-${{ steps.test.outputs.coverage-prefix }}-${{ github.run_id }}-$(uuidgen)
+        coverage_report="coverage-${COVERAGE_PREFIX}-${{ github.run_id }}-$(uuidgen)"
         echo "coverage_report=$coverage_report" | tee -a "$GITHUB_OUTPUT"
 
         IS_SUCCESS=$(tail -n 1 err.log | grep -q "Finished successfully." && echo "true" || echo "false")
 
-        if [[ "$IS_SUCCESS" == "false" && "${{ inputs.is_optional }}" == "true" ]]; then
+        if [[ "$IS_SUCCESS" == "false" && "$IS_OPTIONAL" == "true" ]]; then
           echo "::warning::Test failed but is marked optional — treating as success."
           IS_SUCCESS=true
         fi
@@ -275,24 +284,24 @@ runs:
           echo -e "\033[1;32m╔══════════════════════════════════════════════════════════════════════════╗\033[0m"
           echo -e "\033[1;32m║                                                                          ║\033[0m"
           echo -e "\033[1;32m║   ✅  PASSED                                                             ║\033[0m"
-          echo -e "\033[1;32m║   ${{ inputs.script }}\033[0m"
+          echo -e "\033[1;32m║   ${SCRIPT}\033[0m"
           echo -e "\033[1;32m║                                                                          ║\033[0m"
           echo -e "\033[1;32m╚══════════════════════════════════════════════════════════════════════════╝\033[0m"
-          echo "::notice title=Result::✅ ${{ inputs.script }} — PASSED"
+          echo "::notice title=Result::✅ ${SCRIPT} — PASSED"
           exit 0
         else
           echo -e "\033[1;31m╔══════════════════════════════════════════════════════════════════════════╗\033[0m"
           echo -e "\033[1;31m║                                                                          ║\033[0m"
           echo -e "\033[1;31m║   ❌  FAILED                                                             ║\033[0m"
-          echo -e "\033[1;31m║   ${{ inputs.script }}\033[0m"
+          echo -e "\033[1;31m║   ${SCRIPT}\033[0m"
           echo -e "\033[1;31m║                                                                          ║\033[0m"
           echo -e "\033[1;31m╚══════════════════════════════════════════════════════════════════════════╝\033[0m"
-          echo "::error title=Result::❌ ${{ inputs.script }} — FAILED"
+          echo "::error title=Result::❌ ${SCRIPT} — FAILED"
           exit 1
         fi
 
     - name: Upload artifacts
-      uses: actions/upload-artifact@v6
+      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
       if: ${{ steps.check.outputs.coverage_report != 'none' }}
       with:
         name: ${{ steps.check.outputs.coverage_report }}
@@ -301,7 +310,7 @@ runs:
         include-hidden-files: true
 
     - name: Upload nemo_gym actual test data
-      uses: actions/upload-artifact@v6
+      uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
       if: always()
       with:
         name: actual_test_nemo_gym_sanity-${{ github.run_id }}
@@ -312,5 +321,7 @@ runs:
     - name: Container shutdown
       if: always()
       shell: bash
+      env:
+        UUID: ${{ steps.uuid.outputs.id }}
       run: |
-        rm -rf $(pwd)/${{ github.run_id }}/${{steps.uuid.outputs.id }} || true
+        rm -rf "$(pwd)/${{ github.run_id }}/${UUID}" || true

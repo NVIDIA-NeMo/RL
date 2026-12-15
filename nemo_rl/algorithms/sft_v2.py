@@ -30,7 +30,11 @@ from pydantic import BaseModel
 from transformers import PreTrainedTokenizerBase
 
 from nemo_rl.algorithms.loss.loss_functions import NLLLossFn
-from nemo_rl.algorithms.metric_utils import SETUP_TIMING_PREFIX, SetupTimingMetrics
+from nemo_rl.algorithms.metric_utils import (
+    SETUP_TIMING_PREFIX,
+    TOTAL_FLOPS_KEY,
+    SetupTimingMetrics,
+)
 from nemo_rl.algorithms.sft import SFTConfig
 from nemo_rl.algorithms.utils import set_seed
 from nemo_rl.data import DataConfig
@@ -86,6 +90,9 @@ VALID_TOKENS_PER_SECOND_KEY = "valid_tokens_per_second"
 # :func:`_energon_fanout_attributes`.
 ENERGON_WORKERS_PER_RANK_ATTR = "rl.energon.workers_per_rank"
 ENERGON_IN_FLIGHT_ATTR = "rl.energon.batches_in_flight_per_rank"
+
+# SFTv2 drives the Energon loader this worker hosts on each DP owner.
+SFT_V2_WORKER = "nemo_rl.data.energon.sft_worker.SFTMegatronPolicyWorker"
 
 SFT_V2_TEED_METRICS = (
     TeedMetric(
@@ -240,7 +247,7 @@ class SFTSingleControllerActor:
         # wall clock in __init__, so a driver-built one would count the
         # cluster and policy setup against the training budget.
         self._timeout = TimeoutChecker(
-            timeout=master_config.checkpointing.get("checkpoint_must_save_by"),
+            timeout=master_config.checkpointing.checkpoint_must_save_by,
             fit_last_save_time=True,
         )
         self._timeout.start_iterations()
@@ -438,7 +445,7 @@ class SFTSingleControllerActor:
                 metrics[key] = np.sum(values).item()
         for key, value in train_results.get("moe_metrics", {}).items():
             metrics[f"moe/{key}"] = value
-        for key in ("total_flops", "num_ranks", "theoretical_tflops"):
+        for key in (TOTAL_FLOPS_KEY, "num_ranks", "theoretical_tflops"):
             if key in train_results:
                 metrics[key] = train_results[key]
         return metrics
@@ -456,12 +463,12 @@ class SFTSingleControllerActor:
 
     def _should_save(self, *, save_by_timeout: bool) -> bool:
         config = self._master_config.checkpointing
-        ft_save_period = config.get("ft_save_period")
+        ft_save_period = config.ft_save_period
         steps = self._save_state.total_steps
-        return bool(config["enabled"]) and (
+        return bool(config.enabled) and (
             save_by_timeout
             or steps == self._max_steps
-            or steps % config["save_period"] == 0
+            or steps % config.save_period == 0
             or (ft_save_period is not None and steps % ft_save_period == 0)
         )
 
@@ -471,7 +478,7 @@ class SFTSingleControllerActor:
         Called every step rather than only on a save so a name that no step
         produces fails on step 1 instead of at the first checkpoint.
         """
-        metric_name = self._master_config.checkpointing["metric_name"]
+        metric_name = self._master_config.checkpointing.metric_name
         if metric_name is None:
             return {}
         # setup_sft_v2 already rejected anything but a train: name.
@@ -562,13 +569,22 @@ def setup_sft_v2(
     """Build the V2 cluster, TQPolicy, placement, and resume state."""
     setup_started = time.monotonic()
     set_seed(master_config.sft.seed)
-    pretrained_checkpoint = master_config.checkpointing.get("pretrained_checkpoint")
+    pretrained_checkpoint = master_config.checkpointing.pretrained_checkpoint
     if pretrained_checkpoint is not None:
         master_config.policy["pretrained_checkpoint"] = pretrained_checkpoint
     if master_config.data.get("backend") != "energon":
         raise ValueError("SFTv2 requires data.backend=energon.")
     if not master_config.policy["megatron_cfg"]["enabled"]:
         raise ValueError("SFTv2 supports only the Megatron policy backend.")
+    if master_config.policy.get("quant_cfg") is not None:
+        raise ValueError("SFTv2 does not support policy.quant_cfg.")
+    configured_worker = master_config.policy.get("worker_extension_cls_fqn")
+    if configured_worker not in (None, SFT_V2_WORKER):
+        raise ValueError(
+            f"SFTv2 requires policy.worker_extension_cls_fqn={SFT_V2_WORKER!r}, "
+            f"got {configured_worker!r}."
+        )
+    master_config.policy["worker_extension_cls_fqn"] = SFT_V2_WORKER
     if master_config.sft.defer_async_checkpoint_finalize:
         megatron_checkpoint_cfg = master_config.policy["megatron_cfg"].get("checkpoint")
         if not (
@@ -614,7 +630,7 @@ def setup_sft_v2(
         raise ValueError("SFTv2 reads no validation source. Set data.validation=null.")
     # Same reason: only train metrics exist here, so a val: name would leave
     # keep_top_k ranking every checkpoint on a metric that is never written.
-    metric_name = master_config.checkpointing["metric_name"]
+    metric_name = master_config.checkpointing.metric_name
     if metric_name is not None and not metric_name.startswith("train:"):
         raise ValueError(
             "SFTv2 can rank checkpoints on training metrics only. Set "
@@ -706,9 +722,6 @@ def setup_sft_v2(
         optimizer_path=optimizer_path,
         init_optimizer=True,
         init_reference_model=False,
-        worker_extension_cls_fqn=(
-            "nemo_rl.data.energon.sft_worker.SFTMegatronPolicyWorker"
-        ),
         dp_cfg=master_config.data_plane,
     )
     policy_seconds = time.monotonic() - policy_started

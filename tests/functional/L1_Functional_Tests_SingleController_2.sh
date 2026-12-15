@@ -42,6 +42,12 @@ run_test fast uv run --no-sync bash ./tests/functional/grpo_megatron_generation_
 # caught by nothing, because a wedged job produces no exception and no failing assertion
 # anywhere else.
 run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_single_controller_chaos.sh
+# Token-capture (gate-authoritative) path: same SC+Gym smoke with the gate
+# custodying token lineage and the finalizer publishing training rows. Captured
+# logprobs are packed (packed_capture_logprobs), which must change only speed.
+run_test fast uv run --no-sync bash ./tests/functional/grpo_async_gym_single_controller.sh ++token_capture.enabled=true ++policy.generation.vllm_cfg.flat_logprobs=true ++policy.generation.vllm_cfg.packed_capture_logprobs=true
+# Same SC+Gym smoke with the refit run in a separate RefitActor.
+run_test fast uv run --no-sync bash ./tests/functional/grpo_async_gym_single_controller.sh ++async_rl.refit_actor.enabled=true
 # Full mode only: the same Gym run, but with NeMo-Gym pointed at the NeMo-RL-owned router.
 # Without this the router has no functional coverage at all -- the default Gym run above
 # leaves it disabled, so a regression in the proxy would ship silently.
@@ -106,6 +112,8 @@ run_test      env REFIT_TRANSPORT=nccl_reshard uv run --no-sync bash ./tests/fun
 # chance -- it both passed and wedged on consecutive runs of identical code. This is the
 # only test that reliably exercises the abort-and-rebuild path.
 run_test      env KILL_DURING_REFIT=true uv run --no-sync bash ./tests/functional/grpo_sc_generation_shard_recovery.sh
+# The same mid-refit kill with the refit run in a separate RefitActor.
+run_test      env KILL_DURING_REFIT=true uv run --no-sync bash ./tests/functional/grpo_sc_generation_shard_recovery.sh async_rl.refit_actor.enabled=true
 # ...and the same mid-refit kill on the RESHARD transport, which is a different abort.
 #
 # The two are not interchangeable. The collective path aborts one communicator; reshard
