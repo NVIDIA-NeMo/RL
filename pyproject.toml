@@ -188,8 +188,9 @@ vllm = [
   # (vllm.third_party.deep_gemm) and only falls back to it when `import deep_gemm`
   # fails, so a separately pinned build would shadow the one vLLM was tested with.
   # No deep_ep either: the pinned DeepEP compiles as C++17, which torch 2.14's
-  # headers reject, and NeMo-RL's vLLM engines use vLLM's default
-  # allgather_reducescatter all2all backend, which does not need it.
+  # headers reject, and vLLM's default `auto` all2all backend resolves to
+  # allgather_reducescatter or FlashInfer's NVLink all2all, neither of which
+  # needs it.
   # PyPI publishes the default cu130 wheels for both supported architectures.
   # https://github.com/vllm-project/vllm/releases/tag/v0.35.0
   "vllm==0.35.0",
