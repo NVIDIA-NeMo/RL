@@ -49,8 +49,8 @@ from nemo_rl.algorithms.loss.score_centering import compute_score_centering_term
 from nemo_rl.algorithms.loss.triage import (
     REPAIR_WEIGHT_KEY,
     TriageConfig,
-    gate_weights,
-    repair_penalty,
+    compute_triage_gate_weights,
+    compute_triage_repair_penalty,
 )
 from nemo_rl.algorithms.utils import (
     calculate_kl,
@@ -1134,7 +1134,7 @@ class ClippedPGLossFn(LossFunction):
         gate = None
         if self.triage.enabled:
             # Frozen, mean-one weights preserve the existing actor denominator.
-            gate, gated = gate_weights(
+            gate, gated = compute_triage_gate_weights(
                 prev_logprobs - generation_logprobs,
                 advantages=advantages,
                 mask=mask,
@@ -1172,7 +1172,7 @@ class ClippedPGLossFn(LossFunction):
         )
 
         if self.triage.repair_enabled:
-            penalties = repair_penalty(
+            penalties = compute_triage_repair_penalty(
                 curr_logprobs - generation_logprobs,
                 advantages=advantages,
                 mask=mask,

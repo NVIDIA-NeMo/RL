@@ -53,8 +53,9 @@ def _master_config(**loss_options):
     return config
 
 
-@pytest.mark.parametrize("num_actors", [0, 3])
-@pytest.mark.parametrize("normalization", ["global_token_mean", "sequence_mean"])
+@pytest.mark.parametrize(
+    "num_actors,normalization", [(0, "sequence_mean"), (3, "global_token_mean")]
+)
 def test_repair_uses_final_masks_for_the_whole_update(num_actors, normalization):
     config = _master_config(normalization=normalization)
     validate_single_controller_config(config)

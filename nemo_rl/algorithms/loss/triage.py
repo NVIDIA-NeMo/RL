@@ -61,7 +61,7 @@ def _segment_sum(values: Tensor, ids: Tensor, size: int) -> Tensor:
     return out.scatter_add_(1, ids, values)
 
 
-def _segments(active: Tensor, size: int) -> tuple[Tensor, Tensor]:
+def _get_segment_ids_and_counts(active: Tensor, size: int) -> tuple[Tensor, Tensor]:
     """Anchor windows at the first response token, preserving internal mask gaps."""
     width = active.shape[-1]
     if width == 0:
@@ -80,14 +80,14 @@ def _segment_stats(
     Only the sign of the mean advantage matters. Fractional sample weights
     belong in the outer reduction, not in the segment statistics.
     """
-    ids, counts = _segments(active, size)
+    ids, counts = _get_segment_ids_and_counts(active, size)
     gap = _segment_sum(delta * active.float(), ids, size) / counts.clamp_min(1)
     advantage = _segment_sum(advantages.detach().float() * active, ids, size)
     return ids, gap, advantage
 
 
 @torch.no_grad()
-def gate_weights(
+def compute_triage_gate_weights(
     delta: Tensor, *, advantages: Tensor, mask: Tensor, cfg: TriageConfig
 ) -> tuple[Tensor, Tensor]:
     """Return mean-one weights per response and the raw gated-token indicator."""
@@ -116,7 +116,7 @@ def gate_weights(
     return raw / torch.where(active, mean, 1.0), raw < 1
 
 
-def repair_penalty(
+def compute_triage_repair_penalty(
     delta: Tensor, *, advantages: Tensor, mask: Tensor, cfg: TriageConfig
 ) -> Tensor:
     """Sum one-sided pseudo-Huber penalties on positive-advantage segments per row."""
@@ -130,7 +130,7 @@ def repair_penalty(
 
 
 @torch.no_grad()
-def repair_weight(
+def compute_triage_repair_normalizer(
     token_mask: Tensor,
     *,
     sample_mask: Tensor,
@@ -140,7 +140,7 @@ def repair_weight(
     """Convert the actor's final division into a mean over the update's valid segments."""
     tokens = token_mask[:, 1:].float()
     samples = sample_mask.float()
-    _, counts = _segments(tokens > 0, segment_size)
+    _, counts = _get_segment_ids_and_counts(tokens > 0, segment_size)
     segments = ((counts > 0).sum(-1) * samples).sum()
     outer = (tokens * samples[:, None]).sum() if token_normalized else samples.sum()
     weight = torch.where(segments > 0, outer / segments, 0.0)

@@ -63,7 +63,10 @@ from nemo_rl.algorithms.loss.interfaces import (
     ObjectiveReduction,
     make_objective_reduction,
 )
-from nemo_rl.algorithms.loss.triage import REPAIR_WEIGHT_KEY, repair_weight
+from nemo_rl.algorithms.loss.triage import (
+    REPAIR_WEIGHT_KEY,
+    compute_triage_repair_normalizer,
+)
 from nemo_rl.algorithms.reward_functions import apply_reward_shaping
 from nemo_rl.algorithms.single_controller_utils.config import (
     AdvantageConfig,
@@ -971,7 +974,7 @@ class AdvantageComputer:
             group_indices=prompt_ids.squeeze(-1),
         )
         if cfg.repair_segment_size is not None:
-            extra_fields[REPAIR_WEIGHT_KEY] = repair_weight(
+            extra_fields[REPAIR_WEIGHT_KEY] = compute_triage_repair_normalizer(
                 token_mask,
                 sample_mask=final_sample_mask,
                 segment_size=cfg.repair_segment_size,

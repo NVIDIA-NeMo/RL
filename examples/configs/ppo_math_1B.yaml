@@ -106,7 +106,6 @@ loss_fn:
   enable_torch_compile: false
   # Score centering (https://arxiv.org/abs/2609.20807); needs policy.generation.top_logprobs > 0.
   score_centering: false
-  triage: {enabled: false}  # SingleController GRPO only
 
 value_loss_fn:
   scale: 0.4
