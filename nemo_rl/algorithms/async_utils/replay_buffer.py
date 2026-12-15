@@ -934,6 +934,10 @@ class ReplayBufferImpl(ReplayBufferProtocol):
                 incomplete current/future target steps are kept for gap filling.
             max_age_steps: Maximum allowed age for restored trajectories. When
                 provided, stale trajectories are removed during restore.
+            consumed_task_indices: Task ordinals already trained. Matching
+                restored prompt groups are removed before checking target
+                completeness. ``None`` or an empty iterable leaves groups
+                unchanged by this filter.
 
         Raises:
             ValueError: If the checkpoint is missing required fields or has

@@ -531,6 +531,44 @@ class TestReplayBufferImplCheckpointing:
             torch.tensor([[1.0, 2.0], [1.0, 2.0]]),
         )
 
+    def test_local_actor_side_checkpoint_filters_consumed_task_indices(self, tmp_path):
+        checkpoint_path = tmp_path / "replay_buffer.pt"
+        source = ReplayBufferImpl(max_size=10, drop_incomplete_targets_on_restore=False)
+        for task_index in (100, 101):
+            assert (
+                source.add(
+                    {
+                        "batch": {"data": f"task_{task_index}"},
+                        "rollout_metrics": {},
+                        "_ng_task_index": task_index,
+                    },
+                    weight_version=4,
+                    target_weight_version=5,
+                )
+                == "success"
+            )
+
+        assert source.save_to_path(str(checkpoint_path)) == 2
+
+        restored = ReplayBufferImpl(
+            max_size=10, drop_incomplete_targets_on_restore=False
+        )
+        metadata = restored.load_from_path(
+            str(checkpoint_path),
+            num_prompts_per_step=2,
+            current_training_step=5,
+            max_age_steps=1,
+            consumed_task_indices=[100],
+        )
+
+        assert metadata == {
+            "num_trajectories": 2,
+            "next_ng_task_index": 102,
+            RETAINED_TASK_INDICES_KEY: [101],
+        }
+        assert restored.size() == 1
+        assert restored.get_trajectories_needed(5, 2) == 1
+
     def test_local_restore_merges_pre_taskset_batches_with_new_batches(self, tmp_path):
         def flat_group(agent_name: str, *, with_attribution_key: bool) -> dict:
             batch = BatchedDataDict(
