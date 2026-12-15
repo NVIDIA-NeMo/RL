@@ -1191,9 +1191,8 @@ class RolloutReassembler:
                 len(manifest_rows) - token_in_calls
             )
             metrics["finalize/token_in_rate"] = token_in_calls / len(manifest_rows)
-            # Which reason started each text root: only first_call is expected
-            # on every rollout. Derived from Gym's type so a new reason gets a
-            # bucket automatically.
+            # Root reasons follow Gym's per-agent/model lineage; a rollout may
+            # have several first_call roots. New Gym reasons get a bucket.
             from typing import get_args
 
             from nemo_gym.token_id_capture.staging.records import RootReason
@@ -1205,8 +1204,8 @@ class RolloutReassembler:
                 metrics[f"finalize/root_reason_{reason}_count"] = float(
                     root_reasons[reason]
                 )
-            # A root after the first call re-rendered its whole history from
-            # text, so its length bounds the tokens that could have shifted.
+            # Full non-first-root tokens, not measured text-render work:
+            # token-only roots may arrive with an already-tokenized history.
             metrics["finalize/rerooted_tokens"] = float(
                 sum(
                     record["delta_len"]
