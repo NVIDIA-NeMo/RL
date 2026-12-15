@@ -96,6 +96,8 @@ This section covers the internal architecture of async GRPO and includes detaile
 
 The async GRPO implementation consists of three main components:
 
+<span id="main-training-loop-async-grpo-train-in-grpo-py"></span>
+
 #### 1. Main Training Loop (`async_grpo_train` in `grpo.py`)
 - Coordinates overall training process
 - Samples trajectories from replay buffer
@@ -103,12 +105,16 @@ The async GRPO implementation consists of three main components:
 - Handles validation and checkpointing
 - Manages weight synchronization between training and generation
 
+<span id="async-trajectory-collector-asynctrajectorycollector-in-async-utils-trajectory-collector-py"></span>
+
 #### 2. Async Trajectory Collector (`AsyncTrajectoryCollector` in `async_utils/trajectory_collector.py`)
 - Runs in background Ray actor
 - Continuously generates trajectories using current policy weights
 - Manages generation scheduling and weight version tracking
 - Handles pause/resume for weight updates and validation
 - Coordinates with replay buffer for trajectory storage
+
+<span id="replay-buffer-replaybuffer-in-async-utils-replay-buffer-py"></span>
 
 #### 3. Replay Buffer (`ReplayBuffer` in `async_utils/replay_buffer.py`)
 - Stores generated trajectories with metadata

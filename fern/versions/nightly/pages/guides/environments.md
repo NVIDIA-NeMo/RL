@@ -160,12 +160,16 @@ In GRPO training, resources are allocated across three main components:
 
 The resource allocation logic works as follows:
 
+<span id="single-node-setup-num-nodes-1"></span>
+
 #### Single-Node Setup (`num_nodes: 1`)
 - All components share the same node
 - GPUs are divided between policy training, generation, and reward model
 - Example: 
     1. Policy and generation colocated: 8 GPUs total = 4 for colocated policy and generation + 4 for reward model
     2. Policy and generation non-colocated: 8 GPUs total = 2 for policy + 2 for generation + 4 for reward model
+
+<span id="multi-node-setup-num-nodes-1"></span>
 
 #### Multi-Node Setup (`num_nodes > 1`)
 - Policy training, generation, and reward model environment can be distributed across different nodes.
@@ -222,6 +226,8 @@ The local provider runs the model's code directly on the host, without isolation
 ## Registering Custom Environments
 
 NeMo RL provides a flexible environment registration mechanism that allows you to add custom environments without modifying the source code.
+
+<span id="using-the-register-env-interface"></span>
 
 ### Using the `register_env` Interface
 

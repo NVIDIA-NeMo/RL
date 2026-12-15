@@ -114,7 +114,11 @@ Each stage is launched with `super_launch.sh`. Set the following variables befor
 
 The launch examples below use the H100 prod configs. For stages with GPU judge servers, set `SBATCH_NUM_NODES` to the total node count so SLURM allocates both the NeMo-RL nodes and the extra NeMo-Gym nodes. Lower-DP H100 variants are available under `examples/nemo_gym/nemotron-3-super/small_scale/`.
 
+<span id="stage-1-rlvr"></span>
+
 ### Stage 1 - RLVR
+
+<span id="stage-1-1-rlvr-1-183-h100-gpu-nodes"></span>
 
 #### Stage 1.1 - RLVR 1 (183 H100 GPU nodes)
 ```bash
@@ -136,6 +140,8 @@ SBATCH_NUM_NODES=183 \
 bash super_launch.sh
 ```
 
+<span id="stage-1-2-rlvr-2-183-h100-gpu-nodes"></span>
+
 #### Stage 1.2 - RLVR 2 (183 H100 GPU nodes)
 ```bash
 EXP_NAME=stage1.2-rlvr2 \
@@ -155,6 +161,8 @@ SLURM_ACCOUNT=$SLURM_ACCOUNT \
 SBATCH_NUM_NODES=183 \
 bash super_launch.sh
 ```
+
+<span id="stage-1-3-rlvr-3-183-h100-gpu-nodes"></span>
 
 #### Stage 1.3 - RLVR 3 (183 H100 GPU nodes)
 ```bash
@@ -176,7 +184,11 @@ SBATCH_NUM_NODES=183 \
 bash super_launch.sh
 ```
 
+<span id="stage-2-swe"></span>
+
 ### Stage 2 - SWE
+
+<span id="stage-2-1-swe-1-64-h100-gpu-nodes"></span>
 
 #### Stage 2.1 - SWE 1 (64 H100 GPU nodes)
 ```bash
@@ -193,6 +205,8 @@ SLURM_PARTITION=$SLURM_PARTITION \
 SLURM_ACCOUNT=$SLURM_ACCOUNT \
 bash super_launch.sh
 ```
+
+<span id="stage-2-2-swe-2-64-h100-gpu-nodes"></span>
 
 #### Stage 2.2 - SWE 2 (64 H100 GPU nodes)
 
@@ -229,6 +243,8 @@ SLURM_ACCOUNT=$SLURM_ACCOUNT \
 SIF_DIR=/path/to/sif \
 bash super_launch.sh
 ```
+
+<span id="stage-3-rlhf-100-h100-gpu-nodes"></span>
 
 ### Stage 3 - RLHF (100 H100 GPU nodes)
 ```bash

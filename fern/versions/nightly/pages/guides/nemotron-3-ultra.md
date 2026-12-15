@@ -232,6 +232,8 @@ bash examples/nemo_gym/nemotron-3-ultra/ultra_launch.sh
 
 That allocates 64 + 172 + 4 = 240 NeMo RL nodes (a multiple of `SEGMENT_SIZE`, with Gym now hosting only the safety judge) plus 16 GenRM + 4 NL2Bash = 20 external nodes. Set only `GENRM_MODEL` or only `NL2BASH_JUDGE_MODEL` to move just that judge out of Gym — useful for the teacher stages, which declare only the judges they use.
 
+<span id="stage-1-student-rlvr"></span>
+
 ## Stage 1 — Student RLVR
 
 GRPO with verifiable rewards on the Ultra SFT checkpoint.
@@ -247,6 +249,8 @@ Student RLVR is split into two phases that share the same `EXP_NAME` so the seco
 | `group_answer_length_penalty_coeff` | 0.25 | 0.08 |
 
 Both phases share TP=8, EP=64, CP=8, PP=1, GBS=8192 (512 prompts × 16 generations), advantage clip ±20, and the 256-node cluster shape.
+
+<span id="phase-1-49k-context-128-steps"></span>
 
 ### Phase 1 — 49k context, 128 steps
 
@@ -272,6 +276,8 @@ HF_HOME=/path/to/hf_cache \
 HF_TOKEN=$HF_TOKEN \
 bash examples/nemo_gym/nemotron-3-ultra/ultra_launch.sh
 ```
+
+<span id="phase-2-65k-context-50-more-steps"></span>
 
 ### Phase 2 — 65k context, ~50 more steps
 
@@ -303,6 +309,8 @@ bash examples/nemo_gym/nemotron-3-ultra/ultra_launch.sh
 Note: Phase 1 and Phase 2 use different training blends (`rlvr1.train.jsonl` and `rlvr2.train.jsonl`); see the [Download and prepare the data](#download-and-prepare-the-data) section above.
 
 The launcher reports the experiment directory layout, sample monitoring commands, and (on submission) the SLURM job id.
+
+<span id="stage-2-teacher-training"></span>
 
 ## Stage 2 — Teacher training
 
@@ -523,6 +531,8 @@ HF_HOME=/path/to/hf_cache \
 HF_TOKEN=$HF_TOKEN \
 bash examples/nemo_gym/nemotron-3-ultra/ultra_launch.sh
 ```
+
+<span id="stage-3-mopd"></span>
 
 ## Stage 3 — MOPD
 

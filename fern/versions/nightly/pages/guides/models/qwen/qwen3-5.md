@@ -24,6 +24,8 @@ Model support is tracked in two stages:
 
 The Qwen3.5 family is supported on both the Megatron (MCore) and Automodel backends. The specific configurations shipped as [example recipes](#example-recipes) below are the ones that have been **Long-Run Convergence Validated**. Other variants and configurations are runnable but have not all been validated for long-run convergence.
 
+<span id="what-s-supported"></span>
+
 ## What's Supported
 
 | Model | Modality | Training backend | Parallelism | Inference |
@@ -74,6 +76,8 @@ uv run examples/run_grpo.py \
   --config examples/configs/recipes/llm/grpo-qwen3.5-9b-1n8g-megatron.yaml
 ```
 
+<span id="b-a3b-grpo-megatron-or-automodel"></span>
+
 ### 35B-A3B GRPO (Megatron or AutoModel)
 
 Select the backend you want to validate. Both backends support Context Parallel for the 35B-A3B LLM; Megatron additionally supports Tensor Parallel.
@@ -110,6 +114,8 @@ uv run examples/run_grpo.py \
   grpo.max_val_samples=960 \
   grpo.val_batch_size=960
 ```
+
+<span id="step-long-run-results"></span>
 
 #### 100-Step Long-Run Results
 

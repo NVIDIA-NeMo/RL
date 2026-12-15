@@ -7,6 +7,8 @@ This page describes the initial NeMo RL support for the dense `Qwen/Qwen3.8-27B`
 
 `Qwen/Qwen3.8-27B` is **Functionally Ready** for text-only GRPO on the Megatron (MBridge) training backend, with vLLM inference. The shipped recipe is a short functional smoke test. It validates model loading, rollout generation, weight refit, log-probability computation, and an optimizer step; it is not a long-run convergence recipe.
 
+<span id="what-s-supported"></span>
+
 ## What's Supported
 
 | Model | Modality | Training backend | Parallelism | Inference |
@@ -29,6 +31,8 @@ The recipe below is an example starting point. Recipe YAML files under `examples
 
 ## Choose a Recipe
 
+<span id="b-grpo-megatron"></span>
+
 ### 27B GRPO (Megatron)
 
 Use the Megatron recipe to validate the setup, launch mechanics, logging, and checkpointing.
@@ -39,6 +43,8 @@ uv run examples/run_grpo.py \
 ```
 
 This is a functional validation recipe rather than a long-run convergence recipe; validate longer training separately for the target workload.
+
+<span id="step-functional-validation-results"></span>
 
 #### 100-Step Functional Validation Results
 

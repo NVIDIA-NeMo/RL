@@ -44,6 +44,8 @@ The performance data includes:
 
 ---
 
+<span id="nemo-rl-v0-8"></span>
+
 ## NeMo RL v0.8
 
 ### H100 BF16 Benchmarks

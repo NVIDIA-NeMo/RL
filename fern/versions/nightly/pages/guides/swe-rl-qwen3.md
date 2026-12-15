@@ -67,6 +67,8 @@ The Stage 2 `swe_agents` environment is built on the OpenHands agent framework b
 
 Training across multiple scaffolds prevents the policy from overfitting to a single tool/prompt convention and improves robustness when the model is later deployed under a different harness. (Validation uses the CodeAct harness only.)
 
+<span id="async-grpo-moe-setup"></span>
+
 ## Async GRPO + MoE setup
 
 Both stages use the same training backbone. Key configuration choices (full configs below):
@@ -104,6 +106,8 @@ Single-step tool-use reward climbs steadily from ~0.2 to ~0.55 over the first 25
 
 ![SWE1 training reward](../assets/swe_qwen3_swe1_reward.png)
 
+<span id="stage-2-swe2-training-reward-agent-turns"></span>
+
 ### Stage 2 (SWE2) training reward & agent turns
 
 End-to-end reward (`train/total_reward/mean`) trends upward while the mean number of agent turns per sample (`train/turns_per_sample/mean`) decreases — the policy resolves issues with fewer, more decisive actions as training progresses:
@@ -124,6 +128,8 @@ uv run --frozen ./examples/nemo_gym/run_grpo_nemo_gym.py --config <config.yaml> 
 - **Data**: download and split `swe1.jsonl` / `swe2.jsonl` following the [Nemotron 3 Super "Download and prepare the data" section](https://github.com/NVIDIA-NeMo/RL/blob/super-v3/docs/guides/nemotron-3-super.md#download-and-prepare-the-data).
 - **Stage 2 sandbox images.** Provide per-instance `.sif` images for the SWE-bench / R2E-Gym environments via `container_formatter`; build and convert them as in [Nemotron 3 Super Stage 2.2](https://github.com/NVIDIA-NeMo/RL/blob/super-v3/docs/guides/nemotron-3-super.md#stage-22---swe-2-64-nodes).
 - Set `HF_TOKEN`, `WANDB_API_KEY`, and your data/model paths.
+
+<span id="stage-1-swe1-pivot"></span>
 
 ### Stage 1 — SWE1 (pivot)
 
@@ -148,6 +154,8 @@ uv run --frozen ./examples/nemo_gym/run_grpo_nemo_gym.py \
 ```
 
 Stage 1 runs with 16 training nodes + 8 generation nodes, `num_prompts_per_step=64`, `num_generations_per_prompt=8`, `train_global_batch_size=512`, TP=2. The best checkpoint (`step230`) is converted to HF format and used as the starting point for Stage 2.
+
+<span id="stage-2-swe2-end-to-end-agentic"></span>
 
 ### Stage 2 — SWE2 (end-to-end agentic)
 
