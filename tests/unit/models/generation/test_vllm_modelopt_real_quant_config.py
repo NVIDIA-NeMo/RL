@@ -807,6 +807,61 @@ def test_validate_real_quant_policy_config_allows_disabled_speculation():
     )
 
 
+def _co_trained_draft(speculator_type: str, *, enabled: bool = True):
+    from nemo_rl.models.policy.draft_config import (
+        Eagle3DraftConfig,
+        MegatronDFlashDraftConfig,
+        MegatronDSparkDraftConfig,
+    )
+
+    if speculator_type == "eagle3":
+        return Eagle3DraftConfig(enabled=enabled)
+    common = dict(
+        enabled=enabled,
+        anchors_per_sample=1,
+        mask_token_id=0,
+        target_hidden_state_layer_ids=[0],
+    )
+    if speculator_type == "dflash":
+        return MegatronDFlashDraftConfig(gamma=2, **common)
+    return MegatronDSparkDraftConfig(block_size=3, **common)
+
+
+def _speculating(draft):
+    cfg = _with_generation(
+        vllm_kwargs={
+            "speculative_config": {"method": "dflash", "num_speculative_tokens": 7}
+        }
+    )
+    cfg["draft"] = draft
+    return cfg
+
+
+@pytest.mark.parametrize("speculator_type", ["dflash", "dspark"])
+def test_validate_real_quant_policy_config_allows_a_co_trained_drafter(
+    speculator_type,
+):
+    # The policy is real-quant; the co-trained BF16 drafter is refit after the
+    # ModelOpt groups, so speculation with it is supported.
+    modelopt_utils.validate_real_quant_policy_config(
+        _speculating(_co_trained_draft(speculator_type))
+    )
+
+
+@pytest.mark.parametrize(
+    "draft",
+    [None, "eagle3", "disabled-dflash"],
+    ids=["no-draft", "eagle3", "disabled-draft"],
+)
+def test_validate_real_quant_policy_config_rejects_drafters_it_cannot_refit(draft):
+    if draft == "eagle3":
+        draft = _co_trained_draft("eagle3")
+    elif draft == "disabled-dflash":
+        draft = _co_trained_draft("dflash", enabled=False)
+    with pytest.raises(ValueError, match="co-trained dflash, dspark or lilicorr"):
+        modelopt_utils.validate_real_quant_policy_config(_speculating(draft))
+
+
 @pytest.mark.parametrize("llm_kwargs", [{}, {"moe_backend": "flashinfer_trtllm"}])
 def test_configure_quant_engine_kwargs_for_fake_quant_without_quant_cfg(
     monkeypatch, llm_kwargs
@@ -825,6 +880,29 @@ def test_configure_quant_engine_kwargs_for_fake_quant_without_quant_cfg(
     assert llm_kwargs["worker_cls"] == (
         "nemo_rl.modelopt.models.generation.vllm_quant_patch.FakeQuantWorker"
     )
+
+
+def test_validate_real_quant_policy_config_allows_cotrained_lilicorr_drafter():
+    """Real-quant refit streams a co-trained DFlash-family drafter, so it is allowed."""
+    cfg = _with_generation(
+        vllm_kwargs={
+            "speculative_config": {"method": "dflash", "num_speculative_tokens": 7}
+        }
+    )
+    cfg["draft"] = {"enabled": True, "speculator_type": "lilicorr"}
+    modelopt_utils.validate_real_quant_policy_config(cfg)
+
+
+def test_validate_real_quant_policy_config_rejects_mtp_with_disabled_draft():
+    """MTP is never refit by real-quant, even when a disabled draft block exists."""
+    cfg = _with_generation(
+        vllm_kwargs={
+            "speculative_config": {"method": "mtp", "num_speculative_tokens": 2}
+        }
+    )
+    cfg["draft"] = {"enabled": False, "speculator_type": "lilicorr"}
+    with pytest.raises(ValueError, match="speculative decoding only"):
+        modelopt_utils.validate_real_quant_policy_config(cfg)
 
 
 def test_quant_generation_worker_create_engine_configures_quant(monkeypatch):
@@ -1876,15 +1954,23 @@ def test_resolve_quant_cfg_rejects_recipe_without_quant_cfg(monkeypatch):
         resolve_quant_cfg("missing-quant-cfg")
 
 
-def test_real_quant_prepare_refit_info_rejects_draft_manifest(monkeypatch):
+def test_real_quant_prepare_refit_info_accepts_draft_manifest(monkeypatch):
     backend = _import_vllm_quant_backend(monkeypatch)
     extension = object.__new__(backend.VllmQuantInternalWorkerExtension)
     extension._is_real_quant_model = lambda: True
+    seen = []
+    monkeypatch.setattr(
+        backend.VllmInternalWorkerExtension,
+        "prepare_refit_info",
+        lambda self, info, fp8_config=None: seen.append((set(info), fp8_config)),
+    )
+    manifest = {
+        "model.layers.0.mlp.up_proj.weight": ((4, 4), torch.uint8),
+        "draft.layers.0.self_attn.qkv_proj.weight": ((4, 4), torch.bfloat16),
+    }
 
-    with pytest.raises(RuntimeError, match="does not support draft finalization"):
-        extension.prepare_refit_info(
-            {
-                "model.layers.0.mlp.up_proj.weight": ((4, 4), torch.uint8),
-                "draft.layers.0.self_attn.qkv_proj.weight": ((4, 4), torch.bfloat16),
-            }
-        )
+    extension.prepare_refit_info(manifest, {"fp8": True})
+
+    # The co-trained drafter refits as BF16 beside the ModelOpt weights, and a
+    # real-quant refit never enters legacy FP8 prequantization.
+    assert seen == [(set(manifest), None)]

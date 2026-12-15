@@ -2342,6 +2342,76 @@ def _create_megatron_config(
     )
 
 
+def _should_hide_draft_from_load(
+    draft_enabled: bool,
+    resume_checkpoint_exists: bool,
+    preload_policy_from_pretrained_for_draft: bool,
+) -> bool:
+    """Hide the drafter only when the authoritative load reads a base policy checkpoint."""
+    return (
+        draft_enabled
+        and not resume_checkpoint_exists
+        and not preload_policy_from_pretrained_for_draft
+    )
+
+
+@contextmanager
+def _hide_draft_from_checkpoint_load(model, active):
+    """Make attached draft modules contribute nothing to a checkpoint load.
+
+    When the preload is skipped (quantized runs), the authoritative load runs with the
+    draft module already attached, so the loader demands draft weights from a base policy
+    checkpoint that cannot contain them:
+
+        KeyError: draft_model.body.fc.weight from model not in state dict
+
+    Patch the DRAFT MODULE itself rather than the chunks in ``model``: the loader unwraps
+    Float16Module/DDP before building the sharded state dict, so patching the wrapper is
+    not observed. Walking ``.module`` chains finds the attached drafter either way.
+
+    Use it only for a base-checkpoint load (see ``_should_hide_draft_from_load``): the
+    drafter then loads its own released weights in build_model. A resume checkpoint
+    holds the co-trained drafter, so a resume must not hide it.
+    """
+    if not active:
+        yield
+        return
+
+    def _iter_draft_modules(chunks):
+        for chunk in chunks if isinstance(chunks, list) else [chunks]:
+            seen = set()
+            node = chunk
+            while node is not None and id(node) not in seen:
+                seen.add(id(node))
+                drafter = getattr(node, "draft_model", None)
+                if drafter is not None:
+                    yield drafter
+                node = getattr(node, "module", None)
+
+    patched = []
+    for drafter in _iter_draft_modules(model):
+        for attr in ("sharded_state_dict", "state_dict"):
+            original = getattr(drafter, attr, None)
+            if original is None:
+                continue
+
+            def empty(*args, **kwargs):
+                return {}
+
+            patched.append((drafter, attr, original))
+            setattr(drafter, attr, empty)
+    print(
+        f"[draft] hid {len(patched)} state-dict accessor(s) on "
+        f"{len({id(d) for d, _, _ in patched})} draft module(s) for the checkpoint load",
+        flush=True,
+    )
+    try:
+        yield
+    finally:
+        for drafter, attr, original in patched:
+            setattr(drafter, attr, original)
+
+
 def _create_draft_pre_wrap_hook(
     policy_cfg: PolicyConfig,
     megatron_cfg: ConfigContainer,
@@ -2619,11 +2689,15 @@ def setup_model_and_optimizer(
         megatron_cfg.checkpoint.pretrained_checkpoint is not None
         and checkpoint_exists(megatron_cfg.checkpoint.pretrained_checkpoint)
     )
+    # Under quantization the pretrained path points at the quantized cache, and the
+    # pre-wrap draft preload runs before the model is quantized, so skip it there.
+    quantization_enabled = policy_cfg.get("quant_cfg") is not None
     preload_policy_from_pretrained_for_draft = (
         draft_enabled
         and not use_peft  # The PEFT pre-wrap hook loads the pretrained base policy before adapters are attached.
         and not resume_checkpoint_exists  # Resume checkpoints already carry the attached draft module state.
         and pretrained_checkpoint_exists
+        and not quantization_enabled
     )
 
     mixed_precision_wrapper = Float16Module
@@ -2845,7 +2919,19 @@ def setup_model_and_optimizer(
     if should_load_checkpoint:
         if pre_load_checkpoint_hook is not None:
             pre_load_checkpoint_hook(state, model)
-        with _sync_consumed_samples_on_scheduler_load(state, scheduler):
+        with (
+            # A resume checkpoint holds the co-trained drafter; only a base
+            # policy checkpoint lacks it.
+            _hide_draft_from_checkpoint_load(
+                model,
+                _should_hide_draft_from_load(
+                    draft_enabled,
+                    resume_checkpoint_exists,
+                    preload_policy_from_pretrained_for_draft,
+                ),
+            ),
+            _sync_consumed_samples_on_scheduler_load(state, scheduler),
+        ):
             load_checkpoint(
                 state,
                 model,

@@ -6455,3 +6455,21 @@ def test_apply_mtp_config_respects_teacher_provider_allowlist():
 
     assert model_cfg.mtp_num_layers == 1
     assert model_cfg.mtp_use_repeated_layer is True
+
+
+@pytest.mark.mcore
+@pytest.mark.parametrize(
+    ("draft_enabled", "resume", "preload", "expected"),
+    [
+        (True, False, False, True),  # base checkpoint with the drafter attached
+        (True, True, False, False),  # resume: the checkpoint holds the drafter
+        (True, False, True, False),  # preload path loads the base before attaching
+        (False, False, False, False),
+    ],
+)
+def test_should_hide_draft_from_load_only_for_base_checkpoints(
+    draft_enabled, resume, preload, expected
+) -> None:
+    from nemo_rl.models.megatron.setup import _should_hide_draft_from_load
+
+    assert _should_hide_draft_from_load(draft_enabled, resume, preload) is expected

@@ -3768,6 +3768,7 @@ def test_configure_generation_config_keeps_real_quant_export_on_cpu() -> None:
     vllm_config = deepcopy(basic_vllm_test_config)
     vllm_config["real_quant"] = True
     vllm_config["real_quant_export_cpu_offload"] = True
+    vllm_config["real_quant_refit_sync_every"] = 1
 
     configured = configure_generation_config(
         vllm_config, MagicMock(pad_token_id=0, eos_token_id=1)
@@ -3783,6 +3784,7 @@ def test_configure_generation_config_keeps_real_quant_export_on_gpu(
     vllm_config = deepcopy(basic_vllm_test_config)
     vllm_config["real_quant"] = True
     vllm_config["real_quant_export_cpu_offload"] = False
+    vllm_config["real_quant_refit_sync_every"] = 1
     vllm_config["colocated"]["enabled"] = colocated
 
     configured = configure_generation_config(
@@ -3816,12 +3818,56 @@ def test_configure_generation_config_rejects_non_boolean_real_quant_export() -> 
         )
 
 
+@pytest.mark.parametrize("sync_every", [0, -1, 1.5, "2", True])
+def test_configure_generation_config_rejects_invalid_real_quant_refit_sync_every(
+    sync_every,
+) -> None:
+    vllm_config = deepcopy(basic_vllm_test_config)
+    vllm_config["real_quant"] = True
+    vllm_config["real_quant_export_cpu_offload"] = True
+    vllm_config["real_quant_refit_sync_every"] = sync_every
+
+    with pytest.raises(ValueError, match="real_quant_refit_sync_every"):
+        configure_generation_config(
+            vllm_config, MagicMock(pad_token_id=0, eos_token_id=1)
+        )
+
+
+def test_configure_generation_config_accepts_real_quant_refit_sync_every() -> None:
+    vllm_config = deepcopy(basic_vllm_test_config)
+    vllm_config["real_quant"] = True
+    vllm_config["real_quant_export_cpu_offload"] = True
+    vllm_config["real_quant_refit_sync_every"] = 64
+
+    configured = configure_generation_config(
+        vllm_config, MagicMock(pad_token_id=0, eos_token_id=1)
+    )
+
+    assert configured["real_quant_refit_sync_every"] == 64
+
+
+@pytest.mark.parametrize("present", [False, True], ids=["omitted", "null"])
+def test_configure_generation_config_defaults_real_quant_refit_sync_every(
+    present,
+) -> None:
+    """The key is optional: omitted or null means a rendezvous before every group."""
+    vllm_config = deepcopy(basic_vllm_test_config)
+    vllm_config["real_quant"] = True
+    vllm_config["real_quant_export_cpu_offload"] = True
+    vllm_config.pop("real_quant_refit_sync_every", None)
+    if present:
+        vllm_config["real_quant_refit_sync_every"] = None
+
+    configure_generation_config(vllm_config, MagicMock(pad_token_id=0, eos_token_id=1))
+
+
 def test_configure_generation_config_rejects_gpu_export_without_colocated_config() -> (
     None
 ):
     vllm_config = deepcopy(basic_vllm_test_config)
     vllm_config["real_quant"] = True
     vllm_config["real_quant_export_cpu_offload"] = False
+    vllm_config["real_quant_refit_sync_every"] = 1
     del vllm_config["colocated"]
 
     with pytest.raises(ValueError, match="CUDA-IPC or non-colocated collective"):
@@ -3839,6 +3885,7 @@ def test_configure_generation_config_rejects_gpu_export_for_explicit_refit_trans
     vllm_config = deepcopy(basic_vllm_test_config)
     vllm_config["real_quant"] = True
     vllm_config["real_quant_export_cpu_offload"] = False
+    vllm_config["real_quant_refit_sync_every"] = 1
     vllm_config["refit_transport"] = refit_transport
     vllm_config["colocated"]["enabled"] = colocated
 
