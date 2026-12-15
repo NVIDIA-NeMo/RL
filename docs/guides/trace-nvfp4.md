@@ -1,12 +1,12 @@
 # Rollout-guided NVFP4 quantization-aware training (TRACE)
 
-TRACE uses scales and rounding decisions recorded during vLLM rollout to guide NVFP4 fake quantization of routed experts during training. Megatron keeps the master weights in BF16.
+TRACE uses scales and rounding decisions from vLLM rollout to guide NVFP4 fake quantization of routed experts during training.
 
 ## Enable TRACE in SingleController
 
-If your [per-token NVFP4 recipe](../design-docs/te-nvfp4-per-token-rollout.md#singlecontroller) uses Megatron and router replay, add the two `++policy` overrides below to your SingleController command. The BF16 Transformer Engine recipe lets TRACE handle fake quantization.
+For [per-token NVFP4](../design-docs/te-nvfp4-per-token-rollout.md#singlecontroller) with Megatron and router replay, add the two `++policy` lines below to your launch command. The BF16 precision file lets TRACE handle fake quantization.
 
-To try the Qwen3 example, run this two-step check from the repository root on 8 nodes with 4 Blackwell GPUs each.
+Run this Qwen3 example from the repository root for two steps on 8 nodes with 4 Blackwell GPUs each.
 
 ```bash
 uv run examples/run_grpo_single_controller.py \
@@ -16,23 +16,37 @@ uv run examples/run_grpo_single_controller.py \
   grpo.max_num_steps=2 checkpointing.enabled=false logger.wandb_enabled=false
 ```
 
-Check the vLLM logs for `[trace] rollout capture active`. In the trainer logs, `[trace] QAT fake quantization on … MoE layers, rollout guidance on …` reports the layer counts. Confirm that both training steps complete.
+Check for `[trace] rollout capture active` in the vLLM logs. The trainer should report `rollout guidance on` followed by a nonzero layer count.
 
-**Starting from BF16?** Before adding the two overrides, apply the [NVFP4 recipe settings](../../examples/configs/recipes/llm/grpo-qwen3-30ba3b-base-8n4g-megatron-te-nvfp4-pertoken.yaml) for `fp4_cfg`, worker environment variables and the rollout backend. Enable `policy.router_replay.enabled` and `policy.generation.nvfp4_pertoken_rollout.enabled`.
+**Starting from BF16?** First configure `fp4_cfg`, worker environment variables and the rollout backend as in the [per-token NVFP4 recipe](../../examples/configs/recipes/llm/grpo-qwen3-30ba3b-base-8n4g-megatron-te-nvfp4-pertoken.yaml). Enable `policy.router_replay.enabled` and `policy.generation.nvfp4_pertoken_rollout.enabled` before applying the two overrides.
 
 ## Requirements and limitations
 
-| Component | Required settings |
-| --- | --- |
-| vLLM | Use `async_engine=true`, `async_scheduling=false`, PP=1, DP=1 and one HTTP server. When TP exceeds 1, set rollout EP equal to TP. Keep `async_rl.recompute_kv_cache_after_weight_updates=true`. |
-| Hardware and kernels | Use Blackwell GPUs and FlashInfer with native `fc2_input_out` support. The vLLM 0.35.0 environment includes FlashInfer 0.7.6.post1. |
-| NeMo Gym (optional) | Set `token_capture.enabled=true` and `token_capture.defer_routed_experts_to_policy=false`. Use non-streaming chat with `n=1`. Dynamo and generation prefix recovery are unsupported. |
-| Megatron | Use `TEGroupedMLP` with `moe_grouped_gemm=true`, `expert_tensor_parallel_size=1` and all-to-all or HybridEP dispatch. Disable `moe_shared_expert_overlap` and `moe_apply_probs_on_input`. For all-to-all, disable `moe_pad_expert_input_to_capacity`. |
+### vLLM rollout
 
-By default (`trace.layers=latter_half`), TRACE guides the latter half of the NVFP4 MoE layers and rounds to nearest in the others. To change the selection, set `policy.generation.nvfp4_pertoken_rollout.trace.layers` to `all` or a list of decoder layer indices. BF16 boundary layers remain excluded.
+**Each vLLM engine requires PP=1 and internal DP=1.** You can run multiple independent engines. Megatron training has separate parallelism settings.
 
-### Memory and missing records
+- Set rollout EP equal to rollout TP.
+- Set `vllm_cfg.async_engine=true`. Leave `vllm_kwargs.async_scheduling` unset or set it to `false`.
+- Keep `async_rl.recompute_kv_cache_after_weight_updates=true`.
+- Use Blackwell GPUs and FlashInfer with native `fc2_input_out` support (included with vLLM 0.35.0 in this branch).
 
-Each vLLM engine can cache up to 16 GiB of prompt records in host memory. The trainer can cache up to 2 GiB of guidance per GPU rank.
+### Megatron training
 
-If vLLM reuses a KV prefix after its TRACE records expire, the trainer keeps the tokens and their routes and rounds to nearest for those positions. The `missing` counter in the rollout log counts rows without guidance, including prompt tokens.
+- Use `TEGroupedMLP` with `moe_grouped_gemm=true` and `expert_tensor_parallel_size=1`.
+- Use HybridEP or all-to-all dispatch. For all-to-all, disable `moe_pad_expert_input_to_capacity`.
+- Disable `moe_shared_expert_overlap` and `moe_apply_probs_on_input`.
+
+### If you use NeMo Gym
+
+- Use one HTTP server per engine and non-streaming chat requests with `n=1`.
+- Set `token_capture.enabled=true` and `token_capture.defer_routed_experts_to_policy=false`.
+- TRACE does not support Dynamo or `rollout_recovery.target_level=prefix`.
+
+## Defaults and memory
+
+**Layers.** All NVFP4 MoE layers use fake quantization. `policy.generation.nvfp4_pertoken_rollout.trace.layers` selects which receive rollout guidance. It accepts `latter_half` (default), `all` or a list of decoder layer indices. BF16 boundary layers stay excluded.
+
+**TRACE cache limits.** Up to 16 GiB of host memory per vLLM engine for prompt records and 2 GiB of GPU memory per training rank for guidance.
+
+**Missing records.** If a KV prefix outlasts its TRACE records, the trainer keeps the tokens and routes and rounds to nearest for those positions. The `missing` count includes prompt tokens.
