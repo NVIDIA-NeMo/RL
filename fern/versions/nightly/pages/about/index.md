@@ -81,12 +81,12 @@ Reproduce DeepscaleR results with NeMo RL using GRPO on mathematical reasoning t
 Step-by-step guide for supervised fine-tuning on the OpenMathInstruct2 dataset.
 </Card>
 
-<Card title="Nemotron 3 Ultra" href="/guides/model-guides/nemotron/nemotron-3-ultra">
+<Card title="Nemotron 3 Ultra" href="/guides/models/nemotron/nemotron-3-ultra">
 
 Post-train Nemotron 3 Ultra with RLVR, teacher training, and MOPD stages on GB200 NVL72 hardware.
 </Card>
 
-<Card title="Muse Glimmer" href="/guides/model-guides/muse/muse-glimmer">
+<Card title="Muse Glimmer" href="/guides/models/muse/muse-glimmer">
 
 Train Muse Glimmer 30B on math problems with the 4k AutoModel SingleController GRPO recipe.
 </Card>
