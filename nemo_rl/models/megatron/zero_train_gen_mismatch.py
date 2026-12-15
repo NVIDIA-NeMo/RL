@@ -425,13 +425,18 @@ def _use_torch_swiglu() -> None:
     installed, in batch-invariant mode too. They round differently from the
     activation inside generation's fused MoE kernels, so MoE expert outputs, and
     the train/generation KL of SwiGLU MoE models, stop matching bitwise. The torch
-    path matches generation. Older Megatron-Core has no Triton path and no flag.
+    path matches generation.
     """
     # Deferred: Megatron-Core exists only in worker venvs.
     from megatron.core.fusions import fused_bias_swiglu
 
-    if hasattr(fused_bias_swiglu, "HAVE_TRITON"):
-        fused_bias_swiglu.HAVE_TRITON = False
+    if not hasattr(fused_bias_swiglu, "HAVE_TRITON"):
+        raise AttributeError(
+            "megatron.core.fusions.fused_bias_swiglu has no HAVE_TRITON flag, so "
+            "batch-invariant mode cannot keep SwiGLU off its Triton kernels. Find "
+            "the new switch for that path in Megatron-Core and update this function."
+        )
+    fused_bias_swiglu.HAVE_TRITON = False
 
 
 def _unfused_mxfp8_rmsnorm_fwd(rmsnorm_fwd, mxfp8_quantizer_cls):

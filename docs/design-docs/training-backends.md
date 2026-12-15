@@ -126,7 +126,7 @@ For comprehensive examples of each algorithm and backend, see the [examples/conf
 
 The Megatron backend requires a checkpoint directory for storing converted Hugging Face model weights in Megatron format. This directory must be accessible from all nodes in your distributed training setup.
 
-Each conversion is stored in `<model>__mbridge_<version>` under this directory, where `<version>` is the Megatron-Bridge version (for example `Qwen/Qwen3-8B__mbridge_0.9.0_c945132`). Upgrading Megatron-Bridge therefore converts the model again instead of loading a checkpoint written by an older Bridge, whose weight names may differ. Directories left by older Bridge versions are not removed automatically.
+Each conversion is stored in `<model>__mbridge_<version>` under this directory. When Megatron-Bridge is a git checkout with its own `.git` (such as the repo's submodule), `<version>` is the Bridge release and short commit (for example `Qwen/Qwen3-8B__mbridge_0.9.0_c945132`), so moving to another Bridge commit converts the model again instead of loading a checkpoint written by an older Bridge, whose weight names may differ. Otherwise (for example in a code snapshot or a pip install) `<version>` is the release alone, and Bridge commits within one release share a conversion. Directories left by older Bridge versions are not removed automatically.
 
 ### Environment Variable Priority (Highest to Lowest) ###
 
