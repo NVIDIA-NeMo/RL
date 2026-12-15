@@ -336,10 +336,10 @@ The following comparisons pair `CP=1` and `CP=2` across full-batch (1 dispatch/s
 | Qwen3.5-35B-A3B Base (EP=16, 16t+8g) | Streaming 4+4, LA0 | 200 / 200 | 0.497 / 0.539 | 9.6e-4 / 1.0e-3 | 137.8 / 139.8 |
 | Nemotron 3.5 Lightning-30B-A3B (EP=8, 16t+8g) | Full-batch, LA0 | 100 / 100 | 0.402 / 0.350 | 9.5e-4 / 9.4e-4 | 87.0 / 90.3 |
 | Nemotron 3.5 Lightning-30B-A3B (EP=8, 16t+8g) | Streaming 4+4, LA0 | 100 / 100 | 0.356 / 0.350 | 9.4e-4 / 9.4e-4 | 93.4 / 96.1 |
-| Qwen3-8B (Dense, 4t+4g) | Full-batch, LA0 | 100 / 100 | 0.020 / 0.017 | 8.4e-4 / 8.4e-4 | 43.2 / 54.6 |
-| Qwen3-8B (Dense, 4t+4g) | Streaming 4+4, LA0 | 100 / 100 | 0.028 / 0.027 | 8.2e-4 / 8.3e-4 | 45.2 / 57.3 |
-| Qwen3-8B (Dense, 4t+4g) | Full-batch, LA1 | 100 / 100 | 0.020 / 0.031 | 8.0e-4 / 8.3e-4 | 21.5 / 27.8 |
-| Qwen3-8B (Dense, 4t+4g) | Streaming 4+4, LA1 | 100 / 100 | 0.030 / 0.033 | 8.3e-4 / 8.3e-4 | 22.6 / 24.6 |
+| Qwen3-8B (Dense, 4t+4g) | Full-batch, LA0 | 100 / 100 | 0.039 / 0.019 | 8.1e-4 / 8.4e-4 | 42.1 / 44.5 |
+| Qwen3-8B (Dense, 4t+4g) | Streaming 4+4, LA0 | 100 / 100 | 0.033 / 0.027 | 8.3e-4 / 8.4e-4 | 43.9 / 46.9 |
+| Qwen3-8B (Dense, 4t+4g) | Full-batch, LA1 | 100 / 100 | 0.023 / 0.025 | 8.5e-4 / 8.2e-4 | 20.9 / 22.0 |
+| Qwen3-8B (Dense, 4t+4g) | Streaming 4+4, LA1 | 100 / 100 | 0.031 / 0.023 | 8.2e-4 / 8.2e-4 | 21.4 / 23.3 |
 
 ### Qwen3.5 and Nemotron 3.5 Lightning (CP=1 vs CP=2)
 
