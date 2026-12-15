@@ -335,8 +335,9 @@ def test_train_pump_drives_mcore_training_step(
                 _prepopulate_buffer(tq_buffer, meta, weight_version=step)
 
         log = _CallLog.remote()
+        # Sparse refit reports its delta sizes; each step must log them under refit/.
         weight_sync = SimpleNamespace(
-            sync_weights=lambda *, kv_scales=None: None,
+            sync_weights=lambda *, kv_scales=None: {"delta/changed_pct": 1.5},
         )
         adv_est = _FakeAdvEstimator()
         # Rollout manager stub — recovery is disabled for this native rollout test,
@@ -470,6 +471,14 @@ def test_train_pump_drives_mcore_training_step(
         ]
         assert timing_finished == [True] * train_steps
         assert train_finished == [False] * train_steps
+
+        # Logged before the step is committed, or W&B would drop it.
+        refit_logs = [
+            (p["metrics"], p["step_finished"])
+            for kind, p in entries
+            if kind == "metrics" and p["prefix"] == "refit"
+        ]
+        assert refit_logs == [({"delta/changed_pct": 1.5}, False)] * train_steps
 
     finally:
         trainer.shutdown()
