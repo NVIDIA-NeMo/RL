@@ -537,6 +537,9 @@ class NeMoRLOpenAIServingMixin:
                 request=request,
                 messages=messages,
                 template_kwargs=chat_params.chat_template_kwargs,
+                run_blocking=functools.partial(
+                    host._run_capture_io, host._capture_read_executor
+                ),
             )
         rendered = await self._render_chat_call(
             request,
