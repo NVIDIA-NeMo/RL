@@ -22,6 +22,8 @@ NeMo RL ships three recipes out of the box, but the pieces are independent and c
 
 The 3B recipe accepts the AudioMCQ dataset via a CLI override (no new YAML needed); the 7B and 30B recipes live under `examples/configs/recipes/vlm/` and inherit non-audio defaults from `grpo_math_1B_megatron.yaml`, redeclaring the audio-specific blocks inline. The 30B recipe targets the Qwen3-Omni MoE thinker on 4 × 8 H100/H200. You can swap models and datasets independently.
 
+<span id="datasets"></span>
+
 ## 1. Datasets
 
 ### AVQA
@@ -45,7 +47,11 @@ hf download Harland/AudioMCQ-StrongAC-GeminiCoT --repo-type=dataset
 
 Because the upstream manifest only ships a native `train` split, the wrapper synthesizes a deterministic held-out validation slice from `split_validation_size` + `seed` — the same train-and-validate-from-train convention used by AVQA. The 7B and 30B yamls set `data.train.split_validation_size` to an absolute count (256, matching `grpo.max_val_samples`); the held-out rows are exposed as the validation set and excluded from training (no leakage), and no separate `data.validation` entry is needed.
 
+<span id="train"></span>
+
 ## 2. Train
+
+<span id="b-qwen2-5-omni-3b-audio-grpo-3b-megatron-yaml"></span>
 
 ### 3B (Qwen2.5-Omni-3B) — `audio_grpo_3B_megatron.yaml`
 
@@ -78,6 +84,8 @@ uv run examples/run_vlm_grpo.py \
 
 (`data.validation=null` drops AVQA's native `split=validation` entry, which doesn't exist on the AudioMCQ manifest; `data.train.split_validation_size=256` makes the train wrapper auto-populate `val_dataset` with a held-out slice instead.)
 
+<span id="b-qwen2-5-omni-7b-vlm-grpo-qwen2-5-omni-7b-audiomcq-1n8g-megatron-v1-yaml"></span>
+
 ### 7B (Qwen2.5-Omni-7B) — `vlm_grpo-qwen2.5-omni-7b-audiomcq-1n8g-megatron.v1.yaml`
 
 ```text
@@ -109,6 +117,8 @@ uv run --no-sync examples/run_vlm_grpo.py \
     logger.wandb_enabled=false
 ```
 
+<span id="b-moe-qwen3-omni-30b-a3b-instruct-vlm-grpo-qwen3-omni-30ba3b-audiomcq-4n8g-megatron-v1-yaml"></span>
+
 ### 30B MoE (Qwen3-Omni-30B-A3B-Instruct) — `vlm_grpo-qwen3-omni-30ba3b-audiomcq-4n8g-megatron.v1.yaml`
 
 ```text
@@ -136,6 +146,8 @@ The Qwen3-Omni recipe has three model-specific gotchas baked into the yaml:
 - **vLLM `tensor_parallel_size: 4`, not 1.** With TP=1 + EP >1, NeMo RL's `VllmGenerationWorker` enters the `else` branch in `vllm_worker.py:431` (no `RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES`, no `VLLM_RAY_PER_WORKER_GPUS`); vLLM then auto-picks `RayDistributedExecutor` (because the worker actor itself runs inside a Ray actor) and `_init_workers_ray` blocks forever in `ray.get` waiting for a Ray sub-worker that has no GPU bundle to land on. TP=4 enters the `if model_parallel_size > 1` branch, which sets the per-worker GPU fraction so the sub-workers can co-tenant the parent actor's GPU bundle. TP must also divide the audio tower's 20 attention heads, which rules out TP=8.
 - **`data.default.pad_audio_to_hop_length: true`.** vLLM's Qwen3-Omni processor zero-pads each audio clip to a multiple of the feature extractor's `hop_length` before computing features ([vLLM v0.29.0](https://github.com/vllm-project/vllm/blob/98dff2a81d747d1dba01a47f939f48c3526d4206/vllm/model_executor/models/qwen3_omni_moe_thinker.py#L1216-L1245)). This flag makes NeMo RL pad the same way, so the learner and vLLM see the same audio. Not needed for Qwen2.5-Omni, whose vLLM processor does not pad.
 
+<span id="convert-checkpoint-megatron-hf"></span>
+
 ## 3. Convert checkpoint (Megatron → HF)
 
 Throughout training, checkpoints are saved under `${checkpointing.checkpoint_dir}` (`results/audio_grpo_3B_megatron/` for 3B, `results/audio_grpo_7B_megatron/` for 7B). To evaluate a checkpoint, first convert it from Megatron format to Hugging Face format:
@@ -154,6 +166,8 @@ Notes:
 - If the converter hits a Hugging Face Hub `429 Too Many Requests` while fetching tokenizer metadata, prepend `HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1` so it uses the cached snapshot only.
 - For **Qwen3-Omni-30B-A3B-Instruct**, `--no-strict` is mandatory (not optional) — talker / code2wav tensors live only in the original HF snapshot, so the bridge writes thinker-side shards and copies the rest verbatim. The converter prints `Warning: model-000{14,15}-of-00015.safetensors: missing N tensors ... still saved because strict=False`, which is expected.
 
+<span id="evaluate-on-mmau"></span>
+
 ## 4. Evaluate on MMAU
 
 Evaluate the converted HF checkpoint on the [MMAU benchmark](https://huggingface.co/datasets/TwinkStart/MMAU):
@@ -167,7 +181,11 @@ uv run examples/run_eval.py \
 
 Config: `examples/configs/evals/mmau.yaml` (vLLM colocated, bf16, 8k context). For 7B add `generation.vllm_cfg.tensor_parallel_size=2 cluster.gpus_per_node=2` so the weights fit.
 
+<span id="results"></span>
+
 ## 5. Results
+
+<span id="b-avqa-r1-aqa-reproduction"></span>
 
 ### 3B + AVQA (R1-AQA reproduction)
 
@@ -189,6 +207,8 @@ score=0.7210 (721.0/1000)
 | Qwen2.5-Omni-3B + GRPO (NeMo RL) | **72.1** |
 
 The NeMo RL number is comparable to and slightly higher than the Hugging Face Transformers reference implementation, confirming that the pipeline reproduces the expected improvement over baseline.
+
+<span id="b-audiomcq"></span>
 
 ### 7B + AudioMCQ
 

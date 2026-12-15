@@ -46,9 +46,13 @@ uv lock + uv sync + source .venv/bin/activate + python examples/run_grpo.py
 
 Let's break down each component:
 
+<span id="uv-lock"></span>
+
 ### 1. `uv lock`
 
 Resolves all dependencies specified in [`pyproject.toml`](https://github.com/NVIDIA-NeMo/RL/blob/main/pyproject.toml#L21-L54) and generates a lock file (`uv.lock`) that pins exact versions of all packages. This ensures reproducible builds across different environments.
+
+<span id="uv-sync"></span>
 
 ### 2. `uv sync`
 
@@ -61,9 +65,13 @@ The virtual environment location depends on your runtime environment:
 > [!WARNING]
 > If you see a ray version or python version mismatch between the server and the client, it indicates your container should be rebuilt since `ray` and/or `python` (and potentially several other packages) have drifted between your container and code. Rebuilding the container will lead to faster startup times since dependencies will not have to be synced on all the nodes simultaneously.
 
+<span id="source-venv-bin-activate"></span>
+
 ### 3. `source .venv/bin/activate`
 
 Activates the virtual environment, setting up the Python path and environment variables so your script runs with the correct dependencies.
+
+<span id="python-examples-run-grpo-py"></span>
 
 ### 4. `python examples/run_grpo.py`
 
@@ -167,6 +175,8 @@ docker buildx build --target release -f docker/Dockerfile --tag my-registry/nemo
 - Multiple team members need the same environment
 
 The rebuilt container will have all virtual environments pre-cached with your updated dependencies, eliminating runtime overhead.
+
+<span id="option-3-classic-workflow-mounting-modified-submodules"></span>
 
 ### Option 3: Classic Workflow - Mounting Modified Submodules
 

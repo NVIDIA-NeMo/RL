@@ -183,6 +183,8 @@ The required `CONTAINER` can be built by following the instructions in the [Dock
 >
 > This creates a stable copy of the bisect scripts that won't change as git checks out different commits during the bisect process. Without this, the scripts themselves may change mid-bisect, leading to inconsistent behavior or failures. All examples below reference `tools.bisect/` to ensure you use the stable copy.
 
+<span id="bisecting-unit-functional-tests"></span>
+
 ### Bisecting Unit/Functional Tests
 
 Use `tools.bisect/bisect-run.sh` to automatically run your test command across a commit range and find the first bad commit. It forces venv rebuilds so dependencies match each commit.

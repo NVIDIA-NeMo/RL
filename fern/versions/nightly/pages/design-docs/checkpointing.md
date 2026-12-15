@@ -56,6 +56,8 @@ When training with [LoRA (Low-Rank Adaptation)](/guides/lora) on the Megatron ba
 
 This script requires Megatron-Core, so make sure to launch with the `mcore` extra.
 
+<span id="option-a-merged-checkpoint"></span>
+
 ### Option A — Merged checkpoint
 
 Loads the base model, applies the LoRA adapter weights on top, and saves the merged result in HuggingFace format. The output can be used directly with `AutoModelForCausalLM.from_pretrained` or served with vLLM using the [evaluation workflow](/about/evaluation).
@@ -69,6 +71,8 @@ uv run --extra mcore python examples/converters/convert_lora_to_hf.py \
     --hf-model-name <huggingface_model_name> \
     --hf-ckpt-path <output_path_for_merged_hf_model>
 ```
+
+<span id="option-b-adapter-only-peft-format"></span>
 
 ### Option B — Adapter-only (PEFT format)
 
@@ -96,6 +100,8 @@ uv run --extra mcore python examples/converters/convert_lora_to_hf.py \
 | `--hf-model-name` | HuggingFace model identifier used to resolve the model architecture and tokenizer (e.g. `Qwen/Qwen2.5-7B`). |
 | `--hf-ckpt-path` | Output directory for the exported HuggingFace checkpoint or adapter. Must not already exist. |
 | `--adapter-only` | Export only the LoRA adapter in HuggingFace PEFT format without merging into the base model. |
+
+<span id="object-storage-checkpoints-msc-s3"></span>
 
 ## Object-storage checkpoints (MSC / S3)
 

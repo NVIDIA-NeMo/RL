@@ -17,6 +17,8 @@ This document describes the sequence packing and dynamic batching features imple
 
 ## Problem
 
+<span id="challenge-variable-sequence-lengths-in-rl-sft"></span>
+
 ### Challenge: Variable Sequence Lengths in RL/SFT
 
 RL and SFT exhibit highly variable sequence lengths due to many datasets having seqlens following Zipf's law:
@@ -60,6 +62,8 @@ Packed:
 
 ### Implementation Details
 
+<span id="packing-process-batcheddatadict-shard-by-batch-size"></span>
+
 #### 1. Packing Process (`BatchedDataDict.shard_by_batch_size`)
 ```python
 # Located in: nemo_rl/distributed/batched_data_dict.py
@@ -85,6 +89,8 @@ def shard_by_batch_size(
 This method **does not** actually concatenate the sequences and create the packed tensor. Rather, it reorders the elements in the batch and creates metadata such that after you call your workers with `RayWorkerGroup.run_all_workers_sharded_data`, each worker can call `BatchedDataDict.make_microbatch_iterator_for_packable_sequences` locally to return an iterator over batches, where each batch contains elements that should be packed together. For an example of this, you can take a look at the `MegatronPolicyWorker`'s train function.
 
 We have the policy backends perform the actual packing because implementations can vary widely on how exactly it should be done and what metadata needs to be collected.
+
+<span id="packing-algorithms-nemo-rl-data-packing-algorithms-py"></span>
 
 #### 2. Packing Algorithms (`nemo_rl/data/packing/algorithms.py`)
 
@@ -387,6 +393,8 @@ A key design consideration was that we wanted to avoid the loss function writer 
 If your loss function cannot assume batch-independence, however, then both Dynamic Batching and Sequence Packing won't work. (I.e. DPO [issue #719](https://github.com/NVIDIA-NeMo/RL/issues/719)).
 
 ## Metrics and Monitoring
+
+<span id="packing-efficiency-metrics-nemo-rl-data-packing-metrics-py"></span>
 
 ### Packing Efficiency Metrics (`nemo_rl/data/packing/metrics.py`)
 

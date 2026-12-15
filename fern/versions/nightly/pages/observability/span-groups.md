@@ -13,6 +13,8 @@ For the general span-group mechanism — how gating works, why a disabled group 
 | `per_step` | `job`, `step`, `checkpoint`, `evaluate`, `setup`, `model_init`, `rollout`, `generation`, `logprob`, `reward`, `advantage`, `policy_update`, `data_processing`, `data_plane`, `efficiency` | Moderate |
 | `all` | every group (`job` and `per_prompt` included) | Highest — dev/debug |
 
+<span id="per-step-deliberately-omits-per-prompt"></span>
+
 ### `per_step` deliberately omits `per_prompt`
 
 Every group in `per_step` emits a bounded number of spans per training step, so the preset's cost scales with steps. `per_prompt` is the exception: its spans are emitted once per prompt, so a 10k-prompt rollout produces roughly 20k spans where the phase groups produce a fixed handful. Folding it in would make `per_step` scale with dataset size instead, which is not what someone asking for step detail is asking for.
@@ -24,6 +26,8 @@ span_groups: per_step,per_prompt
 ```
 
 or take `all`. See [Per-prompt spans](#per-prompt-spans) for what you get.
+
+<span id="per-step-includes-job-and-what-that-costs"></span>
 
 ### `per_step` includes `job`, and what that costs
 
@@ -141,6 +145,8 @@ These are set on spans for filtering — they answer "which one?" / "what kind?"
 `rl.sc.step` carries `rl.iteration` and `rl.weight_version` but no `rl.epoch`.
 In the SingleController the rollout pump advances the epoch on its own clock, so the epoch counter at the time a train step runs describes how far *generation* has read into the dataset — not the epoch this step's batch came from. Use the rollout-side spans for that.
 
+<span id="rl-iteration-is-set-once-per-step"></span>
+
 ### `rl.iteration` is set once per step
 
 Most algorithms open their step inside `nemo_rl.telemetry.instrumentation.iteration_scope`, which stamps `rl.iteration` on every span started within it **in the driver process**. So the step umbrella, the leaves under it and the checkpoint span all carry the same value, and `rl.iteration = 412` selects the driver's whole step rather than the step span alone. `async_ppo_train`, `xtoken_off_policy_distillation_train` and `mpo_train` do not open the scope yet, so their spans carry no `rl.iteration`.
@@ -194,6 +200,8 @@ A finalization that fails — a writer rank dying, a rename onto a full disk —
 
 The reverse never happens: failing to *open* the finalize span is warned about and the finalization proceeds untraced. Instrumentation does not get to decide whether a checkpoint becomes resumable.
 
+<span id="span-group-rl-bucket"></span>
+
 ### Span group → `rl.bucket`
 
 Leaf groups are tagged automatically when using `nemo_rl.telemetry.instrumentation.managed_span` / `trace_fn`. Umbrellas are timed but **not** tagged so monitors can exclude them from goodput, and they are opened through `umbrella_span` / `umbrella_trace_fn` with the group's `U_` alias so the call site shows which of the two it is — see [Extending](/observability/extending#umbrella-spans-say-so-at-the-call-site).
@@ -206,6 +214,8 @@ Leaf groups are tagged automatically when using `nemo_rl.telemetry.instrumentati
 | `efficiency` | `idle` for the two driver-side phases; *none* for the two collector-side ones (see below) |
 
 Rolled-up `rl.goodput` is **monitor-derived**, not emitted by NeMo-RL.
+
+<span id="overriding-the-bucket-for-a-region-bucket-scope"></span>
 
 #### Overriding the bucket for a region: `bucket_scope`
 
@@ -238,6 +248,8 @@ A wait implemented as a poll loop needs the other emitter, `start_efficiency_spa
 
 Coalescing does mean the span covers the loop's own selection work, not just the sleeps. That is only sound because a *starved* poll never reaches the data plane — `evict()` returns early when nothing is stale, and `select()` gives up before claiming anything — so the span still has no bucketed children to be double-counted against. A wait whose retries do instrumented work cannot be coalesced this way.
 
+<span id="why-idle-validation-is-not-a-span"></span>
+
 #### Why `idle/validation` is not a span
 
 `idle/validation` is driver-side wall-clock like the two above, but it stays `Timer`-only, because the window it measures is already accounted as **`overhead`**: `validate()` wraps its generation in `bucket_scope`, so a second span calling the same interval `idle` would contradict the label and, wherever those generate spans exist, be counted twice — a rollup sums durations by `rl.bucket` with no notion of nesting, so the pass would read as nearly double its wall time.
@@ -247,6 +259,8 @@ Whether the children exist depends on the rollout path: sync validation generate
 This is the general rule for `efficiency_span`: **wrap a wait, not a phase that does instrumented work.** A bucketed span must be a leaf, which is the same invariant the umbrella groups exist to preserve.
 
 One gap remains: the phase means different things per fleet. The training GPUs are idle while the generation GPUs do necessary non-training work, and `overhead` on the generate span describes the latter only. Attributing the former needs per-fleet accounting, not a per-phase bucket. Note also that the `val_at_start` pass has no efficiency timer, so it appears in spans (as `overhead` generation) but not in `efficiency/*`.
+
+<span id="trace-only-the-collector-s-two-loop-waits"></span>
 
 #### Trace-only: the collector's two loop waits
 

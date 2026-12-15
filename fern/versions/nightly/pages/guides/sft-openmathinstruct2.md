@@ -51,6 +51,8 @@ Use `generation.model_name` to specify the path to the Hugging Face checkpoint.
 
 In this section we present the results of several reference experiments for the `train_1M` and `train` versions of the dataset.
 
+<span id="train-1m"></span>
+
 ### train_1M
 Using the above instructions to train a Llama-3.1-8B model for 1 epoch on the `train_1M` version of the OpenMathInstruct-2 dataset, we get the following loss curve:
 

@@ -60,6 +60,8 @@ The projection matrix is a sparse `[V_student, top_k]` tensor that the training-
 
 Each row of the matrix holds the weights `W_{s,t}` that distribute a student token `s ∈ V_S` over the teacher tokens `t ∈ V_T` it corresponds to. Tokens shared by both vocabularies map 1-to-1 (e.g., `_the`, `_cat`, `_run`), while a student token that the teacher splits into pieces spreads its weight across those pieces (e.g., `201` → `2`, `0`, `1`). Rows are trimmed to the runtime `top_k` in Step 3, so low-weight tail entries are dropped (hatched cell).
 
+<span id="quickstart-single-command"></span>
+
 ## Quickstart — single command
 
 For the typical case, `tools/x_token/build_projection_matrix.sh` chains the prep steps with auto-derived intermediate paths:
@@ -103,6 +105,8 @@ The per-step recipes below are for advanced customization (non-default weight th
 
 Future work will ease these requirements — we are actively working on improving cross-tokenizer distillation support.
 
+<span id="step-1-build-multi-token-mappings"></span>
+
 ## Step 1 — Build multi-token mappings
 
 Many student tokens (e.g., `"12"`) tokenize into multiple teacher tokens (e.g., `"1"`, `"2"`). `minimal_projection_via_multitoken.py` walks the student vocab, re-tokenizes each token with the teacher tokenizer, and adds weighted entries to the projection. With `--enable-reverse-pass` it also does the symmetric teacher → student walk.
@@ -121,6 +125,8 @@ Output: `cross_tokenizer_data/projection_map_Llama-3.2_to_Qwen3_multitoken_top_3
 
 Pass `--num-examples 50` to print a sample of student→teacher mappings after the matrix is built — useful for spot-checking that special tokens, numerals, and punctuation map to sensible teacher tokens.
 
+<span id="step-2-reapply-exact-token-map"></span>
+
 ## Step 2 — Reapply exact-token map
 
 Tokenizers built with a similar algorithm (for example, BPE) typically share a sizable set of identical tokens — common punctuation, single ASCII characters, and frequent subwords. `reapply_exact_map.py` pins those overlapping tokens to 1-to-1 mappings with weight 1.0, overwriting whatever Step 1 produced for them.
@@ -134,6 +140,8 @@ uv run python -m tools.x_token.reapply_exact_map \
 
 Output is written next to the input as `<basename>_exact_map_remapped.pt`.
 
+<span id="step-3-sort-and-trim-to-runtime-top-k"></span>
+
 ## Step 3 — Sort and trim to runtime `top_k`
 
 We observe the projection map is very sparse — each student token maps to at most 4–5 teacher tokens. This step sorts each row by weight, trims to the chosen runtime `top_k`, and stores the result as a sparse `[V_student, top_k]` representation (per-row indices plus weights). That sparse format avoids materializing a computationally expensive dense projection matrix of size `[student_vocab, teacher_vocab]` during distillation.
@@ -144,6 +152,8 @@ uv run python -m tools.x_token.sort_and_cut_projection_matrix \
     --top_k 4 \
     --output_path cross_tokenizer_data/projection_matrix_llama_qwen_top4.pt
 ```
+
+<span id="step-4-launch-x-token-distillation"></span>
 
 ## Step 4 — Launch x-token distillation
 
@@ -243,6 +253,8 @@ Other relevant fields:
 - `loss_fn.vocab_topk` — microbatch-global top-k size for the P-KL path and for same-tokenizer teachers, whatever `gold_loss` is (the all-same-tokenizer `averaged_logits` path uses the full vocab).
 - `loss_fn.uncommon_topk` — cap on the L1 uncommon-tail sort in the gold path (defaults to 8192).
 - `loss_fn.reverse_kl` — compute `KL(student || teacher)` instead of `KL(teacher || student)`.
+
+<span id="results-100-step-multi-teacher-run"></span>
 
 ## Results — 100-step multi-teacher run
 
