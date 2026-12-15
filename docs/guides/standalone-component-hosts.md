@@ -69,6 +69,24 @@ Send SIGTERM/SIGINT to the host, or call `ComponentCommand("shutdown", {})` loca
 
 The initial hosts support Megatron policy and synchronous vLLM batch generation (`vllm_cfg.async_engine=false`). Streaming generation commands are subsequent work. Policy bootstraps its local TQ; generation performs fixed-checkpoint inference without TQ capture. Set `token_capture.enabled=false`, `checkpointing.enabled=false` and `policy.generation.colocated.enabled=false`. Generation rejects dummy weights because no initial remote refit is connected. Policy requires an explicit positive `policy.megatron_cfg.train_iters`: the external coordinator owns the scheduler budget, and the host does not derive it from a dataset.
 
+## TQ import isolation
+
+W2 retains the existing TQ APIs and capture behavior in both images. Shared TQ modules must load without a training or inference backend; policy-side helpers must load without inference backends, and vLLM capture helpers must load without Megatron or Automodel. Required common libraries and capture-specific dependencies remain legitimate dependencies. Storage placement and cross-Ray attachment are separate integration questions; a new HTTP TQ gateway is an unconfirmed option.
+
+Run the focused regression suite in each intended image interpreter:
+
+```bash
+# In the policy image.
+uv run --no-project --python "$POLICY_PYTHON" -m pytest \
+  --noconftest -o addopts= tests/unit/data_plane/test_import_isolation.py -m 'not vllm' -v
+
+# In the generation image.
+uv run --no-project --python "$GENERATION_PYTHON" -m pytest \
+  --noconftest -o addopts= tests/unit/data_plane/test_import_isolation.py -m 'not mcore' -v
+```
+
+Each target imports in a fresh subprocess with unrelated backend imports blocked. JUnit `import_probe` properties record the interpreter, backend availability, imported package roots and blocked attempts; use `--junitxml=imports.xml -o junit_family=xunit1` to retain them. Set `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1` to keep unrelated image-installed pytest plugins out of this focused run. These tests import modules only: they do not bootstrap a TQ controller, construct model weights, exercise writes/acknowledgements, enable GPU capture or prove shared-TQ connectivity across Ray heads.
+
 ## Validation
 
 `tests/functional/w2_component_smoke.py` starts the real entrypoint as a subprocess, attaches through its named service, rejects an unregistered operation, and exercises actual backend calls. It verifies two nonzero-gradient policy updates or deterministic generation, one-GPU role isolation, and clean shutdown through the local command or SIGTERM. Run it in the respective component image with `--role`, `--repo`, `--model` and `--output-dir`.
