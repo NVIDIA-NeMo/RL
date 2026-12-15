@@ -1,4 +1,4 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -27,10 +27,12 @@ from nemo_rl.models.generation.sglang import sglang_generation as sglang_gen_mod
 from nemo_rl.models.generation.sglang import sglang_worker as sglang_worker_mod
 from nemo_rl.models.generation.sglang.sglang_generation import (
     SGLangGeneration,
-    _validate_colocated_engine_gpu_ids,
     _validate_engine_bundles_single_node,
 )
-from nemo_rl.models.generation.sglang.sglang_worker import SGLangGenerationWorker
+from nemo_rl.models.generation.sglang.sglang_worker import (
+    SGLangGenerationWorker,
+    _validate_colocated_engine_gpu_ids,
+)
 
 
 class TestValidateColocatedEngineGpuIds:
@@ -388,3 +390,95 @@ def test_launch_server_process_sets_and_restores_cvd_at_start_boundary(
 
     assert observed_cvd_at_start == ["0,2"]
     assert os.environ.get("CUDA_VISIBLE_DEVICES") == initial_cvd
+
+
+def test_worker_constructor_and_init_forward_server_cvd_to_launch(monkeypatch):
+    """Real constructor -> init forwards engine_gpu_ids mask and base_gpu_id=0 to _launch_server_process."""
+    monkeypatch.setattr(sglang_worker_mod, "_apply_sglang_compat_patches", lambda: None)
+    worker_cls = SGLangGenerationWorker.__ray_metadata__.modified_class
+
+    worker = worker_cls(
+        gpus_per_node=4,
+        sglang_cfg=_make_worker_cfg(tp_size=2, needs_offload=False),
+        rank=0,
+        base_gpu_id=0,
+        num_gpus_per_engine=2,
+        engine_gpu_ids=[0, 2],
+    )
+    launch = MagicMock()
+    monkeypatch.setattr(worker, "_launch_server_process", launch)
+
+    worker.init(
+        dist_init_addr="127.0.0.1:29500",
+        nccl_port=29501,
+        host="127.0.0.1",
+        port=30001,
+        router_ip=None,
+        router_port=None,
+    )
+
+    launch.assert_called_once()
+    assert launch.call_args.kwargs["server_cuda_visible_devices"] == "0,2"
+    assert launch.call_args.args[0]["base_gpu_id"] == 0
+
+
+def test_colocated_validation_uses_actor_cvd_not_driver_cvd(monkeypatch):
+    """Unmasked driver accepts physical [1, 3] when the actor's own CVD is '1,3'; rejects [0, 2] under '0,1,2,3'."""
+    records = _run_start_engines_with_fake_actors(
+        monkeypatch,
+        reordered_gpu_ids=[1, 3],
+        tp_size=2,
+        colocated_cfg={"enabled": True},
+        needs_offload=True,
+        global_cvd=None,
+    )
+    assert len(records) == 1
+    assert records[0]["init_kwargs"]["engine_gpu_ids"] is None
+    assert records[0]["init_kwargs"]["colocated_engine_gpu_ids"] == [1, 3]
+
+    monkeypatch.setattr(sglang_worker_mod, "_apply_sglang_compat_patches", lambda: None)
+    worker_cls = SGLangGenerationWorker.__ray_metadata__.modified_class
+
+    # Actor with CUDA_VISIBLE_DEVICES=1,3 maps physical [1, 3] -> local [0, 1].
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1,3")
+    worker = worker_cls(
+        gpus_per_node=2,
+        sglang_cfg=_make_worker_cfg(tp_size=2, needs_offload=True),
+        rank=0,
+        base_gpu_id=1,
+        num_gpus_per_engine=2,
+        engine_gpu_ids=None,
+        colocated_engine_gpu_ids=[1, 3],
+    )
+    launch = MagicMock()
+    monkeypatch.setattr(worker, "_launch_server_process", launch)
+    worker.init(
+        dist_init_addr="127.0.0.1:29500",
+        nccl_port=29501,
+        host="127.0.0.1",
+        port=30001,
+        router_ip=None,
+        router_port=None,
+    )
+    launch.assert_called_once()
+    assert launch.call_args.kwargs["server_cuda_visible_devices"] is None
+    assert launch.call_args.args[0]["base_gpu_id"] == 0
+
+    # Actor with CUDA_VISIBLE_DEVICES=0,1,2,3 rejects non-contiguous physical [0, 2].
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
+    bad_worker = worker_cls(
+        gpus_per_node=4,
+        sglang_cfg=_make_worker_cfg(tp_size=2, needs_offload=True),
+        rank=0,
+        base_gpu_id=0,
+        num_gpus_per_engine=2,
+        engine_gpu_ids=None,
+        colocated_engine_gpu_ids=[0, 2],
+    )
+    with pytest.raises(ValueError, match="contiguous visible GPU indices"):
+        bad_worker._compute_server_args(
+            dist_init_addr="127.0.0.1:29500",
+            nccl_port=29501,
+            host="127.0.0.1",
+            port=30001,
+        )

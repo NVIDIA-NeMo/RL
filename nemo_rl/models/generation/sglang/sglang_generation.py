@@ -92,41 +92,6 @@ def _validate_engine_bundles_single_node(
         )
 
 
-def _validate_colocated_engine_gpu_ids(
-    engine_gpu_ids: list[int],
-    *,
-    global_cvd: str | None,
-) -> None:
-    """Validate that colocated engine GPUs are contiguous in the visible device space.
-
-    Colocated SGLang engines keep node-wide ``CUDA_VISIBLE_DEVICES`` so CUDA IPC
-    weight updates can resolve UUIDs from any trainer rank, and launch TP ranks
-    as ``base_gpu_id + k * gpu_id_step`` (``gpu_id_step=1``).
-    """
-    if not engine_gpu_ids:
-        raise ValueError("engine_gpu_ids must be non-empty")
-
-    if global_cvd:
-        visible = [int(x) for x in global_cvd.split(",") if x.strip() != ""]
-        try:
-            local_ids = [visible.index(gpu_id) for gpu_id in engine_gpu_ids]
-        except ValueError as exc:
-            raise ValueError(
-                f"Colocated SGLang engine GPUs {engine_gpu_ids} are not all present "
-                f"in CUDA_VISIBLE_DEVICES={global_cvd!r}."
-            ) from exc
-    else:
-        local_ids = list(engine_gpu_ids)
-
-    expected = list(range(local_ids[0], local_ids[0] + len(local_ids)))
-    if local_ids != expected:
-        raise ValueError(
-            f"Colocated SGLang engine requires contiguous visible GPU indices for "
-            f"gpu_id_step=1, got engine_gpu_ids={engine_gpu_ids} "
-            f"(local indices {local_ids} under CUDA_VISIBLE_DEVICES={global_cvd!r})."
-        )
-
-
 class SGLangGeneration(GenerationInterface):
     """The class to run rollout and convert rollout data to training data.
 
@@ -366,11 +331,7 @@ class SGLangGeneration(GenerationInterface):
             # scheduler subprocess defaults to NCCL_CUMEM_ENABLE=0.
             env_vars["NCCL_CUMEM_ENABLE"] = "0"
 
-            # Explicitly pass CUDA_VISIBLE_DEVICES through to the engine actor so
-            # Ray's worker startup sees the node-wide visible list (narrowing CVD
-            # in runtime_env breaks Ray's accelerator_ids indexing). Non-colocated
-            # per-engine isolation is applied inside SGLangGenerationWorker when
-            # spawning the SGLang server subprocess using ``engine_gpu_ids``.
+            # Keep actor CVD node-wide so Ray can index assigned physical GPU IDs.
             global_cvd = os.environ.get("CUDA_VISIBLE_DEVICES", None)
             if global_cvd:
                 env_vars["CUDA_VISIBLE_DEVICES"] = global_cvd
@@ -378,16 +339,8 @@ class SGLangGeneration(GenerationInterface):
             colocated_cfg = self.cfg.get("colocated")
             if colocated_cfg is None:
                 colocated_enabled = self.needs_offload
-            elif isinstance(colocated_cfg, Mapping):
-                colocated_enabled = bool(colocated_cfg["enabled"])
             else:
-                raise TypeError(
-                    f"Expected generation.colocated to be a mapping or None, got {type(colocated_cfg).__name__}"
-                )
-            if colocated_enabled:
-                _validate_colocated_engine_gpu_ids(
-                    engine_gpu_ids, global_cvd=global_cvd
-                )
+                colocated_enabled = bool(colocated_cfg["enabled"])
 
             # Resolve the SGLang venv on every node and pin VIRTUAL_ENV /
             # UV_PROJECT_ENVIRONMENT so the actor (and its spawned children)
@@ -410,6 +363,9 @@ class SGLangGeneration(GenerationInterface):
                 "base_gpu_id": base_gpu_id,
                 "num_gpus_per_engine": self.num_gpus_per_engine,
                 "engine_gpu_ids": None if colocated_enabled else engine_gpu_ids,
+                "colocated_engine_gpu_ids": (
+                    engine_gpu_ids if colocated_enabled else None
+                ),
             }
 
             # Create worker actor directly — sglang_worker.py uses lazy imports

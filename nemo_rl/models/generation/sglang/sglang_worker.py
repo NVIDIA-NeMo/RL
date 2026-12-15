@@ -56,6 +56,41 @@ def _launch_server_with_parent_guard(
     launch_server(server_args)
 
 
+def _validate_colocated_engine_gpu_ids(
+    engine_gpu_ids: list[int], *, global_cvd: str | None = None
+) -> None:
+    """Verify colocated engine GPU IDs map to contiguous local indices.
+
+    Colocated engines keep the actor's ``CUDA_VISIBLE_DEVICES`` unchanged so
+    CUDA IPC weight refit stays visible across trainer and rollout GPUs.
+    SGLang allocates ``tp_size`` GPUs starting at ``base_gpu_id`` with
+    ``gpu_id_step=1``, so the engine's physical IDs must occupy contiguous
+    positions in the actor's visible GPU list.
+    """
+    if not engine_gpu_ids:
+        raise ValueError("engine_gpu_ids must be non-empty")
+
+    if global_cvd:
+        visible = [int(x) for x in global_cvd.split(",") if x.strip() != ""]
+        try:
+            local_ids = [visible.index(gpu_id) for gpu_id in engine_gpu_ids]
+        except ValueError as exc:
+            raise ValueError(
+                f"Colocated SGLang engine GPUs {engine_gpu_ids} are not all present "
+                f"in CUDA_VISIBLE_DEVICES={global_cvd!r}."
+            ) from exc
+    else:
+        local_ids = list(engine_gpu_ids)
+
+    expected = list(range(local_ids[0], local_ids[0] + len(local_ids)))
+    if local_ids != expected:
+        raise ValueError(
+            f"Colocated SGLang engine requires contiguous visible GPU indices for "
+            f"gpu_id_step=1, got engine_gpu_ids={engine_gpu_ids} "
+            f"(local indices {local_ids} under CUDA_VISIBLE_DEVICES={global_cvd!r})."
+        )
+
+
 @ray.remote  # pragma: no cover
 class SGLangGenerationWorker:
     def __init__(
@@ -66,6 +101,7 @@ class SGLangGenerationWorker:
         base_gpu_id: int | None = None,
         num_gpus_per_engine: int | None = None,
         engine_gpu_ids: list[int] | None = None,
+        colocated_engine_gpu_ids: list[int] | None = None,
     ):
         _apply_sglang_compat_patches()
         self.gpus_per_node = gpus_per_node
@@ -74,6 +110,9 @@ class SGLangGenerationWorker:
         self.base_gpu_id = base_gpu_id
         self.num_gpus_per_engine = num_gpus_per_engine
         self.engine_gpu_ids = list(engine_gpu_ids) if engine_gpu_ids else None
+        self.colocated_engine_gpu_ids = (
+            list(colocated_engine_gpu_ids) if colocated_engine_gpu_ids else None
+        )
 
     def _resolve_server_cuda_visible_devices(self) -> str | None:
         """Return per-engine ``CUDA_VISIBLE_DEVICES`` for non-colocated subprocesses."""
@@ -512,12 +551,15 @@ class SGLangGenerationWorker:
         nnodes = max(1, _gpus_per_engine // self.gpus_per_node)
         node_rank = self.rank % nnodes
         if self._resolve_server_cuda_visible_devices() is not None:
-            # Pin non-colocated SGLang subprocesses to only this engine's
-            # placement-group GPUs (regardless of needs_offload) so tp_size > 1
-            # (gpu_id_step=1) maps local indices 0..tp_size-1 directly onto
-            # engine_gpu_ids without touching trainer GPUs or sibling engines.
+            # Index within the child mask, independently of memory offload.
             local_gpu_id = 0
         else:
+            colocated_gpu_ids = getattr(self, "colocated_engine_gpu_ids", None)
+            if colocated_gpu_ids is not None:
+                _validate_colocated_engine_gpu_ids(
+                    colocated_gpu_ids,
+                    global_cvd=os.environ.get("CUDA_VISIBLE_DEVICES"),
+                )
             local_gpu_id = self._to_local_gpu_id(self.base_gpu_id)
         cache_policy = SGLangOutlinesCachePolicy.model_validate(
             {
