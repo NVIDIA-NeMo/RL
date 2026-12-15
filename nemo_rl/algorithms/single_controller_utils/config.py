@@ -784,12 +784,7 @@ class ForestConfig(BaseModel, extra="allow"):
 
 
 class TokenCaptureConfig(BaseModel, extra="allow"):
-    """Ledger-authoritative token capture (token-in/token-out via NeMo-Gym).
-
-    Dormant by default: with ``enabled=False`` every legacy codepath behaves
-    exactly as before — no staging partition is registered, no ledger is
-    installed, and rollouts ride the token-echo path.
-    """
+    """Stage per-call tokens for Gym or just sampler candidates for native vLLM."""
 
     enabled: bool = False
     # TQ partition holding per-call staged token deltas (cleared by the
@@ -1693,13 +1688,13 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
     if (
         master_config.grpo is not None
         and master_config.grpo.agent_overrides is not None
-        and not master_config.token_capture.enabled
+        and not (
+            master_config.token_capture.enabled and should_use_nemo_gym(master_config)
+        )
     ):
         raise ValueError(
-            "grpo.agent_overrides requires token_capture.enabled=true on "
-            "SingleController: only the token-capture finalizer tags rows with "
-            "their attribution key, so without it every row keeps the run-wide "
-            "settings"
+            "grpo.agent_overrides requires token_capture.enabled=true with "
+            "NeMo Gym. Only the Gym finalizer tags rows with their attribution key."
         )
 
     # An enabled one here describes shaping this run does not do. length_penalty is
@@ -2566,10 +2561,16 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             raise ValueError(
                 "loss_fn.score_centering requires log probabilities, not raw/processed logits"
             )
-        if logprobs_mode != "processed_logprobs" and temperature != 1.0:
+        if logprobs_mode != "processed_logprobs" and (
+            temperature != 1.0
+            or (
+                not master_config.env.get("should_use_nemo_gym")
+                and generation_cfg.get("bad_words")
+            )
+        ):
             raise ValueError(
                 "loss_fn.score_centering requires policy.generation.vllm_cfg.logprobs_mode="
-                "processed_logprobs when policy.generation.temperature != 1.0"
+                "processed_logprobs for non-unit temperature or native bad_words"
             )
         if (
             need_top_k_or_top_p_filtering(
@@ -2820,6 +2821,7 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         )
     if (
         token_capture_config.enabled
+        and master_config.env.get("should_use_nemo_gym")
         and async_config.rollout_failure.max_skipped_prompts
     ):
         warnings.warn(

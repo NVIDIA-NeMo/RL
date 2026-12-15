@@ -25,6 +25,7 @@ import uuid
 import warnings
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
+from functools import partial
 from typing import Any, AsyncGenerator, Optional, cast
 
 import ray
@@ -52,7 +53,8 @@ from nemo_rl.data_plane.prefix_writer_actor import (
     PrefixWriterPool,
     create_prefix_writer_pool,
 )
-from nemo_rl.data_plane.tq_token_sink import MediaMetadataIntegrityError
+from nemo_rl.data_plane.schema import SAMPLER_TOPK_FIELDS
+from nemo_rl.data_plane.tq_token_sink import MediaMetadataIntegrityError, TQStagingStore
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import (
     DEFAULT_GENERATION_PORT_RANGE_HIGH,
@@ -494,6 +496,7 @@ class VllmAsyncGenerationWorkerImpl(
         # the shared ChainPrefixCache below.
         self._staging_source: Any | None = None
         self._capture_dp_client: Any | None = None
+        self._native_store: TQStagingStore | None = None
         self._prefix_writer: PrefixWriterPool | None = None
         # Resolved staging-chain prefixes, shared implementation with the Megatron
         # preparer. Installed by setup_token_capture; fetch runs on executor threads.
@@ -889,6 +892,27 @@ class VllmAsyncGenerationWorkerImpl(
     def install_token_capture(self, capture: Any) -> None:
         """Gym's ``install_capture`` seam (the ``CaptureHost`` contract)."""
         self.token_capture = capture
+
+    async def setup_native_sampler(
+        self, dp_cfg: DataPlaneConfig, staging_partition: str
+    ) -> None:
+        """Stage native candidates without installing Gym's HTTP capture adapter."""
+        from nemo_rl.data_plane import build_data_plane_client
+
+        if not self.is_model_owner:
+            return
+        self._capture_dp_client = build_data_plane_client(
+            dp_cfg, bootstrap=False, segment_size=0
+        )
+        self._native_store = TQStagingStore(
+            self._capture_dp_client, staging_partition=staging_partition
+        )
+        if self.cfg["vllm_cfg"].get("packed_capture_logprobs"):
+            self._packed_capture_hook = PackedCaptureLogprobs(
+                self.llm.output_processor,
+                lambda: True,
+                history_factory=PackedSelectedLogprobs,
+            )
 
     async def setup_token_capture(
         self,
@@ -1919,6 +1943,7 @@ class VllmAsyncGenerationWorkerImpl(
         device: torch.device,
         max_new_tokens_for_sample: Optional[int] = None,
         sampling_params: GenerationSamplingParams | None = None,
+        top_logprobs: int = 0,
     ) -> tuple[RolloutResult, Optional[Any]]:
         """Serve one rollout from this engine: its budget, sampling, generation and result.
 
@@ -1930,6 +1955,7 @@ class VllmAsyncGenerationWorkerImpl(
                 configured ones.
             request_id: The vLLM request ID.
             device: Where to place the routed-experts tensor.
+            top_logprobs: Candidate width for native training requests.
             max_new_tokens_for_sample: The rollout's own response-token cap; None keeps
                 the configured limit.
             sampling_params: Per-request override for temperature, top-p, and top-k.
@@ -1943,7 +1969,7 @@ class VllmAsyncGenerationWorkerImpl(
             len(prompt_token_ids), max_new_tokens_for_sample
         )
         if max_new_tokens == 0:
-            return RolloutResult.nothing_generated(), None
+            return RolloutResult.nothing_generated(top_logprobs=top_logprobs), None
         sampling_params = self._build_sampling_params(
             greedy=greedy,
             stop_strings=self._merge_stop_strings(
@@ -1952,6 +1978,15 @@ class VllmAsyncGenerationWorkerImpl(
             max_new_tokens=max_new_tokens,
             sampling_params=sampling_params,
         )
+        if top_logprobs:
+            sampling_params.logprobs = top_logprobs
+            vllm_cfg = self.cfg["vllm_cfg"]
+            sampling_params.flat_logprobs = bool(vllm_cfg.get("flat_logprobs"))
+            if vllm_cfg.get("packed_capture_logprobs"):
+                # vLLM is optional outside generation workers.
+                from vllm.sampling_params import RequestOutputKind
+
+                sampling_params.output_kind = RequestOutputKind.FINAL_ONLY
         final_output = None
         async for output in self.llm.generate(
             prompt=prompt, sampling_params=sampling_params, request_id=request_id
@@ -1964,13 +1999,17 @@ class VllmAsyncGenerationWorkerImpl(
             final_output.prompt_token_ids,
             expanded_placeholder_token_id=self._expanded_placeholder_token_id,
         )
-        result = rollout_result(
+        finish = partial(
+            rollout_result,
             final_output,
             input_length=len(prompt_token_ids),
             return_routed_experts=self._return_routed_experts_enabled(),
             routed_experts_dtype=self.routed_experts_dtype,
             device=device,
+            top_logprobs=top_logprobs,
         )
+        # Keep O(tokens * K) candidate extraction off the shared engine loop.
+        result = await asyncio.to_thread(finish) if top_logprobs else finish()
         return result, final_output
 
     async def generate_async(
@@ -2010,6 +2049,7 @@ class VllmAsyncGenerationWorkerImpl(
             format_prompt_for_vllm_generation(data, 0)
         )
         (max_new_tokens_for_sample,) = data.get("max_new_tokens_for_sample") or [None]
+        (key,) = data.get("sampler_staging_key") or [None]
         result, _ = await self._serve_rollout(
             prompt,
             prompt_token_ids=input_ids[:input_length].tolist(),
@@ -2021,7 +2061,28 @@ class VllmAsyncGenerationWorkerImpl(
             sampling_params=data["sampling_params"][0]
             if "sampling_params" in data
             else None,
+            top_logprobs=self.cfg["top_logprobs"]
+            if key is not None and not greedy
+            else 0,
         )
+        if result.sampler_topk is not None:
+            assert self._native_store is not None and key is not None
+            columns = {
+                field: tensor.unsqueeze(0)
+                for field, tensor in zip(
+                    SAMPLER_TOPK_FIELDS, result.sampler_topk, strict=True
+                )
+            }
+            # A cancelled executor write can otherwise land after group cleanup.
+            write = asyncio.create_task(
+                asyncio.to_thread(self._native_store.put, key, columns)
+            )
+            try:
+                await asyncio.shield(write)
+            except asyncio.CancelledError:
+                await write
+                await asyncio.to_thread(self._native_store.clear, [key])
+                raise
         yield 0, rollout_output(result, input_ids=input_ids, input_length=input_length)
 
     async def generate_text_async(

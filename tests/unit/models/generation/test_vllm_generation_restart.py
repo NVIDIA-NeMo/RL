@@ -114,6 +114,7 @@ class TestRestartShardTokenCapture:
         leader = SimpleNamespace(
             post_init_async=SimpleNamespace(remote=calls.post_init_async),
             setup_token_capture=SimpleNamespace(remote=calls.setup_token_capture),
+            setup_native_sampler=SimpleNamespace(remote=calls.setup_native_sampler),
             set_rollout_weight_version=SimpleNamespace(
                 remote=calls.set_rollout_weight_version
             ),
@@ -180,6 +181,18 @@ class TestRestartShardTokenCapture:
         calls.setup_token_capture.assert_called_once_with(
             dp_cfg=dp_cfg, staging_partition=staging_partition, **setup
         )
+
+    def test_native_restart_reinstalls_staging_without_gym(self, monkeypatch):
+        from nemo_rl.models.generation.vllm import vllm_generation
+
+        gen, calls = self._generation()
+        monkeypatch.setattr(vllm_generation.ray, "get", lambda ref: ref)
+        gen.setup_native_sampler(self.SETUP["dp_cfg"], "staging")
+        gen.restart_shard(0)
+        calls.setup_native_sampler.assert_called_once_with(
+            self.SETUP["dp_cfg"], "staging"
+        )
+        calls.setup_token_capture.assert_not_called()
 
     def test_nothing_is_installed_when_capture_was_never_set_up(self, monkeypatch):
         from nemo_rl.models.generation.vllm import vllm_generation

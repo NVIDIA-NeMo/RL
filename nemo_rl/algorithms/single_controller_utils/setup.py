@@ -451,11 +451,12 @@ def _register_single_controller_partitions(
     policy_config = master_config.policy
     token_capture_cfg = master_config.token_capture
     r3_enabled = router_replay_enabled(policy_config)
-    capture_media = token_capture_cfg.enabled and include_multimodal_fields
+    gym_capture = token_capture_cfg.enabled and should_use_nemo_gym(master_config)
+    capture_media = gym_capture and include_multimodal_fields
     group_size = algo_cfg.num_generations_per_prompt
     num_rollout_samples = master_config.async_rl.max_buffered_rollouts * group_size
 
-    if not token_capture_cfg.enabled:
+    if not gym_capture:
         partition_fields = fields_with_optional_routed_experts(
             SC_ROLLOUT_SCHEMA_FIELDS,
             enabled=r3_enabled,
@@ -467,8 +468,8 @@ def _register_single_controller_partitions(
             else DP_TRAIN_FIELDS,
             enabled=r3_enabled and not token_capture_cfg.defer_routed_experts_to_policy,
         )
-        if master_config.policy["generation"]["top_logprobs"] > 0:
-            partition_fields.extend(SAMPLER_TOPK_FIELDS)
+    if master_config.policy["generation"]["top_logprobs"] > 0:
+        partition_fields.extend(SAMPLER_TOPK_FIELDS)
     # Reducers declare their columns before any producer can publish values.
     partition_fields.extend(
         make_objective_reduction(
@@ -498,16 +499,16 @@ def _register_single_controller_partitions(
             STAGING_FIELDS,
         )
 
+        staging_fields = list(STAGING_FIELDS) if gym_capture else []
+        if gym_capture and r3_enabled:
+            staging_fields.append(STAGING_ROUTED_EXPERTS_FIELD)
+        if capture_media:
+            staging_fields.extend(MEDIA_STAGING_FIELDS)
+        if policy_config["generation"]["top_logprobs"] > 0:
+            staging_fields.extend(SAMPLER_TOPK_FIELDS)
         dp_client.register_partition(
             partition_id=token_capture_cfg.staging_partition,
-            fields=list(STAGING_FIELDS)
-            + ([STAGING_ROUTED_EXPERTS_FIELD] if r3_enabled else [])
-            + (list(MEDIA_STAGING_FIELDS) if capture_media else [])
-            + (
-                list(SAMPLER_TOPK_FIELDS)
-                if master_config.policy["generation"]["top_logprobs"] > 0
-                else []
-            ),
+            fields=staging_fields,
             num_samples=num_rollout_samples,
             consumer_tasks=["finalize", "prev_lp", "train"],
         )
@@ -1775,13 +1776,20 @@ def setup_single_controller(
     if checkpointing_pretrained is not None:
         policy_config["pretrained_checkpoint"] = checkpointing_pretrained
 
-    # Token capture: validate the supported combination loudly at setup
-    # (NeMo-Gym rollout path; vLLM with async_engine=true, or Megatron with
-    # expose_http_server=true). The serving worker's venv already carries
-    # nemo_gym for both backends (see ACTOR_ENVIRONMENTS in
-    # nemo_rl/distributed/actor_environments.py), so nothing here needs to
-    # change the worker's environment.
     token_capture_cfg = master_config.token_capture
+    use_nemo_gym = should_use_nemo_gym(master_config)
+    gym_capture = token_capture_cfg.enabled and use_nemo_gym
+    native_sampler = token_capture_cfg.enabled and not use_nemo_gym
+    if native_sampler and (
+        not generation_config["top_logprobs"]
+        or generation_config["backend"] != "vllm"
+        or not generation_config["vllm_cfg"]["async_engine"]
+        or dynamo_enabled(generation_config)
+    ):
+        raise ValueError(
+            "token_capture.enabled requires the NeMo-Gym rollout path or native "
+            "async vLLM with top_logprobs > 0"
+        )
     if (
         generation_config["backend"] == "megatron"
         and router_replay_enabled(master_config.policy)
@@ -1791,7 +1799,7 @@ def setup_single_controller(
             "Megatron router replay requires token_capture.enabled=true so "
             "MInf routing indices can be joined with Gym lineage"
         )
-    capture_media = token_capture_cfg.enabled and processor is not None
+    capture_media = gym_capture and processor is not None
     # The driver picks the media family from the processor; the serving workers
     # only confirm that their engine built the matching processor.
     media_family = media_capture_family(processor) if capture_media else None
@@ -1865,9 +1873,9 @@ def setup_single_controller(
             raise ValueError(
                 "rollout checkpointing requires checkpointing.save_data_plane=true"
             )
-        if not token_capture_cfg.enabled:
+        if not gym_capture:
             raise ValueError(
-                "rollout checkpointing currently requires token_capture.enabled=true"
+                "rollout checkpointing currently requires token_capture.enabled=true with NeMo Gym"
             )
         if not sampler_supports_buffer_checkpoint(master_config.async_rl.sampler):
             raise ValueError(
@@ -1892,13 +1900,7 @@ def setup_single_controller(
                 UserWarning,
                 stacklevel=2,
             )
-    if token_capture_cfg.enabled:
-        if not should_use_nemo_gym(master_config):
-            raise ValueError(
-                "token_capture.enabled requires the NeMo-Gym rollout path "
-                "(env.should_use_nemo_gym=true) — the ledger lives in Gym's "
-                "policy model server"
-            )
+    if gym_capture:
         if generation_config["backend"] not in ("vllm", "megatron"):
             raise NotImplementedError(
                 "token_capture.enabled supports vllm or megatron; got "
@@ -2107,7 +2109,6 @@ def setup_single_controller(
     # ==========================
     # Setup Dataset & Environments
     # ==========================
-    use_nemo_gym = should_use_nemo_gym(master_config)
     mask_sample_rules = parse_mask_sample_rules(master_config.env)
     if mask_sample_rules and not use_nemo_gym:
         # The rules read fields of the NeMo-Gym response; the native rollout
@@ -2960,7 +2961,9 @@ def setup_single_controller(
     media_columns = None
     # Mooncake memory owners when storage_unit_segment_size > 0.
     storage_units = start_storage_units(dp_config, storage_unit_node_ids)
-    if token_capture_cfg.enabled:
+    if native_sampler:
+        generation.setup_native_sampler(dp_config, token_capture_cfg.staging_partition)
+    if gym_capture:
         media_columns = generation.setup_token_capture(
             dp_config,
             token_capture_cfg.staging_partition,
@@ -3010,7 +3013,7 @@ def setup_single_controller(
         pad_value_dict={"token_ids": pad_id, "input_ids": pad_id},
         # Captured rows use a separate producer and derive validity in workers.
         per_token_multimodal_fields=(
-            () if token_capture_cfg.enabled else per_token_multimodal_schema(processor)
+            () if gym_capture else per_token_multimodal_schema(processor)
         ),
         include_message_violation_fields=(
             algo_cfg.invalid_tool_call_advantage is not None
@@ -3027,7 +3030,7 @@ def setup_single_controller(
         """Rollout reassembler pool; needs the token-capture result, not the communicator."""
         lane_t0 = time.perf_counter()
         finalizer_actors: list[Any] = []
-        if token_capture_cfg.enabled:
+        if gym_capture:
             from nemo_rl.experience.rollout_reassembler_actor import (
                 RolloutReassemblerActorConfig,
                 create_rollout_reassembler_actors,

@@ -470,6 +470,7 @@ def _make_manager(
     """
     mgr = object.__new__(RolloutManager)
     mgr._impl = impl
+    mgr._native_sampler = False
     mgr._policy_failure_kinds = None
     mgr._tokenizer = None
     mgr._num_generations_per_prompt = 1
@@ -501,6 +502,38 @@ def _make_manager(
 
 
 class TestGenerateAndPushFlow:
+    @pytest.mark.parametrize(
+        "outcome", ["committed", "filtered", "failed", "cancelled"]
+    )
+    def test_native_sampler_clears_every_attempt(self, outcome):
+        buf = _FakeBuffer()
+        buf.clear_staging_keys = AsyncMock()
+        impl = Mock(spec=AsyncRolloutImpl)
+        mgr = _make_manager(buf, impl)
+        mgr._native_sampler = True
+        mgr._filter_zero_variance_groups = True
+
+        async def generate(_sample, *, sampler_keys):
+            sampler_keys.extend(["first", "second"])
+            if outcome == "failed":
+                raise ValueError("generation failed")
+            if outcome == "cancelled":
+                raise asyncio.CancelledError
+            return _scored_record(1.0, float(outcome == "filtered"))
+
+        impl.run_rollout = generate
+        task = mgr.generate_and_push({"idx": 0})
+        if outcome in ("failed", "cancelled"):
+            with pytest.raises(
+                ValueError if outcome == "failed" else asyncio.CancelledError
+            ):
+                _run(task)
+        else:
+            assert _run(task) is RolloutOutcome[outcome.upper()]
+        buf.clear_staging_keys.assert_awaited_once()
+        assert buf.clear_staging_keys.await_args.args[1] == ["first", "second"]
+        assert len(buf.commit_calls) == (outcome == "committed")
+
     @pytest.mark.parametrize("max_skipped_prompts", [0, 1])
     @pytest.mark.parametrize("grouped", [False, True])
     def test_terminal_gym_episode_is_not_retried(

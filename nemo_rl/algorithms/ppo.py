@@ -399,7 +399,7 @@ def setup(
     loss_config: ClippedPGLossConfig = master_config.loss_fn
     if loss_config.score_centering or sampler_replay_enabled(generation_config):
         raise ValueError(
-            "Score centering and policy.generation.sampler_replay.enabled require SingleController with NeMo Gym + vLLM and policy.generation.top_logprobs > 0; the legacy PPO trainer does not capture sampler tensors."
+            "Score centering and policy.generation.sampler_replay.enabled require SingleController with async vLLM and policy.generation.top_logprobs > 0; the legacy PPO trainer does not capture sampler tensors."
         )
     megatron_cfg = policy_config.get("megatron_cfg")
     make_objective_reduction(loss_config.resolved_normalization).validate_setup(

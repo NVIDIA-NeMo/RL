@@ -26,7 +26,13 @@ import torch
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.generation.interfaces import GenerationOutputSpec
 from nemo_rl.models.generation.rollout_result import RolloutResult
-from nemo_rl.models.generation.vllm.utils import pad_and_align_routed_expert_indices
+from nemo_rl.models.generation.score_centering import (
+    extract_output_score_centering_samples,
+)
+from nemo_rl.models.generation.vllm.utils import (
+    extract_generation_logprobs,
+    pad_and_align_routed_expert_indices,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -49,6 +55,7 @@ def rollout_result(
     return_routed_experts: bool,
     routed_experts_dtype: torch.dtype,
     device: torch.device,
+    top_logprobs: int = 0,
 ) -> RolloutResult:
     """Build the result of a finished rollout from vLLM's final RequestOutput.
 
@@ -58,6 +65,8 @@ def rollout_result(
         return_routed_experts: Router replay is on, so routes are required.
         routed_experts_dtype: The dtype router replay consumes.
         device: Where to place the routed-experts tensor.
+        top_logprobs: Sampler top-k candidate width to extract per generated
+            token; 0 disables extraction.
     """
     completion = final_output.outputs[0]
     token_ids = list(completion.token_ids)
@@ -91,12 +100,22 @@ def rollout_result(
             r3_stats["actual_routes"],
             r3_stats["expected_routes"],
         )
+    if top_logprobs:
+        # Match Gym's sampled-token and candidate extraction for every vLLM layout.
+        logprobs = extract_generation_logprobs(token_ids, completion.logprobs, start=0)
+        sampler_topk = extract_output_score_centering_samples(
+            completion, num_candidates=top_logprobs
+        )
+    else:
+        logprobs = _selected_logprobs(completion)
+        sampler_topk = None
     return RolloutResult(
         token_ids=token_ids,
-        logprobs=_selected_logprobs(completion),
+        logprobs=logprobs,
         truncated=completion.finish_reason == "length",
         routed_experts=routed_experts,
         r3_stats=r3_stats if return_routed_experts else None,
+        sampler_topk=sampler_topk,
     )
 
 

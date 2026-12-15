@@ -56,6 +56,8 @@ from nemo_rl.data_plane.schema import (
     ROLLOUT_METRICS,
     ROUTE_PLAN_TAG,
     ROUTED_EXPERTS_FIELD,
+    SAMPLER_TOPK_FIELDS,
+    SAMPLER_TOPK_TOKEN_IDS_FIELD,
     has_logical_owners,
 )
 from nemo_rl.experience.interfaces import (
@@ -518,7 +520,7 @@ class DataPlaneCheckpointBarrier:
 
 
 class PostWriteEnrichmentError(RuntimeError):
-    """A rollout reached TQ but failed in required post-write processing."""
+    """Required processing failed after writing staged or final rollout data to TQ."""
 
 
 # Classes with @ray.remote can't be inherited from, so we split the implementation out.
@@ -1506,6 +1508,39 @@ class TQReplayBuffer:
                 self._queue_slots.release()
             raise
 
+    async def _load_sampler_topk(self, record: PromptGroupRecord) -> None:
+        """Attach staged candidates in message order before flattening the group."""
+        generated, ignored = [], []
+        for completion in record.completions:
+            for msg in completion.message_log:
+                if msg["role"] == "assistant" and "generation_logprobs" in msg:
+                    generated.append(msg)
+                else:
+                    ignored.append(msg)
+        if not generated:
+            return
+
+        staged = await call_data_plane(
+            self._dp_client,
+            "get_samples",
+            offload_sync=True,
+            sample_ids=[msg["sampler_staging_key"] for msg in generated],
+            partition_id=self._staging_partition_id,
+            select_fields=list(SAMPLER_TOPK_FIELDS),
+        )
+        width = staged[SAMPLER_TOPK_TOKEN_IDS_FIELD].size(-1)
+        for field in SAMPLER_TOPK_FIELDS:
+            turns = staged[field].unbind()
+            for msg, turn in zip(generated, turns, strict=True):
+                shape = (len(msg["token_ids"]), width)
+                if turn.shape != shape:
+                    raise ValueError(
+                        f"{field} must have shape {shape}, got {turn.shape}"
+                    )
+                msg[field] = turn
+            for msg in ignored:
+                msg[field] = turns[0].new_zeros((len(msg["token_ids"]), width))
+
     async def _commit(
         self,
         group_id: str,
@@ -1541,6 +1576,14 @@ class TQReplayBuffer:
                 "TQReplayBuffer must be bound to the controller data-plane "
                 "checkpoint barrier before committing samples"
             )
+        # Gym capture uses commit_finalized(). Only native capture stages turns here.
+        if self._staging_partition_id is not None:
+            try:
+                await self._load_sampler_topk(record)
+            except Exception as error:
+                raise PostWriteEnrichmentError(
+                    f"Failed to load staged sampler candidates for {group_id=}"
+                ) from error
         train_batch = record_to_train_batch(
             record,
             pad_value_dict=self._pad_value_dict,

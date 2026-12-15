@@ -399,6 +399,7 @@ class GenerationDatumSpec(TypedDict):
     stop_strings: NotRequired[list[str]]
     max_new_tokens_for_sample: NotRequired[list[int | None]]
     sampling_params: NotRequired[list[GenerationSamplingParams]]
+    sampler_staging_key: NotRequired[list[str]]
     __extra__: Any
 
 

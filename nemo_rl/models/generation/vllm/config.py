@@ -119,13 +119,11 @@ class VllmSpecificArgs(TypedDict):
     # Store each request's logprobs in vLLM's FlatLogprobs (a few flat lists per
     # request) instead of a dict plus one Logprob object per generated token. Same
     # values; avoids long full GC pauses on the generation actor when many requests
-    # with logprobs are in flight. Applies to requests through the exposed HTTP
-    # server that ask for logprobs but not prompt logprobs, so it requires
-    # async_engine: true and expose_http_server: true. Default false.
+    # with logprobs are in flight. Applies to native async rollouts with
+    # top_logprobs > 0 and HTTP requests without prompt logprobs. Default false.
     flat_logprobs: NotRequired[bool]
-    # Pack sample-logprob histories (sampled token plus top-k) for captured
-    # FINAL_ONLY HTTP requests; each HTTP frontend packs the requests it serves.
-    # Requires flat_logprobs; off when absent.
+    # Pack native top-k rollouts and captured FINAL_ONLY HTTP requests.
+    # Requires flat_logprobs. Off when absent.
     packed_capture_logprobs: NotRequired[bool]
     # Bound how long vLLM's front-end output loops may hold the generation actor's
     # event loop under a backlog: output_handler yields once per engine step and the
@@ -468,12 +466,12 @@ def validate_vllm_async_actor_settings(config: VllmConfig) -> None:
                 "data_parallel_backend other than 'ray'"
             )
     if vllm_cfg.get("flat_logprobs") and not (
-        vllm_cfg.get("async_engine") and vllm_cfg.get("expose_http_server")
+        vllm_cfg.get("async_engine")
+        and (vllm_cfg.get("expose_http_server") or config.get("top_logprobs"))
     ):
         raise ValueError(
-            "policy.generation.vllm_cfg.flat_logprobs only applies to requests "
-            "through the async engine's HTTP server; it requires async_engine: true "
-            "and expose_http_server: true."
+            "policy.generation.vllm_cfg.flat_logprobs only applies to async vLLM "
+            "with expose_http_server: true or policy.generation.top_logprobs > 0."
         )
     scheduling_policy = (config.get("vllm_kwargs") or {}).get("scheduling_policy")
     if vllm_cfg.get("prioritize_later_turns") and scheduling_policy != "priority":

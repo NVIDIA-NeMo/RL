@@ -36,6 +36,7 @@ from nemo_rl.data_plane.schema import (
     PROMPT_IDX_TAG,
     ROLLOUT_CATEGORY_TAG,
     ROUTED_EXPERTS_FIELD,
+    SAMPLER_TOPK_FIELDS,
     TRUNCATED,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -236,8 +237,9 @@ def record_to_train_batch(
         _VIOLATION_COUNTS_KEY: violation_counts,
         **_reward_component_columns(completions),
     }
-    if ROUTED_EXPERTS_FIELD in flat:
-        train_data[ROUTED_EXPERTS_FIELD] = flat[ROUTED_EXPERTS_FIELD]
+    for field in (ROUTED_EXPERTS_FIELD, *SAMPLER_TOPK_FIELDS):
+        if field in flat:
+            train_data[field] = flat[field]
     if include_message_violation_fields:
         train_data[INVALID_TOOL_CALL_MASK] = flat[INVALID_TOOL_CALL_MASK]
         train_data[MALFORMED_THINKING_MASK] = flat[MALFORMED_THINKING_MASK]

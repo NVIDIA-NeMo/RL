@@ -228,6 +228,7 @@ class VllmGeneration(GenerationInterface):
     # the frontends; each engine registers itself once its AsyncLLM runs. Class
     # defaults, so shutdown() also works when __init__ failed before starting them.
     _dynamo_runtime: Optional["ManagedDynamoRuntime"] = None
+    _native_sampler_setup: tuple["DataPlaneConfig", str] | None = None
     dynamo_frontend_urls: tuple[str, ...] = ()
 
     @classmethod
@@ -917,6 +918,20 @@ class VllmGeneration(GenerationInterface):
         results = ray.get(futures)
         return results
 
+    def setup_native_sampler(
+        self, dp_cfg: "DataPlaneConfig", staging_partition: str
+    ) -> None:
+        """Attach native sampler staging to each generation leader and its replacements."""
+        ray.get(
+            self.worker_group.run_all_workers_single_data(
+                "setup_native_sampler",
+                dp_cfg=dp_cfg,
+                staging_partition=staging_partition,
+                run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
+            )
+        )
+        self._native_sampler_setup = (dp_cfg, staging_partition)
+
     def setup_token_capture(
         self,
         dp_cfg: "DataPlaneConfig",
@@ -1240,6 +1255,8 @@ class VllmGeneration(GenerationInterface):
         # capture dormant: it would serve calls without staging them. Install the same
         # capture the fleet has, and its current weight version, before the URL is
         # published.
+        if self._native_sampler_setup is not None:
+            ray.get(leader.setup_native_sampler.remote(*self._native_sampler_setup))
         if self._token_capture_setup is not None:
             media = ray.get(
                 leader.setup_token_capture.remote(**asdict(self._token_capture_setup))

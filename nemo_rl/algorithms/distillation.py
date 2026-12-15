@@ -258,7 +258,7 @@ def setup(
     if generation_config is not None and sampler_replay_enabled(generation_config):
         raise ValueError(
             "policy.generation.sampler_replay.enabled requires SingleController with "
-            "NeMo Gym + vLLM; distillation does not capture sampler tensors."
+            "async vLLM; distillation does not capture sampler tensors."
         )
     teacher_config = master_config.teacher
     loss_config = master_config.loss_fn

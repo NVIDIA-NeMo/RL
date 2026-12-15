@@ -35,8 +35,8 @@ class RolloutResult:
     """One rollout's outcome, independent of where its output is assembled."""
 
     token_ids: list[int]
-    # The sampled token's log probability at each position; 0.0 where vLLM
-    # reported none.
+    # vLLM must report each sampled token's logprob when top_logprobs > 0.
+    # With top_logprobs=0, missing values default to 0.0.
     logprobs: list[float]
     # The engine stopped at max_tokens.
     truncated: bool
@@ -44,11 +44,19 @@ class RolloutResult:
     routed_experts: Optional[torch.Tensor]
     # missing/expected/actual route counts; set when router replay is on.
     r3_stats: Optional[dict[str, int]]
+    # Native vLLM returns [generated, K] int32 IDs and float32 logprobs together.
+    sampler_topk: tuple[torch.Tensor, torch.Tensor] | None = None
 
     @classmethod
-    def nothing_generated(cls) -> "RolloutResult":
+    def nothing_generated(cls, *, top_logprobs: int = 0) -> "RolloutResult":
         """The result when no new token fits: the prompt alone, untruncated."""
-        return cls([], [], False, None, None)
+        sampler_topk = None
+        if top_logprobs:
+            sampler_topk = (
+                torch.empty((0, top_logprobs), dtype=torch.int32),
+                torch.empty((0, top_logprobs), dtype=torch.float32),
+            )
+        return cls([], [], False, None, None, sampler_topk=sampler_topk)
 
 
 def rollout_result_to_wire(result: RolloutResult) -> dict[str, Any]:
