@@ -63,7 +63,9 @@ async def resolve_tito_parent(worker: Any, admission: Any) -> tuple[Any, list[in
         )
     parent: list[int] = []
     if admission.mode == "token_in":
-        parent = await asyncio.to_thread(worker._resolve_admission_prefix, admission)
+        parent = await worker._run_capture_io(
+            worker._capture_read_executor, worker._resolve_admission_prefix, admission
+        )
         if len(parent) != admission.prev_len:
             raise ValueError(
                 f"Parent {admission.parent_call_id} resolved to {len(parent)} "
@@ -186,7 +188,8 @@ def register_tito_route(
             generation = final_output.outputs[0]
             token_ids, logprobs = chat_generation_tokens(generation)
             # Capture stages a call from a chat-completion payload.
-            content = await asyncio.to_thread(
+            content = await worker._run_capture_io(
+                worker._capture_write_executor,
                 worker._finish_request_capture,
                 request,
                 {
