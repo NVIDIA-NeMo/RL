@@ -80,8 +80,9 @@ def engine_width(policy_config: Mapping[str, Any], role: Role) -> int:
     reports KV events and capacity to the Dynamo router.
 
     Raises:
-        ValueError: When the role's TP x CP and ETP x EP grids do not nest,
-            so a TP group would span two expert TP x EP groups.
+        ValueError: When neither the role's TP x CP grid nor its ETP x EP grid
+            divides the other, or when ETP alone makes the expert grid wider
+            than TP x CP.
     """
     overrides = role_overrides(policy_config["generation"], role)
     # The same merged layout the role's workers are built with (its
@@ -100,8 +101,8 @@ def engine_width(policy_config: Mapping[str, Any], role: Role) -> int:
         * pp
     )
     wide, narrow = max(dense_grid, expert_grid), min(dense_grid, expert_grid)
-    # The engine's "any work?" check runs per expert TP x EP group; a TP group
-    # split across two of them hangs (one peer dummy-forwards, the other idles).
+    # MCore needs the engine's ranks divisible by both grids
+    # (initialize_model_parallel); refuse here, naming the config key.
     if wide % narrow:
         layout_key = (
             f"policy.generation.mcore_generation_config.{role}_engine or "
@@ -115,6 +116,19 @@ def engine_width(policy_config: Mapping[str, Any], role: Role) -> int:
             "and expert_tensor_parallel_size x expert_model_parallel_size "
             f"({expert_grid // pp}) to divide the other. Set {layout_key} "
             "so they nest."
+        )
+    # MCore reserves the dummy-forward state slot only when EP > 1, so an
+    # expert grid widened by ETP alone would crash once handoffs fill every slot.
+    if expert_grid > dense_grid and layout["expert_model_parallel_size"] == 1:
+        raise ValueError(
+            f"Megatron {role} engines behind Dynamo can be wider than "
+            "tensor_model_parallel_size only through expert_model_parallel_size; got "
+            f"expert_tensor_parallel_size={layout['expert_tensor_parallel_size']} > "
+            f"tensor_model_parallel_size={layout['tensor_model_parallel_size']} with "
+            "expert_model_parallel_size=1. Set "
+            f"policy.generation.mcore_generation_config.{role}_engine (or the shared "
+            "mcore_generation_config) so expert_tensor_parallel_size <= "
+            "tensor_model_parallel_size."
         )
     return wide
 

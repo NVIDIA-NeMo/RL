@@ -366,7 +366,7 @@ def test_engine_width_holds_the_dense_and_expert_grids(
 @pytest.mark.parametrize(
     ("layout", "decode", "match"),
     [
-        # A TP pair would span two expert groups: TP [2,3] vs EP [0,1,2] [3,4,5].
+        # Width 3 is not divisible by TP 2, so MCore would refuse it at model build.
         pytest.param(
             {"tensor_model_parallel_size": 2, "expert_model_parallel_size": 3},
             {},
@@ -389,7 +389,36 @@ def test_engine_width_holds_the_dense_and_expert_grids(
     ],
 )
 def test_engine_width_refuses_grids_that_do_not_nest(layout, decode, match) -> None:
-    """Grids that do not nest would split a TP group across expert groups and hang."""
+    """Grids that do not nest are refused at setup, naming the config key."""
+    generation = _megatron_config(decode_engine=decode)
+    generation["mcore_generation_config"].update(layout)
+    policy = _policy(generation)
+
+    with pytest.raises(ValueError, match=match):
+        engine_widths(policy)
+
+
+@pytest.mark.parametrize(
+    ("layout", "decode", "match"),
+    [
+        pytest.param(
+            {"tensor_model_parallel_size": 1, "expert_tensor_parallel_size": 2},
+            {},
+            r"prefill engines .*expert_model_parallel_size=1",
+            id="tp1_etp2_ep1",
+        ),
+        pytest.param(
+            {"tensor_model_parallel_size": 1},
+            {"expert_tensor_parallel_size": 2},
+            r"decode engines .*expert_model_parallel_size=1",
+            id="decode_override_etp2_ep1",
+        ),
+    ],
+)
+def test_engine_width_refuses_an_expert_grid_widened_by_etp_alone(
+    layout, decode, match
+) -> None:
+    """MCore reserves the dummy-forward state slot only for EP > 1, so ETP alone cannot widen an engine."""
     generation = _megatron_config(decode_engine=decode)
     generation["mcore_generation_config"].update(layout)
     policy = _policy(generation)
