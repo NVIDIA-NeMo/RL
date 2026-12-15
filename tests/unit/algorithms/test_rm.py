@@ -26,8 +26,17 @@ from nemo_rl.algorithms.rm import (
     _initial_rm_save_state,
     rm_train,
 )
+from nemo_rl.config import EntryPoint, check_unsupported_feature
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
 from nemo_rl.utils.checkpoint import CheckpointingConfig
+
+
+def test_rm_rejects_automodel_context_parallelism():
+    config = MasterConfig.model_construct(
+        policy={"automodel_cfg": {"enabled": True, "context_parallel_size": 2}}
+    )
+    with pytest.raises(ValueError, match="context parallelism.*Automodel RM"):
+        check_unsupported_feature(config, entrypoint=EntryPoint.RM)
 
 
 def test_get_rm_save_state_handles_legacy_checkpoint_and_filters_metrics():

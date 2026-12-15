@@ -29,7 +29,7 @@ from nemo_rl.algorithms.sft_v2 import (
     SFTV2SaveState,
     _max_train_steps,
 )
-from nemo_rl.config import EntryPoint
+from nemo_rl.config import EntryPoint, check_unsupported_feature
 from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from nemo_rl.data.energon.config import EnergonLoaderConfig
 from nemo_rl.data.energon.sft_types import StepEnvelope
@@ -108,6 +108,7 @@ def _valid_setup_config(
             "enabled": True,
             "context_parallel_size": 1,
             "tensor_model_parallel_size": 1,
+            "pipeline_model_parallel_size": 1,
             "sequence_parallel": False,
             "use_fused_linear_logprobs": True,
         },
@@ -125,7 +126,9 @@ def _valid_setup_config(
         sft=SimpleNamespace(**sft),
         data=data,
         policy=policy,
-        checkpointing=CheckpointingConfig.model_construct(metric_name=metric_name),
+        checkpointing=CheckpointingConfig.model_construct(
+            metric_name=metric_name, checkpoint_dir="results"
+        ),
         cluster=SimpleNamespace(
             num_nodes=1,
             segment_size=1,
@@ -497,6 +500,47 @@ def test_sft_v2_requires_one_policy_backend(enabled: bool) -> None:
         check_policy(config, entrypoint=EntryPoint.SFT_V2)
 
 
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"sft_overrides": {"val_period": 10}}, "validation is not supported"),
+        ({"data_overrides": {"validation": {"path": "/d"}}}, "validation data"),
+        ({"metric_name": "val:val_loss"}, "metric_name='val:val_loss'"),
+    ],
+)
+def test_sft_v2_rejects_validation(overrides, message) -> None:
+    config = MasterConfig.model_construct(**vars(_valid_setup_config(**overrides)))
+
+    with pytest.raises(ValueError, match=message):
+        check_unsupported_feature(config, entrypoint=EntryPoint.SFT_V2)
+
+
+@pytest.mark.parametrize(
+    ("policy_overrides", "message"),
+    [
+        ({"dynamic_batching": {"enabled": True}}, "dynamic batching"),
+        (
+            {
+                "megatron_cfg": {
+                    "moe_token_dispatcher_type": "flex",
+                    "moe_flex_dispatcher_backend": "hybridep",
+                }
+            },
+            "hybridep flex dispatch",
+        ),
+    ],
+)
+def test_sft_v2_rejects_unsupported_energon_packing(policy_overrides, message) -> None:
+    config = _valid_setup_config(policy_overrides=policy_overrides)
+    config.data["energon"].task_encoder.packing = SimpleNamespace(
+        name="greedy_knapsack"
+    )
+
+    master_config = MasterConfig.model_construct(**vars(config))
+    with pytest.raises(ValueError, match=f"{message}.*Energon packing"):
+        check_unsupported_feature(master_config, entrypoint=EntryPoint.SFT_V2)
+
+
 def test_sft_v2_rejects_non_megatron_policy() -> None:
     policy = _valid_setup_config().policy
     policy["megatron_cfg"]["enabled"] = False
@@ -508,7 +552,6 @@ def test_sft_v2_rejects_non_megatron_policy() -> None:
 
 def test_sft_v2_rejects_policy_quantization() -> None:
     policy = _valid_setup_config().policy
-    policy["megatron_cfg"]["pipeline_model_parallel_size"] = 1
     policy["quant_cfg"] = "fp8"
     config = MasterConfig.model_construct(policy=policy)
     with pytest.raises(ValueError, match="policy.quant_cfg"):

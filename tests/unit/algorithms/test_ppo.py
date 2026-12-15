@@ -34,7 +34,7 @@ from nemo_rl.algorithms.loss.loss_functions import (
 from nemo_rl.algorithms.metric_utils import TOTAL_FLOPS_KEY
 from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.reward_functions import RewardShapingConfig
-from nemo_rl.config import EntryPoint
+from nemo_rl.config import EntryPoint, check_unsupported_feature
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.data import DataConfig
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -1815,6 +1815,25 @@ def test_ppo_rejects_real_quant(colocated: bool) -> None:
 
     with pytest.raises(ValueError, match="real-quant.*PPO.*GRPO or distillation"):
         check_generation(config, entrypoint=EntryPoint.PPO)
+
+
+def test_ppo_rejects_in_loss_filter() -> None:
+    config = _make_noncolocated_setup_config()
+    config.policy["automodel_cfg"]["context_parallel_size"] = 1
+    config.value["megatron_cfg"]["pipeline_model_parallel_size"] = 1
+    config.policy["generation"].update(
+        temperature=1.0,
+        val_temperature=1.0,
+        top_p=1.0,
+        val_top_p=1.0,
+        top_k=None,
+        val_top_k=None,
+    )
+    config.checkpointing.checkpoint_dir = "results"
+    config.loss_fn.seq_logprob_error_in_loss = True
+
+    with pytest.raises(ValueError, match="seq_logprob_error_in_loss.*legacy PPO"):
+        check_unsupported_feature(config, entrypoint=EntryPoint.PPO)
 
 
 def test_ppo_rejects_sampler_support_replay() -> None:

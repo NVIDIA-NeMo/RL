@@ -59,7 +59,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     logprob_passes_required,
     validate_single_controller_config,
 )
-from nemo_rl.config import EntryPoint
+from nemo_rl.config import EntryPoint, check_unsupported_feature
 from nemo_rl.config.validation.unsupported_checks.algo import check_single_controller
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
@@ -837,6 +837,33 @@ class TestPPOValidation:
             mc.grpo.length_penalty = None
 
         validate_single_controller_config(mc)
+
+    def test_ppo_rejects_length_penalty(self):
+        mc = _ppo_master_config(megatron_enabled=True)
+        mc.policy["megatron_cfg"]["pipeline_model_parallel_size"] = 1
+        mc.value["megatron_cfg"]["pipeline_model_parallel_size"] = 1
+        mc.policy["generation"].update(
+            temperature=1.0,
+            val_temperature=1.0,
+            top_p=1.0,
+            val_top_p=1.0,
+            top_k=None,
+            val_top_k=None,
+        )
+        mc.ppo = mc.ppo.model_copy(update={"length_penalty": LengthPenaltyConfig()})
+
+        with pytest.raises(ValueError, match="ppo.length_penalty.*SingleController"):
+            check_unsupported_feature(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+    def test_rejects_automodel_critic(self):
+        mc = _ppo_master_config(
+            megatron_enabled=True, value=_value_config(megatron_enabled=False)
+        )
+        mc.policy["megatron_cfg"]["pipeline_model_parallel_size"] = 1
+        mc.value["automodel_cfg"]["context_parallel_size"] = 1
+
+        with pytest.raises(ValueError, match="Automodel critic.*SingleController PPO"):
+            check_unsupported_feature(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_forest_rejects_length_penalty(self):
         # Forest discards the scored response before length is measured.

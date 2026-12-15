@@ -35,6 +35,7 @@ from nemo_rl.algorithms.sft import (
     sft_train,
     validate,
 )
+from nemo_rl.config import EntryPoint, check_unsupported_feature
 from nemo_rl.config.validation.unsupported_checks.algo import check_sft
 from nemo_rl.data.multimodal_utils import PackedTensor
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -374,6 +375,48 @@ def test_ft_save_period_triggers_periodic_saves(mock_components):
     # step (5). Each save calls init_tmp_checkpoint(step, ...).
     saved_steps = [c.args[0] for c in checkpointer.init_tmp_checkpoint.call_args_list]
     assert saved_steps == [2, 4, 5]
+
+
+def test_sft_rejects_deferred_checkpoint_finalize():
+    config = MasterConfig.model_construct(
+        sft=SFTConfig.model_construct(defer_async_checkpoint_finalize=True),
+        data={"train": {"dataset_name": "sft"}},
+        policy={
+            "megatron_cfg": {"enabled": True, "pipeline_model_parallel_size": 1},
+            "dynamic_batching": {"enabled": False},
+        },
+    )
+    with pytest.raises(ValueError, match="defer_async_checkpoint_finalize.*SFT v1"):
+        check_unsupported_feature(config, entrypoint=EntryPoint.SFT)
+
+
+@pytest.mark.parametrize(
+    ("policy", "message"),
+    [
+        (
+            {
+                "automodel_cfg": {"enabled": True, "context_parallel_size": 2},
+                "sequence_packing": {"enabled": True},
+            },
+            r"context parallel \+ sequence packing.*Automodel",
+        ),
+        (
+            {
+                "megatron_cfg": {
+                    "enabled": True,
+                    "pipeline_model_parallel_size": 1,
+                    "context_parallel_size": 2,
+                },
+                "draft": Eagle3DraftConfig(enabled=True),
+            },
+            r"draft training \+ context parallel.*Megatron",
+        ),
+    ],
+)
+def test_sft_rejects_unsupported_context_parallelism(policy, message):
+    config = MasterConfig.model_construct(policy=policy)
+    with pytest.raises(ValueError, match=message):
+        check_unsupported_feature(config, entrypoint=EntryPoint.SFT)
 
 
 @pytest.mark.parametrize("val_micro_batch_size,raises", [(1, True), (2, False)])

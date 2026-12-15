@@ -8200,6 +8200,18 @@ class TestValidateFunction:
         config.policy["generation"]["trtllm_cfg"] = {"pipeline_parallel_size": 1}
         return config
 
+    def test_grpo_rejects_megatron_generation_router_replay(self, sampling_config):
+        sampling_config.policy["generation"].update(
+            backend="megatron", mcore_generation_config={}
+        )
+        sampling_config.policy["router_replay"] = {"enabled": True}
+
+        with pytest.raises(
+            ValueError,
+            match="Megatron-generation router replay outside SingleController",
+        ):
+            check_unsupported_feature(sampling_config, entrypoint=EntryPoint.GRPO)
+
     def test_native_validation_sampling_overrides(self, sampling_config):
         config = sampling_config
         generation = config.policy["generation"]
