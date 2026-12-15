@@ -17,7 +17,7 @@ The logger is designed to track key training metrics (including distributed metr
 
 Since there is a single controller, the single process running the main training loop will gather the metrics and do the logging.
 
-To handle multiple logger backends, we will have a `LoggerInterface <nemo_rl.utils.logger.LoggerInterface>` interface that the `TensorboardLogger <nemo_rl.utils.logger.TensorboardLogger>`, `WandbLogger <nemo_rl.utils.logger.WandbLogger>`, `MLflowLogger <nemo_rl.utils.logger.MLflowLogger>` and `SwanlabLogger <nemo_rl.utils.logger.SwanlabLogger>` will implement:
+To handle multiple logger backends, we will have a [`LoggerInterface`](/nemo-rl/nemo_rl/utils/logger#nemo_rl-utils-logger-LoggerInterface) interface that the [`TensorboardLogger`](/nemo-rl/nemo_rl/utils/logger#nemo_rl-utils-logger-TensorboardLogger), [`WandbLogger`](/nemo-rl/nemo_rl/utils/logger#nemo_rl-utils-logger-WandbLogger), [`MLflowLogger`](/nemo-rl/nemo_rl/utils/logger#nemo_rl-utils-logger-MLflowLogger) and [`SwanlabLogger`](/nemo-rl/nemo_rl/utils/logger#nemo_rl-utils-logger-SwanlabLogger) will implement:
 
 ```python
 class LoggerInterface(ABC):
@@ -34,7 +34,7 @@ class LoggerInterface(ABC):
         pass
 ```
 
-A `Logger <nemo_rl.utils.logger.Logger>` wrapper class will also implement `LoggerInterface <nemo_rl.utils.logger.LoggerInterface>` and maintain a list of loggers to which it delegates writing logs. This will be the main class the user uses in the training loop. Usage example:
+A [`Logger`](/nemo-rl/nemo_rl/utils/logger#nemo_rl-utils-logger-Logger) wrapper class will also implement [`LoggerInterface`](/nemo-rl/nemo_rl/utils/logger#nemo_rl-utils-logger-LoggerInterface) and maintain a list of loggers to which it delegates writing logs. This will be the main class the user uses in the training loop. Usage example:
 
 ```python
 # Initialize logger with wandb, tensorboard, mlflow and swanlab enabled
@@ -73,6 +73,8 @@ logger.log_metrics({
 ## Supported Logging Backends
 
 The logger supports three main logging backends:
+
+<span id="wandb-weights-biases"></span>
 
 ### WandB (Weights & Biases)
 - Provides cloud-based experiment tracking
@@ -149,7 +151,7 @@ Then access the UI at `http://127.0.0.1:5000/` to view:
 
 ### Custom Backends
 
-Other backends can be added without changing NeMo RL. List `LoggerInterface <nemo_rl.utils.logger.LoggerInterface>` subclasses by fully qualified class name; each is imported and constructed without arguments, then receives the same calls as the built-in backends:
+Other backends can be added without changing NeMo RL. List [`LoggerInterface`](/nemo-rl/nemo_rl/utils/logger#nemo_rl-utils-logger-LoggerInterface) subclasses by fully qualified class name; each is imported and constructed without arguments, then receives the same calls as the built-in backends:
 
 ```yaml
 logger:
