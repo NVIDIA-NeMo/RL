@@ -33,6 +33,7 @@ from nemo_rl.models.policy.utils import (
     enable_deterministic_algorithms,
     ensure_teacher_ipc_buffer,
     get_megatron_checkpoint_dir,
+    iter_named_tensor_group_buckets,
     make_empty_cache_best_effort_under_expandable_segments,
     rebuild_cuda_tensor_from_ipc,
     stream_weights_via_ipc_zmq_impl,
@@ -873,3 +874,23 @@ def test_empty_cache_guard_requires_opt_in_env(monkeypatch):
         assert torch.cuda.empty_cache is original
     finally:
         torch.cuda.empty_cache = original
+
+
+def test_group_buckets_never_split_a_weight_from_its_scale():
+    weight = torch.zeros((4, 32), dtype=torch.uint8)  # 128 bytes
+    scale = torch.zeros((4, 1), dtype=torch.uint8)  # 4 bytes
+    groups = [
+        [("a.weight", weight), ("a.weight_scale_inv", scale)],
+        [("b.weight", weight), ("b.weight_scale_inv", scale)],
+        [("norm.weight", torch.zeros(2, dtype=torch.bfloat16))],
+    ]
+
+    # 130 bytes fits a weight but not weight + scale: each group must still
+    # travel whole, in its own bucket, instead of being split at the boundary.
+    buckets = iter_named_tensor_group_buckets(groups, buffer_size_bytes=130)
+
+    assert [[name for name, _ in bucket] for bucket in buckets] == [
+        ["a.weight", "a.weight_scale_inv"],
+        ["b.weight", "b.weight_scale_inv"],
+        ["norm.weight"],
+    ]
