@@ -171,15 +171,15 @@ from nemo_rl.models.generation.vllm.config import (
     merge_vllm_hf_overrides,
     normalize_nvfp4_pertoken_policy_config,
 )
-from nemo_rl.router_replay.config import (
-    configure_vllm_for_router_replay,
-    router_replay_enabled,
-)
 from nemo_rl.models.policy import OnPolicyDistillationFullTransport, PolicyConfig
 from nemo_rl.models.policy.tq_policy import TQPolicy
 from nemo_rl.models.policy.utils import configure_lora_refit
 from nemo_rl.models.value.config import PrivilegedValueConfig
 from nemo_rl.models.value.tq_value import TQValue
+from nemo_rl.router_replay.config import (
+    configure_vllm_for_router_replay,
+    router_replay_enabled,
+)
 from nemo_rl.utils.checkpoint import (
     CheckpointManager,
     validate_warm_start_checkpoint,

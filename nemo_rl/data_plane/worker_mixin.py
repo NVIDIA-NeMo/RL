@@ -69,9 +69,9 @@ from nemo_rl.router_replay.route_assembly import (
     RouteLayout,
     execute_route_plan,
 )
+from nemo_rl.router_replay.trace import trace_tq_fetch_payload
 from nemo_rl.telemetry.instrumentation import accepts_trace_context
 from nemo_rl.utils.nsys import wrap_with_nvtx_name
-from nemo_rl.router_replay.trace import trace_tq_fetch_payload
 
 if TYPE_CHECKING:
     from nemo_rl.data_plane import KVBatchMeta

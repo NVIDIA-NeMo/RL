@@ -336,11 +336,6 @@ from nemo_rl.models.megatron.hybridep import (
     configure_hybridep_packed_input_padding,
 )
 from nemo_rl.models.megatron.memory_saver import inference_model_alloc_region
-from nemo_rl.router_replay.config import (
-    router_replay_enabled,
-    validate_router_replay_config,
-)
-from nemo_rl.router_replay.megatron import clear_global_router_replay_instances
 from nemo_rl.models.megatron.zero_train_gen_mismatch import (
     enable_batch_invariant_kernels,
     validate_zero_train_gen_kl,
@@ -359,6 +354,11 @@ from nemo_rl.models.policy.utils import (
     is_shared_frozen_lora_param,
 )
 from nemo_rl.models.value.config import ValueConfig
+from nemo_rl.router_replay.config import (
+    router_replay_enabled,
+    validate_router_replay_config,
+)
+from nemo_rl.router_replay.megatron import clear_global_router_replay_instances
 
 TokenizerType = TypeVar("TokenizerType", bound=PreTrainedTokenizerBase)
 

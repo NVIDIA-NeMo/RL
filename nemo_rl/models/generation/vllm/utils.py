@@ -59,8 +59,8 @@ from nemo_rl.models.generation.vllm.metric_names import (
     REQUEST_SUCCESS_COUNTERS,
 )
 from nemo_rl.models.generation.vllm.packed_logprobs import PackedSelectedLogprobs
-from nemo_rl.utils.config import resolve_worker_cls
 from nemo_rl.router_replay.codec import encode_routed_experts
+from nemo_rl.utils.config import resolve_worker_cls
 
 
 def _format_refit_key_error(label: str, keys: set[str]) -> str:

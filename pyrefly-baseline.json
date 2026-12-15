@@ -5154,13 +5154,6 @@
       "severity": "error"
     },
     {
-      "column": 35,
-      "path": "nemo_rl/models/megatron/router_replay.py",
-      "name": "no-matching-overload",
-      "concise_description": "No matching overload found for function `nemo_rl.models.policy.PolicyConfig.setdefault` called with arguments: (Literal['generation'], dict[@_, @_])",
-      "severity": "error"
-    },
-    {
       "column": 40,
       "path": "nemo_rl/models/megatron/setup.py",
       "name": "unsupported-operation",

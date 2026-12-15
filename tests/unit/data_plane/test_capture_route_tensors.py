@@ -31,11 +31,6 @@ from nemo_rl.data_plane.schema import (  # noqa: E402
 from nemo_rl.data_plane.tq_token_sink import TQTokenSink, TQTokenSource  # noqa: E402
 from nemo_rl.data_plane.worker_mixin import TQWorkerMixin  # noqa: E402
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict  # noqa: E402
-from nemo_rl.router_replay.route_assembly import (  # noqa: E402
-    RouteLayout,
-    execute_route_plan,
-    verify_route_fragment_integrity,
-)
 from nemo_rl.experience.route_plan import (  # noqa: E402
     ROUTE_PLAN_SCHEMA_VERSION,
     RouteAssemblyPlan,
@@ -48,6 +43,11 @@ from nemo_rl.models.generation.vllm.vllm_worker_async import (  # noqa: E402
 )
 from nemo_rl.router_replay.codec import (  # noqa: E402
     routed_experts_tensor_metadata,
+)
+from nemo_rl.router_replay.route_assembly import (  # noqa: E402
+    RouteLayout,
+    execute_route_plan,
+    verify_route_fragment_integrity,
 )
 
 pytestmark = pytest.mark.nemo_gym

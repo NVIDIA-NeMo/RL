@@ -1626,8 +1626,8 @@ def test_global_moe_layer_numbers_without_hybrid_pattern_uses_moe_layer_freq():
 def test_router_replay_layout_carries_moe_layers_and_total_layer_count():
     """The deferred executor needs the MoE layer numbers and the total layer
     count, not just the MoE count, to accept vLLM's full-layer route axis."""
-    from nemo_rl.router_replay.route_assembly import RouteLayout
     from nemo_rl.router_replay.megatron import router_replay_layout
+    from nemo_rl.router_replay.route_assembly import RouteLayout
 
     config = SimpleNamespace(
         num_layers=6,

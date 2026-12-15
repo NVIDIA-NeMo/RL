@@ -68,11 +68,11 @@ from nemo_rl.models.automodel.data import (
     drop_explicit_only_kwargs_not_in_forward,
     filter_multimodal_kwargs_for_model,
 )
+from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.router_replay.automodel import (
     ReplayGate,
     microbatch_replay_context,
 )
-from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.utils.sequence_lengths import to_cpu_int_tuple
 
 # Union type for any post-processing function

@@ -43,12 +43,12 @@ from nemo_rl.data_plane.tq_token_sink import (
     resolve_admission_prefix_chains,
     validate_media_tensors,
 )
+from nemo_rl.models.generation.openai_server_utils import replace_prefix_tokens
+from nemo_rl.router_replay.codec import encode_routed_experts
 from nemo_rl.router_replay.route_assembly import (
     ROUTE_MISSING_SENTINEL,
     boundary_route_rows,
 )
-from nemo_rl.models.generation.openai_server_utils import replace_prefix_tokens
-from nemo_rl.router_replay.codec import encode_routed_experts
 
 if TYPE_CHECKING:
     from megatron.core.inference.inference_request import (

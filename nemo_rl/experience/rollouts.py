@@ -106,6 +106,7 @@ from nemo_rl.models.generation.interfaces import (
     GenerationOutputSpec,
     GenerationSamplingParams,
 )
+from nemo_rl.router_replay.codec import slice_routed_experts
 from nemo_rl.telemetry.instrumentation import dispatch_with_trace_context
 from nemo_rl.utils.length_penalty import (
     LengthPenaltyConfig,
@@ -116,7 +117,6 @@ from nemo_rl.utils.multimodal_payload_metrics import (
     collect_multimodal_payload_metrics,
     print_multimodal_payload_metrics,
 )
-from nemo_rl.router_replay.codec import slice_routed_experts
 from nemo_rl.utils.timer import Timer
 
 TokenizerType = PreTrainedTokenizerBase

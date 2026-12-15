@@ -67,8 +67,8 @@ from nemo_rl.experience.interfaces import (
 from nemo_rl.experience.metric_utils import resolve_rollout_category
 from nemo_rl.experience.payload import pack_payload, record_to_train_batch
 from nemo_rl.experience.rollout_recovery import PromptRef
-from nemo_rl.utils.path_utils import load_checkpoint_object, save_checkpoint_object
 from nemo_rl.router_replay.trace import trace_rollout_payload
+from nemo_rl.utils.path_utils import load_checkpoint_object, save_checkpoint_object
 
 DATA_PLANE_CHECKPOINT_DIR = "data_plane"
 REPLAY_BUFFER_METADATA_FILENAME = "replay_buffer_metadata.pt"

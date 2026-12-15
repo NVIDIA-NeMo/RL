@@ -42,7 +42,6 @@ import ray
 
 from nemo_rl.algorithms.loss.interfaces import LossFunction
 from nemo_rl.algorithms.metric_utils import TOTAL_FLOPS_KEY
-from nemo_rl.router_replay.config import router_replay_enabled
 from nemo_rl.data_plane import (
     KVBatchMeta,
     build_data_plane_client,
@@ -67,6 +66,7 @@ from nemo_rl.data_plane.schema import (
 )
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
 from nemo_rl.models.policy.lm_policy import Policy
+from nemo_rl.router_replay.config import router_replay_enabled
 from nemo_rl.telemetry.instrumentation import trace_context_kwargs
 from nemo_rl.utils.timer import Timer
 

@@ -82,7 +82,6 @@ from nemo_rl.data_plane.tq_token_sink import (  # noqa: E402
     StagedPrefix,
     TQTokenSink,
 )
-from nemo_rl.router_replay.route_assembly import RouteFragment  # noqa: E402
 from nemo_rl.models.generation.prefix_recovery import (  # noqa: E402
     GenerationProgress,
     NoPrefixRecovery,
@@ -137,6 +136,7 @@ from nemo_rl.models.generation.vllm.vllm_worker_async import (  # noqa: E402
 from nemo_rl.router_replay.codec import (  # noqa: E402
     routed_experts_tensor_metadata,
 )
+from nemo_rl.router_replay.route_assembly import RouteFragment  # noqa: E402
 
 pytestmark = pytest.mark.nemo_gym
 

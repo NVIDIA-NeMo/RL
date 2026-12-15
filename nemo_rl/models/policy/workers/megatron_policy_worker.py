@@ -80,7 +80,6 @@ from nemo_rl.data.multimodal_utils import (
 from nemo_rl.data_plane.worker_mixin import TQWorkerMixin
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.named_sharding import NamedSharding
-from nemo_rl.router_replay.route_assembly import RouteLayout
 from nemo_rl.models.generation.interfaces import GenerationDatumSpec
 from nemo_rl.models.generation.megatron.dynamo_worker_mixin import (
     MegatronDynamoGenerationMixin,
@@ -126,8 +125,6 @@ from nemo_rl.models.megatron.pipeline_parallel import (
     broadcast_obj_from_pp_rank,
     broadcast_tensors_from_last_stage,
 )
-from nemo_rl.router_replay.config import router_replay_enabled
-from nemo_rl.router_replay.megatron import router_replay_layout
 from nemo_rl.models.megatron.setup import (
     _distributed_timeout_minutes,
     build_inference_model,
@@ -180,6 +177,10 @@ from nemo_rl.models.policy.workers.checkpoint_engine import (
     maybe_preinit_nixl_checkpoint_engine,
 )
 from nemo_rl.models.policy.workers.patches import apply_transformer_engine_patch
+from nemo_rl.router_replay.config import router_replay_enabled
+from nemo_rl.router_replay.megatron import router_replay_layout
+from nemo_rl.router_replay.route_assembly import RouteLayout
+from nemo_rl.router_replay.trace import maybe_r3_trace_stage
 from nemo_rl.telemetry.instrumentation import accepts_trace_context
 from nemo_rl.telemetry.setup import (
     init_telemetry_worker,
@@ -191,7 +192,6 @@ from nemo_rl.utils.nsys import wrap_with_nvtx_name
 from nemo_rl.utils.nvml import log_gpu_memory_diagnostics
 from nemo_rl.utils.packed_tensor import packed_broadcast_producer
 from nemo_rl.utils.path_utils import maybe_enable_msc
-from nemo_rl.router_replay.trace import maybe_r3_trace_stage
 from nemo_rl.utils.tensor_ops import pad_and_concat
 from nemo_rl.utils.timer import Timer
 from nemo_rl.weight_sync.nccl_reshard_utils import (

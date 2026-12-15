@@ -31,12 +31,6 @@ from nemo_gym.token_id_capture.staging.digest import (  # noqa: E402
 )
 
 from nemo_rl.data_plane.schema import ROUTE_ENCODING_TENSOR  # noqa: E402
-from nemo_rl.router_replay.route_assembly import (  # noqa: E402
-    RouteFragment,
-    RouteLayout,
-    boundary_route_rows,
-    execute_route_plan,
-)
 from nemo_rl.experience.route_plan import (  # noqa: E402
     ROUTE_PLAN_SCHEMA_VERSION,
     RouteAssemblyPlan,
@@ -44,6 +38,12 @@ from nemo_rl.experience.route_plan import (  # noqa: E402
 )
 from nemo_rl.models.generation.vllm.vllm_worker_async import (  # noqa: E402
     VllmAsyncGenerationWorkerImpl,
+)
+from nemo_rl.router_replay.route_assembly import (  # noqa: E402
+    RouteFragment,
+    RouteLayout,
+    boundary_route_rows,
+    execute_route_plan,
 )
 
 pytestmark = pytest.mark.nemo_gym

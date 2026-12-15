@@ -36,8 +36,8 @@ from torch import nn
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.automodel.data import ProcessedMicrobatch
 from nemo_rl.models.generation.interfaces import ROUTED_EXPERTS_MISSING_ROUTE_SENTINEL
-from nemo_rl.router_replay.config import router_replay_enabled
 from nemo_rl.models.policy import AutomodelConfig, PolicyConfig
+from nemo_rl.router_replay.config import router_replay_enabled
 
 
 @dataclass
