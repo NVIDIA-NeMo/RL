@@ -2112,6 +2112,110 @@ def test_teacher_full_payload_stays_on_gpu_only_when_asked(
     )
 
 
+@pytest.mark.parametrize("payload", ["logits", "hidden_states"])
+@pytest.mark.parametrize("pass_via", ["init", "call"])
+def test_teacher_full_payload_temperature_scaling_applied_once(
+    payload: str,
+    pass_via: str,
+) -> None:
+    """Scale logits once for both scalar logprobs and logits payloads without mutating inputs."""
+    from nemo_rl.algorithms.logits_sampling_utils import TrainingSamplingParams
+    from nemo_rl.models.megatron.train import TeacherFullPayloadPostProcessor
+
+    cfg = {
+        "sequence_packing": {"enabled": False},
+        "megatron_cfg": {"context_parallel_size": 1},
+    }
+    temperature = 2.0
+    sampling_params = TrainingSamplingParams(temperature=temperature)
+    logits = torch.tensor(
+        [
+            [[0.0, 2.0, 4.0, 6.0], [1.0, -1.0, 3.0, 5.0], [2.0, 0.0, -2.0, 4.0]],
+            [[-2.0, 0.0, 2.0, 8.0], [4.0, 2.0, 0.0, -2.0], [1.0, 3.0, 5.0, 7.0]],
+        ],
+        dtype=torch.float32,
+    )
+    orig_logits = logits.clone()
+    hidden_states = torch.arange(2 * 3 * 2, dtype=torch.float32).reshape(3, 2, 2)
+    orig_hidden = hidden_states.clone()
+    input_ids = torch.tensor([[0, 2, 1], [3, 0, 2]], dtype=torch.long)
+    data = {
+        "input_ids": input_ids,
+        "input_lengths": torch.tensor([3, 3]),
+    }
+
+    def _local_logprobs(
+        vocab_parallel_logits,
+        target,
+        vocab_start_index,
+        vocab_end_index,
+        tp_group,
+        inference_only=False,
+        chunk_size=None,
+        sampling_params=None,
+    ):
+        assert sampling_params is not None
+        assert sampling_params.temperature == 1.0
+        log_probs = torch.nn.functional.log_softmax(
+            vocab_parallel_logits[:, :-1, :].float(), dim=-1
+        )
+        return log_probs.gather(-1, target[:, 1:].unsqueeze(-1)).squeeze(-1)
+
+    with (
+        patch("nemo_rl.models.megatron.train.get_tensor_model_parallel_group"),
+        patch(
+            "nemo_rl.models.megatron.train.get_tensor_model_parallel_rank",
+            return_value=0,
+        ),
+        patch(
+            "nemo_rl.models.megatron.train.from_parallel_logits_to_logprobs",
+            side_effect=_local_logprobs,
+        ),
+        patch(
+            "megatron.core.tensor_parallel.gather_from_tensor_model_parallel_region",
+            side_effect=lambda tensor, group: tensor,
+        ),
+    ):
+        processor = TeacherFullPayloadPostProcessor(
+            cfg,
+            payload,
+            torch.float32,
+            sampling_params=sampling_params if pass_via == "init" else None,
+        )
+        wrapped_fn = processor(
+            data_dict=data,
+            input_ids=input_ids,
+            cu_seqlens_padded=None,
+            original_seq_length=3,
+            hidden_states=hidden_states,
+            sampling_params=sampling_params if pass_via == "call" else None,
+        )
+        _, result = wrapped_fn(logits)
+
+    scaled_once = orig_logits / temperature
+    expected_next = (
+        torch.nn.functional.log_softmax(scaled_once[:, :-1, :], dim=-1)
+        .gather(-1, input_ids[:, 1:].unsqueeze(-1))
+        .squeeze(-1)
+    )
+    expected_logprobs = torch.cat(
+        [torch.zeros_like(expected_next[:, :1]), expected_next], dim=1
+    )
+    torch.testing.assert_close(result["logprobs"], expected_logprobs)
+
+    if payload == "logits":
+        torch.testing.assert_close(result["teacher_full_payload"], scaled_once)
+    else:
+        torch.testing.assert_close(
+            result["teacher_full_payload"], orig_hidden.transpose(0, 1)
+        )
+
+    # Caller logits, hidden states, and sampling_params must remain unmodified.
+    torch.testing.assert_close(logits, orig_logits)
+    torch.testing.assert_close(hidden_states, orig_hidden)
+    assert sampling_params.temperature == temperature
+
+
 class TestTopkLogitsPostProcessor:
     """Tests for TopkLogitsPostProcessor class."""
 

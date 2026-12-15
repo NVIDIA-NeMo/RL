@@ -27,8 +27,6 @@ from megatron.core.parallel_state import (
     get_context_parallel_world_size,
     get_tensor_model_parallel_group,
     get_tensor_model_parallel_rank,
-    is_pipeline_last_stage,
-    model_parallel_is_initialized,
 )
 from megatron.core.pipeline_parallel import get_forward_backward_func
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (

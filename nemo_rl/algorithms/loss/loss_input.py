@@ -360,7 +360,11 @@ def prepare_loss_input(
     Notes:
         Parallel groups are supplied by Megatron and Automodel workers.
         Automodel uses a singleton vocabulary group for chunked local logprobs.
-        sampling_params is only used for LossInputType.LOGPROB, and currently only supported for ClippedPGLossFn.
+        Raw-logit temperature scaling from sampling_params is applied to all
+        loss types except LossInputType.DRAFT (which always consumes raw teacher
+        logits) and precomputed fused linear logprobs; top-k/top-p filtering
+        from sampling_params is only used for LossInputType.LOGPROB (currently
+        supported for ClippedPGLossFn).
         d2t is only used for LossInputType.DRAFT.
         teacher_output_layer_weight_by_index is only used for LossInputType.OPD_FULL.
 
