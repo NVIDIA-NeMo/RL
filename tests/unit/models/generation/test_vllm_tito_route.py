@@ -49,6 +49,9 @@ def _admission(mode="token_in", *, prev_len=3, generation_cut=None, root_reason=
 
 def _worker(*, parent=(1, 2, 3)):
     worker = MagicMock()
+    worker._run_capture_io = AsyncMock(
+        side_effect=lambda executor, function, *args: function(*args)
+    )
     worker.cfg = {
         "temperature": 1.0,
         "top_p": 1.0,
@@ -228,6 +231,10 @@ def test_http_serves_the_matched_sampling_profile(route, temperature, expected_t
     assert params.top_k == expected_top_k
     assert params.min_p == 0.0
     assert params.repetition_penalty == 1.0
+    assert route.worker._run_capture_io.await_args.args[:2] == (
+        route.worker._capture_write_executor,
+        route.worker._finish_request_capture,
+    )
 
 
 @pytest.mark.nemo_gym
@@ -292,6 +299,11 @@ def test_captured_call_continues_its_parent(route):
 
     body = _body(response)
     assert (body["call_id"], body["prompt_token_count"]) == ("call-2", 5)
+    assert route.worker._run_capture_io.await_args_list[0].args == (
+        route.worker._capture_read_executor,
+        route.worker._resolve_admission_prefix,
+        admission,
+    )
     route.worker._begin_request_capture.assert_called_once_with(
         request, [1, 2, 3, 4, 5], admission=admission, prefix_token_ids=[1, 2, 3]
     )
