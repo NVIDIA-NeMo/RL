@@ -16,7 +16,8 @@ limitations under the License.
 
 # DeepSeek V4.1 Flash
 
-**Validation pending.** The [SingleController GRPO recipe](../../../../examples/configs/recipes/llm/grpo-deepseek-v4.1-flash-18n4g-automodel-ep64-single-controller.yaml) targets text-only training of [deepseek-ai/DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) on `DAPOMath17K`.
+The SingleController GRPO recipes target text-only training of [deepseek-ai/DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) on `DAPOMath17K`.
+On GB200, attention LoRA completed two full-model steps including checkpoint saving. Checkpoint resume was tested on the proxy only. The [full-parameter recipe](../../../../examples/configs/recipes/llm/grpo-deepseek-v4.1-flash-18n4g-automodel-ep64-single-controller.yaml) is pending validation.
 Use the AutoModel submodule and vLLM version pinned by this NeMo RL checkout.
 
 On GB200, the vLLM 0.33 CuTeDSL gather requires a 32-byte-aligned KV cache stride. For builds that compute the stride in `vllm/models/deepseek_v41/attention.py` from only the SWA and compressed token sizes, include `32` as a third argument to `math.lcm` before starting the workers. The recipe selects `FLASHMLA_SPARSE_DSV41` for BF16 projections.
@@ -44,18 +45,20 @@ Check that both steps run without a skipped update and that the initial and post
 
 ## Attention LoRA on the full model
 
-The [LoRA recipe](../../../../examples/configs/recipes/llm/grpo-deepseek-v4.1-flash-6n4g-automodel-ep16-lora-single-controller.yaml) targets six four-GPU GB200 nodes: four train with EP16 and two run asynchronous vLLM with TP8/EP8. It trains rank-16 adapters on `attn.wq_a`, `attn.wq_b`, `attn.wkv` and `attn.wo_b` only. The base model, including the experts and Engram tables, stays frozen.
+The [LoRA recipe](../../../../examples/configs/recipes/llm/grpo-deepseek-v4.1-flash-8n4g-automodel-ep24-lora-single-controller.yaml) targets eight four-GPU GB200 nodes: six train with EP24 and two run asynchronous vLLM with TP8/EP8. It trains rank-16 adapters on `attn.wq_a`, `attn.wq_b`, `attn.wkv` and `attn.wo_b` only. The base model, including the experts and Engram tables, stays frozen.
+
+Allow space for the initial checkpoint load. With only four training nodes (EP16), restoring Engram padding on the last rank ran out of memory on a 184 GiB GPU, before the first optimizer step.
 
 Each step streams two batches of 96 completions (12 prompts × 8) with one version of lookahead. Merged refit still transfers full weights to vLLM. A training checkpoint stores the adapters and training state; keep the original base checkpoint available for resume.
 
 ```bash
 uv run examples/run_single_controller.py \
-  --config examples/configs/recipes/llm/grpo-deepseek-v4.1-flash-6n4g-automodel-ep16-lora-single-controller.yaml \
+  --config examples/configs/recipes/llm/grpo-deepseek-v4.1-flash-8n4g-automodel-ep24-lora-single-controller.yaml \
   grpo.max_num_steps=2 checkpointing.enabled=true checkpointing.save_period=2 \
   checkpointing.checkpoint_dir="${DS41_LORA_CHECKPOINT_DIR:?Set a shared checkpoint directory}"
 ```
 
-To test resume, repeat the command with the same directory and `grpo.max_num_steps=4`.
+Check that neither step was skipped and that `step_2/policy/weights/model/adapter_model.safetensors` contains 320 tensors (40 layers × 4 projections × 2 factors). To test resume, repeat the command with the same directory and `grpo.max_num_steps=4`.
 
 For the LoRA proxy check on four GB200 nodes (two training, two rollout), append these overrides to both commands and use a separate checkpoint directory:
 
