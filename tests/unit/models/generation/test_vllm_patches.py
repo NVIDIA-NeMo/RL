@@ -35,24 +35,22 @@ source-sensitive compatibility patches:
 import ast
 import asyncio
 import gc
-import importlib.metadata
 import inspect
 import json
 import logging
 import os
 import shutil
 import sys
-import textwrap
 import types
 import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
 import torch
-from packaging.version import Version
 
 from nemo_rl.models.generation.score_centering import (
     extract_output_score_centering_samples,
@@ -72,6 +70,56 @@ _RADIO_MARKER = "and not ls_param.is_meta"
 _GLM_DSA_SOURCE = "model_executor/models/deepseek_v2.py"
 _GLM_DSA_PATCH_FN = "_patch_vllm_glm_decoder_sequence_parallel_moe"
 _GLM_DSA_MARKER = 'getattr(config, "model_type", None) != "glm_moe_dsa"'
+
+
+@pytest.mark.vllm
+@pytest.mark.parametrize("has_bias", [False, True])
+@pytest.mark.parametrize("quantized", [False, True])
+def test_installed_vllm_refills_draft_context_kv_buffers_in_place(has_bias, quantized):
+    """DSpark/DFlash draft refit relies on vLLM refilling these tensors in place.
+
+    vLLM rebuilds the drafter's context K/V tensors on every load, and CUDA
+    graphs captured at startup read them by address. If a new vLLM replaces
+    them instead, refit leaves the graphs reading the startup weights.
+    """
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.model_executor.models.qwen3_dflash import DFlashQwen3Model
+
+    attention = SimpleNamespace(
+        q_size=4,
+        qkv_proj=SimpleNamespace(
+            weight=torch.zeros(12, 4),
+            bias=torch.zeros(12) if has_bias else None,
+            quant_method=object() if quantized else UnquantizedLinearMethod(),
+        ),
+        k_norm=torch.nn.LayerNorm(2),
+    )
+    backbone = SimpleNamespace(hidden_norm=torch.nn.LayerNorm(4))
+
+    def load_weights(value: int) -> dict[str, torch.Tensor]:
+        attention.qkv_proj.weight.fill_(value)
+        if has_bias:
+            attention.qkv_proj.bias.fill_(value)
+        with torch.no_grad():
+            attention.k_norm.weight.fill_(value)
+        DFlashQwen3Model._build_context_kv_buffers(backbone, [attention], has_bias)
+        # Discover tensor outputs from the owner rather than copying names.
+        return {
+            name: tensor
+            for name, tensor in vars(backbone).items()
+            if isinstance(tensor, torch.Tensor)
+        }
+
+    captured = {name: t.data_ptr() for name, t in load_weights(0).items()}
+    assert captured
+    for value in (1, 2):
+        produced = load_weights(value)
+        assert produced.keys() == captured.keys()
+        for name, tensor in produced.items():
+            assert tensor.data_ptr() == captured[name], name
+        torch.testing.assert_close(
+            backbone._k_norm_weights, torch.full_like(backbone._k_norm_weights, value)
+        )
 
 
 @pytest.fixture
@@ -191,6 +239,7 @@ def test_modelopt_moe_amax_aliases_satisfy_installed_vllm_loader(
                 is_act_and_mul=False,
             )
             self.expert_map_manager = SimpleNamespace(num_fused_shared_experts=0)
+            # vLLM >= 0.34 reads this before resolving the parameter name.
             self.shared_expert_online_loader = None
             self.ckpt_gate_proj_name = "up_proj"
             self.ckpt_down_proj_name = "down_proj"
@@ -235,23 +284,10 @@ def test_modelopt_moe_amax_aliases_satisfy_installed_vllm_loader(
     assert not hasattr(experts, "w2_input_quantizer._amax")
 
 
-def _installed_vllm_is_at_least_034() -> bool:
-    return tuple(Version(importlib.metadata.version("vllm")).release[:2]) >= (0, 34)
-
-
-def _radio_snippet_names() -> tuple[str, str]:
-    """The LayerScale patch's anchor/replacement variables for the installed vLLM."""
-    if _installed_vllm_is_at_least_034():
-        return "old_snippet_034", "new_snippet_034"
-    return "old_snippet", "new_snippet"
-
-
 @pytest.fixture
 def patched_radio_source(tmp_path, monkeypatch):
     """The installed vLLM RADIO loader, unpatched then patched in tmp."""
-    copied = write_unpatched_copy(
-        _RADIO_SOURCE, _RADIO_PATCH_FN, tmp_path / "radio.py", *_radio_snippet_names()
-    )
+    copied = write_unpatched_copy(_RADIO_SOURCE, _RADIO_PATCH_FN, tmp_path / "radio.py")
     monkeypatch.setattr(patches, "_get_vllm_file", lambda _relative: str(copied))
     patches._patch_vllm_radio_layerscale_loader(logging.getLogger(__name__))
     return copied
@@ -275,25 +311,18 @@ def test_radio_layerscale_patch_anchor_still_matches_installed_vllm(
     """Pin the RADIO loader shape used by the source patch."""
     content = patched_radio_source.read_text()
     assert _RADIO_MARKER in content
-    assert "Skip layer-scale entries that vLLM doesn't use" not in content
     ast.parse(content)
 
 
 @pytest.mark.vllm
-def test_radio_layerscale_patch_loads_explicit_and_initializes_folded_weights(
+def test_radio_layerscale_patch_initializes_folded_weights(
     patched_radio_source,
 ):
     content = patched_radio_source.read_text()
-    if _installed_vllm_is_at_least_034():
-        # AutoWeightsLoader-based loader: LayerScale lives in layer_scale{1,2}.lambda1.
-        assert 'ls_name.endswith(".lambda1")' in content
-        assert "ls_param.data.fill_(initializer_factor)" in content
-        assert "loaded.add(ls_name)" in content
-    else:
-        assert 'vllm_key = f"model.encoder.layers.{layer_idx}.{suffix}"' in content
-        assert 'ls_name.endswith((".ls1", ".ls2"))' in content
-        assert "loaded_params.add(ls_name)" in content
+    assert "loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)" in content
+    assert 'ls_name.endswith(".lambda1")' in content
     assert "and not ls_param.is_meta" in content
+    assert "loaded.add(ls_name)" in content
 
 
 @pytest.mark.vllm
@@ -301,11 +330,10 @@ def test_radio_layerscale_patch_keeps_values_loaded_by_earlier_refit_batches(
     patched_radio_source,
 ):
     """Refit calls load_weights once per batch; a later batch must not reset LayerScale."""
-    if _installed_vllm_is_at_least_034():
-        _check_layerscale_fill_keeps_values_loaded_by_earlier_batches_034()
-        return
+    from collections.abc import Iterable
 
-    from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+    from vllm.model_executor.models.radio import RadioModel
+    from vllm.model_executor.models.utils import AutoWeightsLoader
 
     tree = ast.parse(patched_radio_source.read_text())
     radio_model = next(
@@ -318,114 +346,55 @@ def test_radio_layerscale_patch_keeps_values_loaded_by_earlier_refit_batches(
         for node in radio_model.body
         if isinstance(node, ast.FunctionDef) and node.name == "load_weights"
     )
-    namespace = {"default_weight_loader": default_weight_loader, "torch": torch}
+    namespace = {
+        "AutoWeightsLoader": AutoWeightsLoader,
+        "Iterable": Iterable,
+        "logger": logging.getLogger(__name__),
+        "torch": torch,
+    }
     exec(
         compile(ast.Module(body=[load_weights], type_ignores=[]), "<radio>", "exec"),
         namespace,
     )
 
+    class _LayerScale(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lambda1 = torch.nn.Parameter(torch.full((4,), float("nan")))
+
     class _Layer(torch.nn.Module):
         def __init__(self):
             super().__init__()
-            self.ls1 = torch.nn.Parameter(torch.full((4,), float("nan")))
-            self.ls2 = torch.nn.Parameter(torch.full((4,), float("nan")))
+            self.layer_scale1 = _LayerScale()
+            self.layer_scale2 = _LayerScale()
 
     class _Encoder(torch.nn.Module):
         def __init__(self):
             super().__init__()
-            self.layers = torch.nn.ModuleList([_Layer()])
-
-    class _Inner(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.encoder = _Encoder()
+            self.layer = torch.nn.ModuleList([_Layer()])
 
     class _Radio(torch.nn.Module):
+        hf_to_vllm_mapper = RadioModel.hf_to_vllm_mapper
+
         def __init__(self):
             super().__init__()
-            self.config = SimpleNamespace(initializer_factor=1.0)
-            self.model = _Inner()
-
-    model = _Radio()
-    layer = model.model.encoder.layers[0]
-    with torch.no_grad():
-        namespace["load_weights"](
-            model, [("radio_model.model.blocks.0.ls1", torch.full((4,), 0.1))]
-        )
-        assert torch.allclose(layer.ls1, torch.full((4,), 0.1))
-        assert torch.allclose(layer.ls2, torch.ones(4))
-
-        # A later batch carrying no vision weights (e.g. LLM-only) must not
-        # reset the explicitly loaded ls1 back to initializer_factor.
-        namespace["load_weights"](model, [])
-    assert torch.allclose(layer.ls1, torch.full((4,), 0.1))
-    assert torch.allclose(layer.ls2, torch.ones(4))
-
-
-def _check_layerscale_fill_keeps_values_loaded_by_earlier_batches_034() -> None:
-    """Run the 0.34 fill block (the lines the patch inserts before ``return loaded``)
-    against a module shaped like vLLM 0.34's RadioModel."""
-    _, new_snippet = patch_snippets(
-        _RADIO_PATCH_FN, "old_snippet_034", "new_snippet_034"
-    )
-    fill_block = textwrap.dedent(new_snippet.split("        return loaded\n", 1)[0])
-
-    def scale(device: str | None = None) -> torch.nn.Module:
-        module = torch.nn.Module()
-        module.lambda1 = torch.nn.Parameter(
-            torch.full((4,), float("nan"), device=device)
-        )
-        return module
-
-    class _Layer(torch.nn.Module):
-        def __init__(self, device: str | None = None):
-            super().__init__()
-            self.layer_scale1 = scale(device)
-            self.layer_scale2 = scale(device)
-
-    class _Encoder(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            # Layer 1 is still on meta, as under a layerwise reload.
-            self.layer = torch.nn.ModuleList([_Layer(), _Layer(device="meta")])
-
-    class _Radio(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            # Not 1.0: the fill must read layerscale_value, not a default.
-            self.config = SimpleNamespace(layerscale_value=0.5, initializer_factor=1.0)
+            self.config = SimpleNamespace(layerscale_value=1.0)
             self.encoder = _Encoder()
 
     model = _Radio()
     layer = model.encoder.layer[0]
-
-    def run_fill(loaded: set[str]) -> set[str]:
-        namespace = {"self": model, "loaded": loaded}
-        exec(compile(fill_block, "<radio-fill>", "exec"), namespace)
-        return namespace["loaded"]
-
     with torch.no_grad():
-        # Batch 1 loaded ls1 explicitly (AutoWeightsLoader reports the vLLM name).
-        layer.layer_scale1.lambda1.fill_(0.1)
-        loaded = run_fill({"encoder.layer.0.layer_scale1.lambda1"})
-        # Layer 1's scales are on meta, so the fill must leave them out.
-        assert loaded == {
-            "encoder.layer.0.layer_scale1.lambda1",
-            "encoder.layer.0.layer_scale2.lambda1",
-        }
+        namespace["load_weights"](
+            model, [("radio_model.model.blocks.0.ls1", torch.full((4,), 0.1))]
+        )
         assert torch.allclose(layer.layer_scale1.lambda1, torch.full((4,), 0.1))
-        assert torch.allclose(layer.layer_scale2.lambda1, torch.full((4,), 0.5))
+        assert torch.allclose(layer.layer_scale2.lambda1, torch.ones(4))
 
         # A later batch carrying no vision weights (e.g. LLM-only) must not
-        # reset the explicitly loaded ls1 back to layerscale_value.
-        run_fill(set())
+        # reset the explicitly loaded scale back to layerscale_value.
+        namespace["load_weights"](model, [])
     assert torch.allclose(layer.layer_scale1.lambda1, torch.full((4,), 0.1))
-    assert torch.allclose(layer.layer_scale2.lambda1, torch.full((4,), 0.5))
-
-
-def test_radio_layerscale_034_fill_keeps_loaded_values_and_skips_meta() -> None:
-    """Needs no vLLM: the fill is read from the patch and run on a stand-in module."""
-    _check_layerscale_fill_keeps_values_loaded_by_earlier_batches_034()
+    assert torch.allclose(layer.layer_scale2.lambda1, torch.ones(4))
 
 
 @pytest.mark.vllm
@@ -440,34 +409,36 @@ def test_radio_layerscale_patch_is_idempotent(patched_radio_source, monkeypatch)
     assert patched_radio_source.read_text() == before
 
 
-def test_radio_layerscale_patch_applies_the_034_loader_edit(tmp_path, monkeypatch):
-    """The 0.34 branch is taken whenever the 0.34 loader tail is present, on any vLLM."""
-    old_snippet, new_snippet = patch_snippets(
-        _RADIO_PATCH_FN, "old_snippet_034", "new_snippet_034"
+@pytest.mark.vllm
+def test_refit_finish_fills_vllms_radio_layerscale(monkeypatch):
+    """A refit that omits LayerScales fills vLLM's own RadioLayerScale params.
+
+    If vLLM renames the LayerScale parameter again, the finish step skips every
+    layer with no error; building the real class catches that here.
+    """
+    from vllm.model_executor.model_loader.reload import layerwise
+    from vllm.model_executor.models.radio import RadioLayerScale
+
+    scale = RadioLayerScale(SimpleNamespace(layerscale_value=0.5, hidden_size=4))
+    scale.lambda1.weight_loader = lambda param, weight: param.data.copy_(weight)
+    radio = torch.nn.Module()
+    radio.layer_scale1 = scale
+    radio._nemo_rl_loaded_layerscale = set()
+    monkeypatch.setattr(
+        layerwise,
+        "get_layerwise_info",
+        lambda _layer: SimpleNamespace(
+            kernel_tensors=[{"lambda1": torch.zeros(4)}], loaded_weights=[]
+        ),
     )
-    source = tmp_path / "radio.py"
-    source.write_text("class RadioModel:\n" + old_snippet + "        pass\n")
-    monkeypatch.setattr(patches, "_get_vllm_file", lambda _relative: str(source))
+    monkeypatch.setattr(patches, "_radio_has_identity_checkpoint", lambda *_: True)
 
-    patches._patch_vllm_radio_layerscale_loader(logging.getLogger(__name__))
-    patched = source.read_text()
-    assert new_snippet in patched
+    patches.finalize_radio_layerscale_loading(
+        SimpleNamespace(vision_model=radio), model_config=None
+    )
 
-    patches._patch_vllm_radio_layerscale_loader(logging.getLogger(__name__))
-    assert source.read_text() == patched
-
-
-def test_radio_native_loader_patch_is_skipped_on_vllm_034(monkeypatch, caplog):
-    def _must_not_read(_relative):
-        raise AssertionError("the native loader patch read vLLM sources on 0.34")
-
-    monkeypatch.setattr(patches, "_installed_vllm_release", lambda: (0, 34))
-    monkeypatch.setattr(patches, "_get_vllm_file", _must_not_read)
-
-    with caplog.at_level(logging.INFO):
-        patches._patch_vllm_radio_native_loader(logging.getLogger(__name__))
-
-    assert "native loader patch skipped" in caplog.text
+    torch.testing.assert_close(scale.lambda1.data, torch.ones(4))
+    assert radio._nemo_rl_loaded_layerscale == {"layer_scale1.lambda1"}
 
 
 def test_radio_identity_requires_the_local_checkpoint_index(tmp_path):
@@ -480,7 +451,7 @@ def test_radio_identity_requires_the_local_checkpoint_index(tmp_path):
     assert not patches._radio_has_identity_checkpoint(_IDENTITY_RADIO, config)
 
 
-_IDENTITY_RADIO = SimpleNamespace(model_type="radio", initializer_factor=1.0)
+_IDENTITY_RADIO = SimpleNamespace(model_type="radio", layerscale_value=1.0)
 _REVISION = "a" * 40  # any immutable 40-hex commit
 
 
@@ -494,7 +465,7 @@ def _write_index(path, *vision_keys):
     [
         (_IDENTITY_RADIO, None, True),
         (_IDENTITY_RADIO, "vision_model.radio_model.model.blocks.0.ls1", False),
-        (SimpleNamespace(model_type="radio", initializer_factor=0.5), None, False),
+        (SimpleNamespace(model_type="radio", layerscale_value=0.5), None, False),
         (SimpleNamespace(model_type=""), None, False),
     ],
 )
@@ -514,55 +485,6 @@ def test_radio_identity_uses_the_constructed_radio_config(
     assert (
         patches._radio_has_identity_checkpoint(radio_config, model_config) is expected
     )
-
-
-@pytest.mark.parametrize(
-    "layerscale_value, checkpoint_has_scales, fills",
-    [(1.0, False, True), (1.0, True, False), (0.5, False, False)],
-)
-def test_radio_layerscale_finalize_fills_034_lambda1_under_layerwise_reload(
-    tmp_path, monkeypatch, layerscale_value, checkpoint_has_scales, fills
-):
-    """A layerwise refit that omits vLLM 0.34's ``layer_scale1.lambda1`` leaves it on
-    meta, where the loader fill skips it; finalize loads the identity or refuses."""
-    scale = torch.nn.Module()
-    scale.lambda1 = torch.nn.Parameter(torch.empty(4, device="meta"))
-    loaded = []
-    scale.lambda1.weight_loader = lambda param, weight: loaded.append(weight)
-    radio = torch.nn.Module()
-    radio.layer_scale1 = scale
-    radio.config = SimpleNamespace(
-        model_type="radio", initializer_factor=1.0, layerscale_value=layerscale_value
-    )
-    radio._nemo_rl_loaded_layerscale = set()
-    info = SimpleNamespace(
-        kernel_tensors=({"lambda1": torch.full((4,), 0.5)}, {}), loaded_weights=[]
-    )
-    monkeypatch.setitem(
-        sys.modules,
-        "vllm.model_executor.model_loader.reload.layerwise",
-        SimpleNamespace(get_layerwise_info=lambda layer: info),
-    )
-    keys = ["vision_model.encoder.layer.0.attention.qkv.weight"]
-    if checkpoint_has_scales:
-        keys.append("vision_model.encoder.layer.0.layer_scale1.lambda1")
-    _write_index(tmp_path / "model.safetensors.index.json", *keys)
-    model_config = SimpleNamespace(
-        model=str(tmp_path),
-        revision=None,
-        hf_config=SimpleNamespace(vision_config=SimpleNamespace(model_type="")),
-    )
-    model = SimpleNamespace(vision_model=radio)
-
-    if not fills:
-        with pytest.raises(ValueError, match="identity-only checkpoint"):
-            patches.finalize_radio_layerscale_loading(model, model_config)
-        assert loaded == []
-        return
-
-    patches.finalize_radio_layerscale_loading(model, model_config)
-    assert len(loaded) == 1 and torch.equal(loaded[0], torch.ones(4))
-    assert radio._nemo_rl_loaded_layerscale == {"layer_scale1.lambda1"}
 
 
 def test_radio_index_prefetch_fills_an_empty_generation_cache(tmp_path, monkeypatch):
@@ -630,17 +552,8 @@ def test_radio_index_prefetch_warns_only_for_unavailable_metadata(
 
 
 @pytest.mark.vllm
-def test_vision_loader_patches_upgrade_existing_outputs(
-    patched_radio_source, tmp_path, monkeypatch
-):
+def test_vision_loader_patches_upgrade_existing_outputs(tmp_path, monkeypatch):
     import vllm
-
-    previous, current = patch_snippets(_RADIO_PATCH_FN, "previous_snippet")
-    patched_radio_source.write_text(
-        patched_radio_source.read_text().replace(current, previous, 1)
-    )
-    patches._patch_vllm_radio_layerscale_loader(logging.getLogger(__name__))
-    assert current in patched_radio_source.read_text()
 
     model_file = tmp_path / "nano_nemotron_vl.py"
     source = Path(vllm.__file__).parent / "model_executor/models/nano_nemotron_vl.py"
@@ -674,7 +587,7 @@ def test_radio_layerscale_patch_raises_on_unknown_source(monkeypatch, tmp_path):
 def test_glm_decoder_sp_moe_patch_anchor_still_matches_installed_vllm(
     patched_glm_dsa_source,
 ):
-    """Pin the vLLM 0.25.1 decoder-level SP-MoE source shape."""
+    """Pin the vLLM 0.35 decoder-level SP-MoE source shape."""
     content = patched_glm_dsa_source.read_text()
     assert _GLM_DSA_MARKER in content
     ast.parse(content)
@@ -770,7 +683,7 @@ def test_glm_decoder_sp_moe_patch_warns_on_unknown_source(
         )
 
     assert model_source.read_text() == "class DeepseekV2DecoderLayer:\n    pass\n"
-    assert "vLLM 0.25.1 source shape was not found" in caplog.text
+    assert "vLLM 0.35 source shape was not found" in caplog.text
 
 
 @pytest.mark.vllm
@@ -797,6 +710,14 @@ def test_every_vllm_source_patch_applies_to_installed_vllm(
         return copies[relative_path]
 
     monkeypatch.setattr(patches, "_get_vllm_file", copy_of_installed)
+    from vllm.sampling_params import SamplingParams
+
+    # The stop-set patch also wraps the already-imported class; restore it afterwards.
+    monkeypatch.setattr(
+        SamplingParams,
+        "update_from_generation_config",
+        SamplingParams.update_from_generation_config,
+    )
     # _apply_vllm_patches extends this env var; setenv restores it afterwards.
     monkeypatch.setenv(
         "VLLM_RAY_EXTRA_ENV_VARS_TO_COPY",
@@ -824,6 +745,75 @@ def test_every_vllm_source_patch_applies_to_installed_vllm(
             ast.parse(f.read(), filename=path)
 
 
+@pytest.mark.vllm
+def test_generation_config_eos_joins_the_stop_set(monkeypatch, tmp_path):
+    """An EOS id only in generation_config.json must stop generation.
+
+    The scheduler checks ``stop_token_ids_set``; without the patch, the ids
+    ``update_from_generation_config`` merges never reach it (vLLM #69815).
+    """
+    from vllm.sampling_params import SamplingParams
+
+    source = tmp_path / "sampling_params.py"
+    source.write_text(Path(patches._get_vllm_file("sampling_params.py")).read_text())
+    monkeypatch.setattr(patches, "_get_vllm_file", lambda _relative: str(source))
+    # The patch also wraps the already-imported class; restore it afterwards.
+    monkeypatch.setattr(
+        SamplingParams,
+        "update_from_generation_config",
+        SamplingParams.update_from_generation_config,
+    )
+
+    patches._patch_vllm_generation_config_stop_set(logging.getLogger(__name__))
+    patched = source.read_text()
+    patches._patch_vllm_generation_config_stop_set(logging.getLogger(__name__))
+    assert source.read_text() == patched
+    ast.parse(patched)
+
+    params = SamplingParams(max_tokens=4, stop_token_ids=[3])
+    params.update_from_generation_config({"eos_token_id": [7, 9]}, None)
+    assert {3, 7, 9} <= params.stop_token_ids_set
+
+
+@pytest.mark.vllm
+def test_patched_sampling_params_source_refreshes_the_stop_set(monkeypatch, tmp_path):
+    """The file edit alone, without the in-process wrapper, fixes the stop set.
+
+    A vLLM process started after the patch (EngineCore, a new server) only gets
+    the edited ``sampling_params.py``, so run the method from that file.
+    """
+    source = tmp_path / "sampling_params.py"
+    source.write_text(Path(patches._get_vllm_file("sampling_params.py")).read_text())
+    monkeypatch.setattr(patches, "_get_vllm_file", lambda _relative: str(source))
+
+    patches._patch_vllm_generation_config_stop_set(logging.getLogger(__name__))
+
+    cls = next(
+        node
+        for node in ast.parse(source.read_text()).body
+        if isinstance(node, ast.ClassDef) and node.name == "SamplingParams"
+    )
+    method = next(
+        node
+        for node in cls.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "update_from_generation_config"
+    )
+    namespace: dict[str, Any] = {"Any": Any}
+    exec(
+        compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"),
+        namespace,
+    )
+    params = SimpleNamespace(
+        ignore_eos=False,
+        _all_stop_token_ids={3},
+        stop_token_ids=[3],
+        _stop_token_ids_set=frozenset({3}),
+    )
+    namespace["update_from_generation_config"](params, {"eos_token_id": [7, 9]}, None)
+    assert {3, 7, 9} <= params._stop_token_ids_set
+
+
 def _install_fake_vllm_modules(monkeypatch):
     vllm_module = types.ModuleType("vllm")
     logger_module = types.ModuleType("vllm.logger")
@@ -843,8 +833,8 @@ def _stub_vllm_patches(monkeypatch, captured_extra_env_vars):
         "_patch_vllm_llama_eagle3_own_lm_head",
         "_patch_vllm_ray_executor_v2_tcpstore_port",
         "_patch_vllm_shm_broadcast_bind_retry",
+        "_patch_vllm_generation_config_stop_set",
         "_patch_vllm_radio_layerscale_loader",
-        "_patch_vllm_radio_native_loader",
         "_patch_vllm_radio_final_layernorm",
         "_patch_vllm_nano_vl_projector_loader",
         "_patch_vllm_glm_decoder_sequence_parallel_moe",
@@ -1107,7 +1097,7 @@ class _PackedLogprob:
     decoded_token: str | None
 
 
-def _installed_vllm(monkeypatch: pytest.MonkeyPatch, version: str = "0.33.0") -> None:
+def _installed_vllm(monkeypatch: pytest.MonkeyPatch, version: str = "0.35.0") -> None:
     monkeypatch.setattr(
         "nemo_rl.models.generation.vllm.patches.importlib.metadata.version",
         lambda name: version,
@@ -1187,6 +1177,53 @@ def test_hook_only_changes_eligible_requests(
     processor.request_states.clear()
     gc.collect()
     assert reference() is None
+
+
+def test_hook_packs_a_slotted_processor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """vLLM 0.35's LogprobsProcessor is a slotted dataclass: no per-instance methods."""
+
+    class FlatLogprobs(list):
+        pass
+
+    logprob_module = types.ModuleType("vllm.logprobs")
+    logprob_module.FlatLogprobs = FlatLogprobs
+    logprob_module.Logprob = _PackedLogprob
+    params = types.ModuleType("vllm.sampling_params")
+    params.RequestOutputKind = SimpleNamespace(FINAL_ONLY="final")
+    monkeypatch.setitem(sys.modules, "vllm.logprobs", logprob_module)
+    monkeypatch.setitem(sys.modules, "vllm.sampling_params", params)
+    _installed_vllm(monkeypatch)
+
+    @dataclass(slots=True)
+    class Processor:
+        logprobs: object
+        num_logprobs: int
+        num_prompt_logprobs: int | None
+        cumulative_logprob: float
+
+        def _update_sample_logprobs(self, lists: object) -> None:
+            raise AssertionError("Original updater must remain unused in this test")
+
+    lp = Processor(FlatLogprobs(), 0, None, 0.0)
+    state = SimpleNamespace(logprobs_processor=lp, output_kind="final")
+    processor = SimpleNamespace(
+        request_states={"call": state}, add_request=lambda request: None
+    )
+    hook = patches.PackedCaptureLogprobs(
+        processor, lambda: True, history_factory=PackedSelectedLogprobs
+    )
+    try:
+        processor.add_request(SimpleNamespace(request_id="call"))
+        assert state.logprobs_processor is lp
+        assert isinstance(lp, Processor)
+        assert isinstance(lp.logprobs, PackedSelectedLogprobs)
+        lp._update_sample_logprobs(
+            (np.array([[7]]), np.array([[-0.5]]), np.array([1]), None)
+        )
+        assert lp.cumulative_logprob == -0.5
+        assert list(lp.logprobs) == [{7: _PackedLogprob(-0.5, 1, None)}]
+    finally:
+        hook.close()
 
 
 @pytest.mark.vllm
@@ -1355,7 +1392,7 @@ def test_packed_capture_close_preserves_later_installer(
     assert processor.add_request is later
 
 
-@pytest.mark.parametrize("version", ["0.32.1", "0.34.0"])
+@pytest.mark.parametrize("version", ["0.34.0", "0.36.0"])
 def test_packed_capture_refuses_an_unchecked_vllm(
     monkeypatch: pytest.MonkeyPatch, version: str
 ) -> None:

@@ -4238,6 +4238,7 @@ def test_load_weights_routes_only_policy_weights_to_mtp_drafter(monkeypatch):
             [
                 "model.language_model.layers.0.self_attn.q_proj.weight",
                 "model.embed_vision.pos_embedding",
+                "model.vision_embedder.patch_ln1.weight",
                 "model.embed_audio.embedding_projection.weight",
             ],
         ),
@@ -4247,6 +4248,7 @@ def test_load_weights_routes_only_policy_weights_to_mtp_drafter(monkeypatch):
             [
                 "model.language_model.layers.0.self_attn.q_proj.weight",
                 "model.embed_vision.pos_embedding",
+                "model.vision_embedder.patch_ln1.weight",
                 "model.embed_audio.embedding_projection.weight",
             ],
         ),
@@ -4279,6 +4281,7 @@ def test_gemma4_refit_drops_multimodal_weights_only_for_unified_text_generation(
     weights = [
         ("model.language_model.layers.0.self_attn.q_proj.weight", "language"),
         ("model.embed_vision.pos_embedding", "vision"),
+        ("model.vision_embedder.patch_ln1.weight", "vision"),
         ("model.embed_audio.embedding_projection.weight", "audio"),
     ]
 
@@ -4302,6 +4305,7 @@ def test_gemma4_refit_drops_multimodal_weights_only_for_unified_text_generation(
             [
                 "model.language_model.layers.0.self_attn.q_proj.weight",
                 "model.embed_vision.pos_embedding",
+                "model.vision_embedder.patch_ln1.weight",
                 "model.embed_audio.embedding_projection.weight",
             ],
         ),
@@ -4311,6 +4315,7 @@ def test_gemma4_refit_drops_multimodal_weights_only_for_unified_text_generation(
             [
                 "model.language_model.layers.0.self_attn.q_proj.weight",
                 "model.embed_vision.pos_embedding",
+                "model.vision_embedder.patch_ln1.weight",
                 "model.embed_audio.embedding_projection.weight",
             ],
         ),
@@ -4340,6 +4345,7 @@ def test_prepare_reload_weight_iterator_filters_only_unified_text_generation(
         [
             ("model.language_model.layers.0.self_attn.q_proj.weight", "language"),
             ("model.embed_vision.pos_embedding", "vision"),
+            ("model.vision_embedder.patch_ln1.weight", "vision"),
             ("model.embed_audio.embedding_projection.weight", "audio"),
         ]
     )
@@ -4372,6 +4378,7 @@ def test_gemma4_unified_refit_logs_dropped_weights_once(monkeypatch):
     weights = [
         ("model.language_model.layers.0.self_attn.q_proj.weight", "language"),
         ("model.embed_vision.pos_embedding", "vision"),
+        ("model.vision_embedder.patch_ln1.weight", "vision"),
         ("model.embed_audio.embedding_projection.weight", "audio"),
     ]
 
@@ -4379,7 +4386,7 @@ def test_gemma4_unified_refit_logs_dropped_weights_once(monkeypatch):
     ext._load_weights(weights)
 
     log_info.assert_called_once_with(
-        "Gemma4 Unified text-only refit dropped %d frozen vision/audio weights", 2
+        "Gemma4 Unified text-only refit dropped %d frozen vision/audio weights", 3
     )
 
 
@@ -4441,12 +4448,11 @@ def test_mtp_drafter_refit_enabled_warns_once_without_drafter(caplog):
 
 @pytest.mark.vllm
 def test_installed_vllm_runners_keep_the_drafter_under_a_known_attribute():
-    """Trip-wire: every installed vLLM model runner assigns the proposer under a name
+    """Trip-wire: the installed vLLM model runner assigns the proposer under a name
     ``_get_drafter_model`` looks at, so a future rename fails here, not as 0% MTP
-    acceptance in a nightly. vLLM 0.34 removed the legacy ``gpu_model_runner``."""
+    acceptance in a nightly. vLLM 0.35 removed the legacy runner, so only the v2
+    runner is left to check."""
     import inspect
-    from importlib import import_module
-    from importlib.util import find_spec
 
     from nemo_rl.models.generation.vllm.speculator_runtime import (
         DRAFTER_OWNER_ATTRS,
@@ -4455,13 +4461,8 @@ def test_installed_vllm_runners_keep_the_drafter_under_a_known_attribute():
     pytest.importorskip("vllm")
     from vllm.v1.worker.gpu import model_runner as v2_runner_module
 
-    runner_modules = [v2_runner_module]
-    legacy_runner = "vllm.v1.worker.gpu_model_runner"
-    if find_spec(legacy_runner) is not None:
-        runner_modules.append(import_module(legacy_runner))
-
     known = tuple(attr for attr, _ in DRAFTER_OWNER_ATTRS)
-    for module in runner_modules:
+    for module in (v2_runner_module,):
         source = inspect.getsource(module.GPUModelRunner)
         assigned = {
             attr for attr in ("drafter", "speculator") if f"self.{attr} = " in source
@@ -5088,32 +5089,6 @@ def test_disable_draft_module_sharing_forces_ownership():
                 module._should_share = original
 
 
-@pytest.mark.vllm
-def test_disable_draft_module_sharing_without_the_legacy_proposer(monkeypatch):
-    """vLLM >= 0.34 has no llm_base_proposer; the _should_share overrides still apply."""
-    import sys
-
-    from vllm.v1.worker.gpu.spec_decode.dflash import utils as dflash_utils
-    from vllm.v1.worker.gpu.spec_decode.dspark import utils as dspark_utils
-    from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
-
-    from nemo_rl.models.generation.vllm.vllm_backend import (
-        disable_draft_module_sharing,
-    )
-
-    modules = (eagle_utils, dspark_utils, dflash_utils)
-    for module in modules:
-        # raising=False: dspark defines no _should_share on some vLLM releases.
-        monkeypatch.setattr(module, "_should_share", None, raising=False)
-    # A None entry makes the import raise ImportError, as on vLLM >= 0.34.
-    monkeypatch.setitem(sys.modules, "vllm.v1.spec_decode.llm_base_proposer", None)
-
-    disable_draft_module_sharing()
-
-    for module in modules:
-        assert module._should_share(None, "has_own_embed_tokens", None, None) is False
-
-
 class _FakeHfToVllmMapper:
     """Stands in for vLLM's WeightsMapper: only `_map_name` is consulted."""
 
@@ -5283,17 +5258,15 @@ def test_vllm_exposes_the_tied_embedding_detector_the_refit_filter_relies_on():
     """If upstream renames it, `_tied_embedding_aliases` silently returns {} and
     tied-embedding refits regress to the 0.29 alias assertion.
 
-    vLLM 0.34 removed the alias assertion itself (`_check_skipped_aliases`) but
-    still skips the aliases through the same detector, so only the detector is
-    required there.
+    vLLM 0.35 removed the alias assertion itself (``_check_skipped_aliases``)
+    but still skips aliases through the same detector, which is what the refit
+    filter must match.
     """
-    from importlib.metadata import version
+    import inspect
 
-    from packaging.version import Version
     from vllm.model_executor.models.utils import (  # noqa: F401
         AutoWeightsLoader,
         _get_tied_embedding_params,
     )
 
-    if Version(version("vllm")) < Version("0.34"):
-        assert hasattr(AutoWeightsLoader, "_check_skipped_aliases")
+    assert "_get_tied_embedding_params(" in inspect.getsource(AutoWeightsLoader)

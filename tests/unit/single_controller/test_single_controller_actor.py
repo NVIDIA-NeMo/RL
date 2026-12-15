@@ -51,6 +51,7 @@ from nemo_rl.algorithms.async_utils.staleness_sampler import (
     QueueRecycleSampler,
     ReadyFirstSampler,
     ReadyFirstSamplerConfig,
+    WeightFifoSamplerConfig,
     WindowedSampler,
 )
 from nemo_rl.algorithms.grpo import (
@@ -82,8 +83,9 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     MasterConfig,
     TokenCaptureConfig,
     logprob_passes_required,
+    resolve_grpo_chunk_alignment,
+    resolve_grpo_group_multiple,
     resolve_ppo_chunk_alignment,
-    validate_grpo_chunk_cap_alignment,
     validate_single_controller_config,
 )
 from nemo_rl.algorithms.single_controller_utils.debug_writer import (
@@ -127,6 +129,7 @@ from nemo_rl.weight_sync.sglang_weight_synchronizer import (
     SGLangColocatedWeightSynchronizer,
     SGLangDisaggregatedWeightSynchronizer,
 )
+from tests.unit.single_controller._dp_fakes import _ReadyGroupBuffer
 from tests.unit.single_controller._rollout_checkpoints import (
     attach_rollout_checkpointing,
 )
@@ -259,6 +262,8 @@ def _actor_args_for_init(**overrides) -> SimpleNamespace:
         tq_buffer=tq_buffer,
         rollout_manager=_InitRolloutManager(tq_buffer),
         env_handles={},
+        val_dataloader=None,
+        val_env_handles=None,
         fleet_monitor=None,
         generation_router=None,
         train_cluster=None,
@@ -273,11 +278,11 @@ def _actor_args_for_init(**overrides) -> SimpleNamespace:
         bootstrap_identity=None,
         rollout_checkpoint_load_metrics=None,
         restored_from_rollout_snapshot=False,
-        automodel_grpo_group_multiple=1,
         ppo_group_multiple=1,
         ppo_min_remaining_groups=0,
         forest_step_row_multiple=1,
         trainer_warmup_kwargs=None,
+        grpo_group_multiple=1,
     )
     args.update(overrides)
     return SimpleNamespace(**args)
@@ -505,6 +510,7 @@ def _grpo_chunk_cap_config(
     sequence_packing: bool = False,
 ) -> MasterConfig:
     return MasterConfig.model_construct(
+        loss_fn=ClippedPGLossConfig(),
         grpo=GRPOConfig.model_construct(
             num_prompts_per_step=8,
             num_generations_per_prompt=num_generations_per_prompt,
@@ -526,14 +532,80 @@ def _grpo_chunk_cap_config(
     )
 
 
+@pytest.mark.parametrize(
+    ("policy_dp", "generations", "dynamic_batching", "forest", "expected_groups"),
+    [
+        # Static batching also needs whole microbatches of 4 on each rank.
+        (2, 4, False, False, 2),
+        # Forest pads each group, so its group count needs no alignment.
+        (32, 16, True, True, 1),
+    ],
+)
+def test_grpo_group_multiple_aligns_chunks_to_policy_shards(
+    policy_dp: int,
+    generations: int,
+    dynamic_batching: bool,
+    forest: bool,
+    expected_groups: int,
+) -> None:
+    config = _grpo_chunk_cap_config(
+        None,
+        num_generations_per_prompt=generations,
+        forest_training=forest,
+        train_micro_batch_size=4,
+        dynamic_batching=dynamic_batching,
+    )
+    assert resolve_grpo_group_multiple(config, policy_dp) == expected_groups
+
+
+def test_grpo_rejects_a_step_size_that_cannot_shard_across_policy_dp() -> None:
+    """A step size that is not a group multiple strands the last chunk.
+
+    Eight groups at two generations each is sixteen samples. DP 6 needs a
+    multiple of three groups, so no selection can fill the last chunk.
+    """
+    with pytest.raises(ValueError, match="num_prompts_per_step"):
+        resolve_grpo_chunk_alignment(_grpo_chunk_cap_config(None), 6)
+
+
+def test_grpo_warns_when_a_drop_budget_can_break_chunk_alignment() -> None:
+    config = _grpo_chunk_cap_config(None)
+    config.async_rl.rollout_failure.max_skipped_prompts = 1
+    with pytest.warns(UserWarning, match="permits dropped prompts"):
+        resolve_grpo_chunk_alignment(config, 4)
+
+
+def test_grpo_group_multiple_ignores_logprob_batch_size_without_a_logprob_pass() -> (
+    None
+):
+    """On-policy ratio and no KL skip every logprob forward.
+
+    The dispatch then splits only on the train microbatch size, so a logprob
+    batch size of 6 must not widen the multiple to lcm(4, 6) = 12.
+    """
+    config = _grpo_chunk_cap_config(
+        None,
+        num_generations_per_prompt=16,
+        train_micro_batch_size=4,
+        dynamic_batching=False,
+    )
+    config.policy["logprob_batch_size"] = 6
+    config.loss_fn = ClippedPGLossConfig(
+        force_on_policy_ratio=True, reference_policy_kl_penalty=0
+    )
+    assert not any(logprob_passes_required(config, config.grpo))
+    # 32 x 4 = 128 samples is 8 groups of 16; lcm(4, 6) would give 384 -> 24.
+    assert resolve_grpo_group_multiple(config, 32) == 8
+
+
 def test_grpo_rejects_a_chunk_cap_that_cannot_shard_across_policy_dp() -> None:
-    """GRPO passes no group_multiple, so the cap alone decides the chunk size.
+    """A cap that is not a group multiple would be shortened, so it is rejected.
 
     Three groups at two generations each is six samples, and the training
     dispatch shards without allow_uneven_shards, so six cannot split four ways.
     """
     with pytest.raises(ValueError, match="max_groups_for_streaming_train"):
-        validate_grpo_chunk_cap_alignment(_grpo_chunk_cap_config(3), 4)
+        resolve_grpo_chunk_alignment(_grpo_chunk_cap_config(3), 4)
 
 
 def test_grpo_rejects_a_cap_that_leaves_each_rank_a_partial_microbatch() -> None:
@@ -551,7 +623,7 @@ def test_grpo_rejects_a_cap_that_leaves_each_rank_a_partial_microbatch() -> None
     )
 
     with pytest.raises(ValueError, match="max_groups_for_streaming_train"):
-        validate_grpo_chunk_cap_alignment(config, 2)
+        resolve_grpo_chunk_alignment(config, 2)
 
 
 @pytest.mark.parametrize("chunk_cap", [None, 2, 4, 8, 9])
@@ -560,7 +632,28 @@ def test_grpo_accepts_shardable_and_nonbinding_chunk_caps(
 ) -> None:
     # 2 and 4 shard evenly across DP 4; 8 and 9 are at or above
     # num_prompts_per_step and so never bind; None is the unbounded default.
-    validate_grpo_chunk_cap_alignment(_grpo_chunk_cap_config(chunk_cap), 4)
+    assert resolve_grpo_chunk_alignment(_grpo_chunk_cap_config(chunk_cap), 4) == 2
+
+
+@pytest.mark.parametrize(
+    ("min_groups", "rejected"),
+    [
+        (2, True),
+        # A full batch takes the whole aligned step, so no group is left behind.
+        (8, False),
+    ],
+)
+def test_grpo_streaming_rejects_a_single_weight_sampler(
+    min_groups: int, rejected: bool
+) -> None:
+    config = _grpo_chunk_cap_config(None)
+    config.async_rl.sampler = WeightFifoSamplerConfig()
+    config.async_rl.min_groups_for_streaming_train = min_groups
+    if rejected:
+        with pytest.raises(ValueError, match="oldest weight version"):
+            resolve_grpo_chunk_alignment(config, 4)
+    else:
+        assert resolve_grpo_chunk_alignment(config, 4) == 2
 
 
 @pytest.mark.parametrize(
@@ -582,7 +675,7 @@ def test_grpo_ignores_microbatch_sizes_when_the_consumer_bins_its_own(
         sequence_packing=sequence_packing,
     )
 
-    validate_grpo_chunk_cap_alignment(config, 2)
+    resolve_grpo_chunk_alignment(config, 2)
 
 
 def test_forest_is_exempt_because_its_batches_are_padded_to_execution_rows() -> None:
@@ -591,9 +684,7 @@ def test_forest_is_exempt_because_its_batches_are_padded_to_execution_rows() -> 
     Its logical group count is therefore not its physical row count, so the
     sample arithmetic this guard does would be measuring the wrong thing.
     """
-    validate_grpo_chunk_cap_alignment(
-        _grpo_chunk_cap_config(3, forest_training=True), 4
-    )
+    resolve_grpo_chunk_alignment(_grpo_chunk_cap_config(3, forest_training=True), 4)
 
 
 def test_the_grpo_chunk_cap_guard_leaves_ppo_to_its_own_alignment() -> None:
@@ -611,7 +702,7 @@ def test_the_grpo_chunk_cap_guard_leaves_ppo_to_its_own_alignment() -> None:
         ),
     )
 
-    validate_grpo_chunk_cap_alignment(config, 4)
+    resolve_grpo_chunk_alignment(config, 4)
 
 
 def _one_group_tags(count: int, *, weight_version: int = 0) -> list[dict[str, object]]:
@@ -2827,8 +2918,8 @@ def _train_pump_controller(*, sampler) -> object:
     ctrl._trainer_warmup_task = None
     ctrl._is_ppo = False
     ctrl._streaming_ppo = False
-    ctrl._automodel_grpo_group_multiple = 1
     ctrl._value_dedicated = False
+    ctrl._grpo_group_multiple = 1
     ctrl._ppo_epochs = 1
     ctrl._critic_ppo_epochs = 1
     ctrl._value = None
@@ -3077,6 +3168,41 @@ def test_windowed_tail_under_dynamic_sampling_trains_or_skips_by_the_floor(
     assert ctrl._trainer.abort_train_step.call_count == int(skipped)
     assert ctrl._trainer.finish_train_step.call_count == int(not skipped)
     assert ctrl._consumed_samples == int(not skipped)
+    metrics = ctrl._logger.log_metrics.call_args_list[0].args[0]
+    assert metrics["skipped_step"] == int(skipped)
+
+
+@pytest.mark.parametrize(
+    ("step_size", "trained", "skipped"),
+    [
+        (4, 2, False),
+        # Nothing is left after rounding, so the step is skipped.
+        (2, 0, True),
+    ],
+)
+def test_allowed_short_step_closes_on_whole_group_multiples(
+    monkeypatch, step_size: int, trained: int, skipped: bool
+) -> None:
+    """A step short by one group trains whole multiples of 2 and leaves 1 buffered."""
+    buffer = _ReadyGroupBuffer(generations=2)
+    buffer.add_groups(step_size - 1)
+    ctrl = _train_pump_controller(
+        sampler=InOrderSampler(buffer, max_lookahead_versions=1)
+    )
+    ctrl._grpo_group_multiple = 2
+    ctrl._master_config.grpo.num_prompts_per_step = step_size
+    ctrl._async_cfg.min_groups_for_streaming_train = 1
+    ctrl._async_cfg.rollout_failure.min_step_batch_fraction = 0.5
+    ctrl._rollout_runtime.batch_shortfall[0] = 1
+    # Dynamic sampling found no spare for a filtered prompt.
+    ctrl._rollout_runtime.steps_allowed_short.add(0)
+    ctrl._sync_weights = AsyncMock(return_value=0)
+    ctrl._logger = MagicMock()
+    monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=2.0))
+    assert ctrl._train_steps == 1
+    assert ctrl._consumed_samples == trained
+    assert len(buffer.meta_list) == 1
     metrics = ctrl._logger.log_metrics.call_args_list[0].args[0]
     assert metrics["skipped_step"] == int(skipped)
 
@@ -3794,7 +3920,9 @@ def test_train_pump_logs_nonzero_stale_group_metrics(monkeypatch) -> None:
 
     asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
 
-    ctrl._sync_weights.assert_awaited_once_with(calibration_data=None)
+    ctrl._sync_weights.assert_awaited_once_with(
+        calibration_data=None, reopen_rollouts=True
+    )
     train_metrics = ctrl._logger.log_metrics.call_args_list[0].args[0]
     assert train_metrics["evicted_stale_prompt_groups"] == 2
     assert train_metrics["aborted_stale_inflight_groups"] == 1
@@ -3949,6 +4077,7 @@ def test_run_pumps_snapshots_generation_before_dispatch(
     controller_cls = SingleControllerActor.__ray_metadata__.modified_class
     ctrl = controller_cls.__new__(controller_cls)
     ctrl._environment_checkpoint = SimpleNamespace(check_startup=AsyncMock())
+    ctrl._sampler = _EmptySampler()
     ctrl._weight_synchronizer = SimpleNamespace(is_stale=False)
     ctrl._rollout_manager = SimpleNamespace(
         set_weight_version=MagicMock(), set_tally_step_provider=MagicMock()
@@ -3956,6 +4085,17 @@ def test_run_pumps_snapshots_generation_before_dispatch(
     ctrl._trainer_version = 0
     ctrl._rollout_restorer = SimpleNamespace(restore=AsyncMock(return_value=False))
     ctrl._trainer_warmup_kwargs = None
+    ctrl._algo_cfg = GRPOConfig(val_period=0)
+    ctrl._train_steps = 0
+    ctrl._trainer_warmup_task = None
+    ctrl._engine_supervisor = None
+    ctrl._finalizer_actors = []
+    ctrl._storage_units = ()
+    ctrl._rollout_trace = MagicMock()
+    ctrl._train_data_dump = None
+    ctrl._finish_pending_save = AsyncMock()
+    ctrl._logger = MagicMock()
+    ctrl._checkpointer = MagicMock()
     events = []
 
     def snapshot() -> None:
@@ -3977,9 +4117,12 @@ def test_run_pumps_snapshots_generation_before_dispatch(
     assert events == ["snapshot", "dispatch"]
 
 
-@pytest.mark.parametrize("train_fails", [False, True])
+@pytest.mark.parametrize(
+    ("train_fails", "resume_step", "stop_at_start"),
+    [(False, 0, False), (True, 0, False), (False, 0, True), (False, 1, False)],
+)
 def test_run_pumps_releases_environment_state_after_checkpoint_shutdown(
-    monkeypatch, train_fails: bool
+    monkeypatch, train_fails: bool, resume_step: int, stop_at_start: bool
 ) -> None:
     """The last release must keep only the checkpoints left once pruning has finished."""
     controller_cls = SingleControllerActor.__ray_metadata__.modified_class
@@ -4003,7 +4146,10 @@ def test_run_pumps_releases_environment_state_after_checkpoint_shutdown(
         set_weight_version=MagicMock(), set_tally_step_provider=MagicMock()
     )
     ctrl._trainer_version = 0
-    ctrl._train_steps = 0
+    ctrl._train_steps = resume_step
+    ctrl._algo_cfg = SimpleNamespace(val_at_start=stop_at_start or bool(resume_step))
+    ctrl._run_validation = AsyncMock(return_value={"accuracy": 1.0})
+    ctrl._should_early_stop = MagicMock(return_value=stop_at_start)
     ctrl._rollout_restorer = SimpleNamespace(restore=AsyncMock(return_value=False))
     ctrl._trainer_warmup_kwargs = None
     ctrl._trainer_warmup_task = None
@@ -4037,6 +4183,9 @@ def test_run_pumps_releases_environment_state_after_checkpoint_shutdown(
     else:
         asyncio.run(asyncio.wait_for(ctrl._run_pumps(), timeout=5))
 
+    assert ctrl._run_validation.await_count == int(stop_at_start)
+    if stop_at_start:
+        ctrl._should_early_stop.assert_called_once_with({"accuracy": 1.0}, initial=True)
     assert events == ["checkpointer shutdown", "release"]
 
 
@@ -4318,7 +4467,9 @@ def test_train_pump_chunked_step_by_engine_regime(
         assert ctrl._rollout_permitted.is_set()
         assert sampler.select_bounds[0] == (1, 2)
         ctrl._rollout_manager.suspend_request_deadlines.assert_not_called()
-    ctrl._sync_weights.assert_awaited_once_with(calibration_data=None)
+    ctrl._sync_weights.assert_awaited_once_with(
+        calibration_data=None, reopen_rollouts=True
+    )
 
 
 def test_train_pump_does_not_offload_the_policy_on_a_grpo_run(monkeypatch) -> None:
@@ -4550,6 +4701,7 @@ def _ppo_train_pump_controller(
     ctrl._value_loss_fn = MagicMock(name="value_loss_fn")
     ctrl._master_config.grpo = None
     ctrl._master_config.ppo = PPOConfig.model_construct(
+        val_period=0,
         num_prompts_per_step=1,
         max_num_steps=1,
         policy_training_start_step=policy_training_start_step,
@@ -4871,7 +5023,9 @@ def test_train_pump_freezes_the_policy_during_critic_warmup(
         # closed; the sync (mocked -- the real one reopens the gate) is the wake.
         assert stand_downs == [False]
         ctrl._rollout_manager.suspend_request_deadlines.assert_called_once()
-        ctrl._sync_weights.assert_awaited_once_with(calibration_data=None)
+        ctrl._sync_weights.assert_awaited_once_with(
+            calibration_data=None, reopen_rollouts=True
+        )
     else:
         ctrl._sync_weights.assert_not_awaited()
         ctrl._rollout_manager.suspend_request_deadlines.assert_not_called()
@@ -5557,7 +5711,7 @@ def test_full_batch_ppo_keeps_shared_generation_asleep_until_critic_finishes(
     ctrl._rollout_permitted = asyncio.Event()
     ctrl._rollout_permitted.set()
 
-    async def wake_generation(*, calibration_data) -> int:
+    async def wake_generation(*, calibration_data, reopen_rollouts) -> int:
         assert calibration_data is None
         assert "critic.finish_training" in calls
         calls.append("generation_wake")
@@ -5605,6 +5759,7 @@ def test_ppo_checkpoint_saves_both_updates_without_repeating_early_refit(
             "is_policy_training_step": True,
             "is_final_checkpoint": True,
             "publish_now": False,
+            "val_metrics": None,
         }
         assert "critic.finish_training" in calls
         assert len(ctrl._dp_client.cleared_ids) == len(metas)
@@ -6663,9 +6818,7 @@ def test_advantage_stage_placeholders_never_vote(
         plane = _AdvantageDataPlane(data)
         ctrl = object.__new__(SingleControllerActor.__ray_metadata__.modified_class)
         ctrl._dp_client = plane
-        ctrl._advantage_cfg = AdvantageConfig(
-            repeated_batch_fields=["reward/a", "reward/b"]
-        )
+        ctrl._advantage_cfg = AdvantageConfig()
         ctrl._advantage_estimator = _create_advantage_estimator(master)
         ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
         ctrl._policy_logprobs_required = False
@@ -6754,9 +6907,7 @@ def test_advantage_stage_infra_masked_reward_never_moves_valid_siblings(
         estimator = MagicMock(wraps=_create_advantage_estimator(master))
         ctrl = object.__new__(SingleControllerActor.__ray_metadata__.modified_class)
         ctrl._dp_client = plane
-        ctrl._advantage_cfg = AdvantageConfig(
-            repeated_batch_fields=["reward/a", "reward/b"]
-        )
+        ctrl._advantage_cfg = AdvantageConfig()
         ctrl._advantage_estimator = estimator
         ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
         ctrl._policy_logprobs_required = False

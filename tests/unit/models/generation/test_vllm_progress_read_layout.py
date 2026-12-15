@@ -27,13 +27,13 @@ import pytest
 from packaging.version import Version
 
 from nemo_rl.models.generation.vllm.progress_reader import (
-    _PROGRESS_READ_VLLM_RELEASES,
+    _PROGRESS_READ_VLLM_RELEASE,
 )
 
 pytestmark = pytest.mark.vllm
 
 _RECHECK = """\
-Before extending _PROGRESS_READ_VLLM_RELEASES, re-read against the new vLLM:
+Before moving _PROGRESS_READ_VLLM_RELEASE, re-read against the new vLLM:
   - VllmProgressReader.__init__ (vllm/progress_reader.py): the process_outputs
     lock wrap and the _finish_request retention hook;
   - VllmProgressReader._read_one_request: request_states, external_req_ids,
@@ -46,11 +46,11 @@ then update the checks in this file."""
 
 
 def test_progress_reads_are_pinned_to_the_checked_vllm_release():
-    installed = tuple(Version(importlib.metadata.version("vllm")).release[:2])
+    installed = Version(importlib.metadata.version("vllm")).release[:2]
 
-    assert installed in _PROGRESS_READ_VLLM_RELEASES, (
+    assert installed == _PROGRESS_READ_VLLM_RELEASE, (
         f"vLLM {installed} is installed; progress reads were checked on "
-        f"{_PROGRESS_READ_VLLM_RELEASES}.\n{_RECHECK}"
+        f"{_PROGRESS_READ_VLLM_RELEASE}.\n{_RECHECK}"
     )
 
 
@@ -97,9 +97,12 @@ def test_request_state_has_the_fields_a_read_takes():
 def test_flat_logprobs_keeps_the_arrays_the_read_slices():
     from vllm.logprobs import FlatLogprobs
 
-    assert {"start_indices", "end_indices", "token_ids", "logprobs"} <= set(
-        FlatLogprobs.__dataclass_fields__
-    )
+    from nemo_rl.models.generation.vllm.utils import _flat_logprob_arrays
+
+    flat = FlatLogprobs()
+    for name in ("start_indices", "end_indices", "token_ids", "logprobs"):
+        assert hasattr(flat, name), name
+    assert _flat_logprob_arrays(flat) is not None
 
 
 def test_bad_words_expand_to_token_id_lists():
@@ -147,3 +150,18 @@ def test_full_generator_takes_the_arguments_a_restored_call_rewrites():
     )
 
     _full_generator_signature(OpenAIServingChat.chat_completion_full_generator)
+
+
+@pytest.mark.parametrize("renderer", ["NeMoRLOnlineRenderer", "FrontendRenderer"])
+def test_preprocess_chat_overrides_take_every_vllm_argument(renderer):
+    """vLLM calls our override with its own arguments (0.35 added ``tok_params``).
+
+    One the override does not take fails every chat call with a TypeError.
+    """
+    from vllm.renderers.online_renderer import OnlineRenderer
+
+    from nemo_rl.models.generation.vllm import chat_server
+
+    ours = inspect.signature(getattr(chat_server, renderer).preprocess_chat)
+    vllms = inspect.signature(OnlineRenderer.preprocess_chat)
+    assert set(vllms.parameters) <= set(ours.parameters)

@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import http.client
 import json
 import os
 import re
@@ -613,19 +614,28 @@ def test_shutdown_logs_the_kv_events_the_router_applied(
             return metrics.encode()
 
     urls = []
-    monkeypatch.setattr(
-        "urllib.request.urlopen",
-        lambda url, timeout: urls.append(url) or _Metrics(None),
-    )
 
-    # Calls waiting in a frontend are in no engine's counts.
-    assert runtime.frontend_load() == {
+    def _urlopen(url, timeout):
+        urls.append(url)
+        if url.startswith("http://10.0.0.3"):
+            raise http.client.IncompleteRead(b"dynamo_frontend_queued")
+        return _Metrics(None)
+
+    monkeypatch.setattr("urllib.request.urlopen", _urlopen)
+
+    # Calls waiting in a frontend are in no engine's counts. The second frontend
+    # cuts its answer off and is left out.
+    assert managed_runtime.frontend_load(FRONTEND_URLS) == {
         "dynamo_frontend_queued_requests": {0: [7.0]},
         "dynamo_frontend_inflight_requests": {0: [9.0]},
     }
     runtime.shutdown()
 
-    assert urls == 2 * ["http://10.0.0.2:3000/metrics"]
+    assert urls == [
+        "http://10.0.0.2:3000/metrics",
+        "http://10.0.0.3:3000/metrics",
+        "http://10.0.0.2:3000/metrics",
+    ]
     assert (
         '[Dynamo] router applied KV events: {"ok": 42.0, "parent_block_not_found": 3.0}'
         in capsys.readouterr().out

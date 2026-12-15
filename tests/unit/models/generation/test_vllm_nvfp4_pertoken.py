@@ -906,7 +906,8 @@ def test_per_token_method_rebuilds_kernel_through_the_installed_vllm_signature(
         calls.append(kwargs)
         return types.SimpleNamespace(
             fused_experts=types.SimpleNamespace(
-                process_weights_after_loading=lambda layer: None
+                process_weights_after_loading=lambda layer: None,
+                keep_constants=lambda layer: None,
             )
         )
 
@@ -1104,7 +1105,8 @@ def test_finalize_uses_activation_specific_alignment(
         assert kwargs["per_token_activation"] is True
         return types.SimpleNamespace(
             fused_experts=types.SimpleNamespace(
-                process_weights_after_loading=lambda layer: None
+                process_weights_after_loading=lambda layer: None,
+                keep_constants=lambda layer: None,
             )
         )
 

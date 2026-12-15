@@ -372,6 +372,27 @@ def reject_outdated_token_level_loss(loss_config: dict[str, Any]) -> None:
         )
 
 
+def reject_outdated_gdpo_reward_weights(config: dict[str, Any]) -> None:
+    """Fail when grpo.adv_estimator.reward_weights uses the removed list form.
+
+    Args:
+        config: The config as the user wrote it, resolved to plain dicts.
+    """
+    grpo = config.get("grpo")
+    if not isinstance(grpo, dict):
+        return
+    adv_estimator = grpo.get("adv_estimator")
+    if not isinstance(adv_estimator, dict):
+        return
+    if isinstance(adv_estimator.get("reward_weights"), list):
+        raise ValueError(
+            "grpo.adv_estimator.reward_weights no longer accepts a list. "
+            "Pass a {name: weight} mapping keyed by component name without the "
+            "'reward/' prefix (e.g. {correctness: 1.0, format: 0.5}), or omit it "
+            "for equal weights."
+        )
+
+
 def check_outdated_config(config: dict[str, Any]) -> None:
     """Fail fast on config the code no longer accepts, naming the migration to apply.
 
@@ -395,6 +416,7 @@ def check_outdated_config(config: dict[str, Any]) -> None:
     reject_outdated_dynamo_backend(config)
     reject_outdated_forest_keys(config)
     reject_outdated_rollout_recovery_granularity(config)
+    reject_outdated_gdpo_reward_weights(config)
     loss_config = config.get("loss_fn")
     if isinstance(loss_config, dict):
         reject_outdated_token_level_loss(loss_config)

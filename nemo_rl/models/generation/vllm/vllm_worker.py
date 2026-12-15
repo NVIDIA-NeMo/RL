@@ -35,6 +35,7 @@ from nemo_rl.models.generation.interfaces import (
     ROUTED_EXPERTS_FALLBACK_DTYPE,
     GenerationDatumSpec,
     GenerationOutputSpec,
+    GenerationSamplingParams,
     get_num_routed_experts,
     resolve_routed_experts_dtype,
     verify_right_padding,
@@ -54,10 +55,7 @@ from nemo_rl.models.generation.vllm.output_limits import (
     _context_capped_max_new_tokens,
     per_request_output_limits,
 )
-from nemo_rl.models.generation.vllm.patches import (
-    _apply_vllm_patches,
-    _installed_vllm_release,
-)
+from nemo_rl.models.generation.vllm.patches import _apply_vllm_patches
 from nemo_rl.models.generation.vllm.utils import (
     FINISHED_REASON_LABEL,
     HISTOGRAM_COUNT_PART,
@@ -163,22 +161,17 @@ def _maybe_enable_vllm_native_tracing(llm_kwargs: dict[str, Any]) -> None:
     )
 
 
-def _engine_defaults_pinned_to_vllm_033(vllm_kwargs: dict[str, Any]) -> dict[str, Any]:
-    """Engine defaults vLLM changed after 0.33, pinned to their 0.33 values.
+def _engine_defaults_kept_from_vllm_033(vllm_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Engine defaults vLLM changed after 0.33, kept at their 0.33 values.
 
-    vLLM 0.34 turns the extensible KV cache on (driver-mapped memory outside
-    the CuMem pool, sized after warmup) and sets ``numa_bind`` to auto, which
-    wraps the mp/uni executors' workers in numactl. Keep the 0.33 behavior;
-    NeMo-RL binds NUMA itself. ``block_size`` is deliberately NOT pinned, so it
-    follows vLLM's default (16 on 0.33, 64 on 0.34): an explicit value counts
-    as user-specified and stops vLLM from picking the attention backend's
-    preferred size (MLA backends need 64 or 128). Keys the user sets in
-    ``vllm_kwargs`` win, and ``enable_extensible_kv_cache`` is only passed to a
-    vLLM that has it (0.34+).
+    From 0.34, vLLM turns the extensible KV cache on by default (KV memory is
+    mapped by the driver outside the CuMem pool that sleep mode frees, and sized
+    after warmup), and ``numa_bind=None`` lets vLLM wrap mp/uni executor
+    workers in numactl. NeMo RL sleeps colocated engines between rollouts and
+    sets placement itself, so keep both off. Keys the user sets in
+    ``vllm_kwargs`` win.
     """
-    defaults: dict[str, Any] = {"numa_bind": False}
-    if _installed_vllm_release() >= (0, 34):
-        defaults["enable_extensible_kv_cache"] = False
+    defaults = {"enable_extensible_kv_cache": False, "numa_bind": False}
     return {key: value for key, value in defaults.items() if key not in vllm_kwargs}
 
 
@@ -826,7 +819,7 @@ class BaseVllmGenerationWorker:
             enable_sleep_mode=True,
             # Set disable_log_stats=False so that self.llm.get_metrics() works.
             disable_log_stats=False,
-            **_engine_defaults_pinned_to_vllm_033(vllm_kwargs),
+            **_engine_defaults_kept_from_vllm_033(vllm_kwargs),
             **vllm_kwargs,
         )
 
@@ -919,11 +912,17 @@ class BaseVllmGenerationWorker:
         greedy: bool,
         stop_strings,
         max_new_tokens: Optional[int] = None,
+        sampling_params: GenerationSamplingParams | None = None,
     ):
-        top_k_cfg = self.cfg["top_k"]
+        profile = (
+            GenerationSamplingParams.from_generation_config(self.cfg)
+            if sampling_params is None
+            else sampling_params
+        )
+        top_k_cfg = profile.top_k
         top_k_val = 1 if greedy else (top_k_cfg if top_k_cfg is not None else -1)
 
-        temperature = 0.0 if greedy else self.cfg["temperature"]
+        temperature = 0.0 if greedy else profile.temperature
 
         max_tokens = (
             max_new_tokens if max_new_tokens is not None else self.cfg["max_new_tokens"]
@@ -931,7 +930,7 @@ class BaseVllmGenerationWorker:
 
         return self.SamplingParams(
             temperature=temperature,
-            top_p=self.cfg["top_p"],
+            top_p=profile.top_p,
             top_k=top_k_val,
             max_tokens=max_tokens,
             logprobs=0,
@@ -1714,7 +1713,7 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
         gc.collect()
         torch.cuda.empty_cache()
 
-    def sleep(self):
+    def sleep(self, sleep_level: int = 1) -> None:
         """Put the vLLM engine to sleep."""
         assert self.llm is not None, (
             "Attempting to sleep with either an uninitialized vLLM or non-model-owner"
@@ -1737,7 +1736,7 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
             self.llm.renderer, "clear_mm_cache"
         ):
             self.llm.renderer.clear_mm_cache()
-        self.llm.sleep(level=1)
+        self.llm.sleep(level=sleep_level)
 
         gc.collect()
         torch.cuda.empty_cache()
