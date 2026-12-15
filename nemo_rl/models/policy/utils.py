@@ -318,6 +318,8 @@ def validate_fp32_lm_head_config(
         return
 
     generation_backend = generation_config["backend"]
+    # Megatron generation's logit dtype depends on the built model, so it is
+    # checked there by validate_megatron_generation_fp32_lm_head.
     if generation_backend != "vllm":
         return
 
@@ -365,6 +367,36 @@ def validate_fp32_lm_head_config(
             "A one-sided fp32 head increases the generation/training logprob "
             "mismatch instead of reducing it."
         )
+
+
+def validate_megatron_generation_fp32_lm_head(
+    config: "PolicyConfig", *, generation_emits_fp32_logits: bool
+) -> None:
+    """Reject Megatron generation and Megatron training logits in different dtypes.
+
+    Megatron-LM generation emits fp32 logits whenever the built model's LM head can,
+    which it reports as ``lm_head_can_emit_fp32`` (false in batch-invariant mode).
+    Megatron training emits fp32 logits only with ``policy.megatron_cfg.fp32_lm_head``.
+
+    Args:
+        config: The policy config.
+        generation_emits_fp32_logits: The generation model's ``lm_head_can_emit_fp32``.
+
+    Raises:
+        ValueError: When the two sides compute logits in different dtypes.
+    """
+    training_emits_fp32_logits = bool(config["megatron_cfg"].get("fp32_lm_head"))
+    if training_emits_fp32_logits == generation_emits_fp32_logits:
+        return
+    generation_dtype = "fp32" if generation_emits_fp32_logits else "bf16"
+    training_dtype = "fp32" if training_emits_fp32_logits else "bf16"
+    raise ValueError(
+        f"Megatron generation computes logits in {generation_dtype} but Megatron "
+        f"training computes them in {training_dtype}. Set "
+        f"policy.megatron_cfg.fp32_lm_head="
+        f"{str(generation_emits_fp32_logits).lower()} so both match: a one-sided "
+        "fp32 head increases the generation/training logprob mismatch."
+    )
 
 
 def is_vllm_v1_engine_enabled() -> bool:

@@ -13,6 +13,7 @@ policy:
   train_global_batch_size: 16
   max_total_sequence_length: 2048
   megatron_cfg:
+    fp32_lm_head: true
     tensor_model_parallel_size: 4
     pipeline_model_parallel_size: 1
     context_parallel_size: 2

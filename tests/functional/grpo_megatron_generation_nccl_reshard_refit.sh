@@ -92,6 +92,7 @@ uv run coverage run -a \
     policy.logprob_batch_size=4 \
     policy.train_micro_batch_size=1 \
     policy.generation.backend=megatron \
+    policy.megatron_cfg.fp32_lm_head=true \
     policy.generation.colocated.enabled=false \
     policy.generation.colocated.resources.gpus_per_node=1 \
     policy.generation.refit_transport=nccl_reshard \

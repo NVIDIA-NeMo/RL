@@ -15,6 +15,7 @@ policy:
   automodel_cfg:
     enabled: false
   megatron_cfg:
+    fp32_lm_head: true
     enabled: true
     bias_activation_fusion: false
     tensor_model_parallel_size: 2

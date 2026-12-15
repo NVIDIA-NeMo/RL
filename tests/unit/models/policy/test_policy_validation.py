@@ -416,6 +416,47 @@ def test_policy_accepts_megatron_fp32_lm_head_with_megatron_generation():
     assert policy.worker_group is not None
 
 
+@pytest.mark.parametrize("fp32", [False, True])
+def test_megatron_generation_accepts_matching_logit_dtypes(fp32: bool) -> None:
+    from nemo_rl.models.policy.utils import validate_megatron_generation_fp32_lm_head
+
+    config = create_megatron_config("test-model", tp=1)
+    config["megatron_cfg"]["fp32_lm_head"] = fp32
+
+    validate_megatron_generation_fp32_lm_head(config, generation_emits_fp32_logits=fp32)
+
+
+@pytest.mark.parametrize(
+    ("trainer_fp32", "generation_fp32", "message"),
+    [
+        (
+            False,
+            True,
+            "generation computes logits in fp32 but Megatron training "
+            "computes them in bf16. Set policy.megatron_cfg.fp32_lm_head=true",
+        ),
+        (
+            True,
+            False,
+            "generation computes logits in bf16 but Megatron training "
+            "computes them in fp32. Set policy.megatron_cfg.fp32_lm_head=false",
+        ),
+    ],
+)
+def test_megatron_generation_rejects_mismatched_logit_dtypes(
+    trainer_fp32: bool, generation_fp32: bool, message: str
+) -> None:
+    from nemo_rl.models.policy.utils import validate_megatron_generation_fp32_lm_head
+
+    config = create_megatron_config("test-model", tp=1)
+    config["megatron_cfg"]["fp32_lm_head"] = trainer_fp32
+
+    with pytest.raises(ValueError, match=message):
+        validate_megatron_generation_fp32_lm_head(
+            config, generation_emits_fp32_logits=generation_fp32
+        )
+
+
 def test_policy_flops_tracker_uses_hf_config_overrides() -> None:
     cluster = create_mock_cluster(world_size=1)
     tokenizer = create_mock_tokenizer()

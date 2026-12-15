@@ -125,6 +125,7 @@ uv run coverage run -a --data-file=$PROJECT_ROOT/tests/.coverage --source=$PROJE
     policy.megatron_cfg.context_parallel_size=1 \
     policy.megatron_cfg.sequence_parallel=true \
     policy.generation.backend=megatron \
+    policy.megatron_cfg.fp32_lm_head=true \
     +policy.generation.refit_transport=mcore \
     policy.generation.mcore_generation_config.expose_http_server=true \
     ++policy.generation.mcore_generation_config.transformer_impl=inference_optimized \

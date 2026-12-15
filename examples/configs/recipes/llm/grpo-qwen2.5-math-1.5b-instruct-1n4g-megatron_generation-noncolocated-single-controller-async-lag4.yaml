@@ -13,6 +13,8 @@ async_rl:
     # Native MCore refit has no worker-side abort hook for a deadline.
     refit_timeout_s: null
 policy:
+  megatron_cfg:
+    fp32_lm_head: true
   generation:
     backend: megatron
     refit_transport: mcore

@@ -616,6 +616,8 @@ class MegatronConfig(TypedDict):
     # Emit fp32 logits from Megatron-LM's LM head. Set the matching
     # generation.vllm_cfg.fp32_lm_head flag for vLLM generation: applying this
     # to only one engine makes the generation/training logprob mismatch worse.
+    # Megatron generation emits fp32 logits unless batch_invariant_mode is set,
+    # so set this to true for Megatron generation without batch_invariant_mode.
     # No effect when use_fused_linear_logprobs is set, which bypasses the
     # output layer's logits path.
     fp32_lm_head: NotRequired[bool]
