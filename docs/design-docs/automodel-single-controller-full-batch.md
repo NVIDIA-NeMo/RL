@@ -14,7 +14,9 @@ Expert parallelism uses AutoModel's existing MoE mesh, dispatcher, gradient sync
 Configure expert parallelism and the dispatcher through the existing AutoModel settings.
 Supported expert layouts, model architectures, and weight-refit formats remain subject to the AutoModel and generation backends.
 
-Packing, dynamic batching, HSDP, CPU offload, LoRA, draft training, VLM, quantization, PPO, distillation, dynamic sampling, token capture, and colocation are outside the supported scope.
+The same FSDP2 lifecycle also supports [LoRA](../guides/single-controller.md#automodel-lora). The optimizer updates adapters, and the worker merges them into full weights for rollout without changing the frozen base. The controller uses the same weight version and synchronization protocol as full-parameter training.
+
+Packing, dynamic batching, HSDP, CPU offload, draft training, VLM, quantization, PPO, distillation, dynamic sampling, token capture, and colocation are outside the supported scope.
 Configuration validation rejects unsupported combinations before allocation.
 
 ## Configuration entrypoint

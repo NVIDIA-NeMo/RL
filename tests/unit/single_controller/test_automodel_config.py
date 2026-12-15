@@ -45,9 +45,13 @@ def config():
 
 @pytest.mark.parametrize("lookahead", [0, 1, 2, 4])
 @pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
+@pytest.mark.parametrize("use_lora", [False, True], ids=["full_params", "lora"])
 def test_lookahead_supported(
-    config: dict[str, Any], lookahead: int, streaming: bool
+    config: dict[str, Any], lookahead: int, streaming: bool, use_lora: bool
 ) -> None:
+    if use_lora:
+        config["policy"]["automodel_cfg"]["lora_cfg"]["enabled"] = True
+        config["policy"]["generation"]["lora_refit_mode"] = "merged"
     prompts = config["grpo"]["num_prompts_per_step"]
     if streaming:
         config["async_rl"]["min_groups_for_streaming_train"] = 1
@@ -66,6 +70,21 @@ def test_full_batch_training_time_validation_supported(config: dict[str, Any]) -
 
 
 @pytest.mark.parametrize(
+    "mode,use_dora,error",
+    [("native", False, "lora_refit_mode=merged"), ("merged", True, "use_dora")],
+)
+def test_rejects_unsupported_lora_refit(
+    config: dict[str, Any], mode: str, use_dora: bool, error: str
+) -> None:
+    config["policy"]["automodel_cfg"]["lora_cfg"].update(
+        enabled=True, use_dora=use_dora
+    )
+    config["policy"]["generation"]["lora_refit_mode"] = mode
+    with pytest.raises(ValueError, match=error):
+        validate_single_controller_config(MasterConfig(**config))
+
+
+@pytest.mark.parametrize(
     "path,value",
     [
         ("on_policy_distillation.enabled", True),
@@ -81,11 +100,11 @@ def test_full_batch_training_time_validation_supported(config: dict[str, Any]) -
         ("policy.sequence_packing.enabled", True),
         ("policy.dynamic_batching.enabled", True),
         ("policy.automodel_cfg.tensor_parallel_size", 2),
+        ("policy.automodel_cfg.pipeline_parallel_size", 2),
         ("policy.automodel_cfg.dp_replicate_size", 2),
         ("policy.automodel_cfg.cpu_offload", True),
         ("policy.automodel_cfg.custom_parallel_plan", "my.plan"),
         ("policy.automodel_cfg.sequence_parallel", True),
-        ("policy.automodel_cfg.lora_cfg.enabled", True),
         ("policy.is_vlm", True),
         ("policy.tokenizer.use_processor", True),
         ("policy.draft.enabled", True),
@@ -166,3 +185,8 @@ def test_context_parallel_supported(config: dict[str, Any], streaming: bool) -> 
     if streaming:
         config["async_rl"]["min_groups_for_streaming_train"] = 1
     validate_single_controller_config(MasterConfig(**config))
+
+    config["policy"]["automodel_cfg"]["lora_cfg"]["enabled"] = True
+    config["policy"]["generation"]["lora_refit_mode"] = "merged"
+    with pytest.raises(ValueError, match="context_parallel_size=1"):
+        validate_single_controller_config(MasterConfig(**config))

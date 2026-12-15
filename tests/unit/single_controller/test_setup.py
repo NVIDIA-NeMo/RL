@@ -1514,23 +1514,36 @@ class TestSetup:
         for factory in ("_build_clusters", "_build_generation", "_build_trainer"):
             patched_factories[factory].assert_not_called()
 
-    def test_materializes_native_lora_before_build_factories(self, patched_factories):
+    @pytest.mark.parametrize("streaming", [False, True])
+    def test_automodel_merged_lora_setup(
+        self, patched_factories: dict[str, MagicMock], streaming: bool
+    ) -> None:
         mc = _make_master_config()
+        if streaming:
+            mc.async_rl.min_groups_for_streaming_train = 1
         mc.policy.update(
             {
                 "precision": "bfloat16",
+                "train_micro_batch_size": 1,
+                "logprob_batch_size": 1,
+                "sequence_packing": {"enabled": False},
+                "dynamic_batching": {"enabled": False},
                 "automodel_cfg": {
                     "enabled": True,
+                    "tensor_parallel_size": 1,
+                    "context_parallel_size": 1,
+                    "cpu_offload": False,
+                    "sequence_parallel": False,
                     "lora_cfg": {"enabled": True, "dim": 16, "alpha": 64},
                 },
             }
         )
         mc.policy["generation"].update(
             {
-                "lora_refit_mode": "native",
+                "lora_refit_mode": "merged",
                 "refit_transport": None,
                 "vllm_cfg": {
-                    "async_engine": False,
+                    "async_engine": True,
                     "precision": "bfloat16",
                     "load_format": "dummy",
                 },
@@ -1538,37 +1551,16 @@ class TestSetup:
             }
         )
 
-        captured = {}
-        original_build = patched_factories["_build_generation"].return_value
+        policy = patched_factories["fake_policy"]
+        policy.sharding_annotations.get_axis_size.return_value = 1
+        setup_single_controller(mc, MagicMock(pad_token_id=0))
 
-        def build_generation(inference_cluster, master_config, **kwargs):
-            del inference_cluster, kwargs
-            generation_config = master_config.policy["generation"]
-            captured["load_format"] = generation_config["vllm_cfg"]["load_format"]
-            captured["enable_lora"] = generation_config["vllm_kwargs"].get(
-                "enable_lora"
-            )
-            return original_build
-
-        patched_factories["_build_generation"].side_effect = build_generation
-
-        # Automodel SC rejects LoRA; bypass that check to test the shared LoRA
-        # setup ordering.
-        with patch(
-            "nemo_rl.algorithms.single_controller_utils.config."
-            "_validate_automodel_single_controller_config"
-        ):
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
-
-        assert captured == {"load_format": "auto", "enable_lora": True}
         generation_config = mc.policy["generation"]
-        assert generation_config["vllm_cfg"]["load_format"] == "auto"
-        assert generation_config["vllm_kwargs"]["enable_lora"] is True
-        assert generation_config["vllm_kwargs"]["additional_config"][
-            "nemo_rl_native_lora"
-        ] == {"rank": 16, "alpha": 64}
-        patched_factories["_build_generation"].assert_called_once()
-        patched_factories["_build_trainer"].assert_called_once()
+        assert generation_config["vllm_cfg"]["load_format"] == "dummy"
+        assert "enable_lora" not in generation_config["vllm_kwargs"]
+        policy.run_all_workers_single_data.assert_any_call(
+            "validate_sc_model", streaming=streaming
+        )
 
     def test_reward_penalties_are_typed(self):
         assert isinstance(_make_master_config().reward_penalties, RewardPenaltyConfig)

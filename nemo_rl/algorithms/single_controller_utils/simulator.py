@@ -59,6 +59,7 @@ from nemo_rl.models.generation.vllm.config import (
 from nemo_rl.models.generation.vllm.worker_utils import (
     find_dummy_weights_only_checkpoint,
 )
+from nemo_rl.models.policy import AutomodelConfig, MegatronConfig
 from nemo_rl.utils.timer import Timer
 from nemo_rl.weight_sync.interfaces import WeightSynchronizer
 
@@ -276,10 +277,11 @@ def validate_simulator_config(
             f"vllm_cfg.kv_cache_dtype={kv_cache_dtype!r} calibrates its KV scales "
             "on the trainer at every refit, which rollout_only has no trainer for."
         )
-    megatron = cast(Optional[dict[str, Any]], master_config.policy.get("megatron_cfg"))
-    if megatron is not None and megatron["enabled"]:
-        peft = megatron.get("peft")
-        if (
+    megatron = master_config.policy.get("megatron_cfg")
+    automodel = master_config.policy.get("automodel_cfg")
+    if megatron and megatron["enabled"]:
+        peft = cast(MegatronConfig, megatron).get("peft")
+        has_initial_weights = (
             master_config.checkpointing.pretrained_checkpoint is not None
             or master_config.policy.get("pretrained_checkpoint") is not None
             or (
@@ -287,12 +289,18 @@ def validate_simulator_config(
                 and peft["enabled"]
                 and peft.get("restore_from") is not None
             )
-        ):
-            raise ValueError(
-                "rollout_only cannot load trainer-side initial checkpoints. "
-                "Use an HF-exported initial policy via policy.model_name and "
-                "remove the trainer-only checkpoint selectors."
-            )
+        )
+    elif automodel and automodel["enabled"]:
+        lora = cast(AutomodelConfig, automodel).get("lora_cfg")
+        has_initial_weights = lora is not None and lora.get("restore_from") is not None
+    else:
+        has_initial_weights = False
+    if has_initial_weights:
+        raise ValueError(
+            "rollout_only cannot load trainer-side initial checkpoints. "
+            "Use an HF-exported initial policy via policy.model_name and "
+            "remove the trainer-only checkpoint selectors."
+        )
     if master_config.checkpointing.enabled:
         raise ValueError(
             "rollout_only requires checkpointing.enabled=false: the no_op train "

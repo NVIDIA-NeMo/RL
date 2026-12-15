@@ -2288,6 +2288,18 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
     streaming = async_cfg.min_groups_for_streaming_train < algo_cfg.num_prompts_per_step
     generation = policy["generation"]
     lora = automodel.get("lora_cfg")
+    if lora is not None and lora["enabled"]:
+        if generation.get("lora_refit_mode") != "merged":
+            raise ValueError(
+                "AutoModel SC LoRA requires policy.generation.lora_refit_mode=merged. "
+                "Native adapter refit requires synchronous vLLM."
+            )
+        if lora.get("use_dora"):
+            raise ValueError("AutoModel SC merged LoRA does not support use_dora=true")
+        if automodel["context_parallel_size"] != 1:
+            raise ValueError(
+                "AutoModel SC LoRA requires policy.automodel_cfg.context_parallel_size=1."
+            )
     draft = policy.get("draft")
     router_replay = policy.get("router_replay")
     # The optimizer needs a complete batch across the step.
@@ -2327,6 +2339,9 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
             and router_replay["enabled"]
             and automodel["context_parallel_size"] > 1
         ),
+        "policy.automodel_cfg.pipeline_parallel_size": (
+            automodel.get("pipeline_parallel_size") not in (None, 1)
+        ),
         "policy.automodel_cfg.dp_replicate_size": (
             automodel.get("dp_replicate_size") not in (None, 1)
         ),
@@ -2335,7 +2350,6 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
             automodel.get("custom_parallel_plan") is not None
         ),
         "policy.automodel_cfg.sequence_parallel": automodel["sequence_parallel"],
-        "policy.automodel_cfg.lora_cfg.enabled": lora is not None and lora["enabled"],
         "policy.is_vlm": bool(policy.get("is_vlm")),
         "policy.tokenizer.use_processor": bool(
             policy["tokenizer"].get("use_processor")
@@ -2349,8 +2363,8 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
         raise ValueError(
             "AutoModel SC supports text GRPO on in_order sampling, full-batch or "
             "streaming, no prompt drops, disaggregated async vLLM, fixed "
-            "microbatches, FSDP2 with TP=1, "
-            "and unquantized bf16/fp32 full-parameter training. "
+            "microbatches, FSDP2 with TP=PP=1, "
+            "and unquantized bf16/fp32 full-parameter or LoRA training. "
             f"Unsupported: {', '.join(rejected)}"
         )
 
