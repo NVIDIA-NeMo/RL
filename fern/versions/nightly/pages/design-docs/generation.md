@@ -63,7 +63,7 @@ A key design principle for generation backends is that they process tokens direc
 
 ## Generation Backends
 
-NeMo RL supports multiple generation backends that implement the `GenerationInterface <nemo_rl.models.generation.interfaces.GenerationInterface>` to provide efficient text generation for different use cases.
+NeMo RL supports multiple generation backends that implement the [`GenerationInterface`](/nemo-rl/nemo_rl/models/generation/interfaces#nemo_rl-models-generation-interfaces-GenerationInterface) to provide efficient text generation for different use cases.
 
 ## SGLang Fault Tolerance
 
@@ -97,11 +97,11 @@ Despite their names, `retry_max_retries` and client `max_retries` count **total 
 
 ## VLLM Backend
 
-The VLLM backend (`models/generation/vllm/vllm_generation.py`) implements the `GenerationInterface <nemo_rl.models.generation.interfaces.GenerationInterface>` to provide efficient text generation using the VLLM library, which is optimized for large language models.
+The VLLM backend (`models/generation/vllm/vllm_generation.py`) implements the [`GenerationInterface`](/nemo-rl/nemo_rl/models/generation/interfaces#nemo_rl-models-generation-interfaces-GenerationInterface) to provide efficient text generation using the VLLM library, which is optimized for large language models.
 
 ### VllmGeneration Class
 
-The `VllmGeneration <nemo_rl.models.generation.vllm.VllmGeneration>` class is the main implementation of the `GenerationInterface <nemo_rl.models.generation.interfaces.GenerationInterface>` for VLLM. It performs the following functions:
+The [`VllmGeneration`](/nemo-rl/nemo_rl/models/generation/vllm/vllm_generation#nemo_rl-models-generation-vllm-vllm_generation-VllmGeneration) class is the main implementation of the [`GenerationInterface`](/nemo-rl/nemo_rl/models/generation/interfaces#nemo_rl-models-generation-interfaces-GenerationInterface) for VLLM. It performs the following functions:
 
 1. Sets up VLLM workers in a distributed environment using Ray.
 2. Manages the lifecycle of these workers (initialization, generation, shutdown).
@@ -110,7 +110,7 @@ The `VllmGeneration <nemo_rl.models.generation.vllm.VllmGeneration>` class is th
 
 ### VllmGenerationWorker
 
-The `VllmGenerationWorker <nemo_rl.models.generation.vllm.VllmGenerationWorker>` is a Ray actor that:
+The [`VllmGenerationWorker`](/nemo-rl/nemo_rl/models/generation/vllm/vllm_worker#nemo_rl-models-generation-vllm-vllm_worker-VllmGenerationWorker) is a Ray actor that:
 
 1. Initializes and manages a VLLM model instance.
 2. Performs the actual generation on a GPU.
@@ -119,7 +119,7 @@ The `VllmGenerationWorker <nemo_rl.models.generation.vllm.VllmGenerationWorker>`
 
 ### Custom VLLM Extensions
 
-The `UpdatableVllmInternalWorker <nemo_rl.models.generation.vllm_backend.UpdatableVllmInternalWorker>` class in `vllm_backend.py` extends the VLLM worker with additional capabilities:
+The `UpdatableVllmInternalWorker` class in `vllm_backend.py` extends the VLLM worker with additional capabilities:
 
 1. Reporting device IDs to allow mapping of workers to specific GPUs.
 2. Updating weights from IPC handles for efficient weight sharing.
@@ -138,13 +138,13 @@ The Megatron backend provides native Megatron-Core inference capabilities, elimi
 
 ### MegatronPolicyWorker Generation
 
-The Megatron generation backend is implemented within the `MegatronPolicyWorker <nemo_rl.models.policy.megatron_policy_worker.MegatronPolicyWorker>` class. The `generate <nemo_rl.models.policy.megatron_policy_worker.MegatronPolicyWorker.generate>` method performs the following:
+The Megatron generation backend is implemented within the [`MegatronPolicyWorker`](/nemo-rl/nemo_rl/models/policy/workers/megatron_policy_worker#nemo_rl-models-policy-workers-megatron_policy_worker-MegatronPolicyWorker) class. The [`generate`](/nemo-rl/nemo_rl/models/policy/lm_policy#nemo_rl-models-policy-lm_policy-Policy-generate) method performs the following:
 
 1. Wraps the Megatron model with `GPTInferenceWrapper` for inference optimization.
 2. Creates a `DynamicInferenceContext` to manage inference state and memory.
 3. Initializes a `DynamicInferenceEngine` with CUDA graph support enabled.
 4. Processes batched requests with proper sampling parameters (temperature, top_k, top_p).
-5. Returns outputs conforming to `GenerationOutputSpec <nemo_rl.models.generation.interfaces.GenerationOutputSpec>`.
+5. Returns outputs conforming to [`GenerationOutputSpec`](/nemo-rl/nemo_rl/models/generation/interfaces#nemo_rl-models-generation-interfaces-GenerationOutputSpec).
 
 ### Configuration
 
@@ -325,7 +325,7 @@ The current engine has one prompt contract for all requests. Supporting differen
 
 ## TensorRT-LLM Backend
 
-The TensorRT-LLM backend (`nemo_rl/models/generation/trtllm/`) implements `GenerationInterface <nemo_rl.models.generation.interfaces.GenerationInterface>` on top of [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM)'s PyTorch `AsyncLLM` engine (`orchestrator_type="ray"`).
+The TensorRT-LLM backend (`nemo_rl/models/generation/trtllm/`) implements [`GenerationInterface`](/nemo-rl/nemo_rl/models/generation/interfaces#nemo_rl-models-generation-interfaces-GenerationInterface) on top of [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM)'s PyTorch `AsyncLLM` engine (`orchestrator_type="ray"`).
 
 ### Key Features
 
@@ -447,9 +447,9 @@ For a complete example, see `examples/configs/recipes/llm/grpo-llama3.2-1b-instr
 
 To add a new generation backend:
 
-1. Create a new class that implements `GenerationInterface <nemo_rl.models.generation.interfaces.GenerationInterface>`.
-2. Implement the required methods: `generate <nemo_rl.models.generation.interfaces.GenerationInterface.generate>`, `prepare_for_generation <nemo_rl.models.generation.interfaces.GenerationInterface.prepare_for_generation>`, and `finish_generation <nemo_rl.models.generation.interfaces.GenerationInterface.finish_generation>`.
-3. Ensure your implementation works with the standard `GenerationConfig <nemo_rl.models.generation.interfaces.GenerationConfig>` and `GenerationDatumSpec <nemo_rl.models.generation.interfaces.GenerationDatumSpec>` structures.
+1. Create a new class that implements [`GenerationInterface`](/nemo-rl/nemo_rl/models/generation/interfaces#nemo_rl-models-generation-interfaces-GenerationInterface).
+2. Implement the required methods: [`generate`](/nemo-rl/nemo_rl/models/generation/interfaces#nemo_rl-models-generation-interfaces-GenerationInterface-generate), [`prepare_for_generation`](/nemo-rl/nemo_rl/models/generation/interfaces#nemo_rl-models-generation-interfaces-GenerationInterface-prepare_for_generation), and [`finish_generation`](/nemo-rl/nemo_rl/models/generation/interfaces#nemo_rl-models-generation-interfaces-GenerationInterface-finish_generation).
+3. Ensure your implementation works with the standard [`GenerationConfig`](/nemo-rl/nemo_rl/models/generation/interfaces#nemo_rl-models-generation-interfaces-GenerationConfig) and [`GenerationDatumSpec`](/nemo-rl/nemo_rl/models/generation/interfaces#nemo_rl-models-generation-interfaces-GenerationDatumSpec) structures.
 4. Register your backend with the system (if needed) to make it accessible.
 
 This modular design allows for easy extension with new backends while maintaining a consistent interface for the rest of the system.

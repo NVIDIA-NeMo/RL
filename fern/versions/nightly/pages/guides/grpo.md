@@ -347,7 +347,7 @@ val_task_to_env = task_to_env  # validation usually mirrors training mapping
 
 ## Policy Model
 
-We define a `PolicyInterface` that contains everything you need to train a Policy model.
+We define a [`PolicyInterface`](/nemo-rl/nemo_rl/models/policy/interfaces#nemo_rl-models-policy-interfaces-PolicyInterface) that contains everything you need to train a Policy model.
 
 This Policy object holds a [RayWorkerGroup](https://github.com/NVIDIA-NeMo/RL/blob/main/nemo_rl/distributed/worker_groups.py) of SPMD (1 proc/GPU) processes that run HF/MCore, all coordinated by this object so it appears to you like 1 GPU!
 
