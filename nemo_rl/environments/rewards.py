@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import math
 import re
 from typing import Callable, Optional
 
@@ -110,6 +111,9 @@ def bbox_giou_reward(
         ]
     except ValueError:
         return 0.0, False
+    # A response box with non-finite coordinates or corners out of order would score far above 1 below
+    if not all(map(math.isfinite, (x1r, y1r, x2r, y2r))) or x2r <= x1r or y2r <= y1r:
+        return 0.0, False
 
     # compute iou function
     # compute the area of the ground truth and response bounding boxes
@@ -139,6 +143,9 @@ def bbox_giou_reward(
         giou = iou - (area_c - area_u) / area_c
     else:
         giou = iou
+    # Coordinates large enough to overflow the areas give a non-finite GIoU
+    if not math.isfinite(giou):
+        return 0.0, False
     return giou, giou > 0.5
 
 

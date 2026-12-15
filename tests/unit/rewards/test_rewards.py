@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import pytest
 from numpy.testing import assert_allclose
 
 from nemo_rl.environments.rewards import (
@@ -196,6 +197,27 @@ def test_bbox_giou_reward():
     reward, is_correct = bbox_giou_reward(ground_truth, response)
     print(f"reward: {reward}, is_correct: {is_correct}")
     assert_allclose(reward, 0.0, atol=1e-6)
+    assert is_correct is False
+
+
+@pytest.mark.parametrize(
+    "response_box",
+    [
+        "[600, 600, 300, 300]",  # a wrong box with its corners swapped
+        "[1000, 1000, 0, 0]",  # the same reversed box for every image
+        "[400, 400, 400, 700]",  # zero width
+        "[nan, nan, nan, nan]",
+        "[inf, inf, -inf, -inf]",
+        "[-1e200, -1e200, 1e200, 1e200]",  # the areas overflow
+    ],
+)
+def test_bbox_giou_reward_malformed_box(response_box):
+    reward, is_correct = bbox_giou_reward(
+        "[400, 400, 700, 700]",
+        f"<answer>{response_box}</answer>",
+        giou_penalty_thres=0.5,
+    )
+    assert reward == 0.0
     assert is_correct is False
 
 
