@@ -713,6 +713,7 @@ def test_validate_pads_ragged_batch_to_both_grids(mock_xtoken_components):
     assert padded["sample_mask"].tolist() == [1] * 5 + [0] * 31
     assert torch.equal(padded["input_ids"][35], padded["input_ids"][4])
     assert all(v.shape[0] == 36 for v in padded.values() if torch.is_tensor(v))
+    assert c.student_policy.train.call_args.kwargs["gbs"] == 36
 
 
 # ---------------------------------------------------------------------------

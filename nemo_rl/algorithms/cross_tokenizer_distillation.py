@@ -1091,6 +1091,7 @@ def validate(
                     train_data,
                     loss_fn,
                     eval_mode=True,
+                    gbs=train_data.size,
                     check_dim_skip_keys=skip_keys,
                 )
             except Exception:
