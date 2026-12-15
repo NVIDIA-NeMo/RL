@@ -73,12 +73,15 @@ class EngineLayoutOverrides(BaseModel, extra="forbid"):
     """``mcore_generation_config`` keys a prefill or decode engine sets for itself.
 
     A field left ``None`` keeps the shared ``mcore_generation_config`` value.
-    The KV handoff reshards the cache between the two sides, so prefill and
-    decode engines may span different numbers of GPUs.
+    The KV handoff reshards the cache between the two sides and each engine
+    takes its weights in its own layout, so prefill and decode engines may
+    differ in TP, PP, EP and ETP and span different numbers of GPUs.
     """
 
     tensor_model_parallel_size: PositiveInt | None = None
     pipeline_model_parallel_size: PositiveInt | None = None
+    expert_model_parallel_size: PositiveInt | None = None
+    expert_tensor_parallel_size: PositiveInt | None = None
     # Cap on the requests one engine holds at once. A prefill engine keeps each
     # finished prompt in a request slot until a decode engine claims it, so
     # with every decode slot busy a shared cap also throttles prefill; set it
@@ -262,7 +265,7 @@ def merged_inference_megatron_cfg(
             whose ``generation.mcore_generation_config`` overrides it.
         overrides: Layout keys applied on top of ``mcore_generation_config``,
             for an inference model whose layout differs from the shared one
-            (a prefill or decode worker with its own TP or PP). Applied before
+            (a prefill or decode worker with its own TP, PP, EP or ETP). Applied before
             the keys this merge pins, so context parallelism stays off.
     """
     generation_config = cast(MCoreGenerationConfig, policy_config["generation"])

@@ -120,7 +120,11 @@ if [[ "${SKIP_CODE_SNAPSHOT}" != true && "${REFRESH_CODE_SNAPSHOT}" == true ]]; 
     echo "Refreshing tracked files in code snapshot: ${SNAPSHOT_DIR}"
     (
         cd "${CODE_DIR}"
-        rsync -a --files-from=<(git ls-files --recurse-submodules --cached --full-name) ./ "${SNAPSHOT_DIR}/"
+        # Leave out Megatron-LM's own megatron.bridge, as tools/code_snapshot.sh does; it
+        # shadows Megatron-Bridge.
+        MLM_BRIDGE_PREFIX=3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM/megatron/bridge/
+        rsync -a --files-from=<(git ls-files --recurse-submodules --cached --full-name \
+            | awk -v p="$MLM_BRIDGE_PREFIX" 'index($0, p) != 1') ./ "${SNAPSHOT_DIR}/"
     )
 fi
 

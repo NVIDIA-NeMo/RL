@@ -14,6 +14,8 @@
 
 import asyncio
 import contextlib
+import contextvars
+import gc
 import importlib.util
 import inspect
 import json
@@ -85,7 +87,9 @@ from nemo_rl.models.generation.vllm.vllm_worker import (
 )
 from nemo_rl.models.generation.vllm.vllm_worker_async import (
     VllmAsyncGenerationWorkerImpl,
+    _apply_engine_start_settings,
     _AsyncLLMHTTPClient,
+    _tune_actor_interpreter,
 )
 from nemo_rl.models.policy import LoRAConfig, PolicyConfig
 from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
@@ -382,6 +386,77 @@ basic_automodel_test_config: PolicyConfig = {
     "make_sequence_length_divisible_by": 1,
     "generation": deepcopy(basic_vllm_test_config),
 }
+
+
+def test_tune_actor_interpreter_applies_gil_and_gc_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = []
+    monkeypatch.setattr(sys, "setswitchinterval", lambda s: calls.append(("si", s)))
+    monkeypatch.setattr(gc, "set_threshold", lambda *t: calls.append(("th", t)))
+    monkeypatch.setattr(gc, "collect", lambda: calls.append(("collect",)))
+    monkeypatch.setattr(gc, "freeze", lambda: calls.append(("freeze",)))
+
+    _tune_actor_interpreter(
+        {
+            "actor_gil_switch_interval_ms": 0.5,
+            "actor_gc_threshold": [50000, 50, 100],
+            "actor_gc_freeze": True,
+        }
+    )
+
+    assert calls == [
+        ("si", 0.0005),
+        ("th", (50000, 50, 100)),
+        ("collect",),
+        ("freeze",),
+    ]
+
+
+def test_tune_actor_interpreter_leaves_defaults_when_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for module, name in (
+        (sys, "setswitchinterval"),
+        (gc, "set_threshold"),
+        (gc, "freeze"),
+    ):
+        monkeypatch.setattr(module, name, MagicMock(side_effect=AssertionError(name)))
+
+    _tune_actor_interpreter(
+        {
+            "actor_gil_switch_interval_ms": None,
+            "actor_gc_threshold": None,
+            "actor_gc_freeze": False,
+        }
+    )
+    _tune_actor_interpreter({})
+
+
+@pytest.mark.parametrize("budget_ms", [20, None])
+def test_apply_engine_start_settings_installs_yield_and_tunes_interpreter(
+    monkeypatch: pytest.MonkeyPatch, budget_ms: float | None
+) -> None:
+    install_yield = MagicMock()
+    tune_interpreter = MagicMock()
+    monkeypatch.setattr(
+        "nemo_rl.models.generation.vllm.patches.install_output_loop_yield",
+        install_yield,
+    )
+    monkeypatch.setattr(
+        "nemo_rl.models.generation.vllm.vllm_worker_async._tune_actor_interpreter",
+        tune_interpreter,
+    )
+    engine = object()
+    vllm_cfg = {"output_loop_yield_budget_ms": budget_ms}
+
+    _apply_engine_start_settings(engine, vllm_cfg)
+
+    if budget_ms is None:
+        install_yield.assert_not_called()
+    else:
+        install_yield.assert_called_once_with(engine, reader_budget_s=0.02)
+    tune_interpreter.assert_called_once_with(vllm_cfg)
 
 
 @pytest.mark.vllm
@@ -1928,6 +2003,9 @@ def _setup_fake_vllm_app(
     worker._generation_cut_peer_urls = []
     worker._capture_top_logprobs = 0
     worker._cut_routes_dtype = None
+    worker._capture_media = False
+    worker._capture_read_executor = ThreadPoolExecutor(max_workers=1)
+    worker._capture_write_executor = ThreadPoolExecutor(max_workers=1)
     worker.token_capture = None
     worker.llm_async_engine_args = MagicMock()
     worker.llm_async_engine_args.create_model_config.return_value = MagicMock(
@@ -2851,10 +2929,47 @@ async def test_chat_completion_cancelled_on_client_disconnect(monkeypatch, logpr
         await asyncio.gather(task, return_exceptions=True)
 
 
+def test_capture_io_without_pools_runs_on_the_default_executor() -> None:
+    """A worker built without _init_token_capture_state still runs capture I/O."""
+    worker = VllmAsyncGenerationWorkerImpl.__new__(VllmAsyncGenerationWorkerImpl)
+
+    async def run() -> tuple[int, str]:
+        return await worker._run_capture_io(
+            worker._capture_read_executor,
+            lambda a, b: (a + b, threading.current_thread().name),
+            1,
+            2,
+        )
+
+    total, thread_name = asyncio.run(run())
+    assert total == 3
+    assert not thread_name.startswith("nrl-capture-")
+
+
+def test_capture_io_on_a_pool_keeps_the_callers_contextvars() -> None:
+    """Capture I/O sees the request's contextvars, as asyncio.to_thread did."""
+    var = contextvars.ContextVar("capture_io_probe", default=None)
+    worker = VllmAsyncGenerationWorkerImpl.__new__(VllmAsyncGenerationWorkerImpl)
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="nrl-capture-write")
+
+    async def run() -> tuple[str | None, str]:
+        var.set("call-1")
+        return await worker._run_capture_io(
+            pool, lambda: (var.get(), threading.current_thread().name)
+        )
+
+    try:
+        value, thread_name = asyncio.run(run())
+    finally:
+        pool.shutdown()
+    assert value == "call-1"
+    assert thread_name.startswith("nrl-capture-write")
+
+
 def test_chat_disconnect_releases_capture_queued_for_finalization(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A disconnect releases capture when the executor has not started staging."""
+    """A disconnect releases capture when the write pool has not started staging."""
     worker, serving_chat, chat_handler = _setup_fake_vllm_chat_handler(monkeypatch)
     response_type = sys.modules[
         "vllm.entrypoints.openai.chat_completion.protocol"
@@ -2872,9 +2987,7 @@ def test_chat_disconnect_releases_capture_queued_for_finalization(
     token_capture, call = _track_request_capture(worker, request)
 
     async def exercise() -> None:
-        # Use a separate loop so its executor cannot affect other async tests.
         loop = asyncio.get_running_loop()
-        loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
         busy = asyncio.Event()
         release = threading.Event()
 
@@ -2882,13 +2995,13 @@ def test_chat_disconnect_releases_capture_queued_for_finalization(
             loop.call_soon_threadsafe(busy.set)
             release.wait()
 
-        blocker = loop.run_in_executor(None, occupy_executor)
+        blocker = loop.run_in_executor(worker._capture_write_executor, occupy_executor)
         task = None
         try:
             await asyncio.wait_for(busy.wait(), 5)
             task = asyncio.create_task(chat_handler(request, MagicMock()))
             # The serving stub completes synchronously; the handler's first
-            # suspension queues real asyncio.to_thread work behind the blocker.
+            # suspension queues the staging write behind the blocker.
             await asyncio.sleep(0)
             serving_chat.create_chat_completion.assert_awaited_once()
             assert not task.done()
@@ -6604,9 +6717,18 @@ def test_vllm_megatron_weight_update_memory(cluster, tokenizer):
         peak_allocated = max(peak_allocated, status["peak_memory_allocated_mb"])
         peak_reserved = max(peak_reserved, status["peak_memory_reserved_mb"])
 
-    # Check memory stats - should be minimal after refit
-    assert current_allocated <= 0.1, "Memory should be minimal after refit completed"
-    assert current_reserved <= 2.1, "Memory should be minimal after refit completed"
+    # Check memory stats - should be minimal after refit. Transformer Engine 2.22+
+    # keeps one cuBLAS workspace (32 MiB + 1 KiB on Hopper and newer) allocated for
+    # the life of the process, so allow that much. The allocator reserves it as a
+    # 34 MiB segment (large blocks round up to 2 MiB).
+    te_cublas_workspace_mb = (32 * 1024 * 1024 + 1024) / (1024 * 1024)
+    te_cublas_workspace_reserved_mb = 34
+    assert current_allocated <= te_cublas_workspace_mb + 0.1, (
+        f"Memory should be minimal after refit completed, got {current_allocated} MB"
+    )
+    assert current_reserved <= te_cublas_workspace_reserved_mb + 2.1, (
+        f"Memory should be minimal after refit completed, got {current_reserved} MB"
+    )
 
     # Memory thresholds for Qwen2.5-0.5B model on 2 GPUs with Megatron
     assert peak_allocated < 6000, (
