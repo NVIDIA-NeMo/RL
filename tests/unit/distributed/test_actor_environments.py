@@ -28,6 +28,7 @@ from pathlib import Path
 
 import pytest
 
+import nemo_rl.distributed.ray_actor_environment_registry as registry_module
 from nemo_rl.distributed.actor_environments import ACTOR_ENVIRONMENTS, _build_stage
 from nemo_rl.distributed.ray_actor_environment_registry import (
     ACTOR_ENVIRONMENT_REGISTRY,
@@ -63,6 +64,13 @@ def test_actor_extras_is_none_or_a_list_of_str(actor_fqn):
     assert isinstance(extras, list) and all(isinstance(e, str) for e in extras), (
         f"{actor_fqn}: value must be None or a list of extras, got {extras!r}"
     )
+
+
+def test_empty_extras_list_is_rejected(monkeypatch):
+    """[] would build an extra-less venv; None is how an actor asks for the driver's interpreter."""
+    monkeypatch.setattr(registry_module, "ACTOR_ENVIRONMENTS", {"pkg.mod.Actor": []})
+    with pytest.raises(ValueError, match="empty extras list"):
+        registry_module._reject_undeclared_extras()
 
 
 @pytest.mark.parametrize("actor_fqn", sorted(ACTOR_ENVIRONMENTS))

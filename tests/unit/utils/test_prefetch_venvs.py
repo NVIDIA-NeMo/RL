@@ -304,3 +304,14 @@ class TestPrefetchVenvs:
             failed = prefetch_venvs_func(filters=None)
 
         assert failed == []
+
+
+def test_unmatched_filters(mock_registry):
+    """A filter must match some actor; one that matches only system-Python actors counts."""
+    with patch.object(
+        prefetch_venvs_module, "ACTOR_ENVIRONMENT_REGISTRY", mock_registry
+    ):
+        assert prefetch_venvs_module.unmatched_filters(
+            ["vllm", "environment", "nonexistent", "typo_worker"]
+        ) == ["nonexistent", "typo_worker"]
+        assert prefetch_venvs_module.unmatched_filters([]) == []

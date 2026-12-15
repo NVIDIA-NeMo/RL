@@ -104,6 +104,17 @@ def prefetch_venvs(filters=None):
     return failed
 
 
+def unmatched_filters(filters: list[str]) -> list[str]:
+    """Return the filters that match no actor FQN in the registry.
+
+    Uses the same substring rule as prefetch_venvs(). An actor that runs on the
+    system Python still counts as a match.
+    """
+    return [
+        f for f in filters if not any(f in fqn for fqn in ACTOR_ENVIRONMENT_REGISTRY)
+    ]
+
+
 def create_frozen_environment_symlinks(venv_configs):
     """Create python-{ClassName} wrapper scripts in /usr/local/bin for frozen environment support.
 
@@ -219,6 +230,13 @@ Examples:
         "If not provided, all venvs are prefetched.",
     )
     args = parser.parse_args()
+
+    # A filter that matches nothing is almost always a typo or a renamed actor.
+    # Without this check the run prefetches nothing for it and still exits 0.
+    if unmatched := unmatched_filters(args.filters):
+        for f in unmatched:
+            print(f"Filter matches no actor in the registry: {f!r}", file=sys.stderr)
+        raise SystemExit(2)
 
     failed = prefetch_venvs(filters=args.filters if args.filters else None)
     # Exit non-zero if any venv failed to build. The per-actor loop above keeps

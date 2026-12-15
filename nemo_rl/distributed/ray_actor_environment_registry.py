@@ -36,7 +36,7 @@ ACTOR_ENVIRONMENT_REGISTRY: dict[str, str] = {
 
 
 def _reject_undeclared_extras() -> None:
-    """Fail at import if an actor names an extra that does not exist.
+    """Fail at import if an actor names an extra that does not exist, or lists none.
 
     Without this a typo like "mcore2" builds a valid-looking
     ``uv run --locked --extra mcore2 ...`` and only fails when that actor first
@@ -49,6 +49,12 @@ def _reject_undeclared_extras() -> None:
     with open(Path(git_root) / "pyproject.toml", "rb") as f:
         declared = set(tomllib.load(f)["project"]["optional-dependencies"])
     for actor_fqn, extras in ACTOR_ENVIRONMENTS.items():
+        if extras == []:
+            raise ValueError(
+                f"{actor_fqn!r} in nemo_rl/distributed/actor_environments.py has an "
+                "empty extras list. Use None to run it on the driver's interpreter, "
+                "or list at least one extra."
+            )
         unknown = set(extras or ()) - declared
         if unknown:
             raise ValueError(
