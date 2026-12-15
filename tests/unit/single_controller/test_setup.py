@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import copy
 import dataclasses
@@ -50,6 +51,7 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
 )
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
     CustomSamplerConfig,
+    InOrderSampler,
     InOrderSamplerConfig,
     ReadyFirstSamplerConfig,
     SamplerConfig,
@@ -109,6 +111,7 @@ from nemo_rl.data_plane.schema import (
     SC_ROLLOUT_SCHEMA_FIELDS,
 )
 from nemo_rl.data_plane.tq_token_sink import MEDIA_STAGING_FIELDS
+from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
 from nemo_rl.environments.nemo_gym import validate_dataset_agent_coverage
 from nemo_rl.experience.interfaces import DEFAULT_POLICY_FAILURE_KINDS
@@ -124,6 +127,7 @@ from nemo_rl.utils.config import (
 )
 from nemo_rl.utils.length_penalty import LengthPenaltyConfig
 from nemo_rl.utils.logger import LoggerConfig, WandbConfig
+from tests.unit.single_controller._dp_fakes import _ReadyGroupBuffer
 
 # Captured at import, before the patched_factories fixture swaps it for a mock.
 _REAL_BUILD_GENERATION = sc_setup_mod._build_generation
@@ -186,6 +190,7 @@ def _make_master_config(
     policy_config: dict = {
         "train_global_batch_size": num_prompts_per_step * 2,
         "max_total_sequence_length": 32,
+        "dynamic_batching": {"enabled": True},
         "tokenizer": {"use_fastokens": False},
         "megatron_cfg": {"enabled": megatron_enabled},
         "generation": generation_config,
@@ -297,6 +302,7 @@ def patched_factories():
     # Real return objects; _build_generation and _build_trainer return (obj, elapsed_s) tuples.
     fake_gen = MagicMock(name="gen")
     fake_policy = MagicMock(name="policy")
+    fake_policy.sharding_annotations.get_axis_size.return_value = 1
 
     with (
         patch.object(
@@ -736,6 +742,298 @@ def test_build_clusters_supports_two_node_shared_student_layout(monkeypatch):
     assert inference_cluster.kwargs["bundle_ct_per_node_list"] == [4]
     assert teacher_topology is None
     assert value_cluster is None
+
+
+def _reward_model_master_config(
+    *,
+    num_nodes: int,
+    gpus_per_node: int,
+    rm_resources: dict[str, int],
+    colocated: bool = False,
+    rm_parallel: dict[str, int] | None = None,
+) -> MasterConfig:
+    """Reward-model config; by default one model copy (TP over a node, PP over nodes)."""
+    automodel_cfg = (
+        rm_parallel
+        if rm_parallel is not None
+        else {
+            "tensor_parallel_size": rm_resources["gpus_per_node"],
+            "context_parallel_size": 1,
+            "pipeline_parallel_size": rm_resources["num_nodes"],
+        }
+    )
+    master_config = _make_master_config(
+        colocated=colocated,
+        backend="megatron" if colocated else "vllm",
+        env={
+            "reward_model": {
+                "resources": rm_resources,
+                "automodel_cfg": automodel_cfg,
+            }
+        },
+    )
+    master_config.data["train"] = [{"env_name": "reward_model"}]
+    master_config.cluster = ClusterConfig(
+        num_nodes=num_nodes, gpus_per_node=gpus_per_node
+    )
+    return master_config
+
+
+class _RecordingCluster:
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+
+
+@pytest.mark.parametrize(
+    ("num_nodes", "gpus_per_node", "rm_resources", "inference", "train_bundles"),
+    [
+        # One node: the reward model takes its GPUs out of the node the student uses.
+        (1, 3, {"num_nodes": 1, "gpus_per_node": 1}, (1, 1), [1]),
+        (1, 8, {"num_nodes": 1, "gpus_per_node": 2}, (4, 1), [2]),
+        # Several nodes: the reward model takes whole nodes instead.
+        (3, 8, {"num_nodes": 1, "gpus_per_node": 8}, (8, 1), [8]),
+        # Two nodes: the reward model takes one; the student splits the other.
+        (2, 8, {"num_nodes": 1, "gpus_per_node": 8}, (4, 1), [4]),
+    ],
+    ids=[
+        "one_node_3gpu",
+        "one_node_8gpu",
+        "dedicated_rm_node",
+        "two_node_shared_student_dedicated_rm",
+    ],
+)
+def test_build_clusters_leaves_reward_model_gpus(
+    monkeypatch, num_nodes, gpus_per_node, rm_resources, inference, train_bundles
+):
+    """The student clusters leave free the GPUs the reward-model env claims for itself."""
+    master_config = _reward_model_master_config(
+        num_nodes=num_nodes, gpus_per_node=gpus_per_node, rm_resources=rm_resources
+    )
+    inference_gpus_per_node, inference_nodes = inference
+    master_config.policy["generation"]["colocated"]["resources"] = {
+        "gpus_per_node": inference_gpus_per_node,
+        "num_nodes": inference_nodes,
+    }
+    monkeypatch.setattr(sc_setup_mod, "RayVirtualCluster", _RecordingCluster)
+
+    train_cluster, inference_cluster, _, _ = sc_setup_mod._build_clusters(master_config)
+
+    assert train_cluster.kwargs["bundle_ct_per_node_list"] == train_bundles
+    assert train_cluster.kwargs["num_gpus_per_node"] == train_bundles[0]
+    assert (
+        inference_cluster.kwargs["bundle_ct_per_node_list"]
+        == [inference_gpus_per_node] * inference_nodes
+    )
+
+
+def test_build_clusters_rejects_rm_plus_inference_leaving_no_train_gpus(monkeypatch):
+    """GPUs left after the reward model, but none left after generation, still fail."""
+    master_config = _reward_model_master_config(
+        num_nodes=1, gpus_per_node=2, rm_resources={"num_nodes": 1, "gpus_per_node": 1}
+    )
+    master_config.policy["generation"]["colocated"]["resources"] = {
+        "gpus_per_node": 1,
+        "num_nodes": 1,
+    }
+    monkeypatch.setattr(sc_setup_mod, "RayVirtualCluster", _RecordingCluster)
+
+    with pytest.raises(
+        AssertionError, match=r"Not enough GPUs for training: 1 - 1 = 0"
+    ):
+        sc_setup_mod._build_clusters(master_config)
+
+
+def test_build_clusters_reserves_reward_model_from_data_default(monkeypatch):
+    """The example config routes to the reward model via data.default.env_name."""
+    master_config = _reward_model_master_config(
+        num_nodes=1, gpus_per_node=3, rm_resources={"num_nodes": 1, "gpus_per_node": 1}
+    )
+    master_config.data["train"] = {"dataset_name": "OpenMathInstruct-2"}
+    master_config.data["default"] = {"env_name": "reward_model"}
+    master_config.policy["generation"]["colocated"]["resources"] = {
+        "gpus_per_node": 1,
+        "num_nodes": 1,
+    }
+    monkeypatch.setattr(sc_setup_mod, "RayVirtualCluster", _RecordingCluster)
+
+    train_cluster, inference_cluster, _, _ = sc_setup_mod._build_clusters(master_config)
+
+    assert train_cluster.kwargs["bundle_ct_per_node_list"] == [1]
+    assert train_cluster.kwargs["num_gpus_per_node"] == 1
+    assert inference_cluster.kwargs["bundle_ct_per_node_list"] == [1]
+
+
+def test_build_clusters_leaves_reward_model_gpus_colocated(monkeypatch):
+    """Colocated Megatron generation shares what the reward model leaves of the node."""
+    master_config = _reward_model_master_config(
+        num_nodes=1,
+        gpus_per_node=2,
+        rm_resources={"num_nodes": 1, "gpus_per_node": 1},
+        colocated=True,
+    )
+    monkeypatch.setattr(sc_setup_mod, "RayVirtualCluster", _RecordingCluster)
+
+    train_cluster, inference_cluster, _, _ = sc_setup_mod._build_clusters(master_config)
+
+    assert train_cluster is inference_cluster
+    assert train_cluster.kwargs["bundle_ct_per_node_list"] == [1]
+    assert train_cluster.kwargs["num_gpus_per_node"] == 1
+
+
+@pytest.mark.parametrize(
+    ("num_nodes", "rm_resources", "match"),
+    [
+        (1, {"num_nodes": 1, "gpus_per_node": 8}, "leaves no GPU for the student"),
+        (2, {"num_nodes": 2, "gpus_per_node": 8}, "2 reward-model node"),
+    ],
+    ids=["rm_takes_the_node", "rm_takes_every_node"],
+)
+def test_build_clusters_rejects_reward_model_leaving_no_student_room(
+    monkeypatch, num_nodes, rm_resources, match
+):
+    master_config = _reward_model_master_config(
+        num_nodes=num_nodes, gpus_per_node=8, rm_resources=rm_resources
+    )
+    monkeypatch.setattr(sc_setup_mod, "RayVirtualCluster", _RecordingCluster)
+
+    with pytest.raises(ValueError, match=match):
+        sc_setup_mod._build_clusters(master_config)
+
+
+@pytest.mark.parametrize(
+    ("num_nodes", "rm_resources", "match"),
+    [
+        (1, {"num_nodes": 0, "gpus_per_node": 1}, "requires positive num_nodes"),
+        (2, {"num_nodes": 1, "gpus_per_node": 0}, "requires positive num_nodes"),
+        (2, {"num_nodes": 1, "gpus_per_node": 16}, "exceeds cluster.gpus_per_node=8"),
+        # The env would place two 2-GPU groups (4 GPUs) on the one node.
+        (1, {"num_nodes": 2, "gpus_per_node": 2}, "exceeds cluster.num_nodes=1"),
+    ],
+    ids=["zero_nodes", "zero_gpus", "more_gpus_than_a_node", "multi_node_on_one_node"],
+)
+def test_build_clusters_rejects_invalid_reward_model_resources(
+    monkeypatch, num_nodes, rm_resources, match
+):
+    """Resources the reward-model env could never place fail at setup, not after a 180s wait."""
+    master_config = _reward_model_master_config(
+        num_nodes=num_nodes, gpus_per_node=8, rm_resources=rm_resources
+    )
+    monkeypatch.setattr(sc_setup_mod, "RayVirtualCluster", _RecordingCluster)
+
+    with pytest.raises(ValueError, match=match):
+        sc_setup_mod._build_clusters(master_config)
+
+
+@pytest.mark.parametrize(
+    ("num_nodes", "rm_resources", "rm_parallel"),
+    [
+        # Two whole copies on one node.
+        (
+            1,
+            {"num_nodes": 1, "gpus_per_node": 2},
+            {
+                "tensor_parallel_size": 1,
+                "context_parallel_size": 1,
+                "pipeline_parallel_size": 1,
+            },
+        ),
+        # A dedicated node where TP covers only half the GPUs.
+        (
+            3,
+            {"num_nodes": 1, "gpus_per_node": 8},
+            {
+                "tensor_parallel_size": 4,
+                "context_parallel_size": 1,
+                "pipeline_parallel_size": 1,
+            },
+        ),
+    ],
+    ids=["two_copies_on_one_node", "half_node_tp_on_dedicated_node"],
+)
+def test_build_clusters_rejects_data_parallel_reward_model(
+    monkeypatch, num_nodes, rm_resources, rm_parallel
+):
+    """SC scores one sample at a time, so data-parallel reward-model copies are rejected."""
+    master_config = _reward_model_master_config(
+        num_nodes=num_nodes,
+        gpus_per_node=8,
+        rm_resources=rm_resources,
+        rm_parallel=rm_parallel,
+    )
+    monkeypatch.setattr(sc_setup_mod, "RayVirtualCluster", _RecordingCluster)
+
+    with pytest.raises(ValueError, match="would run 2 data-parallel copies"):
+        sc_setup_mod._build_clusters(master_config)
+
+
+@pytest.mark.parametrize(
+    ("rm_resources", "match"),
+    [
+        ({"num_nodes": 1, "gpus_per_node": 16}, "exceeds cluster.gpus_per_node=8"),
+        ({"num_nodes": 1, "gpus_per_node": 8}, "leaves no GPU for the student"),
+    ],
+    ids=["more_gpus_than_the_node", "rm_takes_the_whole_node"],
+)
+def test_setup_rejects_reward_model_budget_before_starting_anything(
+    patched_factories, rm_resources, match
+):
+    """Bad reward-model GPU budgets fail before data loads or the env starts."""
+    master_config = _reward_model_master_config(
+        num_nodes=1, gpus_per_node=8, rm_resources=rm_resources
+    )
+
+    with pytest.raises(ValueError, match=match):
+        setup_single_controller(master_config, MagicMock(pad_token_id=0))
+
+    patched_factories["setup_response_data"].assert_not_called()
+    patched_factories["_build_clusters"].assert_not_called()
+
+
+def test_build_clusters_ignores_reward_model_config_no_dataset_uses(monkeypatch):
+    """An env.reward_model block that no dataset routes to reserves nothing."""
+    master_config = _reward_model_master_config(
+        num_nodes=1,
+        gpus_per_node=2,
+        rm_resources={"num_nodes": 1, "gpus_per_node": 1},
+    )
+    master_config.data["train"] = [{"env_name": "math"}]
+    master_config.policy["generation"]["colocated"]["resources"] = {
+        "gpus_per_node": 1,
+        "num_nodes": 1,
+    }
+    monkeypatch.setattr(sc_setup_mod, "RayVirtualCluster", _RecordingCluster)
+
+    train_cluster, _, _, _ = sc_setup_mod._build_clusters(master_config)
+
+    assert train_cluster.kwargs["bundle_ct_per_node_list"] == [1]
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"reward_model": {"resources": {"num_nodes": 1, "gpus_per_node": 1}}},
+        {},
+    ],
+    ids=["reward_model_block_kept", "reward_model_block_removed"],
+)
+def test_build_clusters_reserves_nothing_for_reward_model_on_nemo_gym(monkeypatch, env):
+    """NeMo-Gym builds no native envs, so a reward_model env_name reserves no GPUs."""
+    master_config = _reward_model_master_config(
+        num_nodes=1,
+        gpus_per_node=2,
+        rm_resources={"num_nodes": 1, "gpus_per_node": 1},
+    )
+    master_config.env = env
+    master_config.policy["generation"]["colocated"]["resources"] = {
+        "gpus_per_node": 1,
+        "num_nodes": 1,
+    }
+    monkeypatch.setattr(sc_setup_mod, "should_use_nemo_gym", lambda _: True)
+    monkeypatch.setattr(sc_setup_mod, "RayVirtualCluster", _RecordingCluster)
+
+    train_cluster, _, _, _ = sc_setup_mod._build_clusters(master_config)
+
+    assert train_cluster.kwargs["bundle_ct_per_node_list"] == [1]
 
 
 @pytest.mark.parametrize(
@@ -2124,6 +2422,34 @@ class TestSetup:
             is patched_factories["build_data_plane_client"].return_value
         )
 
+    def test_grpo_streaming_chunk_shards_across_policy_dp(self, patched_factories):
+        """21 ready groups of 16 samples on policy DP 32 must not reach training as 336."""
+        patched_factories[
+            "fake_policy"
+        ].sharding_annotations.get_axis_size.return_value = 32
+        mc = _make_master_config(num_prompts_per_step=32)
+        mc.grpo.num_generations_per_prompt = 16
+        mc.policy["train_global_batch_size"] = 512
+        actor_args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
+        buffer = _ReadyGroupBuffer(generations=16)
+        buffer.add_groups(21)
+
+        chunk, _ = asyncio.run(
+            InOrderSampler(buffer, max_lookahead_versions=1).select(
+                current_train_weight=0,
+                min_prompt_groups=1,
+                max_prompt_groups=32,
+                group_multiple=actor_args.grpo_group_multiple,
+            )
+        )
+
+        assert actor_args.grpo_group_multiple == 2
+        assert len(chunk.sample_ids) == 20 * 16, (
+            "the 21st group waits for the next chunk"
+        )
+        batch = BatchedDataDict({"x": torch.zeros(len(chunk.sample_ids))})
+        assert len(batch.shard_by_batch_size(32)) == 32
+
     def test_rejects_windowed_checkpointing_without_native_tq(self):
         mc = _make_master_config()
         mc.checkpointing.enabled = True
@@ -3081,6 +3407,7 @@ class TestSetup:
         )
         train_iters_at_build: list[int] = []
         stale_policy = MagicMock(name="stale_policy")
+        stale_policy.sharding_annotations.get_axis_size.return_value = 1
         final_policy = patched_factories["fake_policy"]
         policies = iter([stale_policy, final_policy])
         trainer_started = threading.Event()
@@ -4577,8 +4904,6 @@ def test_grpo_setup_rejects_a_chunk_cap_that_cannot_shard_across_policy_dp(
     mc.async_rl.min_groups_for_streaming_train = 1
     # 3 groups x 2 generations is 6 samples, which DP 4 cannot shard.
     mc.async_rl.max_groups_for_streaming_train = 3
-    # The guard reads the batching mode, which the shared fixture leaves out.
-    mc.policy["dynamic_batching"] = {"enabled": True}
     trainer = patched_factories["fake_policy"]
     trainer.cfg = mc.policy
     trainer.sharding_annotations.get_axis_size.return_value = 4
