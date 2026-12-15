@@ -1190,10 +1190,11 @@ jobs:
           github.ref_name == github.event.repository.default_branch }}
     steps:
       - name: Send Slack notification
-        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@631c404d00a9e60afc591cd071d35d2e18f82fc6
+        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@4c0274a4cbeadc6a8b58bc071c8cda6647756529
         with:
           needs-json: ${{ toJSON(needs) }}
           webhook: ${{ secrets.SLACK_GITHUB_CI_WEBHOOK }}
+          mention-group-id: ${{ vars.SLACK_NIGHTLY_ALERT_GROUP_IDS }}
 
   Coverage:
     runs-on: ubuntu-latest
