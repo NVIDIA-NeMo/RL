@@ -51,7 +51,11 @@ from nemo_rl.data.multimodal_utils import VLLM_CONTENT_KEY, VLLM_PROMPT_KEYS
 from nemo_rl.data_plane.schema import MASK_SAMPLE
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.environments.interfaces import EnvironmentInterface
-from nemo_rl.environments.nemo_gym import as_nemo_gym_shard_set
+from nemo_rl.environments.nemo_gym import (
+    as_nemo_gym_shard_set,
+    build_reward_component_columns,
+    extract_reward_components,
+)
 from nemo_rl.environments.nemo_gym_multi_harness import (
     HARNESS_RESULT_KEY,
     MultiHarnessRoutes,
@@ -103,7 +107,11 @@ from nemo_rl.experience.mask_sample_rules import (
     calculate_mask_rule_metrics,
     matching_rules,
 )
-from nemo_rl.experience.metric_utils import calculate_single_metric, pct
+from nemo_rl.experience.metric_utils import (
+    calculate_single_metric,
+    pct,
+    resolve_rollout_category,
+)
 from nemo_rl.experience.reward_penalties import RewardLogContext, compute_reward_checks
 from nemo_rl.experience.rollout_recovery import (
     PromptGroupPhase,
@@ -139,6 +147,7 @@ from nemo_rl.models.generation.interfaces import (
     GenerationConfig,
     GenerationDatumSpec,
     GenerationInterface,
+    GenerationSamplingParams,
 )
 from nemo_rl.telemetry.instrumentation import (
     dispatch_with_trace_context,
@@ -627,6 +636,15 @@ class _Deadline:
         self._remaining = None
 
 
+@dataclass(frozen=True)
+class ValidationRollout:
+    """Per-request settings for an out-of-band validation rollout."""
+
+    task_to_env: dict[str, EnvironmentInterface]
+    num_generations_per_prompt: int
+    sampling_params: GenerationSamplingParams
+
+
 class AsyncRolloutImpl:
     """Manages per-prompt multi-turn rollouts, producing a PromptGroupRecord per call.
 
@@ -669,6 +687,7 @@ class AsyncRolloutImpl:
         recovery_granularity: RecoveryGranularity = RecoveryGranularity.SIBLING,
         environment_instance_id: Optional[str] = None,
         dispatch_recorder: Optional[RolloutDispatchRecorder] = None,
+        validation: ValidationRollout | None = None,
     ) -> PromptGroupRecord:
         """Run num_generations_per_prompt rollouts for one prompt.
 
@@ -704,8 +723,18 @@ class AsyncRolloutImpl:
         with timer.time(f"{timer_prefix}/run_rollouts"):
             results = await _gather_cancelling_siblings(
                 [
-                    self._run_single_rollout(input_sample, traj_idx)
-                    for traj_idx in range(self._num_generations_per_prompt)
+                    (
+                        self._run_single_rollout(input_sample, traj_idx)
+                        if validation is None
+                        else self._run_single_rollout(
+                            input_sample, traj_idx, validation=validation
+                        )
+                    )
+                    for traj_idx in range(
+                        self._num_generations_per_prompt
+                        if validation is None
+                        else validation.num_generations_per_prompt
+                    )
                 ]
             )
             completions = [c for c, _ in results]
@@ -730,7 +759,11 @@ class AsyncRolloutImpl:
         )
 
     async def _run_single_rollout(
-        self, input_sample: DatumSpec, traj_idx: int
+        self,
+        input_sample: DatumSpec,
+        traj_idx: int,
+        *,
+        validation: ValidationRollout | None = None,
     ) -> tuple[Completion, dict]:
         """Run one multi-turn rollout for a single generation index."""
         current_message_log = copy.deepcopy(input_sample["message_log"])
@@ -745,6 +778,7 @@ class AsyncRolloutImpl:
         task_name = input_sample["task_name"]
 
         total_reward = 0.0
+        reward_components: dict[str, float] = {}
         turn_count = 0
         # token statistics
         total_token_count = 0
@@ -790,6 +824,11 @@ class AsyncRolloutImpl:
                     current_stop_strings,
                     native_generation_data=turn_native_generation_data,
                     output_caps=output_caps,
+                    **(
+                        {"sampling_params": validation.sampling_params}
+                        if validation is not None
+                        else {}
+                    ),
                 )
             except UnsupportedOutputCap:
                 raise
@@ -840,14 +879,19 @@ class AsyncRolloutImpl:
             # matters -- otherwise it holds a max_inflight_prompts permit forever.
             async with _Deadline(self._timeouts.env_s, "environment step"):
                 env_output = await asyncio.to_thread(
-                    calculate_rewards, sample_batch, self._task_to_env
+                    calculate_rewards,
+                    sample_batch,
+                    self._task_to_env if validation is None else validation.task_to_env,
                 )
 
             # Update reward and termination statistics
-            # Multi-reward isn't supported in RolloutManager now, see
-            # https://github.com/NVIDIA-NeMo/RL/issues/2625 for more details.
-            assert isinstance(env_output.rewards, torch.Tensor)
-            total_reward += float(env_output.rewards[0].item())
+            if isinstance(env_output.rewards, dict):
+                for name, reward in env_output.rewards.items():
+                    value = float(reward[0].item())
+                    reward_components[name] = reward_components.get(name, 0.0) + value
+                    total_reward += value
+            else:
+                total_reward += float(env_output.rewards[0].item())
             terminated = env_output.terminateds[0].item()
             env_obs_content = env_output.observations[0]["content"]
             tokenized_obs = self._tokenizer(
@@ -899,6 +943,7 @@ class AsyncRolloutImpl:
             env_extras=current_extra_env_info,
             truncated=truncated,
             reward=total_reward,
+            reward_components=reward_components or None,
         )
         sample_metrics = {
             "turn_count": turn_count,
@@ -921,6 +966,7 @@ class AsyncRolloutImpl:
         *,
         native_generation_data: dict[str, Any] | None = None,
         output_caps: list[int | None] | None = None,
+        sampling_params: GenerationSamplingParams | None = None,
     ) -> tuple[dict, torch.Tensor, dict[str, Any]]:
         """Generate a single-turn response for one sample.
 
@@ -953,6 +999,9 @@ class AsyncRolloutImpl:
             )
         if output_caps is not None:
             generation_input_data["max_new_tokens_for_sample"] = output_caps
+
+        if sampling_params is not None:
+            generation_input_data["sampling_params"] = [sampling_params]
 
         # Generate response
         # TODO: update generate_async to return a single item directly
@@ -1284,10 +1333,74 @@ class AsyncNemoGymRolloutImpl:
             prompt_idx=input_sample["idx"],
             prompt=prompt_message_log,
             extra_env_info=record_extra_env_info,
-            metadata={"task_name": "nemo_gym"},
+            # Preserve dataset identity for prompt recycling and checkpoint resume.
+            # Gym dispatch uses task_to_env["nemo_gym"], independently of this label.
+            metadata={"task_name": input_sample.get("task_name")},
             completions=completions,
             rollout_metrics=rollout_metrics,
             loss_multiplier=float(input_sample.get("loss_multiplier", 1.0)),
+        )
+
+    async def run_validation_rollout(
+        self, input_sample: DatumSpec, validation: ValidationRollout
+    ) -> PromptGroupRecord:
+        """Score one Gym prompt group from environment results."""
+        inputs = self._build_inputs(
+            input_sample,
+            task_index=self.take_nemo_gym_task_index(),
+            validation=validation,
+        )
+        count = len(inputs)
+        shard_set = as_nemo_gym_shard_set(self._task_to_env["nemo_gym"])
+        results: list[dict | None] = [None] * count
+        async with _Deadline(self._timeouts.rollout_s, "Gym validation prompt"):
+            await self._stream_rows(
+                shard_set.pick_handle_for_group(inputs),
+                inputs,
+                results,
+                [None] * count,
+                count,
+                "timing/validation/rollout",
+                recovery_granularity=RecoveryGranularity.PROMPT_GROUP,
+                skip_postprocess=True,
+            )
+        completions = []
+        lengths: list[int] = []
+        for result in results:
+            if result is None:
+                raise RuntimeError("NeMo-Gym validation returned an incomplete group")
+            full_result = result["full_result"]
+            response = full_result.get("response") or {}
+            usage = response.get("usage") or {}
+            output_tokens = usage.get("output_tokens")
+            if isinstance(output_tokens, int):
+                lengths.append(output_tokens)
+            message_log = result["message_log"]
+            if not message_log and response.get("output"):
+                message_log = [
+                    {
+                        "role": "assistant",
+                        "content": json.dumps(response["output"], ensure_ascii=False),
+                    }
+                ]
+            completions.append(
+                Completion(
+                    message_log=message_log,
+                    env_extras=None,
+                    truncated=False,
+                    reward=float(full_result["reward"]),
+                )
+            )
+        metrics = {}
+        if len(lengths) == count:
+            metrics["mean_gen_tokens_per_sample"] = sum(lengths) / count
+        return PromptGroupRecord(
+            prompt_idx=input_sample["idx"],
+            prompt=input_sample["message_log"],
+            extra_env_info=None,
+            metadata={"task_name": "nemo_gym"},
+            completions=completions,
+            rollout_metrics=metrics,
         )
 
     def _validate_init_params(self) -> None:
@@ -1318,6 +1431,7 @@ class AsyncNemoGymRolloutImpl:
         task_indices: Optional[Mapping[int, int]] = None,
         rollout_ids: Optional[list[str]] = None,
         generation_indices: Optional[list[int]] = None,
+        validation: ValidationRollout | None = None,
     ) -> list[dict]:
         """Build N row dicts from input_sample, applying generation config params.
 
@@ -1337,17 +1451,27 @@ class AsyncNemoGymRolloutImpl:
         # first sent with (``task_indices``): Gym resumes the episode only for
         # the task it recorded, whose ID a row without one takes from it.
         template_row[NEMO_GYM_TASK_INDEX_KEY] = task_index
-        # This path trains on every rollout it collects, so none skips capture.
         template_row.pop(NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY, None)
+        if validation is not None:
+            template_row[NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY] = True
 
         # Gym applies these to the agent's model calls. A row-level max_seq_len limit
         # would mean "max new tokens", not "total sequence length", so none is set.
         template_row[NEMO_GYM_MODEL_SAMPLING_KEY] = {
-            "temperature": self._generation_config["temperature"],
-            "top_p": self._generation_config["top_p"],
+            "temperature": self._generation_config["temperature"]
+            if validation is None
+            else validation.sampling_params.temperature,
+            "top_p": self._generation_config["top_p"]
+            if validation is None
+            else validation.sampling_params.top_p,
             "max_output_tokens": self._generation_config["max_new_tokens"],
         }
 
+        num_generations = (
+            self._num_generations_per_prompt
+            if validation is None
+            else validation.num_generations_per_prompt
+        )
         # Build N rows with distinct rowidxs so run_rollouts can sort them correctly.
         if rollout_ids is not None:
             assert len(rollout_ids) == self._num_generations_per_prompt, (
@@ -1368,12 +1492,12 @@ class AsyncNemoGymRolloutImpl:
                 f"{NEMO_GYM_GROUP_ATTEMPT_KEY} must be a non-negative integer"
             )
         indices = (
-            list(range(self._num_generations_per_prompt))
+            list(range(num_generations))
             if generation_indices is None
             else list(generation_indices)
         )
         if len(indices) != len(set(indices)) or any(
-            not 0 <= index < self._num_generations_per_prompt for index in indices
+            not 0 <= index < num_generations for index in indices
         ):
             raise ValueError(
                 "generation_indices must be unique and within the prompt group"
@@ -1409,6 +1533,8 @@ class AsyncNemoGymRolloutImpl:
         dispatch_recorder: Optional[RolloutDispatchRecorder] = None,
         admission_closed_rows: Optional[set[int]] = None,
         recovery_granularity: RecoveryGranularity = RecoveryGranularity.SIBLING,
+        *,
+        skip_postprocess: bool = False,
     ) -> Optional[dict[str, Any]]:
         """Dispatch ``pending`` rows and fill their slots in ``results`` as they land.
 
@@ -1428,6 +1554,7 @@ class AsyncNemoGymRolloutImpl:
             admission_closed_rows: Rows Gym refused because a checkpoint had
                 admission closed and that wait for their re-send; required with
                 ``dispatch_recorder``.
+            skip_postprocess: Return raw scoring results for validation.
             recovery_granularity: Whether a failed row is re-sent on its own or
                 its whole prompt group is replaced.
 
@@ -1470,6 +1597,7 @@ class AsyncNemoGymRolloutImpl:
             # actor: it is a ContextVar in this process, and NemoGym is a separate
             # Ray actor.
             remote_method = nemo_gym_env.run_rollouts.options(**options)
+            validation_options = {"skip_postprocess": True} if skip_postprocess else {}
             gate = self._dispatch_admission_gate
             # ``dispatch_with_trace_context`` calls ``.remote`` synchronously.
             # Release admission immediately after Ray accepts the streaming RPC;
@@ -1483,6 +1611,7 @@ class AsyncNemoGymRolloutImpl:
                         pending_rows,
                         timer_prefix,
                         per_prompt=in_per_prompt_scope(),
+                        **validation_options,
                     )
                 else:
                     # The ledger turns DISPATCHED only once Ray has accepted the
@@ -1571,6 +1700,13 @@ class AsyncNemoGymRolloutImpl:
                     raise ValueError(f"NeMo-Gym returned duplicate row index {rowidx}")
                 received.add(rowidx)
                 input_row = inputs_by_rowidx[rowidx]
+                if input_row.get(NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY) is True:
+                    if result.get("receipt") is not None:
+                        raise RuntimeError(
+                            "Gym validation unexpectedly captured tokens"
+                        )
+                    results[rowidx] = result
+                    continue
                 if resolved_agent_ref is not None:
                     input_row["agent_ref"] = resolved_agent_ref
                     result["agent_ref"] = copy.deepcopy(resolved_agent_ref)
@@ -2101,8 +2237,18 @@ class AsyncNemoGymRolloutImpl:
         penalty_counts = apply_reward_penalties(
             token_results, self._reward_penalty_config
         )
+        # A sample without components gets zeros, as on the legacy path, so a
+        # verify result that omits them does not fail the group's payload.
+        component_columns = build_reward_component_columns(
+            [
+                None
+                if "receipt" in result
+                else extract_reward_components(result["full_result"])
+                for result in results
+            ]
+        )
         completions = []
-        for result, matched in zip(results, rule_matches):
+        for index, (result, matched) in enumerate(zip(results, rule_matches)):
             env_extras = dict(completion_extras(result["full_result"]))
             if matched:
                 env_extras["instance_config"] = {
@@ -2151,6 +2297,11 @@ class AsyncNemoGymRolloutImpl:
                     truncated=truncated,
                     reward=float(result["full_result"]["reward"]),
                     reward_original=result.get("reward_original"),
+                    reward_components={
+                        name: float(column[index])
+                        for name, column in component_columns.items()
+                    }
+                    or None,
                 )
             )
         return completions, penalty_counts, mask_rule_stats
@@ -2765,6 +2916,7 @@ class RolloutManager:
         environment_instance_id: Optional[str] = None,
         dispatch_recorder: Optional[RolloutDispatchRecorder] = None,
         task_indices: Optional[Mapping[int, int]] = None,
+        validation: ValidationRollout | None = None,
     ) -> PromptGroupRecord:
         if rollout_ids is None:
             assert generation_indices is None
@@ -2773,13 +2925,27 @@ class RolloutManager:
             assert environment_instance_id is None
             assert dispatch_recorder is None
             assert task_indices is None
+            if validation is not None:
+                if isinstance(self._impl, AsyncNemoGymRolloutImpl):
+                    return await self._impl.run_validation_rollout(
+                        input_sample, validation
+                    )
+                return await self._impl.run_rollout(input_sample, validation=validation)
             # Legacy path: keep the impl call signature byte-identical.
             return await self._impl.run_rollout(input_sample)
-        # Only the Gym impl stamps task indices on its rows, so the native impl's
-        # signature stays as it was.
-        gym_task_indices = (
-            {} if task_indices is None else {"task_indices": task_indices}
-        )
+        assert validation is None
+        if task_indices is not None:
+            assert isinstance(self._impl, AsyncNemoGymRolloutImpl)
+            return await self._impl.run_rollout(
+                input_sample,
+                rollout_ids=rollout_ids,
+                generation_indices=generation_indices,
+                on_completion=on_completion,
+                recovery_granularity=recovery_granularity,
+                environment_instance_id=environment_instance_id,
+                dispatch_recorder=dispatch_recorder,
+                task_indices=task_indices,
+            )
         return await self._impl.run_rollout(
             input_sample,
             rollout_ids=rollout_ids,
@@ -2788,7 +2954,6 @@ class RolloutManager:
             recovery_granularity=recovery_granularity,
             environment_instance_id=environment_instance_id,
             dispatch_recorder=dispatch_recorder,
-            **gym_task_indices,
         )
 
     def _voting_rewards(self, record: PromptGroupRecord) -> list[float]:
@@ -3624,6 +3789,10 @@ class RolloutManager:
                 mask_sample=tuple(mask_sample),
                 infra_failure=infra_failure,
                 loss_multiplier=float(input_sample.get("loss_multiplier", 1.0)),
+                rollout_category=resolve_rollout_category(
+                    extra_env_info=input_sample.get("extra_env_info"),
+                    task_name=input_sample.get("task_name"),
+                ),
                 logical_selections=(
                     tuple(
                         sibling.current_attempt.logical_selection

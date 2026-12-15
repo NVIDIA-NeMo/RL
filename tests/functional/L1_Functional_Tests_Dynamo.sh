@@ -39,8 +39,9 @@ run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_single_controller
 run_test fast uv run --no-sync bash ./tests/functional/grpo_async_gym_single_controller.sh ++token_capture.enabled=true ++policy.generation.dynamo=true ++policy.generation.dynamo_cfg.frontend_args.num_frontends=2
 # Prompt-group affinity. The router counts its own placements as applied KV events, so the line above keeps that check.
 run_test fast uv run --no-sync bash ./tests/functional/grpo_async_gym_single_controller.sh ++token_capture.enabled=true ++policy.generation.dynamo=true ++policy.generation.dynamo_cfg.frontend_args.num_frontends=2 ++policy.generation.dynamo_cfg.frontend_args.prompt_group_affinity_ttl_secs=30
-# Gym's default mode: token arrays come back in the reply's nvext.nemo_rl.
-run_test fast uv run --no-sync bash ./tests/functional/grpo_async_gym_single_controller.sh ++policy.generation.dynamo=true
+# Gym's default mode: token arrays come back in the reply's nvext.nemo_rl. Turn priority rides
+# in the Gym annotation through the frontend to the engines.
+run_test fast uv run --no-sync bash ./tests/functional/grpo_async_gym_single_controller.sh ++policy.generation.dynamo=true ++policy.generation.vllm_cfg.prioritize_later_turns=true
 run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_single_controller_reload_refit.sh ++policy.generation.dynamo=true
 # Forest training: token-capture calls that may continue an earlier call.
 run_test fast uv run --no-sync bash ./tests/functional/grpo_async_gym_single_controller_context_compaction.sh ++policy.generation.dynamo=true
