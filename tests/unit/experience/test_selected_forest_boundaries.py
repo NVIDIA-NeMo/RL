@@ -1001,9 +1001,10 @@ def test_continued_attempt_trains_calls_its_earlier_attempt_staged(
     actor._finalizer = forest.finalizer
 
     request = _continued_request(records, after[-1])
-    # Cleanup reads capture_receipts; finalize() alone never checks it.
     assert request.capture_receipts == request.receipts
     result = actor.finalize(request)
+
+    assert result.cleanup == request.cleanup
 
     assert result.valid_row_count == 2
     assert_loss_once(forest, records, records)

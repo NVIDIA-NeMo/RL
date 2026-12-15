@@ -35,7 +35,11 @@ from nemo_rl.distributed.actor_environments import (
 from nemo_rl.distributed.ray_actor_environment_registry import (
     ACTOR_ENVIRONMENT_REGISTRY,
 )
-from nemo_rl.experience.rollout_reassembler import FinalizedGroup, RolloutReassembler
+from nemo_rl.experience.rollout_reassembler import (
+    FinalizationCleanup,
+    FinalizedGroup,
+    RolloutReassembler,
+)
 from nemo_rl.experience.rollout_reassembler_actor import (
     ReassemblyRequest,
     RolloutReassemblerActor,
@@ -298,6 +302,8 @@ def test_rpc_dataclass_fields_are_classified() -> None:
         "token_metrics",
         # One (model call ID, weight version, tokens) tuple per trained call.
         "call_versions",
+        # Row IDs and staging keys the controller clears if it does not commit.
+        "cleanup",
         # Controller-set verdict: the finalized group scored all-same reward.
         "zero_variance",
     }
@@ -472,3 +478,32 @@ def test_reward_checks_remain_metadata_only_and_reach_finalizer():
     )
     actor.finalize(request)
     assert actor._finalizer.finalize_group.call_args.kwargs["reward_checks"] == [checks]
+
+
+def test_finalize_returns_the_cleanup_plan_with_the_group() -> None:
+    actor = object.__new__(RolloutReassemblerActor.__ray_metadata__.modified_class)
+    actor._finalizer = MagicMock()
+    actor._finalizer.finalize_group.return_value = FinalizedGroup(
+        None, 4, 4, [], dropped=True
+    )
+
+    result = actor.finalize(_request())
+
+    assert result.cleanup == FinalizationCleanup(
+        sample_ids=("group_g0",), staging_keys=("group_g0/call",)
+    )
+
+
+def test_finalize_plans_cleanup_before_it_publishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refuse(request: ReassemblyRequest) -> FinalizationCleanup:
+        raise ValueError("Foreign capture scope in finalizer request")
+
+    monkeypatch.setattr(ReassemblyRequest, "cleanup", property(refuse))
+    actor = object.__new__(RolloutReassemblerActor.__ray_metadata__.modified_class)
+    actor._finalizer = MagicMock()
+
+    with pytest.raises(ValueError, match="Foreign capture scope"):
+        actor.finalize(_request())
+    actor._finalizer.finalize_group.assert_not_called()
