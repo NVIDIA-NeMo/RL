@@ -35,12 +35,13 @@ if TYPE_CHECKING:
 
 
 def _check_validation_sampling(
+    config: BaseModel,
     generation: GenerationConfig | None,
     env: dict[str, Any] | None,
     *,
     entrypoint: EntryPoint,
 ) -> None:
-    """Reject validation sampling overrides the rollout environment cannot honor."""
+    """Reject validation sampling overrides that are unused or unsupported."""
     if generation is None:
         return
 
@@ -55,6 +56,25 @@ def _check_validation_sampling(
     # resolve config
     backend = generation["backend"]
     enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
+    grpo = getattr(config, "grpo", None)
+    validation_enabled = (
+        entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
+        and grpo is not None
+        and getattr(config, "ppo", None) is None
+        and (grpo.val_period > 0 or grpo.val_at_start or grpo.val_at_end)
+    )
+
+    # unused validation sampling overrides
+    if not validation_enabled:
+        if entrypoint == EntryPoint.EVAL:
+            path = "generation"
+        else:
+            path = "policy.generation"
+        raise_unsupported_feature(
+            feature=f"overriding {path}.val_temperature, val_top_p or val_top_k",
+            condition="this run does not use validation sampling settings",
+            suggestion="set them equal to temperature, top_p and top_k, respectively.",
+        )
 
     # native singlecontroller validation supports validation sampling
     if (
@@ -122,5 +142,5 @@ def check_cross_section(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     env = get_env_config(config)
 
     # dispatch checks
-    _check_validation_sampling(generation, env, entrypoint=entrypoint)
+    _check_validation_sampling(config, generation, env, entrypoint=entrypoint)
     _check_draft_refit(config)

@@ -35,6 +35,7 @@ from nemo_rl.algorithms.advantage_estimator import (
     GRPOAdvantageEstimator,
     ReinforcePlusPlusAdvantageEstimator,
 )
+from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
 from nemo_rl.algorithms.grpo import (
     AdvEstimatorConfig,
     AgentOverrideConfig,
@@ -80,6 +81,7 @@ from nemo_rl.algorithms.grpo import (
     validate,
 )
 from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
+from nemo_rl.algorithms.ppo import MasterConfig as PPOMasterConfig
 from nemo_rl.algorithms.reward_functions import (
     RewardShapingConfig,
     apply_reward_shaping,
@@ -110,6 +112,7 @@ from nemo_rl.environments.interfaces import (
     EnvironmentReturn,
 )
 from nemo_rl.environments.nemo_gym import should_use_nemo_gym
+from nemo_rl.evals.eval import MasterConfig as EvalMasterConfig
 from nemo_rl.experience import rollouts as rollouts_mod
 from nemo_rl.experience.interfaces import (
     DEFAULT_POLICY_FAILURE_KINDS,
@@ -8200,6 +8203,46 @@ class TestValidateFunction:
         config.policy["generation"]["trtllm_cfg"] = {"pipeline_parallel_size": 1}
         return config
 
+    @pytest.mark.parametrize(
+        ("entrypoint", "config_class"),
+        [
+            (EntryPoint.PPO, PPOMasterConfig),
+            (EntryPoint.DISTILLATION, DistillationMasterConfig),
+            (EntryPoint.EVAL, EvalMasterConfig),
+        ],
+    )
+    def test_unused_validation_sampling_overrides(
+        self, sampling_config, entrypoint, config_class
+    ):
+        generation = sampling_config.policy["generation"]
+        generation["val_temperature"] = 0.6
+        if entrypoint == EntryPoint.EVAL:
+            config = config_class.model_construct(generation=generation)
+        else:
+            config = config_class.model_construct(policy=sampling_config.policy)
+
+        with pytest.raises(ValueError, match="set them equal to"):
+            check_unsupported_feature(config, entrypoint=entrypoint)
+
+    @pytest.mark.parametrize(
+        "entrypoint", [EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER]
+    )
+    def test_sampling_overrides_without_validation(self, sampling_config, entrypoint):
+        config = sampling_config
+        config.grpo.val_period = 0
+        config.grpo.val_at_start = False
+        config.grpo.val_at_end = False
+        generation = config.policy["generation"]
+        generation["val_temperature"] = 0.6
+        generation["colocated"]["enabled"] = False
+        if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+            config = SingleControllerMasterConfig.model_construct(
+                policy=config.policy, grpo=config.grpo, env=config.env
+            )
+
+        with pytest.raises(ValueError, match="set them equal to"):
+            check_unsupported_feature(config, entrypoint=entrypoint)
+
     def test_grpo_rejects_megatron_generation_router_replay(self, sampling_config):
         sampling_config.policy["generation"].update(
             backend="megatron", mcore_generation_config={}
@@ -8226,7 +8269,7 @@ class TestValidateFunction:
 
         check_unsupported_feature(sc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
-        with pytest.raises(ValueError, match="validation sampling overrides"):
+        with pytest.raises(ValueError, match="validation sampling overrides.*NeMo-Gym"):
             check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
 
         sc.env["should_use_nemo_gym"] = True
