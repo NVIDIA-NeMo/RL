@@ -1,6 +1,6 @@
 # TITO Inference Interface
 
-The token-in/token-out (TITO) inference interface lets the vLLM HTTP server accept and return token IDs. With it enabled, the server also builds a multi-turn chat prompt from the tokens the parent call produced instead of re-tokenizing the conversation text.
+The token-in/token-out (TITO) inference interface lets the vLLM HTTP server accept and return token IDs. With it enabled, the chat bridge renders and tokenizes the full conversation, then replaces its historical portion with the exact tokens the parent call produced.
 
 The interface is off by default. The existing chat path is unchanged when it is off.
 
@@ -9,7 +9,7 @@ The interface is off by default. The existing chat path is unchanged when it is 
 | Key | Values | Behavior |
 | --- | --- | --- |
 | `policy.generation.vllm_cfg.tito_interface` | `false` (default), `true` | Serve `/v1/tito/generate` and bridge chat continuations onto their parent's tokens. |
-| `policy.generation.vllm_cfg.tito_reject_root_reasons` | `[]` (default), list of Gym root reasons | Answer a call with HTTP 400 instead of re-rendering its history from text when it would start a root for one of these reasons. Requires `tito_interface`. `first_call` is not allowed. |
+| `policy.generation.vllm_cfg.tito_reject_root_reasons` | `[]` (default), list of Gym root reasons | Answer a call with HTTP 400 when it would start a root for one of these reasons. Requires `tito_interface`. `first_call` is not allowed. |
 
 Requirements, checked when the run starts:
 
@@ -49,6 +49,7 @@ The engine prompt is the parent's prompt and generated tokens followed by `token
 
 The route answers with HTTP 400 and generates nothing when:
 
+- sampling parameters do not match the configured profiles, or a nonempty capture admission is malformed,
 - `ng_capture` is sent to a worker without token capture,
 - the admission is still a `candidate`, which only the chat route resolves,
 - the parent's stored tokens differ in length from the admission,
@@ -81,12 +82,12 @@ A template that fails any of these stops the server from starting. The turn-clos
 
 ## Measuring roots
 
-These finalize metrics are reported whenever token capture is on, with or without the interface:
+With token capture enabled, these metrics are computed per prompt group from its captured manifest calls, with or without the interface. Training logs report their mean over consumed groups with a nonempty manifest, not training-step totals; groups without captured calls are omitted. Calls with no recorded root reason enter neither a reason bucket nor the rerooted-token sum.
 
 | Metric | Meaning |
 | --- | --- |
-| `finalize/root_reason_<reason>_count` | Calls that started a root, per Gym root reason. Every rollout has one `first_call`. |
-| `finalize/rerooted_tokens` | Total length of the roots that are not a first call. Their history was rendered from text. |
+| `finalize/root_reason_<reason>_count` | Calls that started a root, per Gym root reason. `first_call` means that the agent instance and model server had no committed predecessor, so a rollout can have several. |
+| `finalize/rerooted_tokens` | Sum of captured token lengths for roots whose recorded reason is not `first_call`. This measures full non-first-root tokens, not text-render work; token-only roots do not establish server or caller rendering. |
 
 ## Limits
 
