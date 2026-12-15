@@ -34,7 +34,7 @@ from typing import Any
 from omegaconf import DictConfig, OmegaConf
 
 from nemo_rl.environments.nemo_gym_config_prep import (
-    NEMO_RL_ONLY_GYM_KEYS,
+    SPINUP_ONLY_GYM_KEYS,
     get_nemo_gym_uv_cache_dir,
     get_nemo_gym_venv_dir,
 )
@@ -57,7 +57,7 @@ def build_dry_run_config(
         The initial global config for a NeMo Gym dry run.
     """
     config = dict(nemo_gym_section)
-    for key in NEMO_RL_ONLY_GYM_KEYS:
+    for key in SPINUP_ONLY_GYM_KEYS:
         config.pop(key, None)
     config["dry_run"] = True
     # A dry run talks to no model. NeMo Gym still needs these to resolve the config.
@@ -73,8 +73,6 @@ def build_dry_run_config(
 
 def _prefetch_one(config_path: str) -> None:
     """Build the NeMo Gym server venvs for one config."""
-    from nemo_gym.cli import GlobalConfigDictParserConfig, RunHelper
-
     register_omegaconf_resolvers()
     config = OmegaConf.to_container(load_config(config_path), resolve=True)
     dry_run_config = build_dry_run_config(
@@ -82,6 +80,10 @@ def _prefetch_one(config_path: str) -> None:
         uv_cache_dir=get_nemo_gym_uv_cache_dir(),
         uv_venv_dir=get_nemo_gym_venv_dir(),
     )
+
+    # Imported here, after the config loads, so a bad config path fails with its own
+    # error and not with an error from importing NeMo Gym.
+    from nemo_gym.cli import GlobalConfigDictParserConfig, RunHelper
 
     # NeMo Gym's server setup scripts inherit this environment. They shell out to
     # `uv pip install --no-cache` (e.g. swe_agents' r2e_gym.sh), which uv refuses to

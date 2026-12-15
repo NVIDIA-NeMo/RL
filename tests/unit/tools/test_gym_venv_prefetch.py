@@ -128,6 +128,7 @@ def test_prefetch_exits_nonzero_and_reports_every_failed_config(tmp_path: Path) 
 
     assert result.returncode == 1, result.stdout + result.stderr
     assert "Failed: 2" in result.stdout, result.stdout
+    assert "FileNotFoundError" in result.stderr, result.stderr
 
 
 def test_build_dry_run_config() -> None:

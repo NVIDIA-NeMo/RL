@@ -77,7 +77,7 @@ from nemo_rl.environments.gym_checkpoint_adapter import (
 )
 from nemo_rl.environments.interfaces import EnvironmentInterface
 from nemo_rl.environments.nemo_gym_config_prep import (
-    NEMO_RL_ONLY_GYM_KEYS,
+    SPINUP_ONLY_GYM_KEYS,
     get_nemo_gym_uv_cache_dir,
     get_nemo_gym_venv_dir,
 )
@@ -1231,7 +1231,7 @@ class NemoGym(EnvironmentInterface):
         )
         # Strip NeMo-RL-only training knobs that must not be forwarded to the
         # NeMo-Gym server (same pattern as the pops in run_grpo_nemo_gym.py).
-        for key in NEMO_RL_ONLY_GYM_KEYS:
+        for key in SPINUP_ONLY_GYM_KEYS:
             initial_global_config_dict.pop(key, None)
         # Policy information
         initial_global_config_dict["policy_model_name"] = self.cfg["model_name"]

@@ -27,8 +27,10 @@ prefetch, where the rest of the ``nemo_rl`` package is not in the image yet.
 import os
 import subprocess
 
-# Keys under env.nemo_gym that NeMo RL reads itself and does not forward to NeMo Gym.
-NEMO_RL_ONLY_GYM_KEYS = ("effort_levels", "pad_dynamic_image_shapes")
+# The keys under env.nemo_gym that NemoGym._spinup pops before it starts NeMo Gym. This is
+# not every NeMo-RL-only key: _build_gym_actor_config in nemo_gym.py strips the rest when
+# it builds each actor's config.
+SPINUP_ONLY_GYM_KEYS = ("effort_levels", "pad_dynamic_image_shapes")
 
 
 def get_nemo_gym_uv_cache_dir() -> str | None:
