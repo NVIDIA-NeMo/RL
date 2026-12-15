@@ -86,6 +86,13 @@ Configure and launch NeMo RL on multi-node Slurm or Kubernetes clusters for dist
 Serve the SingleController's non-colocated vLLM generation through Dynamo's frontend and KV-aware router with `dynamo: true`.
 :::
 
+:::{grid-item-card} {octicon}`package` Standalone Component Hosts
+:link: guides/standalone-component-hosts
+:link-type: doc
+
+Launch policy and generation in separate images and Ray clusters, with explicit component allocations and local command interfaces.
+:::
+
 ::::
 
 ## Guides and Examples

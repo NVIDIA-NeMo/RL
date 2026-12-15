@@ -110,12 +110,90 @@ def load_probe_config(repo: Path, model: Path, output: Path) -> Any:
     return config
 
 
-def policy_probe(cluster: Any, config: Any, tokenizer: Any) -> dict[str, Any]:
-    """Train a fixed synthetic batch and verify that model predictions change."""
+def exercise_policy(policy: Any, tokenizer: Any) -> dict[str, Any]:
+    """Exercise the existing backend API, including a component client proxy."""
     import torch
 
-    from nemo_rl.algorithms.loss import NLLLossFn
+    from nemo_rl.algorithms.loss.loss_functions import NLLLossFn
     from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+
+    torch.manual_seed(42)
+    ids = torch.randint(100, min(len(tokenizer), 4000), (2, 64))
+    mask = torch.ones_like(ids, dtype=torch.float32)
+    token_mask = mask.clone()
+    token_mask[:, :8] = 0
+    batch = BatchedDataDict(
+        {
+            "input_ids": ids,
+            "input_lengths": torch.full((2,), 64, dtype=torch.int32),
+            "attention_mask": mask,
+            "token_mask": token_mask,
+            "sample_mask": torch.ones(2),
+        }
+    )
+    policy.prepare_for_lp_inference()
+    before = policy.get_logprobs(batch)["logprobs"].float().cpu().clone()
+    assert torch.isfinite(before).all(), "Initial logprobs are nonfinite"
+    policy.prepare_for_training()
+    steps = []
+    for step in range(2):
+        result = policy.train(batch, NLLLossFn())
+        metrics = {k: float(result[k]) for k in ("loss", "grad_norm")}
+        assert all(math.isfinite(v) for v in metrics.values()), metrics
+        assert metrics["grad_norm"] > 0, metrics
+        steps.append(metrics)
+        report("train_step", step=step, **metrics)
+    policy.prepare_for_lp_inference()
+    after = policy.get_logprobs(batch)["logprobs"].float().cpu()
+    assert torch.isfinite(after).all(), "Updated logprobs are nonfinite"
+    delta = float((after - before).abs().max())
+    assert delta > 1e-6, "Optimizer steps did not change predictions"
+    return {
+        "steps": steps,
+        "max_logprob_change": delta,
+    }
+
+
+def exercise_generation(generation: Any, tokenizer: Any) -> dict[str, Any]:
+    """Exercise the existing backend API, including a component client proxy."""
+    import torch
+
+    from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+
+    prompts = ["The capital of France is", "One plus one equals"]
+    encoded = tokenizer(
+        prompts, padding=True, return_tensors="pt", padding_side="right"
+    )
+    batch = BatchedDataDict(
+        {
+            "input_ids": encoded["input_ids"],
+            "input_lengths": encoded["attention_mask"].sum(dim=1).to(torch.int32),
+        }
+    )
+    generation.prepare_for_generation()
+    first = generation.generate(batch, greedy=True)
+    second = generation.generate(batch, greedy=True)
+    lengths = first["generation_lengths"]
+    assert bool((lengths > 0).all()), "Empty generation"
+    assert torch.isfinite(first["logprobs"]).all(), "Nonfinite generation logprobs"
+    assert torch.equal(first["output_ids"], second["output_ids"]), (
+        "Greedy generation changed with fixed weights"
+    )
+    texts = []
+    for i, prompt_length in enumerate(batch["input_lengths"]):
+        start = int(prompt_length)
+        texts.append(
+            tokenizer.decode(first["output_ids"][i, start : start + int(lengths[i])])
+        )
+    return {
+        "generation_lengths": lengths.tolist(),
+        "texts": texts,
+        "deterministic": True,
+    }
+
+
+def policy_probe(cluster: Any, config: Any, tokenizer: Any) -> dict[str, Any]:
+    """Construct and exercise the policy using the extracted factory."""
     from nemo_rl.runtime.policy import build_trainer
 
     report("construct_policy")
@@ -129,88 +207,21 @@ def policy_probe(cluster: Any, config: Any, tokenizer: Any) -> dict[str, Any]:
         checkpointing=False,
     )
     try:
-        torch.manual_seed(42)
-        ids = torch.randint(100, min(len(tokenizer), 4000), (2, 64))
-        mask = torch.ones_like(ids, dtype=torch.float32)
-        token_mask = mask.clone()
-        token_mask[:, :8] = 0
-        batch = BatchedDataDict(
-            {
-                "input_ids": ids,
-                "input_lengths": torch.full((2,), 64, dtype=torch.int32),
-                "attention_mask": mask,
-                "token_mask": token_mask,
-                "sample_mask": torch.ones(2),
-            }
-        )
-        policy.prepare_for_lp_inference()
-        before = policy.get_logprobs(batch)["logprobs"].float().cpu().clone()
-        assert torch.isfinite(before).all(), "Initial logprobs are nonfinite"
-        policy.prepare_for_training()
-        steps = []
-        for step in range(2):
-            result = policy.train(batch, NLLLossFn())
-            metrics = {k: float(result[k]) for k in ("loss", "grad_norm")}
-            assert all(math.isfinite(v) for v in metrics.values()), metrics
-            assert metrics["grad_norm"] > 0, metrics
-            steps.append(metrics)
-            report("train_step", step=step, **metrics)
-        policy.prepare_for_lp_inference()
-        after = policy.get_logprobs(batch)["logprobs"].float().cpu()
-        assert torch.isfinite(after).all(), "Updated logprobs are nonfinite"
-        delta = float((after - before).abs().max())
-        assert delta > 1e-6, "Optimizer steps did not change predictions"
-        return {
-            "construction_seconds": elapsed,
-            "steps": steps,
-            "max_logprob_change": delta,
-        }
+        return {"construction_seconds": elapsed, **exercise_policy(policy, tokenizer)}
     finally:
         policy.shutdown()
 
 
 def generation_probe(cluster: Any, config: Any, tokenizer: Any) -> dict[str, Any]:
-    """Generate twice with fixed checkpoint weights and deterministic sampling."""
-    import torch
-
-    from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+    """Construct and exercise generation using the extracted factory."""
     from nemo_rl.runtime.generation import build_generation
 
     report("construct_generation")
     generation, elapsed = build_generation(cluster, config, tokenizer=tokenizer)
     try:
-        prompts = ["The capital of France is", "One plus one equals"]
-        encoded = tokenizer(
-            prompts, padding=True, return_tensors="pt", padding_side="right"
-        )
-        batch = BatchedDataDict(
-            {
-                "input_ids": encoded["input_ids"],
-                "input_lengths": encoded["attention_mask"].sum(dim=1).to(torch.int32),
-            }
-        )
-        generation.prepare_for_generation()
-        first = generation.generate(batch, greedy=True)
-        second = generation.generate(batch, greedy=True)
-        lengths = first["generation_lengths"]
-        assert bool((lengths > 0).all()), "Empty generation"
-        assert torch.isfinite(first["logprobs"]).all(), "Nonfinite generation logprobs"
-        assert torch.equal(first["output_ids"], second["output_ids"]), (
-            "Greedy generation changed with fixed weights"
-        )
-        texts = []
-        for i, prompt_length in enumerate(batch["input_lengths"]):
-            start = int(prompt_length)
-            texts.append(
-                tokenizer.decode(
-                    first["output_ids"][i, start : start + int(lengths[i])]
-                )
-            )
         return {
             "construction_seconds": elapsed,
-            "generation_lengths": lengths.tolist(),
-            "texts": texts,
-            "deterministic": True,
+            **exercise_generation(generation, tokenizer),
         }
     finally:
         generation.shutdown()
