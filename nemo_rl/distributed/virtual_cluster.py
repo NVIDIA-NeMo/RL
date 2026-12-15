@@ -852,8 +852,19 @@ def prepare_segment_topology(
     Args:
         segment_size: Nodes per NVLink domain segment. ``None`` disables topology logic.
         num_nodes: Number of nodes to select.
-        topology: Pre-fetched topology dict; fetched automatically when ``None``.
+        topology: Pre-fetched remainder topology dict for follow-up allocations
+            (e.g. inference or multi-teacher OPD slicing ``remaining_node_ids``).
+            When ``None`` (initial cluster snapshot), topology is fetched from
+            Ray and nodes already lacking sufficient unreserved GPUs are excluded
+            before segment selection; when supplied explicitly, occupancy
+            filtering is skipped so earlier domain-only sibling placements do not
+            invalidate the remainder slice.
         role: Label used in progress messages (e.g. ``"training"``, ``"inference"``).
+        min_free_gpus: Minimum unreserved GPUs required on a node (in GPU units)
+            during initial-snapshot occupancy filtering. When ``None`` (default),
+            only fully occupied nodes (0 free GPUs) are excluded; when set to a
+            positive float (e.g. ``float(gpus_per_node)``), nodes with fewer than
+            ``min_free_gpus`` unreserved GPUs are excluded.
 
     Returns:
         ``(node_resource_constraints, remaining_node_ids, topology)``

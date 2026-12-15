@@ -17,6 +17,7 @@ from typing import Any, Dict, List, NotRequired, Optional, Tuple, TypedDict
 
 import ray
 import torch
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
 from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.data.interfaces import LLMMessageLogType, TaskDataSpec
@@ -35,6 +36,41 @@ from nemo_rl.models.generation.interfaces import GenerationDatumSpec
 from nemo_rl.models.generation.vllm import VllmConfig
 from nemo_rl.models.policy import DynamicBatchingConfig, SequencePackingConfig
 from nemo_rl.models.policy.lm_policy import Policy
+
+
+class RewardModelResourcesConfig(BaseModel):
+    """Typed resource and placement configuration for RewardModelEnvironment."""
+
+    model_config = ConfigDict(extra="allow")
+
+    num_nodes: StrictInt = Field(gt=0)
+    gpus_per_node: StrictInt = Field(gt=0)
+    segment_size: Optional[StrictInt] = None
+    node_resource_constraints: Optional[List[Dict[str, float]]] = None
+
+    @model_validator(mode="after")
+    def _validate_placement_controls(self) -> "RewardModelResourcesConfig":
+        if self.node_resource_constraints is not None:
+            for constraint in self.node_resource_constraints:
+                reserved_keys = set(constraint) & {"CPU", "GPU"}
+                if reserved_keys:
+                    raise ValueError(
+                        "RewardModelEnvironment resources.node_resource_constraints "
+                        f"must not override reserved Ray keys {sorted(reserved_keys)}."
+                    )
+            return self
+        if self.segment_size is not None:
+            if self.segment_size <= 0:
+                raise ValueError(
+                    "RewardModelEnvironment resources.segment_size must be a "
+                    f"positive integer, got {self.segment_size!r}."
+                )
+            if self.num_nodes % self.segment_size != 0:
+                raise ValueError(
+                    f"RewardModelEnvironment resources.num_nodes ({self.num_nodes}) "
+                    f"must be divisible by resources.segment_size ({self.segment_size})."
+                )
+        return self
 
 
 class RewardModelEnvironmentConfig(TypedDict):
@@ -64,7 +100,7 @@ class RewardModelEnvironmentConfig(TypedDict):
     batch_size: int
     checkpoint_path: str
     logprob_batch_size: int
-    resources: Dict[str, Any]
+    resources: RewardModelResourcesConfig | Dict[str, Any]
     automodel_cfg: Optional[Dict[str, Any]]
     dynamic_batching: DynamicBatchingConfig = {"enabled": False}
     sequence_packing: NotRequired[SequencePackingConfig] = {"enabled": False}
@@ -150,42 +186,19 @@ class RewardModelEnvironment(EnvironmentInterface):
 
         # Remove CUDA_VISIBLE_DEVICES to let ray fully control the GPU allocation
         os.environ.pop("CUDA_VISIBLE_DEVICES", None)
-        rm_num_nodes = self.config["resources"]["num_nodes"]
-        rm_gpus_per_node = self.config["resources"]["gpus_per_node"]
-        node_resource_constraints = self.config["resources"].get(
-            "node_resource_constraints"
+        resources_cfg = RewardModelResourcesConfig.model_validate(
+            self.config["resources"]
         )
-        if node_resource_constraints is not None:
-            for constraint in node_resource_constraints:
-                reserved_keys = set(constraint) & {"CPU", "GPU"}
-                if reserved_keys:
-                    raise ValueError(
-                        "RewardModelEnvironment resources.node_resource_constraints "
-                        f"must not override reserved Ray keys {sorted(reserved_keys)}."
-                    )
-        else:
-            segment_size = self.config["resources"].get("segment_size")
-            if segment_size is not None:
-                if (
-                    isinstance(segment_size, bool)
-                    or not isinstance(segment_size, int)
-                    or segment_size <= 0
-                ):
-                    raise ValueError(
-                        "RewardModelEnvironment resources.segment_size must be a "
-                        f"positive integer, got {segment_size!r}."
-                    )
-                if rm_num_nodes % segment_size != 0:
-                    raise ValueError(
-                        f"RewardModelEnvironment resources.num_nodes ({rm_num_nodes}) "
-                        f"must be divisible by resources.segment_size ({segment_size})."
-                    )
-                node_resource_constraints, _, _ = prepare_segment_topology(
-                    segment_size,
-                    rm_num_nodes,
-                    role="reward_model",
-                    min_free_gpus=float(rm_gpus_per_node),
-                )
+        rm_num_nodes = resources_cfg.num_nodes
+        rm_gpus_per_node = resources_cfg.gpus_per_node
+        node_resource_constraints = resources_cfg.node_resource_constraints
+        if node_resource_constraints is None and resources_cfg.segment_size is not None:
+            node_resource_constraints, _, _ = prepare_segment_topology(
+                resources_cfg.segment_size,
+                rm_num_nodes,
+                role="reward_model",
+                min_free_gpus=float(rm_gpus_per_node),
+            )
         self.virtual_cluster = RayVirtualCluster(
             name="grpo_reward_model_cluster",
             bundle_ct_per_node_list=[rm_gpus_per_node] * rm_num_nodes,
