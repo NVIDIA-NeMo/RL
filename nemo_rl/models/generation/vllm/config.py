@@ -72,8 +72,8 @@ class VllmSpecificArgs(TypedDict):
     # Model family whose appended messages are tokenized without rendering the
     # history. Requires tito_interface; None bridges every continuation.
     tito_model: NotRequired[Literal["qwen3"] | None]
-    # Gym root reasons that fail a call instead of re-rendering its history from
-    # text. Requires tito_interface; first_call cannot be rejected.
+    # Gym root reasons that fail a call rather than starting a new root.
+    # Requires tito_interface; first_call cannot be rejected.
     tito_reject_root_reasons: NotRequired[list[str]]
     # Optional video contract. When present, NeMo RL registers its TorchCodec
     # loader and uses these exact sampling values on both sides of GRPO.

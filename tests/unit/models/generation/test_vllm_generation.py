@@ -6717,6 +6717,13 @@ def _setup_tito_interface(monkeypatch, *, reject_root_reasons=(), vllm_cfg=None)
 
 def _tito_preprocess(monkeypatch, online, request, engine_prompt):
     """Run the chat preprocessing over a stubbed full-history rendering."""
+    request.build_chat_params = MagicMock(
+        return_value=types.SimpleNamespace(
+            with_defaults=MagicMock(
+                return_value=types.SimpleNamespace(chat_template_kwargs={})
+            )
+        )
+    )
     monkeypatch.setattr(
         sys.modules["vllm.renderers.online_renderer"].OnlineRenderer,
         "preprocess_chat",
@@ -7006,10 +7013,17 @@ def test_tito_model_submits_incremental_tokens_without_a_render(
     )
     worker._capture_admission = MagicMock(return_value=admission)
     online.model_config = types.SimpleNamespace(max_model_len=64)
+    effective_kwargs = {"enable_thinking": False}
+    chat_params = types.SimpleNamespace(
+        with_defaults=MagicMock(
+            return_value=types.SimpleNamespace(chat_template_kwargs=effective_kwargs)
+        )
+    )
     request = types.SimpleNamespace(
         required_prefix_token_ids=None,
         parallel_tool_calls=parallel_tool_calls,
         kv_transfer_params=None,
+        build_chat_params=MagicMock(return_value=chat_params),
     )
     forwarded = []
 
@@ -7036,6 +7050,9 @@ def test_tito_model_submits_incremental_tokens_without_a_render(
     assert request.kv_transfer_params is None
     assert request.parallel_tool_calls is parallel_tool_calls
     assert plan.call_args.kwargs["messages"] == [{"role": "user", "content": "new"}]
+    request.build_chat_params.assert_called_once_with(None, "string")
+    chat_params.with_defaults.assert_called_once_with(None)
+    assert plan.call_args.kwargs["template_kwargs"] is effective_kwargs
     worker._begin_request_capture.assert_called_once()
     capture = worker._begin_request_capture.call_args
     assert capture.args == (request, [1, 2, 9, 7, 8])
