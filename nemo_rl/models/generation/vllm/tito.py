@@ -159,10 +159,6 @@ async def _plan(
             f"but the admission records {serving.prev_len}"
         )
     incremental_tokenizer.validate_prefix(tokenizer, parent)
-    template_kwargs = {
-        **(default_template_kwargs or {}),
-        **(getattr(request, "chat_template_kwargs", None) or {}),
-    }
     started = time.perf_counter()
     suffix = await asyncio.to_thread(
         incremental_tokenizer.encode_suffix,
@@ -193,7 +189,7 @@ async def plan_incremental_continuation(
         worker: The generation worker that hosts token capture.
         request: The chat completion request.
         messages: The request's messages as the client sent them.
-        default_template_kwargs: The server's default chat-template arguments.
+        template_kwargs: Effective chat-template arguments normalized by vLLM.
 
     Returns:
         The parent's tokens and the tokens that continue it, or ``None`` when
@@ -213,7 +209,7 @@ async def plan_incremental_continuation(
             worker=worker,
             request=request,
             messages=messages,
-            default_template_kwargs=default_template_kwargs,
+            template_kwargs=template_kwargs,
             trace=trace,
         )
         trace.outcome, trace.reason = "incremental", "matched"
