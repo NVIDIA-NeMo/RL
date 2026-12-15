@@ -1,14 +1,23 @@
 (() => {
     // Sphinx used dotted Python names. Fern uses dashes between the same name parts.
-    const apiModulePath = /^\/nemo\/rl\/(?:nightly\/)?nemo-rl\/nemo_rl\/([a-zA-Z_]\w*(?:\/[a-zA-Z_]\w*)*)\/?$/;
-    const dottedSymbol = /^nemo_rl(?:\.[a-zA-Z_]\w*){2,}$/;
+    const docsPath = /^\/nemo\/rl\/(?:nightly\/)?(.+?)\/?$/;
+    const apiModulePath = /^nemo-rl\/nemo_rl\/([a-zA-Z_]\w*(?:\/[a-zA-Z_]\w*)*)$/;
+    const packagePages = new Map([
+        ["api-reference/nemo-rl", "nemo_rl"],
+        ["api-reference/nemo-rl-package-info", "nemo_rl.package_info"],
+        ["api-reference/nemo-rl-transformers-compat", "nemo_rl.transformers_compat"],
+    ]);
+    const dottedSymbol = /^nemo_rl(?:\.[a-zA-Z_]\w*)+$/;
     let stopWaiting;
 
     function followLegacyFragment() {
         stopWaiting?.();
         const { href, pathname, hash } = window.location;
-        const module = pathname.match(apiModulePath);
-        if (!module || !hash) return;
+        const page = pathname.match(docsPath)?.[1];
+        if (!page || !hash) return;
+        const module = page.match(apiModulePath)?.[1];
+        const moduleName = module ? "nemo_rl." + module.replaceAll("/", ".") : packagePages.get(page);
+        if (!moduleName) return;
 
         let symbol;
         try {
@@ -16,8 +25,7 @@
         } catch {
             return;
         }
-        const modulePrefix = "nemo_rl." + module[1].replaceAll("/", ".") + ".";
-        if (!dottedSymbol.test(symbol) || !symbol.startsWith(modulePrefix)) return;
+        if (!dottedSymbol.test(symbol) || !symbol.startsWith(moduleName + ".")) return;
 
         function scrollToSymbol() {
             if (window.location.href !== href || document.getElementById(symbol)) return true;
