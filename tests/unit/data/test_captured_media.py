@@ -96,13 +96,19 @@ class Span:
     is_embed: torch.Tensor | None = None
 
 
-def engine_prompt(tokens, images=()):
-    """Images are ordered (span, CHW pixels) pairs, like vLLM processor outputs."""
+def engine_prompt(tokens, images=(), patch_size=1):
+    """Images are ordered (span, CHW pixels) pairs.
+
+    Each image is handed over patch-packed, as vLLM's dynamic-resolution tiler does.
+    """
     items = []
     for span, pixels in images:
+        sizes = list(pixels.shape[-2:])
         data = {
-            "pixel_values_flat": pixels,
-            "imgs_sizes": list(pixels.shape[-2:]),
+            "pixel_values_flat": pack_images(
+                pixels.unsqueeze(0), torch.tensor([sizes]), patch_size=patch_size
+            )[0],
+            "imgs_sizes": sizes,
             "num_tokens_per_image": span.length
             if span.is_embed is None
             else int(span.is_embed.sum()),
@@ -1217,13 +1223,12 @@ def test_video_requires_every_committed_column(dp, column, reason):
     )
 
 
-def test_prepacked_image_matches_packing_the_chw_pixels():
+def test_prepacked_image_is_captured_as_is():
     """vLLM 0.35 hands over dynamic-resolution images already patch-packed."""
     from nemo_rl.data import captured_media
 
     chw = torch.arange(3 * 16 * 24, dtype=torch.float32).reshape(3, 16, 24)
-    sizes = torch.tensor([[16, 24]])
-    expected = pack_images(chw.unsqueeze(0), sizes, patch_size=8)
+    expected = pack_images(chw.unsqueeze(0), torch.tensor([[16, 24]]), patch_size=8)
 
     def tensors(pixels):
         return captured_media._processed_omni_tensors(
@@ -1232,13 +1237,42 @@ def test_prepacked_image_matches_packing_the_chw_pixels():
             patch_size=8,
         )
 
-    from_chw, chw_sizes = tensors(chw)
     from_packed, packed_sizes = tensors(expected[0])
-    torch.testing.assert_close(from_chw, expected, rtol=0, atol=0)
     torch.testing.assert_close(from_packed, expected, rtol=0, atol=0)
-    assert packed_sizes.tolist() == chw_sizes.tolist() == [[16, 24]]
+    assert packed_sizes.tolist() == [[16, 24]]
     with pytest.raises(MediaCaptureRejected, match="patch layout"):
         tensors(expected[0][:-1])
+    with pytest.raises(MediaCaptureRejected, match="patch-packed"):
+        tensors(chw)
+
+
+@pytest.mark.vllm
+def test_real_vllm_packed_image_layout_matches_pack_images():
+    """vLLM's own image packing must match pack_images element for element.
+
+    Capture stores vLLM's packed pixels as-is, and the trainer reads them in
+    pack_images' layout, so a reordered patch axis would scramble every image.
+    """
+    from vllm.transformers_utils.processors.nano_nemotron_vl import (
+        DynamicResolutionImageTiler,
+    )
+
+    images = [
+        torch.arange(3 * 16 * 24, dtype=torch.float32).reshape(3, 16, 24),
+        torch.rand(3, 8, 32),
+    ]
+    # The processor packs each request's images with this static method.
+    packed = DynamicResolutionImageTiler.stack(images, 8)
+    expected = torch.cat(
+        [
+            pack_images(
+                image.unsqueeze(0), torch.tensor([list(image.shape[-2:])]), patch_size=8
+            )
+            for image in images
+        ],
+        dim=1,
+    )
+    torch.testing.assert_close(packed, expected, rtol=0, atol=0)
 
 
 def test_native_video_rejects_inconsistent_frame_count():
