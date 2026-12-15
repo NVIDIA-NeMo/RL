@@ -1445,6 +1445,8 @@ def _apply_vllm_patches(
     # ModelFlag calls AutoConfig before vLLM registers Flint. Remove when the
     # vLLM environment uses Transformers >= 5.21.0 (huggingface/transformers#49824).
     if "flint" not in CONFIG_MAPPING:
-        from vllm.transformers_utils.configs import FlintConfig
+        from vllm.transformers_utils import configs
 
-        AutoConfig.register("flint", FlintConfig)
+        # External Gym pools can use older vLLM images without Flint support.
+        if hasattr(configs, "FlintConfig"):
+            AutoConfig.register("flint", configs.FlintConfig)

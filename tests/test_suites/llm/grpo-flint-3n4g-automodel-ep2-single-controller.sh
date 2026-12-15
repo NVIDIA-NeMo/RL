@@ -43,6 +43,7 @@ uv run tests/check_metrics.py "$JSON_METRICS.pending" \
     'set(data["train/loss"]) == set(data["train/gen_kl_error"])' \
     'all_finite(data["train/loss"])' \
     'all_finite(data["train/grad_norm"])' \
+    'max(data["train/grad_norm"]) > 0' \
     'set(data["train/weight_version_lag_max"].values()) == {0}' \
     'all_finite(data["train/gen_kl_error"])' \
     'median(data["train/gen_kl_error"]) < 0.005'

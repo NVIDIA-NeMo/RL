@@ -51,7 +51,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 import torch
-from transformers import CONFIG_MAPPING, AutoConfig, PreTrainedConfig
+from transformers import CONFIG_MAPPING, AutoConfig
 
 from nemo_rl.models.generation.score_centering import (
     extract_output_score_centering_samples,
@@ -764,8 +764,13 @@ def _install_fake_vllm_modules(monkeypatch):
     vllm_module.logger = logger_module
     monkeypatch.setitem(sys.modules, "vllm", vllm_module)
     monkeypatch.setitem(sys.modules, "vllm.logger", logger_module)
-    # The fake vLLM package has no transformers_utils submodule.
-    monkeypatch.setattr("transformers.CONFIG_MAPPING", {"flint": PreTrainedConfig})
+    # External Gym can run vLLM 0.32, whose configs module lacks FlintConfig.
+    transformers_utils = types.ModuleType("vllm.transformers_utils")
+    transformers_utils.configs = types.ModuleType("vllm.transformers_utils.configs")
+    monkeypatch.setitem(sys.modules, "vllm.transformers_utils", transformers_utils)
+    monkeypatch.setitem(
+        sys.modules, "vllm.transformers_utils.configs", transformers_utils.configs
+    )
 
 
 def _stub_vllm_patches(monkeypatch, captured_extra_env_vars):
@@ -806,6 +811,7 @@ def test_apply_vllm_patches_registers_flint(
         register.assert_not_called()
 
 
+@pytest.mark.usefixtures("isolated_auto_config")
 def test_apply_vllm_patches_forwards_extra_env_vars(monkeypatch):
     _install_fake_vllm_modules(monkeypatch)
     captured_extra_env_vars = []
