@@ -146,6 +146,7 @@ run_sc_gym_real_quant_case() {
         ++policy.megatron_cfg.gradient_accumulation_fusion=false \
         ++policy.generation.quant_cfg=null \
         ++policy.generation.real_quant=true \
+        ++policy.generation.real_quant_export_cpu_offload=false \
         grpo.max_num_steps=2 \
         "$@"
 
