@@ -163,6 +163,22 @@ If its dependencies differ, put that Gym at `3rdparty/Gym-workspace/Gym` in a Ne
 
 The image records which Gym it holds in `/opt/nemo_rl_gym_source`: `pinned` when it matches the Gym in the NeMo RL source, or `external (differs from the pinned Gym)` with the number of differing files.
 
+## Prebuilding NeMo Gym Environments
+
+NeMo Gym servers (for example `code_gen` or `math_with_judge`) each run in their own virtual environment. By default the image has none of them, and they are built when a job first starts each server. To build them into the image instead, list one or more NeMo Gym configs in `NEMO_GYM_PREFETCH_CONFIGS`. The environments go in `/opt/gym_venvs` (`NEMO_GYM_VENV_DIR`):
+
+```sh
+docker buildx build -f docker/Dockerfile \
+    --build-arg NEMO_GYM_PREFETCH_CONFIGS="examples/nemo_gym/prefetch_ultra_all_envs.yaml" \
+    --tag <registry>/nemo-rl:latest \
+    .
+```
+
+- It needs the `nemo_gym` extra. If `NRL_EXTRAS` leaves it out, the build fails.
+- Each config must be under `examples/` (or inside the NeMo Gym tree). This step runs before the rest of the NeMo RL source is copied in, so a config anywhere else is not found.
+- `nemo_gym_env.yaml` is not read here, for the same reason.
+- This step is slow, but a change only to the rest of `nemo_rl/`, `tools/`, `tests/` or `docs/` does not re-run it. A change under `examples/`, to the dependencies (`pyproject.toml`, `uv.lock`, `3rdparty/`, which includes NeMo Gym) or to the build arguments does.
+
 ## Example: a Smaller Image for One Setup
 
 The build arguments above can be combined. This builds only the Megatron, vLLM and NeMo Gym backends, for GB300 only, to run as root, with a Gym tree from another directory:
@@ -188,6 +204,7 @@ docker buildx build -f docker/Dockerfile \
 | `ROOT_ONLY` | [Root-Only Image](#root-only-image) |
 | `STRIP_UV_CACHE` | [Stripping the uv Cache](#stripping-the-uv-cache) |
 | `nemo-gym` build context | [NeMo Gym Source From Another Directory](#nemo-gym-source-from-another-directory) |
+| `NEMO_GYM_PREFETCH_CONFIGS` | [Prebuilding NeMo Gym Environments](#prebuilding-nemo-gym-environments) |
 
 ## Custom Setup Commands
 
