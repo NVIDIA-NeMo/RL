@@ -164,7 +164,7 @@ class MegatronWeightSynchronizer(WeightSynchronizer):
         # The engine serves continuously in non-colocated mode; pause it exactly
         # around the swap.
         with timed_phase("prepare_for_generation/suspend_for_refit"):
-            self._generation.suspend_for_refit()
+            self._generation.suspend_for_refit(timeout_s=self._refit_timeout_s)
         if self._offload_policy_before_refit:
             with timed_phase("prepare_for_generation/offload_policy"):
                 self._policy.offload_before_refit()
@@ -205,7 +205,7 @@ class MegatronWeightSynchronizer(WeightSynchronizer):
         with timed_phase("prepare_for_generation/prepare_kv_cache"):
             self._generation.prepare_for_generation(tags=["kv_cache"])
         with timed_phase("prepare_for_generation/resume_after_refit"):
-            self._generation.resume_after_refit()
+            self._generation.resume_after_refit(timeout_s=self._refit_timeout_s)
         self._stale = False
         return {}
 

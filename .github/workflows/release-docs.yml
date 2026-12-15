@@ -80,6 +80,8 @@ on:
 
 jobs:
   build-docs:
+    permissions:
+      contents: read
     uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_build_docs.yml@563a769458cf1428194be49cb4de575b72d739e8 # v0.80.2
     with:
       ref: ${{ inputs.github-ref }}
@@ -91,8 +93,9 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: NVIDIA-NeMo/FW-CI-templates
-          ref: v0.74.0
+          ref: 859ae21dd5588c87e3bde499ddab7a3025773e8d # v0.74.0 # pragma: allowlist secret
           path: FW-CI-templates
+          persist-credentials: false
 
       - uses: ./FW-CI-templates/.github/actions/publish-docs
         # This workflow runs either on main, or on a version tag. Any other git ref will lead

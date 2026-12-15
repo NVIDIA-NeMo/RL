@@ -9,8 +9,16 @@ defaults: legacy_environment_servers/super_rlvr.yaml
 env:
   should_use_nemo_gym: true
   nemo_gym:
+    # code_gen requires sandbox_config.image, and the dry run validates it. The dry run starts no
+    # sandbox, so any string works here.
+    code_gen:
+      resources_servers:
+        code_gen:
+          sandbox_config:
+            image: prefetch-placeholder
     swe_pivot_single_step_tool_use_with_argument_comparison_environment_server:
       environment_servers:
+        _delete_key: single_agent_turn_legacy
         legacy_agent:
           entrypoint: app.py
           agent_server:
@@ -59,6 +67,9 @@ env:
     - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
     - resources_servers/math_with_judge/configs/math_with_judge.yaml
     - resources_servers/code_gen/configs/code_gen.yaml
+    # code_gen also needs the `sandbox` provider block it references. The dry run starts no
+    # sandbox, so the local provider, which needs no credentials, is enough.
+    - nemo_gym/sandbox/providers/local/configs/local.yaml
     - resources_servers/workplace_assistant/configs/workplace_assistant.yaml
     - resources_servers/mcqa/configs/mcqa.yaml
     - resources_servers/instruction_following/configs/instruction_following.yaml

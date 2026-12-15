@@ -21,27 +21,40 @@ hour three of a run.
 """
 
 import warnings
+from contextlib import AbstractContextManager, nullcontext
 from typing import get_args
+from unittest.mock import MagicMock
 
 import pytest
 from pydantic import ValidationError
 
-from nemo_rl.algorithms.async_utils.staleness_sampler import SamplerConfig
+from nemo_rl.algorithms.advantage_estimator import GRPOAdvantageEstimator
+from nemo_rl.algorithms.async_utils.staleness_sampler import (
+    CustomSamplerConfig,
+    QueueRecycleSampler,
+    QueueRecycleSamplerConfig,
+    SamplerConfig,
+)
 from nemo_rl.algorithms.grpo import GRPOConfig
 from nemo_rl.algorithms.loss import ClippedPGLossConfig
-from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.single_controller_utils.config import (
     AsyncRLConfig,
     FleetHealthConfig,
+    ForestConfig,
     GenerationRouterConfig,
     MasterConfig,
+    RefitActorConfig,
     RolloutFailureConfig,
     TokenCaptureConfig,
-    WatchdogConfig,
     logprob_passes_required,
     validate_single_controller_config,
 )
-from nemo_rl.algorithms.single_controller_utils.setup import _build_retry_policy
+from nemo_rl.algorithms.single_controller_utils.setup import (
+    _build_retry_policy,
+    setup_single_controller,
+)
+from nemo_rl.algorithms.single_controller_utils.watchdog import WatchdogConfig
+from nemo_rl.utils.checkpoint import CheckpointingConfig
 
 
 def _all_sampler_names() -> list[str]:
@@ -63,13 +76,18 @@ def _master_config(*, num_prompts_per_step: int = 8, **async_kwargs) -> MasterCo
             **async_kwargs,
         ),
         grpo=GRPOConfig.model_construct(
+            val_period=0,
             num_prompts_per_step=num_prompts_per_step,
             num_generations_per_prompt=4,
             skip_reference_policy_logprobs_calculation=False,
         ),
         policy={
             "train_global_batch_size": num_prompts_per_step * 4,
-            "generation": {"backend": "vllm", "colocated": {"enabled": False}},
+            "generation": {
+                "backend": "vllm",
+                "vllm_cfg": {"http_api_server_count": 1},
+                "colocated": {"enabled": False},
+            },
         },
         loss_fn=ClippedPGLossConfig(
             reference_policy_kl_penalty=0,
@@ -77,8 +95,124 @@ def _master_config(*, num_prompts_per_step: int = 8, **async_kwargs) -> MasterCo
             force_on_policy_ratio=False,
         ),
         env={"should_use_nemo_gym": True},
-        checkpointing={"enabled": False, "metric_name": None},
+        checkpointing=CheckpointingConfig.model_construct(
+            enabled=False, metric_name=None
+        ),
     )
+
+
+class InheritedQueueRecycleSampler(QueueRecycleSampler):
+    """Custom sampler using the built-in FIFO selection and prefetch policy."""
+
+
+@pytest.fixture(
+    params=[
+        QueueRecycleSamplerConfig(),
+        CustomSamplerConfig(
+            target="nemo_rl.algorithms.async_utils.staleness_sampler:QueueRecycleSampler",
+            max_staleness_versions=8,
+        ),
+        CustomSamplerConfig(
+            target=f"{__name__}:InheritedQueueRecycleSampler", max_staleness_versions=8
+        ),
+    ],
+    ids=["built-in", "custom-target", "custom-subclass"],
+)
+def queue_sampler(request: pytest.FixtureRequest) -> SamplerConfig:
+    return request.param
+
+
+def test_queue_recycle_rejects_dynamic_filtering(queue_sampler: SamplerConfig) -> None:
+    cfg = _master_config(sampler=queue_sampler)
+    cfg.grpo.max_num_epochs = None
+    cfg.grpo.use_dynamic_sampling = True
+    with pytest.raises(ValueError, match="queue_recycle.*use_dynamic_sampling"):
+        validate_single_controller_config(cfg)
+
+
+@pytest.mark.parametrize(("val_period", "val_at_end"), [(1, False), (0, True)])
+def test_queue_recycle_rejects_validation_that_drains_training(
+    queue_sampler: SamplerConfig, val_period: int, val_at_end: bool
+) -> None:
+    cfg = _master_config(sampler=queue_sampler)
+    cfg.grpo.max_num_epochs = None
+    cfg.grpo.val_period = val_period
+    cfg.grpo.val_at_end = val_at_end
+    with pytest.raises(ValueError, match="queue_recycle.*periodic or final validation"):
+        validate_single_controller_config(cfg)
+
+
+def test_queue_recycle_requires_cycling_and_full_batches(
+    queue_sampler: SamplerConfig,
+) -> None:
+    cfg = _master_config(sampler=queue_sampler)
+    cfg.grpo.max_num_epochs = 1
+    with pytest.raises(ValueError, match="queue_recycle uses a cycling dataset"):
+        validate_single_controller_config(cfg)
+    cfg.grpo.max_num_epochs = None
+    validate_single_controller_config(cfg)
+    cfg.async_rl.min_groups_for_streaming_train = 1
+    with pytest.raises(
+        ValueError, match="queue_recycle requires complete prompt batches"
+    ):
+        validate_single_controller_config(cfg)
+
+
+def test_queue_recycle_requires_space_for_one_waiting_group(
+    queue_sampler: SamplerConfig,
+) -> None:
+    cfg = _master_config(sampler=queue_sampler, max_buffered_rollouts=0)
+    cfg.grpo.max_num_epochs = None
+    with pytest.raises(ValueError, match="max_buffered_rollouts.*required capacity"):
+        validate_single_controller_config(cfg)
+
+
+def test_queue_recycle_rejects_colocated_megatron(queue_sampler: SamplerConfig) -> None:
+    cfg = _master_config(sampler=queue_sampler)
+    cfg.grpo.max_num_epochs = None
+    cfg.policy["generation"] = {"backend": "megatron", "colocated": {"enabled": True}}
+    with pytest.raises(
+        ValueError, match="queue_recycle prefetch requires non-colocated"
+    ):
+        validate_single_controller_config(cfg)
+
+
+def test_queue_recycle_requires_positive_step_budget(
+    queue_sampler: SamplerConfig,
+) -> None:
+    cfg = _master_config(sampler=queue_sampler)
+    cfg.grpo.max_num_epochs = None
+    cfg.grpo.max_num_steps = 0
+    with pytest.raises(
+        ValueError, match=r"queue_recycle requires a positive grpo\.max_num_steps"
+    ):
+        validate_single_controller_config(cfg)
+
+
+@pytest.mark.parametrize(
+    ("groups_per_step", "inflight_prompts", "expectation"),
+    [
+        (4, 8, nullcontext()),
+        (3, 8, nullcontext()),  # Exactly 25% excess is accepted silently.
+        (4, 12, pytest.warns(UserWarning, match="max_inflight_prompts")),
+        (4, 16, pytest.warns(UserWarning, match="max_inflight_prompts")),  # 50%
+        (4, 20, pytest.raises(ValueError, match="max_inflight_prompts")),
+    ],
+)
+@pytest.mark.filterwarnings("error:.*max_inflight_prompts:UserWarning")
+def test_queue_recycle_inflight_limits(
+    groups_per_step: int,
+    inflight_prompts: int,
+    expectation: AbstractContextManager,
+) -> None:
+    cfg = _master_config(
+        sampler=QueueRecycleSamplerConfig(max_staleness_versions=2),
+        num_prompts_per_step=groups_per_step,
+        max_inflight_prompts=inflight_prompts,
+    )
+    cfg.grpo.max_num_epochs = None
+    with expectation:
+        validate_single_controller_config(cfg)
 
 
 def _single_forward_config() -> MasterConfig:
@@ -98,20 +232,12 @@ def test_single_forward_threshold_accepted_and_skips_policy_logprobs() -> None:
     assert logprob_passes_required(cfg, cfg.grpo) == (True, False)
 
 
-def test_single_forward_threshold_rejected_for_ppo() -> None:
-    cfg = _single_forward_config()
-    cfg.ppo = PPOConfig.model_construct()
-    cfg.grpo = None
-    with pytest.raises(ValueError, match="requires GRPO"):
-        validate_single_controller_config(cfg)
-
-
 def test_single_forward_threshold_rejected_for_forest_training() -> None:
     cfg = _single_forward_config()
-    # enabled=True so the "forest_training requires token_capture.enabled"
+    # enabled=True so the "forest.enabled requires token_capture.enabled"
     # check cannot stand in for the in-loss rejection.
     cfg.token_capture = TokenCaptureConfig.model_construct(
-        enabled=True, forest_training=True
+        enabled=True, forest=ForestConfig(enabled=True)
     )
     with pytest.raises(ValueError, match="seq_logprob_error_in_loss"):
         validate_single_controller_config(cfg)
@@ -122,6 +248,89 @@ def test_single_forward_threshold_requires_a_threshold() -> None:
     cfg.grpo.seq_logprob_error_threshold = None
     with pytest.raises(ValueError, match="requires seq_logprob_error_threshold"):
         validate_single_controller_config(cfg)
+
+
+@pytest.mark.parametrize("min_groups", [1, 8])
+def test_in_loss_filter_rejects_excluded_reward_statistics(min_groups: int) -> None:
+    cfg = _single_forward_config()
+    cfg.async_rl.min_groups_for_streaming_train = min_groups
+    cfg.grpo.masked_reward_policy = "exclude"
+
+    with pytest.raises(ValueError, match="masked_reward_policy.*exclude"):
+        validate_single_controller_config(cfg)
+
+
+@pytest.mark.parametrize("masked_reward_policy", ["include", "exclude"])
+def test_separate_filter_preserves_reward_policy(masked_reward_policy: str) -> None:
+    cfg = _single_forward_config()
+    cfg.loss_fn.seq_logprob_error_in_loss = False
+    cfg.grpo.masked_reward_policy = masked_reward_policy
+
+    validate_single_controller_config(cfg)
+    assert logprob_passes_required(cfg, cfg.grpo) == (True, False)
+
+
+def test_reinforce_plus_plus_requires_full_batch_statistics() -> None:
+    cfg = _master_config()
+    cfg.grpo.adv_estimator.name = "reinforce_plus_plus"
+    cfg.async_rl.min_groups_for_streaming_train = 2
+
+    with pytest.raises(ValueError, match="reinforce_plus_plus.*min_groups"):
+        validate_single_controller_config(cfg)
+
+    cfg.async_rl.min_groups_for_streaming_train = cfg.grpo.num_prompts_per_step
+    validate_single_controller_config(cfg)
+
+
+def test_streaming_uses_the_estimator_batch_requirement(monkeypatch) -> None:
+    """Changing an estimator's requirement must not need a new name check."""
+    monkeypatch.setattr(
+        GRPOAdvantageEstimator,
+        "requires_global_batch",
+        property(lambda self: True),
+        raising=False,
+    )
+    cfg = _master_config()
+    cfg.async_rl.min_groups_for_streaming_train = 2
+    with pytest.raises(ValueError, match="requires.*min_groups"):
+        validate_single_controller_config(cfg)
+
+    cfg.async_rl.min_groups_for_streaming_train = cfg.grpo.num_prompts_per_step
+    validate_single_controller_config(cfg)
+
+
+def test_refit_actor_accepted_with_non_colocated_nccl_refit() -> None:
+    validate_single_controller_config(
+        _master_config(refit_actor=RefitActorConfig(enabled=True))
+    )
+
+
+def test_refit_actor_rejected_with_colocated_generation() -> None:
+    # Megatron is the one backend the SingleController runs colocated.
+    cfg = _master_config(refit_actor=RefitActorConfig(enabled=True))
+    cfg.policy["generation"] = {"backend": "megatron", "colocated": {"enabled": True}}
+    with pytest.raises(ValueError, match="non-colocated"):
+        validate_single_controller_config(cfg)
+
+
+def test_refit_actor_rejected_with_non_nccl_refit_transport() -> None:
+    cfg = _master_config(refit_actor=RefitActorConfig(enabled=True))
+    cfg.policy["generation"]["refit_transport"] = "nixl"
+    with pytest.raises(ValueError, match="NCCL refit transports"):
+        validate_single_controller_config(cfg)
+
+
+def test_group_token_mean_requires_megatron_before_setup() -> None:
+    cfg = _master_config()
+    cfg.loss_fn.normalization = "group_token_mean"
+    cfg.policy["megatron_cfg"] = {"enabled": True}
+    validate_single_controller_config(cfg)
+    cfg.policy["megatron_cfg"]["enabled"] = False
+    # Missing setup fields must not hide this compatibility error.
+    with pytest.raises(
+        ValueError, match="group_token_mean requires SingleController GRPO"
+    ):
+        setup_single_controller(cfg, MagicMock(pad_token_id=0))
 
 
 class TestRolloutFailureValidation:
@@ -198,6 +407,36 @@ class TestRolloutFailureValidation:
         """Same reasoning one level up: these moved into rollout_failure sub-blocks."""
         with pytest.raises(ValidationError, match="moved"):
             AsyncRLConfig(**{old: 60.0})
+
+
+class TestStreamingChunkBounds:
+    def test_the_cap_is_unset_by_default(self):
+        """None is the pre-existing unbounded behaviour, and stays the default."""
+        assert AsyncRLConfig().max_groups_for_streaming_train is None
+
+    def test_a_cap_at_or_above_the_floor_is_accepted(self):
+        cfg = AsyncRLConfig(
+            min_groups_for_streaming_train=8, max_groups_for_streaming_train=8
+        )
+        assert cfg.max_groups_for_streaming_train == 8
+
+    def test_a_cap_below_the_floor_is_rejected_rather_than_silently_winning(self):
+        """Below the floor the clamp fires on every chunk, not just the tail.
+
+        The run would stream at the cap and the configured floor would never
+        apply -- dead config that still reads as if it bounds something.
+        """
+        with pytest.raises(ValidationError, match="no effect"):
+            AsyncRLConfig(
+                min_groups_for_streaming_train=32, max_groups_for_streaming_train=16
+            )
+
+    @pytest.mark.parametrize("cap", [0, -1])
+    def test_a_non_positive_cap_is_rejected(self, cap):
+        with pytest.raises(ValidationError, match="must be >= 1"):
+            AsyncRLConfig(
+                min_groups_for_streaming_train=1, max_groups_for_streaming_train=cap
+            )
 
 
 class TestWatchdogValidation:
@@ -335,19 +574,26 @@ class TestWrongPathFaultToleranceIsRejected:
                 rollout_failure=rollout_failure,
             ),
             grpo=GRPOConfig.model_construct(
+                val_period=0,
                 num_prompts_per_step=2,
                 num_generations_per_prompt=4,
                 skip_reference_policy_logprobs_calculation=False,
             ),
             policy={
                 "train_global_batch_size": 8,
-                "generation": {"backend": "vllm", "colocated": {"enabled": False}},
+                "generation": {
+                    "backend": "vllm",
+                    "vllm_cfg": {"http_api_server_count": 1},
+                    "colocated": {"enabled": False},
+                },
             },
             loss_fn=ClippedPGLossConfig(reference_policy_kl_penalty=0),
             env={"should_use_nemo_gym": use_nemo_gym},
             # Read by the metric_name check upstream #3429 added to this same
             # validator, which runs before the wrong-path check under test.
-            checkpointing={"enabled": False, "metric_name": None},
+            checkpointing=CheckpointingConfig.model_construct(
+                enabled=False, metric_name=None
+            ),
         )
 
     def test_gym_only_knobs_on_a_native_run_are_rejected(self):
@@ -551,8 +797,8 @@ class TestCombinationsThatCannotDoWhatTheyWereSetFor:
         )
         assert not any("min_step_batch_fraction" in m for m in self._messages(cfg))
 
-    def test_replacing_under_a_sampler_that_never_stamps_falls_back_to_shrinking(self):
-        """Replacement needs a step stamp to know which step it owes a group to."""
+    def test_replacing_under_windowed_is_warned_about(self):
+        """Its rollout keeps producing, so it never draws on a spare pool."""
         cfg = _master_config(
             sampler={"name": "windowed"},
             rollout_failure={"on_dropped_prompt": "replace"},
@@ -560,8 +806,21 @@ class TestCombinationsThatCannotDoWhatTheyWereSetFor:
         with pytest.warns(UserWarning, match="on_dropped_prompt"):
             validate_single_controller_config(cfg)
 
-    def test_a_stamping_sampler_is_not_warned_about(self):
-        cfg = _master_config(rollout_failure={"on_dropped_prompt": "replace"})
+    def test_replacing_under_weight_fifo_is_warned_about(self):
+        """A replacement lands in a newer weight bucket, so there is no spare pool."""
+        cfg = _master_config(
+            sampler={"name": "weight_fifo"},
+            rollout_failure={"on_dropped_prompt": "replace"},
+        )
+        with pytest.warns(UserWarning, match="on_dropped_prompt"):
+            validate_single_controller_config(cfg)
+
+    @pytest.mark.parametrize("sampler_name", ["in_order", "ready_first"])
+    def test_a_sampler_that_uses_the_pool_is_not_warned_about(self, sampler_name):
+        cfg = _master_config(
+            sampler={"name": sampler_name},
+            rollout_failure={"on_dropped_prompt": "replace"},
+        )
         assert not any("on_dropped_prompt" in m for m in self._messages(cfg))
 
     def test_a_reserve_larger_than_a_step_can_never_fill(self):
@@ -579,57 +838,93 @@ class TestCombinationsThatCannotDoWhatTheyWereSetFor:
         assert self._messages(_master_config()) == []
 
 
-class TestADropBudgetNeedsASamplerThatStamps:
-    """The one combination in this area that is rejected rather than warned about.
+class TestADropBudgetIsAcceptedUnderEverySampler:
+    """Each sampler but weight_fifo says where a lost group is charged.
 
-    An unstamped drop is not a pair of knobs cancelling out: the prompt is given up on
-    and no step is credited for it, so that step waits on a group nobody is generating.
-    Under ``weight_fifo`` the gate that stops the rollout pump running ahead also stops
-    it reaching exhaustion, so the "rollout exhausted" error never fires and the run
-    stalls silently -- which is why config load is the last place that can object.
+    A drop budget used to be rejected under a sampler that stamps no target step,
+    because the lost group was charged to no step and that step waited on a group
+    nobody was generating. See ``charge_step_for_lost_group``.
     """
 
-    @pytest.mark.parametrize("sampler_name", ["windowed", "weight_fifo", "ready_first"])
+    @pytest.mark.parametrize("sampler_name", ["windowed", "ready_first"])
     @pytest.mark.parametrize(
         "budget",
         [{"max_skipped_prompts": 1}, {"max_consecutive_dropped_prompts": 1}],
     )
-    def test_either_budget_under_any_unstamped_sampler_is_rejected(
+    def test_either_budget_is_accepted_under_a_sampler_that_stamps_nothing(
         self, sampler_name, budget
     ):
         cfg = _master_config(sampler={"name": sampler_name}, rollout_failure=budget)
-        with pytest.raises(ValueError, match="stamps no target step"):
+        validate_single_controller_config(cfg)
+
+    @pytest.mark.parametrize("on_dropped_prompt", ["shrink", "replace"])
+    @pytest.mark.parametrize(
+        "budget",
+        [{"max_skipped_prompts": 1}, {"max_consecutive_dropped_prompts": 1}],
+    )
+    def test_weight_fifo_rejects_a_nonzero_budget(self, budget, on_dropped_prompt):
+        """A lost group can neither be replaced nor charged to a weight bucket."""
+        cfg = _master_config(
+            sampler={"name": "weight_fifo"},
+            rollout_failure={**budget, "on_dropped_prompt": on_dropped_prompt},
+        )
+        with pytest.raises(ValueError, match="weight_fifo.*drop budget"):
             validate_single_controller_config(cfg)
 
-    def test_every_built_in_but_in_order_and_custom_is_covered(self):
-        """Read off the union, so a sampler added later is caught by default.
+    @pytest.mark.parametrize(
+        "target",
+        [
+            "nemo_rl.algorithms.async_utils.staleness_sampler:WeightFifoSampler",
+            "tests.unit.single_controller.test_sampler_interface:InheritedWeightFifoSampler",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "budget", ["max_skipped_prompts", "max_consecutive_dropped_prompts"]
+    )
+    def test_custom_fixed_weight_policy_rejects_a_nonzero_budget(self, target, budget):
+        cfg = _master_config(
+            sampler=CustomSamplerConfig(target=target, max_staleness_versions=0),
+            rollout_failure={budget: 1},
+        )
 
-        ready_first (#3582) landed between this PR's base and its rebase, inheriting the
-        None stamp like the rest. An allow-list would have let it straight through, and a
-        test that hardcoded the same list would have stayed green while it did.
-        """
-        exempt = {"in_order", "custom"}
-        covered = [n for n in _all_sampler_names() if n not in exempt]
-        assert covered, "the union should carry at least one unstamped sampler"
-        for sampler_name in covered:
+        with pytest.raises(ValueError, match="custom.*drop budget"):
+            validate_single_controller_config(cfg)
+
+    @pytest.mark.parametrize(
+        "budget", ["max_skipped_prompts", "max_consecutive_dropped_prompts"]
+    )
+    def test_queue_recycle_requires_fail_fast_rollout_failures(
+        self, budget, queue_sampler
+    ):
+        cfg = _master_config(sampler=queue_sampler, rollout_failure={budget: 1})
+        cfg.grpo.max_num_epochs = None
+        with pytest.raises(ValueError, match="queue_recycle requires fail-fast"):
+            validate_single_controller_config(cfg)
+
+    def test_every_remaining_built_in_accepts_the_budget(self):
+        """Read off the union, so a sampler added later is covered by default."""
+        built_ins = [
+            n
+            for n in _all_sampler_names()
+            if n not in ("custom", "weight_fifo", "queue_recycle")
+        ]
+        assert built_ins, "the union should carry at least one built-in sampler"
+        for sampler_name in built_ins:
             cfg = _master_config(
                 sampler={"name": sampler_name},
                 rollout_failure={"max_consecutive_dropped_prompts": 1},
             )
-            with pytest.raises(ValueError, match="stamps no target step"):
-                validate_single_controller_config(cfg)
+            validate_single_controller_config(cfg)
 
-    def test_shrink_mode_is_rejected_too_not_only_replace(self):
-        """The gap this closes: shrink is the default, so it was the silent one."""
+    def test_shrink_mode_is_accepted_too(self):
         cfg = _master_config(
-            sampler={"name": "weight_fifo"},
+            sampler={"name": "ready_first"},
             rollout_failure={
                 "max_consecutive_dropped_prompts": 2,
                 "on_dropped_prompt": "shrink",
             },
         )
-        with pytest.raises(ValueError, match="stamps no target step"):
-            validate_single_controller_config(cfg)
+        validate_single_controller_config(cfg)
 
     def test_a_stamping_sampler_carries_the_same_budget(self):
         cfg = _master_config(
@@ -650,10 +945,30 @@ class TestADropBudgetNeedsASamplerThatStamps:
         with pytest.warns(UserWarning, match="on_dropped_prompt"):
             validate_single_controller_config(cfg)
 
-    def test_a_custom_sampler_is_not_second_guessed(self):
-        """Whether it stamps is knowable only to its author, so neither set claims it."""
+    def test_a_compatible_custom_sampler_accepts_a_nonzero_budget(self):
         cfg = _master_config(
-            sampler={"name": "custom", "target": "my_pkg.samplers:MySampler"},
+            sampler=CustomSamplerConfig(
+                target="nemo_rl.algorithms.async_utils.staleness_sampler:InOrderSampler"
+            ),
             rollout_failure={"max_consecutive_dropped_prompts": 2},
         )
         validate_single_controller_config(cfg)
+
+    def test_a_zero_budget_still_accepts_a_compliant_custom_sampler(self):
+        """The interface check is unconditional, so the class is imported even with no
+        drop tolerated."""
+        cfg = _master_config(
+            sampler=CustomSamplerConfig(
+                target="nemo_rl.algorithms.async_utils.staleness_sampler:InOrderSampler"
+            )
+        )
+        validate_single_controller_config(cfg)
+
+    def test_a_zero_budget_rejects_a_custom_sampler_without_the_members(self):
+        cfg = _master_config(
+            sampler=CustomSamplerConfig(
+                target="tests.unit.single_controller.test_sampler_interface:NoDropAccounting"
+            )
+        )
+        with pytest.raises(ValueError, match="missing the required"):
+            validate_single_controller_config(cfg)

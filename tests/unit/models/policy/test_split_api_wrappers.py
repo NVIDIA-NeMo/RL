@@ -32,12 +32,12 @@ from __future__ import annotations
 from unittest.mock import MagicMock, patch
 
 import pytest
+import torch
 
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.schema import (
     DP_TRAIN_FIELDS,
     OPD_FULL_HIDDEN_STATES_FIELD,
-    OPD_FULL_LOGITS_FIELD,
     OPD_FULL_TEACHER_INDEX_FIELD,
     ROUTED_EXPERTS_FIELD,
 )
@@ -48,17 +48,30 @@ from nemo_rl.models.policy.tq_policy import TQPolicy
 class _SplitStubWorker(TQWorkerMixin):
     """Mixin host recording backend calls; fetch/attach are stubbed."""
 
-    def __init__(self, is_leader: bool = True):
+    def __init__(
+        self,
+        is_leader: bool = True,
+        *,
+        fetched=None,
+        row_order=None,
+        keep_mask=None,
+    ):
         self.calls: list[tuple] = []
         self._leader = is_leader
+        self._fetched = fetched
+        self._row_order = row_order
+        self._keep_mask = keep_mask
 
     def _fetch(self, meta):
         self.calls.append(("fetch", meta))
-        return {"data_from": meta}
+        return {"data_from": meta} if self._fetched is None else self._fetched
 
-    def _attach_or_repack_pack_metadata(self, data, meta):
+    def _attach_or_repack_with_order(self, data, meta):
         self.calls.append(("attach", meta))
-        return data
+        return data, self._row_order
+
+    def _write_back(self, meta, fields):
+        self.calls.append(("write_back", meta, fields))
 
     def _is_replica_leader(self) -> bool:
         return self._leader
@@ -69,6 +82,7 @@ class _SplitStubWorker(TQWorkerMixin):
 
     def train_microbatch(self, data):
         self.calls.append(("train_microbatch", data))
+        return self._keep_mask
 
     def finish_train_step(self):
         self.calls.append(("finish",))
@@ -105,6 +119,30 @@ class TestPreshardedWrappers:
         assert [c[0] for c in w.calls] == ["fetch", "attach", "train_microbatch"]
         assert w.calls[-1][1] == {"data_from": meta}
 
+    def test_in_loss_rejections_land_in_sample_mask_in_meta_order(self):
+        """Packing reordered the rows; the write must follow meta.sample_ids."""
+        meta = KVBatchMeta(
+            partition_id="train", task_name="train", sample_ids=["s0", "s1", "s2"]
+        )
+        # Fetched row j is meta row row_order[j] after the local repack.
+        w = _SplitStubWorker(
+            fetched={"sample_mask": torch.tensor([1.0, 1.0, 0.5])},
+            row_order=[2, 0, 1],
+            keep_mask=[1.0, 0.0, 1.0],
+        )
+        w.train_microbatch_presharded(meta=meta)
+        name, written_meta, fields = w.calls[-1]
+        assert name == "write_back" and written_meta is meta
+        # s2 kept (1.0); s0 rejected; s1 kept with its own weight.
+        assert fields["sample_mask"].tolist() == [0.0, 0.5, 1.0]
+
+    def test_mismatched_keep_mask_fails_loudly(self):
+        w = _SplitStubWorker(
+            fetched={"sample_mask": torch.tensor([1.0, 1.0])}, keep_mask=[1.0]
+        )
+        with pytest.raises(RuntimeError, match="keep mask has 1 rows"):
+            w.train_microbatch_presharded(meta=_meta())
+
     def test_finish_tags_replica_leader(self):
         leader = _SplitStubWorker(is_leader=True)
         twin = _SplitStubWorker(is_leader=False)
@@ -123,7 +161,11 @@ class TestPreshardedWrappers:
 def _make_tq_policy() -> tuple[TQPolicy, MagicMock]:
     """Bare TQPolicy with the attributes the split fan-out touches."""
     p = object.__new__(TQPolicy)
-    p.cfg = {"train_global_batch_size": 8, "train_micro_batch_size": 2}
+    p.cfg = {
+        "train_global_batch_size": 8,
+        "train_micro_batch_size": 2,
+        "make_sequence_length_divisible_by": 1,
+    }
     p._router_replay_enabled = False
     # opd_full off, as __init__ leaves it when the config block is absent.
     p._opd_full_field = None
@@ -330,90 +372,3 @@ class TestTQPolicyOPDFullColumn:
             OPD_FULL_HIDDEN_STATES_FIELD,
             OPD_FULL_TEACHER_INDEX_FIELD,
         ]
-
-    def test_prepare_step_registers_the_teacher_index_column(self):
-        p, _ = _make_tq_policy()
-        p._opd_full_field = OPD_FULL_HIDDEN_STATES_FIELD
-        p._opd_full_teacher_index_field = OPD_FULL_TEACHER_INDEX_FIELD
-        p.tq_partition_id = "train"
-        p.dp_client = MagicMock()
-
-        p.prepare_step(num_samples=4, group_size=2)
-
-        fields = p.dp_client.register_partition.call_args.kwargs["fields"]
-        assert fields == [
-            *DP_TRAIN_FIELDS,
-            OPD_FULL_HIDDEN_STATES_FIELD,
-            OPD_FULL_TEACHER_INDEX_FIELD,
-        ]
-
-    def test_prepare_val_partition_registers_the_teacher_index_column(self):
-        p, _ = _make_tq_policy()
-        p._opd_full_field = OPD_FULL_HIDDEN_STATES_FIELD
-        p._opd_full_teacher_index_field = OPD_FULL_TEACHER_INDEX_FIELD
-        p.dp_client = MagicMock()
-
-        p.prepare_val_partition(num_samples=4, partition_id="val")
-
-        fields = p.dp_client.register_partition.call_args.kwargs["fields"]
-        assert fields == [
-            *DP_TRAIN_FIELDS,
-            OPD_FULL_HIDDEN_STATES_FIELD,
-            OPD_FULL_TEACHER_INDEX_FIELD,
-        ]
-
-    def test_train_from_meta_requests_the_teacher_index_column(self):
-        p, _ = _make_tq_policy()
-        p._opd_full_field = OPD_FULL_HIDDEN_STATES_FIELD
-        p._opd_full_teacher_index_field = OPD_FULL_TEACHER_INDEX_FIELD
-        meta = _meta()
-        captured = []
-
-        class _Stop(Exception):
-            pass
-
-        def _capture(train_meta, **kwargs):
-            captured.append(train_meta)
-            raise _Stop
-
-        with (
-            patch.object(TQPolicy, "_packing_args", return_value=(None, None)),
-            patch(
-                "nemo_rl.models.policy.tq_policy.shard_meta_for_dp",
-                side_effect=_capture,
-            ),
-            pytest.raises(_Stop),
-        ):
-            p.train_from_meta(meta, loss_fn=MagicMock(), gbs=2, mbs=1)
-
-        assert captured[0].fields == [
-            *DP_TRAIN_FIELDS,
-            OPD_FULL_HIDDEN_STATES_FIELD,
-            OPD_FULL_TEACHER_INDEX_FIELD,
-        ]
-
-    def test_prepare_step_registers_the_teacher_payload_column(self):
-        """The TQ schema is fixed at registration.
-
-        A column missing there is rejected on the teacher's write rather than
-        silently created.
-        """
-        p, _ = _make_tq_policy()
-        p._opd_full_field = OPD_FULL_LOGITS_FIELD
-        p.tq_partition_id = "train"
-        p.dp_client = MagicMock()
-
-        p.prepare_step(num_samples=4, group_size=2)
-
-        fields = p.dp_client.register_partition.call_args.kwargs["fields"]
-        assert fields == [*DP_TRAIN_FIELDS, OPD_FULL_LOGITS_FIELD]
-
-    def test_prepare_step_leaves_the_schema_alone_when_opd_full_is_off(self):
-        p, _ = _make_tq_policy()
-        p.tq_partition_id = "train"
-        p.dp_client = MagicMock()
-
-        p.prepare_step(num_samples=4)
-
-        fields = p.dp_client.register_partition.call_args.kwargs["fields"]
-        assert fields == list(DP_TRAIN_FIELDS)

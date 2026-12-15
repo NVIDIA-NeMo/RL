@@ -34,22 +34,36 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Optional, cast
+from typing import TYPE_CHECKING, Any, Literal, Optional, cast
 
 import torch
 
-from nemo_rl.algorithms.advantage_estimator import GRPOAdvantageEstimator
+from nemo_rl.algorithms.advantage_estimator import (
+    GeneralizedAdvantageEstimator,
+    GRPOAdvantageEstimator,
+    create_advantage_estimator,
+)
+from nemo_rl.algorithms.forest_utils.logical_advantage import (
+    build_logical_owner_batch,
+)
 from nemo_rl.algorithms.grpo import (
     GRPOConfig,
     _apply_async_sample_masks,
     _binary_participation,
     _clip_grpo_advantages,
+    _votes_by_dataset_weight,
     compute_and_apply_seq_logprob_error_masking,
+    scale_rewards,
 )
 from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
     need_top_k_or_top_p_filtering,
 )
+from nemo_rl.algorithms.loss.interfaces import (
+    ObjectiveReduction,
+    make_objective_reduction,
+)
+from nemo_rl.algorithms.reward_functions import apply_reward_shaping
 from nemo_rl.algorithms.single_controller_utils.config import (
     AdvantageConfig,
     logprob_passes_required,
@@ -60,9 +74,14 @@ from nemo_rl.algorithms.single_controller_utils.debug_writer import (
     TrainChunk,
     make_debug_writer,
 )
-from nemo_rl.algorithms.single_controller_utils.logical_advantage import (
-    build_logical_owner_batch,
-    has_logical_owners,
+from nemo_rl.algorithms.single_controller_utils.masking_stats import (
+    accumulate_masking_stats,
+    new_masking_stats_accumulator,
+)
+from nemo_rl.algorithms.single_controller_utils.rollout_stats import (
+    accumulate_rollout_stats,
+    new_rollout_stats_accumulator,
+    stats_accumulator_to_rpc,
 )
 from nemo_rl.algorithms.single_controller_utils.utils import (
     AdvantagePartial,
@@ -72,11 +91,20 @@ from nemo_rl.algorithms.single_controller_utils.utils import (
     squeeze_trailing_unit_dim,
     tensor_field,
 )
+from nemo_rl.algorithms.utils import get_gdpo_reward_component_keys
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.async_utils import call_data_plane
 from nemo_rl.data_plane.grouping import group_index_column, row_group_ids
-from nemo_rl.data_plane.schema import INPUT_IDS, INPUT_LENGTHS
+from nemo_rl.data_plane.schema import (
+    AGENT_NAME_TAG,
+    DP_TRAIN_FIELDS,
+    INPUT_IDS,
+    INPUT_LENGTHS,
+    SAMPLER_TOPK_FIELDS,
+    has_logical_owners,
+)
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+from nemo_rl.models.generation.interfaces import sampler_replay_enabled
 
 if TYPE_CHECKING:
     # Annotation-only: importing ppo at runtime here would close a cycle
@@ -84,18 +112,77 @@ if TYPE_CHECKING:
     from nemo_rl.algorithms.ppo import PPOConfig
 
 
-# Estimators whose advantages for a row depend only on that row and the rest
-# of its prompt group, so a whole-group shard produces the same numbers as the
-# whole batch. That holds because the baseline keys on GROUP_ID_TAG: while it
-# keyed on prompt tokens, two groups sharing prompt text merged into one
-# baseline when they landed in the same call and separated when a shard split
-# them, which made grpo's advantages a function of num_advantage_workers.
-# Everything else reachable from _build_advantage_estimator reduces over the
-# entire batch -- gdpo and reinforce_plus_plus always, gae and raw_reward
-# whenever normalize_advantages is set -- and a shard is not that batch.
-# Membership is opt-in for exactly that reason: a new estimator counts as
-# unshardable until someone checks it.
-SHARD_INVARIANT_ESTIMATORS = frozenset({"grpo", "opd"})
+def validate_forest_estimator(estimator: Any, *, is_ppo: bool) -> None:
+    """Forest owners support the standard GRPO estimator and PPO's GAE."""
+    if is_ppo:
+        supported = isinstance(estimator, GeneralizedAdvantageEstimator)
+    else:
+        supported = isinstance(estimator, GRPOAdvantageEstimator)
+    if not supported:
+        raise ValueError(
+            "Forest logical owners require the standard GRPO estimator or PPO's GAE"
+        )
+
+
+def _train_fields_for_step(
+    *,
+    policy_logprobs_required: bool,
+    reference_logprobs_required: bool,
+    sampler_head_required: bool,
+) -> tuple[str, ...]:
+    """Return only the data-plane columns produced for this train step."""
+    fields = tuple(
+        field
+        for field in DP_TRAIN_FIELDS
+        if (policy_logprobs_required or field != "prev_logprobs")
+        and (reference_logprobs_required or field != "reference_policy_logprobs")
+    )
+    if sampler_head_required:
+        fields += SAMPLER_TOPK_FIELDS
+    return fields
+
+
+def agent_override_rows(
+    algo: Any, tags: Optional[list[dict[str, Any]]], num_rows: int
+) -> tuple[Optional[torch.Tensor], Optional[torch.Tensor], list[Optional[str]]]:
+    """Per-row overlong-filtering and reward-normalization switches.
+
+    Returns (overlong_rows, normalize_rows, row_agents). Both tensors are None
+    when ``grpo.agent_overrides`` is unset, so the run-wide flags apply
+    unchanged; otherwise each row takes its agent's override or the run-wide
+    value. ``normalize_rows`` stays None when no override sets
+    ``normalize_rewards``.
+    """
+    overrides = getattr(algo, "agent_overrides", None)
+    if not overrides:
+        return None, None, [None] * num_rows
+    row_agents: list[Optional[str]] = (
+        [tag.get(AGENT_NAME_TAG) for tag in tags]
+        if tags is not None
+        else [None] * num_rows
+    )
+    if len(row_agents) != num_rows:
+        raise ValueError(f"row tags cover {len(row_agents)} rows; expected {num_rows}")
+    overlong_rows = torch.tensor(
+        [
+            algo.agent_override_value(
+                agent, "overlong_filtering", algo.overlong_filtering
+            )
+            for agent in row_agents
+        ],
+        dtype=torch.bool,
+    )
+    normalize_rows = None
+    if any(o.normalize_rewards is not None for o in overrides.values()):
+        default = algo.adv_estimator.normalize_rewards
+        normalize_rows = torch.tensor(
+            [
+                algo.agent_override_value(agent, "normalize_rewards", default)
+                for agent in row_agents
+            ],
+            dtype=torch.bool,
+        )
+    return overlong_rows, normalize_rows, row_agents
 
 
 @dataclass(frozen=True)
@@ -111,6 +198,7 @@ class AdvantageStageConfig:
     opd_full_enabled: bool
     message_level_advantage_penalties_enabled: bool
     shardable: bool
+    objective_reduction: ObjectiveReduction
     # Where the per-step training dump writes, or None when it is disabled.
     # The stage owns the dump because it is the only place that still holds
     # the untruncated tensors: the controller stopped fetching them when the
@@ -119,6 +207,12 @@ class AdvantageStageConfig:
     filtering_on: bool = False
     # Which writer the dump uses; ignored while train_data_dump_dir is None.
     debug_writer: DebugWriterConfig = field(default_factory=DebugWriterConfig)
+    # token_capture.forest.owner_failure_scope; only Forest batches read it.
+    owner_failure_scope: Literal["owner", "row"] = "owner"
+    # Whether the finalizer may mask single rows of a valid owner (row scope or
+    # token_capture.forest.mask_uncontinued_roots); otherwise any masked row voids
+    # its owner.
+    finalizer_masks_rows: bool = False
 
     @classmethod
     def from_master_config(cls, master_config: Any) -> AdvantageStageConfig:
@@ -143,6 +237,8 @@ class AdvantageStageConfig:
         policy_logprobs, reference_logprobs = logprob_passes_required(
             master_config, algo_cfg
         )
+        forest = master_config.token_capture.forest
+        owner_failure_scope = forest.owner_failure_scope if forest.enabled else "owner"
         return cls(
             filtering_on=need_top_k_or_top_p_filtering(
                 TrainingSamplingParams(
@@ -161,7 +257,12 @@ class AdvantageStageConfig:
                 algo_cfg.invalid_tool_call_advantage is not None
                 or algo_cfg.malformed_thinking_advantage is not None
             ),
-            shardable=algo_cfg.adv_estimator.name in SHARD_INVARIANT_ESTIMATORS,
+            shardable=not create_advantage_estimator(
+                algo_cfg.adv_estimator, loss_cfg
+            ).requires_global_batch,
+            objective_reduction=make_objective_reduction(
+                loss_cfg.resolved_normalization
+            ),
             # Use the resolved logger config shared by controller and pool.
             train_data_dump_dir=(
                 master_config.logger.log_dir
@@ -169,6 +270,9 @@ class AdvantageStageConfig:
                 else None
             ),
             debug_writer=master_config.async_rl.debug_writer,
+            owner_failure_scope=owner_failure_scope,
+            finalizer_masks_rows=forest.enabled
+            and (owner_failure_scope == "row" or forest.mask_uncontinued_roots),
         )
 
     def input_fields(self) -> list[str]:
@@ -181,6 +285,8 @@ class AdvantageStageConfig:
             *adv_cfg.repeated_batch_fields,
             adv_cfg.mask_sample_field,
             adv_cfg.truncated_field,
+            # Sequence lengths for the per-step rollout_stats (context use).
+            INPUT_LENGTHS,
         ]
         if self.message_level_advantage_penalties_enabled:
             fields.extend(
@@ -212,6 +318,16 @@ class AdvantageStageConfig:
             )
         return list(dict.fromkeys(fields))
 
+    def train_fields(self, master_config: Any) -> tuple[str, ...]:
+        """Return the data-plane columns a train step reads."""
+        return _train_fields_for_step(
+            policy_logprobs_required=self.policy_logprobs_required,
+            reference_logprobs_required=self.reference_logprobs_required,
+            # Score centering and sampler replay both read the captured head.
+            sampler_head_required=master_config.loss_fn.score_centering
+            or sampler_replay_enabled(master_config.policy["generation"]),
+        )
+
 
 @dataclass(frozen=True)
 class AdvantageRequest:
@@ -226,6 +342,9 @@ class AdvantageRequest:
     # names its file after it and the pool has no view of the controller's
     # counter. Unset when the dump is off, which is the default.
     train_step: Optional[int] = None
+    # Overrides the config's policy_logprobs_required for this call, e.g. a PPO
+    # critic-warmup step that ran the policy-logprob pass under in-loss filtering.
+    policy_logprobs_required: Optional[bool] = None
 
 
 def split_meta_by_prompt_group(
@@ -299,13 +418,18 @@ class AdvantageOutcome:
     opd_stat_sumsq: float = 0.0
     opd_stat_count: int = 0
     opd_gap_sum: float = 0.0
-    # Seconds this call spent serializing the training dump. Reported back
-    # because the writing moved off the controller with the rest of the
-    # stage, and the controller still owns the timer the metric lands in.
+    # Seconds spent preparing and submitting this chunk, including backpressure.
     train_data_dump_s: float = 0.0
     # What this call stored in the dump, so the controller's publish can tell a
     # missing chunk from an empty one.
     train_data_dump_receipt: Optional[ChunkReceipt] = None
+    # Per-row masking and rollout statistics for this call, as plain lists (one
+    # scalar per row, no token dimension; see masking_stats.py /
+    # rollout_stats.py). Percentiles and per-group stats need the rows, so they
+    # cannot be pre-reduced like reward_partial. The controller merges them
+    # across calls and reduces them once per step.
+    masking_stats: Optional[dict[str, list[list[Any]]]] = None
+    rollout_stats: Optional[dict[str, list[list[Any]]]] = None
 
 
 class AdvantageComputer:
@@ -329,32 +453,52 @@ class AdvantageComputer:
         self._dp_client = dp_client
         self._config = config
         self._advantage_estimator = advantage_estimator
-        # One writer per shard: the pool runs these concurrently, so they must
-        # not share a file. The controller merges them on publish.
+        # One writer per shard, so concurrent shards never share a file; the
+        # controller merges them after flush_train_data_dump.
         self._train_data_dump = (
             make_debug_writer(
-                config.debug_writer, config.train_data_dump_dir, shard_id=shard_id
+                config.debug_writer,
+                config.train_data_dump_dir,
+                shard_id=shard_id,
+                background=True,
             )
             if config.train_data_dump_dir is not None
             else None
         )
 
+    def flush_train_data_dump(self) -> None:
+        """Wait until this process's dump chunks are written (before the merge)."""
+        if self._train_data_dump is not None:
+            self._train_data_dump.flush()
+
     async def run(self, request: AdvantageRequest) -> AdvantageOutcome:
         """Run one call's advantage stage and return its reduced results."""
         meta = request.meta
         cfg = self._config
+        if request.policy_logprobs_required is not None:
+            cfg = replace(
+                cfg, policy_logprobs_required=request.policy_logprobs_required
+            )
         adv_cfg = cfg.advantage
         logical = has_logical_owners(meta)
-        if logical and (
-            cfg.is_ppo
-            or not isinstance(cfg.algo, GRPOConfig)
-            or cfg.algo.adv_estimator.name != "grpo"
-            or not isinstance(self._advantage_estimator, GRPOAdvantageEstimator)
-        ):
-            raise ValueError(
-                "Forest logical owners require the standard GRPO estimator"
-            )
+        if logical:
+            validate_forest_estimator(self._advantage_estimator, is_ppo=cfg.is_ppo)
         input_fields = cfg.input_fields()
+        if meta.fields is not None and "is_placeholder" in meta.fields:
+            input_fields.append("is_placeholder")
+        repeated_batch_fields = list(adv_cfg.repeated_batch_fields)
+        if not cfg.is_ppo and cfg.algo.adv_estimator.name == "gdpo":
+            component_fields = get_gdpo_reward_component_keys(
+                dict.fromkeys(meta.fields or [])
+            )
+            if len(component_fields) < 2:
+                raise ValueError(
+                    "GDPO requires multiple reward/<name> columns in the rollout payload"
+                )
+            repeated_batch_fields = list(
+                dict.fromkeys([*repeated_batch_fields, *component_fields])
+            )
+            input_fields = list(dict.fromkeys([*input_fields, *component_fields]))
         if logical and adv_cfg.prompt_ids_field not in input_fields:
             input_fields.append(adv_cfg.prompt_ids_field)
 
@@ -385,6 +529,14 @@ class AdvantageComputer:
         rewards = squeeze_trailing_unit_dim(
             tensor_field(data, adv_cfg.reward_field)
         ).float()
+        # Scale before baselines/metrics; keep DataPlane rewards raw for replay.
+        repeated_batch = BatchedDataDict({"total_reward": rewards})
+        for field_name in repeated_batch_fields:
+            repeated_batch[field_name] = squeeze_trailing_unit_dim(
+                tensor_field(data, field_name)
+            )
+        repeated_batch = scale_rewards(repeated_batch, cfg.algo.reward_scaling)
+        rewards = repeated_batch["total_reward"]
         token_mask = tensor_field(data, adv_cfg.token_mask_field).float()
         sample_mask = squeeze_trailing_unit_dim(
             tensor_field(data, adv_cfg.sample_mask_field)
@@ -395,6 +547,18 @@ class AdvantageComputer:
         truncated = squeeze_trailing_unit_dim(
             tensor_field(data, adv_cfg.truncated_field)
         ).bool()
+
+        # Shape after scaling; token_mask counts generated tokens on both producers.
+        rewards = apply_reward_shaping(
+            BatchedDataDict(
+                {
+                    "total_reward": rewards,
+                    "response_token_lengths": token_mask.sum(dim=-1).long(),
+                    "truncated": truncated,
+                }
+            ),
+            cfg.algo.reward_shaping,
+        )["total_reward"]
 
         has_response_tokens = token_mask[:, 1:].bool().any(dim=-1)
         # A context-only segment has no physical loss row, but its empty mask
@@ -409,10 +573,8 @@ class AdvantageComputer:
             owner_sample_mask = torch.where(
                 owner_rows & ~has_response_tokens, 1.0, sample_mask
             )
-        # Token-capture rejection placeholders arrive with sample_mask 0 and no
-        # other marker, so on this path num_masked_seqs_by_loss_multiplier also
-        # counts them (they are reported separately as
-        # finalize/capture_failure_reason_*_count).
+        # Rejection placeholders have zero sample weight, so
+        # num_masked_seqs_by_loss_multiplier includes them.
         mask_batch = BatchedDataDict(
             {
                 "loss_multiplier": owner_sample_mask,
@@ -420,9 +582,34 @@ class AdvantageComputer:
                 "mask_sample": mask_sample,
             }
         )
-        sample_mask_metrics, num_mask_sample_filtered = _apply_async_sample_masks(
-            mask_batch, overlong_filtering=cfg.algo.overlong_filtering
+        overlong_rows, normalize_rows, row_agents = agent_override_rows(
+            cfg.algo, meta.tags, len(meta.sample_ids)
         )
+        overlong_filtering = (
+            overlong_rows if overlong_rows is not None else cfg.algo.overlong_filtering
+        )
+        sample_mask_metrics, num_mask_sample_filtered = _apply_async_sample_masks(
+            mask_batch, overlong_filtering=overlong_filtering
+        )
+        if overlong_rows is not None:
+            # One key per configured agent in every record: the step reduction
+            # sums records key by key.
+            filtered = truncated & overlong_rows & (owner_sample_mask != 0)
+            for agent in cfg.algo.agent_overrides:
+                sample_mask_metrics[
+                    f"num_masked_seqs_by_overlong_filtering/{agent}"
+                ] = int(
+                    sum(
+                        1
+                        for row_agent, row_filtered in zip(
+                            row_agents, filtered.tolist(), strict=True
+                        )
+                        if row_agent == agent and row_filtered
+                    )
+                )
+            sample_mask_metrics["num_rows_without_agent_tag"] = sum(
+                1 for agent in row_agents if agent is None
+            )
         final_sample_mask = mask_batch["loss_multiplier"]
 
         owner_batch = None
@@ -441,6 +628,8 @@ class AdvantageComputer:
                 rewards=rewards,
                 sample_mask=final_sample_mask,
                 expected_group_size=cfg.algo.num_generations_per_prompt,
+                live_mask=sample_mask if cfg.finalizer_masks_rows else None,
+                failure_scope=cfg.owner_failure_scope,
             )
             # Any flagged segment filters its owner; padding has no owner.
             num_mask_sample_filtered = (
@@ -448,8 +637,15 @@ class AdvantageComputer:
                 .unique()
                 .numel()
             )
-            # Environment and overlong filtering apply to the whole owner.
+            # Owner scope: environment and overlong filtering mask every row of
+            # the owner. Row scope: rows fail alone. Rows the finalizer masked
+            # inside a valid owner stay masked.
+            row_mask = final_sample_mask
             final_sample_mask = owner_batch.fanout(owner_batch.valid_mask)
+            if cfg.owner_failure_scope == "row":
+                final_sample_mask = final_sample_mask * row_mask
+            elif cfg.finalizer_masks_rows:
+                final_sample_mask = final_sample_mask * sample_mask
 
         final_sample_mask = final_sample_mask * has_response_tokens
         pre_seq_error_sample_mask = final_sample_mask.clone()
@@ -488,7 +684,12 @@ class AdvantageComputer:
                 rewards=rewards,
                 seq_logprob_error_threshold=seq_logprob_error_threshold,
                 filtering_on=cfg.filtering_on,
-                row_owner=owner_batch.row_owner if owner_batch is not None else None,
+                # Row scope tests each segment alone instead of pooling its owner.
+                row_owner=(
+                    owner_batch.row_owner
+                    if owner_batch is not None and cfg.owner_failure_scope == "owner"
+                    else None
+                ),
             )
             final_sample_mask = masking_data["sample_mask"]
             num_valid_seqs_after = float(
@@ -519,29 +720,17 @@ class AdvantageComputer:
                 ),
             )
         mask = token_mask * final_sample_mask.unsqueeze(-1)
-        # Statistics participation is binary and independent of the loss
-        # weights (grpo._binary_participation). ``include`` lets every row with
-        # a nonzero data-plane sample_mask vote, so token-capture placeholders
-        # and datums with a dataset-level loss_multiplier of 0 never do; the
-        # legacy and TransferQueue loops read the same dataset weight
-        # (grpo._include_valid_mask), so every trainer normalizes over the same
-        # rows. ``exclude`` lets the rows with a nonzero final loss weight vote.
+        # Binary participation (grpo._binary_participation): include and
+        # exclude_infra vote by dataset weight, as the other trainers do
+        # (grpo._include_valid_mask); exclude by the final loss weight. See
+        # "Masked rewards in advantage statistics" in docs/guides/grpo.md.
         # PPO's GAE ignores valid_mask.
         participation = final_sample_mask
-        if (
-            not cfg.is_ppo
-            and cast(GRPOConfig, cfg.algo).masked_reward_policy == "include"
-        ):
+        if not cfg.is_ppo and _votes_by_dataset_weight(cast(GRPOConfig, cfg.algo)):
             participation = sample_mask
         advantage_valid_mask = _binary_participation(participation)
 
-        repeated_batch: dict[str, torch.Tensor] = {
-            "total_reward": rewards,
-        }
-        for field_name in adv_cfg.repeated_batch_fields:
-            repeated_batch[field_name] = squeeze_trailing_unit_dim(
-                tensor_field(data, field_name)
-            )
+        repeated_batch["total_reward"] = rewards
 
         kwargs: dict[str, torch.Tensor] = {}
         if cfg.policy_logprobs_required:
@@ -563,13 +752,24 @@ class AdvantageComputer:
         if cfg.is_ppo:
             kwargs["values"] = tensor_field(data, adv_cfg.values_field)
 
+        gae_mask = mask
+        if cfg.is_ppo and cfg.algo.masked_reward_policy == "include":
+            real_rows = (
+                (owner_batch.row_owner >= 0).to(token_mask.dtype)
+                if owner_batch is not None
+                else torch.ones_like(final_sample_mask)
+            )
+            gae_mask = token_mask * real_rows.unsqueeze(-1)
+
         # Training predicts token t from position t - 1, so token_mask[:, 1:]
         # is the exact mask used when global_valid_toks and the loss are built.
         has_valid_training_tokens = bool(mask[:, 1:].bool().any().item())
         # Value-model estimators (GAE) hand back the regression target alongside
         # the advantages; the group-relative ones return a bare tensor.
         returns: Optional[torch.Tensor] = None
-        if has_valid_training_tokens and owner_batch is not None:
+        # PPO runs GAE per physical row with its own values (below); GRPO
+        # computes one advantage per logical owner and fans it out.
+        if has_valid_training_tokens and owner_batch is not None and not cfg.is_ppo:
             rows = owner_batch.representative_rows
             owner_participation = torch.zeros_like(
                 owner_batch.valid_mask
@@ -579,11 +779,15 @@ class AdvantageComputer:
                 advantage_valid_mask[owned_rows],
                 reduce="amax",
             )
+            owner_kwargs: dict[str, torch.Tensor] = {}
+            if normalize_rows is not None:
+                owner_kwargs["normalize_rows"] = normalize_rows[rows]
             owner_advantages = self._advantage_estimator.compute_advantage(
                 prompt_ids=owner_batch.group_ids,
                 rewards=rewards[rows],
                 mask=owner_batch.valid_mask.unsqueeze(-1),
                 valid_mask=owner_participation,
+                **owner_kwargs,
             )
             if (
                 owner_advantages.shape != (len(rows), 1)
@@ -601,10 +805,12 @@ class AdvantageComputer:
                 -1
             ).expand_as(mask) * final_sample_mask.unsqueeze(-1)
         elif has_valid_training_tokens:
+            if normalize_rows is not None:
+                kwargs["normalize_rows"] = normalize_rows
             result = self._advantage_estimator.compute_advantage(
                 prompt_ids=prompt_ids,
                 rewards=rewards,
-                mask=mask,
+                mask=gae_mask,
                 repeated_batch=repeated_batch,
                 valid_mask=advantage_valid_mask,
                 normalization_mask=token_mask * advantage_valid_mask.unsqueeze(-1),
@@ -612,6 +818,7 @@ class AdvantageComputer:
             )
             if cfg.is_ppo:
                 advantages, returns = result
+                advantages = torch.where(mask.bool(), advantages, 0.0)
             else:
                 advantages = result
         else:
@@ -638,7 +845,43 @@ class AdvantageComputer:
                 malformed_thinking_advantage=cfg.algo.malformed_thinking_advantage,
             )
 
-        response_advantages = torch.masked_select(advantages, mask.bool())
+        masking_stats = rollout_stats = None
+        if not logical:
+            masking_stats = new_masking_stats_accumulator()
+            accumulate_masking_stats(
+                masking_stats,
+                prompt_ids=prompt_ids,
+                rewards=rewards,
+                sample_mask=sample_mask,
+                is_placeholder=(
+                    tensor_field(data, "is_placeholder")
+                    if "is_placeholder" in data.keys()
+                    else torch.zeros_like(sample_mask, dtype=torch.bool)
+                ),
+                mask_sample=mask_sample,
+                truncated=truncated,
+                overlong_filtering=overlong_filtering,
+                pre_seq_error_sample_mask=pre_seq_error_sample_mask,
+                final_sample_mask=final_sample_mask,
+                baseline_mask=advantage_valid_mask,
+            )
+            rollout_stats = new_rollout_stats_accumulator()
+            accumulate_rollout_stats(
+                rollout_stats,
+                prompt_ids=prompt_ids,
+                rewards=rewards,
+                sample_mask=final_sample_mask,
+                token_mask=token_mask,
+                truncated=truncated,
+                # Optional: the seq_len metrics are skipped for a step whose rows
+                # carry no lengths.
+                seq_lens=(
+                    tensor_field(data, INPUT_LENGTHS)
+                    if INPUT_LENGTHS in data.keys()
+                    else None
+                ),
+                baseline_mask=advantage_valid_mask,
+            )
         metric_rows = (
             owner_batch.representative_rows if owner_batch is not None else slice(None)
         )
@@ -651,7 +894,7 @@ class AdvantageComputer:
         opd_stat_count = 0
         opd_gap_sum = 0.0
         if cfg.teacher_logprobs_required:
-            valid = response_advantages.detach().double()
+            valid = torch.masked_select(advantages, mask.bool()).detach().double()
             opd_stat_sum = float(valid.sum())
             opd_stat_sumsq = float((valid * valid).sum())
             opd_stat_count = int(valid.numel())
@@ -668,7 +911,7 @@ class AdvantageComputer:
         if not cfg.is_ppo and owner_batch is None:
             assert isinstance(cfg.algo, GRPOConfig)
             advantages = _clip_grpo_advantages(advantages, cfg.algo)
-            response_advantages = torch.masked_select(advantages, mask.bool())
+        response_advantages = torch.masked_select(advantages, mask.bool())
         advantage_partial = AdvantagePartial.from_values(response_advantages)
 
         train_data_dump_s = 0.0
@@ -676,20 +919,23 @@ class AdvantageComputer:
         if self._train_data_dump is not None:
             assert request.train_step is not None
             dump_started = time.perf_counter()
+            # Jagged on purpose: the writer trims each row to input_lengths itself.
             sequences = {
-                "token_ids": tensor_field(data, INPUT_IDS),
+                "token_ids": data[INPUT_IDS],
                 "token_loss_mask": token_mask,
                 "advantages": advantages,
-                "generation_logprobs": tensor_field(
-                    data, adv_cfg.generation_logprobs_field
-                ),
+                "generation_logprobs": data[adv_cfg.generation_logprobs_field],
             }
             if cfg.policy_logprobs_required:
-                sequences["prev_logprobs"] = tensor_field(
-                    data, adv_cfg.policy_logprobs_field
-                )
+                sequences["prev_logprobs"] = data[adv_cfg.policy_logprobs_field]
             if cfg.teacher_logprobs_required:
                 sequences["teacher_logprobs"] = kwargs["teacher_logprobs"]
+            if cfg.reference_logprobs_required:
+                sequences["reference_logprobs"] = kwargs["logprobs_reference"]
+            if cfg.is_ppo:
+                sequences["values"] = kwargs["values"]
+            if returns is not None:
+                sequences["returns"] = returns
             train_data_dump_receipt = await asyncio.to_thread(
                 self._train_data_dump.add_chunk,
                 TrainChunk(
@@ -715,6 +961,19 @@ class AdvantageComputer:
         if not torch.equal(final_sample_mask, sample_mask):
             fields_to_put[adv_cfg.sample_mask_field] = final_sample_mask
         new_fields = [adv_cfg.output_field]
+        extra_fields = cfg.objective_reduction.prepare_batch(
+            sample_ids=meta.sample_ids,
+            token_mask=token_mask,
+            sample_mask=final_sample_mask,
+            # PPO's num_generations_per_prompt is a sampling knob, not a group
+            # guarantee, and no reduction groups responses under PPO.
+            expected_group_size=(
+                None if cfg.is_ppo else cfg.algo.num_generations_per_prompt
+            ),
+            group_indices=prompt_ids.squeeze(-1),
+        )
+        fields_to_put.update(extra_fields)
+        new_fields.extend(extra_fields)
         if returns is not None:
             fields_to_put[adv_cfg.returns_field] = returns
             new_fields.append(adv_cfg.returns_field)
@@ -744,4 +1003,10 @@ class AdvantageComputer:
             opd_gap_sum=opd_gap_sum,
             train_data_dump_s=train_data_dump_s,
             train_data_dump_receipt=train_data_dump_receipt,
+            masking_stats=stats_accumulator_to_rpc(masking_stats)
+            if masking_stats is not None
+            else None,
+            rollout_stats=stats_accumulator_to_rpc(rollout_stats)
+            if rollout_stats is not None
+            else None,
         )
