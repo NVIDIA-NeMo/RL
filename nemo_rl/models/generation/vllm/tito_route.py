@@ -20,6 +20,7 @@ from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 
 from nemo_rl.models.generation.gym_call import GymCallResult
 from nemo_rl.models.generation.tito import (
@@ -29,6 +30,7 @@ from nemo_rl.models.generation.tito import (
     TitoRootRejected,
 )
 from nemo_rl.models.generation.vllm.utils import (
+    OffPolicySamplingError,
     chat_generation_tokens,
     on_policy_sampling,
 )

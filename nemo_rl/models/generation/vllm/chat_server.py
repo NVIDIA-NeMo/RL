@@ -535,7 +535,7 @@ class NeMoRLOpenAIServingMixin:
                 worker=host,
                 request=request,
                 messages=messages,
-                default_template_kwargs=default_template_kwargs,
+                template_kwargs=chat_params.chat_template_kwargs,
             )
         rendered = await self._render_chat_call(
             request,
