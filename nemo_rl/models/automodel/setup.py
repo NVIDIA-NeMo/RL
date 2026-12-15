@@ -14,6 +14,7 @@
 
 """Setup utilities for automodel-based training in NeMo RL."""
 
+import dataclasses
 import importlib
 import inspect
 import json
@@ -880,8 +881,12 @@ def setup_model_and_optimizer(
                 "Triton is not supported when tensor_parallel_size > 1"
             )
         # Always use float32 since FSDP requires all parameters to be in the same dtype
-        cfg_dict_with_dtype = {**lora_cfg, "lora_dtype": "torch.float32"}
-        peft_config = PeftConfig.from_dict(cfg_dict_with_dtype)
+        peft_field_names = {f.name for f in dataclasses.fields(PeftConfig)}
+        cfg_dict_with_dtype = {
+            **{k: v for k, v in lora_cfg.items() if k in peft_field_names},
+            "lora_dtype": "torch.float32",
+        }
+        peft_config = PeftConfig(**cfg_dict_with_dtype)
 
     print(f"[Rank {rank}] Initializing model via from_pretrained...")
 

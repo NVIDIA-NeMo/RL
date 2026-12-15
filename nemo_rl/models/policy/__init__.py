@@ -27,61 +27,36 @@ from nemo_rl.utils.checkpoint import PretrainedCheckpointConfig
 
 
 def _patch_transformers_tokenizer_class_set():
-    """Undo the transformers block on deepseek_v3 tokenizers.
+    """Allow Moonlight to load its custom tokenizer via auto_map.
 
-    Root cause: transformers >=5.4 lists "deepseek_v3" in two internal
-    registries -- MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS (a set) and
-    TOKENIZER_MAPPING_NAMES (a dict pinning it to "TokenizersBackend"). Together
-    they force the fast tokenizer backend and suppress trust_remote_code, so
-    AutoTokenizer can only load via a local tokenizer.json. Models like
-    Moonlight-16B-A3B ship no tokenizer.json (only tiktoken.model + a remote-code
-    TikTokenTokenizer), so offline loading fails.
-
-    Removing both entries restores the trust_remote_code / auto_map path.
-    discard/pop-with-default are no-ops when the entries are absent, so this is
-    safe on any transformers version in the currently-supported range.
-
-    Placed here (nemo_rl/models/policy/__init__.py) so it fires exactly once
-    per process the first time any policy code is imported -- covers the driver
-    (via nemo_rl.algorithms.grpo) and every policy worker (Megatron and Automodel
-    both import from nemo_rl.models.policy) without polluting nemo_rl
-    consumers that don't touch tokenizers.
+    Only TRT-LLM currently needs this workaround. Its Transformers 5.5.4 pin
+    blocks remote tokenizers for deepseek_v3 even with trust_remote_code=True.
+    AutoModel, Megatron, vLLM, and SGLang pin versions that honor this flag.
     """
-    import transformers
-    from packaging.version import Version as PkgVersion
-
-    # Transformers 5.18.0 still ships both registry entries, so the patch remains
-    # load-bearing across the currently supported backend environments.
-    # TODO: remove this patch (and the assert below) once the deepseek_v3
-    # entries actually disappear upstream.
-    # https://github.com/NVIDIA-NeMo/RL/issues/2764
-    assert PkgVersion(transformers.__version__) < PkgVersion("5.20.0"), (
-        f"transformers {transformers.__version__} detected. "
-        "The deepseek_v3 tokenizer-blocklist patch was verified against <5.20. "
-        "Check if the upstream fix now applies and remove this patch if so."
-    )
-
     from transformers import AutoTokenizer
     from transformers.models.auto.tokenization_auto import (
         MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS,
         TOKENIZER_MAPPING_NAMES,
     )
 
+    # TODO: Remove after TRT-LLM upgrades to a version that honors this flag.
+    # https://github.com/NVIDIA-NeMo/RL/issues/2764
+    if (
+        "deepseek_v3" not in MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS
+        and "deepseek_v3" not in TOKENIZER_MAPPING_NAMES
+    ):
+        return
+
     _original_from_pretrained = AutoTokenizer.from_pretrained
 
     def _patched_from_pretrained(pretrained_model_name_or_path, *args, **kwargs):
         try:
-            # DSV3 goes here: the transformers blocklist routes its
-            # tokenizer.json around LlamaTokenizerFast.__init__'s Llama-specific
-            # post-processing, which would corrupt DSV3 special tokens.
+            # Preserve DeepSeek-V3's ByteLevel tokenizer on the first attempt.
             return _original_from_pretrained(
                 pretrained_model_name_or_path, *args, **kwargs
             )
         except Exception:
-            # Moonlight goes here: it ships no tokenizer.json (only
-            # tiktoken.model + remote-code TikTokenTokenizer), so the blocklist
-            # prevents loading. Strip deepseek_v3 from the registries so
-            # trust_remote_code / auto_map takes over.
+            # Moonlight needs its custom tokenizer because it lacks tokenizer.json.
             MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS.discard("deepseek_v3")
             TOKENIZER_MAPPING_NAMES.pop("deepseek_v3", None)
             return _original_from_pretrained(

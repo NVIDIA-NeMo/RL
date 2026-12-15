@@ -1038,13 +1038,15 @@ class TestAutomodelLoraParamsGenerator:
                 experts.lora_gate_and_up_B = nn.Parameter(torch.randn(2, 2, 6))
                 experts.lora_down_A = nn.Parameter(torch.randn(2, 6, 2))
                 experts.lora_down_B = nn.Parameter(torch.randn(2, 2, 4))
+                moe_config = SimpleNamespace(
+                    n_routed_experts=2,
+                    moe_inter_dim=6,
+                    expert_activation="relu2",
+                )
+                moe_config.for_layer = lambda _layer_idx: moe_config
                 self.state_dict_adapter = NemotronV3StateDictAdapter(
                     config=MagicMock(),
-                    moe_config=SimpleNamespace(
-                        n_routed_experts=2,
-                        moe_inter_dim=6,
-                        expert_activation="relu2",
-                    ),
+                    moe_config=moe_config,
                     backend=MagicMock(),
                 )
 
