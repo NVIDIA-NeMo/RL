@@ -2628,7 +2628,9 @@ def setup_single_controller(
         opd_full=opd_full,
         seq_logprob_error_threshold=algo_cfg.seq_logprob_error_threshold,
         emit_curr_logprobs=(
-            master_config.async_rl.log_full_train_data and opd_full is None
+            master_config.async_rl.log_full_train_data
+            and opd_full is None
+            and not (is_ppo_run(master_config) and algo_cfg.ppo_epochs > 1)
         ),
     )
     _restore_adaptive_loss_state(loss_fn, save_state)

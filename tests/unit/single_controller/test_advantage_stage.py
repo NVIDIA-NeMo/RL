@@ -1115,6 +1115,48 @@ def test_training_dump_adds_each_rows_curr_logprobs_after_training(
     assert asyncio.run(ctrl._dump_curr_logprobs(set())) == []
 
 
+def _half(meta, first: bool):
+    cut = NUM_GROUPS // 2 * GROUP_SIZE
+    sl = slice(0, cut) if first else slice(cut, None)
+    return replace(meta, sample_ids=meta.sample_ids[sl], tags=meta.tags[sl])
+
+
+@pytest.mark.parametrize("num_actors", [0, 3])
+def test_one_step_mixes_trained_and_untrained_chunks(
+    tmp_path: Path, num_actors: int
+) -> None:
+    """Two chunks in one step: the trained one gets its logprobs, the other an empty column."""
+    store = _RowStore(_rows())
+    ctrl = _controller("grpo", num_actors, store, dump_dir=str(tmp_path))
+    trained, untrained = _half(_pool_meta(), True), _half(_pool_meta(), False)
+    asyncio.run(ctrl._advantage_stage(trained))
+    asyncio.run(ctrl._advantage_stage(untrained))
+    for sid in trained.sample_ids:
+        store.rows[sid]["curr_logprobs"] = -torch.arange(
+            SEQ, dtype=torch.float32
+        ) - int(sid[1:])
+    late = asyncio.run(ctrl._dump_curr_logprobs(set(untrained.sample_ids)))
+    for computer in [ctrl._advantage_computer] + [
+        a.computer for a in ctrl._advantage_actors
+    ]:
+        computer.flush_train_data_dump()
+    ctrl._train_data_dump.finish_step(0, ctrl._train_data_dump_receipts, late)
+
+    rows = [
+        json.loads(line)
+        for line in (tmp_path / "train_data_step1.jsonl").read_text().splitlines()
+    ]
+    assert len(rows) == NUM_GROUPS * GROUP_SIZE
+    for row in rows:
+        sid = row["sample_id"][0]
+        if sid in untrained.sample_ids:
+            assert row["curr_logprobs"] == [[]]
+        else:
+            torch.testing.assert_close(
+                torch.tensor(row["curr_logprobs"][0]), store.rows[sid]["curr_logprobs"]
+            )
+
+
 class _JaggedRowStore(_RowStore):
     """A store that returns the sequence columns jagged, as the data plane does for mixed lengths."""
 

@@ -25,6 +25,7 @@ from nemo_rl.algorithms.grpo import (
 )
 from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
 from nemo_rl.algorithms.loss.interfaces import (
+    CURR_LOGPROBS_KEY,
     SEQ_LOGPROB_KEEP_MASK_KEY,
     MetricNormalizer,
 )
@@ -35,6 +36,7 @@ from nemo_rl.algorithms.loss.utils import (
 from nemo_rl.algorithms.loss.wrapper import SequencePackingLossWrapper
 from nemo_rl.algorithms.utils import compute_seq_logprob_errors
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+from tests.unit.algorithms.test_opd_full import _full
 
 
 def test_legacy_in_loss_filter_rejects_excluded_reward_statistics() -> None:
@@ -513,6 +515,73 @@ def test_packed_loss_preserves_sequence_decisions_and_survivor_counts():
         SEQ_LOGPROB_KEEP_MASK_KEY,
     ):
         assert metrics[key] == expected_metrics[key]
+
+
+def _loss(emit: bool) -> ClippedPGLossFn:
+    return ClippedPGLossFn(
+        ClippedPGLossConfig(force_on_policy_ratio=True, reference_policy_kl_penalty=0),
+        emit_curr_logprobs=emit,
+    )
+
+
+@pytest.mark.parametrize("emit", [False, True])
+def test_loss_emits_unmasked_curr_logprobs_only_when_asked(emit):
+    data, values = _batch()
+    _, metrics = _loss(emit)(
+        next_token_logprobs=values,
+        data=data,
+        global_valid_seqs=torch.tensor(3.0),
+        global_valid_toks=torch.tensor(6.0),
+    )
+    if not emit:
+        assert CURR_LOGPROBS_KEY not in metrics
+        return
+    rows = metrics[CURR_LOGPROBS_KEY]
+    # One float32 CPU row per batch row, including the sample_mask=0 row,
+    # equal to the forward's logprobs (not masked).
+    assert len(rows) == values.shape[0]
+    torch.testing.assert_close(torch.stack(rows), values.float())
+    assert all(r.dtype == torch.float32 and r.device.type == "cpu" for r in rows)
+
+
+def test_emit_curr_logprobs_rejects_enabled_opd_full():
+    with pytest.raises(ValueError, match="not supported with opd_full"):
+        ClippedPGLossFn(
+            ClippedPGLossConfig(disable_ppo_ratio=True, reference_policy_kl_penalty=0),
+            opd_full=_full(),
+            emit_curr_logprobs=True,
+        )
+
+
+def test_packed_wrapper_joins_curr_logprobs_rows_in_row_order():
+    data, values = _batch()
+    loss_fn = _loss(True)
+    lengths = (4, 3, 2, 4)
+    stream = torch.cat(
+        [
+            torch.cat([values[i, : length - 1], torch.zeros(1)])
+            for i, length in enumerate(lengths)
+        ]
+    ).unsqueeze(0)
+
+    def prepare_logprobs(*, logits, data, **_kwargs):
+        return {"next_token_logprobs": logits[:, :-1]}, data
+
+    wrapper = SequencePackingLossWrapper(
+        loss_fn=loss_fn,
+        prepare_fn=prepare_logprobs,
+        cu_seqlens_q=torch.tensor([0, 4, 7, 9, 13]),
+    )
+    _, metrics = wrapper(
+        next_token_logits=stream,
+        data=data,
+        global_valid_seqs=torch.tensor(3.0),
+        global_valid_toks=torch.tensor(6.0),
+    )
+    rows = metrics[CURR_LOGPROBS_KEY]
+    assert [r.numel() for r in rows] == [length - 1 for length in lengths]
+    for i, (row, length) in enumerate(zip(rows, lengths)):
+        torch.testing.assert_close(row, values[i, : length - 1].float())
 
 
 def test_in_loss_keep_mask_reproduces_the_separate_pass_sample_mask():
