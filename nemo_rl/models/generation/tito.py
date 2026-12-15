@@ -27,7 +27,7 @@ class TitoRootRejected(ValueError):
 
     def __init__(self, reason: str) -> None:
         super().__init__(
-            f"The call would re-render its history from text ({reason}), which "
+            f"The call would start a new root ({reason}), which "
             "vllm_cfg.tito_reject_root_reasons rejects"
         )
 
@@ -48,6 +48,10 @@ class TitoGenerateRequest(BaseModel, extra="forbid"):
     top_k: int | None = None
     max_tokens: PositiveInt | None = None
     seed: int | None = None
+
+    def build_prompt(self, parent_token_ids: list[int]) -> list[int]:
+        """Append the submitted tokens to the resolved captured parent."""
+        return parent_token_ids + self.token_ids
 
 
 class TitoGenerateResponse(BaseModel):

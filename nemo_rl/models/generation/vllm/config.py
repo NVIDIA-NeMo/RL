@@ -68,8 +68,8 @@ class VllmSpecificArgs(TypedDict):
     async_engine: bool
     # Serve the token-in/token-out route from caller-supplied token IDs. See docs/guides/tito-interface.md.
     tito_interface: NotRequired[bool]
-    # Gym root reasons that fail a call instead of re-rendering its history from
-    # text. Requires tito_interface; first_call cannot be rejected.
+    # Gym root reasons that fail a call rather than starting a new root.
+    # Requires tito_interface; first_call cannot be rejected.
     tito_reject_root_reasons: NotRequired[list[str]]
     # Optional video contract. When present, NeMo RL registers its TorchCodec
     # loader and uses these exact sampling values on both sides of GRPO.

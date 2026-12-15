@@ -45,6 +45,7 @@ The engine prompt is the parent's prompt and generated tokens followed by `token
 
 The route answers with HTTP 400 and generates nothing when:
 
+- sampling parameters do not match the configured profiles, or a nonempty capture admission is malformed,
 - `ng_capture` is sent to a worker without token capture,
 - the admission is still a `candidate`, which only the chat route resolves,
 - the parent's stored tokens differ in length from the admission,
@@ -53,12 +54,12 @@ The route answers with HTTP 400 and generates nothing when:
 
 ## Measuring roots
 
-These finalize metrics are reported whenever token capture is on, with or without the interface:
+With token capture enabled, these metrics are computed per prompt group from its captured manifest calls, with or without the interface. Training logs report their mean over consumed groups with a nonempty manifest, not training-step totals; groups without captured calls are omitted. Calls with no recorded root reason enter neither a reason bucket nor the rerooted-token sum.
 
 | Metric | Meaning |
 | --- | --- |
-| `finalize/root_reason_<reason>_count` | Calls that started a root, per Gym root reason. Every rollout has one `first_call`. |
-| `finalize/rerooted_tokens` | Total length of the roots that are not a first call. Their history was rendered from text. |
+| `finalize/root_reason_<reason>_count` | Calls that started a root, per Gym root reason. `first_call` means that the agent instance and model server had no committed predecessor, so a rollout can have several. |
+| `finalize/rerooted_tokens` | Sum of captured token lengths for roots whose recorded reason is not `first_call`. This measures full non-first-root tokens, not text-render work; token-only roots do not establish server or caller rendering. |
 
 ## Limits
 
