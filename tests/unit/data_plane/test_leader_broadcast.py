@@ -589,3 +589,76 @@ def test_nested_tensors_survive_nccl_leader_broadcast(tmp_path, source_device):
         str(tmp_path / "init_nested"),
         backend="nccl",
     )
+
+
+def _trace_scatter_body(rank: int):
+    from nemo_rl.data_plane.interfaces import KVBatchMeta
+    from nemo_rl.data_plane.schema import ROUTED_EXPERTS_FIELD
+    from nemo_rl.models.megatron import trace_dispatch
+    from nemo_rl.quantization.trace.layout import TraceLayout
+
+    group = dist.group.WORLD
+    for dtype, topk, base in [
+        (torch.int8, 6, 4),
+        (torch.int16, 2, 3),
+        (torch.int32, 1, 7),
+    ]:
+        layout = TraceLayout(topk, 64, 32, (0, 2))
+        cache = trace_dispatch.TraceCache(layout)
+        values = (
+            torch.arange(307 * (base + layout.extra_rows) * topk)
+            .reshape(307, base + layout.extra_rows, topk)
+            .to(dtype)
+        )
+        meta = KVBatchMeta(
+            "rollouts", None, ["a", "b"], ["input_ids", ROUTED_EXPERTS_FIELD], [300, 7]
+        )
+        fetched = []
+
+        def fetch(batch, before_broadcast=None):
+            fetched.append(ROUTED_EXPERTS_FIELD in batch.fields)
+            data = None
+            if rank == 0:
+                data = BatchedDataDict({"input_ids": torch.arange(307)})
+                if fetched[-1]:
+                    data[ROUTED_EXPERTS_FIELD] = torch.nested.nested_tensor_from_jagged(
+                        values, torch.tensor([0, 300, 307])
+                    )
+                if before_broadcast is not None:
+                    before_broadcast(data)
+            return _broadcast_batched_data_dict(
+                data, is_leader=rank == 0, src=0, group=group
+            )
+
+        def select(_, t):
+            return t.chunk(2)[rank]
+
+        def pack(t):
+            # Non-monotone order, multi-byte row ids and padding.
+            return torch.cat(
+                [t[[306, 7, 264, 0, 78, 300, 254]], t.new_full((1, *t.shape[1:]), -1)]
+            )
+
+        reference = pack(values).cuda()
+        for pair in range(3):
+            for training in (False, True):
+                if pair == 2 and training and rank == 1:
+                    # One eviction must make all ranks fetch the training column.
+                    cache.entry = None
+                with cache.batch(fetch, group, meta, training=training) as data:
+                    routed = pack(data[ROUTED_EXPERTS_FIELD].values()).cuda()
+                    active = trace_dispatch.current()
+                    assert active is not None
+                    routes, rows = active.local_guidance(
+                        routed, None, select, layout.extra_rows
+                    )
+                    assert torch.equal(routes, reference[:, :base])
+                    assert torch.equal(rows, select(None, reference[:, base:]))
+                assert trace_dispatch.current() is None
+        assert cache.verified
+        assert fetched == [True, True, True, False, True, True]
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="two CUDA devices required")
+def test_trace_shard_and_reuse_match_full_broadcast(tmp_path):
+    _run_two_ranks(_trace_scatter_body, str(tmp_path / "init_trace"), backend="nccl")

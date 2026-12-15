@@ -25,3 +25,11 @@ Use `examples/run_grpo_single_controller.py` with Megatron, per-token NVFP4 vLLM
 - Use async vLLM with PP=1, DP=1, one HTTP server and `async_scheduling=false`. Set EP equal to TP when TP exceeds one. Keep `async_rl.recompute_kv_cache_after_weight_updates=true`.
 - For NeMo Gym, enable `token_capture.enabled=true` and keep `token_capture.defer_routed_experts_to_policy=false`. Use non-streaming single-output chat calls. Dynamo and generation prefix recovery are unsupported. Direct async generation does not require Gym.
 - Use Megatron grouped experts (`TEGroupedMLP` with `moe_grouped_gemm=true`), expert tensor parallelism of one and the all-to-all or HybridEP dispatcher. Disable shared-expert overlap, applying routing probabilities to the input, and capacity padding for all-to-all.
+
+## Streaming replay
+
+With direct Gym capture, TRACE chooses the smallest signed carrier that fits the model's expert IDs and the missing-route sentinel. Reassembly packs each sequence at its actual length.
+
+Megatron scatters guidance by packed token order when a replica spans multiple ranks with PP=1 and either TP=1 or sequence parallelism. The first reusable scoring and training pair compares local guidance against the full column. Later training calls can reuse the preceding scoring batch when all ranks agree on the samples and packing. The cache holds at most one batch with up to 2 GiB of local GPU records per rank. A cache miss fetches the column again.
+
+Set `policy.generation.nvfp4_pertoken_rollout.trace.shard_guidance=false` to use full-column transport without reuse. Other topologies and batches without eligible jagged routes use the regular transport.

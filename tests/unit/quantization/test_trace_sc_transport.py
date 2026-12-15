@@ -311,3 +311,41 @@ def test_qat_precision_recipe_keeps_routed_experts_bf16():
     nvfp4 = load_quantization_recipe(str(root / "attn_bf16_mlp_nvfp4.yaml"))
     with pytest.raises(ValueError, match="all_bf16_trace_qat.yaml.*experts.linear_fc1"):
         _validate_nvfp4_pertoken_precision_recipe(nvfp4, layer=0, trace=True)
+
+
+@pytest.mark.parametrize(
+    "experts,dtype", [(128, torch.int8), (129, torch.int16), (32769, torch.int32)]
+)
+def test_trace_jagged_group_matches_padded_routes(experts, dtype):
+    from nemo_rl.experience.rollout_reassembler import RolloutReassembler
+    from nemo_rl.models.generation.interfaces import resolve_routed_experts_dtype
+
+    assert resolve_routed_experts_dtype(experts) == dtype
+    worker = RolloutReassembler(
+        None,
+        partition_id="train",
+        staging_partition="stage",
+        pad_token_id=0,
+        max_seq_len=16,
+        router_replay_enabled=True,
+        route_dtype=str(dtype).split(".")[-1],
+    )
+    routes = torch.full((4, 5, 2), -1, dtype=dtype)
+    routes[0, 0, 0] = experts - 1
+    routes[1, 1, 1] = 10
+    rows = [
+        SimpleNamespace(valid=True, token_ids=list(range(4)), routed_experts=routes),
+        SimpleNamespace(valid=False, token_ids=[], routed_experts=None),
+        SimpleNamespace(valid=True, token_ids=[1, 2], routed_experts=None),
+    ]
+    metrics = {}
+    packed = worker._build_routed_experts_tensor(
+        rows, seq_lens=[4, 3, 2], metrics=metrics
+    )
+    assert packed.dtype == dtype and packed.offsets().tolist() == [0, 4, 7, 9]
+    assert torch.equal(packed.values()[:4], routes)
+    assert (packed.values()[4:] == -1).all()
+    assert metrics["finalize/routed_experts_row_coverage"] == 0.5
+    assert metrics["finalize/routed_experts_sentinel_token_fraction"] == pytest.approx(
+        2 / 6
+    )

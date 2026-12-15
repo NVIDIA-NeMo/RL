@@ -1067,6 +1067,19 @@ class MegatronPolicyWorkerImpl(
 
         self.mcore_state = model_and_optimizer_state.state
         self.model = model_and_optimizer_state.model
+        rollout = self._nvfp4_pertoken_rollout_cfg()
+        if rollout and rollout.trace.enabled and rollout.trace.shard_guidance:
+            from nemo_rl.models.megatron.trace_apply import layout_for_megatron_config
+            from nemo_rl.models.megatron.trace_dispatch import TraceCache
+
+            cfg = self._get_model_config()
+            # Every member must replay each microbatch and own distinct tokens.
+            if (
+                cfg.pipeline_model_parallel_size == 1
+                and (cfg.tensor_model_parallel_size == 1 or cfg.sequence_parallel)
+                and cfg.tensor_model_parallel_size * cfg.context_parallel_size > 1
+            ):
+                self._trace_cache = TraceCache(layout_for_megatron_config(cfg))
         self.optimizer = model_and_optimizer_state.optimizer
         self.scheduler = model_and_optimizer_state.scheduler
         self.checkpointing_context = model_and_optimizer_state.checkpointing_context
@@ -4958,7 +4971,9 @@ class MegatronPolicyWorkerImpl(
         # follow the configured offload policy here too.
         self._release_opd_full_teacher_lm_head()
 
-        gc.collect()
+        # During streaming replay the optimizer and gradient buffers stay live.
+        if self._trace_cache is None or not keep_train_buffers:
+            gc.collect()
         torch.cuda.empty_cache()
         self._log_gpu_mem("lp_prep_exit")
 

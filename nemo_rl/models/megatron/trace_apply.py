@@ -210,9 +210,19 @@ def split_trace_rows(
     if not requested:
         return routed_experts
     assert _LAYOUT is not None
+    from nemo_rl.models.megatron import trace_dispatch
+
     r = _LAYOUT.extra_rows
+    dispatch = trace_dispatch.current()
+    if dispatch is None:
+        payload_width = routed_experts.size(1)
+    else:
+        routes_only, rows_local = dispatch.local_guidance(
+            routed_experts, model_config, split_for_sp, r
+        )
+        payload_width = routes_only.size(1) + r
     base_layers, has_trace, layer_to_col = _resolve_route_layer_map(
-        model_config, int(routed_experts.shape[1]), r
+        model_config, payload_width, r
     )
     if not has_trace:
         if model is not None:
@@ -222,11 +232,12 @@ def split_trace_rows(
                     tr.set_target(None)
         return routed_experts
 
-    rows_local = split_for_sp(
-        model_config, routed_experts[:, base_layers:, :]
-    ).contiguous()
-    # Copy routes off the larger combined buffer so long-lived routes never pin TRACE rows.
-    routes_only = routed_experts[:, :base_layers, :].contiguous()
+    if dispatch is None:
+        rows_local = split_for_sp(
+            model_config, routed_experts[:, base_layers:, :]
+        ).contiguous()
+        # Copy routes off the larger combined buffer so long-lived routes never pin TRACE rows.
+        routes_only = routed_experts[:, :base_layers, :].contiguous()
     routes_local = split_for_sp(model_config, routes_only)
     if model is not None:
         for module in _iter_non_mtp_moe_layers(model):

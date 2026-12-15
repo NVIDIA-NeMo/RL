@@ -166,6 +166,7 @@ class RolloutReassemblerActorConfig:
     # penalize_malformed_think_tag needs to decode generations.
     tokenizer_config: TokenizerConfig | None = None
     thinking_tags: tuple[str, ...] | None = None
+    route_dtype: str = "int16"
 
 
 @ray.remote(
@@ -197,6 +198,7 @@ class RolloutReassemblerActor:  # pragma: no cover
             pad_token_id=config.pad_token_id,
             router_replay_enabled=config.router_replay_enabled,
             defer_routed_experts_to_policy=config.defer_routed_experts_to_policy,
+            route_dtype=config.route_dtype,
             max_seq_len=config.max_seq_len,
             capture_media=config.capture_media,
             media_columns=config.media_columns,

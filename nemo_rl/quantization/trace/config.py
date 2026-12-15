@@ -31,6 +31,9 @@ class TraceConfig(BaseModel, extra="forbid"):
     # NVFP4 MoE layer); the TE precision recipe must keep them BF16, e.g.
     # examples/te_precision/all_bf16_trace_qat.yaml.
     enabled: bool = False
+    # Scatter per-token guidance across a Megatron replica and reuse one
+    # matching scoring batch for training. Disable for a full-table baseline.
+    shard_guidance: bool = True
     # Layers whose fc1/fc2 fake quantization follows the rollout's codes and
     # scales: "latter_half" (paper default) / "all" of the NVFP4 MoE layers,
     # or explicit global decoder-layer indices.

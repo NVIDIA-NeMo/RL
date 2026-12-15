@@ -160,7 +160,10 @@ from nemo_rl.models.generation.generation_router import (
     GenerationRouterActor,
     GenerationRouterImpl,
 )
-from nemo_rl.models.generation.interfaces import sampler_replay_enabled
+from nemo_rl.models.generation.interfaces import (
+    resolve_routed_experts_dtype_name_for_model,
+    sampler_replay_enabled,
+)
 from nemo_rl.models.generation.megatron import megatron_generation_cls
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
 from nemo_rl.models.generation.sglang.config import SGLangConfig
@@ -170,6 +173,7 @@ from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
     merge_vllm_hf_overrides,
     normalize_nvfp4_pertoken_policy_config,
+    parse_nvfp4_pertoken_rollout,
 )
 from nemo_rl.models.megatron.router_replay import (
     configure_vllm_for_router_replay,
@@ -2901,6 +2905,15 @@ def setup_single_controller(
             if master_config.reward_penalties.penalize_malformed_think_tag:
                 assert resolved_reward_penalty_config is not None
                 thinking_tags = resolved_reward_penalty_config["thinking_tags"]
+            route_dtype = "int16"
+            if generation_config.get("backend") == "vllm":
+                rollout = parse_nvfp4_pertoken_rollout(
+                    cast(VllmConfig, generation_config)
+                )
+                if rollout and rollout.trace.enabled:
+                    route_dtype = resolve_routed_experts_dtype_name_for_model(
+                        policy_config["model_name"]
+                    )
             finalizer_actors = create_rollout_reassembler_actors(
                 dp_config,
                 RolloutReassemblerActorConfig(
@@ -2909,6 +2922,7 @@ def setup_single_controller(
                     pad_token_id=pad_id,
                     router_replay_enabled=router_replay_enabled(policy_config),
                     defer_routed_experts_to_policy=token_capture_cfg.defer_routed_experts_to_policy,
+                    route_dtype=route_dtype,
                     max_seq_len=_generation_max_seq_len(generation_config),
                     capture_media=capture_media,
                     media_columns=media_columns,
