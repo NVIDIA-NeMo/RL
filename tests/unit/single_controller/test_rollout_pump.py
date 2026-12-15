@@ -916,6 +916,63 @@ class TestDynamicSamplingReplacement:
 class TestReplaceDroppedPrompt:
     """on_dropped_prompt="replace": hold the batch size by substituting a spare."""
 
+    @pytest.mark.parametrize("ready_first", [False, True])
+    @pytest.mark.parametrize(
+        ("policy", "spares", "failures", "attempts", "commits"),
+        [
+            ("replace", 1, 1, 2, 1),
+            ("replace", 2, 2, 2, 0),
+            ("replace", 0, 1, 1, 0),
+            ("shrink", 1, 1, 1, 0),
+        ],
+    )
+    def test_skipped_capture_uses_bounded_replacement(
+        self, ready_first, policy, spares, failures, attempts, commits
+    ):
+        manager = SimpleNamespace(
+            generate_for_finalization=AsyncMock(
+                side_effect=[None] * failures
+                + [(SimpleNamespace(group_id="group"), {})]
+            ),
+            record_group_rewards=MagicMock(),
+            stats=SimpleNamespace(committed=0),
+        )
+        ctrl = _pump_controller(
+            manager,
+            [_batch("failed")],
+            on_dropped_prompt=policy,
+            num_prompts_per_step=4,
+        )
+        if ready_first:
+            ctrl._sampler = ReadyFirstSampler(ctrl._buffer, max_staleness_versions=1)
+        ctrl._rollout_runtime.replacement_reserve.extend(
+            {"message_log": [{"role": "user", "content": f"spare-{i}"}]}
+            for i in range(spares)
+        )
+        ctrl._finalizer_actors = [object()]
+        ctrl._finalize_with_actor = AsyncMock(
+            return_value=FinalizedGroup(
+                meta=None, group_min_wv=0, group_max_wv=0, staging_keys=[]
+            )
+        )
+
+        asyncio.run(asyncio.wait_for(ctrl._rollout_pump(), timeout=5))
+
+        calls = manager.generate_for_finalization.await_args_list
+        assert [call.args[0]["message_log"][0]["content"] for call in calls] == (
+            ["failed", "spare-0"] if attempts == 2 else ["failed"]
+        )
+        assert manager.stats.committed == commits
+        assert ctrl._finalize_with_actor.await_count == commits
+        if commits:
+            assert ctrl._finalize_with_actor.await_args.kwargs["replacements_used"] == 1
+        assert ctrl._rollout_runtime.batch_shortfall == ({} if commits else {0: 1})
+        assert ctrl._batch_replacements == ({0: 1} if commits else {})
+        assert len(ctrl._rollout_runtime.replacement_reserve) == spares - (attempts - 1)
+        assert ctrl._buffer_capacity._value == 4 - commits
+        assert ctrl._inflight_rollouts == 0
+        assert ctrl._rollout_exhausted.is_set()
+
     def test_a_spare_stands_in_so_the_step_keeps_its_batch_size(self):
         # The first batch is admitted as step 0; the second is diverted into the pool
         # while step 0's rollout is still in flight, which is what makes it available.
@@ -2409,14 +2466,19 @@ def test_actor_path_releases_generation_permit_before_finalization() -> None:
     asyncio.run(_main())
 
 
-@pytest.mark.parametrize("committed", [False, True])
+@pytest.mark.parametrize(
+    "outcome", ["capture_skipped", "capture_replaced", "dropped", "committed"]
+)
 def test_actor_finalization_discards_recovery_ledger_ownership(
-    committed: bool,
+    outcome: str,
 ) -> None:
+    committed = outcome in ("committed", "capture_replaced")
+
     class _RecoveryCaptureManager:
         def __init__(self) -> None:
             self.recovery_ledger = RolloutRecoveryLedger()
             self.stats = SimpleNamespace(committed=0)
+            self.prompts_seen: list[int] = []
 
         def record_group_rewards(self, *args: Any, **kwargs: Any) -> None:
             del args, kwargs
@@ -2427,8 +2489,8 @@ def test_actor_finalization_discards_recovery_ledger_ownership(
             prompt: Any,
             *,
             target_step: int | None,
-            admitted: bool,
-            admission_id: str,
+            admitted: bool = True,
+            admission_id: str | None = None,
         ) -> str:
             return self.recovery_ledger.reserve_group(
                 cut,
@@ -2462,6 +2524,9 @@ def test_actor_finalization_discards_recovery_ledger_ownership(
         ) -> None:
             self.recovery_ledger.discard_group(cut, group_id)
 
+        async def discard_recovery_group(self, cut, group_id):
+            self.discard_prompt_group(cut, group_id)
+
         async def generate_for_finalization(
             self,
             prompt: Any,
@@ -2470,8 +2535,13 @@ def test_actor_finalization_discards_recovery_ledger_ownership(
             inflight_registry: dict[str, tuple[asyncio.Task[None], int]],
             lineage_group_id: str,
         ) -> Any:
-            del prompt, target_step, inflight_registry
+            del target_step, inflight_registry
+            self.prompts_seen.append(prompt["idx"])
             assert self.recovery_ledger.get_group(lineage_group_id)
+            if outcome == "capture_skipped" or (
+                outcome == "capture_replaced" and prompt["idx"] == 7
+            ):
+                return None
             return SimpleNamespace(group_id=lineage_group_id), {}
 
     async def _main() -> None:
@@ -2514,6 +2584,13 @@ def test_actor_finalization_discards_recovery_ledger_ownership(
         ctrl._finalizer_actors = [object()]
         ctrl._rollout_recovery_enabled = True
 
+        if outcome == "capture_replaced":
+            ctrl._async_cfg.rollout_failure.on_dropped_prompt = "replace"
+            ctrl._sampler = ReadyFirstSampler(ctrl._buffer, max_staleness_versions=1)
+            ctrl._rollout_runtime.replacement_reserve.append(
+                {"idx": 8, "message_log": [{"role": "user", "content": "spare"}]}
+            )
+
         async def _finalize(
             request: Any,
             rollout_metrics: dict[str, Any],
@@ -2538,6 +2615,9 @@ def test_actor_finalization_discards_recovery_ledger_ownership(
         await ctrl._rollout_pump()
 
         assert manager.recovery_ledger.groups() == []
+        assert manager.prompts_seen == (
+            [7, 8] if outcome == "capture_replaced" else [7]
+        )
         assert manager.stats.committed == int(committed)
         # A committed group transfers its permit to the train pump; a dropped
         # group returns it immediately because no canonical replay row owns it.

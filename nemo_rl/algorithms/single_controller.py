@@ -2333,29 +2333,36 @@ class SingleControllerActor:
                                         inflight_registry=self._inflight_by_group_id,
                                         lineage_group_id=lineage_group_id,
                                     )
+                            if captured is None:
+                                # Replace skipped captures in the same checkpoint cut
+                                # that removes their recovery ownership.
+                                async with self._replacement_mutation(
+                                    filtered=False
+                                ) as cut:
+                                    replacement = self._take_replacement(replacements)
+                                    if lineage_group_id is not None:
+                                        assert cut is not None
+                                        await self._rollout_manager.discard_recovery_group(
+                                            cut, lineage_group_id
+                                        )
+                                    lineage_group_id, target_step = (
+                                        self._substitute_dropped_group(
+                                            cut, replacement, target_step
+                                        )
+                                    )
+                                if replacement is None:
+                                    self._buffer_capacity.release()
+                                    return
+                                replacements += 1
+                                prompt = replacement
+                                await self._rollout_permitted.wait()
+                                continue
                             if not inflight_count_released:
                                 self._inflight_rollouts -= 1
                                 inflight_count_released = True
                             if not generation_permit_released:
                                 sem.release()
                                 generation_permit_released = True
-                            if captured is None:
-                                # Dropped within the infra budget: nothing was
-                                # committed, so the train pump will never release
-                                # this permit, and the step it was stamped for
-                                # must be allowed to close short.
-                                if lineage_group_id is not None:
-                                    async with (
-                                        self._data_plane_checkpoint_barrier.mutation(
-                                            "group_removals"
-                                        )
-                                    ) as cut:
-                                        await self._rollout_manager.discard_recovery_group(
-                                            cut, lineage_group_id
-                                        )
-                                self._buffer_capacity.release()
-                                self._step_assembler.credit_shortfall(target_step)
-                                return
                             request, rollout_metrics = captured
                             async with self._claim_filtered_spare():
                                 finalized = await self._finalize_with_actor(
