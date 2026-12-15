@@ -12,6 +12,8 @@ The editable SVG figures below are adapted from Terry Kong’s review illustrati
 
 The walkthrough follows one rollout from its second model call through storage and final reconstruction. `P` is the initial task, `A1` and `A2` are generated answers, and `O2` is the observation supplied before call 2. `c1`, `c2`, and so on identify captured model calls. TransferQueue (TQ) stores their tensors.
 
+<span id="serving-the-next-call"></span>
+
 ### 1. Serving the next call
 
 Call 1 has already answered the task. The harness supplies the chosen messages for call 2; Gym proposes a predecessor, and RL verifies that it can reuse the predecessor’s exact tokens.
@@ -20,6 +22,8 @@ Call 1 has already answered the task. The harness supplies the chosen messages f
 
 The result is answer A2 generated from the verified historical tokens plus the new observation. This text-only example leaves media out for clarity; the image-processing and retained-media checks are described below.
 
+<span id="storing-the-captured-contribution"></span>
+
 ### 2. Storing the captured contribution
 
 Call 2 has finished. Its record points to call 1 and stores only the new observation and answer. TQ holds the tensors; Gym’s ledger records identities and the inherited (`prev_len`), new (`delta_len`), and total (`cum_len`) token counts shown by the brackets.
@@ -27,6 +31,8 @@ Call 2 has finished. Its record points to call 1 and stores only the new observa
 ![Root and delta records, capture length fields, and the resulting training row with context and loss tokens distinguished.](../assets/context-compaction/storing-call-deltas.svg)
 
 If both calls are accepted, their two records reconstruct one training row. The mask in the illustration shows token loss eligibility; rejected calls and invalid rollouts do not become trainable merely because they were captured. Actual captures also include generated logprobs and any required routes/media.
+
+<span id="selecting-and-reconstructing-training-rows"></span>
 
 ### 3. Selecting and reconstructing training rows
 

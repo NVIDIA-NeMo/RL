@@ -5,6 +5,8 @@ This guide explains how to use NeMo RL to train [Qwen2.5-Omni-7B](https://huggin
 
 Each training sample feeds the Qwen2.5-Omni processor both the video stream (8 frames) and the audio track decoded from the same file at 16 kHz mono. Audio and video flow as two **independent multimodal items** per prompt: the dataset emits `{type: video}` + `{type: audio}` content items, the Qwen2.5-Omni chat template renders both `<|VIDEO|>` and `<|AUDIO|>` placeholders, and vLLM rollouts populate `multi_modal_data["video"]` and `multi_modal_data["audio"]` from the same sample.
 
+<span id="install-audio-video-dependencies"></span>
+
 ## 0. Install Audio/Video Dependencies
 
 The NeMo RL container does not ship `torchaudio`, `torchcodec`, or system FFmpeg. Run the helper script once before training or evaluation:
@@ -16,6 +18,8 @@ bash tools/install_audio_deps.sh
 This installs system FFmpeg (required by `torchcodec` at runtime) and pins `torchaudio==2.11.0` + `torchcodec==0.17.0` into the container venv. The script is idempotent — re-running it exits immediately when these versions are present, and upgrades an older TorchCodec.
 
 > **Note:** `decord` and `av` (PyAV) are **not** used. Audio and video are decoded via `torchcodec` (backed by system FFmpeg) and `torchaudio` respectively.
+
+<span id="train-the-model"></span>
 
 ## 1. Train the Model
 
@@ -49,12 +53,16 @@ The dataset class downloads `PhilipC/IntentTrain` and `PhilipC/IntentBench` via 
 
 Only `problem_type == "multiple choice"` samples are used. The allow-list is configurable through `data.train.allowed_problem_types` and `data.validation.allowed_problem_types` if you want to extend scope (for example, to `emer_ov_mc`); doing so requires picking an answer-correctness reward that handles those answer formats.
 
+<span id="b-training-notes"></span>
+
 ### 7B training notes
 
 - **8 video frames** keep the prompt around ~4.5k tokens (8×360 video + ~1.5k audio + text), under `max_total_sequence_length=8192`, and roughly halve the training-forward activation memory versus 16 frames. Do **not** switch to fps-based sampling — at fps=2 the clips expand to ~43k video tokens, blow past the token budget, and `vlm_hf_data_processor` then empties the multimodal items and sets `loss_multiplier=0`.
 - **`activation_checkpointing: true` + `gpu_memory_utilization: 0.4`** keep the Megatron forward inside the memory vLLM leaves resident after sleep mode. If `tensor_model_parallel_size=2` OOMs, fall back to `tensor_model_parallel_size=4` (proven to run at 8 frames).
 - If `loss_multiplier` is logged at 0 for many samples, the multimodal prompt is exceeding `max_total_sequence_length`; bump it until validation samples consistently produce non-zero loss.
 - Set `HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1` once `Qwen/Qwen2.5-Omni-7B`, `PhilipC/IntentTrain`, and `PhilipC/IntentBench` are pre-fetched, so Megatron's tokenizer worker doesn't hit the network.
+
+<span id="convert-checkpoint-megatron-to-hf"></span>
 
 ## 2. Convert Checkpoint (Megatron to HF)
 
@@ -69,6 +77,8 @@ uv run --extra mcore python examples/converters/convert_megatron_to_hf.py \
 
 Replace the step number with the checkpoint you want to evaluate. `--no-strict` is expected here: only the Qwen2.5-Omni *thinker* is trained, so the talker tensors are reported as "not written". The `--extra mcore` flag is required for the Megatron converter.
 
+<span id="evaluate"></span>
+
 ## 3. Evaluate
 
 In-training validation uses IntentBench as the validation set, so `val_period`, `val_batch_size`, and `max_val_samples` from the config drive evaluation cadence.
@@ -81,6 +91,8 @@ uv run examples/run_eval.py --config examples/configs/evals/daily_omni.yaml \
 ```
 
 The eval config (`examples/configs/evals/daily_omni.yaml`) feeds audio + video (32 frames — eval has no training-forward memory pressure, so it samples more densely than training), uses the same think+answer prompt as training, and scores with `exact_alnum` (case-insensitive exact match on the `<answer>` content).
+
+<span id="results"></span>
 
 ## 4. Results
 

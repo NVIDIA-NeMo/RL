@@ -64,6 +64,8 @@ You do not need to set either one. Before it starts Ray, the driver sets an unse
 
 The `UCX_TLS` default is the list the NIXL checkpoint-engine refit uses (`refit_transport: nixl`, see the checkpoint-engine refit guide). The driver's `UCX_TLS` reaches every Ray worker, and the refit needs `cuda_copy` to register its GPU buffers (without it, refit hangs). `cuda_copy` and `cuda_ipc` never carry the data plane's CPU bytes off the node, so its cross-node traffic still goes over `rc` (RDMA) only. If you set `UCX_TLS` yourself with both features on, keep `cuda_copy,cuda_ipc` in it.
 
+<span id="images-with-hpc-x-ucx-modules-fuse"></span>
+
 ### Images with HPC-X: `UCX_MODULES=^fuse`
 
 On images that ship HPC-X's NCCL network plugin (`/opt/hpcx/nccl_rdma_sharp_plugin/lib/libnccl-net.so`), every process that runs NCCL also loads HPC-X's UCX, next to the UCX that NIXL bundles:

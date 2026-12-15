@@ -7,17 +7,25 @@ This guide outlines the parallelization strategy for Automodel training in NeMo 
 
 When `tensor_parallel_size > 1`, Automodel picks the tensor-parallel plan for dense models in the following order of fallback priority. Automodel's own MoE models use only tiers 1 and 2 and raise if neither exists, and a few architectures with their own strategy (for example, Nemotron-H) always use a fixed plan and ignore `custom_parallel_plan`.
 
+<span id="custom-parallel-plan"></span>
+
 ### 1. Custom Parallel Plan
 
 Your user-defined custom parallel plans always take precedence when available. For detailed implementation and usage, refer to the [Custom Parallel Plan Example](#custom-parallel-plan-example).
+
+<span id="optimized-parallel-plan"></span>
 
 ### 2. Optimized Parallel Plan
 
 Optimized parallel plans are available for specific model architectures. They may offer superior performance compared to Hugging Face's tensor parallel implementation. This approach is used if no custom parallel plan is specified and the model class supports optimized parallelization.
 
+<span id="hugging-face-tensor-parallel-plan"></span>
+
 ### 3. Hugging Face Tensor Parallel Plan
 
 The Hugging Face tensor parallel plan is available for most models via `._tp_plan` and is used when neither a custom nor an optimized parallel plan is available.
+
+<span id="default-base-plan"></span>
 
 ### 4. Default Base Plan
 
@@ -33,6 +41,8 @@ To implement the custom parallel plan, either update the value of `custom_parall
 uv run examples/run_grpo.py \
     policy.automodel_cfg.custom_parallel_plan=examples.custom_parallel.custom_parallel.custom_parallel_plan
 ```
+
+<span id="hsdp-dp-replicate-size"></span>
 
 ## HSDP (`dp_replicate_size`)
 

@@ -247,6 +247,8 @@ The checked-in recipe retains its smaller starter batch; the curves use the over
 
 ![Gemma4 E2B IT at batch 512: V1 versus full-batch SC over 150 updates, showing reward, mean generated tokens per sample, loss, generation KL error, and approximate entropy.](../assets/automodel-sc/gemma4-e2b-b512-v1-vs-sc-150steps.png)
 
+<span id="qwen3-5-35b-a3b-base-ep-16-500-updates"></span>
+
 ### Qwen3.5-35B-A3B Base: EP=16, 500 updates
 
 Each run uses sixteen training H100 GPUs with HybridEP and eight rollout H100 GPUs with TP=8.
@@ -317,6 +319,8 @@ LA1 has shorter logged step times in all four comparisons.
 These timings describe independently sampled training workloads with different generated lengths and trajectories; a fixed-work benchmark would be needed to isolate execution speed.
 The single-seed training curves provide behavioral evidence, with held-out evaluation and identical-input numerical replay remaining separate validation.
 
+<span id="qwen3-5-and-nemotron-3-5-lightning"></span>
+
 ### Qwen3.5 and Nemotron 3.5 Lightning
 
 ![Full-batch LA0 versus LA1 for Qwen3.5-35B-A3B Base over 500 updates and Nemotron 3.5 Lightning-30B-A3B over 600 updates. Each model shows reward, generated length, loss, generation KL error, entropy, and training step time; faint raw curves and trailing 10-update means retain all plotted updates.](../assets/automodel-sc/la0-vs-la1-qwen35-nemotron35.png)
@@ -324,6 +328,8 @@ The single-seed training curves provide behavioral evidence, with held-out evalu
 ### Gemma4 E2B IT and Qwen3-8B
 
 ![Full-batch LA0 versus LA1 for Gemma4 E2B IT at batch 512 over 900 updates and Qwen3-8B at batch 32 over 600 updates. Each model shows reward, generated length, loss, generation KL error, entropy, and training step time; faint raw curves and trailing 10-update means retain all plotted updates.](../assets/automodel-sc/la0-vs-la1-gemma4-qwen3.png)
+
+<span id="context-parallelism-cp-1-vs-cp-2-training-behavior"></span>
 
 ## Context parallelism (CP=1 vs CP=2) training behavior
 
@@ -342,9 +348,13 @@ The following comparisons pair `CP=1` and `CP=2` across full-batch (1 dispatch/s
 | Qwen3-8B (Dense, 4t+4g) | Full-batch, LA1 | 100 / 100 | 0.023 / 0.025 | 8.5e-4 / 8.2e-4 | 20.9 / 22.0 |
 | Qwen3-8B (Dense, 4t+4g) | Streaming 4+4, LA1 | 100 / 100 | 0.031 / 0.023 | 8.2e-4 / 8.2e-4 | 21.4 / 23.3 |
 
+<span id="qwen3-5-and-nemotron-3-5-lightning-cp-1-vs-cp-2"></span>
+
 ### Qwen3.5 and Nemotron 3.5 Lightning (CP=1 vs CP=2)
 
 ![CP=1 versus CP=2 for Qwen3.5-35B-A3B Base and Nemotron 3.5 Lightning-30B-A3B across full-batch and streaming modes. Each model shows reward, generated length, loss, generation KL error, entropy, and training step time; faint raw curves and trailing 10-update means retain all plotted updates.](../assets/automodel-sc/cp1-vs-cp2-qwen35-nemotron35.png)
+
+<span id="qwen3-8b-la0-and-la1-cp-1-vs-cp-2"></span>
 
 ### Qwen3-8B LA0 and LA1 (CP=1 vs CP=2)
 

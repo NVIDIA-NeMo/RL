@@ -35,6 +35,8 @@ Standard GRPO will train on all generated responses, even when a prompt's `num_g
   - `grpo.dynamic_sampling_max_gen_batches`: upper bound before raising an error
 - **Implementation**: see `dynamic_sampling()` in [`nemo_rl/algorithms/grpo.py`](https://github.com/NVIDIA-NeMo/RL/blob/main/nemo_rl/algorithms/grpo.py). On the single-controller path, `dynamic_sampling_max_gen_batches` bounds one training step rather than a batch accumulation loop, and `batch_multiplier` is rejected; see [Dynamic sampling](/guides/single-controller#dynamic-sampling).
 
+<span id="decoupled-local-global-advantage-normalization"></span>
+
 ## Decoupled local/global advantage normalization
 
 The ProRLv2 recipe uses **Reinforce++-Baseline** advantage estimation instead of the standard GRPO-style group baseline.

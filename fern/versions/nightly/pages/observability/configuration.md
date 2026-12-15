@@ -126,6 +126,8 @@ uv run examples/run_grpo.py --config examples/configs/grpo_math_1B.yaml \
 
 Spans and metrics print to stdout — a quick dry run with no backend to stand up.
 
+<span id="direct-to-an-otlp-backend-http-protobuf"></span>
+
 ### Direct to an OTLP backend (http/protobuf)
 
 ```bash

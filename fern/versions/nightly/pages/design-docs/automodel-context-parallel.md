@@ -3,6 +3,8 @@ title: "Automodel v0.6.0 and Context-Parallel Integration"
 ---
 This design note describes NeMo RL's Automodel integration after the Automodel dependency was pinned to the official `v0.6.0` tag. It also explains the migration from NeMo RL's fixed context-parallel (CP) layout to Automodel's model-owned sharding protocol.
 
+<span id="scope-and-baselines"></span>
+
 ## 1. Scope and Baselines
 
 The before-and-after comparisons in this document use the following fixed baselines:
@@ -14,7 +16,11 @@ The before-and-after comparisons in this document use the following fixed baseli
 
 The support matrices below describe the **NeMo RL Automodel integration**, not every capability available in upstream Automodel. In particular, a model or layout can be supported upstream while still being rejected by a NeMo RL worker guard. "Supported" means that the NeMo RL path implements CP and does not explicitly reject the combination; it does not mean that every model, topology, and sequence length has been tested.
 
+<span id="automodel-v0-6-0-upgrade"></span>
+
 ## 2. Automodel v0.6.0 Upgrade
+
+<span id="submodule-and-environment"></span>
 
 ### 2.1 Submodule and Environment
 
@@ -34,6 +40,8 @@ The dependency changes in `pyproject.toml` are:
 The Automodel, vLLM, and MCore environments select Transformers 5.12.1. The SGLang extra remains independently pinned to Transformers 5.6.0. The `megatron-fsdp` constraint mirrors Automodel's source and revision so `uv` can resolve the transitive URL dependency consistently. The lock file was regenerated as part of the dependency upgrade.
 
 Automodel's TileLang kernels also require the 0.1.11 TVM FFI ABI. In the container, `z3/lib` is added to `LD_LIBRARY_PATH` because TileLang's symlinked worker-venv layout can otherwise prevent `libtvm_compiler.so` from finding `libz3.so`.
+
+<span id="distributed-setup-and-model-loading"></span>
 
 ### 2.2 Distributed Setup and Model Loading
 
@@ -70,6 +78,8 @@ model = model_class.from_pretrained(
 )
 ```
 
+<span id="other-api-and-compatibility-changes"></span>
+
 ### 2.3 Other API and Compatibility Changes
 
 - `BackendConfig` now comes from `components.models.common.utils` ([#1172](https://github.com/NVIDIA-NeMo/Automodel/pull/1172)).
@@ -84,7 +94,11 @@ The upgrade removes three compatibility workarounds:
 - The `_restore_loaded_model_dtype()` monkeypatch is no longer needed because Automodel preserves an explicitly requested FP32 parameter dtype ([#2419](https://github.com/NVIDIA-NeMo/Automodel/pull/2419)).
 - The Gemma 4 KV-sharing `use_cache=True` workaround is removed. Transformers 5.12.1 contains the required fix, so Automodel training continues with `use_cache=False` ([Transformers #45312](https://github.com/huggingface/transformers/pull/45312)).
 
+<span id="context-parallel-integration"></span>
+
 ## 3. Context-Parallel Integration
+
+<span id="model-owned-sharding"></span>
 
 ### 3.1 Model-Owned Sharding
 
@@ -101,6 +115,8 @@ with train_ctx():
 `shard()` selects the model- and backend-specific strategy, pads and shards the batch, returns the forward context, and stores the resulting `ShardLayout` on `cp_sharder.shard_layout`. The layout records how local tokens map to global positions and the sequence lengths before and after padding. The sharder then exposes `shard_token_tensor()` and `gather_token_tensor()` so callers can map targets, masks, logprobs, and logits through the exact layout used by the forward pass.
 
 Automodel therefore owns the model-input layout and attention communication. NeMo RL keeps canonical, unsharded algorithm data and uses the sharder to compute losses or restore public outputs such as full-sequence logprobs and top-k logits.
+
+<span id="support-matrix-before-the-upgrade"></span>
 
 ### 3.2 Support Matrix Before the Upgrade
 
@@ -121,6 +137,8 @@ This matrix describes the NeMo RL tree at the before-upgrade baseline.
 | CP with Automodel sequence parallel | Not supported | Explicit guard when TP sequence parallelism and CP were both active |
 | Non-packed sequence length | Restricted | Legacy load-balanced sharding required divisibility by `2 * cp_size` |
 
+<span id="support-matrix-after-the-upgrade"></span>
+
 ### 3.3 Support Matrix After the Upgrade
 
 This matrix describes the current NeMo RL integration pinned to Automodel `v0.6.0`.
@@ -139,6 +157,8 @@ This matrix describes the current NeMo RL integration pinned to Automodel `v0.6.
 | CP with sequence packing | Not supported in NeMo RL | The integration still rejects it, even though the upstream sharder can represent packed/THD layouts |
 | CP with Automodel sequence parallel | Not supported | The existing TP sequence-parallel guard remains |
 | Non-packed sequence length | Supported with padding | The generic sharder pads and trims automatically; x-token keeps the divisibility restriction described above |
+
+<span id="grpo-workflow-before-and-after"></span>
 
 ### 3.4 GRPO Workflow Before and After
 
@@ -187,6 +207,8 @@ flowchart TB
 | Backward scale | Fixed `loss * DP * CP` | CP fanout is removed; GRPO uses `loss * DP` |
 
 For `CP=1`, the worker keeps the direct fast path without constructing a sharder.
+
+<span id="x-token-distillation-workflow-before-and-after"></span>
 
 ### 3.5 X-Token Distillation Workflow Before and After
 

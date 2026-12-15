@@ -18,6 +18,8 @@ It covers two recipes:
 
 Both share the same checkpoint, model code, and reward pipeline; they differ only in the dataset, reward functions, and node count.
 
+<span id="recipe-1-clevr-cogent-single-node"></span>
+
 ### Recipe 1 — CLEVR-CoGenT (single-node)
 
 The CLEVR-CoGenT recipe uses [`examples/configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-clevr-1n8g-automodel-ep8.v2.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-clevr-1n8g-automodel-ep8.v2.yaml). It expects 8 GPUs on a single node, EP=8 across the experts, and TP=8 in vLLM.
@@ -55,6 +57,8 @@ uv run examples/run_vlm_grpo.py --config examples/configs/recipes/vlm/vlm_grpo-n
     policy.model_name=/path/to/your/checkpoint \
     cluster.gpus_per_node=8 cluster.num_nodes=1
 ```
+
+<span id="recipe-2-mmpr-tiny-4-node-slurm"></span>
 
 ### Recipe 2 — MMPR-Tiny (4-node Slurm)
 
