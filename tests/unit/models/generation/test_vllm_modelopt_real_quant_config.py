@@ -398,7 +398,6 @@ def test_real_quant_moe_scales_use_native_reload_copyback(backend):
     layer = torch.nn.Module()
     layer.weight = torch.nn.Parameter(torch.ones(2), requires_grad=False)
     method = object.__new__(ModelOptNvFp4FusedMoE)
-    method.use_a16 = False
     method.nvfp4_backend = NvFp4MoeBackend[backend]
     layer.quant_method = method
 
@@ -464,7 +463,6 @@ def test_real_quant_moe_rejects_unhandled_reload_backends() -> None:
     for backend in set(NvFp4MoeBackend) - supported:
         layer = torch.nn.Module()
         method = object.__new__(ModelOptNvFp4FusedMoE)
-        method.use_a16 = False
         method.nvfp4_backend = backend
         layer.quant_method = method
         with pytest.raises(ValueError, match=backend.name):
@@ -472,17 +470,18 @@ def test_real_quant_moe_rejects_unhandled_reload_backends() -> None:
 
 
 @pytest.mark.vllm
-@pytest.mark.parametrize("use_a16", [True, False])
-def test_real_quant_w4a16_moe_processes_without_input_scales(use_a16: bool) -> None:
+@pytest.mark.parametrize("weight_only", [True, False])
+@pytest.mark.parametrize("kind", ["linear", "moe"])
+def test_real_quant_w4a16_layers_process_without_input_scales(
+    kind: str, weight_only: bool
+) -> None:
     # Optional native dependencies are installed only in the vLLM test environment.
-    from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
-        NvFp4MoeBackend,
-        make_nvfp4_moe_quant_config,
+    from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptLinearMethod,
+        ModelOptNvFp4FusedMoE,
     )
-    from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4FusedMoE
     from vllm.model_executor.model_loader.reload.layerwise import (
         finalize_layerwise_reload,
-        get_layerwise_info,
         initialize_layerwise_reload,
         record_metadata_for_reloading,
     )
@@ -493,43 +492,35 @@ def test_real_quant_w4a16_moe_processes_without_input_scales(use_a16: bool) -> N
 
     layer = torch.nn.Module()
     layer.weight = torch.nn.Parameter(torch.ones(2), requires_grad=False)
+    if kind == "linear":
+        method = object.__new__(ModelOptLinearMethod)
+        method.spec = types.SimpleNamespace(activation=None if weight_only else "a4")
+        scale_names = ("input_scale",)
+    else:
+        method = object.__new__(ModelOptNvFp4FusedMoE)
+        method.use_a16 = weight_only
+        scale_names = ("w13_input_scale", "w2_input_scale")
     # vLLM registers these for W4A16 too; weight-only exports never send them.
-    layer.w13_input_scale = torch.nn.Parameter(torch.ones(1), requires_grad=False)
-    layer.w2_input_scale = torch.nn.Parameter(torch.ones(1), requires_grad=False)
-    method = object.__new__(ModelOptNvFp4FusedMoE)
-    method.use_a16 = use_a16
-    method.nvfp4_backend = NvFp4MoeBackend.MARLIN
-    layer.quant_method = method
-    processed = []
-
-    def process_weights(target):
-        processed.append(target.weight.clone())
-        method.moe_quant_config = make_nvfp4_moe_quant_config(
-            backend=method.nvfp4_backend,
-            w13_scale=target.weight,
-            w2_scale=target.weight,
-            w13_scale_2=target.weight,
-            w2_scale_2=target.weight,
-            a13_scale=target.weight,
-            a2_scale=target.weight,
+    for name in scale_names:
+        layer.register_parameter(
+            name, torch.nn.Parameter(torch.ones(1), requires_grad=False)
         )
-        method.moe_kernel = object()
-
-    method.process_weights_after_loading = process_weights
+    processed = []
+    method.process_weights_after_loading = lambda target: processed.append(
+        target.weight.clone()
+    )
+    layer.quant_method = method
     record_metadata_for_reloading(layer)
-    process_weights(layer)
-    patch_mod._preserve_moe_reload_scales(layer)
-    processed.clear()
+    patch_mod._skip_unsent_w4a16_input_scales(layer)
 
     for value in (2.0, 3.0):
         initialize_layerwise_reload(layer)
-        assert get_layerwise_info(layer).load_numel_total == (2 if use_a16 else 4)
         layer.weight.weight_loader(layer.weight, torch.full((2,), value))
         # W4A16 must process as soon as its weights arrive, releasing buffered
         # inputs; W4A4 still waits for its input scales.
-        assert len(processed) == (1 if use_a16 else 0)
-        if not use_a16:
-            for name in ("w13_input_scale", "w2_input_scale"):
+        assert len(processed) == (1 if weight_only else 0)
+        if not weight_only:
+            for name in scale_names:
                 param = getattr(layer, name)
                 param.weight_loader(param, torch.ones(1))
             assert len(processed) == 1
@@ -674,16 +665,18 @@ def test_real_quant_worker_prepares_unwrapped_model_after_load(monkeypatch):
         self.model_runner.model = types.SimpleNamespace(unwrap=lambda: model)
 
     monkeypatch.setattr(NixlVllmWorker, "load_model", fake_load_model)
-    monkeypatch.setattr(
-        patch_mod,
-        "_preserve_moe_reload_scales",
-        lambda target: calls.append(("_preserve_moe_reload_scales", target)),
-    )
+    for name in ("_skip_unsent_w4a16_input_scales", "_preserve_moe_reload_scales"):
+        monkeypatch.setattr(
+            patch_mod,
+            name,
+            lambda target, name=name: calls.append((name, target)),
+        )
 
     worker.load_model(load_dummy_weights=True)
 
     assert calls == [
         ("load", True),
+        ("_skip_unsent_w4a16_input_scales", model),
         ("_preserve_moe_reload_scales", model),
     ]
 
