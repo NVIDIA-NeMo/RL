@@ -70,7 +70,7 @@ The runtime check needs Gym installed in its interpreter. Pass the same `key=val
 overrides=(logger.wandb_enabled=false)
 uv run --extra nemo_gym python examples/nemo_gym/mm_coding/check_mm_coding_runtime.py \
   --mode mixed --config examples/nemo_gym/mm_coding/mm_coding_mixed.yaml "${overrides[@]}"
-uv run --no-sync python examples/run_grpo_single_controller.py \
+uv run --no-sync python examples/run_single_controller.py \
   --config examples/nemo_gym/mm_coding/mm_coding_mixed.yaml "${overrides[@]}"
 ```
 

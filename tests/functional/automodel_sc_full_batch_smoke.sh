@@ -36,7 +36,7 @@ cd "$PROJECT_ROOT"
 
 TRAIN_CMD=(
     uv run --group test coverage run -a --data-file="$PROJECT_ROOT/tests/.coverage"
-    --source="$PROJECT_ROOT/nemo_rl" examples/run_grpo_single_controller.py
+    --source="$PROJECT_ROOT/nemo_rl" examples/run_single_controller.py
     --config examples/configs/grpo_math_1B_automodel_single_controller.yaml
     grpo.max_num_steps=4
     grpo.num_prompts_per_step=2

@@ -191,7 +191,7 @@ uv run examples/run_grpo.py --config examples/configs/grpo_rm_1B.yaml
 For the SingleController, use [examples/configs/grpo_rm_1B_megatron_single_controller.yaml](../../examples/configs/grpo_rm_1B_megatron_single_controller.yaml):
 
 ```bash
-uv run examples/run_grpo_single_controller.py --config examples/configs/grpo_rm_1B_megatron_single_controller.yaml
+uv run examples/run_single_controller.py --config examples/configs/grpo_rm_1B_megatron_single_controller.yaml
 ```
 
 ## NeMo Gym Code Generation Sandbox

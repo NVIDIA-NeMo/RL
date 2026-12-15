@@ -6,7 +6,7 @@ Only the `rollout_only` mode is implemented: generation, the environments (NeMo-
 
 ## Run a Rollout-Only Simulation
 
-The launcher takes two YAML files. `--config` is an SC recipe, loaded as `run_grpo_single_controller.py` loads it. `--simulator-config` describes the stand-ins and defaults to [`examples/configs/simulator/rollout_only.yaml`](../../examples/configs/simulator/rollout_only.yaml). Hydra-style overrides apply to the recipe, or to the simulator config when prefixed with `simulator.`.
+The launcher takes two YAML files. `--config` is an SC recipe, loaded as `run_single_controller.py` loads it. `--simulator-config` describes the stand-ins and defaults to [`examples/configs/simulator/rollout_only.yaml`](../../examples/configs/simulator/rollout_only.yaml). Hydra-style overrides apply to the recipe, or to the simulator config when prefixed with `simulator.`.
 
 ```bash
 uv run examples/run_single_controller_simulator.py \
@@ -39,7 +39,7 @@ The recipe is used as-is and must be an SC recipe (`data_plane.enabled: true`, `
 - `data.validation` is dropped.
 - `vllm_cfg.load_format` defaults to `auto`, so the engine loads the real checkpoint instead of dummy weights plus a first refit. An explicit `dummy` is rejected.
 
-Everything else about the engine is configured exactly as `run_grpo_single_controller.py` configures it, including the `skip_tokenizer_init` rule, so it does the same per-token work as an engine beside a trainer.
+Everything else about the engine is configured exactly as `run_single_controller.py` configures it, including the `skip_tokenizer_init` rule, so it does the same per-token work as an engine beside a trainer.
 
 ## What the Stand-Ins Do
 

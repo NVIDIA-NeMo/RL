@@ -172,7 +172,7 @@ MOPD collects rollouts through NeMo Gym and supports both the legacy async GRPO 
 The Single-Controller path moves rollout and teacher-logprob tensors through TransferQueue. It currently supports text-only MOPD rollouts:
 
 ```sh
-uv run examples/run_grpo_single_controller.py \
+uv run examples/run_single_controller.py \
   --config examples/configs/recipes/llm/mopd-qwen3-1.7b-3n8g-megatron-pack-single-controller.yaml \
   data.train.data_path=/path/to/train.jsonl \
   data.validation.data_path=/path/to/val.jsonl

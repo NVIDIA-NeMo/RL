@@ -40,7 +40,7 @@ The value model supports the **Megatron-Core backend** (`value.megatron_cfg.enab
 
 ### Multimodal PPO
 
-Multimodal PPO requires `examples/run_grpo_single_controller.py`; the legacy `examples/run_ppo.py` entrypoint does not support it.
+Multimodal PPO requires `examples/run_single_controller.py`; the legacy `examples/run_ppo.py` entrypoint does not support it.
 
 The Single-Controller path supports multimodal PPO with vLLM generation and Megatron policy/value workers. The critic must use a compatible VLM architecture and tokenizer so both workers consume the same packed media representation; its checkpoint path may differ from the policy's. Using `value.model_name: ${policy.model_name}` is the simplest compatible configuration.
 

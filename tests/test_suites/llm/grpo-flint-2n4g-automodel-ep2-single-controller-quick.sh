@@ -27,7 +27,7 @@ NUM_MINUTES=30
 
 exit_if_max_steps_reached
 cd "$PROJECT_ROOT"
-uv run examples/run_grpo_single_controller.py \
+uv run examples/run_single_controller.py \
     --config "$CONFIG_PATH" \
     logger.log_dir="$LOG_DIR" \
     "$@" 2>&1 | tee "$RUN_LOG"

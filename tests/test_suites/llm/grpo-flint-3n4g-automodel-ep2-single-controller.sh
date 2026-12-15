@@ -27,7 +27,7 @@ NUM_MINUTES=120
 
 exit_if_max_steps_reached
 cd "$PROJECT_ROOT"
-uv run examples/run_grpo_single_controller.py \
+uv run examples/run_single_controller.py \
     --config "$CONFIG_PATH" \
     grpo.max_num_steps="$MAX_STEPS" \
     checkpointing.checkpoint_dir="$CKPT_DIR" \

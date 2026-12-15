@@ -11,10 +11,10 @@ The Single-Controller (SC) path is an alternative async GRPO and PPO runtime tha
 The SC path is launched via a dedicated entrypoint:
 
 ```bash
-uv run examples/run_grpo_single_controller.py --config <your-sc.yaml>
+uv run examples/run_single_controller.py --config <your-sc.yaml>
 ```
 
-`run_grpo_single_controller.py` mirrors `run_grpo.py` for config loading — the same YAML files apply — but requires a few settings the legacy path does not. The default exemplar lives at [examples/configs/grpo_math_1B_megatron_single_controller.yaml](../../examples/configs/grpo_math_1B_megatron_single_controller.yaml); the PPO one at [examples/configs/ppo_math_1B_megatron_single_controller.yaml](../../examples/configs/ppo_math_1B_megatron_single_controller.yaml).
+`run_single_controller.py` mirrors `run_grpo.py` for config loading — the same YAML files apply — but requires a few settings the legacy path does not. The default exemplar lives at [examples/configs/grpo_math_1B_megatron_single_controller.yaml](../../examples/configs/grpo_math_1B_megatron_single_controller.yaml); the PPO one at [examples/configs/ppo_math_1B_megatron_single_controller.yaml](../../examples/configs/ppo_math_1B_megatron_single_controller.yaml).
 
 ### AutoModel full-batch baseline
 
@@ -602,7 +602,7 @@ The [legacy async GRPO](./async-grpo.md) (`grpo.async_grpo.enabled: true` under 
 
 |                  | Legacy async GRPO                        | Single-Controller                                                                    |
 | ---------------- | ---------------------------------------- | ------------------------------------------------------------------------------------ |
-| Entrypoint       | `run_grpo.py`                            | `run_grpo_single_controller.py`                                                      |
+| Entrypoint       | `run_grpo.py`                            | `run_single_controller.py`                                                      |
 | Data-plane       | Direct actor RPC                         | TransferQueue (`data_plane.enabled: true` required)                                  |
 | Rollout batching | Full-batch `AsyncTrajectoryCollector`    | Per-prompt `RolloutManager.generate_and_push` into a group-granular `TQReplayBuffer` |
 | Staleness policy | Single knob (`max_trajectory_age_steps`) | Pluggable `StalenessSampler` (`in_order` / `weight_fifo` / `ready_first` / `windowed` / `queue_recycle` / `custom`) |
@@ -611,7 +611,7 @@ The [legacy async GRPO](./async-grpo.md) (`grpo.async_grpo.enabled: true` under 
 
 ### Migrating a legacy async config
 
-SC reads its async knobs from `async_rl:` and **requires `grpo.async_grpo: null`** (or `ppo.async_ppo: null` on a PPO run) — `run_grpo_single_controller.py` raises if a legacy block is still present, so null it out when porting rather than leaving it in place.
+SC reads its async knobs from `async_rl:` and **requires `grpo.async_grpo: null`** (or `ppo.async_ppo: null` on a PPO run) — `run_single_controller.py` raises if a legacy block is still present, so null it out when porting rather than leaving it in place.
 
 Do not carry `max_num_epochs: -1` across either. [ppo.md](./ppo.md#asynchronous-ppo) requires that value for legacy async PPO, but SC has no `-1` convention: the rollout pump gates on `_current_epoch < max_num_epochs`, so any non-positive value trains zero steps and exits successfully. Setup rejects it — set a positive `max_num_epochs` and bound the run with `max_num_steps`.
 
