@@ -1200,6 +1200,7 @@ def test_recovery_replays_step_7_without_readmitting_the_batch(
         controller = object.__new__(controller_cls)
         controller._rollout_runtime = RolloutRuntimeState()
         _init_recovery_telemetry(controller, train_steps=7)
+        controller._grpo_group_multiple = 1
         controller._sampler = sampler
         controller._rollout_manager = rollout_manager
         controller._master_config = SimpleNamespace(
