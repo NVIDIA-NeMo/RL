@@ -238,17 +238,18 @@ def _build_model_batch(
         automodel_attn = _get_automodel_attn_backend(model)
         if automodel_attn is not None and model_type != "step5":
             unwrapped = getattr(model, "module", model)
-            if getattr(unwrapped, "supports_thd", None) is False:
+            if getattr(unwrapped, "supports_sequence_packing", None) is False:
                 raise ValueError(
                     f"Sequence packing is not supported for native AutoModel "
-                    f"model {type(unwrapped).__name__} (supports_thd=False). "
+                    f"model {type(unwrapped).__name__} "
+                    "(supports_sequence_packing=False). "
                     "Disable policy.sequence_packing.enabled."
                 )
-            if model_type == "qwen3_next":
+            if model_type in {"qwen3_next", "qwen3_5", "qwen3_5_moe"}:
                 raise ValueError(
                     "Sequence packing with native AutoModel THD layout is not "
-                    "supported for qwen3_next because its GatedDeltaNet layers "
-                    "require 3D BSHD hidden states. Disable "
+                    f"supported for {model_type} because its recurrent/linear "
+                    "attention layers require 3D BSHD hidden states. Disable "
                     "policy.sequence_packing.enabled."
                 )
             if automodel_attn == "te":

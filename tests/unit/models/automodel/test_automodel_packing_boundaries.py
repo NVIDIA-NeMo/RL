@@ -46,6 +46,7 @@ class _DummyModel(nn.Module):
         *,
         uses_hf_attention: bool = False,
         supports_thd: bool | None = None,
+        supports_sequence_packing: bool | None = None,
     ):
         super().__init__()
         if attn is not None:
@@ -56,6 +57,8 @@ class _DummyModel(nn.Module):
             self._uses_hf_attention = True
         if supports_thd is not None:
             self.supports_thd = supports_thd
+        if supports_sequence_packing is not None:
+            self.supports_sequence_packing = supports_sequence_packing
 
     def forward(self, input_ids: torch.Tensor, **kwargs: Any) -> dict[str, Any]:
         return {"input_ids": input_ids, **kwargs}
@@ -159,25 +162,47 @@ def test_build_model_batch_preserves_hf_and_rejects_unsupported_native_backend()
     assert hf_native_batch["flash_attn_kwargs"] is flash_kwargs
     assert "qkv_format" not in hf_native_batch
 
-    # Native AutoModel model declaring supports_thd=False (e.g. Qwen3.5-MoE) fails loudly.
-    qwen35_model = _DummyModel(attn="te", model_type="qwen3_5_moe", supports_thd=False)
-    with pytest.raises(ValueError, match="supports_thd=False"):
+    # Production-loaded native TE models (NemotronH, Qwen3-MoE, DeepSeek-V3) carry
+    # supports_thd=False (reserved for custom non-TE THD paths) alongside
+    # supports_sequence_packing=True; they must translate to THD rather than fail.
+    for mt in ("nemotron_h", "qwen3_moe", "deepseek_v3"):
+        prod_te_model = _DummyModel(
+            attn="te",
+            model_type=mt,
+            supports_thd=False,
+            supports_sequence_packing=True,
+        )
+        prod_batch = _build_model_batch(
+            prod_te_model,
+            processed,
+            allow_flash_attn_args=True,
+            clone_model_tensors=False,
+        )
+        assert prod_batch["qkv_format"] == "thd"
+        assert "flash_attn_kwargs" not in prod_batch
+
+    # Native AutoModel model declaring supports_sequence_packing=False fails loudly.
+    unsupported_sp_model = _DummyModel(
+        attn="te", model_type="custom_native", supports_sequence_packing=False
+    )
+    with pytest.raises(ValueError, match="supports_sequence_packing=False"):
         _build_model_batch(
-            qwen35_model,
+            unsupported_sp_model,
             processed,
             allow_flash_attn_args=True,
             clone_model_tensors=False,
         )
 
-    # Native AutoModel Qwen3Next (GatedDeltaNet requires 3D BSHD) fails loudly.
-    qwen3_next_model = _DummyModel(attn="te", model_type="qwen3_next")
-    with pytest.raises(ValueError, match="qwen3_next"):
-        _build_model_batch(
-            qwen3_next_model,
-            processed,
-            allow_flash_attn_args=True,
-            clone_model_tensors=False,
-        )
+    # Native AutoModel models whose recurrent/linear layers require 3D BSHD fail loudly.
+    for mt in ("qwen3_next", "qwen3_5", "qwen3_5_moe"):
+        bshd_only_model = _DummyModel(attn="te", model_type=mt)
+        with pytest.raises(ValueError, match=mt):
+            _build_model_batch(
+                bshd_only_model,
+                processed,
+                allow_flash_attn_args=True,
+                clone_model_tensors=False,
+            )
 
     # Native AutoModel model with non-TE attention (e.g. sdpa) raises with exact config path.
     sdpa_model = _DummyModel(attn="sdpa", model_type="nemotron_h")
@@ -442,3 +467,57 @@ def test_nemotron_h_hybrid_mamba_and_attention_isolates_trajectories(
     assert torch.equal(
         out_packed[:, len_a : len_a + len_b], out_changed[:, len_a : len_a + len_b]
     )
+
+    # Packed-vs-separate forward logits and backward parameter gradient parity
+    # on the hybrid M*M stack (excluding trailing padding, identical loss normalization).
+    model_sep = copy.deepcopy(model)
+    pos_a = torch.arange(len_a, device="cuda").unsqueeze(0)
+    pos_b = torch.arange(len_b, device="cuda").unsqueeze(0)
+
+    with torch.no_grad():
+        out_a_sep = model_sep(
+            input_ids=seq_a, position_ids=pos_a, use_cache=False
+        ).logits
+        out_b_sep = model_sep(
+            input_ids=seq_b, position_ids=pos_b, use_cache=False
+        ).logits
+
+    assert torch.allclose(
+        out_packed[:, :len_a].float(), out_a_sep.float(), atol=1e-2, rtol=1e-2
+    )
+    assert torch.allclose(
+        out_packed[:, len_a : len_a + len_b].float(),
+        out_b_sep.float(),
+        atol=1e-2,
+        rtol=1e-2,
+    )
+
+    model.zero_grad(set_to_none=True)
+    model_sep.zero_grad(set_to_none=True)
+
+    out_p = _run_packed(seq_a)
+    loss_p = (
+        out_p[:, :len_a].float().mean() + out_p[:, len_a : len_a + len_b].float().mean()
+    )
+    loss_p.backward()
+
+    loss_s = (
+        model_sep(input_ids=seq_a, position_ids=pos_a, use_cache=False)
+        .logits.float()
+        .mean()
+        + model_sep(input_ids=seq_b, position_ids=pos_b, use_cache=False)
+        .logits.float()
+        .mean()
+    )
+    loss_s.backward()
+
+    assert torch.allclose(loss_p.detach(), loss_s.detach(), atol=1e-2, rtol=1e-2)
+    for (name, p_packed), (_, p_sep) in zip(
+        model.named_parameters(), model_sep.named_parameters(), strict=True
+    ):
+        if p_packed.grad is None and p_sep.grad is None:
+            continue
+        assert p_packed.grad is not None and p_sep.grad is not None, name
+        assert torch.allclose(
+            p_packed.grad.float(), p_sep.grad.float(), atol=2e-2, rtol=2e-2
+        ), name
