@@ -97,6 +97,7 @@ TensorRT-LLM does not build on that base image yet, hence `SKIP_TRTLLM_BUILD=1`.
 |---|---|---|
 | `vllm.txt` | venvs with the `vllm` extra | The locked vLLM on torch 2.15.0 built for CUDA 13.4, with matching torchvision, torchaudio, Triton and cuBLAS, and transformers 5.22.0 |
 | `mcore.txt` | venvs with the `mcore` extra | Triton 3.9.0, the flash-linear-attention release that supports it, and the CUDA 13.4 run-time compiler (NVRTC) |
+| `automodel.txt` | venvs with the `automodel` extra | Triton 3.9.0 and the CUDA 13.4 run-time compiler (NVRTC) |
 
 Rules for a requirements file:
 
