@@ -43,10 +43,9 @@ class DiffusionLoraCfg(BaseModel, extra="allow"):
     """LoRA adapter configuration (NeMo Automodel `_peft` stack).
 
     `rank`/`alpha` map onto Automodel PeftConfig `dim`/`alpha`.
-    `target_modules` entries are full-path wildcard patterns anchored to the
-    transformer's module FQNs (e.g. '*.attn.to_q', '*.img_mlp.net.0.proj');
-    peft-style bare suffixes like 'to_q' match nothing. LoRA weights follow
-    the base dtype (bf16).
+    `target_modules` accepts trailing names (e.g. 'to_q', 'attn.to_q') and
+    wildcard paths (e.g. '*.img_mlp.net.0.proj'). LoRA weights follow the
+    base dtype (bf16).
     """
 
     enabled: bool = True

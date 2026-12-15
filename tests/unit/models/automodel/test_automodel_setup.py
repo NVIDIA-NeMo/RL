@@ -28,6 +28,7 @@ except ImportError:
     pytest.skip("nemo_automodel not available", allow_module_level=True)
 
 import torch
+from nemo_automodel.components._peft.lora import PeftConfig
 from nemo_automodel.components.checkpoint.checkpointing import Checkpointer
 
 from nemo_rl.models.automodel.checkpoint import AutomodelCheckpointManager
@@ -2052,7 +2053,6 @@ class TestSetupModelAndOptimizer:
     @patch("nemo_rl.models.automodel.setup.torch.optim.lr_scheduler.LambdaLR")
     @patch("nemo_rl.models.automodel.setup.torch.distributed.get_rank")
     @patch("nemo_rl.models.automodel.setup.get_class")
-    @patch("nemo_rl.models.automodel.setup.PeftConfig", wraps=None)
     @pytest.mark.parametrize(
         "weights_path,restore_from",
         [(None, None), (None, "/donor"), ("/resume", "/donor")],
@@ -2061,7 +2061,6 @@ class TestSetupModelAndOptimizer:
     def test_setup_model_with_lora(
         self,
         mock_warm_start,
-        mock_peft_config,
         mock_get_class,
         mock_get_rank,
         mock_lambda_lr,
@@ -2074,17 +2073,8 @@ class TestSetupModelAndOptimizer:
         restore_from,
     ):
         """Test model setup with LoRA enabled."""
-        from dataclasses import fields as dataclass_fields
-
-        from nemo_automodel.components._peft.lora import PeftConfig as RealPeftConfig
-
         mock_get_rank.return_value = 0
         mock_lambda_lr.return_value = MagicMock()
-
-        mock_peft_config.__dataclass_fields__ = RealPeftConfig.__dataclass_fields__
-        mock_peft_config_instance = MagicMock()
-        mock_peft_config_instance.lora_A_init = "kaiming"
-        mock_peft_config.return_value = mock_peft_config_instance
 
         mock_model = MagicMock()
         mock_model.state_dict.return_value = {}
@@ -2098,8 +2088,8 @@ class TestSetupModelAndOptimizer:
 
         mock_config["automodel_cfg"]["lora_cfg"] = {
             "enabled": True,
-            "use_triton": False,
-            "dim": 8,
+            "use_triton": True,
+            "dim": 16,
             "restore_from": restore_from,
         }
 
@@ -2112,15 +2102,13 @@ class TestSetupModelAndOptimizer:
             weights_path=weights_path,
         )
 
-        expected_fields = {f.name for f in dataclass_fields(RealPeftConfig)}
-        assert "enabled" not in expected_fields
-        mock_peft_config.assert_called_once_with(
-            use_triton=False, dim=8, lora_dtype="torch.float32"
-        )
-        # Verify peft_config was passed to from_pretrained
-        call_kwargs = mock_runtime_config.model_class.from_pretrained.call_args[1]
-        assert call_kwargs["peft_config"] == mock_peft_config_instance
-        assert result.peft_config == mock_peft_config_instance
+        call_kwargs = mock_runtime_config.model_class.from_pretrained.call_args.kwargs
+        peft_config = call_kwargs["peft_config"]
+        assert isinstance(peft_config, PeftConfig)
+        assert peft_config.dim == 16
+        assert peft_config.use_triton is True
+        assert peft_config.lora_dtype == "torch.float32"
+        assert result.peft_config is peft_config
 
         if weights_path:
             mock_checkpoint_manager.load_checkpoint.assert_called_once()
@@ -3193,10 +3181,7 @@ class TestLoadInitialLoraAdapterEndToEnd:
     """Warm start must actually put the donor's weights into the model."""
 
     def test_donor_adapter_weights_land_in_model(self, _init_gloo_pg, tmp_path):
-        from nemo_automodel.components._peft.lora import (
-            PeftConfig,
-            apply_lora_to_linear_modules,
-        )
+        from nemo_automodel.components._peft.lora import apply_lora_to_linear_modules
 
         from nemo_rl.models.automodel.setup import _load_initial_lora_adapter
 
@@ -3267,10 +3252,7 @@ class TestLoadInitialLoraAdapterEndToEnd:
         would load partially (one layer warm-started, the other silently left
         at fresh init) and still print a success message.
         """
-        from nemo_automodel.components._peft.lora import (
-            PeftConfig,
-            apply_lora_to_linear_modules,
-        )
+        from nemo_automodel.components._peft.lora import apply_lora_to_linear_modules
 
         from nemo_rl.models.automodel.setup import _load_initial_lora_adapter
 

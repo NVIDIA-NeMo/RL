@@ -122,10 +122,9 @@ def build_checkpointer(*, is_peft: bool, dp_rank: int) -> Any:
 def build_peft_config(lora_cfg: dict[str, Any]) -> Any:
     """Map the worker LoRA schema onto Automodel's `PeftConfig`.
 
-    `rank`/`alpha` become `dim`/`alpha`. `target_modules` must already be
-    full-path wildcard patterns ('*.attn.to_q'): Automodel's ModuleMatcher
-    anchors each pattern to the whole module FQN, so peft-style bare suffixes
-    ('to_q') silently match nothing. `lora_dtype` stays None so the loader
+    `rank`/`alpha` become `dim`/`alpha`. Automodel matches `target_modules`
+    against trailing names ('to_q', 'attn.to_q') or wildcard paths
+    ('*.attn.to_q'). `lora_dtype` stays None so the loader
     pins LoRA weights to bf16 alongside the base weights, the Automodel
     diffusion convention. Note that torch's AdamW builds its moments with
     `zeros_like(p)`, so they follow the parameter dtype: bf16 weights get bf16
@@ -151,24 +150,22 @@ def assert_lora_targets_hit(transformer: Any, target_modules: list[str]) -> None
     targets = 720 total).
     """
     from nemo_automodel.components._peft.lora import LinearLoRA
-    from nemo_automodel.components._peft.module_matcher import _pattern_matches
+    from nemo_automodel.components._peft.module_matcher import ModuleMatcher
 
-    lora_names = [
-        name
+    lora_modules = [
+        (name, module)
         for name, module in transformer.named_modules()
         if isinstance(module, LinearLoRA)
     ]
-    missed = [
-        pattern
-        for pattern in target_modules
-        if not any(
-            _pattern_matches(pattern, name.rsplit(".", 1)[-1], name)
-            for name in lora_names
-        )
-    ]
-    if not lora_names or missed:
+    missed = []
+    for pattern in target_modules:
+        matcher = ModuleMatcher(target_modules=[pattern])
+        if not any(matcher.match(module, name) for name, module in lora_modules):
+            missed.append(pattern)
+
+    if not lora_modules or missed:
         raise RuntimeError(
-            f"LoRA injection hit {len(lora_names)} modules but these "
+            f"LoRA injection hit {len(lora_modules)} modules but these "
             f"target_modules matched nothing: {missed or target_modules}. "
             "Check that each target_modules pattern matches a Linear module "
             "(either a plain trailing name like 'to_q' or a wildcard path like '*.attn.to_q')."
