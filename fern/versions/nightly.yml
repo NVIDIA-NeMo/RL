@@ -470,6 +470,12 @@ navigation:
     - page: Overview
       path: ./nightly/pages/api-reference.md
       slug: ''
+    - page: nemo_rl
+      path: ../api-reference/nemo-rl/nemo-rl/nemo_rl/index.mdx
+    - page: nemo_rl.package_info
+      path: ../api-reference/nemo-rl/nemo-rl/nemo_rl/package_info.mdx
+    - page: nemo_rl.transformers_compat
+      path: ../api-reference/nemo-rl/nemo-rl/nemo_rl/transformers_compat.mdx
   - folder: ../api-reference/nemo-rl/nemo-rl/nemo_rl/algorithms
     collapsed: true
   - folder: ../api-reference/nemo-rl/nemo-rl/nemo_rl/data

@@ -55,11 +55,11 @@ redirects:
   # Old Sphinx autodoc2 module pages -> matching Fern API pages (generated from api-reference/).
   # Fragments (#symbol) cannot be redirected server-side, so they land on the module page.
   - source: "/nemo/rl/:version/apidocs/nemo_rl/nemo_rl.html"
-    destination: "/nemo/rl/:version/api-reference"
+    destination: "/nemo/rl/:version/nemo-rl/nemo_rl"
   - source: "/nemo/rl/:version/apidocs/nemo_rl/nemo_rl.package_info.html"
-    destination: "/nemo/rl/:version/api-reference"
+    destination: "/nemo/rl/:version/nemo-rl/nemo_rl/package_info"
   - source: "/nemo/rl/:version/apidocs/nemo_rl/nemo_rl.transformers_compat.html"
-    destination: "/nemo/rl/:version/api-reference"
+    destination: "/nemo/rl/:version/nemo-rl/nemo_rl/transformers_compat"
   - source: "/nemo/rl/:version/apidocs/nemo_rl/nemo_rl.algorithms.advantage_actor.html"
     destination: "/nemo/rl/:version/nemo-rl/nemo_rl/algorithms/advantage_actor"
   - source: "/nemo/rl/:version/apidocs/nemo_rl/nemo_rl.algorithms.advantage_estimator.html"
