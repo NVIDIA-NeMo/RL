@@ -7,7 +7,7 @@ Use it to launch 4K GRPO training on three GB200 nodes and review the reference 
 
 > [!IMPORTANT]
 > **Early access.** Flint runs end-to-end on SingleController with AutoModel training and disaggregated vLLM inference.
-> The 4K GRPO recipe has been validated through 100 training steps and offline AIME-2024 evaluation. Longer context lengths have not been validated.
+> The 4K GRPO recipe has been validated through 100 training steps and offline AIME-2024 evaluation.
 
 ## Support Status
 
@@ -78,3 +78,7 @@ For each of the 30 problems, we sampled 32 responses (`temperature=1.0`, `top_p=
 | AIME-2024 greedy | 26.67% (8/30) | **40.00%** (12/30) |
 | Mean generated tokens | 2,898 | **1,909** |
 | Truncation rate | 84.06% (807/960) | **32.81%** (315/960) |
+
+## Known Issues
+
+- **Context length:** The Flint SingleController recipe has only been tested with a 4K context window (4,096 tokens).
