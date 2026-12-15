@@ -110,16 +110,24 @@ def test_installed_vllm_refills_draft_context_kv_buffers_in_place(has_bias, quan
             if isinstance(tensor, torch.Tensor)
         }
 
-    captured = {name: t.data_ptr() for name, t in load_weights(0).items()}
+    # Keep the tensors alive so a freed buffer's address can't be reused.
+    captured = load_weights(0)
     assert captured
+    refilled = ["_k_norm_weights"]
+    if not quantized:
+        refilled.append("_fused_kv_weight")
+        if has_bias:
+            refilled.append("_fused_kv_bias")
     for value in (1, 2):
         produced = load_weights(value)
         assert produced.keys() == captured.keys()
         for name, tensor in produced.items():
-            assert tensor.data_ptr() == captured[name], name
-        torch.testing.assert_close(
-            backbone._k_norm_weights, torch.full_like(backbone._k_norm_weights, value)
-        )
+            assert tensor.data_ptr() == captured[name].data_ptr(), name
+        for name in refilled:
+            assert produced[name] is captured[name], name
+            torch.testing.assert_close(
+                produced[name], torch.full_like(produced[name], value)
+            )
 
 
 @pytest.fixture
