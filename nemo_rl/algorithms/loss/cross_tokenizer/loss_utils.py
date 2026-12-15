@@ -831,9 +831,9 @@ def parse_projection_file(
     ``-1`` sentinel used by ``_exact_map_remapped`` projection files is
     preserved in the returned ``indices``, and the inferred vocab sizes
     are derived from the file alone (caller may override them upward
-    against tokenizer / config knowledge). This keeps a single parser
-    while letting :mod:`token_aligner` and the loss fn keep their own
-    clipping rules.
+    against tokenizer / config knowledge). Keeping policy out of the
+    parser lets :func:`get_sparse_projection_matrix` apply its own
+    sentinel filtering and vocab-sizing rules.
 
     Args:
         path: Path to a ``torch.save``d projection-matrix file.
