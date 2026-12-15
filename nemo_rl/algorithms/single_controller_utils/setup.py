@@ -66,7 +66,7 @@ from nemo_rl.algorithms.grpo import MasterConfig as GRPOMasterConfig
 from nemo_rl.algorithms.loss import ClippedPGLossFn
 from nemo_rl.algorithms.loss.interfaces import LossFunction, make_objective_reduction
 from nemo_rl.algorithms.loss.loss_functions import MseValueLossFn
-from nemo_rl.algorithms.loss.triage import REPAIR_WEIGHT_KEY
+from nemo_rl.algorithms.loss.triage import TRIAGE_REPAIR_WEIGHT
 from nemo_rl.algorithms.metric_utils import (
     SetupTimingMetrics,
     print_setup_timing_summary,
@@ -471,7 +471,7 @@ def _register_single_controller_partitions(
         ).extra_fields
     )
     if master_config.loss_fn.triage.repair_enabled:
-        partition_fields.append(REPAIR_WEIGHT_KEY)
+        partition_fields.append(TRIAGE_REPAIR_WEIGHT)
     if include_multimodal_fields:
         partition_fields.extend(
             field
@@ -1441,7 +1441,7 @@ def _trainer_warmup_kwargs(
         steps_left=current_step < stage_cfg.algo.max_num_steps,
     )
     train_fields = stage_cfg.train_fields(master_config)
-    if reason is None and REPAIR_WEIGHT_KEY in train_fields:
+    if reason is None and TRIAGE_REPAIR_WEIGHT in train_fields:
         reason = "the synthetic warm-up batch has no TRIAGE Repair weight"
     if reason is not None:
         print(f"  ⚠ Trainer warm-up skipped: {reason}.", flush=True)

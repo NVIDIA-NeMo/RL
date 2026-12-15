@@ -17,7 +17,7 @@ import torch
 from pydantic import BaseModel, Field, model_validator
 from torch import Tensor
 
-REPAIR_WEIGHT_KEY = "triage_repair_weight"
+TRIAGE_REPAIR_WEIGHT = "triage_repair_weight"
 
 
 class TriageConfig(BaseModel, extra="forbid"):

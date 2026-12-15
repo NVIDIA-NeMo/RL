@@ -20,7 +20,7 @@ import pytest
 import torch
 
 from nemo_rl.algorithms.loss import ClippedPGLossConfig
-from nemo_rl.algorithms.loss.triage import REPAIR_WEIGHT_KEY, TriageConfig
+from nemo_rl.algorithms.loss.triage import TRIAGE_REPAIR_WEIGHT, TriageConfig
 from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
     AdvantageStageConfig,
 )
@@ -62,7 +62,7 @@ def test_repair_uses_final_masks_for_the_whole_update(num_actors, normalization)
     config.grpo.num_generations_per_prompt = GROUP_SIZE
     stage = AdvantageStageConfig.from_master_config(config)
     assert not stage.shardable
-    assert REPAIR_WEIGHT_KEY in stage.train_fields(config)
+    assert TRIAGE_REPAIR_WEIGHT in stage.train_fields(config)
     assert _trainer_warmup_kwargs(config, current_step=0) is None
 
     rows = _rows()
@@ -71,7 +71,7 @@ def test_repair_uses_final_masks_for_the_whole_update(num_actors, normalization)
     store = _RowStore(rows)
     ctrl = _controller("grpo", num_actors, store, stage_config=stage)
     meta, _ = asyncio.run(ctrl._advantage_stage(_pool_meta()))
-    assert REPAIR_WEIGHT_KEY in meta.fields
+    assert TRIAGE_REPAIR_WEIGHT in meta.fields
     assert store.rows["s0"]["sample_mask"] == 0
     lengths = [
         row["token_mask"][1:].sum().item()
@@ -81,7 +81,7 @@ def test_repair_uses_final_masks_for_the_whole_update(num_actors, normalization)
     segments = sum(math.ceil(n / 3) for n in lengths)
     outer = sum(lengths) if normalization == "global_token_mean" else len(lengths)
     for row in store.rows.values():
-        assert row[REPAIR_WEIGHT_KEY].item() == pytest.approx(outer / segments)
+        assert row[TRIAGE_REPAIR_WEIGHT].item() == pytest.approx(outer / segments)
 
 
 def test_only_repair_requires_a_full_update():
@@ -92,7 +92,7 @@ def test_only_repair_requires_a_full_update():
     config.loss_fn.triage.repair_coef = 0
     validate_single_controller_config(config)
     stage = AdvantageStageConfig.from_master_config(config)
-    assert stage.shardable and REPAIR_WEIGHT_KEY not in stage.train_fields(config)
+    assert stage.shardable and TRIAGE_REPAIR_WEIGHT not in stage.train_fields(config)
     assert _trainer_warmup_kwargs(config, current_step=0) is not None
 
 

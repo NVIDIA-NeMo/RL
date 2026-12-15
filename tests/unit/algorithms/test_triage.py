@@ -17,7 +17,7 @@ import torch
 
 from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
 from nemo_rl.algorithms.loss.triage import (
-    REPAIR_WEIGHT_KEY,
+    TRIAGE_REPAIR_WEIGHT,
     TriageConfig,
     compute_triage_gate_weights,
     compute_triage_repair_penalty,
@@ -53,7 +53,7 @@ def test_triage_loss_and_gradients_across_microbatches(normalization, tis):
         prev_logprobs=prev,
         generation_logprobs=prev - gap,
     )
-    data[REPAIR_WEIGHT_KEY] = compute_triage_repair_normalizer(
+    data[TRIAGE_REPAIR_WEIGHT] = compute_triage_repair_normalizer(
         tokens,
         sample_mask=samples,
         segment_size=cfg.repair_segment_size,

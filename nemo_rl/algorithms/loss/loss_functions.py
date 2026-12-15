@@ -47,7 +47,7 @@ from nemo_rl.algorithms.loss.interfaces import (
 )
 from nemo_rl.algorithms.loss.score_centering import compute_score_centering_term
 from nemo_rl.algorithms.loss.triage import (
-    REPAIR_WEIGHT_KEY,
+    TRIAGE_REPAIR_WEIGHT,
     TriageConfig,
     compute_triage_gate_weights,
     compute_triage_repair_penalty,
@@ -1180,7 +1180,7 @@ class ClippedPGLossFn(LossFunction):
             )
             # The stage supplies the actor divisor divided by the update's segment count.
             repair_loss = masked_mean(
-                penalties * data[REPAIR_WEIGHT_KEY],
+                penalties * data[TRIAGE_REPAIR_WEIGHT],
                 sample_mask,
                 global_normalization_factor=objective_denominator,
             )
