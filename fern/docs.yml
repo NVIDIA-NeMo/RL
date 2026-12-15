@@ -8,7 +8,7 @@ title: NVIDIA NeMo RL
 global-theme: nvidia
 
 logo:
-  href: /nemo/rl/0.8.0
+  href: /nemo/rl
   right-text: NeMo RL
 
 layout:
@@ -16,28 +16,12 @@ layout:
     current-page: true
 
 libraries:
-  nemo-rl-0-8-0:
-    input:
-      git: https://github.com/NVIDIA-NeMo/RL
-      subpath: nemo_rl
-      ref: v0.8.0
-    output:
-      path: ./api-reference/0.8.0
-    lang: python
   nemo-rl:
     input:
       git: https://github.com/NVIDIA-NeMo/RL
       subpath: nemo_rl
     output:
       path: ./api-reference/nemo-rl
-    lang: python
-  nemo-rl-0-7-0:
-    input:
-      git: https://github.com/NVIDIA-NeMo/RL
-      subpath: nemo_rl
-      ref: v0.7.0
-    output:
-      path: ./api-reference/0.7.0
     lang: python
 
 navbar-links:
@@ -48,27 +32,19 @@ versions:
   - display-name: Nightly
     path: versions/nightly.yml
     slug: nightly
-  - display-name: 0.8.0
-    path: versions/0.8.0.yml
-    slug: 0.8.0
-    availability: stable
-  - display-name: 0.7.0
-    path: versions/0.7.0.yml
-    slug: 0.7.0
-    availability: stable
 
 redirects:
   # Old Sphinx URL -> new Fern page, one hop each. Sources and destinations both include the
   # /nemo/rl basepath. Order matters (first match wins).
-  # The old /latest/ URLs (still linked from outside) map to 0.8.0, the current release.
+  # The old /latest/ URLs (still linked from outside) map to the default version (Nightly).
   - source: "/nemo/rl/latest"
-    destination: "/nemo/rl/0.8.0"
+    destination: "/nemo/rl"
   - source: "/nemo/rl/latest/:path*"
-    destination: "/nemo/rl/0.8.0/:path*"
+    destination: "/nemo/rl/:path*"
   - source: "/nemo/rl/index.html"
-    destination: "/nemo/rl/0.8.0"
+    destination: "/nemo/rl"
   - source: "/nemo/rl/index"
-    destination: "/nemo/rl/0.8.0"
+    destination: "/nemo/rl"
   - source: "/nemo/rl/:version/apidocs"
     destination: "/nemo/rl/:version/api-reference"
   - source: "/nemo/rl/:version/apidocs/:path*"
