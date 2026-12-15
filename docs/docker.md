@@ -140,6 +140,14 @@ docker buildx build -f docker/Dockerfile \
     .
 ```
 
+Any non-empty value turns it on, including `0` and `false`.
+
+| Image | Runs as | What works |
+|---|---|---|
+| Default | root or UID `65532` | Everything. UID `65532` owns the uv cache and the virtual environments. |
+| `ROOT_ONLY=1` | root | Everything. |
+| `ROOT_ONLY=1` | any other UID | It can read and run what is installed. It cannot write the uv cache, the virtual environments or `/opt/nemo-rl`, and it has no home directory, so there is no offline `uv run --extra` and no re-sync. |
+
 ## Custom Setup Commands
 
 By default, the Docker image installs [apptainer](https://apptainer.org/) (with a `singularity` symlink) via a pluggable `custom-setup` build stage. The default script is `docker/install_apptainer.sh`. You can override or skip this step at build time.

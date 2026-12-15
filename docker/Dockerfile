@@ -27,6 +27,8 @@
 #   --build-arg BUILD_DYNAMO=1
 # Optional: drop the uv cache from the image (smaller, but no offline `uv run --extra`):
 #   --build-arg STRIP_UV_CACHE=1
+# Optional: skip the unprivileged runtime user; for images that only run as root:
+#   --build-arg ROOT_ONLY=1
 
 ARG BASE_IMAGE=nvcr.io/nvidia/cuda-dl-base:26.05-cuda13.2-devel-ubuntu24.04
 # Global so every stage's uv cache mount id (BASE_IMAGE-UV_VERSION-HYBRID_EP_MULTINODE-...)
@@ -877,8 +879,19 @@ RUN echo "This distribution includes open source which is archived at the follow
 # hardlinked venv file into this layer. The uv cache and the venv contents already belong to
 # it; the layers that created them set that.
 RUN <<"EOF" bash -exu
+# Local build contexts can come from a checkout with umask 0007. COPY preserves those
+# root-owned modes; any non-root UID needs to read source files and traverse directories.
+# Only entries that lack the bits are touched, so the rest are not copied into this layer.
+find /opt/nemo-rl \( -type d ! -perm -a+rx -o -type f ! -perm -a+r \) -exec chmod a+rX {} +
 if [[ -n "${ROOT_ONLY:-}" ]]; then
     echo "ROOT_ONLY is set; skipping the runtime user setup"
+    # The image checks the runtime-user RUN below makes, run as root.
+    uv --version
+    "${UV_PROJECT_ENVIRONMENT}/bin/python" --version
+    test "$(uv cache dir)" = "${UV_CACHE_DIR}"
+    if [ -z "${STRIP_UV_CACHE:-}" ]; then
+        UV_OFFLINE=1 uv sync --frozen --inexact --no-install-project --no-install-workspace
+    fi
     exit 0
 fi
 getent group "${RUNTIME_GID}" >/dev/null || groupadd --gid "${RUNTIME_GID}" nemo-runtime
@@ -893,9 +906,6 @@ chown "${RUNTIME_UID}:${RUNTIME_GID}" /opt/nemo-rl "${UV_PROJECT_ENVIRONMENT}" "
 # the runtime UID stay as they are and are not copied into this layer.
 find "${UV_CACHE_DIR}" "${UV_PROJECT_ENVIRONMENT}" "${NEMO_RL_VENV_DIR}" -xdev -uid 0 \
     -exec chown -h "${RUNTIME_UID}:${RUNTIME_GID}" {} +
-# Local build contexts can come from a checkout with umask 0007. COPY preserves those
-# root-owned modes; the runtime UID needs to read source files and traverse directories.
-chmod -R a+rX /opt/nemo-rl
 EOF
 USER ${RUNTIME_UID}:${RUNTIME_GID}
 RUN <<"EOF" bash -exu
