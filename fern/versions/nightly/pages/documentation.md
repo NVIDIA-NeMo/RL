@@ -1,6 +1,7 @@
 ---
 title: "Documentation Development"
 ---
+<span id="documentation-development"></span>
 - [Documentation Development](#documentation-development)
   - [Build the Documentation](#build-the-documentation)
   - [Live Building](#live-building)
@@ -60,7 +61,7 @@ uv run --group docs sphinx-build -b doctest . _build/doctest
 
 Any code in triple backtick blocks with the `{doctest}` directive will be tested. The format follows Python's doctest module syntax, where `>>>` indicates Python input and the following line shows the expected output. Here's an example:
 
-```python
+````python
 def add(x: int, y: int) -> int:
     """
     Adds two integers together.
@@ -73,15 +74,15 @@ def add(x: int, y: int) -> int:
         int: The sum of x and y.
 
     Examples:
-    ```python
->>> from nemo_rl.made_up_package import add
+    ```{doctest}
+    >>> from nemo_rl.made_up_package import add
     >>> add(1, 2)
     3
-```
+    ```
 
     """
     return x + y
-```text
+````
 
 ## Documentation Version
 
