@@ -48,6 +48,6 @@ Check for `[trace] rollout capture active` in the vLLM logs. The trainer should 
 
 **Layers.** All NVFP4 MoE layers use fake quantization. `policy.generation.nvfp4_pertoken_rollout.trace.layers` selects which receive rollout guidance. It accepts `latter_half` (default), `all` or a list of decoder layer indices. BF16 boundary layers stay excluded.
 
-**TRACE cache limits.** Up to 16 GiB of host memory per vLLM engine for prompt records and 2 GiB of GPU memory per training rank for guidance.
+**Rollout cache (CPU).** Each vLLM engine caches up to 16 GiB of prompt records in host memory on demand.
 
-**Missing records.** If a KV prefix outlasts its TRACE records, the trainer keeps the tokens and routes and rounds to nearest for those positions. The `missing` count includes prompt tokens.
+**Training cache (GPU).** Megatron can reuse TRACE data from log-probability computation when training on the same batch. It skips reuse if any rank’s local TRACE data exceeds 2 GiB. The cache reserves no GPU memory up front.
