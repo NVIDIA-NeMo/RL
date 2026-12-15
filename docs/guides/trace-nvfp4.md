@@ -12,7 +12,7 @@ The repository's Qwen3 8-node recipe already enables router replay, asynchronous
 uv run examples/run_grpo_single_controller.py \
   --config examples/configs/recipes/llm/grpo-qwen3-30ba3b-base-8n4g-megatron-te-nvfp4-pertoken-single-controller.yaml \
   ++policy.generation.nvfp4_pertoken_rollout.trace.enabled=true \
-  policy.megatron_cfg.te_precision_config_file=examples/te_precision/all_bf16_trace_qat.yaml \
+  ++policy.megatron_cfg.te_precision_config_file=examples/te_precision/all_bf16_trace_qat.yaml \
   grpo.max_num_steps=2 checkpointing.enabled=false logger.wandb_enabled=false
 ```
 
@@ -20,11 +20,21 @@ Check the resolved TRACE layer lists, the initial quantized refit and the two tr
 
 ## Adapt an existing recipe
 
-Use `examples/run_grpo_single_controller.py` with Megatron, per-token NVFP4 vLLM rollouts and `policy.router_replay.enabled=true`. Set the two policy overrides above. The BF16 Transformer Engine recipe lets the TRACE hooks control fake quantization. By default, `trace.layers=latter_half` guides the latter half of eligible MoE layers. Other eligible layers use round-to-nearest fake quantization. Use `all` or a list of decoder layer indices to change the selection. The BF16 boundary layers remain excluded. When reference log probabilities are needed for KL, the reference model uses round-to-nearest fake quantization without replaying the policy's routes or rounding information.
+If your SingleController recipe already uses Megatron, per-token NVFP4 and router replay, append the two policy overrides from the example to your usual driver command. Keep the original dataset, allocation and judge services.
+
+For a BF16 recipe, configure per-token NVFP4 first. See the [per-token recipe](../../examples/configs/recipes/llm/grpo-qwen3-30ba3b-base-8n4g-megatron-te-nvfp4-pertoken.yaml) for the Megatron `fp4_cfg`, worker environment variables and rollout backend. Enable `policy.router_replay.enabled` and `policy.generation.nvfp4_pertoken_rollout.enabled`, then apply the TRACE overrides. For vLLM TP=4, set `policy.generation.vllm_cfg.expert_parallel_size=4`. This setting only affects rollout.
+
+The BF16 Transformer Engine recipe lets the TRACE hooks control fake quantization. By default, `trace.layers=latter_half` guides the latter half of eligible MoE layers. Other eligible layers use round-to-nearest fake quantization. Use `all` or a list of decoder layer indices to change the selection. The BF16 boundary layers remain excluded. When reference log probabilities are needed for KL, the reference model uses round-to-nearest fake quantization without replaying the policy's routes or rounding information.
 
 - Use async vLLM with PP=1, DP=1, one HTTP server and `async_scheduling=false`. Set EP equal to TP when TP exceeds one. Keep `async_rl.recompute_kv_cache_after_weight_updates=true`.
 - For NeMo Gym, enable `token_capture.enabled=true` and keep `token_capture.defer_routed_experts_to_policy=false`. Use non-streaming single-output chat calls. Dynamo and generation prefix recovery are unsupported. Direct async generation does not require Gym.
 - Use Megatron grouped experts (`TEGroupedMLP` with `moe_grouped_gemm=true`), expert tensor parallelism of one and the all-to-all or HybridEP dispatcher. Disable shared-expert overlap, applying routing probabilities to the input, and capacity padding for all-to-all.
+
+## Prompt coverage
+
+When vLLM reuses a KV prefix it skips the forward pass for those tokens. TRACE can recover guidance from matching prompt records for the same weight version. Each engine's output worker keeps up to 16 GiB of completed prompt row data in host memory, allocated on demand. Allow additional memory for live requests and temporary copies.
+
+KV blocks and prompt records have independent eviction policies. If guidance has expired, training keeps the token and its route and uses round-to-nearest fake quantization for that position. The `missing` counter includes prompt positions and repeated requests. Use it to investigate capture gaps separately from the fraction of loss-bearing tokens affected.
 
 ## Streaming replay
 
