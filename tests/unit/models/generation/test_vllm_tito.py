@@ -149,13 +149,21 @@ def make_candidate(tokenizer, *, prefix):
     return worker, admission, messages
 
 
-def run_plan(tokenizer, worker, messages, request=None, template_kwargs=None):
+def run_plan(
+    tokenizer,
+    worker,
+    messages,
+    request=None,
+    template_kwargs=None,
+    run_blocking=asyncio.to_thread,
+):
     return asyncio.run(
         plan_incremental_continuation(
             incremental_tokenizer=Qwen3IncrementalTokenizer(),
             tokenizer=tokenizer,
             worker=worker,
             request=request or make_request(),
+            run_blocking=run_blocking,
             messages=messages,
             template_kwargs=(
                 {"enable_thinking": False}
@@ -178,13 +186,17 @@ def test_plan_encodes_only_suffix(tokenizer, monkeypatch):
         return encode(text, **kwargs)
 
     monkeypatch.setattr(tokenizer, "encode", track)
-    continuation = run_plan(tokenizer, worker, messages)
+    run_blocking = AsyncMock(side_effect=lambda function, *args: function(*args))
+    continuation = run_plan(tokenizer, worker, messages, run_blocking=run_blocking)
     assert encoded == [qwen3_suffix_text(messages[-1:], enable_thinking=False)]
     assert continuation.parent_token_ids == prefix
     assert continuation.prompt_token_ids == prefix + continuation.suffix_token_ids
     assert continuation.decision.storage.mode == "token_in"
     assert continuation.decision.storage.parent_call_id == "first"
     worker._resolve_admission_prefix.assert_called_once()
+    run_blocking.assert_awaited_once_with(
+        worker._resolve_admission_prefix, continuation.decision.serving
+    )
 
 
 @pytest.mark.nemo_gym

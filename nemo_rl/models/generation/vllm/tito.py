@@ -18,6 +18,7 @@ import json
 import logging
 import time
 from collections import Counter
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -108,6 +109,7 @@ async def _plan(
     messages: list[dict[str, Any]],
     template_kwargs: dict[str, Any],
     trace: TitoTrace,
+    run_blocking: Callable[..., Awaitable[Any]],
 ) -> IncrementalContinuation:
     for option in _BRIDGED_REQUEST_OPTIONS:
         if getattr(request, option, None):
@@ -151,7 +153,7 @@ async def _plan(
         len(admission.request_replay.items) - admission.candidate_replay.item_count
     )
     started = time.perf_counter()
-    parent = await asyncio.to_thread(worker._resolve_admission_prefix, serving)
+    parent = await run_blocking(worker._resolve_admission_prefix, serving)
     trace.history_seconds = time.perf_counter() - started
     if len(parent) != serving.prev_len:
         raise ValueError(
@@ -180,6 +182,7 @@ async def plan_incremental_continuation(
     request: Any,
     messages: list[dict[str, Any]],
     template_kwargs: dict[str, Any],
+    run_blocking: Callable[..., Awaitable[Any]] = asyncio.to_thread,
 ) -> IncrementalContinuation | None:
     """Build a captured chat continuation without rendering its history.
 
@@ -190,6 +193,7 @@ async def plan_incremental_continuation(
         request: The chat completion request.
         messages: The request's messages as the client sent them.
         template_kwargs: Effective chat-template arguments normalized by vLLM.
+        run_blocking: Runs prefix reads in the worker's capture read pool.
 
     Returns:
         The parent's tokens and the tokens that continue it, or ``None`` when
@@ -211,6 +215,7 @@ async def plan_incremental_continuation(
             messages=messages,
             template_kwargs=template_kwargs,
             trace=trace,
+            run_blocking=run_blocking,
         )
         trace.outcome, trace.reason = "incremental", "matched"
     except TitoNotApplicable as reason:
