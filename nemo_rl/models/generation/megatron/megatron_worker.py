@@ -78,7 +78,6 @@ from torch.distributed.distributed_c10d import (
     _world,
 )
 
-from nemo_rl.models.generation.tito import qualify_bridge
 from nemo_rl.data.captured_media import MediaColumnSpec
 from nemo_rl.data.multimodal_utils import CACHED_VIDEO_FRAME_MANIFEST_MAGIC
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -100,6 +99,7 @@ from nemo_rl.models.generation.megatron.utils import (
     resolve_torch_dtype,
     sample_vision_tensors,
 )
+from nemo_rl.models.generation.tito import qualify_bridge
 from nemo_rl.models.megatron.memory_saver import (
     HAVE_TORCH_MEMORY_SAVER,
     pause_inference_weights,
