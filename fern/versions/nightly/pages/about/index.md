@@ -60,9 +60,9 @@ Measure model and agent capabilities with repeatable benchmarks and custom evalu
 Configure and launch NeMo RL on multi-node Slurm or Kubernetes clusters for distributed computing.
 </Card>
 
-<Card title="Managed Dynamo Generation" href="/guides/dynamo-generation">
+<Card title="Dynamo Serving" href="/guides/dynamo-generation">
 
-Run a fixed Dynamo vLLM fleet with NCCL refit and W&B telemetry inside a Slurm Ray allocation.
+Serve the SingleController's non-colocated vLLM generation through Dynamo's frontend and KV-aware router with `dynamo: true`.
 </Card>
 
 </Cards>
@@ -84,6 +84,11 @@ Step-by-step guide for supervised fine-tuning on the OpenMathInstruct2 dataset.
 <Card title="Nemotron 3 Ultra" href="/guides/model-guides/nemotron/nemotron-3-ultra">
 
 Post-train Nemotron 3 Ultra with RLVR, teacher training, and MOPD stages on GB200 NVL72 hardware.
+</Card>
+
+<Card title="Muse Glimmer" href="/guides/model-guides/muse/muse-glimmer">
+
+Train Muse Glimmer 30B on math problems with the 4k AutoModel SingleController GRPO recipe.
 </Card>
 
 <Card title="Environments" href="/guides/environments">
