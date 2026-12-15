@@ -119,6 +119,9 @@ policy:
         expert_dtype: bf16
         # vLLM flattens the vision config before applying nested overrides.
         vision_n_layers: ${policy.hf_config_overrides.vision_config.num_hidden_layers}
+      # vLLM 0.33 auto-selects Mega Attention on SM100, which expects quantized projections.
+      attention_config:
+        backend: FLASHMLA_SPARSE_DSV41
       kernel_config:
         moe_backend: triton
       max_num_batched_tokens: 2048
