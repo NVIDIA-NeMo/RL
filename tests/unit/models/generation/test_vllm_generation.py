@@ -7378,6 +7378,9 @@ def test_tito_model_submits_incremental_tokens_without_a_render(
     request.build_chat_params.assert_called_once_with(None, "string")
     chat_params.with_defaults.assert_called_once_with(None)
     assert plan.call_args.kwargs["template_kwargs"] is effective_kwargs
+    read_pool = plan.call_args.kwargs["run_blocking"]
+    assert read_pool.func == worker._run_capture_io
+    assert read_pool.args == (worker._capture_read_executor,)
     worker._begin_request_capture.assert_called_once()
     capture = worker._begin_request_capture.call_args
     assert capture.args == (request, [1, 2, 9, 7, 8])
