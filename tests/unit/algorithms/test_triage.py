@@ -30,7 +30,7 @@ from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 @pytest.mark.parametrize("normalization", ["global_token_mean", "sequence_mean"])
 @pytest.mark.parametrize("tis", [False, True])
 def test_triage_loss_and_gradients_across_microbatches(normalization, tis):
-    """Gate uses stored logprobs. Repair differentiates through the current policy."""
+    """Gate and Repair use the current gap. Only Repair differentiates through it."""
     cfg = TriageConfig(enabled=True, gate_segment_size=2, repair_segment_size=3)
     token_level = normalization == "global_token_mean"
     # Two prompt tokens, then eight response positions. The positive row skips
@@ -70,12 +70,12 @@ def test_triage_loss_and_gradients_across_microbatches(normalization, tis):
         )
     )
 
-    # The negative row starts with mean gaps -0.2 and -0.6. Using current
-    # logprobs would move the first window above the -0.15 threshold.
+    # The first window's mean gap moves from -0.2 to -0.1, clearing the
+    # -0.15 threshold. The second window remains severe at -0.5.
     current = (prev[:, 1:] + 0.1).requires_grad_()
     mask = tokens[:, 1:]
     raw = mask.clone()
-    raw[0, 1], raw[0, 3] = 0.3, 0.1
+    raw[0, 3] = 0.1
     actor = -data["advantages"][:, 1:] * (current - prev[:, 1:]).exp()
     if tis:
         actor = actor * gap[:, 1:].exp().clamp_max(2)
@@ -102,7 +102,7 @@ def test_triage_loss_and_gradients_across_microbatches(normalization, tis):
     )
     assert metrics["triage_repair_loss"] == pytest.approx(repair.item())
     assert metrics["triage_gated_token_fraction"] == pytest.approx(
-        (2 * samples[0] / total_tokens).item()
+        (samples[0] / total_tokens).item()
     )
 
     # SingleController accumulates unnormalized microbatches before dividing once.
@@ -127,13 +127,14 @@ def test_triage_loss_and_gradients_across_microbatches(normalization, tis):
 def test_gate_only_scales_score_centering_gradient():
     # With replay and a uniform two-token head, each slot has mass 1/2.
     head = torch.full((1, 3, 2), 0.5).log()
-    topk = head[:, 1:].clone().requires_grad_()
+    policy = torch.tensor([[[0.5, 0.5], [0.3, 0.7], [0.5, 0.5]]]).log()
+    topk = policy[:, 1:].requires_grad_()
     data = BatchedDataDict(
         token_mask=torch.tensor([[0.0, 1.0, 1.0]]),
         sample_mask=torch.ones(1),
         advantages=-torch.ones(1, 3),
         generation_logprobs=head[..., 0],
-        prev_logprobs=head[..., 0] - torch.tensor([[0.0, 0.4, 0.0]]),
+        prev_logprobs=policy[..., 0],
         sampler_topk_logprobs=head,
     )
     loss_fn = ClippedPGLossFn(
@@ -145,7 +146,7 @@ def test_gate_only_scales_score_centering_gradient():
     )
     loss, metrics = loss_fn(
         data=data,
-        next_token_logprobs=head[:, 1:, 0],
+        next_token_logprobs=policy[:, 1:, 0],
         policy_logprobs_at_sampler_topk=topk,
         policy_support_mask=torch.ones(1, 2, dtype=torch.bool),
         global_valid_seqs=torch.tensor(1.0),

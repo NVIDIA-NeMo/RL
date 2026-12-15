@@ -275,8 +275,8 @@ class ClippedPGLossConfig(BaseModel, extra="allow"):
     # token-level untruncated IS, TIS, ICEPOP and adaptive-ppo-clip.
     score_centering: bool = False
     # TRIAGE mismatch stabilization (https://arxiv.org/abs/2610.07043): Gate
-    # reweights the policy gradient, Repair adds a one-sided gap penalty. Needs
-    # prev_logprobs (force_on_policy_ratio=False) and SingleController GRPO.
+    # reweights the policy gradient and Repair adds a one-sided gap penalty.
+    # Both use the current learner's gap to the rollout policy.
     triage: TriageConfig = Field(default_factory=TriageConfig)
 
     @model_validator(mode="after")
@@ -289,9 +289,7 @@ class ClippedPGLossConfig(BaseModel, extra="allow"):
         if not self.triage.enabled:
             return
         if self.force_on_policy_ratio:
-            raise ValueError(
-                "TRIAGE needs prev_logprobs. Set loss_fn.force_on_policy_ratio=false."
-            )
+            raise ValueError("TRIAGE requires force_on_policy_ratio=false.")
         if self.sequence_level_importance_ratios:
             raise ValueError("TRIAGE requires sequence_level_importance_ratios=false.")
         if self.resolved_normalization == "group_token_mean":
@@ -1133,9 +1131,10 @@ class ClippedPGLossFn(LossFunction):
         triage_metrics: dict[str, Tensor] = {}
         gate = None
         if self.triage.enabled:
+            triage_gap = curr_logprobs - generation_logprobs
             # Frozen, mean-one weights preserve the existing actor denominator.
             gate, gated = compute_triage_gate_weights(
-                prev_logprobs - generation_logprobs,
+                triage_gap,
                 advantages=advantages,
                 mask=mask,
                 cfg=self.triage,
@@ -1173,7 +1172,7 @@ class ClippedPGLossFn(LossFunction):
 
         if self.triage.repair_enabled:
             penalties = compute_triage_repair_penalty(
-                curr_logprobs - generation_logprobs,
+                triage_gap,
                 advantages=advantages,
                 mask=mask,
                 cfg=self.triage,
