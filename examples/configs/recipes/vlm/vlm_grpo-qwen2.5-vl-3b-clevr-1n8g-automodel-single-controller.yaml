@@ -1,9 +1,10 @@
 defaults: ./vlm_grpo-qwen2.5-vl-3b-instruct-clevr-1n8g-automodel.v1.yaml
 grpo:
   async_grpo: null
+  val_at_start: true
+  val_at_end: true
   num_prompts_per_step: 16
   num_generations_per_prompt: 8
-  val_period: 0
 checkpointing:
   save_data_plane: true
   metric_name: null
