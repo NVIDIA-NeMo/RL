@@ -148,7 +148,7 @@ Use these collated files for PPO. At 360 prompts per batch, the training dataloa
 
 ## Launch
 
-The text and image recipes default to 16 nodes x 4 GPUs; agentic GRPO uses 8 training + 8 generation nodes, while PPO uses 12 shared policy/critic + 8 generation nodes (`cluster.num_nodes` is the sum, `policy.generation.colocated.resources.num_nodes` the generation share). The NeMo Gym venvs for the `workplace_assistant` resource server are built on first launch, or prebaked into the container as in the [Nemotron 3.5 Lightning guide](/guides/model-guides/nemotron/nemotron-3.5-lightning#container) with `--build-arg NEMO_GYM_PREFETCH_CONFIGS="examples/nemo_gym/nemotron-3.5-super-vl/workplace_assistant_automodel.yaml"`; use the PPO config path when preparing that recipe.
+The text and image recipes default to 16 nodes x 4 GPUs; agentic GRPO uses 8 training + 8 generation nodes, while PPO uses 12 shared policy/critic + 8 generation nodes (`cluster.num_nodes` is the sum, `policy.generation.colocated.resources.num_nodes` the generation share). The NeMo Gym venvs for the `workplace_assistant` resource server are built on first launch, or prebaked into the container as in the [Nemotron 3.5 Lightning guide](/guides/models/nemotron/nemotron-3.5-lightning#container) with `--build-arg NEMO_GYM_PREFETCH_CONFIGS="examples/nemo_gym/nemotron-3.5-super-vl/workplace_assistant_automodel.yaml"`; use the PPO config path when preparing that recipe.
 
 ```bash
 # Text DAPO (DAPO-Math-17K / AIME-2024)
