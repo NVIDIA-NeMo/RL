@@ -72,7 +72,6 @@ from nemo_rl.models.generation.capture_context import (
     resolve_capture_input,
 )
 from nemo_rl.models.generation.gym_call import GymCallResult, GymRequestFields
-from nemo_rl.models.generation.tito import TitoRootRejected, qualify_bridge
 from nemo_rl.models.generation.openai_server_utils import turn_end_token_ids
 from nemo_rl.models.generation.prefix_recovery.restore import (
     _full_generator_signature,
@@ -81,6 +80,7 @@ from nemo_rl.models.generation.prefix_recovery.restore import (
     restore_reply_usage,
     wrap_parser_for_restore,
 )
+from nemo_rl.models.generation.tito import TitoRootRejected, qualify_bridge
 from nemo_rl.models.generation.vllm.captured_chat_logprobs import (
     CapturedChatLogprobsMixin,
 )
