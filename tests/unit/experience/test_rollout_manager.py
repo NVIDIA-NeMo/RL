@@ -76,6 +76,7 @@ from nemo_rl.experience.rollout_manager import (
     RolloutOutcome,
     RolloutRetryPolicy,
     RolloutStats,
+    ValidationRollout,
     _nemo_gym_metric_namespace,
     _nemo_gym_task_indices,
 )
@@ -92,6 +93,7 @@ from nemo_rl.experience.rollouts import (
     run_async_multi_turn_rollout,
     run_async_nemo_gym_rollout,
 )
+from nemo_rl.models.generation.interfaces import GenerationSamplingParams
 from nemo_rl.utils.timer import Timer
 
 # Fixtures shared with the heavyweight rollout tests.
@@ -125,7 +127,13 @@ def _with_cut(buffer, callback):
     return _run(apply())
 
 
-def test_generate_response_forwards_all_vllm_media_to_generation() -> None:
+@pytest.mark.parametrize(
+    "sampling_params",
+    [None, GenerationSamplingParams(temperature=0.0, top_p=0.9, top_k=17)],
+)
+def test_generate_response_forwards_vllm_inputs(
+    sampling_params: GenerationSamplingParams | None,
+) -> None:
     captured: dict[str, BatchedDataDict] = {}
 
     class _Generation:
@@ -179,10 +187,17 @@ def test_generate_response_forwards_all_vllm_media_to_generation() -> None:
                 "vllm_content": "rendered prompt",
                 "vllm_multi_modal_data": {"image": native_image},
             },
+            output_caps=[12],
+            sampling_params=sampling_params,
         )
     )
 
     generation_data = captured["data"]
+    assert generation_data["max_new_tokens_for_sample"] == [12]
+    if sampling_params is None:
+        assert "sampling_params" not in generation_data
+    else:
+        assert generation_data["sampling_params"] == [sampling_params]
     assert generation_data["input_ids"].tolist() == [[1, 2, 3, 4, 5]]
     assert generation_data["input_lengths"].tolist() == [5]
     assert generation_data["stop_strings"] == [["<stop>"]]
@@ -1260,6 +1275,49 @@ def test_result_to_completion_drops_mask_flag_when_gate_off():
     assert completion.env_extras["instance_config"]["other_key"] == "kept"
 
 
+def _component_result(reward, reward_components=None):
+    result = _mask_gate_result()
+    result["full_result"] = {"reward": reward}
+    if reward_components is not None:
+        result["full_result"]["reward_components"] = reward_components
+    return result
+
+
+def test_results_to_completions_carries_gym_reward_components():
+    completions, _, _ = _nemo_gym_impl(True)._results_to_completions(
+        [
+            _component_result(3.0, {"correctness": 1.0, "format": 2.0}),
+            _component_result(0.0),
+        ]
+    )
+    assert completions[0].reward_components == {
+        "reward/correctness": 1.0,
+        "reward/format": 2.0,
+    }
+    assert completions[1].reward_components == {
+        "reward/correctness": 0.0,
+        "reward/format": 0.0,
+    }
+
+
+def test_results_to_completions_leaves_single_reward_components_unset():
+    completions, _, _ = _nemo_gym_impl(True)._results_to_completions(
+        [_component_result(1.0)]
+    )
+    assert completions[0].reward_components is None
+
+
+def test_results_to_completions_preserves_mcqa_scalar_and_named_scores():
+    completions, _, _ = _nemo_gym_impl(True)._results_to_completions(
+        [_component_result(1.0, {"strict_boxed": 1.0, "normalized": 1.0})]
+    )
+    assert completions[0].reward == 1.0
+    assert completions[0].reward_components == {
+        "reward/strict_boxed": 1.0,
+        "reward/normalized": 1.0,
+    }
+
+
 def test_gate_off_keeps_the_mask_flag_in_the_per_agent_metrics():
     """Dropping the flag from the completions must not drop it from the metrics:
     the gate-off mode exists for flags too coarse to honor, which is when the
@@ -2049,6 +2107,20 @@ def test_nemo_gym_receipt_rollout_metrics_leave_token_metrics_to_finalizer(
     assert not any("tokens" in key for key in metrics)
 
 
+def test_reward_penalty_keeps_gym_reward_components():
+    impl = _nemo_gym_impl(True, {"penalize_empty_final_answer": True})
+    result = _reward_penalty_result([{"type": "message", "content": [{"text": ""}]}])
+    result["full_result"]["reward_components"] = {"correctness": 0.5, "format": 0.5}
+    result["reward_original"] = 1.0
+    completions, penalty_counts, _ = impl._results_to_completions([result])
+    assert completions[0].reward == 0.0
+    assert penalty_counts["empty_final_answer"] == 1
+    assert completions[0].reward_components == {
+        "reward/correctness": 0.5,
+        "reward/format": 0.5,
+    }
+
+
 def _reward_penalty_result(output, assistant_overrides=None, assistant_tokens=None):
     assistant_message = {
         "role": "assistant",
@@ -2175,7 +2247,6 @@ def test_nemo_gym_build_inputs_stamps_logical_group_coordinates():
 
 
 def test_nemo_gym_build_inputs_removes_a_leftover_skip_mark():
-    # The single controller trains on every rollout it collects, so none skips capture.
     impl = _nemo_gym_impl(True)
     impl._num_generations_per_prompt = 2
     extra_env_info = {
@@ -2187,6 +2258,70 @@ def test_nemo_gym_build_inputs_removes_a_leftover_skip_mark():
 
     assert [NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY in row for row in rows] == [False, False]
     assert extra_env_info[NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY] is True
+
+
+def test_nemo_gym_validation_reads_reward_without_capture():
+    impl = _nemo_gym_impl(True)
+    impl._num_generations_per_prompt = 3
+    impl._next_nemo_gym_task_index = 0
+
+    class RunRollouts:
+        def options(self, *, num_returns):
+            assert num_returns == "streaming"
+            return self
+
+        def remote(self, rows, timer_prefix, *, per_prompt, skip_postprocess=False):
+            assert skip_postprocess is True
+            assert len(rows) == 2
+            for row in rows:
+                assert row[NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY] is True
+                assert row[NEMO_GYM_MODEL_SAMPLING_KEY]["temperature"] == 0.7
+
+            async def result_ref(row_index):
+                return (
+                    row_index,
+                    None,
+                    {
+                        "receipt": None,
+                        "message_log": [],
+                        "full_result": {
+                            "reward": row_index,
+                            "response": {
+                                "usage": {"output_tokens": row_index + 2},
+                                "output": [{"text": "scored"}],
+                            },
+                        },
+                    },
+                    None,
+                )
+
+            async def stream():
+                for row in rows:
+                    yield result_ref(row["_rowidx"])
+
+            return stream()
+
+    impl._task_to_env = {"nemo_gym": SimpleNamespace(run_rollouts=RunRollouts())}
+    record = _run(
+        impl.run_validation_rollout(
+            {
+                "idx": 0,
+                "message_log": [],
+                "extra_env_info": {"agent_ref": {"name": "validation_agent"}},
+            },
+            ValidationRollout(
+                task_to_env={},
+                num_generations_per_prompt=2,
+                sampling_params=GenerationSamplingParams(
+                    temperature=0.7, top_p=1.0, top_k=None
+                ),
+            ),
+        )
+    )
+    assert [completion.reward for completion in record.completions] == [0.0, 1.0]
+    assert impl.get_next_nemo_gym_task_index() == 1
+    assert all("scored" in c.message_log[0]["content"] for c in record.completions)
+    assert record.rollout_metrics["mean_gen_tokens_per_sample"] == 2.5
 
 
 def test_nemo_gym_build_inputs_preserves_explicit_group_identity():
