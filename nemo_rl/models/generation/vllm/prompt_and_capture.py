@@ -46,7 +46,6 @@ from vllm.exceptions import GracefulHTTPError, VLLMClientError, VLLMValidationEr
 
 from nemo_rl.data.captured_media import MediaCaptureRejected
 from nemo_rl.models.generation.capture_context import SystemMessageReordered
-from nemo_rl.models.generation.tito import TitoRootRejected, bridge_suffix
 from nemo_rl.models.generation.openai_server_utils import (
     PrefixSplice,
     splice_prefix_tokens,
@@ -58,6 +57,7 @@ from nemo_rl.models.generation.prefix_recovery.restore import (
     mark_restored_terminal,
     plan_restore,
 )
+from nemo_rl.models.generation.tito import TitoRootRejected, bridge_suffix
 from nemo_rl.models.generation.vllm.utils import (
     OffPolicySamplingError,
     remap_multimodal_placeholders,
