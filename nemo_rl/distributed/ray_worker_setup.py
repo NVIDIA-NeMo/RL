@@ -24,11 +24,30 @@ to start.
 
 import importlib.util
 import os
+import sys
 
 
 def ray_worker_process_setup() -> None:
     """The ``worker_process_setup_hook`` init_ray installs."""
     _drop_srun_launcher_env_for_trtllm()
+    _prepend_worker_bin_to_path_for_trtllm()
+
+
+def _prepend_worker_bin_to_path_for_trtllm() -> None:
+    """Put the TRT-LLM worker venv's bin dir first on PATH.
+
+    TRT-LLM's TllmGenFmhaKernel locates FMHA NVRTC headers via
+    ``popen("pip show tensorrt_llm")``, so ``pip`` must resolve to the worker
+    interpreter's venv rather than the base container venv.
+    """
+    if importlib.util.find_spec("tensorrt_llm") is None:
+        return
+    worker_bin = os.path.dirname(sys.executable)
+    current_path = os.environ.get("PATH", "")
+    if worker_bin and current_path.split(os.pathsep)[0] != worker_bin:
+        os.environ["PATH"] = (
+            f"{worker_bin}{os.pathsep}{current_path}" if current_path else worker_bin
+        )
 
 
 def _drop_srun_launcher_env_for_trtllm() -> None:
