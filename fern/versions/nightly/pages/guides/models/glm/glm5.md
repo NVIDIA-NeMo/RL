@@ -31,6 +31,8 @@ Recipe YAML files under `examples/configs/recipes/` are the source of truth for 
 
 ## How to Run
 
+<span id="prepare-the-environment"></span>
+
 ### 1. Prepare the Environment
 
 Use the Megatron submodule and dependency lock recorded by the NeMo RL revision that contains this guide. From the NeMo RL repository root, run:
@@ -41,6 +43,8 @@ uv sync --locked --extra mcore --extra vllm
 ```
 
 See the [installation guide](/about/installation) for container and bare-metal setup details.
+
+<span id="choose-a-reference-recipe"></span>
 
 ### 2. Choose a Reference Recipe
 
@@ -53,6 +57,8 @@ See the [installation guide](/about/installation) for container and bare-metal s
 
 > [!NOTE]
 > The 131K label describes training capacity, not current full-context GRPO validation. See [Long-Context Capacity and Validation](#long-context-capacity-and-validation) for details.
+
+<span id="launch"></span>
 
 ### 3. Launch
 
@@ -109,6 +115,8 @@ The following curves show a colocated GLM-5.2 training run at a 6K sequence leng
 - Full 131K end-to-end GRPO is not yet validated because of vLLM timeouts and resource constraints. The 131K Megatron Core SFT path has been tested.
 - The non-colocated configuration requires a large multi-node allocation.
   Changes to the model, hardware, or parallel layout should be validated independently.
+
+<span id="what-s-next"></span>
 
 ## What's Next
 

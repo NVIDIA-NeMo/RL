@@ -20,6 +20,8 @@ Model support is tracked in two stages:
 
 Qwen3.8-Flash-Next 180B is **Functionally Ready**, with convergence evidence at a 4K context length.
 
+<span id="what-s-supported"></span>
+
 ## What's Supported
 
 | Model | Modality | Runtime | Training backend | Parallelism | Inference | Precision |
@@ -31,6 +33,8 @@ Notes:
 - **Training** runs on 8 GB200 nodes (32 GPUs, `EP=32`, `TP=1`, `CP=1`) with `FusedAdam` (`master_weights=true`, `store_param_remainders=true`).
 - **Inference** runs on 1 GB200 node (4 GPUs, `TP=4`, `EP=4`) with CUDA graphs enabled (`enforce_eager=false`) and vLLM's default Engram CPU offload (`EngramConfig(cpu_offload=True)`).
 - **Weight refit** uses `CollectiveWeightSynchronizer`. Each owner broadcasts its physical shards (~763 MiB each) in order, so no rank needs to materialize the full 51.2B PLE table (`split_ngram_parts=128`).
+
+<span id="topology-memory-constraints"></span>
 
 ## Topology & Memory Constraints
 
@@ -71,6 +75,8 @@ uv run examples/run_grpo_single_controller.py \
 ```
 
 On Slurm, keep `cluster.num_nodes` in step with the job allocation (9 nodes by default: 8 training + 1 inference).
+
+<span id="optional-lookahead-1-with-streaming-training"></span>
 
 ### Optional: lookahead=1 with streaming training
 

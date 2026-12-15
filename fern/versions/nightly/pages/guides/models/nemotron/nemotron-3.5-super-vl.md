@@ -3,6 +3,8 @@ title: "Nemotron 3.5 Super VL"
 ---
 This page collects NeMo RL guidance for text and image post-training of Nemotron 3.5 Super VL (`NemotronH_Omni_Reasoning_V3`), a hybrid Mamba + Attention MoE model with 512 routed experts (22 active) and a RADIO vision tower. It covers Automodel text DAPO, image GRPO and NeMo Gym agentic GRPO, plus Megatron PPO for text-only Workplace Assistant tasks with an asynchronous SingleController.
 
+<span id="what-s-supported"></span>
+
 ## What's Supported
 
 | Model | Modality | Training backend | Parallelism | Inference | Precision |

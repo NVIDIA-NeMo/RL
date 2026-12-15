@@ -27,6 +27,8 @@ Mirrored as gauges from the keys the algorithms already log. Each series is a `T
 
 Each row uses the same key constant as its logging site, so a rename cannot leave a gauge silently reporting nothing.
 
+<span id="flops-rl-flops"></span>
+
 ## FLOPs (`rl.flops.*`)
 
 `nemo_rl/utils/flops_tracker.py` counts the FLOPs a training step costs and reads the device's theoretical peak. Three series carry its output, because the loops consume it in two different shapes:
@@ -63,11 +65,15 @@ The phase name is the logger key with its `_time_s` / `_s` suffix stripped, so `
 
 Representative phases: `generation_init` (and its `generation_init_reserve` / `generation_init_load` parts), `policy_init`, `value_init`, `nemo_gym_init`, `collective_init`, `weight_sync`, `teacher_model_init`, `parallel_wall`, `worker_setup`, `other_setup`, `total_setup`.
 
+<span id="rl-setup-duration-carries-no-rl-bucket"></span>
+
 ### `rl.setup.duration` carries no `rl.bucket`
 
 Unlike `rl.efficiency.seconds`, these phases overlap each other by construction: `total_setup` contains the rest, `parallel_wall` covers the generation and policy builds running concurrently, and `generation_init_reserve` / `generation_init_load` are parts of `generation_init`. Anything summing them by bucket would count startup several times over.
 
 Read one phase at a time. For "what did startup cost", use `phase=total_setup` — that is the one value that cannot double-count. The `rl.setup.*` spans give the same phases their shape in a trace; see [Span groups — Startup](/observability/span-groups#startup-what-happens-before-the-first-step).
+
+<span id="w-b-history-step-axes"></span>
 
 ## W&B history step axes
 
@@ -108,6 +114,8 @@ Recovery counters describe work reconstructed at restore time, not a promise tha
 
 The vLLM request, KV-cache, controller-waiter, buffer-occupancy, and per-mutation kind fields are diagnostic drill-down signals. They are useful when one of the primary throughput or barrier metrics regresses, but do not need to appear on the primary rollout checkpoint dashboard.
 
+<span id="rollout-checkpoint-metrics-rl-checkpoint"></span>
+
 ## Rollout checkpoint metrics (`rl.checkpoint.*`)
 
 The `timing/rollout_checkpoint` and `timing/rollout_recovery` dictionaries described above also reach Lens. They reuse the controller's existing measurements; telemetry does not retime the save or restore.
@@ -128,11 +136,15 @@ That gauge is this controller's time since its last completed snapshot, recorded
 
 Skipping is expected: a snapshot is only valid while the trainer is at a durable checkpoint step, so attempts after the next optimizer commit skip with `missing_trainer_anchor` until the following trainer checkpoint. If `outcome=skipped` climbs while `outcome=completed` stays at zero, snapshots are not completing; compare the snapshot interval with the trainer checkpoint cadence and step time. No attempts for several intervals means the pump is off, telemetry is off, or an attempt is stuck (the save has no timeout). To alert on stale snapshots, count completed attempts over a window of several snapshot intervals, e.g. in Prometheus, where the attribute becomes the `rl_checkpoint_outcome` label: `increase(rl_checkpoint_attempts_total{rl_checkpoint_outcome="completed"}[30m]) == 0`.
 
+<span id="async-efficiency-metrics-rl-efficiency"></span>
+
 ## Async efficiency metrics (`rl.efficiency.*`)
 
 Async GRPO measures where wall time goes with a `Timer` and logs the result as `efficiency/*` scalars (`print_efficiency_summary` in `nemo_rl/algorithms/utils.py`). Those same values are teed to OTel as one **dimensioned** gauge rather than one instrument per category, so adding a category needs no instrument change: `rl.efficiency.seconds`, one point per category in `rl.efficiency.category`, and `rl.efficiency.pct`, the productive share of driver-side wall clock. Both are declared in `_metric_specs()` in `nemo_rl/telemetry/metrics.py` (`RL_EFFICIENCY_SECONDS_METRIC`, `RL_EFFICIENCY_PCT_METRIC`); the attributes they carry are explained below.
 
 The single-controller path reuses two of these category names — `idle/buffer_starvation` for the wait when the training fleet is stalled on the buffer, and `idle/refit_bubble` for `weight_sync` — so a goodput rollup reads the same vocabulary on both paths. Both are spans only there; the single controller logs no `efficiency/*` scalars of its own.
+
+<span id="always-filter-on-rl-efficiency-measurement"></span>
 
 ### Always filter on `rl.efficiency.measurement`
 
@@ -153,6 +165,8 @@ Two deliberate metric/span disagreements to know about before comparing a metric
 - **The two collector-loop categories** carry `rl.bucket="idle"` as metrics and rely on you filtering by `measurement`, but carry no bucket at all as spans, since a trace has no equivalent filter to rely on.
 - **`idle/validation`** is `idle` as a metric and `overhead` on every span covering the same seconds. Both are true of different fleets: the training GPUs are idle, which is what the driver's timer measures, while the generation GPUs are doing necessary non-training work, which is what `bucket_scope(Bucket.OVERHEAD)` in `validate()` tags. Attributing this phase properly needs per-fleet accounting; until then, do not expect the two rollups to agree on a validation step. See [span groups — why `idle/validation` is not a span](/observability/span-groups#why-idlevalidation-is-not-a-span).
 
+<span id="rl-efficiency-window-what-a-value-covers-in-time"></span>
+
 ### `rl.efficiency.window`: what a value covers in time
 
 `measurement` says whether values may be summed *against each other*; `window` says whether one may be summed *across steps*. They are independent, and the second is the easier one to get silently wrong.
@@ -166,6 +180,8 @@ Two deliberate metric/span disagreements to know about before comparing a metric
 
 **`rl.efficiency.pct` carries whichever window its denominator had — read the attribute, do not assume.** `print_efficiency_summary` tags it `window="step"` when the caller passed a per-step wall time and `window="run"` when it fell back to the run's elapsed time. Async GRPO passes the per-step value; async PPO does not, so its points are `run`. The per-step form is the one to trust: its numerator is the three `step`-window idle categories over that step's wall time. `init/total` is deliberately excluded — it is a run constant, so folding it in would charge the whole startup cost to every step — and so are the collector's categories, which are on another clock. Against the run's elapsed time the ratio climbs toward 100% as the run lengthens no matter what the idle time does, which is why a `window="run"` point says little about how the run is actually doing.
 
+<span id="vllm-engine-metrics-rl-vllm"></span>
+
 ## vLLM engine metrics (`rl.vllm.*`)
 
 Read from the vLLM engine's own Prometheus registry, delta'd per step. `snapshot_step_metrics()` takes a baseline before generation and `get_step_metrics()` a second reading after, both fanned out to the DP-leader workers; the same snapshot pair also feeds the spec-decode metrics, so the wider coverage costs no extra RPC.
@@ -177,6 +193,8 @@ The counters carry the step's delta, so summing them across steps reconstructs t
 **What counts as failed.** vLLM's finish reasons are `stop`, `length`, `abort`, `error` and `repetition`. Only `stop` and `length` leave a usable sample behind, and `length` is a normal RL outcome — a rollout routinely runs to `max_tokens` — so those two are `ok` and *everything else* is `failed`. Counting the remainder rather than an explicit deny-list keeps `ok + failed` equal to the engine's own total even if a future vLLM adds a reason we have not heard of.
 
 These are the family names vLLM registers. The reader returns family names, which `prometheus_client` strips of `_total`, so no suffixed alias is needed on this path. `test_engine_metric_names_match_vllm` checks the copies against vLLM itself. A series that matches nothing is **omitted**, leaving a visible gap in the dashboard rather than a plausible-looking zero, and so is one whose total went backwards, which means an engine restarted mid-step.
+
+<span id="driver-side-generation-metrics-gen-ai"></span>
 
 ## Driver-side generation metrics (`gen_ai.*`)
 
@@ -191,6 +209,8 @@ The driver-side vLLM generation path records token and latency metrics through l
 These overlap with `rl.vllm.*` on token counts but are not redundant: `gen_ai.*` is derived from the tensors a `generate()` call returns, so it measures what the driver received, while `rl.vllm.*` is the engine's own accounting. When the two disagree, the gap is work the engine did that never reached the driver — the aborted requests, which appear in no returned tensor at all.
 
 These ride the normal `http/protobuf` OTLP path and reach the same backend as everything else. They are distinct from vLLM's **native** engine tracing (opt-in, and exported over vLLM's own gRPC-by-default exporter) — see [vLLM Tracing](/observability/vllm-tracing).
+
+<span id="host-memory-rl-host-memory"></span>
 
 ## Host memory (`rl.host.memory.*`)
 
@@ -215,6 +235,8 @@ An observable gauge is read on every export instead, so it always reports the la
 The instruments are created by `create_rl_metric_instruments()` when the monitor starts. This is not optional bookkeeping: nothing ever records these series, so without that call no instrument exists and the callbacks are never polled.
 
 `host.name` is a metric attribute here, not the resource attribute of the same name that lens already sets. The resource one names the host the *emitting* process runs on, which for every one of these points is the head node; the driver is reporting about other hosts. It prefers Ray's `NodeManagerHostname` and falls back to `NodeManagerAddress` (the IP) when Ray resolved no hostname.
+
+<span id="rl-worker-groups-is-a-descriptor-not-a-partition-key"></span>
 
 ### `rl.worker_groups` is a descriptor, not a partition key
 

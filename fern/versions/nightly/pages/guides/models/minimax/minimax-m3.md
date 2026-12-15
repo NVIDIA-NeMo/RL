@@ -29,6 +29,8 @@ Recipe YAML files under `examples/configs/recipes/` are the source of truth for 
 
 ## How to Run
 
+<span id="prepare-the-environment"></span>
+
 ### 1. Prepare the Environment
 
 Use the standard NeMo-RL environment described in the [installation guide](/about/installation). MiniMax-M3 requires no additional manual compilation or custom AutoModel and vLLM source checkouts.
@@ -43,11 +45,15 @@ export WANDB_API_KEY=<your-wandb-api-key>
 
 The reference recipe enables W&B logging. If W&B is not configured, pass `logger.wandb_enabled=false` when launching.
 
+<span id="choose-the-reference-recipe"></span>
+
 ### 2. Choose the Reference Recipe
 
 | Model | Algorithm | Backend | Scale | Recipe |
 | --- | --- | --- | --- | --- |
 | MiniMax-M3 | GRPO | AutoModel | 32n8g | [`grpo-minimax-m3-32n8g-automodel-cp8ep128-noncolocated.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-minimax-m3-32n8g-automodel-cp8ep128-noncolocated.yaml) |
+
+<span id="launch"></span>
 
 ### 3. Launch
 

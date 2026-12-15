@@ -7,9 +7,13 @@ The sliding puzzle task serves as a simple, yet effective example, to illustrate
 
 ## Quick Start Guide
 
+<span id="install-and-set-up-nemo-rl-with-megatron-backend-optional"></span>
+
 ### 1. Install and Set Up NeMo RL with Megatron Backend (Optional)
 
 To get started, clone and set up the NeMo RL repository by initializing submodules, installing CUDA dependencies, and configuring the environment with uv. Refer to [Prerequisites](https://github.com/NVIDIA-NeMo/RL/tree/main?tab=readme-ov-file#prerequisites) for detailed instructions on installation.
+
+<span id="train-a-model"></span>
 
 ### 2. Train a Model
 
@@ -18,6 +22,8 @@ Train a model to solve the sliding puzzle using GRPO with the default 2×2 confi
 ```bash
 uv run python examples/run_grpo_sliding_puzzle.py 
 ```
+
+<span id="customize-puzzle-configuration"></span>
 
 ### 3. Customize Puzzle Configuration
 
@@ -28,6 +34,8 @@ uv run python examples/run_grpo_sliding_puzzle.py \
     env.sliding_puzzle_game.cfg.game_config.size=3 \
     env.sliding_puzzle_game.cfg.game_config.shuffle_moves=10
 ```
+
+<span id="monitor-progress"></span>
 
 ### 4. Monitor Progress
 

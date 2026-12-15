@@ -72,6 +72,8 @@ sbatch \
 
 The required `CONTAINER` can be built by following the instructions in the [Docker documentation](/containers/docker).
 
+<span id="grpo-qwen2-5-32b"></span>
+
 ## GRPO Qwen2.5-32B
 
 This section outlines how to run GRPO for Qwen2.5-32B with a 16k sequence length.

@@ -26,6 +26,8 @@ title: "Features and Roadmap"
 - **GDPO** - See [Multi-reward support (GDPO)](/guides/environments#multi-reward-support-gdpo) and `examples/configs/gdpo_math_1B.yaml`.
 - **Nemotron-Super** - See the [Nemotron 3 Super guide](/guides/models/nemotron/nemotron-3-super).
 
+<span id="planned-in-progress"></span>
+
 ## Planned / In Progress
 
 - **Improved Native Performance** - Improved training time for native PyTorch models.

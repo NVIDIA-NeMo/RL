@@ -29,6 +29,8 @@ Recipe YAML files under `examples/configs/recipes/` are the source of truth for 
 
 ## How to Run
 
+<span id="prepare-the-environment"></span>
+
 ### 1. Prepare the Environment
 
 Use the dependency lock and AutoModel submodule recorded by the NeMo RL revision that contains this guide. From the repository root, run:
@@ -55,6 +57,8 @@ export WANDB_API_KEY=<your-wandb-api-key>
 
 The reference recipe enables W&B logging. If W&B is not configured, pass `logger.wandb_enabled=false` when launching.
 
+<span id="choose-the-reference-recipe"></span>
+
 ### 2. Choose the Reference Recipe
 
 | Model | Algorithm | Backend | Scale | Recipe |
@@ -62,6 +66,8 @@ The reference recipe enables W&B logging. If W&B is not configured, pass `logger
 | DeepSeek-V4-Flash-0731 | GRPO | AutoModel | 16n8g | [`grpo-deepseek-v4-flash-0731-16n8g-automodel-cp8ep128.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-deepseek-v4-flash-0731-16n8g-automodel-cp8ep128.yaml) |
 
 The associated [`grpo-deepseek-v4-flash-0731-16n8g-automodel-cp8ep128.sh`](https://github.com/NVIDIA-NeMo/RL/blob/main/tests/test_suites/llm/grpo-deepseek-v4-flash-0731-16n8g-automodel-cp8ep128.sh) test runs five training steps and is registered as a recurring nightly functional test in [`nightly.txt`](https://github.com/NVIDIA-NeMo/RL/blob/main/tests/test_suites/nightly.txt).
+
+<span id="launch"></span>
 
 ### 3. Launch
 
