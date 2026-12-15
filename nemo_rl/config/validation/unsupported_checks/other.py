@@ -112,10 +112,6 @@ def _check_data_plane(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         )
 
 
-def _check_env(config: BaseModel) -> None:
-    pass
-
-
 def check_other(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Check feature support in other configuration sections.
 
@@ -125,4 +121,3 @@ def check_other(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     _check_checkpointing(config, entrypoint=entrypoint)
     _check_data(config, entrypoint=entrypoint)
     _check_data_plane(config, entrypoint=entrypoint)
-    _check_env(config)

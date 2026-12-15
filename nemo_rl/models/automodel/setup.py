@@ -458,7 +458,6 @@ def validate_and_prepare_config(
 
     # Get parallelization sizes
     tp_size = config["automodel_cfg"].get("tensor_parallel_size", 1)
-    cp_size = config["automodel_cfg"].get("context_parallel_size", 1)
     sequence_parallel_enabled = config["automodel_cfg"]["sequence_parallel"]
 
     if sequence_parallel_enabled and tp_size == 1:
