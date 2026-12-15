@@ -204,3 +204,82 @@ def test_uv_cache_mount_id_matches_build_container_workflow() -> None:
     assert len(key_lines) == 1, key_lines
     key_vars = set(re.findall(r"\$\{(\w+)\}", key_lines[0]))
     assert df_vars <= key_vars, df_vars - key_vars
+
+
+ROOT_ONLY_SKIP = 'if [[ -z "${ROOT_ONLY:-}" ]]; then'
+ROOT_ONLY_EARLY_EXIT = 'if [[ -n "${ROOT_ONLY:-}" ]]; then'
+RUNTIME_USER_SETUP = re.compile(
+    r"(\bchown\b|\buseradd\b|\bgroupadd\b|\binstall\b.*\s-o\s)"
+)
+
+
+def _stage(dockerfile_text: str, header: str) -> list[str]:
+    after = dockerfile_text.split(header + "\n", 1)[1]
+    return re.split(r"^FROM ", after, maxsplit=1, flags=re.M)[0].splitlines()
+
+
+def _ungated_runtime_user_setup(stage_lines: list[str]) -> tuple[list[str], int]:
+    """Return the runtime-user setup lines no ROOT_ONLY gate covers, and how many it saw.
+
+    A line is gated inside an `if [[ -z "${ROOT_ONLY:-}" ]]` block, or anywhere in a
+    RUN after an `if [[ -n "${ROOT_ONLY:-}" ]]` block that ends in `exit 0`.
+    """
+    ungated: list[str] = []
+    seen = 0
+    heredoc = False
+    stack: list[str] = []
+    rest_gated = False
+    exited = False
+    for raw in stage_lines:
+        line = raw.strip()
+        if heredoc and line == "EOF":
+            heredoc, stack, rest_gated = False, [], False
+            continue
+        if line.startswith("RUN ") and "<<" in line:
+            heredoc, stack, rest_gated = True, [], False
+        if not line or line.startswith("#"):
+            continue
+        opens = re.match(r"if\b", line) is not None
+        closes = re.search(r"(^|;\s*)fi$", line) is not None
+        if opens and not closes:
+            if line.startswith(ROOT_ONLY_SKIP):
+                stack.append("skip")
+            elif line.startswith(ROOT_ONLY_EARLY_EXIT):
+                stack.append("early_exit")
+                exited = False
+            else:
+                stack.append("other")
+            continue
+        if closes and not opens:
+            if stack and stack.pop() == "early_exit" and exited:
+                rest_gated = True
+            continue
+        if stack and stack[-1] == "early_exit" and line == "exit 0":
+            exited = True
+        if RUNTIME_USER_SETUP.search(line):
+            seen += 1
+            gated = rest_gated or "skip" in stack or ROOT_ONLY_SKIP in line
+            if not gated:
+                ungated.append(line)
+    return ungated, seen
+
+
+def test_runtime_user_setup_is_skipped_by_root_only() -> None:
+    dockerfile = REPO_ROOT / "docker/Dockerfile"
+    text = dockerfile.read_text()
+    seen = 0
+    for header in ("FROM base AS hermetic", "FROM hermetic AS release"):
+        ungated, count = _ungated_runtime_user_setup(_stage(text, header))
+        assert not ungated, f"{header}: not skipped under ROOT_ONLY: {ungated}"
+        seen += count
+    assert seen, "found no chown/useradd/groupadd/install -o lines to check"
+
+    # Any non-empty value turns ROOT_ONLY on, so a default like "=0" would.
+    declarations = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip().startswith("ARG ROOT_ONLY")
+    ]
+    assert declarations
+    for declaration in declarations:
+        assert declaration == "ARG ROOT_ONLY", declaration
