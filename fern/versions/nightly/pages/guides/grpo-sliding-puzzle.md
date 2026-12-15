@@ -86,9 +86,9 @@ Think carefully step-by-step before acting.
 
 All actions must be wrapped in XML-style tags and follow one of the formats below:
 ```xml
-<action>up</action>          {/* Slide a tile up into the empty space */}
-<action>slide 2 1</action>   {/* Slide tile at row 2, column 1 */}
-<action>view</action>        {/* View the current board state */}
+<action>up</action>          <!-- Slide a tile up into the empty space -->
+<action>slide 2 1</action>   <!-- Slide tile at row 2, column 1 -->
+<action>view</action>        <!-- View the current board state -->
 ```
 
 ## Data Generation

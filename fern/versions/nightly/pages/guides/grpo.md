@@ -768,7 +768,7 @@ After advantage normalization, per-token advantages can become very large when t
 When both values are `null` (the default), no clipping is applied. When set, advantages are clamped after normalization:
 
 $$
-A_{\text{clipped}} = \text{clamp}(A,\ \text{advantage_clip_low},\ \text{advantage_clip_high})
+A_{\text{clipped}} = \text{clamp}(A,\ \text{advantage\_clip\_low},\ \text{advantage\_clip\_high})
 $$
 
 To configure:
