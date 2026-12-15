@@ -75,14 +75,9 @@ def engine_width(policy_config: Mapping[str, Any], role: Role) -> int:
     This is the only place
     that computes an engine width.
 
-    MCore lays two grids over an engine (``initialize_model_parallel`` in
-    megatron/core/parallel_state.py): the dense grid (TP x PP x CP) and the
-    expert grid (ETP x EP x PP). The width is the wider of the two, which the
-    narrower one must divide. An expert grid wider than the dense one
-    makes an engine of several attention data-parallel ranks, e.g. TP 1 /
-    EP 2 is a 2-rank engine whose coordinator spreads requests over both.
-    Only rank zero reports to Dynamo, so the router sees rank zero's KV
-    events and KV-cache capacity, not the other attention ranks'.
+    The width is the wider of TP x PP x CP and ETP x EP x PP. An expert grid
+    wider than TP gives an engine several attention ranks; only rank zero
+    reports KV events and capacity to the Dynamo router.
 
     Raises:
         ValueError: When the role's TP x CP and ETP x EP grids do not nest,
