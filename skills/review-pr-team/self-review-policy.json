@@ -1,7 +1,7 @@
 {
   "allowed_models": {
     "claude-code": ["claude-opus-5-5", "claude-fable-5-2", "claude-fable-5-1"],
-    "codex": ["gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra"],
+    "codex": ["gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.3-astra"],
     "devin": ["gemini-4-carbon", "gemini-4-neon"]
   },
   "effort_order": {
