@@ -68,12 +68,22 @@ def _copy_what_the_image_has_at_the_prefetch(tree: Path) -> None:
     """Copy every NeMo RL file the Dockerfile copies in before the Gym prefetch."""
     text = DOCKERFILE.read_text()
     (prefetch,) = re.finditer(r"prefetch_venvs\.py \$NEMO_GYM_PREFETCH_CONFIGS", text)
-    instructions = re.sub(r"\\\n\s*", " ", text[: prefetch.start()]).splitlines()
-    for instruction in instructions:
+    before = text[: prefetch.start()]
+    copies: list[tuple[list[str], str]] = []
+    for instruction in re.sub(r"\\\n\s*", " ", before).splitlines():
         tokens = instruction.split()
         if tokens[:1] != ["COPY"] or "--from=nemo-rl" not in tokens:
             continue
         *sources, destination = [t for t in tokens[1:] if not t.startswith("--")]
+        copies.append((sources, destination))
+    # The prefetch RUN bind-mounts some of the source instead of copying it.
+    prefetch_run = before[before.rindex("\nRUN ") :]
+    for source, destination in re.findall(
+        r"--mount=type=bind,from=nemo-rl,source=([^,\s]+),target=([^,\s]+)",
+        prefetch_run,
+    ):
+        copies.append(([source], destination))
+    for sources, destination in copies:
         destination_path = CONTAINER_REPO_ROOT / destination
         if not destination_path.is_relative_to(CONTAINER_REPO_ROOT):
             continue
@@ -163,7 +173,15 @@ def test_dockerfile_prefetches_gym_venvs_before_the_source_copy() -> None:
         return index
 
     copy_config = line_of("nemo_rl/utils/config.py /opt/nemo-rl/nemo_rl/utils/")
-    copy_examples = line_of("COPY --from=nemo-rl examples /opt/nemo-rl/examples")
+    mount_examples = line_of(
+        "--mount=type=bind,from=nemo-rl,source=examples,target=/opt/nemo-rl/examples"
+    )
     prefetch = line_of("examples/nemo_gym/prefetch_venvs.py $NEMO_GYM_PREFETCH_CONFIGS")
     source_copy = line_of("COPY --from=nemo-rl --exclude=pyproject.toml")
-    assert max(copy_config, copy_examples) < prefetch < source_copy
+    assert copy_config < mount_examples < prefetch < source_copy
+    # The Gym record compares the image's Gym tree, which the prefetch must not touch first.
+    gym_record = line_of("target=/tmp/pinned-gym")
+    assert gym_record < copy_config
+    # The mount is on the prefetch RUN itself, so it is gone once that RUN ends.
+    run_lines = [i for i, line in enumerate(lines) if line.startswith("RUN ")]
+    assert max(i for i in run_lines if i <= prefetch) == mount_examples

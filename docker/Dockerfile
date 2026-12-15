@@ -882,8 +882,10 @@ EOF
 # into the image. Gated on NEMO_GYM_PREFETCH_CONFIGS (no-op by default). It runs before the
 # source COPY below, with only the files it reads copied in first, so a change anywhere
 # else in the source does not rebuild the Gym venvs. The NeMo Gym tree itself is already
-# in the dependency layer.
-COPY --from=nemo-rl examples /opt/nemo-rl/examples
+# in the dependency layer. examples/ is bind-mounted into the RUN below, not copied, so the
+# image does not store it twice: the source COPY below brings it in for good.
+# nemo_gym_env.yaml, if the build context has one, arrives with the source COPY after
+# this step, so the prefetch dry run does not see it.
 COPY --from=nemo-rl nemo_rl/utils/__init__.py nemo_rl/utils/config.py /opt/nemo-rl/nemo_rl/utils/
 COPY --from=nemo-rl nemo_rl/environments/__init__.py nemo_rl/environments/nemo_gym_config_prep.py /opt/nemo-rl/nemo_rl/environments/
 # The gym server venvs are built in hardlink mode: examples/nemo_gym/prefetch_venvs.py pins
@@ -893,7 +895,8 @@ COPY --from=nemo-rl nemo_rl/environments/__init__.py nemo_rl/environments/nemo_g
 # RL's torch/nvidia stack. UV_TORCH_BACKEND keeps torch on the same CUDA backend.
 ARG NEMO_GYM_CUDA=cu130
 ARG NEMO_GYM_VLLM_VERSION=0.29.0
-RUN --mount=from=uv-cache-helper,src=/,dst=/tmp/uv-cache-helper \
+RUN --mount=type=bind,from=nemo-rl,source=examples,target=/opt/nemo-rl/examples \
+    --mount=from=uv-cache-helper,src=/,dst=/tmp/uv-cache-helper \
     --mount=type=cache,id=uv-cache-${TARGETARCH}-${BASE_IMAGE}-${UV_VERSION}-${HYBRID_EP_MULTINODE}-${TORCH_CUDA_ARCH_LIST}-${NVTE_CUDA_ARCHS}-${FLASH_ATTN_CUDA_ARCHS}-${FLASH_MLA_DISABLE_SM90},from=uv-cache-seed,source=.,target=/root/.uv-cache-store,sharing=locked <<"EOF" bash -exu
 if [[ -n "${NEMO_GYM_PREFETCH_CONFIGS:-}" ]]; then
     # ether0 imports rdkit, whose bundled cairo links these libraries. The dry run below
@@ -932,7 +935,8 @@ if [[ -n "${NEMO_GYM_PREFETCH_CONFIGS:-}" ]]; then
     # This step runs after the runtime-user sweep above, so hand over what it added.
     # -uid 0 matches only entries still owned by root, so nothing else is copied up.
     if [[ -z "${ROOT_ONLY:-}" ]]; then
-        find "${UV_CACHE_DIR}" "${UV_PROJECT_ENVIRONMENT}" "${NEMO_RL_VENV_DIR}" -xdev -uid 0 \
+        find "${UV_CACHE_DIR}" "${UV_PROJECT_ENVIRONMENT}" "${NEMO_RL_VENV_DIR}" \
+            "${NEMO_GYM_VENV_DIR}" -xdev -uid 0 \
             -exec chown -h "${RUNTIME_UID}:${RUNTIME_GID}" {} +
     fi
 fi
