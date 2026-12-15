@@ -1076,6 +1076,8 @@ class TestTQReplayBufferReserveCommit:
             with pytest.raises(
                 RuntimeError, match="Cannot remove rows owned by train data prep"
             ):
+                await buf.remove_group(gid)
+            with pytest.raises(RuntimeError, match="only ready replay groups"):
                 await buf.claim_for_training([0])
             with pytest.raises(RuntimeError, match="cannot be published"):
                 await buf.complete_train_data_prep(gid, raw)

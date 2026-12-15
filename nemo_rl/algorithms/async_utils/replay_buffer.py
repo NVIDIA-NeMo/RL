@@ -1525,12 +1525,6 @@ class TQReplayBuffer:
         slot.meta = meta
         slot.state = GroupState.READY_FOR_TRAIN
 
-    def _mark_ready(self, group_id: str, meta: KVBatchMeta) -> None:
-        slot = self.slots[self._group_ids.index(group_id)]
-        if slot.state is not GroupState.IN_TRAIN_DATA_PREP:
-            raise RuntimeError(f"Group {group_id!r} cannot be published")
-        self._publish_slot(slot, meta)
-
     def _finish_write(
         self,
         cut: DataPlaneMutationCut,
@@ -1575,7 +1569,13 @@ class TQReplayBuffer:
         async with self.data_plane_checkpoint_barrier.mutation(
             "group_commits", resume_group=group_id
         ):
-            self._mark_ready(group_id, meta)
+            slot = self.slots[self._group_ids.index(group_id)]
+            if slot.state is not GroupState.IN_TRAIN_DATA_PREP:
+                raise RuntimeError(
+                    f"Group {group_id!r} cannot be published from state {slot.state.name}; "
+                    "expected IN_TRAIN_DATA_PREP"
+                )
+            self._publish_slot(slot, meta)
 
     async def discard_pending_train_data_prep(self) -> int:
         """Clear outstanding rows after producers and processor tasks have stopped."""
@@ -1588,9 +1588,7 @@ class TQReplayBuffer:
             async with self.data_plane_checkpoint_barrier.mutation(
                 "group_removals", resume_group=gid
             ) as cut:
-                await self._remove_groups_unlocked(
-                    cut, [gid], clear_data_plane=True, discard_train_data_prep=True
-                )
+                await self._remove_groups_unlocked(cut, [gid], clear_data_plane=True)
         return len(pending)
 
     def set_trainer_version_provider(
@@ -1850,17 +1848,7 @@ class TQReplayBuffer:
         Raises:
             ValueError: ``group_id`` has no live slot.
         """
-        if self._data_plane_checkpoint_barrier is None:
-            raise RuntimeError(
-                "TQReplayBuffer must be bound to the controller data-plane "
-                "checkpoint barrier before removing a group"
-            )
-        async with self._data_plane_checkpoint_barrier.mutation(
-            "group_removals"
-        ) as cut:
-            return await self._remove_groups_unlocked(
-                cut, [group_id], clear_data_plane=remove_in_dp
-            )
+        return await self.remove([self._group_ids.index(group_id)], remove_in_dp)
 
     async def clear_staging_keys(
         self,
@@ -2041,6 +2029,13 @@ class TQReplayBuffer:
         async with self._data_plane_checkpoint_barrier.mutation(
             "group_removals"
         ) as cut:
+            if self.train_data_prep_enabled:
+                targets = set(drop_group_ids)
+                if any(
+                    gid in targets and slot.state in _TRAIN_DATA_PREP_STATES
+                    for gid, slot in zip(self._group_ids, self.slots, strict=True)
+                ):
+                    raise RuntimeError("Cannot remove rows owned by train data prep")
             return await self._remove_groups_unlocked(
                 cut, drop_group_ids, clear_data_plane=remove_in_dp
             )
@@ -2177,7 +2172,6 @@ class TQReplayBuffer:
         *,
         clear_data_plane: bool,
         retain_training_claims: bool = False,
-        discard_train_data_prep: bool = False,
     ) -> int:
         """Remove stable groups while the caller owns a live mutation cut."""
         cut.require_live()
@@ -2193,11 +2187,6 @@ class TQReplayBuffer:
         ]
         if missing_group_ids:
             raise ValueError(f"unknown group_ids={missing_group_ids!r}")
-        if not discard_train_data_prep and any(
-            self.slots[index_by_group_id[gid]].state in _TRAIN_DATA_PREP_STATES
-            for gid in group_ids
-        ):
-            raise RuntimeError("Cannot remove rows owned by train data prep")
         dropped_sample_ids: list[str] = []
         dropped_staging_keys: list[str] = []
         for group_id in group_ids:
