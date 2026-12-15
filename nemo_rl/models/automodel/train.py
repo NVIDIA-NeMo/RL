@@ -342,6 +342,19 @@ def _has_post_projection_logit_transform(model: nn.Module) -> bool:
     config = getattr(model, "config", None)
     if config is None:
         return False
+    # DeepSeek-V4 casts FP32 head logits back to hidden-state dtype after projection.
+    if getattr(config, "model_type", None) == "deepseek_v4":
+        return True
+    try:
+        from nemo_automodel.components.distributed.optimized_tp_plans import (
+            is_nemotron_flash_config,
+        )
+
+        if is_nemotron_flash_config(config):
+            return True
+    except Exception:
+        if getattr(config, "model_type", None) == "nemotron_flash":
+            return True
     configs = [config]
     text_config = getattr(config, "text_config", None)
     if text_config is not None:
@@ -351,6 +364,12 @@ def _has_post_projection_logit_transform(model: nn.Module) -> bool:
             return True
         logit_scale = getattr(cfg, "logit_scale", None)
         if logit_scale is not None and logit_scale != 1.0:
+            return True
+        logits_scaling = getattr(cfg, "logits_scaling", None)
+        if logits_scaling is not None and logits_scaling != 1.0:
+            return True
+        lm_head_multiplier = getattr(cfg, "lm_head_multiplier", None)
+        if lm_head_multiplier is not None and lm_head_multiplier != 1.0:
             return True
         output_multiplier = getattr(cfg, "output_multiplier", None)
         if output_multiplier is not None and output_multiplier != 1.0:

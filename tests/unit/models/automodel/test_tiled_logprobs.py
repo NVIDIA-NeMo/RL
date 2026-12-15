@@ -1,4 +1,4 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -164,8 +164,18 @@ def _make_pg_loss_fn() -> ClippedPGLossFn:
 @pytest.mark.parametrize("enable_seq_packing", [False, True])
 @pytest.mark.parametrize("temperature", [1.0, 0.8])
 def test_forward_with_post_processing_tiled_loss_and_logprobs_parity(
-    enable_seq_packing: bool, temperature: float
+    monkeypatch: pytest.MonkeyPatch, enable_seq_packing: bool, temperature: float
 ):
+    from nemo_rl.models.automodel import tiled_logprobs as tiled_module
+
+    original_tiled = tiled_module.tiled_linear_logprobs
+    tiled_calls: list[tuple[int, float]] = []
+
+    def _record_tiled_call(*args, **kwargs):
+        tiled_calls.append((kwargs["chunk_size"], kwargs["temperature"]))
+        return original_tiled(*args, **kwargs)
+
+    monkeypatch.setattr(tiled_module, "tiled_linear_logprobs", _record_tiled_call)
     data_dict = _make_grpo_batch()
     batch_size, seq_len = data_dict["input_ids"].shape
     input_lengths = data_dict["input_lengths"]
@@ -229,6 +239,7 @@ def test_forward_with_post_processing_tiled_loss_and_logprobs_parity(
             processed_mb,
             sampling_params=sampling_params,
         )
+        assert tiled_calls == []
         lp_tiled, lp_metrics_tiled, _ = forward_with_post_processing_fn(
             tiled_model,
             prepared,
@@ -236,6 +247,7 @@ def test_forward_with_post_processing_tiled_loss_and_logprobs_parity(
             processed_mb,
             sampling_params=sampling_params,
         )
+        assert tiled_calls == [(4, temperature)]
     assert torch.allclose(lp_tiled, lp_dense, atol=1e-5, rtol=1e-5)
     assert set(lp_metrics_tiled.keys()) == set(lp_metrics_dense.keys()) == {"logprobs"}
     assert torch.allclose(
@@ -277,6 +289,7 @@ def test_forward_with_post_processing_tiled_loss_and_logprobs_parity(
         global_valid_toks=global_valid_toks,
         sampling_params=sampling_params,
     )[:2]
+    assert tiled_calls == [(4, temperature)]
     loss_dense.backward()
 
     loss_tiled, _ = forward_with_post_processing_fn(
@@ -288,6 +301,7 @@ def test_forward_with_post_processing_tiled_loss_and_logprobs_parity(
         global_valid_toks=global_valid_toks,
         sampling_params=sampling_params,
     )[:2]
+    assert tiled_calls == [(4, temperature), (4, temperature)]
     loss_tiled.backward()
 
     assert torch.allclose(loss_tiled, loss_dense, atol=1e-5, rtol=1e-5)
@@ -425,3 +439,91 @@ def test_tiled_linear_logprobs_max_shifted_stability_and_autocast():
     assert w_ac_ref.grad is not None and w_ac_tiled.grad is not None
     assert torch.allclose(h_ac_tiled.grad, h_ac_ref.grad, atol=1e-2, rtol=1e-2)
     assert torch.allclose(w_ac_tiled.grad, w_ac_ref.grad, atol=1e-2, rtol=1e-2)
+
+
+def test_post_projection_transform_guards_cover_granite_falcon_nemotron_and_deepseek_v4():
+    """Fallback guard catches Granite, Falcon-H1, Nemotron-Flash, and DeepSeek-V4 while allowing unit scales."""
+    from nemo_rl.models.automodel.train import _has_post_projection_logit_transform
+
+    def _model_with_cfg(**kwargs):
+        m = _ToyCausalLM()
+        m.config = SimpleNamespace(**kwargs)
+        return m
+
+    assert _has_post_projection_logit_transform(_model_with_cfg(logits_scaling=2.0))
+    assert _has_post_projection_logit_transform(
+        _model_with_cfg(text_config=SimpleNamespace(logits_scaling=2.0))
+    )
+    assert not _has_post_projection_logit_transform(_model_with_cfg(logits_scaling=1.0))
+
+    assert _has_post_projection_logit_transform(
+        _model_with_cfg(lm_head_multiplier=0.0390625)
+    )
+    assert _has_post_projection_logit_transform(
+        _model_with_cfg(text_config=SimpleNamespace(lm_head_multiplier=0.5))
+    )
+    assert not _has_post_projection_logit_transform(
+        _model_with_cfg(lm_head_multiplier=1.0)
+    )
+
+    assert _has_post_projection_logit_transform(
+        _model_with_cfg(model_type="nemotron_flash")
+    )
+    assert _has_post_projection_logit_transform(
+        _model_with_cfg(model_type="deepseek_v4")
+    )
+
+
+def test_tiled_lm_head_context_preserves_first_capture_across_repeated_mtp_calls():
+    """Subsequent lm_head calls (e.g. MTP depths) delegate to orig_forward without overwriting base capture."""
+    from nemo_rl.models.automodel.tiled_logprobs import tiled_lm_head_logprobs_context
+
+    torch.manual_seed(13)
+    model = _ToyCausalLM()
+    hidden_base = torch.randn((1, 4, 8), dtype=torch.float32, requires_grad=True)
+    hidden_mtp = -hidden_base.detach().clone()
+    targets = torch.randint(0, 16, (1, 3))
+
+    with tiled_lm_head_logprobs_context(
+        model, target_ids=targets, chunk_size=2, temperature=1.0
+    ) as captured:
+        first_out = model.lm_head(hidden_base)
+        second_out = model.lm_head(hidden_mtp)
+
+    assert captured["token_logprobs"] is first_out
+    assert first_out.shape == (1, 3)
+    # Second call ran the original dense linear head and returned full vocab logits.
+    assert second_out.shape == (1, 4, 16)
+    expected_second = F.linear(hidden_mtp, model.lm_head.weight, model.lm_head.bias)
+    assert torch.allclose(second_out, expected_second, atol=1e-6, rtol=1e-6)
+
+
+def test_tiled_linear_logprobs_biased_bf16_noncontiguous_tile_parity():
+    """Biased BF16 tiles with batch > 1 and chunk_size < seq_len match dense projection."""
+    h_ref = torch.full((2, 3, 1), 1.5, dtype=torch.bfloat16, requires_grad=True)
+    w_ref = torch.tensor([[26.75], [0.0]], dtype=torch.bfloat16, requires_grad=True)
+    b_ref = torch.tensor([-40.0, 0.0], dtype=torch.bfloat16, requires_grad=True)
+    targets = torch.zeros((2, 3), dtype=torch.long)
+    grad_out = torch.ones((2, 3), dtype=torch.float32)
+
+    logits_ref = F.linear(h_ref, w_ref, b_ref).float()
+    lp_ref = (
+        F.log_softmax(logits_ref, dim=-1).gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+    )
+    lp_ref.backward(grad_out)
+
+    h_tiled = h_ref.detach().clone().requires_grad_(True)
+    w_tiled = w_ref.detach().clone().requires_grad_(True)
+    b_tiled = b_ref.detach().clone().requires_grad_(True)
+    lp_tiled = tiled_linear_logprobs(
+        h_tiled, w_tiled, b_tiled, targets, chunk_size=1, temperature=1.0
+    )
+    lp_tiled.backward(grad_out)
+
+    assert torch.allclose(lp_tiled, lp_ref, atol=1e-5, rtol=1e-5)
+    assert h_ref.grad is not None and h_tiled.grad is not None
+    assert w_ref.grad is not None and w_tiled.grad is not None
+    assert b_ref.grad is not None and b_tiled.grad is not None
+    assert torch.allclose(h_tiled.grad, h_ref.grad, atol=1e-2, rtol=1e-2)
+    assert torch.allclose(w_tiled.grad, w_ref.grad, atol=1e-2, rtol=1e-2)
+    assert torch.allclose(b_tiled.grad, b_ref.grad, atol=1e-2, rtol=1e-2)

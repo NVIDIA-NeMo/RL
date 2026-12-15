@@ -1,4 +1,4 @@
-# Copyright (c) 2025, NVIDIA CORPORATION.  All rights reserved.
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -74,7 +74,7 @@ class TiledLinearLogprobFunction(torch.autograd.Function):
             for start in range(0, seq_len, chunk_size):
                 end = min(start + chunk_size, seq_len)
                 logits_tile = F.linear(
-                    hidden_states[:, start:end, :], weight, bias
+                    hidden_states[:, start:end, :].contiguous(), weight, bias
                 ).float()
                 if temperature != 1.0:
                     logits_tile.div_(temperature)
@@ -130,7 +130,7 @@ class TiledLinearLogprobFunction(torch.autograd.Function):
             for start in range(0, seq_len, chunk_size):
                 end = min(start + chunk_size, seq_len)
                 g_tile = grad_logprobs[:, start:end].float()
-                h_tile = hidden_states[:, start:end, :]
+                h_tile = hidden_states[:, start:end, :].contiguous()
                 logits_raw = F.linear(h_tile, weight, bias)
                 proj_dtype = logits_raw.dtype
                 logits_tile = logits_raw.float()
@@ -242,6 +242,8 @@ def tiled_lm_head_logprobs_context(
     orig_forward = lm_head.forward
 
     def _tiled_forward(hidden_states: torch.Tensor) -> torch.Tensor:
+        if captured["token_logprobs"] is not None:
+            return orig_forward(hidden_states)
         weight = lm_head.weight
         bias = lm_head.bias
         if isinstance(weight, DTensor) or (
