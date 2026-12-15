@@ -50,6 +50,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from transformers import CONFIG_MAPPING, AutoConfig, PreTrainedConfig
 
 from nemo_rl.models.generation.score_centering import (
     extract_output_score_centering_samples,
@@ -697,7 +698,14 @@ def test_glm_decoder_sp_moe_patch_warns_on_unknown_source(
     assert "vLLM 0.25.1 source shape was not found" in caplog.text
 
 
+@pytest.fixture
+def isolated_auto_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    # AutoConfig has no unregister API; keep worker registrations local to each test.
+    monkeypatch.setattr(CONFIG_MAPPING, "_extra_content", {})
+
+
 @pytest.mark.vllm
+@pytest.mark.usefixtures("isolated_auto_config")
 def test_every_vllm_source_patch_applies_to_installed_vllm(
     monkeypatch, tmp_path, caplog
 ):
@@ -748,7 +756,12 @@ def test_every_vllm_source_patch_applies_to_installed_vllm(
             ast.parse(f.read(), filename=path)
 
 
-def _install_fake_vllm_modules(monkeypatch):
+@pytest.fixture
+def fake_vllm(monkeypatch: pytest.MonkeyPatch, isolated_auto_config: None) -> None:
+    class ExistingFlintConfig(PreTrainedConfig):
+        model_type = "flint"
+
+    AutoConfig.register("flint", ExistingFlintConfig, exist_ok=True)
     vllm_module = types.ModuleType("vllm")
     logger_module = types.ModuleType("vllm.logger")
     logger_module.init_logger = lambda name: logging.getLogger(name)
@@ -776,8 +789,35 @@ def _stub_vllm_patches(monkeypatch, captured_extra_env_vars):
         monkeypatch.setattr(patches, patch_name, lambda _logger: None)
 
 
+@pytest.mark.vllm
+@pytest.mark.usefixtures("isolated_auto_config")
+def test_apply_vllm_patches_registers_flint(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _stub_vllm_patches(monkeypatch, [])
+    (tmp_path / "config.json").write_text('{"model_type": "flint", "num_experts": 256}')
+
+    patches._apply_vllm_patches()
+
+    config = AutoConfig.from_pretrained(tmp_path)
+    assert config.model_type == "flint"
+    assert config.num_experts == 256
+
+
+@pytest.mark.usefixtures("fake_vllm")
+def test_apply_vllm_patches_preserves_existing_flint_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_vllm_patches(monkeypatch, [])
+    existing = CONFIG_MAPPING["flint"]
+
+    patches._apply_vllm_patches()
+
+    assert CONFIG_MAPPING["flint"] is existing
+
+
+@pytest.mark.usefixtures("fake_vllm")
 def test_apply_vllm_patches_forwards_extra_env_vars(monkeypatch):
-    _install_fake_vllm_modules(monkeypatch)
     captured_extra_env_vars = []
     _stub_vllm_patches(monkeypatch, captured_extra_env_vars)
 

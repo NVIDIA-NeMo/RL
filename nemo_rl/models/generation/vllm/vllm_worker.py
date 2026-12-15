@@ -657,21 +657,6 @@ class BaseVllmGenerationWorker:
             os.environ.update(env_updates)
             vllm_kwargs.update(kwarg_updates)
 
-        try:
-            hf_config = AutoConfig.from_pretrained(
-                self.model_name, trust_remote_code=True
-            )
-        except ValueError as exc:
-            # Transformers has no dedicated exception for an unknown model_type.
-            if "Transformers does not recognize this architecture" not in str(exc):
-                raise
-            # The vLLM worker's parser registers missing configs before ModelFlag uses AutoConfig.
-            from vllm.transformers_utils.config import get_config
-
-            hf_config = get_config(
-                self.model_name, trust_remote_code=True, config_format="hf"
-            )
-
         load_format = self.cfg["vllm_cfg"]["load_format"]
         # Real-quant refit fills the packed runtime from dummy weights; a BF16
         # checkpoint cannot populate packed parameters.
@@ -728,6 +713,9 @@ class BaseVllmGenerationWorker:
             vllm_kwargs["hf_overrides"] = {}
         _apply_fp32_lm_head(self.cfg["vllm_cfg"], vllm_kwargs)
 
+        # Override HF config for gpt-oss models to ensure compatibility with megatron
+        # The megatron --> hf export is done in bf16, so we disable quantization
+        hf_config = AutoConfig.from_pretrained(self.model_name, trust_remote_code=True)
         self.routed_experts_dtype = resolve_routed_experts_dtype(
             get_num_routed_experts(hf_config)
         )
@@ -741,7 +729,7 @@ class BaseVllmGenerationWorker:
         )
         if "GptOssForCausalLM" in getattr(hf_config, "architectures", []):
             if "quantization_config" in hf_config:
-                # Megatron exports GPT-OSS in BF16 even for quantized checkpoints.
+                # disable quantization
                 vllm_kwargs["hf_overrides"]["quantization_config"] = {}
         elif detected_arch := find_tokenizer_required_architectures(
             getattr(hf_config, "architectures", None)
