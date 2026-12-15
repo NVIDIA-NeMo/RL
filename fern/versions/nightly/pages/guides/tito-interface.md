@@ -112,7 +112,7 @@ The benchmark checks two equivalence groups before timing: native chat rendering
 
 ### Refusing roots
 
-By default a call whose parent cannot be identified starts a root and is counted. With `tito_reject_root_reasons` set, a selected root reason produces HTTP 400 and nothing is generated or recorded. The chat route uses `error.code: "tito_root_rejected"`; the token-only route uses numeric `error.code: 400` with the root reason in its message. The reasons are Gym's: `no_prefix_match`, `non_user_suffix`, `render_options_changed`, `ambiguous_candidate`, and `worker_rooted`. Use this guard to reject these reasons in a capture lineage; a rollout that hits it fails. A root reason alone does not prove text was re-rendered: the token-only route can start a root from submitted token IDs.
+By default a call whose parent cannot be identified starts a root and is counted. With `tito_reject_root_reasons` set, a selected root reason produces HTTP 400 and nothing is generated or recorded. The chat route uses `error.code: "tito_root_rejected"`; the token-only route uses numeric `error.code: 400` with the root reason in its message. The reasons are Gym's: `no_prefix_match`, `non_user_suffix`, `render_options_changed`, `ambiguous_candidate`, `model_server_changed`, and `worker_rooted`. Use this guard to reject these reasons in a capture lineage; a rollout that hits it fails. A root reason alone does not prove text was re-rendered: the token-only route can start a root from submitted token IDs.
 
 Context-measuring requests to `/tokenize` are never refused.
 
