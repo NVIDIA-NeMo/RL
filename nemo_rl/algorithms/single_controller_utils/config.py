@@ -2292,6 +2292,26 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
     async_config = master_config.async_rl
     algo_cfg = algo_config(master_config)
 
+    if loss_config.triage.enabled:
+        loss_config.validate_triage()
+        if (
+            is_ppo_run(master_config)
+            or opd_module.is_opd_enabled(master_config)
+            or forest.enabled
+        ):
+            raise ValueError(
+                "TRIAGE requires SingleController GRPO without on-policy distillation or token_capture.forest.enabled."
+            )
+        if (
+            loss_config.triage.repair_enabled
+            and async_config.min_groups_for_streaming_train
+            < algo_cfg.num_prompts_per_step
+        ):
+            raise ValueError(
+                "TRIAGE Repair counts segments across the whole update. Set "
+                "min_groups_for_streaming_train=num_prompts_per_step or repair_coef=0."
+            )
+
     uses_queue_recycling = sampler_uses_queue_recycling(async_config.sampler)
     if uses_queue_recycling:
         if is_ppo_run(master_config) or master_config.token_capture.enabled:

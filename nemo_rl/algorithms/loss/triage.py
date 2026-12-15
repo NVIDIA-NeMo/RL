@@ -1,0 +1,147 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""TRIAGE Gate and Repair for learner–sampler mismatch (arXiv:2610.07043)."""
+
+import torch
+from pydantic import BaseModel, Field, model_validator
+from torch import Tensor
+
+REPAIR_WEIGHT_KEY = "triage_repair_weight"
+
+
+class TriageConfig(BaseModel, extra="forbid"):
+    """Response-relative segment sizes, gap thresholds and loss weights."""
+
+    enabled: bool = False
+    gate_segment_size: int = Field(default=64, gt=0)
+    gate_mean_gap_threshold: float = -0.5
+    gate_mean_gap_weight: float = Field(default=0.3, gt=0.0, le=1.0)
+    gate_severe_gap_threshold: float = -1.5
+    gate_severe_weight: float = Field(default=0.1, gt=0.0, le=1.0)
+    gate_tail_gap_threshold: float = -6.0
+    gate_tail_count: int = Field(default=2, gt=0)
+
+    repair_segment_size: int = Field(default=128, gt=0)
+    repair_gap_threshold: float = -0.03
+    repair_huber_beta: float = Field(default=0.022360679775, gt=0.0)
+    repair_coef: float = Field(default=0.015, ge=0.0)
+
+    @property
+    def repair_enabled(self) -> bool:
+        """Only Repair needs a whole-update segment count."""
+        return self.enabled and self.repair_coef > 0
+
+    @model_validator(mode="after")
+    def _check_order(self) -> "TriageConfig":
+        if not self.gate_severe_gap_threshold < self.gate_mean_gap_threshold < 0:
+            raise ValueError(
+                "TRIAGE requires gate_severe_gap_threshold < gate_mean_gap_threshold < 0"
+            )
+        if self.gate_severe_weight > self.gate_mean_gap_weight:
+            raise ValueError(
+                "TRIAGE requires gate_severe_weight <= gate_mean_gap_weight"
+            )
+        return self
+
+
+def _segment_sum(values: Tensor, ids: Tensor, size: int) -> Tensor:
+    batch, width = values.shape
+    out = values.new_zeros((batch, (width + size - 1) // size))
+    return out.scatter_add_(1, ids, values)
+
+
+def _segments(active: Tensor, size: int) -> tuple[Tensor, Tensor]:
+    """Anchor windows at the first response token, preserving internal mask gaps."""
+    width = active.shape[-1]
+    if width == 0:
+        return active.long(), active.float()
+    start = active.long().argmax(dim=-1, keepdim=True)
+    positions = torch.arange(width, device=active.device)
+    ids = (positions - start).clamp_min(0) // size
+    return ids, _segment_sum(active.float(), ids, size)
+
+
+def _segment_stats(
+    delta: Tensor, *, advantages: Tensor, active: Tensor, size: int
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Return token segment ids, mean gap and summed advantage per segment.
+
+    Only the sign of the mean advantage matters. Fractional sample weights
+    belong in the outer reduction, not in the segment statistics.
+    """
+    ids, counts = _segments(active, size)
+    gap = _segment_sum(delta * active.float(), ids, size) / counts.clamp_min(1)
+    advantage = _segment_sum(advantages.detach().float() * active, ids, size)
+    return ids, gap, advantage
+
+
+@torch.no_grad()
+def gate_weights(
+    delta: Tensor, *, advantages: Tensor, mask: Tensor, cfg: TriageConfig
+) -> tuple[Tensor, Tensor]:
+    """Return mean-one weights per response and the raw gated-token indicator."""
+    active = mask > 0
+    size = cfg.gate_segment_size
+    ids, gap, advantage = _segment_stats(
+        delta.float(), advantages=advantages, active=active, size=size
+    )
+    mean_weight = torch.where(
+        gap < cfg.gate_mean_gap_threshold, cfg.gate_mean_gap_weight, 1.0
+    )
+    mean_weight = torch.where(
+        gap < cfg.gate_severe_gap_threshold, cfg.gate_severe_weight, mean_weight
+    )
+    tail = _segment_sum(
+        ((delta < cfg.gate_tail_gap_threshold) & active).float(), ids, size
+    )
+    tail_weight = 1 - (1 - cfg.gate_severe_weight) * (
+        tail / cfg.gate_tail_count
+    ).clamp_max(1)
+    weight = torch.where(advantage < 0, torch.minimum(mean_weight, tail_weight), 1.0)
+    raw = torch.where(active & (delta < 0), weight.gather(1, ids), 1.0)
+    mean = (raw * active).sum(-1, keepdim=True) / active.sum(
+        -1, keepdim=True
+    ).clamp_min(1)
+    return raw / torch.where(active, mean, 1.0), raw < 1
+
+
+def repair_penalty(
+    delta: Tensor, *, advantages: Tensor, mask: Tensor, cfg: TriageConfig
+) -> Tensor:
+    """Sum one-sided pseudo-Huber penalties on positive-advantage segments per row."""
+    _, gap, advantage = _segment_stats(
+        delta, advantages=advantages, active=mask > 0, size=cfg.repair_segment_size
+    )
+    violation = torch.relu(cfg.repair_gap_threshold - gap)
+    beta = cfg.repair_huber_beta
+    penalty = beta**2 * (torch.sqrt(1 + (violation / beta).square()) - 1)
+    return (penalty * (advantage > 0)).sum(-1)
+
+
+@torch.no_grad()
+def repair_weight(
+    token_mask: Tensor,
+    *,
+    sample_mask: Tensor,
+    segment_size: int,
+    token_normalized: bool,
+) -> Tensor:
+    """Convert the actor's final division into a mean over the update's valid segments."""
+    tokens = token_mask[:, 1:].float()
+    samples = sample_mask.float()
+    _, counts = _segments(tokens > 0, segment_size)
+    segments = ((counts > 0).sum(-1) * samples).sum()
+    outer = (tokens * samples[:, None]).sum() if token_normalized else samples.sum()
+    weight = torch.where(segments > 0, outer / segments, 0.0)
+    return weight.expand_as(samples).clone()

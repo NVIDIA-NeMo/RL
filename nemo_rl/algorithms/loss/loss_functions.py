@@ -46,6 +46,12 @@ from nemo_rl.algorithms.loss.interfaces import (
     make_objective_reduction,
 )
 from nemo_rl.algorithms.loss.score_centering import compute_score_centering_term
+from nemo_rl.algorithms.loss.triage import (
+    REPAIR_WEIGHT_KEY,
+    TriageConfig,
+    gate_weights,
+    repair_penalty,
+)
 from nemo_rl.algorithms.utils import (
     calculate_kl,
     compute_seq_logprob_errors,
@@ -268,11 +274,28 @@ class ClippedPGLossConfig(BaseModel, extra="allow"):
     # weighted score. Needs policy.generation.top_logprobs > 0; supports IS off,
     # token-level untruncated IS, TIS, ICEPOP and adaptive-ppo-clip.
     score_centering: bool = False
+    # TRIAGE mismatch stabilization (https://arxiv.org/abs/2610.07043): Gate
+    # reweights the policy gradient, Repair adds a one-sided gap penalty. Needs
+    # prev_logprobs (force_on_policy_ratio=False) and SingleController GRPO.
+    triage: TriageConfig = Field(default_factory=TriageConfig)
 
     @model_validator(mode="after")
     def reject_removed_loss_selector(self) -> "ClippedPGLossConfig":
         reject_outdated_token_level_loss(self.model_extra or {})
         return self
+
+    def validate_triage(self) -> None:
+        """Check the same loss constraints at controller setup and direct construction."""
+        if not self.triage.enabled:
+            return
+        if self.force_on_policy_ratio:
+            raise ValueError(
+                "TRIAGE needs prev_logprobs. Set loss_fn.force_on_policy_ratio=false."
+            )
+        if self.sequence_level_importance_ratios:
+            raise ValueError("TRIAGE requires sequence_level_importance_ratios=false.")
+        if self.resolved_normalization == "group_token_mean":
+            raise ValueError("TRIAGE supports global_token_mean or sequence_mean.")
 
     @property
     def resolved_normalization(self) -> LossNormalization:
@@ -293,6 +316,7 @@ class ClippedPGLossDataDict(TypedDict):
     sampler_topk_token_ids: NotRequired[torch.Tensor]
     sampler_topk_logprobs: NotRequired[torch.Tensor]
     group_token_mean_inverse_tokens: NotRequired[torch.Tensor]
+    triage_repair_weight: NotRequired[torch.Tensor]
     __extra__: Any
 
 
@@ -462,6 +486,11 @@ class ClippedPGLossFn(LossFunction):
             assert self.loss_type == LossType.SEQUENCE_LEVEL, (
                 "sequence-level importance sampling (e.g. GSPO) is mutually exclusive with token-level loss"
             )
+
+        cfg.validate_triage()
+        self.triage = cfg.triage
+        if self.triage.enabled and self.opd_full is not None:
+            raise ValueError("TRIAGE does not support opd_full.")
 
         self.use_cispo = cfg.use_cispo
         if self.use_cispo:
@@ -644,6 +673,14 @@ class ClippedPGLossFn(LossFunction):
         if self.score_centering:
             self.metric_normalizations["score_centering_head_mass"] = (
                 MetricNormalizer.TOKENS
+            )
+        if self.triage.enabled:
+            self.metric_normalizations["triage_gated_token_fraction"] = (
+                MetricNormalizer.TOKENS
+            )
+        if self.triage.repair_enabled:
+            self.metric_normalizations["triage_repair_loss"] = (
+                MetricNormalizer.LOSS_DIVISOR
             )
         if self.opd_full is not None:
             # opd_full returns its own metric set from _opd_full_call; the
@@ -1093,6 +1130,26 @@ class ClippedPGLossFn(LossFunction):
                 fullgraph=True,
                 mode="max-autotune-no-cudagraphs",
             )
+        triage_metrics: dict[str, Tensor] = {}
+        gate = None
+        if self.triage.enabled:
+            # Frozen, mean-one weights preserve the existing actor denominator.
+            gate, gated = gate_weights(
+                prev_logprobs - generation_logprobs,
+                advantages=advantages,
+                mask=mask,
+                cfg=self.triage,
+            )
+            gate = gate.to(curr_logprobs.dtype)
+            importance_weights_to_use = (
+                gate
+                if importance_weights_to_use is None
+                else importance_weights_to_use * gate
+            )
+            triage_metrics["triage_gated_token_fraction"] = masked_mean(
+                gated.float(), mask, global_normalization_factor=global_valid_toks
+            )
+
         actor_objective = self._compiled_actor_objective or clipped_pg_actor_objective
         actor_loss, ratios, ratios_clamped = actor_objective(
             curr_logprobs,
@@ -1114,6 +1171,22 @@ class ClippedPGLossFn(LossFunction):
             per_response_weights=per_response_weights,
         )
 
+        if self.triage.repair_enabled:
+            penalties = repair_penalty(
+                curr_logprobs - generation_logprobs,
+                advantages=advantages,
+                mask=mask,
+                cfg=self.triage,
+            )
+            # The stage supplies the actor divisor divided by the update's segment count.
+            repair_loss = masked_mean(
+                penalties * data[REPAIR_WEIGHT_KEY],
+                sample_mask,
+                global_normalization_factor=objective_denominator,
+            )
+            actor_loss = actor_loss + self.triage.repair_coef * repair_loss
+            triage_metrics["triage_repair_loss"] = repair_loss.detach()
+
         score_centering_metrics: dict[str, Tensor] = {}
         if self.score_centering:
             assert policy_logprobs_at_sampler_topk is not None, (
@@ -1131,9 +1204,12 @@ class ClippedPGLossFn(LossFunction):
                 adaptive_ppo_clip_advantages=advantages,
                 adaptive_ppo_clip_outer_bound=self.truncated_importance_sampling_adaptive_outer_bound,
             )
+            correction = advantages * centering
+            if gate is not None:
+                correction = correction * gate
             # Reduce the correction exactly like the actor objective it corrects.
             actor_loss = actor_loss + self.objective_reduction.reduce(
-                advantages * centering,
+                correction,
                 token_mask=token_mask,
                 sample_mask=sample_mask,
                 mask=mask,
@@ -1228,6 +1304,7 @@ class ClippedPGLossFn(LossFunction):
                 "positive_nll_loss": nll_loss,
                 **_is_filter_metrics,
                 **score_centering_metrics,
+                **triage_metrics,
             }
         )
         metric_tensors["policy_support_excluded_tokens"] = (kl_mask - mask).sum()

@@ -63,6 +63,7 @@ from nemo_rl.algorithms.loss.interfaces import (
     ObjectiveReduction,
     make_objective_reduction,
 )
+from nemo_rl.algorithms.loss.triage import REPAIR_WEIGHT_KEY, repair_weight
 from nemo_rl.algorithms.reward_functions import apply_reward_shaping
 from nemo_rl.algorithms.single_controller_utils.config import (
     AdvantageConfig,
@@ -212,6 +213,8 @@ class AdvantageStageConfig:
     # token_capture.forest.mask_uncontinued_roots); otherwise any masked row voids
     # its owner.
     finalizer_masks_rows: bool = False
+    # Only the Repair term needs a whole-update segment count.
+    repair_segment_size: Optional[int] = None
 
     @classmethod
     def from_master_config(cls, master_config: Any) -> AdvantageStageConfig:
@@ -238,6 +241,8 @@ class AdvantageStageConfig:
         )
         forest = master_config.token_capture.forest
         owner_failure_scope = forest.owner_failure_scope if forest.enabled else "owner"
+        triage = loss_cfg.triage
+        repair_size = triage.repair_segment_size if triage.repair_enabled else None
         return cls(
             filtering_on=need_top_k_or_top_p_filtering(
                 TrainingSamplingParams(
@@ -256,7 +261,8 @@ class AdvantageStageConfig:
                 algo_cfg.invalid_tool_call_advantage is not None
                 or algo_cfg.malformed_thinking_advantage is not None
             ),
-            shardable=not create_advantage_estimator(
+            shardable=repair_size is None
+            and not create_advantage_estimator(
                 algo_cfg.adv_estimator, loss_cfg
             ).requires_global_batch,
             objective_reduction=make_objective_reduction(
@@ -272,6 +278,7 @@ class AdvantageStageConfig:
             owner_failure_scope=owner_failure_scope,
             finalizer_masks_rows=forest.enabled
             and (owner_failure_scope == "row" or forest.mask_uncontinued_roots),
+            repair_segment_size=repair_size,
         )
 
     def input_fields(self) -> list[str]:
@@ -319,13 +326,16 @@ class AdvantageStageConfig:
 
     def train_fields(self, master_config: Any) -> tuple[str, ...]:
         """Return the data-plane columns a train step reads."""
-        return _train_fields_for_step(
+        fields = _train_fields_for_step(
             policy_logprobs_required=self.policy_logprobs_required,
             reference_logprobs_required=self.reference_logprobs_required,
             # Score centering and sampler replay both read the captured head.
             sampler_head_required=master_config.loss_fn.score_centering
             or sampler_replay_enabled(master_config.policy["generation"]),
         )
+        if self.repair_segment_size is not None:
+            fields += (REPAIR_WEIGHT_KEY,)
+        return fields
 
 
 @dataclass(frozen=True)
@@ -960,6 +970,13 @@ class AdvantageComputer:
             ),
             group_indices=prompt_ids.squeeze(-1),
         )
+        if cfg.repair_segment_size is not None:
+            extra_fields[REPAIR_WEIGHT_KEY] = repair_weight(
+                token_mask,
+                sample_mask=final_sample_mask,
+                segment_size=cfg.repair_segment_size,
+                token_normalized=cfg.objective_reduction.token_normalized,
+            )
         fields_to_put.update(extra_fields)
         new_fields.extend(extra_fields)
         if returns is not None:

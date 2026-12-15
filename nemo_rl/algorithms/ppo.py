@@ -401,6 +401,10 @@ def setup(
         raise ValueError(
             "Score centering and policy.generation.sampler_replay.enabled require SingleController with NeMo Gym + vLLM and policy.generation.top_logprobs > 0; the legacy PPO trainer does not capture sampler tensors."
         )
+    if loss_config.triage.enabled:
+        raise ValueError(
+            "TRIAGE requires SingleController GRPO (run_grpo_single_controller.py)."
+        )
     megatron_cfg = policy_config.get("megatron_cfg")
     make_objective_reduction(loss_config.resolved_normalization).validate_setup(
         trainer="ppo",
