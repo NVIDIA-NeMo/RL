@@ -126,6 +126,7 @@ basic_vllm_test_config: VllmConfig = {
         "load_format": "auto",
         "enforce_eager": "False",
         "kv_cache_dtype": "auto",
+        "discard_weights_on_sleep": False,
     },
     "colocated": {
         "enabled": True,
@@ -136,6 +137,110 @@ basic_vllm_test_config: VllmConfig = {
     },
     "vllm_kwargs": {},
 }
+
+
+def test_sync_sleep_uses_requested_sleep_level():
+    worker = VllmGenerationWorkerImpl.__new__(VllmGenerationWorkerImpl)
+    worker.cfg = {"vllm_cfg": {"async_engine": False}}
+    worker.llm = MagicMock()
+    worker.llm.llm_engine.engine_core.engine_core.batch_queue = []
+
+    worker.sleep(sleep_level=2)
+
+    worker.llm.sleep.assert_called_once_with(level=2)
+
+
+@pytest.mark.asyncio
+async def test_async_sleep_uses_requested_sleep_level():
+    worker = VllmAsyncGenerationWorkerImpl.__new__(VllmAsyncGenerationWorkerImpl)
+    worker.cfg = {"vllm_cfg": {"async_engine": True}}
+    worker.llm = MagicMock()
+    worker.llm.reset_prefix_cache = AsyncMock()
+    worker.llm.reset_mm_cache = AsyncMock()
+    worker.llm.sleep = AsyncMock()
+
+    await worker.sleep_async(sleep_level=2)
+
+    worker.llm.sleep.assert_awaited_once_with(level=2)
+
+
+@pytest.mark.parametrize(
+    ("discard_weights", "expected_sleep_level"),
+    [
+        (False, 1),
+        (True, 2),
+    ],
+)
+def test_finish_generation_uses_requested_sleep_level(
+    monkeypatch: pytest.MonkeyPatch,
+    discard_weights: bool,
+    expected_sleep_level: int,
+) -> None:
+    generation = VllmGeneration.__new__(VllmGeneration)
+    generation.cfg = {
+        "colocated": {"enabled": True},
+        "vllm_cfg": {"async_engine": False},
+    }
+    generation.worker_group = MagicMock()
+    generation.worker_group.run_all_workers_single_data.return_value = [True]
+    monkeypatch.setattr(ray, "get", lambda futures: futures)
+
+    assert generation.finish_generation(discard_weights=discard_weights)
+
+    generation.worker_group.run_all_workers_single_data.assert_called_once_with(
+        "sleep",
+        run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
+        sleep_level=expected_sleep_level,
+    )
+
+
+@pytest.mark.parametrize(
+    ("async_engine", "expected_method"),
+    [(False, "reset_prefix_cache"), (True, "reset_prefix_cache_async")],
+)
+def test_finish_generation_never_sends_sleep_level_to_non_colocated_workers(
+    monkeypatch: pytest.MonkeyPatch,
+    async_engine: bool,
+    expected_method: str,
+) -> None:
+    generation = VllmGeneration.__new__(VllmGeneration)
+    generation.cfg = {
+        "colocated": {"enabled": False},
+        "vllm_cfg": {"async_engine": async_engine},
+        "vllm_kwargs": {},
+    }
+    generation.worker_group = MagicMock()
+    generation.worker_group.run_all_workers_single_data.return_value = [True]
+    monkeypatch.setattr(ray, "get", lambda futures: futures)
+
+    assert generation.finish_generation(discard_weights=True)
+
+    generation.worker_group.run_all_workers_single_data.assert_called_once_with(
+        expected_method,
+        run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
+    )
+
+
+def test_finish_generation_selects_level_two_for_async_colocated_workers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    generation = VllmGeneration.__new__(VllmGeneration)
+    generation.cfg = {
+        "colocated": {"enabled": True},
+        "vllm_cfg": {"async_engine": True},
+        "vllm_kwargs": {},
+    }
+    generation.worker_group = MagicMock()
+    generation.worker_group.run_all_workers_single_data.return_value = [True]
+    monkeypatch.setattr(ray, "get", lambda futures: futures)
+
+    assert generation.finish_generation(discard_weights=True)
+
+    generation.worker_group.run_all_workers_single_data.assert_called_once_with(
+        "sleep_async",
+        run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
+        sleep_level=2,
+    )
 
 
 def _make_nvfp4_pertoken_generation_config() -> VllmConfig:
@@ -325,6 +430,113 @@ def test_prepare_refit_info_uses_live_leaders_and_unions_prequant_names():
         state_dict_info=state_dict_info
     )
     ray_get.assert_called_once_with(["first", "second"])
+
+
+def test_vllm_generation_rejects_discard_for_non_colocated_workers() -> None:
+    config = deepcopy(basic_vllm_test_config)
+    config["colocated"]["enabled"] = False
+    config["vllm_cfg"]["discard_weights_on_sleep"] = True
+    cluster = MagicMock()
+    cluster.world_size.return_value = 1
+
+    with pytest.raises(ValueError, match="has no effect"):
+        VllmGeneration(cluster, config, defer_model_load=True)
+
+
+@pytest.mark.parametrize("method", ["deepseek_mtp", "mtp", "eagle3", "ngram"])
+def test_vllm_generation_rejects_discard_for_unsupported_speculation(
+    method: str,
+) -> None:
+    config = deepcopy(basic_vllm_test_config)
+    config["vllm_cfg"]["discard_weights_on_sleep"] = True
+    config["vllm_kwargs"]["speculative_config"] = {
+        "method": method,
+        "num_speculative_tokens": 5,
+    }
+    cluster = MagicMock()
+    cluster.world_size.return_value = 1
+
+    with pytest.raises(
+        ValueError, match="this speculative decoding method and policy refit"
+    ):
+        VllmGeneration(cluster, config, defer_model_load=True)
+
+
+@pytest.mark.parametrize("pipeline_parallel_size", [1, 2])
+@pytest.mark.parametrize("full_draft_refit", [False, None], ids=["partial", "unset"])
+def test_vllm_generation_rejects_discard_for_partial_draft_refit(
+    pipeline_parallel_size: int,
+    full_draft_refit: bool | None,
+) -> None:
+    config = deepcopy(basic_vllm_test_config)
+    config["vllm_cfg"].update(
+        async_engine=True,
+        pipeline_parallel_size=pipeline_parallel_size,
+        discard_weights_on_sleep=True,
+    )
+    config["vllm_kwargs"]["speculative_config"] = {
+        "method": "eagle3",
+        "num_speculative_tokens": 5,
+    }
+    config["_draft_weights_from_refit"] = True
+    if full_draft_refit is not None:
+        config["_draft_full_refit"] = full_draft_refit
+    cluster = MagicMock()
+    cluster.world_size.return_value = pipeline_parallel_size
+
+    with (
+        patch(
+            "nemo_rl.models.generation.vllm.vllm_generation.get_actor_python_env",
+            side_effect=AssertionError("Partial draft refit reached worker setup"),
+        ) as actor_env,
+        pytest.raises(
+            ValueError, match="this speculative decoding method and policy refit"
+        ),
+    ):
+        VllmGeneration(cluster, config, defer_model_load=True)
+
+    actor_env.assert_not_called()
+
+
+@pytest.mark.parametrize("method", ["eagle3", "dspark", "dflash"])
+def test_full_draft_refit_allows_weight_discard(method: str) -> None:
+    generation = VllmGeneration.__new__(VllmGeneration)
+    generation.cfg = deepcopy(basic_vllm_test_config)
+    generation.cfg["vllm_kwargs"]["speculative_config"] = {
+        "method": method,
+        "num_speculative_tokens": 5,
+    }
+    generation.cfg["_draft_weights_from_refit"] = True
+    generation.cfg["_draft_full_refit"] = True
+
+    assert not generation._speculation_blocks_weight_discard()
+
+
+@pytest.mark.parametrize("method", ["deepseek_mtp", "mtp"])
+@pytest.mark.parametrize("weights_from_refit", [False, True])
+def test_mtp_discard_uses_mtp_refit_coverage(
+    method: str,
+    weights_from_refit: bool,
+) -> None:
+    generation = VllmGeneration.__new__(VllmGeneration)
+    generation.cfg = deepcopy(basic_vllm_test_config)
+    generation.cfg["vllm_kwargs"]["speculative_config"] = {
+        "method": method,
+        "num_speculative_tokens": 5,
+    }
+    generation.cfg["_mtp_weights_from_refit"] = weights_from_refit
+
+    assert generation._speculation_blocks_weight_discard() is not weights_from_refit
+
+
+def test_disabled_speculation_has_no_static_drafter_weights() -> None:
+    generation = VllmGeneration.__new__(VllmGeneration)
+    generation.cfg = deepcopy(basic_vllm_test_config)
+    generation.cfg["vllm_kwargs"]["speculative_config"] = {
+        "method": "eagle3",
+        "num_speculative_tokens": 0,
+    }
+    assert not generation._speculation_blocks_weight_discard()
 
 
 @pytest.mark.parametrize("async_engine", [False, True])
