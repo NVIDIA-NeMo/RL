@@ -5,9 +5,8 @@ grpo:
   num_prompts_per_step: 16
   num_generations_per_prompt: 8
   max_num_steps: 100
-  val_period: 0
-  val_at_start: false
   async_grpo: null
+  val_at_end: true
 policy:
   train_global_batch_size: 128
   is_vlm: true
