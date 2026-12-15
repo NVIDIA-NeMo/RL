@@ -288,12 +288,17 @@ class ClippedPGLossConfig(BaseModel, extra="allow"):
         """Check the same loss constraints at controller setup and direct construction."""
         if not self.triage.enabled:
             return
-        if self.force_on_policy_ratio:
-            raise ValueError("TRIAGE requires force_on_policy_ratio=false.")
         if self.sequence_level_importance_ratios:
             raise ValueError("TRIAGE requires sequence_level_importance_ratios=false.")
+        if not self.triage.repair_enabled:
+            return
+        # Repair's precomputed scale assumes a fixed token or sequence denominator.
+        if self.seq_logprob_error_in_loss:
+            raise ValueError("TRIAGE Repair requires seq_logprob_error_in_loss=false.")
         if self.resolved_normalization == "group_token_mean":
-            raise ValueError("TRIAGE supports global_token_mean or sequence_mean.")
+            raise ValueError(
+                "TRIAGE Repair requires global_token_mean or sequence_mean."
+            )
 
     @property
     def resolved_normalization(self) -> LossNormalization:

@@ -96,20 +96,36 @@ def test_only_repair_requires_a_full_update():
     assert _trainer_warmup_kwargs(config, current_step=0) is not None
 
 
-@pytest.mark.parametrize(
-    "options,match",
-    [
-        (dict(force_on_policy_ratio=True), "force_on_policy_ratio"),
-        (
-            dict(normalization="sequence_mean", sequence_level_importance_ratios=True),
-            "sequence_level_importance_ratios",
-        ),
-        (dict(normalization="group_token_mean"), "global_token_mean or sequence_mean"),
-    ],
-)
-def test_incompatible_loss_options(options, match):
-    with pytest.raises(ValueError, match=match):
-        validate_single_controller_config(_master_config(**options))
+def test_forced_ratio_skips_previous_logprobs_with_repair():
+    config = _master_config(force_on_policy_ratio=True)
+    validate_single_controller_config(config)
+    stage = AdvantageStageConfig.from_master_config(config)
+    assert "prev_logprobs" not in stage.train_fields(config)
+
+    config.grpo.seq_logprob_error_threshold = 2.0
+    config.loss_fn.seq_logprob_error_in_loss = True
+    with pytest.raises(
+        ValueError, match="TRIAGE Repair requires seq_logprob_error_in_loss"
+    ):
+        validate_single_controller_config(config)
+    config.loss_fn.triage.repair_coef = 0
+    validate_single_controller_config(config)
+
+
+def test_group_token_mean_supports_gate_only():
+    config = _master_config(normalization="group_token_mean")
+    with pytest.raises(ValueError, match="global_token_mean or sequence_mean"):
+        validate_single_controller_config(config)
+    config.loss_fn.triage.repair_coef = 0
+    validate_single_controller_config(config)
+
+
+def test_reject_sequence_level_ratios():
+    config = _master_config(
+        normalization="sequence_mean", sequence_level_importance_ratios=True
+    )
+    with pytest.raises(ValueError, match="sequence_level_importance_ratios"):
+        validate_single_controller_config(config)
 
 
 def test_reject_forest():
