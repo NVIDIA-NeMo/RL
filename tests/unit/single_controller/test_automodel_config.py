@@ -70,7 +70,6 @@ def test_full_batch_training_time_validation_supported(config: dict[str, Any]) -
     [
         ("on_policy_distillation.enabled", True),
         ("grpo.use_dynamic_sampling", True),
-        ("token_capture.enabled", True),
         ("async_rl.sampler.name", "ready_first"),
         ("async_rl.min_groups_for_streaming_train", 0),
         ("async_rl.rollout_failure.max_skipped_prompts", 1),
@@ -101,6 +100,28 @@ def test_unsupported(config, path, value):
         _validate_automodel_single_controller_config(
             MasterConfig(**OmegaConf.to_container(raw, resolve=True))
         )
+
+
+@pytest.mark.parametrize("gym", [False, True], ids=["native", "gym"])
+@pytest.mark.parametrize("center,replay", [(True, False), (False, True), (True, True)])
+def test_sampler_capture(config, gym, center, replay):
+    config["env"]["should_use_nemo_gym"] = gym
+    config["token_capture"] = {"enabled": True}
+    gen = config["policy"]["generation"]
+    gen["vllm_cfg"]["expose_http_server"] = gym
+    gen["top_logprobs"] = 64
+    gen["top_k"] = 64 if replay else None
+    gen["top_p"] = 0.97 if replay else 1.0
+    gen["sampler_replay"]["enabled"] = replay
+    config["loss_fn"]["score_centering"] = center
+    validate_single_controller_config(MasterConfig(**config))
+
+
+def test_gym_capture_without_sampler_candidates(config):
+    config["env"]["should_use_nemo_gym"] = True
+    config["policy"]["generation"]["vllm_cfg"]["expose_http_server"] = True
+    config["token_capture"] = {"enabled": True}
+    validate_single_controller_config(MasterConfig(**config))
 
 
 def test_ppo_unsupported(config):
