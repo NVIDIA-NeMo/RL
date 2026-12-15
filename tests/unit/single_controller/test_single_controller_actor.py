@@ -4161,7 +4161,9 @@ def test_run_pumps_releases_environment_state_after_checkpoint_shutdown(
     ctrl._engine_supervisor = None
     ctrl._finalizer_actors = []
     ctrl._storage_units = []
-    ctrl._rollout_trace = SimpleNamespace(close=MagicMock())
+    ctrl._rollout_trace = SimpleNamespace(
+        enabled=False, emit=MagicMock(), close=MagicMock()
+    )
     ctrl._train_data_dump = None
     ctrl._logger = SimpleNamespace(finish=MagicMock())
     ctrl._finish_pending_save = AsyncMock()

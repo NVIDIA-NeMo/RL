@@ -37,7 +37,7 @@ def _privilege_tags(meta: KVBatchMeta) -> list[dict[str, Any]]:
     if not tags or any(PRIVILEGE_KEY_TAG not in tag for tag in tags):
         raise ValueError(
             "privileged value: batch rows carry no privilege tag. Every group "
-            "must pass through PrivilegePrefixStore.enrich at commit."
+            "must pass through PrivilegePrefixStore.enrich before publication."
         )
     return tags
 

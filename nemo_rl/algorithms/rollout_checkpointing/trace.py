@@ -209,15 +209,18 @@ class RefitCuts:
 
 def tokens_by_version(events: Iterable[dict[str, Any]]) -> dict[str, dict[int, int]]:
     """Each published group's trained tokens, by the weight version that made them."""
-    return {
-        event["group_id"]: {
-            # JSON keys are strings.
-            int(version): tokens
-            for version, tokens in event["tokens_by_version"].items()
-        }
-        for event in events
-        if event["event"] == "group_published"
-    }
+    pending: dict[str, dict[str, int]] = {}
+    published: dict[str, dict[int, int]] = {}
+    for event in events:
+        if event["event"] == "finalizer_handoff":
+            pending[event["group_id"]] = event.get("tokens_by_version", {})
+        elif event["event"] == "group_published":
+            group_id = event["group_id"]
+            # Direct publications and older traces carry counts on publication.
+            counts = pending.pop(group_id, {})
+            counts = event.get("tokens_by_version", counts)
+            published[group_id] = {int(v): n for v, n in counts.items()}
+    return published
 
 
 def batch_age_group_metrics(counts: dict[int, int]) -> dict[str, int]:
