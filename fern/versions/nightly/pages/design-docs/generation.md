@@ -138,7 +138,7 @@ The Megatron backend provides native Megatron-Core inference capabilities, elimi
 
 ### MegatronPolicyWorker Generation
 
-The Megatron generation backend is implemented within the [`MegatronPolicyWorker`](/nemo-rl/nemo_rl/models/policy/workers/megatron_policy_worker#nemo_rl-models-policy-workers-megatron_policy_worker-MegatronPolicyWorker) class. The [`generate`](/nemo-rl/nemo_rl/models/policy/lm_policy#nemo_rl-models-policy-lm_policy-Policy-generate) method performs the following:
+The Megatron generation backend is implemented within the [`MegatronPolicyWorker`](/nemo-rl/nemo_rl/models/policy/workers/megatron_policy_worker#nemo_rl-models-policy-workers-megatron_policy_worker-MegatronPolicyWorker) class. The `generate` method performs the following:
 
 1. Wraps the Megatron model with `GPTInferenceWrapper` for inference optimization.
 2. Creates a `DynamicInferenceContext` to manage inference state and memory.

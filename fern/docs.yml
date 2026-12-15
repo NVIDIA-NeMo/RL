@@ -7,6 +7,10 @@ title: NVIDIA NeMo RL
 
 global-theme: nvidia
 
+js:
+  - path: ./legacy-api-fragments.js
+    strategy: afterInteractive
+
 logo:
   href: /nemo/rl
   right-text: NeMo RL
@@ -53,7 +57,7 @@ redirects:
   - source: "/nemo/rl/:version/design-docs/fsdp2-parallel-plan.html"
     destination: "/nemo/rl/:version/design-docs/automodel-parallel-plan"
   # Old Sphinx autodoc2 module pages -> matching Fern API pages (generated from api-reference/).
-  # Fragments (#symbol) cannot be redirected server-side, so they land on the module page.
+  # The browser carries old symbol fragments across the redirect. legacy-api-fragments.js handles them.
   - source: "/nemo/rl/:version/apidocs/nemo_rl/nemo_rl.html"
     destination: "/nemo/rl/:version/nemo-rl/nemo_rl"
   - source: "/nemo/rl/:version/apidocs/nemo_rl/nemo_rl.package_info.html"
