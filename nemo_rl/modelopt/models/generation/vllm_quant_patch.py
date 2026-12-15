@@ -287,16 +287,33 @@ def _register_moe_reload_scales(layer: torch.nn.Module, config: Any) -> None:
             layer.register_buffer(f"_nrl_{name}", scale)
 
 
-def _skip_w4a16_moe_input_scales_on_reload(layer: torch.nn.Module) -> None:
-    # vLLM registers activation scales for W4A16 MoE too, but weight-only exports
-    # never send them; counting them keeps every layer waiting until finalize,
-    # which holds all buffered refit inputs at once.
+def _skip_unsent_w4a16_input_scales(model: torch.nn.Module) -> None:
+    """Exclude W4A16 input scales from native reload's per-layer element count.
+
+    vLLM registers these scales for W4A16 layers, but weight-only exports never
+    send them. Counted, they keep every layer, and its buffered refit inputs,
+    waiting until finalize.
+    """
+    # These vLLM types and reload internals are optional outside the real-quant worker.
+    from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptLinearMethod,
+        ModelOptNvFp4FusedMoE,
+    )
     from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
 
-    restore_params = get_layerwise_info(layer).restore_metadata[0]
-    for name in ("w13_input_scale", "w2_input_scale"):
-        if name in restore_params:
-            restore_params[name].weight_loader_numel = 0
+    for layer in model.modules():
+        method = getattr(layer, "quant_method", None)
+        # W4A16 is the only ModelOpt linear spec without activation quantization.
+        if isinstance(method, ModelOptLinearMethod) and method.spec.activation is None:
+            names = ("input_scale",)
+        elif isinstance(method, ModelOptNvFp4FusedMoE) and method.use_a16:
+            names = ("w13_input_scale", "w2_input_scale")
+        else:
+            continue
+        restore_params = get_layerwise_info(layer).restore_metadata[0]
+        for name in names:
+            if name in restore_params:
+                restore_params[name].weight_loader_numel = 0
 
 
 def _preserve_moe_reload_scales(model: torch.nn.Module) -> None:
@@ -311,8 +328,6 @@ def _preserve_moe_reload_scales(model: torch.nn.Module) -> None:
     for layer in model.modules():
         method = getattr(layer, "quant_method", None)
         if isinstance(method, ModelOptNvFp4FusedMoE):
-            if method.use_a16:
-                _skip_w4a16_moe_input_scales_on_reload(layer)
             if method.nvfp4_backend not in (
                 NvFp4MoeBackend.VLLM_CUTLASS,
                 NvFp4MoeBackend.FLASHINFER_TRTLLM,
@@ -350,6 +365,7 @@ class RealQuantWorker(NixlVllmWorker):
         model = self.model_runner.model
         if hasattr(model, "unwrap"):
             model = model.unwrap()
+        _skip_unsent_w4a16_input_scales(model)
         _preserve_moe_reload_scales(model)
 
 
