@@ -508,6 +508,9 @@ def init_telemetry_driver(
     _TELEMETRY_INITIALISED = True
     _TELEMETRY_HANDLE = handle
 
+    if handle.is_exporting:
+        emit_job_config(master_config)
+
     if config.logs_enabled and handle.is_exporting:
         # Unguarded: the user asked for logs, so failing to install the bridge
         # should be loud rather than a warning followed by silently no logs.
@@ -882,3 +885,49 @@ def shutdown_telemetry(timeout_ms: int = 5000) -> None:
         set_enabled_span_groups(frozenset())
     except (ImportError, AttributeError):
         logger.warning("nemo-lens: could not clear enabled span groups", exc_info=True)
+
+
+def emit_job_config(master_config: Any) -> bool:
+    """Record *master_config* as ``nv.dl.job.config`` span event(s) on the driver. Never raises."""
+    try:
+        from nemo.lens import emit_job_config_event
+    except ImportError:
+        logger.debug("nemo-lens: installed version has no job-config capture")
+        return False
+
+    try:
+        config = _plain_config(master_config)
+    except Exception:
+        logger.warning(
+            "nemo-lens: could not read the run config for capture; continuing without it",
+            exc_info=True,
+        )
+        return False
+
+    try:
+        return emit_job_config_event(config)
+    except Exception:
+        logger.warning(
+            "nemo-lens: job config capture failed; continuing without it", exc_info=True
+        )
+        return False
+
+
+def _plain_config(master_config: Any) -> dict[str, Any]:
+    """Convert *master_config* to a plain dict, dropping ``telemetry`` and the disabled policy backend."""
+    if hasattr(master_config, "model_dump"):
+        config = master_config.model_dump(mode="python", warnings=False)
+    elif isinstance(master_config, dict):
+        config = dict(master_config)
+    else:
+        config = dict(vars(master_config))
+
+    config.pop("telemetry", None)
+
+    policy = config.get("policy")
+    if isinstance(policy, dict):
+        disabled = "automodel_cfg" if _megatron_enabled(config) else "megatron_cfg"
+        if disabled in policy:
+            config["policy"] = {k: v for k, v in policy.items() if k != disabled}
+
+    return config
