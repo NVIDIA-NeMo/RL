@@ -48,7 +48,8 @@ fi
 # and one GPU hosts async vLLM generation with the token-capture host.
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1}"
 
-run_test fast uv run --no-sync bash ./tests/functional/nemotron_omni_clevr_vllm_token_capture_single_controller_1n2g.sh
+# Packing the captured logprobs must not change what image capture stages.
+run_test fast uv run --no-sync bash ./tests/functional/nemotron_omni_clevr_vllm_token_capture_single_controller_1n2g.sh ++policy.generation.vllm_cfg.flat_logprobs=true ++policy.generation.vllm_cfg.packed_capture_logprobs=true
 run_test fast uv run --no-sync bash ./tests/functional/nemotron_omni_gym_video_vllm_token_capture_single_controller_1n2g.sh
 # Kills and restores a run mid-decode on image prompts; full mode only.
 run_test uv run --no-sync bash ./tests/functional/nemotron_omni_clevr_vllm_prefix_recovery_single_controller_1n2g.sh
