@@ -21,6 +21,7 @@ Megatron-Bridge submodule moves the Megatron-LM pointer underneath us, so these 
 fail the moment upstream's own pin changes and the floor needs a second look.
 """
 
+import re
 import tomllib
 from pathlib import Path
 
@@ -121,6 +122,22 @@ def test_royalty_sensitive_codecs_are_excluded(package: str) -> None:
         canonicalize_name(locked_package["name"]) != canonical_name
         for locked_package in lock["package"]
     ), f"{package} must not be resolved in uv.lock"
+
+
+@pytest.mark.parametrize(
+    "dockerfile", ["docker/Dockerfile", "docker/Dockerfile.ngc_pytorch"]
+)
+def test_required_uv_version_matches_dockerfile(dockerfile: str) -> None:
+    required = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["tool"]["uv"][
+        "required-version"
+    ]
+    installed = re.findall(
+        r"^ARG\s+UV_VERSION=(\S+)", (REPO_ROOT / dockerfile).read_text(), re.MULTILINE
+    )
+    assert installed == [required.removeprefix("==")], (
+        f"{dockerfile} installs uv {installed} but pyproject.toml requires '{required}'. "
+        f"Set both to the same version and run `uv lock` with it in the same commit."
+    )
 
 
 def test_torch_split_shims_are_still_needed() -> None:
