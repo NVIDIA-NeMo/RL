@@ -24,11 +24,16 @@ import torch
 from torch.utils.checkpoint import checkpoint
 
 pytest.importorskip("nemo_automodel")
+from nemo_automodel.components._peft.lora import (
+    PeftConfig,
+    apply_lora_to_linear_modules,
+)
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.layers import Gate, MoE
 from nemo_automodel.components.moe.parallelizer import (
     _preserve_gate_load_during_recompute,
 )
+from transformers import LlamaConfig
 
 from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
 from nemo_rl.algorithms.loss.interfaces import CURR_LOGPROBS_KEY, ROW_OUTPUTS_KEY
@@ -45,6 +50,7 @@ def worker(monkeypatch):
     worker = object.__new__(implementation.AutomodelPolicyWorkerImpl)
     worker._train_step_state = None
     worker._train_step_commit_failed = False
+    worker.lora_enabled = False
     worker.cfg = {
         "train_global_batch_size": 4,
         "train_micro_batch_size": 1,
@@ -271,7 +277,7 @@ def test_dynamic_rejects_router_bias_updates_at_setup_and_step_start(
     worker.cfg["dynamic_batching"]["enabled"] = True
     worker.model.add_module("gate", _real_gate())
     with pytest.raises(ValueError, match="bias_update_factor"):
-        worker.validate_sc_moe_gates()
+        worker.validate_sc_model(streaming=False)
     with pytest.raises(ValueError, match="bias_update_factor"):
         worker.begin_train_step(Mock())
     assert worker._train_step_state is None
@@ -615,6 +621,79 @@ def partial_batch(worker: Any, *, masked: bool = False) -> None:
     worker.train_microbatch(batch)
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+def test_sc_lora_refit_follows_commits(
+    worker: implementation.AutomodelPolicyWorkerImpl, streaming: bool
+) -> None:
+    torch.manual_seed(42)
+    worker.model = torch.nn.Sequential(worker.model)
+    apply_lora_to_linear_modules(
+        worker.model, PeftConfig(match_all_linear=True, dim=2, alpha=4)
+    )
+    projection = worker.model[0]
+    # A nonzero donor makes an omitted startup merge observable.
+    torch.nn.init.constant_(projection.lora_B.weight, 0.25)
+    worker.lora_enabled = True
+    worker.lora_refit_mode = "merged"
+    worker.draft_model = worker._weight_exporter = None
+    worker.optimizer = torch.optim.SGD(
+        (p for p in worker.model.parameters() if p.requires_grad), lr=0.1
+    )
+    worker.scheduler = torch.optim.lr_scheduler.StepLR(worker.optimizer, 1, gamma=0.5)
+    worker.validate_sc_model(streaming=streaming)
+    base = projection.weight.detach().clone()
+    metadata = worker.prepare_refit_info()
+    assert metadata == {"0.weight": (base.shape, base.dtype)}
+    previous = base
+    for step in range(3):
+        if step:
+            worker.begin_train_step(ClippedPGLossFn(ClippedPGLossConfig()))
+            if streaming:
+                partial_batch(worker)
+                partial_batch(worker)
+            else:
+                dispatch(worker)
+            worker.finish_train_step()
+        exported = dict(
+            implementation.automodel_params_generator(worker.model, worker.dtype)
+        )
+        assert list(exported) == list(metadata)
+        merged = exported["0.weight"]
+        assert not torch.equal(merged, previous)
+        torch.testing.assert_close(worker.model(torch.eye(2)), merged.T)
+        assert torch.equal(projection.weight, base)
+        assert worker.scheduler.last_epoch == step
+        previous = merged
+
+
+def test_sc_lora_rejects_dynamic_router_bias(
+    worker: implementation.AutomodelPolicyWorkerImpl,
+) -> None:
+    worker.lora_enabled = True
+    worker.model.add_module("gate", _real_gate())
+    with pytest.raises(ValueError, match="gate_bias_update_factor=0"):
+        worker.validate_sc_model(streaming=False)
+
+
+@pytest.mark.parametrize("is_tied", [True, False])
+def test_sc_lora_checks_only_adapted_output_head(
+    worker: implementation.AutomodelPolicyWorkerImpl, is_tied: bool
+) -> None:
+    worker.model_config = LlamaConfig(tie_word_embeddings=is_tied)
+    worker.lora_enabled = True
+    worker.model = torch.nn.Module()
+    worker.model.proj = torch.nn.Linear(2, 2)
+    worker.model.lm_head = torch.nn.Linear(2, 4)
+    apply_lora_to_linear_modules(worker.model, PeftConfig(target_modules=["proj"]))
+    worker.validate_sc_model(streaming=False)
+    apply_lora_to_linear_modules(worker.model, PeftConfig(target_modules=["lm_head"]))
+    if is_tied:
+        with pytest.raises(ValueError, match="tied lm_head"):
+            worker.validate_sc_model(streaming=False)
+    else:
+        worker.validate_sc_model(streaming=False)
+
+
 @pytest.mark.parametrize("token_level", [True, False])
 def test_streaming_retains_gradients_until_one_update(
     worker: Any, monkeypatch: pytest.MonkeyPatch, token_level: bool
@@ -690,7 +769,7 @@ def test_streaming_rejects_aux_before_forward(
     gate.aux_loss_coeff = 0.01
     worker.model.add_module("gate", gate)
     with pytest.raises(ValueError, match="router_aux_loss_coef"):
-        worker.validate_sc_moe_gates()
+        worker.validate_sc_model(streaming=True)
     forward = Mock()
     monkeypatch.setattr(implementation, "automodel_forward_backward", forward)
     worker.begin_train_step(ClippedPGLossFn(ClippedPGLossConfig()))

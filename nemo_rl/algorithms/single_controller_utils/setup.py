@@ -183,7 +183,7 @@ from nemo_rl.models.megatron.router_replay import (
 )
 from nemo_rl.models.policy import OnPolicyDistillationFullTransport, PolicyConfig
 from nemo_rl.models.policy.tq_policy import TQPolicy
-from nemo_rl.models.policy.utils import configure_lora_refit
+from nemo_rl.models.policy.utils import configure_lora_refit, is_lora_enabled
 from nemo_rl.models.value.config import PrivilegedValueConfig
 from nemo_rl.models.value.tq_value import TQValue
 from nemo_rl.utils.checkpoint import (
@@ -2369,16 +2369,19 @@ def setup_single_controller(
             grpo_group_multiple = resolve_grpo_chunk_alignment(master_config, policy_dp)
             validate_automodel_grpo_chunk_alignment(master_config, policy_dp)
             automodel = master_config.policy.get("automodel_cfg")
-            if (
-                automodel
-                and automodel["enabled"]
-                and (
+            if automodel and automodel["enabled"]:
+                streaming = (
                     master_config.async_rl.min_groups_for_streaming_train
                     < algo_cfg.num_prompts_per_step
-                    or master_config.policy["dynamic_batching"]["enabled"]
                 )
-            ):
-                trainer.run_all_workers_single_data("validate_sc_moe_gates")
+                if (
+                    streaming
+                    or policy_config["dynamic_batching"]["enabled"]
+                    or is_lora_enabled(policy_config)
+                ):
+                    trainer.run_all_workers_single_data(
+                        "validate_sc_model", streaming=streaming
+                    )
             return trainer, None, time_metrics
 
         if not dedicated_value:

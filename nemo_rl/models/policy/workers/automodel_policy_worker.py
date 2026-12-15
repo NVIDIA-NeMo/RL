@@ -757,19 +757,13 @@ class AutomodelPolicyWorkerImpl(
             config_updates=checkpoint_config,
         )
 
-        # Set up model and optimizer.
-        # When a reference policy is needed on a resumed run, defer the NeMo RL
-        # checkpoint load: setup_model_and_optimizer restores `weights_path`
-        # internally, and capturing the reference from the restored model would
-        # re-anchor the KL reference to the resumed step on every resume (a
-        # rolling anchor), granting the policy a fresh drift budget per resume.
-        # Instead, build the model from the pristine base weights, capture the
-        # reference, then load the checkpoint below.
+        # Capture the base plus any donor adapter before loading the live
+        # policy so that resuming a run does not move its KL reference.
         defer_checkpoint_load = init_reference_model and bool(weights_path)
         if defer_checkpoint_load:
             print(
                 "Deferring NeMo RL checkpoint load until after the KL reference "
-                "is captured from base weights; the 'No weights path provided' "
+                "is captured from the initial policy; the 'No weights path provided' "
                 "message from setup_model_and_optimizer is expected on this path."
             )
         model_and_optimizer_state = setup_model_and_optimizer(
@@ -822,9 +816,6 @@ class AutomodelPolicyWorkerImpl(
                 "automodel_kwargs.backend.fake_balanced_gate off."
             )
 
-        # Initialize reference model if requested. With deferred loading the
-        # model still holds the base (model_name) weights here, so the KL
-        # reference stays anchored to the same policy across resumes.
         self.reference_model_state_dict = None
         if init_reference_model:
             self.reference_model_state_dict = setup_reference_model_state(
@@ -860,12 +851,34 @@ class AutomodelPolicyWorkerImpl(
             _runtime_is_reward_model,  # Duplicate, already set as _is_reward_model
         ) = runtime_config
 
-    def validate_sc_moe_gates(self) -> None:
-        """Check loaded MoE gates for streaming and dynamic batching."""
-        _validate_sc_moe_gates(
-            (module for module in self.model.modules() if isinstance(module, Gate)),
-            dynamic=self.cfg["dynamic_batching"]["enabled"],
-        )
+    def validate_sc_model(self, *, streaming: bool) -> None:
+        """Check the actual modules after AutoModel has applied the LoRA targets."""
+        dynamic = self.cfg["dynamic_batching"]["enabled"]
+        if streaming or dynamic:
+            _validate_sc_moe_gates(
+                (module for module in self.model.modules() if isinstance(module, Gate)),
+                dynamic=dynamic,
+            )
+        if not self.lora_enabled:
+            return
+
+        for name, module in self.model.named_modules():
+            # PEFT checkpoints save adapters only, not mutable router buffers.
+            if isinstance(module, Gate) and module.bias_update_factor > 0:
+                raise ValueError(
+                    f"AutoModel SC LoRA requires gate_bias_update_factor=0 at {name}: "
+                    "PEFT checkpoints cannot restore dynamic router bias."
+                )
+            if (
+                isinstance(module, LinearLoRA)
+                and canonical_parameter_fqn(name).rsplit(".", 1)[-1] == "lm_head"
+                and self.model_config.get_text_config().tie_word_embeddings
+            ):
+                raise ValueError(
+                    "AutoModel SC merged LoRA cannot refit a tied lm_head separately "
+                    "from the input embeddings. Set match_all_linear=false and "
+                    "exclude lm_head from the LoRA targets."
+                )
 
     def _update_moe_gate_bias_if_supported(self) -> None:
         """Update the non-gradient MoE routing bias after the optimizer step."""

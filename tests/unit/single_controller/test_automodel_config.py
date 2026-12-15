@@ -46,9 +46,13 @@ def config():
 
 @pytest.mark.parametrize("lookahead", [0, 1, 2, 4])
 @pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
+@pytest.mark.parametrize("use_lora", [False, True], ids=["full_params", "lora"])
 def test_lookahead_supported(
-    config: dict[str, Any], lookahead: int, streaming: bool
+    config: dict[str, Any], lookahead: int, streaming: bool, use_lora: bool
 ) -> None:
+    if use_lora:
+        config["policy"]["automodel_cfg"]["lora_cfg"]["enabled"] = True
+        config["policy"]["generation"]["lora_refit_mode"] = "merged"
     prompts = config["grpo"]["num_prompts_per_step"]
     if streaming:
         config["async_rl"]["min_groups_for_streaming_train"] = 1
@@ -79,6 +83,23 @@ def test_gym_allows_async_engine_to_be_enabled_during_setup(config):
 
 
 @pytest.mark.parametrize(
+    "mode,use_dora,error",
+    [("native", False, "lora_refit_mode=merged"), ("merged", True, "use_dora")],
+)
+def test_rejects_unsupported_lora_refit(
+    config: dict[str, Any], mode: str, use_dora: bool, error: str
+) -> None:
+    config["policy"]["automodel_cfg"]["lora_cfg"].update(
+        enabled=True, use_dora=use_dora
+    )
+    config["policy"]["generation"]["lora_refit_mode"] = mode
+    with pytest.raises(ValueError, match=error):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
+
+
+@pytest.mark.parametrize(
     "path,value",
     [
         ("on_policy_distillation.enabled", True),
@@ -96,7 +117,6 @@ def test_gym_allows_async_engine_to_be_enabled_during_setup(config):
         ("policy.automodel_cfg.cpu_offload", True),
         ("policy.automodel_cfg.custom_parallel_plan", "my.plan"),
         ("policy.automodel_cfg.sequence_parallel", True),
-        ("policy.automodel_cfg.lora_cfg.enabled", True),
         ("policy.is_vlm", True),
         ("policy.tokenizer.use_processor", True),
         ("policy.draft.enabled", True),
@@ -321,6 +341,13 @@ def test_context_parallel_supported(config: dict[str, Any], streaming: bool) -> 
     master = MasterConfig(**config)
     check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     validate_single_controller_config(master)
+
+    config["policy"]["automodel_cfg"]["lora_cfg"]["enabled"] = True
+    config["policy"]["generation"]["lora_refit_mode"] = "merged"
+    with pytest.raises(ValueError, match="context_parallel_size"):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
 
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
