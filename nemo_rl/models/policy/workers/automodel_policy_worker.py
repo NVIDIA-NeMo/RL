@@ -126,6 +126,86 @@ from nemo_rl.utils.packed_tensor import packed_broadcast_producer
 from nemo_rl.utils.tensor_ops import pad_and_concat
 from nemo_rl.utils.timer import Timer
 
+_MODEL_OWNED_GRAD_DIVISOR_ATTR = "_nemo_model_owned_grad_divisor"
+
+
+@dataclass(frozen=True, kw_only=True)
+class _ModelOwnedRefitSpec:
+    """One HF view and its source rank within the owner group."""
+
+    source_rank: int
+    name: str
+    shape: torch.Size
+    dtype: torch.dtype
+
+
+def _refit_state_items(
+    state_dict: Mapping[str, torch.Tensor],
+) -> Iterator[tuple[str, torch.Tensor, torch.distributed.ProcessGroup | None]]:
+    """Read ownership before detaching entries from state_dict(keep_vars=True)."""
+    for name, value in state_dict.items():
+        if _is_lora_adapter_tensor(name):
+            continue
+        # AutoModel exposes ownership only through this optional parameter marker.
+        if getattr(value, _MODEL_OWNED_GRAD_DIVISOR_ATTR, None) is None:
+            owner_group = None
+        elif not isinstance(value, DTensor):
+            raise TypeError(f"Model-owned parameter {name!r} must be a DTensor")
+        elif value.device_mesh.ndim != 1:
+            raise ValueError(
+                f"Model-owned DTensor {name!r} requires a 1D owner mesh, "
+                f"got ndim={value.device_mesh.ndim}"
+            )
+        else:
+            owner_group = value.device_mesh.get_group()
+        # Module extra state can be a non-tensor that the HF adapter filters out.
+        tensor = value.detach() if isinstance(value, torch.Tensor) else value
+        yield name, tensor, owner_group
+
+
+def _gather_model_owned_views(
+    model: nn.Module,
+    name: str,
+    tensor: torch.Tensor,
+    *,
+    process_group: torch.distributed.ProcessGroup,
+    target_dtype: torch.dtype,
+) -> tuple[dict[str, torch.Tensor], list[_ModelOwnedRefitSpec]]:
+    """Gather HF metadata in owner order while keeping the views rank-local."""
+    adapted_views = _maybe_adapt_tensor_to_hf(model, name, tensor)
+    if any(isinstance(view, DTensor) for _, view in adapted_views):
+        raise TypeError(
+            f"State-dict adapter must export model-owned parameter {name!r} as "
+            "rank-local tensors"
+        )
+
+    source_rank = torch.distributed.get_rank(process_group)
+    local_specs = [
+        _ModelOwnedRefitSpec(
+            source_rank=source_rank,
+            name=fqn,
+            shape=view.shape,
+            dtype=_refit_tensor_dtype(fqn, view, target_dtype),
+        )
+        for fqn, view in adapted_views
+    ]
+    owner_world_size = torch.distributed.get_world_size(process_group)
+    gathered: list[list[_ModelOwnedRefitSpec] | None] = [None] * owner_world_size
+    torch.distributed.all_gather_object(gathered, local_specs, group=process_group)
+
+    seen_names: set[str] = set()
+    ordered_specs: list[_ModelOwnedRefitSpec] = []
+    for source_specs in gathered:
+        assert source_specs is not None
+        for spec in source_specs:
+            if spec.name in seen_names:
+                raise ValueError(
+                    f"Duplicate model-owned HF refit key {spec.name!r} across owner ranks"
+                )
+            seen_names.add(spec.name)
+            ordered_specs.append(spec)
+    return dict(adapted_views), ordered_specs
+
 
 def _validate_streaming_moe_aux_loss(gates: Iterable[Gate]) -> None:
     if any(gate.aux_loss_coeff != 0 for gate in gates):
@@ -308,11 +388,36 @@ def _module_params_generator(
     module_map = {
         canonical_parameter_fqn(name): module for name, module in model.named_modules()
     }
-    state_dict = model.state_dict()
+    state_dict = model.state_dict(keep_vars=True)
     _assert_lora_modules_reachable(module_map, state_dict)
-    for name, tensor in state_dict.items():
-        if _is_lora_adapter_tensor(name):
+    for name, tensor, owner_group in _refit_state_items(state_dict):
+        if owner_group is not None:
+            local_by_name, ordered_specs = _gather_model_owned_views(
+                model,
+                name,
+                tensor,
+                process_group=owner_group,
+                target_dtype=target_dtype,
+            )
+            for spec in ordered_specs:
+                if spec.name in local_by_name:
+                    view = (
+                        local_by_name[spec.name]
+                        .to(spec.dtype, non_blocking=True)
+                        .contiguous()
+                    )
+                else:
+                    view = torch.empty(
+                        spec.shape, dtype=spec.dtype, device=tensor.device
+                    )
+                torch.distributed.broadcast(
+                    view, group=owner_group, group_src=spec.source_rank
+                )
+                yield spec.name, view
+                del view
+            del local_by_name
             continue
+
         full_tensor = tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
         merged_tensor = _maybe_merge_lora_weight(module_map, name, full_tensor)
 
@@ -1541,8 +1646,9 @@ class AutomodelPolicyWorkerImpl(
 
                 all_rm_scores.append(rm_scores)
 
-        all_rm_scores = torch.cat(all_rm_scores, dim=0)
-        all_rm_scores = all_rm_scores.squeeze(-1).cpu()
+        # ScorePostProcessor already dropped the head's size-1 dim, so this is
+        # [batch]; squeezing again would make a one-row batch 0-d.
+        all_rm_scores = torch.cat(all_rm_scores, dim=0).cpu()
         return_data = BatchedDataDict[ScoreOutputSpec](
             {
                 "scores": all_rm_scores,
@@ -1868,9 +1974,20 @@ class AutomodelPolicyWorkerImpl(
                 )
             }
         state_dict_info = {}
-        for name, tensor in self.model.state_dict().items():
-            if _is_lora_adapter_tensor(name):
+        state_dict = self.model.state_dict(keep_vars=True)
+        for name, tensor, owner_group in _refit_state_items(state_dict):
+            if owner_group is not None:
+                _, ordered_specs = _gather_model_owned_views(
+                    self.model,
+                    name,
+                    tensor,
+                    process_group=owner_group,
+                    target_dtype=self.dtype,
+                )
+                for spec in ordered_specs:
+                    state_dict_info[spec.name] = (spec.shape, spec.dtype)
                 continue
+
             full_tensor = (
                 tensor.full_tensor() if isinstance(tensor, DTensor) else tensor
             )
