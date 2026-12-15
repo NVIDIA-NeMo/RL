@@ -229,10 +229,6 @@ from nemo_rl.experience.route_plan import decode_route_plan
 from nemo_rl.models.generation.engine_supervisor import EngineSupervisor
 from nemo_rl.models.generation.fleet_health import ShardState
 from nemo_rl.models.generation.interfaces import GenerationSamplingParams
-from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
-from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
-from nemo_rl.models.generation.trtllm import TrtllmGeneration
-from nemo_rl.models.generation.vllm import VllmGeneration
 from nemo_rl.models.policy.tq_policy import TQPolicy
 from nemo_rl.models.value.tq_value import TQValue
 from nemo_rl.telemetry.instrumentation import (
@@ -266,7 +262,7 @@ from nemo_rl.utils.logger import (
     print_message_log_samples,
     should_log_nemo_gym_full_result_tables,
 )
-from nemo_rl.utils.nsys import maybe_gpu_profile_step
+from nemo_rl.utils.nsys import NRL_NSYS_WORKER_PATTERNS, maybe_gpu_profile_step
 from nemo_rl.utils.path_utils import (
     is_msc_path,
 )
@@ -277,9 +273,15 @@ if TYPE_CHECKING:
     from nemo_rl.algorithms.ppo_utils.privileged_value import PrivilegePrefixStore
     from nemo_rl.experience.rollout_reassembler import FinalizedGroup
     from nemo_rl.experience.rollout_reassembler_actor import ReassemblyRequest
+    from nemo_rl.models.generation.megatron.megatron_generation import (
+        MegatronGeneration,
+    )
+    from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
+    from nemo_rl.models.generation.trtllm import TrtllmGeneration
+    from nemo_rl.models.generation.vllm import VllmGeneration
 
 Generation = Union[
-    VllmGeneration, SGLangGeneration, MegatronGeneration, TrtllmGeneration
+    "VllmGeneration", "SGLangGeneration", "MegatronGeneration", "TrtllmGeneration"
 ]
 
 # Named `log` rather than `logger` to keep it distinct from the experiment
@@ -3300,10 +3302,18 @@ class SingleControllerActor:
         last_step_val_metrics: dict[str, Any] | None = None
         while self._train_steps < self._algo_cfg.max_num_steps:
             maybe_gpu_profile_step(self._trainer, self._train_steps + 1)
-            if self._gen is not self._trainer and isinstance(
-                self._gen, (VllmGeneration, MegatronGeneration, TrtllmGeneration)
-            ):
-                maybe_gpu_profile_step(self._gen, self._train_steps + 1)
+            if NRL_NSYS_WORKER_PATTERNS and self._gen is not self._trainer:
+                # Profiling loads concrete backend types only when requested.
+                from nemo_rl.models.generation.megatron.megatron_generation import (
+                    MegatronGeneration,
+                )
+                from nemo_rl.models.generation.trtllm import TrtllmGeneration
+                from nemo_rl.models.generation.vllm import VllmGeneration
+
+                if isinstance(
+                    self._gen, (VllmGeneration, MegatronGeneration, TrtllmGeneration)
+                ):
+                    maybe_gpu_profile_step(self._gen, self._train_steps + 1)
             version_during_step = self._trainer_version
             self._step_assembler.begin_step(version_during_step)
             groups_dispatched = 0
