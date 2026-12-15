@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import os
 import pprint
 import tempfile
@@ -389,6 +390,70 @@ def test_update_moe_gate_bias_noop_when_unsupported():
 
     # Should be a no-op and must not raise.
     AutomodelPolicyWorkerImpl._update_moe_gate_bias_if_supported(worker)
+
+
+@pytest.mark.automodel
+@pytest.mark.skipif(not NEMO_AUTOMODEL_AVAILABLE, reason="nemo_automodel not available")
+@pytest.mark.parametrize("num_rows", [1, 2, 3])
+def test_score_returns_one_score_per_row_including_single_row(monkeypatch, num_rows):
+    """score() keeps the batch dim, even for the one-row batches SingleController sends.
+
+    The real ScorePostProcessor already squeezes the reward head's size-1 dim; a
+    second squeeze in score() turned a one-row batch into a 0-d tensor.
+    """
+    micro_batch_size = 2
+    worker = object.__new__(AutomodelPolicyWorkerImpl)
+    worker.pipeline = None
+    worker.cfg = {"batch_size": micro_batch_size}
+    worker.model = _FakeTrainableModel()
+    worker.dp_mesh = MagicMock()
+    worker.device_mesh = MagicMock()
+    worker.cp_size = 1
+    worker.tokenizer = SimpleNamespace(pad_token_id=0)
+    worker.sampling_params = None
+    worker._autocast_context = contextlib.nullcontext
+
+    monkeypatch.setattr(torch.cuda.nvtx, "range_push", lambda _name: None)
+    monkeypatch.setattr(torch.cuda.nvtx, "range_pop", lambda: None)
+    monkeypatch.setattr(BatchedDataDict, "to", lambda self, _device: self)
+    monkeypatch.setattr(worker_mod, "check_sequence_dim", lambda _data: (1, 4))
+    # One microbatch per micro_batch_size rows; each carries its rows' ids.
+    row_ids = torch.arange(num_rows)
+    microbatches = [
+        SimpleNamespace(processed_inputs=row_ids[start : start + micro_batch_size])
+        for start in range(0, num_rows, micro_batch_size)
+    ]
+    monkeypatch.setattr(
+        worker_mod,
+        "get_microbatch_iterator",
+        lambda *args, **kwargs: (iter(microbatches), len(microbatches)),
+    )
+    monkeypatch.setattr(
+        worker_mod,
+        "prepare_model_forward",
+        lambda _model, ids, **kwargs: SimpleNamespace(
+            model_context_factory=contextlib.nullcontext, ids=ids
+        ),
+    )
+
+    def forward(*, prepared, post_processing_fn, **kwargs):
+        # A reward head emits [rows, 1]; score each row with its id.
+        logits = prepared.ids.to(torch.float32).unsqueeze(-1)
+        return post_processing_fn(logits), {}, None
+
+    monkeypatch.setattr(worker_mod, "forward_with_post_processing_fn", forward)
+
+    data = BatchedDataDict(
+        {
+            "input_ids": torch.ones(num_rows, 4, dtype=torch.long),
+            "input_lengths": torch.full((num_rows,), 4),
+        }
+    )
+    out = AutomodelPolicyWorkerImpl.score(worker, data)
+
+    assert out["scores"].shape == (num_rows,)
+    assert out["scores"].dtype == torch.float32
+    assert out["scores"].tolist() == row_ids.to(torch.float32).tolist()
 
 
 @pytest.fixture
