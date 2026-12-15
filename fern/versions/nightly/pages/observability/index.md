@@ -7,6 +7,8 @@ Telemetry exports OTLP and works with any OTLP-compatible backend or an OpenTele
 
 Telemetry is **off by default**. nemo-lens ships as a base dependency, so it reaches every worker venv, and `telemetry.enabled` is the single switch: while it is false every instrumentation site is a ~0-cost no-op.
 
+<span id="what-s-in-this-section"></span>
+
 ## What's in this section
 
 ## Scope

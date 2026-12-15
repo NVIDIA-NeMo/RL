@@ -34,6 +34,8 @@ By creating a common interface for these four tasks, the RL algorithm code can s
 
 ![actor-wg-worker-vc](../assets/actor-wg-worker-vc.png)
 
+<span id="rayvirtualcluster-nemo_rldistributedvirtual_clusterrayvirtualcluster"></span>
+
 ### [`RayVirtualCluster`](/nemo-rl/nemo_rl/distributed/virtual_cluster#nemo_rl-distributed-virtual_cluster-RayVirtualCluster)
 VirtualCluster provides a basic abstraction on top of Ray Placement Groups that allow you to section off a part of your compute resources for WorkerGroups to run on as though they had their own cluster. They support running just one WorkerGroup on each VirtualCluster, or *colocation*, where multiple WorkerGroups share resources (i.e running policy training(hf) and generation(vllm) on the same GPUs in-turn).
 
@@ -68,6 +70,8 @@ class RayVirtualCluster:
             List of placement groups that have at least one bundle.
         """
 ```
+
+<span id="rayworkergroup-nemo_rldistributedworker_groupsrayworkergroup"></span>
 
 ### [`RayWorkerGroup`](/nemo-rl/nemo_rl/distributed/worker_groups#nemo_rl-distributed-worker_groups-RayWorkerGroup)
 All work is done by "Worker Processes" (Ray Actors) that run on a small unit of resources (usually 1 CPU or 1 CPU+GPU). These workers are managed by the *RayWorkerGroup*.
