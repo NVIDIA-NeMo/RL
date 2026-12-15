@@ -101,14 +101,36 @@ cd ultra-blends
 ./fill_placeholders.py --input-dir . --output-dir "$DATA_DIR"   # requires uv
 ```
 
-This produces `$DATA_DIR/{rlvr1,rlvr2,ifbench,rlhf,reasoning,swe,mopd}.jsonl`. Hold out the last 100 rows of each blend as a validation split — the launch commands below consume `<name>.train.jsonl` as `TRAIN_PATH` and `<name>.val.jsonl` as `VAL_PATH`:
+This produces `$DATA_DIR/{rlvr1,rlvr2,ifbench,rlhf,reasoning,swe,mopd}.jsonl`.
+
+[NeMo-Skills](https://github.com/NVIDIA-NeMo/Skills/pull/1565) is deprecated and no longer provides its code execution sandbox.
+[NeMo Gym #7400](https://github.com/NVIDIA-NeMo/Gym/pull/7400) removed the `ns_tools` and `math_formal_lean` environments that used it.
+With this version of Gym, rows for either environment cause training setup to fail.
+
+The Bash example below uses `jq` to skip those rows in your local data before the split.
+This changes the training mix. The last 100 remaining rows of each blend form the validation set.
+If your Gym version still provides both servers, set `filter_removed=false` in the example.
+
+Use `<name>.train.jsonl` for `TRAIN_PATH` and `<name>.val.jsonl` for `VAL_PATH`.
 
 ```bash
-cd "$DATA_DIR"
-for name in rlvr1 rlvr2 ifbench rlhf reasoning swe mopd; do
-  head -n -100 "$name.jsonl" > "$name.train.jsonl"
-  tail -n 100   "$name.jsonl" > "$name.val.jsonl"
-done
+(
+  set -e
+  filter_removed=true
+  cd "$DATA_DIR"
+  tmp=$(mktemp .split.XXXXXX)
+  trap 'rm -f "$tmp"' EXIT
+  for name in rlvr1 rlvr2 ifbench rlhf reasoning swe mopd; do
+    f="$name.jsonl"
+    if [[ $filter_removed == true && ( $name == rlvr[12] || $name == mopd ) ]]; then
+      jq -Rr 'select(fromjson | .agent_ref.name |
+        . != "ns_tools_simple_agent" and . != "math_formal_lean_refinement_agent")' "$f" > "$tmp"
+      f="$tmp"
+    fi
+    head -n -100 "$f" > "$name.train.jsonl"
+    tail -n 100 "$f" > "$name.val.jsonl"
+  done
+)
 ```
 
 By electing to use the external datasets you are responsible for confirming their licenses are fit for your intended use.

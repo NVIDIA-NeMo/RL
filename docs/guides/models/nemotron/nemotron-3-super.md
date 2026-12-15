@@ -51,15 +51,34 @@ uvx --from huggingface-hub hf download nvidia/Nemotron-RL-Super-Training-Blends 
 # Fill in placeholders in data blends
 chmod +x data_with_placeholders/fill_placeholders.py
 ./data_with_placeholders/fill_placeholders.py --input-dir data_with_placeholders --output-dir data_filled
+```
 
+[NeMo-Skills](https://github.com/NVIDIA-NeMo/Skills/pull/1565) is deprecated and no longer provides its code execution sandbox.
+[NeMo Gym #7400](https://github.com/NVIDIA-NeMo/Gym/pull/7400) removed the `ns_tools` and `math_formal_lean` environments that used it.
+With this version of Gym, rows for either environment cause training setup to fail.
 
-# Create train/val splits for each data blend (last 100 rows held out for validation)
-for f in data_filled/*.jsonl; do
-  name=$(basename "$f" .jsonl)
-  mkdir -p "data/$name"
-  head -n -100 "$f" > "data/$name/train-split.jsonl"
-  tail -n 100 "$f" > "data/$name/val-split.jsonl"
-done
+The Bash example below uses `jq` to skip those rows in your local data before the split.
+This changes the training mix. The last 100 remaining rows of each blend form the validation set.
+If your Gym version still provides both servers, set `filter_removed=false` in the example.
+
+```bash
+(
+  set -e
+  filter_removed=true
+  tmp=$(mktemp data_filled/.split.XXXXXX)
+  trap 'rm -f "$tmp"' EXIT
+  for f in data_filled/*.jsonl; do
+    name=$(basename "$f" .jsonl)
+    mkdir -p "data/$name"
+    if [[ $filter_removed == true && $name == rlvr[123] ]]; then
+      jq -Rr 'select(fromjson | .agent_ref.name |
+        . != "ns_tools_simple_agent" and . != "math_formal_lean_refinement_agent")' "$f" > "$tmp"
+      f="$tmp"
+    fi
+    head -n -100 "$f" > "data/$name/train-split.jsonl"
+    tail -n 100 "$f" > "data/$name/val-split.jsonl"
+  done
+)
 ```
 
 ## Prepare the code
