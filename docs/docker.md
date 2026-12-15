@@ -104,7 +104,9 @@ docker buildx build -f docker/Dockerfile \
 | `NVTE_CUDA_ARCHS` | `90;100` | Transformer Engine. |
 | `FLASH_ATTN_CUDA_ARCHS` | flash-attn's own default | flash-attn. |
 | `FLASH_MLA_DISABLE_SM90` | unset | FlashMLA. Set to `1` to skip its Hopper kernels. |
-| `NVCC_THREADS` | each package's own default (flash-attn `4`, FlashMLA `32`) | flash-attn and FlashMLA (threads per `nvcc` call). |
+| `NVCC_THREADS` | each package's own default (flash-attn `4`, FlashMLA `32`, fast-hadamard-transform `4`) | flash-attn, FlashMLA and fast-hadamard-transform (threads per `nvcc` call). |
+
+Not narrowed by these settings: causal-conv1d, mamba-ssm and fast-hadamard-transform compile a fixed list of GPU types; FlashMLA always compiles its Blackwell kernels; TensorRT-LLM uses its own list (`90-real;100-real`), which is not a build argument.
 
 Each combination of the first four settings gets its own uv cache, so a wheel compiled for one list is never reused for another. `NVCC_THREADS` does not change the wheel and is not part of that cache key.
 
