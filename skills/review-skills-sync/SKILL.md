@@ -14,8 +14,7 @@ This is **not** "make the diff zero". Local may hold changes still being tested.
 - **`push`**: clean the local copy of internal details, then send every local change and lesson upstream in one PR.
 - **`pull`** ends with the memory dedup step, so lessons upstream already has leave the local store, and the context every review loads stays small. A `push` does not run it: the next `pull` after the PR merges does.
 
-Any maintainer can run it. The upstream side is always `skills/` on `NVIDIA-NeMo/RL`'s `main`:
-`pull` reads from it, and `push` always ends in a PR against it. Only the local side differs per person.
+Any maintainer can run it. The upstream side is always `skills/` on `NVIDIA-NeMo/RL`'s `main`: `pull` reads from it, and `push` always ends in a PR against it. Only the local side differs per person.
 
 ## Where your local copy is
 
@@ -157,8 +156,7 @@ A push moves **everything** review-related that upstream does not have yet: ever
    | `review-pr-team/references/<theme>.md` | only a reviewer acts on it (memory `scope: general`, or a repo convention only a reviewer checks) | one bold rule + short example; ★ if count ≥ 3; long steps go to `details/` behind `Details:` |
    | `review-pr-team/SKILL.md` (or a sibling skill) | a process change to how the review runs | one line per high-level change |
 
-   Fit into an existing rule before adding one: widen its wording or bump its ★ instead of a near-duplicate bullet. A lesson that extends an upstream rule (its `**Extends:**` line) goes into that rule. If the user says to keep something local, set `upstream: keep-local` on the lesson (or add a line to `.keep-local.md`: `<skill>/<file> | <exact first line of the hunk> |
-   <reason>`, `*` for a whole file), so later pushes skip it.
+   Fit into an existing rule before adding one: widen its wording or bump its ★ instead of a near-duplicate bullet. A lesson that extends an upstream rule (its `**Extends:**` line) goes into that rule. If the user says to keep something local, set `upstream: keep-local` on the lesson (or add a line to `.keep-local.md`: `<skill>/<file> | <exact first line of the hunk> | <reason>`, `*` for a whole file), so later pushes skip it.
 
 5. **Build the PR** in a fresh worktree off `origin/main` (`git branch --no-track review-skills-sync/<yyyy-mm-dd> origin/main`, then `git worktree add`). The `review-skills-sync/` branch prefix is how step 2 finds open sync PRs; always use it. Copy the cleaned skill files as they are, so upstream matches local byte for byte, and write the lessons into their destinations.
    Bump `skills/review-pr-team/REVISION` one step over the PR base when the PR changes anything under `skills/review-pr-team/`, `skills/contributing/` or `skills/testing/` (CI fails the PR otherwise): PATCH, MINOR or MAJOR per **Skill revision** in `review-pr-team/SKILL.md`. A sync that moves lessons or questions is MINOR. One step per PR: when adding items to an open sync PR that already bumped it, leave it, unless the new items need a bigger step (PATCH to MINOR); then set it one bigger step over the base. Bump it only in the PR worktree, never in the local copy; local gets the new number on the next `pull`.
@@ -176,11 +174,9 @@ A push moves **everything** review-related that upstream does not have yet: ever
 
 Hand this to a **read-only** subagent so the memory files stay out of the main context. Brief:
 
-> For each `*.md` in the memory folder (not `_upstreamed/` or `question-bank.md`), decide whether a rule in
-> `skills/review-pr-team/references/**` or `skills/contributing/references/**` on `origin/main`
-> would have caught the memory's triggering case if a reviewer followed it. Classify it as
-> **covered** (same check), **extends** (an upstream rule is close but the memory adds a case or
-> step; name the rule), or **different**. Return a table: memory, class, upstream file + rule, one-line reason.
+> For each `*.md` in the memory folder (not `_upstreamed/` or `question-bank.md`), decide whether a rule in `skills/review-pr-team/references/**` or `skills/contributing/references/**` on `origin/main` would have caught the memory's triggering case if a reviewer followed it.
+> Classify it as **covered** (same check), **extends** (an upstream rule is close but the memory adds a case or step; name the rule), or **different**.
+> Return a table: memory, class, upstream file + rule, one-line reason.
 > Do not edit anything.
 
 Only send the subagent memories that need a verdict: skip a memory whose `dedup:` frontmatter already names the current `origin/main` SHA, or names an older SHA where `git diff --quiet <old> origin/main -- skills/review-pr-team/references skills/contributing/references` shows the reference files did not change since. A verdict stays fixed until the upstream rules or the memory itself change.

@@ -22,12 +22,11 @@ It runs the same way by hand and unattended (for example, a babysit loop can run
 
 Default repo: `NVIDIA-NeMo/RL`. "You" / "the reviewer" = the `gh`-authenticated user (`gh api user --jq .login`).
 
-**GitLab MR** (argument is a `$GITLAB_HOST/<project>/-/merge_requests/<iid>` URL):
-run the same workflow with the calls in **GitLab MRs** at the end of this file. Every rule and step below still applies; that section only swaps the calls.
+**GitLab MR** (argument is a `$GITLAB_HOST/<project>/-/merge_requests/<iid>` URL): run the same workflow with the calls in **GitLab MRs** at the end of this file. Every rule and step below still applies; that section only swaps the calls.
 
 ## Rules that apply to every step
 
-- **Load the same review rules as `/review-pr-team` before step 2.** Read every `../review-pr-team/references/*.md` next to this skill's folder (and a `details/` file when its rule applies), every `skills/contributing/references/*.md` in the repo checkout (and its linked details file when the rule applies), `../review-pr-team/question-bank.md` and the local `~/.claude/review-memory/<repo>/question-bank.md` if it exists, and every `~/.claude/review-memory/<repo>/*.md` that exists (an empty glob is fine). They bind steps 2, 3 and 6: judging a fix, reviewing new code, and answering an author's question. A rule beats copying nearby code: on #4979 (2026-11-13) this skill answered "keep the new test line full tier" by copying the native line, against the rule that new `run_test` lines must be `fast`, because it had read only the repo's `CLAUDE.md`.
+- **Load the same review rules as `/review-pr-team` before step 1b.** Read every `../review-pr-team/references/*.md` next to this skill's folder (and a `details/` file when its rule applies), every `skills/contributing/references/*.md` in the repo checkout (and its linked details file when the rule applies), `skills/testing/SKILL.md`, `../review-pr-team/question-bank.md` and the local `~/.claude/review-memory/<repo>/question-bank.md` if it exists, and every `~/.claude/review-memory/<repo>/*.md` that exists (an empty glob is fine). They bind steps 1b, 2, 3 and 6: pushing whitelist fixes, judging a fix, reviewing new code, and answering an author's question. A rule beats copying nearby code: on #4979 (2026-11-13) this skill answered "keep the new test line full tier" by copying the native line, against the rule that new `run_test` lines must be `fast`, because it had read only the repo's `CLAUDE.md`.
 - **It may run in the session that wrote or suggested the code.** Only the first review needs fresh eyes: a session that worked on a PR for hours is blind to its own mistakes, so `/review-pr-team` refuses that session. This skill checks asks that review already made, against the code, so it may run there, and in the babysit loop.
 - **No questions. Running this skill is the go-ahead for exactly these, without asking:**
   - close threads it judges fixed or moot (yours, the bot's, and any other reviewer's);
@@ -39,8 +38,7 @@ run the same workflow with the calls in **GitLab MRs** at the end of this file. 
 - **Evidence, not the author's word — but read the word first.** A reply saying "fixed" proves nothing on its own. Still read every reply before judging: it tells you which fix they chose, where it lives, and what they skipped and why. Use it as a map, then check the code at the new head.
 - **Enumerate with GraphQL**, never REST (REST under-reports pending and threaded comments).
 - **One pending review per user per PR, and it is shared with you.** Never delete a pending review that holds anything you wrote. Re-read it live before every change. Every comment shows as your login, mine included, so authorship cannot tell them apart: only the record file (below) can. A comment not in the record is yours: leave it alone. A recorded comment that is gone was deleted on purpose: drop it from the record and do not raise the same point again.
-- **Other reviewers' threads are handled too, approved or not.** Reviewers often leave a review and go, and one person runs this per PR, so closing their fixed threads is fine: push the allowed fix (step 1b), reply `fixed in <sha>` and resolve it. One that is not fixed stays open with no reply:
-  it is the author's work, so the run cannot end `CLEAN`. Never @-mention them. (Seen on #5676: a reviewer's 24 threads waited a day because this rule used to say hands off.)
+- **Other reviewers' threads are handled too, approved or not.** Reviewers often leave a review and go, and one person runs this per PR, so closing their fixed threads is fine: push the allowed fix (step 1b), reply `fixed in <sha>` and resolve it. One that is not fixed stays open with no reply: it is the author's work, so the run cannot end `CLEAN`. Never @-mention them. (Seen on #5676: a reviewer's 24 threads waited a day because this rule used to say hands off.)
 - **Check for someone else's work right before you write.** Another person may run their own loop on the same PR. Re-read the PR head just before a push, and the thread just before a reply or resolve. If either changed since you read it, drop that write and redo that part at the new state.
 - **A resolved thread is not a fixed thread.** Anyone can click resolve. Check every resolved thread of yours, of any other reviewer, and of the review bot against the code, unless you already judged it fixed or moot (`judged` in the record). An author resolving it, or replying "Fixed in <sha>", is a claim to check, not proof (step 2a).
 - **Anchor new comments against the CURRENT head** (`addPullRequestReviewThread` reads `line` against the current head, not the review's commit).
@@ -150,8 +148,7 @@ Verdicts:
 
 **Read the whole reply, not just the code.** An author who resolves their own thread and adds "X is your call" has not finished it. Seen on an internal MR (2026-11-05): the C3 reply said opencv in the Megatron lanes was "your call", the author resolved the thread, verify called it fixed and returned `CLEAN`, and the babysit approved and armed auto-merge before the reviewer saw the question.
 
-**A new runtime requirement the reply mentions is a new finding**, not context. On the same reply:
-"the container does not ship cv2 … the encoder now raises at construction". That changes what the default path needs to run, so stage it in step 6 rather than listing it as a note.
+**A new runtime requirement the reply mentions is a new finding**, not context. On the same reply: "the container does not ship cv2 … the encoder now raises at construction". That changes what the default path needs to run, so stage it in step 6 rather than listing it as a note.
 
 Only mark a thread **fixed** or **moot** when you checked the code yourself or a verifier gave evidence you confirmed. These get closed without a second look, so when in doubt, call it **partial**.
 
@@ -164,12 +161,12 @@ If a PR rebase changed the SHAs, map each SHA the author cites to its new SHA by
 
 ### 2a. Re-check resolved threads
 
-Take every **resolved** thread of yours, the bot's, and any other reviewer's that is not already in `judged` as **fixed** or **moot**. This includes threads the author resolved with a "Fixed in
-<sha>" reply: check that commit's change yourself. Validate each exactly as in step 2. Then:
+Take every **resolved** thread of yours, the bot's, and any other reviewer's that is not already in `judged` as **fixed** or **moot**. This includes threads the author resolved with a "Fixed in <sha>" reply: check that commit's change yourself. Validate each exactly as in step 2. Then:
 
 - **fixed / moot** → leave it resolved and record it in `judged` with the head. If the thread has no `fixed in <sha>` reply from you and no pending review exists, add one (the step 5 reply), so the thread shows it was checked. Otherwise skip the reply. On GitLab, where authors often resolve threads themselves without a word, post nothing: the author already closed it.
 - **partial / not addressed / needs reviewer**, your thread → reopen it (`unresolveReviewThread`) and treat it as an open thread with that verdict.
-- **the same, on a bot or another reviewer's thread** → reopen it and handle it as a new finding (reviewer, step 6) or a line for the reviewer (bot). Either way the run ends with `STOP`.
+- **the same, on a bot or approved reviewer's thread** → reopen it and handle it as a new finding (approved reviewer, step 6) or a line for the reviewer (bot). Either way the run ends with `STOP`.
+- **the same, on a thread from a reviewer who has not approved** → reopen it and leave it open with no reply, as in step 2 (it is the author's work, and it keeps the run from `CLEAN`).
 
 Seen on #5266 (2026-12-10): the author resolved both bot threads with "Fixed in 068d392", and no one checked those fixes before the babysit asked for approval.
 
@@ -193,8 +190,7 @@ Each confirmed finding is a **new finding**.
 
 If the pending review holds this skill's comments from an earlier run, check each against the new head, one comment at a time:
 
-- **The point is now fixed** → delete that one comment (`DELETE repos/$R/pulls/comments/$DB_ID`) and drop it from the record. If it was a follow-up on an old thread, that thread is now **fixed**:
-  close it in step 5.
+- **The point is now fixed** → delete that one comment (`DELETE repos/$R/pulls/comments/$DB_ID`) and drop it from the record. If it was a follow-up on an old thread, that thread is now **fixed**: close it in step 5.
 - **Partly fixed, or the text no longer matches the code** → edit it in place with GraphQL `updatePullRequestReviewComment` (`pullRequestReviewCommentId` = its node id). Keep its C number.
 - **Its line is gone** → delete it and re-add it on the new line (step 6).
 - **Still right** → leave it.
@@ -250,8 +246,8 @@ Re-read the pending review live, then pick the first that matches:
 | any thread is **needs reviewer**, or the report would list anything "for you to decide" | nothing more | `STOP` |
 | a bot thread is not fixed (step 2 or 2a) | nothing more | `STOP` |
 | holds only this skill's `followup` / `reply` comments | publish it (below), then step 8 | `FOLLOWUPS_PUBLISHED` |
-| none, and some of your threads are still open (not addressed) | nothing | `OPEN` |
-| none, none of your or the bot's threads are open, and every resolved one is judged fixed or moot | nothing | `CLEAN` |
+| none, and any thread (yours or another reviewer's) is still open | nothing | `OPEN` |
+| none, no review threads are open (yours, the bot's, or other reviewers'), and every resolved one is judged fixed or moot | nothing | `CLEAN` |
 
 Publish: `gh api repos/$R/pulls/$N/reviews/$REVIEW_ID/events --method POST -f event=COMMENT`, passing `-f body=...` in that same call if the review has a body (a pending body can be lost at submit). Confirm the review state is `COMMENTED`.
 

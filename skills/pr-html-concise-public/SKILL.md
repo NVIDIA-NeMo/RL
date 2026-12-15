@@ -69,8 +69,7 @@ A reader who has never seen the feature cannot judge a bug in it. If the PR adds
 
 **Never ship only a bug page for a PR that introduces a new feature.** A bug page alone tells a reviewer to go fix line 291; it does not tell them whether the design is right, which is the thing they actually have to approve. If you only have budget for one page, write the comparison — the bug belongs in the review comments anyway.
 
-Say your classification out loud to the user before you build, in one line:
-"This is a new feature plus a possible major bug, so I'll make two pages." That gives them a chance to redirect you before you spend the effort.
+Say your classification out loud to the user before you build, in one line: "This is a new feature plus a possible major bug, so I'll make two pages." That gives them a chance to redirect you before you spend the effort.
 
 ---
 
@@ -242,8 +241,7 @@ An inline `<svg>` that carries the whole argument. A reader who looks only at th
 - **Label the states with color and a legend in the figure itself.** Green = fine, red = the problem, gray = ignored. Put the legend inside the SVG, next to what it labels, not in a caption below.
 - **Annotate every arrow** with what call it is and which line does it.
 - Draw the *specific* thing, not a generic box diagram. A grid of 30 numbered prompts colored by fate beats three boxes labeled "loader / buffer / trainer".
-- **Show the data, not just the steps.** In a call-flow or two-path figure, every step box gets the abbreviated value that goes in and comes out, written as code:
-  a short JSON/dict, a struct with its key fields, or a tensor with shape and a few values — `[{role:"user", content:"A: "}, …]` → `"A: Paris"` → `ids [32, 25, 12095]` → `turn 2: tensor([], dtype=int64)`. Use the same tiny input in both lanes, at the same height, so the reader can tell at a glance whether the two sides hold the same thing at each step and spot the one step where they split.
+- **Show the data, not just the steps.** In a call-flow or two-path figure, every step box gets the abbreviated value that goes in and comes out, written as code: a short JSON/dict, a struct with its key fields, or a tensor with shape and a few values — `[{role:"user", content:"A: "}, …]` → `"A: Paris"` → `ids [32, 25, 12095]` → `turn 2: tensor([], dtype=int64)`. Use the same tiny input in both lanes, at the same height, so the reader can tell at a glance whether the two sides hold the same thing at each step and spot the one step where they split.
   A list of function names says what runs; the data says what it does. Abbreviate freely (`…`, `[B=2, S=7]`, the first 3 values), but every value must come from a real run, not be made up. Mark the step where the two lanes differ in red.
   Every shape gets its axes named inline, in each box it appears in (see "Label every shape" under Language).
 - **Draw the data itself whenever the page is about how data is stored, shaped, moved or converted**: a tensor operation across ranks or layouts (context, tensor or expert parallel, sequence packing, a gather, scatter, all-reduce, shard or pad), a container swap (Python lists of objects → packed array buffers), which rows or columns a step keeps or cuts, a padded batch, a format conversion. Pseudocode and text flowcharts make the reader build the picture in their head. Draw the picture for them, using the tiny example's real numbers so every cell can be counted:
@@ -280,12 +278,10 @@ Exemplars (read the first before drawing one):
 
 The figure must have:
 
-- **A dashed box per OS process**, labeled with what it is and how many:
-  `vLLM worker process (Ray actor, GPU) × N`, `writer actor (1 CPU, 0 GPU, same node)`.
+- **A dashed box per OS process**, labeled with what it is and how many: `vLLM worker process (Ray actor, GPU) × N`, `writer actor (1 CPU, 0 GPU, same node)`.
 - **Solid boxes inside it for the classes or methods that do the work**, each with a permalink and the numbered steps (①②③) it runs. Use the same numbers in every column, so a step can be matched across setups. Mark new classes apart from existing ones (for example a green border), with a legend in the figure.
 - **Columns for before and after** (or for each setup), side by side, carrying the same tiny example.
-- **Every arrow labeled with the call and the data that crosses it**, abbreviated:
-  `PrefixPut: keys, byte columns + offsets, tags`. A process boundary is the thing the reader most needs to see crossed.
+- **Every arrow labeled with the call and the data that crosses it**, abbreviated: `PrefixPut: keys, byte columns + offsets, tags`. A process boundary is the thing the reader most needs to see crossed.
 - **Shared storage (TQ, the object store, disk) as its own box**, marked with who reads (R) and who writes (W).
 - **Who creates each process or actor** (a dashed arrow from the call that starts it) and **where it is placed** (same process, pinned to the node, any node).
 
@@ -297,8 +293,7 @@ Use this figure when the page compares **designs** rather than one call: the sam
 
 Call it a **composition diagram** on the page (the "contains / holds a pointer" half of a UML class diagram, drawn inside process and actor boxes), and say so in one line in the legend.
 
-Exemplar (read it before drawing one):
-https://terrykong.github.io/gh-pages-poc/terryk/pr-5023-class-composition.html — vLLM Dynamo on main / Megatron Dynamo in the PR / Megatron after the review's refactor, three columns.
+Exemplar (read it before drawing one): https://terrykong.github.io/gh-pages-poc/terryk/pr-5023-class-composition.html — vLLM Dynamo on main / Megatron Dynamo in the PR / Megatron after the review's refactor, three columns.
 
 The figure must have:
 
@@ -314,8 +309,7 @@ The figure must have:
   - plain box with a strong border: only in this column. These are the differences;
   - **same class, reshaped by a PR** (green fill plus a dash-dot inner line in a fourth color, and a `↻ #N` badge on the title line): the class keeps its name but the PR moved it, split it, or routed part of its work through a new plug-in. Never mark such a class plain green: that hides the refactor.
   Judge "same class" by the code, not the file path or commit. Hatched means the reader would have to read two different classes; "reshaped" means one class whose insides changed.
-- **Every reshaped box opens a before → after popover** on hover, focus or tap (tap pins it; tap outside, Esc or × closes it). The popover shows the refactor as short §6a-style pseudocode, not real code: a `main · file` block and a `#N · file` block, removed lines red and struck through, added lines green, a comment on each moved line saying where it went ("one function becomes these two", "vLLM-only part → `VllmChatBackend`"). Every name is a permalink; end with a "Real code:"
-  line. Make the rows inside each box match the code in every column (same field names, same "made by …" line) so a difference in the box is a real difference.
+- **Every reshaped box opens a before → after popover** on hover, focus or tap (tap pins it; tap outside, Esc or × closes it). The popover shows the refactor as short §6a-style pseudocode, not real code: a `main · file` block and a `#N · file` block, removed lines red and struck through, added lines green, a comment on each moved line saying where it went ("one function becomes these two", "vLLM-only part → `VllmChatBackend`"). Every name is a permalink; end with a "Real code:" line. Make the rows inside each box match the code in every column (same field names, same "made by …" line) so a difference in the box is a real difference.
   Pattern: `<g class="bx rf" data-pop="pop-x" tabindex="0">` in the SVG; one `<div class="pop" id="pop-x" role="dialog" hidden>` per mapping, `position:fixed`, `max-width:min(780px,calc(100vw - 16px))`, `max-height:calc(100vh - 16px)`, `overflow:auto`, code in `<pre>` with `overflow-x:auto`; a `place(pop, box)` function that puts it below the box, flips it above when there is no room, clamps it 8px inside the viewport, and re-places it on scroll. Close on `mouseleave` after ~250 ms unless the pointer moved onto the popover.
   Give every box a `data-key` naming what it is. Hovering, tapping or focusing a box lights up its twins in the other columns and fades the rest, because rows rarely line up exactly. Add a **"Fade shared boxes"** button that dims every same-class box; remember it in `localStorage` inside `try/catch`.
 - **Review asks as borders or badges, never fills**, so they do not collide with the sameness fills: "new in the refactor" in one color, "removed" in a red-bordered box, each comment linked (C1, C5, …).
@@ -352,8 +346,7 @@ Rules:
 - **Shorten names and drop lines that are not the point**: logging, type checks, argument plumbing, error paths that do not matter for this change.
   `tq.put([row])` instead of `sink.stage_generation_prefix(record, ...)`.
 - **Never change what the code does in spirit.** Simplify the words, not the shape. Keep the real concurrency: threads, event loops, background tasks, locks, a generator that pauses while it holds a lock, retries, fallbacks, and which of these run at the same time. Code that runs on a thread pool or as a task must not be written as a plain loop. Give every block a header comment saying where it runs (`# serving event loop`, `# cut thread, one per worker`, `# background task on the serving loop`), and show the other actors that run at the same time and touch the same state (for example, a request that finishes and waits on the same lock). A reader who cannot see the real shape cannot suggest how to improve it.
-- **Permalink every function definition and every key call** to its real line:
-  "before" lines at the base SHA, "after" lines at the head SHA, a proposed fix at the SHA of the file it changes. Links keep the line's color and get a dotted underline, so the block still reads as code.
+- **Permalink every function definition and every key call** to its real line: "before" lines at the base SHA, "after" lines at the head SHA, a proposed fix at the SHA of the file it changes. Links keep the line's color and get a dotted underline, so the block still reads as code.
 - **Align the comments** in each block into one column, two spaces past the longest line that has a comment. Build the blocks with a small script that computes the padding (each line as `(kind, code, comment, link)`); do not pad by hand.
 - Mark review comments inline where they apply: `# C8: these two loops can be one`.
 - Under each block, one "Real code:" line naming the real functions, each linked.
@@ -513,10 +506,8 @@ They are not. They are yours, from an hour ago. Every one of them must be either
 
 **Label every shape where it appears.** A bare `[2, 3, 8, 6]` makes the reader guess what each number is. Wherever a shape shows up on the page — in prose, in a figure label, in a table cell, or in a code comment — name every axis and say what kind of data it is:
 
-> `[2, 3, 8, 6]` = `[images, colors, height, width]` — raw pixels: 2 images,
-> 3 colors (RGB), 8 pixels tall, 6 wide.
-> `[1, 24, 12]` = `[batch, patches, numbers per patch]` — patches: 24 of them,
-> each 2×2 pixels × 3 colors = 12 numbers.
+> `[2, 3, 8, 6]` = `[images, colors, height, width]` — raw pixels: 2 images, 3 colors (RGB), 8 pixels tall, 6 wide.
+> `[1, 24, 12]` = `[batch, patches, numbers per patch]` — patches: 24 of them, each 2×2 pixels × 3 colors = 12 numbers.
 
 Rules:
 
