@@ -3267,9 +3267,20 @@ def test_grpo_train_dynamic_sampling_with_loo_keeps_prompt_group_intact(
     torch.testing.assert_close(captured_rewards[0], expected_training_rewards)
 
 
+@pytest.mark.parametrize(
+    ("round_rewards", "trained_rewards"),
+    [
+        ([[1.0, 1.0, 1.0, 0.0]], [1.0, 0.0]),
+        ([[0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 0.0]], [1.0, 0.0]),
+        ([[0.0, 0.0, 1.0, 0.0], [1.0, 1.0, 1.0, 0.0]], [1.0, 0.0, 1.0, 0.0]),
+    ],
+    ids=["oversampled", "empty-first-round", "cached-groups"],
+)
 def test_grpo_train_dynamic_sampling_reports_trained_rows_as_reward(
     monkeypatch: pytest.MonkeyPatch,
     mock_grpo_components: dict[str, Any],
+    round_rewards: list[list[float]],
+    trained_rewards: list[float],
 ) -> None:
     """`reward` and the jsonl dump use the trained rows; `unfiltered_reward` is pre-filter."""
     uniform_prompt = torch.tensor([1, 2, 3])
@@ -3290,11 +3301,7 @@ def test_grpo_train_dynamic_sampling_reports_trained_rows_as_reward(
     train_dataloader = MagicMock(spec=StatefulDataLoader)
     train_dataloader.__iter__ = lambda _self: iter([two_prompt_batch] * 2)
     train_dataloader.__len__ = MagicMock(return_value=2)
-    # The uniform prompt's group is dropped and the diverse prompt's group is kept.
-    generated_rewards = torch.tensor([1.0, 1.0, 1.0, 0.0])
-    trained_rewards = generated_rewards[2:]
-    # The loop reports the pre-filter rewards cut to the training batch size.
-    unfiltered_rewards = generated_rewards[: len(trained_rewards)]
+    rewards_by_round = iter(round_rewards)
 
     def fake_rollout(*_args: Any, **kwargs: Any) -> tuple[BatchedDataDict, dict]:
         rollout_batch = kwargs["input_batch"]
@@ -3306,7 +3313,7 @@ def test_grpo_train_dynamic_sampling_reports_trained_rows_as_reward(
                     "token_ids": torch.tensor([4]),
                 }
             )
-        rollout_batch["total_reward"] = generated_rewards.clone()
+        rollout_batch["total_reward"] = torch.tensor(next(rewards_by_round))
         return rollout_batch, {"mean_gen_tokens_per_sample": 1.0}
 
     monkeypatch.setattr(
@@ -3333,10 +3340,10 @@ def test_grpo_train_dynamic_sampling_reports_trained_rows_as_reward(
     master_config.grpo.max_num_steps = 1
     master_config.grpo.max_num_epochs = 1
     master_config.grpo.val_period = 0
-    master_config.grpo.num_prompts_per_step = 1
-    master_config.grpo.batch_multiplier = 2
+    master_config.grpo.num_prompts_per_step = len(trained_rewards) // 2
+    master_config.grpo.batch_multiplier = len(round_rewards[0]) // len(trained_rewards)
     master_config.grpo.num_generations_per_prompt = 2
-    master_config.grpo.dynamic_sampling_max_gen_batches = 1
+    master_config.grpo.dynamic_sampling_max_gen_batches = len(round_rewards)
     master_config.grpo.use_dynamic_sampling = True
 
     grpo_mod.grpo_train(
@@ -3357,9 +3364,11 @@ def test_grpo_train_dynamic_sampling_reports_trained_rows_as_reward(
     train_metrics = _logged_train_metrics_with_key(
         mock_grpo_components["logger"], "unfiltered_reward"
     )
-    assert train_metrics["reward"] == pytest.approx(trained_rewards.mean().item())
+    assert train_metrics["reward"] == pytest.approx(
+        torch.tensor(trained_rewards).mean().item()
+    )
     assert train_metrics["unfiltered_reward"] == pytest.approx(
-        unfiltered_rewards.mean().item()
+        torch.tensor(round_rewards).mean().item()
     )
     assert "filtered_reward" not in train_metrics
 
@@ -3370,7 +3379,7 @@ def test_grpo_train_dynamic_sampling_reports_trained_rows_as_reward(
         ].log_batched_dict_as_jsonl.call_args_list
         if call.args[1].startswith("train_data_step")
     ]
-    assert train_dump["rewards"] == trained_rewards.tolist()
+    assert train_dump["rewards"] == trained_rewards
     assert "filtered_rewards" not in train_dump
 
 
