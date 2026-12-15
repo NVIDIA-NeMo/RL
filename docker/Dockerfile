@@ -20,6 +20,8 @@
 #
 # Optional: build only some backends (uv extras); empty builds all of them:
 #   --build-arg NRL_EXTRAS="mcore vllm nemo_gym"
+# Optional: install only some dependency groups (empty installs all):
+#   --build-arg NRL_GROUPS="build"
 # Optional etcd and nats-server binaries for Dynamo serving
 # (policy.generation.dynamo=true; ai-dynamo itself ships in the vLLM venvs):
 #   --build-arg BUILD_DYNAMO=1
@@ -149,26 +151,6 @@ RUN GITHUB_ARTIFACTORY=github.com \
     && cp -r "${CMAKE_INSTALLER}/share/"* /usr/local/share/ \
     && rm -rf "${CMAKE_INSTALLER}" "${CMAKE_INSTALLER}.tar.gz"
 
-# Rust toolchain for setuptools-rust extensions in SGLang. Skipped when SGLang is not built.
-ARG NRL_EXTRAS
-# Removed in favor of NRL_EXTRAS. Declared only so that resolve_extras.sh can see
-# one that is still passed and fail the build.
-ARG SKIP_VLLM_BUILD
-ARG SKIP_SGLANG_BUILD
-ARG SKIP_TRTLLM_BUILD
-ENV PATH="/root/.cargo/bin:$PATH"
-RUN --mount=from=uv-cache-helper,src=/,dst=/tmp/uv-cache-helper <<"EOF" bash -exu -o pipefail
-source /tmp/uv-cache-helper/resolve_extras.sh
-case " $(nrl_wanted_extras) " in
-    *" sglang "*) ;;
-    *) echo "SGLang is not built; skipping the Rust toolchain"; exit 0 ;;
-esac
-curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -sSf https://sh.rustup.rs \
-    | sh -s -- -y --no-modify-path --profile minimal
-rustc --version
-cargo --version
-EOF
-
 # Install uv and python outside /root so an unprivileged runtime UID (for example
 # 65532) can execute them: /root is not traversable by other users, and the project
 # venv's python is a symlink into uv's managed-Python directory.
@@ -275,6 +257,27 @@ ENV CUDNN_PATH=/opt/nemo_rl_venv/lib/python3.13/site-packages/nvidia/cudnn
 # TODO: Remove this workaround once the upstream issue is resolved.
 # See https://github.com/tile-ai/tilelang/issues/3075
 ENV LD_LIBRARY_PATH="/opt/nemo_rl_venv/lib/python3.13/site-packages/z3/lib:/opt/nemo_rl_venv/lib/python3.13/site-packages/nvidia/cudnn/lib:${LD_LIBRARY_PATH}"
+
+# Removed in favor of NRL_EXTRAS. Declared only so that resolve_extras.sh can see
+# one that is still passed and fail the build.
+ARG SKIP_VLLM_BUILD
+ARG SKIP_SGLANG_BUILD
+ARG SKIP_TRTLLM_BUILD
+
+# Rust toolchain for setuptools-rust extensions in SGLang. Skipped when SGLang is not built.
+ENV PATH="/root/.cargo/bin:$PATH"
+RUN --mount=from=uv-cache-helper,src=/,dst=/tmp/uv-cache-helper <<"EOF" bash -exu -o pipefail
+source /tmp/uv-cache-helper/resolve_extras.sh
+wanted=$(nrl_wanted_extras)
+case " $wanted " in
+    *" sglang "*) ;;
+    *) echo "SGLang is not built; skipping the Rust toolchain"; exit 0 ;;
+esac
+curl --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 -sSf https://sh.rustup.rs \
+    | sh -s -- -y --no-modify-path --profile minimal
+rustc --version
+cargo --version
+EOF
 
 # First copy only the dependency files
 COPY --from=nemo-rl pyproject.toml uv.lock ./

@@ -159,6 +159,8 @@ jobs:
           # Match Dockerfile semantics: an empty NRL_EXTRAS builds every extra;
           # otherwise TRT-LLM is built only when the list names trtllm.
           EXTRAS=$(printf '%s\n' "$BUILD_ARGS" | sed -nE 's/^[[:space:]]*NRL_EXTRAS[[:space:]]*=(.*)$/\1/p' | tail -1)
+          # A tab also separates names, as in docker/resolve_extras.sh.
+          EXTRAS=${EXTRAS//[[:space:]]/ }
           if [[ "$EXTRAS" =~ [^[:space:]] && " $EXTRAS " != *" trtllm "* ]]; then
             echo "TRT-LLM build is disabled: NRL_EXTRAS does not list trtllm"
             echo "enabled=false" >> "$GITHUB_OUTPUT"

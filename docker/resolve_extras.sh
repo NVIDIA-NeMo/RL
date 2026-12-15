@@ -13,7 +13,7 @@
 # limitations under the License.
 
 # Which uv extras (backends) an image builds. Sourced by docker/Dockerfile so
-# the base stage, the dependency layer and the TRT-LLM layer all agree.
+# the Rust step, the dependency layer and the TRT-LLM layer all agree.
 
 # Every extra the image can build, in the order the main venv warms them.
 NRL_ALL_EXTRAS="vllm sglang mcore automodel modelopt nemo_gym trtllm"
