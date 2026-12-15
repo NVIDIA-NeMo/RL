@@ -326,7 +326,9 @@ def test_leader_broadcast_preserves_strided_tensors_nccl(
     )
 
 
-def _int16_byte_wire_round_trip_body(rank: int, *, source_device: str) -> None:
+def _int16_byte_wire_round_trip_body(
+    rank: int, *, source_device: str, chunked: bool = False
+) -> None:
     values = torch.arange(-32768, 32768, dtype=torch.int32).to(torch.int16)
     if source_device == "cuda":
         values = values.cuda()
@@ -352,12 +354,15 @@ def _int16_byte_wire_round_trip_body(rank: int, *, source_device: str) -> None:
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(dist, "broadcast", record_broadcast)
+        if chunked:
+            patch.setattr("nemo_rl.data_plane.worker_mixin._BCAST_CHUNK_BYTES", 50_000)
         result = _broadcast_batched_data_dict(
             data, is_leader=rank == 0, src=0, group=dist.group.WORLD
         )
 
     # Each payload covers the complete int16 domain without int32 expansion.
-    assert observed == [(torch.uint8, 131072), (torch.uint8, 131072)], observed
+    sizes = [50_000, 50_000, 31_072] if chunked else [131_072]
+    assert observed == [(torch.uint8, n) for n in sizes] * 2, observed
     assert result["routed_experts"].dtype == torch.int16
     assert result["routed_experts"].device == values.device
     assert torch.equal(result["routed_experts"], values)
@@ -379,12 +384,18 @@ def test_leader_broadcast_int16_uses_two_bytes_per_value(tmp_path: Path) -> None
     not torch.cuda.is_available() or torch.cuda.device_count() < 2,
     reason="two CUDA devices are required for NCCL broadcast",
 )
-@pytest.mark.parametrize("source_device", ["cpu", "cuda"])
+@pytest.mark.parametrize(
+    "source_device,chunked", [("cpu", False), ("cuda", False), ("cpu", True)]
+)
 def test_leader_broadcast_int16_uses_two_bytes_per_value_nccl(
-    tmp_path: Path, source_device: str
+    tmp_path: Path, source_device: str, chunked: bool
 ) -> None:
     _run_two_ranks(
-        partial(_int16_byte_wire_round_trip_body, source_device=source_device),
+        partial(
+            _int16_byte_wire_round_trip_body,
+            source_device=source_device,
+            chunked=chunked,
+        ),
         str(tmp_path / "init_byte_wire_nccl"),
         backend="nccl",
     )

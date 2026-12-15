@@ -68,8 +68,11 @@ from megatron.core.extensions.transformer_engine import TEQuantizationParams
 from megatron.core.inference.shards import build_inference_pg_collection
 from megatron.core.num_microbatches_calculator import update_num_microbatches
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.quantization.quant_config import MatchContext, RecipeConfig
-from megatron.core.quantization.utils import load_quantization_recipe
+from megatron.core.quantization.quant_config import RecipeConfig
+from megatron.core.quantization.utils import (
+    get_quant_config_or_none,
+    load_quantization_recipe,
+)
 from megatron.core.rerun_state_machine import RerunMode, get_rerun_state_machine
 from megatron.core.transformer import MegatronModule
 from megatron.core.transformer.enums import AttnBackend, InferenceCudaGraphScope
@@ -1690,26 +1693,24 @@ def _validate_te_precision_config(
 
 
 def _validate_nvfp4_pertoken_precision_recipe(
-    quant_recipe: RecipeConfig, experts: str = "nvfp4"
+    quant_recipe: RecipeConfig, *, layer: int, trace: bool
 ) -> None:
-    """Check effective module precision under the outer NVFP4 autocast context.
-
-    ``experts`` is the routed experts' expected precision: ``bf16`` under TRACE
-    QAT, which fake-quantizes their operands itself.
-    """
+    """Check one decoder layer's effective precision under outer NVFP4 autocast."""
+    experts = "bf16" if trace else "nvfp4"
     expected_precision = {
-        "decoder.layers.0.self_attention.linear_qkv": "bf16",
-        "decoder.layers.0.self_attention.linear_proj": "bf16",
-        "decoder.layers.0.mlp.experts.linear_fc1": experts,
-        "decoder.layers.0.mlp.experts.linear_fc2": experts,
-        "decoder.layers.0.mlp.linear_fc1": "bf16",
-        "decoder.layers.0.mlp.linear_fc2": "bf16",
-        "decoder.layers.0.mlp.shared_experts.linear_fc1": "bf16",
-        "decoder.layers.0.mlp.shared_experts.linear_fc2": "bf16",
+        "self_attention.linear_qkv": "bf16",
+        "self_attention.linear_proj": "bf16",
+        "mlp.experts.linear_fc1": experts,
+        "mlp.experts.linear_fc2": experts,
+        "mlp.linear_fc1": "bf16",
+        "mlp.linear_fc2": "bf16",
+        "mlp.shared_experts.linear_fc1": "bf16",
+        "mlp.shared_experts.linear_fc2": "bf16",
     }
     mismatches = []
-    for path, expected in expected_precision.items():
-        matched = quant_recipe.match(MatchContext(module_path=path, layer_number=0))
+    for suffix, expected in expected_precision.items():
+        path = f"decoder.layers.{layer}.{suffix}"
+        matched = get_quant_config_or_none(path, quant_recipe)
         params = (
             TEQuantizationParams.parse_from_config(matched)
             if matched is not None
@@ -1734,10 +1735,16 @@ def _validate_nvfp4_pertoken_precision_recipe(
             if actual != expected:
                 mismatches.append(f"{path} ({mode}): expected {expected}, got {actual}")
     if mismatches:
-        raise ValueError(
-            "generation.nvfp4_pertoken_rollout requires a TE recipe with BF16 "
+        requirement = (
+            "TRACE requires BF16 for all TE linears in training and evaluation. "
+            "Use examples/te_precision/all_bf16_trace_qat.yaml."
+            if trace
+            else "generation.nvfp4_pertoken_rollout requires a TE recipe with BF16 "
             "attention, dense MLPs, and shared experts, and routed-expert-only "
-            "NVFP4 in training and evaluation; mismatches: " + "; ".join(mismatches)
+            "NVFP4 in training and evaluation."
+        )
+        raise ValueError(
+            f"{requirement} Precision mismatches: " + "; ".join(mismatches)
         )
 
 
@@ -1905,12 +1912,6 @@ def _apply_precision_config(
     if per_token_rollout is not None:
         assert quant_recipe is not None
 
-        # TRACE QAT runs the routed experts in BF16 on fake-quantized operands.
-        _validate_nvfp4_pertoken_precision_recipe(
-            quant_recipe,
-            experts="bf16" if per_token_rollout.trace.enabled else "nvfp4",
-        )
-
         num_hidden_layers = getattr(
             model_cfg, "num_layers", getattr(model_cfg, "num_hidden_layers", None)
         )
@@ -1926,6 +1927,12 @@ def _apply_precision_config(
             num_layers_at_end_in_bf16=model_cfg.num_layers_at_end_in_bf16,
             expected_additional_ignore=per_token_rollout.additional_ignore,
         )
+        # A layer-specific TE override can quantize TRACE's fake-quantized operands again.
+        trace = per_token_rollout.trace.enabled
+        for layer in range(num_hidden_layers if trace else 1):
+            _validate_nvfp4_pertoken_precision_recipe(
+                quant_recipe, layer=layer, trace=trace
+            )
         print(
             "[fp4_cfg] verified routed-expert NVFP4 coverage and BF16 boundary "
             f"parity: {resolved_ignore}",

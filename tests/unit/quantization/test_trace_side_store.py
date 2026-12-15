@@ -398,7 +398,7 @@ def test_release_aborted_and_late_steps(monkeypatch):
     assert eng.store._rows == 0 and not eng.store._ext_ix
 
 
-def test_trace_sync_on_worker(monkeypatch):
+def test_trace_sync_on_worker(monkeypatch, capsys):
     from nemo_rl.models.generation.vllm.quantization import trace_capture as tc
 
     eng = _Engine(monkeypatch)
@@ -419,6 +419,11 @@ def test_trace_sync_on_worker(monkeypatch):
     assert rows[0].shape == (12, R, K) and rows[1].shape == (0, R, K)
     np.testing.assert_array_equal(rows[0].reshape(12, ROW), a[:12])
     assert "0" not in eng.store._live_prompts
+    tc.trace_sync_on_worker([("1", list(range(8)), [8, 9])], [], [])
+    eng.store.reset_prefix_cache()
+    assert "rows=21 missing=1 prefix_filled=8" in capsys.readouterr().out
+    eng.store.reset_prefix_cache()
+    assert not capsys.readouterr().out
 
 
 def test_cached_prefix_prefers_admission_gen_donor_over_post_refit_recompute(

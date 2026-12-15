@@ -293,6 +293,7 @@ class SideStore:
         self._rows = 0
         self._dead_rows = 0
         self._gen = 0
+        self._capture_counts: collections.Counter[str] = collections.Counter()
         self._prompt_rows: dict[
             int,
             collections.OrderedDict[bytes, tuple[np.ndarray, np.ndarray, np.ndarray]],
@@ -322,6 +323,7 @@ class SideStore:
             if self._closed:
                 return
             self._closed = True
+            self._log_capture_counts()
             self._flush()
             self._q.put(None)
         self._thread.join(timeout=10.0)
@@ -368,8 +370,20 @@ class SideStore:
         self._pending = []
         self._pending_bytes = 0
 
+    def _log_capture_counts(self) -> None:
+        """Report completed requests between prefix-cache resets on the output rank."""
+        counts = self._capture_counts
+        if counts["rows"]:
+            print(
+                f"[trace] rollout rows={counts['rows']} missing={counts['missing']} "
+                f"prefix_filled={counts['prefix_filled']}",
+                flush=True,
+            )
+        counts.clear()
+
     def reset_prefix_cache(self) -> None:
         with self._lock:
+            self._log_capture_counts()
             self._gen += 1
             if not self._pending and not self._q.unfinished_tasks and not self._rid_ix:
                 self._prompt_rows.clear()
@@ -829,6 +843,7 @@ class SideStore:
             for _, d_rows, _ in self._prompt_rows.pop(g).values():
                 self._prompt_cache_bytes -= d_rows.nbytes
         stats = {"prefix_filled": filled, "missing": missing}
+        self._capture_counts.update(rows=sum(map(len, arrays)), **stats)
         return arrays, stats
 
     def _evict_prompt_cache(self) -> None:

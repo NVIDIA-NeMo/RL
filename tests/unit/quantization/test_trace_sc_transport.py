@@ -14,6 +14,7 @@
 """TRACE under SingleController: rows ride the routed-experts column."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -121,6 +122,36 @@ def test_rows_survive_carrier_padding_and_split(lay, monkeypatch):
             assert torch.equal(d1.token_scale[:n], tok)
             assert torch.equal(d1.block_scale[:n].view(torch.uint8), sf)
             assert torch.equal(d2.slots[:n].reshape(n, -1), slots)
+
+
+def test_fc2_matches_experts_after_dispatch_and_rescales_by_probability(monkeypatch):
+    from nemo_rl.models.megatron import trace_apply
+
+    layout = L.TraceLayout(2, 32, 16, (1,))
+    monkeypatch.setattr(trace_apply, "_LAYOUT", layout)
+    slots = torch.zeros(2, layout.fc2_slot_bytes, dtype=torch.uint8)
+    slots[:, 0] = torch.tensor([17, 42])
+    offset = layout.fc2_code_bytes
+    slots[:, offset : offset + 4] = torch.tensor([[2.0], [8.0]]).view(torch.uint8)
+    rows = torch.zeros(1, layout.extra_rows, 2, dtype=torch.uint8)
+    rec = layout.fc2_records[1]
+    rows[:, rec.row_offset :] = encode_fc2(layout, rec, slots.view(1, -1))
+    tr = trace_apply.TraceReplay(1)
+    tr.active_entry = (rows, torch.tensor([[5, 2]]))
+    payload = trace_apply._build_fc2_side_payload(tr, 1, 1, 32, torch.bfloat16)
+    selected, valid = trace_apply._decode_fc2_side_rows(
+        payload.expand(3, -1), torch.tensor([2, 5, 7])
+    )
+    tr.fc2_guide = (selected, valid, [1, 1, 1])
+    tr.fc2_probs = torch.tensor([0.25, 0.75, 1.0])
+
+    quantize = Mock()
+    monkeypatch.setattr(trace_apply, "_fake_quant", quantize)
+    trace_apply._fc2(tr, 1, torch.zeros(3, 16), [1, 1, 1])
+    _, lsb, valid, token_scale, _ = quantize.call_args.args
+    assert valid.tolist() == [True, True, False]
+    assert lsb[:2, 0].tolist() == [42, 17]
+    assert token_scale[:2].tolist() == [2.0, 1.5]
 
 
 def test_routes_without_rows_pass_through(lay, monkeypatch):
@@ -274,9 +305,9 @@ def test_qat_precision_recipe_keeps_routed_experts_bf16():
 
     root = Path(__file__).resolve().parents[3] / "examples/te_precision"
     qat = load_quantization_recipe(str(root / "all_bf16_trace_qat.yaml"))
-    _validate_nvfp4_pertoken_precision_recipe(qat, experts="bf16")
+    _validate_nvfp4_pertoken_precision_recipe(qat, layer=0, trace=True)
     with pytest.raises(ValueError, match="experts.linear_fc1"):
-        _validate_nvfp4_pertoken_precision_recipe(qat)
+        _validate_nvfp4_pertoken_precision_recipe(qat, layer=0, trace=False)
     nvfp4 = load_quantization_recipe(str(root / "attn_bf16_mlp_nvfp4.yaml"))
-    with pytest.raises(ValueError, match="experts.linear_fc1"):
-        _validate_nvfp4_pertoken_precision_recipe(nvfp4, experts="bf16")
+    with pytest.raises(ValueError, match="all_bf16_trace_qat.yaml.*experts.linear_fc1"):
+        _validate_nvfp4_pertoken_precision_recipe(nvfp4, layer=0, trace=True)

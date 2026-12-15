@@ -238,6 +238,39 @@ def test_weight_qat_backup_and_restore_preserves_bf16_master(monkeypatch):
 
 
 @pytest.mark.mcore
+@pytest.mark.parametrize("reference_first", [True, False])
+def test_trace_checks_dispatcher_on_first_install(monkeypatch, reference_first):
+    from megatron.core.extensions.transformer_engine import TEGroupedLinear
+    from megatron.core.transformer.moe.experts import TEGroupedMLP
+    from megatron.core.transformer.moe.moe_layer import MoELayer
+    from megatron.core.transformer.moe.token_dispatcher import (
+        MoEAlltoAllTokenDispatcher,
+    )
+
+    # Keep the real validation and avoid patching Megatron classes across tests.
+    for cls in (MoELayer, MoEAlltoAllTokenDispatcher, TEGroupedMLP):
+        monkeypatch.setattr(cls, "_nrl_trace_fc2", True, raising=False)
+    monkeypatch.setattr(MoELayer, "_nrl_trace_fc1", True, raising=False)
+    monkeypatch.setattr(TEGroupedLinear, "_nrl_trace_qat", True, raising=False)
+    monkeypatch.setenv(trace_apply.QAT_LAYERS_ENV, "1")
+    monkeypatch.setenv(L.LAYERS_ENV, "1")
+    layout = None if reference_first else L.TraceLayout(2, 32, 16, (1,))
+    monkeypatch.setattr(trace_apply, "_LAYOUT", layout)
+    monkeypatch.setattr(trace_apply, "_iter_non_mtp_moe_layers", lambda m: [m])
+    layer = SimpleNamespace(
+        layer_number=2,
+        experts=object(),
+        config=SimpleNamespace(),
+        token_dispatcher=object(),
+    )
+    with pytest.raises(NotImplementedError, match="moe_grouped_gemm"):
+        trace_apply.install_qat(layer)
+    layer.experts = object.__new__(TEGroupedMLP)
+    with pytest.raises(NotImplementedError, match="alltoall|AlltoAll"):
+        trace_apply.install_qat(layer)
+
+
+@pytest.mark.mcore
 def test_reference_uses_qat_without_policy_guidance_from_first_pass(monkeypatch):
     from nemo_rl.models.policy.workers.megatron_policy_worker import (
         MegatronPolicyWorkerImpl,

@@ -552,11 +552,16 @@ def _fc2(tr: TraceReplay, layer: int, x: torch.Tensor, m_splits) -> torch.Tensor
     return _fake_quant(x, lsb, valid, tok, blk)
 
 
-def _validate_moe_layer_for_trace(module: Any, layer: int) -> None:
+def _validate_moe_layer_for_trace(module: Any, *, guided: bool) -> None:
+    from megatron.core.transformer.moe.experts import TEGroupedMLP
     from megatron.core.transformer.moe.token_dispatcher import (
         MoEAlltoAllTokenDispatcher,
     )
 
+    if not isinstance(module.experts, TEGroupedMLP):
+        raise NotImplementedError(
+            "TRACE QAT requires TEGroupedMLP with moe_grouped_gemm=true"
+        )
     if getattr(module.experts, "_with_fused_impl", False):
         raise RuntimeError(
             "TRACE QAT does not support "
@@ -578,7 +583,7 @@ def _validate_moe_layer_for_trace(module: Any, layer: int) -> None:
         raise NotImplementedError("TRACE QAT does not support moe_apply_probs_on_input")
     if getattr(cfg, "moe_latent_size", None):
         raise NotImplementedError("TRACE QAT does not support moe_latent_size")
-    if _LAYOUT is not None and layer in _LAYOUT.fc2_records:
+    if guided:
         td = module.token_dispatcher
         mgr = getattr(td, "_comm_manager", None)
         is_alltoall = isinstance(td, MoEAlltoAllTokenDispatcher)
@@ -726,12 +731,14 @@ def install_qat(model: Any) -> None:
         TEGroupedMLP.forward = mlp_forward
         TEGroupedMLP._nrl_trace_fc2 = True
 
+    # Reference scoring can install QAT before the first replay creates _LAYOUT.
+    guided = trace_layout._parse_layers(os.environ.get(trace_layout.LAYERS_ENV))
     n = 0
     for module in _iter_non_mtp_moe_layers(model):
         layer = module.layer_number - 1
         if not _qat_layer(layer):
             continue
-        _validate_moe_layer_for_trace(module, layer)
+        _validate_moe_layer_for_trace(module, guided=layer in guided)
         module._nrl_trace_qat = True
         for lin in (module.experts.linear_fc1, module.experts.linear_fc2):
             if not hasattr(lin, "_nrl_qat_epoch"):
@@ -757,7 +764,6 @@ def install_qat(model: Any) -> None:
     _INSTALLED_MODEL_IDS.add(model_id)
     if not _LOGGED_INSTALL and n > 0:
         _LOGGED_INSTALL = True
-        guided = trace_layout._parse_layers(os.environ.get(trace_layout.LAYERS_ENV))
         print(
             f"[trace] QAT fake quantization on {n} MoE layers, rollout guidance on "
             f"{len(guided)}",

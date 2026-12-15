@@ -16,7 +16,7 @@ uv run examples/run_grpo_single_controller.py \
   grpo.max_num_steps=2 checkpointing.enabled=false logger.wandb_enabled=false
 ```
 
-Check the resolved TRACE layer lists, the initial quantized refit and the two training updates. An enabled flag alone cannot establish that the rollout provided a valid record for each token.
+Check the resolved TRACE layer lists, the initial quantized refit and the two training updates. At each prefix-cache reset, the output worker logs `[trace] rollout rows=… missing=… prefix_filled=…` for requests collected since the previous reset. The row count excludes the final token that never ran through the model. Missing rows fall back to round-to-nearest after prefix recovery. These counts measure row availability, which does not establish that every layer used valid guidance.
 
 ## Adapt an existing recipe
 
@@ -24,4 +24,4 @@ Use `examples/run_grpo_single_controller.py` with Megatron, per-token NVFP4 vLLM
 
 - Use async vLLM with PP=1, DP=1, one HTTP server and `async_scheduling=false`. Set EP equal to TP when TP exceeds one. Keep `async_rl.recompute_kv_cache_after_weight_updates=true`.
 - For NeMo Gym, enable `token_capture.enabled=true` and keep `token_capture.defer_routed_experts_to_policy=false`. Use non-streaming single-output chat calls. Dynamo and generation prefix recovery are unsupported. Direct async generation does not require Gym.
-- Use Megatron expert tensor parallelism of one and the all-to-all or HybridEP dispatcher. Disable shared-expert overlap, applying routing probabilities to the input, and capacity padding for all-to-all.
+- Use Megatron grouped experts (`TEGroupedMLP` with `moe_grouped_gemm=true`), expert tensor parallelism of one and the all-to-all or HybridEP dispatcher. Disable shared-expert overlap, applying routing probabilities to the input, and capacity padding for all-to-all.

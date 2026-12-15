@@ -2220,6 +2220,33 @@ class TestApplyPrecisionConfig:
         )
         _apply_precision_config(_nvfp4_model_config(), nvfp4_policy, torch.bfloat16)
 
+    @pytest.mark.parametrize("mode", ["training", "evaluation"])
+    def test_trace_rejects_later_layer_nvfp4_override(
+        self, nvfp4_policy: dict[str, Any], mode: str
+    ) -> None:
+        from nemo_rl.models.megatron.setup import _apply_precision_config
+
+        nvfp4_policy["generation"]["nvfp4_pertoken_rollout"]["trace"] = {
+            "enabled": True
+        }
+        path = Path(nvfp4_policy["megatron_cfg"]["te_precision_config_file"])
+        recipe = yaml.safe_load(path.read_text())
+        for projection in ("fc1", "fc2"):
+            recipe["matchers"][f"mlp_{projection}_nvfp4"]["pattern"] = (
+                f"*.layers.30.mlp.experts.linear_{projection}"
+            )
+        if mode == "evaluation":
+            config = recipe["configs"]["nvfp4"]
+            config["evaluation_recipe"] = config["training_recipe"]
+            config["training_recipe"] = {}
+        path.write_text(yaml.safe_dump(recipe, sort_keys=False))
+        with pytest.raises(ValueError) as exc:
+            _apply_precision_config(_nvfp4_model_config(), nvfp4_policy, torch.bfloat16)
+        assert (
+            f"layers.30.mlp.experts.linear_fc1 ({mode}): expected bf16, got nvfp4"
+            in str(exc.value)
+        )
+
     @pytest.mark.parametrize("evaluation", [False, True])
     def test_nvfp4_pertoken_accepts_arbitrary_recipe_keys(
         self, nvfp4_policy: dict[str, Any], evaluation: bool
