@@ -181,6 +181,7 @@ With microbatch size 1 and default chunks, global alignment must therefore be di
 For a longest sequence of 2336 at `CP=1`, the padded target is 2368.
 TQ honors the configured alignment; it does not infer the dispatcher's requirements or change its chunk size.
 The generic TQ calculation also handles dynamic-rounding constraints; AutoModel SC requires that rounding satisfy the model's configured alignment.
+The EP16CP2 recipe enables dynamic batching with `sequence_length_round: 128` to preserve the same per-rank HybridEP alignment.
 
 ## Checkpoint and recovery boundary
 

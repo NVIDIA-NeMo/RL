@@ -71,6 +71,7 @@ This changes floating-point rounding; BF16 full-batch and streaming updates are 
 
 Recovery from an interrupted streaming step restores the last committed checkpoint and its rollout metadata.
 
+Streaming is experimental.
 BF16 gradient differences require fixed-input qualification for each model and recipe.
 Qwen3.5 EP16 has not met the declared 1% gradient-difference limit; long-run reward curves do not replace that check.
 

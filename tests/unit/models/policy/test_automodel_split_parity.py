@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Two-GPU AutoModel split-API parity, paired with MCore's split parity suite.
+"""Multi-GPU AutoModel split-API parity, paired with MCore's split parity suite.
 
 Runs the same GRPO batches through ``Policy.train()`` and through the
 ``begin_train_step`` / ``train_microbatch`` / ``finish_train_step`` path on two
@@ -89,17 +89,20 @@ def _make_policy(
     expert_parallel_size: int,
     logprob_chunk_size: int | None,
     context_parallel_size: int = 1,
+    num_gpus: int = NUM_GPUS,
     precision: str = "bfloat16",
     torch_moe: bool = False,
     dynamic_batching: bool = False,
     batch_size: int = 4,
+    sequence_length: int = SEQ_LEN,
+    sequence_length_round: int = 4,
     optimizer: PytorchOptimizerConfig | None = None,
 ) -> tuple[Policy, RayVirtualCluster]:
     cluster = RayVirtualCluster(
         name=cluster_name,
-        bundle_ct_per_node_list=[NUM_GPUS],
+        bundle_ct_per_node_list=[num_gpus],
         use_gpus=True,
-        num_gpus_per_node=NUM_GPUS,
+        num_gpus_per_node=num_gpus,
         max_colocated_worker_groups=1,
     )
     config = create_test_config(
@@ -141,12 +144,13 @@ def _make_policy(
     }
     config["dynamic_batching"].update(
         enabled=dynamic_batching,
-        train_mb_tokens=64,
-        logprob_mb_tokens=192,
+        train_mb_tokens=sequence_length,
+        logprob_mb_tokens=3 * sequence_length,
+        sequence_length_round=sequence_length_round,
     )
     config["train_global_batch_size"] = batch_size
     config["train_micro_batch_size"] = 2 if dynamic_batching else 1
-    config["make_sequence_length_divisible_by"] = 4
+    config["make_sequence_length_divisible_by"] = sequence_length_round
     config["logprob_chunk_size"] = logprob_chunk_size
     tokenizer = get_tokenizer(config["tokenizer"])
     config["generation"] = configure_generation_config(config["generation"], tokenizer)
@@ -174,14 +178,19 @@ def _make_policy(
     return policy, cluster
 
 
-def _make_grpo_batch(batch_size: int) -> BatchedDataDict:
+def _make_grpo_batch(
+    batch_size: int, *, sequence_length: int = SEQ_LEN
+) -> BatchedDataDict:
     """Deterministic batch with ragged lengths, a masked prefix and a masked row."""
     generator = torch.Generator().manual_seed(731)
-    input_ids = torch.randint(100, 1000, (batch_size, SEQ_LEN), generator=generator)
-    lengths = torch.tensor(
-        [SEQ_LEN - 3 * (row % 4) for row in range(batch_size)], dtype=torch.int32
+    input_ids = torch.randint(
+        100, 1000, (batch_size, sequence_length), generator=generator
     )
-    attention_mask = (torch.arange(SEQ_LEN)[None, :] < lengths[:, None]).float()
+    lengths = torch.tensor(
+        [sequence_length - 3 * (row % 4) for row in range(batch_size)],
+        dtype=torch.int32,
+    )
+    attention_mask = (torch.arange(sequence_length)[None, :] < lengths[:, None]).float()
     token_mask = attention_mask.clone()
     token_mask[:, :8] = 0
     sample_mask = torch.ones(batch_size)
@@ -193,7 +202,7 @@ def _make_grpo_batch(batch_size: int) -> BatchedDataDict:
             "attention_mask": attention_mask,
             "token_mask": token_mask,
             "sample_mask": sample_mask,
-            "advantages": torch.randn(batch_size, SEQ_LEN, generator=generator),
+            "advantages": torch.randn(batch_size, sequence_length, generator=generator),
         }
     )
 
@@ -654,18 +663,25 @@ def test_streaming_split_cp2_matches_full_batch_cp2(
 
 
 @pytest.mark.timeout(900)
-@pytest.mark.parametrize("expert_parallel_size", [1, 2], ids=["dense_dp2", "moe_ep2"])
 @pytest.mark.parametrize("masked_rank", [False, True])
 @pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
+@pytest.mark.parametrize(
+    ("context_parallel_size", "expert_parallel_size"),
+    [(1, 1), (1, 2), (2, 1)],
+    ids=["cp1-dense_dp2", "cp1-moe_ep2", "cp2-dense_dp2"],
+)
 def test_dynamic_tq_matches_fixed_updates(
-    request, expert_parallel_size, masked_rank, streaming
+    request, expert_parallel_size, masked_rank, streaming, context_parallel_size: int
 ):
     """Compare logprobs and SGD updates for the same rows through real TQ workers.
 
     SGD exposes gradient differences without Adam's amplification near zero.
+    CP2 uses 128-token alignment for FP32 ring-SDPA's padded logsumexp buffers.
+    Qwen3-MoE CP2 requires TE attention, which does not support FP32 CP.
     """
-    if torch.cuda.device_count() < NUM_GPUS:
-        pytest.skip("Requires two CUDA GPUs")
+    num_gpus = NUM_GPUS * context_parallel_size
+    if torch.cuda.device_count() < num_gpus:
+        pytest.skip(f"Requires {num_gpus} CUDA GPUs")
     model_path = str(
         request.getfixturevalue(
             "tiny_fp32_model_path"
@@ -674,20 +690,30 @@ def test_dynamic_tq_matches_fixed_updates(
         )
     )
     optimizer = PytorchOptimizerConfig(name="torch.optim.SGD", kwargs={"lr": 0.05})
+    sequence_scale = 4 if context_parallel_size > 1 else 1
+    sequence_length = SEQ_LEN * sequence_scale
+    sequence_round = 128 if context_parallel_size > 1 else 4
+    logprob_chunk_size = 16 if context_parallel_size > 1 else None
     policy, cluster = _make_policy(
         model_path,
         "automodel-dynamic-oracle",
         expert_parallel_size=expert_parallel_size,
-        logprob_chunk_size=None,
+        logprob_chunk_size=logprob_chunk_size,
+        context_parallel_size=context_parallel_size,
+        num_gpus=num_gpus,
         precision="float32",
         torch_moe=True,
         batch_size=6,
+        sequence_length=sequence_length,
+        sequence_length_round=sequence_round,
         optimizer=optimizer,
     )
-    data = _make_grpo_batch(6)
-    data["input_lengths"] = torch.tensor([64, 8, 48, 12, 24, 16], dtype=torch.int32)
+    data = _make_grpo_batch(6, sequence_length=sequence_length)
+    data["input_lengths"] = (
+        torch.tensor([64, 8, 48, 12, 24, 16], dtype=torch.int32) * sequence_scale
+    )
     data["attention_mask"] = (
-        torch.arange(SEQ_LEN)[None, :] < data["input_lengths"][:, None]
+        torch.arange(sequence_length)[None, :] < data["input_lengths"][:, None]
     ).float()
     data["token_mask"] = data["attention_mask"].clone()
     data["token_mask"][:, :4] = 0
@@ -706,11 +732,15 @@ def test_dynamic_tq_matches_fixed_updates(
         model_path,
         "automodel-dynamic-tq",
         expert_parallel_size=expert_parallel_size,
-        logprob_chunk_size=None,
+        logprob_chunk_size=logprob_chunk_size,
+        context_parallel_size=context_parallel_size,
+        num_gpus=num_gpus,
         precision="float32",
         torch_moe=True,
         dynamic_batching=True,
         batch_size=6,
+        sequence_length=sequence_length,
+        sequence_length_round=sequence_round,
         optimizer=optimizer,
     )
     try:
@@ -733,7 +763,8 @@ def test_dynamic_tq_matches_fixed_updates(
             meta, dp_world=policy_dp, dynamic_batching_args=train_args
         )
         assert metas[0].extra_info["micro_batch_indices"] == [[[0, 2], [2, 3]]]
-        assert metas[0].extra_info["micro_batch_lengths"] == [[24, 64]]
+        expected_lengths = [128, 256] if context_parallel_size > 1 else [24, 64]
+        assert metas[0].extra_info["micro_batch_lengths"] == [expected_lengths]
         dispatches = (meta.slice(0, 4), meta.slice(4, 6)) if streaming else (meta,)
         policy.prepare_for_lp_inference()
         for dispatch in dispatches:

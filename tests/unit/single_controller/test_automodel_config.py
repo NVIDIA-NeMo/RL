@@ -181,12 +181,16 @@ def test_megatron_unchanged(config):
 
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
-def test_dynamic_batching_supported(config, streaming):
+@pytest.mark.parametrize("context_parallel_size", [1, 2], ids=["cp1", "cp2"])
+def test_dynamic_batching_supported(config, streaming, context_parallel_size):
+    alignment = 64 * context_parallel_size
+    config["policy"]["automodel_cfg"]["context_parallel_size"] = context_parallel_size
+    config["policy"]["make_sequence_length_divisible_by"] = alignment
     config["policy"]["dynamic_batching"].update(
         enabled=True,
         train_mb_tokens=1024,
         logprob_mb_tokens=2048,
-        sequence_length_round=64,
+        sequence_length_round=alignment,
     )
     if streaming:
         config["async_rl"].update(
@@ -200,12 +204,12 @@ def test_dynamic_batching_supported(config, streaming):
     [
         ("policy.dynamic_batching.sequence_length_round", 0, "sequence_length_round"),
         ("policy.make_sequence_length_divisible_by", 3, "divisible"),
+        ("policy.make_sequence_length_divisible_by", 128, "divisible"),
         ("policy.dynamic_batching.train_mb_tokens", 1, "train_mb_tokens"),
         ("policy.dynamic_batching.logprob_mb_tokens", 1, "logprob_mb_tokens"),
         ("policy.max_total_sequence_length", 1025, "padded"),
         ("policy.sequence_packing.enabled", True, "sequence_packing"),
         ("grpo.use_dynamic_sampling", True, "use_dynamic_sampling"),
-        ("policy.automodel_cfg.context_parallel_size", 2, "context_parallel_size"),
     ],
 )
 def test_dynamic_unsupported_combinations(config, path, value, error):
