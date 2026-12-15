@@ -59,7 +59,7 @@ With this version of Gym, rows for either environment cause training setup to fa
 
 The Bash example below uses `jq` to skip those rows in your local data before the split.
 This changes the training mix. The last 100 remaining rows of each blend form the validation set.
-If your Gym version still provides both servers, set `filter_removed=false` in the example.
+Keep `filter_removed=true` with the recipes in this repository: they no longer load either server, so these rows fail setup on any Gym version. Set it to `false` only for a recipe that still lists both servers' config paths, on a Gym version that still provides them.
 
 ```bash
 (
@@ -99,7 +99,7 @@ The RLVR stage consists of 3 sub-stages with different data blends and the SWE R
 
 ### Build sandbox container
 
-The launch scripts start a NeMo-Skills sandbox container next to the training job and require `SANDBOX_CONTAINER`. To build the sandbox container, use the [NeMo-Skills Dockerfile](https://github.com/NVIDIA-NeMo/Skills/blob/main/dockerfiles/Dockerfile.sandbox):
+The launch scripts start a NeMo-Skills sandbox container next to the training job and require `SANDBOX_CONTAINER`. NeMo-Skills `main` no longer has the sandbox, so build the container from the pinned commit below, using its [Dockerfile](https://github.com/NVIDIA-NeMo/Skills/blob/a5da59797890284af4df1c2a9c10990b33623a9d/dockerfiles/Dockerfile.sandbox):
 
 ```bash
 git clone https://github.com/NVIDIA-NeMo/Skills.git

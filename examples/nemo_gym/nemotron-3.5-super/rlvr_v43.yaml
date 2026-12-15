@@ -85,9 +85,10 @@ env:
     code_gen_environment_server:
       environment_servers:
         single_agent_turn_legacy:
-          # Gym defaults to 8 active episodes per worker. Each grade can use up to 1 CPU and 6 GiB.
-          # Divide the available grading capacity across all workers sharing the provider.
-          max_concurrent_episodes: 8
+          # Gym defaults to 8 active episodes per worker, and an episode holds its slot through generation.
+          # 2048 keeps the grading ceiling that num_processes set before this bump.
+          # Each grade can use up to 1 CPU and 6 GiB. Lower it if this job's share is smaller.
+          max_concurrent_episodes: 2048
     code_gen_simple_agent:
       responses_api_agents:
         simple_agent:
