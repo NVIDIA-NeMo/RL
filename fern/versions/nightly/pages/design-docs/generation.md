@@ -261,14 +261,14 @@ The mappings are partial overrides: omitted values come from the selected wrappe
 - `model_token` is the model-specific placeholder that is later replaced by multimodal embeddings.
   - Example: `model_token: "<image>"` lowers one structured image block to `<image>` before tokenization.
 - `prefix` and `suffix` wrap each model placeholder.
-  - Example: `prefix: "<img />"`, `model_token: "<image>"`, and
-    `suffix: "</img>"` produce `<img /><image></img>`.
+  - Example: `prefix: "<img>"`, `model_token: "<image>"`, and
+    `suffix: "</img>"` produce `<img><image></img>`.
 - `content_part_separator` joins adjacent structured content parts before the
   chat template is applied.
   - Example: Given a text part `Describe this` followed by an image block,
     `content_part_separator: "\n"` produces
-    `Describe this\n<img /><image></img>` instead of
-    `Describe this<img /><image></img>`.
+    `Describe this\n<img><image></img>` instead of
+    `Describe this<img><image></img>`.
 - `input_marker` removes a marker already present in incoming text when the
   same message also contains structured media. Current built-in wrappers leave
   this setting unset.
@@ -278,14 +278,14 @@ The mappings are partial overrides: omitted values come from the selected wrappe
     two video markers.
 - `expansion_mode` controls how compact media placeholders are expanded.
   - `single` emits one compact model placeholder per structured media item.
-    - Example: A video block initially becomes one `<img /><image></img>` span;
+    - Example: A video block initially becomes one `<img><image></img>` span;
       the `<image>` token is expanded internally to the number of projected
       video features.
   - `temporal_patch` rewrites one compact video placeholder into one
     placeholder per temporal tubelet before feature expansion.
     - Example: Four frames with temporal patch size `2` form two tubelets, so
       the compact video span is rewritten as
-      `<img /><image></img> <img /><image></img>`: one span for frames 1–2 and one
+      `<img><image></img> <img><image></img>`: one span for frames 1–2 and one
       for frames 3–4.
 - `include_frame_timestamps_for_nemotron_vl: true` adds the sampled-frame times
   to each temporal-patch span. This option is valid only with
@@ -294,8 +294,8 @@ The mappings are partial overrides: omitted values come from the selected wrappe
     `2`, the prompt fragment becomes:
 
     ```text
-    Frame 1 sampled at 0.00 seconds and frame 2 sampled at 1.00 seconds: <img /><image></img>
-    Frame 3 sampled at 2.00 seconds and frame 4 sampled at 3.00 seconds: <img /><image></img>
+    Frame 1 sampled at 0.00 seconds and frame 2 sampled at 1.00 seconds: <img><image></img>
+    Frame 3 sampled at 2.00 seconds and frame 4 sampled at 3.00 seconds: <img><image></img>
     ```
 
 Omitting `data.default.video_sampling_style` keeps the default/simple video path. To opt into Nemotron-VL sampling, set the style explicitly:
