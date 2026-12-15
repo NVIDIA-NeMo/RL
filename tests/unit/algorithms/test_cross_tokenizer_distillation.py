@@ -48,6 +48,8 @@ from nemo_rl.algorithms.cross_tokenizer_distillation import (
     MasterConfig,
     TeacherConfig,
     _default_off_policy_distillation_save_state,
+    assert_teacher_student_batch_grid,
+    assert_xtoken_ipc_node_local,
     export_teacher_logits_and_pack,
     setup,
     validate,
@@ -347,7 +349,7 @@ def _patched_setup_call(master_config, *, student_vocab=32, teacher_vocab=24):
 def test_collator_cli_overrides_reach_setup(config_name: str) -> None:
     """Both documented recipes accept ordinary overrides before schema loading."""
     register_omegaconf_resolvers()
-    config_path = Path(__file__).resolve().parents[4] / "examples/configs" / config_name
+    config_path = Path(__file__).resolve().parents[3] / "examples/configs" / config_name
     loaded = load_config(config_path)
     overridden = parse_hydra_overrides(
         loaded,
@@ -524,6 +526,84 @@ def test_setup_val_dataloader_gating(
         assert val_dl is not None
     else:
         assert val_dl is None
+
+
+# ---------------------------------------------------------------------------
+# Setup checks: batch grid and IPC node locality
+# ---------------------------------------------------------------------------
+
+
+class TestAssertTeacherStudentBatchGrid:
+    def _check(self, **kw):
+        args = dict(
+            global_batch_size=8,
+            student_gbs=8,
+            teacher_gbs=8,
+            student_dp=4,
+            teacher_dp=2,
+            student_mbs=1,
+            teacher_mbs=1,
+        )
+        args.update(kw)
+        assert_teacher_student_batch_grid(**args)
+
+    def test_valid_passes(self):
+        self._check()
+
+    def test_gbs_disagreement_raises(self):
+        with pytest.raises(AssertionError):
+            self._check(student_gbs=4)
+
+    def test_not_divisible_by_dp_raises(self):
+        with pytest.raises(AssertionError):
+            self._check(global_batch_size=6, student_gbs=6, teacher_gbs=6)
+
+    def test_not_divisible_by_mbs_raises(self):
+        with pytest.raises(AssertionError):
+            self._check(student_mbs=3)
+
+
+class TestAssertXtokenIpcNodeLocal:
+    def _check(self, **kw):
+        args = dict(
+            num_nodes=2,
+            gpus_per_node=4,
+            student_tp=2,
+            student_cp=2,
+            teacher_tp=2,
+            teacher_cp=2,
+            student_dp=1,
+            teacher_dp=1,
+        )
+        args.update(kw)
+        assert_xtoken_ipc_node_local(**args)
+
+    def test_single_node_always_ok(self):
+        # Even an otherwise-disallowed multi-node grid passes on one node.
+        self._check(num_nodes=1, student_dp=1, teacher_dp=2, teacher_tp=4, teacher_cp=2)
+
+    def test_multinode_matched_grid_ok(self):
+        self._check()
+
+    def test_multinode_mismatched_dp_raises(self):
+        with pytest.raises(AssertionError):
+            self._check(student_dp=1, teacher_dp=2)
+
+    def test_multinode_mismatched_group_raises(self):
+        with pytest.raises(AssertionError):
+            self._check(student_tp=1, teacher_tp=2)  # groups 2 vs 4
+
+    def test_multinode_group_exceeds_node_raises(self):
+        with pytest.raises(AssertionError):
+            self._check(
+                gpus_per_node=2, student_tp=2, student_cp=2, teacher_tp=2, teacher_cp=2
+            )  # group 4 > 2
+
+    def test_multinode_group_not_node_aligned_raises(self):
+        with pytest.raises(AssertionError):
+            self._check(
+                gpus_per_node=6, student_tp=2, student_cp=2, teacher_tp=2, teacher_cp=2
+            )  # 6 % 4 != 0
 
 
 # ---------------------------------------------------------------------------
