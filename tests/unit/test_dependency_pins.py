@@ -131,12 +131,30 @@ def test_required_uv_version_matches_dockerfile(dockerfile: str) -> None:
     required = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["tool"]["uv"][
         "required-version"
     ]
-    installed = re.findall(
-        r"^ARG\s+UV_VERSION=(\S+)", (REPO_ROOT / dockerfile).read_text(), re.MULTILINE
+    specifiers = list(SpecifierSet(required))
+    assert len(specifiers) == 1 and specifiers[0].operator == "==", (
+        f"expected a single exact uv pin in pyproject.toml, got '{required}'"
     )
-    assert installed == [required.removeprefix("==")], (
+    installed = re.findall(
+        r"^ARG\s+UV_VERSION=([^\s#]+)",
+        (REPO_ROOT / dockerfile).read_text(),
+        re.MULTILINE,
+    )
+    assert installed == [specifiers[0].version], (
         f"{dockerfile} installs uv {installed} but pyproject.toml requires '{required}'. "
         f"Set both to the same version and run `uv lock` with it in the same commit."
+    )
+
+
+def test_install_docs_name_the_required_uv_version() -> None:
+    required = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["tool"]["uv"][
+        "required-version"
+    ]
+    version = required.removeprefix("==")
+    docs = (REPO_ROOT / "docs/about/installation.md").read_text()
+    assert f"astral.sh/uv/{version}/install.sh" in docs and f"uv=={version}" in docs, (
+        f"docs/about/installation.md must install uv {version}, the version "
+        f"pyproject.toml requires"
     )
 
 
