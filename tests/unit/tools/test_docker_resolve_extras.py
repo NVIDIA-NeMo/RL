@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import re
 import subprocess
 from pathlib import Path
 
@@ -86,3 +87,41 @@ def test_removed_skip_arg_fails(removed: str) -> None:
     assert f"{removed} was removed" in result.stderr
     assert "NRL_EXTRAS" in result.stderr
     assert _run("nrl_skipped_extras", **{removed: "1"}).returncode != 0
+
+
+DOCKERFILE = REPO_ROOT / "docker" / "Dockerfile"
+RESOLVE_ARGS = (
+    "NRL_EXTRAS",
+    "SKIP_VLLM_BUILD",
+    "SKIP_SGLANG_BUILD",
+    "SKIP_TRTLLM_BUILD",
+)
+
+
+def test_dockerfile_assigns_resolved_extras_to_a_variable() -> None:
+    # Under `bash -e`, a failed $(...) stops the script only in a plain assignment.
+    # Inside `case " $(...) " in` the error is lost and the build goes on.
+    calls = [
+        line.strip()
+        for line in DOCKERFILE.read_text().splitlines()
+        if re.search(r"\bnrl_(wanted|skipped)_extras\b", line)
+    ]
+    assert calls
+    for line in calls:
+        assert re.fullmatch(r"\w+=\$\(nrl_(wanted|skipped)_extras\)", line), line
+
+
+def test_stages_that_resolve_extras_declare_its_args() -> None:
+    stages = re.split(r"^(?=FROM )", DOCKERFILE.read_text(), flags=re.M)
+    checked = 0
+    for stage in stages:
+        start = 0
+        while (
+            at := stage.find("source /tmp/uv-cache-helper/resolve_extras.sh", start)
+        ) != -1:
+            declared = set(re.findall(r"^ARG (\w+)", stage[:at], flags=re.M))
+            missing = [arg for arg in RESOLVE_ARGS if arg not in declared]
+            assert not missing, (stage.splitlines()[0], missing)
+            checked += 1
+            start = at + 1
+    assert checked
