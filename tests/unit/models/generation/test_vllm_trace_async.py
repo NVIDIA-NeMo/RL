@@ -89,6 +89,7 @@ def test_release_alone_is_sent():
         trace = AsyncTraceCollector(eng.rpc)
         trace.release("x")
         await trace._task
+        assert trace._task is None
         assert eng.calls == [([], [], ["x"])]
 
     asyncio.run(main())

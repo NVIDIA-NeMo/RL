@@ -168,6 +168,8 @@ class AsyncTraceCollector:
         while True:
             with self._lock:
                 if not self._collect and not self._release:
+                    # Another loop can enqueue work before this task is marked done.
+                    self._task = None
                     return
                 batch, self._collect = self._collect, []
                 register, self._register = self._register, []
@@ -200,4 +202,5 @@ class AsyncTraceCollector:
                 # failed RPC was in flight; never spin on failed releases alone.
                 with self._lock:
                     if not self._collect:
+                        self._task = None
                         return

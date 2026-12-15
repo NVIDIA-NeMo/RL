@@ -228,6 +228,7 @@ def _broadcast_batched_data_dict(
     is_leader: bool,
     src: int,
     group: Any,
+    before_broadcast: Callable[[BatchedDataDict[Any]], None] | None = None,
 ) -> BatchedDataDict[Any]:
     """Broadcast a BatchedDataDict from ``src`` to all ranks in ``group``.
 
@@ -254,6 +255,8 @@ def _broadcast_batched_data_dict(
     if is_leader:
         try:
             assert data is not None, "leader must provide non-None data"
+            if before_broadcast is not None:
+                before_broadcast(data)
             descriptor: list[Any] = []
             for k, v in data.items():
                 if isinstance(v, torch.Tensor) and v.is_nested:
@@ -311,7 +314,7 @@ def _broadcast_batched_data_dict(
             raise leader_error
         error_type, error_message = contents
         raise RuntimeError(
-            f"Broadcast source rank {src} failed while describing its batch "
+            f"Broadcast source rank {src} failed while preparing its batch "
             f"({error_type}): {error_message}"
         )
 
@@ -661,8 +664,6 @@ class TQWorkerMixin:
                     )
                 else:
                     data = self._maybe_assemble_routed_experts(meta, data)
-                if before_broadcast is not None:
-                    before_broadcast(data)
             else:
                 data = None
             data = _broadcast_batched_data_dict(
@@ -670,6 +671,7 @@ class TQWorkerMixin:
                 is_leader=is_leader,
                 src=leader,
                 group=replica_group,
+                before_broadcast=before_broadcast,
             )
             if wire_layout != layout:
                 data = pad_batch(

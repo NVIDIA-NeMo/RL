@@ -124,7 +124,13 @@ def test_rows_survive_carrier_padding_and_split(lay, monkeypatch):
             assert torch.equal(d2.slots[:n].reshape(n, -1), slots)
 
 
-def test_fc2_matches_experts_after_dispatch_and_rescales_by_probability(monkeypatch):
+@pytest.mark.parametrize(
+    ("dtype", "expert"),
+    [(torch.int8, 127), (torch.int16, 128), (torch.int16, 32767), (torch.int32, 32768)],
+)
+def test_fc2_matches_experts_after_dispatch_and_rescales_by_probability(
+    monkeypatch, dtype, expert
+):
     from nemo_rl.models.megatron import trace_apply
 
     layout = L.TraceLayout(2, 32, 16, (1,))
@@ -137,11 +143,17 @@ def test_fc2_matches_experts_after_dispatch_and_rescales_by_probability(monkeypa
     rec = layout.fc2_records[1]
     rows[:, rec.row_offset :] = encode_fc2(layout, rec, slots.view(1, -1))
     tr = trace_apply.TraceReplay(1)
-    tr.active_entry = (rows, torch.tensor([[5, 2]]))
+    tr.active_entry = (rows, torch.tensor([[expert, 0]], dtype=dtype))
     payload = trace_apply._build_fc2_side_payload(tr, 1, 1, 32, torch.bfloat16)
     selected, valid = trace_apply._decode_fc2_side_rows(
-        payload.expand(3, -1), torch.tensor([2, 5, 7])
+        payload.expand(3, -1), torch.tensor([0, expert, 7]), id_dtype=dtype
     )
+    tr.active_entry = (rows, torch.tensor([[expert, -1]], dtype=dtype))
+    missing = trace_apply._build_fc2_side_payload(tr, 1, 1, 32, torch.bfloat16)
+    _, has_match = trace_apply._decode_fc2_side_rows(
+        missing, torch.tensor([0]), id_dtype=dtype
+    )
+    assert not has_match.item()
     tr.fc2_guide = (selected, valid, [1, 1, 1])
     tr.fc2_probs = torch.tensor([0.25, 0.75, 1.0])
 

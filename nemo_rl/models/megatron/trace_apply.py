@@ -51,7 +51,6 @@ from nemo_rl.quantization.trace import layout as trace_layout
 QAT_LAYERS_ENV = "NRL_TRACE_QAT_LAYERS"
 
 _LAYOUT: Optional[trace_layout.TraceLayout] = None
-_FC2_REC_BYTES_IDS = 2  # int16 expert id (+1, 0 = none) per top-k slot
 _QAT_EPOCH = 0
 _INSTALLED_MODEL_IDS: set[int] = set()
 _LOGGED_INSTALL = False
@@ -348,16 +347,17 @@ def _build_fc2_side_payload(
         )
     dec = trace_layout.decode_fc2(_LAYOUT, rows, layer)
     topk = _LAYOUT.topk
-    id_bytes = _FC2_REC_BYTES_IDS * topk
-    ids = layer_routes.to(torch.int32)
-    ids = torch.where(ids >= 0, ids + 1, torch.zeros_like(ids)).to(torch.int16)
+    # Preserve the signed route dtype and its -1 sentinel through expert dispatch.
+    id_bytes = layer_routes.element_size() * topk
     nbytes = hidden * torch.finfo(dtype).bits // 8
     g = torch.zeros(n_tokens, nbytes, dtype=torch.uint8, device=rows.device)
     g[:, 0 : trace_layout.MARKER_BYTES] = torch.where(
         dec.valid.view(-1, 1), trace_layout.MARKER, 0
     ).to(torch.uint8)
     o = trace_layout.MARKER_BYTES
-    g[:, o : o + id_bytes] = ids.contiguous().view(torch.uint8).view(n_tokens, id_bytes)
+    g[:, o : o + id_bytes] = (
+        layer_routes.contiguous().view(torch.uint8).view(n_tokens, id_bytes)
+    )
     o += id_bytes
     slots = dec.slots.reshape(n_tokens, -1)
     if o + slots.shape[1] > nbytes:
@@ -369,10 +369,10 @@ def _build_fc2_side_payload(
 
 
 def _decode_fc2_side_rows(
-    g: torch.Tensor, expert_of_row: torch.Tensor
+    g: torch.Tensor, expert_of_row: torch.Tensor, *, id_dtype: torch.dtype
 ) -> tuple[torch.Tensor, torch.Tensor]:
     topk, nb = _LAYOUT.topk, _LAYOUT.fc2_slot_bytes
-    id_bytes = _FC2_REC_BYTES_IDS * topk
+    id_bytes = id_dtype.itemsize * topk
     m = trace_layout.MARKER_BYTES
     # Explicit width: an EP rank can receive zero rows.
     b = (
@@ -383,12 +383,10 @@ def _decode_fc2_side_rows(
     marker_ok = (b[:, 0:m] == trace_layout.MARKER).all(dim=1)
     ids = (
         b[:, m : m + id_bytes]
-        .contiguous()
-        .view(torch.int16)
-        .view(-1, topk)
-        .to(torch.int64)
+        .clone(memory_format=torch.contiguous_format)
+        .view(id_dtype)
     )
-    hit = ids == (expert_of_row.view(-1, 1) + 1)
+    hit = ids == expert_of_row.view(-1, 1)
     k = hit.to(torch.int8).argmax(dim=1)
     slots = b[:, m + id_bytes : m + id_bytes + topk * nb].view(-1, topk, nb)
     rows = slots[torch.arange(slots.shape[0], device=slots.device), k]
@@ -449,7 +447,7 @@ def _side_dispatch_fc2(moe_layer, hidden_states: torch.Tensor) -> None:
         )
     expert = local + int(moe_layer.local_expert_indices[0])
     tr.fc2_guide = (
-        *_decode_fc2_side_rows(g_rows, expert),
+        *_decode_fc2_side_rows(g_rows, expert, id_dtype=tr.active_entry[1].dtype),
         tpe_list if tpe_list is not None else tpe.tolist(),
     )
 
@@ -471,9 +469,10 @@ def _alltoall_fc2_rows(
             "TRACE fc2 does not support moe_pad_expert_input_to_capacity (drop_and_pad)"
         )
     n_tok = td.hidden_shape_before_permute[0]
+    id_dtype = tr.active_entry[1].dtype
     need = (
         trace_layout.MARKER_BYTES
-        + _FC2_REC_BYTES_IDS * _LAYOUT.topk
+        + id_dtype.itemsize * _LAYOUT.topk
         + _LAYOUT.topk * _LAYOUT.fc2_slot_bytes
     )
     width = -(-need // 128) * 64
@@ -511,7 +510,7 @@ def _alltoall_fc2_rows(
     local = torch.repeat_interleave(torch.arange(tpe.numel(), device=g.device), tpe)
     expert = local + int(td.local_expert_indices[0])
     tr.fc2_guide = (
-        *_decode_fc2_side_rows(g, expert),
+        *_decode_fc2_side_rows(g, expert, id_dtype=id_dtype),
         tpe_list if tpe_list is not None else tpe.tolist(),
     )
 

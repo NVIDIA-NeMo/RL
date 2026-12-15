@@ -271,6 +271,19 @@ def _unsupported_type_body(rank: int):
     )
 
 
+def _trace_stage_error_body(rank: int):
+    def fail_on_leader(data):
+        raise ValueError("TRACE staging failed")
+
+    _broadcast_batched_data_dict(
+        BatchedDataDict() if rank == 0 else None,
+        is_leader=rank == 0,
+        src=0,
+        group=dist.group.WORLD,
+        before_broadcast=fail_on_leader,
+    )
+
+
 def _tensor_layout_round_trip_body(rank: int, *, source_device: str) -> None:
     device = torch.device(source_device)
     if device.type == "cuda":
@@ -445,6 +458,15 @@ def test_packed_tensor_broadcast_rejects_oversized_payload():
 
     with pytest.raises(ValueError, match="shapes describe 2 elements"):
         header.rebuild_from_broadcast_parts(shapes, torch.ones(3))
+
+
+def test_trace_stage_error_reaches_all_ranks(tmp_path):
+    results = _collect_two_rank_results(
+        _trace_stage_error_body, str(tmp_path / "init_stage_error")
+    )
+    assert results[0][1].startswith("err: ValueError:")
+    assert results[1][1].startswith("err: RuntimeError:")
+    assert all("TRACE staging failed" in outcome for _, outcome in results)
 
 
 def test_leader_broadcast_reports_descriptor_error_to_all_ranks(tmp_path):
@@ -624,10 +646,12 @@ def _trace_scatter_body(rank: int):
                     data[ROUTED_EXPERTS_FIELD] = torch.nested.nested_tensor_from_jagged(
                         values, torch.tensor([0, 300, 307])
                     )
-                if before_broadcast is not None:
-                    before_broadcast(data)
             return _broadcast_batched_data_dict(
-                data, is_leader=rank == 0, src=0, group=group
+                data,
+                is_leader=rank == 0,
+                src=0,
+                group=group,
+                before_broadcast=before_broadcast,
             )
 
         def select(_, t):

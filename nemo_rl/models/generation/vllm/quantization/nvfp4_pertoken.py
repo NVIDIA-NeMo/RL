@@ -208,7 +208,6 @@ class NvFp4PerTokenQuantizer:
         self._model = model
         self._targets: dict[int, RoutedExpertTarget] = {}
         self._all_target_suffixes: set[str] = set()
-        self._local_layer_indices: set[int] = set()
         self._pending: dict[tuple[int, str], PendingHalf] = {}
         self._seen_roles: dict[int, set[tuple[str, ProjectionRole]]] = {}
         self._expected_experts_by_target: dict[int, set[int]] | None = None
@@ -259,7 +258,6 @@ class NvFp4PerTokenQuantizer:
                     f"{type(quant_method).__name__}, expected UnquantizedLinearMethod."
                 )
 
-        self._local_layer_indices = set(quantized_layers) | set(excluded_layers)
         self._verify_boundary(boundary_patterns, quantized_layers, excluded_layers)
 
         print(
@@ -339,21 +337,6 @@ class NvFp4PerTokenQuantizer:
                 pass
         return "mtp" in name.split(".")
 
-    def _is_remote_pp_layer(self, name: str) -> bool:
-        """Return True when ``name`` belongs to a decoder layer owned by another vLLM PP stage."""
-        try:
-            from vllm.distributed.parallel_state import get_pp_group
-
-            if get_pp_group().world_size <= 1:
-                return False
-        except Exception:
-            return False
-        try:
-            layer_idx = module_layer_index(name)
-        except ValueError:
-            return False
-        return layer_idx not in self._local_layer_indices
-
     def process(
         self, weights: list[tuple[str, torch.Tensor]]
     ) -> list[tuple[str, torch.Tensor]]:
@@ -374,12 +357,8 @@ class NvFp4PerTokenQuantizer:
         for name, tensor in weights:
             owner = self._resolve_module(name)
             if owner is None:
-                if (
-                    not self._is_mapper_dropped(name)
-                    and not self._is_remote_pp_layer(name)
-                    and any(
-                        name.endswith(suffix) for suffix in self._all_target_suffixes
-                    )
+                if not self._is_mapper_dropped(name) and any(
+                    name.endswith(suffix) for suffix in self._all_target_suffixes
                 ):
                     raise RuntimeError(
                         f"[nvfp4_pertoken] could not resolve target-owned "

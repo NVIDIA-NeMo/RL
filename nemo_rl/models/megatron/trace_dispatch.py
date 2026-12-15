@@ -42,6 +42,12 @@ from nemo_rl.quantization.trace.layout import TraceLayout
 _GPU_CACHE_LIMIT = 2 * 1024**3
 _CPU_CACHE_LIMIT = 8 * 1024**3
 _INDEXED = "_trace_indexed"
+
+# A MIN vote makes a miss on any rank force a fetch on every rank.
+_CACHE_MISS = 0
+_VERIFY_CACHE = 1
+_REUSE_CACHE = 2
+
 _active: ContextVar[Dispatch | None] = ContextVar("trace_dispatch", default=None)
 
 
@@ -58,7 +64,7 @@ def current() -> Dispatch | None:
 class Dispatch:
     group: Any
     layout: TraceLayout
-    shadow: bool
+    verify_against_full: bool
     table: torch.Tensor | None = None
     saved: list[tuple[torch.Tensor, torch.Tensor]] = field(default_factory=list)
     previous: list[tuple[torch.Tensor, torch.Tensor]] | None = None
@@ -81,7 +87,7 @@ class Dispatch:
         # The last slot distinguishes real indices from padding (zero or -1).
         key_rows = _key_rows(topk)
         if (
-            self.shadow
+            self.verify_against_full
             and values.nbytes + n * key_rows * topk * values.element_size()
             > _CPU_CACHE_LIMIT
         ):
@@ -91,7 +97,9 @@ class Dispatch:
         keys.flatten(1)[:, :4] = (
             torch.arange(n, dtype=torch.int32).view(torch.int8).reshape(n, 4)
         )
-        light = torch.cat([values if self.shadow else values[:, :base], keys], dim=1)
+        light = torch.cat(
+            [values if self.verify_against_full else values[:, :base], keys], dim=1
+        )
         data[ROUTED_EXPERTS_FIELD] = torch.nested.nested_tensor_from_jagged(
             light, source.offsets()
         )
@@ -102,7 +110,7 @@ class Dispatch:
     ) -> tuple[torch.Tensor, torch.Tensor]:
         topk = self.layout.topk
         key_rows = _key_rows(topk)
-        base = routed.size(1) - key_rows - (extra if self.shadow else 0)
+        base = routed.size(1) - key_rows - (extra if self.verify_against_full else 0)
         if routed.size(2) != topk or extra != self.layout.extra_rows or base <= 0:
             raise ValueError(f"Invalid TRACE route shape {routed.shape}")
         local = split_for_sp(cfg, routed)
@@ -118,7 +126,7 @@ class Dispatch:
                 raise RuntimeError(
                     "Training changed the packed token order or expert IDs"
                 )
-            if not self.shadow:
+            if not self.verify_against_full:
                 return routes, prev_rows
 
         # Gather the per-rank row ids, then scatter exactly the corresponding rows.
@@ -154,7 +162,7 @@ class Dispatch:
         local_table = torch.where(
             captured[:, None, None], local_table, local[:, -1:, :]
         )
-        check = base + extra if self.shadow else base
+        check = base + extra if self.verify_against_full else base
         if not torch.equal(local_table[:, :check], local[:, :check]):
             raise RuntimeError("TRACE scatter disagrees with original CP/SP order")
         rows = local_table[:, base:, :].contiguous()
@@ -214,21 +222,23 @@ class TraceCache:
             return
 
         key = _key(meta)
-        state = 0
+        action = _CACHE_MISS
         if training:
-            # Every rank must agree before omitting the route column from the fetch.
-            hit = entry is not None and entry.key == key
-            vote = torch.tensor(
-                int(hit) * (1 + int(self.verified)), device="cuda", dtype=torch.int32
-            )
+            if entry is not None and entry.key == key:
+                action = _REUSE_CACHE if self.verified else _VERIFY_CACHE
+            vote = torch.tensor(action, device="cuda", dtype=torch.int32)
             dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=group)
-            state = int(vote.item())
-        if not state:
+            action = int(vote.item())
+        if action == _CACHE_MISS:
             entry = None
         ctx = Dispatch(
-            group, self.layout, shadow=state == 1 if training else not self.verified
+            group,
+            self.layout,
+            verify_against_full=action == _VERIFY_CACHE
+            if training
+            else not self.verified,
         )
-        if state == 2:
+        if action == _REUSE_CACHE:
             assert entry is not None and meta.fields is not None
             fields = [f for f in meta.fields if f != ROUTED_EXPERTS_FIELD]
             data = fetch(replace(meta, fields=fields))
@@ -244,7 +254,7 @@ class TraceCache:
         if entry is not None:
             if not torch.equal(entry.tokens, data["input_ids"]):
                 raise RuntimeError("TRACE cache sample IDs matched but tokens changed")
-            if ctx.shadow and (
+            if ctx.verify_against_full and (
                 routes.dtype != entry.routes.dtype
                 or not torch.equal(routes.offsets(), entry.routes.offsets())
                 or not torch.equal(routes.values(), entry.routes.values())
@@ -268,13 +278,13 @@ class TraceCache:
             raise RuntimeError("TRACE scoring and training microbatch counts differ")
         if ctx.saving and ctx.saved:
             self.entry = pending
-        if state == 1:
+        if action == _VERIFY_CACHE:
             self.verified = True
             print(
                 f"[trace] rank={dist.get_rank()} verified {ctx.local_rows} local rows against independent fetch and scatter",
                 flush=True,
             )
-        if state == 2 and not self.reported_hit:
+        if action == _REUSE_CACHE and not self.reported_hit:
             self.reported_hit = True
             print(
                 f"[trace] rank={dist.get_rank()} reused {ctx.local_rows} local rows",
