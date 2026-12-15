@@ -13,9 +13,9 @@ This guide describes text-only GRPO training of [`MiniMaxAI/MiniMax-M3.1-Flash`]
 
 ## Validated Scope
 
-- **Model**: `MiniMaxAI/MiniMax-M3.1-Flash` (60 layers, text-only generation with frozen vision and audio towers).
+- **Model**: `MiniMaxAI/MiniMax-M3.1-Flash` (60 text layers, text-only generation with the vision tower frozen).
 - **Algorithm**: Full-batch GRPO on `DAPOMath17K` with `in_order` sampling (`max_lookahead_versions: 0`) and global batch size 512 (32 prompts × 16 generations).
-- **Training**: AutoModel BF16 training (dequantized on load from the mixed MXFP8/NVFP4 base checkpoint) across 16 nodes (128 H100 GPUs) with `TP=1, CP=1, EP=128`, activation checkpointing, SDPA attention, Transformer Engine linears, and the HybridEP expert dispatcher.
+- **Training**: AutoModel BF16 training (dequantized on load from the mixed MXFP8/NVFP4 base checkpoint) across 16 nodes (128 H100 GPUs) with `TP=1, CP=1, EP=128`, activation checkpointing, `attn: sdpa` (sparse layers use FlexAttention on H100), Transformer Engine linears, and the HybridEP expert dispatcher.
 - **Generation**: Non-colocated async vLLM across 16 nodes (128 H100 GPUs, 8 replicas) with `TP=16, EP=16`, BF16 weights, and eager execution.
 - **Sequence length**: Up to 2,048 prompt tokens and 2,048 generated tokens (`max_total_sequence_length: 4096`).
 - **MTP**: Disabled (`policy.hf_config_overrides.text_config.num_mtp_modules: 0`).
@@ -59,7 +59,7 @@ The EMA-smoothed curves below were produced by running [`grpo-minimax-m3-1-32n8g
 
 ## Known Limitations
 
-- Only text-only GRPO with frozen vision and audio towers is covered; multimodal training and generation have not been validated.
+- Validation covers text-only GRPO with the vision tower frozen. Multimodal training and generation remain untested.
 - Sequences beyond `max_total_sequence_length: 4096` and quantized rollout generation (`precision: fp8`) have not been validated.
 - Online validation (`val_period > 0`), sequence packing, dynamic batching, Context Parallelism (`context_parallel_size > 1`), Pipeline Parallelism, MTP, and colocated execution are outside the validated AutoModel SingleController scope.
 - Long-run convergence beyond 100 steps has not been established.
