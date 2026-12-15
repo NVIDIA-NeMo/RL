@@ -599,3 +599,28 @@ def test_current_rollout_recovery_keys_pass():
 
 def test_absent_rollout_recovery_passes():
     check_outdated_config({"policy": {}})
+
+
+# ============================================================================
+# reject_outdated_gdpo_reward_weights
+# ============================================================================
+
+
+def test_list_gdpo_reward_weights_is_rejected():
+    with pytest.raises(ValueError, match=r"grpo\.adv_estimator\.reward_weights"):
+        check_outdated_config(
+            {"grpo": {"adv_estimator": {"name": "gdpo", "reward_weights": [1.0, 0.5]}}}
+        )
+
+
+@pytest.mark.parametrize(
+    "adv_estimator",
+    [
+        {"name": "gdpo", "reward_weights": {"correctness": 1.0, "format": 0.5}},
+        {"name": "gdpo", "reward_weights": None},
+        {"name": "gdpo"},
+    ],
+    ids=["dict", "null", "absent"],
+)
+def test_dict_or_absent_gdpo_reward_weights_passes(adv_estimator):
+    check_outdated_config({"grpo": {"adv_estimator": adv_estimator}})
