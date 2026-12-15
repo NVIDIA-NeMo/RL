@@ -5057,7 +5057,7 @@ def test_eagle3_full_stream_alias_guard_still_fires():
 
 
 @pytest.mark.vllm
-def test_disable_draft_module_sharing_forces_ownership():
+def test_disable_draft_module_sharing_forces_ownership(monkeypatch):
     from vllm.v1.worker.gpu.spec_decode.dflash import utils as dflash_utils
     from vllm.v1.worker.gpu.spec_decode.dspark import utils as dspark_utils
     from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
@@ -5066,27 +5066,16 @@ def test_disable_draft_module_sharing_forces_ownership():
         disable_draft_module_sharing,
     )
 
-    # The pinned vLLM's dspark utils module doesn't define _should_share at
-    # all (unlike eagle/dflash, which import it from eagle's utils module);
-    # disable_draft_module_sharing() assigns it unconditionally regardless,
-    # so the "original" to restore may be absence, not a prior value.
-    _missing = object()
-    originals = [
-        (module, getattr(module, "_should_share", _missing))
-        for module in (eagle_utils, dspark_utils, dflash_utils)
-    ]
-    try:
-        disable_draft_module_sharing()
-        for module, _ in originals:
-            assert (
-                module._should_share(None, "has_own_embed_tokens", None, None) is False
-            )
-    finally:
-        for module, original in originals:
-            if original is _missing:
-                del module._should_share
-            else:
-                module._should_share = original
+    # The dspark loader shares through eagle's helpers, which read
+    # eagle_utils._should_share. If dspark gets its own copy, it needs patching.
+    assert not hasattr(dspark_utils, "_should_share")
+    for module in (eagle_utils, dflash_utils):
+        # setattr with the current value so monkeypatch restores it afterwards.
+        monkeypatch.setattr(module, "_should_share", module._should_share)
+
+    disable_draft_module_sharing()
+    for module in (eagle_utils, dflash_utils):
+        assert module._should_share(None, "has_own_embed_tokens", None, None) is False
 
 
 class _FakeHfToVllmMapper:
