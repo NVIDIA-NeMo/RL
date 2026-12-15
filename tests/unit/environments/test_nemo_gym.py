@@ -2821,6 +2821,7 @@ def test_sampling_names_match_gym():
     They must not drift."""
     from nemo_gym.config import MODEL_SAMPLING_KEY_NAME
     from nemo_gym.core import MODEL_SAMPLING_HEADER, MODEL_SAMPLING_NULL
+    from nemo_gym.core.model_call_sampling import ModelCallSampling
 
     from nemo_rl.experience.interfaces import (
         NEMO_GYM_MODEL_SAMPLING_HEADER,
@@ -2833,6 +2834,8 @@ def test_sampling_names_match_gym():
         NEMO_GYM_MODEL_SAMPLING_HEADER,
         NEMO_GYM_MODEL_SAMPLING_NULL,
     ) == (MODEL_SAMPLING_KEY_NAME, MODEL_SAMPLING_HEADER, MODEL_SAMPLING_NULL)
+    # The SingleController adds this field by name for prompt-group affinity.
+    assert "endpoint_key" in ModelCallSampling.model_fields
 
 
 @pytest.mark.nemo_gym

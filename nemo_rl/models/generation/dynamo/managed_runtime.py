@@ -71,6 +71,9 @@ class FrontendArgs(Protocol):
     def session_affinity_max_entries(self) -> int: ...
 
     @property
+    def prompt_group_affinity_ttl_secs(self) -> int | None: ...
+
+    @property
     def num_frontends(self) -> int: ...
 
     @property

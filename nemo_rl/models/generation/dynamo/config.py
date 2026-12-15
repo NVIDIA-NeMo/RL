@@ -55,8 +55,8 @@ class DynamoFrontendArgs(BaseModel, extra="forbid"):
     # Seconds a router remembers which engine it sent a prompt to, so it prefers
     # that engine for the prompt's other samples, which can then share the
     # prompt's KV blocks (Dynamo's --router-predicted-ttl-secs). A router
-    # remembers only its own decisions, so NeMo-Gym then sends every sample of a
-    # prompt to one frontend. None disables it.
+    # remembers only its own decisions, so on the SingleController NeMo-Gym also
+    # sends every sample of a prompt to one frontend. None disables it.
     prompt_group_affinity_ttl_secs: PositiveInt | None = None
     # Frontends, spread round-robin over the generation nodes, each with its own
     # router. More than one adds --router-replica-sync; with router_mode kv, every

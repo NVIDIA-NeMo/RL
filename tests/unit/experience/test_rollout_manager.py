@@ -2328,7 +2328,6 @@ def test_nemo_gym_rows_name_their_prompt_group_only_for_prompt_group_affinity():
         "frontend_args": {"prompt_group_affinity_ttl_secs": 30}
     }
     rows = impl._build_inputs(input_sample, task_index=3)
-    # Gym's model server sends the calls that share the key to one frontend.
     keys = [row[NEMO_GYM_MODEL_SAMPLING_KEY]["endpoint_key"] for row in rows]
     assert keys == [rows[0][NEMO_GYM_GROUP_ID_KEY]] * 2
 
