@@ -79,6 +79,14 @@ def validate_vllm_remote_sparse_refit(
             "vllm_s3_sparse requires "
             "policy.generation.refit_cfg.sparse.storage.s3_bucket."
         )
+    # The sync engine starts its own refit server; the async one mounts the refit
+    # routes on its HTTP server and has none to report without it.
+    if vllm_cfg.get("async_engine") and not vllm_cfg.get("expose_http_server"):
+        raise ValueError(
+            f"{transport} with policy.generation.vllm_cfg.async_engine=true "
+            "requires policy.generation.vllm_cfg.expose_http_server=true: the async "
+            "engine serves the refit endpoints on its HTTP server."
+        )
     return _REMOTE_SPARSE_TRANSPORTS[transport]
 
 

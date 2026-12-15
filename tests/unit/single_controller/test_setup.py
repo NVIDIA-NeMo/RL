@@ -7151,3 +7151,56 @@ def test_partition_warmup_registers_reducer_columns(patched_factories, normaliza
     assert (GROUP_TOKEN_MEAN_WEIGHT in warmup_fields) is (
         normalization == "group_token_mean"
     )
+
+
+@pytest.mark.parametrize("transport", ["vllm_zmq_sparse", "vllm_s3_sparse"])
+def test_sparse_refit_rejects_a_resume(transport):
+    """vLLM restarts from model_name, so deltas against the restored trainer
+    weights would land on the wrong weights with nothing to correct them."""
+    with pytest.raises(ValueError, match="cannot resume from a checkpoint"):
+        sc_setup_mod._reject_sparse_refit_resume(
+            {"backend": "vllm", "refit_transport": transport}, "/ckpt/step_3"
+        )
+
+
+@pytest.mark.parametrize(
+    ("generation_config", "checkpoint_path"),
+    [
+        ({"backend": "vllm", "refit_transport": "vllm_zmq_sparse"}, None),
+        ({"backend": "vllm", "refit_transport": None}, "/ckpt/step_3"),
+        ({"backend": "vllm", "refit_transport": "nixl"}, "/ckpt/step_3"),
+        ({"backend": "megatron", "refit_transport": "mcore"}, "/ckpt/step_3"),
+    ],
+)
+def test_sparse_refit_resume_check_allows_other_runs(
+    generation_config, checkpoint_path
+):
+    sc_setup_mod._reject_sparse_refit_resume(generation_config, checkpoint_path)
+
+
+@pytest.mark.parametrize("expose_http_server", [True, False])
+def test_sparse_refit_recipe_needs_the_async_engine_http_server(
+    monkeypatch, expose_http_server
+):
+    """SC runs vLLM's async engine, whose sparse refit routes live on its HTTP
+    server; without it, setup would only fail after the engines had started."""
+    monkeypatch.setenv("HF_HOME", "/tmp/nemo-rl-test-hf")
+    register_omegaconf_resolvers()
+    repo_root = Path(__file__).resolve().parents[3]
+    recipe = repo_root / (
+        "examples/configs/recipes/llm/"
+        "grpo-qwen3-30ba3b-4n8g-megatron-zmq-deltaweight-noncolocated-single-controller.yaml"
+    )
+    overrides = OmegaConf.from_dotlist(
+        [f"policy.generation.vllm_cfg.expose_http_server={expose_http_server}"]
+    )
+    resolved = OmegaConf.to_container(
+        OmegaConf.merge(load_config(recipe), overrides), resolve=True
+    )
+    config = MasterConfig.model_validate(resolved)
+
+    if expose_http_server:
+        validate_single_controller_config(config)
+    else:
+        with pytest.raises(ValueError, match="expose_http_server=true"):
+            validate_single_controller_config(config)

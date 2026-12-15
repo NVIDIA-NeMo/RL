@@ -20,6 +20,7 @@ topology (colocated vs. non-colocated) and the generation backend:
 - Megatron -> Megatron reshard synchronizer
 - vLLM colocated -> IPC (ZMQ + CUDA IPC handles)
 - vLLM non-colocated -> NCCL collective
+- vLLM non-colocated, sparse refit transport -> sparse delta-weight transfer
 - SGLang colocated -> Ray CUDA-IPC bucket transfer
 - SGLang non-colocated -> NCCL broadcast over SGLang's own weight-update group
 """
@@ -31,6 +32,10 @@ from nemo_rl.models.generation.constants import (
     SGLANG_BACKEND,
     TRTLLM_BACKEND,
     VLLM_BACKEND,
+)
+from nemo_rl.models.generation.vllm.config import (
+    VLLM_SPARSE_REFIT_TRANSPORTS,
+    normalize_vllm_refit_config,
 )
 from nemo_rl.weight_sync.checkpoint_engine_config import (
     checkpoint_engine_refit_config,
@@ -159,6 +164,35 @@ def create_weight_synchronizer(
         colocated=colocated,
         refit_transport=generation.cfg.get("refit_transport"),
     )
+
+    if (
+        generation_backend == VLLM_BACKEND
+        and generation.cfg.get("refit_transport") in VLLM_SPARSE_REFIT_TRANSPORTS
+    ):
+        # Keep optional remote transport dependencies off the default path.
+        from nemo_rl.weight_sync.vllm_remote_sparse_weight_synchronizer import (
+            VllmRemoteSparseWeightSynchronizer,
+            validate_vllm_remote_sparse_refit,
+        )
+
+        transport = validate_vllm_remote_sparse_refit(
+            generation.cfg,
+            colocated=colocated,
+            megatron_enabled=bool(
+                (policy_cfg.get("megatron_cfg") or {}).get("enabled", False)
+            ),
+        )
+        refit_config = normalize_vllm_refit_config(generation.cfg)
+        assert transport is not None and refit_config is not None
+        return VllmRemoteSparseWeightSynchronizer(
+            policy,
+            generation,
+            transport=transport,
+            api_key_env_var=generation.cfg["vllm_cfg"].get(
+                "http_refit_api_key_env_var"
+            ),
+            request_timeout_s=refit_config.sparse.request_timeout_s,
+        )
 
     # Megatron owns its refit selectors (including "mcore"); the vLLM-oriented
     # checkpoint-engine normalization rejects that valid Megatron value.
