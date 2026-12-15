@@ -19,6 +19,8 @@ import types
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient, Response
 
 from nemo_rl.models.generation.prefix_recovery import NoPrefixRecovery
 from nemo_rl.models.generation.tito import TITO_GENERATE_ROUTE, TitoGenerateRequest
@@ -80,6 +82,7 @@ def test_parent_of_a_root_is_empty():
     [
         (_admission("candidate"), "decided capture admission"),
         (_admission(prev_len=4), "resolved to 3 tokens"),
+        (_admission(generation_cut="cut"), "does not restore generation prefixes"),
     ],
 )
 def test_parent_resolution_rejects_an_unusable_admission(admission, match):
@@ -167,7 +170,10 @@ def route(monkeypatch):
         reject_root_reasons=frozenset({"no_prefix_match"}),
     )
     return types.SimpleNamespace(
-        handler=app.routes[TITO_GENERATE_ROUTE],
+        app=app,
+        handler=next(
+            route.endpoint for route in app.routes if route.path == TITO_GENERATE_ROUTE
+        ),
         worker=worker,
         engine_client=engine_client,
         calls=calls,
@@ -183,6 +189,75 @@ def _request(**fields):
 
 def _body(response):
     return json.loads(response.body)
+
+
+async def _post(route, payload: dict) -> Response:
+    async with AsyncClient(
+        transport=ASGITransport(app=route.app), base_url="http://test"
+    ) as client:
+        return await client.post(TITO_GENERATE_ROUTE, json=payload)
+
+
+@pytest.mark.parametrize(
+    "fields,match",
+    [
+        ({"temperature": 0.5}, "matches neither"),
+        ({"top_p": 0.5}, "matches neither"),
+        ({"top_k": 4}, "must be unset or match"),
+        ({"temperature": 0.0, "top_k": 20}, "must be unset or match"),
+    ],
+)
+def test_http_rejects_off_policy_sampling_before_capture(route, fields, match):
+    response = asyncio.run(_post(route, _request(**fields).model_dump()))
+
+    assert response.status_code == 400
+    assert match in response.json()["error"]["message"]
+    route.worker._capture_admission.assert_not_called()
+    route.worker._begin_request_capture.assert_not_called()
+    route.engine_client.renderer.render_cmpl_async.assert_not_called()
+    assert not route.calls
+
+
+@pytest.mark.parametrize("temperature,expected_top_k", [(1.0, 20), (0.0, -1)])
+def test_http_serves_the_matched_sampling_profile(route, temperature, expected_top_k):
+    response = asyncio.run(_post(route, _request(temperature=temperature).model_dump()))
+
+    assert response.status_code == 200
+    ((_, params),) = route.calls
+    assert params.temperature == temperature
+    assert params.top_k == expected_top_k
+    assert params.min_p == 0.0
+    assert params.repetition_penalty == 1.0
+
+
+@pytest.mark.nemo_gym
+@pytest.mark.parametrize("capture", [{"model_call_id": "missing-key"}, {"mode": "bad"}])
+def test_http_rejects_malformed_capture_before_generation(route, capture):
+    from nemo_gym.token_id_capture.staging.records import CaptureAdmission
+
+    route.worker._capture_admission.side_effect = (
+        lambda request: CaptureAdmission.model_validate(request.ng_capture)
+    )
+    response = asyncio.run(_post(route, _request(ng_capture=capture).model_dump()))
+
+    assert response.status_code == 400
+    assert "validation error" in response.json()["error"]["message"]
+    route.worker._begin_request_capture.assert_not_called()
+    route.engine_client.renderer.render_cmpl_async.assert_not_called()
+    assert not route.calls
+
+
+def test_http_rejects_a_cut_before_no_prefix_recovery_clears_it(route):
+    route.worker._capture_admission.return_value = _admission(generation_cut="cut")
+    response = asyncio.run(
+        _post(route, _request(ng_capture={"model_call_id": "call-2"}).model_dump())
+    )
+
+    assert response.status_code == 400
+    assert "does not restore generation prefixes" in response.json()["error"]["message"]
+    route.worker._resolve_admission_prefix.assert_not_called()
+    route.worker._begin_request_capture.assert_not_called()
+    assert not route.calls
 
 
 def test_uncaptured_call_generates_from_the_submitted_tokens(route):
@@ -237,7 +312,7 @@ def test_captured_call_continues_its_parent(route):
         (
             _admission("text", prev_len=0, root_reason="no_prefix_match"),
             [4, 5],
-            "re-render its history from text (no_prefix_match)",
+            "start a new root (no_prefix_match)",
             False,
         ),
         (_admission(), [4] * MAX_MODEL_LEN, "maximum context length", True),

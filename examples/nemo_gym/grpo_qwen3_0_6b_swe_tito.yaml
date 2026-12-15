@@ -75,7 +75,7 @@ env:
     port_range_high: 5999
     config_paths:
       - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
-      - benchmarks/swebench/verified/opencode.yaml
+      - benchmarks/swebench/verified/opencode_legacy_agent.yaml
       - nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
     swebench_verified_opencode_sandboxed_agent:
       responses_api_agents:

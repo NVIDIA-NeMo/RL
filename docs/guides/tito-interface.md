@@ -1,6 +1,6 @@
 # TITO Inference Interface
 
-The token-in/token-out (TITO) inference interface lets the vLLM HTTP server accept and return token IDs. With it enabled, the server also builds a multi-turn chat prompt from the tokens the parent call produced instead of re-tokenizing the conversation text. For a model family with an incremental tokenizer, it builds that prompt without rendering the history at all.
+The token-in/token-out (TITO) inference interface lets the vLLM HTTP server accept and return token IDs. With it enabled, the chat bridge renders and tokenizes the full conversation, then replaces its historical portion with the exact tokens the parent call produced. For eligible continuations of a model family with an incremental tokenizer, only the appended messages are tokenized and the history is not rendered.
 
 The interface is off by default. The existing chat path is unchanged when it is off.
 
@@ -10,7 +10,7 @@ The interface is off by default. The existing chat path is unchanged when it is 
 | --- | --- | --- |
 | `policy.generation.vllm_cfg.tito_interface` | `false` (default), `true` | Serve `/v1/tito/generate` and bridge chat continuations onto their parent's tokens. |
 | `policy.generation.vllm_cfg.tito_model` | `null` (default), `qwen3` | Tokenize only the appended messages of a captured chat continuation; see [Incremental tokenization](#incremental-tokenization). Requires `tito_interface`. |
-| `policy.generation.vllm_cfg.tito_reject_root_reasons` | `[]` (default), list of Gym root reasons | Answer a call with HTTP 400 instead of re-rendering its history from text when it would start a root for one of these reasons. Requires `tito_interface`. `first_call` is not allowed. |
+| `policy.generation.vllm_cfg.tito_reject_root_reasons` | `[]` (default), list of Gym root reasons | Answer a call with HTTP 400 when it would start a root for one of these reasons. Requires `tito_interface`. `first_call` is not allowed. |
 
 Requirements, checked when the run starts:
 
@@ -51,6 +51,7 @@ The engine prompt is the parent's prompt and generated tokens followed by `token
 
 The route answers with HTTP 400 and generates nothing when:
 
+- sampling parameters do not match the configured profiles, or a nonempty capture admission is malformed,
 - `ng_capture` is sent to a worker without token capture,
 - the admission is still a `candidate`, which only the chat route resolves,
 - the parent's stored tokens differ in length from the admission,
@@ -80,10 +81,10 @@ The bridge normally renders and tokenizes the whole conversation once per call t
 | --- | --- | --- |
 | Chat templates | Any template that passes [qualification](#qualification) | The official Qwen3 template, matched by SHA-256 |
 | History rendered per call | Once, plus safety probes for late system messages | Not at all |
-| Cost grows with | History length | Appended messages only |
+| Tokenization cost grows with | History and appended messages | Appended messages only |
 | What it knows about the model | The turn-close tokens | The template's format for user and tool turns, written by hand |
 
-A continuation is bridged instead when any of these holds:
+Both paths still resolve and copy the parent's tokens; history comparisons and prompt assembly are not constant-cost operations. A continuation is bridged instead when any of these holds:
 
 - Gym did not send a parent candidate, or the appended messages do not start right after the parent's assistant message.
 - A message has non-string content, or an appended message is not a user or tool message.
@@ -95,7 +96,7 @@ The two limits of the incremental tokenizer:
 - **It is tied to a model family.** The suffix format is hand-written for one template. Another family needs its own `IncrementalTokenizer` in `nemo_rl/models/generation/tito.py`, and the server refuses to start unless that tokenizer reproduces the template's rendering on the qualification conversations.
 - **It relies on one vLLM behavior.** The server hands vLLM the finished prompt through the request field `kv_transfer_params.prompt_token_ids`, which makes vLLM's chat preprocessing skip rendering and tokenization. Every incremental call checks that vLLM used those tokens and fails otherwise. The incremental tokenizer reads the messages as the client sent them, so it does not depend on how vLLM parses or renders them.
 
-With `tito_model` set, enable DEBUG logging for `nemo_rl.models.generation.vllm.tito` to get one `Captured TITO {JSON}` event per captured chat request, with `outcome` (`incremental` or `bridge`), the `reason` a request was bridged, `reused_tokens`, `suffix_tokens`, and stage durations. Every 1000 requests each HTTP server process logs the cumulative counts at INFO as `Captured TITO outcomes over N requests: {JSON}`.
+With `tito_model` set, enable DEBUG logging for `nemo_rl.models.generation.vllm.tito` to get one `Captured TITO {JSON}` event per completed planner attempt, with `outcome` (`incremental` or `bridge`), the `reason` a request was bridged, `reused_tokens`, `suffix_tokens`, and stage durations. This population includes uncaptured and measure-only requests as well as captured continuations. Attempts that propagate a storage or prefix-length error emit no event and do not enter the counts. `total_seconds` ends when the planner returns, before downstream rendering, capture and generation. Every 1000 recorded attempts each HTTP server process logs the cumulative counts at INFO as `Captured TITO outcomes over N requests: {JSON}`.
 
 To compare prompt construction on CPU with the same tokenizer and inputs:
 
@@ -105,11 +106,11 @@ uv run python tools/benchmark_captured_tito.py \
   --iterations 30 --output /tmp/captured-tito-cpu.json
 ```
 
-The benchmark checks that the splice, the bridge and the incremental tokenizer produce equal tokens before it times them. It excludes parent matching, storage reads, generation and the environment.
+The benchmark checks two equivalence groups before timing: native chat rendering versus token-only root prompt assembly, and the capture splice versus the bridge and incremental tokenizer. These groups can differ because native rendering may change a captured reasoning prefix. The token-only case uses the route's `TitoGenerateRequest.build_prompt` with already-tokenized full prompt IDs and no parent; it excludes client tokenization, JSON parsing and admission/sampling validation. All cases exclude parent matching, storage reads, HTTP transport, generation and the environment. These component timings are not end-to-end throughput measurements.
 
 ### Refusing roots
 
-By default a call whose parent cannot be identified starts a root and is counted. With `tito_reject_root_reasons` set, such a call is answered with HTTP 400 and the error code `tito_root_rejected` on both routes, and nothing is generated or recorded. The reasons are Gym's: `no_prefix_match`, `non_user_suffix`, `render_options_changed`, `ambiguous_candidate`, and `worker_rooted`. Use it to check that a harness never rewrites history, or in an experiment that must not contain re-rendered history; a rollout that hits it fails.
+By default a call whose parent cannot be identified starts a root and is counted. With `tito_reject_root_reasons` set, a selected root reason produces HTTP 400 and nothing is generated or recorded. The chat route uses `error.code: "tito_root_rejected"`; the token-only route uses numeric `error.code: 400` with the root reason in its message. The reasons are Gym's: `no_prefix_match`, `non_user_suffix`, `render_options_changed`, `ambiguous_candidate`, and `worker_rooted`. Use this guard to reject these reasons in a capture lineage; a rollout that hits it fails. A root reason alone does not prove text was re-rendered: the token-only route can start a root from submitted token IDs.
 
 Context-measuring requests to `/tokenize` are never refused.
 
@@ -137,8 +138,10 @@ With `tito_model` set, the server also requires that:
 2. In the pinned Gym checkout, prepare the official rows:
 
    ```bash
-   uv run gym eval prepare --config benchmarks/swebench/verified/opencode.yaml
+   uv run gym eval prepare --config benchmarks/swebench/verified/opencode_legacy_agent.yaml
    ```
+
+   This smoke recipe deliberately uses the pinned legacy agent relay to match the flat-row `agent_ref` below; the modern `opencode.yaml` uses a different agent and environment contract.
 
 3. Select a few prepared rows and add the agent reference that `NemoGymDataset` reads:
 
@@ -184,12 +187,12 @@ Both were checked against a Megatron inference server with Qwen3-0.6B, not on a 
 
 ## Measuring roots
 
-These finalize metrics are reported whenever token capture is on, with or without the interface:
+With token capture enabled, these metrics are computed per prompt group from its captured manifest calls, with or without the interface. Training logs report their mean over consumed groups with a nonempty manifest, not training-step totals; groups without captured calls are omitted. Calls with no recorded root reason enter neither a reason bucket nor the rerooted-token sum.
 
 | Metric | Meaning |
 | --- | --- |
-| `finalize/root_reason_<reason>_count` | Calls that started a root, per Gym root reason. Every rollout has one `first_call`. |
-| `finalize/rerooted_tokens` | Total length of the roots that are not a first call. Their history was rendered from text. |
+| `finalize/root_reason_<reason>_count` | Calls that started a root, per Gym root reason. `first_call` means that the agent instance and model server had no committed predecessor, so a rollout can have several. |
+| `finalize/rerooted_tokens` | Sum of captured token lengths for roots whose recorded reason is not `first_call`. This measures full non-first-root tokens, not text-render work; token-only roots do not establish server or caller rendering. |
 
 ## Limits
 

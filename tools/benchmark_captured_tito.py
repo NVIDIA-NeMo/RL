@@ -28,7 +28,11 @@ from typing import Any
 from transformers import AutoTokenizer
 
 from nemo_rl.models.generation.openai_server_utils import splice_prefix_tokens
-from nemo_rl.models.generation.tito import Qwen3IncrementalTokenizer, bridge_suffix
+from nemo_rl.models.generation.tito import (
+    Qwen3IncrementalTokenizer,
+    TitoGenerateRequest,
+    bridge_suffix,
+)
 
 
 def benchmark(
@@ -79,6 +83,19 @@ def benchmark(
     )
     adapter.validate_prefix(tokenizer, prefix)
 
+    def native_chat() -> list[int]:
+        return tokenizer.encode(
+            render(history + suffix, generation=True), add_special_tokens=False
+        )
+
+    native_expected = native_chat()
+    token_request = TitoGenerateRequest(
+        token_ids=native_expected, temperature=1.0, top_p=1.0
+    )
+
+    def token_only() -> list[int]:
+        return token_request.build_prompt([])
+
     def full_splice() -> list[int]:
         complete = tokenizer.encode(
             render(history + suffix, generation=True), add_special_tokens=False
@@ -117,10 +134,19 @@ def benchmark(
     if bridge() != expected:
         raise ValueError("Bridged tokens differ from the existing capture splice")
     operations = {
+        "native_chat": native_chat,
+        "token_only": token_only,
         "full_splice": full_splice,
         "bridge": bridge,
         "incremental": incremental,
     }
+    expected_tokens = {
+        name: native_expected if name in {"native_chat", "token_only"} else expected
+        for name in operations
+    }
+    for name, operation in operations.items():
+        if operation() != expected_tokens[name]:
+            raise ValueError(f"{name} differs from its reference tokens")
     for _ in range(3):
         for operation in operations.values():
             operation()
@@ -131,7 +157,7 @@ def benchmark(
             started = time.perf_counter()
             actual = operations[name]()
             elapsed[name].append(time.perf_counter() - started)
-            if actual != expected:
+            if actual != expected_tokens[name]:
                 raise ValueError(f"{name} changed tokens during measurement")
     measurements = {
         name: {
@@ -147,11 +173,14 @@ def benchmark(
         "suffix_tokens": len(expected) - len(prefix),
         "iterations": iterations,
         "token_equal": True,
+        "native_prompt_tokens": len(native_expected),
         "measurements": measurements,
         "component_speedup": statistics.median(elapsed["full_splice"])
         / statistics.median(elapsed["incremental"]),
         "bridge_speedup": statistics.median(elapsed["full_splice"])
         / statistics.median(elapsed["bridge"]),
+        "token_only_vs_native_chat": statistics.median(elapsed["native_chat"])
+        / statistics.median(elapsed["token_only"]),
     }
 
 
@@ -179,6 +208,13 @@ def main() -> None:
     ]
     report = {
         "scope": "CPU input construction only; not rollout throughput",
+        "token_only_scope": (
+            "Root call: production build_prompt on pretokenized native-chat IDs; "
+            "excludes client tokenization, JSON parsing, admission/sampling "
+            "validation, HTTP, storage and generation. Native/token-only equality "
+            "is checked separately from captured full_splice/bridge/incremental "
+            "equality: native rendering can change a captured reasoning prefix."
+        ),
         "model": args.model,
         "enable_thinking": args.enable_thinking,
         "cases": cases,
@@ -188,7 +224,9 @@ def main() -> None:
         print(
             f"prefix={case['prefix_tokens']} suffix={case['suffix_tokens']} "
             f"component_speedup={case['component_speedup']:.2f}x "
-            f"bridge_speedup={case['bridge_speedup']:.2f}x token_equal=True"
+            f"bridge_speedup={case['bridge_speedup']:.2f}x "
+            f"token_only_vs_native_chat={case['token_only_vs_native_chat']:.2f}x "
+            "token_equal=True"
         )
 
 

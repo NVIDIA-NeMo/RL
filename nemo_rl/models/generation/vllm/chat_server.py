@@ -72,17 +72,6 @@ from nemo_rl.models.generation.capture_context import (
     resolve_capture_input,
 )
 from nemo_rl.models.generation.gym_call import GymCallResult, GymRequestFields
-from nemo_rl.models.generation.tito import (
-    INCREMENTAL_TOKENIZERS,
-    TitoRootRejected,
-    qualify_bridge,
-    qualify_incremental_tokenizer,
-)
-from nemo_rl.models.generation.vllm.tito import (
-    REUSED_PROMPT_FIELD,
-    IncrementalContinuation,
-    plan_incremental_continuation,
-)
 from nemo_rl.models.generation.openai_server_utils import turn_end_token_ids
 from nemo_rl.models.generation.prefix_recovery.restore import (
     _full_generator_signature,
@@ -90,6 +79,12 @@ from nemo_rl.models.generation.prefix_recovery.restore import (
     restore_reply_text,
     restore_reply_usage,
     wrap_parser_for_restore,
+)
+from nemo_rl.models.generation.tito import (
+    INCREMENTAL_TOKENIZERS,
+    TitoRootRejected,
+    qualify_bridge,
+    qualify_incremental_tokenizer,
 )
 from nemo_rl.models.generation.vllm.captured_chat_logprobs import (
     CapturedChatLogprobsMixin,
@@ -107,6 +102,11 @@ from nemo_rl.models.generation.vllm.prompt_and_capture import (
     save_capture,
     set_max_tokens,
     start_capture,
+)
+from nemo_rl.models.generation.vllm.tito import (
+    REUSED_PROMPT_FIELD,
+    IncrementalContinuation,
+    plan_incremental_continuation,
 )
 from nemo_rl.models.generation.vllm.utils import (
     REASONING_ENDED_ARG,
@@ -523,6 +523,9 @@ class NeMoRLOpenAIServingMixin:
         incremental = None
         tito_model = host.cfg["vllm_cfg"].get("tito_model")
         if tito_model is not None:
+            chat_params = request.build_chat_params(
+                default_template, default_template_content_format
+            ).with_defaults(default_template_kwargs)
             for message in messages:
                 if message.get("tool_calls"):
                     message["tool_calls"] = list(message["tool_calls"])

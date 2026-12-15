@@ -122,7 +122,16 @@ def test_bridge_matches_the_prefix_splice(
     assert bridged != rendered
 
 
-@pytest.mark.parametrize("template_kwargs", [{}, {"enable_thinking": False}])
+@pytest.mark.parametrize(
+    "template_kwargs",
+    [
+        {},
+        {"enable_thinking": False},
+        {"add_generation_prompt": True},
+        {"add_generation_prompt": False},
+        {"tokenize": True, "chat_template": "ignored probe override"},
+    ],
+)
 def test_qualification_accepts_the_qwen3_template(tokenizer, closes, template_kwargs):
     qualify_bridge(
         tokenizer=tokenizer,

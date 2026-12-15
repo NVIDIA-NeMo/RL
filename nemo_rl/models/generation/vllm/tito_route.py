@@ -20,7 +20,9 @@ from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 
+from nemo_rl.models.generation.gym_call import GymCallResult
 from nemo_rl.models.generation.tito import (
     TITO_GENERATE_ROUTE,
     TitoGenerateRequest,
@@ -28,8 +30,9 @@ from nemo_rl.models.generation.tito import (
     TitoRootRejected,
 )
 from nemo_rl.models.generation.vllm.utils import (
+    OffPolicySamplingError,
     chat_generation_tokens,
-    check_sampling_param,
+    on_policy_sampling,
 )
 
 
@@ -53,6 +56,10 @@ async def resolve_tito_parent(worker: Any, admission: Any) -> tuple[Any, list[in
         raise ValueError(
             "A token-in/token-out call needs a decided capture admission; "
             "candidate admissions are resolved by the chat adapter"
+        )
+    if admission.generation_cut is not None:
+        raise ValueError(
+            "The token-in/token-out interface does not restore generation prefixes"
         )
     parent: list[int] = []
     if admission.mode == "token_in":
@@ -110,16 +117,27 @@ def register_tito_route(
     @app.post(TITO_GENERATE_ROUTE)
     @with_cancellation
     async def tito_generate(request: TitoGenerateRequest, raw_request: Request):
-        top_k = check_sampling_param(
-            temperature=request.temperature,
-            top_p=request.top_p,
-            top_k=request.top_k,
-            generation_config=worker.cfg,
-        )
+        try:
+            sampling = on_policy_sampling(
+                temperature=request.temperature,
+                top_p=request.top_p,
+                top_k=request.top_k,
+                min_p=None,
+                repetition_penalty=None,
+                presence_penalty=None,
+                frequency_penalty=None,
+                logit_bias=None,
+                generation_config=worker.cfg,
+            )
+        except OffPolicySamplingError as error:
+            return refusal(str(error))
         admission = None
         parent: list[int] = []
         if request.ng_capture is not None:
-            admission = worker._capture_admission(request)
+            try:
+                admission = worker._capture_admission(request)
+            except ValidationError as error:
+                return refusal(str(error))
             if admission is None:
                 return refusal("ng_capture requires token capture on this worker")
             if admission.root_reason in reject_root_reasons:
@@ -128,7 +146,7 @@ def register_tito_route(
                 admission, parent = await resolve_tito_parent(worker, admission)
             except ValueError as error:
                 return refusal(str(error))
-        prompt_token_ids = parent + request.token_ids
+        prompt_token_ids = request.build_prompt(parent)
         max_model_len = engine_client.model_config.max_model_len
         remaining = max_model_len - len(prompt_token_ids)
         if remaining <= 0:
@@ -140,11 +158,7 @@ def register_tito_route(
                 headers=worker._context_refusal_headers(request),
             )
         sampling_params = SamplingParams(
-            temperature=request.temperature,
-            top_p=request.top_p,
-            top_k=top_k,
-            min_p=0.0,
-            repetition_penalty=1.0,
+            **sampling,
             max_tokens=min(request.max_tokens or remaining, remaining),
             seed=request.seed,
             logprobs=0,
@@ -183,8 +197,10 @@ def register_tito_route(
                             "stop_reason": generation.stop_reason,
                             "message": {
                                 "role": "assistant",
-                                "generation_token_ids": list(token_ids),
-                                "generation_log_probs": list(logprobs),
+                                **GymCallResult(
+                                    generation_token_ids=list(token_ids),
+                                    generation_log_probs=list(logprobs),
+                                ).model_dump(exclude_none=True),
                             },
                         }
                     ]

@@ -157,7 +157,7 @@ def run_plan(tokenizer, worker, messages, request=None, template_kwargs=None):
             worker=worker,
             request=request or make_request(),
             messages=messages,
-            default_template_kwargs=(
+            template_kwargs=(
                 {"enable_thinking": False}
                 if template_kwargs is None
                 else template_kwargs
@@ -189,16 +189,15 @@ def test_plan_encodes_only_suffix(tokenizer, monkeypatch):
 
 @pytest.mark.nemo_gym
 @pytest.mark.parametrize(
-    "request_kwargs,default_kwargs,thinking",
+    "template_kwargs,thinking",
     [
-        ({}, {}, True),
-        ({}, {"enable_thinking": False}, False),
-        ({"enable_thinking": True}, {"enable_thinking": False}, True),
-        ({"enable_thinking": False}, {"enable_thinking": True}, False),
+        ({}, True),
+        ({"enable_thinking": False}, False),
+        ({"enable_thinking": True}, True),
     ],
 )
-def test_plan_uses_the_request_thinking_setting(
-    tokenizer, request_kwargs, default_kwargs, thinking
+def test_plan_uses_the_normalized_thinking_setting(
+    tokenizer, template_kwargs, thinking
 ):
     prefix = [42, tokenizer.eos_token_id]
     worker, _, messages = make_candidate(tokenizer, prefix=prefix)
@@ -206,8 +205,7 @@ def test_plan_uses_the_request_thinking_setting(
         tokenizer,
         worker,
         messages,
-        request=make_request(chat_template_kwargs=request_kwargs),
-        template_kwargs=default_kwargs,
+        template_kwargs=template_kwargs,
     )
     assert continuation.suffix_token_ids == tokenizer.encode(
         qwen3_suffix_text(messages[-1:], enable_thinking=thinking),
@@ -223,6 +221,50 @@ def test_plan_continues_a_parent_whose_tool_call_has_empty_content(tokenizer):
     continuation = run_plan(tokenizer, worker, messages)
     assert continuation.parent_token_ids == prefix
     assert continuation.decision.serving.mode == "token_in"
+
+
+@pytest.mark.vllm
+@pytest.mark.nemo_gym
+@pytest.mark.parametrize("override", [None, "auto", False, True])
+def test_normalized_thinking_matches_native_vllm_suffix(tokenizer, override):
+    from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+
+    history = [
+        {"role": "user", "content": "fix the bug"},
+        {"role": "assistant", "content": "run pytest"},
+    ]
+    prefix = tokenizer.encode(
+        tokenizer.apply_chat_template(
+            history, tokenize=False, add_generation_prompt=False, enable_thinking=False
+        ).removesuffix("\n"),
+        add_special_tokens=False,
+    )
+    worker, _, messages = make_candidate(tokenizer, prefix=prefix)
+    request = ChatCompletionRequest(
+        model="Qwen/Qwen3-0.6B",
+        messages=messages,
+        chat_template_kwargs={"enable_thinking": override},
+    )
+    normalized = request.build_chat_params(None, "string").with_defaults(
+        {"enable_thinking": False}
+    )
+    continuation = run_plan(
+        tokenizer,
+        worker,
+        messages,
+        request=request,
+        template_kwargs=normalized.chat_template_kwargs,
+    )
+    rendered = tokenizer.apply_chat_template(
+        messages, **{**normalized.chat_template_kwargs, "tokenize": False}
+    )
+    expected = shared_tito.bridge_suffix(
+        parent_token_ids=prefix,
+        rendered_token_ids=tokenizer.encode(rendered, add_special_tokens=False),
+        turn_close_token_ids={tokenizer.eos_token_id},
+    )
+    assert normalized.chat_template_kwargs["enable_thinking"] is (override is True)
+    assert continuation.suffix_token_ids == expected
 
 
 @pytest.mark.nemo_gym
@@ -653,7 +695,7 @@ def test_gym_history_selection_reaches_incremental_tokenizer(tokenizer, scenario
                 ),
                 request=make_request(),
                 messages=request_messages,
-                default_template_kwargs={"enable_thinking": False},
+                template_kwargs={"enable_thinking": False},
             )
 
         continuation = await plan(admission, messages)
