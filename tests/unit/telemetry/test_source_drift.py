@@ -321,8 +321,9 @@ def _emitted_span_names(
     if called == "efficiency_span":
         category = _string_arg(node)
         return {f"rl.{category.replace('/', '.')}"} if category else set()
-    if called == "traced_worker_init":
-        # Takes the name directly: the group is fixed at U_MODEL_INIT.
+    if called in ("traced_worker_init", "generator_step_span"):
+        # Take the name directly: the group is fixed at U_MODEL_INIT and
+        # U_CHECKPOINT_DETAIL.
         name = _string_arg(node)
         return {name} if name else set()
     return set()
@@ -433,6 +434,7 @@ def test_every_registered_group_has_an_emitter():
         "setup_span": RLSpanGroup.SETUP,
         "evaluate_span": RLSpanGroup.U_EVALUATE,
         "checkpoint_finalize_span": RLSpanGroup.CHECKPOINT,
+        "generator_step_span": RLSpanGroup.CHECKPOINT_DETAIL,
         "efficiency_span": RLSpanGroup.EFFICIENCY,
         "traced_worker_init": RLSpanGroup.MODEL_INIT,
     }

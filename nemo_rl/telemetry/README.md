@@ -28,11 +28,12 @@ OTel providers are process-global, so each Ray actor sets up its own: the policy
 
 The async trajectory collector is a singleton actor rather than a group member, so it passes `rank=0, world_size=1`: its `runtime_env` is a copy of the driver's environment, and without an explicit rank every rollout span would be labelled with whatever `RANK` the driver happened to carry. It flushes on demand via `flush_telemetry()` because the driver reaps it with `ray.kill`, which runs no `atexit` handler.
 
-Trace context does not cross the Ray call boundary on its own, so a worker's spans are roots of their own traces unless something carries the context across. Three paths do:
+Trace context does not cross the Ray call boundary on its own, so a worker's spans are roots of their own traces unless something carries the context across. Four paths do:
 
 - **The async trajectory collector** takes a W3C carrier at construction and reattaches it per thread, so its rollout spans nest under `rl.grpo.job`. See [span groups — getting the collector into one waterfall](../../docs/observability/span-groups.md#getting-the-collector-into-one-waterfall).
 - **The presharded worker entrypoints** (`TQPolicy`, `TQValue`, the frozen teacher) are decorated with `@accepts_trace_context` and dispatched with `trace_context_kwargs()`, so their data-plane spans nest under the driver phase that asked for the work. `test_every_context_accepting_method_is_dispatched_with_a_carrier` fails the build if one half of that pair is wired without the other.
 - **The NeMo-Gym actor** takes the carrier on `run_rollouts` and additionally calls `instrument_aiohttp_client()`, which stamps a `traceparent` on the HTTP requests Gym's own client makes. Gated on the `per_prompt` group: the instrumentor spans every request off the global tracer, so its volume is prompts × turns × tool calls. Ask for it with `per_step,per_prompt`.
+- **Gym checkpoint control**: the coordinator dispatches every `checkpoint_*` call with `dispatch_with_trace_context`, and the NeMo-Gym actor's `checkpoint_*` methods take it with `@accepts_trace_context`, so each `gym.*` detail span nests under its `coordinator.*` span (`checkpoint_detail` group).
 
 Everything else still emits root spans, correlated to the driver by `nemo.run.id` rather than parented to it — see the gap table below.
 
