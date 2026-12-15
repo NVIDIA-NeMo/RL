@@ -46,6 +46,7 @@ import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -756,18 +757,15 @@ def test_every_vllm_source_patch_applies_to_installed_vllm(
             ast.parse(f.read(), filename=path)
 
 
-@pytest.fixture
-def fake_vllm(monkeypatch: pytest.MonkeyPatch, isolated_auto_config: None) -> None:
-    class ExistingFlintConfig(PreTrainedConfig):
-        model_type = "flint"
-
-    AutoConfig.register("flint", ExistingFlintConfig, exist_ok=True)
+def _install_fake_vllm_modules(monkeypatch):
     vllm_module = types.ModuleType("vllm")
     logger_module = types.ModuleType("vllm.logger")
     logger_module.init_logger = lambda name: logging.getLogger(name)
     vllm_module.logger = logger_module
     monkeypatch.setitem(sys.modules, "vllm", vllm_module)
     monkeypatch.setitem(sys.modules, "vllm.logger", logger_module)
+    # The fake vLLM package has no transformers_utils submodule.
+    monkeypatch.setattr("transformers.CONFIG_MAPPING", {"flint": PreTrainedConfig})
 
 
 def _stub_vllm_patches(monkeypatch, captured_extra_env_vars):
@@ -803,21 +801,13 @@ def test_apply_vllm_patches_registers_flint(
     assert config.model_type == "flint"
     assert config.num_experts == 256
 
-
-@pytest.mark.usefixtures("fake_vllm")
-def test_apply_vllm_patches_preserves_existing_flint_config(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _stub_vllm_patches(monkeypatch, [])
-    existing = CONFIG_MAPPING["flint"]
-
-    patches._apply_vllm_patches()
-
-    assert CONFIG_MAPPING["flint"] is existing
+    with patch.object(AutoConfig, "register") as register:
+        patches._apply_vllm_patches()
+        register.assert_not_called()
 
 
-@pytest.mark.usefixtures("fake_vllm")
 def test_apply_vllm_patches_forwards_extra_env_vars(monkeypatch):
+    _install_fake_vllm_modules(monkeypatch)
     captured_extra_env_vars = []
     _stub_vllm_patches(monkeypatch, captured_extra_env_vars)
 
