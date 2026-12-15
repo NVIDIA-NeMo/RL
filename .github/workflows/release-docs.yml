@@ -80,6 +80,8 @@ on:
 
 jobs:
   build-docs:
+    permissions:
+      contents: read
     uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_build_docs.yml@563a769458cf1428194be49cb4de575b72d739e8 # v0.80.2
     with:
       ref: ${{ inputs.github-ref }}
@@ -87,6 +89,8 @@ jobs:
   publish-docs:
     runs-on: ubuntu-latest
     needs: [build-docs]
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
