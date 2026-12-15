@@ -785,6 +785,14 @@ def test_patched_sampling_params_source_refreshes_the_stop_set(monkeypatch, tmp_
     source = tmp_path / "sampling_params.py"
     source.write_text(Path(patches._get_vllm_file("sampling_params.py")).read_text())
     monkeypatch.setattr(patches, "_get_vllm_file", lambda _relative: str(source))
+    from vllm.sampling_params import SamplingParams
+
+    # The stop-set patch also wraps the already-imported class; restore it afterwards.
+    monkeypatch.setattr(
+        SamplingParams,
+        "update_from_generation_config",
+        SamplingParams.update_from_generation_config,
+    )
 
     patches._patch_vllm_generation_config_stop_set(logging.getLogger(__name__))
 
