@@ -18,6 +18,9 @@ grpo:
 policy:
   automodel_cfg:
     expert_parallel_size: 24
+    env_vars:
+      # Target 2 GiB per buffer on GB200 (197907251200 usable bytes) to avoid vLLM allocation retries.
+      NRL_REFIT_BUFFER_MEMORY_RATIO: "0.01085095991"
     lora_cfg:
       enabled: true
       dim: 16
@@ -28,6 +31,9 @@ policy:
       use_triton: false
   generation:
     lora_refit_mode: merged
+    vllm_cfg:
+      env_vars:
+        NRL_REFIT_BUFFER_MEMORY_RATIO: ${policy.automodel_cfg.env_vars.NRL_REFIT_BUFFER_MEMORY_RATIO}
 async_rl:
   sampler:
     max_lookahead_versions: 1
