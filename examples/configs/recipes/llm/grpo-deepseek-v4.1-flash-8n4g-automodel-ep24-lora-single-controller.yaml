@@ -17,7 +17,7 @@ grpo:
   num_prompts_per_step: 24
 policy:
   automodel_cfg:
-    expert_parallel_size: 16
+    expert_parallel_size: 24
     lora_cfg:
       enabled: true
       dim: 16
@@ -40,5 +40,5 @@ checkpointing:
 logger:
   log_dir: logs/grpo-deepseek-v4.1-flash-lora
 cluster:
-  num_nodes: 6
-  segment_size: 4
+  num_nodes: 8
+  segment_size: 6
