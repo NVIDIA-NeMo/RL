@@ -24,8 +24,6 @@ from tools.cross_tokenizer.projection_based.utils import (
     sinkhorn_one_dim,
 )
 
-EXACT_MATCH_ONLY = False
-
 
 def parse_arguments() -> argparse.Namespace:
     """Parse CLI arguments for projection-matrix generation."""
