@@ -26,8 +26,7 @@ import warnings
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from functools import partial
-from typing import get_args
-from typing import Any, AsyncGenerator, Optional, cast
+from typing import Any, AsyncGenerator, Optional, cast, get_args
 
 import ray
 import torch
@@ -107,12 +106,12 @@ from nemo_rl.models.generation.vllm.request_pipeline import (
     rollout_output,
     rollout_result,
 )
+from nemo_rl.models.generation.vllm.tito_route import register_tito_route
 from nemo_rl.models.generation.vllm.utils import (
     format_prompt_for_vllm_generation,
     take_reasoning_ended,
     validate_rollout_prompt,
 )
-from nemo_rl.models.generation.vllm.tito_route import register_tito_route
 from nemo_rl.models.generation.vllm.vllm_worker import BaseVllmGenerationWorker
 from nemo_rl.telemetry.setup import shutdown_telemetry
 from nemo_rl.utils.routed_experts_codec import routed_experts_tensor_metadata
