@@ -161,6 +161,19 @@ def test_every_entrypoint_checks_outdated_config(entrypoint):
     )
 
 
+@pytest.mark.parametrize(
+    "entrypoint", _entrypoints(), ids=lambda p: str(p.relative_to(REPO_ROOT))
+)
+def test_every_entrypoint_checks_unsupported_features(entrypoint):
+    """setup() no longer runs the moved checks, so every launcher must call this."""
+    tree = ast.parse(entrypoint.read_text())
+    rel = entrypoint.relative_to(REPO_ROOT)
+    assert _call_lines(tree, "check_unsupported_feature"), (
+        f"{rel} builds a MasterConfig but never calls check_unsupported_feature(); "
+        "add it right after the MasterConfig is built."
+    )
+
+
 # ============================================================================
 # reject_outdated_automodel_block
 # ============================================================================

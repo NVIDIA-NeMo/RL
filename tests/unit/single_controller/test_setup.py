@@ -4772,23 +4772,6 @@ class TestSetup:
             setup_single_controller(mc, MagicMock(pad_token_id=0))
         patched_factories["_build_clusters"].assert_not_called()
 
-    @pytest.mark.parametrize("backend", ["sglang"])
-    def test_nemo_gym_rejects_non_vllm_backend(self, patched_factories, backend):
-        """SC nemo-gym wiring supports vllm and megatron; every other backend must raise."""
-        mc = _make_master_config(backend=backend)
-        patched_factories["setup_response_data"].return_value = (
-            list(range(8)),
-            None,
-        )
-
-        with (
-            patch.object(sc_setup_mod, "should_use_nemo_gym", return_value=True),
-            patch.object(sc_setup_mod, "build_nemo_gym_actors") as mock_spinup,
-            pytest.raises(NotImplementedError, match="vllm"),
-        ):
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
-        mock_spinup.assert_not_called()
-
     def test_megatron_fleet_health_rejected_with_clean_backend_error(self):
         """megatron + generation_fleet_health fails naming the backend.
 
