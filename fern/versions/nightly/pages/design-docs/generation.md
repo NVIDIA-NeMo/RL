@@ -67,16 +67,9 @@ NeMo RL supports multiple generation backends that implement the `GenerationInte
 
 ## SGLang Fault Tolerance
 
-SGLang fault tolerance is opt-in. Its serving-health monitor checks engines
-during generation; a separate bounded actor/process liveness probe covers the
-training and offloaded windows. The latter does not detect a live-but-wedged
-server, so both detectors are necessary. Replacements wait until the next refit
-to receive current policy weights before rollout resumes. Failure after a
-weight transfer starts is outside this recovery boundary.
+SGLang fault tolerance is opt-in. Its serving-health monitor checks engines during generation; a separate bounded actor/process liveness probe covers the training and offloaded windows. The latter does not detect a live-but-wedged server, so both detectors are necessary. Replacements wait until the next refit to receive current policy weights before rollout resumes. Failure after a weight transfer starts is outside this recovery boundary.
 
-The SGLang exemplar documents the defaults below. Fault-tolerance and client
-defaults are centralized in `SGLangFaultToleranceConfig` and
-`SGLangHttpClientConfig`, respectively:
+The SGLang exemplar documents the defaults below. Fault-tolerance and client defaults are centralized in `SGLangFaultToleranceConfig` and `SGLangHttpClientConfig`, respectively:
 
 ```yaml
 policy:
@@ -96,24 +89,11 @@ policy:
         max_retries: 3
 ```
 
-Health intervals and timeouts are positive, finite seconds; the first-wait grace
-can be zero. The restart limit is a nonnegative integer per logical engine over
-the run's lifetime. Exhaustion aborts refit; zero disables restarts. The
-`sglang_fault_tolerance_config` block is required and inherited from the SGLang
-exemplar. An empty block uses the defaults above, including disabled recovery.
+Health intervals and timeouts are positive, finite seconds; the first-wait grace can be zero. The restart limit is a nonnegative integer per logical engine over the run's lifetime. Exhaustion aborts refit; zero disables restarts. The `sglang_fault_tolerance_config` block is required and inherited from the SGLang exemplar. An empty block uses the defaults above, including disabled recovery.
 
-The two router knobs require positive integers and configure only a router
-launched by NeMo-RL. Omitting them retains the pinned router's defaults. An
-external router owns its own retry/circuit configuration. The independent
-client budget still applies with `use_external_router: true`.
+The two router knobs require positive integers and configure only a router launched by NeMo-RL. Omitting them retains the pinned router's defaults. An external router owns its own retry/circuit configuration. The independent client budget still applies with `use_external_router: true`.
 
-Despite their names, `retry_max_retries` and client `max_retries` count **total
-attempts including the first**, not additional retries. A client attempt can
-therefore contain several router attempts. Distributed HTTP dispatch uses the
-client budget, and its existing local fallback gets that budget again if the
-actor call fails. These settings permit tuning bounded nonstreaming recovery;
-they do not guarantee survival after fleet loss or retry exhaustion. A streaming
-response that has already started cannot be replayed.
+Despite their names, `retry_max_retries` and client `max_retries` count **total attempts including the first**, not additional retries. A client attempt can therefore contain several router attempts. Distributed HTTP dispatch uses the client budget, and its existing local fallback gets that budget again if the actor call fails. These settings permit tuning bounded nonstreaming recovery; they do not guarantee survival after fleet loss or retry exhaustion. A streaming response that has already started cannot be replayed.
 
 ## VLLM Backend
 
@@ -254,10 +234,7 @@ Keep the video preprocessing values identical in `data.default` and `mcore_gener
 
 #### Multimodal prompt contracts
 
-`multimodal_prompt_config` controls how structured image and video content is
-lowered into model prompt tokens. It contains optional `image_spec` and
-`video_spec` mappings. Each mapping may override the Megatron inference wrapper's
-defaults:
+`multimodal_prompt_config` controls how structured image and video content is lowered into model prompt tokens. It contains optional `image_spec` and `video_spec` mappings. Each mapping may override the Megatron inference wrapper's defaults:
 
 ```yaml
 policy:
@@ -279,15 +256,10 @@ policy:
           include_frame_timestamps_for_nemotron_vl: true
 ```
 
-The mappings are partial overrides: omitted values come from the selected
-wrapper's `multimodal_prompt_config`. Consequently,
-`multimodal_prompt_config` requires a `megatron_inference_wrapper`, and that
-wrapper must define a default prompt contract.
+The mappings are partial overrides: omitted values come from the selected wrapper's `multimodal_prompt_config`. Consequently, `multimodal_prompt_config` requires a `megatron_inference_wrapper`, and that wrapper must define a default prompt contract.
 
-- `model_token` is the model-specific placeholder that is later replaced by
-  multimodal embeddings.
-  - Example: `model_token: "<image>"` lowers one structured image block to
-    `<image>` before tokenization.
+- `model_token` is the model-specific placeholder that is later replaced by multimodal embeddings.
+  - Example: `model_token: "<image>"` lowers one structured image block to `<image>` before tokenization.
 - `prefix` and `suffix` wrap each model placeholder.
   - Example: `prefix: "<img />"`, `model_token: "<image>"`, and
     `suffix: "</img>"` produce `<img /><image></img>`.
@@ -326,8 +298,7 @@ wrapper must define a default prompt contract.
     Frame 3 sampled at 2.00 seconds and frame 4 sampled at 3.00 seconds: <img /><image></img>
     ```
 
-Omitting `data.default.video_sampling_style` keeps the default/simple video
-path. To opt into Nemotron-VL sampling, set the style explicitly:
+Omitting `data.default.video_sampling_style` keeps the default/simple video path. To opt into Nemotron-VL sampling, set the style explicitly:
 
 ```yaml
 data:
@@ -335,15 +306,9 @@ data:
     video_sampling_style: nemotron_vl
 ```
 
-Nemotron-VL video preprocessing always uses timestamped `temporal_patch`
-expansion, the only video format Nemotron checkpoints are trained on, so keep
-the Megatron inference `video_spec` on that format.
+Nemotron-VL video preprocessing always uses timestamped `temporal_patch` expansion, the only video format Nemotron checkpoints are trained on, so keep the Megatron inference `video_spec` on that format.
 
-These settings control NeMo-RL's video preprocessing only. They do not change the
-Megatron inference prompt, which comes from the selected
-`megatron_inference_wrapper`. The Nemotron Omni wrapper already defaults to
-timestamped temporal-patch video prompts. For other wrappers, or to change these
-values, set them explicitly:
+These settings control NeMo-RL's video preprocessing only. They do not change the Megatron inference prompt, which comes from the selected `megatron_inference_wrapper`. The Nemotron Omni wrapper already defaults to timestamped temporal-patch video prompts. For other wrappers, or to change these values, set them explicitly:
 
 ```yaml
 policy:
@@ -356,9 +321,51 @@ policy:
           include_frame_timestamps_for_nemotron_vl: true
 ```
 
-The current engine has one prompt contract for all requests. Supporting
-different prompt styles in one engine would require a future per-request
-endpoint or engine configuration.
+The current engine has one prompt contract for all requests. Supporting different prompt styles in one engine would require a future per-request endpoint or engine configuration.
+
+## TensorRT-LLM Backend
+
+The TensorRT-LLM backend (`nemo_rl/models/generation/trtllm/`) implements `GenerationInterface <nemo_rl.models.generation.interfaces.GenerationInterface>` on top of [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM)'s PyTorch `AsyncLLM` engine (`orchestrator_type="ray"`).
+
+### Key Features
+
+- **Async RL & in-flight weight updates**: `control_action(drain=False)` at scheduler step boundary with optional atomic KV recompute (`recompute_kv_cache_after_weight_updates`) and prefix-cache invalidation.
+- **Colocated sleep/wakeup & non-colocated deployment**: GPU time-multiplexing via `release()` / `resume()` with CUDA-IPC/ZMQ refit (`colocated.enabled: true`), or dedicated generation nodes with NCCL collective refit, cross-node TP (`pp == 1`), and MoE TP/EP partitioning (`colocated.enabled: false`).
+- **Prefill/Decode (PD) disaggregation**: Asymmetric per-role engines (`prefill_engine` / `decode_engine`), NIXL/UCX KV transceiver, stateful conversation routing, and multi-frontend `OpenAIDisaggServer` with `frontend_tokenize`, `gen_tokids_ctxbytes`, and `gen_strip_message_history` to reduce host overhead and scale out easily (see [NemoRL&lt;>TRTLLM Disaggregation Rollout](/design-docs/pd-disaggregation-rollout)).
+- **Shard-to-shard (`nccl_reshard`) weight refit**: Direct EP-local routed-expert transfer across PP stages with direct MoE module loading for both aggregated and disaggregated deployments (see [Weight Refit: Choosing a Transport](/guides/refit) and [NCCL Reshard Refit](/design-docs/nccl-reshard-refit)).
+- **Online FP8 / MXFP8 routed-expert refit**: BF16 training with online 128x128 block-FP8 (`precision: fp8`) and MXFP8 (`is_mx: true`) local-expert-only conversion during refit, plus `load_format: dummy` fast startup (see [TensorRT-LLM Routed-Expert FP8](/guides/refit#tensorrt-llm-routed-expert-fp8)).
+- **End-to-end Agentic RL & multi-turn serving**: NeMo-Gym and SWE-bench integration (`expose_http_server: true`), tool-calling (`qwen3`, `qwen3_coder`) and reasoning (`deepseek-r1`) parsers, prefix token splicing, per-token logprobs, and exact token IDs.
+- **Container builds**: The release container builds TensorRT-LLM with UCX and NIXL by default (`SKIP_TRTLLM_BUILD=1` skips it; `BUILD_CUSTOM_TRTLLM_ARCH` in `tools/build-custom-trtllm.sh` defaults to `90-real;100-real` and can be set to e.g. `100-real;103-real` for GB200/GB300; see [Build Docker Images](/containers/docker)).
+
+### Configuration
+
+```yaml
+policy:
+  generation:
+    backend: trtllm
+    refit_transport: null            # null (IPC / NCCL) or nccl_reshard
+    trtllm_cfg:
+      async_engine: true
+      tensor_parallel_size: 2
+      precision: bfloat16            # bfloat16 | float16 | fp8 (add is_mx: true for MXFP8)
+      max_model_len: 4096
+      max_batch_size: 64
+      max_num_tokens: 16384
+      gpu_memory_utilization: 0.7
+      expose_http_server: false      # true for NeMo-Gym and PD disaggregation
+    trtllm_kwargs: {}                # extra AsyncLLM kwargs (kv_cache_config, moe_config, ...)
+```
+
+All schema fields live in `nemo_rl/models/generation/trtllm/config.py`. For PD disaggregation settings (`policy.generation.disaggregation`, per-role `prefill_engine`/`decode_engine`, and `disagg_server`), see [NemoRL&lt;>TRTLLM Disaggregation Rollout](/design-docs/pd-disaggregation-rollout#configuration).
+
+### Example Recipes
+
+| Model | Policy Backend | Rollout Mode | Scale | Recipe |
+|---|---|---|---|---|
+| Qwen3-1.7B | Automodel | Colocated, Sync GRPO | 2n4g | [`grpo-qwen3-1.7b-2n4g-automodel-trtllm.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3-1.7b-2n4g-automodel-trtllm.yaml) |
+| Qwen3.5-35B-A3B-Base | Megatron | Non-colocated, MXFP8, `nccl_reshard` | 4n4g | [`grpo-qwen3.5-35ba3b-4n4g-megatron-trtllm-mxfp8-noncolocated-reshard.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-4n4g-megatron-trtllm-mxfp8-noncolocated-reshard.yaml) |
+| Qwen3-1.7B | Megatron | Async GRPO, PD Disagg, NeMo-Gym (SWE1) | 2n4g | [`grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1.yaml) |
+| Qwen3-30B-A3B-Thinking-2507 | Megatron | Async GRPO, PD Disagg, `nccl_reshard`, NeMo-Gym (SWE1) | 4n4g | [`grpo-qwen3-30ba3b-thinking-swe1-4n4g-megatron-trtllm-bf16-async-disagg-reshard-gym.yaml`](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3-30ba3b-thinking-swe1-4n4g-megatron-trtllm-bf16-async-disagg-reshard-gym.yaml) |
 
 ## Usage Examples
 
@@ -434,8 +441,7 @@ policy:
       http_server_num_replicas: 8
 ```
 
-For a complete example, see
-`examples/configs/recipes/llm/grpo-llama3.2-1b-instruct-1n8g-megatron_generation.yaml`.
+For a complete example, see `examples/configs/recipes/llm/grpo-llama3.2-1b-instruct-1n8g-megatron_generation.yaml`.
 
 ## Extend with New Backends
 
