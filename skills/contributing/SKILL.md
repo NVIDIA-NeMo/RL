@@ -22,6 +22,10 @@ The rules live in `references/`, one file per theme. Before writing or changing 
 | [linting-and-formatting](references/linting-and-formatting.md) | style of the Python and shell a change writes: naming, signatures, types, imports |
 | [reuse-and-precedent](references/reuse-and-precedent.md) | helpers, mechanisms, components, files and CI a change adds, where the repo may already have one |
 
+## Changing These Skills
+
+A PR that changes anything under `skills/review-pr-team/`, `skills/contributing/` or `skills/testing/` bumps `skills/review-pr-team/REVISION` one step: PATCH for a typo or rewording, MINOR for a new or changed rule, MAJOR for a rewrite. CI fails the PR otherwise. Details: **Skill revision** in [`review-pr-team/SKILL.md`](../review-pr-team/SKILL.md).
+
 ## PR Title Format
 
 PR titles **must** follow the [Conventional Commits](https://www.conventionalcommits.org/) spec. This is enforced by the `semantic-pull-request` CI check.

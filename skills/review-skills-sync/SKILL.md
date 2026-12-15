@@ -31,7 +31,8 @@ Your review lessons and this skill's state live in `$REVIEW_MEMORY_DIR` (default
 
 | File | What it is |
 |---|---|
-| `*.md` | local review lessons |
+| `*.md` | local review lessons (all but `question-bank.md`) |
+| `question-bank.md` | local review questions not synced yet |
 | `_upstreamed/` | lessons archived after upstream covered them |
 | `.last-sync` | the upstream commit local was last merged with |
 | `.not-taken.txt` | upstream lines you chose not to take (`missing` skips them) |
@@ -132,7 +133,7 @@ Replace each one with something generic that still works, **in your local copy f
 
 ## Revision lag (check before any self-review)
 
-CI's self-review check rejects a footer whose `review-pr-team=v<N>` is more than `max_revision_lag` behind `main`'s `REVISION`. The footer prints the local copy's `REVISION`, so a stale local copy fails CI even when the review itself is fine. Whenever this skill runs, and whenever you notice `/review-pr-team` about to run a self-review, compare your local `review-pr-team/REVISION` with `git show origin/main:skills/review-pr-team/REVISION` (after `git fetch origin main`). A gap of 2 or more: tell the user to run `/review-skills-sync pull` first, because the next upstream bump can push the footer past the limit.
+CI's self-review check rejects a footer whose `review-pr-team=v<REVISION>` is from an older MAJOR, or more than `max_revision_lag` MINOR versions behind `main`'s `REVISION` (PATCH never counts). The footer prints the local copy's `REVISION`, so a stale local copy fails CI even when the review itself is fine. Whenever this skill runs, and whenever you notice `/review-pr-team` about to run a self-review, compare your local `review-pr-team/REVISION` with `git show origin/main:skills/review-pr-team/REVISION` (after `git fetch origin main`). A gap of 2 or more MINOR versions, or any MAJOR gap: tell the user to run `/review-skills-sync pull` first, because the next upstream bump can push the footer past the limit.
 
 ## Workflow: push
 
@@ -140,7 +141,7 @@ A push moves **everything** review-related that upstream does not have yet: ever
 
 1. **Pull first** if `.last-sync` is behind `origin/main`, so the PR is built on what upstream has now and the local-only list is real.
 
-2. **List what moves:** every `local-only` and `BOTH` row from the plan, plus every lesson in the memory folder's `*.md`. Leave out:
+2. **List what moves:** every `local-only` and `BOTH` row from the plan, plus every lesson in the memory folder's `*.md` and the questions in its `question-bank.md` (they go to the bank, not to `references/`). Leave out:
    - anything already in an **open** sync PR: `gh pr list --repo NVIDIA-NeMo/RL --author @me --state open --search 'head:review-skills-sync/'`. If one is open, add new items to that PR's branch rather than opening a second PR;
    - lessons with `upstream: keep-local` in their frontmatter, and skill-text hunks listed in `.keep-local.md` (one line in the report: "N kept local earlier");
    - anything whose text is already on `origin/main` (merged, but no pull since).
@@ -160,7 +161,7 @@ A push moves **everything** review-related that upstream does not have yet: ever
    <reason>`, `*` for a whole file), so later pushes skip it.
 
 5. **Build the PR** in a fresh worktree off `origin/main` (`git branch --no-track review-skills-sync/<yyyy-mm-dd> origin/main`, then `git worktree add`). The `review-skills-sync/` branch prefix is how step 2 finds open sync PRs; always use it. Copy the cleaned skill files as they are, so upstream matches local byte for byte, and write the lessons into their destinations.
-   Set `skills/review-pr-team/REVISION` to the PR base's value plus exactly one when the PR changes anything under `skills/review-pr-team/`, `skills/contributing/` or `skills/testing/`, typo fixes included (CI fails the PR otherwise; see **Skill revision** in `review-pr-team/SKILL.md`). One bump per PR: when adding items to an open sync PR that already bumped it, leave it. Bump it only in the PR worktree, never in the local copy; local gets the new number on the next `pull`.
+   Bump `skills/review-pr-team/REVISION` one step over the PR base when the PR changes anything under `skills/review-pr-team/`, `skills/contributing/` or `skills/testing/` (CI fails the PR otherwise): PATCH, MINOR or MAJOR per **Skill revision** in `review-pr-team/SKILL.md`. A sync that moves lessons or questions is MINOR. One step per PR: when adding items to an open sync PR that already bumped it, leave it, unless the new items need a bigger step (PATCH to MINOR); then set it one bigger step over the base. Bump it only in the PR worktree, never in the local copy; local gets the new number on the next `pull`.
 
 6. **Stage, scrub again, then read.** Nothing is committed yet, so stage every change first, then scrub what is staged:
    ```bash
@@ -175,7 +176,7 @@ A push moves **everything** review-related that upstream does not have yet: ever
 
 Hand this to a **read-only** subagent so the memory files stay out of the main context. Brief:
 
-> For each `*.md` in the memory folder (not `_upstreamed/`), decide whether a rule in
+> For each `*.md` in the memory folder (not `_upstreamed/` or `question-bank.md`), decide whether a rule in
 > `skills/review-pr-team/references/**` or `skills/contributing/references/**` on `origin/main`
 > would have caught the memory's triggering case if a reviewer followed it. Classify it as
 > **covered** (same check), **extends** (an upstream rule is close but the memory adds a case or
