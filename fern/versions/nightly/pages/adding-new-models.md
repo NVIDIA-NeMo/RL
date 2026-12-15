@@ -59,6 +59,8 @@ When investigating discrepancies beyond the acceptable threshold, focus on these
 
 ---
 
+<span id="hugging-facebased-models"></span>
+
 ## 1. Hugging Face–Based Models
 
 ### Validation Workflow
@@ -91,6 +93,8 @@ When validating Hugging Face-based models, perform the following checks:
 
 ---
 
+<span id="megatron-models"></span>
+
 ## 2. Megatron Models
 
 ### Additional Validation
@@ -103,6 +107,8 @@ When validating Hugging Face-based models, perform the following checks:
   Confirm outputs remain consistent across repeated runs.
 
 ---
+
+<span id="expected-error-threshold"></span>
 
 ## 3. Expected Error Threshold
 
@@ -126,6 +132,8 @@ By following these validation steps and ensuring your model's outputs remain con
 
 We also maintain a set of standalone scripts that can be used to diagnose issues related to correctness that we have encountered before.
 
+<span id="max-model-len-respected-py"></span>
+
 ### [1.max_model_len_respected.py](https://github.com/NVIDIA-NeMo/RL/blob/main/tools/model_diagnostics/1.max_model_len_respected.py)
 
 Test if a new model respects the `max_model_len` passed to vllm:
@@ -140,6 +148,8 @@ uv run --extra vllm tools/model_diagnostics/1.max_model_len_respected.py Qwen/Qw
 # [Qwen/Qwen2.5-1.5B] ALL GOOD!
 ```
 
+<span id="long-generation-decode-vs-prefill"></span>
+
 ### [2.long_generation_decode_vs_prefill](https://github.com/NVIDIA-NeMo/RL/blob/main/tools/model_diagnostics/2.long_generation_decode_vs_prefill.py)
 
 Test that vLLM yields near-identical token log-probabilities when comparing decoding with a single prefill pass across multiple prompts.
@@ -150,6 +160,8 @@ uv run --extra vllm tools/model_diagnostics/2.long_generation_decode_vs_prefill.
 # ...
 # [Qwen/Qwen2.5-1.5B] ALL GOOD!
 ```
+
+<span id="check-and-reinit-hf-model-embeddings-untrained-py"></span>
 
 ### [3.check_and_reinit_hf_model_embeddings_untrained.py](https://github.com/NVIDIA-NeMo/RL/blob/main/tools/model_diagnostics/3.check_and_reinit_hf_model_embeddings_untrained.py)
 
@@ -217,6 +229,8 @@ uv run tools/model_diagnostics/3.check_and_reinit_hf_model_embeddings_untrained.
   - `--threshold` (default: `1e-6`) — L2-norm below which a row is considered near-zero
   - `--identical-threshold` (default: `1e-8`) — std-dev below which a row is considered identical/constant
 - If near-zero or identical rows are reported, the model may have numerical instability (e.g., inf grad norms) during post-training when those tokens are encountered. This commonly happens when special tokens are reserved in the tokenizer but never seen during pretraining. Use `--output <dir>` or `--in-place` to reinitialize the affected rows before fine-tuning.
+
+<span id="vllm-precision-compilation-test-py"></span>
 
 ### [4.vllm_precision_compilation_test.py](https://github.com/NVIDIA-NeMo/RL/blob/main/tools/model_diagnostics/4.vllm_precision_compilation_test.py)
 
@@ -339,6 +353,8 @@ The different compilation modes offer distinct trade-offs between accuracy and p
 - **Use as guidance** - helps choose reliable compilation settings
 - **Balance precision vs performance** - choose what works for your use case
 
+<span id="prefix-caching-nan-py"></span>
+
 ### [5.prefix_caching_nan.py](https://github.com/NVIDIA-NeMo/RL/blob/main/tools/model_diagnostics/5.prefix_caching_nan.py)
 
 Tests that prefix caching doesn't produce NaN logprobs when prior generation is rolled back into the prompt (the standard RL / multi-turn pattern). In vLLM &gt;= 0.14, the second request can return all-NaN logprobs with `token_id=0` (`<unk>`) for every token after the first.
@@ -388,6 +404,8 @@ AssertionError: FAIL: 2047/2048 logprobs are NaN on iteration 2 (prefix caching 
 Note: the `ERROR ... Engine core proc EngineCore_DP0 died unexpectedly` message that may appear after the assertion is just vLLM's engine shutting down ungracefully after the process exits — it is not a separate issue.
 
 The script generates from a counting prompt, appends the output back into the prompt, and generates again. On the second generation, prefix caching reuses the KV cache from the first request's prefix. The bug causes the cached prefix to produce corrupted activations, resulting in `token_id=0` (`<unk>`) with `logprob=nan` for all tokens after the first.
+
+<span id="vllm-routed-experts-completeness-py"></span>
 
 ### [6.vllm_routed_experts_completeness.py](https://github.com/NVIDIA-NeMo/RL/blob/main/tools/model_diagnostics/6.vllm_routed_experts_completeness.py)
 

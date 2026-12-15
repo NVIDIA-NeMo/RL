@@ -334,12 +334,16 @@ Before beginning, ensure the following requirements are met:
 * **Operators:** The cluster must have the [**NVIDIA Operator**](https://github.com/NVIDIA/gpu-operator) (for GPU provisioning) and the [**KubeRay Operator**](https://github.com/ray-project/kuberay) (for Ray Cluster lifecycle management) installed.
 * **Registry Access:** Ability to push/pull Docker images to a registry (e.g., nvcr.io or Docker Hub).
 
+<span id="test-cluster-access"></span>
+
 ### 1. Test Cluster Access
 Verify your connection and operator status:
 
 ```bash
 kubectl get pods -o wide -w
 ```
+
+<span id="build-and-push-the-docker-container"></span>
 
 ### 2. Build and Push the Docker Container
 We will use the NVIDIA cloud registry (`nvcr.io`) for this guide. From your client machine:
@@ -375,6 +379,8 @@ docker buildx build --target release -f docker/Dockerfile --tag nvcr.io/${NGC_OR
 
 ## Phase 1: Infrastructure Setup
 
+<span id="configure-shared-storage-nfs"></span>
+
 ### 1. Configure Shared Storage (NFS)
 This tutorial uses a NFS-based `ReadWriteMany` volume to ensure the Head node and Worker nodes see the exact same files (code, data, checkpoints). This prevents "File Not Found" errors.
 
@@ -400,6 +406,8 @@ spec:
 ```bash
 kubectl apply -f shared-pvc.yaml
 ```
+
+<span id="create-registry-secret"></span>
 
 ### 2. Create Registry Secret
 This secret allows the cluster to pull the private image you built earlier.
@@ -598,10 +606,14 @@ spec:
 
 Once the cluster is running, you can interact with the Ray head node to submit jobs.
 
+<span id="access-the-head-node"></span>
+
 ### 1. Access the Head Node
 ```bash
 kubectl exec -it $(kubectl get pod -l ray.io/node-type=head -o jsonpath='{.items[0].metadata.name}') -- /bin/bash
 ```
+
+<span id="setup-code-on-shared-volume"></span>
 
 ### 2. Setup Code on Shared Volume
 Inside the pod, clone the code to the shared PVC (`/shared`). This ensures workers can see the code.
@@ -612,6 +624,8 @@ git clone https://github.com/NVIDIA-NeMo/RL.git --recursive
 cd RL
 git submodule update --init --recursive
 ```
+
+<span id="submit-a-job"></span>
 
 ### 3. Submit a Job
 Move to the code directory, edit your configuration, and run the job.
@@ -630,6 +644,8 @@ export WANDB_API_KEY=...
 uv run examples/run_grpo.py \
   --config examples/configs/grpo_math_1B.yaml
 ```
+
+<span id="configuration-adjustments"></span>
 
 ### 4. Configuration Adjustments
 To run across multiple nodes, or to ensure logs/checkpoints persist, update your YAML config file (`examples/configs/grpo_math_1B.yaml`):
@@ -658,6 +674,8 @@ logger:
     project: "grpo-dev"
     name: "grpo-dev-logger"
 ```
+
+<span id="monitoring"></span>
 
 ### 5. Monitoring
 * **Console:** Watch job progress directly in the terminal where you ran `uv run`.

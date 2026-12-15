@@ -49,6 +49,8 @@ export NRL_VLLM_ASYNC_TIMEOUT_SECONDS=1800  # Default: 600 (10 minutes)
 
 If you encounter timeout errors, the system will suggest doubling the current timeout value.
 
+<span id="automodel-parameter-freezing-freeze-config"></span>
+
 ## AutoModel Parameter Freezing (`freeze_config`)
 
 VLM/omni recipes on the Automodel backend control which sub-towers train via a declarative `freeze_config` under `policy.model_kwargs.automodel_kwargs`:
@@ -68,6 +70,8 @@ AutoModel applies this at build time (`apply_parameter_freezing`, before the opt
 
 Every shipped recipe sets `freeze_config`, so in-repo recipes are unaffected.
 This matters only for custom configs.
+
+<span id="megatron-parameter-freezing-freeze-config"></span>
 
 ## Megatron Parameter Freezing (`freeze_config`)
 
