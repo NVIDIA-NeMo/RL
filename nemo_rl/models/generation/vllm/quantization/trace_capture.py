@@ -273,7 +273,7 @@ class SideStore:
     FILE_THREADS = 8
     COMPACT_BYTES = 1 << 30
     RETIRED_IDS = 1 << 16
-    PROMPT_CACHE_BYTES = 2 << 30
+    PROMPT_CACHE_BYTES = 16 << 30
 
     def __init__(self, row_bytes: int, *, pinned_bytes: Optional[int] = None) -> None:
         self.row_bytes = row_bytes
