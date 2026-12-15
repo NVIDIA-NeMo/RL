@@ -11,17 +11,19 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from __future__ import annotations
+
 import os
 import warnings
 from typing import cast
 
 from transformers import PreTrainedTokenizerBase
 
+# Load nemo_rl.config before any backend's config module: its checks import those
+# modules, so a process that imports vllm.config first would otherwise reach it
+# again half-initialized (vllm.config -> config.constants -> config.validation).
 from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
-from nemo_rl.models.generation.dynamo.config import dynamo_enabled
 from nemo_rl.models.generation.interfaces import GenerationConfig, GenerationInterface
-from nemo_rl.models.generation.trtllm.config import TrtllmConfig, resolve_role_overrides
-from nemo_rl.models.generation.vllm import VllmConfig
 
 TokenizerType = PreTrainedTokenizerBase
 
@@ -117,6 +119,10 @@ def configure_generation_config(
         config["stop_token_ids"] = [tokenizer.eos_token_id]
 
     if config["backend"] == "vllm":
+        # Load only the selected backend's configuration.
+        from nemo_rl.models.generation.dynamo.config import dynamo_enabled
+        from nemo_rl.models.generation.vllm.config import VllmConfig
+
         config = cast(VllmConfig, config)
         # Respect explicit checkpoint-loading overrides. Dummy loading relies
         # on startup refit to initialize all generator weights, including frozen
@@ -174,6 +180,12 @@ def configure_generation_config(
                 config["vllm_cfg"]["skip_tokenizer_init"] = True
 
     elif config["backend"] == "trtllm":
+        # Other backends do not need TensorRT-LLM configuration.
+        from nemo_rl.models.generation.trtllm.config import (
+            TrtllmConfig,
+            resolve_role_overrides,
+        )
+
         # Resolve loading before the role engines copy the shared config.
         trtllm_cfg = cast(TrtllmConfig, config)["trtllm_cfg"]
         trtllm_cfg.setdefault(
