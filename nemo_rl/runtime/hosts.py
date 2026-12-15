@@ -16,9 +16,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import os
 import sys
 from contextlib import ExitStack
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
 from nemo_rl.runtime.component import ComponentAllocation, ComponentFacade
@@ -152,6 +155,20 @@ def build_component(
             "ray_node_id": ray.get_runtime_context().get_node_id(),
             "ray_job_id": ray.get_runtime_context().get_job_id(),
         }
+        if role == "generation":
+            generation = cast("VllmConfig", config.policy["generation"])
+            metadata["generation"] = {
+                "tokenizer_name": config.policy["tokenizer"]["name"],
+                "vocab_size": len(tokenizer),
+                "pad_token_id": generation["_pad_token_id"],
+                "max_model_len": generation["vllm_cfg"]["max_model_len"],
+                "max_new_tokens": generation["max_new_tokens"],
+                "config_digest": hashlib.sha256(
+                    json.dumps(
+                        config.model_dump(mode="json")["policy"], sort_keys=True
+                    ).encode()
+                ).hexdigest(),
+            }
         owned = resources.pop_all()
         return ComponentFacade(
             operations=operations, metadata=metadata, cleanup=owned.close
@@ -210,6 +227,7 @@ def _build_generation(
     # Policy-only hosts do not configure or construct an inference backend.
     from nemo_rl.models.generation import configure_generation_config
     from nemo_rl.runtime.generation import build_generation
+    from nemo_rl.runtime.generation_batch import generate_token_batch
 
     generation_config = configure_generation_config(
         config.policy["generation"], tokenizer, is_eval=True
@@ -222,6 +240,11 @@ def _build_generation(
     return "vllm", {
         "prepare_for_generation": generation.prepare_for_generation,
         "generate": generation.generate,
+        "generate_tokens": partial(
+            generate_token_batch,
+            generation,
+            pad_token_id=generation_config["_pad_token_id"],
+        ),
         "finish_generation": generation.finish_generation,
         "invalidate_kv_cache": generation.invalidate_kv_cache,
     }

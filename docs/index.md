@@ -93,6 +93,13 @@ Serve the SingleController's non-colocated vLLM generation through Dynamo's fron
 Launch policy and generation in separate images and Ray clusters, with explicit component allocations and local command interfaces.
 :::
 
+:::{grid-item-card} {octicon}`globe` Generation HTTP Control
+:link: guides/generation-http
+:link-type: doc
+
+Bootstrap fixed-checkpoint generation over HTTP between independent policy and generation Ray clusters.
+:::
+
 ::::
 
 ## Guides and Examples

@@ -2,7 +2,7 @@
 
 The W2 policy and generation entrypoints construct one component in its own image and Ray cluster. They reuse the same factories as the unified SingleController path. Each host exposes an allowlisted command facade through a named actor in its own Ray cluster.
 
-This is the local component-hosting stage of disaggregation. Full GRPO continues to use `examples/run_grpo_single_controller.py`. The standalone policy host accepts training calls; it does not launch SingleController or autonomously read a training dataset. HTTP control, shared service discovery, remote TQ capture, cross-cluster refit and coordinated resume are subsequent integration work.
+This is the local component-hosting stage of disaggregation. Full GRPO continues to use `examples/run_grpo_single_controller.py`. The standalone policy host accepts training calls; it does not launch SingleController or autonomously read a training dataset. [Generation HTTP Control](generation-http.md) connects fixed-checkpoint generation callers across independent Ray heads. Shared service discovery, remote TQ capture, cross-cluster refit and coordinated resume are subsequent integration work.
 
 ## Start a host
 
@@ -59,9 +59,9 @@ result = client.call(ComponentCommand("generate", {"data": batch, "greedy": True
 ray.shutdown()
 ```
 
-The policy facade exposes preparation, training and logprob operations, including the TQ split-step methods. Generation exposes preparation, generation, finish and KV-cache invalidation. `status` reports the complete allowlist. Unsupported operations are rejected; backend exceptions propagate to the local caller.
+The policy facade exposes preparation, training and logprob operations, including the TQ split-step methods. Generation exposes preparation, generation, text-token batch generation, finish and KV-cache invalidation. `status` reports the complete allowlist. Unsupported operations are rejected; backend exceptions propagate to the local caller.
 
-Commands currently carry native Python values, tensors and loss functions within one Ray cluster. They are not an HTTP wire protocol, and actor handles or ObjectRefs must not be passed between component clusters. The later network adapter needs typed, versioned serialization for operation-specific inputs and results.
+Commands currently carry native Python values, tensors and loss functions within one Ray cluster. They are not an HTTP wire protocol, and actor handles or ObjectRefs must not be passed between component clusters. The generation HTTP adapter uses a separate versioned JSON contract for text-token inputs and results.
 
 ## Lifecycle and current limits
 
