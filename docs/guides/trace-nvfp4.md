@@ -4,7 +4,10 @@ TRACE uses scales and rounding decisions from vLLM rollout to guide NVFP4 fake q
 
 ## Enable TRACE in SingleController
 
-For [per-token NVFP4](../design-docs/te-nvfp4-per-token-rollout.md#singlecontroller) with Megatron and router replay, add the two `++policy` lines below to your launch command. The BF16 precision file lets TRACE handle fake quantization.
+For [per-token NVFP4](../design-docs/te-nvfp4-per-token-rollout.md#singlecontroller) with Megatron and router replay, add the two `++policy` lines below to your launch command.
+
+- `trace.enabled=true` enables capture in vLLM and NVFP4 QAT in Megatron.
+- `all_bf16_trace_qat.yaml` keeps Transformer Engine in BF16 to avoid a second round of quantization.
 
 Run this Qwen3 example from the repository root for two steps on 8 nodes with 4 Blackwell GPUs each.
 
@@ -24,9 +27,7 @@ Check for `[trace] rollout capture active` in the vLLM logs. The trainer should 
 
 ### vLLM rollout
 
-**Each vLLM engine requires PP=1 and internal DP=1.** You can run multiple independent engines. Megatron training has separate parallelism settings.
-
-- Set rollout EP equal to rollout TP.
+- When rollout TP exceeds 1, set rollout EP equal to TP.
 - Set `vllm_cfg.async_engine=true`. Leave `vllm_kwargs.async_scheduling` unset or set it to `false`.
 - Keep `async_rl.recompute_kv_cache_after_weight_updates=true`.
 - Use Blackwell GPUs and FlashInfer with native `fc2_input_out` support (included with vLLM 0.35.0 in this branch).
