@@ -486,7 +486,6 @@ def test_finalize_group_counts_root_reasons(tq_client, partitions):
     assert metrics["finalize/root_reason_first_call_count"] == 1.0
     assert metrics["finalize/root_reason_no_prefix_match_count"] == 1.0
     assert metrics["finalize/root_reason_ambiguous_candidate_count"] == 0.0
-    # Only the root that is not a first call re-rendered a history.
     assert metrics["finalize/rerooted_tokens"] == float(
         receipts[1]["manifest"][0]["delta_len"]
     )
