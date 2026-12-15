@@ -535,6 +535,8 @@ jobs:
           if-no-files-found: error
 
   sphinx-build:
+    permissions:
+      contents: read
     needs: [pre-flight, cicd-wait-in-queue]
     if: >-
       ${{
