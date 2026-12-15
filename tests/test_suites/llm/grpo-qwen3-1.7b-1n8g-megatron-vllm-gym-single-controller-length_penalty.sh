@@ -43,6 +43,12 @@ jq -c '.responses_create_params.tools |= (.[0:1])' 3rdparty/Gym-workspace/Gym/da
 uv run examples/run_grpo_single_controller.py \
     --config $CONFIG_PATH \
     grpo.max_num_steps=$MAX_STEPS \
+    grpo.val_at_start=true \
+    grpo.val_period=0 \
+    grpo.val_at_end=true \
+    grpo.max_val_samples=2 \
+    grpo.val_batch_size=2 \
+    grpo.val_num_generations_per_prompt=1 \
     logger.log_dir=$LOG_DIR \
     logger.wandb_enabled=True \
     logger.wandb.project=nemo-rl \
@@ -69,6 +75,8 @@ uv run tests/json_dump_tb_logs.py $LOG_DIR --output_path $JSON_METRICS
 #  - last-quartile vLLM decode length < first-quartile: the penalty shortened
 #    generations over the run (the point of the feature).
 uv run tests/check_metrics.py $JSON_METRICS \
+    "set(data[\"validation/accuracy\"]) == {\"0\", \"$MAX_STEPS\"}" \
+    'all_finite(data["validation/accuracy"])' \
     'median(data["train/gen_kl_error"]) < 0.002' \
     'mean(data["train/reward"]) > 0.14' \
     'max(data["train/length_penalty/adjusted_frac"]) >= 0.125' \

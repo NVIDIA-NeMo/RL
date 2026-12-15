@@ -26,6 +26,13 @@ import pytest
 from nemo_rl.models.policy import provider_override_allowed
 
 
+class _MetadataFromAnotherTorch:
+    """Pickles, then raises on restore like torch<=2.14's TensorProperties reading torch>=2.15 metadata."""
+
+    def __setstate__(self, state):
+        raise ValueError("too many values to unpack (expected 5)")
+
+
 def _ensure_package(monkeypatch, name: str) -> ModuleType:
     """Create a minimal package module in sys.modules for import stubbing."""
     module = sys.modules.get(name)
@@ -254,6 +261,7 @@ def test_publish_conversion(monkeypatch, tmp_path, occupant, overwrite, staged_w
     [
         "missing_metadata",
         "invalid_metadata",
+        "metadata_from_another_torch",
         "empty_metadata",
         "missing_shard",
         "empty_shard",
@@ -269,6 +277,11 @@ def test_conversion_requires_all_metadata_referenced_shards(
         (iteration / ".metadata").unlink()
     elif failure == "invalid_metadata":
         (iteration / ".metadata").write_bytes(b"invalid pickle")
+    elif failure == "metadata_from_another_torch":
+        metadata = _MetadataFromAnotherTorch()
+        # pickle.load calls __setstate__ only when the object has state to restore.
+        metadata.storage_data = {}
+        (iteration / ".metadata").write_bytes(pickle.dumps(metadata))
     elif failure == "empty_metadata":
         (iteration / ".metadata").write_bytes(
             pickle.dumps(SimpleNamespace(storage_data={}))
