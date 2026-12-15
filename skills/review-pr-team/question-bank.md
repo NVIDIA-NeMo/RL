@@ -2,7 +2,7 @@
 
 These are questions that led to a **published** review comment. A rule-based review does not catch everything: many real bugs turn up because someone asks "did you think about this case?" This file writes those questions down, so that any model or harness can ask them.
 
-New questions are added here locally during reviews, like the local review memories, and stay local until a sync. `review-skills-sync push` scrubs them and sends them upstream; both `push` and `pull` dedupe them against the other side's questions.
+New questions are not added to this file during reviews. They go into the local bank, `~/.claude/review-memory/RL/question-bank.md`, like the local review memories, and stay there until a sync. Reviews read both files. `review-skills-sync push` scrubs them and sends them upstream; both `push` and `pull` dedupe them against the other side's questions.
 
 ## How the review uses it
 

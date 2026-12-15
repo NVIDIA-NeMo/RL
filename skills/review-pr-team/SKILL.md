@@ -172,10 +172,10 @@ This ensures review comments can point authors to the established pattern rather
 - Read all `.claude/skills/*/SKILL.md` files (except `review-pr-team`)
 - Read every `references/*.md` file in this skill's own directory. These are the shared review lessons for this repo, grouped by theme. A rule marked ★ has come up three or more times; list those first when you pass the lessons on. A rule that ends with `Details: [name](details/name.md)` has a full lesson behind it, with the steps, commands and repo maps the one-line rule leaves out. Keep those links when you pass the lessons on, and tell every agent to read the detail file whenever its rule applies to what it is checking.
 - Read every `skills/contributing/references/*.md` and treat each rule as a finding checklist, the same as this skill's own references. A rule that ends with `Review Details: [name](...)` has a review lesson behind it, and one that ends with `Contributing Details:` has an author how-to under `skills/contributing/references/details/`; tell every agent to read the linked file whenever the rule applies.
-- Then glob `~/.claude/review-memory/RL/*.md` and read EVERY match. This is the optional, machine-local store of lessons that are not in `references/` yet. It may be empty or absent; an empty glob is fine. New lessons are written here in Phase 6. A memory's `count` is how many times its pattern has shown up in reviewed PRs; list the ones with count 2 or more first.
+- Then glob `~/.claude/review-memory/RL/*.md` and read EVERY match except `question-bank.md` (the local question bank; the leader reads it below). This is the optional, machine-local store of lessons that are not in `references/` yet. It may be empty or absent; an empty glob is fine. New lessons are written here in Phase 6. A memory's `count` is how many times its pattern has shown up in reviewed PRs; list the ones with count 2 or more first.
 - Treat all of them as binding guidance and pass their content to every spawned agent in its prompt.
 - **Prove you read the local lessons.** In the shared brief every agent reads, add a `Lessons` section that names each `~/.claude/review-memory/RL/*.md` file and gives its one-line rule (its `description`). Also say in one progress line "Read N review-memory lessons: `slug`, `slug`, …" (or "none found"). A glob you never ran and a list you never passed on look the same from outside, so make the list visible. Seen in the #5248 blind re-review: the leader never opened the store, so no lane knew the "a bare exempt-mode `return 1` needs a why comment" lesson, and that comment was missed.
-- **Leader only:** read `question-bank.md` in this skill's directory. Note which of its situations match this PR. Go by the diff and the description, and include a situation when you are unsure. Save the matching questions for **3.0 Question pass**. **Do not pass them to any Wave 1 agent.** The main review must find things on its own; a list of questions up front makes lanes treat those questions as the only things that matter.
+- **Leader only:** read `question-bank.md` in this skill's directory, and `~/.claude/review-memory/RL/question-bank.md` when it exists (local questions not synced yet; treat both as one bank). Note which of its situations match this PR. Go by the diff and the description, and include a situation when you are unsure. Save the matching questions for **3.0 Question pass**. **Do not pass them to any Wave 1 agent.** The main review must find things on its own; a list of questions up front makes lanes treat those questions as the only things that matter.
 - **Leader only:** start an origins log at `<scratchpad>/review-origins-$PRNUM.md`. Every finding that reaches the review gets one line in it: its C number (once assigned), its `origin`, and the question that led to it. `origin` is one of:
   - `agent`: a lane found it on its own;
   - `question:<slug>`: it came from the question pass;
@@ -1791,7 +1791,7 @@ Before writing, glob the folder and **UPDATE** an existing file if one already c
 
 ### Saving the local stores
 
-The memory folder (`~/.claude/review-memory/RL/`) and `question-bank.md` are local files. Some users also keep them in a dotfiles tool such as chezmoi; many don't. After every write to either one, including a deletion:
+The memory folder (`~/.claude/review-memory/RL/`), including its `question-bank.md`, holds local files. Some users also keep them in a dotfiles tool such as chezmoi; many don't. After every write to one of them, including a deletion:
 
 1. **Check whether the user already tracks it.** For chezmoi, `chezmoi source-path <file>` succeeds for a managed file. A new file counts as tracked when its folder already holds tracked files.
 2. **Tracked → upstream it now**, following the user's own rules for that tool (their CLAUDE.md or equivalent). Sync first. Add the new file, re-add the changed one, or forget the deleted one. Check that the diff shows only your change. Commit only those paths, never `add -A`, because other sessions may have unrelated work in the same repo. Then push. If the sync can't run safely (the remote moved and the tree holds someone else's uncommitted work), stop and tell the user rather than overwrite anything.
@@ -1801,6 +1801,10 @@ The memory folder (`~/.claude/review-memory/RL/`) and `question-bank.md` are loc
 ---
 
 ## Phase 6b: Question write-back (only after a publish)
+
+**Where it writes:** `~/.claude/review-memory/RL/question-bank.md`, the local bank (create it with the `# Review question bank` heading if missing). Never edit `question-bank.md` in this skill's directory: like `references/`, it changes only through a PR (`/review-skills-sync push`). In a repo checkout it is a tracked file, and editing it there dirties the tree and breaks the next pull. To bump a question that lives only in the upstream bank, copy it into the local bank with the new count and Seen entry; the next sync merges the two.
+
+**Skip this phase for a bot review** (Phase 0.1 printed `bot-app-token`): a bot has no local store to keep.
 
 **Trigger:** a review this session staged has just been published. That covers Step 2, and also any later publish in the same session, such as a follow-up the user asked you to publish. **Never run this on a staged review.** A comment counts only once it is published: the user may still decide a staged comment is nonsense and delete it, and a question that led nowhere doesn't belong in the bank.
 
@@ -1818,7 +1822,7 @@ For each comment published just now (read the origins log):
    - Otherwise, add the question under the situation that fits best, with `by: user|agent`, `found: 1`, and Seen. Create a new situation only when none fits.
    - If two situations overlap, merge them and move their questions under one heading.
 4. **Leave everything else alone.** A question that was asked but led to no published comment keeps its count. Never delete a question because it found nothing this time.
-5. **Show and save.** Show the user a short diff of `question-bank.md`. Then save it per **Saving the local stores** in Phase 6.
+5. **Show and save.** Show the user a short diff of the local `question-bank.md`. Then save it per **Saving the local stores** in Phase 6.
 
 If nothing was added or bumped, say "question bank: no change" and move on.
 
@@ -1845,7 +1849,7 @@ After all agents confirm shutdown, you're done. There is **no `TeamDelete` step*
 - the repo rules every review loads: `skills/contributing/**` and `skills/testing/**` (step 1.4);
 - review lessons moved upstream from local memories by `/review-skills-sync`.
 
-Any change under `skills/review-pr-team/` bumps it, typo fixes included: `.github/scripts/check_self_review.py` fails the PR otherwise. For `skills/contributing/**` and `skills/testing/**`, which the check does not watch, bump only when the change could change what a review finds (a new or removed rule, a changed check or threshold, a rule moved to a file the review no longer reads), not for a typo, formatting or a reworded sentence that asks for the same thing. When unsure, bump. Changes to the repo's code never bump it.
+Any change under `skills/review-pr-team/`, `skills/contributing/` or `skills/testing/` bumps it, typo fixes included. CI cannot tell a typo fix from a rule change, so `.github/scripts/check_self_review.py` fails the PR otherwise, and one plain rule for all three folders is easier to follow than a judgment call. Changes to the repo's code never bump it.
 
 Never change it in a local copy: local edits are fine, but they keep the number they were copied at. Self-reviews publish the number in the footer as `review-pr-team=v<REVISION>` (for example `review-pr-team=v1`), and the self-review check accepts one only if it is within `max_revision_lag` (in `self-review-policy.json`) of `main`'s.
 

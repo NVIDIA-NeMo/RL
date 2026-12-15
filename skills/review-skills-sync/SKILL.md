@@ -42,13 +42,14 @@ Your review lessons and this skill's state live in `$REVIEW_MEMORY_DIR` (default
 | Local (your skills folder) | Upstream (`skills/` on `origin/main`) |
 |---|---|
 | `review-pr-team/` (SKILL.md, `references/`, `references/details/`, `question-bank.md`) | `review-pr-team/` |
+| the memory folder's `question-bank.md` (local questions) | `review-pr-team/question-bank.md` |
 | `review-pr-team-with-html/` | `review-pr-team-with-html/` |
 | `review-pr-team-verify-followup/` | `review-pr-team-verify-followup/` |
 | `pr-html-concise-public/` | `pr-html-concise-public/` |
 | `review-skills-sync/` (this skill) | `review-skills-sync/` |
-| the memory folder's `*.md` (local lessons) | `review-pr-team/references/`, `contributing/references/` |
+| the memory folder's other `*.md` (local lessons) | `review-pr-team/references/`, `contributing/references/` |
 
-**The question bank works like the local memories.** New questions go into the local `review-pr-team/question-bank.md` during reviews and stay local until a sync. `push` scrubs them and sends them upstream, together with the `SKILL.md` sections that use the bank (the 1.4 leader-only bullets, the `ask-bank-questions` task, **3.0 Question pass**, the **Question bank** preview line, **Phase 6b**); `pull` brings upstream's questions back. Both modes dedupe the bank (see **Question bank dedup** below): when a local and an upstream question ask the same thing, keep one, merge both Seen lists, and set `found` to the number of distinct comments in the merged Seen list.
+**The question bank works like the local memories.** New questions go into the memory folder's `question-bank.md` during reviews, never into a skill copy's `question-bank.md`, and stay local until a sync. `push` scrubs them and merges them into upstream's `review-pr-team/question-bank.md`, together with the `SKILL.md` sections that use the bank (the 1.4 leader-only bullets, the `ask-bank-questions` task, **3.0 Question pass**, the **Question bank** preview line, **Phase 6b**); `pull` brings upstream's questions into the skill copy and drops from the local bank each question upstream now has (merging its Seen list first). Both modes dedupe the bank (see **Question bank dedup** below): when a local and an upstream question ask the same thing, keep one, merge both Seen lists, and set `found` to the number of distinct comments in the merged Seen list.
 
 **Never synced: personal files.** A file that exists only locally and that you mean to keep personal stays local: a `pull` leaves it alone, and a `push` never offers it once it is listed in `.keep-local.md`. The same holds for the hunks in a synced file that only make sense with it: record each in `.keep-local.md`, and leave those hunks out when pushing that file.
 
@@ -159,7 +160,7 @@ A push moves **everything** review-related that upstream does not have yet: ever
    <reason>`, `*` for a whole file), so later pushes skip it.
 
 5. **Build the PR** in a fresh worktree off `origin/main` (`git branch --no-track review-skills-sync/<yyyy-mm-dd> origin/main`, then `git worktree add`). The `review-skills-sync/` branch prefix is how step 2 finds open sync PRs; always use it. Copy the cleaned skill files as they are, so upstream matches local byte for byte, and write the lessons into their destinations.
-   Set `skills/review-pr-team/REVISION` to the PR base's value plus exactly one when the PR changes anything under `skills/review-pr-team/` (CI fails the PR otherwise), or adds or changes a rule in `skills/contributing/` or `skills/testing/` (the review reads those too; see **Skill revision** in `review-pr-team/SKILL.md`). One bump per PR: when adding items to an open sync PR that already bumped it, leave it. Bump it only in the PR worktree, never in the local copy; local gets the new number on the next `pull`.
+   Set `skills/review-pr-team/REVISION` to the PR base's value plus exactly one when the PR changes anything under `skills/review-pr-team/`, `skills/contributing/` or `skills/testing/`, typo fixes included (CI fails the PR otherwise; see **Skill revision** in `review-pr-team/SKILL.md`). One bump per PR: when adding items to an open sync PR that already bumped it, leave it. Bump it only in the PR worktree, never in the local copy; local gets the new number on the next `pull`.
 
 6. **Stage, scrub again, then read.** Nothing is committed yet, so stage every change first, then scrub what is staged:
    ```bash

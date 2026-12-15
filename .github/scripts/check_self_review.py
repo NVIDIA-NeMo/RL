@@ -28,7 +28,8 @@ around it are ignored), followed by space-separated key=value pairs, for example
 kind=self harness=claude-code/2.1.330 model=claude-opus-5-5 effort=medium review-pr-team=v2
 reviewed=3672697. Only reviews by the PR author with kind=self count.
 
-Also fails the job when a PR changes skills/review-pr-team/ without bumping its REVISION by one.
+Also fails the job when a PR changes skills/review-pr-team/, skills/contributing/ or
+skills/testing/ without bumping skills/review-pr-team/REVISION by one.
 
 The pure functions (parse_marker, not_accepted_reason, evaluate, revision_bump_problem) have no
 GitHub dependency so other CI systems can reuse them; `main` is the GitHub Actions entry point.
@@ -48,6 +49,8 @@ from pathlib import Path
 
 CONTEXT = "Self-review"
 SKILL_DIR = "skills/review-pr-team/"
+# Folders the review reads; a change to any of them bumps SKILL_DIR/REVISION.
+REVISION_DIRS = (SKILL_DIR, "skills/contributing/", "skills/testing/")
 _FOOTER = re.compile(r"^[ \t`]*nemo-rl-review:[ \t]*(.*?)[ \t`]*$", re.M)
 _REVISION = re.compile(r"v(\d+)")
 
@@ -145,13 +148,16 @@ def evaluate(
 def revision_bump_problem(
     changed_files: list[str], base_rev: int, head_rev: int
 ) -> str | None:
-    """A PR that changes the review skill must bump its REVISION by exactly one over its base."""
-    if not any(f.startswith(SKILL_DIR) for f in changed_files):
+    """A PR that changes a folder the review reads must bump REVISION by exactly one over its base."""
+    touched = sorted(
+        {d for d in REVISION_DIRS for f in changed_files if f.startswith(d)}
+    )
+    if not touched:
         return None
     if head_rev == base_rev + 1:
         return None
     return (
-        f"This PR changes {SKILL_DIR} but {SKILL_DIR}REVISION is {head_rev}; "
+        f"This PR changes {', '.join(touched)} but {SKILL_DIR}REVISION is {head_rev}; "
         f"set it to {base_rev + 1} (base is {base_rev})."
     )
 
@@ -288,7 +294,7 @@ def main() -> int:
 
     changed = [f["filename"] for f in gh.pages(f"/pulls/{number}/files")]
     base_rev = head_rev = 0
-    if any(f.startswith(SKILL_DIR) for f in changed):
+    if any(f.startswith(REVISION_DIRS) for f in changed):
         base_rev = _rev_at(gh, pr["base"]["sha"])
         head_rev = _rev_at(gh, head)
     problem = revision_bump_problem(changed, base_rev, head_rev)
