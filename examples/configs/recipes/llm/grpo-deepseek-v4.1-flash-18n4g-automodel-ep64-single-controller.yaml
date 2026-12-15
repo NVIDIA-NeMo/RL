@@ -17,6 +17,7 @@ grpo:
   num_prompts_per_step: 8
   num_generations_per_prompt: 8
   max_num_steps: 1000
+  normalize_rewards: false
   use_leave_one_out_baseline: false
   reward_scaling:
     enabled: true
@@ -26,6 +27,7 @@ grpo:
     overlong_buffer_length: 256
     max_response_length: ${policy.generation.max_new_tokens}
 loss_fn:
+  normalization: sequence_mean
   reference_policy_kl_penalty: 0.0
   use_importance_sampling_correction: true
   truncated_importance_sampling_type: tis
@@ -54,7 +56,7 @@ policy:
     kwargs:
       lr: 1.0e-06
       weight_decay: 0.1
-      betas: [0.9, 0.95]
+      betas: [0.9, 0.999]
       adam_w_mode: true
       bias_correction: true
       master_weights: true
@@ -65,14 +67,14 @@ policy:
   scheduler:
     - name: torch.optim.lr_scheduler.LinearLR
       kwargs:
-        start_factor: 1.0e-08
+        start_factor: 0.01
         end_factor: 1.0
-        total_iters: 10
+        total_iters: 5
     - name: torch.optim.lr_scheduler.ConstantLR
       kwargs:
         factor: 1.0
         total_iters: 10000000000
-    - milestones: [10]
+    - milestones: [5]
   automodel_cfg:
     expert_parallel_size: 64
     activation_checkpointing: true
