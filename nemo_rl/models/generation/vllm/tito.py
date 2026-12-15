@@ -106,7 +106,7 @@ async def _plan(
     worker: Any,
     request: Any,
     messages: list[dict[str, Any]],
-    default_template_kwargs: dict[str, Any] | None,
+    template_kwargs: dict[str, Any],
     trace: TitoTrace,
 ) -> IncrementalContinuation:
     for option in _BRIDGED_REQUEST_OPTIONS:
@@ -179,7 +179,7 @@ async def plan_incremental_continuation(
     worker: Any,
     request: Any,
     messages: list[dict[str, Any]],
-    default_template_kwargs: dict[str, Any] | None,
+    template_kwargs: dict[str, Any],
 ) -> IncrementalContinuation | None:
     """Build a captured chat continuation without rendering its history.
 
