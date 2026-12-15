@@ -11,36 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from __future__ import annotations
+
 import os
 import warnings
 from typing import cast
 
 from transformers import PreTrainedTokenizerBase
 
-from nemo_rl.algorithms.logits_sampling_utils import (
-    TrainingSamplingParams,
-    check_top_p_has_top_k,
-    need_top_k_or_top_p_filtering,
-)
-from nemo_rl.models.generation.dynamo.config import dynamo_cfg, dynamo_enabled
-from nemo_rl.models.generation.interfaces import (
-    GenerationConfig,
-    GenerationInterface,
-    sampler_replay_enabled,
-)
-from nemo_rl.models.generation.trtllm.config import (
-    TrtllmConfig,
-    resolve_role_overrides,
-    resolve_trtllm_logprobs_mode,
-    validate_trtllm_kv_cache_config,
-)
-from nemo_rl.models.generation.vllm import VllmConfig
-from nemo_rl.models.generation.vllm.config import (
-    VLLM_SPARSE_REFIT_TRANSPORTS,
-    resolve_vllm_logprobs_mode,
-    validate_nvfp4_pertoken_generation,
-    validate_vllm_quantization_config,
-)
+from nemo_rl.models.generation.interfaces import GenerationConfig, GenerationInterface
 
 TokenizerType = PreTrainedTokenizerBase
 
@@ -150,6 +129,15 @@ def configure_generation_config(
     draft_full_refit: bool = False,
 ) -> GenerationConfig:
     """Apply specific configurations to generation config."""
+    # Shared sampling validation does not require a backend implementation.
+    from nemo_rl.algorithms.logits_sampling_utils import (
+        TrainingSamplingParams,
+        check_top_p_has_top_k,
+        need_top_k_or_top_p_filtering,
+    )
+    from nemo_rl.models.generation.dynamo.config import dynamo_cfg, dynamo_enabled
+    from nemo_rl.models.generation.interfaces import sampler_replay_enabled
+
     if (
         config["backend"] != "vllm"
         and config.get("worker_extension_cls_fqn") is not None
@@ -209,6 +197,15 @@ def configure_generation_config(
         config["stop_token_ids"] = [tokenizer.eos_token_id]
 
     if config["backend"] == "vllm":
+        # Load only the selected backend's configuration and validation.
+        from nemo_rl.models.generation.vllm.config import (
+            VLLM_SPARSE_REFIT_TRANSPORTS,
+            VllmConfig,
+            resolve_vllm_logprobs_mode,
+            validate_nvfp4_pertoken_generation,
+            validate_vllm_quantization_config,
+        )
+
         config = cast(VllmConfig, config)
         # Respect explicit checkpoint-loading overrides. Dummy loading relies
         # on startup refit to initialize all generator weights, including frozen
@@ -325,6 +322,14 @@ def configure_generation_config(
                 config["vllm_cfg"]["skip_tokenizer_init"] = True
 
     elif config["backend"] == "trtllm":
+        # Other backends do not need TensorRT-LLM configuration.
+        from nemo_rl.models.generation.trtllm.config import (
+            TrtllmConfig,
+            resolve_role_overrides,
+            resolve_trtllm_logprobs_mode,
+            validate_trtllm_kv_cache_config,
+        )
+
         # Training replays the sampler's top-k/top-p on the policy logits,
         # which only matches logprobs TRT-LLM reports after filtering.
         logprobs_mode = resolve_trtllm_logprobs_mode(cast(TrtllmConfig, config))
