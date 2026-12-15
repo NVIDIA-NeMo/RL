@@ -137,6 +137,19 @@ def test_dynamo_true_alone_is_a_complete_config(dynamo: bool) -> None:
             ),
             "may not set --dyn-chat-processor-config",
         ),
+        # Only the KV router sends a prompt's samples where its prefix is.
+        (
+            _vllm_config(
+                dynamo=True,
+                dynamo_cfg={
+                    "frontend_args": {
+                        "router_mode": "round-robin",
+                        "prompt_group_affinity_ttl_secs": 30,
+                    }
+                },
+            ),
+            "needs router_mode kv",
+        ),
     ],
 )
 def test_configs_dynamo_would_not_serve_as_written_fail_at_startup(
@@ -183,6 +196,16 @@ def test_frontend_argv_is_runtime_owned() -> None:
         {"frontend_args": {"session_affinity_ttl_secs": None}}
     )
     assert "--router-session-affinity-ttl-secs" not in _frontend_argv(no_affinity)
+    # Off unless asked for: the router then places each sample on its own.
+    assert "--router-predicted-ttl-secs" not in argv
+    prompt_groups = DynamoCfg(
+        frontend_args=DynamoFrontendArgs(prompt_group_affinity_ttl_secs=30)
+    )
+    prompt_group_argv = _frontend_argv(prompt_groups)
+    assert (
+        prompt_group_argv[prompt_group_argv.index("--router-predicted-ttl-secs") + 1]
+        == "30"
+    )
 
     clashing = DynamoCfg(
         frontend_args=DynamoFrontendArgs(extra_cli_args=["--http-port", "9"])
@@ -213,6 +236,13 @@ def test_dynamos_parser_accepts_the_frontend_arguments_for_every_router_mode() -
         )
         for mode in modes
     ]
+    argvs.append(
+        _frontend_argv(
+            DynamoCfg(
+                frontend_args=DynamoFrontendArgs(prompt_group_affinity_ttl_secs=30)
+            )
+        )
+    )
     parsed = subprocess.run(
         [sys.executable, "-c", _PARSE],
         input=json.dumps(argvs),

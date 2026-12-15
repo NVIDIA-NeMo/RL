@@ -72,6 +72,9 @@ class FrontendArgs(Protocol):
     def session_affinity_max_entries(self) -> int: ...
 
     @property
+    def prompt_group_affinity_ttl_secs(self) -> int | None: ...
+
+    @property
     def num_frontends(self) -> int: ...
 
     @property
@@ -157,6 +160,11 @@ def frontend_argv(
             str(dynamo_cfg.frontend_args.session_affinity_ttl_secs),
             "--router-session-affinity-max-entries",
             str(dynamo_cfg.frontend_args.session_affinity_max_entries),
+        ]
+    if dynamo_cfg.frontend_args.prompt_group_affinity_ttl_secs is not None:
+        argv += [
+            "--router-predicted-ttl-secs",
+            str(dynamo_cfg.frontend_args.prompt_group_affinity_ttl_secs),
         ]
     extra = dynamo_cfg.frontend_args.extra_cli_args
     seen: set[str] = set()
