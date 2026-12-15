@@ -196,3 +196,11 @@ def test_uv_cache_mount_id_matches_build_container_workflow() -> None:
     wf_vars = set(re.findall(r"=\$\(resolve_arg (\w+)\)", step))
 
     assert df_vars == wf_vars, (df_vars, wf_vars)
+
+    # Resolving an arg is not enough: it must also go into the key.
+    key_lines = [
+        line for line in step.splitlines() if line.strip().startswith("CACHE_KEY=")
+    ]
+    assert len(key_lines) == 1, key_lines
+    key_vars = set(re.findall(r"\$\{(\w+)\}", key_lines[0]))
+    assert df_vars <= key_vars, df_vars - key_vars
