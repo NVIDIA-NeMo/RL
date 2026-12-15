@@ -229,7 +229,7 @@ navigation:
           path: ./nightly/pages/guides/models/qwen/qwen3-8.md
           slug: qwen3-8
         slug: qwen
-      slug: model-guides
+      slug: models
     - page: Model Quirks
       path: ./nightly/pages/model-quirks.md
       slug: model-quirks

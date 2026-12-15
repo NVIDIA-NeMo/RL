@@ -24,7 +24,7 @@ title: "Features and Roadmap"
 - **TensorRT-LLM Inference** - TensorRT-LLM rollout backend with colocated/non-colocated GRPO, online FP8/MXFP8 MoE refit, `nccl_reshard`, NeMo-Gym HTTP serving, and PD disaggregation. See the [Generation design doc](/design-docs/generation#tensorrt-llm-backend).
 - **Speculative Decoding** - Eagle3 draft models for rollout acceleration. See the [Eagle3 guide](/guides/eagle3-speculative-decoding).
 - **GDPO** - See [Multi-reward support (GDPO)](/guides/environments#multi-reward-support-gdpo) and `examples/configs/gdpo_math_1B.yaml`.
-- **Nemotron-Super** - See the [Nemotron 3 Super guide](/guides/model-guides/nemotron/nemotron-3-super).
+- **Nemotron-Super** - See the [Nemotron 3 Super guide](/guides/models/nemotron/nemotron-3-super).
 
 ## Planned / In Progress
 

@@ -7,7 +7,7 @@ For the full list of supported GLM models, see [Model Support](/about/model-supp
 
 ## Version Guides
 
-- **[GLM-5](/guides/model-guides/glm/glm5)** — GLM-5.1 and GLM-5.2 GRPO recipes on the Megatron backend, including 131K-token training capacity, colocated and non-colocated vLLM, and cuDNN or TileLang DSA kernels.
+- **[GLM-5](/guides/models/glm/glm5)** — GLM-5.1 and GLM-5.2 GRPO recipes on the Megatron backend, including 131K-token training capacity, colocated and non-colocated vLLM, and cuDNN or TileLang DSA kernels.
 
 Subpages for future GLM versions can be added here as distinct, recipe-backed guidance becomes available. Until then, the GRPO guide and recipe YAML files remain the source of truth for other supported GLM models.
 

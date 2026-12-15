@@ -11,7 +11,7 @@ Use this page when training or evaluating Qwen3.5 models, including:
 - `Qwen/Qwen3.5-35B-A3B-Base` (MoE; LLM and VLM)
 - `Qwen/Qwen3.5-397B-A17B` (MoE)
 
-For family-wide Qwen guidance, see the [Qwen family hub](/guides/model-guides/qwen). For the full list of supported models, see [Model Support](/about/model-support).
+For family-wide Qwen guidance, see the [Qwen family hub](/guides/models/qwen). For the full list of supported models, see [Model Support](/about/model-support).
 
 ## Support Status
 

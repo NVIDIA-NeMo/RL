@@ -97,7 +97,7 @@ Pass the resulting `.sqsh` path as `CONTAINER`. A registry image URI can be used
 ### Download and prepare the data
 
 The RLVR blend is published as [`nvidia/Nemotron-RL-Lightning-Training-Blend`](https://huggingface.co/datasets/nvidia/Nemotron-RL-Lightning-Training-Blend).
-It contains `rlvr.jsonl` and `fill_placeholders.py`. Math rows originating from `BytedTsinghua-SIA/DAPO-Math-17k` and `Skywork/Skywork-OR1-RL-Data` are represented by placeholders; the bundled script restores them from the original datasets on Hugging Face. This is the same general preparation flow used by the [Nemotron 3 Ultra recipe](/guides/model-guides/nemotron/nemotron-3-ultra#download-and-prepare-the-data).
+It contains `rlvr.jsonl` and `fill_placeholders.py`. Math rows originating from `BytedTsinghua-SIA/DAPO-Math-17k` and `Skywork/Skywork-OR1-RL-Data` are represented by placeholders; the bundled script restores them from the original datasets on Hugging Face. This is the same general preparation flow used by the [Nemotron 3 Ultra recipe](/guides/models/nemotron/nemotron-3-ultra#download-and-prepare-the-data).
 
 ```bash
 export DATA_DIR=/path/to/lightning/data
