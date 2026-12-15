@@ -60,6 +60,7 @@ All PRs must pass these checks before merging:
 
 - **Lint**: ruff + pyrefly via pre-commit
 - **Branch freshness**: PR branch must be at most 10 commits behind the base branch
+- **`docs/` is frozen**: a PR to `main` must not add, change, move or delete a file under `docs/`. The docs are moving to Fern, so put doc changes under `fern/` instead.
 - **Semantic PR title**: must follow conventional commit format
 - **DCO sign-off**: all commits must be signed with `--signoff` (see [CONTRIBUTING.md](https://github.com/NVIDIA-NeMo/RL/blob/main/CONTRIBUTING.md))
 - **Secrets detection**: scans for accidentally committed secrets
