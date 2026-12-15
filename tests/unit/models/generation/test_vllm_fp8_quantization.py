@@ -1144,10 +1144,13 @@ def test_process_mxfp8_moe_initializes_kernel_once(
         weight_block_size=[32, 32],
         get_fused_moe_quant_config=make_quant_config,
     )
+    hook_calls = []
     kernel = types.SimpleNamespace(
         fused_experts=types.SimpleNamespace(
-            process_weights_after_loading=lambda layer: None,
-            keep_constants=lambda layer: None,
+            process_weights_after_loading=lambda layer: hook_calls.append(
+                ("process_weights_after_loading", layer)
+            ),
+            keep_constants=lambda layer: hook_calls.append(("keep_constants", layer)),
         )
     )
     kernel_calls = []
@@ -1175,6 +1178,11 @@ def test_process_mxfp8_moe_initializes_kernel_once(
     monkeypatch.setattr(vllm_fp8, "make_fp8_moe_kernel", make_kernel)
 
     fp8.process_weights_after_loading_mxfp8_moe(quant_method, layer)
+    # vLLM 0.35's MXFP8 MoE methods run keep_constants last, unlike NVFP4.
+    assert hook_calls == [
+        ("process_weights_after_loading", layer),
+        ("keep_constants", layer),
+    ]
 
     runtime_parameters = (
         layer.w13_weight,
