@@ -280,6 +280,56 @@ class TestTensorboardLogger:
         assert missing.returncode == 1
         assert "No TensorBoard tag starts with 'missing/'" in missing.stderr
 
+    def test_json_dump_allow_conflicts_prefix(self, tmp_path):
+        """A timer-logged prefix may conflict; every other tag still errors."""
+        from torch.utils.tensorboard import SummaryWriter
+
+        log_dir = tmp_path / "tensorboard"
+        writer = SummaryWriter(log_dir=str(log_dir))
+        writer.add_scalar("rollout/committed_total", 2.0, global_step=2)
+        writer.add_scalar("rollout/committed_total", 4.0, global_step=2)
+        writer.add_scalar("train/loss", 1.0, global_step=2)
+        writer.close()
+
+        script = Path(__file__).parents[2] / "json_dump_tb_logs.py"
+        metrics_path = tmp_path / "metrics.json"
+        command = [
+            sys.executable,
+            str(script),
+            str(log_dir),
+            "--output_path",
+            str(metrics_path),
+            "--error-on-conflicts",
+        ]
+
+        strict = subprocess.run(command, capture_output=True, text=True, check=False)
+        assert strict.returncode == 1
+        assert "rollout/committed_total" in strict.stderr
+
+        tolerated = subprocess.run(
+            [*command, "--allow-conflicts-prefix", "rollout/"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert tolerated.returncode == 0, tolerated.stderr
+        assert json.loads(metrics_path.read_text()) == {
+            "rollout/committed_total": {"2": 4.0},
+            "train/loss": {"2": 1.0},
+        }
+
+        writer = SummaryWriter(log_dir=str(log_dir))
+        writer.add_scalar("train/loss", 3.0, global_step=2)
+        writer.close()
+        still_strict = subprocess.run(
+            [*command, "--allow-conflicts-prefix", "rollout/"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert still_strict.returncode == 1
+        assert "train/loss" in still_strict.stderr
+
     @patch("nemo_rl.utils.logger.SummaryWriter")
     def test_log_metrics_with_prefix(self, mock_summary_writer, temp_dir):
         """Test logging metrics with a prefix to TensorboardLogger."""
@@ -2017,14 +2067,35 @@ class TestLogger:
             "loss": 0.5,
             "agent/reward/histogram": [0.1, 0.2],
             "histogram/gen_tokens_length": [10, 20],
+            "staleness/total/count_2": 1.0,
+            "staleness/category/math/pre_queue/count_1": 2.0,
+            "staleness/category/code/in_queue/count_0": 3.0,
         }
         logger.log_metrics(metrics, step=10)
 
         mock_wandb_logger.return_value.log_metrics.assert_called_once_with(
-            {"loss": 0.5}, 10, "", None, False
+            {
+                "loss": 0.5,
+                "staleness/total/count_2": 1.0,
+                "staleness/category/math/pre_queue/count_1": 2.0,
+                "staleness/category/code/in_queue/count_0": 3.0,
+            },
+            10,
+            "",
+            None,
+            False,
         )
         mock_tb_logger.return_value.log_metrics.assert_called_once_with(
-            {"loss": 0.5}, 10, "", None, False
+            {
+                "loss": 0.5,
+                "staleness/total/count_2": 1.0,
+                "staleness/category/math/pre_queue/count_1": 2.0,
+                "staleness/category/code/in_queue/count_0": 3.0,
+            },
+            10,
+            "",
+            None,
+            False,
         )
         for backend in (
             mock_wandb_logger.return_value,
@@ -2042,6 +2113,9 @@ class TestLogger:
             "loss": 0.5,
             "agent/reward/histogram": [0.1, 0.2],
             "histogram/gen_tokens_length": [10, 20],
+            "staleness/total/count_2": 1.0,
+            "staleness/category/math/pre_queue/count_1": 2.0,
+            "staleness/category/code/in_queue/count_0": 3.0,
         }
 
     @patch("nemo_rl.utils.logger.WandbLogger")

@@ -15,6 +15,10 @@ policy:
   automodel_cfg:
     tensor_parallel_size: 4
     context_parallel_size: 2
+    # Three rank-0 workers share GPU0 in this multi-teacher recipe; load DCP
+    # metadata over Gloo to avoid ~2.25 GiB/worker of persistent NCCL P2P buffers.
+    automodel_kwargs:
+      load_metadata_with_gloo: true
   scheduler:
   - name: torch.optim.lr_scheduler.LinearLR
     kwargs:
@@ -65,7 +69,10 @@ teachers:
       activation_checkpointing: true
       tensor_parallel_size: 2
       context_parallel_size: 2
+      pipeline_parallel_size: 1
       custom_parallel_plan: null
+      automodel_kwargs:
+        load_metadata_with_gloo: true
     max_grad_norm: 1.0
     dynamic_batching:
       enabled: false
@@ -112,7 +119,10 @@ teachers:
       activation_checkpointing: true
       tensor_parallel_size: 2
       context_parallel_size: 2
+      pipeline_parallel_size: 1
       custom_parallel_plan: null
+      automodel_kwargs:
+        load_metadata_with_gloo: true
     max_grad_norm: 1.0
     dynamic_batching:
       enabled: false

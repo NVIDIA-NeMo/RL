@@ -34,14 +34,18 @@ import ray
 import torch
 
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
-from nemo_rl.distributed.virtual_cluster import PY_EXECUTABLES
 from nemo_rl.distributed.worker_group_utils import get_nsight_config_if_pattern_matches
 from nemo_rl.models.generation.interfaces import (
     GenerationDatumSpec,
     GenerationOutputSpec,
     verify_right_padding,
 )
-from nemo_rl.models.generation.trtllm.config import TrtllmConfig, role_engine_config
+from nemo_rl.models.generation.trtllm.config import (
+    TrtllmConfig,
+    requires_kv_cache_manager_v1,
+    role_engine_config,
+    validate_kv_cache_v2_compatibility,
+)
 
 
 def _tag_nsys_output(output_spec: str, tag: str) -> str:
@@ -84,16 +88,9 @@ class TrtllmAsyncGenerationWorkerImpl:
         # Ray actors that each need a GPU.  The outer actor therefore
         # gives up its GPU reservation.
         resources: dict[str, Any] = {"num_gpus": 0, "num_cpus": 0}
-        # TRT-LLM's CudaRunner derives NVRTC -I include paths via
-        # `popen("pip show tensorrt_llm")`. Pin the worker's actor python's
-        # bin dir to the front of PATH so `pip` resolves to the interpreter
-        # whose site-packages contain tensorrt_llm.
-        worker_py_bin_dir = os.path.dirname(PY_EXECUTABLES.TRTLLM)
-        worker_path = f"{worker_py_bin_dir}:" + os.environ.get("PATH", "")
         env_vars: dict[str, str] = {
             "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
             "NCCL_CUMEM_ENABLE": "1",
-            "PATH": worker_path,
         }
         init_kwargs: dict[str, Any] = {}
 
@@ -266,6 +263,12 @@ class TrtllmAsyncGenerationWorkerImpl:
             )
             or {}
         )
+        validate_kv_cache_v2_compatibility(
+            engine_cfg,
+            extra_trtllm_kwargs,
+            disagg_enabled=self._disagg_role is not None,
+        )
+        needs_kvcm1 = requires_kv_cache_manager_v1(engine_cfg)
         kv_cache_kwargs = dict(extra_trtllm_kwargs.pop("kv_cache_config", None) or {})
 
         # gpu_memory_utilization is a dedicated engine_cfg knob for
@@ -273,6 +276,8 @@ class TrtllmAsyncGenerationWorkerImpl:
         gpu_mem_util = engine_cfg.get("gpu_memory_utilization")
         if gpu_mem_util is not None:
             kv_cache_kwargs.setdefault("free_gpu_memory_fraction", gpu_mem_util)
+        if needs_kvcm1 and kv_cache_kwargs.get("use_kv_cache_manager_v2") is None:
+            kv_cache_kwargs["use_kv_cache_manager_v2"] = False
         if kv_cache_kwargs:
             llm_kwargs["kv_cache_config"] = KvCacheConfig(**kv_cache_kwargs)
 
@@ -296,9 +301,19 @@ class TrtllmAsyncGenerationWorkerImpl:
             # the engine would come up and every context leg would come back
             # without disaggregated_params.
             if "cache_transceiver_config" not in extra_trtllm_kwargs:
+                transceiver_kwargs: dict[str, Any] = {"backend": "DEFAULT"}
+                if kv_cache_kwargs.get("use_kv_cache_manager_v2") is False:
+                    transceiver_kwargs["transceiver_runtime"] = "CPP"
                 llm_kwargs["cache_transceiver_config"] = CacheTransceiverConfig(
-                    backend="DEFAULT"
+                    **transceiver_kwargs
                 )
+            elif kv_cache_kwargs.get("use_kv_cache_manager_v2") is False and isinstance(
+                extra_trtllm_kwargs["cache_transceiver_config"], dict
+            ):
+                transceiver_cfg = dict(extra_trtllm_kwargs["cache_transceiver_config"])
+                if transceiver_cfg.get("transceiver_runtime") is None:
+                    transceiver_cfg["transceiver_runtime"] = "CPP"
+                extra_trtllm_kwargs["cache_transceiver_config"] = transceiver_cfg
 
         moe_tp = engine_cfg.get("moe_tensor_parallel_size")
         moe_ep = engine_cfg.get("moe_expert_parallel_size")
@@ -601,6 +616,75 @@ class TrtllmAsyncGenerationWorkerImpl:
             # Raise instead of returning False so the engine-side cause reaches
             # the caller.
             raise RuntimeError(f"TRT-LLM IPC weight update failed: {e!r}") from e
+
+    # ---- nccl_reshard (shard-to-shard) refit ------------------------------
+    async def init_nccl_reshard_comm_group_async(
+        self,
+        rank_prefix: int,
+        pp_ips: list[str],
+        pp_ports: list[int],
+        pp_size: int,
+        train_ranks_per_stage: int,
+        sub_world_size: int,
+    ) -> None:
+        assert self.llm is not None
+        await self.llm.collective_rpc(
+            "init_nccl_reshard_comm_group",
+            args=(
+                rank_prefix,
+                pp_ips,
+                pp_ports,
+                pp_size,
+                train_ranks_per_stage,
+                sub_world_size,
+            ),
+        )
+
+    async def prepare_nccl_reshard_refit_info_async(self, refit_info: dict) -> None:
+        assert self.llm is not None
+        await self.llm.collective_rpc(
+            "prepare_nccl_reshard_refit_info", args=(refit_info,)
+        )
+
+    async def nccl_reshard_refit_async(
+        self,
+        refit_timeout_s: Optional[float] = None,
+        *,
+        drain: bool = True,
+        recompute_kv: bool = False,
+    ) -> bool:
+        """Receive one refit shard-to-shard on every GPU worker of this engine."""
+        assert self.llm is not None
+        try:
+            results = await self.llm.collective_rpc(
+                "nccl_reshard_refit",
+                kwargs={
+                    "refit_timeout_s": refit_timeout_s,
+                    "drain": drain,
+                    "recompute_kv": recompute_kv,
+                },
+            )
+            if not results:
+                print("Error: TRT-LLM nccl_reshard refit returned no worker results.")
+                return False
+            failed_workers = [
+                (rank, result) for rank, result in enumerate(results) if not result
+            ]
+            if failed_workers:
+                print(
+                    "Error: TRT-LLM workers failed the nccl_reshard refit. "
+                    f"Results: {failed_workers}"
+                )
+                return False
+            return True
+        except Exception as e:
+            print(f"Exception during TRT-LLM nccl_reshard refit: {e}")
+            import traceback
+
+            traceback.print_exc()
+            # Raise instead of returning False so the engine-side cause reaches
+            # the caller.
+            raise RuntimeError(f"TRT-LLM nccl_reshard refit failed: {e!r}") from e
 
     async def report_device_id_async(self) -> list[str]:
         assert self.llm is not None

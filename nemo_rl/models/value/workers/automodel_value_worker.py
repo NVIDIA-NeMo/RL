@@ -15,10 +15,13 @@
 import gc
 import warnings
 from contextlib import AbstractContextManager, nullcontext
-from typing import Any, Optional
+from typing import Any, Optional, cast
 
 import ray
 import torch
+from nemo_automodel.components.distributed.tp_replicas import (
+    synchronize_tp_replica_gradients,
+)
 from nemo_automodel.components.training.utils import scale_grads_and_clip_grad_norm
 from torch import nn
 from transformers import (
@@ -50,6 +53,7 @@ from nemo_rl.models.automodel.train import (
     forward_with_post_processing_fn,
     prepare_model_forward,
 )
+from nemo_rl.models.policy import AutomodelConfig
 from nemo_rl.models.policy.utils import get_runtime_env_for_policy_worker
 from nemo_rl.models.policy.workers.base_policy_worker import AbstractPolicyWorker
 from nemo_rl.models.policy.workers.patches import apply_transformer_engine_patch
@@ -139,6 +143,12 @@ class AutomodelValueWorkerImpl(AbstractPolicyWorker):
         )
 
         print("Initializing AutomodelValueWorker")
+
+        if cast(AutomodelConfig, config["automodel_cfg"])["pipeline_parallel_size"] > 1:
+            raise NotImplementedError(
+                "The Automodel value worker does not support "
+                "automodel_cfg.pipeline_parallel_size > 1."
+            )
 
         # Initialize checkpoint manager
         self.checkpoint_manager: Optional[AutomodelCheckpointManager] = None
@@ -371,6 +381,7 @@ class AutomodelValueWorkerImpl(AbstractPolicyWorker):
 
                 grad_norm: Optional[float | torch.Tensor] = None
                 if not eval_mode:
+                    synchronize_tp_replica_gradients([self.model], self.device_mesh)
                     grad_norm = scale_grads_and_clip_grad_norm(
                         self.max_grad_norm,
                         [self.model],

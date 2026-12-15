@@ -1,0 +1,163 @@
+# Text-only PPO: 12 shared policy/critic nodes + 8 generation nodes, 4 GPUs each.
+# Launch with examples/run_grpo_single_controller.py.
+# Guide: docs/guides/models/nemotron/nemotron-3.5-super-vl.md
+# Batch 360 = 12 dense data-parallel ranks x 30 microbatches of one trajectory.
+defaults: ppo-deepseek-r1-distill-qwen-7b-8n4g-megatron-noncolocated-async-single-controller.yaml
+ppo:
+  num_prompts_per_step: 360
+  # Critic-only steps 1-20; policy updates begin at step 21.
+  policy_training_start_step: 20
+  max_num_steps: 100
+policy:
+  tokenizer:
+    chat_template: null
+    name: ${policy.model_name}
+    chat_template_kwargs:
+      enable_thinking: true
+      truncate_history_thinking: false
+  train_global_batch_size: ${mul:${ppo.num_prompts_per_step}, ${ppo.num_generations_per_prompt}}
+  generation:
+    max_new_tokens: 8192
+    vllm_cfg:
+      expose_http_server: true
+      skip_tokenizer_init: false
+      cap_max_tokens_to_context: true
+      http_server_serving_chat_kwargs:
+        chat_template: ${policy.tokenizer.chat_template}
+        chat_template_content_format: string
+        enable_auto_tools: true
+        tool_parser: qwen3_coder
+        reasoning_parser: nemotron_v3
+        default_chat_template_kwargs:
+          enable_thinking: true
+          truncate_history_thinking: false
+      tensor_parallel_size: 4
+      expert_parallel_size: 4
+      load_format: auto
+      max_model_len: ${policy.max_total_sequence_length}
+      enable_prefix_caching: false
+      env_vars:
+        NRL_REFIT_BUFFER_MEMORY_RATIO: '0.006'
+        NRL_REFIT_NUM_BUFFERS: '1'
+    vllm_kwargs:
+      moe_backend: triton
+      mamba_ssm_cache_dtype: float32
+      max_num_batched_tokens: 16384
+      max_num_seqs: 64
+      skip_mm_profiling: true
+      mm_processor_cache_gb: 0
+      limit_mm_per_prompt:
+        image: 1
+    colocated:
+      resources:
+        num_nodes: 8
+  model_name: nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-BF16
+  max_total_sequence_length: 16384
+  make_sequence_length_divisible_by: 128
+  sequence_packing:
+    enabled: false
+  megatron_cfg:
+    tensor_model_parallel_size: 4
+    expert_model_parallel_size: 16
+    sequence_parallel: true
+    activation_checkpointing: true
+    recompute_granularity: full
+    bias_activation_fusion: false
+    moe_router_dtype: fp32
+    moe_token_dispatcher_type: alltoall
+    moe_permute_fusion: true
+    # PPO has no MTP objective; keep the vision tower and projection frozen.
+    mtp_num_layers: 0
+    radio_force_cpe_eval_mode: true
+    freeze_vision_model: true
+    freeze_vision_projection: true
+    distributed_data_parallel_config:
+      overlap_grad_reduce: false
+      overlap_param_gather: false
+    env_vars:
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:False
+      NRL_REFIT_BUFFER_MEMORY_RATIO: '0.006'
+      NRL_REFIT_NUM_BUFFERS: '1'
+value:
+  tokenizer:
+    chat_template: ${policy.tokenizer.chat_template}
+    name: ${value.model_name}
+    chat_template_kwargs: ${policy.tokenizer.chat_template_kwargs}
+  train_global_batch_size: ${policy.train_global_batch_size}
+  model_name: ${policy.model_name}
+  max_total_sequence_length: ${policy.max_total_sequence_length}
+  make_sequence_length_divisible_by: ${policy.make_sequence_length_divisible_by}
+  megatron_cfg:
+    tensor_model_parallel_size: ${policy.megatron_cfg.tensor_model_parallel_size}
+    expert_model_parallel_size: ${policy.megatron_cfg.expert_model_parallel_size}
+    sequence_parallel: true
+    activation_checkpointing: true
+    recompute_granularity: full
+    bias_activation_fusion: false
+    moe_router_dtype: fp32
+    moe_token_dispatcher_type: alltoall
+    moe_permute_fusion: true
+    mtp_num_layers: 0
+    radio_force_cpe_eval_mode: true
+    freeze_vision_model: true
+    freeze_vision_projection: true
+    distributed_data_parallel_config:
+      overlap_grad_reduce: false
+      overlap_param_gather: false
+    env_vars:
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:False
+data:
+  _override_: true
+  max_input_seq_length: null
+  shuffle: true
+  num_workers: 1
+  use_multiple_dataloader: false
+  train:
+    data_path: 3rdparty/Gym-workspace/Gym/data/workplace_assistant/train.jsonl
+  validation:
+    data_path: 3rdparty/Gym-workspace/Gym/data/workplace_assistant/validation.jsonl
+  default:
+    dataset_name: NemoGymDataset
+    env_name: nemo_gym
+    processor: nemo_gym_data_processor
+    prompt_file: null
+    system_prompt_file: null
+env:
+  _override_: true
+  should_use_nemo_gym: true
+  should_log_nemo_gym_responses: false
+  should_mask_flagged_samples: true
+  nemo_gym:
+    skip_venv_if_present: true
+    port_range_low: 5000
+    port_range_high: 5999
+    config_paths:
+    - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
+    - resources_servers/workplace_assistant/configs/workplace_assistant.yaml
+    policy_model:
+      responses_api_models:
+        vllm_model:
+          uses_reasoning_parser: true
+          chat_template_kwargs:
+            enable_thinking: true
+            truncate_history_thinking: false
+checkpointing:
+  checkpoint_dir: results/ppo-nemotron3.5-super-vl-workplace-assistant-b360
+  keep_top_k: null
+  checkpoint_must_save_by: 00:03:50:00
+logger:
+  log_dir: logs/ppo-nemotron3.5-super-vl-workplace-assistant-b360
+  wandb:
+    project: nemo-rl-ppo-workplace-assistant
+    name: nemotron3.5-super-vl-ppo-workplace-assistant-b360
+  swanlab:
+    name: nemotron3.5-super-vl-ppo-workplace-assistant-b360
+  mlflow:
+    experiment_name: ppo-workplace-assistant
+    run_name: nemotron3.5-super-vl-ppo-workplace-assistant-b360
+async_rl:
+  # Keep in-flight request state across refits; prefix caching is disabled separately.
+  recompute_kv_cache_after_weight_updates: false
+cluster:
+  num_nodes: 20
+  segment_size: 4

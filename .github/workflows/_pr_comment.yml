@@ -44,15 +44,22 @@ jobs:
   comment:
     name: Comment on PR
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      pull-requests: write
     steps:
       - name: Wait for and download artifact
         id: find-artifact
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          ARTIFACT_NAME: ${{ inputs.artifact_name }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+          PR_NUMBER: ${{ inputs.pr_number }}
         with:
           script: |
-            const artifactName = ${{ toJSON(inputs.artifact_name) }};
-            const headSha = ${{ toJSON(inputs.head_sha) }};
-            const prNumber = ${{ toJSON(inputs.pr_number) }};
+            const artifactName = process.env.ARTIFACT_NAME;
+            const headSha = process.env.HEAD_SHA;
+            const prNumber = process.env.PR_NUMBER;
             const maxRetries = ${{ inputs.max_retries }};
             const sleepDuration = ${{ inputs.sleep_duration }};
 
@@ -66,9 +73,11 @@ jobs:
               try {
                 // Get workflow runs for the specific commit SHA
                 console.log(`Searching for workflow runs for commit: ${headSha}`);
-                const workflowRuns = await github.rest.actions.listWorkflowRunsForRepo({
+                const workflowRuns = await github.rest.actions.listWorkflowRuns({
                   owner: context.repo.owner,
                   repo: context.repo.repo,
+                  workflow_id: "automodel-submodule-checks.yml",
+                  event: "pull_request",
                   head_sha: headSha,
                   per_page: 50
                 });
@@ -77,6 +86,9 @@ jobs:
 
                 // Search through each workflow run for the artifact
                 for (const run of workflowRuns.data.workflow_runs) {
+                  if (run.status !== 'completed' || run.head_sha !== headSha ||
+                      run.head_repository?.id !== context.payload.pull_request.head.repo?.id ||
+                      run.head_branch !== context.payload.pull_request.head.ref) continue;
                   console.log(`Checking workflow run: ${run.name} (ID: ${run.id})`);
 
                   try {
@@ -86,7 +98,7 @@ jobs:
                       run_id: run.id
                     });
 
-                    const artifact = artifactsResponse.data.artifacts.find(a => a.name === artifactName);
+                    const artifact = artifactsResponse.data.artifacts.find(a => a.name === artifactName && !a.expired);
                     if (artifact) {
                       console.log(`Found artifact '${artifactName}' in workflow '${run.name}' (run ${run.id})`);
 
@@ -130,46 +142,32 @@ jobs:
             core.setOutput('artifact_found', 'false');
             return;
 
-      - name: Extract comment body
-        id: extract-comment
+      - name: Read comment body
         if: steps.find-artifact.outputs.artifact_found == 'true'
+        shell: bash
         run: |
-          # Unzip the artifact
-          unzip -q artifact.zip
-
-          # Find the comment body file
-          if [ -f "comment.txt" ]; then
-            COMMENT_FILE="comment.txt"
-          elif [ -f "comment.md" ]; then
-            COMMENT_FILE="comment.md"
-          elif [ -f "comment" ]; then
-            COMMENT_FILE="comment"
-          else
-            # Take the first text file found
-            COMMENT_FILE=$(find . -maxdepth 1 -type f -name "*.txt" -o -name "*.md" | head -1)
-            if [ -z "$COMMENT_FILE" ]; then
-              echo "No comment file found in artifact"
-              exit 1
-            fi
-          fi
-
-          echo "Found comment file: $COMMENT_FILE"
-
-          # Read the comment body and set it as output
-          {
-            echo 'COMMENT_BODY<<EOF'
-            cat "$COMMENT_FILE"
-            echo
-            echo 'EOF'
-          } >> "$GITHUB_OUTPUT"
+          # Stream only the report; never extract archive paths into the workspace.
+          unzip -p artifact.zip comment.txt | head -c 60001 > comment.txt
+          test -s comment.txt
+          test "$(wc -c < comment.txt)" -le 60000
 
       - name: Comment on PR
         if: steps.find-artifact.outputs.artifact_found == 'true'
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+          HEAD_SHA: ${{ inputs.head_sha }}
         with:
           script: |
-            const commentBody = ${{ toJSON(steps.extract-comment.outputs.COMMENT_BODY) }};
-            const prNumber = ${{ toJSON(inputs.pr_number) }};
+            const commentBody = require('fs').readFileSync('comment.txt', 'utf8');
+            const { data: pr } = await github.rest.pulls.get({
+              ...context.repo, pull_number: Number(process.env.PR_NUMBER)
+            });
+            if (pr.state !== 'open' || pr.head.sha !== process.env.HEAD_SHA) {
+              console.log(`Skipping comment: PR state=${pr.state}, head=${pr.head.sha}, expected=${process.env.HEAD_SHA}`);
+              return;
+            }
+            const prNumber = process.env.PR_NUMBER;
 
             console.log(`Creating comment on PR #${prNumber}`);
 
