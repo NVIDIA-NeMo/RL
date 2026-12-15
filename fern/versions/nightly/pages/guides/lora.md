@@ -199,7 +199,7 @@ Individual recipes may still set `policy.automodel_cfg.automodel_kwargs.force_hf
 
 Native refit requires `policy.generation.backend: vllm`. Other rollout backends use the `merged` representation and must set `policy.generation.lora_refit_mode: merged`.
 
-The previous full-weight behavior remains available as an explicit compatibility or performance opt-in:
+[Single-controller GRPO](/guides/single-controller#automodel-lora) requires merged refit for both AutoModel and Megatron. For other GRPO runs, opt into full-weight refit with:
 
 ```yaml
 policy:

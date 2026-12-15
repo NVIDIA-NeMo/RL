@@ -22,6 +22,8 @@ and every per-microbatch metric of each optimizer step.
 
 import itertools
 import math
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -42,7 +44,10 @@ from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.models.policy import PytorchOptimizerConfig
 from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.models.policy.tq_policy import TQPolicy, _aggregate_train_results
-from tests.unit.models.policy.test_automodel_worker import create_test_config
+from tests.unit.models.policy.test_automodel_worker import (
+    create_test_config,
+    update_lora_config,
+)
 
 pytestmark = pytest.mark.automodel
 
@@ -99,6 +104,9 @@ def _make_policy(
     sequence_length: int = SEQ_LEN,
     sequence_length_round: int = 4,
     optimizer: PytorchOptimizerConfig | None = None,
+    lora_targets: tuple[str, ...] = (),
+    donor: Path | None = None,
+    resume: Path | None = None,
 ) -> tuple[Policy, RayVirtualCluster]:
     cluster = RayVirtualCluster(
         name=cluster_name,
@@ -112,6 +120,7 @@ def _make_policy(
         cp=context_parallel_size,
         precision=precision,
         expert_parallel_size=expert_parallel_size,
+        activation_checkpointing=bool(lora_targets),
     )
     if optimizer is not None:
         config["optimizer"] = optimizer
@@ -122,6 +131,15 @@ def _make_policy(
         automodel_cfg["pipeline"] = {
             "microbatches_per_step": microbatches_per_step or pipeline_parallel_size
         }
+    if lora_targets:
+        update_lora_config(
+            config,
+            target_modules=list(lora_targets),
+            match_all_linear=False,
+            use_triton=False,
+        )
+        if donor is not None:
+            automodel_cfg["lora_cfg"]["restore_from"] = str(donor)
     if expert_parallel_size == 1:
         # Shipped dense recipes omit the key; setup treats that as EP=1.
         del automodel_cfg["expert_parallel_size"]
@@ -183,7 +201,9 @@ def _make_policy(
         cluster=cluster,
         config=config,
         tokenizer=tokenizer,
-        init_reference_model=dynamic_batching,
+        init_reference_model=dynamic_batching or bool(lora_targets),
+        weights_path=resume / "weights" if resume else None,
+        optimizer_path=resume / "optimizer" if resume else None,
         **extra,
     )
     return policy, cluster
@@ -350,6 +370,8 @@ def _run_split(
             if interleaved_logprobs:
                 policy.prepare_for_lp_inference(keep_train_buffers=True)
                 policy.get_logprobs(_logprob_inputs(data))
+                if policy.cfg["automodel_cfg"]["lora_cfg"]["enabled"]:
+                    policy.get_reference_policy_logprobs(_logprob_inputs(data))
                 policy.prepare_for_training()
             finish_results = ray.get(
                 worker_group.run_all_workers_single_data("finish_train_step_presharded")
@@ -581,7 +603,104 @@ def test_exhausted_tail_matches_direct_accepted_rows(
 
 
 @pytest.mark.timeout(900)
-def test_partial_dispatch_moe_ep2(tiny_moe_model_path) -> None:
+def test_lora_warm_start_split_and_resume(
+    tiny_fp32_model_path: Path, tmp_path: Path
+) -> None:
+    """Replay a nonzero donor and verify that resume preserves the reference."""
+    if torch.cuda.device_count() < NUM_GPUS:
+        pytest.skip("Requires two CUDA GPUs")
+    donor = tmp_path / "donor"
+    checkpoint = tmp_path / "checkpoint"
+
+    @contextmanager
+    def run(
+        name: str, *, warm_start: bool, resume: Path | None = None
+    ) -> Iterator[Policy]:
+        policy, cluster = _make_policy(
+            str(tiny_fp32_model_path),
+            name,
+            expert_parallel_size=1,
+            logprob_chunk_size=None,
+            precision="float32",
+            lora_targets=("*_proj",),
+            donor=donor if warm_start else None,
+            resume=resume,
+        )
+        try:
+            yield policy
+        finally:
+            policy.shutdown()
+            cluster.shutdown()
+
+    with run("lora-donor", warm_start=False) as policy:
+        data = _make_grpo_batch(policy.cfg["train_global_batch_size"])
+        _add_logprobs(policy, data)
+        base = data["prev_logprobs"]
+        policy.prepare_for_training()
+        policy.train(data, _loss_fns()[0])
+        policy.prepare_for_lp_inference()
+        reference = policy.get_reference_policy_logprobs(_logprob_inputs(data))
+        torch.testing.assert_close(reference["reference_logprobs"].float().cpu(), base)
+        anchor = policy.get_logprobs(_logprob_inputs(data))["logprobs"].float().cpu()
+        assert not torch.equal(anchor, base)
+        policy.save_checkpoint(str(donor), is_final_checkpoint=True)
+        policy.finalize_async_save()
+
+    with run("lora-sync", warm_start=True) as policy:
+        _add_logprobs(policy, data)
+        torch.testing.assert_close(data["prev_logprobs"], anchor)
+        data["reference_policy_logprobs"] = anchor
+        expected = _run_sync(policy, data)
+        expected_weights = _local_weights(policy)
+
+    with run("lora-full-batch", warm_start=True) as policy:
+        _assert_step_metrics_match(expected, _run_split(policy, data))
+        torch.testing.assert_close(
+            _local_weights(policy), expected_weights, rtol=RTOL, atol=ATOL
+        )
+
+    with run("lora-streaming", warm_start=True) as policy:
+        actual = _run_split(policy, data, partial_dispatch=True)
+        _assert_step_metrics_match(expected, actual, partial_dispatch=True)
+        torch.testing.assert_close(
+            _local_weights(policy), expected_weights, rtol=RTOL, atol=ATOL
+        )
+        policy.save_checkpoint(
+            str(checkpoint / "weights"),
+            str(checkpoint / "optimizer"),
+            is_final_checkpoint=False,
+        )
+        policy.finalize_async_save()
+        policy.train(data, _loss_fns()[0])
+        uninterrupted = _local_weights(policy)
+
+    with run("lora-resume", warm_start=True, resume=checkpoint) as policy:
+        policy.prepare_for_lp_inference()
+        reference = policy.get_reference_policy_logprobs(_logprob_inputs(data))
+        torch.testing.assert_close(
+            reference["reference_logprobs"].float().cpu(), anchor
+        )
+        live = policy.get_logprobs(_logprob_inputs(data))["logprobs"].cpu()
+        assert not torch.equal(live, anchor)
+        torch.testing.assert_close(
+            _local_weights(policy), expected_weights, rtol=RTOL, atol=ATOL
+        )
+        policy.prepare_for_training()
+        policy.train(data, _loss_fns()[0])
+        torch.testing.assert_close(
+            _local_weights(policy), uninterrupted, rtol=RTOL, atol=ATOL
+        )
+
+
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize(
+    "lora_targets",
+    [(), ("*_proj",), ("*_proj", "*experts")],
+    ids=["full", "projections", "projections_and_experts"],
+)
+def test_partial_dispatch_moe_ep2(
+    tiny_moe_model_path: Path, lora_targets: tuple[str, ...]
+) -> None:
     if torch.cuda.device_count() < NUM_GPUS:
         pytest.skip("Requires two CUDA GPUs")
     policy, cluster = _make_policy(
@@ -590,11 +709,23 @@ def test_partial_dispatch_moe_ep2(tiny_moe_model_path) -> None:
         expert_parallel_size=2,
         logprob_chunk_size=None,
         torch_moe=True,
+        lora_targets=lora_targets,
     )
     data = _make_grpo_batch(policy.cfg["train_global_batch_size"])
     try:
+        policy.run_all_workers_single_data("validate_sc_moe_gates")
+        if lora_targets:
+            policy.run_all_workers_single_data("validate_sc_lora")
         _add_logprobs(policy, data)
         results = _run_split(policy, data, partial_dispatch=True)
+        if "*experts" in lora_targets:
+            # Expert B matrices start at zero; projection gradients alone cannot pass.
+            assert any(
+                tensor.count_nonzero() > 0
+                for shard in _local_weights(policy)
+                for name, tensor in shard.items()
+                if name.endswith("lora_down_B")
+            )
     finally:
         policy.shutdown()
         cluster.shutdown()

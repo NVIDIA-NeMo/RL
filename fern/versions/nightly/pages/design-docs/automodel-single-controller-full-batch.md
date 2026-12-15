@@ -17,7 +17,9 @@ Configure expert parallelism and the dispatcher through the existing AutoModel s
 Native GRPO supports [Router Replay (R3)](/guides/router-replay#automodel-policy-backend) with or without context parallelism. Set `policy.router_replay.enabled: true` and keep vLLM prefix caching enabled.
 Supported expert layouts, model architectures, and weight-refit formats remain subject to the AutoModel and generation backends.
 
-AutoModel SC dynamic batching uses synchronized token-budget microbatches in both full-batch and streaming execution. Packing, HSDP, CPU offload, LoRA, draft training, VLM, quantization, PPO, distillation, token capture, and colocation are outside the supported scope.
+The same FSDP2 lifecycle also supports [LoRA](/guides/single-controller#automodel-lora). The optimizer updates adapters, and the worker merges them into full weights for rollout without changing the frozen base. The controller uses the same weight version and synchronization protocol as full-parameter training.
+
+AutoModel SC dynamic batching uses synchronized token-budget microbatches in both full-batch and streaming execution. Packing, HSDP, CPU offload, draft training, VLM, quantization, PPO, distillation, token capture, and colocation are outside the supported scope.
 Setup validates the configuration before allocation and checks MoE gates after loading the model.
 
 ## Configuration entrypoint
