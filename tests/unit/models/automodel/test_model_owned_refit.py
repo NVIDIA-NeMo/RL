@@ -25,6 +25,10 @@ pytest.importorskip("nemo_automodel")
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from nemo_automodel.components._peft.lora import (
+    PeftConfig,
+    apply_lora_to_linear_modules,
+)
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.deepseek_v41.config import DeepseekV41Config
 from nemo_automodel.components.models.deepseek_v41.engram import DeepseekV41Engram
@@ -125,6 +129,36 @@ def _check_deepseek_refit(rank: int) -> None:
                 torch.testing.assert_close(
                     stream["layers.1.hc_attn_fn"], layer.attn_hc.fn
                 )
+
+        # A nonzero update distinguishes a real merge from exporting the frozen base.
+        layer.attn = nn.Module()
+        layer.attn.wq_a = nn.Linear(4, 4, bias=False, dtype=worker.dtype)
+        apply_lora_to_linear_modules(
+            model,
+            PeftConfig(
+                target_modules=["*.attn.wq_a"],
+                dim=2,
+                alpha=4,
+                use_triton=False,
+                lora_dtype=worker.dtype,
+            ),
+        )
+        projection = layer.attn.wq_a
+        nn.init.eye_(projection.weight)
+        nn.init.eye_(projection.lora_A.weight)
+        nn.init.constant_(projection.lora_B.weight, 0.5)
+        worker.lora_enabled = True
+        worker.lora_refit_mode = "merged"
+        info = worker.prepare_refit_info()
+        stream = dict(automodel_params_generator(model, worker.dtype))
+        assert list(stream) == list(info)
+        assert not any("lora_" in name for name in stream)
+        identity = torch.eye(4, dtype=worker.dtype)
+        torch.testing.assert_close(
+            stream["layers.1.attn.wq_a.weight"], projection(identity).T
+        )
+        torch.testing.assert_close(projection.weight, identity)
+        torch.testing.assert_close(torch.cat([stream[k] for k in keys]), rows[:7])
 
 
 def _check_model_owned_refit(rank: int, init_method: str) -> None:

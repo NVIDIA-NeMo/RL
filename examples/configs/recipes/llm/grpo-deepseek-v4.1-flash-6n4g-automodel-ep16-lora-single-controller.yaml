@@ -1,0 +1,44 @@
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+defaults: grpo-deepseek-v4.1-flash-18n4g-automodel-ep64-single-controller.yaml
+grpo:
+  num_prompts_per_step: 24
+policy:
+  automodel_cfg:
+    expert_parallel_size: 16
+    lora_cfg:
+      enabled: true
+      dim: 16
+      alpha: 32
+      match_all_linear: false
+      # Leave the indexer, compressor, grouped output projection and Engram frozen.
+      target_modules: ["*.attn.wq_a", "*.attn.wq_b", "*.attn.wkv", "*.attn.wo_b"]
+      use_triton: false
+  generation:
+    lora_refit_mode: merged
+async_rl:
+  sampler:
+    max_lookahead_versions: 1
+  min_groups_for_streaming_train: 12
+  max_groups_for_streaming_train: 12
+  max_buffered_rollouts: 48
+checkpointing:
+  checkpoint_dir: results/grpo-deepseek-v4.1-flash-lora
+  keep_top_k: 1
+logger:
+  log_dir: logs/grpo-deepseek-v4.1-flash-lora
+cluster:
+  num_nodes: 6
+  segment_size: 4
