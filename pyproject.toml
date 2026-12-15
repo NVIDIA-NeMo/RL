@@ -26,11 +26,11 @@ dependencies = [
   "pip",        # Required for frozen environments; uv venv --seed may not reliably install pip
   "ninja",      # for flash-attn parallel build
   # Deliberately a range, not an exact pin: each backend extra pins the torch its
-  # wheels were built against (vllm: 2.14.0; mcore/automodel/trtllm: 2.13.0;
-  # sglang: 2.11.0) and resolves in its own uv conflict fork, so the base spec must
-  # admit all of them. The ceiling keeps the driver venv from drifting to a newer
-  # torch on a relock; it resolves to the highest allowed (2.14.0), matching vLLM.
-  "torch>=2.11,<2.15",
+  # wheels were built against (trtllm: 2.15.0; vllm: 2.14.0; mcore/automodel:
+  # 2.13.0; sglang: 2.11.0) and resolves in its own uv conflict fork, so the base
+  # spec must admit all of them. The ceiling keeps the driver venv from drifting
+  # to a newer torch on a relock; on pytorch-cu130 it resolves to 2.14.0.
+  "torch>=2.11,<2.16",
   "triton; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
   "colored==2.2.3",
   "ray[default]>=2.58.0",                                                                                # CVE mitigation
@@ -63,7 +63,7 @@ dependencies = [
   "num2words>=0.5.14",                                                                                                       # for SmolVLM
   "timm",
   "open-clip-torch>=3.2.0",
-  "mlflow>=3.13.0",
+  "mlflow>=3.18.0",
   "nvidia-nvshmem-cu13>=3.6.5; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')", # for deep_ep build
   "swanlab",
   "pyzmq",
@@ -147,8 +147,8 @@ nemo_rl = "nemo_rl.utils.vllm_plugin:register"
 
 
 [project.optional-dependencies]
-# Megatron-Core and FlashInfer 0.7 (vllm) require cuDNN frontend >=1.31; nemo-automodel[cuda] requires
-# >=1.27 (automodel pins 1.27.0); other backends retain 1.25.
+# Megatron-Core and FlashInfer 0.7 (vllm) require cuDNN frontend >=1.31; trtllm requires >=1.32.0;
+# nemo-automodel[cuda] requires >=1.27 (automodel pins 1.27.0); sglang retains 1.25.
 # Keep these pins per backend so the existing conflicting extras resolve separately.
 automodel = [
   # Colocated with vLLM engines (CUDA-IPC refit), so vLLM must be able to open the
@@ -323,20 +323,13 @@ mcore = [
 # without compiling (prepare_metadata_for_build_wheel returns static metadata).
 # The actual ~60-min wheel build is triggered by `uv sync --extra trtllm`.
 trtllm = [
-  # feat/rl_rc's requirements.txt needs torch>=2.13.0,<=2.14.0a0.
-  "torch==2.13.0",
-  "torchvision==0.28.0",
-  "nvidia-cudnn-frontend==1.25.0; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
-  "tensorrt-llm==1.3.0rc28",
-  # tensorrt-llm pins nvidia-cutlass-dsl[cu13]==4.8.0.dev0; uv only admits pre-releases
-  # that are requested explicitly, so name its pre-release sub-packages here too.
-  "nvidia-cutlass-dsl-libs-base==4.8.0.dev0",
-  "nvidia-cutlass-dsl-libs-core==4.8.0.dev0",
-  "nvidia-cutlass-dsl-libs-cu12==4.8.0.dev0",
-  "nvidia-cutlass-dsl-libs-cu13==4.8.0.dev0",
+  # v1.4.0rc6's requirements.txt needs torch>=2.15.0a0,<=2.15.0 (cu132) and triton==3.9.0.
+  "torch==2.15.0",
+  "torchvision==0.29.1",
+  "triton==3.9.0; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+  "tensorrt-llm==1.4.0rc6",
   "transformers==5.5.4",
-  "tilelang==0.1.9; sys_platform == 'linux' and platform_machine == 'x86_64'",
-  "tilelang==0.1.12; sys_platform == 'linux' and platform_machine == 'aarch64'",
+  "tilelang==0.1.13; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
 ]
 modelopt = ["nvidia-modelopt"]
 nvrx = [
@@ -370,7 +363,7 @@ docs = [
   "sphinx-reredirects",        # Preserves URLs when documentation pages move
   "myst_parser",               # For our markdown docs
   "nvidia-sphinx-theme",       # Our NVIDIA theme
-  "gitpython>=3.1.45",         # To git-related information
+  "gitpython>=3.2.1",          # To git-related information
   "python-dotenv",             # For environment variable management
   "sphinxcontrib-mermaid",     # For Mermaid diagram support
   "swagger-plugin-for-sphinx", # For Swagger/OpenAPI documentation
@@ -413,16 +406,24 @@ nemo_run = { git = "https://github.com/NVIDIA-NeMo/Run", rev = "414f0077c648fde2
 # falling back to 0.1.0.
 nemo-lens = { git = "https://github.com/NVIDIA-NeMo/Lens.git", rev = "4d045c03186b90afdc815db46b671f6a21bc7e98" }
 sglang = { git = "https://github.com/sgl-project/sglang.git", rev = "3003d70f680d41c59d1b7acbf65cb47795dfd19e", subdirectory = "python" }
-# torch/torchvision/triton all come from the torch index in order to pick up aarch64 wheels
+# torch/torchvision/triton come from pytorch-cu130 for existing backends (2.11-2.14).
+# TRT-LLM 1.4.0rc6 requires torch 2.15.0+cu132 / triton 3.9.0; direct wheel URLs are
+# used for the trtllm extra because Automodel pins torch to pytorch-cu130 globally.
 torch = [
+  { url = "https://download-r2.pytorch.org/whl/cu132/torch-2.15.0%2Bcu132-cp313-cp313-manylinux_2_28_aarch64.whl", extra = "trtllm", marker = "sys_platform == 'linux' and platform_machine == 'aarch64'" },
+  { url = "https://download-r2.pytorch.org/whl/cu132/torch-2.15.0%2Bcu132-cp313-cp313-manylinux_2_28_x86_64.whl", extra = "trtllm", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
   { index = "pytorch-cu130", marker = "sys_platform != 'darwin'" },
   { index = "pypi", marker = "sys_platform == 'darwin'" },
 ]
 torchvision = [
+  { url = "https://download-r2.pytorch.org/whl/cu132/torchvision-0.29.1%2Bcu132-cp313-cp313-manylinux_2_28_aarch64.whl", extra = "trtllm", marker = "sys_platform == 'linux' and platform_machine == 'aarch64'" },
+  { url = "https://download-r2.pytorch.org/whl/cu132/torchvision-0.29.1%2Bcu132-cp313-cp313-manylinux_2_28_x86_64.whl", extra = "trtllm", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
   { index = "pytorch-cu130", marker = "sys_platform != 'darwin'" },
   { index = "pypi", marker = "sys_platform == 'darwin'" },
 ]
 triton = [
+  { url = "https://download-r2.pytorch.org/whl/triton-3.9.0-cp312-abi3-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", extra = "trtllm", marker = "sys_platform == 'linux' and platform_machine == 'aarch64'" },
+  { url = "https://download-r2.pytorch.org/whl/triton-3.9.0-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", extra = "trtllm", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
   { index = "pytorch-cu130", marker = "sys_platform != 'darwin'" },
   { index = "pypi", marker = "sys_platform == 'darwin'" },
 ]
@@ -527,10 +528,9 @@ override-dependencies = [
   # these two aarch64-only GPU-arch wheels; without the marker an x86_64 sync fails on them.
   "flashinfer-jit-cache-sm110a==0.7.2.post1; platform_machine == 'aarch64'",
   "flashinfer-jit-cache-sm121a==0.7.2.post1; platform_machine == 'aarch64'",
-  # Preserve TRT-LLM's existing frontend and TVM-FFI overrides without constraining Megatron.
+  # Keep TRT-LLM on apache-tvm-ffi 0.1.12 for tilelang 0.1.13 compat without constraining Megatron.
   { package = { name = "tensorrt-llm" }, dependencies = [
-    "nvidia-cudnn-frontend==1.25.0",
-    "apache-tvm-ffi==0.1.11",
+    "apache-tvm-ffi==0.1.12",
   ] },
   "transformer-engine[pytorch,core_cu13]==2.18.0",
   "nvidia-cublas==13.8.2.12; sys_platform != 'darwin'",
@@ -566,7 +566,7 @@ override-dependencies = [
   # override would otherwise force an incompatible downgrade).
   "xgrammar>=0.2.1,<1.0.0",
   # Override dependencies to address CVEs
-  "mlflow>=3.13.0",
+  "mlflow>=3.18.0",
   # Override langchain-core to address CVE GHSA-qh6h-p6c9-ff54 (path traversal in load_prompt)
   "langchain-core>=1.2.22",
   # Override outlines for Python 3.13 support
@@ -643,6 +643,10 @@ constraint-dependencies = [
   "prometheus-fastapi-instrumentator>=8.0.2",
   "av>=17.1.0",                               # Address CVE-2026-40962 (FFmpeg 8.0.1 bundled in av.libs; 17.1.0+ ships FFmpeg 8.1.x)
   "opencv-python-headless>=5.0.0",            # CVE floor: patches CVE-2025-9951, CVE-2025-1594, CVE-2024-31582 (bundled FFmpeg 5.1.6 in 4.x)
+  "virtualenv>=21.17.0",                      # Security fix floor (transitive)
+  "soupsieve>=4.1.3",                         # Security fix floor (transitive)
+  "dnspython>=2.9.2",                         # Security fix floor (transitive)
+  "msgpack>=1.2.4",                           # Security fix floor (transitive)
 ]
 
 # NOTE: do not exclude `nvidia-cutlass-dsl-libs-base` again. The 4.5.x workaround for

@@ -47,6 +47,7 @@ from nemo_rl.models.generation.trtllm.config import (
     resolve_disagg_server_config,
     role_engine_config,
     role_tensor_parallel_size,
+    validate_trtllm_kv_cache_config,
 )
 
 
@@ -149,6 +150,8 @@ class TrtllmGeneration(GenerationInterface):
             f"Engine layout needs {sum(self._engine_tps)} GPUs "
             f"({self._engine_tps}) but the cluster has {cluster.world_size()}."
         )
+
+        validate_trtllm_kv_cache_config(self.cfg)
 
         # MoE: TRT-LLM partitions TP on MoE layers into moe_tp x moe_ep, so the
         # product must equal that engine's TP width. Validate here to fail fast
@@ -1061,7 +1064,9 @@ class TrtllmGeneration(GenerationInterface):
             raise RuntimeError("Worker group not initialised")
         trtllm_cfg = self.cfg["trtllm_cfg"]
         in_flight = bool(trtllm_cfg.get("in_flight_weight_updates"))
-        recompute_kv = bool(trtllm_cfg.get("recompute_kv_cache_after_weight_updates"))
+        recompute_kv = in_flight and bool(
+            trtllm_cfg.get("recompute_kv_cache_after_weight_updates")
+        )
         return self._run_on_engines(
             "nccl_reshard_refit_async",
             refit_timeout_s=refit_timeout_s,
@@ -1107,7 +1112,9 @@ class TrtllmGeneration(GenerationInterface):
             raise RuntimeError("Worker group not initialised")
         trtllm_cfg = self.cfg["trtllm_cfg"]
         in_flight = bool(trtllm_cfg.get("in_flight_weight_updates"))
-        recompute_kv = bool(trtllm_cfg.get("recompute_kv_cache_after_weight_updates"))
+        recompute_kv = in_flight and bool(
+            trtllm_cfg.get("recompute_kv_cache_after_weight_updates")
+        )
         return self._run_on_engines(
             "update_weights_from_collective_async",
             drain=not in_flight,
