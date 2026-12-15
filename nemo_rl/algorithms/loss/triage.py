@@ -25,11 +25,11 @@ class TriageConfig(BaseModel, extra="forbid"):
 
     enabled: bool = False
     gate_segment_size: int = Field(default=64, gt=0)
-    gate_mean_gap_threshold: float = -0.5
+    gate_mean_gap_threshold: float = -0.15
     gate_mean_gap_weight: float = Field(default=0.3, gt=0.0, le=1.0)
-    gate_severe_gap_threshold: float = -1.5
+    gate_severe_gap_threshold: float = -0.45
     gate_severe_weight: float = Field(default=0.1, gt=0.0, le=1.0)
-    gate_tail_gap_threshold: float = -6.0
+    gate_tail_gap_threshold: float = -1.5
     gate_tail_count: int = Field(default=2, gt=0)
 
     repair_segment_size: int = Field(default=128, gt=0)

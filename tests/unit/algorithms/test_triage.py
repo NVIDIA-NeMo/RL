@@ -37,7 +37,7 @@ def test_triage_loss_and_gradients_across_microbatches(normalization, tis):
     # a full Repair window and part of the first one.
     gap = torch.tensor(
         [
-            [0, 0, -1.1, 0, -4, 0, -0.2, 1, -0.1, 0],
+            [0, 0, -0.4, 0, -1.2, 0, -0.2, 1, -0.1, 0],
             [0, 0, -1.0, -1.0, 0, 0, 0, 0, 0, 0],
         ]
     )
@@ -70,8 +70,8 @@ def test_triage_loss_and_gradients_across_microbatches(normalization, tis):
         )
     )
 
-    # The negative row starts with mean gaps -0.55 and -2.0. Using current
-    # logprobs would move the first window above the -0.5 threshold.
+    # The negative row starts with mean gaps -0.2 and -0.6. Using current
+    # logprobs would move the first window above the -0.15 threshold.
     current = (prev[:, 1:] + 0.1).requires_grad_()
     mask = tokens[:, 1:]
     raw = mask.clone()
@@ -133,7 +133,7 @@ def test_gate_only_scales_score_centering_gradient():
         sample_mask=torch.ones(1),
         advantages=-torch.ones(1, 3),
         generation_logprobs=head[..., 0],
-        prev_logprobs=head[..., 0] - torch.tensor([[0.0, 1.2, 0.0]]),
+        prev_logprobs=head[..., 0] - torch.tensor([[0.0, 0.4, 0.0]]),
         sampler_topk_logprobs=head,
     )
     loss_fn = ClippedPGLossFn(
@@ -159,7 +159,7 @@ def test_gate_only_scales_score_centering_gradient():
 
 @pytest.mark.parametrize("tail_count,weight", [(1, 0.55), (2, 0.1)])
 def test_tail_gate_only_reweights_negative_gaps(tail_count, weight):
-    delta = torch.tensor([[-7.0] * tail_count + [8.0] * (4 - tail_count)])
+    delta = torch.tensor([[-2.0] * tail_count + [3.0] * (4 - tail_count)])
     gate, gated = compute_triage_gate_weights(
         delta,
         advantages=-torch.ones_like(delta),
