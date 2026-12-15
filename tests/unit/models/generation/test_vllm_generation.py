@@ -164,15 +164,21 @@ def test_normalize_vllm_refit_config_validates_nvfp4_pertoken_schema_first():
         )
 
 
-def test_normalize_vllm_refit_config_rejects_nvfp4_with_explicit_transport():
-    """Direct normalization must enforce the per-token null-transport contract."""
-    with pytest.raises(ValueError, match="refit_transport=null"):
+def test_normalize_vllm_refit_config_rejects_nvfp4_with_unsupported_transport():
+    """Direct normalization accepts null/nccl_reshard and rejects other transports."""
+    with pytest.raises(ValueError, match="refit_transport=null or 'nccl_reshard'"):
         normalize_vllm_refit_config(
             {
                 "nvfp4_pertoken_rollout": {"enabled": True},
                 "refit_transport": "nixl",
             }
         )
+    normalize_vllm_refit_config(
+        {
+            "nvfp4_pertoken_rollout": {"enabled": True},
+            "refit_transport": "nccl_reshard",
+        }
+    )
 
 
 def test_nvfp4_pertoken_normalization_is_silent_when_the_mode_is_off():
@@ -3116,6 +3122,10 @@ def test_nvfp4_pertoken_rejects_standalone_eval():
 @pytest.mark.parametrize(
     "mutation",
     [
+        {
+            "refit_transport": "nccl_reshard",
+            "vllm_cfg": {"tensor_parallel_size": 2, "expert_parallel_size": 1},
+        },
         {"vllm_cfg": {"pipeline_parallel_size": 2}},
         {"vllm_cfg": {"expert_parallel_size": 2}},
         {"vllm_cfg": {"kv_cache_dtype": "fp8"}},
@@ -3123,7 +3133,7 @@ def test_nvfp4_pertoken_rejects_standalone_eval():
     ],
 )
 def test_nvfp4_pertoken_rejects_unsupported_topology(mutation):
-    """The fused refit stream requires vLLM EP=1 and PP=1."""
+    """Reject unsupported NVFP4 parallelism and precision settings."""
     config = _make_nvfp4_pertoken_generation_config()
     _deep_update(config, mutation)
     with pytest.raises(ValueError, match="nvfp4_pertoken_rollout"):

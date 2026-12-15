@@ -21,8 +21,8 @@ refit transport remain BF16.
 """
 
 from collections.abc import Mapping
-from dataclasses import dataclass
-from types import MappingProxyType
+from dataclasses import dataclass, field
+from types import MappingProxyType, new_class
 from typing import Any, Literal, Optional, cast
 
 import torch
@@ -98,6 +98,7 @@ class ExpertWeightSpec:
     checkpoint_suffix: str
     logical_key: str
     role: ProjectionRole
+    expert_id: int = -1
 
 
 @dataclass(frozen=True)
@@ -110,6 +111,7 @@ class RoutedExpertTarget:
     specs: tuple[ExpertWeightSpec, ...]
     specs_by_suffix: Mapping[str, ExpertWeightSpec]
     expected_roles: frozenset[tuple[str, ProjectionRole]]
+    expert_id_by_key: Mapping[str, int] = field(default_factory=dict)
 
 
 def _build_expert_target(module_name: str, module: RoutedExperts) -> RoutedExpertTarget:
@@ -122,7 +124,7 @@ def _build_expert_target(module_name: str, module: RoutedExperts) -> RoutedExper
         "w3": module.ckpt_up_proj_name,
     }
     specs_by_suffix: dict[str, ExpertWeightSpec] = {}
-    for _param_name, weight_name, _expert_id, shard_id in module.get_expert_mapping():
+    for _param_name, weight_name, expert_id, shard_id in module.get_expert_mapping():
         if shard_id not in required_roles:
             raise RuntimeError(
                 f"[nvfp4_pertoken] {module_name} returned unsupported expert "
@@ -146,6 +148,7 @@ def _build_expert_target(module_name: str, module: RoutedExperts) -> RoutedExper
             checkpoint_suffix=checkpoint_suffix,
             logical_key=logical_key,
             role=role,
+            expert_id=int(expert_id),
         )
         previous = specs_by_suffix.setdefault(checkpoint_suffix, spec)
         if previous != spec:
@@ -174,6 +177,7 @@ def _build_expert_target(module_name: str, module: RoutedExperts) -> RoutedExper
             key=lambda spec: (spec.logical_key, spec.role, spec.checkpoint_suffix),
         )
     )
+    expert_id_by_key = {spec.logical_key: spec.expert_id for spec in specs}
     return RoutedExpertTarget(
         module=module,
         module_name=module_name,
@@ -181,6 +185,7 @@ def _build_expert_target(module_name: str, module: RoutedExperts) -> RoutedExper
         specs=specs,
         specs_by_suffix=MappingProxyType(dict(specs_by_suffix)),
         expected_roles=frozenset((spec.logical_key, spec.role) for spec in specs),
+        expert_id_by_key=MappingProxyType(expert_id_by_key),
     )
 
 
@@ -203,8 +208,10 @@ class NvFp4PerTokenQuantizer:
         self._model = model
         self._targets: dict[int, RoutedExpertTarget] = {}
         self._all_target_suffixes: set[str] = set()
+        self._local_layer_indices: set[int] = set()
         self._pending: dict[tuple[int, str], PendingHalf] = {}
         self._seen_roles: dict[int, set[tuple[str, ProjectionRole]]] = {}
+        self._expected_experts_by_target: dict[int, set[int]] | None = None
         self._quantized_events = 0
         self._build_inventory()
 
@@ -252,6 +259,7 @@ class NvFp4PerTokenQuantizer:
                     f"{type(quant_method).__name__}, expected UnquantizedLinearMethod."
                 )
 
+        self._local_layer_indices = set(quantized_layers) | set(excluded_layers)
         self._verify_boundary(boundary_patterns, quantized_layers, excluded_layers)
 
         print(
@@ -296,10 +304,15 @@ class NvFp4PerTokenQuantizer:
         resolution = resolve_module_from_param_name(self._model, name)
         return resolution.module if resolution is not None else None
 
-    def reset(self) -> None:
+    def reset(
+        self,
+        *,
+        expected_experts_by_target: dict[int, set[int]] | None = None,
+    ) -> None:
         """Clear pending pairs, coverage, and this refit's liveness counter."""
         self._pending = {}
         self._seen_roles = {}
+        self._expected_experts_by_target = expected_experts_by_target
         self._quantized_events = 0
 
     @staticmethod
@@ -314,6 +327,32 @@ class NvFp4PerTokenQuantizer:
             if spec is not None:
                 return spec
         return None
+
+    def _is_mapper_dropped(self, name: str) -> bool:
+        """Return True when vLLM's mapper intentionally drops this checkpoint name (e.g. MTP)."""
+        mapper = getattr(self._model, "hf_to_vllm_mapper", None)
+        if mapper is not None:
+            try:
+                if mapper.apply_name(name) is None:
+                    return True
+            except Exception:
+                pass
+        return "mtp" in name.split(".")
+
+    def _is_remote_pp_layer(self, name: str) -> bool:
+        """Return True when ``name`` belongs to a decoder layer owned by another vLLM PP stage."""
+        try:
+            from vllm.distributed.parallel_state import get_pp_group
+
+            if get_pp_group().world_size <= 1:
+                return False
+        except Exception:
+            return False
+        try:
+            layer_idx = module_layer_index(name)
+        except ValueError:
+            return False
+        return layer_idx not in self._local_layer_indices
 
     def process(
         self, weights: list[tuple[str, torch.Tensor]]
@@ -335,7 +374,13 @@ class NvFp4PerTokenQuantizer:
         for name, tensor in weights:
             owner = self._resolve_module(name)
             if owner is None:
-                if any(name.endswith(suffix) for suffix in self._all_target_suffixes):
+                if (
+                    not self._is_mapper_dropped(name)
+                    and not self._is_remote_pp_layer(name)
+                    and any(
+                        name.endswith(suffix) for suffix in self._all_target_suffixes
+                    )
+                ):
                     raise RuntimeError(
                         f"[nvfp4_pertoken] could not resolve target-owned "
                         f"checkpoint weight {name!r}."
@@ -495,9 +540,19 @@ class NvFp4PerTokenQuantizer:
                 f"{unpaired}"
             )
         missing: dict[str, list[tuple[str, str]]] = {}
+        expected_experts_by_target = getattr(self, "_expected_experts_by_target", None)
         for target_id, target in self._targets.items():
+            expected_roles = target.expected_roles
+            if expected_experts_by_target is not None:
+                allowed = expected_experts_by_target.get(target_id)
+                if allowed is not None:
+                    expected_roles = frozenset(
+                        (logical_key, role)
+                        for logical_key, role in expected_roles
+                        if target.expert_id_by_key.get(logical_key) in allowed
+                    )
             target_missing: list[tuple[str, str]] = sorted(
-                target.expected_roles - self._seen_roles.get(target_id, set())
+                expected_roles - self._seen_roles.get(target_id, set())
             )
             if target_missing:
                 missing[target.module_name] = target_missing
@@ -517,6 +572,32 @@ class NvFp4PerTokenQuantizer:
             f"weight groups across {len(self._targets)} RoutedExperts containers",
             flush=True,
         )
+
+
+_TRACE_EXPERTS_CLS: dict[type, type] = {}
+
+
+def trace_experts_cls(experts_cls: type) -> type:
+    """Return ``experts_cls`` with TRACE rollout capture mixed in.
+
+    TRACE fc1/fc2 capture rides on the per-token quantize call and the kernel
+    launch; the mixin is a no-op until the capturer registers a layout. The
+    subclass keeps the original name as a suffix because vLLM logs and
+    duck-types on ``type(...).__name__``.
+    """
+    cached = _TRACE_EXPERTS_CLS.get(experts_cls)
+    if cached is None:
+        from nemo_rl.models.generation.vllm.quantization.trace_capture import (
+            TraceFc2CaptureMixin,
+        )
+
+        cached = new_class(
+            f"Trace{experts_cls.__name__}",
+            (TraceFc2CaptureMixin, experts_cls),
+            exec_body=lambda namespace: namespace.update(__module__=__name__),
+        )
+        _TRACE_EXPERTS_CLS[experts_cls] = cached
+    return cached
 
 
 class ModelOptNvFp4PerTokenFusedMoE(ModelOptNvFp4FusedMoE):
@@ -552,7 +633,13 @@ class ModelOptNvFp4PerTokenFusedMoE(ModelOptNvFp4FusedMoE):
                 f"backend, got {self.nvfp4_backend}."
             )
         # Router replay keeps vLLM's in-kernel capture: its layer-owned
-        # RoutedExpertsSink survives the per-refit kernel rebuild below.
+        # RoutedExpertsSink survives the per-refit kernel rebuild below and
+        # preserves the kernel's top-k order that TRACE fc2 records rely on.
+        from nemo_rl.quantization.trace.layout import trace_requested
+
+        if trace_requested():
+            assert self.experts_cls is not None
+            self.experts_cls = trace_experts_cls(self.experts_cls)
 
     def process_weights_after_loading(self, layer) -> None:
         """Finalize reload-format weights for dynamic per-token activation FP4.
@@ -719,9 +806,55 @@ class NvFp4PerTokenWorkerExtension(VllmInternalWorkerExtension):
     def _get_reload_weight_preparer(self) -> _ReloadWeightPreparer:
         return self._get_quantizer()
 
+    def _uses_nvfp4_pertoken_refit(self) -> bool:
+        return True
+
+    def _uses_native_layerwise_refit(self, transport) -> bool:
+        if transport == "nccl_reshard":
+            return True
+        return super()._uses_native_layerwise_refit(transport)
+
+    def _get_native_layerwise_reload_targets(self) -> list[torch.nn.Module]:
+        targets = list(super()._get_native_layerwise_reload_targets())
+        seen = {id(m) for m in targets}
+        for target in self._get_quantizer()._targets.values():
+            if id(target.module) not in seen:
+                seen.add(id(target.module))
+                targets.append(target.module)
+        return targets
+
+    def _nvfp4_pertoken_param_target_ids(self) -> dict[int, int]:
+        return {
+            id(p): target_id
+            for target_id, target in self._get_quantizer()._targets.items()
+            for p in target.module.parameters()
+        }
+
+    def _load_nvfp4_pertoken_reshard_weights(
+        self, weights: list[tuple[str, torch.Tensor]]
+    ) -> set[str] | None:
+        prepared = self._get_quantizer().process(weights)
+        if not prepared:
+            # First gated half buffered until its partner arrives.
+            return None
+        return self._load_full_hf_weights(prepared)
+
     def report_nvfp4_pertoken_target_count(self) -> int:
         """Report this TP/PP worker's selected routed-expert containers."""
         return len(self._get_quantizer()._targets)
+
+    def trace_sync(
+        self,
+        collect_items: list,
+        register_items: list,
+        release_ids: list,
+    ) -> list | None:
+        """Collect TRACE rows of finished async-engine requests."""
+        from nemo_rl.models.generation.vllm.quantization import trace_capture
+
+        return trace_capture.trace_sync_on_worker(
+            collect_items, register_items, release_ids
+        )
 
     def maybe_init_zmq(self) -> None:
         """Use a longer ZMQ timeout.

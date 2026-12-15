@@ -538,6 +538,13 @@ def build_router_replay_assignments(
     if model_config is None:
         raise ValueError("Could not locate Megatron model config for router replay.")
 
+    from nemo_rl.models.megatron import trace_apply
+
+    # TRACE rows ride on the routed-experts tensor; strip them before router
+    # replay consumes the routes.
+    local_routed_experts = trace_apply.split_trace_rows(
+        model, model_config, local_routed_experts, _split_for_sequence_parallel
+    )
     local_routed_experts = _split_for_sequence_parallel(
         model_config, local_routed_experts
     )
@@ -603,6 +610,8 @@ def build_router_replay_assignments(
 def set_router_replay_forward(model: Any, routed_experts: torch.Tensor) -> None:
     from megatron.core.transformer.moe.router_replay import RouterReplayAction
 
+    from nemo_rl.models.megatron import trace_apply
+
     _install_missing_route_fallback_patch()
     for replay_instance, replay_tensor in build_router_replay_assignments(
         model, routed_experts
@@ -617,10 +626,13 @@ def set_router_replay_forward(model: Any, routed_experts: torch.Tensor) -> None:
             ),
         )
         replay_instance.set_router_replay_action(RouterReplayAction.REPLAY_FORWARD)
+    trace_apply.set_trace_replay_forward(model)
 
 
 def set_router_replay_backward(model: Any) -> None:
     from megatron.core.transformer.moe.router_replay import RouterReplayAction
+
+    from nemo_rl.models.megatron import trace_apply
 
     for replay_instance, _ in _router_replay_instances_for_model(model):
         replay_backward_list = getattr(replay_instance, "replay_backward_list", [])
@@ -632,11 +644,15 @@ def set_router_replay_backward(model: Any) -> None:
             replay_backward_list_len=len(replay_backward_list),
         )
         replay_instance.set_router_replay_action(RouterReplayAction.REPLAY_BACKWARD)
+    trace_apply.set_trace_replay_backward(model)
 
 
 def clear_router_replay(model: Optional[Any] = None) -> None:
     from megatron.core.transformer.moe.router_replay import RouterReplay
 
+    from nemo_rl.models.megatron import trace_apply
+
+    trace_apply.clear_trace_replay(model)
     if model is None:
         RouterReplay.clear_global_router_replay_action()
         RouterReplay.clear_global_indices()

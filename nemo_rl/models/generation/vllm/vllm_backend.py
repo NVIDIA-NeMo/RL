@@ -473,6 +473,7 @@ class VllmReshardParamSpecCollection:
         device: torch.device,
         registered_vllm_name: str | None,
         load_weights: Callable[[Iterable[tuple[str, torch.Tensor]]], set[str] | None],
+        record_experts: Callable[[range], None] | None = None,
     ) -> LocalParamSpec:
         """Stage EP-local expert weights for the native vLLM weight loader."""
         unsupported_shards = [
@@ -533,6 +534,8 @@ class VllmReshardParamSpecCollection:
             )
         )
         expert_start = 0 if local_slices[0].start is None else local_slices[0].start
+        if record_experts is not None:
+            record_experts(range(expert_start, expert_start + int(local_shape[0])))
         grouped_proj = param_info["grouped_expert_proj"]
         expert_prefix = param_info["name"].rsplit(f".{grouped_proj}.weight", 1)[0]
         expected_loaded_names = {
@@ -1013,9 +1016,12 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
             )
 
         refit_info = getattr(self, "nccl_reshard_refit_info", None)
-        if refit_info is not None and self._uses_unquantized_flashinfer_trtllm():
-            # TRTLLM expert destinations depend on this worker's rank in each
-            # per-PP-stage group, so they cannot be mapped during prepare.
+        if refit_info is not None and (
+            self._uses_unquantized_flashinfer_trtllm()
+            or self._uses_nvfp4_pertoken_refit()
+        ):
+            # TRTLLM / NVFP4 expert destinations depend on this worker's rank in
+            # each per-PP-stage group, so they cannot be mapped during prepare.
             self.hf_to_local_param_map = self.build_hf_to_local_param_map(refit_info)
 
     def report_device_id(self) -> str:
@@ -1695,6 +1701,14 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
             or (transport != "nccl_reshard" and self._uses_deepseek_v4_fp8_refit())
             or bool(self._get_mxfp8_linear_reload_roots())
         )
+
+    def _uses_nvfp4_pertoken_refit(self) -> bool:
+        """Overridden by ``NvFp4PerTokenWorkerExtension``."""
+        return False
+
+    def _nvfp4_pertoken_param_target_ids(self) -> dict[int, int]:
+        """Map parameter ``id(p)`` -> target container id for NVFP4 per-token targets."""
+        return {}
 
     def _uses_deepseek_v4_fp8_refit(self) -> bool:
         """Return whether the realized rollout model needs DSV4 FP8 reload hooks."""
@@ -2640,8 +2654,11 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         self.nccl_reshard_refit_info = (  # pyrefly: ignore[implicitly-defined-attribute]
             restore_refit_info_placements(refit_info)
         )
-        if self._uses_unquantized_flashinfer_trtllm() and not self.pp_comm_groups:
-            # The TRTLLM expert map needs the per-PP-stage communicator ranks,
+        if (
+            self._uses_unquantized_flashinfer_trtllm()
+            or self._uses_nvfp4_pertoken_refit()
+        ) and not self.pp_comm_groups:
+            # The TRTLLM / NVFP4 expert map needs the per-PP-stage communicator ranks,
             # which init_nccl_reshard_comm_group establishes after prepare.
             self.hf_to_local_param_map = HFToLocalParamMap()
         else:
@@ -2672,6 +2689,8 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         vllm_names_by_id = {id(param): name for name, param in vllm_params.items()}
         vllm_modules = dict(self.model_runner.model.named_modules())
         unquantized_trtllm_param_ids = self._unquantized_flashinfer_trtllm_param_ids()
+        nvfp4_pertoken_param_targets = self._nvfp4_pertoken_param_target_ids()
+        nvfp4_expected_experts: dict[int, set[int]] = {}
         specs = {}
         for hf_name, (vllm_param, merged_slice) in vllm_param_map_and_slices.items():
             param_info = param_info_by_name[hf_name]
@@ -2686,6 +2705,25 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                     f"build_hf_to_local_param_map: unsupported wire dtype "
                     f"{wire_dtype_value!r} for {hf_name!r}"
                 )
+            if id(vllm_param) in nvfp4_pertoken_param_targets and param_info.get(
+                "grouped_expert_proj"
+            ):
+                target_id = nvfp4_pertoken_param_targets[id(vllm_param)]
+                specs[hf_name] = (
+                    VllmReshardParamSpecCollection._trtllm_grouped_expert_spec(
+                        param_info,
+                        wire_dtype,
+                        refit_comm_groups=self.pp_comm_groups,
+                        device=self.device,
+                        registered_vllm_name=vllm_names_by_id.get(id(vllm_param)),
+                        load_weights=self._load_nvfp4_pertoken_reshard_weights,  # type: ignore[attr-defined]
+                        record_experts=lambda rng,
+                        tid=target_id: nvfp4_expected_experts.setdefault(
+                            tid, set()
+                        ).update(rng),
+                    )
+                )
+                continue
             if id(vllm_param) in unquantized_trtllm_param_ids and param_info.get(
                 "grouped_expert_proj"
             ):
@@ -2819,6 +2857,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                             vllm_param, merged_slice, wire_dtype
                         )
                     )
+        self._nccl_reshard_nvfp4_expected_experts = nvfp4_expected_experts
         return HFToLocalParamMap(specs=specs)
 
     def _build_hf_to_gen_backend_mapping(self, refit_info):
@@ -3077,6 +3116,16 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                 "the per-PP-stage groups"
             )
 
+        nvfp4_quantizer = (
+            self._get_quantizer() if self._uses_nvfp4_pertoken_refit() else None  # type: ignore[attr-defined]
+        )
+        if nvfp4_quantizer is not None:
+            nvfp4_quantizer.reset(
+                expected_experts_by_target=getattr(
+                    self, "_nccl_reshard_nvfp4_expected_experts", None
+                )
+            )
+
         streams = [torch.cuda.Stream() for _ in range(num_streams)]
         events = {}
         for idx, (stage, params) in enumerate(stage_params.items()):
@@ -3093,6 +3142,8 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                 events[idx] = ev
 
         torch.cuda.synchronize()
+        if nvfp4_quantizer is not None:
+            nvfp4_quantizer.finish()
         torch.cuda.empty_cache()
 
         import time

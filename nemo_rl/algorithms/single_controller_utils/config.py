@@ -93,9 +93,11 @@ from nemo_rl.experience.rollout_recovery import (
     RecoveryTargetLevel,
 )
 from nemo_rl.experience.rollouts import get_effort_config
+from nemo_rl.models.generation.dynamo.config import dynamo_enabled
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
+    parse_nvfp4_pertoken_rollout,
     resolve_vllm_logprobs_mode,
 )
 from nemo_rl.models.policy import AutomodelConfig, MegatronConfig, PolicyConfig
@@ -2658,6 +2660,22 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "token_capture.defer_routed_experts_to_policy is only wired for the Megatron "
             "policy; the Automodel worker does not assemble deferred routes."
         )
+    if generation_cfg["backend"] == "vllm":
+        rollout = parse_nvfp4_pertoken_rollout(cast(VllmConfig, generation_cfg))
+        if rollout and rollout.trace.enabled:
+            if token_capture_config.defer_routed_experts_to_policy:
+                raise ValueError(
+                    "nvfp4_pertoken_rollout.trace does not support "
+                    "token_capture.defer_routed_experts_to_policy=true"
+                )
+            if should_use_nemo_gym(master_config):
+                # HTTP token echo only carries router IDs, without the guidance rows.
+                if not token_capture_config.enabled:
+                    raise ValueError(
+                        "TRACE with NeMo Gym requires token_capture.enabled=true"
+                    )
+                if dynamo_enabled(generation_cfg):
+                    raise ValueError("TRACE with NeMo Gym does not support Dynamo")
     if (
         token_capture_config.enabled
         and token_capture_config.num_reassembler_workers

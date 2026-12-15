@@ -690,6 +690,81 @@ class NeMoRLOpenAIServingChatMixin:
         **kwargs,
     ):
         host = self._host
+        final_res = None
+        capture_routes = request in host._capture_registry
+        get_collector = getattr(host, "_get_trace_collector", None)
+        trace = get_collector() if get_collector is not None else None
+        trace_id = None
+        if trace is not None:
+            trace_id = _FULL_GENERATOR_SIGNATURE.bind_partial(
+                self, request, result_generator, *args, **kwargs
+            ).arguments.get("request_id")
+            state = host._capture_registry.get(request)
+            if trace_id is not None and state is not None:
+                trace.register(trace_id, state.prompt_token_ids)
+        if trace is None:
+            response, _ = await self._chat_completion_full_generator_impl(
+                request, result_generator, capture_routes, *args, **kwargs
+            )
+            return response
+        collected = False
+        try:
+            response, final_res = await self._chat_completion_full_generator_impl(
+                request,
+                result_generator,
+                capture_routes,
+                *args,
+                **kwargs,
+            )
+            if (
+                capture_routes
+                and final_res is not None
+                and isinstance(response, ChatCompletionResponse)
+                and host._return_routed_experts_enabled()
+            ):
+                from nemo_rl.models.generation.vllm.quantization.trace_async import (
+                    append_trace_rows,
+                )
+
+                if len(final_res.outputs) != 1 or len(response.choices) != 1:
+                    raise RuntimeError("TRACE capture supports n=1 chat calls only")
+                if trace_id is not None and final_res.request_id != trace_id:
+                    trace.release(trace_id)
+                trace_id = final_res.request_id
+                rows = await trace.collect(
+                    trace_id,
+                    final_res.prompt_token_ids,
+                    final_res.outputs[0].token_ids,
+                )
+                collected = True
+                message = response.choices[0].message
+                routed_experts = getattr(message, "routed_experts", None)
+                if not isinstance(routed_experts, torch.Tensor):
+                    raise RuntimeError(
+                        "TRACE rows travel with the routed experts, but the "
+                        "captured chat response returned none"
+                    )
+                message.routed_experts = await asyncio.to_thread(
+                    append_trace_rows, routed_experts, rows
+                )
+            return response
+        finally:
+            if not collected:
+                rid = trace_id
+                if rid is None and final_res is not None:
+                    rid = final_res.request_id
+                if rid is not None:
+                    trace.release(rid)
+
+    async def _chat_completion_full_generator_impl(
+        self,
+        request,
+        result_generator,
+        capture_routes,
+        *args,
+        **kwargs,
+    ):
+        host = self._host
         return_as_token_id = (
             request.return_tokens_as_token_ids
             if request.return_tokens_as_token_ids is not None
@@ -697,7 +772,6 @@ class NeMoRLOpenAIServingChatMixin:
         )
 
         final_res = None
-        capture_routes = request in host._capture_registry
         cancelled = False
 
         def _without_routes(res):
@@ -749,7 +823,7 @@ class NeMoRLOpenAIServingChatMixin:
             # task finishes cancelled and the route sees the disconnect.
             raise asyncio.CancelledError()
         if not isinstance(response, ChatCompletionResponse) or final_res is None:
-            return response
+            return response, final_res
 
         if request.logprobs and return_as_token_id:
             response = attach_token_information_to_chat_response_choices(
@@ -775,7 +849,7 @@ class NeMoRLOpenAIServingChatMixin:
                 encode_for_wire=not capture_routes,
             )
 
-        return response
+        return response, final_res
 
 
 class NeMoRLOpenAIServingChat(

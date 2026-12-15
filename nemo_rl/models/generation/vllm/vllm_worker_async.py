@@ -500,6 +500,8 @@ class VllmAsyncGenerationWorkerImpl(
         from nemo_rl.data_plane.tq_token_sink import ChainPrefixCache
 
         self._chain_prefix = ChainPrefixCache()
+        # TRACE rows of finished requests (created lazily when TRACE is active).
+        self._trace_collector: Any | None = None
         # policy.generation.top_logprobs: sampler top-k log-probs staged next to each
         # captured call's delta; 0 leaves captured calls as they are.
         self._capture_top_logprobs = 0
@@ -524,6 +526,32 @@ class VllmAsyncGenerationWorkerImpl(
         """
         if self.llm is not None:
             await self.llm.collective_rpc("stop_gpu_profiling", args=tuple())
+
+    def _get_trace_collector(self) -> Any | None:
+        """Return the TRACE row collector, or None when TRACE capture is off."""
+        collector = getattr(self, "_trace_collector", None)
+        if collector is None:
+            from nemo_rl.quantization.trace.layout import trace_requested
+
+            if not trace_requested():
+                return None
+            from nemo_rl.models.generation.vllm.quantization.trace_async import (
+                AsyncTraceCollector,
+            )
+
+            async def call(collect_items, register_items, release_ids):
+                return await resolve_collective_rpc_result(
+                    self.llm.collective_rpc(
+                        "trace_sync", args=(collect_items, register_items, release_ids)
+                    )
+                )
+
+            # Drain runs on self._engine_loop, which owns AsyncLLM's ZMQ socket.
+            collector = AsyncTraceCollector(
+                call, owner_loop=getattr(self, "_engine_loop", None)
+            )
+            self._trace_collector = collector
+        return collector
 
     def _return_routed_experts_enabled(self) -> bool:
         engine_args = getattr(self, "llm_async_engine_args", None)
@@ -1040,6 +1068,10 @@ class VllmAsyncGenerationWorkerImpl(
             else None
         )
         if generation_prefix_cuts_enabled:
+            if self._get_trace_collector() is not None:
+                raise ValueError(
+                    "nvfp4_pertoken_rollout.trace does not support generation prefix recovery"
+                )
             if self._progress_reader is None:
                 self._progress_reader = VllmProgressReader(self._http_engine_client)
             self._prefix_recovery = PrefixRecovery(
@@ -1948,25 +1980,52 @@ class VllmAsyncGenerationWorkerImpl(
             ),
             max_new_tokens=max_new_tokens,
         )
+        trace = self._get_trace_collector()
+        if trace is not None:
+            trace.register(request_id, prompt_token_ids)
         final_output = None
-        async for output in self.llm.generate(
-            prompt=prompt, sampling_params=sampling_params, request_id=request_id
-        ):
-            final_output = output
-        if final_output is None:
-            raise RuntimeError(f"No output received for request {request_id}")
-        validate_rollout_prompt(
-            prompt_token_ids,
-            final_output.prompt_token_ids,
-            expanded_placeholder_token_id=self._expanded_placeholder_token_id,
-        )
-        result = rollout_result(
-            final_output,
-            input_length=len(prompt_token_ids),
-            return_routed_experts=self._return_routed_experts_enabled(),
-            routed_experts_dtype=self.routed_experts_dtype,
-            device=device,
-        )
+        try:
+            async for output in self.llm.generate(
+                prompt=prompt, sampling_params=sampling_params, request_id=request_id
+            ):
+                final_output = output
+            if final_output is None:
+                raise RuntimeError(f"No output received for request {request_id}")
+            validate_rollout_prompt(
+                prompt_token_ids,
+                final_output.prompt_token_ids,
+                expanded_placeholder_token_id=self._expanded_placeholder_token_id,
+            )
+            result = rollout_result(
+                final_output,
+                input_length=len(prompt_token_ids),
+                return_routed_experts=self._return_routed_experts_enabled(),
+                routed_experts_dtype=self.routed_experts_dtype,
+                device=device,
+            )
+            if trace is not None:
+                if result.routed_experts is None:
+                    raise RuntimeError(
+                        "TRACE rows travel with the routed experts, but the rollout "
+                        "returned none"
+                    )
+                from nemo_rl.models.generation.vllm.quantization.trace_async import (
+                    append_trace_rows,
+                )
+
+                rows = await trace.collect(
+                    request_id,
+                    final_output.prompt_token_ids,
+                    final_output.outputs[0].token_ids,
+                )
+                # Keep large per-request payload copies off the actor event loop.
+                result.routed_experts = await asyncio.to_thread(
+                    append_trace_rows, result.routed_experts, rows
+                )
+        except BaseException:
+            if trace is not None:
+                trace.release(request_id)
+            raise
         return result, final_output
 
     async def generate_async(
@@ -2084,8 +2143,13 @@ class VllmAsyncGenerationWorkerImpl(
 
             # Get the final result from the generator
             final_request_output = None
-            async for req_output in vllm_request_generator:
-                final_request_output = req_output
+            trace = self._get_trace_collector()
+            try:
+                async for req_output in vllm_request_generator:
+                    final_request_output = req_output
+            finally:
+                if trace is not None:
+                    trace.release(request_id)
 
             if final_request_output is None:
                 raise RuntimeError(f"No output received for request {request_id}")
@@ -2355,6 +2419,12 @@ class VllmAsyncGenerationWorkerImpl(
                 "pause_generation_async can only be used with async_engine=True"
             )
 
+        if not clear_cache and self._get_trace_collector() is not None:
+            # The side store frees prefix-cache donors only on cache-generation bumps.
+            raise RuntimeError(
+                "nvfp4_pertoken_rollout.trace requires "
+                "async_rl.recompute_kv_cache_after_weight_updates=true"
+            )
         await self.llm.pause_generation(mode="keep", clear_cache=clear_cache)
         return True
 
