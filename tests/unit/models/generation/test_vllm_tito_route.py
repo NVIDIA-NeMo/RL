@@ -161,7 +161,7 @@ def route(monkeypatch):
 
     engine_client.generate = generate
     abort = AsyncMock()
-    app = _App()
+    app = FastAPI()
     register_tito_route(
         app,
         worker=worker,
