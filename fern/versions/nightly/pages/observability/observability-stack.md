@@ -32,6 +32,8 @@ All three signals (traces, metrics, logs) ship over OTLP to the endpoint you set
 
 Raise `span_groups` to `per_step` (or `all`) for per-step traces. To name the run instead of taking the auto-generated id, set `NEMO_RL_OTEL_RUN_ID` (and optional `NEMO_RL_OTEL_USER_ID`) — the two settings with no `telemetry:` equivalent, since a job scheduler usually supplies them.
 
+<span id="console-json-output-no-backend"></span>
+
 ## Console / JSON output (no backend)
 
 To confirm spans and metrics are produced without standing up any backend, use the `console` exporter. Hydra-style CLI overrides keep a one-off run in the config record — they are echoed into the run's log — so prefer them over exporting a variable:

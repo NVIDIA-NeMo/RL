@@ -409,6 +409,8 @@ PPO supports `in_order` and `ready_first`, with full-step batches or streaming c
 
 Advantage statistics must use the same samples regardless of chunk sizes or `async_rl.num_advantage_workers`. GRPO computes statistics within each complete prompt group, so it supports both streaming and splitting groups across workers as whole units. PPO with normalized advantages and GRPO with the `reinforce_plus_plus` or `gdpo` estimator need the full batch: set `async_rl.min_groups_for_streaming_train` equal to the algorithm's `num_prompts_per_step`. Setup rejects smaller chunks for these estimators. Increasing advantage workers does not split their batch: the controller sends each complete call to one worker. PPO with normalization disabled can stream because each response's raw GAE and returns depend only on that response.
 
+<span id="config-behavior-map"></span>
+
 ### Config → behavior map
 
 The following examples show how to size the buffer for common sampler modes.
@@ -544,6 +546,8 @@ The SC path splits the async-GRPO loop across a rollout pump and a train pump th
 
 ### Core components
 
+<span id="singlecontrolleractor-nemo-rl-algorithms-single-controller-py"></span>
+
 #### 1. `SingleControllerActor` (`nemo_rl/algorithms/single_controller.py`)
 
 - Single Ray actor that runs `_rollout_pump` and `_train_pump` concurrently as asyncio tasks.
@@ -551,21 +555,29 @@ The SC path splits the async-GRPO loop across a rollout pump and a train pump th
 - On startup, rebinds `self._rollout_manager._tq_buffer = self._buffer`. `rollout_manager` and `tq_buffer` are separate fields on the args dataclass, so Ray deserializes them as two independent buffers; without the rebind, the writer and the sampler would see different copies and the sampler would never observe committed groups.
 - Pump crashes propagate to the driver; in-flight rollouts drain on exit.
 
+<span id="tqreplaybuffer-nemo-rl-algorithms-async-utils-replay-buffer-py"></span>
+
 #### 2. `TQReplayBuffer` (`nemo_rl/algorithms/async_utils/replay_buffer.py`)
 
 - Group-granular replay buffer with reserve/commit slot accounting.
 - `start_weight` is stamped on the slot at `reserve` (dispatch); `commit` tensorizes the group into N training-shaped rows, records `end_weight`, and flips the slot ready. Because slots are appended at reserve, buffer index order equals dispatch order and `start_weight` only ever increases down the buffer — which is why `windowed` and `weight_fifo` usually pick the same groups and diverge only when rollouts finish out of order.
 - Tracks `target_step` per group when the sampler assigns one at admit time (used by `in_order`).
 
+<span id="rolloutmanager-generate-and-push-nemo-rl-experience-rollout-manager-py"></span>
+
 #### 3. `RolloutManager.generate_and_push` (`nemo_rl/experience/rollout_manager.py`)
 
 - One entry point per prompt group: reserve a buffer slot, drive the rollout via `AsyncRolloutImpl` or `AsyncNemoGymRolloutImpl`, and commit with the observed weight versions.
 - `env_handles` provide per-task environments to the rollout implementations.
 
+<span id="samplers-nemo-rl-algorithms-async-utils-staleness-sampler-py"></span>
+
 #### 4. Samplers (`nemo_rl/algorithms/async_utils/staleness_sampler.py`)
 
 - Filter-only prompt-group selector over `TQReplayBuffer`. The base `PromptGroupSampler` protocol defines `admit`, `select`, and `evict`.
 - `WindowedSampler`, `ReadyFirstSampler`, `WeightFifoSampler`, `QueueRecycleSampler`, and `InOrderSampler` are the built-in policies (one per row in the [Sampler modes](#sampler-modes) table). The `custom` mode (`CustomSamplerConfig.target`) makes `create_sampler` import a user-supplied class by FQN and type-check it against `PromptGroupSampler`.
+
+<span id="rollout-pump-and-train-pump"></span>
 
 #### 5. `_rollout_pump` and `_train_pump`
 

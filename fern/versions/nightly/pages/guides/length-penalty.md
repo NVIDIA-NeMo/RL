@@ -184,6 +184,8 @@ group_length_penalty_profile_gate_field: a
 
 ## Implemented Algorithms
 
+<span id="shortest-rollout-bonus"></span>
+
 ### 1. Shortest Rollout Bonus
 
 Config keys:
@@ -211,6 +213,8 @@ grpo:
       enabled: true
       total_bonus: 0.1
 ```
+
+<span id="longest-top-scorer-penalty"></span>
 
 ### 2. Longest Top-Scorer Penalty
 
@@ -242,6 +246,8 @@ grpo:
       top_percentile: 0.5
       longest_total_penalty: 0.1
 ```
+
+<span id="group-relative-length-scaling"></span>
 
 ### 3. Group Relative-Length Scaling
 
@@ -276,6 +282,8 @@ grpo:
       enabled: true
       group_total_length_penalty_coeff: 0.1
 ```
+
+<span id="zmad-long-outlier-penalty"></span>
 
 ### 4. zMAD Long-Outlier Penalty
 
@@ -316,6 +324,8 @@ grpo:
       total_zmad_threshold: 2.5
       total_zmad_penalty: 0.1
 ```
+
+<span id="profiled-length-penalty"></span>
 
 ### 5. Profiled Length Penalty
 
@@ -396,6 +406,8 @@ grpo:
       profiled_length_penalty_type: zero_over_max
       profiled_length_min_samples: 2
 ```
+
+<span id="profile-band-multiplier"></span>
 
 ### 6. Profile-Band Multiplier
 
@@ -479,6 +491,8 @@ Semantics:
 - The global band also feeds profile-gated group-relative penalties (`group_length_penalty_profile_gate`) when rows lack metadata.
 - A malformed channel block (missing `a`/`b`/`f`, `b <= a`, or `f` outside `[0, 1]`) is a config error and is rejected when the config is loaded.
 
+<span id="profile-gated-group-relative-length-scaling"></span>
+
 ### 7. Profile-Gated Group Relative-Length Scaling
 
 Config keys:
@@ -527,6 +541,8 @@ grpo:
       group_length_penalty_profile_gate_field: a
       group_length_penalty_profile_gate_positive_only: true
 ```
+
+<span id="pass-rate-scaled-length-penalty-mai-style"></span>
 
 ### 8. Pass-Rate-Scaled Length Penalty (MAI-style)
 

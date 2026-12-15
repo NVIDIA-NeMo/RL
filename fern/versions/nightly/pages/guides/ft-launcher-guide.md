@@ -24,6 +24,8 @@ uv run --extra nvrx ft_launcher \
     --config <your_config.yaml>
 ```
 
+<span id="ft-config-file-examples-ft-launcher-ft-config-yaml"></span>
+
 ## FT Config File (examples/ft_launcher/ft_config.yaml)
 
 ```yaml

@@ -99,6 +99,8 @@ Reach for `current_trace_carrier()` / `remote_trace_context()` directly only whe
 
 ## Adding a span
 
+<span id="decorator-trace-fn-umbrella-trace-fn"></span>
+
 ### Decorator — `trace_fn` / `umbrella_trace_fn`
 
 For a whole function. `rl.vllm.generate` is a leaf:
@@ -117,6 +119,8 @@ def grpo_train(...):
     ...
 ```
 
+<span id="group-gated-block-managed-span-umbrella-span"></span>
+
 ### Group-gated block — `managed_span` / `umbrella_span`
 
 For a hot path where you want minimal cost when the group is disabled:
@@ -132,6 +136,8 @@ with umbrella_span(RLSpanGroup.U_ROLLOUT, "rl.grpo.generation",
 Both yield `None` when the group is disabled; the body still runs, so guard attribute-setting with `if span is not None`.
 
 Do not pass `rl.iteration` here. The training loops set it once per step with `iteration_scope`, so any span opened inside a step already carries it — see [`rl.iteration` is set once per step](/observability/span-groups#rliteration-is-set-once-per-step).
+
+<span id="always-on-block-span-cm"></span>
 
 ### Always-on block — `span_cm`
 

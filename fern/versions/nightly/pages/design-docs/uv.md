@@ -45,7 +45,7 @@ In our codebase, workers (classes decorated with `@ray.remote`, e.g., `PolicyWor
 
 ### Supported Python Executables
 
-We provide several predefined Python executable configurations in `PY_EXECUTABLES <nemo_rl.distributed.virtual_cluster.PY_EXECUTABLES>`:
+We provide several predefined Python executable configurations in [`PY_EXECUTABLES`](/nemo-rl/nemo_rl/distributed/virtual_cluster#nemo_rl-distributed-virtual_cluster-PY_EXECUTABLES):
 
 ```python
 class PY_EXECUTABLES:
@@ -64,15 +64,15 @@ Setting the `NEMO_RL_PY_EXECUTABLES_SYSTEM=1` environment variable rewrites ever
 
 ### Customization
 
-If you need a different Python executable configuration, you can override the default one by passing your own in `RayWorkerBuilder.__call__ <nemo_rl.distributed.worker_groups.RayWorkerBuilder.__call__>`. This provides flexibility for special use cases without modifying the core configurations.
+If you need a different Python executable configuration, you can override the default one by passing your own in [`RayWorkerBuilder.__call__`](/nemo-rl/nemo_rl/distributed/worker_groups#nemo_rl-distributed-worker_groups-RayWorkerBuilder-__call__). This provides flexibility for special use cases without modifying the core configurations.
 
 ## How It Works
 
 When a NeMo RL job is started:
 
-1. The driver script creates several `RayWorkerGroup <nemo_rl.distributed.worker_groups.RayWorkerGroup>`s.
-2. Each worker group will create their workers which are wrapped in a `RayWorkerBuilder <nemo_rl.distributed.worker_groups.RayWorkerBuilder>` where the fully qualified name (FQN) of the worker class is passed as a string.
-3. `RayWorkerBuilder <nemo_rl.distributed.worker_groups.RayWorkerBuilder>` launches the worker under `RayWorkerBuilder <nemo_rl.distributed.worker_groups.RayWorkerBuilder. IsolatedWorkerInitializer>` which allows us to initialize the class without importing packages not available in the base environment.
+1. The driver script creates several [`RayWorkerGroup`](/nemo-rl/nemo_rl/distributed/worker_groups#nemo_rl-distributed-worker_groups-RayWorkerGroup)s.
+2. Each worker group will create their workers which are wrapped in a [`RayWorkerBuilder`](/nemo-rl/nemo_rl/distributed/worker_groups#nemo_rl-distributed-worker_groups-RayWorkerBuilder) where the fully qualified name (FQN) of the worker class is passed as a string.
+3. [`RayWorkerBuilder`](/nemo-rl/nemo_rl/distributed/worker_groups#nemo_rl-distributed-worker_groups-RayWorkerBuilder) launches the worker under `RayWorkerBuilder <nemo_rl.distributed.worker_groups.RayWorkerBuilder. IsolatedWorkerInitializer>` which allows us to initialize the class without importing packages not available in the base environment.
 4. Before the worker class is instantiated by the `RayWorkerBuilder`, the FQN is used to lookup -- in a [global registry](https://github.com/NVIDIA-NeMo/RL/blob/main/nemo_rl/distributed/ray_actor_environment_registry.py) built from [`ACTOR_ENVIRONMENTS`](https://github.com/NVIDIA-NeMo/RL/blob/main/nemo_rl/distributed/actor_environments.py) -- to determine which member of `PY_EXECUTABLES` should be used to launch that set of workers. If the chosen `PY_EXECUTABLES.*` starts with `uv`; a `venv` is created with all the dependencies it needs and the `runtime_env["py_executable"]` is replaced with the `venv`'s python interpreter.
 
 This approach allows a fast start-up and maintains dependency isolation. It also has the added benefit of having all the virtual environments local under `./venvs`.
