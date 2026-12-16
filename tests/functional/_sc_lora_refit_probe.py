@@ -20,7 +20,7 @@ import math
 import os
 import uuid
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, cast
 from unittest.mock import patch
 
 import ray
@@ -54,26 +54,6 @@ SUFFIX = (
 
 def _rms(scores: torch.Tensor) -> float:
     return float(scores.square().mean().sqrt().item())
-
-
-class _BlockedRolloutGate(asyncio.Event):
-    """Keep rollout dispatch closed across super()._sync_weights()'s trailing set()."""
-
-    def __init__(self, gate: asyncio.Event) -> None:
-        super().__init__()
-        self._gate = gate
-
-    def clear(self) -> None:
-        self._gate.clear()
-
-    def set(self) -> None:
-        pass
-
-    def is_set(self) -> bool:
-        return self._gate.is_set()
-
-    async def wait(self) -> Literal[True]:
-        return await self._gate.wait()
 
 
 def validate_probe_config(config: MasterConfig) -> MasterConfig:
@@ -200,21 +180,25 @@ class _RefitProbeController(SingleControllerActor.__ray_metadata__.modified_clas
         return torch.tensor(scores, dtype=torch.float64)
 
     async def _sync_weights(
-        self, *, calibration_data: BatchedDataDict[Any] | None = None
+        self,
+        *,
+        calibration_data: BatchedDataDict[Any] | None = None,
+        reopen_rollouts: bool = True,
     ) -> int:
         if not self._baseline_ready or self._probe_passed:
-            return await super()._sync_weights(calibration_data=calibration_data)
+            return await super()._sync_weights(
+                calibration_data=calibration_data, reopen_rollouts=reopen_rollouts
+            )
 
         assert self._trainer_version >= 1 and self._train_steps >= 1
         assert not self._inflight_by_group_id, "Probe must not span an active rollout"
-        # Hold rollout dispatch closed across withheld scoring, refit, and after_refit,
-        # blocking super()._sync_weights()'s trailing set() from waking a waiter early.
-        gate = self._rollout_permitted
-        gate.clear()
-        self._rollout_permitted = _BlockedRolloutGate(gate)
+        # Keep the rollout worker idle for both scores, including after refit.
+        self._rollout_permitted.clear()
         try:
             withheld = await self._engine_scores("withheld")
-            aborted = await super()._sync_weights(calibration_data=calibration_data)
+            aborted = await super()._sync_weights(
+                calibration_data=calibration_data, reopen_rollouts=False
+            )
             assert not self._inflight_by_group_id, (
                 "Probe must not span an active rollout"
             )
@@ -224,8 +208,8 @@ class _RefitProbeController(SingleControllerActor.__ray_metadata__.modified_clas
             self._probe_passed = True
             return aborted
         finally:
-            self._rollout_permitted = gate
-            gate.set()
+            if reopen_rollouts:
+                self._rollout_permitted.set()
 
     def _check_scores(
         self, *, actor_new: torch.Tensor, withheld: torch.Tensor, updated: torch.Tensor
