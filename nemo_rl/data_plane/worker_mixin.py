@@ -63,7 +63,6 @@ from nemo_rl.data_plane.schema import (
     ROUTED_EXPERTS_FIELD,
     ROUTED_EXTRAS_METADATA_FIELD,
     SAMPLE_MASK,
-    TOKEN_ROW_OUTPUT_FIELDS,
     Layout,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict, SequencePackingArgs
@@ -1416,9 +1415,11 @@ class TQWorkerMixin:
     ) -> None:
         """Write the loss's per-row outputs back to their columns in one call.
 
-        The keep mask updates ``sample_mask``; each per-token output goes to the
-        column of the same name. ``row_outputs`` follow ``data`` rows;
-        ``row_order`` maps them back to ``meta.sample_ids``.
+        The keep mask updates ``sample_mask``; every other output goes to the
+        column of the same name: per-token rows (tensors) as ``[B, S]`` in the
+        ``get_logprobs`` layout, per-sample rows (floats) as ``[B]``.
+        ``row_outputs`` follow ``data`` rows; ``row_order`` maps them back to
+        ``meta.sample_ids``.
         """
         fields: dict[str, torch.Tensor] = {}
         keep_mask = row_outputs.get(SEQ_LOGPROB_KEEP_MASK_KEY)
@@ -1426,21 +1427,26 @@ class TQWorkerMixin:
             fields[SAMPLE_MASK] = self._in_loss_sample_mask(
                 meta, data, keep_mask, row_order
             )
-        for name in sorted(TOKEN_ROW_OUTPUT_FIELDS & row_outputs.keys()):
+        for name in sorted(row_outputs.keys() - {SEQ_LOGPROB_KEEP_MASK_KEY}):
             rows = row_outputs[name]
-            width = data[INPUT_IDS].shape[1]
             row_index = torch.tensor(
                 row_order if row_order is not None else range(len(rows)),
                 dtype=torch.long,
             )
-            # A microbatch may be padded wider than the batch; those tail
-            # positions are padding, not tokens of the row.
-            fields[name] = _scatter_token_rows(
-                [row[: width - 1] for row in rows],
-                row_index,
-                seq_shape=(len(meta.sample_ids), width),
-                name=name,
-            )
+            if rows and isinstance(rows[0], torch.Tensor):
+                width = data[INPUT_IDS].shape[1]
+                # A microbatch may be padded wider than the batch; those tail
+                # positions are padding, not tokens of the row.
+                fields[name] = _scatter_token_rows(
+                    [row[: width - 1] for row in rows],
+                    row_index,
+                    seq_shape=(len(meta.sample_ids), width),
+                    name=name,
+                )
+            else:
+                values = torch.empty(len(meta.sample_ids), dtype=torch.float32)
+                values[row_index] = torch.tensor(rows, dtype=torch.float32)
+                fields[name] = values
         self._write_back(meta, fields)
 
     @staticmethod

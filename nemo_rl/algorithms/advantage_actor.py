@@ -21,6 +21,7 @@ from typing import Any
 import ray
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
+from nemo_rl.algorithms.loss.interfaces import RowOutputKind
 from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
     AdvantageComputer,
     AdvantageOutcome,
@@ -71,10 +72,13 @@ class AdvantageActor:  # pragma: no cover
         await asyncio.to_thread(self._computer.flush_train_data_dump)
 
     async def dump_row_outputs(
-        self, step: int, fields: list[str], untrained_sample_ids: set[str]
+        self,
+        step: int,
+        kinds: dict[str, RowOutputKind],
+        untrained_sample_ids: set[str],
     ) -> list[ChunkReceipt]:
-        """Add the step's per-token loss outputs to this worker's dumped rows."""
-        return await self._computer.dump_row_outputs(step, fields, untrained_sample_ids)
+        """Add the step's per-row loss outputs to this worker's dumped rows."""
+        return await self._computer.dump_row_outputs(step, kinds, untrained_sample_ids)
 
     def get_data_plane_snapshot(self) -> dict[str, Any] | None:
         if not is_metrics_client(self._dp_client):

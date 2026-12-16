@@ -100,16 +100,10 @@ DP_TRAIN_FIELDS = (
     "sample_mask",
 )
 
-# Per-token training-forward logprobs the policy workers write back during a
-# train step, read only by the training-data dump.
+# Per-token training-forward logprobs a loss can return for the training-data
+# dump. Named here so the codec packs the column jagged; other per-token loss
+# outputs are stored padded.
 CURR_LOGPROBS = "curr_logprobs"
-
-# Per-token outputs a training loss can return for each row, as next-token
-# values ``[S - 1]``. The policy workers write each one back under its own name
-# and the training-data dump adds it to the step's rows. A new per-token loss
-# output needs its name here, and a loss that lists it in ``token_row_outputs``
-# and returns it.
-TOKEN_ROW_OUTPUT_FIELDS = frozenset({CURR_LOGPROBS})
 
 # Full-vocabulary MOPD teacher payload columns; exactly one is written per run,
 # selected by ``on_policy_distillation.full.teacher_payload``. Both are jagged-

@@ -26,7 +26,11 @@ except ImportError:
     pytest.skip("nemo_automodel not available", allow_module_level=True)
 
 from nemo_rl.algorithms.logits_sampling_utils import TrainingSamplingParams
-from nemo_rl.algorithms.loss.interfaces import CURR_LOGPROBS_KEY, LossInputType
+from nemo_rl.algorithms.loss.interfaces import (
+    CURR_LOGPROBS_KEY,
+    ROW_OUTPUTS_KEY,
+    LossInputType,
+)
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.automodel.data import (
     ProcessedInputs,
@@ -2490,8 +2494,8 @@ class TestAggregateTrainingStatistics:
 @pytest.mark.automodel
 def test_global_batch_scaling_skips_curr_logprob_rows():
     rows = [torch.tensor([1.0, 2.0])]
-    metrics = {"loss": 4.0, CURR_LOGPROBS_KEY: rows}
+    metrics = {"loss": 4.0, ROW_OUTPUTS_KEY: {CURR_LOGPROBS_KEY: rows}}
 
     scale_metrics_for_global_batches(metrics, num_global_batches=2)
 
-    assert metrics == {"loss": 2.0, CURR_LOGPROBS_KEY: rows}
+    assert metrics == {"loss": 2.0, ROW_OUTPUTS_KEY: {CURR_LOGPROBS_KEY: rows}}

@@ -780,7 +780,9 @@ def _controller(
     ctrl._train_data_dump = JsonDebugWriter(dump_dir) if dump_dir is not None else None
     ctrl._timer = Timer()
     ctrl._train_data_dump_receipts = []
-    ctrl._loss_fn = SimpleNamespace(token_row_outputs=frozenset({"curr_logprobs"}))
+    ctrl._loss_fn = SimpleNamespace(
+        row_output_kinds={"curr_logprobs": "token", "seq_logprob_error": "sample"}
+    )
     ctrl._train_steps = 0
     ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
     ctrl._advantage_actors = [
@@ -1073,13 +1075,14 @@ def test_training_dump_is_complete_however_the_stage_was_split(
 
 @pytest.mark.parametrize("trained", [True, False])
 @pytest.mark.parametrize("num_actors", [0, 3])
-def test_training_dump_adds_each_rows_curr_logprobs_after_training(
+def test_training_dump_adds_each_rows_loss_outputs_after_training(
     tmp_path: Path, num_actors: int, trained: bool
 ) -> None:
-    """Rows are dumped before training; their training logprobs join them after.
+    """Rows are dumped before training; their training-forward outputs join them after.
 
-    A chunk consumed without a training forward has no logprobs to add, so its
-    rows get an empty column instead of a failed read.
+    A chunk consumed without a training forward has no outputs to add, so its
+    rows get an empty per-token column and a null per-sample value instead of
+    a failed read.
     """
     store = _RowStore(_rows())
     ctrl = _controller("grpo", num_actors, store, dump_dir=str(tmp_path))
@@ -1091,6 +1094,7 @@ def test_training_dump_adds_each_rows_curr_logprobs_after_training(
             row["curr_logprobs"] = -torch.arange(SEQ, dtype=torch.float32) - int(
                 sid[1:]
             )
+            row["seq_logprob_error"] = torch.tensor(1.5 + int(sid[1:]))
     late_receipts = asyncio.run(ctrl._dump_row_outputs(untrained))
     computers = [ctrl._advantage_computer] + [
         actor.computer for actor in ctrl._advantage_actors
@@ -1107,11 +1111,13 @@ def test_training_dump_adds_each_rows_curr_logprobs_after_training(
     for row in rows:
         if not trained:
             assert row["curr_logprobs"] == [[]]
+            assert row["seq_logprob_error"] == [None]
             continue
+        stored = store.rows[row["sample_id"][0]]
         torch.testing.assert_close(
-            torch.tensor(row["curr_logprobs"][0]),
-            store.rows[row["sample_id"][0]]["curr_logprobs"],
+            torch.tensor(row["curr_logprobs"][0]), stored["curr_logprobs"]
         )
+        assert row["seq_logprob_error"] == [stored["seq_logprob_error"].item()]
     # A second call has nothing left to add: the rows were handed over once.
     assert asyncio.run(ctrl._dump_row_outputs(set())) == []
 
@@ -1136,6 +1142,7 @@ def test_one_step_mixes_trained_and_untrained_chunks(
         store.rows[sid]["curr_logprobs"] = -torch.arange(
             SEQ, dtype=torch.float32
         ) - int(sid[1:])
+        store.rows[sid]["seq_logprob_error"] = torch.tensor(1.5 + int(sid[1:]))
     late = asyncio.run(ctrl._dump_row_outputs(set(untrained.sample_ids)))
     for computer in [ctrl._advantage_computer] + [
         a.computer for a in ctrl._advantage_actors
@@ -1152,10 +1159,12 @@ def test_one_step_mixes_trained_and_untrained_chunks(
         sid = row["sample_id"][0]
         if sid in untrained.sample_ids:
             assert row["curr_logprobs"] == [[]]
+            assert row["seq_logprob_error"] == [None]
         else:
             torch.testing.assert_close(
                 torch.tensor(row["curr_logprobs"][0]), store.rows[sid]["curr_logprobs"]
             )
+            assert row["seq_logprob_error"] == [1.5 + int(sid[1:])]
 
 
 class _JaggedRowStore(_RowStore):

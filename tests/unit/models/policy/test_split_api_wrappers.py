@@ -60,6 +60,7 @@ class _SplitStubWorker(TQWorkerMixin):
         row_order=None,
         keep_mask=None,
         curr_logprob_rows=None,
+        sample_rows=None,
     ):
         self.calls: list[tuple] = []
         self._leader = is_leader
@@ -70,6 +71,8 @@ class _SplitStubWorker(TQWorkerMixin):
             self._row_outputs[SEQ_LOGPROB_KEEP_MASK_KEY] = keep_mask
         if curr_logprob_rows is not None:
             self._row_outputs[CURR_LOGPROBS_KEY] = curr_logprob_rows
+        if sample_rows is not None:
+            self._row_outputs["seq_logprob_error"] = sample_rows
 
     def _fetch(self, meta):
         self.calls.append(("fetch", meta))
@@ -192,6 +195,18 @@ class TestPreshardedWrappers:
         fields = write_backs[0][2]
         assert fields["sample_mask"].tolist() == [0.0, 1.0]
         assert fields["curr_logprobs"].tolist() == [[0.0, -1.0, -2.0], [0.0, -3.0, 0.0]]
+
+    def test_per_sample_output_is_written_back_in_meta_order(self):
+        w = _SplitStubWorker(
+            fetched={"input_ids": torch.zeros(2, 3, dtype=torch.long)},
+            row_order=[1, 0],
+            sample_rows=[0.5, float("nan")],
+        )
+        w.train_microbatch_presharded(meta=_meta())
+        (write_back,) = [c for c in w.calls if c[0] == "write_back"]
+        values = write_back[2]["seq_logprob_error"]
+        assert values.dtype == torch.float32 and values.shape == (2,)
+        assert values[0].isnan() and values[1].item() == 0.5
 
     def test_mismatched_keep_mask_fails_loudly(self):
         w = _SplitStubWorker(

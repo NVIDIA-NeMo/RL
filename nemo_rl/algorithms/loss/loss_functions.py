@@ -39,11 +39,14 @@ from nemo_rl.algorithms.loss.draft import (
 )
 from nemo_rl.algorithms.loss.interfaces import (
     CURR_LOGPROBS_KEY,
+    ROW_OUTPUTS_KEY,
+    SEQ_LOGPROB_ERROR_KEY,
     SEQ_LOGPROB_KEEP_MASK_KEY,
     LossFunction,
     LossInputType,
     LossType,
     MetricNormalizer,
+    RowOutputKind,
     make_objective_reduction,
 )
 from nemo_rl.algorithms.loss.score_centering import compute_score_centering_term
@@ -353,6 +356,7 @@ class ClippedPGLossFn(LossFunction):
         *,
         seq_logprob_error_threshold: float | None = None,
         return_curr_logprobs: bool = False,
+        return_seq_logprob_error: bool = False,
     ):
         """Initialize the loss and its worker normalization requirements.
 
@@ -371,13 +375,18 @@ class ClippedPGLossFn(LossFunction):
             return_curr_logprobs: Return each row's unmasked training-forward
                 logprobs under ``CURR_LOGPROBS_KEY`` so the trainer can dump
                 them. Not supported with ``opd_full``.
+            return_seq_logprob_error: Return each row's train-vs-rollout
+                logprob error under ``SEQ_LOGPROB_ERROR_KEY`` so the trainer
+                can dump it. Not supported with ``opd_full``.
         """
-        if return_curr_logprobs and opd_full is not None and opd_full.enabled:
-            raise ValueError("return_curr_logprobs is not supported with opd_full")
-        # The per-token outputs (TOKEN_ROW_OUTPUT_FIELDS) this loss returns per row.
-        self.token_row_outputs: frozenset[str] = (
-            frozenset({CURR_LOGPROBS_KEY}) if return_curr_logprobs else frozenset()
-        )
+        # The per-row outputs this loss returns under ROW_OUTPUTS_KEY.
+        self.row_output_kinds: dict[str, RowOutputKind] = {}
+        if return_curr_logprobs:
+            self.row_output_kinds[CURR_LOGPROBS_KEY] = "token"
+        if return_seq_logprob_error:
+            self.row_output_kinds[SEQ_LOGPROB_ERROR_KEY] = "sample"
+        if self.row_output_kinds and opd_full is not None and opd_full.enabled:
+            raise ValueError("per-row outputs are not supported with opd_full")
         self.normalization = cfg.resolved_normalization
         self.seq_logprob_error_in_loss = cfg.seq_logprob_error_in_loss
         self.seq_logprob_error_threshold = seq_logprob_error_threshold
@@ -800,7 +809,7 @@ class ClippedPGLossFn(LossFunction):
             "ClippedPGLossFn requires next_token_logprobs"
         )
         curr_logprobs = next_token_logprobs
-        if CURR_LOGPROBS_KEY in self.token_row_outputs:
+        if CURR_LOGPROBS_KEY in self.row_output_kinds:
             row_outputs = {
                 CURR_LOGPROBS_KEY: list(curr_logprobs.detach().float().cpu().unbind(0))
             }
@@ -845,6 +854,16 @@ class ClippedPGLossFn(LossFunction):
         seq_error_token_mask = token_mask
         if policy_support_mask is not None:
             seq_error_token_mask = token_mask * policy_support_mask.to(token_mask.dtype)
+        if SEQ_LOGPROB_ERROR_KEY in self.row_output_kinds:
+            errors, valid = compute_seq_logprob_errors(
+                policy_logprobs=curr_logprobs.detach(),
+                generation_logprobs=generation_logprobs,
+                token_mask=seq_error_token_mask,
+                sample_mask=sample_mask,
+            )
+            row_outputs[SEQ_LOGPROB_ERROR_KEY] = (
+                torch.where(valid, errors, torch.nan).float().cpu().tolist()
+            )
         seq_error_metrics = {}
         if self.seq_logprob_error_in_loss:
             errors, _ = compute_seq_logprob_errors(
@@ -1251,7 +1270,7 @@ class ClippedPGLossFn(LossFunction):
         return loss, {
             **materialize_scalar_metrics(metric_tensors, loss.dtype),
             **seq_error_metrics,
-            **row_outputs,
+            **({ROW_OUTPUTS_KEY: row_outputs} if row_outputs else {}),
         }
 
     def _opd_full_call(

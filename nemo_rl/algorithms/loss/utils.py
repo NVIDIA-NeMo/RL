@@ -18,6 +18,7 @@ import torch
 
 from nemo_rl.algorithms.loss.interfaces import (
     ROW_OUTPUT_KEYS,
+    ROW_OUTPUTS_KEY,
     MetricNormalizer,
     ObjectiveReduction,
 )
@@ -40,14 +41,19 @@ def skips_policy_logprob_pass(
 
 
 def pop_row_outputs(metrics: list[dict[str, Any]]) -> dict[str, list[Any]]:
-    """Remove every ``ROW_OUTPUT_KEYS`` entry and join each key's rows in row order.
+    """Remove every ``ROW_OUTPUT_KEYS`` entry and join each output's rows in row order.
 
-    A key is in the result only when some microbatch returned it.
+    The declared outputs under ``ROW_OUTPUTS_KEY`` come back under their own
+    names, beside the keep mask. A name is in the result only when some
+    microbatch returned it.
     """
     row_outputs: dict[str, list[Any]] = {}
     for m in metrics:
         for key in ROW_OUTPUT_KEYS & m.keys():
-            row_outputs.setdefault(key, []).extend(m.pop(key))
+            value = m.pop(key)
+            per_name = value if key == ROW_OUTPUTS_KEY else {key: value}
+            for name, rows in per_name.items():
+                row_outputs.setdefault(name, []).extend(rows)
     return row_outputs
 
 

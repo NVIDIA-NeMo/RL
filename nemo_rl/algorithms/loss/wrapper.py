@@ -19,7 +19,11 @@ import torch
 import torch.distributed
 
 from nemo_rl.algorithms.loss.draft import DEFAULT_DRAFT_TOKEN_CHUNK_SIZE
-from nemo_rl.algorithms.loss.interfaces import ROW_OUTPUT_KEYS, LossFunction
+from nemo_rl.algorithms.loss.interfaces import (
+    ROW_OUTPUT_KEYS,
+    ROW_OUTPUTS_KEY,
+    LossFunction,
+)
 from nemo_rl.algorithms.loss.loss_functions import DraftCrossEntropyLossFn
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.utils.sequence_lengths import CpuIntTuple
@@ -195,6 +199,11 @@ class SequencePackingLossWrapper:
             # aggregate loss and metrics
             loss_accum += loss
             for k, v in metrics.items():
+                if k == ROW_OUTPUTS_KEY:
+                    joined = metrics_accum.setdefault(k, {})
+                    for name, rows in v.items():
+                        joined.setdefault(name, []).extend(rows)
+                    continue
                 if k in ROW_OUTPUT_KEYS:
                     metrics_accum.setdefault(k, []).extend(v)
                     continue

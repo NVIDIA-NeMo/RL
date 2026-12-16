@@ -22,7 +22,6 @@ import torch
 from nemo_rl.data_plane.schema import (
     CURR_LOGPROBS,
     GROUP_TOKEN_MEAN_WEIGHT,
-    TOKEN_ROW_OUTPUT_FIELDS,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.utils.tensor_ops import masked_mean
@@ -35,10 +34,21 @@ SEQ_LOGPROB_KEEP_MASK_KEY = "seq_logprob_error_keep_mask"
 # per row in the loss's batch order. It is not a metric; workers pop it before reduction.
 CURR_LOGPROBS_KEY = CURR_LOGPROBS
 
+# Per-row train-vs-rollout logprob error the in-loss filter compares with its
+# threshold: a list of floats, one per row, NaN for a row with no valid tokens.
+SEQ_LOGPROB_ERROR_KEY = "seq_logprob_error"
+
+# The metrics key under which a loss returns the outputs it declares in
+# ``row_output_kinds``: a dict from output name to its rows in batch order.
+ROW_OUTPUTS_KEY = "row_outputs"
+
+# What one row of a declared output is: "token" is a 1-D CPU float32 tensor of
+# next-token values ``[S - 1]``; "sample" is one float.
+RowOutputKind = Literal["token", "sample"]
+
 # Per-row outputs ride in the metrics dict but are not metrics: reducers pass
-# them through unchanged and workers join them in row order. Every per-token one
-# is a list of 1-D CPU float32 tensors ``[S - 1]`` named by TOKEN_ROW_OUTPUT_FIELDS.
-ROW_OUTPUT_KEYS = frozenset({SEQ_LOGPROB_KEEP_MASK_KEY}) | TOKEN_ROW_OUTPUT_FIELDS
+# them through unchanged and workers join them in row order.
+ROW_OUTPUT_KEYS = frozenset({SEQ_LOGPROB_KEEP_MASK_KEY, ROW_OUTPUTS_KEY})
 
 
 class LossType(enum.Enum):
@@ -543,8 +553,10 @@ class LossFunction(Protocol):
     metrics (or losses) that do not advertise. Survivor rescaling requires
     every returned metric to be listed.
 
-    Losses may also expose ``token_row_outputs: frozenset[str]``, the names
-    from ``TOKEN_ROW_OUTPUT_FIELDS`` they return per row in their metrics.
+    Losses may also expose ``row_output_kinds: dict[str, RowOutputKind]``, the
+    per-row outputs they return under ``ROW_OUTPUTS_KEY``. The single
+    controller writes them back and dumps exactly these columns; a loss without
+    the attribute returns none.
     The single controller dumps exactly these columns; a loss without the
     attribute returns none.
     """

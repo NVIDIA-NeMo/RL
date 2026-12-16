@@ -30,7 +30,7 @@ from nemo_automodel.components.moe.parallelizer import (
 )
 
 from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
-from nemo_rl.algorithms.loss.interfaces import CURR_LOGPROBS_KEY
+from nemo_rl.algorithms.loss.interfaces import CURR_LOGPROBS_KEY, ROW_OUTPUTS_KEY
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.policy.workers import automodel_policy_worker as implementation
 from nemo_rl.utils.timer import Timer
@@ -184,7 +184,11 @@ def test_train_microbatch_returns_curr_logprobs_of_real_microbatches_only(
             loss.backward()
             yield (
                 loss,
-                {"num_valid_samples": 1, "loss": loss.item(), CURR_LOGPROBS_KEY: [row]},
+                {
+                    "num_valid_samples": 1,
+                    "loss": loss.item(),
+                    ROW_OUTPUTS_KEY: {CURR_LOGPROBS_KEY: [row]},
+                },
             )
 
     aggregated: list[list[dict[str, Any]]] = []
@@ -207,7 +211,7 @@ def test_train_microbatch_returns_curr_logprobs_of_real_microbatches_only(
     torch.testing.assert_close(row_outputs[CURR_LOGPROBS_KEY][0], rows[0])
     state = worker._train_step_state
     metrics = aggregated[0] if aggregated else state.all_mb_metrics
-    assert metrics and all(CURR_LOGPROBS_KEY not in m for m in metrics)
+    assert metrics and all(ROW_OUTPUTS_KEY not in m for m in metrics)
     worker.abort_train_step()
 
 

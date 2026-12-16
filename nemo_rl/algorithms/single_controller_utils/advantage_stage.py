@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, Optional, cast
 
@@ -62,6 +61,7 @@ from nemo_rl.algorithms.logits_sampling_utils import (
 )
 from nemo_rl.algorithms.loss.interfaces import (
     ObjectiveReduction,
+    RowOutputKind,
     make_objective_reduction,
 )
 from nemo_rl.algorithms.reward_functions import apply_reward_shaping
@@ -477,16 +477,20 @@ class AdvantageComputer:
             self._train_data_dump.flush()
 
     async def dump_row_outputs(
-        self, step: int, fields: Sequence[str], untrained_sample_ids: set[str]
+        self,
+        step: int,
+        kinds: dict[str, RowOutputKind],
+        untrained_sample_ids: set[str],
     ) -> list[ChunkReceipt]:
-        """Add the loss's per-token outputs the policy workers wrote back to the rows dumped for ``step``.
+        """Add the loss's per-row outputs the policy workers wrote back to the rows dumped for ``step``.
 
         Call after the step's optimizer update and before its rows are cleared.
-        Rows of a chunk consumed without a training forward get empty columns.
+        Rows of a chunk consumed without a training forward get empty per-token
+        columns and NaN per-sample columns.
 
         Args:
             step: Optimizer step whose dumped rows trained.
-            fields: The per-token output columns to add (TOKEN_ROW_OUTPUT_FIELDS members).
+            kinds: The loss's declared outputs to add, by column name.
             untrained_sample_ids: Rows of the chunks consumed without training.
 
         Returns:
@@ -503,14 +507,17 @@ class AdvantageComputer:
                     "get_samples",
                     sample_ids=meta.sample_ids,
                     partition_id=meta.partition_id,
-                    select_fields=list(fields),
+                    select_fields=list(kinds),
                 )
-                sequences = {name: tensor_field(data, name) for name in fields}
+                columns = {name: tensor_field(data, name) for name in kinds}
             else:
                 # A chunk trains whole or not at all.
                 assert untrained_sample_ids.issuperset(meta.sample_ids)
-                sequences = {
-                    name: torch.zeros(len(meta.sample_ids), 0) for name in fields
+                columns = {
+                    name: torch.zeros(len(meta.sample_ids), 0)
+                    if kind == "token"
+                    else torch.full((len(meta.sample_ids),), torch.nan)
+                    for name, kind in kinds.items()
                 }
                 input_lengths = torch.zeros_like(input_lengths)
             receipts.append(
@@ -521,8 +528,12 @@ class AdvantageComputer:
                         sample_ids=list(meta.sample_ids),
                         tags=None,
                         input_lengths=input_lengths,
-                        sequences=sequences,
-                        scalars={},
+                        sequences={
+                            k: v for k, v in columns.items() if kinds[k] == "token"
+                        },
+                        scalars={
+                            k: v for k, v in columns.items() if kinds[k] == "sample"
+                        },
                     ),
                 )
             )

@@ -43,12 +43,12 @@ from nemo_rl.data.multimodal_utils import (
 from nemo_rl.data_plane.codec import materialize, pack_jagged_fields
 from nemo_rl.data_plane.interfaces import DataPlaneClient, KVBatchMeta
 from nemo_rl.data_plane.schema import (
+    CURR_LOGPROBS,
     GLOBAL_FORWARD_PAD_SEQLEN,
     INVALID_TOOL_CALL_MASK,
     MALFORMED_THINKING_MASK,
     OPD_FULL_FIELDS,
     SAMPLER_TOPK_FIELDS,
-    TOKEN_ROW_OUTPUT_FIELDS,
     Layout,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -62,7 +62,7 @@ _TEXT_TOKEN_ALIGNED_FIELDS = frozenset(
         "input_ids",
         "generation_logprobs",
         "prev_logprobs",
-        *TOKEN_ROW_OUTPUT_FIELDS,
+        CURR_LOGPROBS,
         "reference_policy_logprobs",
         "teacher_reference_logprobs",
         *OPD_FULL_FIELDS,

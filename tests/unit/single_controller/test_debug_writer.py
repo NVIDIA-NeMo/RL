@@ -1,6 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import json
+import math
 import threading
 from concurrent.futures import Future
 from dataclasses import replace
@@ -741,7 +742,7 @@ def _curr(sample_ids: list[str], lengths: list[int], step: int = 0) -> TrainChun
         tags=None,
         input_lengths=torch.tensor(lengths),
         sequences={"curr_logprobs": -values.reshape(len(sample_ids), width)},
-        scalars={},
+        scalars={"seq_logprob_error": torch.arange(len(sample_ids)) + 0.5},
     )
 
 
@@ -776,6 +777,7 @@ def test_late_columns_join_each_shards_rows_in_order(tmp_path: Path) -> None:
         [[-0.0]],
         [[-0.0, -1.0, -2.0]],
     ]
+    assert [r["seq_logprob_error"] for r in rows] == [[0.5], [1.5], [0.5], [0.5]]
     assert not list(tmp_path.glob("*.part-*"))
     assert not list(tmp_path.glob("*.late-*"))
 
@@ -815,15 +817,10 @@ def test_parquet_late_files_join_the_chunk_files_on_sample_id(
     assert manifest == {"step": 1, "files": [receipt.ref], "late_files": [late.ref]}
     table = pq.read_table(directory / late.ref).to_pydict()
     # The chunk files own input_lengths; a late file only adds its columns.
-    assert set(table) == {"step", "sample_id", "curr_logprobs"}
+    assert set(table) == {"step", "sample_id", "curr_logprobs", "seq_logprob_error"}
     assert table["sample_id"] == ["a", "b"]
     assert table["curr_logprobs"] == [[-0.0, -1.0], [-4.0]]
-
-    scalar = replace(
-        _curr(["a"], [1]), scalars={"rewards": torch.tensor([1.0], dtype=torch.float32)}
-    )
-    with pytest.raises(ValueError, match="only per-token late columns"):
-        writer.add_late_chunk(scalar)
+    assert table["seq_logprob_error"] == [0.5, 1.5]
 
 
 def test_parquet_late_file_of_an_untrained_chunk_has_empty_columns(
@@ -839,7 +836,7 @@ def test_parquet_late_file_of_an_untrained_chunk_has_empty_columns(
         tags=None,
         input_lengths=torch.zeros(2, dtype=torch.long),
         sequences={"curr_logprobs": torch.zeros(2, 0)},
-        scalars={},
+        scalars={"seq_logprob_error": torch.full((2,), float("nan"))},
     )
     late = writer.add_late_chunk(untrained)
     writer.finish_step(0, [receipt], [late])
@@ -848,5 +845,6 @@ def test_parquet_late_file_of_an_untrained_chunk_has_empty_columns(
     late_table = pq.read_table(directory / late.ref).to_pydict()
     assert "input_lengths" not in late_table
     assert late_table["curr_logprobs"] == [[], []]
+    assert all(math.isnan(v) for v in late_table["seq_logprob_error"])
     rows = pq.read_table(directory / receipt.ref).to_pydict()
     assert rows["input_lengths"] == [2, 1]

@@ -566,6 +566,7 @@ class SingleControllerActor:
                 include_multimodal_fields=(
                     actor_args.partition_includes_multimodal_fields
                 ),
+                row_output_fields=getattr(actor_args.loss_fn, "row_output_kinds", {}),
             )
         else:
             data_plane_checkpoint_metadata = actor_args.data_plane_checkpoint_metadata
@@ -4190,9 +4191,9 @@ class SingleControllerActor:
                 if (
                     self._train_data_dump is not None
                     and policy_result is not None
-                    and getattr(self._loss_fn, "token_row_outputs", frozenset())
+                    and getattr(self._loss_fn, "row_output_kinds", {})
                 ):
-                    # The workers' per-token output columns are cleared with the rows.
+                    # The workers' per-row output columns are cleared with the rows.
                     with self._timer.time("train_data_dump"):
                         self._train_data_dump_late_receipts = (
                             await self._dump_row_outputs(untrained_sample_ids)
@@ -6224,16 +6225,16 @@ class SingleControllerActor:
     async def _dump_row_outputs(
         self, untrained_sample_ids: set[str]
     ) -> list[ChunkReceipt]:
-        """Add this step's per-token loss outputs to every writer's dumped rows."""
-        fields = sorted(getattr(self._loss_fn, "token_row_outputs", frozenset()))
+        """Add this step's per-row loss outputs to every writer's dumped rows."""
+        kinds = dict(getattr(self._loss_fn, "row_output_kinds", {}))
         if not self._advantage_actors:
             return await self._advantage_computer.dump_row_outputs(
-                self._train_steps, fields, untrained_sample_ids
+                self._train_steps, kinds, untrained_sample_ids
             )
         per_actor = await asyncio.gather(
             *(
                 actor.dump_row_outputs.remote(
-                    self._train_steps, fields, untrained_sample_ids
+                    self._train_steps, kinds, untrained_sample_ids
                 )
                 for actor in self._advantage_actors
             )

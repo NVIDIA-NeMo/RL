@@ -311,12 +311,17 @@ class JsonDebugWriter(DebugWriter):
         columns = {
             k: list(v.detach().cpu().unbind()) for k, v in chunk.sequences.items()
         }
+        scalars = {
+            k: v.detach().cpu().reshape(-1).tolist() for k, v in chunk.scalars.items()
+        }
         lengths = chunk.input_lengths.detach().cpu().reshape(-1).tolist()
         with part.open(mode) as stream:
             for i, length in enumerate(lengths):
                 row: dict[str, Any] = {"sample_id": chunk.sample_ids[i]}
                 for key, values in columns.items():
                     row[key] = values[i][:length].tolist()
+                for key, values in scalars.items():
+                    row[key] = values[i]
                 stream.write(
                     json.dumps(json_safe_nonfinite(row), allow_nan=False) + "\n"
                 )
@@ -487,15 +492,18 @@ def _parquet_schema() -> "pa.Schema":
 
 
 @functools.cache
-def _parquet_late_schema(columns: tuple[str, ...]) -> "pa.Schema":
-    """Return the Parquet schema of per-token columns written after training, keyed by sample_id."""
+def _parquet_late_schema(
+    sequences: tuple[str, ...], scalars: tuple[str, ...]
+) -> "pa.Schema":
+    """Return the Parquet schema of the columns written after training, keyed by sample_id."""
     import pyarrow as pa
 
     return pa.schema(
         [
             ("step", pa.int64()),
             ("sample_id", pa.string()),
-            *((name, pa.list_(pa.float32())) for name in columns),
+            *((name, pa.list_(pa.float32())) for name in sequences),
+            *((name, pa.float32()) for name in scalars),
         ]
     )
 
@@ -544,15 +552,6 @@ class ParquetDebugWriter(DebugWriter):
         self._submit(self._write_file, directory, name, chunk, False)
         return receipt
 
-    def _validate_late(self, chunk: TrainChunk) -> None:
-        """Also raise ValueError for a late scalar column: late columns are per-token floats."""
-        super()._validate_late(chunk)
-        if chunk.scalars:
-            raise ValueError(
-                f"Parquet training dump takes only per-token late columns, got "
-                f"scalar(s) {sorted(chunk.scalars)}"
-            )
-
     def _write_late_chunk(self, chunk: TrainChunk, *, replace: bool) -> ChunkReceipt:
         """Write the late chunk to its own Parquet file; the manifest lists it under late_files."""
         directory = self._step_dir(chunk.step)
@@ -578,7 +577,9 @@ class ParquetDebugWriter(DebugWriter):
         import pyarrow.parquet as pq
 
         schema = (
-            _parquet_late_schema(tuple(sorted(chunk.sequences)))
+            _parquet_late_schema(
+                tuple(sorted(chunk.sequences)), tuple(sorted(chunk.scalars))
+            )
             if late
             else _parquet_schema()
         )
