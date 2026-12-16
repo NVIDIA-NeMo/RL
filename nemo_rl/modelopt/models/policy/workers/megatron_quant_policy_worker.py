@@ -709,6 +709,8 @@ class MegatronQuantPolicyWorker(MegatronPolicyWorkerImpl):
                     "ModelOpt real-quant refit does not support filtered conversion tasks"
                 )
             yield from self._iter_real_quant_refit_params(kv_scales)
+            if include_draft:
+                yield from self._draft_weights_for_refit()
             return
 
         class _FoldedTask:
@@ -773,7 +775,7 @@ class MegatronQuantPolicyWorker(MegatronPolicyWorkerImpl):
             for name, tensor in super()._iter_params_with_optional_kv_scales(
                 kv_scales,
                 conversion_tasks=folded_tasks,
-                include_draft=include_draft,
+                include_draft=False,
             ):
                 if "weight_quantizer" in name:
                     continue
@@ -792,3 +794,8 @@ class MegatronQuantPolicyWorker(MegatronPolicyWorkerImpl):
                 f"{skipped_fold[:5] if skipped_fold else 'none'}. "
                 f"Cause: {e}"
             ) from e
+
+        # Draft weights go last on every refit path, after the input amax
+        # params, so the live order matches the prepared refit metadata.
+        if include_draft:
+            yield from self._draft_weights_for_refit()
