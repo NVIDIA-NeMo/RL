@@ -110,7 +110,11 @@ from nemo_rl.data.multimodal_utils import (
     WIRE_MULTIMODAL_FIELDS,
     per_token_multimodal_schema,
 )
-from nemo_rl.data.utils import load_dataloader_state, setup_response_data
+from nemo_rl.data.utils import (
+    extract_necessary_env_names,
+    load_dataloader_state,
+    setup_response_data,
+)
 from nemo_rl.data_plane import (
     DATA_PLANE_CHECKPOINT_SCHEMA_VERSION,
     DataPlaneClient,
@@ -152,6 +156,7 @@ from nemo_rl.experience.rollouts import (
     resolve_reward_penalty_config,
     should_mask_flagged_samples,
 )
+from nemo_rl.modelopt.utils import prepare_real_quant_generation_config
 from nemo_rl.models.generation import resolve_generation_class
 from nemo_rl.models.generation.dynamo.config import dynamo_enabled
 from nemo_rl.models.generation.fleet_health import (
@@ -627,6 +632,102 @@ def _build_inference_only_cluster(
     return inference_cluster
 
 
+def _reward_model_reservation(master_config: MasterConfig) -> tuple[int, int]:
+    """Return the (whole nodes, GPUs on the shared node) the reward-model env claims.
+
+    ``RewardModelEnvironment`` builds its own ``RayVirtualCluster`` from
+    ``env.reward_model.resources``, and on the native path ``setup_response_data``
+    constructs it before the student clusters exist. The student clusters must
+    leave those GPUs free, or each side waits on a placement group the other
+    holds. Same split as legacy GRPO setup: on one node the reward model shares
+    the node with the student; on more, it takes whole nodes. NeMo-Gym runs build
+    no native environments, so they reserve nothing.
+    """
+    env_names = extract_necessary_env_names(cast(dict[str, Any], master_config.data))
+    if "reward_model" not in env_names or should_use_nemo_gym(master_config):
+        return 0, 0
+    resources = master_config.env["reward_model"]["resources"]
+    rm_nodes = resources["num_nodes"]
+    rm_gpus_per_node = resources["gpus_per_node"]
+    if rm_nodes <= 0 or rm_gpus_per_node <= 0:
+        raise ValueError(
+            "env.reward_model.resources requires positive num_nodes and "
+            f"gpus_per_node; got num_nodes={rm_nodes}, gpus_per_node={rm_gpus_per_node}."
+        )
+    if rm_gpus_per_node > master_config.cluster.gpus_per_node:
+        raise ValueError(
+            f"env.reward_model.resources.gpus_per_node={rm_gpus_per_node} exceeds "
+            f"cluster.gpus_per_node={master_config.cluster.gpus_per_node}."
+        )
+    # SC scores one sample at a time, so extra DP copies add no throughput.
+    # Read parallel sizes like setup_distributed so this matches the worker.
+    automodel_cfg = master_config.env["reward_model"]["automodel_cfg"]
+    model_parallel_size = (
+        automodel_cfg.get("tensor_parallel_size", 1)
+        * automodel_cfg.get("context_parallel_size", 1)
+        * automodel_cfg["pipeline_parallel_size"]
+    )
+    rm_dp_size = rm_nodes * rm_gpus_per_node // model_parallel_size
+    if rm_dp_size > 1:
+        raise ValueError(
+            f"env.reward_model would run {rm_dp_size} data-parallel copies "
+            f"({rm_nodes * rm_gpus_per_node} GPUs / tensor x context x pipeline "
+            f"parallel size {model_parallel_size}). SingleController scores one "
+            "sample at a time, so extra copies add no throughput. Give the reward "
+            "model one GPU, or spread it with automodel_cfg.tensor_parallel_size, "
+            "context_parallel_size or pipeline_parallel_size."
+        )
+    if master_config.cluster.num_nodes == 1:
+        if rm_nodes != 1:
+            raise ValueError(
+                f"env.reward_model.resources.num_nodes={rm_nodes} exceeds "
+                "cluster.num_nodes=1."
+            )
+        return 0, rm_gpus_per_node
+    return rm_nodes, 0
+
+
+def _dedicated_value_node_count(master_config: MasterConfig) -> int:
+    """Return the nodes a dedicated PPO critic takes, or 0 when it shares the trainer's."""
+    if not dedicated_value_enabled(master_config):
+        return 0
+    value_config = master_config.value
+    assert value_config is not None, "dedicated value resources need a value config"
+    return cast(int, value_config["resources"].num_nodes)
+
+
+def _student_room(master_config: MasterConfig) -> tuple[int, int]:
+    """Return (student nodes, GPUs per student node) left after teachers, value and reward model.
+
+    Raises if nothing is left. Pure config arithmetic, so setup runs it before it
+    loads data or starts environments, and ``_build_clusters`` sizes the student
+    clusters from it.
+    """
+    cluster_config = master_config.cluster
+    num_nodes = cluster_config.num_nodes
+    gpus_per_node = cluster_config.gpus_per_node
+    teacher_nodes = _non_colocated_teacher_node_count(master_config)
+    value_nodes = _dedicated_value_node_count(master_config)
+    rm_nodes, rm_gpus_per_node = _reward_model_reservation(master_config)
+    policy_nodes = num_nodes - teacher_nodes - value_nodes - rm_nodes
+    if policy_nodes <= 0:
+        raise ValueError(
+            "cluster.num_nodes must leave at least one node for the student after "
+            f"reserving {teacher_nodes} non-colocated teacher node(s), "
+            f"{value_nodes} value node(s) and {rm_nodes} reward-model node(s); "
+            f"got cluster.num_nodes={num_nodes}."
+        )
+    # GPUs of the shared node left to the student (only nonzero with one node).
+    student_gpus_per_node = gpus_per_node - rm_gpus_per_node
+    if student_gpus_per_node <= 0:
+        raise ValueError(
+            f"cluster.gpus_per_node={gpus_per_node} leaves no GPU for the student "
+            f"after reserving env.reward_model.resources.gpus_per_node="
+            f"{rm_gpus_per_node} on the same node."
+        )
+    return policy_nodes, student_gpus_per_node
+
+
 def _build_clusters(
     master_config: MasterConfig,
 ) -> tuple[
@@ -639,29 +740,20 @@ def _build_clusters(
 
     Colocated (Megatron generation only) shares one cluster for policy and generation;
     other backends split nodes into training and inference clusters. Dedicated value
-    resources reserve a third cluster.
+    resources reserve a third cluster. A reward-model environment's GPUs are left
+    out; see ``_reward_model_reservation``.
     """
     cluster_config = master_config.cluster
     generation_config = master_config.policy["generation"]
     colocated = generation_config["colocated"]["enabled"]
     backend = generation_config["backend"]
-    num_nodes = cluster_config.num_nodes
     gpus_per_node = cluster_config.gpus_per_node
     segment_size = cluster_config.segment_size
     port_range_low = cluster_config.master_port_range_low
     port_range_high = cluster_config.master_port_range_high
-    teacher_nodes = _non_colocated_teacher_node_count(master_config)
     dedicated_value = dedicated_value_enabled(master_config)
-    value_nodes = (
-        cast(int, master_config.value["resources"].num_nodes) if dedicated_value else 0
-    )
-    policy_nodes = num_nodes - teacher_nodes - value_nodes
-    if policy_nodes <= 0:
-        raise ValueError(
-            "cluster.num_nodes must leave at least one node for the student after "
-            f"reserving {teacher_nodes} non-colocated teacher node(s); got "
-            f"cluster.num_nodes={num_nodes}."
-        )
+    value_nodes = _dedicated_value_node_count(master_config)
+    policy_nodes, student_gpus_per_node = _student_room(master_config)
 
     # Worker groups sharing the training GPUs: the policy, plus the critic on
     # the PPO path.
@@ -681,9 +773,9 @@ def _build_clusters(
         )
         cluster = RayVirtualCluster(
             name="sc_policy_cluster",
-            bundle_ct_per_node_list=[gpus_per_node] * policy_nodes,
+            bundle_ct_per_node_list=[student_gpus_per_node] * policy_nodes,
             use_gpus=True,
-            num_gpus_per_node=gpus_per_node,
+            num_gpus_per_node=student_gpus_per_node,
             max_colocated_worker_groups=(
                 train_worker_groups
                 if backend == "megatron"
@@ -706,10 +798,10 @@ def _build_clusters(
         )
     inference_nodes = inference_resources["num_nodes"] or 1
     if policy_nodes == 1:
-        train_gpus_per_node = gpus_per_node - inference_gpus_per_node
+        train_gpus_per_node = student_gpus_per_node - inference_gpus_per_node
         train_nodes = 1
         assert train_gpus_per_node > 0, (
-            f"Not enough GPUs for training: {gpus_per_node} - {inference_gpus_per_node} = {train_gpus_per_node}"
+            f"Not enough GPUs for training: {student_gpus_per_node} - {inference_gpus_per_node} = {train_gpus_per_node}"
         )
     else:
         train_gpus_per_node = gpus_per_node
@@ -839,6 +931,7 @@ def _build_generation(
     reserved_http_server_ports: Optional[dict[int, int]] = None,
     tokenizer: Optional[PreTrainedTokenizerBase] = None,
     processor: Optional[AutoProcessor] = None,
+    quantization_config: Optional[dict[str, Any]] = None,
 ) -> tuple[Any, float]:
     """Spin up the generation backend (vLLM, SGLang, or Megatron).
 
@@ -850,6 +943,8 @@ def _build_generation(
             keyed by the distributed rank that adopts each one (Megatron only).
         tokenizer: Tokenizer for the dedicated Megatron inference policy (Megatron only).
         processor: Optional AutoProcessor for VLM paths (Megatron only).
+        quantization_config: Trainer-produced ModelOpt config for real-quant
+            rollout (vLLM only).
 
     Returns:
         A tuple of (generation object, wall time spent in this call). The
@@ -864,6 +959,10 @@ def _build_generation(
     if backend == "vllm":
         _apply_vllm_generation_config(master_config)
         vllm_config = cast(VllmConfig, generation_config)
+        if quantization_config is not None:
+            # After the merge above: merged later, a user quantization_config would be
+            # deep-merged into this one without an error; injected now, any difference raises.
+            prepare_real_quant_generation_config(vllm_config, quantization_config)
         gen = VllmGeneration(
             cluster=inference_cluster,
             config=vllm_config,
@@ -1549,6 +1648,10 @@ def setup_single_controller(
     if simulator is not None:
         validate_simulator_config(master_config, simulator)
     no_op_trainer = simulator is not None and simulator.uses_no_op_trainer
+    if not no_op_trainer:
+        # Fail on GPU budgets that cannot fit before loading data or starting
+        # environments (a reward-model env claims its GPUs as soon as it starts).
+        _student_room(master_config)
 
     generation_config = master_config.policy["generation"]
     # Normalize the optional request count once before partitions/workers start.
@@ -2216,9 +2319,15 @@ def setup_single_controller(
     # its data holds. So on that path the trainer is built with the unclamped value,
     # the dataset loads while all three build, and the trainer is rebuilt if the
     # clamp changed train_iters (unless the load beats _TRAINER_BUILD_DATASET_WAIT_S).
-    # Every other path, and every resume, keeps the original order.
+    # Every other path and every resume keeps the original order, except real quant:
+    # its vLLM is built from the trainer's ModelOpt export config, so the trainer
+    # builds first and the dataset loads up front, as in grpo.py.
+    real_quant = generation_config["backend"] == "vllm" and bool(
+        generation_config.get("real_quant")
+    )
     overlap_dataset_load = (
         use_nemo_gym
+        and not real_quant
         and generation_config["backend"] == "vllm"
         and not generation_config["colocated"]["enabled"]
         # A resume restores Megatron's LR scheduler, which asserts that its saved
@@ -2527,6 +2636,16 @@ def setup_single_controller(
         )
         early_trainer_future = early_trainer_executor.submit(trainer_factory)
 
+    real_quant_config: Optional[dict[str, Any]] = None
+    if real_quant:
+        # The trainer reads this config, so write it first, as for the early build.
+        _apply_vllm_generation_config(master_config)
+        trainer_result = _build_trainer_and_value()
+        real_quant_config = trainer_result[0].get_real_quantization_config()
+        # Consumed below like an early trainer build.
+        early_trainer_future = Future()
+        early_trainer_future.set_result(trainer_result)
+
     if use_nemo_gym:
         # Before the Gym build task below reads master_config.env.
         set_nemo_gym_log_dir(master_config.env, master_config.logger.log_dir)
@@ -2555,6 +2674,7 @@ def setup_single_controller(
                 inference_cluster,
                 master_config=master_config,
                 defer_model_load=True,
+                quantization_config=real_quant_config,
             )
             defer_generation_model_load = True
             gym_base_urls = generation.client_base_urls
@@ -2612,6 +2732,7 @@ def setup_single_controller(
                 reserved_http_server_ports=reserved_http_server_ports,
                 tokenizer=tokenizer,
                 processor=processor,
+                quantization_config=real_quant_config,
             )
         if early_trainer_future is None:
             build_tasks["trainer"] = trainer_factory
