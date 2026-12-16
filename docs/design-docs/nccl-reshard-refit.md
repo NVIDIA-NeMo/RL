@@ -32,6 +32,7 @@ At setup, `check_nccl_reshard_refit_support()` validates the configuration and r
 * **Generation-side PP > 1 is not supported by this refit transport yet.**
   Megatron-Core and vLLM can run generation with PP, and training-side Megatron PP is supported here; the missing piece is generation-stage-aware destination routing in `nccl_reshard`.
 * **No ModelOpt real quantization** — `policy.generation.real_quant=false`. Real-quant rollouts refit through vLLM's layerwise-reload weight loaders, which the bulk `xferdtensor` writes bypass.
+* **No ModelOpt fake quantization** — `policy.quant_cfg` and `policy.generation.quant_cfg` must be null. The bulk `xferdtensor` writes skip ModelOpt weight folding and amax export.
 
 ### Precision support
 
