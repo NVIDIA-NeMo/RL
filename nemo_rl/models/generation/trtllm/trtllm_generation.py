@@ -31,6 +31,10 @@ from nemo_rl.distributed.batched_data_dict import BatchedDataDict, SlicedDataDic
 from nemo_rl.distributed.named_sharding import NamedSharding
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
 from nemo_rl.distributed.worker_groups import RayWorkerBuilder, RayWorkerGroup
+from nemo_rl.models.generation.disagg_layout import (
+    plan_engines,
+    resolve_disagg_layout,
+)
 from nemo_rl.models.generation.interfaces import (
     GenerationDatumSpec,
     GenerationInterface,
@@ -40,10 +44,10 @@ from nemo_rl.models.generation.interfaces import (
 from nemo_rl.models.generation.trtllm.config import (
     TrtllmConfig,
     replica_width,
-    resolve_disagg_layout,
     resolve_disagg_server_config,
     role_engine_config,
     role_tensor_parallel_size,
+    validate_trtllm_kv_cache_config,
 )
 
 
@@ -146,6 +150,8 @@ class TrtllmGeneration(GenerationInterface):
             f"Engine layout needs {sum(self._engine_tps)} GPUs "
             f"({self._engine_tps}) but the cluster has {cluster.world_size()}."
         )
+
+        validate_trtllm_kv_cache_config(self.cfg)
 
         # MoE: TRT-LLM partitions TP on MoE layers into moe_tp x moe_ep, so the
         # product must equal that engine's TP width. Validate here to fail fast
@@ -277,6 +283,7 @@ class TrtllmGeneration(GenerationInterface):
                 sharding_annotations=self.sharding_annotations,
                 env_vars=env_vars,
                 dp_leader_worker_indices=self._replica_owner_indices,
+                nsys_gpu_metrics_on_shared_gpu=False,
             )
         else:
             self.worker_group = RayWorkerGroup(
@@ -286,6 +293,7 @@ class TrtllmGeneration(GenerationInterface):
                 workers_per_node=workers_per_node,
                 sharding_annotations=self.sharding_annotations,
                 env_vars=env_vars,
+                nsys_gpu_metrics_on_shared_gpu=False,
             )
 
         # post-init on workers (starts HTTP server when expose_http_server=true,
@@ -314,57 +322,20 @@ class TrtllmGeneration(GenerationInterface):
     # ------------------------------------------------------------------ #
 
     def _plan_engines(self, world_size: int) -> tuple[list[str], list[int], int]:
-        r"""Per-engine ``(role, width)``, in engine order.
-
-        Without disaggregation every engine is an aggregated engine of
-        ``tensor_parallel_size`` GPUs. Under disaggregation each replica
-        contributes its prefill engines followed by its decode engines:
-
-            [prefill_width x M, decode_width x K,   prefill_width x M, ...]
-             \_________ replica 0 __________/  \____ replica 1 ...
-
-        The replica *count* is derived, not configured: it follows from the
-        cluster size, the same way the DP-shard count does without
-        disaggregation. Same-role engines stay contiguous so each role's GPUs
-        are adjacent.
-        """
+        """Per-engine ``(role, width)`` and the replica count; see :func:`plan_engines`."""
         disagg = self._disagg_cfg
-        if not disagg.enabled:
-            assert world_size % self.tp_size == 0, (
-                f"Cluster world_size ({world_size}) must be divisible by "
-                f"TP size ({self.tp_size})."
-            )
-            n = world_size // self.tp_size
-            # Without disaggregation a replica *is* an engine: one DP shard,
-            # one URL, nothing below it to front. Reporting n rather than 1
-            # keeps "replica" meaning the same thing on both paths.
-            return ["aggregated"] * n, [self.tp_size] * n, n
-
-        prefill_tp = role_tensor_parallel_size(self.cfg, "prefill")
-        decode_tp = role_tensor_parallel_size(self.cfg, "decode")
-        for role, value in (("prefill", prefill_tp), ("decode", decode_tp)):
-            assert value >= 1, (
-                f"trtllm_cfg.{role}_engine.tensor_parallel_size must be >= 1"
-            )
-
-        num_prefill = disagg.num_prefill_engines
-        num_decode = disagg.num_decode_engines
-        assert num_prefill >= 1 and num_decode >= 1, (
-            f"a replica needs at least one engine of each role, got "
-            f"num_prefill_engines={num_prefill}, num_decode_engines={num_decode}"
+        prefill_tp = decode_tp = self.tp_size
+        if disagg.enabled:
+            prefill_tp = role_tensor_parallel_size(self.cfg, "prefill")
+            decode_tp = role_tensor_parallel_size(self.cfg, "decode")
+        return plan_engines(
+            world_size,
+            layout=disagg,
+            aggregated_width=self.tp_size,
+            prefill_width=prefill_tp,
+            decode_width=decode_tp,
+            backend_cfg_key="trtllm_cfg",
         )
-
-        width = replica_width(self.cfg)
-        assert world_size % width == 0, (
-            f"replica width {width} GPUs ({num_prefill} prefill x "
-            f"TP{prefill_tp} + {num_decode} decode x TP{decode_tp}) does not "
-            f"divide the {world_size} inference GPUs."
-        )
-        num_replicas = world_size // width
-
-        roles = (["prefill"] * num_prefill + ["decode"] * num_decode) * num_replicas
-        tps = ([prefill_tp] * num_prefill + [decode_tp] * num_decode) * num_replicas
-        return roles, tps, num_replicas
 
     def _config_with_engine_roles(
         self, node_bundle_indices: Optional[list[tuple[int, list[int]]]]
@@ -1093,7 +1064,9 @@ class TrtllmGeneration(GenerationInterface):
             raise RuntimeError("Worker group not initialised")
         trtllm_cfg = self.cfg["trtllm_cfg"]
         in_flight = bool(trtllm_cfg.get("in_flight_weight_updates"))
-        recompute_kv = bool(trtllm_cfg.get("recompute_kv_cache_after_weight_updates"))
+        recompute_kv = in_flight and bool(
+            trtllm_cfg.get("recompute_kv_cache_after_weight_updates")
+        )
         return self._run_on_engines(
             "nccl_reshard_refit_async",
             refit_timeout_s=refit_timeout_s,
@@ -1139,7 +1112,9 @@ class TrtllmGeneration(GenerationInterface):
             raise RuntimeError("Worker group not initialised")
         trtllm_cfg = self.cfg["trtllm_cfg"]
         in_flight = bool(trtllm_cfg.get("in_flight_weight_updates"))
-        recompute_kv = bool(trtllm_cfg.get("recompute_kv_cache_after_weight_updates"))
+        recompute_kv = in_flight and bool(
+            trtllm_cfg.get("recompute_kv_cache_after_weight_updates")
+        )
         return self._run_on_engines(
             "update_weights_from_collective_async",
             drain=not in_flight,

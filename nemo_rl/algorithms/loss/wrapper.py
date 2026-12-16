@@ -28,9 +28,9 @@ Tensor = TypeVar("Tensor", bound=torch.Tensor)
 
 # Metrics combined across the sequences of one packed bin by extremum, not sum.
 # Keep in sync with _MB_METRIC_MIN / _MB_METRIC_MAX in
-# single_controller_utils/utils.py, grpo.py, grpo_sync.py and ppo.py.
+# single_controller_utils/utils.py, grpo.py and ppo.py.
 #
-# TODO: duplicated across seven sites. Omitting one silently sums extrema instead
+# TODO: duplicated across six sites. Omitting one silently sums extrema instead
 # of reducing them, reporting a "min" larger than any individual value. Hoist
 # into a single shared definition in loss/interfaces.py.
 _SEQ_METRIC_MIN: frozenset[str] = frozenset(
@@ -44,6 +44,38 @@ _SEQ_METRIC_MAX: frozenset[str] = frozenset(
         "opd_full_decomposition_error",
     }
 )
+
+
+class StreamingObjectiveLoss:
+    """Hand the split worker's placeholder count to the loss as its explicit denominator.
+
+    The forward callbacks pass ``global_valid_toks = global_valid_seqs = 1``;
+    the worker divides the raw sums by the all-reduced objective count at finish.
+    """
+
+    def __init__(self, loss_fn: LossFunction) -> None:
+        self.loss_fn = loss_fn
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "loss_fn":  # deepcopy/unpickle probe before __init__ ran
+            raise AttributeError(name)
+        return getattr(self.loss_fn, name)
+
+    def __call__(
+        self,
+        *args: Any,
+        global_valid_seqs: torch.Tensor,
+        global_valid_toks: torch.Tensor,
+        **kwargs: Any,
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        # Keyword-only, so a positional caller fails loudly here.
+        return self.loss_fn(
+            *args,
+            global_valid_seqs=global_valid_seqs,
+            global_valid_toks=global_valid_toks,
+            global_objective_denominator=global_valid_toks,
+            **kwargs,
+        )
 
 
 class SequencePackingLossWrapper:

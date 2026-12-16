@@ -16,7 +16,7 @@
 
 Implements ``EnvironmentCheckpoint`` (``nemo_rl.environments.checkpointing.interfaces``)
 over a ``GymCheckpointCoordinator``. Everything that knows Gym episodes, Gym
-participants, retire/forget, and ``gym_checkpoint.json`` lives here, so the
+participants, retire/forget/release, and ``gym_checkpoint.json`` lives here, so the
 single controller only pauses, snapshots, validates and restores through the
 interface.
 """
@@ -28,16 +28,16 @@ import contextlib
 import time
 import uuid
 import warnings
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
 from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier
-from nemo_rl.data_plane.async_utils import call_data_plane
 from nemo_rl.environments.checkpointing.interfaces import RestoredEnvironmentRollouts
 from nemo_rl.environments.gym_checkpoint_adapter import GymCheckpointEpisode
 from nemo_rl.environments.gym_checkpoint_coordinator import (
+    GYM_CHECKPOINT_MANIFEST_FILENAME,
     GymCheckpointCommitResult,
     GymCheckpointCoordinator,
     GymCheckpointOperationError,
@@ -51,7 +51,6 @@ from nemo_rl.environments.nemo_gym import as_nemo_gym_shard_set
 if TYPE_CHECKING:
     from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneMutationCut
     from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
-    from nemo_rl.data_plane.interfaces import DataPlaneClient
     from nemo_rl.experience.rollout_manager import RolloutManager
     from nemo_rl.experience.rollout_recovery import RolloutRecoveryLedger
     from nemo_rl.models.generation.interfaces import GenerationInterface
@@ -117,7 +116,6 @@ def build_gym_environment_checkpoint(
     *,
     env_handles: dict[str, Any],
     rollout_manager: RolloutManager,
-    dp_client: DataPlaneClient,
     generation: Optional[GenerationInterface] = None,
 ) -> GymEnvironmentCheckpoint:
     """Build the Gym checkpoint and close Gym dispatch through its admission gate.
@@ -125,16 +123,6 @@ def build_gym_environment_checkpoint(
     ``generation`` is required with prefix recovery: its workers delete ended
     calls' generation chunk rows before each snapshot.
     """
-    staging_partition = master_config.token_capture.staging_partition
-
-    async def list_staging_keys() -> list[str]:
-        return await call_data_plane(
-            dp_client,
-            "list_sample_ids",
-            offload_sync=True,
-            partition_id=staging_partition,
-        )
-
     obsolete_cut_rows: Optional[ObsoleteGenerationCutRows] = None
     if master_config.rollout_recovery.generation_prefix_cuts_enabled:
         if generation is None:
@@ -153,7 +141,6 @@ def build_gym_environment_checkpoint(
         ),
         ledger=rollout_manager.recovery_ledger,
         rollout_manager=rollout_manager,
-        list_staging_keys=list_staging_keys,
         allow_restart_only_servers=(
             master_config.rollout_recovery.allow_restart_only_gym_servers
         ),
@@ -174,12 +161,16 @@ class GymEnvironmentSnapshot:
     checkpoint_path: Path
     # Filled in while the snapshot runs.
     generation_cut: GenerationCutStats = field(default_factory=GenerationCutStats)
+    # How long the release after the previous snapshot took; 0 before the first.
+    release_seconds: float = 0.0
 
     @property
     def restarted_rollouts(self) -> int:
         return sum(len(episodes) for episodes in self.commit.manifest.restarts.values())
 
-    async def check_against_cut(self, cut: DataPlaneMutationCut) -> frozenset[str]:
+    async def check_against_cut(
+        self, cut: DataPlaneMutationCut, tq_staging_keys: frozenset[str]
+    ) -> frozenset[str]:
         """Require Gym ownership and referenced staging rows to match this cut.
 
         Gym may have exported episodes RL dropped while it was prepared: it
@@ -190,7 +181,8 @@ class GymEnvironmentSnapshot:
 
         Returns the staging rows the saved manifest keeps, which the TQ capture
         must hold. ``commit`` still names the dropped episodes' rows, so callers
-        must use these instead.
+        must use these instead. ``tq_staging_keys`` is TQ's staging listing
+        under ``cut``.
         """
         cut.require_live()
         checkpoint, commit = self.checkpoint, self.commit
@@ -249,10 +241,7 @@ class GymEnvironmentSnapshot:
         expected_staging_keys = frozenset(
             key for keys in staging_keys.values() for key in keys
         )
-        if not expected_staging_keys:
-            return expected_staging_keys
-        actual_staging_keys = set(await checkpoint._list_staging_keys())
-        missing = sorted(expected_staging_keys - actual_staging_keys)
+        missing = sorted(expected_staging_keys - tq_staging_keys)
         if missing:
             raise RuntimeError(
                 "Gym checkpoint references staging rows missing from live TQ state: "
@@ -264,6 +253,7 @@ class GymEnvironmentSnapshot:
         # A dict literal: the telemetry drift test reads these keys from source.
         return {
             "gym_parked_seconds": paused_seconds,
+            "gym_release_seconds": self.release_seconds,
             # Episodes Gym could not capture; they start over after a crash.
             "gym_restarted_episodes": float(self.restarted_rollouts),
             **{
@@ -282,7 +272,6 @@ class GymEnvironmentCheckpoint:
         *,
         ledger: RolloutRecoveryLedger,
         rollout_manager: Any,
-        list_staging_keys: Callable[[], Awaitable[Iterable[str]]],
         allow_restart_only_servers: bool = False,
         obsolete_cut_rows: Optional[ObsoleteGenerationCutRows] = None,
     ) -> None:
@@ -292,8 +281,6 @@ class GymEnvironmentCheckpoint:
             coordinator: Talks to every Gym deployment's checkpoint participants.
             ledger: RL's record of which Gym episodes it owns.
             rollout_manager: Pauses rollout deadlines while Gym is parked.
-            list_staging_keys: Returns the token-capture staging rows TQ holds,
-                to check the ones the committed episodes reference still exist.
             allow_restart_only_servers: Accept Gym servers whose rollouts start
                 over after a crash, with a warning, instead of refusing them.
             obsolete_cut_rows: Deletes ended calls' generation chunk rows
@@ -302,12 +289,19 @@ class GymEnvironmentCheckpoint:
         self.coordinator = coordinator
         self._ledger = ledger
         self._rollout_manager = rollout_manager
-        self._list_staging_keys = list_staging_keys
         self._allow_restart_only_servers = allow_restart_only_servers
         self._obsolete_cut_rows = obsolete_cut_rows
         # Separate from the data-plane barrier: it pauses only Gym /run
         # submissions while a Gym checkpoint is prepared.
         self.admission_gate = DataPlaneCheckpointBarrier()
+        # The Gym checkpoint ID of each snapshot the last release kept, with
+        # the inode and mtime of the manifest it was read from; None for a
+        # manifest that is not a valid Gym manifest.
+        self._kept_checkpoint_ids: dict[Path, tuple[tuple[int, int], str | None]] = {}
+        # The release still deleting in the background, and how long the last
+        # finished one took, logged with the next snapshot.
+        self._release: Optional[asyncio.Task[None]] = None
+        self._last_release_seconds = 0.0
 
     @property
     def holds_rollout_state(self) -> bool:
@@ -472,8 +466,8 @@ class GymEnvironmentCheckpoint:
         }
         if any(stranded.values()):
             raise RuntimeError(
-                "Gym checkpoint holds parked agent sessions that are not an "
-                "agent's own /run episode, "
+                "Gym checkpoint holds parked agent sessions whose episode no "
+                "participant exported as its own, "
                 "so they can neither be restored nor finish while the deployment is "
                 f"prepared: stranded={_summarize_gym_episodes(stranded)}"
             )
@@ -512,6 +506,9 @@ class GymEnvironmentCheckpoint:
         )
         coordinator = self.coordinator
         generation_cut = GenerationCutStats()
+        # Gym runs a release under each participant's control lock, so a
+        # retire or prepare would queue behind its deletes with dispatch closed.
+        await self.wait_released()
         if self._obsolete_cut_rows is not None:
             await self._obsolete_cut_rows.flush()
         async with self.admission_gate.checkpoint():
@@ -564,6 +561,7 @@ class GymEnvironmentCheckpoint:
                         commit=commit,
                         checkpoint_path=Path(checkpoint_path),
                         generation_cut=generation_cut,
+                        release_seconds=self._last_release_seconds,
                     )
             finally:
                 self._rollout_manager.resume_request_deadlines(
@@ -617,3 +615,122 @@ class GymEnvironmentCheckpoint:
                     key for keys in manifest.staging_keys.values() for key in keys
                 ),
             )
+
+    # ── release ───────────────────────────────────────────────────────────
+
+    async def release(self, snapshot_dirs: Iterable[Path]) -> None:
+        """Have Gym delete external state no snapshot in ``snapshot_dirs`` uses.
+
+        Sandbox snapshots live in the sandbox service, not under RL's checkpoint
+        directory, so pruning a rollout snapshot leaves them behind until Gym is
+        told which checkpoints RL still keeps.
+
+        Skipped when reading a Gym manifest fails: the read may succeed later,
+        and leaving its checkpoint out would delete state RL can still restore.
+        A manifest that reads but is not a valid Gym manifest is left out with
+        a warning instead: a published manifest never changes, and a restore
+        from it fails on the same manifest.
+
+        Decides what to keep, and which checkpoint the release names, before
+        it returns, while the caller holds RL's save lock; Gym then deletes in
+        the background. A checkpoint that starts after this cannot be in
+        ``kept``, and Gym refuses the release as stale once it commits one.
+        """
+        await self.wait_released()
+        checkpoint_id = self.coordinator.latest_checkpoint_id
+        if checkpoint_id is None:
+            # No Gym checkpoint of this run exists yet.
+            return
+        try:
+            kept, invalid = await asyncio.to_thread(
+                self._gym_checkpoint_ids, list(snapshot_dirs)
+            )
+        except OSError as error:
+            warnings.warn(
+                "Skipping the Gym checkpoint release: a rollout snapshot's Gym "
+                f"manifest could not be read: {type(error).__name__}: {error}",
+                stacklevel=2,
+            )
+            return
+        for snapshot_dir, error in invalid:
+            warnings.warn(
+                f"Rollout snapshot {snapshot_dir} has an invalid Gym manifest and "
+                "cannot be restored; its Gym checkpoint is not kept: "
+                f"{type(error).__name__}: {error}",
+                stacklevel=2,
+            )
+        self._release = asyncio.create_task(self._send_release(checkpoint_id, kept))
+
+    async def wait_released(self) -> None:
+        release = self._release
+        if release is None:
+            return
+        await asyncio.wait([release])
+        # Every waiter waits for the same release; one reports how it ended.
+        if self._release is not release:
+            return
+        self._release = None
+        if not release.cancelled() and release.exception() is not None:
+            error = release.exception()
+            warnings.warn(
+                "Gym checkpoint release failed; the next release retries: "
+                f"{type(error).__name__}: {error}",
+                stacklevel=2,
+            )
+
+    async def _send_release(self, checkpoint_id: str, kept: frozenset[str]) -> None:
+        started = time.monotonic()
+        try:
+            failures = await self.coordinator.release(checkpoint_id, kept)
+        except GymCheckpointOperationError as error:
+            failures = error.failures
+        finally:
+            self._last_release_seconds = time.monotonic() - started
+        if failures:
+            warnings.warn(
+                "Gym could not delete external state of checkpoints RL no longer "
+                f"keeps; the next release retries: {failures!r}",
+                stacklevel=2,
+            )
+
+    def _gym_checkpoint_ids(
+        self, snapshot_dirs: list[Path]
+    ) -> tuple[frozenset[str], list[tuple[Path, Exception]]]:
+        """Return the Gym checkpoint ID each snapshot directory's Gym manifest names.
+
+        Also returns each snapshot whose manifest was read for the first time
+        and is not a valid Gym manifest, with the error; it names no ID. An
+        ``OSError`` while reading a manifest is raised.
+
+        A published snapshot never changes, so each manifest is read once and
+        its ID reused while the snapshot stays on disk: a long run would
+        otherwise re-read every retained manifest at every release. Snapshots
+        missing from ``snapshot_dirs`` are forgotten, and a manifest whose
+        inode or mtime changed is read again.
+        """
+        checkpoint_ids: dict[Path, tuple[tuple[int, int], str | None]] = {}
+        invalid: list[tuple[Path, Exception]] = []
+        for snapshot_dir in snapshot_dirs:
+            try:
+                manifest = (snapshot_dir / GYM_CHECKPOINT_MANIFEST_FILENAME).stat()
+            except FileNotFoundError:
+                # Taken while Gym held nothing to save.
+                continue
+            identity = (manifest.st_ino, manifest.st_mtime_ns)
+            known = self._kept_checkpoint_ids.get(snapshot_dir)
+            if known is not None and known[0] == identity:
+                checkpoint_ids[snapshot_dir] = known
+                continue
+            try:
+                checkpoint_id = load_gym_checkpoint_manifest(snapshot_dir).checkpoint_id
+            except (ValueError, KeyError, TypeError) as error:
+                invalid.append((snapshot_dir, error))
+                checkpoint_id = None
+            checkpoint_ids[snapshot_dir] = (identity, checkpoint_id)
+        self._kept_checkpoint_ids = checkpoint_ids
+        kept = frozenset(
+            checkpoint_id
+            for _, checkpoint_id in checkpoint_ids.values()
+            if checkpoint_id is not None
+        )
+        return kept, invalid

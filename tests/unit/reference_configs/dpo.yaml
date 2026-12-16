@@ -30,6 +30,7 @@ checkpointing:
   save_period: 50
   checkpoint_must_save_by: null
   save_optimizer: true
+  publish_hooks: []
   ft_keep_latest_k: null
   ft_save_period: null
   pretrained_checkpoint: null
@@ -72,6 +73,7 @@ policy:
     deterministic: false  # Bitwise-reproducible policy forward/backward; slower (sets CUBLAS_WORKSPACE_CONFIG, NVTE_ALLOW_NONDETERMINISTIC_ALGO=0)
     tensor_parallel_size: 1
     context_parallel_size: 1
+    pipeline_parallel_size: 1
     custom_parallel_plan: null
     clear_cache_every_n_steps: null
 

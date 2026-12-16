@@ -356,6 +356,8 @@ from nemo_rl.models.policy import (
 from nemo_rl.models.policy.utils import (
     configure_dynamo_cache,
     get_megatron_checkpoint_dir,
+    get_megatron_conversion_cache_tag,
+    is_shared_frozen_lora_param,
 )
 from nemo_rl.models.value.config import ValueConfig
 
@@ -979,11 +981,14 @@ def validate_model_paths(config: PolicyConfig) -> tuple[str, str, bool]:
 
     hf_model_subdir = hf_model_name
     if os.path.exists(hf_model_name):
-        hf_model_subdir = f"model_{hf_model_subdir.replace('/', '_')}"
+        # Key by the resolved path so that symlinked spellings of one checkpoint
+        # share a conversion.
+        hf_model_subdir = f"model_{os.path.realpath(hf_model_name).replace('/', '_')}"
 
     if hf_config_overrides:
         overrides_hash = _get_hf_config_overrides_hash(hf_config_overrides)
         hf_model_subdir = f"{hf_model_subdir}__hfovr_{overrides_hash}"
+    hf_model_subdir = f"{hf_model_subdir}__{get_megatron_conversion_cache_tag()}"
     pretrained_path = os.path.join(get_megatron_checkpoint_dir(), hf_model_subdir)
     pt_checkpoint_exists = megatron_conversion_is_complete(pretrained_path)
     return hf_model_name, pretrained_path, pt_checkpoint_exists
@@ -1378,6 +1383,13 @@ def _apply_moe_config(model_cfg: Any, config: PolicyConfig) -> None:
     model_cfg.moe_router_bias_update_rate = config["megatron_cfg"][
         "moe_router_bias_update_rate"
     ]
+    megatron_cfg = config["megatron_cfg"]
+    if "moe_router_enable_expert_bias" in megatron_cfg and provider_override_allowed(
+        megatron_cfg, "moe_router_enable_expert_bias"
+    ):
+        model_cfg.moe_router_enable_expert_bias = megatron_cfg[
+            "moe_router_enable_expert_bias"
+        ]
 
     model_cfg.moe_enable_deepep = config["megatron_cfg"]["moe_enable_deepep"]
     model_cfg.moe_token_dispatcher_type = config["megatron_cfg"][
@@ -1403,10 +1415,12 @@ def _apply_moe_config(model_cfg: Any, config: PolicyConfig) -> None:
         model_cfg.moe_router_group_topk = config["megatron_cfg"][
             "moe_router_group_topk"
         ]
-    if (
-        config["megatron_cfg"].get("transformer_impl") == "inference_optimized"
-        and getattr(model_cfg, "moe_router_num_groups", None) == 1
-    ):
+    # One router group selects the same experts as no grouping. Clear it on training
+    # and generation models alike: MCore's InferenceTopKRouter rejects groups, and in
+    # batch-invariant mode only ungrouped routing runs the Triton sigmoid top-k
+    # kernel. Clearing it on one side only leaves training and generation on different
+    # routing kernels whose probabilities differ in the last bit.
+    if getattr(model_cfg, "moe_router_num_groups", None) == 1:
         model_cfg.moe_router_num_groups = None
         model_cfg.moe_router_group_topk = None
     if (
@@ -2107,7 +2121,8 @@ def _validate_chunking_config(config: PolicyConfig) -> None:
                 "sequence_packing.enabled=true, sequence_packing.fuse_loss=true and "
                 "a positive policy.logprob_chunk_size"
             )
-        # Training top-k/top-p turns chunking off, which would silently drop the reuse.
+        # The training top-k/top-p kernels do not reuse the logits' storage, so the
+        # setting would be silently ignored.
         generation = config.get("generation")
         if generation is not None and need_top_k_or_top_p_filtering(
             TrainingSamplingParams(top_k=generation["top_k"], top_p=generation["top_p"])
@@ -3109,7 +3124,9 @@ def setup_reference_model_state(
             reference_model = reference_model[0]
             reference_model.eval()
             # Store reference state dict on CPU
-            for name, item in reference_model.state_dict().items():
+            for name, item in reference_model.state_dict(keep_vars=True).items():
+                if is_shared_frozen_lora_param(item, use_peft):
+                    continue
                 if isinstance(item, torch.Tensor):
                     cpu_item = item.detach().to(
                         device="cpu", non_blocking=True, copy=True

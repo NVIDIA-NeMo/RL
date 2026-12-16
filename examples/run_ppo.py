@@ -110,7 +110,7 @@ def main() -> None:
 
     config = OmegaConf.to_container(config, resolve=True)
     check_outdated_config(config)
-    config = MasterConfig(**config)
+    config = MasterConfig.model_validate(config)
     print("Applied CLI overrides")
 
     if config.ppo.async_ppo is None:
@@ -123,6 +123,18 @@ def main() -> None:
             "ppo.value_training_mode=split is only supported by the "
             "SingleController PPO entrypoint (run_grpo_single_controller.py); "
             "the legacy PPO entrypoint requires whole_batch."
+        )
+    if config.ppo.masked_reward_policy != "exclude":
+        raise ValueError(
+            "ppo.masked_reward_policy=include is only supported by the "
+            "SingleController PPO entrypoint (run_grpo_single_controller.py)."
+        )
+    privilege_cfg = config.value.get("privileged_value")
+    if privilege_cfg is not None and privilege_cfg.enabled:
+        raise ValueError(
+            "value.privileged_value is only supported by "
+            "run_grpo_single_controller.py; the legacy PPO entrypoint would train "
+            "a blind critic."
         )
 
     # Print config

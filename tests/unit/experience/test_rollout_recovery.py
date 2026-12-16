@@ -77,6 +77,36 @@ def test_selection_restore_preserves_new_defaulted_fields(
     assert _selection_from_state(dataclasses.asdict(selection)) == selection
 
 
+@pytest.mark.parametrize("limit", [None, 1, 3])
+def test_selection_restore_preserves_physical_row_cap(limit: int | None) -> None:
+    selection = RolloutSelection(
+        ("response0",), (ActionOutputFlags(False, False),), max_rows_per_rollout=limit
+    )
+    assert _selection_from_state(dataclasses.asdict(selection)) == selection
+
+
+@pytest.mark.nemo_gym
+@pytest.mark.parametrize("version", [7, 8, 9, 10])
+def test_forest_recovery_upgrades_uncapped_selection(version: int) -> None:
+    state = _relabelled(_forest_sealed_ledger().state_dict(), version)
+    attempt = state["groups"][0]["siblings"][0]["attempts"][0]
+    descriptor = attempt["logical_selection"]
+    del descriptor["max_rows_per_rollout"]
+    restored = RolloutRecoveryLedger.from_state_dict(state)
+    selection = restored.get_group("g7").siblings[0].current_attempt.logical_selection
+    assert selection is not None
+    assert selection.max_rows_per_rollout is None
+
+
+@pytest.mark.nemo_gym
+def test_forest_recovery_requires_saved_row_cap() -> None:
+    state = _forest_sealed_ledger().state_dict()
+    descriptor = state["groups"][0]["siblings"][0]["attempts"][0]["logical_selection"]
+    del descriptor["max_rows_per_rollout"]
+    with pytest.raises(ValueError, match="every descriptor field"):
+        RolloutRecoveryLedger.from_state_dict(state)
+
+
 def _forest_sealed_ledger() -> RolloutRecoveryLedger:
     from nemo_rl.experience.reward_penalties import RewardChecks, RewardLogContext
 
@@ -118,6 +148,80 @@ def _forest_sealed_ledger() -> RolloutRecoveryLedger:
         )
     )
     return ledger
+
+
+@pytest.fixture
+def partially_sealed_ledger() -> RolloutRecoveryLedger:
+    ledger = RolloutRecoveryLedger()
+    group = _reserve(
+        ledger,
+        group_id="g7",
+        prompt_id="7",
+        prompt_payload=_prompt(),
+        expected_generations=2,
+        target_step=7,
+        start_weight_version=6,
+    )
+    _mutate(lambda cut: ledger.mark_group_dispatched(cut, "g7"))
+    owner = group.gate_rollout_id(0)
+    _mutate(
+        lambda cut: ledger.mark_sibling_sealed(
+            cut,
+            "g7",
+            generation_index=0,
+            gate_rollout_id=owner,
+            receipt={
+                "capture_key": owner,
+                "manifest": [{"staging_key": f"{owner}/call"}],
+            },
+            reward=0.5,
+            mask_sample=False,
+            resolved_agent_name="agent",
+            attribution_key="dataset:train",
+        )
+    )
+    return ledger
+
+
+def test_narrow_identity_and_routing_reads_do_not_copy_siblings(
+    monkeypatch: pytest.MonkeyPatch,
+    partially_sealed_ledger: RolloutRecoveryLedger,
+) -> None:
+    ledger = partially_sealed_ledger
+    group = ledger.get_group("g7")
+
+    def unexpected_copy(record: PromptGroupRecoveryRecord) -> None:
+        pytest.fail("identity/routing lookup copied the sibling group")
+
+    monkeypatch.setattr(ledger, "_copy_group", unexpected_copy)
+    assert ledger.current_gate_rollout_id("g7", 0) == group.gate_rollout_id(0)
+    assert ledger.finalization_routing("g7") == (
+        group.resolved_agent_name,
+        group.attribution_key,
+    )
+    for index in (-1, 2):
+        with pytest.raises(ValueError, match="outside group"):
+            ledger.current_gate_rollout_id("g7", index)
+    with pytest.raises(ValueError, match="unknown recovery group_id"):
+        ledger.current_gate_rollout_id("missing", 0)
+    with pytest.raises(ValueError, match="unknown recovery group_id"):
+        ledger.finalization_routing("missing")
+
+
+def test_narrow_identity_read_follows_replaced_dispatch(
+    partially_sealed_ledger: RolloutRecoveryLedger,
+) -> None:
+    ledger = partially_sealed_ledger
+    sealed = ledger.current_gate_rollout_id("g7", 0)
+    dropped = ledger.current_gate_rollout_id("g7", 1)
+    _mutate(
+        lambda cut: ledger.replace_dropped_dispatch(cut, "g7", generation_indices=[1])
+    )
+    assert ledger.current_gate_rollout_id("g7", 0) == sealed
+    assert ledger.current_gate_rollout_id("g7", 1) != dropped
+    assert ledger.current_gate_rollout_id("g7", 1) == ledger.get_group(
+        "g7"
+    ).gate_rollout_id(1)
 
 
 @pytest.mark.nemo_gym
@@ -790,6 +894,36 @@ def test_checkpoint_parser_defaults_optional_controller_fields() -> None:
     assert parsed.sampler_stamps_target_steps is None
 
 
+def test_sidecar_records_the_multi_harness_routes_it_ran_with() -> None:
+    routes = {
+        "selection": "nemo-rl-multi-harness-v1",
+        "candidates": [
+            [
+                "swe",
+                [["opencode_agent", "swe_opencode", 2.0], ["pi_agent", "swe_pi", 1.0]],
+            ]
+        ],
+    }
+    state = build_rollout_recovery_state(
+        RolloutRecoveryLedger(),
+        batch_shortfall={},
+        steps_allowed_short=set(),
+        sampler_stamps_target_steps=True,
+        multi_harness_routes=routes,
+    )
+
+    assert parse_rollout_recovery_state(state).multi_harness_routes == routes
+    # A sidecar saved before routes were recorded reads as saved without them.
+    old = parse_rollout_recovery_state(_sidecar_state(RolloutRecoveryLedger()))
+    assert old.multi_harness_routes is None
+    state["multi_harness_routes"] = {
+        "selection": "nemo-rl-multi-harness-v1",
+        "candidates": [["swe", [["opencode_agent", 2.0]]]],
+    }
+    with pytest.raises(TypeError, match="multi_harness_routes"):
+        parse_rollout_recovery_state(state)
+
+
 @pytest.mark.parametrize(
     ("field", "value", "error_type"),
     [
@@ -1441,6 +1575,9 @@ def test_missing_receipt_is_a_restart_safe_sealed_placeholder(
                         receipt=receipt,
                         reward=float(generation_index),
                         mask_sample=generation_index == 0,
+                        failure_kind="verifier_error"
+                        if generation_index == 0
+                        else None,
                     )
                 )
             )
@@ -1455,6 +1592,9 @@ def test_missing_receipt_is_a_restart_safe_sealed_placeholder(
                         receipt=receipt,
                         reward=float(generation_index),
                         mask_sample=generation_index == 0,
+                        failure_kind="verifier_error"
+                        if generation_index == 0
+                        else None,
                     )
                     for generation_index, receipt in enumerate(receipts)
                 },
@@ -1471,6 +1611,7 @@ def test_missing_receipt_is_a_restart_safe_sealed_placeholder(
         mask_sample,
         evidence,
         log_contexts,
+        failure_kinds,
     ) = restored.finalization_inputs("g7")
 
     assert physical_ids == gate_ids
@@ -1479,6 +1620,20 @@ def test_missing_receipt_is_a_restart_safe_sealed_placeholder(
     assert rewards == [0.0, 1.0]
     assert mask_sample == [True, False]
     assert log_contexts == [None, None]
+    # The raw kind survives a restart, so finalization can still tell an
+    # infrastructure failure from a policy-caused mask (exclude_infra).
+    assert failure_kinds == ["verifier_error", None]
+
+    # A version-8 ledger predates failure_kind and still loads, without one.
+    v8_state = copy.deepcopy(state)
+    v8_state["schema_version"] = 8
+    for group in v8_state["groups"]:
+        for sibling in group["siblings"]:
+            for attempt in sibling["attempts"]:
+                del attempt["failure_kind"], attempt["environment_task_index"]
+    assert RolloutRecoveryLedger.from_state_dict(v8_state).finalization_inputs("g7")[
+        7
+    ] == [None, None]
 
     state["schema_version"] = ROLLOUT_RECOVERY_SCHEMA_VERSION + 1
     with pytest.raises(ValueError, match="Unsupported rollout-recovery schema version"):
@@ -1551,6 +1706,18 @@ def test_turn_restore_target_is_persisted_separately_from_live_retry() -> None:
     assert restored.restore_level is RecoveryTargetLevel.TURN
 
 
+def _relabelled(state: dict[str, Any], version: int) -> dict[str, Any]:
+    """Return ``state`` labelled ``version`` (6 or later), without newer fields."""
+    old = copy.deepcopy(state)
+    old["schema_version"] = version
+    if version < 10:
+        for group in old["groups"]:
+            for sibling in group["siblings"]:
+                for attempt in sibling["attempts"]:
+                    del attempt["environment_task_index"]
+    return old
+
+
 def _pre_turn_recovery_state(state: dict[str, Any], version: int) -> dict[str, Any]:
     """Return ``state`` without turn-level recovery fields, labelled ``version``.
 
@@ -1565,6 +1732,7 @@ def _pre_turn_recovery_state(state: dict[str, Any], version: int) -> dict[str, A
         for sibling in group["siblings"]:
             for attempt in sibling["attempts"]:
                 del attempt["gym_instance_id"], attempt["gym_attempt"]
+                del attempt["environment_task_index"]
     return old
 
 
@@ -1664,8 +1832,7 @@ def test_turn_restart_preserves_gym_owner_and_advances_attempt(version: int) -> 
         )
     )
 
-    state = ledger.state_dict()
-    state["schema_version"] = version
+    state = _relabelled(ledger.state_dict(), version)
     if version == 6:
         state["groups"][0].pop("attribution_key")
     attempt_state = state["groups"][0]["siblings"][0]["attempts"][0]
@@ -2075,7 +2242,7 @@ def test_restore_without_agent_name_preserves_sealed_inputs(version: int) -> Non
     if version < 6:
         state = _pre_turn_recovery_state(state, version)
     else:
-        state["schema_version"] = version
+        state = _relabelled(state, version)
     for group in state["groups"]:
         group.pop("resolved_agent_name", None)
         group.pop("attribution_key", None)
@@ -2108,7 +2275,7 @@ def test_legacy_flat_checkpoint_restores_attribution_from_agent_name(
     if version < 6:
         state = _written_by_schema(state, version)
     else:
-        state["schema_version"] = version
+        state = _relabelled(state, version)
     group_state = state["groups"][0]
     group_state["resolved_agent_name"] = "flat-agent"
     group_state.pop("attribution_key", None)
@@ -2534,6 +2701,134 @@ def test_refused_restored_turn_stays_gym_owned() -> None:
         restored.get_group("g7").environment_episode(1)
         in restored.environment_inventory({"tools/replica-0"})["tools/replica-0"]
     )
+
+
+def _restored_turn_group_with_task_index(task_index: int) -> RolloutRecoveryLedger:
+    """Dispatch a turn group under ``task_index``, checkpoint it, and continue it."""
+    ledger = RolloutRecoveryLedger()
+    _reserve(
+        ledger,
+        group_id="g7",
+        admission_id="batch-7",
+        prompt_id="7",
+        prompt_payload=_prompt(),
+        expected_generations=2,
+        target_step=7,
+        start_weight_version=6,
+        restore_level=RecoveryTargetLevel.TURN,
+        admitted=True,
+    )
+    _mutate(
+        lambda cut: ledger.mark_group_dispatched(
+            cut,
+            "g7",
+            environment_instance_id="tools/replica-0",
+            environment_task_indices={0: task_index, 1: task_index},
+        )
+    )
+    restored = RolloutRecoveryLedger.from_state_dict(ledger.state_dict())
+    _bind(restored, "g7", _prompt())
+    episodes = restored.environment_inventory({"tools/replica-0"})["tools/replica-0"]
+    _mutate(
+        lambda cut: restored.prepare_for_restart(
+            cut,
+            continued_attempts={
+                ("tools/replica-0", episode.rollout_id, episode.attempt)
+                for episode in episodes
+            },
+        )
+    )
+    return restored
+
+
+def test_continued_turn_keeps_the_task_index_it_was_dispatched_with() -> None:
+    """Gym resumes a restored episode only for the task it recorded."""
+    restored = _restored_turn_group_with_task_index(5)
+
+    for sibling in restored.get_group("g7").siblings:
+        assert sibling.current_attempt.environment_attempt == 1
+        assert sibling.current_attempt.environment_task_index == 5
+
+    _mutate(
+        lambda cut: restored.mark_group_dispatched(
+            cut,
+            "g7",
+            environment_instance_id="tools/replica-0",
+            environment_task_indices={0: 5, 1: 5},
+        )
+    )
+    assert all(
+        sibling.current_attempt.environment_task_index == 5
+        for sibling in restored.get_group("g7").siblings
+    )
+
+
+def test_continued_turn_refuses_a_new_task_index() -> None:
+    restored = _restored_turn_group_with_task_index(5)
+
+    with pytest.raises(ValueError, match="must keep its task index"):
+        _mutate(
+            lambda cut: restored.mark_group_dispatched(
+                cut,
+                "g7",
+                environment_instance_id="tools/replica-0",
+                environment_task_indices={0: 5, 1: 9},
+            )
+        )
+
+
+def test_task_index_must_be_recorded_for_every_dispatched_row() -> None:
+    ledger = RolloutRecoveryLedger()
+    _reserve(
+        ledger,
+        group_id="g7",
+        admission_id="batch-7",
+        prompt_id="7",
+        prompt_payload=_prompt(),
+        expected_generations=2,
+        target_step=7,
+        start_weight_version=6,
+        restore_level=RecoveryTargetLevel.TURN,
+        admitted=True,
+    )
+
+    with pytest.raises(ValueError, match="must cover every dispatched"):
+        _mutate(
+            lambda cut: ledger.mark_group_dispatched(
+                cut,
+                "g7",
+                environment_instance_id="tools/replica-0",
+                environment_task_indices={0: 5},
+            )
+        )
+
+
+def test_schema_9_attempts_restore_without_a_task_index() -> None:
+    """A checkpoint from before the field restores; its continuations start over."""
+    ledger = RolloutRecoveryLedger()
+    _dispatched_turn_group(ledger)
+    state = ledger.state_dict()
+    state["schema_version"] = 9
+    for sibling in state["groups"][0]["siblings"]:
+        for attempt in sibling["attempts"]:
+            del attempt["environment_task_index"]
+
+    restored = RolloutRecoveryLedger.from_state_dict(state)
+
+    assert all(
+        sibling.current_attempt.environment_task_index is None
+        for sibling in restored.get_group("g7").siblings
+    )
+
+
+def test_current_schema_requires_the_task_index_field() -> None:
+    ledger = RolloutRecoveryLedger()
+    _dispatched_turn_group(ledger)
+    state = ledger.state_dict()
+    del state["groups"][0]["siblings"][0]["attempts"][0]["environment_task_index"]
+
+    with pytest.raises(ValueError, match="missing environment_task_index"):
+        RolloutRecoveryLedger.from_state_dict(state)
 
 
 def test_refusal_requires_a_dispatched_attempt() -> None:

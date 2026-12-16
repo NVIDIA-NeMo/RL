@@ -38,27 +38,27 @@ workers are built from them meanwhile (:class:`ChatEngineFactory`).
 from __future__ import annotations
 
 import asyncio
-import base64
 import importlib
+import json
 import logging
-import os
+import string
 import threading
 import time
 import uuid
 from collections.abc import Coroutine
-from typing import Any, AsyncGenerator, Optional, TypedDict
+from typing import TYPE_CHECKING, Any, AsyncGenerator, Optional, TypedDict
 
 from dynamo.llm import PythonAsyncEngine
-from dynamo.llm.exceptions import HttpError, InvalidArgument
+from dynamo.llm.exceptions import HttpError, InvalidArgument, RoutedEngineError
 
 from nemo_rl.models.generation.dynamo.engine_adapter import weight_free_model_path
 from nemo_rl.models.generation.dynamo.managed_runtime import (
-    RAY_ADDRESS_ENV,
-    RENDER_WORKERS_ENV,
+    ChatProcessorOptions,
     read_chat_capture,
     read_chat_settings,
 )
 from nemo_rl.models.generation.dynamo.vllm.render_pool import (
+    RenderedCall,
     RenderPool,
     RestoredReply,
 )
@@ -68,6 +68,9 @@ from nemo_rl.models.generation.gym_call import (
     GymCallResult,
     GymRequestFields,
 )
+
+if TYPE_CHECKING:
+    from nemo_rl.models.generation.vllm.prompt_and_capture import PreparedPrompt
 
 LOGGER = logging.getLogger(__name__)
 
@@ -80,12 +83,15 @@ CALL_KEY = "nemo_rl"
 
 
 class ForwardedMedia(TypedDict):
-    """A media call's render, in the template's coordinates."""
+    """A media call's request, which the engine renders again to process its media."""
 
-    # The render's multimodal input, pickled then base64-encoded.
-    inputs: str
-    # The template's token ids, which the input's placeholders index.
+    # The chat request the frontend rendered, messages included.
+    body: dict[str, Any]
+    # The frontend's template ids, which the engine's render must match.
     template_token_ids: list[int]
+    # The key vLLM gets for each media item in place of the engine's own hash
+    # of it, by modality (router_media_key).
+    mm_hashes: dict[str, list[str]]
 
 
 class ForwardedCall(TypedDict):
@@ -131,21 +137,35 @@ class GymEngineReply(TypedDict, total=False):
 _DYNAMO_ONLY_FIELDS = {"nvext", "chat_template_args", "unsupported_fields"}
 
 
-def _capture_refusal_ack(extras: GymCallExtras) -> str:
-    """Gym's acknowledgement that a capture call was refused before it ran.
+def _refusal_error(
+    context: Any,
+    extras: GymCallExtras,
+    *,
+    status: int,
+    message: str,
+    acknowledge: bool,
+) -> Exception:
+    """The error that answers a refused call as the native server does.
 
-    The native route sends it as a header; Dynamo's frontend forwards only an
-    error's status and message, so it ends the message instead.
+    A 400 carries ``message``. Dynamo answers any other status with the status's
+    standard text and only logs ``message``. With ``acknowledge``, Gym is told
+    its capture call was refused before it ran, in the native route's header.
     """
-    if extras.ng_capture is None or extras.ng_measure:
-        # Native's /tokenize never acknowledges a measure call.
-        return ""
-    # Deferred: Gym is installed wherever a call carries ng_capture.
-    from nemo_gym.token_id_capture.external_capture import (
-        dynamo_capture_refusal_suffix,
-    )
+    # Native's /tokenize never acknowledges a measure call.
+    if acknowledge and extras.ng_capture is not None and not extras.ng_measure:
+        # Deferred: Gym is installed wherever a call carries ng_capture.
+        from nemo_gym.token_id_capture.protocols import CAPTURE_REFUSAL_HEADER
 
-    return dynamo_capture_refusal_suffix(extras.ng_capture["model_call_id"])
+        if not context.set_response_header(
+            CAPTURE_REFUSAL_HEADER, extras.ng_capture["model_call_id"]
+        ):
+            LOGGER.warning(
+                "The frontend could not carry %s for a refused capture call",
+                CAPTURE_REFUSAL_HEADER,
+            )
+    if status == 400:
+        return InvalidArgument(message)
+    return HttpError(status, message)
 
 
 # Free-form JSON the client wrote (a tool's parameters, a response_format
@@ -154,6 +174,80 @@ def _capture_refusal_ack(extras: GymCallExtras) -> str:
 _CLIENT_JSON_KEYS = frozenset(
     {"parameters", "schema", "mm_processor_kwargs", "media_io_kwargs"}
 )
+
+
+def media_router_id(mm_hash: str) -> Optional[int]:
+    """The ID Dynamo's router knows a media item by; None for an item without one.
+
+    The first 16 hex digits of the hash vLLM's processor gave the item, a whole
+    hex digest of 64 or 128 digits. Any other string is a caller's own ID for
+    the item and has none: cut to 16 digits, two could become one key in vLLM.
+    """
+    if len(mm_hash) in (64, 128) and all(d in string.hexdigits for d in mm_hash):
+        return int(mm_hash[:16], 16)
+    return None
+
+
+def router_media_key(mm_hash: str) -> str:
+    """``mm_hash`` in the one form Dynamo reads a media ID from on a KV event.
+
+    The ID's 16 hex digits and 48 zeros, as Dynamo marks a forwarded media hash
+    (``mark_mm_hash_for_extra_key`` in Rust; ``mark_forwarded_mm_hashes_for_routing``
+    in ``dynamo/vllm/multimodal_utils/request_processor.py``).
+    vLLM puts an item's hash on the events of the blocks the item is in, so the
+    engine gives vLLM this, made from the frontend's hash, in place of its own:
+    a hash covers the model's path, which the two need not spell alike. An item
+    without an ID keeps its hash.
+    """
+    media_id = media_router_id(mm_hash)
+    return mm_hash if media_id is None else f"{media_id:016x}" + "0" * 48
+
+
+def _media_routing_info(
+    rendered: RenderedCall, plan: PreparedPrompt, *, kv_block_size: int
+) -> Optional[dict[str, Any]]:
+    """What Dynamo's router hashes a media call's prefix from; None without media IDs.
+
+    The router matches prefixes by token ID, and media of one size renders to
+    the same placeholder IDs whatever it shows. So each block of the prompt
+    also names the media items in it, which is how the router hashes the block
+    of an engine's KV event that carries those items' IDs.
+    """
+    # Deferred: utils imports vLLM.
+    from nemo_rl.models.generation.vllm.utils import remap_multimodal_placeholders
+
+    try:
+        features = remap_multimodal_placeholders(
+            template_token_ids=rendered.template_token_ids,
+            final_token_ids=plan.prompt_token_ids,
+            mm_placeholders=rendered.media_features,
+            splice=plan.splice,
+        )
+    except ValueError:
+        # The engine moves the same ranges and fails the call with the reason.
+        return None
+    # Only whole blocks are hashed.
+    blocks: list[Optional[dict[str, Any]]] = [None] * (
+        len(plan.prompt_token_ids) // kv_block_size
+    )
+    for feature in (f for modality in features.values() for f in modality):
+        media_id = media_router_id(feature.mm_hash)
+        if media_id is None:
+            continue
+        # As vLLM keys a block, for items on separate ranges: by every item
+        # whose placeholder range reaches into it, a repeated item named twice.
+        first = feature.offset // kv_block_size
+        last = (feature.offset + feature.length - 1) // kv_block_size
+        for index in range(first, min(last + 1, len(blocks))):
+            block = blocks[index] = blocks[index] or {"mm_objects": []}
+            block["mm_objects"].append({"mm_hash": media_id, "offsets": []})
+    if not any(blocks):
+        return None
+    return {
+        "routing_token_ids": plan.prompt_token_ids,
+        "block_mm_infos": blocks,
+        "expanded_prompt_len": len(plan.prompt_token_ids),
+    }
 
 
 def _drop_none(value: Any) -> Any:
@@ -179,7 +273,8 @@ class _CaptureSource:
     for the frontend: capture starts after the engines register.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, options: ChatProcessorOptions) -> None:
+        self._options = options
         self._prefix_cache: Any = None
         # Calls run resolve_prefix on several threads at once; connect once.
         self._connect_lock = threading.Lock()
@@ -200,21 +295,20 @@ class _CaptureSource:
                     )
         return resolve_admission_prefix(serving_admission, self._prefix_cache)
 
-    @staticmethod
-    def _connect() -> Any:
+    def _connect(self) -> Any:
         import ray
 
         from nemo_rl.data_plane import build_data_plane_client
         from nemo_rl.data_plane.tq_token_sink import ChainPrefixCache, TQTokenSource
 
-        capture = read_chat_capture()
+        capture = read_chat_capture(self._options.capture_file)
         if capture is None:
             raise RuntimeError(
                 "a token-capture call reached the Dynamo frontend before token "
                 "capture was set up for it"
             )
         if not ray.is_initialized():
-            ray.init(address=os.environ[RAY_ADDRESS_ENV], log_to_driver=False)
+            ray.init(address=self._options.ray_address, log_to_driver=False)
         client = build_data_plane_client(
             capture["data_plane"], bootstrap=False, segment_size=0
         )
@@ -279,11 +373,14 @@ class NemoRLChatEngine:
         pool: RenderPool,
         routed_engine: Any,
         spec: dict[str, Any],
+        kv_block_size: int,
         capture: _CaptureSource,
     ):
         self._pool = pool
         self._routed_engine = routed_engine
         self._generation = spec["generation"]
+        # The size of the blocks the router hashes a request in.
+        self._kv_block_size = kv_block_size
         self._capture = capture
         # The first call, and the first one served, each log once: what the
         # frontend's start-up cost NeMo-Gym's first step.
@@ -300,15 +397,14 @@ class NemoRLChatEngine:
             (request.get("nvext") or {}).get("annotations") or ()
         )
         if extras is None:
-            raise HttpError(
-                400,
+            raise InvalidArgument(
                 "NeMo RL's Dynamo frontend serves NeMo-Gym's calls (the "
                 "nemo_rl:gym: annotation) on chat; NeMo RL's own rollouts use "
-                "/v1/completions.",
+                "/v1/completions."
             )
         try:
             chunk = await self._serve(request, extras, context)
-        except HttpError:
+        except (HttpError, InvalidArgument, RoutedEngineError):
             raise
         except Exception as error:
             # The steps before the engine refuse a call with these, as
@@ -316,8 +412,13 @@ class NemoRLChatEngine:
             failure = error_reply(error)
             if failure is None:
                 raise
-            ack = _capture_refusal_ack(extras) if failure.acknowledge else ""
-            raise HttpError(failure.status, failure.message + ack) from error
+            raise _refusal_error(
+                context,
+                extras,
+                status=failure.status,
+                message=failure.message,
+                acknowledge=failure.acknowledge,
+            ) from error
         yield chunk
 
     async def _serve(
@@ -363,6 +464,9 @@ class NemoRLChatEngine:
             )
         request_fields: set[str] = set(GymRequestFields.model_fields)
         body.update(extras.model_dump(include=request_fields))
+        if extras.priority is not None:
+            # The adapter hands the rendered request's priority to vLLM.
+            body["priority"] = extras.priority
         first_call, self._first_call = self._first_call, False
         steps = _StepTimes()
         info = await self._pool.info()
@@ -390,10 +494,14 @@ class NemoRLChatEngine:
                 finish_reason="stop",
             )
         media: Optional[ForwardedMedia] = None
-        if rendered.multimodal is not None:
+        if rendered.has_media:
             media = ForwardedMedia(
-                inputs=base64.b64encode(rendered.multimodal).decode(),
+                body=body,
                 template_token_ids=rendered.template_token_ids,
+                mm_hashes={
+                    modality: [router_media_key(item.mm_hash) for item in items]
+                    for modality, items in rendered.media_features.items()
+                },
             )
         wire: ForwardedCall = {
             "prepared_prompt": plan.to_json(),
@@ -415,12 +523,23 @@ class NemoRLChatEngine:
             "annotations": [GYM_CALL_ANNOTATION],
             "extra_args": {CALL_KEY: wire},
         }
+        if media is not None:
+            routing_info = _media_routing_info(
+                rendered, plan, kv_block_size=self._kv_block_size
+            )
+            if routing_info is not None:
+                preprocessed["mm_routing_info"] = routing_info
         engine_data = await self._call_engine(preprocessed, context)
         steps.mark("engine")
         if (refusal := engine_data.get("refusal")) is not None:
             # The engine refused the call before it ran, with the native status.
-            ack = _capture_refusal_ack(extras) if refusal["acknowledge"] else ""
-            raise HttpError(refusal["status"], refusal["message"] + ack)
+            raise _refusal_error(
+                context,
+                extras,
+                status=refusal["status"],
+                message=refusal["message"],
+                acknowledge=refusal["acknowledge"],
+            )
         result = GymCallResult.model_validate(engine_data["result"])
         reply_request = rendered.request
         if result.ng_commit_coords is not None:
@@ -457,11 +576,12 @@ class NemoRLChatEngine:
                 data = item.data()
                 if data and data.get("engine_data"):
                     engine_data = data["engine_data"]
+        except RoutedEngineError:
+            # An engine that is gone or overloaded: the status its error maps to.
+            raise
         except (ValueError, InvalidArgument) as error:
-            # Dynamo raises an engine's error as a ValueError, or from 1.7 the
-            # engine adapter's InvalidArgument as itself (not a ValueError), and
-            # would answer either with 400. The engine sends every status it means
-            # as a refusal, so anything raised is an engine failure: 500, as natively.
+            # Dynamo would answer either with 400, but the engine sends every status
+            # it means as a refusal: this is an engine failure, 500 as natively.
             raise HttpError(500, str(error)) from error
         if engine_data is None:
             raise HttpError(500, "the engine returned no result for this call")
@@ -522,8 +642,9 @@ class ChatEngineFactory:
     engines register the same ``policy.generation``.
     """
 
-    def __init__(self) -> None:
-        self._capture = _CaptureSource()
+    def __init__(self, options: ChatProcessorOptions) -> None:
+        self._options = options
+        self._capture = _CaptureSource(options)
         # The workers started at launch and the settings they were built from
         # (None until those arrive), until a registration takes them.
         self._early_pool: Optional[RenderPool] = None
@@ -531,13 +652,14 @@ class ChatEngineFactory:
         # Held here: the event loop keeps only a weak reference to its tasks.
         self._tasks: list[asyncio.Task[None]] = []
 
-    def start_render_workers(self) -> None:
+    def start_render_workers(self, chat_settings_file: str) -> None:
         """Start the render workers before any engine registers.
 
-        Call it on the frontend's loop, in a run that serves chat.
+        Call it on the frontend's loop, in a run that serves chat. The workers
+        are built from the settings the driver writes to ``chat_settings_file``.
         """
         self._early_pool = self._new_pool(start=True)
-        self._run(self._build_early_pool(self._early_pool))
+        self._run(self._build_early_pool(self._early_pool, chat_settings_file))
 
     def _run(self, work: Coroutine[Any, Any, None]) -> None:
         task = asyncio.get_running_loop().create_task(work)
@@ -545,21 +667,22 @@ class ChatEngineFactory:
         self._tasks.append(task)
 
     def _new_pool(self, *, start: bool) -> RenderPool:
-        pool = RenderPool(workers=int(os.environ[RENDER_WORKERS_ENV]))
+        pool = RenderPool(workers=self._options.render_workers)
         if start:
             self._run(_start_chat_workers(pool))
         return pool
 
-    async def _build_early_pool(self, pool: RenderPool) -> None:
+    async def _build_early_pool(
+        self, pool: RenderPool, chat_settings_file: str
+    ) -> None:
         """Build ``pool`` from the settings an engine sends before it loads."""
         launched = time.monotonic()
-        while (runtime_data := read_chat_settings()) is None:
+        while (runtime_data := read_chat_settings(chat_settings_file)) is None:
             if self._early_pool is not pool:
                 return
             await asyncio.sleep(0.2)
         spec = runtime_data[RUNTIME_DATA_KEY]
-        # The directory an engine registers from; registration brings Dynamo's
-        # copy of the same files.
+        # The model's config and tokenizer files; registration brings Dynamo's copy.
         model_dir = await weight_free_model_path(spec["generation"]["model_name"])
         if self._early_pool is not pool:
             # The engines registered meanwhile, and their settings built it.
@@ -634,6 +757,25 @@ class ChatEngineFactory:
             )
             pool.build(spec, mdc.local_dir())
         engine = NemoRLChatEngine(
-            pool=pool, routed_engine=routed_engine, spec=spec, capture=self._capture
+            pool=pool,
+            routed_engine=routed_engine,
+            spec=spec,
+            # The block size the engines registered for their KV events.
+            kv_block_size=json.loads(mdc.to_json_str())["kv_cache_block_size"],
+            capture=self._capture,
         )
         return PythonAsyncEngine(engine.generate, asyncio.get_running_loop())
+
+
+def provider(config: Any, options: dict[str, Any]) -> Any:
+    """Dynamo's custom chat processor provider: NeMo RL's ``chat_engine_factory``.
+
+    The frontend calls it once, on its event loop, with its own configuration and
+    the ``--dyn-chat-processor-config`` the managed runtime launched it with.
+    """
+    del config
+    chat_options = ChatProcessorOptions(**options)
+    factory = ChatEngineFactory(chat_options)
+    if chat_options.chat_settings_file is not None:
+        factory.start_render_workers(chat_options.chat_settings_file)
+    return factory.chat_engine_factory

@@ -12,8 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import os
 import sys
+import types
 
 import pytest
 import ray
@@ -524,6 +526,28 @@ def test_custom_environment_variables_override_existing(
     assert custom_value == "overridden_value", (
         f"Expected CUSTOM_OVERRIDE=overridden_value, got {custom_value}"
     )
+
+    worker_group.shutdown(force=True)
+
+
+def test_excluded_driver_environment_variables_are_not_forwarded(
+    register_test_actor, virtual_cluster, monkeypatch
+):
+    """Test that NRL_WORKER_ENV_EXCLUDE drops both driver values and explicit env_vars."""
+    monkeypatch.setenv("DUMMY_DRIVER_ONLY", "driver_value")
+    monkeypatch.setenv("DUMMY_EXPLICIT", "driver_value")
+    monkeypatch.setenv("NRL_WORKER_ENV_EXCLUDE", "DUMMY_DRIVER_ONLY,DUMMY_EXPLICIT")
+
+    worker_group = RayWorkerGroup(
+        cluster=virtual_cluster,
+        remote_worker_builder=RayWorkerBuilder(register_test_actor),
+        workers_per_node=1,
+        env_vars={"DUMMY_EXPLICIT": "explicit_value"},
+    )
+    worker = worker_group.workers[0]
+
+    assert ray.get(worker.get_env_var.remote("DUMMY_DRIVER_ONLY")) is None
+    assert ray.get(worker.get_env_var.remote("DUMMY_EXPLICIT")) is None
 
     worker_group.shutdown(force=True)
 
@@ -1247,6 +1271,32 @@ def test_get_nsight_config_extra_options():
         }
 
 
+def test_get_nsight_config_extra_options_null_removes_default():
+    """A null value in NRL_NSYS_EXTRA_OPTIONS removes that built-in default."""
+    from unittest.mock import patch
+
+    from nemo_rl.distributed.worker_group_utils import (
+        get_nsight_config_if_pattern_matches,
+    )
+
+    with (
+        patch(
+            "nemo_rl.distributed.worker_group_utils.NRL_NSYS_WORKER_PATTERNS",
+            "*policy*",
+        ),
+        patch(
+            "nemo_rl.distributed.worker_group_utils.NRL_NSYS_PROFILE_STEP_RANGE", "1:2"
+        ),
+        patch(
+            "nemo_rl.distributed.worker_group_utils.NRL_NSYS_EXTRA_OPTIONS",
+            {"cuda-graph-trace": None},
+        ),
+    ):
+        nsight = get_nsight_config_if_pattern_matches("policy_worker")["nsight"]
+    assert "cuda-graph-trace" not in nsight
+    assert nsight["capture-range"] == "cudaProfilerApi"
+
+
 def test_nrl_nsys_extra_options_parsing():
     """_parse_extra_options accepts an empty string, rejects non-JSON and non-dict payloads."""
     import pytest
@@ -1374,6 +1424,183 @@ def test_environment_variable_precedence_full(
                 os.environ[key] = original_env[key]
             else:
                 os.environ.pop(key, None)
+
+
+class _RecordingWorker:
+    """Stands in for a Ray actor class: returns the options create_worker passes to it."""
+
+    @classmethod
+    def options(cls, **options):
+        return types.SimpleNamespace(remote=lambda *args, **kwargs: options)
+
+
+@pytest.mark.parametrize(
+    "num_gpus,sample_gpu_metrics,expected",
+    [
+        (1, True, "5"),
+        (0.5, True, "5"),  # the group that holds the cluster's claim, on a shared GPU
+        (0.5, False, None),  # another group on that GPU
+        (0, True, None),  # no GPU
+    ],
+)
+def test_create_worker_resolves_worker_gpu_metrics(
+    num_gpus, sample_gpu_metrics, expected, monkeypatch
+):
+    """RayWorkerBuilder points "worker" GPU metrics at the worker's bundle GPU."""
+    from unittest.mock import patch
+
+    initializer_cls = (
+        RayWorkerBuilder.IsolatedWorkerInitializer.__ray_metadata__.modified_class
+    )
+    worker_cls = _RecordingWorker
+    initializer = initializer_cls(f"{worker_cls.__module__}.{worker_cls.__name__}")
+    monkeypatch.setattr(
+        "nemo_rl.utils.nsys.NRL_NSYS_EXTRA_OPTIONS", {"gpu-metrics-devices": "worker"}
+    )
+    pg = object()
+    with patch(
+        "nemo_rl.distributed.virtual_cluster.get_bundle_gpu_id", return_value=5
+    ) as probe:
+        options = initializer.create_worker(
+            placement_group=pg,
+            placement_group_bundle_index=3,
+            num_gpus=num_gpus,
+            sample_gpu_metrics=sample_gpu_metrics,
+            runtime_env={"nsight": {"t": "cuda,nvtx"}},
+        )
+    nsight = options["runtime_env"]["nsight"]
+    assert nsight.get("gpu-metrics-devices") == expected
+    if expected is None:
+        probe.assert_not_called()
+    else:
+        probe.assert_called_once_with(pg, 3)
+    assert options["num_gpus"] == num_gpus
+
+
+def test_create_worker_samples_no_gpu_metrics_unless_its_group_was_chosen(monkeypatch):
+    """create_worker alone never samples: only RayWorkerGroup, via the cluster claim, opts in."""
+    from unittest.mock import patch
+
+    initializer_cls = (
+        RayWorkerBuilder.IsolatedWorkerInitializer.__ray_metadata__.modified_class
+    )
+    worker_cls = _RecordingWorker
+    initializer = initializer_cls(f"{worker_cls.__module__}.{worker_cls.__name__}")
+    monkeypatch.setattr(
+        "nemo_rl.utils.nsys.NRL_NSYS_EXTRA_OPTIONS", {"gpu-metrics-devices": "worker"}
+    )
+    with patch("nemo_rl.distributed.virtual_cluster.get_bundle_gpu_id") as probe:
+        options = initializer.create_worker(
+            placement_group=object(),
+            placement_group_bundle_index=3,
+            num_gpus=1,
+            runtime_env={"nsight": {"t": "cuda,nvtx"}},
+        )
+    assert "gpu-metrics-devices" not in options["runtime_env"]["nsight"]
+    probe.assert_not_called()
+
+
+class _OuterVllmWorkerAtTpAbove1(_RecordingWorker):
+    """Like the outer vLLM actor at TP>1: configure_worker gives up the GPU."""
+
+    @staticmethod
+    def configure_worker(num_gpus, bundle_indices=None, num_gpus_per_node=None):
+        return {"num_gpus": 0}, None, None, None
+
+
+def test_create_worker_gpu_metrics_follow_configure_worker_num_gpus(monkeypatch):
+    """The outer vLLM actor at TP>1 asks for a GPU, but configure_worker drops it;
+    it must not sample the GPU its inner TP worker runs on."""
+    from unittest.mock import patch
+
+    initializer_cls = (
+        RayWorkerBuilder.IsolatedWorkerInitializer.__ray_metadata__.modified_class
+    )
+    worker_cls = _OuterVllmWorkerAtTpAbove1
+    initializer = initializer_cls(f"{worker_cls.__module__}.{worker_cls.__name__}")
+    monkeypatch.setattr(
+        "nemo_rl.utils.nsys.NRL_NSYS_EXTRA_OPTIONS", {"gpu-metrics-devices": "worker"}
+    )
+    with patch("nemo_rl.distributed.virtual_cluster.get_bundle_gpu_id") as probe:
+        options = initializer.create_worker(
+            placement_group=object(),
+            placement_group_bundle_index=3,
+            num_gpus=1,
+            sample_gpu_metrics=True,
+            runtime_env={"nsight": {"t": "cuda,nvtx"}},
+        )
+    assert "gpu-metrics-devices" not in options["runtime_env"]["nsight"]
+    probe.assert_not_called()
+    assert options["num_gpus"] == 0
+
+
+class _ProfiledWorkerOnSharedGpu(_RecordingWorker):
+    """A profiled worker on a GPU it shares with another worker group."""
+
+    @staticmethod
+    def configure_worker(num_gpus, bundle_indices=None, num_gpus_per_node=None):
+        return {"num_gpus": 0.5}, None, None, {"nsight": {"t": "cuda,nvtx"}}
+
+
+def test_only_the_first_group_on_a_cluster_samples_gpu_metrics(monkeypatch, caplog):
+    """Two training groups on one cluster (distillation's teacher and student):
+    only the first group's workers get the GPU-metrics flag."""
+    from unittest.mock import patch
+
+    fqn = f"{__name__}._ProfiledWorkerOnSharedGpu"
+    monkeypatch.setitem(ACTOR_ENVIRONMENT_REGISTRY, fqn, PY_EXECUTABLES.SYSTEM)
+    monkeypatch.setattr(
+        "nemo_rl.utils.nsys.NRL_NSYS_EXTRA_OPTIONS", {"gpu-metrics-devices": "worker"}
+    )
+    initializer_cls = (
+        RayWorkerBuilder.IsolatedWorkerInitializer.__ray_metadata__.modified_class
+    )
+
+    def start_initializer(actor_fqn, *args, **kwargs):
+        # The pooled initializer, run here: create_worker returns the actor options.
+        impl = initializer_cls(actor_fqn, *args, **kwargs)
+        return types.SimpleNamespace(
+            create_worker=types.SimpleNamespace(
+                remote=lambda *a, **kw: ray.put(impl.create_worker(*a, **kw))
+            )
+        )
+
+    monkeypatch.setattr(
+        RayWorkerBuilder,
+        "IsolatedWorkerInitializer",
+        types.SimpleNamespace(
+            options=lambda **_: types.SimpleNamespace(remote=start_initializer)
+        ),
+    )
+    cluster = RayVirtualCluster(
+        bundle_ct_per_node_list=[2],
+        use_gpus=False,
+        max_colocated_worker_groups=2,
+        name="shared",
+    )
+    groups = []
+    try:
+        with (
+            patch(
+                "nemo_rl.distributed.virtual_cluster.get_bundle_gpu_id", return_value=5
+            ),
+            caplog.at_level(logging.INFO, logger="nemo_rl.distributed.virtual_cluster"),
+        ):
+            for name in ("teacher", "student"):
+                groups.append(
+                    RayWorkerGroup(cluster, RayWorkerBuilder(fqn), name_prefix=name)
+                )
+        teacher, student = (
+            [options["runtime_env"]["nsight"] for options in group.workers]
+            for group in groups
+        )
+        assert [n.get("gpu-metrics-devices") for n in teacher] == ["5", "5"]
+        assert all("gpu-metrics-devices" not in n for n in student)
+        assert "in teacher's reports; student's reports have none" in caplog.text
+    finally:
+        for group in groups:
+            group.shutdown(force=True)  # ray.kill on the fake handles is caught
+        cluster.shutdown()
 
 
 def test_large_init_args_reach_every_worker_through_the_object_store(

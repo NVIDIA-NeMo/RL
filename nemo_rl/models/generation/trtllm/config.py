@@ -16,6 +16,11 @@ from typing import Any, Literal, NotRequired, TypedDict, cast
 
 from pydantic import BaseModel
 
+from nemo_rl.models.generation.disagg_layout import (
+    as_dict,
+    replica_width_from,
+    resolve_disagg_layout,
+)
 from nemo_rl.models.generation.interfaces import DisaggConfig, GenerationConfig
 
 
@@ -88,6 +93,11 @@ class TrtllmSpecificArgs(TrtllmEngineKnobs):
     # training and "auto" for evaluation; an explicit value is kept. Shared by
     # both engine roles, so it is not a per-role override.
     load_format: NotRequired[str]
+    # Logprobs mode: "processed_logprobs" (post temperature/top-k/top-p) or
+    # "raw_logprobs" (pre-processing). Unset falls back to raw logprobs,
+    # matching vllm_cfg.logprobs_mode. Training with top-k/top-p filtering
+    # requires "processed_logprobs".
+    logprobs_mode: NotRequired[Literal["processed_logprobs", "raw_logprobs"]]
     # With precision="fp8", use MXFP8 (UE8M0 1x32 scales) instead of 128x128 block-FP8.
     is_mx: NotRequired[bool]
     expose_http_server: NotRequired[bool]
@@ -133,24 +143,6 @@ class TrtllmConfig(GenerationConfig):
     trtllm_kwargs: NotRequired[dict[str, Any]]
 
 
-def _as_dict(raw: Any) -> dict[str, Any]:
-    if raw is None:
-        return {}
-    if isinstance(raw, BaseModel):
-        return raw.model_dump(exclude_unset=True)
-    return dict(raw)
-
-
-def resolve_disagg_layout(config: TrtllmConfig) -> DisaggConfig:
-    """``generation.disaggregation`` as its schema.
-
-    Absent is the same as present-and-disabled: every field carries its default
-    on :class:`DisaggConfig`, so callers read attributes unconditionally
-    instead of re-deriving a default per key at the call site.
-    """
-    return DisaggConfig.model_validate(_as_dict(config.get("disaggregation")))
-
-
 def _deep_merge(base: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
     """``update`` over ``base``, nested dicts merged key by key; inputs untouched."""
     merged = dict(base)
@@ -160,6 +152,92 @@ def _deep_merge(base: dict[str, Any], update: dict[str, Any]) -> dict[str, Any]:
         else:
             merged[key] = value
     return merged
+
+
+def requires_kv_cache_manager_v1(engine_cfg: dict[str, Any]) -> bool:
+    """Whether TRT-LLM's KV cache manager V1 is required to avoid KVCM2 refit crashes.
+
+    TRT-LLM v1.4.0rc6 defaults ``KvCacheConfig.use_kv_cache_manager_v2=True``,
+    whose ``clear_reusable_blocks()`` asserts zero open KV caches. During
+    in-flight weight updates (both aggregated and PD-disaggregated),
+    ``reset_prefix_cache()`` is called while KV caches remain open, tripping
+    that assertion until upstream TRT-LLM PR #20095 lands in a release.
+    """
+    return bool(engine_cfg.get("in_flight_weight_updates", False))
+
+
+def validate_kv_cache_v2_compatibility(
+    engine_cfg: dict[str, Any],
+    trtllm_kwargs: dict[str, Any] | None,
+    *,
+    disagg_enabled: bool,
+    label: str = "trtllm_cfg",
+) -> None:
+    """Reject explicit KVCM2 / non-CPP transceiver settings when V1 is required.
+
+    Args:
+        engine_cfg: Engine config whose ``in_flight_weight_updates`` flag
+            decides whether V1 is required.
+        trtllm_kwargs: Merged ``trtllm_kwargs`` for this engine, or ``None``.
+        disagg_enabled: Whether PD disaggregation is enabled; also checks
+            ``cache_transceiver_config``.
+        label: Config path included in the error message.
+
+    Raises:
+        ValueError: If V1 is required and
+            ``kv_cache_config.use_kv_cache_manager_v2`` is neither ``None`` nor
+            ``False``, or under disaggregation
+            ``cache_transceiver_config.transceiver_runtime`` is neither
+            ``None`` nor ``"CPP"``.
+    """
+    if not requires_kv_cache_manager_v1(engine_cfg):
+        return
+    kwargs = trtllm_kwargs or {}
+    kv_cache_cfg = kwargs.get("kv_cache_config")
+    if isinstance(kv_cache_cfg, dict):
+        use_v2 = kv_cache_cfg.get("use_kv_cache_manager_v2")
+        if use_v2 is not None and use_v2 is not False:
+            raise ValueError(
+                f"TRT-LLM in-flight weight updates do not support "
+                f"kv_cache_config.use_kv_cache_manager_v2={use_v2!r} "
+                f"({label}). KV cache manager V2 asserts zero open KV caches "
+                f"in clear_reusable_blocks() during weight refit; omit "
+                f"use_kv_cache_manager_v2 or set it to False."
+            )
+    if disagg_enabled:
+        transceiver_cfg = kwargs.get("cache_transceiver_config")
+        if isinstance(transceiver_cfg, dict):
+            runtime = transceiver_cfg.get("transceiver_runtime")
+            if runtime is not None and runtime != "CPP":
+                raise ValueError(
+                    f"TRT-LLM PD disaggregation with in-flight weight updates "
+                    f"does not support "
+                    f"cache_transceiver_config.transceiver_runtime={runtime!r} "
+                    f"({label}). Disaggregated engines use KV cache manager V1, "
+                    f"which requires transceiver_runtime='CPP'; omit "
+                    f"transceiver_runtime or set it to 'CPP'."
+                )
+
+
+def validate_trtllm_kv_cache_config(config: TrtllmConfig) -> None:
+    """Validate KVCM2 / transceiver compatibility across all engine roles."""
+    disagg_enabled = resolve_disagg_layout(config).enabled
+    if disagg_enabled:
+        for role in ("prefill", "decode"):
+            role_cfg = role_engine_config(config, role)
+            validate_kv_cache_v2_compatibility(
+                role_cfg,
+                role_cfg.get("trtllm_kwargs"),
+                disagg_enabled=True,
+                label=f"trtllm_cfg.{role}_engine",
+            )
+    else:
+        validate_kv_cache_v2_compatibility(
+            cast(dict[str, Any], config["trtllm_cfg"]),
+            config.get("trtllm_kwargs"),
+            disagg_enabled=False,
+            label="trtllm_cfg",
+        )
 
 
 def resolve_role_overrides(config: TrtllmConfig) -> TrtllmConfig:
@@ -247,9 +325,11 @@ def replica_width(config: TrtllmConfig) -> int:
     layout = resolve_disagg_layout(config)
     if not layout.enabled:
         return int(config["trtllm_cfg"]["tensor_parallel_size"])
-    return layout.num_prefill_engines * role_tensor_parallel_size(
-        config, "prefill"
-    ) + layout.num_decode_engines * role_tensor_parallel_size(config, "decode")
+    return replica_width_from(
+        layout,
+        prefill_width=role_tensor_parallel_size(config, "prefill"),
+        decode_width=role_tensor_parallel_size(config, "decode"),
+    )
 
 
 def resolve_disagg_server_config(config: TrtllmConfig) -> TrtllmDisaggServerConfig:
@@ -260,7 +340,7 @@ def resolve_disagg_server_config(config: TrtllmConfig) -> TrtllmDisaggServerConf
     sizes the engine fleet NeMo RL creates, this is forwarded to TRT-LLM's
     ``DisaggServerConfig``.
     """
-    raw = _as_dict(config["trtllm_cfg"].get("disagg_server"))
+    raw = as_dict(config["trtllm_cfg"].get("disagg_server"))
     # Caught ahead of extra="forbid" only to point at where the key belongs.
     misplaced = sorted(set(raw) & set(DisaggConfig.model_fields))
     if misplaced:
@@ -270,3 +350,44 @@ def resolve_disagg_server_config(config: TrtllmConfig) -> TrtllmDisaggServerConf
             f"layout belongs in generation.disaggregation."
         )
     return TrtllmDisaggServerConfig.model_validate(raw)
+
+
+_VALID_TRTLLM_LOGPROBS_MODES = ("processed_logprobs", "raw_logprobs")
+
+
+def resolve_trtllm_logprobs_mode(
+    config: TrtllmConfig,
+) -> Literal["processed_logprobs", "raw_logprobs"] | None:
+    """Return the configured ``trtllm_cfg.logprobs_mode`` (``None`` means raw).
+
+    Mirrors ``resolve_vllm_logprobs_mode``: validates explicit values and leaves
+    unset as ``None`` (which maps to TRT-LLM's ``"raw"`` logprobs mode).
+    """
+    logprobs_mode = (config.get("trtllm_cfg") or {}).get("logprobs_mode")
+    if logprobs_mode is not None and logprobs_mode not in _VALID_TRTLLM_LOGPROBS_MODES:
+        raise ValueError(
+            f"Unsupported generation.trtllm_cfg.logprobs_mode={logprobs_mode!r}; "
+            f"expected one of {_VALID_TRTLLM_LOGPROBS_MODES}."
+        )
+    return cast(Literal["processed_logprobs", "raw_logprobs"] | None, logprobs_mode)
+
+
+def to_trtllm_sampling_logprobs_mode(
+    logprobs_mode: str | None,
+    *,
+    greedy: bool = False,
+) -> Literal["processed", "raw"]:
+    """Map NeMo-RL's ``logprobs_mode`` to TRT-LLM's ``SamplingParams.logprobs_mode``.
+
+    Greedy decoding always uses ``"raw"``; otherwise ``"processed_logprobs"``
+    maps to ``"processed"`` and ``"raw_logprobs"`` or ``None`` (unset) maps to
+    ``"raw"``.
+    """
+    if logprobs_mode is not None and logprobs_mode not in _VALID_TRTLLM_LOGPROBS_MODES:
+        raise ValueError(
+            f"Unsupported generation.trtllm_cfg.logprobs_mode={logprobs_mode!r}; "
+            f"expected one of {_VALID_TRTLLM_LOGPROBS_MODES}."
+        )
+    if greedy or logprobs_mode != "processed_logprobs":
+        return "raw"
+    return "processed"
