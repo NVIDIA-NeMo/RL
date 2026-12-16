@@ -656,11 +656,15 @@ class TQWorkerMixin:
         data = _materialize_fetched(
             td,
             local_batch=local_batch,
-            layout=layout,
+            layout="jagged" if layout == "padded" else layout,
             pad_value_dict=pad_value_dict,
             pad_to_seqlen=pad_to_seqlen,
             tags=meta.tags,
         )
+        if layout == "padded":
+            data = pad_batch(
+                data, pad_value_dict, pad_to_seqlen, skip=MICROBATCH_PADDED_FIELDS
+            )
         data = self._maybe_assemble_routed_experts(meta, data)
         trace_tq_fetch_payload(
             stage=meta.task_name or "unknown",

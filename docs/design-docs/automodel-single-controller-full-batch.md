@@ -12,6 +12,7 @@ Lookahead zero and one are covered by nightly recipes; lookahead four has been e
 Dense and MoE models use the same lifecycle.
 Expert parallelism uses AutoModel's existing MoE mesh, dispatcher, gradient synchronization, and distributed clipping.
 Configure expert parallelism and the dispatcher through the existing AutoModel settings.
+Router Replay (R3) is supported on the native GRPO path with `policy.router_replay.enabled: true`, `context_parallel_size: 1`, and vLLM prefix caching enabled (see the [Router Replay guide](../guides/router-replay.md#automodel-policy-backend)).
 Supported expert layouts, model architectures, and weight-refit formats remain subject to the AutoModel and generation backends.
 
 Packing, dynamic batching, HSDP, CPU offload, LoRA, draft training, VLM, quantization, PPO, distillation, dynamic sampling, token capture, and colocation are outside the supported scope.
