@@ -47,10 +47,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 import torch
+from transformers import CONFIG_MAPPING, AutoConfig
 
 from nemo_rl.models.generation.score_centering import (
     extract_output_score_centering_samples,
@@ -694,7 +696,14 @@ def test_glm_decoder_sp_moe_patch_warns_on_unknown_source(
     assert "vLLM 0.35 source shape was not found" in caplog.text
 
 
+@pytest.fixture
+def isolated_auto_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    # AutoConfig has no unregister API; keep worker registrations local to each test.
+    monkeypatch.setattr(CONFIG_MAPPING, "_extra_content", {})
+
+
 @pytest.mark.vllm
+@pytest.mark.usefixtures("isolated_auto_config")
 def test_every_vllm_source_patch_applies_to_installed_vllm(
     monkeypatch, tmp_path, caplog
 ):
@@ -837,6 +846,13 @@ def _install_fake_vllm_modules(monkeypatch):
     vllm_module.logger = logger_module
     monkeypatch.setitem(sys.modules, "vllm", vllm_module)
     monkeypatch.setitem(sys.modules, "vllm.logger", logger_module)
+    # External Gym can run vLLM 0.32, whose configs module lacks FlintConfig.
+    transformers_utils = types.ModuleType("vllm.transformers_utils")
+    transformers_utils.configs = types.ModuleType("vllm.transformers_utils.configs")
+    monkeypatch.setitem(sys.modules, "vllm.transformers_utils", transformers_utils)
+    monkeypatch.setitem(
+        sys.modules, "vllm.transformers_utils.configs", transformers_utils.configs
+    )
 
 
 def _stub_vllm_patches(monkeypatch, captured_extra_env_vars):
@@ -858,6 +874,30 @@ def _stub_vllm_patches(monkeypatch, captured_extra_env_vars):
         monkeypatch.setattr(patches, patch_name, lambda _logger: None)
 
 
+@pytest.mark.vllm
+@pytest.mark.usefixtures("isolated_auto_config")
+def test_apply_vllm_patches_registers_flint(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _stub_vllm_patches(monkeypatch, [])
+    (tmp_path / "config.json").write_text('{"model_type": "flint", "num_experts": 256}')
+
+    assert "flint" not in CONFIG_MAPPING, (
+        "Transformers now supports Flint natively. Remove the Flint registration "
+        "from _apply_vllm_patches and delete this test."
+    )
+    patches._apply_vllm_patches()
+
+    config = AutoConfig.from_pretrained(tmp_path)
+    assert config.model_type == "flint"
+    assert config.num_experts == 256
+
+    with patch.object(AutoConfig, "register") as register:
+        patches._apply_vllm_patches()
+        register.assert_not_called()
+
+
+@pytest.mark.usefixtures("isolated_auto_config")
 def test_apply_vllm_patches_forwards_extra_env_vars(monkeypatch):
     _install_fake_vllm_modules(monkeypatch)
     captured_extra_env_vars = []

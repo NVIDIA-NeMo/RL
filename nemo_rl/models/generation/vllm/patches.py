@@ -1223,7 +1223,8 @@ def _apply_vllm_patches(
     *,
     extra_env_vars: list[str] | None = None,
 ) -> None:
-    # Import lazily so importing the worker module does not import vLLM.
+    # Keep the generation environment's dependencies out of worker module imports.
+    from transformers import CONFIG_MAPPING, AutoConfig
     from vllm.logger import init_logger
 
     patch_logger = init_logger("vllm_patch")
@@ -1237,3 +1238,12 @@ def _apply_vllm_patches(
     _patch_vllm_radio_final_layernorm(patch_logger)
     _patch_vllm_nano_vl_projector_loader(patch_logger)
     _patch_vllm_glm_decoder_sequence_parallel_moe(patch_logger)
+
+    # ModelFlag calls AutoConfig before vLLM registers Flint. Remove when the
+    # vLLM environment uses Transformers >= 5.21.0 (huggingface/transformers#49824).
+    if "flint" not in CONFIG_MAPPING:
+        from vllm.transformers_utils import configs
+
+        # External Gym pools can use older vLLM images without Flint support.
+        if hasattr(configs, "FlintConfig"):
+            AutoConfig.register("flint", configs.FlintConfig)
