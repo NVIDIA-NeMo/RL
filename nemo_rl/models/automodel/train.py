@@ -24,7 +24,7 @@ Key differences from megatron approach:
 """
 
 from collections import defaultdict
-from contextlib import AbstractContextManager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, nullcontext
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, Callable, Iterator, Optional, Tuple, Union
@@ -54,6 +54,7 @@ from nemo_rl.algorithms.loss import (
     prepare_loss_input,
 )
 from nemo_rl.algorithms.loss.interfaces import LossFunction, LossInputType
+from nemo_rl.algorithms.loss.loss_functions import CrossTokenizerDistillationLossFn
 from nemo_rl.algorithms.loss.loss_input import sampler_support_logprobs
 from nemo_rl.algorithms.utils import mask_filtered_logprobs_outside_tokens
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -72,6 +73,7 @@ from nemo_rl.models.automodel.router_replay import (
     ReplayGate,
     microbatch_replay_context,
 )
+from nemo_rl.models.automodel.window_controls import collect_window_controls
 from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.utils.sequence_lengths import to_cpu_int_tuple
 
@@ -588,6 +590,62 @@ def automodel_forward_backward(
         if isinstance(post_processing_fn, LossPostProcessor)
         else None
     )
+    loss_fn = (
+        post_processing_fn.loss_fn
+        if isinstance(post_processing_fn, LossPostProcessor)
+        else None
+    )
+    window_loss = None
+    if (
+        not forward_only
+        and isinstance(loss_fn, CrossTokenizerDistillationLossFn)
+        and loss_fn.logical_window_controls
+        and (loss_fn.dynamic_loss_scaling or loss_fn.kd_loss_mode == "select_teacher")
+    ):
+        if draft_runtime is not None:
+            raise NotImplementedError(
+                "Window controls do not support draft co-training"
+            )
+        if (
+            dp_size != 1
+            or cp_size != 1
+            or (
+                torch.distributed.is_initialized()
+                and torch.distributed.get_world_size() != 1
+            )
+        ):
+            raise NotImplementedError(
+                "Window controls currently support DP1/TP1/CP1 only"
+            )
+        window = list(data_iterator)
+        collect_window_controls(
+            model=model,
+            data=window,
+            loss_fn=loss_fn,
+            forward=lambda replay: automodel_forward_backward(
+                model=model,
+                data_iterator=iter(replay),
+                post_processing_fn=post_processing_fn,
+                device_mesh=device_mesh,
+                padding_token_id=padding_token_id,
+                autocast_context_factory=autocast_context_factory,
+                forward_only=True,
+                allow_flash_attn_args=allow_flash_attn_args,
+                global_valid_seqs=global_valid_seqs,
+                global_valid_toks=global_valid_toks,
+                sampling_params=sampling_params,
+                sequence_dim=sequence_dim,
+                dp_size=dp_size,
+                cp_size=cp_size,
+                num_global_batches=num_global_batches,
+                num_valid_microbatches=num_valid_microbatches,
+                router_replay_gates=router_replay_gates,
+            ),
+            num_valid_microbatches=num_valid_microbatches,
+        )
+        window_loss = loss_fn
+        data_iterator = iter(window)
+
     if draft_runtime is not None:
         from nemo_rl.models.automodel.draft.runtime import draft_capture_ctx
 
@@ -600,7 +658,9 @@ def automodel_forward_backward(
     else:
         capture_ctx = nullcontext()
 
-    with capture_ctx:
+    with ExitStack() as stack, capture_ctx:
+        if window_loss is not None:
+            stack.callback(window_loss.end_logical_window_control)
         for mb_idx, processed_mb in enumerate(data_iterator):
             # Call optional callback at start of microbatch
             if on_microbatch_start is not None:

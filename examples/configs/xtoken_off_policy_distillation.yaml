@@ -51,6 +51,7 @@ loss_fn:
   kl_loss_weight: 1.0         # P-KL only
   ce_loss_scale: 0.1          # P-KL only
   dynamic_loss_scaling: true  # P-KL only
+  logical_window_controls: false  # Share detached controls across Automodel microbatches (DP1/TP1/CP1).
   # ---- Multi-teacher aggregation (defaults reproduce single-teacher) ----
   # kd_loss_mode: how per-teacher KD terms are combined.
   #   "sum"             -> total_kd = Σ_i weight_i * KD_i  (default)

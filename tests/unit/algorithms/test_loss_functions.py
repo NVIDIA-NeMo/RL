@@ -35,6 +35,7 @@ from nemo_rl.algorithms.loss.interfaces import MetricNormalizer
 from nemo_rl.algorithms.loss.loss_functions import CrossTokenizerDistillationLossFn
 from nemo_rl.algorithms.utils import calculate_kl
 from nemo_rl.algorithms.x_token.loss_utils import (
+    LocalizedAlignment,
     build_exact_token_map,
     chunk_average_log_probs,
     localize_alignment,
@@ -2780,6 +2781,74 @@ def _ct_loss_cfg(projection_path, *, gold_loss):
         "teacher_gold_loss": [None],
         "teacher_xtoken_loss": [None],
     }
+
+
+@pytest.mark.parametrize("mode", ["sum", "select_teacher"])
+def test_cross_tokenizer_window_controls_match_unsplit_loss_and_gradient(
+    mode: str,
+) -> None:
+    """The rows prefer different teachers and have unequal valid token counts."""
+    cfg = _ct_loss_cfg(None, gold_loss=False)
+    cfg.update(
+        logical_window_controls=True,
+        kd_loss_mode=mode,
+        dynamic_loss_scaling=mode == "sum",
+        temperature=1.0,
+        vocab_topk=_CT_V_STUDENT,
+        projection_matrix_paths=[None, None],
+        teacher_vocab_sizes=[_CT_V_STUDENT] * 2,
+        teacher_weights=[0.5, 0.5],
+        teacher_gold_loss=[None, None],
+        teacher_xtoken_loss=[None, None],
+    )
+    loss_fn = CrossTokenizerDistillationLossFn(cfg)
+    ids = torch.zeros(2, 4, dtype=torch.long)
+    mask = torch.tensor([[0.0, 1, 1, 1], [0.0, 1, 0, 0]])
+    student = torch.linspace(-1, 1, 48).reshape(2, 4, _CT_V_STUDENT).requires_grad_()
+    teachers = torch.zeros(2, 2, 4, _CT_V_STUDENT)
+    teachers[0, 0, :, 0] = 3.0
+    teachers[1, 1, :, 0] = 5.0
+
+    def forward(rows: slice) -> torch.Tensor:
+        samples = torch.ones_like(mask[rows, 0])
+        align = LocalizedAlignment(
+            sample_mask=samples,
+            student_input_ids=ids[rows],
+            student_token_mask=mask[rows],
+        )
+        loss, _ = loss_fn(
+            data=BatchedDataDict(
+                {
+                    "input_ids": ids[rows],
+                    "sample_mask": samples,
+                    "token_mask": mask[rows],
+                }
+            ),
+            global_valid_seqs=torch.tensor(2),
+            global_valid_toks=mask.sum(),
+            logits=student[rows],
+            student_logits_contig=student[rows],
+            teacher_full_logits_by_idx={i: teachers[i, rows] for i in range(2)},
+            aligns_by_idx={0: align, 1: align},
+        )
+        return loss
+
+    reference = forward(slice(None))
+    expected_grad = torch.autograd.grad(reference, student)[0]
+    rows = [slice(0, 1), slice(1, 2)]
+    local = forward(rows[0]) + forward(rows[1])
+    # A detached CE/KD ratio can preserve the scalar loss while changing its gradient.
+    local_grad = torch.autograd.grad(local, student)[0]
+    assert not torch.allclose(local_grad, expected_grad)
+    with torch.no_grad():
+        loss_fn.begin_logical_window_control_collection()
+        for part in rows:
+            forward(part)
+        loss_fn.finalize_logical_window_control_collection()
+    actual = forward(rows[0]) + forward(rows[1])
+    loss_fn.end_logical_window_control()
+    torch.testing.assert_close(actual, reference)
+    torch.testing.assert_close(torch.autograd.grad(actual, student)[0], expected_grad)
 
 
 def _ct_gold_data(student_chunk_id, teacher_chunk_id, pair_valid, sample_mask):
