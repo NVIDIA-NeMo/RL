@@ -568,8 +568,16 @@ def _maybe_merge_lora_weight(
     if not (hasattr(module, "lora_A") and hasattr(module, "lora_B")):
         return tensor
 
-    lora_a = _full_tensor_if_dtensor(module.lora_A.weight)
-    lora_b = _full_tensor_if_dtensor(module.lora_B.weight)
+    lora_a = (
+        module.lora_A.weight.full_tensor()
+        if isinstance(module.lora_A.weight, DTensor)
+        else module.lora_A.weight
+    )
+    lora_b = (
+        module.lora_B.weight.full_tensor()
+        if isinstance(module.lora_B.weight, DTensor)
+        else module.lora_B.weight
+    )
     # LinearLoRA._init_adapter always sets ``scale = alpha / dim``.
     scale = getattr(module, "scale", 1.0)
 
@@ -745,13 +753,19 @@ class AutomodelPolicyWorkerImpl(
             config_updates=checkpoint_config,
         )
 
-        # Capture the base plus any donor adapter before loading the live
-        # policy so that resuming a run does not move its KL reference.
+        # Set up model and optimizer.
+        # When a reference policy is needed on a resumed run, defer the NeMo RL
+        # checkpoint load: setup_model_and_optimizer restores `weights_path`
+        # internally, and capturing the reference from the restored model would
+        # re-anchor the KL reference to the resumed step on every resume (a
+        # rolling anchor), granting the policy a fresh drift budget per resume.
+        # Instead, build the model from the pristine base weights, capture the
+        # reference, then load the checkpoint below.
         defer_checkpoint_load = init_reference_model and bool(weights_path)
         if defer_checkpoint_load:
             print(
                 "Deferring NeMo RL checkpoint load until after the KL reference "
-                "is captured from the initial policy; the 'No weights path provided' "
+                "is captured from base weights; the 'No weights path provided' "
                 "message from setup_model_and_optimizer is expected on this path."
             )
         model_and_optimizer_state = setup_model_and_optimizer(
@@ -804,6 +818,9 @@ class AutomodelPolicyWorkerImpl(
                 "automodel_kwargs.backend.fake_balanced_gate off."
             )
 
+        # Initialize reference model if requested. With deferred loading the
+        # model still holds the base (model_name) weights here, so the KL
+        # reference stays anchored to the same policy across resumes.
         self.reference_model_state_dict = None
         if init_reference_model:
             self.reference_model_state_dict = setup_reference_model_state(

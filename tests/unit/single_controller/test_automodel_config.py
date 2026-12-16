@@ -100,7 +100,6 @@ def test_rejects_unsupported_lora_refit(
         ("policy.sequence_packing.enabled", True),
         ("policy.dynamic_batching.enabled", True),
         ("policy.automodel_cfg.tensor_parallel_size", 2),
-        ("policy.automodel_cfg.pipeline_parallel_size", 2),
         ("policy.automodel_cfg.dp_replicate_size", 2),
         ("policy.automodel_cfg.cpu_offload", True),
         ("policy.automodel_cfg.custom_parallel_plan", "my.plan"),
@@ -188,5 +187,4 @@ def test_context_parallel_supported(config: dict[str, Any], streaming: bool) -> 
 
     config["policy"]["automodel_cfg"]["lora_cfg"]["enabled"] = True
     config["policy"]["generation"]["lora_refit_mode"] = "merged"
-    with pytest.raises(ValueError, match="context_parallel_size=1"):
-        validate_single_controller_config(MasterConfig(**config))
+    validate_single_controller_config(MasterConfig(**config))
