@@ -1000,10 +1000,7 @@ def validate_model_paths(
     # Existing HF path: cfg["model_name"] is an HF model name or local HF checkpoint.
     hf_model_name = config["model_name"]
 
-    # Megatron-FSDP parameters are DTensors and cannot be initialized from the
-    # ordinary cached torch_dist conversion.  Bridge supports loading HF weights
-    # directly into the FSDP shards, so resolve the local HF snapshot and use it
-    # as the pretrained source instead of creating/reusing a torch_dist cache.
+    # Megatron-FSDP loads HF weights into its shards directly: no torch_dist conversion.
     if _use_megatron_fsdp(config):
         if os.path.isdir(hf_model_name):
             hf_snapshot_path = hf_model_name
@@ -3181,9 +3178,6 @@ def handle_model_import(
         # validate_model_paths() already confirmed both exist, so nothing to do.
         return
 
-    # Megatron-FSDP is initialized directly from the local HuggingFace
-    # snapshot by Bridge's checkpoint loader.  There is no intermediate
-    # torch_dist conversion to create (or force-recreate).
     if _use_megatron_fsdp(config):
         return
 
