@@ -738,9 +738,35 @@ def test_partial_dispatch_moe_ep2(
     )
 
 
+CP_CASES = pytest.mark.parametrize(
+    "expert_parallel_size,lora_targets",
+    [
+        pytest.param(1, (), id="dense"),
+        pytest.param(2, (), id="moe_ep2"),
+        pytest.param(1, ("*_proj",), id="dense_lora"),
+        pytest.param(2, ("*experts",), id="moe_ep2_lora"),
+    ],
+)
+
+
+def _save_initial_adapter(policy: Policy, tmp_path: Path) -> Path | None:
+    """Share the random LoRA A initialization across independently created workers."""
+    if not policy.cfg["automodel_cfg"]["lora_cfg"]["enabled"]:
+        return None
+    adapter = tmp_path / "initial_adapter"
+    policy.save_checkpoint(str(adapter), is_final_checkpoint=True)
+    policy.finalize_async_save()
+    return adapter
+
+
 @pytest.mark.timeout(900)
-@pytest.mark.parametrize("expert_parallel_size", [1, 2], ids=["dense", "moe_ep2"])
-def test_full_batch_split_cp2_matches_cp1(request, expert_parallel_size: int) -> None:
+@CP_CASES
+def test_full_batch_split_cp2_matches_cp1(
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    expert_parallel_size: int,
+    lora_targets: tuple[str, ...],
+) -> None:
     """Chunked CP=2 matches unchunked CP=1 for dense and MoE/EP full-batch SC."""
     if torch.cuda.device_count() < NUM_GPUS:
         pytest.skip("Requires two CUDA GPUs")
@@ -759,9 +785,11 @@ def test_full_batch_split_cp2_matches_cp1(request, expert_parallel_size: int) ->
         expert_parallel_size=expert_parallel_size,
         logprob_chunk_size=None,
         context_parallel_size=1,
+        lora_targets=lora_targets,
     )
     data = _make_grpo_batch(policy.cfg["train_global_batch_size"])
     try:
+        adapter = _save_initial_adapter(policy, tmp_path)
         _add_logprobs(policy, data)
         cp1_results = _run_split(policy, data)
     finally:
@@ -774,6 +802,8 @@ def test_full_batch_split_cp2_matches_cp1(request, expert_parallel_size: int) ->
         expert_parallel_size=expert_parallel_size,
         logprob_chunk_size=16,
         context_parallel_size=2,
+        lora_targets=lora_targets,
+        donor=adapter,
     )
     try:
         cp2_results = _run_split(policy, data)
@@ -790,9 +820,12 @@ def test_full_batch_split_cp2_matches_cp1(request, expert_parallel_size: int) ->
 
 
 @pytest.mark.timeout(900)
-@pytest.mark.parametrize("expert_parallel_size", [1, 2], ids=["dense", "moe_ep2"])
+@CP_CASES
 def test_streaming_split_cp2_matches_full_batch_cp2(
-    request, expert_parallel_size: int
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    expert_parallel_size: int,
+    lora_targets: tuple[str, ...],
 ) -> None:
     """Streaming SC with CP=2 matches full-batch SC with CP=2 across changing seqlens."""
     if torch.cuda.device_count() < NUM_GPUS:
@@ -812,6 +845,7 @@ def test_streaming_split_cp2_matches_full_batch_cp2(
         expert_parallel_size=expert_parallel_size,
         logprob_chunk_size=None,
         context_parallel_size=2,
+        lora_targets=lora_targets,
     )
     data = _make_grpo_batch(policy.cfg["train_global_batch_size"])
     # Make the first chunk strictly shorter than the second chunk so streaming
@@ -826,6 +860,7 @@ def test_streaming_split_cp2_matches_full_batch_cp2(
     data["token_mask"] = data["attention_mask"].clone()
     data["token_mask"][:, :8] = 0
     try:
+        adapter = _save_initial_adapter(policy, tmp_path)
         _add_logprobs(policy, data)
         full_results = _run_split(policy, data, partial_dispatch=False)
     finally:
@@ -838,6 +873,8 @@ def test_streaming_split_cp2_matches_full_batch_cp2(
         expert_parallel_size=expert_parallel_size,
         logprob_chunk_size=None,
         context_parallel_size=2,
+        lora_targets=lora_targets,
+        donor=adapter,
     )
     try:
         stream_results = _run_split(

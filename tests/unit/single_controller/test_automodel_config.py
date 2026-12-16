@@ -333,23 +333,20 @@ def test_automodel_sc_rejects_positive_example_nll(
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
 @pytest.mark.parametrize("is_replay_enabled", [False, True])
+@pytest.mark.parametrize("use_lora", [False, True], ids=["full_params", "lora"])
 def test_context_parallel_supported(
-    config: dict[str, Any], streaming: bool, is_replay_enabled: bool
+    config: dict[str, Any], streaming: bool, is_replay_enabled: bool, use_lora: bool
 ) -> None:
     config["policy"]["automodel_cfg"]["context_parallel_size"] = 2
     config["policy"]["router_replay"] = {"enabled": is_replay_enabled}
+    if use_lora:
+        config["policy"]["automodel_cfg"]["lora_cfg"]["enabled"] = True
+        config["policy"]["generation"]["lora_refit_mode"] = "merged"
     if streaming:
         config["async_rl"]["min_groups_for_streaming_train"] = 1
     master = MasterConfig(**config)
     check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     validate_single_controller_config(master)
-
-    config["policy"]["automodel_cfg"]["lora_cfg"]["enabled"] = True
-    config["policy"]["generation"]["lora_refit_mode"] = "merged"
-    with pytest.raises(ValueError, match="context_parallel_size"):
-        check_unsupported_feature(
-            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
-        )
 
 
 @pytest.mark.parametrize(
