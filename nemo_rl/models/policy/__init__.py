@@ -16,6 +16,7 @@ from typing import Annotated, Any, Literal, NotRequired, TypedDict, Union
 
 from pydantic import BaseModel, Field
 
+from nemo_rl.config.constants import BLOCK_DRAFT_ALGOS
 from nemo_rl.models.generation.interfaces import GenerationConfig
 from nemo_rl.models.policy.draft_config import (
     DFlashDraftConfig,
@@ -50,14 +51,14 @@ def _patch_transformers_tokenizer_class_set():
     import transformers
     from packaging.version import Version as PkgVersion
 
-    # Transformers 5.18.0 still ships both registry entries, so the patch remains
+    # Transformers 5.21.1 still ships both registry entries, so the patch remains
     # load-bearing across the currently supported backend environments.
     # TODO: remove this patch (and the assert below) once the deepseek_v3
     # entries actually disappear upstream.
     # https://github.com/NVIDIA-NeMo/RL/issues/2764
-    assert PkgVersion(transformers.__version__) < PkgVersion("5.20.0"), (
+    assert PkgVersion(transformers.__version__) < PkgVersion("5.24.0"), (
         f"transformers {transformers.__version__} detected. "
-        "The deepseek_v3 tokenizer-blocklist patch was verified against <5.20. "
+        "The deepseek_v3 tokenizer-blocklist patch was verified against <5.24. "
         "Check if the upstream fix now applies and remove this patch if so."
     )
 
@@ -530,8 +531,8 @@ class MegatronConfig(TypedDict):
     # rows for the local expert count (Nano-30B: >=256 rows at 16 local experts,
     # >=1024 at 64); smaller capacities fail CUDA-graph capture.
     inference_flashinfer_mxfp8_token_capacity: NotRequired[int | None]
-    # InferenceTopKRouter requires moe_router_num_groups=None
-    # (used when transformer_impl='inference_optimized')
+    # Setup clears a single router group (num_groups=1) to None on every model:
+    # InferenceTopKRouter requires None, and training must route the same way.
     moe_router_num_groups: NotRequired[int | None]
     moe_router_group_topk: NotRequired[int | None]
     # Transformer implementation backing the model. 'inference_optimized'
@@ -672,9 +673,6 @@ class MegatronConfig(TypedDict):
     zero_train_gen_mismatch: NotRequired[bool]
 
 
-# Block drafters propose a whole anchored block per step and exist only on
-# the Automodel co-training path; eagle3 additionally runs on Megatron.
-BLOCK_DRAFT_ALGOS = ("dspark", "dflash")
 DRAFT_ALGOS = ("eagle3", *BLOCK_DRAFT_ALGOS)
 
 
