@@ -16,11 +16,15 @@
 
 import os
 from collections.abc import Mapping
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from nemo_rl.models.generation.disagg_layout import plan_engines, resolve_disagg_layout
 from nemo_rl.models.generation.dynamo.config import dynamo_cfg, dynamo_enabled
-from nemo_rl.models.generation.interfaces import DisaggConfig, sampler_replay_enabled
+from nemo_rl.models.generation.interfaces import (
+    DisaggConfig,
+    GenerationConfig,
+    sampler_replay_enabled,
+)
 
 WorkerRole = Literal["aggregated", "prefill", "decode"]
 ENGINE_SLOT_ENV = "NRL_VLLM_ENGINE_SLOT"
@@ -62,7 +66,7 @@ def resolve_dynamo_disaggregation(config: Mapping[str, Any]) -> DisaggConfig:
             raise ValueError(
                 f"Dynamo P/D does not support user-supplied vllm_kwargs.{key}"
             )
-    if sampler_replay_enabled(config):
+    if sampler_replay_enabled(cast(GenerationConfig, config)):
         raise ValueError("Dynamo P/D does not yet support sampler replay")
     return layout
 
@@ -85,4 +89,4 @@ def dynamo_worker_role(config: Mapping[str, Any]) -> WorkerRole:
     )
     if rank < 0 or rank // width >= len(roles):
         raise ValueError("Dynamo worker rank is outside the generation fleet")
-    return roles[rank // width]
+    return cast(WorkerRole, roles[rank // width])
