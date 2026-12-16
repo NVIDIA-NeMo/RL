@@ -1204,9 +1204,10 @@ def test_recovery_replays_step_7_without_readmitting_the_batch(
         controller._sampler = sampler
         controller._rollout_manager = rollout_manager
         controller._master_config = SimpleNamespace(
+            rollout_staging_partition=None,
             token_capture=SimpleNamespace(
                 enabled=False, forest=SimpleNamespace(enabled=False)
-            )
+            ),
         )
         controller._resume = ResumeSource(
             path=str(tmp_path),
@@ -1340,9 +1341,10 @@ async def _turn_recovery_restart(
         manager=rollout_manager,
     )
     controller._master_config = SimpleNamespace(
+        rollout_staging_partition=None,
         token_capture=SimpleNamespace(
             enabled=False, forest=SimpleNamespace(enabled=False)
-        )
+        ),
     )
     # A rollout snapshot, which holds Gym state; a test of a trainer checkpoint
     # clears from_rollout_snapshot.
@@ -1685,9 +1687,10 @@ def test_recovery_readmits_one_reserved_batch_only_once(tmp_path) -> None:
         controller._sampler = sampler
         controller._rollout_manager = rollout_manager
         controller._master_config = SimpleNamespace(
+            rollout_staging_partition=None,
             token_capture=SimpleNamespace(
                 enabled=False, forest=SimpleNamespace(enabled=False)
-            )
+            ),
         )
         controller._resume = ResumeSource(
             path=str(tmp_path),
@@ -1859,9 +1862,10 @@ def test_recovery_load_does_not_require_every_unfinished_group_to_fit_at_once(
         controller._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
         controller._rollout_manager = rollout_manager
         controller._master_config = SimpleNamespace(
+            rollout_staging_partition=None,
             token_capture=SimpleNamespace(
                 enabled=False, forest=SimpleNamespace(enabled=False)
-            )
+            ),
         )
         controller._resume = ResumeSource(
             path=str(tmp_path),

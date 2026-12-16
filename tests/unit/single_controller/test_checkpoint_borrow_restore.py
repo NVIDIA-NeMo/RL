@@ -159,6 +159,7 @@ def _manager(
 ) -> _TrackingRolloutManager:
     manager = object.__new__(_TrackingRolloutManager)
     manager._impl = generation
+    manager._native_sampler = False
     manager._tokenizer = None
     manager._num_generations_per_prompt = _GROUP_SIZE
     manager._rollout_recovery_config = RolloutRecoveryConfig()
@@ -244,6 +245,7 @@ def _controller(
         grpo=controller._algo_cfg,
         checkpointing=CheckpointingConfig.model_construct(load_replay_buffer=True),
         token_capture=TokenCaptureConfig(),
+        rollout_staging_partition=None,
         loss_fn=SimpleNamespace(resolved_normalization="global_token_mean"),
     )
     controller._dataloader = loader
