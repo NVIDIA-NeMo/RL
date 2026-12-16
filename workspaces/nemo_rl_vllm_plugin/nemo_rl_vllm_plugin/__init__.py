@@ -38,6 +38,7 @@ CHANGE_MODULES = (
     "speculative",
     "nsight",
     "actor",
+    "refit",
 )
 
 

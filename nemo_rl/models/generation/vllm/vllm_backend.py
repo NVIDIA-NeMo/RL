@@ -25,6 +25,7 @@ import torch
 import zmq
 from nemo_rl_vllm_plugin.refit import (
     finalize_radio_layerscale_loading,
+    load_draft_weights_with_stable_kv_buffers,
     prefetch_radio_checkpoint_index,
     radio_layerscale_full_reload,
     uses_identity_radio,
@@ -1287,7 +1288,10 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         if strict_cotraining:
             _assert_drafter_owns_modules(self.model_runner, draft_model, draft_weights)
         draft_weights = self._trim_vocab_padding(draft_model, draft_weights)
-        draft_model.load_weights(weights=draft_weights)
+        if self._speculative_method() in ("dspark", "dflash"):
+            load_draft_weights_with_stable_kv_buffers(draft_model, draft_weights)
+        else:
+            draft_model.load_weights(weights=draft_weights)
         return True
 
     def _mtp_drafter_refit_enabled(self) -> bool:

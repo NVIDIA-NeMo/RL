@@ -25,6 +25,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from nemo_rl_vllm_plugin.versions import Change, implementation
+
 if TYPE_CHECKING:
     import torch
     from vllm.config import ModelConfig
@@ -252,3 +254,56 @@ def modelopt_moe_amax_aliases(model: "torch.nn.Module") -> Iterator[None]:
     finally:
         for module, alias in reversed(aliased):
             delattr(module, alias)
+
+
+def load_draft_weights_with_stable_kv_buffers(
+    draft_model: Any, weights: list[tuple[str, "torch.Tensor"]]
+) -> None:
+    """Load a DSpark or DFlash draft's new weights, keeping its context KV buffers.
+
+    vLLM's Qwen3 DSpark and DFlash loaders rebuild private context KV tensors on every
+    load, but the CUDA graphs captured at startup keep reading the old tensors. So the
+    rebuilt values are copied into the captured tensors, which stay in place.
+
+    Raises:
+        UnsupportedVllmError: The change has no range for the installed vLLM. The
+            buffer layout was checked on vLLM 0.33.0 only.
+        RuntimeError: The load changed a buffer's shape.
+    """
+    load = implementation(DRAFT_STABLE_KV_BUFFERS)
+    if load is None:
+        draft_model.load_weights(weights=weights)
+    else:
+        load(draft_model, weights)
+
+
+def _load_draft_weights_with_stable_kv_buffers_v0_33_0(
+    draft_model: Any, weights: list[tuple[str, "torch.Tensor"]]
+) -> None:
+    import torch
+
+    backbone = getattr(draft_model, "model", None)
+    # The Qwen3 DSpark and DFlash loaders rebuild these private context KV tensors.
+    buffer_names = ("_fused_kv_weight", "_fused_kv_bias", "_k_norm_weights")
+    buffers = {name: getattr(backbone, name, None) for name in buffer_names}
+    draft_model.load_weights(weights=weights)
+    for name, captured in buffers.items():
+        if captured is None:
+            continue
+        updated = getattr(backbone, name)
+        if updated is captured:
+            continue
+        if updated is None or updated.shape != captured.shape:
+            raise RuntimeError(f"Draft refit changed the layout of {name}.")
+        with torch.inference_mode():
+            captured.copy_(updated)
+        setattr(backbone, name, captured)
+
+
+DRAFT_STABLE_KV_BUFFERS = Change(
+    "DSpark/DFlash draft refit keeps its context KV buffers",
+    # Only 0.33.0: check the buffer layout again before widening the range.
+    by_vllm={"==0.33.0": _load_draft_weights_with_stable_kv_buffers_v0_33_0},
+    at_startup=False,
+)
+CHANGES = (DRAFT_STABLE_KV_BUFFERS,)
