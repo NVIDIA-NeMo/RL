@@ -42,6 +42,7 @@ from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import (
 )
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import Shard, distribute_tensor
+from torch.distributed.tensor.debug import CommDebugMode
 
 from nemo_rl.models.policy.workers.automodel_policy_worker import (
     AutomodelPolicyWorkerImpl,
@@ -381,24 +382,35 @@ def _check_expert_parallel_refit(rank: int, init_method: str) -> None:
     )
     try:
         torch.manual_seed(7)
-        model = nn.Module()
-        model.experts = StubGroupedExpertsLoRA()
-        expected = dict(automodel_params_generator(model, torch.float32))
         mesh = init_device_mesh("cpu", (2,))
-        # Three experts on two ranks also exercise an uneven expert shard.
-        for name, parameter in list(model.experts.named_parameters()):
-            sharded = distribute_tensor(parameter.detach(), mesh, [Shard(0)])
-            setattr(model.experts, name, nn.Parameter(sharded))
-        results = dict(automodel_params_generator(model, torch.float32))
-        assert set(results) == set(expected)
-        for name, tensor in results.items():
-            torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0)
+        # Three experts on two ranks exercise uneven EP shards. Only aligned
+        # expert shards can gather the merged weight instead of W, A and B.
+        for dtype, weight_shard, b_shard, gathers_per_weight in (
+            (torch.float32, Shard(0), Shard(0), 1),
+            (torch.bfloat16, Shard(0), Shard(0), 1),
+            (torch.float32, Shard(0), Shard(1), 3),
+            (torch.float32, Shard(1), Shard(1), 3),
+        ):
+            model = nn.Module()
+            model.experts = StubGroupedExpertsLoRA(dtype=dtype)
+            expected = dict(automodel_params_generator(model, dtype))
+            for name, parameter in list(model.experts.named_parameters()):
+                shard = b_shard if name.endswith("_B") else weight_shard
+                sharded = distribute_tensor(parameter.detach(), mesh, [shard])
+                model.experts.register_parameter(name, nn.Parameter(sharded))
+
+            with CommDebugMode() as comm:
+                results = dict(automodel_params_generator(model, dtype))
+            assert comm.get_total_counts() == gathers_per_weight * len(expected)
+            assert results.keys() == expected.keys()
+            for name, tensor in results.items():
+                torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0)
     finally:
         dist.destroy_process_group()
 
 
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="Gloo is required")
-def test_expert_parallel_refit_gathers_matching_adapters(tmp_path: Path) -> None:
+def test_expert_parallel_refit_gathers_merged_shards(tmp_path: Path) -> None:
     mp.spawn(
         _check_expert_parallel_refit,
         args=(f"file://{tmp_path / 'rendezvous'}",),
