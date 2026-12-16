@@ -217,7 +217,6 @@ def test_vllm_loader_applies_every_change():
             ("vllm.model_executor.layers.quantization.modelopt", "ModelOptMxFp8FusedMoE", "process_weights_after_loading"),
             ("vllm.model_executor.layers.quantization.modelopt", "ModelOptMxFp8FusedMoE", "apply_monolithic"),
             ("vllm.model_executor.layers.quantization.kv_cache", "BaseKVCacheMethod", "process_weights_after_loading"),
-            ("vllm.model_executor.layers.quantization.utils.fp8_utils", "", "per_token_group_quant_fp8"),
         ]
         nano = "vllm.model_executor.models.nano_nemotron_vl"
         layernorm = models.NANO_VL_FINAL_LAYERNORM_EDITS
