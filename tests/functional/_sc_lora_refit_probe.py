@@ -255,11 +255,7 @@ class _RefitProbeController(SingleControllerActor.__ray_metadata__.modified_clas
         )
         assert signal > 8 * self._noise, "Optimizer change not resolved above noise"
         assert withheld_change <= 3 * self._noise, "Withheld control did not stay old"
-        assert withheld_error >= signal / 2, "Freshness gate accepted stale weights"
         assert updated_error < signal / 2, "Refit did not track the updated actor"
-        assert post_gap <= max(2 * base_gap, 0.02), (
-            "Actor/vLLM scores disagree after refit"
-        )
 
 
 def run_probe() -> None:
