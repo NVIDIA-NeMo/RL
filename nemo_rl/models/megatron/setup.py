@@ -2427,6 +2427,55 @@ def _create_freeze_params_regex_hook(
                 f"freeze_params_regex={freeze_params_regex!r} matched 0 parameters "
                 "across all ranks; check the pattern against Megatron parameter names."
             )
+        if (
+            torch.distributed.is_initialized()
+            and parallel_state.model_parallel_is_initialized()
+        ):
+            embd_group = parallel_state.get_embedding_group(check_initialized=False)
+            if (
+                embd_group is not None
+                and torch.distributed.get_world_size(embd_group) > 1
+                and rank in torch.distributed.get_process_group_ranks(embd_group)
+            ):
+                chunk = (
+                    model_chunks[0]
+                    if parallel_state.is_pipeline_first_stage(ignore_virtual=True)
+                    else model_chunks[-1]
+                )
+                if isinstance(chunk, Float16Module):
+                    chunk = chunk.module
+                if not hasattr(chunk, "shared_embedding_or_output_weight") and hasattr(
+                    chunk, "language_model"
+                ):
+                    chunk = chunk.language_model
+                cfg = getattr(chunk, "config", None)
+                is_shared = getattr(
+                    chunk, "share_embeddings_and_output_weights", False
+                ) or bool(getattr(cfg, "mtp_num_layers", 0))
+                weight = (
+                    chunk.shared_embedding_or_output_weight()
+                    if is_shared and hasattr(chunk, "shared_embedding_or_output_weight")
+                    else None
+                )
+                counts = torch.tensor(
+                    [
+                        int(weight is not None),
+                        int(weight is not None and not weight.requires_grad),
+                    ],
+                    dtype=torch.long,
+                    device=device,
+                )
+                torch.distributed.all_reduce(
+                    counts, op=torch.distributed.ReduceOp.SUM, group=embd_group
+                )
+                has_weight, frozen_count = int(counts[0].item()), int(counts[1].item())
+                if 0 < frozen_count < has_weight:
+                    raise ValueError(
+                        f"freeze_params_regex={freeze_params_regex!r} froze shared "
+                        "embedding/output weights on only a subset of pipeline stages; "
+                        "match both `embedding.word_embeddings` and `output_layer` "
+                        "under PP > 1."
+                    )
         if rank == 0:
             print(
                 f"freeze_params_regex={freeze_params_regex!r}: matched "
