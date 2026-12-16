@@ -1458,6 +1458,8 @@ published_by_hook: list[PublishedCheckpoint] = []
 
 
 def _record_publish(checkpoint: PublishedCheckpoint) -> None:
+    # Hooks must only see a step that is already renamed to step_N.
+    assert Path(checkpoint.path).is_dir()
     published_by_hook.append(checkpoint)
 
 
