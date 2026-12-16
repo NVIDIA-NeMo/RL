@@ -254,7 +254,8 @@ mv checkpoints/grpo-qwen3-8b-base-dapo-2n-long-w4a16 checkpoints/grpo-qwen3-8b-b
 
 # Converted Megatron checkpoint: under `$NRL_MEGATRON_CHECKPOINT_DIR` if set,
 # else `$HF_HOME/nemo_rl` or `~/.cache/huggingface/nemo_rl`. The subdirectory is
-# named after the HF model; see "Megatron Checkpoint Directory" below.
+# named after the HF model and the Megatron-Bridge version (`<model>__mbridge_<version>`);
+# see "Megatron Checkpoint Directory" below.
 MEGATRON_CKPT_ROOT="${NRL_MEGATRON_CHECKPOINT_DIR:-${HF_HOME:-$HOME/.cache/huggingface}/nemo_rl}"
 mv "$MEGATRON_CKPT_ROOT/<hf-model-subdir>" "$MEGATRON_CKPT_ROOT/<hf-model-subdir>.old"
 ```
