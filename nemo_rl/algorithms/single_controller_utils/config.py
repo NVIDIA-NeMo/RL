@@ -100,6 +100,7 @@ from nemo_rl.experience.rollout_recovery import (
     RecoveryTargetLevel,
 )
 from nemo_rl.experience.rollouts import get_effort_config
+from nemo_rl.modelopt.utils import validate_real_quant_policy_config
 from nemo_rl.models.generation.dynamo.config import dynamo_enabled
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
 from nemo_rl.models.generation.vllm.config import (
@@ -2291,6 +2292,7 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
     generation = policy["generation"]
     lora = automodel.get("lora_cfg")
     draft = policy.get("draft")
+    router_replay = policy.get("router_replay")
     # The optimizer needs a complete batch across the step.
     unsupported = {
         "ppo": is_ppo_run(master_config),
@@ -2323,8 +2325,10 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
         "policy.automodel_cfg.tensor_parallel_size": (
             automodel["tensor_parallel_size"] != 1
         ),
-        "policy.automodel_cfg.context_parallel_size": (
-            automodel["context_parallel_size"] != 1
+        "policy.router_replay.enabled with context_parallel_size > 1": (
+            router_replay is not None
+            and router_replay["enabled"]
+            and automodel["context_parallel_size"] > 1
         ),
         "policy.automodel_cfg.dp_replicate_size": (
             automodel.get("dp_replicate_size") not in (None, 1)
@@ -2348,8 +2352,8 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
         raise ValueError(
             "AutoModel SC supports text GRPO on in_order sampling, full-batch or "
             "streaming, no prompt drops, disaggregated async vLLM, fixed "
-            "microbatches, FSDP2 with "
-            "TP=CP=1, and unquantized bf16/fp32 full-parameter training. "
+            "microbatches, FSDP2 with TP=1, "
+            "and unquantized bf16/fp32 full-parameter training. "
             f"Unsupported: {', '.join(rejected)}"
         )
 
@@ -2370,12 +2374,7 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         and generation_config["backend"] == "vllm"
         and generation_config.get("real_quant")
     ):
-        raise ValueError(
-            "ModelOpt real-quant rollout is not supported by SingleController: "
-            "setup requires policy-first initialization. Use the non-streaming "
-            "GRPO or distillation entrypoint. Tracked in "
-            "https://github.com/NVIDIA-NeMo/RL/issues/5415."
-        )
+        validate_real_quant_policy_config(master_config.policy)
     if (
         generation_config is not None
         and generation_config["backend"] == "vllm"
