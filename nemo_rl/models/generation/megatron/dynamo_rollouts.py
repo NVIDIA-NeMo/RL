@@ -265,9 +265,7 @@ async def generate_through_frontend(
         cfg,
         prompt_token_ids=input_ids[:input_length].tolist(),
         greedy=greedy,
-        stop_strings=merge_stop_strings(
-            cfg.get("stop_strings"), per_sample_stop_strings
-        ),
+        stop_strings=merge_stop_strings(cfg["stop_strings"], per_sample_stop_strings),
         max_new_tokens=allowed_new_tokens(cfg, input_length),
     )
     generated_token_ids, generated_logprobs, truncated = await post_completion(
