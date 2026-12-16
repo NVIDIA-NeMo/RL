@@ -2484,3 +2484,242 @@ class TestAggregateTrainingStatistics:
 
         # Verify global_loss is on CPU
         assert metrics["global_loss"].device == torch.device("cpu")
+
+
+@pytest.mark.automodel
+class TestLogitsAtIndicesPostProcessor:
+    """LogitsAtIndicesPostProcessor: logits at caller-given ids, with logsumexp."""
+
+    @staticmethod
+    def _data(indices, lengths):
+        from nemo_rl.models.policy.interfaces import LOGIT_INDICES_KEY
+
+        return BatchedDataDict(
+            {LOGIT_INDICES_KEY: indices, "input_lengths": torch.tensor(lengths)}
+        )
+
+    def test_matches_gather_and_logsumexp(self):
+        from nemo_rl.models.automodel.train import LogitsAtIndicesPostProcessor
+
+        torch.manual_seed(0)
+        B, S, V, K = 2, 5, 16, 3
+        logits = torch.randn(B, S, V)
+        indices = torch.randint(0, V, (B, S, K))
+
+        result = LogitsAtIndicesPostProcessor(tp_mesh=None, return_logsumexp=True)(
+            logits, self._data(indices, [S, S]), None, cp_sharder=None
+        )
+
+        assert torch.equal(result.logits, torch.gather(logits, -1, indices))
+        assert torch.allclose(result.logsumexp, torch.logsumexp(logits, dim=-1))
+        # Together they are log-probabilities of the full vocabulary.
+        logprobs = result.logits - result.logsumexp.unsqueeze(-1)
+        expected = torch.gather(torch.log_softmax(logits, dim=-1), -1, indices)
+        assert torch.allclose(logprobs, expected, atol=1e-6)
+
+    def test_logsumexp_is_omitted_unless_requested(self):
+        from nemo_rl.models.automodel.train import LogitsAtIndicesPostProcessor
+
+        logits = torch.randn(1, 4, 8)
+        indices = torch.randint(0, 8, (1, 4, 2))
+        result = LogitsAtIndicesPostProcessor(tp_mesh=None)(
+            logits, self._data(indices, [4]), None, cp_sharder=None
+        )
+        assert result.logsumexp is None
+
+    def test_indices_are_trimmed_to_the_microbatch_length(self):
+        # The forward may trim a microbatch below the full-batch padded length.
+        from nemo_rl.models.automodel.train import LogitsAtIndicesPostProcessor
+
+        torch.manual_seed(0)
+        B, S_mb, S_full, V, K = 2, 4, 6, 16, 3
+        logits = torch.randn(B, S_mb, V)
+        indices = torch.randint(0, V, (B, S_full, K))
+
+        result = LogitsAtIndicesPostProcessor(tp_mesh=None)(
+            logits, self._data(indices, [S_mb, S_mb]), None, cp_sharder=None
+        )
+
+        assert torch.equal(
+            result.logits, torch.gather(logits, -1, indices[:, :S_mb, :])
+        )
+
+    def test_sequence_packing_round_trip(self):
+        # Ids arrive padded per sequence, the logits packed in one row; the
+        # result is padded per sequence again, with zeros beyond each length.
+        from types import SimpleNamespace
+
+        from nemo_rl.models.automodel.train import LogitsAtIndicesPostProcessor
+
+        torch.manual_seed(0)
+        V, K = 16, 3
+        lengths = [3, 5]
+        S = max(lengths)
+        starts = [0, 3]
+        packed_logits = torch.randn(1, sum(lengths) + 2, V)  # padded tail
+        indices = torch.randint(0, V, (len(lengths), S, K))
+        processed_inputs = SimpleNamespace(
+            flash_attn_kwargs=SimpleNamespace(cu_seqlens_q=torch.tensor([0, 3, 8]))
+        )
+
+        result = LogitsAtIndicesPostProcessor(
+            tp_mesh=None, enable_seq_packing=True, return_logsumexp=True
+        )(
+            packed_logits,
+            self._data(indices, lengths),
+            processed_inputs,
+            cp_sharder=None,
+        )
+
+        assert result.logits.shape == (len(lengths), S, K)
+        assert result.logsumexp.shape == (len(lengths), S)
+        for i, (start, length) in enumerate(zip(starts, lengths)):
+            row = packed_logits[0, start : start + length]
+            assert torch.equal(
+                result.logits[i, :length], torch.gather(row, -1, indices[i, :length])
+            )
+            assert torch.allclose(
+                result.logsumexp[i, :length], torch.logsumexp(row, dim=-1)
+            )
+            assert not result.logits[i, length:].any()
+            assert not result.logsumexp[i, length:].any()
+
+    def test_context_parallelism_is_rejected(self):
+        from nemo_rl.models.automodel.train import LogitsAtIndicesPostProcessor
+
+        with pytest.raises(NotImplementedError, match="context parallelism"):
+            LogitsAtIndicesPostProcessor(tp_mesh=None)(
+                torch.randn(1, 2, 4),
+                self._data(torch.zeros(1, 2, 1, dtype=torch.long), [2]),
+                None,
+                cp_sharder=MagicMock(),
+            )
+
+    def test_vocab_parallel_shard_gathers_with_its_vocabulary_range(self):
+        """On a tensor-parallel rank the gather gets that rank's vocab range."""
+        from nemo_rl.models.automodel import train as am_train
+
+        class FakeDTensor:
+            def __init__(self, local):
+                self._local = local
+                self.shape = local.shape
+                self.device = local.device
+
+            def to_local(self):
+                return self._local
+
+        torch.manual_seed(0)
+        B, S, V_local, K = 1, 3, 8, 2
+        local_logits = torch.randn(B, S, V_local)
+        indices = torch.randint(0, 2 * V_local, (B, S, K))
+        tp_group = object()
+        tp_mesh = MagicMock()
+        tp_mesh.get_group.return_value = tp_group
+        gathered = torch.randn(B, S, K)
+        logsumexp = torch.randn(B, S)
+
+        with (
+            patch.object(am_train, "DTensor", FakeDTensor),
+            patch.object(am_train.torch.distributed, "get_rank", return_value=1),
+            patch.object(
+                am_train, "gather_logits_at_global_indices", return_value=gathered
+            ) as mock_gather,
+            patch.object(
+                am_train, "distributed_vocab_logsumexp", return_value=logsumexp
+            ) as mock_lse,
+        ):
+            result = am_train.LogitsAtIndicesPostProcessor(
+                tp_mesh=tp_mesh, return_logsumexp=True
+            )(
+                FakeDTensor(local_logits),
+                self._data(indices, [S]),
+                None,
+                cp_sharder=None,
+            )
+
+        args, kwargs = mock_gather.call_args
+        assert args[0] is local_logits
+        assert torch.equal(args[1], indices)
+        assert kwargs == {
+            "tp_group": tp_group,
+            "cp_group": None,
+            "vocab_start_index": V_local,
+            "vocab_end_index": 2 * V_local,
+        }
+        mock_lse.assert_called_once_with(local_logits, tp_group)
+        assert result.logits is gathered
+        assert result.logsumexp is logsumexp
+
+    @pytest.mark.parametrize("chunk_size", [2, 1024])
+    def test_distributed_vocab_logsumexp_combines_the_shards(self, chunk_size):
+        """Two all-reduces (max, then sum) give the full-vocabulary logsumexp."""
+        from nemo_rl.models.automodel import train as am_train
+
+        torch.manual_seed(0)
+        B, S, V = 2, 5, 16
+        full = torch.randn(B, S, V) * 5
+        mine, other = full[..., : V // 2], full[..., V // 2 :]
+        offset = {"start": 0}
+
+        def fake_all_reduce(tensor, op, group):
+            # Stand in for the other rank's contribution to this chunk.
+            rows = slice(offset["start"], offset["start"] + tensor.shape[1])
+            if op == torch.distributed.ReduceOp.MAX:
+                tensor.copy_(torch.maximum(tensor, other[:, rows].max(dim=-1).values))
+            else:
+                global_max = full[:, rows].max(dim=-1).values
+                tensor.add_((other[:, rows] - global_max.unsqueeze(-1)).exp().sum(-1))
+                offset["start"] += tensor.shape[1]
+
+        with patch.object(
+            am_train.torch.distributed, "all_reduce", side_effect=fake_all_reduce
+        ):
+            result = am_train.distributed_vocab_logsumexp(
+                mine, object(), chunk_size=chunk_size
+            )
+
+        assert torch.allclose(result, torch.logsumexp(full, dim=-1), atol=1e-5)
+
+    def test_forward_wrapper_reports_logits_and_logsumexp(self):
+        from nemo_rl.models.automodel import train as am_train
+        from nemo_rl.models.policy.interfaces import LOGIT_INDICES_KEY
+
+        torch.manual_seed(0)
+        B, S, V, K = 1, 4, 16, 3
+        logits = torch.randn(B, S, V)
+        indices = torch.randint(0, V, (B, S, K))
+        model = MagicMock()
+        model.return_value = MagicMock(logits=logits)
+        input_ids = torch.randint(0, V, (B, S))
+        processed_inputs = ProcessedInputs(
+            input_ids=input_ids,
+            seq_len=S,
+            attention_mask=torch.ones(B, S, dtype=torch.bool),
+            position_ids=torch.arange(S).repeat(B, 1),
+            flash_attn_kwargs={},
+            vlm_kwargs={},
+        )
+        processed_mb = ProcessedMicrobatch(
+            data_dict=BatchedDataDict(
+                {
+                    "input_ids": input_ids,
+                    "input_lengths": torch.tensor([S]),
+                    LOGIT_INDICES_KEY: indices,
+                }
+            ),
+            processed_inputs=processed_inputs,
+            original_batch_size=B,
+            original_seq_len=S,
+        )
+
+        result, metrics, _ = am_train.forward_with_post_processing_fn(
+            model=model,
+            prepared=_prepare_cp1(model, processed_inputs),
+            post_processing_fn=am_train.LogitsAtIndicesPostProcessor(
+                tp_mesh=None, return_logsumexp=True
+            ),
+            processed_mb=processed_mb,
+        )
+
+        assert torch.equal(result.logits, torch.gather(logits, -1, indices))
+        assert set(metrics) == {"logits", "logsumexp"}

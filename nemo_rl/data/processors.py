@@ -836,6 +836,26 @@ def vlm_hf_data_processor(
     return output
 
 
+def livecodebench_processor(
+    datum_dict: dict[str, Any],
+    task_data_spec: TaskDataSpec,
+    tokenizer: TokenizerType,
+    max_seq_length: int,
+    idx: int,
+) -> DatumSpec:
+    """Process a LiveCodeBench row into a DatumSpec.
+
+    The prompt is handled as in ``math_hf_data_processor``. What the
+    environment grades against (test cases, entry point) comes from the row's
+    JSON ``metadata`` column instead of an assistant message.
+    """
+    output = math_hf_data_processor(
+        datum_dict, task_data_spec, tokenizer, max_seq_length, idx
+    )
+    output["extra_env_info"] = json.loads(datum_dict["metadata"])
+    return output
+
+
 def _construct_multichoice_prompt(
     prompt: str, question: str, options: dict[str, str]
 ) -> str:
@@ -1134,6 +1154,7 @@ PROCESSOR_REGISTRY: Dict[str, TaskDataProcessFnCallable] = cast(
         "chat_kd_processor": chat_kd_processor,
         "math_data_processor": math_data_processor,
         "math_hf_data_processor": math_hf_data_processor,
+        "livecodebench_processor": livecodebench_processor,
         "multichoice_qa_processor": multichoice_qa_processor,
         "sft_processor": sft_processor,
         "vlm_hf_data_processor": vlm_hf_data_processor,

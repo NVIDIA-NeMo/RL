@@ -261,9 +261,10 @@ class GenerationConfig(TypedDict):
     top_logprobs: NotRequired[
         int
     ]  # Sampler candidates per token; 0 disables collection.
-    # Validation sampling defaults to training via YAML interpolation. Native SC
-    # vLLM passes overrides per request. Gym vLLM/TRT-LLM servers use
-    # temperature and top_p to distinguish profiles, so top_k alone cannot differ.
+    # Validation sampling defaults to training via YAML interpolation. Native
+    # vLLM rollouts without Dynamo pass overrides per request. Gym vLLM/TRT-LLM
+    # servers use temperature and top_p to distinguish profiles, so top_k alone
+    # cannot differ.
     val_temperature: float
     val_top_p: float
     val_top_k: int | None
@@ -371,7 +372,7 @@ class GenerationDatumSpec(TypedDict):
     - stop_strings: Optional list of strings to stop generation (per sample)
     - max_new_tokens_for_sample: Optional per-sample cap on generated tokens (vLLM
       only); None keeps the configured max_new_tokens for that sample
-    - sampling_params: Optional per-sample override for native vLLM async generation
+    - sampling_params: Optional per-sample override for native vLLM generation
     - __extra__: Additional model-specific data fields
 
     Example of a batch with 4 entries with different sequence lengths:

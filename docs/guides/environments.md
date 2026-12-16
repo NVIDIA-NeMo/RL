@@ -125,6 +125,43 @@ data:
   env_name: code_jaccard
 ```
 
+## LiveCodeBench Environment
+
+The LiveCodeBench Environment grades Python solutions against the unit tests of [LiveCodeBench](https://livecodebench.github.io/) problems. The reward is 1 when a response passes every test of its problem and 0 otherwise. The environment also returns a short text that describes the first failures, as the `environment` message of the rollout.
+
+### How It Works
+- Takes the longest fenced code block of the response as the solution. A response without a fenced block gets reward 0 and runs nothing.
+- Runs every test in its own subprocess, with a wall-clock timeout, an address-space limit and a 16 MB cap on output.
+- Supports both problem styles: stdin problems are compared on their printed output, token by token; function problems call the entry point named in the row's metadata and compare the returned value.
+- Runs the import prelude of the official LiveCodeBench harness before the solution, so common names such as `List` or `deque` need no import.
+- Reads the tests from each row's metadata: `tests`, `function_name` and `split`. With `split: "train"` it keeps grading after a wrong answer to collect feedback; with `split: "validation"` it stops at the first failed test.
+- Returns one runtime-error block, else one time-limit block, else the shortest wrong-answer blocks as feedback.
+
+The subprocess is not a security sandbox: generated code runs with the permissions of the grading worker. Use this environment only with models and machines for which that is acceptable.
+
+### Configuration
+- `num_workers` (int): Number of parallel grading workers.
+- `timeout_per_test_seconds` (float, default 6.0): Wall-clock limit of one test, including interpreter start-up.
+- `memory_limit_mb` (int, default 4096): Address-space limit of the process that runs one test.
+- `max_feedback_chars` (int, default 2000): Total length of the feedback text of one response.
+- `max_failed_tests_in_feedback` (int, default 2): Number of wrong-answer blocks in the feedback.
+- `max_input_chars_per_test` (int, default 250) and `max_input_lines_per_test` (int, default 8): Caps on a test input quoted in the feedback.
+
+Unknown keys are rejected.
+
+### Sample Config
+```yaml
+env:
+  livecodebench:
+    num_workers: 16
+data:
+  default:
+    processor: livecodebench_processor
+    env_name: livecodebench
+```
+
+`research/sdpo/configs/grpo_livecodebench_8B.yaml` is a complete GRPO config that uses this environment.
+
 ## Reward Model Environment
 
 The Reward Model Environment uses pre-trained reward models to score conversation quality. 

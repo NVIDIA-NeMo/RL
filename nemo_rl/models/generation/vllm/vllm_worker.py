@@ -1213,7 +1213,13 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
         )
         cap_to_context = bool(self.cfg["vllm_cfg"].get("cap_max_tokens_to_context"))
         output_caps = data.get("max_new_tokens_for_sample")
-        if cap_to_context or spec_lookahead > 0 or output_caps is not None:
+        row_sampling_params = data.get("sampling_params")
+        if (
+            cap_to_context
+            or spec_lookahead > 0
+            or output_caps is not None
+            or row_sampling_params is not None
+        ):
             max_model_len = int(self.cfg["vllm_cfg"]["max_model_len"])
             configured_max_new_tokens = int(self.cfg["max_new_tokens"])
             row_input_lengths = input_lengths.tolist()
@@ -1244,8 +1250,11 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
                     greedy=greedy,
                     stop_strings=stop_strings,
                     max_new_tokens=max_new_tokens,
+                    sampling_params=None
+                    if row_sampling_params is None
+                    else row_sampling_params[i],
                 )
-                for max_new_tokens in per_request_max_new_tokens
+                for i, max_new_tokens in enumerate(per_request_max_new_tokens)
             ]
         else:
             sampling_params = self._build_sampling_params(

@@ -51,6 +51,7 @@ from nemo_rl.distributed.model_utils import (
     from_parallel_logits_to_logprobs,
     from_parallel_logits_to_logprobs_packed_sequences,
     gather_logits_at_global_indices,
+    get_distillation_topk_logprobs_from_logits,
     get_policy_logprobs_at_sampler_topk,
     sampler_support_ids,
 )
@@ -2825,3 +2826,52 @@ def test_replay_reference_kl_chunks_the_packed_logits_in_their_dtype(
     assert kernel.call_args.args[0].dtype == torch.bfloat16
     for actual, expected in zip(chunked, unchunked):
         torch.testing.assert_close(actual, expected)
+
+
+def _distillation_topk_inputs():
+    torch.manual_seed(0)
+    B, S, V, K = 2, 4, 12, 3
+    student_logits = torch.randn(B, S, V)
+    teacher_logits = torch.randn(B, S, V)
+    indices = torch.topk(student_logits, K, dim=-1).indices
+    return student_logits, teacher_logits, indices
+
+
+def test_distillation_topk_teacher_logprobs_are_passed_through():
+    """teacher_is_logprobs keeps full-vocabulary log-probs as they are."""
+    student_logits, teacher_logits, indices = _distillation_topk_inputs()
+    teacher_logprobs = torch.gather(
+        torch.log_softmax(teacher_logits, dim=-1), -1, indices
+    )
+
+    student_out, teacher_out, _ = get_distillation_topk_logprobs_from_logits(
+        student_logits=student_logits,
+        teacher_topk_logits=teacher_logprobs,
+        teacher_topk_indices=indices,
+        zero_outside_topk=True,
+        calculate_entropy=False,
+        teacher_is_logprobs=True,
+    )
+
+    assert torch.equal(teacher_out, teacher_logprobs[:, :-1])
+    # Not renormalized: the mass outside the top-k is still missing.
+    assert (teacher_out.exp().sum(-1) < 1.0).all()
+    assert torch.allclose(
+        student_out,
+        torch.gather(torch.log_softmax(student_logits, dim=-1), -1, indices)[:, :-1],
+    )
+
+
+def test_distillation_topk_rejects_raw_logits_passed_as_logprobs():
+    student_logits, teacher_logits, indices = _distillation_topk_inputs()
+    raw_teacher_logits = torch.gather(teacher_logits, -1, indices).abs() + 1.0
+
+    with pytest.raises(ValueError, match="log-probabilities are expected"):
+        get_distillation_topk_logprobs_from_logits(
+            student_logits=student_logits,
+            teacher_topk_logits=raw_teacher_logits,
+            teacher_topk_indices=indices,
+            zero_outside_topk=True,
+            calculate_entropy=False,
+            teacher_is_logprobs=True,
+        )

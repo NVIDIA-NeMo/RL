@@ -461,18 +461,26 @@ def prepare_loss_input(
         )
 
     elif loss_fn.input_type == LossInputType.DISTILLATION:
-        calculate_entropy = loss_fn.zero_outside_topk and loss_fn.kl_type != "forward"
+        # A loss that sets full_vocab_topk_logprobs (see LossFunction) gets
+        # full-vocabulary log-probs on both sides and no entropy term.
+        full_vocab = getattr(loss_fn, "full_vocab_topk_logprobs", False)
+        calculate_entropy = (
+            not full_vocab
+            and loss_fn.zero_outside_topk
+            and loss_fn.kl_type != "forward"
+        )
         student_topk_logprobs, teacher_topk_logprobs, H_all = (
             get_distillation_topk_logprobs_from_logits(
                 student_logits=logits,
                 teacher_topk_logits=data["teacher_topk_logits"],
                 teacher_topk_indices=data["teacher_topk_indices"],
-                zero_outside_topk=loss_fn.zero_outside_topk,
+                zero_outside_topk=full_vocab or loss_fn.zero_outside_topk,
                 calculate_entropy=calculate_entropy,
                 vocab_parallel_rank=vocab_parallel_rank,
                 vocab_parallel_group=vocab_parallel_group,
                 context_parallel_group=context_parallel_group,
                 cp_sharder=cp_sharder,
+                teacher_is_logprobs=full_vocab,
             )
         )
 
@@ -481,6 +489,20 @@ def prepare_loss_input(
             "teacher_topk_logprobs": teacher_topk_logprobs,
             "H_all": H_all,
         }
+        # A loss that sets needs_next_token_logprobs (see LossFunction) also
+        # gets the current logprobs at the sampled tokens, e.g. to form a
+        # pi_theta / pi_rollout ratio.
+        if getattr(loss_fn, "needs_next_token_logprobs", False):
+            loss_input["next_token_logprobs"] = get_next_token_logprobs_from_logits(
+                input_ids=data["input_ids"],
+                next_token_logits=logits,
+                vocab_parallel_rank=vocab_parallel_rank,
+                vocab_parallel_group=vocab_parallel_group,
+                context_parallel_group=context_parallel_group,
+                sampling_params=None,  # unfiltered, like the rollout logprobs
+                chunk_size=chunk_size,
+                cp_sharder=cp_sharder,
+            )
 
     elif loss_fn.input_type == LossInputType.DISTILLATION_CROSS_TOKENIZER:
         # Rebuild each teacher's full-vocab logits from its per-rank CUDA IPC
