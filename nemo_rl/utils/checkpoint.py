@@ -281,9 +281,13 @@ class PublishedCheckpoint:
         path (str): Published ``step_N`` directory; may be a URI such as
             ``msc://profile/run/step_N``.
         is_periodic (bool): Whether ``step`` is a multiple of ``save_period``.
-            Retention keeps periodic checkpoints (limited by ``keep_top_k`` if
-            set); others, such as fault-tolerance saves, are kept only while
-            among the latest ``ft_keep_latest_k`` when that is set.
+            Fault-tolerance, time-limit, early-stop and last-step saves are
+            periodic only when their step is a multiple of ``save_period``,
+            so a hook that skips non-periodic saves can miss the final model.
+            Retention keeps periodic checkpoints (limited by ``keep_top_k``
+            when that is set). It keeps a non-periodic one only while it is
+            the latest or among the latest ``ft_keep_latest_k``. When neither
+            is set, retention deletes nothing.
     """
 
     step: int
