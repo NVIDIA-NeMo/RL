@@ -13,8 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Single-controller e2e for the training-data dump's curr_logprobs: the policy
-# workers write each row's training-forward logprobs back during training, and
+# Single-controller e2e for the training-data dump's curr_logprobs and
+# seq_logprob_error: the policy workers write each row's training-forward
+# outputs back during training, and
 # after the optimizer step the dump adds them to the rows the advantage stage
 # wrote before it.
 # One update per batch keeps the training forward at the weights the
@@ -36,23 +37,34 @@ bash $SCRIPT_DIR/grpo_dp_single_controller.sh \
 uv run python - "$LOG_DIR" <<'EOF'
 import glob
 import json
+import math
 import sys
 
 dumps = sorted(glob.glob(f"{sys.argv[1]}/**/train_data_step*.jsonl", recursive=True))
 assert dumps, f"no training dump under {sys.argv[1]}"
 for path in dumps:
     rows = [json.loads(line) for line in open(path)]
-    max_abs, total, tokens = 0.0, 0.0, 0
+    max_abs, total, tokens, errors = 0.0, 0.0, 0, 0
     for row in rows:
         prev = row["prev_logprobs"][0]
         curr = row["curr_logprobs"][0]
+        gen = row["generation_logprobs"][0]
         mask = row["token_loss_mask"][0]
         assert len(curr) == len(prev), (path, row["sample_id"])
         for p, c, m in zip(prev, curr, mask):
             if m:
                 diff = abs(p - c)
                 max_abs, total, tokens = max(max_abs, diff), total + diff, tokens + 1
+        error = row["seq_logprob_error"]
+        error = error[0] if isinstance(error, list) else error
+        if error is not None:
+            terms = [math.exp(abs(g - c)) for g, c, m in zip(gen, curr, mask) if m]
+            assert terms, (path, row["sample_id"])
+            expected = sum(terms) / len(terms)
+            assert abs(error - expected) <= 1e-3 * expected, (path, row["sample_id"], error, expected)
+            errors += 1
     assert tokens, f"{path} has no loss tokens"
-    print(f"{path}: rows={len(rows)} tokens={tokens} prev_vs_curr max_abs={max_abs:.3g} mean_abs={total / tokens:.3g}")
+    assert errors, f"{path} has no seq_logprob_error values"
+    print(f"{path}: rows={len(rows)} tokens={tokens} seq_errors={errors} prev_vs_curr max_abs={max_abs:.3g} mean_abs={total / tokens:.3g}")
     assert max_abs < 0.05 and total / tokens < 1e-3, path
 EOF

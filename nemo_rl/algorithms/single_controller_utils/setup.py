@@ -1556,6 +1556,17 @@ def _trainer_warmup_kwargs(
     }
 
 
+def _dump_loss_outputs(master_config: MasterConfig, *, opd_full: Any) -> bool:
+    """Whether the loss returns its per-row outputs for the training-data dump."""
+    return (
+        master_config.async_rl.log_full_train_data
+        and opd_full is None
+        and not (
+            is_ppo_run(master_config) and algo_config(master_config).ppo_epochs > 1
+        )
+    )
+
+
 def setup_single_controller(
     master_config: MasterConfig,
     tokenizer: PreTrainedTokenizerBase,
@@ -2656,11 +2667,7 @@ def setup_single_controller(
 
     dataset_agent_names = None
     opd_full = opd_module.get_opd_full_config(master_config)
-    dump_loss_outputs = (
-        master_config.async_rl.log_full_train_data
-        and opd_full is None
-        and not (is_ppo_run(master_config) and algo_cfg.ppo_epochs > 1)
-    )
+    dump_loss_outputs = _dump_loss_outputs(master_config, opd_full=opd_full)
     loss_fn = ClippedPGLossFn(
         master_config.loss_fn,
         use_fused_linear_logprobs=uses_fused_linear_logprobs(master_config.policy),

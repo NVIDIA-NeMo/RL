@@ -467,7 +467,7 @@ class AdvantageComputer:
             else None
         )
         # Rows this process dumped for _dumped_step, in add order, so the
-        # loss's per-token outputs can follow them once the step has trained.
+        # loss's per-row outputs can follow them once the step has trained.
         self._dumped_step: Optional[int] = None
         self._dumped_rows: list[tuple[KVBatchMeta, torch.Tensor]] = []
 

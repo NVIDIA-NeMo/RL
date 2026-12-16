@@ -155,7 +155,7 @@ class DebugWriter(ABC):
         with the same sample ids; publishing adds their columns to those rows.
 
         Args:
-            chunk: The chunk's step, sample ids and late sequence columns.
+            chunk: The chunk's step, sample ids and late per-token and per-sample columns.
 
         Returns:
             The receipt for the stored rows, to be passed on to finish_step.

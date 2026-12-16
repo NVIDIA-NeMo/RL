@@ -944,7 +944,7 @@ class SingleControllerActor:
         )
         # Receipts of the chunks the stage stored this step, across every shard.
         self._train_data_dump_receipts: list[ChunkReceipt] = []
-        # Receipts of the loss's per-token outputs added to those rows.
+        # Receipts of the loss's per-row outputs added to those rows.
         self._train_data_dump_late_receipts: list[ChunkReceipt] = []
 
         # Seeded here rather than in run(): on resume _trainer_version is the

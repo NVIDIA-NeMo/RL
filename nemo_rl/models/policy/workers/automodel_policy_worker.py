@@ -1215,8 +1215,9 @@ class AutomodelPolicyWorkerImpl(
     def train_microbatch(self, data: BatchedDataDict[Any]) -> dict[str, Any]:
         """Accumulate one aligned dispatch without committing the optimizer.
 
-        Returns the loss's per-row outputs in ``data`` row order, keyed by
-        ``ROW_OUTPUT_KEYS`` members, each present only when the loss returns it.
+        Returns the loss's per-row outputs in ``data`` row order, keyed by the
+        names in its ``row_output_kinds`` and the in-loss keep mask, each present
+        only when the loss returns it.
         """
         state = self._train_step_state
         if state is None:

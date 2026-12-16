@@ -1433,6 +1433,11 @@ class TQWorkerMixin:
                 row_order if row_order is not None else range(len(rows)),
                 dtype=torch.long,
             )
+            if len(rows) != len(row_index) or len(row_index) != len(meta.sample_ids):
+                raise RuntimeError(
+                    f"train returned {len(rows)} {name} rows for "
+                    f"{len(row_index)} sharded rows of {len(meta.sample_ids)} sample ids"
+                )
             if rows and isinstance(rows[0], torch.Tensor):
                 width = data[INPUT_IDS].shape[1]
                 # A microbatch may be padded wider than the batch; those tail

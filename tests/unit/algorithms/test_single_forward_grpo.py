@@ -552,9 +552,18 @@ def test_loss_emits_unmasked_curr_logprobs_only_when_asked(emit):
     assert all(r.dtype == torch.float32 and r.device.type == "cpu" for r in rows)
 
 
-def test_loss_emits_seq_logprob_error_per_row_with_nan_for_masked_rows():
+@pytest.mark.parametrize("in_loss", [False, True])
+def test_loss_emits_seq_logprob_error_per_row_with_nan_for_masked_rows(in_loss):
     data, values = _batch()
-    loss_fn = _loss(False, seq_error=True)
+    loss_fn = ClippedPGLossFn(
+        ClippedPGLossConfig(
+            seq_logprob_error_in_loss=in_loss,
+            force_on_policy_ratio=True,
+            reference_policy_kl_penalty=0,
+        ),
+        seq_logprob_error_threshold=2.0 if in_loss else None,
+        return_seq_logprob_error=True,
+    )
     _, metrics = loss_fn(
         next_token_logprobs=values,
         data=data,
@@ -564,7 +573,8 @@ def test_loss_emits_seq_logprob_error_per_row_with_nan_for_masked_rows():
     assert loss_fn.row_output_kinds == {SEQ_LOGPROB_ERROR_KEY: "sample"}
     errors = metrics[ROW_OUTPUTS_KEY][SEQ_LOGPROB_ERROR_KEY]
     # Mean of exp(|generation - policy|) over each row's loss tokens; row 3 was
-    # masked before training, so it has no valid tokens.
+    # masked before training, so it has no valid tokens. The in-loss filter
+    # rejects row 1 (4.0 > 2.0), which keeps its error.
     torch.testing.assert_close(
         torch.tensor(errors),
         torch.tensor([1.0, 4.0, 1.3, float("nan")]),
@@ -602,12 +612,13 @@ def test_pop_row_outputs_joins_each_output_in_row_order():
     assert pop_row_outputs([{"loss": 1.0}]) == {}
 
 
-def test_return_curr_logprobs_rejects_enabled_opd_full():
+@pytest.mark.parametrize("output", ["return_curr_logprobs", "return_seq_logprob_error"])
+def test_row_outputs_reject_enabled_opd_full(output):
     with pytest.raises(ValueError, match="not supported with opd_full"):
         ClippedPGLossFn(
             ClippedPGLossConfig(disable_ppo_ratio=True, reference_policy_kl_penalty=0),
             opd_full=_full(),
-            return_curr_logprobs=True,
+            **{output: True},
         )
 
 
@@ -637,8 +648,18 @@ def test_packed_wrapper_joins_curr_logprobs_rows_in_row_order():
         global_valid_seqs=torch.tensor(3.0),
         global_valid_toks=torch.tensor(6.0),
     )
+    _, unpacked = loss_fn(
+        next_token_logprobs=values,
+        data=data,
+        global_valid_seqs=torch.tensor(3.0),
+        global_valid_toks=torch.tensor(6.0),
+    )
+    torch.testing.assert_close(
+        torch.tensor(metrics[ROW_OUTPUTS_KEY][SEQ_LOGPROB_ERROR_KEY]),
+        torch.tensor(unpacked[ROW_OUTPUTS_KEY][SEQ_LOGPROB_ERROR_KEY]),
+        equal_nan=True,
+    )
     rows = metrics[ROW_OUTPUTS_KEY][CURR_LOGPROBS_KEY]
-    assert len(metrics[ROW_OUTPUTS_KEY][SEQ_LOGPROB_ERROR_KEY]) == len(lengths)
     assert [r.numel() for r in rows] == [length - 1 for length in lengths]
     for i, (row, length) in enumerate(zip(rows, lengths)):
         torch.testing.assert_close(row, values[i, : length - 1].float())

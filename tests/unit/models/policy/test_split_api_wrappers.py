@@ -208,6 +208,24 @@ class TestPreshardedWrappers:
         assert values.dtype == torch.float32 and values.shape == (2,)
         assert values[0].isnan() and values[1].item() == 0.5
 
+    @pytest.mark.parametrize(
+        ("row_kwargs", "row_order", "name"),
+        [
+            ({"sample_rows": [0.5]}, None, "seq_logprob_error"),
+            ({"sample_rows": [0.5]}, [1, 0], "seq_logprob_error"),
+            ({"sample_rows": []}, None, "seq_logprob_error"),
+            ({"curr_logprob_rows": []}, None, "curr_logprobs"),
+        ],
+    )
+    def test_row_count_mismatch_fails_loudly(self, row_kwargs, row_order, name):
+        w = _SplitStubWorker(
+            fetched={"input_ids": torch.zeros(2, 3, dtype=torch.long)},
+            row_order=row_order,
+            **row_kwargs,
+        )
+        with pytest.raises(RuntimeError, match=f"{name} rows"):
+            w.train_microbatch_presharded(meta=_meta())
+
     def test_mismatched_keep_mask_fails_loudly(self):
         w = _SplitStubWorker(
             fetched={"sample_mask": torch.tensor([1.0, 1.0])}, keep_mask=[1.0]

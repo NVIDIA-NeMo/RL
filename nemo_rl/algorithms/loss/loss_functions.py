@@ -373,11 +373,11 @@ class ClippedPGLossFn(LossFunction):
                 rescale gradients and normalized metrics before clipping or
                 stepping the optimizer. See ``requires_survivor_normalization``.
             return_curr_logprobs: Return each row's unmasked training-forward
-                logprobs under ``CURR_LOGPROBS_KEY`` so the trainer can dump
-                them. Not supported with ``opd_full``.
+                logprobs as ``metrics[ROW_OUTPUTS_KEY][CURR_LOGPROBS_KEY]`` so
+                the trainer can dump them. Not supported with ``opd_full``.
             return_seq_logprob_error: Return each row's train-vs-rollout
-                logprob error under ``SEQ_LOGPROB_ERROR_KEY`` so the trainer
-                can dump it. Not supported with ``opd_full``.
+                logprob error as ``metrics[ROW_OUTPUTS_KEY][SEQ_LOGPROB_ERROR_KEY]``
+                so the trainer can dump it. Not supported with ``opd_full``.
         """
         # The per-row outputs this loss returns under ROW_OUTPUTS_KEY.
         self.row_output_kinds: dict[str, RowOutputKind] = {}
@@ -809,12 +809,11 @@ class ClippedPGLossFn(LossFunction):
             "ClippedPGLossFn requires next_token_logprobs"
         )
         curr_logprobs = next_token_logprobs
+        row_outputs: dict[str, Any] = {}
         if CURR_LOGPROBS_KEY in self.row_output_kinds:
-            row_outputs = {
-                CURR_LOGPROBS_KEY: list(curr_logprobs.detach().float().cpu().unbind(0))
-            }
-        else:
-            row_outputs = {}
+            row_outputs[CURR_LOGPROBS_KEY] = list(
+                curr_logprobs.detach().float().cpu().unbind(0)
+            )
         token_mask = data["token_mask"][:, 1:]
         sample_mask = data["sample_mask"]
         advantages = data["advantages"][:, 1:]

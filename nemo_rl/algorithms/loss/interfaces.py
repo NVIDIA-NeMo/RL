@@ -30,12 +30,13 @@ from nemo_rl.utils.tensor_ops import masked_mean
 # in the loss's batch order. It is not a metric; workers pop it before reduction.
 SEQ_LOGPROB_KEEP_MASK_KEY = "seq_logprob_error_keep_mask"
 
-# Per-row training-forward logprobs: a list of 1-D CPU tensors ``[S - 1]``, one
-# per row in the loss's batch order. It is not a metric; workers pop it before reduction.
+# Per-row training-forward logprobs, a "token" output returned under
+# ``ROW_OUTPUTS_KEY``.
 CURR_LOGPROBS_KEY = CURR_LOGPROBS
 
 # Per-row train-vs-rollout logprob error the in-loss filter compares with its
-# threshold: a list of floats, one per row, NaN for a row with no valid tokens.
+# threshold, a "sample" output returned under ``ROW_OUTPUTS_KEY``; NaN for a row
+# with no valid tokens.
 SEQ_LOGPROB_ERROR_KEY = "seq_logprob_error"
 
 # The metrics key under which a loss returns the outputs it declares in
@@ -557,8 +558,6 @@ class LossFunction(Protocol):
     per-row outputs they return under ``ROW_OUTPUTS_KEY``. The single
     controller writes them back and dumps exactly these columns; a loss without
     the attribute returns none.
-    The single controller dumps exactly these columns; a loss without the
-    attribute returns none.
     """
 
     loss_type: LossType

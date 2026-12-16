@@ -2102,9 +2102,9 @@ class MegatronPolicyWorkerImpl(
         explicitly in ``finish_train_step``. Gradients land in
         ``param.main_grad`` and per-microbatch metrics accumulate in the
         open-step state until ``finish_train_step`` surfaces them. Returns the
-        loss's per-row outputs in ``data`` row order, keyed by ``ROW_OUTPUT_KEYS``
-        members: the in-loss filter's keep mask and the per-token outputs, each
-        present only when the loss returns it.
+        loss's per-row outputs in ``data`` row order, keyed by the names in its
+        ``row_output_kinds`` and the in-loss keep mask, each present only when
+        the loss returns it.
 
         Multimodal validity-mask and model-owned packing/CP behavior match the
         regular ``train`` path.

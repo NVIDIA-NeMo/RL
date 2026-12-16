@@ -817,6 +817,9 @@ def test_resumed_mooncake_init_restores_then_registers_partition(
         dp_client=dp_client,
         last_checkpoint_path=str(checkpoint_path),
         rollout_checkpoint_load_metrics={"snapshot_resolution_seconds": 1.0},
+        loss_fn=SimpleNamespace(
+            row_output_kinds={"curr_logprobs": "token", "seq_logprob_error": "sample"}
+        ),
     )
 
     controller = _init_controller(master_config, actor_args)
@@ -824,6 +827,8 @@ def test_resumed_mooncake_init_restores_then_registers_partition(
     dp_client.load_checkpoint.assert_called_once_with(data_plane_path)
     single_controller.configure_checkpoint_workers.assert_called_once_with([])
     assert calls == ["load_checkpoint", "register_partition"]
+    fields = dp_client.register_partition.call_args.kwargs["fields"]
+    assert {"curr_logprobs", "seq_logprob_error"} <= set(fields)
     assert controller._rollout_restorer._resume.data_plane_metadata == metadata
     assert controller._rollout_restorer._resume.rollout_checkpoint_load_metrics == {
         "snapshot_resolution_seconds": 1.0,
@@ -918,7 +923,9 @@ def test_rollout_partition_preregisters_row_output_fields_for_the_dump(
     )
 
     fields = dp_client.register_partition.call_args_list[0].kwargs["fields"]
-    assert set(row_output_fields) <= set(fields)
+    assert ({"curr_logprobs", "seq_logprob_error"} & set(fields)) == set(
+        row_output_fields
+    )
     assert len(fields) == len(set(fields))
 
 
