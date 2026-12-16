@@ -858,8 +858,8 @@ class OPDAdvantageEstimator(AdvantageEstimator):
             if valid_advantages.numel() > 0:
                 distill_advantages = distill_advantages - valid_advantages.mean()
 
-        # Apply mask
-        advantages = distill_advantages * mask
+        # Zero excluded positions before multiplication: zero times an infinite logprob gap is NaN.
+        advantages = distill_advantages.masked_fill(~mask.bool(), 0.0) * mask
 
         # Metrics
         self._compute_metrics(teacher_student_gap, advantages, mask)
