@@ -114,28 +114,30 @@ class CodeExecutionWorker:
                 continue
 
             code, lookahead = match.groups()
-            tree = ast.parse(code)
-
-            if tree.body and isinstance(tree.body[-1], ast.Expr):
-                # Interactive mode
-                exec_code = ast.unparse(tree.body[:-1])
-                eval_code = ast.unparse(tree.body[-1])
-            else:
-                # Silent mode
-                exec_code = code
-                eval_code = None
 
             result = None
             terminated = False
             with self.chdir(metadata["working_dir"]):
+                # Generated code is untrusted: a syntax error or an exit() call
+                # is this sample's observation, not a failure of the whole batch.
                 try:
+                    tree = ast.parse(code)
+                    if tree.body and isinstance(tree.body[-1], ast.Expr):
+                        # Interactive mode
+                        exec_code = ast.unparse(tree.body[:-1])
+                        eval_code = ast.unparse(tree.body[-1])
+                    else:
+                        # Silent mode
+                        exec_code = code
+                        eval_code = None
+
                     # isolate the code in a sandbox
                     # capture local variables in metadata["context"]
                     exec(exec_code, self.sandbox, metadata["context"])
                     if eval_code:
                         result = eval(eval_code, self.sandbox, metadata["context"])
                         terminated = True
-                except Exception as err:
+                except (Exception, SystemExit) as err:
                     result = err
 
             result = self.format_result(result, code, lookahead)
