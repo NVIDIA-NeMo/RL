@@ -163,6 +163,13 @@ navigation:
           path: ./nightly/pages/guides/models/deepseek/deepseek-v4-flash.md
           slug: deepseek-v4-flash
         slug: deepseek
+      - section: Flint
+        path: ./nightly/pages/guides/models/flint/index.md
+        contents:
+        - page: Flint 4K GRPO
+          path: ./nightly/pages/guides/models/flint/flint.md
+          slug: flint
+        slug: flint
       - section: GLM
         path: ./nightly/pages/guides/models/glm/index.md
         contents:

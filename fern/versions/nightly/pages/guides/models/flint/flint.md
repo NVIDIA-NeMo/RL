@@ -1,7 +1,7 @@
-<!-- Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved. SPDX-License-Identifier: Apache-2.0 -->
-
-# Flint
-
+---
+# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved. SPDX-License-Identifier: Apache-2.0
+title: "Flint 4K GRPO"
+---
 This guide covers post-training [RecursiveSI/flint](https://huggingface.co/RecursiveSI/flint), a 49-layer mixture-of-experts model with 39.8B total parameters and 2.5B active parameters per token.
 Use it to launch 4K GRPO training on three GB200 nodes and review the reference results.
 
@@ -35,11 +35,11 @@ Each update samples eight responses for each of 32 prompts, with up to 1,024 pro
 
 | Validated seq | Train pool | Inference pool | `max_new_tokens` | Recipe |
 | --- | --- | --- | --- | --- |
-| 4096 | 2n4g (EP2) | 1n4g (4 × TP1) | 3072 | [Full training](../../../../examples/configs/recipes/llm/grpo-flint-3n4g-automodel-ep2-single-controller.yaml) |
+| 4096 | 2n4g (EP2) | 1n4g (4 × TP1) | 3072 | [Full training](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-flint-3n4g-automodel-ep2-single-controller.yaml) |
 
 ## Launch
 
-Start a [Ray cluster](../../../cluster.md) with three nodes of four GB200 GPUs each. Run the command from the repository root on the head node:
+Start a [Ray cluster](/environment-start/cluster) with three nodes of four GB200 GPUs each. Run the command from the repository root on the head node:
 
 ```bash
 uv run examples/run_grpo_single_controller.py \
