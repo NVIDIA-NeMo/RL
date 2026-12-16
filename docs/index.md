@@ -83,7 +83,7 @@ Configure and launch NeMo RL on multi-node Slurm or Kubernetes clusters for dist
 :link: guides/dynamo-generation
 :link-type: doc
 
-Serve the SingleController's non-colocated vLLM generation, or Megatron prefill/decode engines, through Dynamo's frontend and KV-aware router with `dynamo: true`.
+Serve the SingleController's non-colocated vLLM generation through Dynamo's frontend and KV-aware router with `dynamo: true`.
 :::
 
 ::::
@@ -112,6 +112,13 @@ Step-by-step guide for supervised fine-tuning on the OpenMathInstruct2 dataset.
 :link-type: doc
 
 Post-train Nemotron 3 Ultra with RLVR, teacher training, and MOPD stages on GB200 NVL72 hardware.
+:::
+
+:::{grid-item-card} {octicon}`rocket` Muse Glimmer
+:link: guides/models/muse/muse-glimmer
+:link-type: doc
+
+Train Muse Glimmer 30B on math problems with the 4k AutoModel SingleController GRPO recipe.
 :::
 
 :::{grid-item-card} {octicon}`stack` Environments

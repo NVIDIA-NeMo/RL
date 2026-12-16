@@ -25,7 +25,7 @@ spliced prompt before the clamp (Megatron's BOS rule).
 """
 
 import asyncio
-from collections.abc import Callable, Collection
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 from typing import Any, Optional, Protocol
 
@@ -168,6 +168,7 @@ async def prepare_prompt(
     rendered: RenderedPrompt,
     *,
     resolve_prefix: Callable[[Any], list[int]],
+    run_blocking: Callable[..., Awaitable[Any]] = asyncio.to_thread,
     turn_end_token_ids: Collection[int],
     max_model_len: int,
     measure_only: bool,
@@ -181,6 +182,8 @@ async def prepare_prompt(
         rendered: The call's render.
         resolve_prefix: Reads a token-in admission's prefix from TQ. It blocks,
             so it runs off the event loop.
+        run_blocking: Runs ``resolve_prefix`` off the event loop; the vLLM
+            worker passes its capture read pool.
         turn_end_token_ids: Every id a turn can end on; the splice cuts by them.
         max_model_len: The engine's context length.
         measure_only: Whether Gym only measures the prompt. Such a call counts
@@ -197,7 +200,7 @@ async def prepare_prompt(
     prefix = rendered.required_prefix_token_ids
     serving = rendered.serving_admission
     if serving is not None and serving.mode == "token_in":
-        prefix = await asyncio.to_thread(resolve_prefix, serving)
+        prefix = await run_blocking(resolve_prefix, serving)
     splice = None
     prompt_token_ids = rendered.template_token_ids
     if prefix is not None:

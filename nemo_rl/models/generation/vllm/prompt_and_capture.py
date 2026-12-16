@@ -37,7 +37,7 @@ This module imports vLLM; import it only where vLLM is installed.
 import asyncio
 import logging
 from dataclasses import dataclass, replace
-from typing import Any, Callable, Collection, Optional
+from typing import Any, Awaitable, Callable, Collection, Optional
 
 import torch
 from vllm.entrypoints.serve.exception_handling.error_response import (
@@ -248,6 +248,7 @@ async def prepare_prompt(
     max_model_len: int,
     measure_only: bool,
     tokenizer: Any = None,
+    run_blocking: Callable[..., Awaitable[Any]] = asyncio.to_thread,
 ) -> PreparedPrompt:
     """:func:`~nemo_rl.models.generation.gym_prompt.prepare_prompt` with vLLM's clamp.
 
@@ -259,6 +260,7 @@ async def prepare_prompt(
     return await gym_prompt.prepare_prompt(
         rendered,
         resolve_prefix=resolve_prefix,
+        run_blocking=run_blocking,
         turn_end_token_ids=turn_end_token_ids,
         max_model_len=max_model_len,
         measure_only=measure_only,
@@ -350,9 +352,8 @@ async def start_capture(
     media = None
     media_admission = admission if splice is None else serving_admission
     if restored is None and media_admission is not None:
-        # Off-loop: a retained-media check reads staged calls.
-        media = await asyncio.to_thread(
-            host._capture_request_media,
+        # A retained-media check reads staged calls (off-loop when media capture is on).
+        media = await host._capture_request_media_async(
             engine_prompt,
             admission=media_admission,
             splice=splice,
@@ -361,7 +362,8 @@ async def start_capture(
     elif restored is not None:
         # The saved rows are the prompt, but its media still sits where the
         # prepared prompt's splice puts it. Off-loop: it hashes the pixels.
-        media = await asyncio.to_thread(
+        media = await host._run_capture_io(
+            host._capture_read_executor,
             host._capture_restored_media,
             engine_prompt,
             admission=admission,
@@ -409,7 +411,9 @@ async def save_capture(host: Any, request: Any, content: dict) -> dict:
     round trip.
     """
     try:
-        return await asyncio.to_thread(host._finish_request_capture, request, content)
+        return await host._run_capture_io(
+            host._capture_write_executor, host._finish_request_capture, request, content
+        )
     except asyncio.CancelledError:
         # Queued executor work may never start after cancellation.
         # If staging already claimed the capture, abort is a no-op.

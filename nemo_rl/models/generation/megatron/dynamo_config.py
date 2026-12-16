@@ -75,9 +75,14 @@ def engine_width(policy_config: Mapping[str, Any], role: Role) -> int:
     This is the only place
     that computes an engine width.
 
+    The width is the wider of TP x PP x CP and ETP x EP x PP. An expert grid
+    wider than TP gives an engine several attention ranks; only rank zero
+    reports KV events and capacity to the Dynamo router.
+
     Raises:
-        ValueError: When the role's expert-parallel grid does not fit inside
-            one engine.
+        ValueError: When neither the role's TP x CP grid nor its ETP x EP grid
+            divides the other, or when ETP alone makes the expert grid wider
+            than TP x CP.
     """
     overrides = role_overrides(policy_config["generation"], role)
     # The same merged layout the role's workers are built with (its
@@ -86,17 +91,19 @@ def engine_width(policy_config: Mapping[str, Any], role: Role) -> int:
         policy_config,  # type: ignore[arg-type]
         overrides=overrides,
     )
-    tp = layout["tensor_model_parallel_size"]
     pp = layout["pipeline_model_parallel_size"]
-    width = int(tp * pp * layout["context_parallel_size"])
-    # MCore lays the expert grid (ETP x EP x PP) over the same ranks and
-    # requires the world size to be divisible by it
-    # (megatron/core/parallel_state.py, initialize_model_parallel). One engine
-    # is sized by the dense layout, so an expert grid wider than that cannot be
-    # built; refuse it here instead of at model build.
-    etp = layout["expert_tensor_parallel_size"]
-    ep = layout["expert_model_parallel_size"]
-    if width % (etp * ep * pp) != 0:
+    dense_grid = int(
+        layout["tensor_model_parallel_size"] * pp * layout["context_parallel_size"]
+    )
+    expert_grid = int(
+        layout["expert_tensor_parallel_size"]
+        * layout["expert_model_parallel_size"]
+        * pp
+    )
+    wide, narrow = max(dense_grid, expert_grid), min(dense_grid, expert_grid)
+    # MCore needs the engine's ranks divisible by both grids
+    # (initialize_model_parallel); refuse here, naming the config key.
+    if wide % narrow:
         layout_key = (
             f"policy.generation.mcore_generation_config.{role}_engine or "
             "policy.generation.mcore_generation_config"
@@ -104,14 +111,26 @@ def engine_width(policy_config: Mapping[str, Any], role: Role) -> int:
             else "policy.generation.mcore_generation_config"
         )
         raise ValueError(
-            f"Megatron {role} engines behind Dynamo span {width} ranks "
-            f"(tensor_model_parallel_size={tp} x pipeline_model_parallel_size={pp}), "
-            f"which is not divisible by expert_tensor_parallel_size={etp} x "
-            f"expert_model_parallel_size={ep} x pipeline_model_parallel_size={pp}. "
-            f"Set {layout_key} so that tensor_model_parallel_size is a multiple "
-            "of expert_tensor_parallel_size x expert_model_parallel_size."
+            f"Megatron {role} engines behind Dynamo need one of "
+            f"tensor_model_parallel_size x context_parallel_size ({dense_grid // pp}) "
+            "and expert_tensor_parallel_size x expert_model_parallel_size "
+            f"({expert_grid // pp}) to divide the other. Set {layout_key} "
+            "so they nest."
         )
-    return width
+    # MCore reserves the dummy-forward state slot only when EP > 1, so an
+    # expert grid widened by ETP alone would crash once handoffs fill every slot.
+    if expert_grid > dense_grid and layout["expert_model_parallel_size"] == 1:
+        raise ValueError(
+            f"Megatron {role} engines behind Dynamo can be wider than "
+            "tensor_model_parallel_size only through expert_model_parallel_size; got "
+            f"expert_tensor_parallel_size={layout['expert_tensor_parallel_size']} > "
+            f"tensor_model_parallel_size={layout['tensor_model_parallel_size']} with "
+            "expert_model_parallel_size=1. Set "
+            f"policy.generation.mcore_generation_config.{role}_engine (or the shared "
+            "mcore_generation_config) so expert_tensor_parallel_size <= "
+            "tensor_model_parallel_size."
+        )
+    return wide
 
 
 def engine_widths(policy_config: Mapping[str, Any]) -> dict[Role, int]:

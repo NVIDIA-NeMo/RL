@@ -356,6 +356,7 @@ from nemo_rl.models.policy import (
 from nemo_rl.models.policy.utils import (
     configure_dynamo_cache,
     get_megatron_checkpoint_dir,
+    get_megatron_conversion_cache_tag,
     is_shared_frozen_lora_param,
 )
 from nemo_rl.models.value.config import ValueConfig
@@ -987,6 +988,7 @@ def validate_model_paths(config: PolicyConfig) -> tuple[str, str, bool]:
     if hf_config_overrides:
         overrides_hash = _get_hf_config_overrides_hash(hf_config_overrides)
         hf_model_subdir = f"{hf_model_subdir}__hfovr_{overrides_hash}"
+    hf_model_subdir = f"{hf_model_subdir}__{get_megatron_conversion_cache_tag()}"
     pretrained_path = os.path.join(get_megatron_checkpoint_dir(), hf_model_subdir)
     pt_checkpoint_exists = megatron_conversion_is_complete(pretrained_path)
     return hf_model_name, pretrained_path, pt_checkpoint_exists
@@ -1413,10 +1415,12 @@ def _apply_moe_config(model_cfg: Any, config: PolicyConfig) -> None:
         model_cfg.moe_router_group_topk = config["megatron_cfg"][
             "moe_router_group_topk"
         ]
-    if (
-        config["megatron_cfg"].get("transformer_impl") == "inference_optimized"
-        and getattr(model_cfg, "moe_router_num_groups", None) == 1
-    ):
+    # One router group selects the same experts as no grouping. Clear it on training
+    # and generation models alike: MCore's InferenceTopKRouter rejects groups, and in
+    # batch-invariant mode only ungrouped routing runs the Triton sigmoid top-k
+    # kernel. Clearing it on one side only leaves training and generation on different
+    # routing kernels whose probabilities differ in the last bit.
+    if getattr(model_cfg, "moe_router_num_groups", None) == 1:
         model_cfg.moe_router_num_groups = None
         model_cfg.moe_router_group_topk = None
     if (
@@ -2274,22 +2278,6 @@ def _create_megatron_config(
         "overlap_param_gather": overlap_param_gather,
         "reuse_grad_buf_for_mxfp8_param_ag": reuse_grad_buf_for_mxfp8_param_ag,
     }
-    # Fused linear logprobs run the decoder but read output_layer.weight directly
-    # instead of calling output_layer.forward(). Megatron's distributed-optimizer
-    # overlap_param_gather prefetch chain assumes every param-gather bucket
-    # (including the output layer) is consumed by a module forward; skipping it
-    # leaves a stale param_gather_handle and trips
-    #   assert self.param_gather_handle is None  (param_and_grad_buffer.py)
-    # on the next iteration, so the two are mutually exclusive.
-    if config["megatron_cfg"].get("use_fused_linear_logprobs", False):
-        assert not overlap_param_gather, (
-            "use_fused_linear_logprobs is incompatible with overlap_param_gather: "
-            "the fused forward bypasses output_layer.forward(), leaving a stale "
-            "param_gather_handle in the distributed-optimizer prefetch chain. "
-            "Set policy.megatron_cfg.distributed_data_parallel_config."
-            "overlap_param_gather=false."
-        )
-
     dist_cfg = DistributedInitConfig()
     # Bridge creates the model-parallel groups (TP/PP/DP/CP/EP) with an explicit
     # timeout from this field, so it must match the default group's timeout.
