@@ -2072,6 +2072,9 @@ def setup_single_controller(
     # ==========================
     # Setup Dataset & Environments
     # ==========================
+    # Before should_use_nemo_gym(), so a backend that refuses Gym says so
+    # instead of tripping that function's server assertions.
+    resolve_generation_class(generation_config).validate_settings(master_config)
     use_nemo_gym = should_use_nemo_gym(master_config)
     mask_sample_rules = parse_mask_sample_rules(master_config.env)
     if mask_sample_rules and not use_nemo_gym:
@@ -2083,8 +2086,6 @@ def setup_single_controller(
         )
     data_tokenizer = processor if processor is not None else tokenizer
     is_vlm = processor is not None
-    # Backend settings checks are pure config: run them before anything builds.
-    resolve_generation_class(generation_config).validate_settings(master_config)
 
     validation_enabled = (
         algo_cfg.val_period > 0 or algo_cfg.val_at_start or algo_cfg.val_at_end
