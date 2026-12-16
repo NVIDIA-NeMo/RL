@@ -78,19 +78,14 @@ policy:
 
 The KV-only examples are:
 
-- `kv_cache_fp8.yaml` (recommended for FP8): FP8 E4M3 K/V fake quantization with constant amax.
-- `kv_cache_nvfp4_constant.yaml` (recommended for NVFP4): NVFP4 K/V fake quantization with dynamic per-block scales and a constant global amax of 448, read as FP8 (`fp8_upcast`) as vLLM's FlashInfer TRT-LLM-gen kernels read the NVFP4 cache on Blackwell.
-- `kv_cache_nvfp4.yaml`: the same NVFP4 K/V fake quantization with a calibrated global amax.
-
-Use constant amax for both FP8 and NVFP4 KV. It needs no K/V calibration or amax transfer. In Qwen3-8B W4A16 GRPO with a native NVFP4 KV cache, calibrated amax did not lower the rollout/trainer mismatch over 10 steps and slightly widened its tail: 8 tokens differed by more than 15 nats in log-probability, against 2 with constant amax, out of 5–6M tokens per run.
-
-All three recipes also cast the query to FP8 with scale 1 (the same entry as ModelOpt's `q_fp8_cast` unit). In vLLM 0.33 these read-side entries match only some attention backends. The FP8 query cast matches FlashInfer TRT-LLM-gen on Blackwell and FlashAttention 3 with an FP8 KV cache on Hopper; FlashInfer on other GPUs keeps the query in BF16. `fp8_upcast` matches only FlashInfer TRT-LLM-gen on Blackwell; the FlashInfer NVFP4 path on Ampere, Hopper and SM120 reads K/V in BF16. If your rollout backend keeps the query in BF16, remove the `*q_bmm_quantizer` entry.
+- `kv_cache_fp8.yaml`: FP8 E4M3 K/V fake quantization with constant amax.
+- `kv_cache_nvfp4.yaml`: calibrated NVFP4 K/V fake quantization with dynamic per-block scales and a calibrated global amax.
 
 NVFP4 K/V quantization has shown training-quality degradation in current experiments. It is intended for studying QARL-based recovery of PTQ accuracy and alternative recipes, including mixed formats and quantizing K/V in only selected layers.
 
 These recipes enable only the attention K/V quantizers, isolating K/V fake quantization from weight and other activation quantization. To combine K/V quantization with other formats, define all required quantizers in a single recipe.
 
-This fake-quant path does not enable vLLM's native KV-cache storage: leave `policy.generation.real_quant` unset and keep `kv_cache_dtype: auto`. To store K/V natively with the same recipes, see [Native FP8 and NVFP4 KV Caches](#native-fp8-and-nvfp4-kv-caches-draft).
+This path does not enable vLLM's native FP8 KV-cache storage. Set neither `policy.generation.real_quant` nor a native vLLM KV-cache dtype for these simulated recipes.
 
 ## ModelOpt Layer Spec Toggle
 
@@ -156,35 +151,6 @@ NVFP4 W4A4 and W4A16 are supported recipe examples of this general path; see the
 `policy.generation.real_quant_ignore` has been removed and is rejected at startup, even when empty or null. Move its exclusions into the ModelOpt recipe selected by `policy.quant_cfg`, so training and real-quant rollout use the same selection. The shipped Nano3, Nemotron3 Super, and Qwen3 MoE real-quant recipes already use `nvfp4_experts_weightonly.yaml` (W4A16) or `nvfp4_experts.yaml` (W4A4). These recipes enable only routed-expert quantizers and explicitly exclude MTP; attention, shared experts, and other non-routed-expert paths remain in their native dtype.
 
 For NVFP4 MoE refit, the resolved vLLM backend must be `VLLM_CUTLASS`, `FLASHINFER_TRTLLM`, `FLASHINFER_CUTLASS`, `FLASHINFER_CUTEDSL_BATCHED`, or `MARLIN`. Other backends are rejected at model load because their CUDA-graph scale storage is not preserved by the refit integration. This restriction also applies when CUDA graphs are disabled.
-
-### Native FP8 and NVFP4 KV Caches (Draft)
-
-ModelOpt KV quantizers can also select native FP8 or NVFP4 cache storage with `real_quant: true`, either alongside quantized weights or with BF16 weights. Keep `generation.quant_cfg: null`, `generation.vllm_cfg.precision: bfloat16`, and `generation.vllm_cfg.kv_cache_dtype: auto`; the policy-produced `quantization_config` selects the native cache format. The existing dynamic per-token/head FP8 and simulated KV paths above retain their own configuration.
-
-**Requires:** the pinned Megatron-Bridge (`7f89226`) includes [#6726](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/6726), [#7057](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/7057), [#7304](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/7304) (query-quantizer export) and [#7329](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/7329) (`fp8_upcast` NVFP4 KV export). The pinned ModelOpt (`a5a141483`) includes [ModelOpt #3121](https://github.com/NVIDIA/Model-Optimizer/pull/3121), [#3732](https://github.com/NVIDIA/Model-Optimizer/pull/3732) and [#3796](https://github.com/NVIDIA/Model-Optimizer/pull/3796).
-
-For KV-only quantization, use the recommended constant-amax policy recipes, `kv_cache_fp8.yaml` (FP8) or `kv_cache_nvfp4_constant.yaml` (NVFP4); `kv_cache_nvfp4.yaml` exports calibrated NVFP4 scales instead. For example:
-
-```yaml
-policy:
-  quant_cfg: examples/modelopt/quant_configs/kv_cache_fp8.yaml
-  generation:
-    backend: vllm
-    real_quant: true
-    quant_cfg: null
-    vllm_cfg:
-      precision: bfloat16
-      kv_cache_dtype: auto
-      load_format: dummy
-```
-
-To combine weight and KV quantization, enable the K/V quantizers in the same policy recipe as the weights. Native KV storage covers every standard attention layer, so the recipe must enable K/V quantizers on all of them; a recipe that quantizes K/V in only some layers is rejected at setup because the other layers export no K/V scales. Use symmetric per-tensor E4M3 for FP8 KV, or block-16 E2M1 with dynamic E4M3 block scales for NVFP4 KV. Query quantization is optional; enabled Q uses per-tensor E4M3. Bridge validates the quantizers' formats, transforms and ownership before export; rotated, affine, asymmetric K/V, custom backends and unsupported layouts are rejected.
-
-`use_constant_amax: true`, as in `kv_cache_fp8.yaml` and `kv_cache_nvfp4_constant.yaml`, uses ModelOpt's fixed range of **448** for both FP8 and NVFP4 KV, without adding `_amax` checkpoint buffers. The exported attention scale is `amax / 448`, so this setting exports scale 1; it does not describe the local E2M1 range. The same option can be applied to K/V quantizers in a custom recipe.
-
-Each complete refit carries Q/K/V scale companions through the existing weight stream. Native vLLM reload updates the persistent attention buffers. Changed scales invalidate cached launch coefficients and recapture CUDA graphs after the KV cache wakes up. Unchanged scales reuse graphs, except with attention/output quantization fusion, whose weight-side scale caches require recapture after each refit.
-
-This draft targets standard attention; MLA is unsupported. Learner P (the softmax output) QDQ remains deferred, so this does not establish exact learner/inference attention parity. On Blackwell, vLLM's NVFP4 KV kernels also round the attention output to FP8, which these recipes do not simulate. Combined W4A16 plus native FP8 or NVFP4 KV GRPO has run on the current stack; resume at the current pins, multi-seed convergence and performance qualification remain pending.
 
 ### Minimal Configuration
 
