@@ -324,7 +324,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
         fp8 = megatron.get("fp8_cfg")
 
         # megatron fsdp
-        if ddp and (ddp.get("use_custom_fsdp") or ddp.get("use_megatron_fsdp")):
+        if ddp and ddp["use_megatron_fsdp"]:
             raise_unsupported_feature(
                 feature="Megatron FSDP",
                 condition="using streaming PPO",

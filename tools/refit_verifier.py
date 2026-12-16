@@ -274,7 +274,7 @@ def setup_configs(args, tokenizer):
                 "grad_reduce_in_fp32": False,
                 "overlap_grad_reduce": False,
                 "overlap_param_gather": False,
-                "use_custom_fsdp": False,
+                "use_megatron_fsdp": False,
                 "data_parallel_sharding_strategy": "optim_grads_params",
             },
         },

@@ -4011,6 +4011,7 @@ def create_megatron_test_config(
                 "grad_reduce_in_fp32": False,
                 "overlap_grad_reduce": True,
                 "overlap_param_gather": False,
+                "use_megatron_fsdp": False,
                 "data_parallel_sharding_strategy": "optim_grads_params",
             },
             "fp8_cfg": {

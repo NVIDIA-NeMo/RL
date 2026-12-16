@@ -185,6 +185,60 @@ def test_the_rename_is_reported_before_the_v2_key():
 
 
 # ============================================================================
+# reject_outdated_use_custom_fsdp
+# ============================================================================
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("section", ["policy", "value", "teacher"])
+def test_outdated_use_custom_fsdp_is_rejected(section, enabled):
+    with pytest.raises(
+        ValueError,
+        match=rf"{section}\.megatron_cfg\.distributed_data_parallel_config\."
+        r"use_custom_fsdp has been renamed to use_megatron_fsdp",
+    ):
+        check_outdated_config(
+            {
+                section: {
+                    "megatron_cfg": {
+                        "enabled": enabled,
+                        "distributed_data_parallel_config": {"use_custom_fsdp": False},
+                    }
+                }
+            }
+        )
+
+
+def test_each_teacher_use_custom_fsdp_is_rejected():
+    with pytest.raises(
+        ValueError, match=r"teachers\.1\.megatron_cfg\.distributed_data_parallel_config"
+    ):
+        check_outdated_config(
+            {
+                "teachers": [
+                    {"megatron_cfg": {"distributed_data_parallel_config": {}}},
+                    {
+                        "megatron_cfg": {
+                            "distributed_data_parallel_config": {
+                                "use_custom_fsdp": True
+                            }
+                        }
+                    },
+                ]
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "ddp_config", [{"use_megatron_fsdp": True}, {}], ids=["renamed", "absent"]
+)
+def test_use_megatron_fsdp_passes(ddp_config):
+    check_outdated_config(
+        {"policy": {"megatron_cfg": {"distributed_data_parallel_config": ddp_config}}}
+    )
+
+
+# ============================================================================
 # reject_outdated_teacher_projection_matrix_path
 # ============================================================================
 

@@ -567,12 +567,13 @@ class TestPPOValidation:
         with pytest.raises(ValueError, match="Megatron"):
             validate_single_controller_config(mc)
 
-    @pytest.mark.parametrize("fsdp_key", ["use_custom_fsdp", "use_megatron_fsdp"])
-    def test_rejects_streaming_with_megatron_fsdp(self, fsdp_key):
+    def test_rejects_streaming_with_megatron_fsdp(self):
         mc = _ppo_master_config(min_groups_for_streaming_train=1, megatron_enabled=True)
         mc.ppo.ppo_epochs = 1
         mc.ppo.adv_estimator.normalize_advantages = False
-        mc.policy["megatron_cfg"]["distributed_data_parallel_config"] = {fsdp_key: True}
+        mc.policy["megatron_cfg"]["distributed_data_parallel_config"] = {
+            "use_megatron_fsdp": True
+        }
 
         with pytest.raises(ValueError, match="classic Megatron DDP"):
             check_single_controller(mc)
@@ -594,7 +595,8 @@ class TestPPOValidation:
         mc.ppo.ppo_epochs = 1
         mc.ppo.adv_estimator.normalize_advantages = False
         mc.policy["megatron_cfg"]["distributed_data_parallel_config"] = {
-            "overlap_param_gather": overlap_param_gather
+            "overlap_param_gather": overlap_param_gather,
+            "use_megatron_fsdp": False,
         }
         mc.policy["megatron_cfg"]["optimizer"] = {
             "use_distributed_optimizer": use_distributed_optimizer

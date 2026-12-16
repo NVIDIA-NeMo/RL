@@ -685,14 +685,10 @@ def _get_hf_config_overrides_hash(overrides: dict[str, Any]) -> str:
 
 
 def _use_megatron_fsdp(config: PolicyConfig) -> bool:
-    """Return whether the Megatron-Core FSDP data-parallel path is enabled.
-
-    ``use_custom_fsdp`` was the name exposed by older NeMo RL configs, but
-    Megatron-Core has renamed that flag to ``use_megatron_fsdp``. Honor the
-    legacy spelling as a fallback for existing recipes.
-    """
-    ddp_cfg = config.get("megatron_cfg", {}).get("distributed_data_parallel_config", {})
-    return bool(ddp_cfg.get("use_megatron_fsdp", ddp_cfg.get("use_custom_fsdp", False)))
+    """Return whether the Megatron-Core FSDP data-parallel path is enabled."""
+    return cast(MegatronConfig, config["megatron_cfg"])[
+        "distributed_data_parallel_config"
+    ]["use_megatron_fsdp"]
 
 
 def _resolve_iter_dir_from_root(

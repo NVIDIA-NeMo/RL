@@ -353,8 +353,7 @@ class MegatronDDPConfig(TypedDict):
     reduce_scatter_with_fp32_accumulation: NotRequired[bool]
     overlap_grad_reduce: bool
     overlap_param_gather: bool
-    use_megatron_fsdp: NotRequired[bool]
-    use_custom_fsdp: bool
+    use_megatron_fsdp: bool
     data_parallel_sharding_strategy: str
 
 

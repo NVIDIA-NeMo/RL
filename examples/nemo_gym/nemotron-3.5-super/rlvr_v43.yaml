@@ -760,7 +760,7 @@ policy:
       grad_reduce_in_fp32: false
       overlap_grad_reduce: false
       overlap_param_gather: true
-      use_custom_fsdp: false
+      use_megatron_fsdp: false
     do_not_average_loss: true
     empty_unused_memory_level: 2
     enabled: true

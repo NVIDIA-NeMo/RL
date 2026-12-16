@@ -213,7 +213,12 @@ class TestValidateModelPaths:
         """Test with a HuggingFace model name (not a local path)."""
         from nemo_rl.models.megatron.setup import validate_model_paths
 
-        config = {"model_name": "meta-llama/Llama-3.2-1B"}
+        config = {
+            "model_name": "meta-llama/Llama-3.2-1B",
+            "megatron_cfg": {
+                "distributed_data_parallel_config": {"use_megatron_fsdp": False}
+            },
+        }
 
         with patch(
             "nemo_rl.models.megatron.setup.get_megatron_checkpoint_dir",
@@ -300,7 +305,12 @@ class TestValidateModelPaths:
         local_model_path = tmp_path / "local_model"
         local_model_path.mkdir()
 
-        config = {"model_name": str(local_model_path)}
+        config = {
+            "model_name": str(local_model_path),
+            "megatron_cfg": {
+                "distributed_data_parallel_config": {"use_megatron_fsdp": False}
+            },
+        }
 
         with patch(
             "nemo_rl.models.megatron.setup.get_megatron_checkpoint_dir",
@@ -333,8 +343,22 @@ class TestValidateModelPaths:
             "nemo_rl.models.megatron.setup.get_megatron_checkpoint_dir",
             return_value=str(tmp_path / "checkpoints"),
         ):
-            alias_name, alias_path, _ = validate_model_paths({"model_name": str(alias)})
-            _, target_path, _ = validate_model_paths({"model_name": str(target)})
+            alias_name, alias_path, _ = validate_model_paths(
+                {
+                    "model_name": str(alias),
+                    "megatron_cfg": {
+                        "distributed_data_parallel_config": {"use_megatron_fsdp": False}
+                    },
+                }
+            )
+            _, target_path, _ = validate_model_paths(
+                {
+                    "model_name": str(target),
+                    "megatron_cfg": {
+                        "distributed_data_parallel_config": {"use_megatron_fsdp": False}
+                    },
+                }
+            )
 
         # The configured name is untouched; only the cache key is resolved.
         assert alias_name == str(alias)
@@ -361,7 +385,12 @@ class TestValidateModelPaths:
             )
             (iter_dir / ".metadata").write_bytes(pickle.dumps(metadata))
 
-        config = {"model_name": "test-model"}
+        config = {
+            "model_name": "test-model",
+            "megatron_cfg": {
+                "distributed_data_parallel_config": {"use_megatron_fsdp": False}
+            },
+        }
 
         with patch(
             "nemo_rl.models.megatron.setup.get_megatron_checkpoint_dir",
@@ -378,7 +407,12 @@ class TestValidateModelPaths:
         """Test that different hf_config_overrides map to different hashed paths."""
         from nemo_rl.models.megatron.setup import validate_model_paths
 
-        base_config = {"model_name": "test-model"}
+        base_config = {
+            "model_name": "test-model",
+            "megatron_cfg": {
+                "distributed_data_parallel_config": {"use_megatron_fsdp": False}
+            },
+        }
         yarn_config = {
             "model_name": "test-model",
             "hf_config_overrides": {
@@ -387,6 +421,9 @@ class TestValidateModelPaths:
                     "factor": 4.0,
                     "original_max_position_embeddings": 32768,
                 }
+            },
+            "megatron_cfg": {
+                "distributed_data_parallel_config": {"use_megatron_fsdp": False}
             },
         }
 
@@ -417,7 +454,12 @@ class TestValidateModelPaths:
         """A conversion written by one Megatron-Bridge build is not reused by another."""
         from nemo_rl.models.megatron.setup import validate_model_paths
 
-        config = {"model_name": "test-model"}
+        config = {
+            "model_name": "test-model",
+            "megatron_cfg": {
+                "distributed_data_parallel_config": {"use_megatron_fsdp": False}
+            },
+        }
         paths = []
         for tag in ("mbridge_0.9.0_aaaaaaa", "mbridge_0.9.0_bbbbbbb"):
             with (
@@ -3741,6 +3783,7 @@ def _megatron_config(**megatron_overrides: Any) -> dict[str, Any]:
             "overlap_param_gather": False,
             "grad_reduce_in_fp32": False,
             "overlap_grad_reduce": False,
+            "use_megatron_fsdp": False,
             "data_parallel_sharding_strategy": "no_shard",
         },
         "train_iters": 10,
@@ -4080,6 +4123,7 @@ class TestCreateMegatronConfigOptimizerFp8Recipe:
                 "overlap_param_gather": False,
                 "grad_reduce_in_fp32": False,
                 "overlap_grad_reduce": False,
+                "use_megatron_fsdp": False,
                 "data_parallel_sharding_strategy": "optim_grads_params",
             },
             "train_iters": 10,
@@ -4172,6 +4216,7 @@ class TestCreateMegatronConfigFP8Buffers:
                     "overlap_param_gather": True,
                     "grad_reduce_in_fp32": False,
                     "overlap_grad_reduce": True,
+                    "use_megatron_fsdp": False,
                     "data_parallel_sharding_strategy": "optim_grads_params",
                 },
                 "fp8_cfg": {
@@ -4239,6 +4284,7 @@ class TestCreateMegatronConfigOptimizerOffload:
                     "overlap_param_gather": False,
                     "grad_reduce_in_fp32": False,
                     "overlap_grad_reduce": False,
+                    "use_megatron_fsdp": False,
                     "data_parallel_sharding_strategy": "optim_grads_params",
                 },
                 "train_iters": 10,
@@ -4648,7 +4694,9 @@ class TestSetupModelConfig:
         config = {
             "pretrained_checkpoint": pretrained_checkpoint,
             "hf_config_overrides": overrides,
-            "megatron_cfg": {},
+            "megatron_cfg": {
+                "distributed_data_parallel_config": {"use_megatron_fsdp": False}
+            },
         }
 
         with (
@@ -4696,7 +4744,10 @@ class TestSetupModelConfig:
         bridge.to_megatron_provider.return_value = model_cfg
         config = {
             "pretrained_checkpoint": {"format": "megatron_lm", "path": "/ckpt"},
-            "megatron_cfg": {"zero_train_gen_mismatch": True},
+            "megatron_cfg": {
+                "zero_train_gen_mismatch": True,
+                "distributed_data_parallel_config": {"use_megatron_fsdp": False},
+            },
         }
 
         with (
@@ -4727,7 +4778,10 @@ class TestSetupModelConfig:
         bridge.to_megatron_provider.return_value = model_cfg
         config = {
             "pretrained_checkpoint": {"format": "megatron_lm", "path": "/ckpt"},
-            "megatron_cfg": {"zero_train_gen_mismatch": True},
+            "megatron_cfg": {
+                "zero_train_gen_mismatch": True,
+                "distributed_data_parallel_config": {"use_megatron_fsdp": False},
+            },
         }
 
         with (
@@ -4771,7 +4825,10 @@ class TestSetupModelConfig:
 
         config = {
             "pretrained_checkpoint": pretrained_ckpt,
-            "megatron_cfg": {"checkpoint": {"async_save": True}},
+            "megatron_cfg": {
+                "checkpoint": {"async_save": True},
+                "distributed_data_parallel_config": {"use_megatron_fsdp": False},
+            },
         }
 
         with (
@@ -4822,7 +4879,8 @@ class TestSetupModelConfig:
                     "masked_softmax_fusion": False,
                     "nested_config": {"enabled": True},
                     "mapping_config": {"nested": {"new": 3}},
-                }
+                },
+                "distributed_data_parallel_config": {"use_megatron_fsdp": False},
             },
         }
 
@@ -4901,7 +4959,9 @@ class TestSetupModelConfig:
 
         config = {
             "pretrained_checkpoint": {"format": "megatron_lm", "path": "/ckpt"},
-            "megatron_cfg": {},
+            "megatron_cfg": {
+                "distributed_data_parallel_config": {"use_megatron_fsdp": False}
+            },
         }
 
         with (
@@ -4936,7 +4996,9 @@ class TestSetupModelConfig:
             "hf_config_overrides": {
                 "rope_scaling": {"rope_type": "yarn", "factor": 4.0}
             },
-            "megatron_cfg": {},
+            "megatron_cfg": {
+                "distributed_data_parallel_config": {"use_megatron_fsdp": False}
+            },
         }
 
         mock_model_cfg = self._make_model_cfg_mock()
@@ -4975,7 +5037,9 @@ class TestSetupModelConfig:
                 "format": "megatron_bridge",
                 "path": str(tmp_path),
             },
-            "megatron_cfg": {},
+            "megatron_cfg": {
+                "distributed_data_parallel_config": {"use_megatron_fsdp": False}
+            },
         }
 
         mock_model_cfg = self._make_model_cfg_mock()
@@ -5012,7 +5076,9 @@ class TestSetupModelConfig:
 
         config = {
             "pretrained_checkpoint": None,
-            "megatron_cfg": {},
+            "megatron_cfg": {
+                "distributed_data_parallel_config": {"use_megatron_fsdp": False}
+            },
         }
 
         with patch(
@@ -5119,7 +5185,12 @@ class TestHandleModelImport:
         from nemo_rl.models.megatron.setup import handle_model_import
 
         pretrained_path = str(tmp_path / "model")
-        config = {"model_name": "test-model", "megatron_cfg": {}}
+        config = {
+            "model_name": "test-model",
+            "megatron_cfg": {
+                "distributed_data_parallel_config": {"use_megatron_fsdp": False}
+            },
+        }
 
         handle_model_import(
             config, "test-model", pretrained_path, pt_checkpoint_exists=True
@@ -5139,7 +5210,10 @@ class TestHandleModelImport:
         pretrained_path = str(tmp_path / "model")
         config = {
             "model_name": "test-model",
-            "megatron_cfg": {"some_config": "value"},
+            "megatron_cfg": {
+                "some_config": "value",
+                "distributed_data_parallel_config": {"use_megatron_fsdp": False},
+            },
             "hf_config_overrides": None,
         }
 
@@ -5150,7 +5224,10 @@ class TestHandleModelImport:
         mock_import.assert_called_once_with(
             "test-model",
             pretrained_path,
-            {"some_config": "value"},
+            {
+                "some_config": "value",
+                "distributed_data_parallel_config": {"use_megatron_fsdp": False},
+            },
             model_post_wrap_hook=None,
             transformer_layer_spec=None,
             mamba_stack_spec=None,
@@ -5170,7 +5247,9 @@ class TestHandleModelImport:
         pretrained_path = str(tmp_path / "model")
         config = {
             "model_name": "test-model",
-            "megatron_cfg": {},
+            "megatron_cfg": {
+                "distributed_data_parallel_config": {"use_megatron_fsdp": False}
+            },
             "hf_config_overrides": {},
         }
 
@@ -5204,7 +5283,10 @@ class TestHandleModelImport:
         }
         config = {
             "model_name": "test-model",
-            "megatron_cfg": {"force_reconvert_from_hf": True},
+            "megatron_cfg": {
+                "force_reconvert_from_hf": True,
+                "distributed_data_parallel_config": {"use_megatron_fsdp": False},
+            },
             "hf_config_overrides": yarn_overrides,
         }
 
@@ -5215,7 +5297,10 @@ class TestHandleModelImport:
         mock_import.assert_called_once_with(
             "test-model",
             pretrained_path,
-            {"force_reconvert_from_hf": True},
+            {
+                "force_reconvert_from_hf": True,
+                "distributed_data_parallel_config": {"use_megatron_fsdp": False},
+            },
             model_post_wrap_hook=None,
             transformer_layer_spec=None,
             mamba_stack_spec=None,
