@@ -90,3 +90,26 @@ Each target imports in a fresh subprocess with unrelated backend imports blocked
 ## Validation
 
 `tests/functional/w2_component_smoke.py` starts the real entrypoint as a subprocess, attaches through its named service, rejects an unregistered operation, and exercises actual backend calls. It verifies two nonzero-gradient policy updates or deterministic generation, one-GPU role isolation, and clean shutdown through the local command or SIGTERM. Run it in the respective component image with `--role`, `--repo`, `--model` and `--output-dir`.
+
+### Live TQ and GPU capture
+
+`tests/functional/w2_tq_capture_smoke.py` exercises the existing data-plane factory, token sink/source, async vLLM HTTP capture and node-local prefix writers. Run its two roles concurrently in the generation and policy images. Both roles need the same application revision and a fresh shared directory, plus the recipe files under `--repo`. The generation role needs one GPU and eight Ray CPUs. Give the policy reader a visible GPU for the Megatron worker's import-time initialization; it imports that worker but does not construct a policy model or train.
+
+```bash
+# Inside the generation image; start first and leave running.
+uv run --no-project --python "$GENERATION_PYTHON" \
+  tests/functional/w2_tq_capture_smoke.py --role server \
+  --repo "$PWD" --model "$MODEL_PATH" \
+  --shared-dir "$SHARED_DIR" --local-dir /tmp/w2-capture-server \
+  --ray-temp-dir "$RAY_SHARED_TEMP_DIR"
+
+# Concurrently, inside the policy image.
+uv run --no-project --python "$POLICY_PYTHON" \
+  tests/functional/w2_tq_capture_smoke.py --role reader \
+  --repo "$PWD" --model "$MODEL_PATH" \
+  --shared-dir "$SHARED_DIR" --local-dir /tmp/w2-capture-reader
+```
+
+Use the environment settings above and ensure both images can import the checkout. Keep the shared directory and model readable at the same paths inside both containers. For containers on the same host, bind-mount a job-specific node-local directory into both at the same absolute path and set `RAY_SHARED_TEMP_DIR` to a subdirectory there. Ray's local Unix sockets must be visible from the policy reader; sharing only the TCP address is insufficient. The reader attaches to the server's Ray head through a descriptor in the shared directory; ports must be reachable. This is one shared Ray cluster with two image environments. It does not validate TQ attachment between independent Ray heads, the standalone hosts' capture support, SingleController or a training loop.
+
+The server checks Gym golden fixtures, prefix batches, delayed write acknowledgements and cleanup after an injected failure following a real PUT. It then compares captured terminal tokens/logprobs with an uncaptured fixed-weight HTTP request. A long request is paused while a generation cut stages its active prefix; the policy image reads that prefix before generation resumes and retires its temporary rows. The final terminal output must begin with the captured prefix, with matching logprobs and weight versions. The policy reader checks snapshot identity, values and tensor dtypes in each phase using training-side token-source helpers. Each role writes `result.json` under its local directory only after its checks pass; both roles must exit successfully.
