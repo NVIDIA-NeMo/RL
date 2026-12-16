@@ -880,7 +880,7 @@ class MegatronValueWorkerImpl(ManualGCMixin, TQWorkerMixin, AbstractPolicyWorker
     def train_microbatch(self, data: BatchedDataDict[Any]) -> dict[str, Any]:
         """Accumulate one DP shard without stepping or synchronizing gradients.
 
-        Returns no per-row outputs: the value loss emits none.
+        Returns no per-row outputs: the value loss returns none.
         """
         state = self._assert_train_step_open()
         try:

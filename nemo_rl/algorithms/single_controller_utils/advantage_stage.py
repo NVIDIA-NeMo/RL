@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, Optional, cast
 
@@ -97,7 +98,6 @@ from nemo_rl.data_plane.async_utils import call_data_plane
 from nemo_rl.data_plane.grouping import group_index_column, row_group_ids
 from nemo_rl.data_plane.schema import (
     AGENT_NAME_TAG,
-    CURR_LOGPROBS,
     DP_TRAIN_FIELDS,
     INPUT_IDS,
     INPUT_LENGTHS,
@@ -467,7 +467,7 @@ class AdvantageComputer:
             else None
         )
         # Rows this process dumped for _dumped_step, in add order, so the
-        # training-forward logprobs can follow them once the step has trained.
+        # loss's per-token outputs can follow them once the step has trained.
         self._dumped_step: Optional[int] = None
         self._dumped_rows: list[tuple[KVBatchMeta, torch.Tensor]] = []
 
@@ -476,16 +476,17 @@ class AdvantageComputer:
         if self._train_data_dump is not None:
             self._train_data_dump.flush()
 
-    async def dump_curr_logprobs(
-        self, step: int, untrained_sample_ids: set[str]
+    async def dump_row_outputs(
+        self, step: int, fields: Sequence[str], untrained_sample_ids: set[str]
     ) -> list[ChunkReceipt]:
-        """Add the policy workers' ``CURR_LOGPROBS`` to the rows dumped for ``step``.
+        """Add the loss's per-token outputs the policy workers wrote back to the rows dumped for ``step``.
 
         Call after the step's optimizer update and before its rows are cleared.
-        Rows of a chunk consumed without a training forward get an empty column.
+        Rows of a chunk consumed without a training forward get empty columns.
 
         Args:
             step: Optimizer step whose dumped rows trained.
+            fields: The per-token output columns to add (TOKEN_ROW_OUTPUT_FIELDS members).
             untrained_sample_ids: Rows of the chunks consumed without training.
 
         Returns:
@@ -502,13 +503,15 @@ class AdvantageComputer:
                     "get_samples",
                     sample_ids=meta.sample_ids,
                     partition_id=meta.partition_id,
-                    select_fields=[CURR_LOGPROBS],
+                    select_fields=list(fields),
                 )
-                curr_logprobs = tensor_field(data, CURR_LOGPROBS)
+                sequences = {name: tensor_field(data, name) for name in fields}
             else:
                 # A chunk trains whole or not at all.
                 assert untrained_sample_ids.issuperset(meta.sample_ids)
-                curr_logprobs = torch.zeros(len(meta.sample_ids), 0)
+                sequences = {
+                    name: torch.zeros(len(meta.sample_ids), 0) for name in fields
+                }
                 input_lengths = torch.zeros_like(input_lengths)
             receipts.append(
                 await asyncio.to_thread(
@@ -518,7 +521,7 @@ class AdvantageComputer:
                         sample_ids=list(meta.sample_ids),
                         tags=None,
                         input_lengths=input_lengths,
-                        sequences={CURR_LOGPROBS: curr_logprobs},
+                        sequences=sequences,
                         scalars={},
                     ),
                 )

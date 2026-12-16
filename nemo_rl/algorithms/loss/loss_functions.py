@@ -352,7 +352,7 @@ class ClippedPGLossFn(LossFunction):
         opd_full: Optional["OnPolicyDistillationFullConfig"] = None,
         *,
         seq_logprob_error_threshold: float | None = None,
-        emit_curr_logprobs: bool = False,
+        return_curr_logprobs: bool = False,
     ):
         """Initialize the loss and its worker normalization requirements.
 
@@ -368,13 +368,16 @@ class ClippedPGLossFn(LossFunction):
                 counts across all microbatches and data-parallel ranks, then
                 rescale gradients and normalized metrics before clipping or
                 stepping the optimizer. See ``requires_survivor_normalization``.
-            emit_curr_logprobs: Return each row's unmasked training-forward
+            return_curr_logprobs: Return each row's unmasked training-forward
                 logprobs under ``CURR_LOGPROBS_KEY`` so the trainer can dump
                 them. Not supported with ``opd_full``.
         """
-        if emit_curr_logprobs and opd_full is not None and opd_full.enabled:
-            raise ValueError("emit_curr_logprobs is not supported with opd_full")
-        self.emit_curr_logprobs = emit_curr_logprobs
+        if return_curr_logprobs and opd_full is not None and opd_full.enabled:
+            raise ValueError("return_curr_logprobs is not supported with opd_full")
+        # The per-token outputs (TOKEN_ROW_OUTPUT_FIELDS) this loss returns per row.
+        self.token_row_outputs: frozenset[str] = (
+            frozenset({CURR_LOGPROBS_KEY}) if return_curr_logprobs else frozenset()
+        )
         self.normalization = cfg.resolved_normalization
         self.seq_logprob_error_in_loss = cfg.seq_logprob_error_in_loss
         self.seq_logprob_error_threshold = seq_logprob_error_threshold
@@ -797,7 +800,7 @@ class ClippedPGLossFn(LossFunction):
             "ClippedPGLossFn requires next_token_logprobs"
         )
         curr_logprobs = next_token_logprobs
-        if self.emit_curr_logprobs:
+        if CURR_LOGPROBS_KEY in self.token_row_outputs:
             row_outputs = {
                 CURR_LOGPROBS_KEY: list(curr_logprobs.detach().float().cpu().unbind(0))
             }

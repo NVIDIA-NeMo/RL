@@ -780,7 +780,7 @@ async def test_controller_prefetches_before_refit_and_logs_training_gap_eight(
     if dump_enabled:
         ctrl._train_data_dump = SimpleNamespace(finish_step=finish_dump)
         ctrl._train_data_dump_receipts = []
-        ctrl._loss_fn = SimpleNamespace(emit_curr_logprobs=False)
+        ctrl._loss_fn = SimpleNamespace(token_row_outputs=frozenset())
         ctrl._advantage_actors = []
         ctrl._advantage_computer = SimpleNamespace(flush_train_data_dump=lambda: None)
 

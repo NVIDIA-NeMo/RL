@@ -30,6 +30,7 @@ from nemo_rl.algorithms.loss.interfaces import (
     MetricNormalizer,
 )
 from nemo_rl.algorithms.loss.utils import (
+    pop_row_outputs,
     rescale_loss_metrics,
     skips_policy_logprob_pass,
 )
@@ -520,7 +521,7 @@ def test_packed_loss_preserves_sequence_decisions_and_survivor_counts():
 def _loss(emit: bool) -> ClippedPGLossFn:
     return ClippedPGLossFn(
         ClippedPGLossConfig(force_on_policy_ratio=True, reference_policy_kl_penalty=0),
-        emit_curr_logprobs=emit,
+        return_curr_logprobs=emit,
     )
 
 
@@ -544,12 +545,27 @@ def test_loss_emits_unmasked_curr_logprobs_only_when_asked(emit):
     assert all(r.dtype == torch.float32 and r.device.type == "cpu" for r in rows)
 
 
-def test_emit_curr_logprobs_rejects_enabled_opd_full():
+def test_pop_row_outputs_joins_each_key_in_row_order():
+    rows = [torch.tensor([-1.0]), torch.tensor([-2.0, -3.0]), torch.tensor([-4.0])]
+    metrics = [
+        {"loss": 1.0, SEQ_LOGPROB_KEEP_MASK_KEY: [1.0], CURR_LOGPROBS_KEY: rows[:1]},
+        {"loss": 2.0, SEQ_LOGPROB_KEEP_MASK_KEY: [0.0], CURR_LOGPROBS_KEY: rows[1:]},
+        {"loss": 3.0},
+    ]
+    row_outputs = pop_row_outputs(metrics)
+    assert row_outputs[SEQ_LOGPROB_KEEP_MASK_KEY] == [1.0, 0.0]
+    assert row_outputs[CURR_LOGPROBS_KEY] == rows
+    # What is left are plain metrics for the reducers.
+    assert metrics == [{"loss": 1.0}, {"loss": 2.0}, {"loss": 3.0}]
+    assert pop_row_outputs([{"loss": 1.0}]) == {}
+
+
+def test_return_curr_logprobs_rejects_enabled_opd_full():
     with pytest.raises(ValueError, match="not supported with opd_full"):
         ClippedPGLossFn(
             ClippedPGLossConfig(disable_ppo_ratio=True, reference_policy_kl_penalty=0),
             opd_full=_full(),
-            emit_curr_logprobs=True,
+            return_curr_logprobs=True,
         )
 
 

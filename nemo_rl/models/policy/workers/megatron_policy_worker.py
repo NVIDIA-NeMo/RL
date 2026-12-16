@@ -63,15 +63,13 @@ from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
 )
 from nemo_rl.algorithms.loss.interfaces import (
-    CURR_LOGPROBS_KEY,
-    SEQ_LOGPROB_KEEP_MASK_KEY,
     LossFunction,
     get_objective_reduction,
 )
 from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossFn
 from nemo_rl.algorithms.loss.utils import (
     metric_normalizer_scales,
-    pop_curr_logprobs,
+    pop_row_outputs,
     rescale_loss_metrics,
 )
 from nemo_rl.algorithms.loss.wrapper import StreamingObjectiveLoss
@@ -678,16 +676,6 @@ def _local_survivor_counts(
         dtype=torch.float64,
         device=device,
     )
-
-
-def _pop_keep_masks(metrics: list[dict[str, Any]]) -> Optional[list[float]]:
-    """Remove the per-row in-loss keep masks and join them in row order, if any."""
-    masks = [
-        m.pop(SEQ_LOGPROB_KEEP_MASK_KEY)
-        for m in metrics
-        if SEQ_LOGPROB_KEEP_MASK_KEY in m
-    ]
-    return [keep for mask in masks for keep in mask] if masks else None
 
 
 def _raise_if_no_survivors(kept_toks: torch.Tensor) -> None:
@@ -1350,8 +1338,8 @@ class MegatronPolicyWorkerImpl(
         CP/TP replicas must not be counted as additional samples.
         """
         metrics = losses_reduced
-        # This path has no critic to hand the per-row keep mask to.
-        _pop_keep_masks(metrics)
+        # This path has no critic to hand the per-row outputs to.
+        pop_row_outputs(metrics)
         counts = _local_survivor_counts(metrics, global_valid_toks.device)
         if parallel_state.is_pipeline_last_stage(ignore_virtual=True):
             torch.distributed.all_reduce(
@@ -2115,8 +2103,8 @@ class MegatronPolicyWorkerImpl(
         ``param.main_grad`` and per-microbatch metrics accumulate in the
         open-step state until ``finish_train_step`` surfaces them. Returns the
         loss's per-row outputs in ``data`` row order, keyed by ``ROW_OUTPUT_KEYS``
-        members: the in-loss filter's keep mask and the training-forward logprobs,
-        each present only when the loss emits it.
+        members: the in-loss filter's keep mask and the per-token outputs, each
+        present only when the loss returns it.
 
         Multimodal validity-mask and model-owned packing/CP behavior match the
         regular ``train`` path.
@@ -2305,13 +2293,7 @@ class MegatronPolicyWorkerImpl(
         mb_metrics_collected = broadcast_loss_metrics_from_last_stage(
             mb_metrics_collected
         )
-        row_outputs: dict[str, Any] = {}
-        keep_mask = _pop_keep_masks(mb_metrics_collected)
-        if keep_mask is not None:
-            row_outputs[SEQ_LOGPROB_KEEP_MASK_KEY] = keep_mask
-        curr_logprob_rows = pop_curr_logprobs(mb_metrics_collected)
-        if curr_logprob_rows:
-            row_outputs[CURR_LOGPROBS_KEY] = curr_logprob_rows
+        row_outputs = pop_row_outputs(mb_metrics_collected)
 
         for m in mb_metrics_collected:
             draft_payload = m.get(DRAFT_STEP_PAYLOAD_KEY)

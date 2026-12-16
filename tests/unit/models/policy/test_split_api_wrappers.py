@@ -177,6 +177,22 @@ class TestPreshardedWrappers:
         with pytest.raises(RuntimeError, match="1 curr_logprobs rows"):
             w.train_microbatch_presharded(meta=_meta())
 
+    def test_keep_mask_and_curr_logprobs_share_one_write_back(self):
+        w = _SplitStubWorker(
+            fetched={
+                "sample_mask": torch.tensor([1.0, 1.0]),
+                "input_ids": torch.zeros(2, 3, dtype=torch.long),
+            },
+            keep_mask=[0.0, 1.0],
+            curr_logprob_rows=[torch.tensor([-1.0, -2.0]), torch.tensor([-3.0])],
+        )
+        w.train_microbatch_presharded(meta=_meta())
+        write_backs = [c for c in w.calls if c[0] == "write_back"]
+        assert len(write_backs) == 1
+        fields = write_backs[0][2]
+        assert fields["sample_mask"].tolist() == [0.0, 1.0]
+        assert fields["curr_logprobs"].tolist() == [[0.0, -1.0, -2.0], [0.0, -3.0, 0.0]]
+
     def test_mismatched_keep_mask_fails_loudly(self):
         w = _SplitStubWorker(
             fetched={"sample_mask": torch.tensor([1.0, 1.0])}, keep_mask=[1.0]

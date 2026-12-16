@@ -122,6 +122,7 @@ from nemo_rl.data_plane.schema import (
     DP_TRAIN_FIELDS,
     SAMPLER_TOPK_FIELDS,
     SC_ROLLOUT_SCHEMA_FIELDS,
+    TOKEN_ROW_OUTPUT_FIELDS,
     fields_with_optional_routed_experts,
 )
 from nemo_rl.distributed.virtual_cluster import (
@@ -469,6 +470,13 @@ def _register_single_controller_partitions(
         )
         if master_config.policy["generation"]["top_logprobs"] > 0:
             partition_fields.extend(SAMPLER_TOPK_FIELDS)
+    if master_config.async_rl.log_full_train_data:
+        # The policy workers write the loss's per-token outputs back for the dump.
+        partition_fields.extend(
+            field
+            for field in sorted(TOKEN_ROW_OUTPUT_FIELDS)
+            if field not in partition_fields
+        )
     # Reducers declare their columns before any producer can publish values.
     partition_fields.extend(
         make_objective_reduction(
@@ -2627,7 +2635,7 @@ def setup_single_controller(
         use_fused_linear_logprobs=uses_fused_linear_logprobs(master_config.policy),
         opd_full=opd_full,
         seq_logprob_error_threshold=algo_cfg.seq_logprob_error_threshold,
-        emit_curr_logprobs=(
+        return_curr_logprobs=(
             master_config.async_rl.log_full_train_data
             and opd_full is None
             and not (is_ppo_run(master_config) and algo_cfg.ppo_epochs > 1)

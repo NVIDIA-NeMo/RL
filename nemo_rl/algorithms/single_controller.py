@@ -948,7 +948,7 @@ class SingleControllerActor:
         )
         # Receipts of the chunks the stage stored this step, across every shard.
         self._train_data_dump_receipts: list[ChunkReceipt] = []
-        # Receipts of the training-forward logprobs added to those rows.
+        # Receipts of the loss's per-token outputs added to those rows.
         self._train_data_dump_late_receipts: list[ChunkReceipt] = []
 
         # Seeded here rather than in run(): on resume _trainer_version is the
@@ -4195,12 +4195,12 @@ class SingleControllerActor:
                 if (
                     self._train_data_dump is not None
                     and policy_result is not None
-                    and self._loss_fn.emit_curr_logprobs
+                    and self._loss_fn.token_row_outputs
                 ):
-                    # The workers' curr_logprobs column is cleared with the rows.
+                    # The workers' per-token output columns are cleared with the rows.
                     with self._timer.time("train_data_dump"):
                         self._train_data_dump_late_receipts = (
-                            await self._dump_curr_logprobs(untrained_sample_ids)
+                            await self._dump_row_outputs(untrained_sample_ids)
                         )
                 async with self._data_plane_checkpoint_barrier.mutation(
                     "sample_clears"
@@ -6226,17 +6226,20 @@ class SingleControllerActor:
             *(actor.flush_train_data_dump.remote() for actor in self._advantage_actors)
         )
 
-    async def _dump_curr_logprobs(
+    async def _dump_row_outputs(
         self, untrained_sample_ids: set[str]
     ) -> list[ChunkReceipt]:
-        """Add this step's training-forward logprobs to every writer's dumped rows."""
+        """Add this step's per-token loss outputs to every writer's dumped rows."""
+        fields = sorted(self._loss_fn.token_row_outputs)
         if not self._advantage_actors:
-            return await self._advantage_computer.dump_curr_logprobs(
-                self._train_steps, untrained_sample_ids
+            return await self._advantage_computer.dump_row_outputs(
+                self._train_steps, fields, untrained_sample_ids
             )
         per_actor = await asyncio.gather(
             *(
-                actor.dump_curr_logprobs.remote(self._train_steps, untrained_sample_ids)
+                actor.dump_row_outputs.remote(
+                    self._train_steps, fields, untrained_sample_ids
+                )
                 for actor in self._advantage_actors
             )
         )

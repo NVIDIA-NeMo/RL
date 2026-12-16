@@ -104,6 +104,12 @@ DP_TRAIN_FIELDS = (
 # train step, read only by the training-data dump.
 CURR_LOGPROBS = "curr_logprobs"
 
+# Per-token outputs a training loss can return for each row, as next-token
+# values ``[S - 1]``. The policy workers write each one back under its own name
+# and the training-data dump adds it to the step's rows. A new per-token loss
+# output needs only its name here and the loss that returns it.
+TOKEN_ROW_OUTPUT_FIELDS = frozenset({CURR_LOGPROBS})
+
 # Full-vocabulary MOPD teacher payload columns; exactly one is written per run,
 # selected by ``on_policy_distillation.full.teacher_payload``. Both are jagged-
 # packed per-token ``[N, S, D]``, with ``D`` the hidden size or vocabulary size.

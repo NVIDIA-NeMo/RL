@@ -487,16 +487,15 @@ def _parquet_schema() -> "pa.Schema":
 
 
 @functools.cache
-def _parquet_late_schema() -> "pa.Schema":
-    """Return the Parquet schema of the columns written after training, keyed by sample_id."""
+def _parquet_late_schema(columns: tuple[str, ...]) -> "pa.Schema":
+    """Return the Parquet schema of per-token columns written after training, keyed by sample_id."""
     import pyarrow as pa
 
     return pa.schema(
         [
             ("step", pa.int64()),
             ("sample_id", pa.string()),
-            ("input_lengths", pa.int64()),
-            ("curr_logprobs", pa.list_(pa.float32())),
+            *((name, pa.list_(pa.float32())) for name in columns),
         ]
     )
 
@@ -546,14 +545,12 @@ class ParquetDebugWriter(DebugWriter):
         return receipt
 
     def _validate_late(self, chunk: TrainChunk) -> None:
-        """Also raise ValueError for a late column the late Parquet schema lacks."""
+        """Also raise ValueError for a late scalar column: late columns are per-token floats."""
         super()._validate_late(chunk)
-        names = _parquet_late_schema().names
-        unknown = [k for k in (*chunk.sequences, *chunk.scalars) if k not in names]
-        if unknown:
+        if chunk.scalars:
             raise ValueError(
-                f"Parquet training dump has no late column(s) {unknown}; add them "
-                "to _parquet_late_schema."
+                f"Parquet training dump takes only per-token late columns, got "
+                f"scalar(s) {sorted(chunk.scalars)}"
             )
 
     def _write_late_chunk(self, chunk: TrainChunk, *, replace: bool) -> ChunkReceipt:
@@ -580,7 +577,11 @@ class ParquetDebugWriter(DebugWriter):
         import pyarrow as pa
         import pyarrow.parquet as pq
 
-        schema = _parquet_late_schema() if late else _parquet_schema()
+        schema = (
+            _parquet_late_schema(tuple(sorted(chunk.sequences)))
+            if late
+            else _parquet_schema()
+        )
         size = len(chunk.sample_ids)
         lengths = chunk.input_lengths.detach().cpu().reshape(-1).tolist()
         columns: dict[str, Any] = {

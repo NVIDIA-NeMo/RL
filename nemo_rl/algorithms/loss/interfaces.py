@@ -19,7 +19,11 @@ from typing import Any, ClassVar, Literal, Protocol
 
 import torch
 
-from nemo_rl.data_plane.schema import GROUP_TOKEN_MEAN_WEIGHT
+from nemo_rl.data_plane.schema import (
+    CURR_LOGPROBS,
+    GROUP_TOKEN_MEAN_WEIGHT,
+    TOKEN_ROW_OUTPUT_FIELDS,
+)
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.utils.tensor_ops import masked_mean
 
@@ -29,11 +33,12 @@ SEQ_LOGPROB_KEEP_MASK_KEY = "seq_logprob_error_keep_mask"
 
 # Per-row training-forward logprobs: a list of 1-D CPU tensors ``[S - 1]``, one
 # per row in the loss's batch order. It is not a metric; workers pop it before reduction.
-CURR_LOGPROBS_KEY = "curr_logprobs"
+CURR_LOGPROBS_KEY = CURR_LOGPROBS
 
 # Per-row outputs ride in the metrics dict but are not metrics: reducers pass
-# them through unchanged and workers join them in row order.
-ROW_OUTPUT_KEYS = frozenset({SEQ_LOGPROB_KEEP_MASK_KEY, CURR_LOGPROBS_KEY})
+# them through unchanged and workers join them in row order. Every per-token one
+# is a list of 1-D CPU float32 tensors ``[S - 1]`` named by TOKEN_ROW_OUTPUT_FIELDS.
+ROW_OUTPUT_KEYS = frozenset({SEQ_LOGPROB_KEEP_MASK_KEY}) | TOKEN_ROW_OUTPUT_FIELDS
 
 
 class LossType(enum.Enum):

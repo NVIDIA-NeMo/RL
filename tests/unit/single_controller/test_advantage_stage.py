@@ -713,7 +713,7 @@ class _InlineActor:
             return outcome
 
         self.run = SimpleNamespace(remote=_run)
-        self.dump_curr_logprobs = SimpleNamespace(remote=computer.dump_curr_logprobs)
+        self.dump_row_outputs = SimpleNamespace(remote=computer.dump_row_outputs)
         self.computer = computer
 
 
@@ -780,6 +780,7 @@ def _controller(
     ctrl._train_data_dump = JsonDebugWriter(dump_dir) if dump_dir is not None else None
     ctrl._timer = Timer()
     ctrl._train_data_dump_receipts = []
+    ctrl._loss_fn = SimpleNamespace(token_row_outputs=frozenset({"curr_logprobs"}))
     ctrl._train_steps = 0
     ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
     ctrl._advantage_actors = [
@@ -1090,7 +1091,7 @@ def test_training_dump_adds_each_rows_curr_logprobs_after_training(
             row["curr_logprobs"] = -torch.arange(SEQ, dtype=torch.float32) - int(
                 sid[1:]
             )
-    late_receipts = asyncio.run(ctrl._dump_curr_logprobs(untrained))
+    late_receipts = asyncio.run(ctrl._dump_row_outputs(untrained))
     computers = [ctrl._advantage_computer] + [
         actor.computer for actor in ctrl._advantage_actors
     ]
@@ -1112,7 +1113,7 @@ def test_training_dump_adds_each_rows_curr_logprobs_after_training(
             store.rows[row["sample_id"][0]]["curr_logprobs"],
         )
     # A second call has nothing left to add: the rows were handed over once.
-    assert asyncio.run(ctrl._dump_curr_logprobs(set())) == []
+    assert asyncio.run(ctrl._dump_row_outputs(set())) == []
 
 
 def _half(meta, first: bool):
@@ -1135,7 +1136,7 @@ def test_one_step_mixes_trained_and_untrained_chunks(
         store.rows[sid]["curr_logprobs"] = -torch.arange(
             SEQ, dtype=torch.float32
         ) - int(sid[1:])
-    late = asyncio.run(ctrl._dump_curr_logprobs(set(untrained.sample_ids)))
+    late = asyncio.run(ctrl._dump_row_outputs(set(untrained.sample_ids)))
     for computer in [ctrl._advantage_computer] + [
         a.computer for a in ctrl._advantage_actors
     ]:

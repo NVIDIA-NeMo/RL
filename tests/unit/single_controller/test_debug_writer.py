@@ -814,12 +814,39 @@ def test_parquet_late_files_join_the_chunk_files_on_sample_id(
     manifest = json.loads((directory / "_manifest.json").read_text())
     assert manifest == {"step": 1, "files": [receipt.ref], "late_files": [late.ref]}
     table = pq.read_table(directory / late.ref).to_pydict()
+    # The chunk files own input_lengths; a late file only adds its columns.
+    assert set(table) == {"step", "sample_id", "curr_logprobs"}
     assert table["sample_id"] == ["a", "b"]
     assert table["curr_logprobs"] == [[-0.0, -1.0], [-4.0]]
 
-    unknown = _curr(["a"], [1])
-    unknown = replace(
-        unknown, sequences={"advantages": unknown.sequences["curr_logprobs"]}
+    scalar = replace(
+        _curr(["a"], [1]), scalars={"rewards": torch.tensor([1.0], dtype=torch.float32)}
     )
-    with pytest.raises(ValueError, match="no late column"):
-        writer.add_late_chunk(unknown)
+    with pytest.raises(ValueError, match="only per-token late columns"):
+        writer.add_late_chunk(scalar)
+
+
+def test_parquet_late_file_of_an_untrained_chunk_has_empty_columns(
+    tmp_path: Path,
+) -> None:
+    """An untrained chunk's late rows are empty, and its lengths stay in the chunk file."""
+    pq = pytest.importorskip("pyarrow.parquet")
+    writer = make_debug_writer(DebugWriterConfig(target="parquet"), str(tmp_path))
+    receipt = writer.add_chunk(_rows(["a", "b"], [2, 1]))
+    untrained = TrainChunk(
+        step=0,
+        sample_ids=["a", "b"],
+        tags=None,
+        input_lengths=torch.zeros(2, dtype=torch.long),
+        sequences={"curr_logprobs": torch.zeros(2, 0)},
+        scalars={},
+    )
+    late = writer.add_late_chunk(untrained)
+    writer.finish_step(0, [receipt], [late])
+
+    directory = tmp_path / "train_data_parquet" / "step-00000001"
+    late_table = pq.read_table(directory / late.ref).to_pydict()
+    assert "input_lengths" not in late_table
+    assert late_table["curr_logprobs"] == [[], []]
+    rows = pq.read_table(directory / receipt.ref).to_pydict()
+    assert rows["input_lengths"] == [2, 1]

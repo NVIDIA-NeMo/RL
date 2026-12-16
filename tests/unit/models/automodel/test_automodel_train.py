@@ -2487,6 +2487,7 @@ class TestAggregateTrainingStatistics:
         assert metrics["global_loss"].device == torch.device("cpu")
 
 
+@pytest.mark.automodel
 def test_global_batch_scaling_skips_curr_logprob_rows():
     rows = [torch.tensor([1.0, 2.0])]
     metrics = {"loss": 4.0, CURR_LOGPROBS_KEY: rows}

@@ -888,6 +888,29 @@ def test_fresh_mooncake_init_preserves_token_capture_and_multimodal_partitions(
 
 
 @pytest.mark.parametrize("token_capture", [False, True])
+@pytest.mark.parametrize("log_full_train_data", [False, True])
+def test_rollout_partition_preregisters_row_output_fields_for_the_dump(
+    tmp_path, token_capture, log_full_train_data
+) -> None:
+    """Workers write the loss's per-token outputs back; TQ must know them up front."""
+    dp_client = MagicMock(name="dp_client")
+    master_config = _grpo_master_config(tmp_path)
+    master_config.token_capture.enabled = token_capture
+    master_config.async_rl.log_full_train_data = log_full_train_data
+
+    single_controller._register_single_controller_partitions(
+        dp_client,
+        master_config=master_config,
+        partition_id="rollout_data",
+        include_multimodal_fields=False,
+    )
+
+    fields = dp_client.register_partition.call_args_list[0].kwargs["fields"]
+    assert ("curr_logprobs" in fields) is log_full_train_data
+    assert len(fields) == len(set(fields))
+
+
+@pytest.mark.parametrize("token_capture", [False, True])
 def test_mooncake_checkpoint_workers_configured_before_restore(
     monkeypatch, tmp_path, token_capture
 ) -> None:
@@ -6315,7 +6338,7 @@ def test_train_pump_logs_dump_timing_after_optimizer_step(
     monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
     final = tmp_path / "train_data_step1.jsonl"
     if dump_enabled:
-        ctrl._loss_fn = SimpleNamespace(emit_curr_logprobs=False)
+        ctrl._loss_fn = SimpleNamespace(token_row_outputs=frozenset())
         ctrl._train_data_dump = JsonDebugWriter(str(tmp_path))
         receipt = ctrl._train_data_dump.add_chunk(
             TrainChunk(
@@ -6384,7 +6407,7 @@ def test_train_pump_flushes_every_writer_before_publishing(
             raise RuntimeError("flush failed")
         events.append(name)
 
-    ctrl._loss_fn = SimpleNamespace(emit_curr_logprobs=False)
+    ctrl._loss_fn = SimpleNamespace(token_row_outputs=frozenset())
     ctrl._train_data_dump = MagicMock()
     ctrl._train_data_dump_receipts = []
     ctrl._train_data_dump.finish_step.side_effect = lambda *_: events.append("publish")
@@ -6441,10 +6464,11 @@ def test_train_pump_adds_curr_logprobs_before_clearing_the_trained_rows(
     events: list[str] = []
     late = [ChunkReceipt(shard_id="0", rows=2, ref="late-0")]
 
-    async def dump_curr_logprobs(
-        step: int, untrained_sample_ids: set[str]
+    async def dump_row_outputs(
+        step: int, fields: list[str], untrained_sample_ids: set[str]
     ) -> list[ChunkReceipt]:
         assert step == 0 and untrained_sample_ids == set()
+        assert fields == ["curr_logprobs"]
         events.append("curr_logprobs")
         return late
 
@@ -6455,21 +6479,21 @@ def test_train_pump_adds_curr_logprobs_before_clearing_the_trained_rows(
         return await cleanup(*args, **kwargs)
 
     ctrl._cleanup_consumed_metas_unlocked = record_cleanup
-    ctrl._loss_fn = SimpleNamespace(emit_curr_logprobs=True)
+    ctrl._loss_fn = SimpleNamespace(token_row_outputs=frozenset({"curr_logprobs"}))
     ctrl._train_data_dump = MagicMock()
     ctrl._train_data_dump_receipts = []
     if pooled:
         ctrl._advantage_actors = [
             SimpleNamespace(
                 flush_train_data_dump=SimpleNamespace(remote=AsyncMock()),
-                dump_curr_logprobs=SimpleNamespace(remote=dump_curr_logprobs),
+                dump_row_outputs=SimpleNamespace(remote=dump_row_outputs),
             )
         ]
     else:
         ctrl._advantage_actors = []
         ctrl._advantage_computer = SimpleNamespace(
             flush_train_data_dump=lambda: None,
-            dump_curr_logprobs=dump_curr_logprobs,
+            dump_row_outputs=dump_row_outputs,
         )
     ctrl._trainer.finish_train_step = MagicMock(return_value={})
 
