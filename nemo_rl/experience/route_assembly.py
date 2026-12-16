@@ -209,6 +209,7 @@ def execute_route_plan(
     *,
     layout: RouteLayout,
     canonical_len: int,
+    dtype: torch.dtype = torch.int16,
 ) -> tuple[Optional[torch.Tensor], Optional[str]]:
     """Assemble one canonical route tensor from staged fragments.
 
@@ -222,10 +223,11 @@ def execute_route_plan(
             the direct-mode finalizer supplies a compressed layout learned
             from the fetched fragments.
         canonical_len: The published row's token length.
+        dtype: Signed carrier type resolved from the routed expert count.
 
     Returns:
         ``(tensor, None)`` on success — ``[canonical_len, num_moe_layers,
-        topk]`` int16, sentinel-filled wherever no fragment contributed — or
+        topk]`` in the chosen dtype, sentinel-filled wherever no fragment contributed — or
         ``(None, reason)`` with a reason from the shared vocabulary.
     """
     # Deferred: nemo_gym is an optional extra absent in non-gym runs.
@@ -237,7 +239,7 @@ def execute_route_plan(
     routed = torch.full(
         (canonical_len, num_moe_layers, top_k),
         ROUTE_MISSING_SENTINEL,
-        dtype=torch.int16,
+        dtype=dtype,
     )
     position = 0
     for span in plan.spans:
@@ -266,15 +268,15 @@ def execute_route_plan(
             if routes is None:
                 return None, ROUTE_FAILURE_MODEL_SHAPE
             if span.boundary_rows:
-                routed[position - 1] = routes[0].to(torch.int16)
+                routed[position - 1] = routes[0].to(dtype)
                 routes = routes[1:]
             if mode == "full":
-                routed[position : position + contribution] = routes.to(torch.int16)
+                routed[position : position + contribution] = routes.to(dtype)
             else:
                 tail_start = position + span.carry_len
                 routed[tail_start : position + contribution] = routes[
                     -span.generation_len :
-                ].to(torch.int16)
+                ].to(dtype)
         position += contribution
     if plan.spans and position != canonical_len:
         return None, ROUTE_FAILURE_ASSEMBLED_LENGTH

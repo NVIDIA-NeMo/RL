@@ -29,9 +29,12 @@ TP=CP=PP=1) and inherit ``train`` / ``get_logprobs`` /
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
 from collections import Counter
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from typing import TYPE_CHECKING, Any, Literal, Optional, cast
 
 import numpy as np
@@ -79,6 +82,7 @@ if TYPE_CHECKING:
         DataPlaneClient,
         DataPlaneRuntimeConfig,
     )
+    from nemo_rl.models.megatron.trace_dispatch import TraceCache
 
 FetchPolicy = Literal["auto", "independent", "leader_broadcast"]
 
@@ -148,12 +152,83 @@ def _unpack_route_fragments(
     ]
 
 
+_BCAST_CHUNK_BYTES = 256 * 1024 * 1024  # 256 MiB GPU staging buffer
+
+
+def _broadcast_tensor(
+    src_tensor: torch.Tensor | None,
+    *,
+    shape: tuple[int, ...] | torch.Size,
+    dtype: torch.dtype,
+    src_device: str | torch.device,
+    bcast_device: Any,
+    is_leader: bool,
+    src: int,
+    group: Any,
+) -> torch.Tensor | None:
+    """Broadcast a tensor over ``group``, chunking large CPU tensors through GPU."""
+    src_dev = torch.device(src_device)
+    bcast_dev = (
+        torch.device("cuda", bcast_device)
+        if isinstance(bcast_device, int)
+        else torch.device(bcast_device)
+    )
+    numel = math.prod(shape)
+    if numel == 0:
+        return None if is_leader else torch.empty(shape, dtype=dtype, device=src_dev)
+
+    nbytes = numel * torch.empty(0, dtype=dtype).element_size()
+    if (
+        src_dev.type == "cpu"
+        and bcast_dev.type == "cuda"
+        and nbytes > _BCAST_CHUNK_BYTES
+    ):
+        chunk_bytes = _BCAST_CHUNK_BYTES
+        buf = torch.empty(chunk_bytes, dtype=torch.uint8, device=bcast_dev)
+        if is_leader:
+            assert src_tensor is not None
+            flat_cpu = src_tensor.contiguous().reshape(-1).view(torch.uint8)
+            dst_cpu = None
+        else:
+            dst_cpu = torch.empty(shape, dtype=dtype, device=src_dev)
+            flat_cpu = dst_cpu.reshape(-1).view(torch.uint8)
+        for offset in range(0, nbytes, chunk_bytes):
+            end = min(offset + chunk_bytes, nbytes)
+            wire = buf[: end - offset]
+            if is_leader:
+                wire.copy_(flat_cpu[offset:end])
+            torch.distributed.broadcast(wire, src=src, group=group)
+            if not is_leader:
+                flat_cpu[offset:end].copy_(wire)
+        del buf, flat_cpu
+        return dst_cpu
+
+    if is_leader:
+        assert src_tensor is not None
+        tensor = src_tensor.to(
+            device=bcast_dev,
+            memory_format=torch.contiguous_format,
+        ).contiguous()
+    else:
+        tensor = torch.empty(shape, dtype=dtype, device=bcast_dev)
+    wire = tensor.reshape(-1).view(torch.uint8) if dtype == torch.int16 else tensor
+    torch.distributed.broadcast(wire, src=src, group=group)
+    del wire
+    if is_leader:
+        del tensor
+        return None
+    if src_dev.type != bcast_dev.type:
+        tensor = tensor.to(src_dev)
+    return tensor
+
+
 def _broadcast_batched_data_dict(
     data: Optional[BatchedDataDict[Any]],
     *,
     is_leader: bool,
     src: int,
     group: Any,
+    before_broadcast: Callable[[BatchedDataDict[Any]], None] | None = None,
 ) -> BatchedDataDict[Any]:
     """Broadcast a BatchedDataDict from ``src`` to all ranks in ``group``.
 
@@ -180,6 +255,8 @@ def _broadcast_batched_data_dict(
     if is_leader:
         try:
             assert data is not None, "leader must provide non-None data"
+            if before_broadcast is not None:
+                before_broadcast(data)
             descriptor: list[Any] = []
             for k, v in data.items():
                 if isinstance(v, torch.Tensor) and v.is_nested:
@@ -237,7 +314,7 @@ def _broadcast_batched_data_dict(
             raise leader_error
         error_type, error_message = contents
         raise RuntimeError(
-            f"Broadcast source rank {src} failed while describing its batch "
+            f"Broadcast source rank {src} failed while preparing its batch "
             f"({error_type}): {error_message}"
         )
 
@@ -252,82 +329,68 @@ def _broadcast_batched_data_dict(
         if kind == "tensor":
             dtype_str, shape, src_device = entry[2], entry[3], entry[4]
             dtype = getattr(torch, dtype_str.split(".")[-1])
-            if is_leader:
-                # Send logical order without replacing the leader's original view.
-                tensor = (
-                    out[key]
-                    .to(
-                        device=bcast_device,
-                        memory_format=torch.contiguous_format,
-                    )
-                    .contiguous()
-                )
-            else:
-                tensor = torch.empty(shape, dtype=dtype, device=bcast_device)
-            # Flatten first so scalars also support dtype reinterpretation.
-            wire = (
-                tensor.reshape(-1).view(torch.uint8) if dtype == torch.int16 else tensor
+            tensor = _broadcast_tensor(
+                out[key] if is_leader else None,
+                shape=shape,
+                dtype=dtype,
+                src_device=src_device,
+                bcast_device=bcast_device,
+                is_leader=is_leader,
+                src=src,
+                group=group,
             )
-            torch.distributed.broadcast(wire, src=src, group=group)
-            del wire
             if not is_leader:
-                if torch.device(src_device).type != torch.device(bcast_device).type:
-                    tensor = tensor.to(src_device)
+                assert tensor is not None
                 out[key] = tensor
             del tensor
         elif kind == "nested":
             dtype_str, shape, offsets, src_device = entry[2:]
-            if is_leader:
-                values = out[key].values().to(bcast_device)
-            else:
-                dtype = getattr(torch, dtype_str.split(".")[-1])
-                values = torch.empty(shape, dtype=dtype, device=bcast_device)
-            if values.numel():
-                wire = (
-                    values.view(torch.uint8) if values.dtype == torch.int16 else values
-                )
-                torch.distributed.broadcast(wire, src=src, group=group)
-                del wire
+            dtype = getattr(torch, dtype_str.split(".")[-1])
+            values = _broadcast_tensor(
+                out[key].values() if is_leader else None,
+                shape=shape,
+                dtype=dtype,
+                src_device=src_device,
+                bcast_device=bcast_device,
+                is_leader=is_leader,
+                src=src,
+                group=group,
+            )
             if not is_leader:
-                if torch.device(src_device).type != torch.device(bcast_device).type:
-                    values = values.to(src_device)
+                assert values is not None
                 out[key] = torch.nested.nested_tensor_from_jagged(
                     values, offsets.to(values.device)
                 )
             del values
         elif kind == "packed_tensor":
             header, shapes, dtype_str, source_device = entry[2:]
+            dtype = getattr(torch, dtype_str.split(".")[-1])
             if is_leader:
                 segments = packed_segments.pop(key)
-                tensor = (
-                    torch.cat(
-                        [
-                            segment.to(bcast_device).contiguous().view(-1)
-                            for segment in segments
-                        ]
-                    )
+                src_tensor = (
+                    torch.cat([segment.contiguous().view(-1) for segment in segments])
                     if segments
-                    else torch.empty(
-                        0,
-                        dtype=getattr(torch, dtype_str.split(".")[-1]),
-                        device=bcast_device,
-                    )
+                    else torch.empty(0, dtype=dtype, device=source_device)
                 )
+                numel = src_tensor.numel()
             else:
-                dtype = getattr(torch, dtype_str.split(".")[-1])
+                src_tensor = None
                 numel = sum(
                     torch.Size(shape).numel() for shape in shapes if shape is not None
                 )
-                tensor = torch.empty(numel, dtype=dtype, device=bcast_device)
-            if tensor.numel():
-                wire = (
-                    tensor.view(torch.uint8) if tensor.dtype == torch.int16 else tensor
-                )
-                torch.distributed.broadcast(wire, src=src, group=group)
-                del wire
+            tensor = _broadcast_tensor(
+                src_tensor,
+                shape=(numel,),
+                dtype=dtype,
+                src_device=source_device,
+                bcast_device=bcast_device,
+                is_leader=is_leader,
+                src=src,
+                group=group,
+            )
+            del src_tensor
             if not is_leader:
-                if torch.device(source_device).type != torch.device(bcast_device).type:
-                    tensor = tensor.to(source_device)
+                assert tensor is not None
                 out[key] = header.rebuild_from_broadcast_parts(shapes, tensor)
             del tensor
         else:
@@ -397,6 +460,7 @@ class TQWorkerMixin:
     """
 
     _dp_client: Optional[DataPlaneClient] = None
+    _trace_cache: TraceCache | None = None
     _route_fallback_counts: Counter[str] = Counter()
 
     def setup_data_plane(self, cfg: DataPlaneRuntimeConfig) -> None:
@@ -498,6 +562,15 @@ class TQWorkerMixin:
             return None
         return self._dp_client.snapshot(reset_step_window=True)
 
+    def _fetch_for_replay(
+        self, meta: KVBatchMeta, *, training: bool
+    ) -> AbstractContextManager[BatchedDataDict[Any]]:
+        if self._trace_cache is None:
+            return nullcontext(self._fetch(meta))
+        return self._trace_cache.batch(
+            self._fetch, self._get_replica_group(), meta, training=training
+        )
+
     def _fetch(
         self,
         meta: "KVBatchMeta",
@@ -505,6 +578,7 @@ class TQWorkerMixin:
         layout: Layout = "padded",
         fetch_policy: FetchPolicy = "auto",
         preprocess: Optional[Any] = None,
+        before_broadcast: Callable[[BatchedDataDict[Any]], None] | None = None,
         dp_aligned_seq_len: bool = True,
     ) -> BatchedDataDict[Any]:
         """Fetch this rank's slice from TQ and return a BatchedDataDict.
@@ -520,6 +594,7 @@ class TQWorkerMixin:
                 fetch (cheapest for TP=CP=PP=1). ``"independent"`` forces
                 every sibling to fetch. ``"leader_broadcast"`` forces the
                 broadcast path and asserts a replica group exists.
+            before_broadcast: Optional leader-only transformation of the wire payload.
             preprocess: Optional ``(worker, td) -> td`` applied between
                 materialize and return.
             dp_aligned_seq_len: When True (default), right-pad the seq
@@ -596,6 +671,7 @@ class TQWorkerMixin:
                 is_leader=is_leader,
                 src=leader,
                 group=replica_group,
+                before_broadcast=before_broadcast,
             )
             if wire_layout != layout:
                 data = pad_batch(
@@ -1115,19 +1191,19 @@ class TQWorkerMixin:
         ``del result`` drops the local reference before returning so the
         worker doesn't carry the tensor into the next dispatch.
         """
-        data = self._fetch(meta)
-        data = self._attach_or_repack_pack_metadata(data, meta)
-        result: BatchedDataDict[Any] = self.get_logprobs(  # type: ignore[attr-defined]
-            data=data,
-            micro_batch_size=micro_batch_size,
-        )
-        self._write_back_result_field(
-            meta,
-            result,
-            result_key="logprobs",
-            tq_field="prev_logprobs",
-        )
-        del result
+        with self._fetch_for_replay(meta, training=False) as data:
+            data = self._attach_or_repack_pack_metadata(data, meta)
+            result: BatchedDataDict[Any] = self.get_logprobs(  # type: ignore[attr-defined]
+                data=data,
+                micro_batch_size=micro_batch_size,
+            )
+            self._write_back_result_field(
+                meta,
+                result,
+                result_key="logprobs",
+                tq_field="prev_logprobs",
+            )
+            del result
 
     @accepts_trace_context
     @wrap_with_nvtx_name("policy_worker/get_reference_policy_logprobs_presharded")
@@ -1370,13 +1446,13 @@ class TQWorkerMixin:
         accumulate in the backend's open-step state and surface once via
         ``finish_train_step_presharded``.
         """
-        data = self._fetch(meta)
-        data, row_order = self._attach_or_repack_with_order(data, meta)
-        keep_mask = self.train_microbatch(  # type: ignore[attr-defined]
-            data=data,
-        )
-        if keep_mask is not None:
-            self._write_back_in_loss_keep_mask(meta, data, keep_mask, row_order)
+        with self._fetch_for_replay(meta, training=True) as data:
+            data, row_order = self._attach_or_repack_with_order(data, meta)
+            keep_mask = self.train_microbatch(  # type: ignore[attr-defined]
+                data=data,
+            )
+            if keep_mask is not None:
+                self._write_back_in_loss_keep_mask(meta, data, keep_mask, row_order)
 
     def _write_back_in_loss_keep_mask(
         self,
@@ -1445,4 +1521,6 @@ class TQWorkerMixin:
         weight-sync triggered mid-step). Backend drops accumulators and
         zeros gradients.
         """
+        if self._trace_cache is not None:
+            self._trace_cache.entry = None
         self.abort_train_step()  # type: ignore[attr-defined]

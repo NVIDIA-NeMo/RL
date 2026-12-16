@@ -764,6 +764,103 @@ def normalize_nvfp4_pertoken_policy_config(
         f"{resolved}",
         flush=True,
     )
+    _apply_trace_config(policy_config, rollout, hf_config, resolved, entry_point)
+
+
+# Entry points whose rollout path returns TRACE rows to the trainer.
+TRACE_ENTRY_POINTS = frozenset({"single_controller"})
+
+
+def _apply_trace_config(
+    policy_config: Mapping[str, Any],
+    rollout: NvFp4PerTokenRolloutConfig,
+    hf_config: Any,
+    bf16_ignore: list[str],
+    entry_point: str,
+) -> None:
+    """Export TRACE settings to the rollout and trainer workers' env."""
+    from nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken_config import (
+        boundary_layer_indices,
+    )
+    from nemo_rl.quantization.trace.config import resolve_trace_env
+
+    env = resolve_trace_env(
+        rollout.trace, hf_config, boundary_layer_indices(bf16_ignore)
+    )
+    generation_config = cast(dict[str, Any], policy_config["generation"])
+    if not env:
+        for cfg in (
+            generation_config.get("vllm_cfg"),
+            policy_config.get("megatron_cfg"),
+        ):
+            env_vars = cfg.get("env_vars") if isinstance(cfg, dict) else None
+            if isinstance(env_vars, dict):
+                env_vars.pop("NRL_TRACE_LAYERS", None)
+                env_vars.pop("NRL_TRACE_QAT_LAYERS", None)
+        return
+    vllm_cfg = generation_config["vllm_cfg"]
+    megatron_cfg = cast(dict[str, Any], policy_config["megatron_cfg"])
+    if entry_point not in TRACE_ENTRY_POINTS:
+        raise ValueError(
+            "nvfp4_pertoken_rollout.trace supports "
+            f"{sorted(TRACE_ENTRY_POINTS)} only, got {entry_point}"
+        )
+    if not vllm_cfg.get("async_engine"):
+        raise ValueError(
+            "nvfp4_pertoken_rollout.trace requires vllm_cfg.async_engine=true"
+        )
+    if (vllm_cfg.get("http_api_server_count") or 1) != 1:
+        raise ValueError(
+            "nvfp4_pertoken_rollout.trace requires vllm_cfg.http_api_server_count=1"
+        )
+    if (vllm_cfg.get("pipeline_parallel_size") or 1) != 1:
+        raise ValueError(
+            "nvfp4_pertoken_rollout.trace requires vllm_cfg.pipeline_parallel_size=1"
+        )
+    vllm_kwargs = generation_config.setdefault("vllm_kwargs", {})
+    if (vllm_kwargs.get("data_parallel_size") or 1) != 1:
+        raise ValueError(
+            "nvfp4_pertoken_rollout.trace requires vllm_kwargs.data_parallel_size=1"
+        )
+    tp = vllm_cfg.get("tensor_parallel_size", 1)
+    if tp != 1 and vllm_cfg.get("expert_parallel_size", 1) != tp:
+        # TP-sharded experts quantize each fc2 slice with its own per-token
+        # scale; expert parallel keeps every expert whole on one rank.
+        raise ValueError(
+            "nvfp4_pertoken_rollout.trace with vLLM tensor_parallel_size>1 requires "
+            "expert_parallel_size == tensor_parallel_size"
+        )
+    if not (policy_config.get("router_replay") or {}).get("enabled"):
+        raise ValueError(
+            "nvfp4_pertoken_rollout.trace rides on router replay; set "
+            "policy.router_replay.enabled=true"
+        )
+    if (megatron_cfg.get("expert_tensor_parallel_size") or 1) != 1:
+        raise ValueError(
+            "nvfp4_pertoken_rollout.trace requires "
+            "megatron_cfg.expert_tensor_parallel_size=1"
+        )
+    if megatron_cfg.get("moe_shared_expert_overlap"):
+        raise ValueError(
+            "nvfp4_pertoken_rollout.trace does not support "
+            "megatron_cfg.moe_shared_expert_overlap=true"
+        )
+    if megatron_cfg.get("moe_apply_probs_on_input"):
+        raise ValueError(
+            "nvfp4_pertoken_rollout.trace does not support "
+            "megatron_cfg.moe_apply_probs_on_input=true"
+        )
+    if vllm_kwargs.get("async_scheduling") is True:
+        raise ValueError(
+            "nvfp4_pertoken_rollout.trace requires vllm_kwargs.async_scheduling=false"
+        )
+    # Router replay's aux output asserts when a refit reset meets an in-flight async step.
+    vllm_kwargs["async_scheduling"] = False
+    for cfg in (vllm_cfg, megatron_cfg):
+        env_vars = cfg.get("env_vars") or {}
+        env_vars.update(env)
+        cfg["env_vars"] = env_vars
+    print(f"[trace] resolved TRACE env: {env}", flush=True)
 
 
 def validate_nvfp4_pertoken_generation(
@@ -782,9 +879,10 @@ def validate_nvfp4_pertoken_generation(
             "generation.nvfp4_pertoken_rollout is mutually exclusive with "
             "generation.quant_cfg and generation.real_quant"
         )
-    if config.get("refit_transport") is not None:
+    if config.get("refit_transport") not in (None, "nccl_reshard"):
         raise ValueError(
-            "generation.nvfp4_pertoken_rollout requires refit_transport=null"
+            "generation.nvfp4_pertoken_rollout supports refit_transport=null or "
+            f"'nccl_reshard', got {config.get('refit_transport')!r}"
         )
     vllm_cfg = config["vllm_cfg"]
     if vllm_cfg["pipeline_parallel_size"] > 1:
@@ -793,8 +891,18 @@ def validate_nvfp4_pertoken_generation(
             "a stage that owns quantized layers rejects another stage's expert "
             "weights during refit. Set generation.vllm_cfg.pipeline_parallel_size=1."
         )
-    if vllm_cfg.get("expert_parallel_size") != 1:
-        raise ValueError("generation.nvfp4_pertoken_rollout requires vLLM EP=1")
+    tp = vllm_cfg.get("tensor_parallel_size", 1)
+    ep = vllm_cfg.get("expert_parallel_size")
+    if config.get("refit_transport") == "nccl_reshard" and tp > 1 and ep != tp:
+        raise ValueError(
+            "generation.nvfp4_pertoken_rollout with nccl_reshard requires "
+            "vLLM EP=TP when TP>1"
+        )
+    if ep not in (1, tp):
+        raise ValueError(
+            "generation.nvfp4_pertoken_rollout requires vLLM EP=1 or EP=TP "
+            f"(got EP={ep}, TP={tp})"
+        )
     if vllm_cfg.get("kv_cache_dtype") != "auto":
         raise ValueError(
             "generation.nvfp4_pertoken_rollout requires kv_cache_dtype=auto"
@@ -869,9 +977,10 @@ def normalize_vllm_refit_config(config: VllmConfig) -> VllmRefitConfig | None:
             "policy.generation.refit_cfg.nixl."
         )
     transport = config.get("refit_transport")
-    if rollout is not None and transport is not None:
+    if rollout is not None and transport not in (None, "nccl_reshard"):
         raise ValueError(
-            "generation.nvfp4_pertoken_rollout requires refit_transport=null"
+            "generation.nvfp4_pertoken_rollout supports refit_transport=null or "
+            f"'nccl_reshard', got {transport!r}"
         )
     if transport is None:
         return None

@@ -101,6 +101,8 @@ The recipe trains on 4 nodes and serves rollouts from the other 4. Validation is
 The recipe is on-policy (`in_order`, zero lookahead). `in_order` with lookahead 1 and `windowed` with staleness 1 were also run; `ready_first` and `weight_fifo` were not. In-flight rollouts pause across each quantized refit.
 Checkpoint save and resume have not been run on SingleController (the test scripts turn checkpointing off), and neither has vLLM TP>1.
 
+For rollout-guided NVFP4 QAT on top of this SingleController path, see [Rollout-Guided NVFP4 QAT (TRACE)](../guides/trace-nvfp4.md).
+
 ## Nemotron 3.5 Lightning
 
 Lightning (30B-A3B) has non-gated ReLU² routed experts. Only the routed experts are quantized; Mamba, attention and shared experts stay BF16. Two recipes use 8 nodes × 4 GPUs (TP=2, EP=8): `grpo-nemotron35-lightning-30ba3b-8n4g-megatron-te-nvfp4-pertoken.yaml` and a 20-step `-quick` variant for nightly coverage. Both set `vllm_kwargs.async_scheduling: false`. At this head only the 20-step `-quick` recipe and the two-step manual check of the full recipe have been run on vLLM 0.33; the full recipe has no convergence run yet, and the 250-step comparison in #4785 used a 48K response budget, CP=2 with sequence packing, and no BF16 boundary layers.
@@ -137,9 +139,9 @@ The end-to-end contract is intended to support additional W4A4 per-token MoE mod
 | Hardware and kernel | NVIDIA Blackwell with the FlashInfer TRT-LLM NVFP4 fused-MoE backend; GB200 is validated |
 | Training precision | BF16 persistent parameters with `fp4_param=false`; backward computation uses TE's dequantized path |
 | Rollout placement | Colocated or non-colocated vLLM rollout. SingleController requires non-colocated; standalone evaluation is not supported because the dummy-loaded engine requires a refit first |
-| vLLM parallelism | EP and PP must be 1; PP>1 is rejected for both engine modes because refit does not yet handle another stage's expert weights. TP remains configurable; the shipped end-to-end recipe uses TP=1 |
+| vLLM parallelism | PP must be 1. Use EP=1 or EP=TP. With TP>1, TRACE and NCCL resharding require EP=TP. |
 | Cache and decoding | `kv_cache_dtype=auto`; speculative decoding is not supported |
-| Refit transport | Default transport only (`refit_transport: null`): CUDA IPC/ZMQ when colocated, NCCL collective otherwise |
+| Refit transport | The default uses CUDA IPC/ZMQ when colocated and NCCL collective otherwise. Expert-parallel rollout also supports `nccl_reshard`. |
 | Configuration | `generation.quant_cfg`, `generation.real_quant`, and explicit vLLM quantization/load-format overrides are mutually exclusive with this mode |
 | Layer exclusions | Derived from the Megatron BF16 boundary; legacy `additional_ignore` must describe exactly the same complete expert layers |
 | Algorithm coverage | End-to-end validation is GRPO only, on both `examples/run_grpo.py` and SingleController (see [SingleController](#singlecontroller)). PPO and distillation reuse the same Megatron training worker and vLLM refit path and are expected to work, but are unvalidated and warn at setup, on SingleController too |

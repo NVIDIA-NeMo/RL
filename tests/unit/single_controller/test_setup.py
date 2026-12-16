@@ -1246,6 +1246,33 @@ def test_gdpo_rejects_effort_shaping():
         validate_single_controller_config(mc)
 
 
+@pytest.mark.parametrize(
+    ("capture", "dynamo", "error"),
+    [
+        (False, False, "token_capture.enabled=true"),
+        (True, True, "Dynamo"),
+        (True, False, None),
+    ],
+)
+def test_trace_gym_requires_direct_vllm_capture(capture, dynamo, error):
+    mc = _make_master_config(megatron_enabled=True, env={"should_use_nemo_gym": True})
+    mc.token_capture.enabled = capture
+    mc.policy["generation"]["vllm_cfg"].update(
+        async_engine=True, expose_http_server=True
+    )
+    mc.policy["router_replay"] = {"enabled": True}
+    mc.policy["generation"]["nvfp4_pertoken_rollout"] = {
+        "enabled": True,
+        "trace": {"enabled": True},
+    }
+    mc.policy["generation"]["dynamo"] = dynamo
+    if error:
+        with pytest.raises(ValueError, match=error):
+            validate_single_controller_config(mc)
+    else:
+        validate_single_controller_config(mc)
+
+
 def test_token_capture_top_logprobs_rejects_megatron_generation():
     mc = _make_master_config(
         backend="megatron",

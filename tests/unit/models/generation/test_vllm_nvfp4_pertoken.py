@@ -230,6 +230,42 @@ def test_finish_prints_liveness_line_on_success(nvfp4_module, monkeypatch, capsy
     assert "[nvfp4_pertoken] refit: quantized 2" in capsys.readouterr().out
 
 
+def test_nccl_reshard_requires_only_local_expert_projections(nvfp4_module, monkeypatch):
+    M = nvfp4_module
+    _fake_scaled_fp4_quant(monkeypatch, M)
+    quantizer = _quantizer_with_layer_quantized(M, True)
+    key, target = next(iter(quantizer._targets.items()))
+    owner = target.module
+    owner.moe_config = types.SimpleNamespace(is_act_and_mul=True)
+    owner.ckpt_gate_proj_name = "gate_proj"
+    owner.ckpt_down_proj_name = "down_proj"
+    owner.ckpt_up_proj_name = "up_proj"
+    owner.get_expert_mapping = lambda: [
+        ("experts.", f"experts.{i}.{proj}_proj.", i, role)
+        for i in (0, 1)
+        for proj, role in (("gate", "w1"), ("down", "w2"), ("up", "w3"))
+    ]
+    quantizer._targets[key] = M._build_expert_target(target.module_name, owner)
+    gate, up, down = [
+        (f"{target.module_name}.1.{proj}_proj.weight", torch.randn(8, 32))
+        for proj in ("gate", "up", "down")
+    ]
+
+    quantizer.reset(expected_experts_by_target={key: {1}})
+    assert not quantizer.process([gate])
+    out = dict(quantizer.process([up]))
+    assert gate[0] in out and up[0] in out
+    with pytest.raises(RuntimeError, match="experts.1.*w2"):
+        quantizer.finish()
+    assert down[0] in dict(quantizer.process([down]))
+    quantizer.finish()
+
+    quantizer.reset()
+    quantizer.process([gate, up, down])
+    with pytest.raises(RuntimeError, match="experts.0"):
+        quantizer.finish()
+
+
 def test_reset_clears_pending_after_failure_and_after_success(
     nvfp4_module, monkeypatch
 ):
@@ -1132,3 +1168,36 @@ def test_finalize_uses_activation_specific_alignment(
     assert len(captured) == 1
     torch.testing.assert_close(layer.w13_input_scale, torch.ones(2))
     torch.testing.assert_close(layer.w2_input_scale, torch.ones(2))
+
+
+def test_trace_registers_real_vllm_capturer_once(monkeypatch):
+    """vLLM constructs the capturer with two named arguments during profiling."""
+    from vllm.model_executor.layers.fused_moe import routed_experts_capturer as routed
+
+    from nemo_rl.models.generation.vllm.quantization import trace_capture
+
+    class Capturer(routed.RoutedExpertsCapturer):
+        pass
+
+    monkeypatch.setattr(routed, "RoutedExpertsCapturer", Capturer)
+    monkeypatch.setenv("NRL_TRACE_LAYERS", "1")
+    registered = []
+    monkeypatch.setattr(
+        trace_capture, "register_capturer", lambda c, cfg: registered.append((c, cfg))
+    )
+    cfg = types.SimpleNamespace(
+        model_config=types.SimpleNamespace(
+            hf_text_config=types.SimpleNamespace(model_type="qwen3_moe"),
+            get_total_num_hidden_layers=lambda: 2,
+            get_num_experts=lambda: 8,
+            get_num_experts_per_tok=lambda: 2,
+        ),
+        parallel_config=types.SimpleNamespace(
+            data_parallel_rank=0, tensor_parallel_size=1
+        ),
+    )
+    trace_capture.register_vllm_plugin()
+    trace_capture.register_vllm_plugin()
+    capturer = Capturer(max_num_batched_tokens=4, vllm_config=cfg)
+    assert capturer.device_buffer.shape == (4, 2, 2)
+    assert registered == [(capturer, cfg)]

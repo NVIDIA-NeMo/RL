@@ -1067,6 +1067,19 @@ class MegatronPolicyWorkerImpl(
 
         self.mcore_state = model_and_optimizer_state.state
         self.model = model_and_optimizer_state.model
+        rollout = self._nvfp4_pertoken_rollout_cfg()
+        if rollout and rollout.trace.enabled and rollout.trace.shard_guidance:
+            from nemo_rl.models.megatron.trace_apply import layout_for_megatron_config
+            from nemo_rl.models.megatron.trace_dispatch import TraceCache
+
+            cfg = self._get_model_config()
+            # Every member must replay each microbatch and own distinct tokens.
+            if (
+                cfg.pipeline_model_parallel_size == 1
+                and (cfg.tensor_model_parallel_size == 1 or cfg.sequence_parallel)
+                and cfg.tensor_model_parallel_size * cfg.context_parallel_size > 1
+            ):
+                self._trace_cache = TraceCache(layout_for_megatron_config(cfg))
         self.optimizer = model_and_optimizer_state.optimizer
         self.scheduler = model_and_optimizer_state.scheduler
         self.checkpointing_context = model_and_optimizer_state.checkpointing_context
@@ -1611,6 +1624,7 @@ class MegatronPolicyWorkerImpl(
 
                 # Update parameters.
                 if not eval_mode:
+                    self._restore_trace_bf16_weights(advance_epoch=True)
                     update_successful, grad_norm, num_zeros_in_grad = (
                         self.optimizer.step()
                     )
@@ -2472,6 +2486,7 @@ class MegatronPolicyWorkerImpl(
 
         # opt.step clips internally (clip_grad config); operates on the
         # already-rescaled grad. Returns (success, grad_norm, num_zeros).
+        self._restore_trace_bf16_weights(advance_epoch=True)
         update_successful, grad_norm, num_zeros_in_grad = self.optimizer.step()
         mtp_grad_norm = (
             self.optimizer.grad_norms_by_group.get("mtp")
@@ -3311,6 +3326,17 @@ class MegatronPolicyWorkerImpl(
         base parameters on the GPU. Restore policy state, sampling parameters,
         and forward hooks after successful scoring.
         """
+        # Reference scoring can precede the first policy replay. Use ordinary
+        # round-to-nearest QAT on every reference pass, without policy guidance.
+        if os.environ.get("NRL_TRACE_QAT_LAYERS"):
+            from nemo_rl.models.megatron.trace_apply import (
+                clear_trace_replay,
+                install_qat,
+            )
+
+            install_qat(self.model)
+            clear_trace_replay(self.model)
+
         ## disable overlap param gather when swapping weights
         reenable_forward_pre_hook = (
             self.should_disable_forward_pre_hook and self._forward_pre_hook_enabled()
@@ -3319,6 +3345,7 @@ class MegatronPolicyWorkerImpl(
             self.disable_forward_pre_hook()
 
         with torch.no_grad():
+            self._restore_trace_bf16_weights()
             peft_enabled = (
                 self.cfg["megatron_cfg"].get("peft", {}).get("enabled", False)
             )
@@ -3352,7 +3379,10 @@ class MegatronPolicyWorkerImpl(
             else:
                 self.sampling_params = None
 
-            yield
+            try:
+                yield
+            finally:
+                self._restore_trace_bf16_weights(advance_epoch=True)
 
             self.sampling_params = saved_sampling_params
             self._apply_state_dict_to_model(
@@ -4143,12 +4173,20 @@ class MegatronPolicyWorkerImpl(
             weight_version=state["weight_version"],
         )
 
+    def _restore_trace_bf16_weights(self, *, advance_epoch: bool = False) -> None:
+        if not os.environ.get("NRL_TRACE_QAT_LAYERS"):
+            return
+        from nemo_rl.models.megatron.trace_apply import restore_bf16_weights
+
+        restore_bf16_weights(advance_epoch=advance_epoch)
+
     @torch.no_grad()
     @wrap_with_nvtx_name("megatron_policy_worker/stream_weights_via_ipc_zmq")
     def stream_weights_via_ipc_zmq(
         self, buffer_size_bytes: int = 0, kv_scales: Optional[dict[str, float]] = None
     ) -> None:
         """Stream model weights to peer process via ZMQ IPC socket."""
+        self._restore_trace_bf16_weights()
         self.maybe_init_zmq()
 
         from nemo_rl.models.policy.utils import stream_weights_via_ipc_zmq_impl
@@ -4210,6 +4248,7 @@ class MegatronPolicyWorkerImpl(
         num_buffers: Optional[int] = None,
         use_legacy_packing: bool = False,
     ) -> None:
+        self._restore_trace_bf16_weights()
         # param_iterator will return (name, tensor), we only need tensor.
         packed_broadcast_producer(
             iterator=self._iter_params_with_optional_kv_scales(kv_scales=kv_scales),
@@ -4702,6 +4741,7 @@ class MegatronPolicyWorkerImpl(
         return result
 
     def _nccl_reshard_refit(self, kv_scales=None, refit_timeout_s=None):
+        self._restore_trace_bf16_weights()
         # hf_to_local_param_map is built once in prepare_nccl_reshard_refit_info;
         # weight values change but the name → spec mapping is stable across
         # refits.
@@ -4931,7 +4971,9 @@ class MegatronPolicyWorkerImpl(
         # follow the configured offload policy here too.
         self._release_opd_full_teacher_lm_head()
 
-        gc.collect()
+        # During streaming replay the optimizer and gradient buffers stay live.
+        if self._trace_cache is None or not keep_train_buffers:
+            gc.collect()
         torch.cuda.empty_cache()
         self._log_gpu_mem("lp_prep_exit")
 
@@ -5078,6 +5120,7 @@ class MegatronPolicyWorkerImpl(
         but refit reads the parameters first. Megatron-FSDP handles this in its
         own module hooks and is intentionally not handled here.
         """
+        self._restore_trace_bf16_weights()
         if (
             not isinstance(self.model, DistributedDataParallel)
             or not self.model.ddp_config.overlap_param_gather
@@ -5219,6 +5262,8 @@ class MegatronPolicyWorkerImpl(
         move_params: bool = True,
         move_grads: bool = True,
     ) -> torch.nn.Module:
+        if device == "cpu" and move_params:
+            self._restore_trace_bf16_weights()
         # move all param and grad buffers to the device
         if isinstance(model, DistributedDataParallel):
             # DDP case
@@ -5369,6 +5414,9 @@ class MegatronPolicyWorkerImpl(
                 self.mcore_state.train_state.consumed_train_samples = (
                     self.scheduler.num_steps
                 )
+
+            # Restore authoritative BF16 weights before checkpointing (TRACE QAT).
+            self._restore_trace_bf16_weights()
 
             # Free cached CUDA blocks to avoid OOM at checkpoint save.
             gc.collect()

@@ -470,6 +470,7 @@ class RolloutReassembler:
         effort_config: EffortLevelsConfig | None = None,
         router_replay_enabled: bool = False,
         defer_routed_experts_to_policy: bool = False,
+        route_dtype: str = "int16",
         capture_media: bool = False,
         media_columns: Optional[MediaColumnSpec] = None,
         tokenizer: Any = None,
@@ -508,6 +509,11 @@ class RolloutReassembler:
         self._pad_token_id = int(pad_token_id)
         self._max_seq_len = int(max_seq_len)
         self._router_replay_enabled = router_replay_enabled
+        self._route_dtype = {
+            "int8": torch.int8,
+            "int16": torch.int16,
+            "int32": torch.int32,
+        }[route_dtype]
         self._defer_routed_experts_to_policy = defer_routed_experts_to_policy
         # policy.generation.top_logprobs: sampler top-k columns to assemble (0 = none).
         self._top_logprobs = int(top_logprobs)
@@ -945,6 +951,7 @@ class RolloutReassembler:
                 num_moe_layers=self._routed_dims[0], top_k=self._routed_dims[1]
             ),
             canonical_len=plan.expected_token_length,
+            dtype=self._route_dtype,
         )
 
     # ── per group ───────────────────────────────────────────────────────────
@@ -1510,6 +1517,7 @@ class RolloutReassembler:
                             row.output_masks[key], dtype=torch.bool
                         )
                 train_batch[key] = values
+        packed_routes = None
         if self._router_replay_enabled and not self._defer_routed_experts_to_policy:
             has_routed_row = any(r.valid and r.routed_experts is not None for r in rows)
             if not has_routed_row and self._routed_dims is None and not valid_rows:
@@ -1528,8 +1536,8 @@ class RolloutReassembler:
                     group_max_wv=group_max_wv,
                     metrics=metrics,
                 )
-            train_batch["routed_experts"] = self._build_routed_experts_tensor(
-                rows, max_len=max_len, metrics=metrics
+            packed_routes = self._build_routed_experts_tensor(
+                rows, seq_lens=seq_lens, metrics=metrics
             )
         # Media rides the same packed/tagged transport as the token-echo path
         # (pack_payload encodes PackedTensor fields and mints row-shape tags).
@@ -1546,6 +1554,8 @@ class RolloutReassembler:
             prompt_idx=prompt_idx,
             rollout_category=rollout_category,
         )
+        if packed_routes is not None:
+            fields["routed_experts"] = packed_routes
         if self._defer_routed_experts_to_policy:
             encoded_sizes = 0
             span_count = 0
@@ -2169,10 +2179,10 @@ class RolloutReassembler:
         self,
         rows: list[FinalizedRollout],
         *,
-        max_len: int,
+        seq_lens: list[int],
         metrics: dict[str, float],
     ) -> torch.Tensor:
-        """[n, max_len, L, K] int16 routes for the group; sentinel elsewhere.
+        """Pack each route row at its wire length, including placeholder rows.
 
         Placeholder rows and valid rows whose rebuild carried no routes are
         all-sentinel: Megatron's replay falls back to its own router for
@@ -2197,23 +2207,25 @@ class RolloutReassembler:
                 "enable_return_routed_experts and the staging-extras path."
             )
         num_moe_layers, topk = self._routed_dims
-        routed = torch.full(
-            (len(rows), max_len, num_moe_layers, topk),
-            ROUTE_MISSING_SENTINEL,
-            dtype=torch.int16,
-        )
+        route_rows = []
         rows_with_routes = 0
         valid_rows = 0
         sentinel_tokens = 0
         covered_tokens = 0
-        for i, row in enumerate(rows):
-            if not row.valid:
-                continue
-            valid_rows += 1
-            covered_tokens += len(row.token_ids)
-            if row.routed_experts is None:
-                # The final token never has a recorded route; don't count it.
-                sentinel_tokens += max(len(row.token_ids) - 1, 0)
+        for row, length in zip(rows, seq_lens, strict=True):
+            if row.valid:
+                valid_rows += 1
+                covered_tokens += len(row.token_ids)
+            if not row.valid or row.routed_experts is None:
+                route_rows.append(
+                    torch.full(
+                        (length, num_moe_layers, topk),
+                        ROUTE_MISSING_SENTINEL,
+                        dtype=self._route_dtype,
+                    )
+                )
+                if row.valid:
+                    sentinel_tokens += max(len(row.token_ids) - 1, 0)
                 continue
             rows_with_routes += 1
             row_routes = row.routed_experts
@@ -2224,11 +2236,23 @@ class RolloutReassembler:
                     f"({len(row.token_ids)}, {num_moe_layers}, {topk}) for "
                     f"rollout {row.rollout_id}"
                 )
-            routed[i, : row_routes.shape[0]] = row_routes
+            if row_routes.shape[0] == 0:
+                row_routes = row_routes.new_full(
+                    (length, num_moe_layers, topk), ROUTE_MISSING_SENTINEL
+                )
+            route_rows.append(row_routes.to(dtype=self._route_dtype))
             # The final token never has a recorded route; don't count it.
-            sentinel_tokens += int(
-                row_routes[:-1].eq(ROUTE_MISSING_SENTINEL).all(-1).all(-1).sum().item()
-            )
+            # An all-sentinel token must also have a missing first expert.
+            candidates = row_routes[:-1, 0, 0].eq(ROUTE_MISSING_SENTINEL)
+            if candidates.any():
+                sentinel_tokens += int(
+                    row_routes[:-1][candidates]
+                    .eq(ROUTE_MISSING_SENTINEL)
+                    .all(-1)
+                    .all(-1)
+                    .sum()
+                    .item()
+                )
         if valid_rows:
             metrics["finalize/routed_experts_row_coverage"] = (
                 rows_with_routes / valid_rows
@@ -2237,7 +2261,7 @@ class RolloutReassembler:
             metrics["finalize/routed_experts_sentinel_token_fraction"] = (
                 sentinel_tokens / covered_tokens
             )
-        return routed
+        return torch.nested.as_nested_tensor(route_rows, layout=torch.jagged)
 
     def _drop_group(
         self,
