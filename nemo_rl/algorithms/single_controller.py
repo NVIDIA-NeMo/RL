@@ -1043,14 +1043,18 @@ class SingleControllerActor:
             raise
 
     async def _cleanup_train_data_prep(self) -> None:
-        count = await self._buffer.discard_pending_train_data_prep()
-        if not self._buffer.queue_recycle_enabled:
-            for _ in range(count):
-                self._buffer_capacity.release()
-        if self._privilege_store is not None:
-            self._privilege_store.retain(
-                set(self._buffer.group_ids) | self._buffer.training_owned_group_ids()
-            )
+        try:
+            count = await self._buffer.discard_pending_train_data_prep()
+            if not self._buffer.queue_recycle_enabled:
+                for _ in range(count):
+                    self._buffer_capacity.release()
+            if self._privilege_store is not None:
+                self._privilege_store.retain(
+                    set(self._buffer.group_ids)
+                    | self._buffer.training_owned_group_ids()
+                )
+        except Exception as e:  # teardown must not mask the original failure
+            print(f"Error cleaning up pending train data prep: {e}", flush=True)
 
     async def _run_pumps(self) -> dict[str, Any]:
         """Run the pumps, letting training drain after rollout and optional prep."""
@@ -1111,6 +1115,16 @@ class SingleControllerActor:
                     processors=[
                         p.__qualname__ for p in self._train_data_prep_processors
                     ],
+                )
+            buffer = getattr(self, "_buffer", None)
+            if (
+                buffer is not None
+                and bool(self._train_data_prep_processors)
+                != buffer.train_data_prep_enabled
+            ):
+                raise RuntimeError(
+                    "Train-data-prep configuration mismatch between controller "
+                    "processors and TQReplayBuffer.train_data_prep_enabled"
                 )
             rollout_task = asyncio.create_task(self._rollout_pump())
             tasks.append(rollout_task)

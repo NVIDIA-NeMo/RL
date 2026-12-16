@@ -536,7 +536,7 @@ With cached autotune results, a kernel runs the config of whichever job tuned it
 
 ## Implementation Structure
 
-The SC path splits the async-GRPO loop across a rollout pump and a train pump that share a `TQReplayBuffer` and are orchestrated by the `SingleControllerActor`.
+The SC path splits the async-GRPO loop across a rollout pump, an optional train-data-prep pump, and a train pump that share a `TQReplayBuffer` and are orchestrated by the `SingleControllerActor`.
 
 ![SC ownership and call model: driver, SingleControllerActor, and remote worker groups](../assets/sc-ownership.png)
 
@@ -585,7 +585,7 @@ Only `nemo_rl/data_plane` may import `transfer_queue`, so no other code can read
 ### Coordination Flow
 
 1. **Driver setup**: `setup_single_controller` builds the worker groups, virtual cluster, dp client, dataloader, `TQReplayBuffer`, `RolloutManager`, and weight synchronizer, and packs them into a `SingleControllerActorArgs` that the entrypoint cloudpickles into the actor.
-2. **Actor startup**: `SingleControllerActor` launches `_rollout_pump` and `_train_pump` concurrently as asyncio tasks; both share the same `TQReplayBuffer` and `StalenessSampler`.
+2. **Actor startup**: `SingleControllerActor` launches `_rollout_pump`, optional `_train_data_prep_pump` (when post-write processors are registered), and `_train_pump` concurrently as asyncio tasks; they share the same `TQReplayBuffer` and `StalenessSampler`.
 3. **Rollout pump loop**: `sampler.admit` gates dispatch against the current trainer version (returning a `target_step` for `in_order`); the pump then reserves a buffer slot, drives `RolloutManager.generate_and_push`, and commits with the observed `start_weight` / `end_weight`.
 4. **Train pump loop**: `sampler.evict` removes out-of-window groups, and `sampler.select` chooses the next chunk. For PPO, `_value_stage` computes critic values and `_advantage_stage` computes advantages. TQPolicy then updates the policy: full-batch PPO uses `ppo.ppo_epochs` updates, while streaming PPO accumulates gradients across chunks for one update. Streaming PPO refits the updated policy before `_value_train_epochs` performs `ppo.critic_ppo_epochs` critic updates, using the assembled batch in `whole_batch` mode or replaying chunks in `split` mode. GRPO uses one TQPolicy optimizer step per RL step.
 5. **Weight sync**: after each optimizer step the pump bumps the trainer version, clears rollout permission, asks the generation backend to pause in-flight work, calls the weight synchronizer, resumes generation, and re-opens the rollout pump for the next version. vLLM's native pause preserves active request state; backends without pause support warn and retain their existing refit behavior. In streaming PPO, it does the weight sync as soon as the policy training is finished, which is before the critic model training starts. This allows new batch generation with the updated policy weight overlapping with the critic training epochs.

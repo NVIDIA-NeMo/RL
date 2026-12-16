@@ -1167,6 +1167,58 @@ class TestTQReplayBufferReserveCommit:
 
         _run(asyncio.wait_for(exercise(), timeout=5))
 
+    def test_checkpoint_barrier_clean_cancel_without_handoffs_allows_checkpoint(
+        self,
+    ) -> None:
+        async def exercise() -> None:
+            barrier = DataPlaneCheckpointBarrier()
+            await barrier.abort_train_data_prep(asyncio.CancelledError())
+            entered = False
+            async with barrier.checkpoint():
+                entered = True
+            assert entered
+
+            await barrier.abort_train_data_prep(RuntimeError("prep crashed"))
+            with pytest.raises(
+                RuntimeError, match="train data prep aborted before checkpoint cut"
+            ):
+                async with barrier.checkpoint():
+                    pytest.fail("checkpoint must fail after non-cancel prep error")
+
+        _run(asyncio.wait_for(exercise(), timeout=5))
+
+    def test_cleanup_train_data_prep_queue_recycle_and_error_isolation(self) -> None:
+        async def exercise() -> None:
+            dp = FakeDataPlaneClient()
+            buf = _make_buffer(dp)
+            buf.enable_queue_recycle(capacity=2)
+            buf.train_data_prep_enabled = True
+            gid = buf.reserve(weight_version=0, group_id="Q")
+            await buf.commit(gid, _make_record(), 0, 0)
+
+            cls = SingleControllerActor.__ray_metadata__.modified_class
+            ctrl = cls.__new__(cls)
+            ctrl._buffer = buf
+            ctrl._buffer_capacity = asyncio.Semaphore(1)
+            ctrl._privilege_store = None
+
+            await ctrl._cleanup_train_data_prep()
+            assert buf.group_ids == ()
+            assert dp.depth() == 0
+            assert ctrl._buffer_capacity._value == 1
+
+            # A data-plane failure during cleanup must not propagate out of teardown.
+            gid2 = buf.reserve(weight_version=0, group_id="Q2")
+            await buf.commit(gid2, _make_record(), 0, 0)
+
+            def fail_clear(*_args, **_kwargs):
+                raise RuntimeError("dp unreachable")
+
+            dp.clear_samples = fail_clear
+            await ctrl._cleanup_train_data_prep()
+
+        _run(asyncio.wait_for(exercise(), timeout=5))
+
     def test_commit_retains_group_rollout_metrics(self):
         dp = FakeDataPlaneClient()
         buf = _make_buffer(dp)

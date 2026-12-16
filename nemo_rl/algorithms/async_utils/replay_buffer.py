@@ -527,7 +527,11 @@ class DataPlaneCheckpointBarrier:
 
     @asynccontextmanager
     async def checkpoint(self) -> AsyncIterator[DataPlaneMutationCut]:
-        """Yield a live capability after blocking and draining all mutations."""
+        """Yield a live capability after draining active mutations and prep handoffs.
+
+        Raises:
+            RuntimeError: Train data prep aborted before the checkpoint cut.
+        """
         async with self._condition:
             task = self._current_task()
             await self._condition.wait_for(
@@ -1669,7 +1673,10 @@ class TQReplayBuffer:
         start_weight_version: int,
         end_weight_version: int,
     ) -> KVBatchMeta:
-        """Publish a completion, waiting outside the checkpoint cut for queue space."""
+        """Write a completion to TQ, waiting outside the checkpoint cut for queue space.
+
+        Publishes directly for training, or hands off to train data prep when enabled.
+        """
         if self._queue_slots is not None:
             await self._queue_slots.acquire()
         try:
