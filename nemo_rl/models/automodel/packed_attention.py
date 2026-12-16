@@ -90,7 +90,7 @@ def configure_packed_attention(model: nn.Module) -> None:
             attention.attn_module.register_forward_pre_hook(
                 _squeeze_qwen35_packed_te_inputs, with_kwargs=True
             )
-    model._nemo_rl_qwen35_packed_te = True
+    setattr(model, "_nemo_rl_qwen35_packed_te", True)
 
 
 def _qwen35_packed_forward_kwargs(processed_inputs: ProcessedInputs) -> dict[str, Any]:

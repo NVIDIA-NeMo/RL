@@ -18,7 +18,7 @@ uv run examples/run_grpo_single_controller.py --config <your-sc.yaml>
 
 ### AutoModel full-batch baseline
 
-AutoModel supports text GRPO with dense and MoE full-parameter FSDP2, TP=CP=1, fixed or sequence-packed microbatches, disaggregated async vLLM, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step` for full-batch execution.
+AutoModel supports text GRPO with dense and MoE full-parameter FSDP2, TP=1, disaggregated async vLLM, and `in_order` at any `max_lookahead_versions`. Fixed microbatches support CP>=1. Sequence packing requires CP=PP=1. Set the streaming threshold equal to `grpo.num_prompts_per_step` for full-batch execution.
 Dynamic batching, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, dynamic sampling, and token capture are outside the supported AutoModel SC configuration.
 Both prompt-drop budgets must be zero.
 Explicit unsupported settings fail at setup.
