@@ -570,7 +570,8 @@ def test_return_curr_logprobs_rejects_enabled_opd_full():
 
 
 def test_packed_wrapper_joins_curr_logprobs_rows_in_row_order():
-    data, values = _batch()
+    data, _ = _batch()
+    values = -torch.arange(1, 13, dtype=torch.float64).reshape(4, 3) * 0.25
     loss_fn = _loss(True)
     lengths = (4, 3, 2, 4)
     stream = torch.cat(

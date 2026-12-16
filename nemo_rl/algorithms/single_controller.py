@@ -559,19 +559,14 @@ class SingleControllerActor:
                 actor_args.rollout_checkpoint_load_metrics["tq_load_seconds"] = (
                     time.monotonic() - data_plane_load_started
                 )
-            # A restored controller already contains the partition schema.
-            # Re-warming it with float32 placeholders conflicts with restored
-            # fields such as int64 input_ids. Fresh Mooncake runs still need
-            # the warm-up before concurrent producers start.
-            if data_plane_checkpoint_metadata is None:
-                _register_single_controller_partitions(
-                    self._dp_client,
-                    master_config=master_config,
-                    partition_id=self._partition_id,
-                    include_multimodal_fields=(
-                        actor_args.partition_includes_multimodal_fields
-                    ),
-                )
+            _register_single_controller_partitions(
+                self._dp_client,
+                master_config=master_config,
+                partition_id=self._partition_id,
+                include_multimodal_fields=(
+                    actor_args.partition_includes_multimodal_fields
+                ),
+            )
         else:
             data_plane_checkpoint_metadata = actor_args.data_plane_checkpoint_metadata
         self._gen: Generation = actor_args.gen_handle
@@ -4195,7 +4190,7 @@ class SingleControllerActor:
                 if (
                     self._train_data_dump is not None
                     and policy_result is not None
-                    and self._loss_fn.token_row_outputs
+                    and getattr(self._loss_fn, "token_row_outputs", frozenset())
                 ):
                     # The workers' per-token output columns are cleared with the rows.
                     with self._timer.time("train_data_dump"):
@@ -6230,7 +6225,7 @@ class SingleControllerActor:
         self, untrained_sample_ids: set[str]
     ) -> list[ChunkReceipt]:
         """Add this step's per-token loss outputs to every writer's dumped rows."""
-        fields = sorted(self._loss_fn.token_row_outputs)
+        fields = sorted(getattr(self._loss_fn, "token_row_outputs", frozenset()))
         if not self._advantage_actors:
             return await self._advantage_computer.dump_row_outputs(
                 self._train_steps, fields, untrained_sample_ids

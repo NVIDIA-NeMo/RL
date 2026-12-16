@@ -772,7 +772,7 @@ def _stamp_advantage_stage_config(
     ctrl._rollout_stats_acc = new_rollout_stats_accumulator()
 
 
-def test_resumed_mooncake_init_restores_without_partition_registration(
+def test_resumed_mooncake_init_restores_then_registers_partition(
     monkeypatch, tmp_path
 ) -> None:
     monkeypatch.setattr(single_controller, "Logger", lambda _: MagicMock())
@@ -800,8 +800,17 @@ def test_resumed_mooncake_init_restores_without_partition_registration(
         clock.return_value = 15.0
         return metadata
 
+    calls: list[str] = []
     dp_client = MagicMock(name="dp_client")
-    dp_client.load_checkpoint.side_effect = load_checkpoint
+
+    def load_and_record(path: object) -> dict[str, Any]:
+        calls.append("load_checkpoint")
+        return load_checkpoint(path)
+
+    dp_client.load_checkpoint.side_effect = load_and_record
+    dp_client.register_partition.side_effect = lambda **_: calls.append(
+        "register_partition"
+    )
     master_config = _grpo_master_config(tmp_path)
     master_config.data_plane = _data_plane_config("mooncake_cpu")
     actor_args = _actor_args_for_init(
@@ -814,7 +823,7 @@ def test_resumed_mooncake_init_restores_without_partition_registration(
 
     dp_client.load_checkpoint.assert_called_once_with(data_plane_path)
     single_controller.configure_checkpoint_workers.assert_called_once_with([])
-    dp_client.register_partition.assert_not_called()
+    assert calls == ["load_checkpoint", "register_partition"]
     assert controller._rollout_restorer._resume.data_plane_metadata == metadata
     assert controller._rollout_restorer._resume.rollout_checkpoint_load_metrics == {
         "snapshot_resolution_seconds": 1.0,

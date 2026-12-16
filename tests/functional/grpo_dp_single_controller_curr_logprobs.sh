@@ -14,8 +14,9 @@
 # limitations under the License.
 
 # Single-controller e2e for the training-data dump's curr_logprobs: the policy
-# workers write each row's training-forward logprobs back after the optimizer
-# step, and the dump adds them to the rows the advantage stage wrote before it.
+# workers write each row's training-forward logprobs back during training, and
+# after the optimizer step the dump adds them to the rows the advantage stage
+# wrote before it.
 # One update per batch keeps the training forward at the weights the
 # prev_logprobs pass used, so a row joined to the wrong sample shows up as a
 # large prev/curr difference.

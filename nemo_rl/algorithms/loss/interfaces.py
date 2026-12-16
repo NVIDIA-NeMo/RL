@@ -542,6 +542,11 @@ class LossFunction(Protocol):
     optional: split-API trainers fall back to the objective denominator for
     metrics (or losses) that do not advertise. Survivor rescaling requires
     every returned metric to be listed.
+
+    Losses may also expose ``token_row_outputs: frozenset[str]``, the names
+    from ``TOKEN_ROW_OUTPUT_FIELDS`` they return per row in their metrics.
+    The single controller dumps exactly these columns; a loss without the
+    attribute returns none.
     """
 
     loss_type: LossType
