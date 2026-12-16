@@ -227,11 +227,13 @@ class TestValidateModelPaths:
         assert pretrained_path == f"{tmp_path}/meta-llama/Llama-3.2-1B__mbridge_test"
         assert pt_checkpoint_exists is False
 
-    def test_megatron_fsdp_uses_local_hf_snapshot(self, monkeypatch):
+    def test_megatron_fsdp_uses_local_hf_snapshot(self, monkeypatch, tmp_path):
         """Megatron-FSDP initializes from HF instead of a torch_dist cache."""
         from nemo_rl.models.megatron.setup import validate_model_paths
 
         monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+        (tmp_path / "config.json").write_text("{}")
+        (tmp_path / "model.safetensors").touch()
 
         config = {
             "model_name": "meta-llama/Llama-3.1-8B",
@@ -243,7 +245,7 @@ class TestValidateModelPaths:
         }
 
         with patch(
-            "huggingface_hub.snapshot_download", return_value="/hf/snapshot"
+            "huggingface_hub.snapshot_download", return_value=str(tmp_path)
         ) as mock_snapshot_download:
             hf_model_name, pretrained_path, pt_checkpoint_exists = validate_model_paths(
                 config
@@ -254,8 +256,42 @@ class TestValidateModelPaths:
             local_files_only=False,
         )
         assert hf_model_name == "meta-llama/Llama-3.1-8B"
-        assert pretrained_path == "/hf/snapshot"
+        assert pretrained_path == str(tmp_path)
         assert pt_checkpoint_exists is True
+
+    def test_megatron_fsdp_rejects_config_only_hf_snapshot(self, tmp_path):
+        """Megatron-FSDP loads HF weights, so a config-only directory is rejected."""
+        from nemo_rl.models.megatron.setup import validate_model_paths
+
+        (tmp_path / "config.json").write_text("{}")
+        config = {
+            "model_name": str(tmp_path),
+            "megatron_cfg": {
+                "distributed_data_parallel_config": {"use_megatron_fsdp": True}
+            },
+        }
+
+        with pytest.raises(
+            ValueError, match="Invalid Hugging Face checkpoint"
+        ) as exc_info:
+            validate_model_paths(config)
+        assert repr(str(tmp_path)) in str(exc_info.value)
+
+    def test_megatron_fsdp_refit_only_accepts_config_only_hf_snapshot(self, tmp_path):
+        """A policy that skips the weight load needs only the HF config."""
+        from nemo_rl.models.megatron.setup import validate_model_paths
+
+        (tmp_path / "config.json").write_text("{}")
+        config = {
+            "model_name": str(tmp_path),
+            "megatron_cfg": {
+                "distributed_data_parallel_config": {"use_megatron_fsdp": True}
+            },
+        }
+
+        _, pretrained_path, _ = validate_model_paths(config, skip_weight_load=True)
+
+        assert pretrained_path == str(tmp_path)
 
     def test_model_name_is_local_path(self, tmp_path):
         """Test with a local path as model name."""

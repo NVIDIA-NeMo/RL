@@ -905,8 +905,14 @@ def _create_peft_warm_start_hook(
     return peft_warm_start_hook
 
 
-def validate_model_paths(config: PolicyConfig) -> tuple[str, str, bool]:
+def validate_model_paths(
+    config: PolicyConfig, *, skip_weight_load: bool = False
+) -> tuple[str, str, bool]:
     """Validate and setup model paths.
+
+    Args:
+        config: Policy config.
+        skip_weight_load: This policy never loads the checkpoint (weights arrive via refit).
 
     Returns:
         A ``(hf_model_name, pretrained_path, pt_checkpoint_exists)`` tuple where:
@@ -1011,6 +1017,11 @@ def validate_model_paths(config: PolicyConfig) -> tuple[str, str, bool]:
             hf_snapshot_path = snapshot_download(
                 repo_id=hf_model_name,
                 local_files_only=os.getenv("HF_HUB_OFFLINE") == "1",
+            )
+        if not skip_weight_load and not is_hf_checkpoint_dir(hf_snapshot_path):
+            raise ValueError(
+                f"Invalid Hugging Face checkpoint at {hf_snapshot_path!r}. "
+                "Expected config.json and at least one model weight file."
             )
         return hf_model_name, hf_snapshot_path, True
 

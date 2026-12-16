@@ -241,9 +241,9 @@ class MegatronQuantPolicyWorker(MegatronPolicyWorkerImpl):
             return
         original_validate_model_paths = megatron_policy_worker.validate_model_paths
 
-        def _validate_model_paths(config):
+        def _validate_model_paths(config, *, skip_weight_load: bool = False):
             hf_model_name, pretrained_path, pt_checkpoint_exists = (
-                original_validate_model_paths(config)
+                original_validate_model_paths(config, skip_weight_load=skip_weight_load)
             )
 
             if config.get("pretrained_checkpoint") is not None:

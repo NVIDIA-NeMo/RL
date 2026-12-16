@@ -3744,7 +3744,7 @@ def test_worker_initialization_preserves_only_restored_rng(
         traced_worker_init=lambda *_args, **_kwargs: lambda method: method,
         _preserve_rng_state=preserve_rng,
         get_rank_safe=lambda: 0,
-        validate_model_paths=lambda _: ("model", "pretrained", True),
+        validate_model_paths=lambda *_args, **_kwargs: ("model", "pretrained", True),
         validate_and_set_config=MagicMock(return_value=runtime),
         setup_model_and_optimizer=MagicMock(return_value=components),
         setup_reference_model_state=MagicMock(side_effect=reference),

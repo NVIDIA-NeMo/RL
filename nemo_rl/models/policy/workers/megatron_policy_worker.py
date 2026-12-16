@@ -961,7 +961,7 @@ class MegatronPolicyWorkerImpl(
 
         # Step 2: Validate and setup model paths
         hf_model_name, pretrained_path, pt_checkpoint_exists = validate_model_paths(
-            config
+            config, skip_weight_load=skip_weight_load
         )
         # Handle model import if needed. Subclasses (e.g. ModelOpt quant
         # worker) may set ``_model_import_post_wrap_hook`` and
