@@ -166,3 +166,20 @@ def test_context_parallel_supported(config: dict[str, Any], streaming: bool) -> 
     if streaming:
         config["async_rl"]["min_groups_for_streaming_train"] = 1
     validate_single_controller_config(MasterConfig(**config))
+
+
+@pytest.mark.parametrize(
+    "replay", [False, True], ids=["score_centering", "sampler_replay"]
+)
+def test_sampler_candidates_require_cp1(config: dict[str, Any], replay: bool) -> None:
+    config["loss_fn"]["score_centering"] = not replay
+    generation = config["policy"]["generation"]
+    generation["top_logprobs"] = 4
+    generation["sampler_replay"]["enabled"] = replay
+    if replay:
+        generation["top_k"] = 4
+    validate_single_controller_config(MasterConfig(**config))
+
+    config["policy"]["automodel_cfg"]["context_parallel_size"] = 2
+    with pytest.raises(ValueError, match="context_parallel_size > 1"):
+        validate_single_controller_config(MasterConfig(**config))

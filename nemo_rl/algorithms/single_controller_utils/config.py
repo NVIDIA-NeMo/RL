@@ -2330,6 +2330,13 @@ def _validate_automodel_single_controller_config(master_config: MasterConfig) ->
             and router_replay["enabled"]
             and automodel["context_parallel_size"] > 1
         ),
+        "score centering or sampler replay with context_parallel_size > 1": (
+            automodel["context_parallel_size"] > 1
+            and (
+                master_config.loss_fn.score_centering
+                or sampler_replay_enabled(generation)
+            )
+        ),
         "policy.automodel_cfg.dp_replicate_size": (
             automodel.get("dp_replicate_size") not in (None, 1)
         ),
