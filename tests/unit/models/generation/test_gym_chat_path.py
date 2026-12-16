@@ -79,16 +79,19 @@ from nemo_rl.data_plane.tq_token_sink import (  # noqa: E402
     ChainPrefixCache,
     StagedPrefix,
 )
+from nemo_rl.models.generation.dynamo import chat_engine  # noqa: E402
 from nemo_rl.models.generation.dynamo.managed_runtime import (  # noqa: E402
     ChatProcessorOptions,
 )
-from nemo_rl.models.generation.dynamo.vllm import chat_engine  # noqa: E402
 from nemo_rl.models.generation.dynamo.vllm.adapter import (  # noqa: E402
     PROGRESS_INTERVAL_TOKENS,
     DynamoVllmAdapter,
     chat_runtime_data,
 )
-from nemo_rl.models.generation.dynamo.vllm.render_pool import RenderPool  # noqa: E402
+from nemo_rl.models.generation.dynamo.render_pool import RenderPool  # noqa: E402
+from nemo_rl.models.generation.dynamo.vllm.chat_backend import (  # noqa: E402
+    CHAT_BACKEND,
+)
 from nemo_rl.models.generation.gym_call import (  # noqa: E402
     GYM_EXTRAS_ANNOTATION_PREFIX,
 )
@@ -586,6 +589,7 @@ async def _dynamo(
     }
     capture = chat_engine._CaptureSource(
         ChatProcessorOptions(
+            chat_backend="vllm",
             render_workers=1,
             ray_address="",
             capture_file="",
@@ -604,6 +608,7 @@ async def _dynamo(
         ],
         kv_block_size=16,
         capture=capture,
+        backend=CHAT_BACKEND,
     )
     try:
         (chunk,) = [chunk async for chunk in engine.generate(request, context)]
@@ -731,7 +736,7 @@ def _build_kit(kit_spec: _KitSpec, path: str, snapshot: Path) -> _Kit:
     # The frontend renders from its own copy of the model's files, under
     # another path than the engine's model.
     snapshot.symlink_to(path)
-    pool = RenderPool(workers=1)
+    pool = RenderPool(workers=1, renderer=CHAT_BACKEND.renderer)
     pool.build(spec, str(snapshot))
     return _Kit(
         path=path,

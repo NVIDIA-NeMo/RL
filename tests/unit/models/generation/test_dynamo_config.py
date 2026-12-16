@@ -153,6 +153,7 @@ def _frontend_argv(cfg: DynamoCfg) -> list[str]:
         namespace="nemo-rl",
         dynamo_cfg=cfg,
         chat_options=ChatProcessorOptions(
+            chat_backend="vllm",
             render_workers=cfg.frontend_args.render_workers,
             ray_address="10.0.0.1:6379",
             capture_file="/chat/capture.pkl",
