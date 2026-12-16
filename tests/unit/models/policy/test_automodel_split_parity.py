@@ -89,7 +89,6 @@ def _make_policy(
     expert_parallel_size: int,
     logprob_chunk_size: int | None,
     context_parallel_size: int = 1,
-    num_gpus: int = NUM_GPUS,
     precision: str = "bfloat16",
     torch_moe: bool = False,
     dynamic_batching: bool = False,
@@ -100,9 +99,9 @@ def _make_policy(
 ) -> tuple[Policy, RayVirtualCluster]:
     cluster = RayVirtualCluster(
         name=cluster_name,
-        bundle_ct_per_node_list=[num_gpus],
+        bundle_ct_per_node_list=[NUM_GPUS],
         use_gpus=True,
-        num_gpus_per_node=num_gpus,
+        num_gpus_per_node=NUM_GPUS,
         max_colocated_worker_groups=1,
     )
     config = create_test_config(
@@ -663,25 +662,28 @@ def test_streaming_split_cp2_matches_full_batch_cp2(
 
 
 @pytest.mark.timeout(900)
-@pytest.mark.parametrize("masked_rank", [False, True])
+@pytest.mark.parametrize("mask_extra_rows", [False, True])
 @pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
 @pytest.mark.parametrize(
     ("context_parallel_size", "expert_parallel_size"),
     [(1, 1), (1, 2), (2, 1)],
-    ids=["cp1-dense_dp2", "cp1-moe_ep2", "cp2-dense_dp2"],
+    ids=["cp1-dense_dp2", "cp1-moe_ep2", "cp2-dense_dp1"],
 )
 def test_dynamic_tq_matches_fixed_updates(
-    request, expert_parallel_size, masked_rank, streaming, context_parallel_size: int
-):
+    request: pytest.FixtureRequest,
+    expert_parallel_size: int,
+    mask_extra_rows: bool,
+    streaming: bool,
+    context_parallel_size: int,
+) -> None:
     """Compare logprobs and SGD updates for the same rows through real TQ workers.
 
     SGD exposes gradient differences without Adam's amplification near zero.
     CP2 uses 128-token alignment for FP32 ring-SDPA's padded logsumexp buffers.
     Qwen3-MoE CP2 requires TE attention, which does not support FP32 CP.
     """
-    num_gpus = NUM_GPUS * context_parallel_size
-    if torch.cuda.device_count() < num_gpus:
-        pytest.skip(f"Requires {num_gpus} CUDA GPUs")
+    if torch.cuda.device_count() < NUM_GPUS:
+        pytest.skip("Requires two CUDA GPUs")
     model_path = str(
         request.getfixturevalue(
             "tiny_fp32_model_path"
@@ -700,7 +702,6 @@ def test_dynamic_tq_matches_fixed_updates(
         expert_parallel_size=expert_parallel_size,
         logprob_chunk_size=logprob_chunk_size,
         context_parallel_size=context_parallel_size,
-        num_gpus=num_gpus,
         precision="float32",
         torch_moe=True,
         batch_size=6,
@@ -717,8 +718,10 @@ def test_dynamic_tq_matches_fixed_updates(
     ).float()
     data["token_mask"] = data["attention_mask"].clone()
     data["token_mask"][:, :4] = 0
-    if masked_rank:
-        data["sample_mask"][[0, 3, 4]] = 0
+    if mask_extra_rows:
+        # Mask a whole DP rank at CP1 or the first sorted microbatch at CP2.
+        rows = [0, 3, 4] if context_parallel_size == 1 else [1, 3]
+        data["sample_mask"][rows] = 0
     try:
         _add_logprobs(policy, data)
         expected_logprobs = data["prev_logprobs"].clone()
@@ -734,7 +737,6 @@ def test_dynamic_tq_matches_fixed_updates(
         expert_parallel_size=expert_parallel_size,
         logprob_chunk_size=logprob_chunk_size,
         context_parallel_size=context_parallel_size,
-        num_gpus=num_gpus,
         precision="float32",
         torch_moe=True,
         dynamic_batching=True,
@@ -762,13 +764,19 @@ def test_dynamic_tq_matches_fixed_updates(
         )
         _, train_args = policy._packing_args("train_mb_tokens")
         policy_dp = policy.sharding_annotations.get_axis_size("data_parallel")
-        assert policy_dp == 2
+        assert policy_dp == NUM_GPUS // context_parallel_size
         metas, _ = shard_meta_for_dp(
             meta, dp_world=policy_dp, dynamic_batching_args=train_args
         )
-        assert metas[0].extra_info["micro_batch_indices"] == [[[0, 2], [2, 3]]]
-        expected_lengths = [128, 256] if context_parallel_size > 1 else [24, 64]
-        assert metas[0].extra_info["micro_batch_lengths"] == [expected_lengths]
+        if context_parallel_size == 2:
+            expected_indices = [[0, 2], [2, 4], [4, 5], [5, 6]]
+            expected_lengths = [128, 128, 256, 256]
+        else:
+            expected_indices = [[0, 2], [2, 3]]
+            expected_lengths = [24, 64]
+        for shard in metas:
+            assert shard.extra_info["micro_batch_indices"] == [expected_indices]
+            assert shard.extra_info["micro_batch_lengths"] == [expected_lengths]
         dispatches = (meta.slice(0, 4), meta.slice(4, 6)) if streaming else (meta,)
         policy.prepare_for_lp_inference()
         for dispatch in dispatches:

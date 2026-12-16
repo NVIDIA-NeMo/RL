@@ -221,9 +221,9 @@ def _validate_sc_moe_gates(gates: Iterable[Gate], *, dynamic: bool) -> None:
             )
         if dynamic and gate.bias_update_factor > 0:
             raise ValueError(
-                "AutoModel SC dynamic batching requires MoE gate bias_update_factor=0 "
-                "because routing counts padding tokens. Disable dynamic batching "
-                "or use a model without router bias updates."
+                "AutoModel SC dynamic batching requires MoE gate bias_update_factor=0. "
+                "Padding tokens can affect expert loads with both fixed and dynamic "
+                "batching. Use a model with router bias updates disabled."
             )
 
 

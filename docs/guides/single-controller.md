@@ -22,9 +22,24 @@ AutoModel supports the initial text GRPO baseline: dense and MoE full-parameter 
 AutoModel SC dynamic batching is supported for both full-batch and streaming execution. Packing, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, dynamic sampling, and token capture remain gated.
 Set both prompt-drop budgets and `loss_fn.positive_example_nll_weight` to zero for all AutoModel SC runs.
 Streaming and dynamic batching both require zero MoE auxiliary-loss coefficients.
-Dynamic batching also requires disabled MoE router bias updates (`bias_update_factor: 0`) because padding tokens affect expert loads.
-Set `policy.dynamic_batching.train_mb_tokens` to fit the longest sequence after rounding. The same requirement applies to `logprob_mb_tokens` when either the policy or reference logprob pass runs.
 Explicit unsupported settings fail at setup.
+
+The base AutoModel SC configuration uses fixed microbatches. The [Qwen3.5-35B-A3B EP16CP2 recipe](../../examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16cp2-single-controller-full-batch.yaml) enables dynamic batching with the following settings.
+
+```yaml
+policy:
+  dynamic_batching:
+    enabled: true
+    train_mb_tokens: 8192
+    logprob_mb_tokens: 8192
+    sequence_length_round: 128
+```
+
+Choose a positive `sequence_length_round` that is a multiple of `policy.make_sequence_length_divisible_by`.
+Set `train_mb_tokens` to fit the longest sequence after rounding. The same requirement applies to `logprob_mb_tokens` when either the policy or reference logprob pass runs.
+
+Dynamic batching requires MoE router bias updates to be disabled. Padding tokens can affect expert loads with both fixed and dynamic batching.
+For model implementations that support `moe_overrides`, set `policy.automodel_cfg.automodel_kwargs.moe_overrides.gate_bias_update_factor` to `0.0`. This sets the runtime attribute `Gate.bias_update_factor`. Qwen3.5 MoE already uses this value.
 
 Expert parallelism uses the existing AutoModel MoE path; SC does not impose EP=1.
 Configure `policy.automodel_cfg.expert_parallel_size` and a compatible dispatcher for the model and allocated training GPUs.
@@ -45,7 +60,8 @@ The script runs the AutoModel SC exemplar with a small batch on one training GPU
 It saves after step 1 and resumes through step 4.
 Append normal config overrides for a local model path or W&B logging; set the `EXP_DIR` environment variable to a fresh parent directory to choose where both launches write logs and checkpoints.
 
-For numerical parity against `train()`, run the full suite in the AutoModel environment with four GPUs. With two GPUs, pytest skips the four dynamic CP2 cases.
+Run the numerical parity suite against `train()` on two GPUs in the AutoModel environment.
+Dynamic batching tests use CP1 × DP2 for dense and MoE models and CP2 × DP1 for the dense model.
 
 ```bash
 cd tests
