@@ -2,6 +2,9 @@
     // Sphinx used dotted Python names. Fern uses dashes between the same name parts.
     const docsPath = /^\/nemo\/rl\/(?:nightly\/)?(.+?)\/?$/;
     const apiModulePath = /^nemo-rl\/nemo_rl\/([a-zA-Z_]\w*(?:\/[a-zA-Z_]\w*)*)$/;
+    // fern/versions/nightly.yml owns these routes (API tab slug + page slug), and the
+    // old-API redirects in fern/docs.yml repeat them. When a slug changes there, update
+    // this map and the redirects; tests/unit/test_fern_legacy_api_routes.py checks all three.
     const packagePages = new Map([
         ["api-reference/nemo-rl", "nemo_rl"],
         ["api-reference/nemo-rl-package-info", "nemo_rl.package_info"],
