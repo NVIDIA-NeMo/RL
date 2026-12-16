@@ -14,7 +14,7 @@
 
 """Driver-side launch path shared by the SingleController entrypoints.
 
-``examples/run_grpo_single_controller.py`` (training) and
+``examples/run_single_controller.py`` (training) and
 ``examples/run_single_controller_simulator.py`` (simulator) parse their own
 flags and hand over to :func:`run_single_controller`.
 """

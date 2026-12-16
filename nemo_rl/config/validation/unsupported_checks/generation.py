@@ -57,7 +57,7 @@ def _check_vllm_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None
             condition="using legacy PPO",
             suggestion=(
                 "use GRPO or distillation, or run PPO with "
-                "examples/run_grpo_single_controller.py."
+                "examples/run_single_controller.py."
             ),
         )
 

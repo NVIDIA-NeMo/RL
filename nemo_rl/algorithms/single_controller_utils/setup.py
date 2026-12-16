@@ -1612,7 +1612,7 @@ def setup_single_controller(
     # Every nccl_reshard precondition, checked once, here, before any GPU work.
     #
     # This guard existed but had exactly one production caller -- grpo.setup -- which the
-    # single-controller path does not go through: run_grpo_single_controller goes straight
+    # single-controller path does not go through: run_single_controller goes straight
     # to setup_single_controller. So on SC none of it was enforced, and a config violating
     # e.g. colocated.enabled or enable_eplb got as far as the first refit before anything
     # noticed. This PR makes that worse rather than better: recovery rebuilds the reshard
