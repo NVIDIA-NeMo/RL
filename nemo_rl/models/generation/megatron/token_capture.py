@@ -462,8 +462,8 @@ class TQMegatronTokenStager:
         )
         from nemo_gym.token_id_capture.staging.capture import RolloutTokenCapture
 
-        # Gym's adapter validates the offloaded payload's prompt/generated ids
-        # and log probs; _stage_admitted reads them through it.
+        # Gym's adapter validates the offloaded payload's generated ids and
+        # log probs; _stage_admitted reads them through it.
         self._adapter = MegatronCaptureAdapter()
         self._capture = RolloutTokenCapture(
             sink=sink,
@@ -590,8 +590,8 @@ class TQMegatronTokenStager:
         minf_params: Any = None,
     ) -> RequestPayloadStageResult:
         """Validate and stage traffic that carries a Gym capture admission."""
-        # Gym's MegatronCaptureAdapter reads prompt/generated ids and log
-        # probs off the offloaded payload and rejects malformed material. It
+        # Gym's MegatronCaptureAdapter reads generated ids and log probs off
+        # the offloaded payload and rejects malformed material. It
         # stages no extras: MInf routes are ``[T - 1, L, K]`` while the
         # staging contract is delta-token aligned and needs the admission's
         # ``prev_len``, so the route conversion lives here and the call is
@@ -600,7 +600,8 @@ class TQMegatronTokenStager:
         # ``stage`` with ``capture_failed`` coordinates (surfacing in Gym as
         # ``worker_capture_failed``, matching vLLM) instead of leaving Gym
         # with no coordinates at all.
-        prompt_token_ids = self._adapter.extract_prompt_ids(payload)
+        # MInf hands the prompt over as its host tensor; Gym takes Python ints.
+        prompt_token_ids = payload.prompt_tokens.tolist()
         generated_token_ids, generated_logprobs = self._adapter.extract_generation(
             payload
         )

@@ -700,12 +700,12 @@ def _minf_payload(*, multimodal: bool, media_tensors=...):
     """A finished MInf payload. Multimodal: the image placeholder expanded to three 99s."""
     if not multimodal:
         return SimpleNamespace(
-            prompt_token_ids=[10, 11],
+            prompt_tokens=torch.tensor([10, 11]),
             generated_token_ids=[12, 13],
             generated_log_probs=[-0.25, -0.5],
         )
     return SimpleNamespace(
-        prompt_token_ids=[80, 99, 99, 99, 81],
+        prompt_tokens=torch.tensor([80, 99, 99, 99, 81]),
         generated_token_ids=[12, 2],
         generated_log_probs=[-0.25, -0.5],
         media_tensors=_minf_media_tensors() if media_tensors is ... else media_tensors,
@@ -922,7 +922,7 @@ def _stage_example_through_megatron(
         result = stager.stage(
             f"minf-{record.model_call_id}",
             SimpleNamespace(
-                prompt_token_ids=prompt,
+                prompt_tokens=torch.tensor(prompt),
                 generated_token_ids=generated,
                 generated_log_probs=logprobs,
             ),
@@ -1082,7 +1082,7 @@ def test_megatron_stager_writes_routed_experts_with_the_canonical_row(
         TQTokenSink(tq_client, staging_partition=staging_partition)
     )
     payload = SimpleNamespace(
-        prompt_token_ids=[10, 11],
+        prompt_tokens=torch.tensor([10, 11]),
         generated_token_ids=[12, 13],
         generated_log_probs=[-0.25, -0.5],
         routing_indices=torch.tensor(
@@ -1217,7 +1217,7 @@ def test_megatron_stager_rejects_misaligned_routes(tq_client, staging_partition)
     result = stager.stage(
         "minf-response-1",
         SimpleNamespace(
-            prompt_token_ids=[10, 11],
+            prompt_tokens=torch.tensor([10, 11]),
             generated_token_ids=[12],
             generated_log_probs=[-0.25],
             routing_indices=torch.tensor([[[1, 2]]], dtype=torch.int32),
@@ -1251,7 +1251,7 @@ def test_megatron_stager_delta_aligns_token_in_routes(tq_client, staging_partiti
     result = stager.stage(
         "minf-response-2",
         SimpleNamespace(
-            prompt_token_ids=[10, 11, 12, 13],
+            prompt_tokens=torch.tensor([10, 11, 12, 13]),
             generated_token_ids=[14, 15],
             generated_log_probs=[-0.25, -0.5],
             routing_indices=routes,
@@ -1298,7 +1298,7 @@ def test_megatron_stager_requires_routes_when_router_replay_is_enabled(
         result = stager.stage(
             "minf-response-1",
             SimpleNamespace(
-                prompt_token_ids=[10],
+                prompt_tokens=torch.tensor([10]),
                 generated_token_ids=[11],
                 generated_log_probs=[-0.1],
                 routing_indices=None,
@@ -1372,7 +1372,7 @@ _PREPARER_CASES = {
     #  expected expanded prefix token count (None: not written))
     "staging_chain": (
         SimpleNamespace(
-            prompt_token_ids=[10, 11],
+            prompt_tokens=torch.tensor([10, 11]),
             generated_token_ids=[12, 99],
             generated_log_probs=[-0.25, -0.5],
         ),
@@ -1492,7 +1492,7 @@ def test_megatron_prompt_preparer_splices_resolved_prefix(
     turn2 = stager.stage(
         "minf-response-2",
         SimpleNamespace(
-            prompt_token_ids=[80, 99, 99, 99, 81, 12, 2, 20, 99, 99, 99, 21],
+            prompt_tokens=torch.tensor([80, 99, 99, 99, 81, 12, 2, 20, 99, 99, 99, 21]),
             generated_token_ids=[30],
             generated_log_probs=[-0.1],
             media_tensors=two_images,
@@ -1554,7 +1554,7 @@ def test_megatron_stager_rejects_a_resized_retained_image(tq_client, media_parti
     resized = _minf_two_image_tensors()
     resized["imgs_sizes"] = torch.tensor([[2, 8], [4, 4]], dtype=torch.int32)
     payload = SimpleNamespace(
-        prompt_token_ids=[80, 99, 99, 99, 81, 12, 2, 20, 99, 99, 99, 21],
+        prompt_tokens=torch.tensor([80, 99, 99, 99, 81, 12, 2, 20, 99, 99, 99, 21]),
         generated_token_ids=[30],
         generated_log_probs=[-0.1],
         media_tensors=resized,
@@ -1706,7 +1706,7 @@ def test_megatron_stager_stamps_admission_epoch_when_request_spans_refit(
         result = stager.stage(
             "minf-response-1",
             SimpleNamespace(
-                prompt_token_ids=[10],
+                prompt_tokens=torch.tensor([10]),
                 generated_token_ids=[11, 12],
                 generated_log_probs=[-0.1, -0.2],
             ),
@@ -1723,7 +1723,7 @@ def test_megatron_stager_stamps_admission_epoch_when_request_spans_refit(
 
 def _minf_payload_without(field: str):
     fields = {
-        "prompt_token_ids": [10, 11],
+        "prompt_tokens": torch.tensor([10, 11]),
         "generated_token_ids": [12, 13],
         "generated_log_probs": [-0.25, -0.5],
     }
@@ -1737,7 +1737,7 @@ def _minf_payload_without(field: str):
         *(
             pytest.param(_minf_payload_without(field), None, None, id=f"no-{field}")
             for field in (
-                "prompt_token_ids",
+                "prompt_tokens",
                 "generated_token_ids",
                 "generated_log_probs",
             )
@@ -1854,7 +1854,7 @@ def test_megatron_stager_declines_ineligible_requests(
     result = stager.stage(
         "minf-response-1" if with_capture_metadata else "ordinary-request",
         SimpleNamespace(
-            prompt_token_ids=[10],
+            prompt_tokens=torch.tensor([10]),
             generated_token_ids=[11],
             generated_log_probs=[-0.1],
         ),
