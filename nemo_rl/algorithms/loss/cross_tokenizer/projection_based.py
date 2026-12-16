@@ -263,9 +263,8 @@ class XTokenLossFn(CrossTokenizerDistillationLossFn):
                 "threshold and adds collision resolution) and is undefined "
                 "in the P-KL path."
             )
-        # Dynamic teacher weighting (sum_weights_metric) and normalize_teacher_by_vocab
-        # are only applied in kd_loss_mode="sum"; reject the combo instead of
-        # silently ignoring them under the other modes.
+        # Only kd_loss_mode="sum" uses sum_weights_metric / normalize_teacher_by_vocab;
+        # reject them under the other modes instead of silently ignoring them.
         if cfg.get("sum_weights_metric") is not None and cfg["kd_loss_mode"] != "sum":
             raise ValueError(
                 f"sum_weights_metric={cfg['sum_weights_metric']!r} is only applied "
@@ -277,10 +276,8 @@ class XTokenLossFn(CrossTokenizerDistillationLossFn):
                 "normalize_teacher_by_vocab is only applied in kd_loss_mode='sum'; "
                 f"it is ignored by '{cfg['kd_loss_mode']}'. Unset one of them."
             )
-        # averaged_logits forms a convex combination of teacher logits
-        # (weight_i / sum(weights)); a zero weight-sum (all zeros, or a signed
-        # set cancelling to 0) makes that division undefined. Reject it here
-        # rather than fail with a deep ZeroDivisionError mid-step.
+        # averaged_logits normalizes the weights by their sum; reject a zero sum here
+        # rather than fail with a ZeroDivisionError mid-step.
         _weights = cfg.get("teacher_weights")
         if (
             cfg["kd_loss_mode"] == "averaged_logits"
@@ -310,18 +307,15 @@ class XTokenLossFn(CrossTokenizerDistillationLossFn):
         self.alpha = cfg["alpha"]
         # sum_weights_metric is NotRequired -> None means static teacher_weights.
         self.sum_weights_metric = cfg.get("sum_weights_metric")
-        # Per-teacher metadata: parallel lists (one entry per ``teachers[i]``),
-        # injected by ``cross_tokenizer_distillation.setup``. Every teacher ships
-        # full-vocab logits (the loss derives the top-k subset student-side), so
-        # there is no per-teacher ``send_full_logits`` flag.
+        # Parallel per-teacher lists (one entry per ``teachers[i]``), injected by
+        # ``cross_tokenizer_distillation.setup``.
         self.projection_matrix_paths = list(cfg["projection_matrix_paths"])
         self.teacher_vocab_sizes = list(cfg["teacher_vocab_sizes"])
         self.teacher_weights = list(cfg["teacher_weights"])
         self.teacher_gold_loss = list(cfg["teacher_gold_loss"])
         self.teacher_xtoken_loss = list(cfg["teacher_xtoken_loss"])
-        # Every per-teacher list must have the same length (one entry per
-        # teacher); a mismatch would otherwise surface as a deep IndexError
-        # mid-training instead of a clear error here.
+        # A mismatch would otherwise raise a deep IndexError mid-training or silently skew
+        # the teacher weights (extra teacher_weights / teacher_vocab_sizes entries).
         per_teacher_lens = {
             "projection_matrix_paths": len(self.projection_matrix_paths),
             "teacher_vocab_sizes": len(self.teacher_vocab_sizes),
@@ -334,14 +328,8 @@ class XTokenLossFn(CrossTokenizerDistillationLossFn):
                 f"per-teacher lists must be equal length, got {per_teacher_lens}"
             )
         self.num_teachers = len(self.projection_matrix_paths)
-        # The materialized projection matrix and the derived exact-map
-        # partition both live in process-local caches in
-        # ``nemo_rl.algorithms.loss.cross_tokenizer.loss_utils`` (see
-        # ``get_sparse_projection_matrix``, ``get_topk_projection``,
-        # ``build_exact_token_map``), not on
-        # this instance. That keeps the driver-side ``loss_fn`` free of
-        # any large CUDA tensors and lets multiple loss instances on
-        # the same worker share one load.
+        # Projection matrices and exact maps are cached per process in ``loss_utils``:
+        # the driver's ``loss_fn`` holds no CUDA tensors and instances share one load.
 
     def _teacher_is_same_vocab(self, i: int) -> bool:
         """A teacher is same-vocab (direct KL, no projection) iff its path is None."""
@@ -432,10 +420,8 @@ class XTokenLossFn(CrossTokenizerDistillationLossFn):
             kl_scale = torch.tensor(1.0, device=total_kd.device, dtype=total_kd.dtype)
             loss = self.kl_loss_weight * total_kd + self.ce_loss_scale * ce_loss
 
-        # Next-token accuracy on the student side (quick per-step signal), masked
-        # to valid tokens. Computed once on the student from the shared CP-relaid
-        # fields (carried on every teacher's align); the CP-aware shift pairs
-        # predictors with the right labels under load-balanced sharding.
+        # Teacher 0's align is enough: every align carries the same CP-relaid student
+        # ids/mask, laid out like student_logits_contig for the CP-aware shift.
         align0 = aligns_by_idx[0]
         accuracy = next_token_accuracy(
             student_logits_contig,
@@ -448,9 +434,7 @@ class XTokenLossFn(CrossTokenizerDistillationLossFn):
 
         metrics: dict[str, Any] = {
             "loss": loss.item(),
-            # Aggregate KD term (kept under ``kl_loss`` so existing trainer
-            # metric handling continues to work); per-teacher terms are suffixed
-            # ``_t{i}``.
+            # Aggregate KD term; named ``kl_loss`` because the trainer reads that key.
             "kl_loss": total_kd.item(),
             "ce_loss": ce_loss.item(),
             "kl_loss_scale": kl_scale.item(),
@@ -617,17 +601,8 @@ class XTokenLossFn(CrossTokenizerDistillationLossFn):
         # (see below); its teacher-vocab width is available from the matrix.
         full_teacher_vocab_size = sparse_projection.size(1)
 
-        # `teacher_full_logits` [B, T_t, V_t_model] is materialized by
-        # `prepare_loss_input` (rebuilt from the IPC handles). Same transport
-        # as the gold path consumes; here we additionally compute a
-        # microbatch-global top-k inline.
-        # HF models commonly pad lm_head out_features beyond len(tokenizer)
-        # for embedding/FFN alignment (e.g. Qwen3: tokenizer 151669,
-        # lm_head 151936). The projection matrix is sized to the real
-        # tokenizer vocab (the ``teacher_vocab_size`` arg); the padded
-        # columns aren't real tokens and the projection has no entries
-        # there. Slice to the projection's V_t to keep the projected
-        # student probs and the teacher logits on the same vocab axis.
+        # HF models often pad lm_head beyond len(tokenizer) for alignment;
+        # drop padded columns so teacher logits match the projection's vocab axis.
         if teacher_full_logits.shape[-1] > full_teacher_vocab_size:
             teacher_full_logits = teacher_full_logits[..., :full_teacher_vocab_size]
 
@@ -646,14 +621,8 @@ class XTokenLossFn(CrossTokenizerDistillationLossFn):
             teacher_full_logits, vocab_topk, cp_group=cp_group
         )  # [k]
 
-        # Slice both sides to the shared [k] columns. On the student side the
-        # slice is folded into the projection matrix rather than applied to its
-        # output: every teacher column of ``M.t() @ p`` is an independent
-        # contraction over the student axis, so restricting M's columns first is
-        # value-preserving, and the only renormalization here is within the [k]
-        # subset (below), never over V_t. Projecting all V_t columns and then
-        # discarding all but k built -- and all-reduced, under TP -- a
-        # [B, T_s, V_t] fp32 tensor to read k of its columns.
+        # Slicing M's columns first is exact (nothing renormalizes over V_t) and avoids
+        # a [B, T_s, V_t] fp32 tensor, all-reduced under TP, just to read k columns.
         if vocab_topk < full_teacher_vocab_size:
             sparse_projection = slice_sparse_projection_cols(
                 sparse_projection, global_top_indices
@@ -676,20 +645,14 @@ class XTokenLossFn(CrossTokenizerDistillationLossFn):
             target_log_probs, teacher_chunk_id, max_chunks, cp_group=cp_group
         )
 
-        # Renormalize the projected chunk distribution within the top-k
-        # subset, then take log. Teacher side is already log-probs (avg of
-        # log_softmaxes; not a true log of mean).
+        # Projected top-k chunk probs need not sum to 1, so renormalize; teacher chunks
+        # are already log-probs (a mean of log_softmaxes, not the log of a mean).
         proj_chunks = proj_chunks / (proj_chunks.sum(dim=-1, keepdim=True) + eps)
         proj_log_chunks = (proj_chunks + eps).log()
 
         chunk_mask = valid_chunk_mask(proj_sizes, tgt_sizes, pair_valid)
-        # Compute the DP-global valid-chunk count BEFORE the early
-        # return so the collective fires on every rank (a local-only
-        # `chunk_mask.any()` check would deadlock when one rank skips
-        # and others do not). The reduction at the bottom uses this
-        # global count so the KL is normalized by
-        # `sum(global_valid_chunks)` rather than a per-rank mean —
-        # mirrors the `global_valid_toks` convention used by CE.
+        # Every rank must reach this all-reduce, so it precedes the early return;
+        # the loss is divided by this all-rank count, not a per-rank mean.
         sample_mask_bool = align.sample_mask.bool()
         valid_bool = chunk_mask & sample_mask_bool.unsqueeze(-1)
         global_valid_chunks = group_all_reduce_sum(
@@ -703,9 +666,7 @@ class XTokenLossFn(CrossTokenizerDistillationLossFn):
                 zero.detach(),
             )
 
-        # Projection top-1 accuracy: per-chunk argmax of the student-side
-        # projected distribution vs the teacher's argmax over the same
-        # top-k subset.
+        # Projection top-1 accuracy: per-chunk argmax agreement within the top-k subset.
         with torch.no_grad():
             proj_top1 = proj_chunks.argmax(dim=-1)  # [B, C]
             tgt_top1 = torch.exp(tgt_log_chunks).argmax(dim=-1)  # [B, C]
@@ -788,13 +749,8 @@ class XTokenLossFn(CrossTokenizerDistillationLossFn):
         uncommon_t = exact_map["uncommon_teacher"]
         v_teacher = teacher_vocab_size
 
-        # `teacher_full_logits` [B, T_t, V_t_model] is materialized by
-        # `prepare_loss_input` (rebuilt from the IPC handles).
-        # Drop any padded lm_head vocab beyond the real tokenizer vocab —
-        # the exact-token map's t-axis is bounded by `teacher_vocab_size`,
-        # so chunked teacher log-probs must use the same axis. See the
-        # matching note in `_compute_p_kl` for why the model vocab can
-        # exceed `len(tokenizer)`.
+        # HF models often pad lm_head beyond len(tokenizer) for alignment;
+        # drop padded columns so teacher logits match the exact-token map's vocab axis.
         if teacher_full_logits.shape[-1] > v_teacher:
             teacher_full_logits = teacher_full_logits[..., :v_teacher]
 
@@ -828,11 +784,8 @@ class XTokenLossFn(CrossTokenizerDistillationLossFn):
         sample_mask = align.sample_mask  # [B]
         valid_chunk = chunk_mask & sample_mask.bool().unsqueeze(-1)
         zero_dtype = student_log_probs.dtype
-        # Compute the DP-global valid-chunk count BEFORE any potentially
-        # divergent early return so the collective fires on every rank;
-        # both `kl_common` and `l1_uncommon` use this as their denom so
-        # the loss is normalized by `sum(global_valid_chunks)`, not a
-        # per-rank mean.
+        # Every rank must reach this all-reduce, so it precedes the early return;
+        # the loss is divided by this all-rank count, not a per-rank mean.
         global_valid_chunks = group_all_reduce_sum(
             valid_chunk.sum().to(torch.float32), group=torch.distributed.group.WORLD
         )

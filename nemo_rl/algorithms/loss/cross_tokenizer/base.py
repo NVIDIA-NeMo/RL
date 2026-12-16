@@ -240,11 +240,8 @@ class CrossTokenizerDistillationLossFn(LossFunction):
         static-weight sum (no dynamic weights, no ``normalize_teacher_by_vocab``).
         """
         full = [teacher_full_logits_by_idx.get(i) for i in range(self.num_teachers)]
-        # Direct per-position KL is only valid when every teacher shares the
-        # student's tokenizer (no projection matrix) *and* ships full logits of
-        # identical shape. Two cross-tokenizer teachers can have matching shapes
-        # yet still need the projection/alignment path, so the shape check alone
-        # is insufficient.
+        # The shape check alone is not enough: two cross-tokenizer teachers can have
+        # matching shapes yet still need the projection/alignment path.
         same_tokenizer = all(
             self._teacher_is_same_vocab(i) for i in range(self.num_teachers)
         )
@@ -535,9 +532,8 @@ class CrossTokenizerDistillationLossFn(LossFunction):
                 label_mask,
                 global_normalization_factor=global_valid_toks,
             )
-            # Forward SUM gives every CP rank the same full-sequence CE (and
-            # therefore the same dynamic KD scale). Identity backward keeps the
-            # disjoint rank-local windows at a single gradient fanout.
+            # Every CP rank needs the full-sequence CE to get the same dynamic KD scale;
+            # the identity backward still gives each disjoint window its gradient once.
             return group_all_reduce_sum_with_grad(local_ce, cp_group)
 
         per_token_ce = student_next_token_ce(logits, input_ids=data["input_ids"])
