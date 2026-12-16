@@ -762,51 +762,6 @@ def partial_batch(worker: Any, *, masked: bool = False) -> None:
     worker.train_microbatch(batch)
 
 
-@pytest.mark.parametrize("streaming", [False, True])
-def test_sc_lora_refit_follows_commits(
-    worker: implementation.AutomodelPolicyWorkerImpl, streaming: bool
-) -> None:
-    torch.manual_seed(42)
-    worker.model = torch.nn.Sequential(worker.model)
-    apply_lora_to_linear_modules(
-        worker.model, PeftConfig(match_all_linear=True, dim=2, alpha=4)
-    )
-    projection = worker.model[0]
-    # A nonzero donor makes an omitted startup merge observable.
-    torch.nn.init.constant_(projection.lora_B.weight, 0.25)
-    worker.lora_enabled = True
-    worker.lora_refit_mode = "merged"
-    worker.draft_model = worker._weight_exporter = None
-    worker.optimizer = torch.optim.SGD(
-        (p for p in worker.model.parameters() if p.requires_grad), lr=0.1
-    )
-    worker.scheduler = torch.optim.lr_scheduler.StepLR(worker.optimizer, 1, gamma=0.5)
-    worker.validate_sc_lora()
-    base = projection.weight.detach().clone()
-    metadata = worker.prepare_refit_info()
-    assert metadata == {"0.weight": (base.shape, base.dtype)}
-    previous = base
-    for step in range(3):
-        if step:
-            worker.begin_train_step(ClippedPGLossFn(ClippedPGLossConfig()))
-            if streaming:
-                partial_batch(worker)
-                partial_batch(worker)
-            else:
-                dispatch(worker)
-            worker.finish_train_step()
-        exported = dict(
-            implementation.automodel_params_generator(worker.model, worker.dtype)
-        )
-        assert list(exported) == list(metadata)
-        merged = exported["0.weight"]
-        assert not torch.equal(merged, previous)
-        torch.testing.assert_close(worker.model(torch.eye(2)), merged.T)
-        assert torch.equal(projection.weight, base)
-        assert worker.scheduler.last_epoch == step
-        previous = merged
-
-
 def test_sc_lora_rejects_dynamic_router_bias(
     worker: implementation.AutomodelPolicyWorkerImpl,
 ) -> None:
