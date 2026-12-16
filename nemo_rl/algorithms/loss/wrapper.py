@@ -138,7 +138,7 @@ class SequencePackingLossWrapper:
         seq_ends = padded_cu_seqlens[1:]
 
         loss_accum = 0
-        metrics_accum = {}
+        metrics_accum: dict[str, Any] = {}
         for seq_idx in range(len(seq_starts)):
             seq_start = seq_starts[seq_idx]
             seq_end = seq_ends[seq_idx]
