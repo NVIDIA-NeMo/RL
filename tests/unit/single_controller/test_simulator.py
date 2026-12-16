@@ -92,6 +92,11 @@ def test_apply_overrides_sets_steps_and_drops_validation() -> None:
     assert raw["policy"]["generation"]["colocated"]["resources"]["num_nodes"] == 2
     assert raw["cluster"]["num_nodes"] == 6
     assert raw["data"]["validation"] is None
+    assert raw["grpo"]["val_period"] == 0
+    assert raw["grpo"]["val_at_start"] is False
+    assert raw["grpo"]["val_at_end"] is False
+    assert raw["grpo"]["stop_at_validation_metric"] is None
+    assert raw["grpo"]["stop_at_validation_threshold"] is None
     assert "is_trajectory_collection" not in raw["env"]["nemo_gym"]
 
 
@@ -188,7 +193,7 @@ def _master_config(
             pretrained_checkpoint=pretrained_checkpoint,
         ),
         async_rl=async_rl or AsyncRLConfig(),
-        grpo=None if ppo else GRPOConfig(async_grpo=None),
+        grpo=None if ppo else GRPOConfig(async_grpo=None, val_period=0),
         ppo=SimpleNamespace() if ppo else None,
         loss_fn=SimpleNamespace(truncated_importance_sampling_type=tis_type),
         token_capture=TokenCaptureConfig(
@@ -205,6 +210,13 @@ def _master_config(
 
 def test_validate_accepts_vllm_rollout_only_recipe() -> None:
     validate_simulator_config(_master_config(), SimulatorConfig(refit_time_s=5.0))
+
+
+def test_validate_rejects_rollout_only_with_validation() -> None:
+    config = _master_config()
+    config.grpo.val_at_start = True
+    with pytest.raises(ValueError, match="does not support training-time validation"):
+        validate_simulator_config(config, SimulatorConfig())
 
 
 def test_validate_rejects_ppo() -> None:

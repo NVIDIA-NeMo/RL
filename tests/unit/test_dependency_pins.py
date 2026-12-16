@@ -103,7 +103,17 @@ def test_mcore_energon_floor_is_within_megatron_lm_range(
     )
 
 
-@pytest.mark.parametrize("package", ["av", "opencv-python-headless"])
+def test_transformer_engine_metadata_matches_megatron_lm() -> None:
+    def te(path: Path) -> list[dict]:
+        metadata = tomllib.loads(path.read_text())["tool"]["uv"]["dependency-metadata"]
+        return [m for m in metadata if m["name"] == "transformer-engine"]
+
+    assert te(REPO_ROOT / "pyproject.toml") == te(MEGATRON_LM_PYPROJECT), (
+        "Re-copy Megatron-LM's transformer-engine dependency-metadata into pyproject.toml"
+    )
+
+
+@pytest.mark.parametrize("package", ["av", "opencv-python-headless", "pynvvideocodec"])
 def test_royalty_sensitive_codecs_are_excluded(package: str) -> None:
     lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text())
     canonical_name = canonicalize_name(package)
@@ -143,4 +153,20 @@ def test_torch_split_shims_are_still_needed() -> None:
         "2. _has_no_named_dims and its conjunct in _physical_keys "
         "(nemo_rl/data_plane/adapters/tq_mooncake_checkpoint.py) - drop the "
         "check outright; the pre-2.13 `names` comparison cannot be restored"
+    )
+
+
+def test_trtllm_rl_workarounds_are_still_needed() -> None:
+    """Trip-wire: these workarounds were written against TensorRT-LLM v1.4.0rc6."""
+    with open(REPO_ROOT / "3rdparty/TensorRT-LLM-workspace/pyproject.toml", "rb") as f:
+        ref = tomllib.load(f)["tool"]["trtllm"]["ref"]
+    expected_ref = (
+        "1921d69f852a4cae110b7414739a24e1d5f8d818"  # pragma: allowlist secret
+    )
+    assert ref == expected_ref, (
+        "TensorRT-LLM ref moved; re-check each workaround and update this ref:\n"
+        "1. requires_kv_cache_manager_v1 and validate_kv_cache_v2_compatibility "
+        "(nemo_rl/models/generation/trtllm/config.py): drop once "
+        "NVIDIA/TensorRT-LLM#20095 is in the new ref (#5662)\n"
+        "2. the glmMegakernel.cu CUDART_VERSION guard in tools/build-custom-trtllm.sh"
     )

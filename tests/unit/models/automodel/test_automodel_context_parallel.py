@@ -41,6 +41,7 @@ from nemo_automodel.components.distributed.context_parallel.sharder import (
 from nemo_rl.algorithms.loss.interfaces import LossInputType
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.model_utils import (
+    ChunkedDistributedLogprob,
     get_cp_sharded_next_token_logprobs,
     get_distillation_topk_logprobs_from_logits,
 )
@@ -275,6 +276,43 @@ def test_grpo_logprobs_follow_automodel_sequence_layout() -> None:
     actual.sum().backward()
     assert local_logits.grad is not None
     assert torch.isfinite(local_logits.grad).all()
+
+
+@pytest.mark.automodel
+def test_cp_loss_chunks_local_logits_in_sharder_order() -> None:
+    """Numerical parity alone cannot detect a silently ignored chunk size."""
+    tp_mesh = MagicMock()
+    tp_mesh.size.return_value = 1
+    processor = LossPostProcessor(
+        loss_fn=MagicMock(
+            spec=["input_type"],
+            input_type=LossInputType.LOGPROB,
+            return_value=(None, {}),
+        ),
+        cfg={"logprob_chunk_size": 2},
+        cp_mesh=MagicMock(),
+        cp_size=2,
+        dp_size=1,
+        tp_mesh=tp_mesh,
+    )
+    logits = torch.randn(1, 4, 5, dtype=torch.bfloat16)
+    with patch.object(
+        ChunkedDistributedLogprob, "apply", return_value=torch.zeros(1, 4)
+    ) as kernel:
+        processor(
+            logits=logits,
+            data_dict=BatchedDataDict({"input_ids": torch.tensor([[0, 1, 2, 3]])}),
+            processed_inputs=MagicMock(),
+            global_valid_seqs=torch.tensor(1),
+            global_valid_toks=torch.tensor(3),
+            cp_sharder=_PermutationTokenLayout(torch.tensor([0, 3, 1, 2])),
+        )
+    kernel.assert_called_once()
+    local_logits, targets, _, _, chunk_size, group, _ = kernel.call_args.args
+    assert local_logits is logits
+    torch.testing.assert_close(targets, torch.tensor([[1, 0, 2, 3]]))
+    assert chunk_size == 2
+    assert group is tp_mesh.get_group()
 
 
 @pytest.mark.automodel
