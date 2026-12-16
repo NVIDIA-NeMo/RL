@@ -91,6 +91,11 @@ Post-train Nemotron 3 Ultra with RLVR, teacher training, and MOPD stages on GB20
 Train Muse Glimmer 30B on math problems with the 4k AutoModel SingleController GRPO recipe.
 </Card>
 
+<Card title="Flint" href="/guides/models/flint/flint">
+
+Train Flint with the 4K AutoModel SingleController GRPO recipe and compare AIME-2024 results before and after training.
+</Card>
+
 <Card title="Environments" href="/guides/environments">
 
 Create custom reward environments and integrate them with NeMo RL training pipelines.
