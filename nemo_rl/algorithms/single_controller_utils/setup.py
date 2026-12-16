@@ -1138,13 +1138,6 @@ def _spinup_gym(
     enable_router_replay = router_replay_enabled(policy_config)
     checkpoint_dir = master_config.checkpointing.checkpoint_dir
     turn_checkpointing = master_config.rollout_recovery.turn_checkpointing_enabled
-    if turn_checkpointing and is_msc_path(checkpoint_dir):
-        # Setup rejects this earlier; abspath of an msc:// URL would silently
-        # name a local folder that other nodes and restarts never see.
-        raise ValueError(
-            "Gym's checkpoint.state_dir needs checkpointing.checkpoint_dir on a "
-            f"local or shared filesystem, got {checkpoint_dir!r}"
-        )
     # Gym keeps its record of sandbox snapshots in the run's own checkpoint
     # directory: one per run, the same across restarts, and outside the step_N
     # directories that checkpoint pruning deletes.
@@ -1764,11 +1757,6 @@ def setup_single_controller(
                     stacklevel=2,
                 )
 
-    if data_config["use_multiple_dataloader"]:
-        raise NotImplementedError(
-            "single_controller_utils does not support "
-            "data.use_multiple_dataloader=True yet."
-        )
     if (
         opd_module.is_opd_enabled(master_config)
         and processor is not None
@@ -1845,26 +1833,6 @@ def setup_single_controller(
             f"data_plane.impl={None if dp_config is None else dp_config['impl']!r}"
         )
     if snapshots_enabled:
-        checkpoint_dir = master_config.checkpointing.checkpoint_dir
-        if is_msc_path(checkpoint_dir):
-            # Checked first: the save_data_plane checks below would each ask
-            # for the setting the other one forbids.
-            cause = (
-                "rollout_recovery.target_level="
-                f"{master_config.rollout_recovery.target_level.value!r}"
-                if master_config.rollout_recovery.turn_checkpointing_enabled
-                else "rollout_checkpointing.snapshot_attempt_interval_s"
-            )
-            raise ValueError(
-                f"{cause} needs rollout snapshots, which an msc:// "
-                f"checkpointing.checkpoint_dir ({checkpoint_dir!r}) does not "
-                "support yet. Use a local or shared-filesystem "
-                "checkpointing.checkpoint_dir, or turn rollout snapshots off with "
-                "rollout_recovery.target_level='sibling' and "
-                "rollout_checkpointing.snapshot_attempt_interval_s=null; a resume "
-                "then restores the dataloader position but drops buffered prompt "
-                "groups."
-            )
         if not master_config.checkpointing.enabled:
             raise ValueError(
                 "rollout checkpointing requires checkpointing.enabled=true"
@@ -1907,11 +1875,6 @@ def setup_single_controller(
                 "(env.should_use_nemo_gym=true) — the ledger lives in Gym's "
                 "policy model server"
             )
-        if generation_config["backend"] not in ("vllm", "megatron"):
-            raise NotImplementedError(
-                "token_capture.enabled supports vllm or megatron; got "
-                f"{generation_config['backend']!r}"
-            )
         if (
             capture_media
             and not is_ppo_run(master_config)
@@ -1923,14 +1886,15 @@ def setup_single_controller(
                 "their own media"
             )
         generation_config_dict = cast(dict[str, Any], generation_config)
-        if generation_config["backend"] == "vllm":
+        generation_backend = generation_config["backend"]
+        if generation_backend == "vllm":
             if not generation_config_dict["vllm_cfg"]["async_engine"]:
                 raise ValueError(
                     "token_capture.enabled requires "
                     "policy.generation.vllm_cfg.async_engine=true (the capture "
                     "host is the worker's in-process HTTP server)"
                 )
-        if generation_config["backend"] == "megatron":
+        elif generation_backend == "megatron":
             if not generation_config_dict["mcore_generation_config"][
                 "expose_http_server"
             ]:
@@ -1938,24 +1902,17 @@ def setup_single_controller(
                     "Megatron token capture requires policy.generation."
                     "mcore_generation_config.expose_http_server=true"
                 )
-            if (
-                router_replay_enabled(master_config.policy)
-                and token_capture_cfg.defer_routed_experts_to_policy
-            ):
-                raise NotImplementedError(
-                    "Megatron token capture does not support "
-                    "token_capture.defer_routed_experts_to_policy yet; MInf "
-                    "routing indices are aligned in the canonical stager"
-                )
+        else:
+            raise AssertionError(
+                f"Unexpected token capture backend: {generation_backend}"
+            )
 
         # Fill the derived ledger-hosting fields (see TokenCaptureConfig):
         # a per-run control-plane bearer token,
         # the capture directory each Gym actor's servers share on its node,
         # and the capture-host backend.
         token_capture_cfg.generation_backend = (
-            "dynamo"
-            if dynamo_enabled(generation_config)
-            else generation_config["backend"]
+            "dynamo" if dynamo_enabled(generation_config) else generation_backend
         )
         if token_capture_cfg.control_auth_token is None:
             # Deferred import: only needed on the capture path.
@@ -2126,11 +2083,6 @@ def setup_single_controller(
         )
     data_tokenizer = processor if processor is not None else tokenizer
     is_vlm = processor is not None
-    if use_nemo_gym and generation_config["backend"] not in ("vllm", "megatron"):
-        raise NotImplementedError(
-            "SC NeMo-Gym integration currently supports the vllm and megatron backends only; got "
-            f"{generation_config['backend']!r}"
-        )
     # Backend settings checks are pure config: run them before anything builds.
     resolve_generation_class(generation_config).validate_settings(master_config)
 

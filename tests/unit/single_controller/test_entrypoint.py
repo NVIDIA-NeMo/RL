@@ -36,6 +36,7 @@ from nemo_rl.algorithms.single_controller_utils.watchdog import (
     WatchdogConfig,
     run_with_controller_liveness_watch,
 )
+from nemo_rl.config import EntryPoint
 from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
 from nemo_rl.utils.checkpoint import CheckpointingConfig
 from nemo_rl.utils.logger import LoggerConfig
@@ -121,6 +122,8 @@ def main_context(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         "MasterConfig",
         SimpleNamespace(model_validate=lambda _: config),
     )
+    check_features = MagicMock()
+    monkeypatch.setattr(entrypoint_utils, "check_unsupported_feature", check_features)
     monkeypatch.setattr(entrypoint_utils, "init_ray", lambda: None)
     monkeypatch.setattr(entrypoint_utils, "get_tokenizer", lambda _: "tokenizer")
     monkeypatch.setattr(
@@ -166,6 +169,7 @@ def main_context(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         actor_args=actor_args,
         actor_options=actor_options,
         apply_simulator_overrides=apply_simulator_overrides,
+        check_features=check_features,
         config=config,
         configure_generation=configure_generation,
         configured_generation=configured_generation,
@@ -415,6 +419,17 @@ def test_main_passes_processor_for_vlm(
     )
     setup_single_controller.assert_called_once_with(
         main_context.config, "vlm-tokenizer", processor=processor, simulator=None
+    )
+
+
+@pytest.mark.parametrize("entrypoint", _ENTRYPOINTS)
+def test_main_checks_single_controller_features(
+    entrypoint: ModuleType, main_context: SimpleNamespace
+) -> None:
+    entrypoint.main()
+
+    main_context.check_features.assert_called_once_with(
+        main_context.config, entrypoint=EntryPoint.SINGLE_CONTROLLER
     )
 
 

@@ -23,11 +23,11 @@ from omegaconf import OmegaConf
 from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.single_controller_utils.config import (
     MasterConfig,
-    _validate_automodel_single_controller_config,
     resolve_grpo_chunk_alignment,
     validate_automodel_grpo_chunk_alignment,
     validate_single_controller_config,
 )
+from nemo_rl.config import EntryPoint, check_unsupported_feature
 from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
 
 
@@ -56,13 +56,25 @@ def test_lookahead_supported(
     config["async_rl"]["max_buffered_rollouts"] = (lookahead + 1) * prompts
     config["loss_fn"]["use_importance_sampling_correction"] = True
     config["loss_fn"]["force_on_policy_ratio"] = False
-    validate_single_controller_config(MasterConfig(**config))
+    master = MasterConfig(**config)
+    check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    validate_single_controller_config(master)
 
 
 def test_full_batch_training_time_validation_supported(config: dict[str, Any]) -> None:
     config["grpo"].update(val_at_start=True, val_period=10, val_at_end=True)
     config["checkpointing"].update(enabled=True, metric_name="val:accuracy")
-    validate_single_controller_config(MasterConfig(**config))
+    master = MasterConfig(**config)
+    check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    validate_single_controller_config(master)
+
+
+def test_gym_allows_async_engine_to_be_enabled_during_setup(config):
+    config["env"]["should_use_nemo_gym"] = True
+    config["policy"]["generation"]["vllm_cfg"]["async_engine"] = False
+    check_unsupported_feature(
+        MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+    )
 
 
 @pytest.mark.parametrize(
@@ -72,7 +84,6 @@ def test_full_batch_training_time_validation_supported(config: dict[str, Any]) -
         ("grpo.use_dynamic_sampling", True),
         ("token_capture.enabled", True),
         ("async_rl.sampler.name", "ready_first"),
-        ("async_rl.min_groups_for_streaming_train", 0),
         ("async_rl.rollout_failure.max_skipped_prompts", 1),
         ("async_rl.rollout_failure.max_consecutive_dropped_prompts", 1),
         ("policy.generation.backend", "megatron"),
@@ -96,28 +107,40 @@ def test_full_batch_training_time_validation_supported(config: dict[str, Any]) -
 def test_unsupported(config, path, value):
     raw = OmegaConf.create(config)
     OmegaConf.update(raw, path, value, merge=False)
-    with pytest.raises(ValueError, match=f"Unsupported: .*{path}"):
-        _validate_automodel_single_controller_config(
-            MasterConfig(**OmegaConf.to_container(raw, resolve=True))
-        )
+    master = MasterConfig(**OmegaConf.to_container(raw, resolve=True))
+    with pytest.raises(ValueError, match=path):
+        check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+def test_invalid_streaming_minimum(config):
+    config["async_rl"]["min_groups_for_streaming_train"] = 0
+    with pytest.raises(ValueError, match="async_rl.min_groups_for_streaming_train"):
+        validate_single_controller_config(MasterConfig(**config))
 
 
 def test_ppo_unsupported(config):
     config.pop("grpo")
     config["ppo"] = PPOConfig()
-    with pytest.raises(ValueError, match="Unsupported: ppo"):
-        _validate_automodel_single_controller_config(MasterConfig(**config))
+    with pytest.raises(ValueError, match="ppo.*SingleController"):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
 
 
 def test_disabled_opd_block_supported(config):
     config["on_policy_distillation"] = {"enabled": False}
-    _validate_automodel_single_controller_config(MasterConfig(**config))
+    check_unsupported_feature(
+        MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+    )
 
 
 def test_megatron_unchanged(config):
     config["policy"]["automodel_cfg"]["enabled"] = False
+    config["policy"]["megatron_cfg"]["enabled"] = True
     config["policy"]["sequence_packing"]["enabled"] = True
-    _validate_automodel_single_controller_config(MasterConfig(**config))
+    check_unsupported_feature(
+        MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+    )
 
 
 @pytest.mark.parametrize(
@@ -157,7 +180,9 @@ def test_streaming_rejects_independent_loss_normalization(config, option, value)
     config["async_rl"]["min_groups_for_streaming_train"] = 1
     config["loss_fn"][option] = value
     with pytest.raises(ValueError, match=r"loss_fn\.positive_example_nll_weight"):
-        _validate_automodel_single_controller_config(MasterConfig(**config))
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
 
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
@@ -165,4 +190,20 @@ def test_context_parallel_supported(config: dict[str, Any], streaming: bool) -> 
     config["policy"]["automodel_cfg"]["context_parallel_size"] = 2
     if streaming:
         config["async_rl"]["min_groups_for_streaming_train"] = 1
-    validate_single_controller_config(MasterConfig(**config))
+    master = MasterConfig(**config)
+    check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    validate_single_controller_config(master)
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
+def test_context_parallel_rejects_router_replay(
+    config: dict[str, Any], streaming: bool
+) -> None:
+    config["policy"]["automodel_cfg"]["context_parallel_size"] = 2
+    config["policy"]["router_replay"] = {"enabled": True}
+    if streaming:
+        config["async_rl"]["min_groups_for_streaming_train"] = 1
+    with pytest.raises(ValueError, match=r"policy\.router_replay\.enabled"):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
