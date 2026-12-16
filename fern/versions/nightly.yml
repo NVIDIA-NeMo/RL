@@ -260,9 +260,9 @@ navigation:
     - page: YaRN Long-Context Training
       path: ./nightly/pages/guides/yarn-long-context.md
       slug: yarn-long-context
-    - page: Cross-Tokenizer (X-Token) Off-Policy Distillation
-      path: ./nightly/pages/guides/xtoken-off-policy-distillation.md
-      slug: xtoken-off-policy-distillation
+    - page: Cross-Tokenizer Off-Policy Distillation
+      path: ./nightly/pages/guides/cross-tokenizer-distillation.md
+      slug: cross-tokenizer-distillation
     - page: 'Weight Refit: Choosing a Transport'
       path: ./nightly/pages/guides/refit.md
       slug: refit

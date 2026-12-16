@@ -56,6 +56,11 @@ redirects:
     destination: "/nemo/rl/:version/guides/automodel-tp-accuracy"
   - source: "/nemo/rl/:version/design-docs/fsdp2-parallel-plan.html"
     destination: "/nemo/rl/:version/design-docs/automodel-parallel-plan"
+  # Pages renamed after the move to Fern
+  - source: "/nemo/rl/:version/guides/xtoken-off-policy-distillation.html"
+    destination: "/nemo/rl/:version/guides/cross-tokenizer-distillation"
+  - source: "/nemo/rl/guides/xtoken-off-policy-distillation.html"
+    destination: "/nemo/rl/guides/cross-tokenizer-distillation"
   # Old Sphinx autodoc2 module pages -> matching Fern API pages (generated from api-reference/).
   # The browser carries old symbol fragments across the redirect. legacy-api-fragments.js handles them.
   - source: "/nemo/rl/:version/apidocs/nemo_rl/nemo_rl.html"

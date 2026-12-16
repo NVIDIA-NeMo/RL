@@ -16,7 +16,8 @@
 # Single entrypoint that chains the three X-Token projection-prep CLIs under
 # tools/cross_tokenizer/projection_based/ to produce a runtime projection matrix
 # from a (student, teacher) tokenizer pair. See
-# docs/guides/cross-tokenizer-distillation.md for the underlying steps.
+# fern/versions/nightly/pages/guides/cross-tokenizer-distillation.md for the
+# underlying steps.
 
 set -euo pipefail
 
