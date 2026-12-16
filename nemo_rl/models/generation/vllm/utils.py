@@ -502,8 +502,8 @@ def check_sampling_param(
             f"(val_temperature={generation_config['val_temperature']}, "
             f"val_top_p={generation_config['val_top_p']})"
         )
-    # Train wins a tie: grpo.setup() rejects a val_top_k that differs from top_k
-    # when the two profiles share temperature and top_p.
+    # Training wins ties. Entrypoint validation requires matching top_k values
+    # when both profiles share temperature and top_p.
     profile_top_k = generation_config["top_k" if is_train_sampling else "val_top_k"]
     profile_top_k = -1 if profile_top_k is None else profile_top_k
     if top_k not in (None, profile_top_k):
