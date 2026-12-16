@@ -314,8 +314,12 @@ def test_automodel_sc_rejects_positive_example_nll(
 
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
-def test_context_parallel_supported(config: dict[str, Any], streaming: bool) -> None:
+@pytest.mark.parametrize("is_replay_enabled", [False, True])
+def test_context_parallel_supported(
+    config: dict[str, Any], streaming: bool, is_replay_enabled: bool
+) -> None:
     config["policy"]["automodel_cfg"]["context_parallel_size"] = 2
+    config["policy"]["router_replay"] = {"enabled": is_replay_enabled}
     if streaming:
         config["async_rl"]["min_groups_for_streaming_train"] = 1
     master = MasterConfig(**config)
@@ -323,15 +327,10 @@ def test_context_parallel_supported(config: dict[str, Any], streaming: bool) -> 
     validate_single_controller_config(master)
 
 
-@pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
-def test_context_parallel_rejects_router_replay(
-    config: dict[str, Any], streaming: bool
-) -> None:
-    config["policy"]["automodel_cfg"]["context_parallel_size"] = 2
+def test_router_replay_requires_prefix_caching(config: dict[str, Any]) -> None:
     config["policy"]["router_replay"] = {"enabled": True}
-    if streaming:
-        config["async_rl"]["min_groups_for_streaming_train"] = 1
-    with pytest.raises(ValueError, match=r"policy\.router_replay\.enabled"):
+    config["policy"]["generation"]["vllm_cfg"]["enable_prefix_caching"] = False
+    with pytest.raises(ValueError, match="enable_prefix_caching=false"):
         check_unsupported_feature(
             MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
         )

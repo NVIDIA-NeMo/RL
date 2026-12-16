@@ -30,6 +30,9 @@ from typing import Any, Iterator, Optional, cast
 
 import torch
 from nemo_automodel._transformers.registry import ModelRegistry
+from nemo_automodel.components.distributed.context_parallel import (
+    ContextParallelSharder,
+)
 from nemo_automodel.components.moe.router_replay import RouterReplay
 from torch import nn
 
@@ -56,9 +59,7 @@ def validate_automodel_router_replay_config(config: PolicyConfig) -> None:
     Raises:
         ValueError: If generation is not vLLM (the only backend that returns routes),
             or policy.automodel_cfg is disabled.
-        NotImplementedError: If sequence packing, context parallelism or sequence
-            parallelism is on; the gate would then see tokens that do not line up with
-            the ``[batch, seq]`` routes.
+        NotImplementedError: If sequence packing or sequence parallelism is on.
     """
     if not router_replay_enabled(config):
         return
@@ -77,7 +78,6 @@ def validate_automodel_router_replay_config(config: PolicyConfig) -> None:
     packing = config.get("sequence_packing")
     unsupported = {
         "sequence_packing": bool(packing and packing["enabled"]),
-        "context_parallel_size > 1": automodel_cfg["context_parallel_size"] > 1,
         "sequence_parallel": automodel_cfg["sequence_parallel"],
     }
     enabled = [name for name, on in unsupported.items() if on]
@@ -305,12 +305,19 @@ def replay_routes(
 
 
 def microbatch_replay_context(
-    gates: Optional[list[ReplayGate]], processed_mb: ProcessedMicrobatch
+    gates: list[ReplayGate] | None,
+    processed_mb: ProcessedMicrobatch,
+    *,
+    cp_sharder: ContextParallelSharder | None,
 ) -> AbstractContextManager[None]:
-    """Replay the microbatch's rollout routes on ``gates``; a no-op when ``gates`` is None."""
+    """Replay rollout routes in the same local token order as the model forward."""
     if gates is None:
         return nullcontext()
     routed_experts = microbatch_routed_experts(
         processed_mb.data_dict, processed_mb.processed_inputs.input_ids
     )
+    if cp_sharder is not None:
+        routed_experts = cp_sharder.shard_token_tensor(
+            routed_experts, seq_dim=1, fill=ROUTED_EXPERTS_MISSING_ROUTE_SENTINEL
+        )
     return replay_routes(gates, routed_experts)

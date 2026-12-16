@@ -112,16 +112,6 @@ def _config(**overrides):
             {
                 "automodel_cfg": {
                     "enabled": True,
-                    "context_parallel_size": 2,
-                    "sequence_parallel": False,
-                }
-            },
-            NotImplementedError,
-        ),
-        (
-            {
-                "automodel_cfg": {
-                    "enabled": True,
                     "context_parallel_size": 1,
                     "sequence_parallel": True,
                 }
@@ -138,7 +128,9 @@ def test_validate_rejects_unsupported_setups(overrides, error):
 
 @pytest.mark.automodel
 def test_validate_accepts_supported_layout_and_disabled_replay():
-    validate_automodel_router_replay_config(_config())
+    config = _config()
+    config["automodel_cfg"]["context_parallel_size"] = 2
+    validate_automodel_router_replay_config(config)
     validate_automodel_router_replay_config(
         _config(
             router_replay={"enabled": False},
@@ -334,7 +326,9 @@ def test_replay_through_a_real_automodel_gate():
 
 @pytest.mark.automodel
 def test_microbatch_replay_context_is_noop_without_gates():
-    assert isinstance(microbatch_replay_context(None, SimpleNamespace()), nullcontext)
+    assert isinstance(
+        microbatch_replay_context(None, SimpleNamespace(), cp_sharder=None), nullcontext
+    )
 
 
 class _NumExpertsGate(nn.Module):

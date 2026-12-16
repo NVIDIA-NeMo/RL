@@ -37,6 +37,7 @@ from nemo_automodel.components.distributed.context_parallel.sharder import (
     round_robin_local_indices,
     shard_batch_identity,
 )
+from nemo_automodel.components.moe.router_replay import RouterReplay
 
 from nemo_rl.algorithms.loss.interfaces import LossInputType
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -45,7 +46,11 @@ from nemo_rl.distributed.model_utils import (
     get_cp_sharded_next_token_logprobs,
     get_distillation_topk_logprobs_from_logits,
 )
-from nemo_rl.models.automodel.data import ProcessedInputs
+from nemo_rl.models.automodel.data import ProcessedInputs, ProcessedMicrobatch
+from nemo_rl.models.automodel.router_replay import (
+    microbatch_replay_context,
+    router_replay_gates,
+)
 from nemo_rl.models.automodel.train import (
     FullLogitsPostProcessor,
     LossPostProcessor,
@@ -112,6 +117,31 @@ def _real_cp_sharder_worker(rank: int, world_size: int, init_file: str) -> None:
         )
         (normalized_gathered_logits.sum() / processor.cp_gradient_fanout).backward()
         torch.testing.assert_close(normalized_local_logits.grad, expected_local_grad)
+
+        # Distinct expert IDs expose token reordering; both row and CP padding stay live.
+        gate = torch.nn.Module()
+        gate.router_replay = RouterReplay()
+        input_ids = torch.arange(12).reshape(2, 6)
+        routes = torch.stack((input_ids, input_ids + 12), dim=-1).unsqueeze(2)
+        microbatch = ProcessedMicrobatch(
+            data_dict=BatchedDataDict(
+                input_lengths=torch.tensor([6, 4]), routed_experts=routes
+            ),
+            processed_inputs=ProcessedInputs(input_ids=input_ids, seq_len=6),
+            original_batch_size=2,
+            original_seq_len=6,
+        )
+        live = torch.tensor([24, 25])
+        with microbatch_replay_context(
+            router_replay_gates(gate), microbatch, cp_sharder=sharder
+        ):
+            replayed = gate.router_replay.apply(live.expand(8, 2)).reshape(2, 4, 2)
+        if rank == 0:
+            expected = torch.cat((routes[:, :2, 0], live.expand(2, 2, 2)), dim=1)
+        else:
+            expected = routes[:, 2:6, 0].clone()
+            expected[1, 2:] = live
+        torch.testing.assert_close(replayed, expected)
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()

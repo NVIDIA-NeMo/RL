@@ -1506,10 +1506,11 @@ class TestAutomodelForwardBackward:
 
         mock_replay_context.return_value = ReplayContext()
         mock_forward.side_effect = forward
+        cp_sharder = MagicMock()
         mock_prepare_model_forward.return_value = PreparedModelForward(
             model_batch={"input_ids": input_ids},
-            cp_size=1,
-            cp_sharder=None,
+            cp_size=2,
+            cp_sharder=cp_sharder,
             model_context_factory=nullcontext,
         )
         gates = [object()]
@@ -1521,19 +1522,22 @@ class TestAutomodelForwardBackward:
                 loss_fn=mock_loss_fn,
                 cfg=base_cfg,
                 cp_mesh=mock_cp_mesh,
-                cp_size=1,
+                cp_size=2,
                 dp_size=1,
             ),
             device_mesh=mock_device_mesh,
             padding_token_id=0,
             autocast_context_factory=nullcontext,
             forward_only=False,
+            cp_size=2,
             global_valid_seqs=torch.tensor(batch_size),
             global_valid_toks=torch.tensor(batch_size * seq_len),
             router_replay_gates=gates,
         )
 
-        mock_replay_context.assert_called_once_with(gates, processed_mb)
+        mock_replay_context.assert_called_once_with(
+            gates, processed_mb, cp_sharder=cp_sharder
+        )
         assert events == ["replay_enter", "forward", "backward", "replay_exit"]
 
     def test_forward_backward_with_on_microbatch_start(

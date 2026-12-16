@@ -620,7 +620,7 @@ def automodel_forward_backward(
             )
 
             replay_context = microbatch_replay_context(
-                router_replay_gates, processed_mb
+                router_replay_gates, processed_mb, cp_sharder=prepared.cp_sharder
             )
             with (
                 replay_context,
