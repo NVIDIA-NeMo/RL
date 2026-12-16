@@ -408,6 +408,7 @@ class BaseVllmGenerationWorker:
                 engine_index_on_node = (
                     local_bundle_indices[0] % num_gpus_per_node
                 ) // mp_size
+            env_vars["NRL_VLLM_ENGINE_SLOT"] = str(engine_index_on_node)
             env_vars["VLLM_PORT"] = str(
                 DEFAULT_VLLM_PORT_RANGE_LOW
                 + engine_index_on_node * DEFAULT_VLLM_PORTS_PER_ENGINE

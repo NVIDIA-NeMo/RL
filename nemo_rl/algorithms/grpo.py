@@ -136,6 +136,10 @@ from nemo_rl.experience.rollouts import (
     should_mask_flagged_samples,
 )
 from nemo_rl.models.generation.disagg_layout import resolve_disagg_layout
+from nemo_rl.models.generation.dynamo.config import dynamo_enabled
+from nemo_rl.models.generation.dynamo.disaggregation import (
+    resolve_dynamo_disaggregation,
+)
 from nemo_rl.models.generation.interfaces import (
     GenerationConfig,
     GenerationInterface,
@@ -984,22 +988,35 @@ def setup(
 
             validate_real_quant_policy_config(policy_config)
 
-    # generation.disaggregation is written in backend-agnostic terms, but only
-    # the TRT-LLM backend implements it today: every other backend would
-    # silently ignore the block and serve aggregated, so refuse to start.
+    # Reject a backend that would silently ignore the requested P/D layout.
+    dynamo_pd = generation_config["backend"] == "vllm" and dynamo_enabled(
+        generation_config
+    )
+    if dynamo_pd and resolve_dynamo_disaggregation(generation_config).enabled:
+        if policy_config["is_vlm"] or policy_config["router_replay"]["enabled"]:
+            raise ValueError(
+                "Dynamo P/D currently requires a text policy without router replay"
+            )
+        if grpo_config.async_grpo is not None and grpo_config.async_grpo.enabled:
+            raise ValueError(
+                "Dynamo P/D async training requires the SingleController entrypoint"
+            )
     if (
         resolve_disagg_layout(generation_config).enabled
         and generation_config["backend"] != "trtllm"
+        and not dynamo_pd
     ):
         raise ValueError(
             "policy.generation.disaggregation.enabled is only supported for "
-            f"backend='trtllm', got '{generation_config['backend']}'. Set it to "
+            f"backend='trtllm' or vllm with dynamo=true, got '{generation_config['backend']}'. Set it to "
             "false, or switch the backend."
         )
     # The disagg frontends are only reachable over HTTP, so without NeMo-Gym
     # the whole fleet would come up and fail at the first rollout instead.
-    if resolve_disagg_layout(generation_config).enabled and not should_use_nemo_gym(
-        master_config
+    if (
+        generation_config["backend"] == "trtllm"
+        and resolve_disagg_layout(generation_config).enabled
+        and not should_use_nemo_gym(master_config)
     ):
         raise ValueError(
             "policy.generation.disaggregation.enabled requires NeMo-Gym "

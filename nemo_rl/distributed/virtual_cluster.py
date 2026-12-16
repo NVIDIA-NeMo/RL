@@ -173,6 +173,7 @@ def uv_py_executable(extras: Sequence[str]) -> str:
 #   8600-8799    SGLang router                   (DEFAULT_SGLANG_ROUTER_PORT_RANGE_*, hard-coded;
 #                                                 carved out of the vLLM band — only one rollout
 #                                                 backend runs at a time)
+#   [8800, 8816) Dynamo vLLM P/D NIXL side channels (at most 16 GPUs per node)
 #   8800-8999    SGLang Prometheus metrics       (DEFAULT_SGLANG_PROMETHEUS_PORT_RANGE_*, hard-coded)
 DEFAULT_GENERATION_ROUTER_PORT_RANGE_LOW = 1202
 DEFAULT_GENERATION_ROUTER_PORT_RANGE_HIGH = 1300
@@ -195,8 +196,8 @@ DEFAULT_VLLM_PORTS_PER_ENGINE = 100
 # clear of the Ray dashboard carve-out at 8265 (see ray.sub).
 # PD-disagg frontend ports: deterministic, base + replica_idx *
 # num_frontend_workers + frontend_idx, so a restarted frontend re-binds the URL
-# Gym holds. Carved out of the vLLM band (TRT-LLM is the only backend with
-# disaggregation) above the Ray dashboard at 8265; 256 ports is the
+# Gym holds. Carved out of the vLLM band (TRT-LLM uses these
+# per-replica frontends) above the Ray dashboard at 8265; 256 ports is the
 # replicas * frontends cap that TRT-LLM's request ids impose.
 DEFAULT_DISAGG_FRONTEND_PORT_RANGE_LOW = 8300
 DEFAULT_DISAGG_FRONTEND_PORT_RANGE_HIGH = 8556

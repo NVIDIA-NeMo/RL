@@ -144,3 +144,43 @@ uv run examples/run_grpo_single_controller.py \
 ## Migrating from `backend: dynamo`
 
 `backend: dynamo` launched Dynamo's own vLLM engine and was removed. Set `backend: vllm` and `dynamo: true`; `vllm_cfg` and `vllm_kwargs` keep their meaning. Startup rejects the old backend and each removed `dynamo_cfg` key (`engine`, `control_timeout_s`, `metrics_*_prefixes`, `worker_args`, `frontend_args.tokenizer*`) with what replaces it.
+
+## vLLM prefill/decode disaggregation
+
+Set `policy.generation.disaggregation.enabled=true` together with `backend: vllm` and `dynamo: true` to run separate prefill and decode engines owned by NeMo RL's generation workers. Dynamo routes each request through a prefill engine and then a decode engine; vLLM transfers the prompt KV through its native NIXL connector. NeMo RL keeps ownership of engine placement, weights, refit, capture, and shutdown.
+
+```mermaid
+flowchart LR
+    C[Rollout or Gym client] --> F[Dynamo frontend]
+    F --> P[Native vLLM prefill worker]
+    P -->|NIXL handoff metadata| F
+    F -->|Prompt and handoff| D[Native vLLM decode worker]
+    P -->|Prompt KV over NIXL| D
+    D -->|Generated tokens and rollout result| F
+    F --> C
+```
+
+| Setting | P/D behavior |
+| --- | --- |
+| `policy.generation.disaggregation.enabled` | Enables separate P/D roles; defaults to false. |
+| `policy.generation.disaggregation.num_prefill_engines` | Prefill engines per replica; defaults to 1. |
+| `policy.generation.disaggregation.num_decode_engines` | Decode engines per replica; defaults to 1. |
+| `policy.generation.vllm_cfg.tensor_parallel_size` | GPU width shared by each prefill and decode engine. |
+| `async_rl.recompute_kv_cache_after_weight_updates` | Must be true for SingleController P/D refit. |
+
+The inference GPU budget must divide into whole replicas: `(num_prefill_engines + num_decode_engines) * tensor_parallel_size`. Each replica is laid out prefill first, decode second. Dynamo can pair engines across the fleet; the replica count describes the placement budget rather than isolated routing pools. Startup waits for both roles to register. A decode request without prefill handoff metadata fails instead of silently running local prefill.
+
+Start with [`grpo-qwen3-1.7b-1n8g-megatron-dynamo-pd-single-controller.yaml`](../../examples/configs/recipes/llm/grpo-qwen3-1.7b-1n8g-megatron-dynamo-pd-single-controller.yaml), which allocates four GPUs to training and four to a TP2 prefill/decode pair:
+
+```sh
+uv run examples/run_grpo_single_controller.py \
+  --config examples/configs/recipes/llm/grpo-qwen3-1.7b-1n8g-megatron-dynamo-pd-single-controller.yaml
+```
+
+Use the existing Dynamo image build instructions above and the repository's pinned vLLM and Dynamo packages. No additional source patch or dependency upgrade is required to enable this feature. Each engine advertises its Ray node IP for the NIXL side channel and uses node-local port `8800 + engine_slot`; these ports must be reachable between inference nodes. This layout supports at most 16 GPUs per node and keeps the side channels separate from HTTP and vLLM rendezvous ports.
+
+For SingleController refit, prefill engines first stop accepting work and drain; decode engines continue consuming those handoffs. Once decode requests have completed, decode engines pause. Every engine participates in the existing weight synchronizer, caches are invalidated, and decode engines resume before prefill engines. The caller's refit timeout bounds this operation. A drain failure stops the update rather than updating a partially active fleet. Unlike aggregated serving, P/D drains in-flight requests instead of preserving them across the weight update.
+
+This initial path supports text rollouts and text NeMo-Gym calls, one Dynamo frontend, equal TP width on both roles, PP=1, and no EP wider than TP. It rejects speculative decoding, sampler replay, router replay, multimodal policies, generation prefix cuts, and user-supplied `kv_transfer_config`. Keep `disaggregation.num_frontend_workers=1` and `disaggregation.frontend_tokenize=false`; Gym rendering still uses Dynamo's existing frontend render workers. Legacy asynchronous GRPO is not supported for P/D; use the SingleController for asynchronous training.
+
+The KV lease verification and Slurm failure-stop backport in [#5160](https://github.com/NVIDIA-NeMo/RL/pull/5160) is a separate change with its own version constraints and qualification. This feature PR does not apply that backport. GPU handoff and repeated-refit qualification of this initial implementation is pending; the recipe is an acceptance target, not a recorded successful run.

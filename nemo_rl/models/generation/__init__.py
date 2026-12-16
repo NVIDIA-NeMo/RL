@@ -23,6 +23,9 @@ from nemo_rl.algorithms.logits_sampling_utils import (
     need_top_k_or_top_p_filtering,
 )
 from nemo_rl.models.generation.dynamo.config import dynamo_cfg, dynamo_enabled
+from nemo_rl.models.generation.dynamo.disaggregation import (
+    resolve_dynamo_disaggregation,
+)
 from nemo_rl.models.generation.interfaces import (
     GenerationConfig,
     GenerationInterface,
@@ -333,4 +336,6 @@ def configure_generation_config(
         config = resolve_role_overrides(cast(TrtllmConfig, config))
         validate_trtllm_kv_cache_config(cast(TrtllmConfig, config))
 
+    if config["backend"] == "vllm":
+        resolve_dynamo_disaggregation(config)
     return config
