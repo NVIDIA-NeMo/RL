@@ -71,7 +71,7 @@ def _check_automodel(
     if entrypoint == EntryPoint.SINGLE_CONTROLLER and path == "policy":
         if (
             lora_enabled
-            and generation
+            and generation is not None
             and generation.get("lora_refit_mode") != "merged"
         ):
             raise_unsupported_feature(
@@ -98,9 +98,9 @@ def _check_automodel(
                 automodel.get("custom_parallel_plan") is not None
             ),
             "policy.automodel_cfg.sequence_parallel": sp_enabled,
-            "policy.automodel_cfg.lora_cfg.use_dora": lora_enabled
-            and lora.get("use_dora"),
-            "policy.automodel_cfg.context_parallel_size": lora_enabled and cp_enabled,
+            "policy.automodel_cfg.lora_cfg.use_dora": (
+                lora_enabled and lora.get("use_dora")
+            ),
             "policy.is_vlm": policy.get("is_vlm"),
             "policy.tokenizer.use_processor": policy["tokenizer"].get("use_processor"),
             "policy.draft.enabled": draft is not None and draft.enabled,
