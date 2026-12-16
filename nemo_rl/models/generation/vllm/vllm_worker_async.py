@@ -28,7 +28,6 @@ import warnings
 from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from functools import partial
 from typing import Any, AsyncGenerator, Optional, cast
 
 import ray
@@ -503,11 +502,7 @@ class VllmAsyncGenerationWorkerImpl(
         self._init_token_capture_state()
 
     def _init_token_capture_state(self) -> None:
-        """Token-capture and generation-cut state, dormant until setup_token_capture.
-
-        Separate from ``__init__`` so tests can build a worker without vLLM:
-        ``object.__new__`` plus this method.
-        """
+        """Initialize rollout staging and Gym capture state independently of vLLM."""
         # Ledger-authoritative token capture. The weight version is stamped
         # per model call at begin_call time and rotated by the
         # set_rollout_weight_version fan-out from the SC's _sync_weights.
@@ -549,8 +544,8 @@ class VllmAsyncGenerationWorkerImpl(
         # parent-chain rows through it directly; prefix resolution goes through
         # the shared ChainPrefixCache below.
         self._staging_source: Any | None = None
-        self._capture_dp_client: Any | None = None
-        self._native_store: TQStagingStore | None = None
+        self._staging_dp_client: Any | None = None
+        self._sampler_store: TQStagingStore | None = None
         self._prefix_writer: PrefixWriterPool | None = None
         # Resolved staging-chain prefixes, shared implementation with the Megatron
         # preparer. Installed by setup_token_capture; fetch runs on executor threads.
@@ -935,19 +930,19 @@ class VllmAsyncGenerationWorkerImpl(
         """Gym's ``install_capture`` seam (the ``CaptureHost`` contract)."""
         self.token_capture = capture
 
-    async def setup_native_sampler(
+    async def setup_native_sampler_staging(
         self, dp_cfg: DataPlaneConfig, staging_partition: str
     ) -> None:
-        """Stage native candidates without installing Gym's HTTP capture adapter."""
+        """Connect this generation leader to TQ for native sampler candidates."""
         from nemo_rl.data_plane import build_data_plane_client
 
         if not self.is_model_owner:
             return
-        self._capture_dp_client = build_data_plane_client(
+        self._staging_dp_client = build_data_plane_client(
             dp_cfg, bootstrap=False, segment_size=0
         )
-        self._native_store = TQStagingStore(
-            self._capture_dp_client, staging_partition=staging_partition
+        self._sampler_store = TQStagingStore(
+            self._staging_dp_client, staging_partition=staging_partition
         )
         if self.cfg["vllm_cfg"].get("packed_capture_logprobs"):
             self._packed_capture_hook = PackedCaptureLogprobs(
@@ -1007,7 +1002,7 @@ class VllmAsyncGenerationWorkerImpl(
         # Own no segment: a save would otherwise wait on this actor, whose event
         # loop is busy serving rollouts. Capture writes land in other segments.
         dp_client = build_data_plane_client(dp_cfg, bootstrap=False, segment_size=0)
-        self._capture_dp_client = dp_client
+        self._staging_dp_client = dp_client
         # The Omni processor emits pixels in the engine's model dtype; the
         # sink pins its media column to it so text-call sentinels never
         # introduce a second dtype (TQ keeps one dtype per field).
@@ -1188,12 +1183,12 @@ class VllmAsyncGenerationWorkerImpl(
         return await asyncio.to_thread(run_checkpoint_command, body)
 
     def get_data_plane_snapshot(self) -> dict[str, Any] | None:
-        """The capture client's data-plane counters, ``None`` when it has none."""
+        """Return the staging client's data-plane counters when enabled."""
         from nemo_rl.data_plane.observability import is_metrics_client
 
-        if not is_metrics_client(self._capture_dp_client):
+        if not is_metrics_client(self._staging_dp_client):
             return None
-        return self._capture_dp_client.snapshot(reset_step_window=True)
+        return self._staging_dp_client.snapshot(reset_step_window=True)
 
     def set_generation_cut_peers(self, control_urls: Sequence[str]) -> None:
         """Keep the other HTTP frontends' control URLs, given every frontend's."""
@@ -1208,7 +1203,7 @@ class VllmAsyncGenerationWorkerImpl(
         self._rollout_weight_version = int(version)
 
     async def get_data_plane_snapshots(self) -> list[dict[str, Any]]:
-        """Collect each frontend's capture counters and reset its step window.
+        """Collect staging counters and reset each client's step window.
 
         Returns:
             One snapshot per frontend, plus each prefix writer actor's, with
@@ -2073,7 +2068,7 @@ class VllmAsyncGenerationWorkerImpl(
             final_output.prompt_token_ids,
             expanded_placeholder_token_id=self._expanded_placeholder_token_id,
         )
-        finish = partial(
+        finish = functools.partial(
             rollout_result,
             final_output,
             input_length=len(prompt_token_ids),
@@ -2135,12 +2130,10 @@ class VllmAsyncGenerationWorkerImpl(
             sampling_params=data["sampling_params"][0]
             if "sampling_params" in data
             else None,
-            top_logprobs=self.cfg["top_logprobs"]
-            if key is not None and not greedy
-            else 0,
+            top_logprobs=self.cfg["top_logprobs"] if key is not None else 0,
         )
         if result.sampler_topk is not None:
-            assert self._native_store is not None and key is not None
+            assert self._sampler_store is not None and key is not None
             columns = {
                 field: tensor.unsqueeze(0)
                 for field, tensor in zip(
@@ -2149,13 +2142,13 @@ class VllmAsyncGenerationWorkerImpl(
             }
             # A cancelled executor write can otherwise land after group cleanup.
             write = asyncio.create_task(
-                asyncio.to_thread(self._native_store.put, key, columns)
+                asyncio.to_thread(self._sampler_store.put, key, columns)
             )
             try:
                 await asyncio.shield(write)
             except asyncio.CancelledError:
                 await write
-                await asyncio.to_thread(self._native_store.clear, [key])
+                await asyncio.to_thread(self._sampler_store.clear, [key])
                 raise
         yield 0, rollout_output(result, input_ids=input_ids, input_length=input_length)
 

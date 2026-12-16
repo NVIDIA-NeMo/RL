@@ -724,14 +724,11 @@ class AsyncRolloutImpl:
         with timer.time(f"{timer_prefix}/run_rollouts"):
             results = await _gather_cancelling_siblings(
                 [
-                    (
-                        self._run_single_rollout(
-                            input_sample, traj_idx, sampler_keys=sampler_keys
-                        )
-                        if validation is None
-                        else self._run_single_rollout(
-                            input_sample, traj_idx, validation=validation
-                        )
+                    self._run_single_rollout(
+                        input_sample,
+                        traj_idx,
+                        sampler_keys=sampler_keys,
+                        validation=validation,
                     )
                     for traj_idx in range(
                         self._num_generations_per_prompt
@@ -2720,7 +2717,7 @@ class RolloutManager:
         # check (see rollouts.infra_failure_flags).
         self._policy_failure_kinds = policy_failure_kinds
         self._tq_buffer = tq_buffer
-        self._native_sampler = not use_nemo_gym and bool(
+        self._stage_sampler_candidates = not use_nemo_gym and bool(
             generation_config and generation_config.get("top_logprobs")
         )
         self._recovery_ledger = RolloutRecoveryLedger()
@@ -3149,7 +3146,7 @@ class RolloutManager:
                         attempt_extra_env_info[NEMO_GYM_GROUP_ATTEMPT_KEY] = (
                             group_attempt
                         )
-                    if self._native_sampler:
+                    if self._stage_sampler_candidates:
                         assert isinstance(self._impl, AsyncRolloutImpl)
                         record = await self._impl.run_rollout(
                             attempt_input_sample, sampler_keys=sampler_keys

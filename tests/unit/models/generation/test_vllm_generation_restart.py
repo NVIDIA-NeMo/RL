@@ -54,6 +54,7 @@ class TestRestartShardLoadPath:
         gen.cfg = {"vllm_cfg": {"async_engine": True}}
         gen.dp_openai_server_base_urls = ["http://old:8000/v1"]
         gen._defer_model_load = defer
+        gen._sampler_staging_setup = None
         gen._token_capture_setup = None
         gen._token_capture_media = None
         gen._rollout_weight_version = None
@@ -114,7 +115,9 @@ class TestRestartShardTokenCapture:
         leader = SimpleNamespace(
             post_init_async=SimpleNamespace(remote=calls.post_init_async),
             setup_token_capture=SimpleNamespace(remote=calls.setup_token_capture),
-            setup_native_sampler=SimpleNamespace(remote=calls.setup_native_sampler),
+            setup_native_sampler_staging=SimpleNamespace(
+                remote=calls.setup_native_sampler_staging
+            ),
             set_rollout_weight_version=SimpleNamespace(
                 remote=calls.set_rollout_weight_version
             ),
@@ -134,6 +137,7 @@ class TestRestartShardTokenCapture:
         gen.cfg = {"vllm_cfg": {"async_engine": True}}
         gen.dp_openai_server_base_urls = ["http://old:8000/v1"]
         gen._defer_model_load = False
+        gen._sampler_staging_setup = None
         gen._token_capture_setup = None
         gen._token_capture_media = None
         gen._rollout_weight_version = None
@@ -187,9 +191,9 @@ class TestRestartShardTokenCapture:
 
         gen, calls = self._generation()
         monkeypatch.setattr(vllm_generation.ray, "get", lambda ref: ref)
-        gen.setup_native_sampler(self.SETUP["dp_cfg"], "staging")
+        gen.setup_native_sampler_staging(self.SETUP["dp_cfg"], "staging")
         gen.restart_shard(0)
-        calls.setup_native_sampler.assert_called_once_with(
+        calls.setup_native_sampler_staging.assert_called_once_with(
             self.SETUP["dp_cfg"], "staging"
         )
         calls.setup_token_capture.assert_not_called()

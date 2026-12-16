@@ -583,8 +583,8 @@ def test_writer_reports_only_a_metrics_client_snapshot() -> None:
 def test_worker_reports_the_writer_snapshot_beside_its_own() -> None:
     """Prefix PUTs run on the writer actors' clients, so their counters must be reported."""
     worker = _fake_worker()
-    worker._capture_dp_client = MagicMock(spec=MetricsDataPlaneClient)
-    worker._capture_dp_client.snapshot.return_value = {"n_ops": 1}
+    worker._staging_dp_client = MagicMock(spec=MetricsDataPlaneClient)
+    worker._staging_dp_client.snapshot.return_value = {"n_ops": 1}
     worker._api_server_pool = None
 
     async def writer_snapshots() -> list[dict[str, int]]:

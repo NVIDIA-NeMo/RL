@@ -7135,7 +7135,7 @@ def test_native_top_logprobs_only_stages_sampler_fields(
     }
     assert set(SAMPLER_TOPK_FIELDS) <= partitions["rollout_data"]
     assert partitions[mc.token_capture.staging_partition] == set(SAMPLER_TOPK_FIELDS)
-    patched_factories["fake_gen"].setup_native_sampler.assert_called_once_with(
+    patched_factories["fake_gen"].setup_native_sampler_staging.assert_called_once_with(
         mc.data_plane, mc.token_capture.staging_partition
     )
     patched_factories["fake_gen"].setup_token_capture.assert_not_called()

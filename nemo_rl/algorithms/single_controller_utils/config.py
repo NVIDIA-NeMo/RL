@@ -2511,7 +2511,8 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
     reward_penalties_enabled = any(
         getattr(master_config.reward_penalties, flag) for flag in _REWARD_PENALTY_FLAGS
     )
-    if reward_penalties_enabled and not master_config.env.get("should_use_nemo_gym"):
+    use_nemo_gym = bool(master_config.env.get("should_use_nemo_gym"))
+    if reward_penalties_enabled and not use_nemo_gym:
         raise ValueError(
             "reward_penalties require the NeMo-Gym rollout path "
             "(env.should_use_nemo_gym=true) on SingleController"
@@ -2544,17 +2545,20 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "and policy.generation.sampler_replay.enabled; set it to 0 or enable one"
         )
     if top_logprobs > 0:
-        if master_config.policy["generation"]["backend"] != "vllm":
+        if generation_cfg["backend"] != "vllm":
             raise ValueError(
                 "policy.generation.top_logprobs requires the vllm generation backend"
             )
         if not master_config.token_capture.enabled:
-            if master_config.env.get("should_use_nemo_gym") or dynamo_enabled(
-                generation_cfg
-            ):
+            if use_nemo_gym:
                 raise ValueError(
-                    "policy.generation.top_logprobs with NeMo Gym or Dynamo requires "
+                    "policy.generation.top_logprobs with NeMo Gym requires "
                     "token_capture.enabled=true"
+                )
+            if dynamo_enabled(generation_cfg):
+                raise ValueError(
+                    "Native rollouts with policy.generation.top_logprobs > 0 "
+                    "do not support Dynamo. Set policy.generation.dynamo=false."
                 )
             if not cast(VllmConfig, generation_cfg)["vllm_cfg"].get("async_engine"):
                 raise ValueError(
@@ -2577,11 +2581,7 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "loss_fn.score_centering requires log probabilities, not raw/processed logits"
             )
         if logprobs_mode != "processed_logprobs" and (
-            temperature != 1.0
-            or (
-                not master_config.env.get("should_use_nemo_gym")
-                and generation_cfg.get("bad_words")
-            )
+            temperature != 1.0 or (not use_nemo_gym and generation_cfg.get("bad_words"))
         ):
             raise ValueError(
                 "loss_fn.score_centering requires policy.generation.vllm_cfg.logprobs_mode="

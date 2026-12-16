@@ -1079,11 +1079,11 @@ async def test_async_vllm_generate_async_stages_sampler_topk() -> None:
     worker = _rollout_worker(llm, top_logprobs=1)
     worker.SamplingParams = types.SimpleNamespace
 
-    worker._native_store = MagicMock()
+    worker._sampler_store = MagicMock()
     output = await _generate_one(worker, [1, 2, 3], sampler_key="turn")
 
     assert llm.calls[0][1].logprobs == 1
-    key, columns = worker._native_store.put.call_args.args
+    key, columns = worker._sampler_store.put.call_args.args
     assert key == "turn"
     assert columns["sampler_topk_token_ids"].tolist() == [[[10]]]
     assert columns["sampler_topk_logprobs"].tolist() == [[[-0.5]]]
@@ -1108,8 +1108,8 @@ async def test_native_packed_logprobs_without_gym() -> None:
 
     worker.is_model_owner = True
     with patch("nemo_rl.data_plane.build_data_plane_client"):
-        await worker.setup_native_sampler(MagicMock(), "staging")
-    worker._native_store = MagicMock()
+        await worker.setup_native_sampler_staging(MagicMock(), "staging")
+    worker._sampler_store = MagicMock()
     await _generate_one(worker, [1, 2, 3], sampler_key="turn")
     params = llm.calls[0][1]
     assert params.flat_logprobs and params.output_kind == RequestOutputKind.FINAL_ONLY

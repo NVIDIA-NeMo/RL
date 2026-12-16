@@ -1280,9 +1280,7 @@ class TQReplayBuffer:
         self._per_token_multimodal_fields = per_token_multimodal_fields
         # grpo.masked_reward_policy=exclude_infra only; see record_to_train_batch.
         self._policy_failure_kinds = policy_failure_kinds
-        # Token-capture mode only: the staging partition whose per-call delta
-        # rows `remove` must clear alongside the canonical rows. None on the
-        # legacy path.
+        # Gym stages per-call deltas here. Native rollouts stage only sampler candidates.
         self._staging_partition_id = staging_partition_id
         self._require_routed_experts = require_routed_experts
         self.meta_list: list[Optional[KVBatchMeta]] = []
@@ -1576,7 +1574,7 @@ class TQReplayBuffer:
                 "TQReplayBuffer must be bound to the controller data-plane "
                 "checkpoint barrier before committing samples"
             )
-        # Gym uses commit_finalized(). Native rollouts fetch candidates here.
+        # Gym capture uses commit_finalized(). Only native candidates need a fetch here.
         if self._staging_partition_id is not None:
             try:
                 await self._load_sampler_topk(record)
@@ -1728,14 +1726,12 @@ class TQReplayBuffer:
         cut: DataPlaneMutationCut,
         staging_keys: list[str],
     ) -> None:
-        """Clear known token-capture staging rows under a caller-owned cut."""
+        """Clear staged rollout rows under a caller-owned cut."""
         cut.require_live()
         if not staging_keys:
             return
         if self._staging_partition_id is None:
-            raise RuntimeError(
-                "cannot clear token-capture staging keys without a staging partition"
-            )
+            raise RuntimeError("cannot clear staging keys without a staging partition")
         if self._data_plane_checkpoint_barrier is None:
             raise RuntimeError(
                 "TQReplayBuffer must be bound to the controller data-plane "
@@ -1879,9 +1875,7 @@ class TQReplayBuffer:
     async def remove(self, idxs: list[int], remove_in_dp: bool) -> int:
         """Drop entries at the given indices and optionally clear them from DataPlane.
 
-        In token-capture mode (``staging_partition_id`` set), clearing a
-        group also clears its recorded staged delta rows, so eviction leaves
-        neither canonical nor staging bytes behind.
+        For Gym capture, eviction also clears any staging rows retained by the group.
 
         Args:
             idxs: Entry indices to drop. Must be within [0, size).

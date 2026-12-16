@@ -470,7 +470,7 @@ def _make_manager(
     """
     mgr = object.__new__(RolloutManager)
     mgr._impl = impl
-    mgr._native_sampler = False
+    mgr._stage_sampler_candidates = False
     mgr._policy_failure_kinds = None
     mgr._tokenizer = None
     mgr._num_generations_per_prompt = 1
@@ -510,7 +510,7 @@ class TestGenerateAndPushFlow:
         buf.clear_staging_keys = AsyncMock()
         impl = Mock(spec=AsyncRolloutImpl)
         mgr = _make_manager(buf, impl)
-        mgr._native_sampler = True
+        mgr._stage_sampler_candidates = True
         mgr._filter_zero_variance_groups = True
 
         async def generate(_sample, *, sampler_keys):

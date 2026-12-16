@@ -694,6 +694,7 @@ def test_commit_staged_candidates_with_multiturn_payload() -> None:
     )
     client.put_samples.assert_called_once()
     fields = client.put_samples.call_args.kwargs["fields"]
+    assert fields["prompt_ids_for_adv"].tolist() == [[10, 11], [10, 11]]
     assert fields["token_mask"].unbind()[1].tolist() == [0, 0, 1, 1, 0, 1]
     for name, expected in staged.items():
         failed, full = fields[name].unbind()

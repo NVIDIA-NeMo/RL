@@ -159,7 +159,7 @@ def _manager(
 ) -> _TrackingRolloutManager:
     manager = object.__new__(_TrackingRolloutManager)
     manager._impl = generation
-    manager._native_sampler = False
+    manager._stage_sampler_candidates = False
     manager._tokenizer = None
     manager._num_generations_per_prompt = _GROUP_SIZE
     manager._rollout_recovery_config = RolloutRecoveryConfig()

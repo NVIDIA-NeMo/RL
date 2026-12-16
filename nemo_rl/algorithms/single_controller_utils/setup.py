@@ -3017,7 +3017,9 @@ def setup_single_controller(
             )
         generation.set_rollout_weight_version(0)
     elif top_logprobs > 0:
-        generation.setup_native_sampler(dp_config, token_capture_cfg.staging_partition)
+        generation.setup_native_sampler_staging(
+            dp_config, token_capture_cfg.staging_partition
+        )
 
     # ==========================
     # Setup Algorithm + Rollout Wiring
