@@ -105,6 +105,22 @@ def test_client_copy_shutdown_keeps_the_shared_post_actors():
         _shutdown_driver(gen)
 
 
+def test_client_copy_leaves_the_cluster_with_the_driver():
+    """Collecting a copied cluster would remove the driver's placement groups."""
+    gen = _make_driver_generation()
+    cluster = object()
+    gen.cluster = cluster
+    try:
+        copy = pickle.loads(pickle.dumps(gen))
+        try:
+            assert copy.cluster is None
+            assert gen.cluster is cluster
+        finally:
+            assert copy.shutdown() is True
+    finally:
+        _shutdown_driver(gen)
+
+
 def test_pickling_rejects_a_running_health_monitor():
     gen = _make_driver_generation()
     try:

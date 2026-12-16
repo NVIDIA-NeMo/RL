@@ -9262,7 +9262,7 @@ def _masked_row_without_kind_batch(
         results=results,
         timer=rollouts_mod.Timer(),
         timer_prefix="timing/rollout",
-        policy_generation=SimpleNamespace(cfg={"vllm_cfg": {"max_model_len": 128}}),
+        max_total_tokens_per_sample=128,
         input_batch=BatchedDataDict({"loss_multiplier": torch.ones(3)}),
         tokenizer=SimpleNamespace(pad_token_id=0),
         log_full_result_tables=False,

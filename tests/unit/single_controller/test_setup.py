@@ -350,7 +350,7 @@ def patched_factories():
         ) as mock_loss,
         patch.object(
             sc_setup_mod,
-            "_generation_max_seq_len",
+            "resolve_generation_max_seq_len",
             return_value=32,
         ),
         patch.object(sc_setup_mod, "validate_dataset_agent_coverage"),
@@ -7151,3 +7151,17 @@ def test_partition_warmup_registers_reducer_columns(patched_factories, normaliza
     assert (GROUP_TOKEN_MEAN_WEIGHT in warmup_fields) is (
         normalization == "group_token_mean"
     )
+
+
+def test_sglang_instance_spans_its_engine_gpus():
+    """Placement keeps one multi-GPU SGLang engine inside one NVLink domain."""
+    master_config = SimpleNamespace(
+        policy={
+            "generation": {
+                "backend": "sglang",
+                "sglang_cfg": {"sglang_server_config": {"num_gpus_per_engine": 8}},
+            }
+        }
+    )
+
+    assert sc_setup_mod._inference_gpus_per_instance(master_config) == 8
