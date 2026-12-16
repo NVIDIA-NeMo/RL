@@ -76,6 +76,6 @@ The following curves show raw step-level metrics from a 20-step run of the refer
 ## Known Limitations
 
 - Only text-only GRPO with frozen vision and audio towers is covered; multimodal training and generation have not been validated.
-- Training uses dequantized BF16 weights while vLLM generation uses FP8 weights, producing a baseline `train/gen_kl_error` around `0.010`. Training-side quantization-aware training (QAT) is not enabled in this recipe.
+- Training uses dequantized BF16 weights while vLLM generation uses FP8 weights, producing a baseline `train/gen_kl_error` around `0.010`. Training-side quantization-aware training (QAT) is not enabled in this recipe; for extended QAT precision alignment details, see the [`jqizhang/glm-5.3-flash-support` guide](https://github.com/NVIDIA-NeMo/RL/blob/jqizhang/glm-5.3-flash-support/docs/guides/models/glm/glm5-3-flash.md).
 - Online validation, sequence packing, dynamic batching, Context Parallelism, Pipeline Parallelism, MTP, and colocated execution are outside the validated AutoModel SingleController scope.
 - Long-run convergence has not been established beyond the 20-step functional validation.
