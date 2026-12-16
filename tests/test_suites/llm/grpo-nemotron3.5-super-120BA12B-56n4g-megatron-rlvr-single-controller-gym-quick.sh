@@ -40,11 +40,10 @@ cd $PROJECT_ROOT
 
 ASSETS_DIR=$HF_HOME/nemotron3.5-super-rlvr
 
-# Competitive coding compiles in a directory that the sandbox container also mounts
-# (tools/launch mounts the code snapshot, which holds EXP_DIR, into the sandbox).
-export CCC_TEST_FILE=$ASSETS_DIR/ccc/ccc_v2.1_RL_all_competitions_full_metadata.jsonl
-export CCC_SHARED_TEMP_DIR=$EXP_DIR/ccc_shared_tmp
-mkdir -p $CCC_SHARED_TEMP_DIR
+# The Gym server reads the full metadata. Each CCC sandbox reads the matching problem files.
+: "${CCC_SANDBOX_IMAGE:?Set CCC_SANDBOX_IMAGE to the competition verifier image}"
+export CCC_SANDBOX_IMAGE
+export CCC_TEST_FILE="$ASSETS_DIR/ccc/ccc_v2.1_RL_all_competitions_full_metadata.jsonl"
 
 # Runtime settings of the journey launcher this recipe was validated with.
 export NRL_VLLM_ASYNC_TIMEOUT_SECONDS=3600
