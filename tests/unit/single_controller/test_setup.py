@@ -1153,8 +1153,11 @@ def test_fullvocab_recipe_rejects_tropd_before_allocation(tropd_override):
         validate_single_controller_config(config)
 
 
-def test_generation_top_logprobs_requires_capture():
-    mc = _make_master_config(loss_cfg=ClippedPGLossConfig(score_centering=True))
+def test_gym_top_logprobs_requires_capture():
+    mc = _make_master_config(
+        env={"should_use_nemo_gym": True},
+        loss_cfg=ClippedPGLossConfig(score_centering=True),
+    )
     mc.policy["generation"].update(
         top_logprobs=4, temperature=1.0, top_p=1.0, top_k=None
     )
@@ -1166,7 +1169,6 @@ def test_generation_top_logprobs_requires_capture():
 
 def test_native_score_centering_needs_processed_logprobs_for_bad_words():
     mc = _make_master_config(loss_cfg=ClippedPGLossConfig(score_centering=True))
-    mc.token_capture.enabled = True
     generation = mc.policy["generation"]
     generation.update(
         top_logprobs=4, temperature=1.0, top_p=1.0, top_k=None, bad_words=["banned"]
@@ -1844,11 +1846,9 @@ class TestSetup:
         with pytest.raises(ValueError, match="requires token_capture.enabled=true"):
             setup_single_controller(mc, MagicMock(pad_token_id=0))
 
-    @pytest.mark.parametrize("gym,capture", [(True, False), (False, True)])
-    def test_agent_overrides_require_token_capture(self, gym, capture):
-        """Only Gym capture tags rows for per-agent overrides."""
-        mc = _make_master_config(env={"should_use_nemo_gym": gym})
-        mc.token_capture.enabled = capture
+    def test_agent_overrides_require_token_capture(self):
+        """Without token capture no row is tagged, so the overrides would be ignored."""
+        mc = _make_master_config()
         mc.grpo.agent_overrides = {
             "rubric_judge_agent": AgentOverrideConfig(normalize_rewards=False)
         }
@@ -4142,7 +4142,7 @@ class TestSetup:
                 "stop_strings": None,
                 "stop_token_ids": None,
                 "top_k": None,
-                "vllm_cfg": {"async_engine": True, "expose_http_server": True},
+                "vllm_cfg": {"async_engine": True},
             }
         )
         mc.token_capture.enabled = True
@@ -6904,11 +6904,19 @@ def test_token_capture_top_logprobs_reaches_partitions_workers_and_finalizers(
     assert mock_finalizers.call_args.args[1].top_logprobs == top_logprobs
 
 
-def test_native_top_logprobs_only_stages_sampler_fields(patched_factories):
-    mc = _make_master_config(loss_cfg=ClippedPGLossConfig(score_centering=True))
-    mc.token_capture.enabled = True
+@pytest.mark.parametrize("replay", [False, True])
+def test_native_top_logprobs_only_stages_sampler_fields(
+    patched_factories, replay: bool
+) -> None:
+    mc = _make_master_config(loss_cfg=ClippedPGLossConfig(score_centering=not replay))
     generation = mc.policy["generation"]
-    generation.update(top_logprobs=4, temperature=1.0, top_p=1.0, top_k=None)
+    generation.update(
+        top_logprobs=4,
+        temperature=1.0,
+        top_p=1.0,
+        top_k=4 if replay else None,
+        sampler_replay=SamplerReplayConfig(enabled=replay),
+    )
     generation["vllm_cfg"]["async_engine"] = True
 
     with patch.object(sc_setup_mod.ray, "remote"):
@@ -6921,7 +6929,9 @@ def test_native_top_logprobs_only_stages_sampler_fields(patched_factories):
     }
     assert set(SAMPLER_TOPK_FIELDS) <= partitions["rollout_data"]
     assert partitions[mc.token_capture.staging_partition] == set(SAMPLER_TOPK_FIELDS)
-    patched_factories["fake_gen"].setup_native_sampler.assert_called_once()
+    patched_factories["fake_gen"].setup_native_sampler.assert_called_once_with(
+        mc.data_plane, mc.token_capture.staging_partition
+    )
     patched_factories["fake_gen"].setup_token_capture.assert_not_called()
     assert not actor_args.finalizer_actors
 

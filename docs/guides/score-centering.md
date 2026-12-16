@@ -3,7 +3,7 @@
 Score centering adds a correction to the policy-gradient objective when the rollout sampler and training policy assign different probabilities to tokens.
 Enable it with `loss_fn.score_centering: true`; it is disabled by default.
 
-SingleController uses token capture with async vLLM for native and NeMo Gym rollouts. The functional test uses Megatron training. This feature is experimental: distributed integration and training convergence need validation for the intended model and layout.
+SingleController supports native and NeMo Gym rollouts with async vLLM. The functional test uses Megatron training. This feature is experimental: distributed integration and training convergence need validation for the intended model and layout.
 
 ## Objective
 
@@ -44,7 +44,7 @@ This implementation adds a correction to the existing clipped objective; it does
 
 ## Configuration
 
-For native DAPO scoring, start from a SingleController GRPO math configuration with Megatron training and the TransferQueue data plane. The math environment runs the verifier directly, so the vLLM HTTP server can stay off.
+For native DAPO scoring, start from a SingleController GRPO math configuration with Megatron training and the TransferQueue data plane. Native rollouts collect sampler candidates automatically. Leave `token_capture.enabled` off. The math environment runs the verifier directly, so the vLLM HTTP server can stay off.
 
 ```yaml
 loss_fn:
@@ -60,9 +60,6 @@ env:
   should_use_nemo_gym: false
   math:
     math_verify_impl: dapo_math_verify
-
-token_capture:
-  enabled: true
 
 policy:
   sequence_packing:
@@ -149,7 +146,7 @@ Today these functions implement top-k collection. A future candidate-selection s
 - Internal sequence packing supports `sequence_packing.fuse_loss=true`: sampler IDs are packed and shifted per sequence, TP gathers the full-vocabulary logprobs, and CP shards are reconstructed separately for each padded sequence.
   Externally prepacked inputs are rejected. The example above uses the ordinary unpacked path; enable both packing and `fuse_loss` for the packed path.
 - With sampling filters, the sampled token and the head are scored in one pass over the captured support: a gather of the `K` head logits and a logsumexp over the finite ones (under tensor parallelism, one all-reduce of those `K` logits per position), with no vocabulary top-k or softmax.
-- AutoModel SingleController currently rejects token capture.
+- AutoModel supports native rollouts within the [text GRPO baseline](single-controller.md#automodel-full-batch-baseline). It rejects NeMo Gym token capture.
 - Full-vocabulary on-policy distillation and fused linear logprobs are rejected because this path needs ordinary vocabulary logits.
 - Extraction checks the generated-token count, candidate count, unique IDs, nonnegative int32-compatible IDs, float32-representable logprobs (`-inf` is kept for candidates the sampler filtered out), logprobs no larger than `1e-5`, and head mass no larger than `1.0001`. Sampler logprobs are preserved without flooring or renormalization. Both rollout paths zero-fill ignored prompt and tool positions.
 

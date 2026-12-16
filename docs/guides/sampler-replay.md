@@ -22,8 +22,6 @@ The actor loss and the prev-logprob pass both use this renormalization. The refe
 ## Configuration
 
 ```yaml
-token_capture:
-  enabled: true
 policy:
   generation:
     top_k: 64
@@ -38,10 +36,10 @@ policy:
 
 Replay requires:
 
-- SingleController with async vLLM. Set `token_capture.enabled: true` for both [native rollouts](score-centering.md#configuration) and NeMo Gym. The legacy GRPO, PPO, and distillation trainers reject the option.
+- SingleController with async vLLM. [Native rollouts](score-centering.md#configuration) collect candidates automatically. NeMo Gym also requires `token_capture.enabled: true`. The legacy GRPO, PPO, and distillation trainers reject the option.
 - Top-k or top-p sampling. Top-p requires `top_k`, which bounds `S_q`.
 - `top_logprobs >= top_k`.
-- Vocabulary logits: Megatron without fused linear logprobs.
+- Vocabulary logits. On Megatron, disable fused linear logprobs.
 
 ## Head Size and Top-p
 

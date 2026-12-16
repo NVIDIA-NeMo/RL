@@ -1576,7 +1576,7 @@ class TQReplayBuffer:
                 "TQReplayBuffer must be bound to the controller data-plane "
                 "checkpoint barrier before committing samples"
             )
-        # Gym capture uses commit_finalized(). Only native capture stages turns here.
+        # Gym uses commit_finalized(). Native rollouts fetch candidates here.
         if self._staging_partition_id is not None:
             try:
                 await self._load_sampler_topk(record)

@@ -523,7 +523,7 @@ class SingleControllerActor:
                     )
                 for teacher in (actor_args.teacher_worker_groups or {}).values():
                     checkpoint_workers.extend(teacher.worker_group.workers)
-                if master_config.token_capture.enabled:
+                if master_config.rollout_staging_partition is not None:
                     generation_workers = actor_args.gen_handle.worker_group
                     checkpoint_workers.extend(
                         generation_workers.workers[index]
@@ -5846,10 +5846,10 @@ class SingleControllerActor:
 
         # TODO(#2625): Abort unconditionally once Gym-path abort is validated;
         # for now only the native path aborts stale in-flight requests.
-        use_nemo_gym = should_use_nemo_gym(self._master_config)
-        gym_capture = use_nemo_gym and self._master_config.token_capture.enabled
         aborted_stale_inflight_groups = (
-            0 if use_nemo_gym else await self._abort_stale_inflight()
+            0
+            if should_use_nemo_gym(self._master_config)
+            else await self._abort_stale_inflight()
         )
 
         # TODO(#2625): Add drain-gate support during refit.
@@ -5967,7 +5967,7 @@ class SingleControllerActor:
             self._record_refit_landed(participants)
 
         paused_calls: list[dict[str, Any]] = []
-        if generation_paused_for_refit and gym_capture:
+        if generation_paused_for_refit and self._master_config.token_capture.enabled:
             # How far each running captured call got on the old weights. Read after
             # the transfer, still paused, so calls that arrived during it report 0
             # tokens and count all theirs on the new weights.
@@ -6008,7 +6008,7 @@ class SingleControllerActor:
         elapsed = time.monotonic() - t0
 
         print(f"  _sync_weights: sync done in {elapsed:.3f}s", flush=True)
-        if gym_capture:
+        if self._master_config.token_capture.enabled:
             # Rotate the version vLLM workers stamp on captured model calls
             # (per-call tagging; group staleness = min over the group's calls).
             await asyncio.to_thread(

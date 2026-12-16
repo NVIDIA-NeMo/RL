@@ -100,6 +100,7 @@ from nemo_rl.experience.rollout_recovery import (
     RecoveryTargetLevel,
 )
 from nemo_rl.experience.rollouts import get_effort_config
+from nemo_rl.models.generation.dynamo.config import dynamo_enabled
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
@@ -784,13 +785,11 @@ class ForestConfig(BaseModel, extra="allow"):
 
 
 class TokenCaptureConfig(BaseModel, extra="allow"):
-    """Stage per-call tokens for Gym or just sampler candidates for native vLLM."""
+    """Ledger-authoritative token capture for NeMo Gym rollouts."""
 
     enabled: bool = False
-    # The Gym finalizer or native rollout manager clears these temporary rows.
+    # Native rollouts also use this TQ partition for temporary sampler candidates.
     staging_partition: str = "rollout_staging"
-
-    # The remaining settings apply only to NeMo Gym capture.
     # Drop the whole group when fewer than this fraction of its rollouts
     # produced valid rows (None keeps every group).
     min_valid_fraction_per_group: Optional[float] = None
@@ -1104,6 +1103,13 @@ class MasterConfig(BaseModel, extra="allow"):
     on_policy_distillation: Optional[OnPolicyDistillationConfig] = None
     telemetry: Optional[TelemetryConfig] = None
     token_capture: TokenCaptureConfig = Field(default_factory=TokenCaptureConfig)
+
+    @property
+    def rollout_staging_partition(self) -> str | None:
+        """TQ partition for Gym token capture or native sampler candidates."""
+        if self.token_capture.enabled or self.policy["generation"].get("top_logprobs"):
+            return self.token_capture.staging_partition
+        return None
 
     @model_validator(mode="after")
     def validate_algorithm_block(self) -> "MasterConfig":
@@ -1689,13 +1695,13 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
     if (
         master_config.grpo is not None
         and master_config.grpo.agent_overrides is not None
-        and not (
-            master_config.token_capture.enabled and should_use_nemo_gym(master_config)
-        )
+        and not master_config.token_capture.enabled
     ):
         raise ValueError(
-            "grpo.agent_overrides requires token_capture.enabled=true with "
-            "NeMo Gym. Only the Gym finalizer tags rows with their attribution key."
+            "grpo.agent_overrides requires token_capture.enabled=true on "
+            "SingleController: only the token-capture finalizer tags rows with "
+            "their attribution key, so without it every row keeps the run-wide "
+            "settings"
         )
 
     # An enabled one here describes shaping this run does not do. length_penalty is
@@ -2544,9 +2550,18 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "policy.generation.top_logprobs requires the vllm generation backend"
             )
         if not master_config.token_capture.enabled:
-            raise ValueError(
-                "policy.generation.top_logprobs requires token_capture.enabled=true"
-            )
+            if master_config.env.get("should_use_nemo_gym") or dynamo_enabled(
+                generation_cfg
+            ):
+                raise ValueError(
+                    "policy.generation.top_logprobs with NeMo Gym or Dynamo requires "
+                    "token_capture.enabled=true"
+                )
+            if not cast(VllmConfig, generation_cfg)["vllm_cfg"].get("async_engine"):
+                raise ValueError(
+                    "Native policy.generation.top_logprobs requires "
+                    "policy.generation.vllm_cfg.async_engine=true"
+                )
     if score_centering:
         if top_logprobs == 0:
             raise ValueError(
@@ -2822,7 +2837,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         )
     if (
         token_capture_config.enabled
-        and master_config.env.get("should_use_nemo_gym")
         and async_config.rollout_failure.max_skipped_prompts
     ):
         warnings.warn(
