@@ -24,7 +24,8 @@ from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.single_controller_utils.config import (
     MasterConfig,
     _validate_automodel_single_controller_config,
-    resolve_automodel_grpo_chunk_alignment,
+    resolve_grpo_chunk_alignment,
+    validate_automodel_grpo_chunk_alignment,
     validate_single_controller_config,
 )
 from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
@@ -58,6 +59,12 @@ def test_lookahead_supported(
     validate_single_controller_config(MasterConfig(**config))
 
 
+def test_full_batch_training_time_validation_supported(config: dict[str, Any]) -> None:
+    config["grpo"].update(val_at_start=True, val_period=10, val_at_end=True)
+    config["checkpointing"].update(enabled=True, metric_name="val:accuracy")
+    validate_single_controller_config(MasterConfig(**config))
+
+
 @pytest.mark.parametrize(
     "path,value",
     [
@@ -74,7 +81,6 @@ def test_lookahead_supported(
         ("policy.sequence_packing.enabled", True),
         ("policy.dynamic_batching.enabled", True),
         ("policy.automodel_cfg.tensor_parallel_size", 2),
-        ("policy.automodel_cfg.context_parallel_size", 2),
         ("policy.automodel_cfg.pipeline_parallel_size", 0),
         ("policy.automodel_cfg.dp_replicate_size", 2),
         ("policy.automodel_cfg.cpu_offload", True),
@@ -140,9 +146,11 @@ def test_streaming_aligns_whole_prompt_groups(
     master = MasterConfig(**config)
     if error:
         with pytest.raises(ValueError, match=error):
-            resolve_automodel_grpo_chunk_alignment(master, policy_dp=16)
+            resolve_grpo_chunk_alignment(master, policy_dp=16)
+            validate_automodel_grpo_chunk_alignment(master, policy_dp=16)
     else:
-        assert resolve_automodel_grpo_chunk_alignment(master, policy_dp=16) == 4
+        assert resolve_grpo_chunk_alignment(master, policy_dp=16) == 4
+        validate_automodel_grpo_chunk_alignment(master, policy_dp=16)
 
 
 @pytest.mark.parametrize("option,value", [("positive_example_nll_weight", 0.1)])
@@ -151,6 +159,14 @@ def test_streaming_rejects_independent_loss_normalization(config, option, value)
     config["loss_fn"][option] = value
     with pytest.raises(ValueError, match=r"loss_fn\.positive_example_nll_weight"):
         _validate_automodel_single_controller_config(MasterConfig(**config))
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
+def test_context_parallel_supported(config: dict[str, Any], streaming: bool) -> None:
+    config["policy"]["automodel_cfg"]["context_parallel_size"] = 2
+    if streaming:
+        config["async_rl"]["min_groups_for_streaming_train"] = 1
+    validate_single_controller_config(MasterConfig(**config))
 
 
 def test_pipeline_parallel_full_batch_supported_and_streaming_rejected(config):

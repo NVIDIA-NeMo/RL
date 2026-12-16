@@ -7,7 +7,7 @@ This lets the shared controller own rollout admission, training dispatch, and we
 The [single-controller guide](../guides/single-controller.md) describes the controller, sampler, and rollout architecture shared with the Megatron backend.
 This document describes the AutoModel worker contract and its full-batch execution.
 
-Supported scope is text GRPO, full-parameter FSDP2, TP=CP=1 (PP >= 1 for full-batch; PP=1 only for streaming), fixed microbatches, disaggregated async vLLM, and `in_order` sampling at any lookahead.
+Supported scope is text GRPO, full-parameter FSDP2, TP=1, CP>=1, fixed microbatches, disaggregated async vLLM, and `in_order` sampling at any lookahead.
 Lookahead zero and one are covered by nightly recipes; lookahead four has been exercised in a 50-step functional run (see [Enabling lookahead](#enabling-lookahead)).
 Dense and MoE models use the same lifecycle.
 Expert parallelism uses AutoModel's existing MoE mesh, dispatcher, gradient synchronization, and distributed clipping.
@@ -147,7 +147,7 @@ The dispatch uses `num_global_batches=1` and known global denominators.
 It may perform many forward/backward passes.
 Gradient clipping, optimizer and scheduler each happen once at finish.
 Learning-rate metrics record the pre-update rate, matching V1.
-Retained-gradient logprob phases are allowed for `PP=1` streaming; full-batch runs compute logprobs before `begin_train_step`, and finish restores training mode before the model's gate-bias update hook.
+Retained-gradient logprob phases are allowed; finish restores training mode before the model's gate-bias update hook.
 
 AutoModel's `Gate` accumulates `_cumulative_expert_load` outside registered buffers.
 Snapshot and restore that counter explicitly, so aborted samples do not affect the next successful bias update.
@@ -174,9 +174,10 @@ target_length = round_up(longest_sequence, alignment)
 Driver reads and worker fetches use that target; valid sequence lengths are preserved and added token-mask positions are zero.
 Dispatch metadata is isolated per consuming model so one model's alignment or an inherited stale target does not dictate another model's shape.
 
-The Qwen3.5 HybridEP recipe sets `make_sequence_length_divisible_by: 64`.
-This provides aligned input shapes for HybridEP's default 64-token chunks: its combine kernel requires the configured per-rank token capacity to be a multiple of the chunk size.
-For a longest sequence of 2336, the padded target is 2368.
+The Qwen3.5 HybridEP recipe sets `make_sequence_length_divisible_by: 64` for `CP=1`.
+This provides aligned input shapes for HybridEP's default 64-token chunks: its combine kernel requires the per-rank token capacity to be a multiple of the chunk size.
+With microbatch size 1 and default chunks, global alignment must therefore be divisible by `64 * context_parallel_size` so each rank's post-split capacity stays a multiple of 64 (for `CP=2`, see `examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16cp2-single-controller-full-batch.yaml`, which sets `make_sequence_length_divisible_by: 128`).
+For a longest sequence of 2336 at `CP=1`, the padded target is 2368.
 TQ honors the configured alignment; it does not infer the dispatcher's requirements or change its chunk size.
 The generic TQ calculation also handles dynamic-rounding constraints, although AutoModel SC currently rejects dynamic batching.
 
@@ -323,15 +324,27 @@ The single-seed training curves provide behavioral evidence, with held-out evalu
 
 ![Full-batch LA0 versus LA1 for Gemma4 E2B IT at batch 512 over 900 updates and Qwen3-8B at batch 32 over 600 updates. Each model shows reward, generated length, loss, generation KL error, entropy, and training step time; faint raw curves and trailing 10-update means retain all plotted updates.](../assets/automodel-sc/la0-vs-la1-gemma4-qwen3.png)
 
-## Full-batch pipeline-parallel validation
+## Context parallelism (CP=1 vs CP=2) training behavior
 
-Matched 50-update full-batch SC runs (`max_lookahead_versions=0`, disaggregated async vLLM TP=8 on 8 rollout H100 GPUs, 16 training H100 GPUs) compare `PP=1, EP=16` against `PP=2, EP=8` (`microbatches_per_step=2`, `defer_fsdp_grad_sync=false`) on Qwen3.5-35B-A3B Base:
+Context parallelism shards sequence length across the CP group during AutoModel forward, backward, and logprob computation while keeping the single-controller dispatch, microbatch accumulation, and global normalization contracts unchanged for both full-batch and streaming modes.
 
-| Layout | Updates | Reward, last 10 | Mean `gen_kl_error` | Median step time (s) | Median weight sync (s) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `PP=1, EP=16` | 1–50 | 0.216 | 9.5e-4 | 133.3 | 2.33 |
-| `PP=2, EP=8` | 1–50 | 0.175 | 9.5e-4 | 134.9 | 3.68 |
+The following comparisons pair `CP=1` and `CP=2` across full-batch (1 dispatch/step) and streaming (4+4, 2 dispatches/step) on `DAPOMath17K` using the same seed (42), global batch 32 (8 prompts × 4 responses), microbatch size 1, `lr=1e-6`, `max_total_sequence_length=4096`, and `max_new_tokens=2048`. `CP=2` runs set `make_sequence_length_divisible_by=128` so per-rank lengths remain 64-aligned after splitting. All 16 runs completed with zero skipped steps and zero nonfinite metrics.
 
-Both runs completed 50 updates with zero skipped steps and matching generation KL error (`9.5e-4`).
+| Model (layout) | Mode / LA | Updates (CP=1 / CP=2) | Reward, last 20 (CP=1 / CP=2) | Mean `gen_kl_error` (CP=1 / CP=2) | Mean step time (s): CP=1 / CP=2 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Qwen3.5-35B-A3B Base (EP=16, 16t+8g) | Full-batch, LA0 | 200 / 200 | 0.523 / 0.528 | 9.2e-4 / 8.7e-4 | 133.6 / 136.8 |
+| Qwen3.5-35B-A3B Base (EP=16, 16t+8g) | Streaming 4+4, LA0 | 200 / 200 | 0.497 / 0.539 | 9.6e-4 / 1.0e-3 | 137.8 / 139.8 |
+| Nemotron 3.5 Lightning-30B-A3B (EP=8, 16t+8g) | Full-batch, LA0 | 100 / 100 | 0.402 / 0.350 | 9.5e-4 / 9.4e-4 | 87.0 / 90.3 |
+| Nemotron 3.5 Lightning-30B-A3B (EP=8, 16t+8g) | Streaming 4+4, LA0 | 100 / 100 | 0.356 / 0.350 | 9.4e-4 / 9.4e-4 | 93.4 / 96.1 |
+| Qwen3-8B (Dense, 4t+4g) | Full-batch, LA0 | 100 / 100 | 0.039 / 0.019 | 8.1e-4 / 8.4e-4 | 42.1 / 44.5 |
+| Qwen3-8B (Dense, 4t+4g) | Streaming 4+4, LA0 | 100 / 100 | 0.033 / 0.027 | 8.3e-4 / 8.4e-4 | 43.9 / 46.9 |
+| Qwen3-8B (Dense, 4t+4g) | Full-batch, LA1 | 100 / 100 | 0.023 / 0.025 | 8.5e-4 / 8.2e-4 | 20.9 / 22.0 |
+| Qwen3-8B (Dense, 4t+4g) | Streaming 4+4, LA1 | 100 / 100 | 0.031 / 0.023 | 8.2e-4 / 8.2e-4 | 21.4 / 23.3 |
 
-![AutoModel Single-Controller Full-Batch GRPO: PP=1 vs PP=2 on Qwen3.5-35B-A3B](../assets/automodel-pp/pp1-vs-pp2-sc-full-batch-qwen35.png)
+### Qwen3.5 and Nemotron 3.5 Lightning (CP=1 vs CP=2)
+
+![CP=1 versus CP=2 for Qwen3.5-35B-A3B Base and Nemotron 3.5 Lightning-30B-A3B across full-batch and streaming modes. Each model shows reward, generated length, loss, generation KL error, entropy, and training step time; faint raw curves and trailing 10-update means retain all plotted updates.](../assets/automodel-sc/cp1-vs-cp2-qwen35-nemotron35.png)
+
+### Qwen3-8B LA0 and LA1 (CP=1 vs CP=2)
+
+![CP=1 versus CP=2 for Qwen3-8B across full-batch and streaming modes under LA0 and LA1. Each panel group shows reward, generated length, loss, generation KL error, entropy, and training step time; faint raw curves and trailing 10-update means retain all plotted updates.](../assets/automodel-sc/cp1-vs-cp2-qwen3-8b-la0-la1.png)

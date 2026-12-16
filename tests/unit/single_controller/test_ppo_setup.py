@@ -259,13 +259,25 @@ def test_single_controller_real_quant_support(make_config, real_quant: bool) -> 
     mc = make_config(megatron_enabled=True)
     mc.policy["quant_cfg"] = "W4A16_NVFP4_CFG"
     mc.policy["generation"].update(quant_cfg=None, real_quant=real_quant)
+    mc.policy["generation"]["vllm_cfg"].update(
+        load_format="dummy", kv_cache_dtype="auto"
+    )
 
-    if real_quant:
-        with pytest.raises(
-            ValueError, match="real-quant.*SingleController.*GRPO or distillation"
-        ):
-            validate_single_controller_config(mc)
-    else:
+    validate_single_controller_config(mc)
+
+
+@pytest.mark.parametrize("make_config", [_make_master_config, _ppo_master_config])
+def test_single_controller_real_quant_uses_shared_validation(make_config) -> None:
+    mc = make_config(megatron_enabled=True)
+    mc.policy["quant_cfg"] = "W4A16_NVFP4_CFG"
+    mc.policy["generation"].update(
+        quant_cfg=None, real_quant=True, refit_transport="nixl"
+    )
+    mc.policy["generation"]["vllm_cfg"].update(
+        load_format="dummy", kv_cache_dtype="auto"
+    )
+
+    with pytest.raises(ValueError, match="refit_transport must be null"):
         validate_single_controller_config(mc)
 
 
@@ -805,6 +817,24 @@ class TestPPOValidation:
             validate_single_controller_config(mc)
         else:
             with pytest.raises(ValueError, match="length_penalty requires"):
+                validate_single_controller_config(mc)
+
+    @pytest.mark.parametrize("use_gym", [False, True])
+    def test_prioritize_later_turns_requires_gym(self, use_gym):
+        mc = _make_master_config()
+        mc.env = {"should_use_nemo_gym": use_gym}
+        mc.policy["generation"]["vllm_cfg"] = {
+            "async_engine": True,
+            "expose_http_server": True,
+            "prioritize_later_turns": True,
+        }
+        mc.policy["generation"]["vllm_kwargs"] = {"scheduling_policy": "priority"}
+        if use_gym:
+            validate_single_controller_config(mc)
+        else:
+            with pytest.raises(
+                ValueError, match="prioritize_later_turns requires NeMo-Gym"
+            ):
                 validate_single_controller_config(mc)
 
     @pytest.mark.parametrize("algorithm", ["grpo", "ppo"])

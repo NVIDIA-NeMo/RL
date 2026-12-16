@@ -90,14 +90,15 @@ Read the session's actual concurrency limit. With four slots including the leade
 Preserve these dependencies regardless of capacity:
 
 1. Run every applicable Wave 1 role, collecting each report. Queue roles that do not fit, rather than omitting them or starting waiting agents in scarce slots.
-2. Check the Codex review records and concrete exclusion reasons before marking Wave 1 reported; return unexamined applicable checks to their owner. Start an independent `devil-advocate` agent with only the discovery-pass inputs described above. Reserve an agent for both passes if the runtime limits total agents as well as active agents.
-3. Receive DA's independent discovery report, then deliver the complete Wave 1 set, leader candidates, check records and exclusions for its challenge pass. Reconcile every commissioned adversarial report. For a challenge to a completed specialist, use `followup_task` with the challenge and evidence; forward its answer to DA. The leader brokers messages if peers cannot communicate directly.
-4. Only after both DA passes and the completion-evidence checks are finished, dispatch `edit-comments` with the final survivors and body draft. A completed DA agent may take the editor role in a separate turn if capacity requires reuse. The leader may not replace the editor pass with its own prose.
-5. Offer staging only after the ledger shows every required report received and all outstanding passes reported or deliberately stopped. An interrupted DA or editor task is incomplete; complete that role before opening its gate.
+2. After every Wave 1 report, run Wave 1b yourself: the `ask-bank-questions` task (**3.0 Question pass** in the shared workflow). Its findings join the Wave 1 set that DA challenges in step 4.
+3. Check the Codex review records and concrete exclusion reasons before marking Wave 1 reported; return unexamined applicable checks to their owner. Start an independent `devil-advocate` agent with only the discovery-pass inputs described above. Reserve an agent for both passes if the runtime limits total agents as well as active agents.
+4. Receive DA's independent discovery report, then deliver the complete Wave 1 set, leader candidates, check records and exclusions for its challenge pass. Reconcile every commissioned adversarial report. For a challenge to a completed specialist, use `followup_task` with the challenge and evidence; forward its answer to DA. The leader brokers messages if peers cannot communicate directly.
+5. Only after both DA passes and the completion-evidence checks are finished, dispatch `edit-comments` with the final survivors and body draft. A completed DA agent may take the editor role in a separate turn if capacity requires reuse. The leader may not replace the editor pass with its own prose.
+6. Stage the pending review only after the ledger shows every required report received and all outstanding passes reported or deliberately stopped. An interrupted DA or editor task is incomplete; complete that role before opening its gate.
 
 Use event waits of at most 60 seconds per call so progress updates remain possible. If delivery stalls, inspect status and ask the agent for an explicit full report; use `followup_task` when it has completed. Do not infer a verdict from silence, keep spawning duplicate passes indefinitely, or treat a status check as evidence.
 
-The shared workflow's exception allowing continuation after a failed DA nudge does not apply in Codex. Collect the DA verdicts before presenting findings for staging or posting a review. If recovery fails, report the incomplete pass; the hard gate remains closed.
+The shared workflow's exception allowing continuation after a failed DA nudge does not apply in Codex. Collect the DA verdicts before staging the pending review or posting a review. If recovery fails, report the incomplete pass; the hard gate remains closed.
 
 ## GitHub transport
 
@@ -116,7 +117,7 @@ Discover installed GitHub tools first and prefer them when they provide the need
 
 Use GraphQL to obtain `mergeable`/`mergeStateStatus`, review requests, full review threads, and pending-review comment counts as required by the shared phases. Follow pagination; do not silently review only the first page. Use the current checkout's credential setup in the same shell, without printing credentials. Generate request bodies with `json.dump` and submit files/structured arguments; do not expand markdown or credentials through shell interpolation. Use a unique temporary directory for the review rather than shared `/tmp/q.json` filenames.
 
-The approval gates apply equally to connectors and HTTP clients: the review request authorizes reading, not posting messages. Show the reviewed draft before creating a pending review, then get separate explicit approval before publishing. Do not overwrite an existing user-owned pending review to make room for yours. Before publishing, read the pending review back and check that its body's last line starts with `` `nemo-rl-review: ``; if not, stop and add the footer first.
+The approval gates apply equally to connectors and HTTP clients: the review request authorizes reading, not posting messages. Stage the pending review without asking; get explicit approval before publishing, except for a bot account (Phase 5, **The one exception**). Do not overwrite an existing user-owned pending review to make room for yours. Before publishing, read the pending review back and check that its body's last line starts with `` `nemo-rl-review: ``; if not, stop and add the footer first.
 
 ## Teardown
 

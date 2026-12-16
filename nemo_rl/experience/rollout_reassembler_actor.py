@@ -80,6 +80,9 @@ class ReassemblyRequest:
     # Taskset or flat-agent attribution, persisted with sealed receipts.
     attribution_key: Optional[str] = None
 
+    # A missing category tag counts toward the "unknown" group in staleness metrics.
+    rollout_category: str | None = None
+
     @property
     def capture_receipts(self) -> tuple[Optional[dict[str, Any]], ...]:
         """Return cleanup receipts only after validating Forest capture ownership."""
@@ -252,6 +255,7 @@ class RolloutReassemblerActor:  # pragma: no cover
             mask_sample=list(request.mask_sample),
             fallback_weight_version=request.fallback_weight_version,
             prompt_idx=request.prompt_idx,
+            rollout_category=request.rollout_category,
             loss_multiplier=request.loss_multiplier,
             infra_failure=list(request.infra_failure)
             if request.infra_failure is not None
