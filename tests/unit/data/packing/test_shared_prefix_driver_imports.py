@@ -36,7 +36,6 @@ class NoMegatron(importlib.abc.MetaPathFinder):
         if fullname == "megatron" or fullname.startswith("megatron."):
             raise AssertionError("Driver-side packing unexpectedly loaded Megatron")
 sys.meta_path.insert(0, NoMegatron())
-from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.single_controller_utils.config import (
     MasterConfig,
     TokenCaptureConfig,
@@ -56,22 +55,13 @@ from tests.unit.models.megatron.shared_prefix_builders import (
 )
 # The rows went through the packer mode that shares prompts.
 assert SHARED_PREFIX in shard.extra_info
-# This config passes every rule, so the check evaluates all of them. The value block
-# and the flex dispatcher make the first and the last rule read both of their keys.
+# This config has the three prerequisites, so the check reads all of them.
 validate_shared_prefix_config(
     MasterConfig.model_construct(
-        value={"sequence_packing": {"enabled": True}},
         policy={
             "sequence_packing": {"enabled": True, "share_prefixes": True},
-            "megatron_cfg": {
-                "enabled": True,
-                "pipeline_model_parallel_size": 1,
-                "moe_token_dispatcher_type": "flex",
-                "moe_flex_dispatcher_backend": "deepep",
-                "moe_router_load_balancing_type": "aux_loss",
-            },
+            "megatron_cfg": {"enabled": True},
         },
-        loss_fn=ClippedPGLossConfig(),
         token_capture=TokenCaptureConfig(enabled=True),
     )
 )

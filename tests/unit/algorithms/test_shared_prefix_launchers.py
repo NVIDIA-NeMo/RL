@@ -11,49 +11,44 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Standard GRPO and PPO setup reject ``policy.sequence_packing.share_prefixes``."""
+"""The startup check of legacy GRPO and PPO rejects ``share_prefixes``."""
 
+from pathlib import Path
 from types import ModuleType
 from typing import Any
-from unittest.mock import patch
 
 import pytest
+from omegaconf import OmegaConf
 
 from nemo_rl.algorithms import grpo, ppo
+from nemo_rl.config import EntryPoint, check_unsupported_feature
+from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
 
-pytestmark = pytest.mark.parametrize("launcher", [grpo, ppo], ids=["grpo", "ppo"])
+pytestmark = pytest.mark.parametrize(
+    ("launcher", "entrypoint", "example"),
+    [
+        (grpo, EntryPoint.GRPO, "examples/configs/grpo_math_1B.yaml"),
+        (ppo, EntryPoint.PPO, "examples/configs/ppo_math_1B.yaml"),
+    ],
+    ids=["grpo", "ppo"],
+)
 
 
-def test_setup_rejects_share_prefixes(launcher: ModuleType) -> None:
-    master_config = launcher.MasterConfig.model_construct(
-        policy={"sequence_packing": {"enabled": True, "share_prefixes": True}}
-    )
+def _example_config(example: str) -> dict[str, Any]:
+    register_omegaconf_resolvers()
+    repo_root = Path(__file__).resolve().parents[3]
+    return OmegaConf.to_container(load_config(str(repo_root / example)), resolve=True)
+
+
+def test_startup_check_rejects_share_prefixes(
+    launcher: ModuleType, entrypoint: EntryPoint, example: str
+) -> None:
+    config = _example_config(example)
+    config["policy"]["sequence_packing"]["share_prefixes"] = True
+    master_config = launcher.MasterConfig(**config)
 
     with pytest.raises(
-        ValueError, match="share_prefixes needs the single-controller (GRPO )?path"
+        ValueError,
+        match=f"share_prefixes is not supported when using legacy {entrypoint.name}",
     ):
-        launcher.setup(master_config, tokenizer=None, dataset=None, val_dataset=None)
-
-
-@pytest.mark.parametrize(
-    "policy_config",
-    [
-        {},
-        {"sequence_packing": {"enabled": True}},
-        {"sequence_packing": {"enabled": True, "share_prefixes": False}},
-    ],
-    ids=["no sequence_packing block", "key absent", "key false"],
-)
-def test_setup_continues_when_share_prefixes_is_off(
-    launcher: ModuleType, policy_config: dict[str, Any]
-) -> None:
-    class SetupContinued(Exception):
-        pass
-
-    master_config = launcher.MasterConfig.model_construct(policy=policy_config)
-
-    with (
-        patch.object(launcher.time, "perf_counter", side_effect=SetupContinued),
-        pytest.raises(SetupContinued),
-    ):
-        launcher.setup(master_config, tokenizer=None, dataset=None, val_dataset=None)
+        check_unsupported_feature(master_config, entrypoint=entrypoint)

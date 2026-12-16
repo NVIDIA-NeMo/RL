@@ -65,6 +65,7 @@ def check_grpo(config: GRPOMasterConfig) -> None:
     loss_fn = config.loss_fn
     generation = cast("GenerationConfig", get_generation_config(config))
     backend = generation["backend"]
+    packing = config.policy.get("sequence_packing")
 
     # deduplicate_multimodal_data
     if grpo.deduplicate_multimodal_data and backend != "vllm":
@@ -88,6 +89,14 @@ def check_grpo(config: GRPOMasterConfig) -> None:
             feature="score centering",
             condition="using legacy GRPO",
             suggestion="use SingleController with NeMo-Gym, vLLM and policy.generation.top_logprobs > 0.",
+        )
+
+    # share prefixes
+    if packing and packing.get("share_prefixes"):
+        raise_unsupported_feature(
+            feature="policy.sequence_packing.share_prefixes",
+            condition="using legacy GRPO",
+            suggestion="set policy.sequence_packing.share_prefixes=false or use SingleController with token_capture.enabled=true.",
         )
 
     # async grpo
@@ -119,6 +128,7 @@ def check_ppo(config: PPOMasterConfig) -> None:
     """Reject unsupported configurations for ppo."""
     # resolve config
     loss_fn = config.loss_fn
+    packing = config.policy.get("sequence_packing")
 
     # seq_logprob_error_in_loss
     if loss_fn.seq_logprob_error_in_loss:
@@ -134,6 +144,14 @@ def check_ppo(config: PPOMasterConfig) -> None:
             feature="score centering",
             condition="using legacy PPO",
             suggestion="use SingleController with NeMo-Gym, vLLM and policy.generation.top_logprobs > 0.",
+        )
+
+    # share prefixes
+    if packing and packing.get("share_prefixes"):
+        raise_unsupported_feature(
+            feature="policy.sequence_packing.share_prefixes",
+            condition="using legacy PPO",
+            suggestion="set policy.sequence_packing.share_prefixes=false or use SingleController with token_capture.enabled=true.",
         )
 
 
@@ -281,6 +299,9 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     generation = policy["generation"]
     backend = generation["backend"]
     router_replay = policy.get("router_replay")
+    packing = policy.get("sequence_packing")
+    value = config.value
+    value_packing = value.get("sequence_packing") if value is not None else None
     async_rl = config.async_rl
     failure = async_rl.rollout_failure
     streaming = (
@@ -429,6 +450,76 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 feature="on-policy distillation",
                 condition="using Forest training",
                 suggestion="set on_policy_distillation.enabled=false.",
+            )
+
+    # share prefixes on the value model
+    if value_packing and value_packing.get("share_prefixes"):
+        raise_unsupported_feature(
+            feature="value.sequence_packing.share_prefixes",
+            suggestion="set it to false or remove it: the value model packs without sharing.",
+        )
+
+    # share prefixes
+    if packing and packing.get("share_prefixes"):
+        # resolve config
+        loss_fn = config.loss_fn
+        draft = get_draft_config(policy)
+
+        # a setting without a comment has not run on a model with the option
+        unsupported = {
+            # The prompt digest covers token ids only. Media is not shifted with a row.
+            "policy.is_vlm": policy.get("is_vlm"),
+            # Nothing compares a dependent row's dropped head routes with its holder's.
+            "policy.router_replay.enabled": router_replay and router_replay["enabled"],
+            # The teacher payload columns are not shifted with the tokens of a row.
+            "on_policy_distillation.full.enabled": (
+                on_policy_distillation is not None
+                and on_policy_distillation.enabled
+                and on_policy_distillation.full is not None
+                and on_policy_distillation.full.enabled
+            ),
+            "policy.draft.enabled": draft is not None and draft.enabled,
+            "policy.quant_cfg": policy.get("quant_cfg") is not None,
+            "loss_fn.score_centering": loss_fn.score_centering,
+            "loss_fn.seq_logprob_error_in_loss": loss_fn.seq_logprob_error_in_loss,
+            "loss_fn.positive_example_nll_weight": (
+                loss_fn.positive_example_nll_weight != 0
+            ),
+        }
+        if megatron_enabled:
+            peft = megatron.get("peft")
+            unsupported |= {
+                # A dependent row does not start on a Mamba chunk boundary.
+                "policy.megatron_cfg.zero_train_gen_mismatch": megatron.get(
+                    "zero_train_gen_mismatch"
+                ),
+                # Megatron-LM refuses it in the first forward that has a dependent row.
+                "policy.megatron_cfg.batch_invariant_mode": megatron.get(
+                    "batch_invariant_mode"
+                ),
+                # It counts the tokens of a microbatch with a dependent row differently.
+                "global_aux_loss in policy.megatron_cfg.moe_router_load_balancing_type": (
+                    "global_aux_loss" in megatron["moe_router_load_balancing_type"]
+                ),
+                "policy.megatron_cfg.peft.enabled": (
+                    peft is not None and peft["enabled"]
+                ),
+                "policy.megatron_cfg.pipeline_model_parallel_size > 1": (
+                    megatron["pipeline_model_parallel_size"] != 1
+                ),
+                # Rejected until the wrong gradients of a HybridEP check are explained.
+                # uses_hybridep_flex_dispatcher is inlined: a driver lacks Megatron-LM.
+                "hybridep flex dispatch": (
+                    megatron["moe_token_dispatcher_type"] == "flex"
+                    and megatron.get("moe_flex_dispatcher_backend") == "hybridep"
+                ),
+            }
+        enabled = [name for name, active in unsupported.items() if active]
+        if enabled:
+            raise_unsupported_feature(
+                feature=", ".join(enabled),
+                condition="using policy.sequence_packing.share_prefixes",
+                suggestion="turn these settings off or set policy.sequence_packing.share_prefixes=false.",
             )
 
     # ppo length penalty

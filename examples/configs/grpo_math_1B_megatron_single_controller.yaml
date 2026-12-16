@@ -227,7 +227,7 @@ policy:
   # Uncomment to run a prompt once per forward for all the rows that share it.
   # Requires a hybrid model (one that Megatron Bridge builds through
   # HybridModelProvider; this file's Qwen2.5-1.5B is not one) and
-  # token_capture.enabled: true. Setup rejects the other unsupported settings;
+  # token_capture.enabled: true. The startup check rejects the unsupported settings;
   # fern/versions/nightly/pages/design-docs/shared-prefix-execution.md lists them.
   # sequence_packing:
   #   share_prefixes: true
