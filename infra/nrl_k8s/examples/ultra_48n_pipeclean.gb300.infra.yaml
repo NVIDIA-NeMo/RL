@@ -6,7 +6,7 @@
 #   - 6 judge nodes (2 genrm + 2 llm_judge + 1 safety + 1 gym_extra)
 #
 # The sandbox (nemo-skills) runs as a K8s Deployment alongside the RayCluster.
-# Gym discovers it via NEMO_SKILLS_SANDBOX_HOST / NEMO_SKILLS_SANDBOX_PORT env vars.
+# NEMO_SKILLS_SANDBOX_HOST / NEMO_SKILLS_SANDBOX_PORT hold its address.
 #
 # Prereqs:
 #   - rl-workspace PVC with ultra assets at /mnt/rl-workspace/terryk/ultra_assets/
@@ -33,7 +33,7 @@ _shared:
     - {name: HF_HOME,                        value: "/mnt/rl-workspace/${user:}/hf-cache"}
     - {name: NCCL_DEBUG,                      value: WARN}
     - {name: RAY_memory_monitor_refresh_ms,   value: "0"}
-    # Sandbox discovery — Gym reads these to connect to the nemo-skills Deployment
+    # Address of the nemo-skills Deployment
     - {name: NEMO_SKILLS_SANDBOX_HOST,        value: "${user:}-ultra-pipeclean-ns-tools"}
     - {name: NEMO_SKILLS_SANDBOX_PORT,        value: "6000"}
   workerEnv: &shared_worker_env
@@ -41,7 +41,7 @@ _shared:
     - {name: NCCL_DEBUG,                      value: WARN}
     - {name: NCCL_MNNVL_ENABLE,              value: "1"}
     - {name: RAY_memory_monitor_refresh_ms,   value: "0"}
-    # Sandbox discovery for workers too (Gym subprocesses may run on workers)
+    # Address of the nemo-skills Deployment, for workers too
     - {name: NEMO_SKILLS_SANDBOX_HOST,        value: "${user:}-ultra-pipeclean-ns-tools"}
     - {name: NEMO_SKILLS_SANDBOX_PORT,        value: "6000"}
   headResources: &head_resources

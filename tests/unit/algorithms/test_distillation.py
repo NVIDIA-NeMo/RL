@@ -37,6 +37,9 @@ from nemo_rl.algorithms.metric_utils import (
     TRAIN_FLOPS_PER_GPU_KEY,
     TRAIN_FP_UTILIZATION_KEY,
 )
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.unsupported_checks.generation import check_generation
+from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from nemo_rl.data.interfaces import DatumSpec
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
@@ -1028,6 +1031,7 @@ def test_noncolocated_inference_requires_explicit_gpus_per_node_single_node():
                     "val_top_p": 1.0,
                     "val_top_k": None,
                     "backend": "vllm",
+                    "vllm_cfg": {},
                     "colocated": {
                         "enabled": False,  # Non-colocated
                         "resources": {
@@ -1107,22 +1111,43 @@ def test_setup_rejects_mask_sample_rules_before_resource_initialization() -> Non
         gym.assert_not_called()
 
 
-def test_setup_rejects_teacher_automodel_pipeline_parallel(mock_components):
-    from nemo_rl.algorithms.distillation import setup
-
+def test_distillation_rejects_sglang_generation(mock_components):
     master_config = mock_components["master_config"]
-    master_config.teacher["automodel_cfg"] = {
-        "enabled": True,
-        "pipeline_parallel_size": 2,
-    }
+    master_config.policy["generation"]["backend"] = "sglang"
+    with pytest.raises(ValueError, match="sglang generation.*distillation"):
+        check_generation(master_config, entrypoint=EntryPoint.DISTILLATION)
 
-    with patch.object(
-        distil_mod,
-        "Logger",
-        side_effect=AssertionError("setup continued into logger initialization"),
-    ):
-        with pytest.raises(ValueError, match="Distillation does not support"):
-            setup(master_config, mock_components["tokenizer"], MagicMock(), None)
+
+@pytest.mark.parametrize("backend", ["sglang", "megatron"])
+def test_gym_distillation_recommends_only_vllm(mock_components, backend):
+    config = mock_components["master_config"]
+    config.env["should_use_nemo_gym"] = True
+    config.policy["generation"].update(backend=backend, mcore_generation_config={})
+
+    with pytest.raises(ValueError, match=r"distillation\. Please use vLLM\."):
+        check_generation(config, entrypoint=EntryPoint.DISTILLATION)
+
+
+def test_distillation_rejects_teacher_automodel_pipeline_parallel(mock_components):
+    master_config = mock_components["master_config"]
+    master_config.policy["generation"]["colocated"]["enabled"] = True
+    master_config.policy["automodel_cfg"] = {
+        "enabled": True,
+        "context_parallel_size": 1,
+        "pipeline_parallel_size": 2,
+        "sequence_parallel": False,
+        "cpu_offload": False,
+    }
+    master_config.teacher["automodel_cfg"] = {
+        **master_config.policy["automodel_cfg"],
+        "pipeline_parallel_size": 1,
+    }
+    check_policy(master_config, entrypoint=EntryPoint.DISTILLATION)
+
+    master_config.teacher["automodel_cfg"]["pipeline_parallel_size"] = 2
+
+    with pytest.raises(ValueError, match="pipeline parallelism.*teacher"):
+        check_policy(master_config, entrypoint=EntryPoint.DISTILLATION)
 
 
 def test_megatron_engines_behind_dynamo_are_refused_outside_the_single_controller(
@@ -1234,6 +1259,7 @@ def test_distillation_setup_non_colocated_smoke(
                     "val_top_p": 1.0,
                     "val_top_k": None,
                     "backend": "vllm",
+                    "vllm_cfg": {},
                     "refit_transport": refit_transport,
                     "refit_cfg": None,
                     "colocated": {
@@ -1728,6 +1754,7 @@ def test_nemo_gym_distillation_runner_uses_setup_actor():
         patch.object(runner, "parse_hydra_overrides", side_effect=lambda cfg, _: cfg),
         patch.object(runner, "OmegaConf") as mock_omegaconf,
         patch.object(runner.MasterConfig, "model_validate", return_value=master_config),
+        patch.object(runner, "check_unsupported_feature") as check_features,
         patch.object(runner, "get_next_experiment_dir", return_value="/tmp/logs/exp"),
         patch.object(runner, "get_tokenizer", return_value=tokenizer),
         patch.object(
@@ -1759,6 +1786,9 @@ def test_nemo_gym_distillation_runner_uses_setup_actor():
 
         runner.main()
 
+    check_features.assert_called_once_with(
+        master_config, entrypoint=EntryPoint.DISTILLATION
+    )
     mock_setup.assert_called_once()
     train_args = mock_train.call_args.args
     assert train_args[7] == {"nemo_gym": nemo_gym_actor}
@@ -1785,6 +1815,7 @@ def test_noncolocated_inference_requires_explicit_gpus_per_node_multi_node():
                     "val_top_p": 1.0,
                     "val_top_k": None,
                     "backend": "vllm",
+                    "vllm_cfg": {},
                     "colocated": {
                         "enabled": False,  # Non-colocated
                         "resources": {

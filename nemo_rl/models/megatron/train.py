@@ -26,6 +26,8 @@ from megatron.core.parallel_state import (
     get_context_parallel_world_size,
     get_tensor_model_parallel_group,
     get_tensor_model_parallel_rank,
+    is_pipeline_last_stage,
+    model_parallel_is_initialized,
 )
 from megatron.core.pipeline_parallel import get_forward_backward_func
 from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
@@ -446,16 +448,20 @@ def forward_with_post_processing_fn(
             packed_seq_params=packed_seq_params,
         )
 
-    # Apply temperature scaling only for sampling-oriented post-processors.
-    # Loss computation should use unscaled logits.
-    if labels_cp_sharded is None and isinstance(
-        post_processing_fn,
-        (
-            LossPostProcessor,
-            LogprobsPostProcessor,
-            TeacherFullPayloadPostProcessor,
-            TopkLogitsPostProcessor,
-        ),
+    # Non-last pipeline stages output inter-stage hidden states, not logits.
+    # Only scale logits for sampling-oriented post-processors (not direct SFT labels).
+    if (
+        (not model_parallel_is_initialized() or is_pipeline_last_stage())
+        and labels_cp_sharded is None
+        and isinstance(
+            post_processing_fn,
+            (
+                LossPostProcessor,
+                LogprobsPostProcessor,
+                TeacherFullPayloadPostProcessor,
+                TopkLogitsPostProcessor,
+            ),
+        )
     ):
         # Temperature scaling is element-wise, directly applying it here.
         # Other sampling parameters like top-k and top-p need the logits from whole vocabulary,
@@ -780,9 +786,8 @@ class LossPostProcessor:
                 context_parallel_group=get_context_parallel_group(),
             )
             if "student_logits" in data_dict:
-                # draft + use_fused_linear_logprobs is rejected at setup in
-                # lm_policy.py (the fused path never materializes the full
-                # next-token logits the teacher needs), so no check here.
+                # Entrypoint validation rejects fused logprobs for drafts because
+                # the fused path never materializes the teacher's next-token logits.
                 # Keep the draft head's packed logits out of the policy-loss
                 # data so the per-sequence packing slicers never see them.
                 student_logits = data_dict.pop("student_logits")

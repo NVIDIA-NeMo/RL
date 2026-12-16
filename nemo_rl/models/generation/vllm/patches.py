@@ -13,14 +13,19 @@
 # limitations under the License.
 
 import asyncio
+import functools
+import importlib.metadata
 import json
 import os
 import time
+import weakref
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from importlib.util import find_spec
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Callable, cast
+
+from packaging.version import Version
 
 if TYPE_CHECKING:
     import torch
@@ -29,6 +34,117 @@ if TYPE_CHECKING:
 # Keep this module free of NeMo RL imports, including lazy ones inside
 # functions: tools/external_gym_vllm/serve_vllm_on_ray.py loads it by path and
 # calls _apply_vllm_patches in serving containers that do not install NeMo RL.
+
+# PackedCaptureLogprobs replaces private OutputProcessor/LogprobsProcessor state
+# that was checked on this vLLM release.
+_PACKED_CAPTURE_VLLM_RELEASE = (0, 33)
+
+
+class PackedCaptureLogprobs:
+    """Install packed histories for captured FINAL_ONLY requests, with or without top-k."""
+
+    def __init__(
+        self,
+        processor: Any,
+        is_captured: Callable[[], bool],
+        *,
+        history_factory: Callable[..., Any],
+    ) -> None:
+        installed = importlib.metadata.version("vllm")
+        if Version(installed).release[:2] != _PACKED_CAPTURE_VLLM_RELEASE:
+            expected = ".".join(map(str, _PACKED_CAPTURE_VLLM_RELEASE))
+            raise RuntimeError(
+                "packed_capture_logprobs replaces vLLM's private request state, "
+                f"checked on vLLM {expected}.x; vLLM {installed} is installed. "
+                "Re-check nemo_rl.models.generation.vllm.patches.PackedCaptureLogprobs."
+            )
+        # vLLM is optional outside the generation worker's environment.
+        from vllm.logprobs import FlatLogprobs, Logprob
+        from vllm.sampling_params import RequestOutputKind
+
+        self._processor = processor
+        self._original = processor.add_request
+        self._closed = False
+
+        @functools.wraps(self._original)
+        def add_request(request: Any, *args: Any, **kwargs: Any) -> Any:
+            result = self._original(request, *args, **kwargs)
+            if not is_captured():
+                return result
+            state = processor.request_states[request.request_id]
+            lp = state.logprobs_processor
+            if (
+                lp is None
+                or not isinstance(lp.logprobs, FlatLogprobs)
+                # -1 asks for every vocabulary entry; packing keeps fixed-width rows.
+                or lp.num_logprobs < 0
+                or lp.num_prompt_logprobs is not None
+                or state.output_kind != RequestOutputKind.FINAL_ONLY
+            ):
+                return result
+            if len(lp.logprobs):
+                raise RuntimeError("Install packed capture before the first token")
+            width = lp.num_logprobs + 1
+            history = history_factory(Logprob, width=width)
+            lp.logprobs = history
+            reference = weakref.ref(lp)
+
+            def update(lists: Any) -> None:
+                current = reference()
+                if current is None:
+                    raise RuntimeError("Captured logprob processor was released")
+                token_ids, values, ranks, _ = lists
+                before = len(history)
+                # vLLM pads every row to the step's widest top-k; native vLLM keeps
+                # the sampled token and this request's own top-k, the first columns.
+                history.append_arrays(token_ids[:, :width], values[:, :width], ranks)
+                current.cumulative_logprob = history.cumulative_after(
+                    current.cumulative_logprob, start=before
+                )
+
+            lp._update_sample_logprobs = update
+            return result
+
+        self._wrapper = add_request
+        processor.add_request = add_request
+
+    def close(self) -> None:
+        if not self._closed and self._processor.add_request is self._wrapper:
+            self._processor.add_request = self._original
+        self._closed = True
+
+
+def load_draft_weights_with_stable_kv_buffers(
+    draft_model: Any,
+    weights: list[tuple[str, "torch.Tensor"]],
+    *,
+    vllm_version: str,
+) -> None:
+    """Refresh the draft while retaining the KV buffer addresses CUDA graphs use."""
+    import torch
+
+    if vllm_version != "0.33.0":
+        raise RuntimeError(
+            f"DSpark/DFlash draft refit requires vLLM 0.33.0 for stable context KV "
+            f"buffers, but found {vllm_version}. Install the pinned vLLM or "
+            "revalidate the context KV buffer layout before updating the patch."
+        )
+    backbone = getattr(draft_model, "model", None)
+    # The Qwen3 DSpark and DFlash loaders rebuild these private context KV tensors.
+    buffer_names = ("_fused_kv_weight", "_fused_kv_bias", "_k_norm_weights")
+    buffers = {name: getattr(backbone, name, None) for name in buffer_names}
+    draft_model.load_weights(weights=weights)
+    for name, captured in buffers.items():
+        if captured is None:
+            continue
+        updated = getattr(backbone, name)
+        if updated is captured:
+            continue
+        if updated is None or updated.shape != captured.shape:
+            raise RuntimeError(f"Draft refit changed the layout of {name}.")
+        with torch.inference_mode():
+            captured.copy_(updated)
+        setattr(backbone, name, captured)
 
 
 def _get_vllm_file(relative_path: str) -> str:
@@ -1310,7 +1426,8 @@ def _apply_vllm_patches(
     *,
     extra_env_vars: list[str] | None = None,
 ) -> None:
-    # Import lazily so importing the worker module does not import vLLM.
+    # Keep the generation environment's dependencies out of worker module imports.
+    from transformers import CONFIG_MAPPING, AutoConfig
     from vllm.logger import init_logger
 
     patch_logger = init_logger("vllm_patch")
@@ -1324,3 +1441,12 @@ def _apply_vllm_patches(
     _patch_vllm_radio_final_layernorm(patch_logger)
     _patch_vllm_nano_vl_projector_loader(patch_logger)
     _patch_vllm_glm_decoder_sequence_parallel_moe(patch_logger)
+
+    # ModelFlag calls AutoConfig before vLLM registers Flint. Remove when the
+    # vLLM environment uses Transformers >= 5.21.0 (huggingface/transformers#49824).
+    if "flint" not in CONFIG_MAPPING:
+        from vllm.transformers_utils import configs
+
+        # External Gym pools can use older vLLM images without Flint support.
+        if hasattr(configs, "FlintConfig"):
+            AutoConfig.register("flint", configs.FlintConfig)

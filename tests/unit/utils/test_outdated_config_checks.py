@@ -147,9 +147,6 @@ def test_every_entrypoint_checks_outdated_config(entrypoint):
         f"{rel} resolves a config but never calls check_outdated_config(). Add the "
         "call just after OmegaConf.to_container, before the config is used."
     )
-    # The rest is about ordering against the MasterConfig build, which this one has not.
-    if entrypoint == REPO_ROOT / "tools" / "refit_verifier.py":
-        return
 
     build_lines = _call_lines(tree, "MasterConfig")
     assert build_lines, (
@@ -161,6 +158,19 @@ def test_every_entrypoint_checks_outdated_config(entrypoint):
         f"{rel} calls check_outdated_config() after building the MasterConfig. "
         "Validation rejects a missing required key first, so the migration message "
         "would never be reached; move the call before the build."
+    )
+
+
+@pytest.mark.parametrize(
+    "entrypoint", _entrypoints(), ids=lambda p: str(p.relative_to(REPO_ROOT))
+)
+def test_every_entrypoint_checks_unsupported_features(entrypoint):
+    """setup() no longer runs the moved checks, so every launcher must call this."""
+    tree = ast.parse(entrypoint.read_text())
+    rel = entrypoint.relative_to(REPO_ROOT)
+    assert _call_lines(tree, "check_unsupported_feature"), (
+        f"{rel} builds a MasterConfig but never calls check_unsupported_feature(); "
+        "add it right after the MasterConfig is built."
     )
 
 
@@ -599,3 +609,28 @@ def test_current_rollout_recovery_keys_pass():
 
 def test_absent_rollout_recovery_passes():
     check_outdated_config({"policy": {}})
+
+
+# ============================================================================
+# reject_outdated_gdpo_reward_weights
+# ============================================================================
+
+
+def test_list_gdpo_reward_weights_is_rejected():
+    with pytest.raises(ValueError, match=r"grpo\.adv_estimator\.reward_weights"):
+        check_outdated_config(
+            {"grpo": {"adv_estimator": {"name": "gdpo", "reward_weights": [1.0, 0.5]}}}
+        )
+
+
+@pytest.mark.parametrize(
+    "adv_estimator",
+    [
+        {"name": "gdpo", "reward_weights": {"correctness": 1.0, "format": 0.5}},
+        {"name": "gdpo", "reward_weights": None},
+        {"name": "gdpo"},
+    ],
+    ids=["dict", "null", "absent"],
+)
+def test_dict_or_absent_gdpo_reward_weights_passes(adv_estimator):
+    check_outdated_config({"grpo": {"adv_estimator": adv_estimator}})
