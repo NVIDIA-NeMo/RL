@@ -151,7 +151,7 @@ vLLM loads NeMo RL's vLLM plugin in every process it starts, and the plugin appl
 
 ```dockerfile
 FROM vllm/vllm-openai:v0.33.0
-COPY workspaces/nemo_rl_vllm_plugin /opt/nemo_rl_vllm_plugin
+COPY workspaces/vllm_plugins/vllm_0_33 /opt/nemo_rl_vllm_plugin
 # --no-deps keeps pip away from the image's vLLM and torch.
 RUN pip install --no-deps /opt/nemo_rl_vllm_plugin
 ```

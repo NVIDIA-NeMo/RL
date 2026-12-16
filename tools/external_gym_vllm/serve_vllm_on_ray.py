@@ -25,7 +25,7 @@ import ray
 # then applies NeMo RL's changes in every process it starts.
 INSTALL_PLUGIN = (
     "Install it in this image: pip install --no-deps "
-    "<NeMo RL checkout>/workspaces/nemo_rl_vllm_plugin"
+    "<NeMo RL checkout>/workspaces/vllm_plugins/vllm_0_33"
 )
 
 try:

@@ -17,7 +17,7 @@ This module provides a suite of tools to enable FP8 quantization for large langu
 
 ## Integration with NeMo RL
 
-NeMo RL's vLLM plugin ([`nemo_rl_vllm_plugin.fp8`](../workspaces/nemo_rl_vllm_plugin/nemo_rl_vllm_plugin/fp8.py)) changes vLLM's fp8 post-load steps, so each refit loads new weights into the same parameters. `init_fp8` turns these changes on in every vLLM process by setting `NRL_VLLM_FP8_CONFIG`. See [vLLM Patches and Plugins](vllm-patches-and-plugins.md).
+NeMo RL's vLLM plugin ([`nemo_rl_vllm_plugin.fp8`](../workspaces/vllm_plugins/vllm_0_33/nemo_rl_vllm_plugin/fp8.py)) changes vLLM's fp8 post-load steps, so each refit loads new weights into the same parameters. `init_fp8` turns these changes on in every vLLM process by setting `NRL_VLLM_FP8_CONFIG`. See [vLLM Patches and Plugins](vllm-patches-and-plugins.md).
 
 ### Weight Loading
 - A custom `load_weights` function performs on-the-fly quantization of model weights from higher-precision formats to FP8.

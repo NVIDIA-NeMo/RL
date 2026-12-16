@@ -666,7 +666,7 @@ if [[ "${SLURM_PROCID:-0}" -eq 0 ]]; then
 
   # Keep vLLM's ports inside the reserved 7000-7999 band. NeMo RL's vLLM
   # plugin keeps vLLM's message-queue sockets inside this per-engine window
-  # (workspaces/nemo_rl_vllm_plugin/nemo_rl_vllm_plugin/distributed.py).
+  # (workspaces/vllm_plugins/vllm_0_33/nemo_rl_vllm_plugin/distributed.py).
   export VLLM_PORT="${VLLM_ENGINE_PORT}"
 
   vllm_args=()

@@ -6,11 +6,13 @@ build-backend = "setuptools.build_meta"
 packages = ["nemo_rl_vllm_plugin"]
 
 [project]
-name = "nemo-rl-vllm-plugin"
+# One package per vLLM minor version (workspaces/vllm_plugins/README.md). Each has its own
+# distribution name but the same import package and entry point, so install exactly one.
+name = "nemo-rl-vllm-plugin-0-33"
 # NeMo RL's version. The vLLM versions each change supports are in the code
 # (nemo_rl_vllm_plugin.versions).
 version = "0.8.0"
-description = "Every change NeMo RL makes to vLLM, as a vLLM plugin that loads in every vLLM process."
+description = "Every change NeMo RL makes to vLLM 0.33, as a vLLM plugin that loads in every vLLM process."
 requires-python = ">=3.10"
 license = { text = "Apache 2.0" }
 # No dependencies on purpose. The code imports only the standard library, vLLM and vLLM's
