@@ -102,21 +102,6 @@ env:
           agent_server:
             type: responses_api_agents
             name: reasoning_gym_simple_agent
-    ns_tools_environment_server:
-      environment_servers:
-        _delete_key: single_agent_turn_legacy
-        legacy_agent:
-          entrypoint: app.py
-          agent_server:
-            type: responses_api_agents
-            name: ns_tools_simple_agent
-    math_formal_lean_refinement_environment_server:
-      environment_servers:
-        legacy_agent:
-          entrypoint: app.py
-          agent_server:
-            type: responses_api_agents
-            name: math_formal_lean_refinement_agent
     swerl_gen_environment_server:
       environment_servers:
         _delete_key: single_agent_turn_legacy
