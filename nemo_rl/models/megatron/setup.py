@@ -1077,13 +1077,7 @@ def setup_model_config(
     )
 
     if derive_provider_from_hf:
-        # For megatron_lm format: build the model config from the HF architecture.
-        # pretrained_path has already been resolved to a specific iter dir by
-        # validate_model_paths, so no conversion step is needed. Megatron-FSDP
-        # follows the same model-config route because its weights are loaded
-        # directly from the HF snapshot rather than a torch_dist conversion.
-        # Refit-fed policies also derive architecture from HF because they never
-        # load the source checkpoint's serialized provider.
+        # These paths need the HF architecture to construct the model provider.
         from transformers import AutoConfig
 
         hf_config_overrides = config.get("hf_config_overrides", {}) or {}
