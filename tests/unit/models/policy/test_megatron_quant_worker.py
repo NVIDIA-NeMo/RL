@@ -594,6 +594,7 @@ def test_iter_params_with_optional_kv_scales_uses_real_quant_export(monkeypatch)
     torch.testing.assert_close(output[0][1], torch.ones(1))
 
 
+@requires_weight_folding
 def test_real_quant_refit_yields_draft_weights_last(monkeypatch):
     worker = _make_real_quant_worker()
     monkeypatch.setattr(
