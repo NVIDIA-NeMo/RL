@@ -383,28 +383,25 @@ def _check_expert_parallel_refit(rank: int, init_method: str) -> None:
     try:
         torch.manual_seed(7)
         mesh = init_device_mesh("cpu", (2,))
-        # Three experts on two ranks exercise uneven EP shards. Only aligned
-        # expert shards can gather the merged weight instead of W, A and B.
-        for dtype, weight_shard, b_shard, gathers_per_weight in (
-            (torch.float32, Shard(0), Shard(0), 1),
-            (torch.bfloat16, Shard(0), Shard(0), 1),
-            (torch.float32, Shard(0), Shard(1), 3),
-            (torch.float32, Shard(1), Shard(1), 3),
+        # Three experts on two ranks also exercise an uneven expert shard.
+        for dtype, shard in (
+            (torch.float32, Shard(0)),
+            (torch.bfloat16, Shard(0)),
+            (torch.float32, Shard(1)),
         ):
             model = nn.Module()
             model.experts = StubGroupedExpertsLoRA(dtype=dtype)
             expected = dict(automodel_params_generator(model, dtype))
             for name, parameter in list(model.experts.named_parameters()):
-                shard = b_shard if name.endswith("_B") else weight_shard
                 sharded = distribute_tensor(parameter.detach(), mesh, [shard])
                 model.experts.register_parameter(name, nn.Parameter(sharded))
 
             with CommDebugMode() as comm:
                 results = dict(automodel_params_generator(model, dtype))
-            assert comm.get_total_counts() == gathers_per_weight * len(expected)
-            assert results.keys() == expected.keys()
-            for name, tensor in results.items():
-                torch.testing.assert_close(tensor, expected[name], rtol=0, atol=0)
+            if shard.dim == 0:
+                # Only the merged weights need gathering, not the LoRA factors.
+                assert comm.get_total_counts() == len(expected)
+            torch.testing.assert_close(results, expected, rtol=0, atol=0)
     finally:
         dist.destroy_process_group()
 

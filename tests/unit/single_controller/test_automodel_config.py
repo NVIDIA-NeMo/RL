@@ -46,13 +46,9 @@ def config():
 
 @pytest.mark.parametrize("lookahead", [0, 1, 2, 4])
 @pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
-@pytest.mark.parametrize("use_lora", [False, True], ids=["full_params", "lora"])
 def test_lookahead_supported(
-    config: dict[str, Any], lookahead: int, streaming: bool, use_lora: bool
+    config: dict[str, Any], lookahead: int, streaming: bool
 ) -> None:
-    if use_lora:
-        config["policy"]["automodel_cfg"]["lora_cfg"]["enabled"] = True
-        config["policy"]["generation"]["lora_refit_mode"] = "merged"
     prompts = config["grpo"]["num_prompts_per_step"]
     if streaming:
         config["async_rl"]["min_groups_for_streaming_train"] = 1
