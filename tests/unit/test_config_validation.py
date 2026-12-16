@@ -349,14 +349,19 @@ def _check_zero_train_gen_kl(config: DictConfig) -> None:
 
 
 def _check_policy_failure_kinds(config: DictConfig) -> None:
-    kinds = OmegaConf.select(config, "grpo.policy_failure_kinds")
-    if kinds is None:
-        pytest.skip("No grpo.policy_failure_kinds")
-    missing = set(DEFAULT_POLICY_FAILURE_KINDS) - set(kinds)
-    assert not missing, (
-        f"grpo.policy_failure_kinds is missing default kinds {sorted(missing)}; "
-        "a config that sets this list must also list the defaults"
-    )
+    checked = False
+    for section in ("grpo", "ppo"):
+        kinds = OmegaConf.select(config, f"{section}.policy_failure_kinds")
+        if kinds is None:
+            continue
+        checked = True
+        missing = set(DEFAULT_POLICY_FAILURE_KINDS) - set(kinds)
+        assert not missing, (
+            f"{section}.policy_failure_kinds is missing default kinds {sorted(missing)}; "
+            "a config that sets this list must also list the defaults"
+        )
+    if not checked:
+        pytest.skip("No policy_failure_kinds")
 
 
 @pytest.mark.parametrize("config_file", full_config_files)
