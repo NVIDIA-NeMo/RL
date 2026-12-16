@@ -830,3 +830,35 @@ def test_configure_generation_config_load_format_reaches_both_disagg_engines(
     )
     for role in ("prefill", "decode"):
         assert role_engine_config(configured, role)["load_format"] == "dummy"
+
+
+@pytest.mark.parametrize("filters", [{"top_p": 0.9, "top_k": 20}, {"top_k": 20}])
+def test_configure_generation_config_trtllm_requires_processed_logprobs_for_filtering(
+    filters: dict,
+) -> None:
+    """The trainer replays top-k/top-p filters, so TRT-LLM must report processed logprobs."""
+    from nemo_rl.models.generation import configure_generation_config
+
+    cfg = _config()
+    cfg.update(filters)
+    with pytest.raises(ValueError, match="logprobs_mode=processed_logprobs"):
+        configure_generation_config(dict(cfg), _LoadFormatTokenizer())
+
+    # Evaluation has no trainer to match.
+    configure_generation_config(dict(cfg), _LoadFormatTokenizer(), is_eval=True)
+
+    cfg_raw = _config(logprobs_mode="raw_logprobs")
+    cfg_raw.update(filters)
+    with pytest.raises(ValueError, match="logprobs_mode=processed_logprobs"):
+        configure_generation_config(cfg_raw, _LoadFormatTokenizer())
+
+    cfg_processed = _config(logprobs_mode="processed_logprobs")
+    cfg_processed.update(filters)
+    configure_generation_config(cfg_processed, _LoadFormatTokenizer())
+
+    with pytest.raises(
+        ValueError, match="Unsupported generation.trtllm_cfg.logprobs_mode"
+    ):
+        configure_generation_config(
+            _config(logprobs_mode="invalid"), _LoadFormatTokenizer()
+        )
