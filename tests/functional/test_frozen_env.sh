@@ -65,8 +65,12 @@ trap cleanup EXIT
 echo "Copying codebase to temporary directory..."
 cd "$PROJECT_ROOT"
 # Add --git-dir and --work-tree to ensure we can run git without the safe.directory check
+# Leave out Megatron-LM's own megatron.bridge package, like code_snapshot.sh: CI drops it from
+# the checkout, so git still lists those files but they are not on disk.
+MLM_BRIDGE_PREFIX=3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM/megatron/bridge/
 rsync -a --files-from=<(
-    git --git-dir="$PROJECT_ROOT/.git" --work-tree="$PROJECT_ROOT" ls-files --recurse-submodules --cached --full-name
+    git --git-dir="$PROJECT_ROOT/.git" --work-tree="$PROJECT_ROOT" ls-files --recurse-submodules --cached --full-name \
+        | awk -v p="$MLM_BRIDGE_PREFIX" 'index($0, p) != 1'
 ) ./ "$TEMP_DIR/"
 
 # Also copy .git directories so fingerprint check can determine submodule commits

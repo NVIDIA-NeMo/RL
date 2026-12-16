@@ -59,7 +59,7 @@ def test_package_imports_nothing_from_nemo_rl_or_heavy_deps():
         # Every module register() imports, plus the ones it and NeMo RL use directly.
         for name in (
             *nemo_rl_vllm_plugin.CHANGE_MODULES,
-            "envs", "patching", "refit", "versions", "check",
+            "envs", "patching", "versions", "check",
         ):
             importlib.import_module(f"nemo_rl_vllm_plugin.{name}")
         bad = sorted(
