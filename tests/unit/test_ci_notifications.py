@@ -17,7 +17,7 @@ from pathlib import Path
 import yaml
 
 WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/cicd-main.yml"
-ACTION = "NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@631c404d00a9e60afc591cd071d35d2e18f82fc6"
+ACTION = "NVIDIA-NeMo/FW-CI-templates/.github/actions/notify-ci-failure@4c0274a4cbeadc6a8b58bc071c8cda6647756529"
 
 
 def test_nightly_notification_reports_all_direct_job_results() -> None:
@@ -32,6 +32,7 @@ def test_nightly_notification_reports_all_direct_job_results() -> None:
     assert step["with"] == {
         "needs-json": "${{ toJSON(needs) }}",
         "webhook": "${{ secrets.SLACK_GITHUB_CI_WEBHOOK }}",
+        "mention-group-id": "${{ vars.SLACK_NIGHTLY_ALERT_GROUP_IDS }}",
     }
     # No failed-run checkout, hand-built payload, or unchecked curl remains.
     assert "run" not in step

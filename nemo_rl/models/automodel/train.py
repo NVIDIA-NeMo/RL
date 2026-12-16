@@ -782,7 +782,6 @@ class LossPostProcessor:
         local_vocab_group = None
         if (
             chunk_size is not None
-            and token_layout is None
             and self.loss_fn.input_type == LossInputType.LOGPROB
             and not need_top_k_or_top_p_filtering(self.sampling_params)
             and not isinstance(logits, DTensor)

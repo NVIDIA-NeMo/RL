@@ -114,6 +114,39 @@ class PackedCaptureLogprobs:
         self._closed = True
 
 
+def load_draft_weights_with_stable_kv_buffers(
+    draft_model: Any,
+    weights: list[tuple[str, "torch.Tensor"]],
+    *,
+    vllm_version: str,
+) -> None:
+    """Refresh the draft while retaining the KV buffer addresses CUDA graphs use."""
+    import torch
+
+    if vllm_version != "0.33.0":
+        raise RuntimeError(
+            f"DSpark/DFlash draft refit requires vLLM 0.33.0 for stable context KV "
+            f"buffers, but found {vllm_version}. Install the pinned vLLM or "
+            "revalidate the context KV buffer layout before updating the patch."
+        )
+    backbone = getattr(draft_model, "model", None)
+    # The Qwen3 DSpark and DFlash loaders rebuild these private context KV tensors.
+    buffer_names = ("_fused_kv_weight", "_fused_kv_bias", "_k_norm_weights")
+    buffers = {name: getattr(backbone, name, None) for name in buffer_names}
+    draft_model.load_weights(weights=weights)
+    for name, captured in buffers.items():
+        if captured is None:
+            continue
+        updated = getattr(backbone, name)
+        if updated is captured:
+            continue
+        if updated is None or updated.shape != captured.shape:
+            raise RuntimeError(f"Draft refit changed the layout of {name}.")
+        with torch.inference_mode():
+            captured.copy_(updated)
+        setattr(backbone, name, captured)
+
+
 def _get_vllm_file(relative_path: str) -> str:
     """Return absolute path to a vLLM file or raise if it cannot be found.
 
@@ -1393,7 +1426,8 @@ def _apply_vllm_patches(
     *,
     extra_env_vars: list[str] | None = None,
 ) -> None:
-    # Import lazily so importing the worker module does not import vLLM.
+    # Keep the generation environment's dependencies out of worker module imports.
+    from transformers import CONFIG_MAPPING, AutoConfig
     from vllm.logger import init_logger
 
     patch_logger = init_logger("vllm_patch")
@@ -1407,3 +1441,12 @@ def _apply_vllm_patches(
     _patch_vllm_radio_final_layernorm(patch_logger)
     _patch_vllm_nano_vl_projector_loader(patch_logger)
     _patch_vllm_glm_decoder_sequence_parallel_moe(patch_logger)
+
+    # ModelFlag calls AutoConfig before vLLM registers Flint. Remove when the
+    # vLLM environment uses Transformers >= 5.21.0 (huggingface/transformers#49824).
+    if "flint" not in CONFIG_MAPPING:
+        from vllm.transformers_utils import configs
+
+        # External Gym pools can use older vLLM images without Flint support.
+        if hasattr(configs, "FlintConfig"):
+            AutoConfig.register("flint", configs.FlintConfig)
