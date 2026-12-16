@@ -33,6 +33,11 @@ from nemo_rl.algorithms.loss import (
 from nemo_rl.algorithms.loss.clipped_pg import clipped_pg_diagnostic_metrics
 from nemo_rl.algorithms.loss.interfaces import MetricNormalizer
 from nemo_rl.algorithms.loss.loss_functions import CrossTokenizerDistillationLossFn
+from nemo_rl.algorithms.loss.raw_iw import (
+    RAW_IW_HISTOGRAM_KEY,
+    raw_iw_histogram,
+    raw_iw_percentiles,
+)
 from nemo_rl.algorithms.utils import calculate_kl
 from nemo_rl.algorithms.x_token.loss_utils import (
     build_exact_token_map,
@@ -583,6 +588,98 @@ def test_clipped_pg_loss_reinforce_mode():
         **loss_input,
     )
     torch.testing.assert_close(actual_loss, expected_loss)
+
+
+@pytest.mark.parametrize("metrics_level", ["full", "minimal"])
+@pytest.mark.parametrize("use_correction", [True, False])
+def test_raw_iw_percentiles_preserve_loss_and_gradients(
+    metrics_level: str, use_correction: bool
+) -> None:
+    data, _, _, _ = _setup_clipped_pg_test_data(batch_size=2, seq_len=5, device="cpu")
+    data["advantages"].fill_(1)
+    data["generation_logprobs"].fill_(-math.log(8))
+    data["prev_logprobs"].fill_(-math.log(2.1))
+    data["token_mask"][0, 3] = 0
+    data["sample_mask"][1] = 0
+    current = torch.full((2, 4), -math.log(2), requires_grad=True)
+    inputs = dict(
+        data=data,
+        next_token_logprobs=current,
+        global_valid_seqs=torch.tensor(1),
+        global_valid_toks=torch.tensor(2),
+        policy_support_mask=torch.tensor([[True, True, True, False], [True] * 4]),
+    )
+    config = ClippedPGLossConfig(
+        reference_policy_kl_penalty=0.0,
+        metrics_level=metrics_level,
+        use_importance_sampling_correction=use_correction,
+        truncated_importance_sampling_type="tis" if use_correction else None,
+        truncated_importance_sampling_ratio=2.0 if use_correction else None,
+    )
+    baseline = ClippedPGLossFn(config)
+    expected_loss, expected_metrics = baseline(**inputs)
+    assert RAW_IW_HISTOGRAM_KEY not in baseline.metric_normalizations
+    assert RAW_IW_HISTOGRAM_KEY not in expected_metrics
+
+    loss_fn = ClippedPGLossFn(config.model_copy(update={"raw_iw_percentiles": True}))
+    loss, metrics = loss_fn(**inputs)
+    assert loss_fn.metric_normalizations[RAW_IW_HISTOGRAM_KEY] == MetricNormalizer.NONE
+    histogram = metrics.pop(RAW_IW_HISTOGRAM_KEY)
+    assert histogram.sum() == 2
+    assert raw_iw_percentiles([histogram])["raw_iw_p50"] == pytest.approx(4, rel=0.011)
+    assert metrics == pytest.approx(expected_metrics)
+    torch.testing.assert_close(loss, expected_loss)
+    torch.testing.assert_close(
+        torch.autograd.grad(loss, current), torch.autograd.grad(expected_loss, current)
+    )
+
+
+def test_raw_iw_counts_each_included_token_once_with_fractional_loss_weights() -> None:
+    data, _, _, _ = _setup_clipped_pg_test_data(batch_size=3, seq_len=2, device="cpu")
+    data["sample_mask"] = torch.tensor([0.25, 1.0, 0.25])
+    data["generation_logprobs"][:, 1] = torch.tensor([0.0, -math.log(8), -100.0])
+    loss_fn = ClippedPGLossFn(
+        ClippedPGLossConfig(raw_iw_percentiles=True, reference_policy_kl_penalty=0.0)
+    )
+    _, metrics = loss_fn(
+        data=data,
+        next_token_logprobs=torch.zeros((3, 1)),
+        global_valid_seqs=data["sample_mask"].sum(),
+        global_valid_toks=data["sample_mask"].sum(),
+    )
+    histogram = metrics[RAW_IW_HISTOGRAM_KEY]
+    assert histogram.sum() == 3
+    percentiles = raw_iw_percentiles([histogram])
+    assert percentiles["raw_iw_nonfinite_tokens"] == 1
+    assert percentiles["raw_iw_p50"] == pytest.approx(1, rel=0.011)
+
+
+def test_raw_iw_tails_and_nonfinite_tokens() -> None:
+    delta = torch.tensor(
+        [-1000.0, 0.0, 0.0, 30.0, 100.0, math.nan, math.inf, -math.inf]
+    )
+    histogram = raw_iw_histogram(
+        current_logprobs=delta,
+        generation_logprobs=torch.zeros_like(delta),
+        mask=torch.tensor([1, 1, 1, 1, 1, 1, 0, 1]),
+    )
+    metrics = raw_iw_percentiles([histogram])
+    assert metrics["raw_iw_nonfinite_tokens"] == 3
+    assert metrics["raw_iw_below_histogram_range_fraction"] == 0.25
+    assert metrics["raw_iw_above_histogram_range_fraction"] == 0.25
+    assert metrics["raw_iw_p0_1"] == metrics["raw_iw_p25"] == 2**-32
+    assert metrics["raw_iw_p75"] == pytest.approx(1, rel=0.011)
+    assert metrics["raw_iw_p99_9"] == 2**32
+
+
+@pytest.mark.parametrize("weight", [0.0, 1.0])
+def test_raw_iw_without_finite_tokens(weight: float) -> None:
+    histogram = raw_iw_histogram(
+        current_logprobs=torch.tensor([math.nan]),
+        generation_logprobs=torch.zeros(1),
+        mask=torch.tensor([weight]),
+    )
+    assert raw_iw_percentiles([histogram]) == {"raw_iw_nonfinite_tokens": weight}
 
 
 @pytest.mark.parametrize("force_on_policy_ratio", [False, True])

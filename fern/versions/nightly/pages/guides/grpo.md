@@ -850,7 +850,7 @@ The option is rejected for other estimators, with `normalize_rewards: false`, an
 ## Metrics
 This feature is controlled by the parameters `wandb_name` and `tb_name`. We track a few metrics during training for scientific experimentation and to validate correctness as the run progresses.
 
-`loss_fn.metrics_level` defaults to `full`, preserving all diagnostics described below. Set it to `minimal` to skip optional diagnostic kernels; the loss and objective bookkeeping remain unchanged. Both modes report `token_mult_prob_error`, `token_abs_logprob_error`, and `gen_prev_logprob_mismatch_tokens` to monitor training–generation logprob mismatch.
+`loss_fn.metrics_level` defaults to `full`, enabling the standard diagnostics below. Set it to `minimal` to skip optional diagnostic kernels; the loss and objective bookkeeping remain unchanged. Both modes report `token_mult_prob_error`, `token_abs_logprob_error`, and `gen_prev_logprob_mismatch_tokens` to monitor training–generation logprob mismatch.
 `loss_fn.enable_torch_compile` can be enabled separately to compile the tensor-only actor objective (it is opt-in because backend and distributed-layout support should be validated first).
 
 ### Multiplicative Token Probability Error
@@ -910,6 +910,25 @@ This is simply $\frac{1}{|T|}\sum_{t \in \text{tokens}}\text{exp}(\text{log}(\pi
 Similar to [Multiplicative Token Probability Error](#multiplicative-token-probability-error), this is a measure of how far off your inference backend is from your training framework. However, this metric is meant to find the bias in that error, rather than the variance, as it does not take the absolute value of the error. With some noise, this should hover around 1.
 
 This metric is always reported when `loss_fn.metrics_level` is `full`. In `minimal` mode, it is only reported when `use_importance_sampling_correction` is enabled. The per-token version (without the mean) is used in the loss function when [Importance Sampling Correction](#importance-sampling-correction) is enabled.
+
+### Raw importance-weight percentiles
+
+Set `loss_fn.raw_iw_percentiles: true` in GRPO or PPO to see how far individual token probabilities drift from generation.
+This option defaults to `false` and works at both metrics levels, even with importance sampling correction disabled.
+It measures `exp(current_logprob - generation_logprob)` for tokens in the policy loss mask, before truncation and independently of sequence-level correction.
+Full-vocabulary on-policy distillation has no sampled-token objective and cannot use this option.
+
+The median (`raw_iw_p50`) can stay near one even when the upper tail (`raw_iw_p99_9`) grows.
+The estimates pool token counts across microbatches and data-parallel workers using 32 bins per factor of two.
+Each included token counts once, even when its loss multiplier is fractional.
+With multiple PPO policy epochs, the reported distribution covers the last policy epoch.
+Reported percentiles include 0.1, 1, every fifth percentile from 5 through 95, 99 and 99.9.
+
+The histogram spans $[2^{-32}, 2^{32})$.
+Check `raw_iw_below_histogram_range_fraction` and `raw_iw_above_histogram_range_fraction` when a percentile reaches either bound.
+`raw_iw_nonfinite_tokens` counts masked-in tokens with nonfinite log ratios or FP32 exponential overflow.
+These tokens are excluded from the percentiles and range fractions.
+If no finite tokens remain, only the nonfinite count is reported.
 
 ### Entropy
 This feature is controlled by the parameter `approx_entropy`. It estimates the entropy of the policy distribution, which can be used to encourage exploration and prevent premature convergence during training. We roughly approximate the entropy of the LLM's distribution throughout training by calculating:

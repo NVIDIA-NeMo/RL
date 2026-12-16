@@ -222,6 +222,7 @@ def test_enabled_opd_full_switches_to_the_opd_full_input():
             "sequence_level_importance_ratios",
         ),
         ({"use_importance_sampling_correction": True}, "exact expectation"),
+        ({"raw_iw_percentiles": True}, "raw_iw_percentiles"),
         (
             {"truncated_importance_sampling_type": "tis"},
             "truncated_importance_sampling_type",

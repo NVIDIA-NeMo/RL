@@ -68,6 +68,7 @@ from nemo_rl.algorithms.loss.interfaces import (
     get_objective_reduction,
 )
 from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossFn
+from nemo_rl.algorithms.loss.raw_iw import RAW_IW_HISTOGRAM_KEY
 from nemo_rl.algorithms.loss.utils import (
     metric_normalizer_scales,
     rescale_loss_metrics,
@@ -1676,7 +1677,7 @@ class MegatronPolicyWorkerImpl(
                     for x in losses_reduced:
                         loss_metrics = {}
                         for k in x.keys():
-                            if "_min" in k or "_max" in k:
+                            if k == RAW_IW_HISTOGRAM_KEY or "_min" in k or "_max" in k:
                                 loss_metrics[k] = x[k]
                             else:
                                 loss_metrics[k] = x[k] / num_global_batches
