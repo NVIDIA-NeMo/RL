@@ -161,9 +161,13 @@ jobs:
             doc:
               - '**.md'
               - docs/**
+              - fern/versions/*.yml
+              - fern/versions/*/pages/**
             src:
               - '!**.md'
               - '!docs/**'
+              - '!fern/versions/*.yml'
+              - '!fern/versions/*/pages/**'
 
       - name: Evaluate conditions
         id: evaluate
