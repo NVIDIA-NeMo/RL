@@ -116,6 +116,42 @@ def aggregate_step_metrics(train_result: dict[str, Any]) -> dict[str, Any]:
     return metrics
 
 
+_MULTI_MINIBATCH_SUM_KEYS: frozenset[str] = frozenset(
+    {TOTAL_FLOPS_KEY, "global_valid_seqs", "global_valid_toks"}
+)
+
+
+def aggregate_minibatch_step_metrics(
+    train_results: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Aggregate ``finish_train_step`` outputs across policy minibatches in one RL step."""
+    if not train_results:
+        return {}
+    if len(train_results) == 1:
+        return aggregate_step_metrics(train_results[0])
+
+    per_mb = [aggregate_step_metrics(r) for r in train_results]
+    all_keys = list(dict.fromkeys(k for m in per_mb for k in m))
+    out: dict[str, Any] = {}
+    for k in all_keys:
+        vals = [m[k] for m in per_mb if k in m]
+        if k == "num_ranks":
+            out[k] = int(vals[0])
+        elif k in _MULTI_MINIBATCH_SUM_KEYS or k.startswith(
+            "routed_experts_deferred_fallback/"
+        ):
+            out[k] = float(np.sum(vals))
+        elif k in _MB_METRIC_MIN:
+            valid = [x for x in vals if x != -1.0]
+            out[k] = float(np.min(valid)) if valid else -1.0
+        elif k in _MB_METRIC_MAX:
+            valid = [x for x in vals if x != -1.0]
+            out[k] = float(np.max(valid)) if valid else -1.0
+        else:
+            out[k] = float(np.mean(vals))
+    return out
+
+
 @dataclass(frozen=True)
 class RewardPartial:
     """One advantage-stage call's reward sums, already reduced.

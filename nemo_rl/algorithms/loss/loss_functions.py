@@ -45,6 +45,10 @@ from nemo_rl.algorithms.loss.interfaces import (
     MetricNormalizer,
     make_objective_reduction,
 )
+from nemo_rl.algorithms.loss.epro import (
+    compute_epro_token_loss,
+    compute_epro_transport_terms,
+)
 from nemo_rl.algorithms.loss.score_centering import compute_score_centering_term
 from nemo_rl.algorithms.utils import (
     calculate_kl,
@@ -268,6 +272,17 @@ class ClippedPGLossConfig(BaseModel, extra="allow"):
     # weighted score. Needs policy.generation.top_logprobs > 0; supports IS off,
     # token-level untruncated IS, TIS, ICEPOP and adaptive-ppo-clip.
     score_centering: bool = False
+    # EPRO (arXiv:2611.32810): Execution-Policy Robust Optimization with
+    # Transported Score Centering (TSC) and Shift-Aware Soft Clipping (SSC).
+    # Mutually exclusive with score_centering; needs policy.generation.top_logprobs > 0
+    # and the rollout-checkpoint prev_logprobs pass (force_on_policy_ratio=false).
+    epro: bool = False
+    # Upper cap C on the transported importance weight mhat(a)/mu_0(a); None disables capping.
+    epro_tis_cap: Optional[float] = Field(default=2.0, gt=0.0)
+    # Policy Shift threshold tau where SSC attenuation begins on outward updates.
+    epro_ssc_tau: float = Field(default=0.125, ge=0.0)
+    # Positive scale sigma controlling SSC exponential attenuation strength.
+    epro_ssc_sigma: float = Field(default=0.0625, gt=0.0)
 
     @model_validator(mode="after")
     def reject_removed_loss_selector(self) -> "ClippedPGLossConfig":
@@ -292,6 +307,7 @@ class ClippedPGLossDataDict(TypedDict):
     sample_mask: torch.Tensor
     sampler_topk_token_ids: NotRequired[torch.Tensor]
     sampler_topk_logprobs: NotRequired[torch.Tensor]
+    prev_logprobs_at_sampler_topk: NotRequired[torch.Tensor]
     group_token_mean_inverse_tokens: NotRequired[torch.Tensor]
     __extra__: Any
 
@@ -566,6 +582,36 @@ class ClippedPGLossFn(LossFunction):
             else "off"
         )
 
+        self.epro = cfg.epro
+        self.epro_tis_cap = cfg.epro_tis_cap
+        self.epro_ssc_tau = cfg.epro_ssc_tau
+        self.epro_ssc_sigma = cfg.epro_ssc_sigma
+        if self.epro:
+            assert not self.score_centering, (
+                "epro and score_centering are mutually exclusive; epro includes "
+                "Transported Score Centering"
+            )
+            assert self.opd_full is None and not use_fused_linear_logprobs, (
+                "epro needs the policy-gradient loss on full logits"
+            )
+            assert not self.force_on_policy_ratio, (
+                "epro requires the rollout-checkpoint prev_logprobs pass; set "
+                "force_on_policy_ratio=False"
+            )
+            assert (
+                not self.use_importance_sampling_correction
+                and self.truncated_importance_sampling_type is None
+                and not self.sequence_level_importance_ratios
+            ), (
+                "epro applies its own transported importance weight capped at "
+                "epro_tis_cap; disable use_importance_sampling_correction and "
+                "sequence_level_importance_ratios"
+            )
+            assert not self.use_cispo and not self.disable_ppo_ratio, (
+                "epro replaces the clipped actor objective; disable use_cispo "
+                "and disable_ppo_ratio"
+            )
+
         # Advertise, per returned metric, the global denominator it was
         # normalized by (see MetricNormalizer). Built here — next to the flags
         # that pick the denominators — so split-API trainers can undo the
@@ -644,6 +690,18 @@ class ClippedPGLossFn(LossFunction):
         if self.score_centering:
             self.metric_normalizations["score_centering_head_mass"] = (
                 MetricNormalizer.TOKENS
+            )
+        if self.epro:
+            self.metric_normalizations.update(
+                {
+                    "epro_head_mass": MetricNormalizer.TOKENS,
+                    "epro_log_z": MetricNormalizer.TOKENS,
+                    "epro_policy_shift": MetricNormalizer.TOKENS,
+                    "epro_tis_weight": MetricNormalizer.TOKENS,
+                    "epro_tis_oob_ratio": MetricNormalizer.TOKENS,
+                    "epro_ssc_gate": MetricNormalizer.TOKENS,
+                    "epro_ssc_attenuated_frac": MetricNormalizer.TOKENS,
+                }
             )
         if self.opd_full is not None:
             # opd_full returns its own metric set from _opd_full_call; the
@@ -879,7 +937,7 @@ class ClippedPGLossFn(LossFunction):
         curr_logprobs = torch.where(mask.bool(), curr_logprobs, 0.0)
         prev_logprobs = torch.where(mask.bool(), prev_logprobs, 0.0)
         generation_logprobs = torch.where(mask.bool(), generation_logprobs, 0.0)
-        if self.score_centering:
+        if self.score_centering or self.epro:
             advantages = torch.where(mask.bool(), advantages.detach(), 0.0)
         if self.seq_logprob_error_in_loss:
             seq_error_metrics["seq_logprob_error_valid_tokens"] = mask.sum().item()
@@ -1086,63 +1144,139 @@ class ClippedPGLossFn(LossFunction):
         else:
             importance_weights_to_use = None
 
-        if self.enable_torch_compile and self._compiled_actor_objective is None:
-            self._compiled_actor_objective = torch.compile(
-                clipped_pg_actor_objective,
-                dynamic=True,
-                fullgraph=True,
-                mode="max-autotune-no-cudagraphs",
-            )
-        actor_objective = self._compiled_actor_objective or clipped_pg_actor_objective
-        actor_loss, ratios, ratios_clamped = actor_objective(
-            curr_logprobs,
-            prev_logprobs=prev_logprobs,
-            advantages=advantages,
-            token_mask=token_mask,
-            mask=mask,
-            sample_mask=sample_mask,
-            importance_weights=importance_weights_to_use,
-            objective_denominator=objective_denominator,
-            ratio_clip_min=self.ratio_clip_min,
-            ratio_clip_max=self.ratio_clip_max,
-            ratio_clip_c=(self.ratio_clip_c if self.ratio_clip_c is not None else -1.0),
-            disable_ppo_ratio=self.disable_ppo_ratio,
-            force_on_policy_ratio=self.force_on_policy_ratio,
-            sequence_level_importance_ratios=self.sequence_level_importance_ratios,
-            use_cispo=self.use_cispo,
-            reduction=self.objective_reduction,
-            per_response_weights=per_response_weights,
-        )
-
         score_centering_metrics: dict[str, Tensor] = {}
-        if self.score_centering:
+        if self.epro:
             assert policy_logprobs_at_sampler_topk is not None, (
-                "score_centering requires policy_logprobs_at_sampler_topk from prepare_loss_input"
+                "epro requires policy_logprobs_at_sampler_topk from prepare_loss_input"
             )
-            centering, head_mass = compute_score_centering_term(
-                policy_logprobs_at_sampler_topk,
-                sampler_topk_logprobs=data["sampler_topk_logprobs"][:, 1:],
-                importance_sampling_mode=self._score_centering_is_mode,
-                is_bounds=self._get_score_centering_is_bounds(),
-                token_mask=mask,
-                # Score centering under top-k/top-p always replays the sampler's
-                # support; only filtering supplies policy_support_mask.
-                sampler_replay=policy_support_mask is not None,
-                adaptive_ppo_clip_advantages=advantages,
-                adaptive_ppo_clip_outer_bound=self.truncated_importance_sampling_adaptive_outer_bound,
+            assert "prev_logprobs_at_sampler_topk" in data, (
+                "epro requires prev_logprobs_at_sampler_topk from the rollout-checkpoint logprob pass"
             )
-            # Reduce the correction exactly like the actor objective it corrects.
-            actor_loss = actor_loss + self.objective_reduction.reduce(
-                advantages * centering,
+            epro_correction, epro_log_z, epro_shift, epro_head_mass = (
+                compute_epro_transport_terms(
+                    policy_logprobs_at_sampler_topk,
+                    prev_logprobs_at_sampler_topk=data["prev_logprobs_at_sampler_topk"][
+                        :, 1:
+                    ],
+                    sampler_topk_logprobs=data["sampler_topk_logprobs"][:, 1:],
+                    token_mask=mask,
+                    sampler_replay=policy_support_mask is not None,
+                )
+            )
+            epro_token_loss, epro_stats = compute_epro_token_loss(
+                curr_logprobs,
+                prev_logprobs=prev_logprobs,
+                advantages=advantages,
+                correction=epro_correction,
+                log_z=epro_log_z,
+                policy_shift=epro_shift,
+                mask=mask,
+                tis_cap=self.epro_tis_cap,
+                ssc_tau=self.epro_ssc_tau,
+                ssc_sigma=self.epro_ssc_sigma,
+            )
+            actor_loss = self.objective_reduction.reduce(
+                epro_token_loss,
                 token_mask=token_mask,
                 sample_mask=sample_mask,
                 mask=mask,
                 denominator=objective_denominator,
                 per_response_weights=per_response_weights,
             )
-            score_centering_metrics["score_centering_head_mass"] = masked_mean(
-                head_mass, mask, global_normalization_factor=global_valid_toks
+            ratios = torch.exp(curr_logprobs.detach() - prev_logprobs.detach())
+            ratios_clamped = epro_stats["w_capped"] * epro_stats["kappa"]
+            score_centering_metrics = {
+                "epro_head_mass": masked_mean(
+                    epro_head_mass, mask, global_normalization_factor=global_valid_toks
+                ),
+                "epro_log_z": masked_mean(
+                    epro_log_z, mask, global_normalization_factor=global_valid_toks
+                ),
+                "epro_policy_shift": masked_mean(
+                    epro_shift, mask, global_normalization_factor=global_valid_toks
+                ),
+                "epro_tis_weight": masked_mean(
+                    epro_stats["w_capped"],
+                    mask,
+                    global_normalization_factor=global_valid_toks,
+                ),
+                "epro_tis_oob_ratio": masked_mean(
+                    epro_stats["w_oob"],
+                    mask,
+                    global_normalization_factor=global_valid_toks,
+                ),
+                "epro_ssc_gate": masked_mean(
+                    epro_stats["kappa"],
+                    mask,
+                    global_normalization_factor=global_valid_toks,
+                ),
+                "epro_ssc_attenuated_frac": masked_mean(
+                    epro_stats["attenuated"],
+                    mask,
+                    global_normalization_factor=global_valid_toks,
+                ),
+            }
+        else:
+            if self.enable_torch_compile and self._compiled_actor_objective is None:
+                self._compiled_actor_objective = torch.compile(
+                    clipped_pg_actor_objective,
+                    dynamic=True,
+                    fullgraph=True,
+                    mode="max-autotune-no-cudagraphs",
+                )
+            actor_objective = (
+                self._compiled_actor_objective or clipped_pg_actor_objective
             )
+            actor_loss, ratios, ratios_clamped = actor_objective(
+                curr_logprobs,
+                prev_logprobs=prev_logprobs,
+                advantages=advantages,
+                token_mask=token_mask,
+                mask=mask,
+                sample_mask=sample_mask,
+                importance_weights=importance_weights_to_use,
+                objective_denominator=objective_denominator,
+                ratio_clip_min=self.ratio_clip_min,
+                ratio_clip_max=self.ratio_clip_max,
+                ratio_clip_c=(
+                    self.ratio_clip_c if self.ratio_clip_c is not None else -1.0
+                ),
+                disable_ppo_ratio=self.disable_ppo_ratio,
+                force_on_policy_ratio=self.force_on_policy_ratio,
+                sequence_level_importance_ratios=self.sequence_level_importance_ratios,
+                use_cispo=self.use_cispo,
+                reduction=self.objective_reduction,
+                per_response_weights=per_response_weights,
+            )
+
+            if self.score_centering:
+                assert policy_logprobs_at_sampler_topk is not None, (
+                    "score_centering requires policy_logprobs_at_sampler_topk from prepare_loss_input"
+                )
+                centering, head_mass = compute_score_centering_term(
+                    policy_logprobs_at_sampler_topk,
+                    sampler_topk_logprobs=data["sampler_topk_logprobs"][:, 1:],
+                    importance_sampling_mode=self._score_centering_is_mode,
+                    is_bounds=self._get_score_centering_is_bounds(),
+                    token_mask=mask,
+                    # Score centering under top-k/top-p always replays the sampler's
+                    # support; only filtering supplies policy_support_mask.
+                    sampler_replay=policy_support_mask is not None,
+                    adaptive_ppo_clip_advantages=advantages,
+                    adaptive_ppo_clip_outer_bound=self.truncated_importance_sampling_adaptive_outer_bound,
+                )
+                # Reduce the correction exactly like the actor objective it corrects.
+                actor_loss = actor_loss + self.objective_reduction.reduce(
+                    advantages * centering,
+                    token_mask=token_mask,
+                    sample_mask=sample_mask,
+                    mask=mask,
+                    denominator=objective_denominator,
+                    per_response_weights=per_response_weights,
+                )
+                score_centering_metrics["score_centering_head_mass"] = masked_mean(
+                    head_mass, mask, global_normalization_factor=global_valid_toks
+                )
 
         # Metric: sampling importance ratio (mean over samples)
         # See: docs/guides/grpo.md#sampling-importance-ratio

@@ -47,6 +47,7 @@ from nemo_rl.data_plane.schema import (
     INVALID_TOOL_CALL_MASK,
     MALFORMED_THINKING_MASK,
     OPD_FULL_FIELDS,
+    PREV_LOGPROBS_AT_SAMPLER_TOPK_FIELD,
     SAMPLER_TOPK_FIELDS,
     Layout,
 )
@@ -71,6 +72,7 @@ _TEXT_TOKEN_ALIGNED_FIELDS = frozenset(
         "sample_mask",
         "routed_experts",
         *SAMPLER_TOPK_FIELDS,
+        PREV_LOGPROBS_AT_SAMPLER_TOPK_FIELD,
         INVALID_TOOL_CALL_MASK,
         MALFORMED_THINKING_MASK,
     }

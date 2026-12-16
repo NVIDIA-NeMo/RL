@@ -417,17 +417,24 @@ class TQPolicy(TQDriverMixin, Policy):
         self,
         meta: KVBatchMeta,
         micro_batch_size: Optional[int] = None,
+        collect_sampler_topk_logprobs: bool = False,
     ) -> None:
         generation_cfg = self.cfg.get("generation")
         replay = generation_cfg is not None and sampler_replay_enabled(generation_cfg)
+        common_kwargs: dict[str, Any] = {"micro_batch_size": micro_batch_size}
+        if collect_sampler_topk_logprobs:
+            common_kwargs["collect_sampler_topk_logprobs"] = True
         self._logprob_dispatch(
             meta,
             task_name="prev_lp",
             worker_method="get_logprobs_presharded",
-            common_kwargs={"micro_batch_size": micro_batch_size},
+            common_kwargs=common_kwargs,
             include_router_replay=True,
-            # Replay renormalizes prev logprobs over the captured sampler support.
-            extra_fields=SAMPLER_TOPK_FIELDS if replay else (),
+            # Replay renormalizes prev logprobs over the captured sampler support;
+            # EPRO also collects prev_logprobs_at_sampler_topk over those IDs.
+            extra_fields=(
+                SAMPLER_TOPK_FIELDS if (replay or collect_sampler_topk_logprobs) else ()
+            ),
         )
 
     def get_reference_policy_logprobs_from_meta(

@@ -55,6 +55,7 @@ from nemo_rl.data_plane.schema import (
     MICRO_BATCH_LENGTHS,
     MICROBATCH_PADDED_FIELDS,
     PPO_VALUE_FIELDS,
+    PREV_LOGPROBS_AT_SAMPLER_TOPK_FIELD,
     ROUTE_PASSTHROUGH_FLAG,
     ROUTE_PLAN_TAG,
     ROUTED_EXPERTS_ENCODING_FIELD,
@@ -1105,11 +1106,14 @@ class TQWorkerMixin:
         self,
         meta: "KVBatchMeta",
         micro_batch_size: Optional[int] = None,
+        collect_sampler_topk_logprobs: bool = False,
     ) -> None:
         """Per-rank logprob entrypoint. Fetch → packing prep → run → write back.
 
         Returns ``None`` — the per-token tensor is committed to TQ via
-        :meth:`_write_back_result_field` under ``prev_logprobs``;
+        :meth:`_write_back_result_field` under ``prev_logprobs`` (and under
+        ``prev_logprobs_at_sampler_topk`` when ``collect_sampler_topk_logprobs``
+        is enabled);
         Callers fetch it through :meth:`TQPolicy.read_from_dataplane` —
         skipping the Ray plasma roundtrip on the (B, S) tensor.
         ``del result`` drops the local reference before returning so the
@@ -1117,9 +1121,14 @@ class TQWorkerMixin:
         """
         data = self._fetch(meta)
         data = self._attach_or_repack_pack_metadata(data, meta)
+        get_logprobs_kwargs: dict[str, Any] = {
+            "data": data,
+            "micro_batch_size": micro_batch_size,
+        }
+        if collect_sampler_topk_logprobs:
+            get_logprobs_kwargs["collect_sampler_topk_logprobs"] = True
         result: BatchedDataDict[Any] = self.get_logprobs(  # type: ignore[attr-defined]
-            data=data,
-            micro_batch_size=micro_batch_size,
+            **get_logprobs_kwargs,
         )
         self._write_back_result_field(
             meta,
@@ -1127,6 +1136,13 @@ class TQWorkerMixin:
             result_key="logprobs",
             tq_field="prev_logprobs",
         )
+        if collect_sampler_topk_logprobs:
+            self._write_back_result_field(
+                meta,
+                result,
+                result_key="sampler_topk_logprobs",
+                tq_field=PREV_LOGPROBS_AT_SAMPLER_TOPK_FIELD,
+            )
         del result
 
     @accepts_trace_context

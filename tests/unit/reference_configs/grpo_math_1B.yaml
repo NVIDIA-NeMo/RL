@@ -152,6 +152,12 @@ loss_fn:
   # Score centering (https://arxiv.org/abs/2609.20807): subtract the sampler-expected
   # score per token, using the captured top-k (needs policy.generation.top_logprobs > 0).
   score_centering: false
+  # EPRO (https://arxiv.org/abs/2611.32810): Transported Score Centering + Shift-Aware
+  # Soft Clipping (mutually exclusive with score_centering; needs top_logprobs > 0).
+  epro: false
+  epro_tis_cap: 2.0
+  epro_ssc_tau: 0.125
+  epro_ssc_sigma: 0.0625
 
 checkpointing:
   enabled: true
