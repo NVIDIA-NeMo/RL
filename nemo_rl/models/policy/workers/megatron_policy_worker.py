@@ -154,6 +154,10 @@ from nemo_rl.models.megatron.train import (
     should_reduce_loss_across_context_parallel,
     strip_context_parallel_local_loss_metric,
 )
+from nemo_rl.models.megatron.version_snapshots import (
+    VersionSnapshots,
+    ddp_local_param_shards,
+)
 from nemo_rl.models.policy import Fp4Config, PolicyConfig
 from nemo_rl.models.policy.interfaces import (
     ColocatablePolicyInterface,
@@ -192,7 +196,14 @@ from nemo_rl.utils.grad_norm import warn_if_inf_grad_norm
 from nemo_rl.utils.nsys import wrap_with_nvtx_name
 from nemo_rl.utils.nvml import log_gpu_memory_diagnostics
 from nemo_rl.utils.packed_tensor import packed_broadcast_producer
-from nemo_rl.utils.path_utils import maybe_enable_msc
+from nemo_rl.utils.path_utils import (
+    as_path,
+    listdir,
+    load_checkpoint_object,
+    maybe_enable_msc,
+    path_isdir,
+    save_checkpoint_object,
+)
 from nemo_rl.utils.r3_trace import maybe_r3_trace_stage
 from nemo_rl.utils.tensor_ops import pad_and_concat
 from nemo_rl.utils.timer import Timer
@@ -1014,13 +1025,12 @@ class MegatronPolicyWorkerImpl(
         )
 
         self.megatron_cfg = runtime_config.megatron_cfg
-        if (
+        if self.megatron_cfg.model.transformer_impl == "inference_optimized" and (
             not init_optimizer
-            and self.megatron_cfg.model.transformer_impl == "inference_optimized"
+            or getattr(self.megatron_cfg.model, "moe_training_matches_inference", False)
         ):
-            # Bridge's generic GPT provider defaults to its training layer spec.
-            # Dedicated inference workers need MCore inference linears instead.
-            # A model-specific provider already handles this itself.
+            # Matched-expert training and generation both need inference routers.
+            # Model-specific providers retain their own layer specifications.
             _configure_inference_optimized_layer_spec(self.megatron_cfg.model)
         self.dtype = runtime_config.dtype
         self.optimizer_cpu_offload = runtime_config.optimizer_cpu_offload
@@ -1073,6 +1083,12 @@ class MegatronPolicyWorkerImpl(
         param_sync_func = model_and_optimizer_state.param_sync_func
         self.draft_model = model_and_optimizer_state.draft_model
         self._colocated_reshard_plan = model_and_optimizer_state.colocated_reshard_plan
+        # Version-point gradients (grpo.async_grpo.version_point_gradient): weight snapshots
+        # and the version the next train() computes its forward/backward at (None: current).
+        self._version_snapshots: Optional[VersionSnapshots] = None
+        self._version_point: Optional[int] = None
+        # Seconds spent swapping version-point weights in train(), reported per call.
+        self._version_point_swap_s = 0.0
         log_gpu_memory_diagnostics(
             label="after_model_setup", worker_type="MegatronPolicyWorker"
         )
@@ -1561,7 +1577,11 @@ class MegatronPolicyWorkerImpl(
                         stage="train",
                         require=True,
                     )
-                    with maybe_r3_trace_stage("train", enabled=use_router_replay):
+                    with (
+                        maybe_r3_trace_stage("train", enabled=use_router_replay),
+                        # Exits (params restored bitwise) before optimizer.step() below.
+                        self._version_point_scope(enabled=not eval_mode),
+                    ):
                         losses_reduced = megatron_forward_backward(
                             model=self.model,
                             data_iterator=data_iterator,
@@ -1614,6 +1634,8 @@ class MegatronPolicyWorkerImpl(
                     update_successful, grad_norm, num_zeros_in_grad = (
                         self.optimizer.step()
                     )
+                    if self._version_snapshots is not None:
+                        self._version_snapshots.weights_changed()
                     # Megatron-LM PR #4116 replaced the optimizer.mtp_grad_norm attribute
                     # with a per-group dict populated during gradient clipping. Value is
                     # None when clip_grad == 0 or this rank owns no MTP-tagged params
@@ -1741,6 +1763,9 @@ class MegatronPolicyWorkerImpl(
             mb_metrics, enabled=reduce_loss_across_cp
         )
 
+        if self._version_point_swap_s:
+            mb_metrics["version_point_swap_s"] = [self._version_point_swap_s]
+            self._version_point_swap_s = 0.0
         metrics = {
             "global_loss": global_loss.cpu(),
             "rank": torch.distributed.get_rank(),
@@ -1955,6 +1980,8 @@ class MegatronPolicyWorkerImpl(
             "saved_grad_sync_func": None,
             "saved_no_sync_func": None,
             "saved_finalize_model_grads_func": None,
+            # Seconds spent swapping version-point weights in and out this step.
+            "version_point_swap_s": 0.0,
         }
 
     def _assert_step_open(self) -> dict[str, Any]:
@@ -2103,6 +2130,8 @@ class MegatronPolicyWorkerImpl(
     def train_microbatch(
         self,
         data: BatchedDataDict[Any],
+        version_point: Optional[int] = None,
+        hold_version_point: bool = False,
     ) -> Optional[list[float]]:
         """One DP slice of data → one ``forward_backward_func`` invocation.
 
@@ -2117,12 +2146,32 @@ class MegatronPolicyWorkerImpl(
 
         Multimodal validity-mask and model-owned packing/CP behavior match the
         regular ``train`` path.
+
+        With ``hold_version_point`` the version point stays in the param buffers after
+        the call, so the next call switches directly to its own version; the current
+        weights come back once, before the next current-weight call or the optimizer
+        step in ``finish_train_step`` (or in ``abort_train_step``).
         """
         state = self._assert_step_open()
         if state.get("offloaded", False):
             raise RuntimeError("prepare_for_training must restore the offloaded step")
         try:
-            return self._train_microbatch_body(state, data)
+            if hold_version_point or version_point is None:
+                self._hold_version_point(state, version_point)
+                return self._train_microbatch_body(
+                    state, data, release_cached_memory=not hold_version_point
+                )
+            self._hold_version_point(state, None)
+            previous_version = self._version_point
+            try:
+                if not self.set_version_point(version_point):
+                    raise RuntimeError(
+                        f"Version-point snapshot {version_point} disappeared"
+                    )
+                with self._version_point_scope(enabled=True):
+                    return self._train_microbatch_body(state, data)
+            finally:
+                self._version_point = previous_version
         except Exception:
             # The body left all three mcore hooks nulled when begin_train_step
             # opened the step. If we propagate without restoring, future steps
@@ -2148,6 +2197,7 @@ class MegatronPolicyWorkerImpl(
         self,
         state: dict[str, Any],
         data: BatchedDataDict[Any],
+        release_cached_memory: bool = True,
     ) -> Optional[list[float]]:
         if should_reduce_loss_across_context_parallel(data):
             raise NotImplementedError(
@@ -2169,6 +2219,11 @@ class MegatronPolicyWorkerImpl(
         call_local_seqs, call_local_toks, call_objective_denominator = (
             objective_reduction.local_counts(data)
         )
+        if "version_point_sequence_count" in data:
+            # Tokenwise version-point passes split a row across passes; count it once.
+            call_local_seqs = torch.sum(data["version_point_sequence_count"]).to(
+                call_local_seqs.dtype
+            )
         if objective_reduction.requires_explicit_denominator:
             loss_fn = StreamingObjectiveLoss(loss_fn)
 
@@ -2285,7 +2340,12 @@ class MegatronPolicyWorkerImpl(
                 )
 
         if self.cfg["megatron_cfg"]["empty_unused_memory_level"] >= 1:
-            torch.cuda.empty_cache()
+            if release_cached_memory:
+                torch.cuda.empty_cache()
+            else:
+                # Version passes of one step reuse the same activation memory: releasing
+                # it between them made every pass re-allocate it (~1 s per pass at 8B).
+                state["deferred_empty_cache"] = True
         self._log_gpu_mem("chunk_exit")
 
         # Collect per-mb metrics from the last PP stage; broadcast to all
@@ -2326,6 +2386,8 @@ class MegatronPolicyWorkerImpl(
         if state.get("offloaded", False):
             raise RuntimeError("prepare_for_training must restore the offloaded step")
         try:
+            # The optimizer steps the current weights: bring them back first.
+            self._hold_version_point(state, None)
             result = self._finish_train_step_body(state)
         except Exception:
             # Mid-finish failure: state machine is in a partial state and the
@@ -2473,6 +2535,8 @@ class MegatronPolicyWorkerImpl(
         # opt.step clips internally (clip_grad config); operates on the
         # already-rescaled grad. Returns (success, grad_norm, num_zeros).
         update_successful, grad_norm, num_zeros_in_grad = self.optimizer.step()
+        if self._version_snapshots is not None:
+            self._version_snapshots.weights_changed()
         mtp_grad_norm = (
             self.optimizer.grad_norms_by_group.get("mtp")
             if state["mtp_enabled"]
@@ -2511,7 +2575,8 @@ class MegatronPolicyWorkerImpl(
         if self._shape_profiles is not None:
             self._shape_profiles.step_done(update_successful)
 
-        if self.cfg["megatron_cfg"]["empty_unused_memory_level"] >= 2:
+        level = self.cfg["megatron_cfg"]["empty_unused_memory_level"]
+        if level >= 2 or (level >= 1 and state.get("deferred_empty_cache")):
             torch.cuda.empty_cache()
 
         # Pair this step's chunk count with the gradient norm it produced on one
@@ -2635,6 +2700,8 @@ class MegatronPolicyWorkerImpl(
             data_parallel_group=parallel_state.get_data_parallel_group(),
         )
 
+        if state["version_point_swap_s"]:
+            mb_metrics["version_point_swap_s"] = [state["version_point_swap_s"]]
         metrics = {
             "global_loss": global_loss.cpu(),
             "rank": torch.distributed.get_rank(),
@@ -2685,6 +2752,7 @@ class MegatronPolicyWorkerImpl(
         # zero_grad_buffer touches anything.
         try:
             self._set_mtp_grad_scale_func(None)
+            self._hold_version_point(state, None)
         finally:
             self._restore_saved_mcore_hooks(state)
             self.model.zero_grad_buffer()
@@ -5414,6 +5482,158 @@ class MegatronPolicyWorkerImpl(
             and not getattr(ckpt_cfg, "async_ckpt_use_cpu_shm", False)
             and colocated_cfg.get("enabled", False)
         )
+
+    # ------------------------------------------------------------------
+    # Version-point gradients (grpo.async_grpo.version_point_gradient)
+    # ------------------------------------------------------------------
+    def _new_version_snapshots(self, keep_versions: int) -> VersionSnapshots:
+        if not isinstance(self.model, DistributedDataParallel):
+            raise NotImplementedError(
+                "Version-point gradients require a Megatron DistributedDataParallel model."
+            )
+        return VersionSnapshots(
+            local_shards=lambda: ddp_local_param_shards(self.model),
+            sync=lambda: self.model.start_param_sync(force_sync=True),
+            keep_versions=keep_versions,
+            invalidate_weight_caches=self._invalidate_version_point_weight_caches,
+        )
+
+    def _invalidate_version_point_weight_caches(self) -> None:
+        """Release cached casts derived from weights replaced through DDP buffers."""
+        for module in self.model.modules():
+            if hasattr(module, "is_first_microbatch"):
+                module.is_first_microbatch = True
+        if getattr(self._get_model_config(), "moe_training_matches_inference", False):
+            # The value-pass cache exists only in MCore builds supporting matched experts.
+            from megatron.core.transformer.moe.training_matches_inference import (
+                release_inference_value_pass_weights,
+            )
+
+            release_inference_value_pass_weights(self.model)
+
+    def snapshot_version_weights(
+        self, version: int, keep_versions: int
+    ) -> dict[str, Any]:
+        """Keep the current weights (the ones the generator receives) as ``version``.
+
+        Returns the host bytes held and whether a snapshot of the same version restored from
+        a checkpoint matched the current weights bitwise (if not, that version was dropped).
+        """
+        if self._version_snapshots is None:
+            self._version_snapshots = self._new_version_snapshots(keep_versions)
+        consistent = self._version_snapshots.snapshot(version)
+        return {
+            "stored_bytes": self._version_snapshots.stored_bytes(),
+            "consistent": consistent,
+        }
+
+    def has_version_weights(self, version: int) -> bool:
+        return self._version_snapshots is not None and self._version_snapshots.has(
+            version
+        )
+
+    def set_version_point(self, version: Optional[int]) -> bool:
+        """Compute the next train()'s forward/backward at snapshot ``version`` (None: current weights).
+
+        Returns whether this rank holds the version.
+        """
+        self._version_point = None
+        if version is None or not self.has_version_weights(version):
+            return False
+        self._version_point = version
+        return True
+
+    def _hold_version_point(
+        self, state: Optional[dict[str, Any]], version: Optional[int]
+    ) -> None:
+        """Put ``version`` (None: the current weights) into the param buffers.
+
+        Switches directly from any version already held.
+        """
+        snapshots = self._version_snapshots
+        if snapshots is None or snapshots.held_version() == version:
+            return
+        if version is not None and not snapshots.has(version):
+            raise RuntimeError(f"Version-point snapshot {version} disappeared")
+        start = time.perf_counter()
+        self._drain_param_gather()
+        if version is None:
+            snapshots.release()
+        else:
+            snapshots.hold(version)
+        if state is not None:
+            state["version_point_swap_s"] += time.perf_counter() - start
+
+    def _drain_param_gather(self) -> None:
+        """Wait for in-flight overlapped param all-gathers (they write into the param buffers)."""
+        for group in list(self.model.bucket_groups) + list(
+            self.model.expert_parallel_bucket_groups
+        ):
+            if group.param_gather_handle is not None:
+                group.finish_param_sync(skip_next_bucket_dispatch=True)
+
+    @contextmanager
+    def _version_point_scope(self, enabled: bool) -> Iterator[None]:
+        """Hold the weights of the version point in the param buffers while inside.
+
+        The precision-aware optimizer's master is the bf16 param bits plus an int16
+        remainder, so the current bits must be back before ``optimizer.step()``: callers exit
+        this scope first. Gradients accumulate in the separate grad buffers.
+        """
+        if not enabled or self._version_point is None:
+            yield
+            return
+        assert self._version_snapshots is not None
+        snapshots = self._version_snapshots
+        start = time.perf_counter()
+        self._drain_param_gather()
+        entered = None
+        try:
+            with snapshots.swapped_in(self._version_point):
+                entered = time.perf_counter()
+                self._version_point_swap_s += entered - start
+                try:
+                    yield
+                finally:
+                    self._drain_param_gather()
+                    entered = time.perf_counter()
+        finally:
+            if entered is not None:
+                self._version_point_swap_s += time.perf_counter() - entered
+
+    def save_version_snapshots(self, path: str) -> None:
+        """Save this rank's snapshots into a checkpoint (one file per version)."""
+        if self._version_snapshots is None:
+            return
+        as_path(path).mkdir(parents=True, exist_ok=True)
+        for version in self._version_snapshots.versions():
+            save_checkpoint_object(
+                self._version_snapshots.snapshots[version],
+                os.path.join(path, f"rank_{self.rank}_version_{version}.pt"),
+            )
+
+    def load_version_snapshots(self, path: str, keep_versions: int) -> list[int]:
+        """Restore this rank's snapshots from a checkpoint; returns the restored versions."""
+        prefix = f"rank_{self.rank}_version_"
+        files = listdir(path) if path_isdir(path, strict=False) else []
+        versions = sorted(
+            int(name[len(prefix) : -len(".pt")])
+            for name in files
+            if name.startswith(prefix) and name.endswith(".pt")
+        )
+        if not versions:
+            return []
+        if self._version_snapshots is None:
+            self._version_snapshots = self._new_version_snapshots(keep_versions)
+        for version in versions[-keep_versions:]:
+            tensors = load_checkpoint_object(
+                os.path.join(path, f"{prefix}{version}.pt"),
+                map_location="cpu",
+                weights_only=True,
+            )
+            self._version_snapshots.restore(version, tensors)
+            del tensors
+        return self._version_snapshots.versions()
 
     def finalize_async_save(self):
         """Finalize an async write and release unsafe colocated CUDA IPC caches.
