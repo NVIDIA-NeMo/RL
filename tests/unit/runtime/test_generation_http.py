@@ -310,3 +310,97 @@ def test_remote_error_preserves_command_identity_when_serialized() -> None:
     restored = pickle.loads(pickle.dumps(error))
     assert str(restored) == str(error)
     assert restored.request_id == "r1" and restored.execution == "unknown"
+
+
+def _control_body() -> dict:
+    return {
+        "protocol_version": G_PROTOCOL_VERSION,
+        "run_id": "run-1",
+        "instance_id": "instance-1",
+        "request_id": "control-1",
+        "operation": "set_rollout_weight_version",
+        "inputs": {"version": 1},
+    }
+
+
+def test_control_replay_and_conflict_preserve_one_backend_execution() -> None:
+    execute = Mock(return_value=None)
+    with _client(_service(execute)) as client:
+        first = client.post("/v1/control", json=_control_body())
+        assert first.status_code == 200 and first.json()["result"] is None
+        assert client.post("/v1/control", json=_control_body()).json() == first.json()
+        changed = {**_control_body(), "inputs": {"version": 2}}
+        assert client.post("/v1/control", json=changed).status_code == 409
+    execute.assert_called_once_with(
+        ComponentCommand("set_rollout_weight_version", {"version": 1})
+    )
+
+
+def test_control_rejects_unknown_operations_before_backend() -> None:
+    execute = Mock()
+    with _client(_service(execute)) as client:
+        for operation in ("shutdown", "__getattribute__", "train"):
+            assert (
+                client.post(
+                    "/v1/control", json={**_control_body(), "operation": operation}
+                ).status_code
+                == 422
+            )
+    execute.assert_not_called()
+
+
+def test_control_failure_quarantines_deployment_without_reexecution() -> None:
+    execute = Mock(side_effect=TimeoutError("backend outcome unknown"))
+    with _client(_service(execute)) as client:
+        assert client.post("/v1/control", json=_control_body()).status_code == 503
+        replay = client.post("/v1/control", json=_control_body())
+        assert (
+            replay.status_code == 409
+            and replay.json()["detail"]["execution"] == "unknown"
+        )
+        assert client.get("/v1/health").status_code == 503
+    execute.assert_called_once()
+
+
+def test_async_control_host_rejects_batch_generation_without_quarantining() -> None:
+    execute = Mock(return_value=True)
+    service = GenerationHTTPService(
+        info=_info(),
+        execute=execute,
+        request_stop=Mock(),
+        api_key="secret",
+        batch_enabled=False,
+    )
+    with _client(service) as client:
+        assert client.post("/v1/generate", json=_body()).status_code == 422
+        assert client.get("/v1/health").status_code == 200
+        assert client.post("/v1/control", json=_control_body()).json()["result"] is True
+    execute.assert_called_once()
+
+
+def test_control_rejects_non_json_backend_results() -> None:
+    execute = Mock(return_value=object())
+    with _client(_service(execute)) as client:
+        assert client.post("/v1/control", json=_control_body()).status_code == 503
+        assert client.get("/v1/health").status_code == 503
+
+
+def test_http_client_control_roundtrip_and_replay() -> None:
+    execute = Mock(return_value={"client_base_urls": ["http://worker:8000/v1"]})
+    server = GenerationHTTPServer(_service(execute), host="127.0.0.1", port=0)
+    server.start()
+    try:
+        with HttpGenerationClient(
+            f"http://127.0.0.1:{server.port}", timeout_s=2, api_key="secret"
+        ) as client:
+            client.bootstrap(
+                expected_run_id="run-1",
+                expected_model_name="model",
+                expected_tokenizer_name="tokenizer",
+            )
+            result = client.control("describe", {}, request_id="description")
+            assert result == {"client_base_urls": ["http://worker:8000/v1"]}
+            assert client.control("describe", {}, request_id="description") == result
+        execute.assert_called_once()
+    finally:
+        server.close()

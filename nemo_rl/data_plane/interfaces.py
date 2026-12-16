@@ -364,6 +364,25 @@ class NixlStoreConfig(BaseModel, extra="allow"):
     checkpoint_io_timeout_s: Annotated[PositiveFloat, AllowInfNan(False)] = 600.0
 
 
+@dataclass(frozen=True)
+class TQEndpoint:
+    """Serializable address of an existing TransferQueue ZeroMQ server."""
+
+    role: Literal["TransferQueueController", "TransferQueueStorage"]
+    server_id: str
+    host: str
+    ports: dict[str, int]
+
+
+@dataclass(frozen=True)
+class TQConnection:
+    """Runtime attachment to existing SimpleStorage services across Ray heads."""
+
+    controller: TQEndpoint
+    storage_units: dict[str, TQEndpoint]
+    storage_config: dict[str, Any]
+
+
 class DataPlaneConfig(TypedDict):
     """Feature-gated config; defaults to disabled.
 
@@ -399,6 +418,8 @@ class DataPlaneConfig(TypedDict):
     mooncake_cpu: NotRequired[MooncakeCpuConfig]
     nixl: NotRequired[NixlStoreConfig]
     controller_address: NotRequired[str]
+    # Runtime-only handoff from the owning deployment; never bootstraps storage.
+    connection: NotRequired[TQConnection]
     metrics_port: NotRequired[Annotated[int, Field(strict=True, ge=1024, le=65535)]]
     ack_timeout_ms: NotRequired[int]
     observability: NotRequired["ObservabilityConfig"]

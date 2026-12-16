@@ -75,9 +75,22 @@ def validate_component_config(config: MasterConfig, *, role: str) -> None:
         raise ValueError(
             "Standalone hosts require checkpointing disabled; coordinated resume is not connected"
         )
-    if config.token_capture.enabled:
+    if config.token_capture.enabled and role == "policy":
         raise ValueError(
             "Standalone token capture requires the cross-cluster TQ adapter, which is not connected"
+        )
+    if (
+        role == "generation"
+        and config.token_capture.enabled
+        and (
+            not cast("VllmConfig", generation)["vllm_cfg"]["async_engine"]
+            or not config.data_plane["enabled"]
+            or config.data_plane["impl"] != "transfer_queue"
+            or config.data_plane["backend"] != "simple"
+        )
+    ):
+        raise ValueError(
+            "Standalone capture requires async vLLM and enabled simple TransferQueue"
         )
     if role == "policy":
         if not config.data_plane["enabled"]:
@@ -98,7 +111,9 @@ def validate_component_config(config: MasterConfig, *, role: str) -> None:
             "Standalone generation must load checkpoint weights; set vllm_cfg.load_format=auto"
         )
 
-    elif cast("VllmConfig", generation)["vllm_cfg"].get("async_engine", False):
+    elif cast("VllmConfig", generation)["vllm_cfg"].get("async_engine", False) and not (
+        config.token_capture.enabled and config.data_plane["backend"] == "simple"
+    ):
         raise ValueError(
             "Standalone batch commands require vllm_cfg.async_engine=false; streaming commands are not connected"
         )
@@ -237,7 +252,7 @@ def _build_generation(
         cluster, config, tokenizer=tokenizer, processor=processor
     )
     resources.callback(generation.shutdown)
-    return "vllm", {
+    operations = {
         "prepare_for_generation": generation.prepare_for_generation,
         "generate": generation.generate,
         "generate_tokens": partial(
@@ -248,6 +263,13 @@ def _build_generation(
         "finish_generation": generation.finish_generation,
         "invalidate_kv_cache": generation.invalidate_kv_cache,
     }
+    if cast("VllmConfig", generation_config)["vllm_cfg"]["async_engine"]:
+        from nemo_rl.runtime.generation_control import generation_control_operations
+
+        operations.pop("generate")
+        operations.pop("generate_tokens")
+        operations.update(generation_control_operations(generation, config, cluster))
+    return "vllm", operations
 
 
 G_BUILDERS = {"policy": _build_policy, "generation": _build_generation}

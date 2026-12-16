@@ -206,7 +206,7 @@ class SingleControllerActorArgs:
     env_handles: dict[str, EnvironmentInterface]
     # None on a simulator run with the no-op trainer: every node is inference.
     train_cluster: Optional[RayVirtualCluster]
-    inference_cluster: RayVirtualCluster
+    inference_cluster: Optional[RayVirtualCluster]
     dp_client: DataPlaneClient
     dataloader: StatefulDataLoader
     weight_synchronizer: WeightSynchronizer
@@ -629,9 +629,11 @@ def _build_inference_only_cluster(
 
 def _build_clusters(
     master_config: MasterConfig,
+    *,
+    remote_generation: bool = False,
 ) -> tuple[
     RayVirtualCluster,
-    RayVirtualCluster,
+    Optional[RayVirtualCluster],
     Optional[RayVirtualCluster],
     Optional[dict[str, tuple[str, int]]],
 ]:
@@ -650,6 +652,22 @@ def _build_clusters(
     segment_size = cluster_config.segment_size
     port_range_low = cluster_config.master_port_range_low
     port_range_high = cluster_config.master_port_range_high
+    if remote_generation:
+        constraints, _, _ = prepare_segment_topology(
+            segment_size, num_nodes, role="policy"
+        )
+        train = RayVirtualCluster(
+            name="sc_policy_cluster",
+            bundle_ct_per_node_list=[gpus_per_node] * num_nodes,
+            use_gpus=True,
+            num_gpus_per_node=gpus_per_node,
+            max_colocated_worker_groups=1,
+            port_range_low=port_range_low,
+            port_range_high=port_range_high,
+            segment_size=segment_size,
+            node_resource_constraints=constraints,
+        )
+        return train, None, None, None
     teacher_nodes = _non_colocated_teacher_node_count(master_config)
     dedicated_value = dedicated_value_enabled(master_config)
     value_nodes = (
@@ -1299,6 +1317,7 @@ def setup_single_controller(
     processor: Optional[AutoProcessor] = None,
     partition_id: str = "rollout_data",
     simulator: Optional[SimulatorConfig] = None,
+    remote_generation: Any | None = None,
 ) -> tuple[SingleControllerActorArgs, SetupTimingMetrics]:
     """Build the full SC actor args driver-side.
 
@@ -1318,6 +1337,13 @@ def setup_single_controller(
         logged by the SC actor).
     """
     validate_single_controller_config(master_config)
+    if remote_generation is not None:
+        # The HTTP adapter loads no inference worker implementation in this image.
+        from nemo_rl.runtime.remote_generation import validate_remote_generation
+
+        validate_remote_generation(master_config)
+        if simulator is not None:
+            raise ValueError("Remote generation requires an actual trainer")
     if simulator is not None:
         validate_simulator_config(master_config, simulator)
     no_op_trainer = simulator is not None and simulator.uses_no_op_trainer
@@ -1878,7 +1904,8 @@ def setup_single_controller(
             f"{generation_config['backend']!r}"
         )
     # Backend settings checks are pure config: run them before anything builds.
-    resolve_generation_class(generation_config).validate_settings(master_config)
+    if remote_generation is None:
+        resolve_generation_class(generation_config).validate_settings(master_config)
 
     def _load_training_data() -> tuple[
         Any, Any, dict[str, EnvironmentInterface], StatefulDataLoader
@@ -1979,7 +2006,9 @@ def setup_single_controller(
         teacher_segment_topology = None
     else:
         train_cluster, inference_cluster, value_cluster, teacher_segment_topology = (
-            _build_clusters(master_config)
+            _build_clusters(master_config, remote_generation=True)
+            if remote_generation is not None
+            else _build_clusters(master_config)
         )
     dedicated_value = value_cluster is not None
     colocated = generation_config["colocated"]["enabled"]
@@ -2029,7 +2058,8 @@ def setup_single_controller(
     clusters_by_name: dict[str, RayVirtualCluster] = {}
     if train_cluster is not None:
         clusters_by_name["train"] = train_cluster
-    clusters_by_name["inference"] = inference_cluster
+    if inference_cluster is not None:
+        clusters_by_name["inference"] = inference_cluster
     if value_cluster is not None:
         clusters_by_name["value"] = value_cluster
     clusters_by_name.update(
@@ -2179,6 +2209,7 @@ def setup_single_controller(
                 generation
             )
         else:
+            assert inference_cluster is not None
             generation, time_metrics["gen_time"] = _build_generation(
                 inference_cluster, master_config
             )
@@ -2257,7 +2288,11 @@ def setup_single_controller(
     if use_nemo_gym:
         # Before the Gym build task below reads master_config.env.
         set_nemo_gym_log_dir(master_config.env, master_config.logger.log_dir)
-        if megatron_backend:
+        if remote_generation is not None:
+            generation = remote_generation
+            gym_base_urls = generation.client_base_urls
+        elif megatron_backend:
+            assert inference_cluster is not None
             # Megatron serves one frontend per model-parallel group; pre-publish
             # every address so Gym can spread sessions over all of them.
             t0 = time.perf_counter()
@@ -2281,6 +2316,7 @@ def setup_single_controller(
             gym_base_urls: list[Optional[str]] = list(megatron_reserved_urls)
         else:
             # defer generation, only get base_urls for nemo_gym spinup
+            assert inference_cluster is not None
             generation, gen_reserve_time = _build_generation(
                 inference_cluster,
                 master_config=master_config,
@@ -2329,12 +2365,15 @@ def setup_single_controller(
         )
     else:
         # Non-colocated: generation + trainer run on disjoint GPUs, so bring them up in parallel.
-        if defer_generation_model_load:
+        if remote_generation is not None:
+            build_tasks["generation"] = lambda: (remote_generation, 0.0)
+        elif defer_generation_model_load:
             build_tasks["generation"] = partial(
                 _finish_deferred_generation,
                 generation=generation,
             )
         else:
+            assert inference_cluster is not None
             build_tasks["generation"] = partial(
                 _build_generation,
                 inference_cluster=inference_cluster,
@@ -2356,7 +2395,7 @@ def setup_single_controller(
     _restore_adaptive_loss_state(loss_fn, save_state)
 
     # The communicator needs only the trainer and generation: start it when both return, beside Gym's last stretch.
-    start_communicator_early = _start_communicator_early(
+    start_communicator_early = remote_generation is None and _start_communicator_early(
         generation_config["backend"],
         colocated=colocated,
         has_teachers=bool(teacher_clusters),

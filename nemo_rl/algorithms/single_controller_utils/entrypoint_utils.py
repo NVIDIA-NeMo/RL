@@ -21,7 +21,7 @@ flags and hand over to :func:`run_single_controller`.
 
 import pprint
 import sys
-from typing import Any, Optional, cast
+from typing import TYPE_CHECKING, Any, Optional, cast
 
 import ray
 from omegaconf import OmegaConf
@@ -67,6 +67,9 @@ from nemo_rl.utils.outdated_config_checks import check_outdated_config
 
 # A command-line override with this prefix addresses the simulator YAML.
 _SIMULATOR_OVERRIDE_PREFIX = "simulator."
+
+if TYPE_CHECKING:
+    from nemo_rl.runtime.remote_generation import RemoteGenerationSettings
 
 
 def _controller_placement() -> dict[str, Any]:
@@ -221,6 +224,9 @@ def run_single_controller(
     overrides: list[str],
     *,
     simulator_config_path: Optional[str] = None,
+    remote_generation_settings: "RemoteGenerationSettings | None" = None,
+    ray_address: str | None = None,
+    ray_cpus: int | None = None,
 ) -> None:
     """Load an SC recipe, bring up the SingleControllerActor and run it to completion.
 
@@ -241,6 +247,15 @@ def run_single_controller(
     if simulator_config_path is not None:
         simulator, overrides = _load_simulator_config(simulator_config_path, overrides)
     config = _load_config(config_path, overrides, simulator=simulator)
+    if remote_generation_settings is not None:
+        # The remote adapter carries no inference worker dependencies into policy.
+        from nemo_rl.runtime.remote_generation import validate_remote_generation
+
+        validate_remote_generation(config)
+        if simulator is not None:
+            raise ValueError(
+                "Remote generation requires a real SingleController training run"
+            )
 
     print("Final config:")
     pprint.pprint(config)
@@ -259,6 +274,7 @@ def run_single_controller(
     # Startup is inside the try so shutdown_telemetry() below still runs when
     # it raises, which is when buffered spans are most worth having.
     actor_args = None
+    remote_generation = None
     try:
         # One root span, so init_ray() and setup_single_controller() phases land
         # in the same trace. Closed before the actor is launched, so the run's
@@ -270,7 +286,10 @@ def run_single_controller(
                 config.async_rl.generation_fleet_health.enabled
             )
             # Opens rl.setup.ray_init itself, so no span here.
-            init_ray()
+            if ray_address is None:
+                init_ray()
+            else:
+                init_ray(address=ray_address, num_cpus=ray_cpus)
 
             with setup_span("tokenizer"):
                 processor = None
@@ -282,6 +301,13 @@ def run_single_controller(
                 else:
                     tokenizer = get_tokenizer(config.policy["tokenizer"])
                 _configure_generation(config, tokenizer, simulator=simulator)
+                if remote_generation_settings is not None:
+                    # Only this execution mode needs the HTTP generation adapter.
+                    from nemo_rl.runtime.remote_generation import RemoteGeneration
+
+                    remote_generation = RemoteGeneration(
+                        remote_generation_settings, config
+                    )
 
             # Its own phase rather than part of the tokenizer block: it resolves
             # and can launch gym resource servers, so it is one of the phases
@@ -294,8 +320,15 @@ def run_single_controller(
             # carry the OTel context. The breakdown comes from the
             # rl.setup.duration metric.
             with setup_span("workers"):
+                remote_options: dict[str, Any] = {}
+                if remote_generation is not None:
+                    remote_options["remote_generation"] = remote_generation
                 actor_args, setup_timing_metrics = setup_single_controller(
-                    config, tokenizer, processor=processor, simulator=simulator
+                    config,
+                    tokenizer,
+                    processor=processor,
+                    simulator=simulator,
+                    **remote_options,
                 )
 
         placement = _controller_placement()
@@ -336,6 +369,8 @@ def run_single_controller(
                     resource.shutdown()
                 except Exception as e:
                     print(f"{resource_name} shutdown failed: {e}")
+        elif remote_generation is not None:
+            remote_generation.shutdown()
 
         # Last, and before cluster teardown: the OTel SDK's own atexit hook is
         # registered ahead of Ray's and so would otherwise run after it. The

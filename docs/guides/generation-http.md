@@ -2,7 +2,7 @@
 
 The standalone generation host exposes fixed-checkpoint, text-token generation over HTTP. A caller in the policy image can use it while attached to its own Ray head. Only the host attaches to the generation Ray cluster; no Ray handles, ObjectRefs, Python pickles or tensor storage formats cross the HTTP connection.
 
-This is the first remote-generation integration stage. SingleController integration, remote TQ capture, streaming/async generation, weight refit and coordinated resume remain subsequent work. The initial API carries bounded inline token IDs and logprobs to qualify fixed-weight generation; it does not replace the planned bulk TQ data path.
+The synchronous API carries bounded inline token IDs and logprobs for fixed-weight generation. The optional async captured mode adds an allowlisted JSON control endpoint for SingleController, TQ attachment and full collective refit. In that mode Gym uses native vLLM HTTP for inference, TQ carries captured tensors, and NCCL carries weights. See [Standalone Component Hosts](standalone-component-hosts.md#singlecontroller-with-remote-captured-generation) for launch commands and restrictions. Coordinated resume remains subsequent work.
 
 ## Start a generation host
 
@@ -74,9 +74,12 @@ All requests and responses use `nemo-rl-generation-v1`. Each command carries `ru
 | `GET /v1/info` | Deployment identity, model/tokenizer names, configuration digest and generation limits. |
 | `GET /v1/health` | `200` while admitting work; `503` during shutdown or after an uncertain backend failure. Remains responsive while a generation call runs. |
 | `POST /v1/generate` | Validated prompt batch and greedy flag; synchronous generation response. |
+| `POST /v1/control` | Allowlisted async lifecycle, capture setup, capability and collective-refit metadata commands; JSON results only. |
 | `POST /v1/shutdown` | Identity-only command; `202` acknowledges shutdown admission. The host then performs teardown and removes readiness. |
 
-Generation requests accept at most 128 prompts and an 8 MiB body. One generation operation is admitted at a time; concurrent work is rejected rather than queued without a bound. The host retains up to 1,024 request results for its lifetime. An identical completed request ID returns the stored result; conflicting reuse is rejected. Once capacity is reached, new requests fail before execution; existing completed results remain retrievable by replay. This is a bounded in-memory POC ledger, not durable command storage.
+Generation requests accept at most 128 prompts and an 8 MiB body. One command is admitted at a time across the generate/control endpoints; concurrent work is rejected rather than queued without a bound. The async captured host rejects `/v1/generate` before execution. Its control operations are invoked by the `RemoteGeneration` adapter, including capability description, token-capture setup, weight-version changes, pause/resume, tensor-layout negotiation and collective rendezvous/completion. No bulk tensors or remote Ray futures are encoded in control results.
+
+The host retains up to 1,024 request results for its lifetime. An identical completed request ID returns the stored result; conflicting reuse is rejected, including reuse across endpoints. Once capacity is reached, new requests fail before execution; existing completed results remain retrievable by replay. This is a bounded in-memory POC ledger, not durable command storage; long training runs need a durable or safely bounded command lifecycle before qualification.
 
 The client performs no automatic retries. A lost or invalid response raises `RemoteGenerationError` with the request ID and `execution="unknown"`; the original work may still be running. A backend bridge error/timeout quarantines the HTTP service because it cannot safely infer whether GPU execution stopped. Recover the known request outcome or use the later coordinator's recovery procedure; do not turn a lost response into a new request ID automatically.
 

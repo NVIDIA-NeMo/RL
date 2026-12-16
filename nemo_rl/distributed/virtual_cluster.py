@@ -428,7 +428,12 @@ def _reserve_data_plane_ports(count: int) -> list[int]:
     return reserved
 
 
-def init_ray(log_dir: Optional[str] = None) -> None:
+def init_ray(
+    log_dir: Optional[str] = None,
+    *,
+    address: Optional[str] = None,
+    num_cpus: Optional[int] = None,
+) -> None:
     """Initialise Ray, under a ``rl.setup.ray_init`` span.
 
     Split from :func:`_init_ray` only so the span can record which of the three
@@ -437,11 +442,16 @@ def init_ray(log_dir: Optional[str] = None) -> None:
     usual reason two otherwise identical runs disagree on time-to-first-step.
     """
     with setup_span("ray_init") as span:
-        outcome = _init_ray(log_dir)
+        outcome = _init_ray(log_dir, address=address, num_cpus=num_cpus)
         safe_set_span_attributes(span, {RAY_CLUSTER_SOURCE_ATTR: outcome})
 
 
-def _init_ray(log_dir: Optional[str] = None) -> str:
+def _init_ray(
+    log_dir: Optional[str] = None,
+    *,
+    address: Optional[str] = None,
+    num_cpus: Optional[int] = None,
+) -> str:
     """Initialise Ray.
 
     Try to attach to an existing local cluster.
@@ -483,6 +493,22 @@ def _init_ray(log_dir: Optional[str] = None) -> str:
     cvd = ",".join(sorted(cvd.split(",")))
     cvd_tag_prefix = "nrl_tag_"
     cvd_tag = f"{cvd_tag_prefix}{cvd.replace(',', '_')}"
+
+    if address is not None:
+        # Independent runtime containers cannot attach to each other's local
+        # raylet sockets. An explicit local head must bypass auto-discovery.
+        if num_cpus is not None and address != "local":
+            raise ValueError("num_cpus requires a new local Ray head")
+        ray.init(
+            address=address,
+            log_to_driver=True,
+            include_dashboard=False,
+            runtime_env=runtime_env,
+            _temp_dir=os.path.abspath(log_dir) if log_dir else None,
+            **({"resources": {cvd_tag: 1}} if address == "local" else {}),
+            **({"num_cpus": num_cpus} if num_cpus is not None else {}),
+        )
+        return RAY_CLUSTER_STARTED_LOCAL if address == "local" else RAY_CLUSTER_EXTERNAL
 
     # Try to attach to an existing cluster
     try:

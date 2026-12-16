@@ -15,7 +15,7 @@
 
 from typing import Annotated, Literal
 
-from pydantic import ConfigDict, Field, TypeAdapter, model_validator
+from pydantic import ConfigDict, Field, JsonValue, TypeAdapter, model_validator
 from pydantic.dataclasses import dataclass
 
 G_PROTOCOL_VERSION = "nemo-rl-generation-v1"
@@ -103,8 +103,73 @@ class ShutdownResponse(RequestIdentity):
     state: Literal["stopping"]
 
 
+ControlOperation = Literal[
+    "describe",
+    "setup_token_capture",
+    "set_rollout_weight_version",
+    "prepare_for_generation",
+    "finish_generation",
+    "invalidate_kv_cache",
+    "pause_generation_for_refit",
+    "resume_generation_after_refit",
+    "captured_call_progress",
+    "get_generation_prefix_counts",
+    "prepare_refit_info",
+    "init_collective",
+    "update_weights_from_collective",
+    "snapshot_step_metrics",
+    "get_step_metrics",
+    "drain_latest_logger_metrics",
+]
+
+
+@dataclass(config=G_WIRE_CONFIG)
+class RefitTensor:
+    """Tensor layout negotiated before an existing collective refit."""
+
+    shape: list[Annotated[int, Field(strict=True, ge=0)]]
+    dtype: Literal["float16", "bfloat16", "float32", "float64"]
+
+
+@dataclass(config=G_WIRE_CONFIG)
+class CollectiveProtocol:
+    """Sender protocol used by the existing NCCL weight synchronizer."""
+
+    nccl_peer: Literal["nemo", "vllm"]
+    buffer_size_bytes: Annotated[int, Field(strict=True, gt=0)] | None
+    num_buffers: Annotated[int, Field(strict=True, gt=0)] | None
+    use_legacy_packing: Annotated[bool, Field(strict=True)]
+
+
+@dataclass(config=G_WIRE_CONFIG)
+class GenerationDescription:
+    """Capabilities required before SingleController can initialize its peer."""
+
+    client_base_urls: Annotated[list[str], Field(min_length=1)]
+    inference_world_size: Annotated[int, Field(strict=True, gt=0)]
+    collective_sender_spec: CollectiveProtocol
+    async_engine: Literal[True]
+
+
+@dataclass(config=G_WIRE_CONFIG)
+class ControlRequest(RequestIdentity):
+    """Allowlisted lifecycle/capture/refit command carrying JSON metadata."""
+
+    operation: ControlOperation
+    inputs: dict[str, JsonValue]
+
+
+@dataclass(config=G_WIRE_CONFIG)
+class ControlResponse(RequestIdentity):
+    """Correlated JSON result; weights and captured tensors use their own transports."""
+
+    result: JsonValue
+
+
 G_INFO_ADAPTER = TypeAdapter(GenerationInfo)
 G_REQUEST_ADAPTER = TypeAdapter(GenerateRequest)
 G_IDENTITY_ADAPTER = TypeAdapter(RequestIdentity)
 G_RESPONSE_ADAPTER = TypeAdapter(GenerateResponse)
 G_SHUTDOWN_ADAPTER = TypeAdapter(ShutdownResponse)
+G_CONTROL_REQUEST_ADAPTER = TypeAdapter(ControlRequest)
+G_CONTROL_RESPONSE_ADAPTER = TypeAdapter(ControlResponse)

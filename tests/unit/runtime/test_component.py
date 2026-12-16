@@ -138,7 +138,7 @@ def _config() -> MasterConfig:
             "generation": {
                 "backend": "vllm",
                 "colocated": {"enabled": False},
-                "vllm_cfg": {},
+                "vllm_cfg": {"async_engine": False},
             },
             "megatron_cfg": {"enabled": True, "train_iters": 2},
         },
@@ -155,7 +155,7 @@ def test_config_rejects_colocation_and_unconnected_lifecycles() -> None:
         validate_component_config(config, role="policy")
     config.policy["generation"]["colocated"]["enabled"] = False
     config.token_capture.enabled = True
-    with pytest.raises(ValueError, match="cross-cluster TQ"):
+    with pytest.raises(ValueError, match="requires async vLLM"):
         validate_component_config(config, role="generation")
     config.token_capture.enabled = False
     config.checkpointing.enabled = True
@@ -200,3 +200,16 @@ def test_config_rejects_unconnected_streaming_engine() -> None:
         validate_component_config(config, role="generation")
     config.policy["generation"]["vllm_cfg"]["async_engine"] = False
     validate_component_config(config, role="generation")
+
+
+def test_capture_host_requires_a_supported_remote_data_plane() -> None:
+    config = _config()
+    config.token_capture.enabled = True
+    config.policy["generation"]["vllm_cfg"]["async_engine"] = True
+    config.data_plane.update(impl="transfer_queue", backend="simple")
+    validate_component_config(config, role="generation")
+    with pytest.raises(ValueError, match="cross-cluster TQ"):
+        validate_component_config(config, role="policy")
+    config.data_plane["backend"] = "nixl"
+    with pytest.raises(ValueError, match="simple TransferQueue"):
+        validate_component_config(config, role="generation")

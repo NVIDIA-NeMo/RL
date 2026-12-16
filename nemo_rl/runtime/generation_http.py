@@ -32,6 +32,8 @@ from starlette.concurrency import run_in_threadpool
 
 from nemo_rl.runtime.component import ComponentCommand
 from nemo_rl.runtime.generation_protocol import (
+    G_CONTROL_REQUEST_ADAPTER,
+    G_CONTROL_RESPONSE_ADAPTER,
     G_IDENTITY_ADAPTER,
     G_INFO_ADAPTER,
     G_MAX_BODY_BYTES,
@@ -39,6 +41,9 @@ from nemo_rl.runtime.generation_protocol import (
     G_REQUEST_ADAPTER,
     G_RESPONSE_ADAPTER,
     G_SHUTDOWN_ADAPTER,
+    ControlRequest,
+    ControlResponse,
+    GenerateRequest,
     GenerateResponse,
     GenerationInfo,
     RequestIdentity,
@@ -49,7 +54,7 @@ from nemo_rl.runtime.generation_protocol import (
 @dataclass
 class _Execution:
     digest: str
-    response: GenerateResponse | None
+    response: dict[str, Any] | None
 
 
 class GenerationHTTPService:
@@ -62,11 +67,13 @@ class GenerationHTTPService:
         execute: Callable[[ComponentCommand], Any],
         request_stop: Callable[[], None],
         api_key: str | None,
+        batch_enabled: bool = True,
     ) -> None:
         self.info = info
         self._execute = execute
         self._request_stop = request_stop
         self._api_key = api_key
+        self._batch_enabled = batch_enabled
         self._lock = threading.Lock()
         self._executions: dict[str, _Execution] = {}
         self._stopping = False
@@ -75,6 +82,7 @@ class GenerationHTTPService:
         self.app.add_api_route("/v1/info", self._info, methods=["GET"])
         self.app.add_api_route("/v1/health", self._health, methods=["GET"])
         self.app.add_api_route("/v1/generate", self._generate, methods=["POST"])
+        self.app.add_api_route("/v1/control", self._control, methods=["POST"])
         self.app.add_api_route("/v1/shutdown", self._shutdown, methods=["POST"])
 
     def stop_admissions(self) -> None:
@@ -125,14 +133,29 @@ class GenerationHTTPService:
         )
 
     async def _generate(self, request: Request) -> JSONResponse:
+        return await self._command(request, control=False)
+
+    async def _control(self, request: Request) -> JSONResponse:
+        return await self._command(request, control=True)
+
+    async def _command(self, request: Request, *, control: bool) -> JSONResponse:
+        adapter = G_CONTROL_REQUEST_ADAPTER if control else G_REQUEST_ADAPTER
         try:
-            command = G_REQUEST_ADAPTER.validate_json(await self._body(request))
+            command = adapter.validate_json(await self._body(request))
         except ValidationError as error:
             raise HTTPException(
                 422, detail={"code": "invalid_request", "execution": "not_started"}
             ) from error
         self._validate_identity(command)
-        if any(
+        if isinstance(command, GenerateRequest) and not self._batch_enabled:
+            raise HTTPException(
+                422,
+                detail={
+                    "code": "batch_generation_disabled",
+                    "execution": "not_started",
+                },
+            )
+        if isinstance(command, GenerateRequest) and any(
             len(prompt) + self.info.max_new_tokens > self.info.max_model_len
             or any(token >= self.info.vocab_size for token in prompt)
             for prompt in command.prompts
@@ -151,7 +174,12 @@ class GenerationHTTPService:
                 },
             )
         try:
-            digest = hashlib.sha256(G_REQUEST_ADAPTER.dump_json(command)).hexdigest()
+            encoded = (
+                G_CONTROL_REQUEST_ADAPTER.dump_json(command)
+                if isinstance(command, ControlRequest)
+                else G_REQUEST_ADAPTER.dump_json(command)
+            )
+            digest = hashlib.sha256(encoded).hexdigest()
             previous = self._executions.get(command.request_id)
             if previous is not None:
                 if previous.digest != digest:
@@ -167,9 +195,7 @@ class GenerationHTTPService:
                         409,
                         detail={"code": "execution_uncertain", "execution": "unknown"},
                     )
-                return JSONResponse(
-                    G_RESPONSE_ADAPTER.dump_python(previous.response, mode="json")
-                )
+                return JSONResponse(previous.response)
             if self._stopping or self._uncertain:
                 raise HTTPException(
                     503, detail={"code": "not_ready", "execution": "not_started"}
@@ -182,23 +208,41 @@ class GenerationHTTPService:
             self._executions[command.request_id] = entry
             # The synchronous bridge runs off the HTTP event loop so health remains live.
             try:
-                samples = await run_in_threadpool(
-                    self._execute,
-                    ComponentCommand(
-                        "generate_tokens",
-                        {"prompts": command.prompts, "greedy": command.greedy},
-                    ),
-                )
-                response = GenerateResponse(
-                    protocol_version=command.protocol_version,
-                    run_id=command.run_id,
-                    instance_id=command.instance_id,
-                    request_id=command.request_id,
-                    samples=samples,
-                )
-                if len(response.samples) != len(command.prompts):
-                    raise ValueError("Backend returned the wrong number of samples")
-                entry.response = response
+                if isinstance(command, ControlRequest):
+                    result = await run_in_threadpool(
+                        self._execute,
+                        ComponentCommand(command.operation, command.inputs),
+                    )
+                    control_response = ControlResponse(
+                        protocol_version=command.protocol_version,
+                        run_id=command.run_id,
+                        instance_id=command.instance_id,
+                        request_id=command.request_id,
+                        result=result,
+                    )
+                    entry.response = G_CONTROL_RESPONSE_ADAPTER.dump_python(
+                        control_response, mode="json"
+                    )
+                else:
+                    samples = await run_in_threadpool(
+                        self._execute,
+                        ComponentCommand(
+                            "generate_tokens",
+                            {"prompts": command.prompts, "greedy": command.greedy},
+                        ),
+                    )
+                    response = GenerateResponse(
+                        protocol_version=command.protocol_version,
+                        run_id=command.run_id,
+                        instance_id=command.instance_id,
+                        request_id=command.request_id,
+                        samples=samples,
+                    )
+                    if len(response.samples) != len(command.prompts):
+                        raise ValueError("Backend returned the wrong number of samples")
+                    entry.response = G_RESPONSE_ADAPTER.dump_python(
+                        response, mode="json"
+                    )
             except asyncio.CancelledError:
                 self._uncertain = True
                 raise
@@ -213,7 +257,7 @@ class GenerationHTTPService:
                         "request_id": command.request_id,
                     },
                 ) from error
-            return JSONResponse(G_RESPONSE_ADAPTER.dump_python(response, mode="json"))
+            return JSONResponse(entry.response)
         finally:
             self._lock.release()
 

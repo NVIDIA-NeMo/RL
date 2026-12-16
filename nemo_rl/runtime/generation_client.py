@@ -22,12 +22,16 @@ from uuid import uuid4
 import httpx
 
 from nemo_rl.runtime.generation_protocol import (
+    G_CONTROL_REQUEST_ADAPTER,
+    G_CONTROL_RESPONSE_ADAPTER,
     G_IDENTITY_ADAPTER,
     G_INFO_ADAPTER,
     G_PROTOCOL_VERSION,
     G_REQUEST_ADAPTER,
     G_RESPONSE_ADAPTER,
     G_SHUTDOWN_ADAPTER,
+    ControlOperation,
+    ControlRequest,
     GenerateRequest,
     GenerateResponse,
     GenerationInfo,
@@ -223,6 +227,39 @@ class HttpGenerationClient:
                 execution="unknown",
             ) from error
         return result
+
+    def control(
+        self,
+        operation: ControlOperation,
+        inputs: dict,
+        *,
+        request_id: str | None = None,
+    ) -> object:
+        """Execute one deployment-bound control command without automatic retries."""
+        info = self.info
+        command = ControlRequest(
+            protocol_version=G_PROTOCOL_VERSION,
+            run_id=info.run_id,
+            instance_id=info.instance_id,
+            request_id=request_id if request_id is not None else str(uuid4()),
+            operation=operation,
+            inputs=inputs,
+        )
+        body = self._post(
+            "/v1/control",
+            G_CONTROL_REQUEST_ADAPTER.dump_json(command),
+            request_id=command.request_id,
+        )
+        try:
+            response = G_CONTROL_RESPONSE_ADAPTER.validate_json(body)
+            self._check_correlation(command, response)
+        except ValueError as error:
+            raise RemoteGenerationError(
+                f"Invalid control result for {command.request_id}: {error}",
+                request_id=command.request_id,
+                execution="unknown",
+            ) from error
+        return response.result
 
     @staticmethod
     def _check_correlation(command: RequestIdentity, response: RequestIdentity) -> None:

@@ -23,10 +23,13 @@ import threading
 from contextlib import ExitStack
 from pathlib import Path
 from types import FrameType
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 from nemo_rl.runtime.component import ComponentAllocation, ComponentCommand
+
+if TYPE_CHECKING:
+    from nemo_rl.models.generation.vllm.config import VllmConfig
 
 
 def _positive_int(value: str) -> int:
@@ -73,6 +76,11 @@ def main(role: str) -> None:
         help="Construct, publish readiness, then shut down",
     )
     parser.add_argument("--shutdown-timeout", type=float, default=60.0)
+    parser.add_argument("--single-controller", action="store_true")
+    parser.add_argument("--generation-endpoint")
+    parser.add_argument("--generation-run-id")
+    parser.add_argument("--generation-api-key-env")
+    parser.add_argument("--generation-timeout", type=float, default=600.0)
     parser.add_argument(
         "--http-port",
         type=int,
@@ -93,6 +101,56 @@ def main(role: str) -> None:
         help="Logical run identity required for HTTP bootstrap",
     )
     args, overrides = parser.parse_known_args()
+    if args.ray_cpus is not None and args.ray_address != "local":
+        parser.error("--ray-cpus applies only with --ray-address=local")
+    if args.single_controller:
+        if (
+            role != "policy"
+            or not args.generation_endpoint
+            or not args.generation_run_id
+        ):
+            parser.error(
+                "--single-controller requires policy role, --generation-endpoint and --generation-run-id"
+            )
+        if (
+            args.http_port is not None
+            or args.startup_only
+            or args.ready_file is not None
+        ):
+            parser.error(
+                "SingleController mode does not accept component HTTP, startup-only or ready-file options"
+            )
+        if not math.isfinite(args.generation_timeout) or args.generation_timeout <= 0:
+            parser.error("--generation-timeout must be finite and positive")
+        # The component-only commands do not import the training controller.
+        from nemo_rl.algorithms.single_controller_utils.entrypoint_utils import (
+            run_single_controller,
+        )
+        from nemo_rl.runtime.remote_generation import RemoteGenerationSettings
+
+        run_single_controller(
+            args.config,
+            [
+                *overrides,
+                f"cluster.num_nodes={args.num_nodes}",
+                f"cluster.gpus_per_node={args.gpus_per_node}",
+            ],
+            remote_generation_settings=RemoteGenerationSettings(
+                endpoint=args.generation_endpoint,
+                run_id=args.generation_run_id,
+                timeout_s=args.generation_timeout,
+                api_key_env=args.generation_api_key_env,
+            ),
+            ray_address=args.ray_address,
+            ray_cpus=args.ray_cpus,
+        )
+        return
+    if (
+        args.generation_endpoint
+        or args.generation_run_id
+        or args.generation_api_key_env
+    ):
+        parser.error("Generation peer options require --single-controller")
     api_key = None
     if args.http_port is not None:
         if role != "generation":
@@ -234,6 +292,9 @@ def main(role: str) -> None:
                     ),
                     request_stop=stopped.set,
                     api_key=api_key,
+                    batch_enabled=not cast("VllmConfig", config.policy["generation"])[
+                        "vllm_cfg"
+                    ]["async_engine"],
                 )
                 http_server = GenerationHTTPServer(
                     service, host=args.http_host, port=args.http_port

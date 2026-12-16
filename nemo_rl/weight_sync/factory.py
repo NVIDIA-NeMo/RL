@@ -241,7 +241,9 @@ def create_weight_synchronizer(
         )
 
     if not colocated:
-        if train_cluster is None or inference_cluster is None:
+        if train_cluster is None or (
+            inference_cluster is None and generation.get_inference_world_size() is None
+        ):
             raise ValueError(
                 "train_cluster and inference_cluster are required "
                 "for non-colocated weight synchronization."
