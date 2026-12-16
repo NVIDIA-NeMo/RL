@@ -6157,7 +6157,8 @@ def test_megatron_dpo_linear_ce_fusion_agreement(tiny_qwen2_model_path):
 
 
 @pytest.mark.timeout(600)
-def test_megatron_grpo_linear_ce_fusion_agreement(tiny_qwen2_model_path):
+@pytest.mark.parametrize("temperature", [1.0, 0.7])
+def test_megatron_grpo_linear_ce_fusion_agreement(tiny_qwen2_model_path, temperature):
     """Test that linear CE fusion loss matches the standard path for GRPO (ClippedPGLossFn)."""
     import time
 
@@ -6204,6 +6205,7 @@ def test_megatron_grpo_linear_ce_fusion_agreement(tiny_qwen2_model_path):
         max_colocated_worker_groups=1,
     )
     config_std = create_megatron_test_config(tiny_qwen2_model_path)
+    config_std["generation"]["temperature"] = temperature
     tokenizer = get_tokenizer(config_std["tokenizer"])
     policy_std = Policy(
         cluster=cluster_std,
@@ -6214,6 +6216,8 @@ def test_megatron_grpo_linear_ce_fusion_agreement(tiny_qwen2_model_path):
     pg_loss_std = ClippedPGLossFn(pg_cfg)
 
     try:
+        policy_std.prepare_for_lp_inference()
+        logprobs_std = policy_std.get_logprobs(data)["logprobs"]
         policy_std.prepare_for_training()
         results_std = policy_std.train(data, pg_loss_std)
         loss_std = results_std["loss"]
@@ -6232,6 +6236,7 @@ def test_megatron_grpo_linear_ce_fusion_agreement(tiny_qwen2_model_path):
         max_colocated_worker_groups=1,
     )
     config_fuse = create_megatron_test_config(tiny_qwen2_model_path)
+    config_fuse["generation"]["temperature"] = temperature
     config_fuse["megatron_cfg"]["use_fused_linear_logprobs"] = True
     config_fuse["megatron_cfg"]["fused_linear_logprobs_chunk_size"] = 256
     policy_fuse = Policy(
@@ -6243,6 +6248,8 @@ def test_megatron_grpo_linear_ce_fusion_agreement(tiny_qwen2_model_path):
     pg_loss_fuse = ClippedPGLossFn(pg_cfg, use_fused_linear_logprobs=True)
 
     try:
+        policy_fuse.prepare_for_lp_inference()
+        logprobs_fuse = policy_fuse.get_logprobs(data)["logprobs"]
         policy_fuse.prepare_for_training()
         results_fuse = policy_fuse.train(data, pg_loss_fuse)
         loss_fuse = results_fuse["loss"]
@@ -6256,7 +6263,8 @@ def test_megatron_grpo_linear_ce_fusion_agreement(tiny_qwen2_model_path):
     assert not torch.isinf(loss_std).any(), "Standard GRPO loss should not be Inf"
     assert not torch.isinf(loss_fuse).any(), "Fusion GRPO loss should not be Inf"
 
-    # Verify losses are numerically close
+    # Verify logprobs and losses are numerically close
+    torch.testing.assert_close(logprobs_std, logprobs_fuse, rtol=1e-2, atol=1e-2)
     torch.testing.assert_close(loss_std, loss_fuse, rtol=1e-2, atol=1e-2)
 
 
