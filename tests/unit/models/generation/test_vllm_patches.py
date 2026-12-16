@@ -800,6 +800,10 @@ def test_apply_vllm_patches_registers_flint(
     _stub_vllm_patches(monkeypatch, [])
     (tmp_path / "config.json").write_text('{"model_type": "flint", "num_experts": 256}')
 
+    assert "flint" not in CONFIG_MAPPING, (
+        "Transformers now supports Flint natively. Remove the Flint registration "
+        "from _apply_vllm_patches and delete this test."
+    )
     patches._apply_vllm_patches()
 
     config = AutoConfig.from_pretrained(tmp_path)

@@ -35,7 +35,7 @@ uv run examples/run_grpo_single_controller.py \
     "$@" 2>&1 | tee "$RUN_LOG"
 
 test -d "$CKPT_DIR/step_$MAX_STEPS/policy/weights"
-test -d "$CKPT_DIR/step_$MAX_STEPS/policy/optimizer"
+test -s "$CKPT_DIR/step_$MAX_STEPS/policy/optimizer/optim/.metadata"
 uv run tests/json_dump_tb_logs.py "$LOG_DIR" --output_path "$JSON_METRICS.pending"
 uv run tests/check_metrics.py "$JSON_METRICS.pending" \
     "set(data['train/loss']) == {str(i) for i in range(1, $MAX_STEPS + 1)}" \
