@@ -148,6 +148,7 @@ loss_fn:
   # 0.0 disables it. VAPO paper recommends 0.1.
   positive_example_nll_weight: 0.0
   metrics_level: "full"
+  raw_iw_percentiles: false  # Log raw token importance-weight percentiles at either metrics level.
   enable_torch_compile: false
   # Score centering (https://arxiv.org/abs/2609.20807): subtract the sampler-expected
   # score per token, using the captured top-k (needs policy.generation.top_logprobs > 0).

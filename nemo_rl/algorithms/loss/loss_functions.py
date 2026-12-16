@@ -45,6 +45,7 @@ from nemo_rl.algorithms.loss.interfaces import (
     MetricNormalizer,
     make_objective_reduction,
 )
+from nemo_rl.algorithms.loss.raw_iw import RAW_IW_HISTOGRAM_KEY, raw_iw_histogram
 from nemo_rl.algorithms.loss.score_centering import compute_score_centering_term
 from nemo_rl.algorithms.utils import (
     calculate_kl,
@@ -260,6 +261,8 @@ class ClippedPGLossConfig(BaseModel, extra="allow"):
     # the objective. ``full`` preserves the historical metric surface;
     # ``minimal`` keeps only objective/importance-sampling bookkeeping.
     metrics_level: Literal["full", "minimal"] = "full"
+    # Log untruncated current-to-generation token weight percentiles at either metrics level.
+    raw_iw_percentiles: bool = False
     # Compile the tensor-only actor objective when supported by the active
     # backend. The eager implementation remains the default path.
     enable_torch_compile: bool = False
@@ -444,6 +447,7 @@ class ClippedPGLossFn(LossFunction):
         self.sequence_level_importance_ratios = cfg.sequence_level_importance_ratios
         self.positive_example_nll_weight = cfg.positive_example_nll_weight
         self.metrics_level = cfg.metrics_level
+        self.raw_iw_percentiles = cfg.raw_iw_percentiles
         self.enable_torch_compile = cfg.enable_torch_compile
         # Compile the actor objective lazily on the worker after Ray has
         # serialized the loss function.
@@ -641,6 +645,8 @@ class ClippedPGLossFn(LossFunction):
                 if self.truncated_importance_sampling_type == "seq-mask-tis"
                 else MetricNormalizer.TOKENS
             )
+        if self.raw_iw_percentiles:
+            self.metric_normalizations[RAW_IW_HISTOGRAM_KEY] = MetricNormalizer.NONE
         if self.score_centering:
             self.metric_normalizations["score_centering_head_mass"] = (
                 MetricNormalizer.TOKENS
@@ -1231,10 +1237,17 @@ class ClippedPGLossFn(LossFunction):
             }
         )
         metric_tensors["policy_support_excluded_tokens"] = (kl_mask - mask).sum()
-        return loss, {
+        metrics: dict[str, Any] = {
             **materialize_scalar_metrics(metric_tensors, loss.dtype),
             **seq_error_metrics,
         }
+        if self.raw_iw_percentiles:
+            metrics[RAW_IW_HISTOGRAM_KEY] = raw_iw_histogram(
+                current_logprobs=curr_logprobs,
+                generation_logprobs=generation_logprobs,
+                mask=mask,
+            )
+        return loss, metrics
 
     def _opd_full_call(
         self,
@@ -1438,6 +1451,9 @@ def _validate_opd_full_loss_config(
         raise ValueError(
             "opd_full is incompatible with sequence_level_importance_ratios."
         )
+
+    if cfg.raw_iw_percentiles:
+        raise ValueError("opd_full is incompatible with loss_fn.raw_iw_percentiles.")
 
     # Importance-sampling machinery: the reverse KL is an exact expectation over
     # the student distribution, so no sampling-distribution correction applies.

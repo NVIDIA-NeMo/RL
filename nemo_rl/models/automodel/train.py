@@ -55,6 +55,7 @@ from nemo_rl.algorithms.loss import (
 )
 from nemo_rl.algorithms.loss.interfaces import LossFunction, LossInputType
 from nemo_rl.algorithms.loss.loss_input import sampler_support_logprobs
+from nemo_rl.algorithms.loss.raw_iw import RAW_IW_HISTOGRAM_KEY
 from nemo_rl.algorithms.utils import mask_filtered_logprobs_outside_tokens
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.model_utils import (
@@ -502,9 +503,9 @@ def post_process_logits(
 def scale_metrics_for_global_batches(
     metrics: dict[str, Any], num_global_batches: int
 ) -> None:
-    """Average additive metrics over global batches in place, leaving min/max unchanged."""
+    """Average additive metrics over global batches in place, preserving extrema and histogram counts."""
     for k in metrics.keys():
-        if "_min" in k or "_max" in k:
+        if k == RAW_IW_HISTOGRAM_KEY or "_min" in k or "_max" in k:
             continue
 
         metrics[k] /= num_global_batches

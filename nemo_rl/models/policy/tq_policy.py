@@ -31,7 +31,7 @@ from __future__ import annotations
 import logging
 import time
 import warnings
-from collections import Counter, defaultdict
+from collections import Counter
 from contextlib import nullcontext
 from dataclasses import replace
 from math import lcm
@@ -65,7 +65,7 @@ from nemo_rl.data_plane.schema import (
     fields_with_optional_routed_experts,
 )
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
-from nemo_rl.models.policy.lm_policy import Policy
+from nemo_rl.models.policy.lm_policy import Policy, _aggregate_microbatch_metrics
 from nemo_rl.telemetry.instrumentation import trace_context_kwargs
 from nemo_rl.utils.timer import Timer
 
@@ -88,11 +88,7 @@ def _aggregate_train_results(results: list[dict[str, Any]]) -> dict[str, Any]:
         out["mtp_metrics"] = results[0]["mtp_metrics"]
     if "draft_grad_norm" in results[0]:
         out["draft_grad_norm"] = results[0]["draft_grad_norm"]
-    all_mb_metrics: dict[str, list[Any]] = defaultdict(list)
-    for r in results:
-        for k, v in r["all_mb_metrics"].items():
-            all_mb_metrics[k].extend(v)
-    out["all_mb_metrics"] = dict(all_mb_metrics)
+    out["all_mb_metrics"] = _aggregate_microbatch_metrics(results)
     # Only the replica leader ever populates this (see
     # TQWorkerMixin._maybe_assemble_routed_experts), so non-leader entries
     # are always empty and summing every result is safe without an

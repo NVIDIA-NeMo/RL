@@ -31,9 +31,11 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 import torch
 
+from nemo_rl.algorithms.loss.raw_iw import RAW_IW_HISTOGRAM_KEY, raw_iw_histogram
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.schema import (
     DP_TRAIN_FIELDS,
@@ -295,6 +297,40 @@ class TestTQPolicySplitFanout:
         assert out["all_mb_metrics"]["loss"] == [0.1, 0.1]  # twins dropped
         # _aggregate_train_results surfaces global_loss under "loss"
         assert out["loss"] == 1.0
+
+    def test_finish_pools_raw_iw_across_microbatches_and_ranks(self) -> None:
+        def histogram(ratios: list[float]) -> np.ndarray:
+            values = torch.tensor(ratios)
+            return raw_iw_histogram(
+                current_logprobs=values.log(),
+                generation_logprobs=torch.zeros_like(values),
+                mask=torch.ones_like(values),
+            )
+
+        def result(*microbatches: list[float], leader: bool = True) -> dict:
+            return {
+                "global_loss": 1.0,
+                "grad_norm": 0.5,
+                "is_replica_leader": leader,
+                "all_mb_metrics": {
+                    RAW_IW_HISTOGRAM_KEY: [histogram(batch) for batch in microbatches],
+                },
+            }
+
+        policy, _ = _make_tq_policy()
+        with patch("nemo_rl.models.policy.tq_policy.ray") as mock_ray:
+            mock_ray.get.return_value = [
+                result([1.0, float("nan")], [2.0]),
+                result([1.0, float("nan")], [2.0], leader=False),
+                result([8.0, 8.0, 8.0]),
+            ]
+            metrics = policy.finish_train_step()["all_mb_metrics"]
+        assert RAW_IW_HISTOGRAM_KEY not in metrics
+        assert metrics["raw_iw_nonfinite_tokens"] == [1.0]
+        assert metrics["raw_iw_p1"] == pytest.approx([1.0], rel=0.011)
+        assert metrics["raw_iw_p40"] == pytest.approx([2.0], rel=0.011)
+        assert metrics["raw_iw_p50"] == pytest.approx([8.0], rel=0.011)
+        assert metrics["raw_iw_p99"] == pytest.approx([8.0], rel=0.011)
 
     def test_finish_surfaces_draft_grad_norm(self):
         p, _ = _make_tq_policy()

@@ -24,6 +24,7 @@ from ray.util.queue import Queue as RayQueue
 from transformers import AutoProcessor, PreTrainedTokenizerBase
 
 from nemo_rl.algorithms.loss.interfaces import LossFunction
+from nemo_rl.algorithms.loss.raw_iw import RAW_IW_HISTOGRAM_KEY, raw_iw_percentiles
 from nemo_rl.algorithms.metric_utils import TOTAL_FLOPS_KEY
 from nemo_rl.data.megatron_sft_packed import (
     MEGATRON_SFT_PACKED_BATCH_FIELDS,
@@ -76,6 +77,22 @@ from nemo_rl.utils.timer import Timer
 PathLike = Union[str, "os.PathLike[Any]"]
 
 _DIRECT_PACKED_SFT_REQUIRED_KEYS = MEGATRON_SFT_PACKED_BATCH_FIELDS
+
+
+def _aggregate_microbatch_metrics(
+    results: list[dict[str, Any]],
+) -> dict[str, list[Any]]:
+    """Pool raw token counts across data-parallel workers before scalar reduction."""
+    metrics: dict[str, list[Any]] = defaultdict(list)
+    for result in results:
+        for key, values in result["all_mb_metrics"].items():
+            metrics[key].extend(values)
+
+    histograms = metrics.pop(RAW_IW_HISTOGRAM_KEY, None)
+    if histograms:
+        for key, value in raw_iw_percentiles(histograms).items():
+            metrics[key] = [value]
+    return dict(metrics)
 
 
 def _aggregate_megatron_flops_metrics(
@@ -960,12 +977,7 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                 )
             )
 
-        # Aggregate metrics across all workers
-        all_mb_metrics = defaultdict(list)
-        for r in results:
-            for k, v in r["all_mb_metrics"].items():
-                all_mb_metrics[k].extend(v)
-        aggregated_results["all_mb_metrics"] = dict(all_mb_metrics)
+        aggregated_results["all_mb_metrics"] = _aggregate_microbatch_metrics(results)
 
         return aggregated_results
 
