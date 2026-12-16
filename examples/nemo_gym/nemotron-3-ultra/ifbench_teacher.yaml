@@ -155,6 +155,7 @@ policy:
     activation_checkpointing: false
     tensor_parallel_size: 1
     context_parallel_size: 1
+    pipeline_parallel_size: 1
     custom_parallel_plan: null
 
   megatron_cfg:
@@ -686,11 +687,6 @@ env:
           num_processes: 2048
           unit_test_timeout_secs: 10
           debug: false
-
-    math_formal_lean_refinement_agent:
-      responses_api_agents:
-        proof_refinement_agent:
-          max_correction_turns: 2
 
 # =============================================================================
 # Logger — log_dir, wandb.name, wandb.project are overridden by the launcher

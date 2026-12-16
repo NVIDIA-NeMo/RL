@@ -1,7 +1,7 @@
 ---
 name: cicd
-description: CI/CD reference for NeMo-RL. Covers GitHub Actions pipeline structure, CI triggering via /ok to test and /internal-ci, and CI failure investigation.
-when_to_use: Investigating a CI failure; understanding the pipeline structure; triggering CI; re-running CI; 'CI is red', 'how do I trigger CI', '/ok to test', 'internal CI', '/internal-ci', 'nemo-ci', 'PR workflow', 'where are the logs', 'CI did not run', 'copy-pr-bot', 're-run', 'rerun', 'retry CI', 'flaky test'.
+description: CI/CD reference for NeMo-RL. Covers GitHub Actions pipeline structure, CI triggering via /ok to test and /nightly-ci, and CI failure investigation.
+when_to_use: Investigating a CI failure; understanding the pipeline structure; triggering CI; re-running CI; 'CI is red', 'how do I trigger CI', '/ok to test', 'nightly CI', '/nightly-ci', 'PR workflow', 'where are the logs', 'CI did not run', 'copy-pr-bot', 're-run', 'rerun', 'retry CI', 'flaky test'.
 ---
 
 # CI/CD Guide
@@ -31,11 +31,11 @@ Use `git rev-parse HEAD` (not the short form) to get the full SHA.
 
 > **Re-triggering after new commits**: each `/ok to test <sha>` is specific to that SHA. After pushing additional commits, post a new comment with the updated SHA.
 
-### Internal CI with `/internal-ci`
+### Nightly CI with `/nightly-ci`
 
-Members of the `automation` or `rl_autobot_approvers` GitHub teams can comment `/internal-ci test-case=<job>` to launch NVIDIA's internal nemo-ci pipeline and build the RL image from the PR head. Fork PRs first need `/ok to test <full-sha>` vetting and a copy-pr-bot mirror matching that head.
+Members of the `automation` or `rl_autobot_approvers` GitHub teams can comment `/nightly-ci test-case=<test>` to run NVIDIA's nightly CI and build the RL image from the PR head. Fork PRs first need `/ok to test <full-sha>` vetting and a copy-pr-bot mirror matching that head.
 
-With `run_as: requester`, the pipeline runs as the commenter's own GitLab account. NVIDIA employees must follow ["Enroll once" in the `trigger-gitlab-ci` README](https://github.com/NVIDIA-NeMo/CI-Events-Workflows/blob/main/apps/workflows/capability/shared/trigger-gitlab-ci/README.md#enroll-once) (NVIDIA-internal); unenrolled requests receive a neutral check. See [the CI/CD guide](../../docs/ci-cd.md#internal-ci-with-internal-ci) for settings and the `Autobot internal CI` check. A new push supersedes the run without cancelling the GitLab pipeline.
+With `run_as: requester`, the pipeline runs as the commenter. NVIDIA employees must enroll once as described in the internal Autobot `/nightly-ci` docs; unenrolled requests receive a neutral check. See [the CI/CD guide](../../docs/ci-cd.md#nightly-ci-with-nightly-ci) for settings and the `Autobot nightly CI` check. A new push supersedes the run without cancelling the running pipeline.
 
 ---
 
@@ -59,10 +59,12 @@ Every PR **must** have exactly one `CI:*` label — the quality-check job stays 
 | Changed files | Label |
 |---------------|-------|
 | Any `pyproject.toml`, `uv.lock`, `Dockerfile*`, `docker/**.sh`, `docker/**.py` or `3rdparty/**` | `CI:L1` |
-| Only `*.md`, `docs/**`, `skills/**`, or `.github/**` files the main CI run doesn't read | `CI:docs` |
+| Only `*.md`, `docs/**`, Fern pages, page images and navigation (`fern/versions/*.yml`, `fern/versions/*/pages/**`), `skills/**`, or `.github/**` files the main CI run doesn't read | `CI:docs` |
 | Anything else | `CI:Lfast` |
 
 These `.github/` files feed the main CI run, so they still mean `CI:Lfast`: `workflows/cicd-main.yml`, `workflows/_build_container.yml`, `actions/test-template/*`, `scripts/plan-tests.sh`, `scripts/checkout-megatron-lm-commit.sh`, `scripts/install-megatron-lock-artifact.sh` and `scripts/known-flake-patterns.txt`.
+
+The Fern adapter script `fern/legacy-api-fragments.js` and the site config `fern/docs.yml` also mean `CI:Lfast`.
 
 Only repo maintainers (admin or maintain role) can change it, for example to `CI:L1` for a broad core change, or add `Skip CICD`. A label anyone else sets is replaced, and the bot says so in one PR comment. A maintainer's label stays until a push changes the bot's own pick. Agents: do not set or change `CI:*` labels on PRs to `main`. Release branches have no label bot, so `cp-to-release` still copies the original PR's label.
 

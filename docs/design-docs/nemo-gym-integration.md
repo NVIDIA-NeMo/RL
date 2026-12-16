@@ -46,9 +46,9 @@ logger:
 
 When `log_nemo_gym_full_result_tables` is `false`, NeMo RL does not construct the per-agent `full_result` Tables. This prevents those payloads from entering the async replay buffer and avoids uploading them to W&B. Numeric per-agent rollout metrics are unaffected. Set the flag to `true` only when the complete Gym result payloads are needed for a short debugging run.
 
-The exposed vLLM HTTP server binds every interface of its node and, by default, checks no credential on its OpenAI routes; the NeMo Gym model server sends the placeholder key `dummy_key`. Set `policy.generation.vllm_cfg.http_server_api_key_required: true` to require a bearer token instead (the setting needs `expose_http_server: true` and is refused at setup without it): NeMo RL generates one random key per job, every vLLM worker refuses a `/v1/*` or `/tokenize` request without `Authorization: Bearer <key>` (HTTP 401), and the same key reaches the NeMo Gym model server as `policy_api_key`. The saved and logged job configuration never carries the key: the vLLM workers receive it in their own configuration copy, and the Gym servers receive it as an environment variable (`NEMO_RL_POLICY_API_KEY`) that each server resolves in its own process, so Gym's serialized global config, its head server's `/global_config_dict_yaml` endpoint and the server command lines carry only the variable name. The residual exposure is the server processes' environment and the Gym actor's constructor arguments, the same as for the token-capture secret. The setting covers the vLLM backend only: the Megatron, TRT-LLM and Dynamo exposed servers check no credential and their Gym actors keep `dummy_key` (Dynamo rejects the setting at configuration time rather than ignoring it).
+The exposed vLLM HTTP server binds every interface of its node and, by default, checks no credential on its OpenAI routes; the NeMo Gym model server sends the placeholder key `dummy_key`. Set `policy.generation.vllm_cfg.http_server_api_key_required: true` to require a bearer token instead (the setting needs `expose_http_server: true` and is refused at setup without it): NeMo RL generates one random key per job, every vLLM worker refuses a `/v1/*` or `/tokenize` request without `Authorization: Bearer <key>` (HTTP 401), and the same key reaches the NeMo Gym model server as `policy_api_key`. The saved and logged job configuration never carries the key: the vLLM workers receive it in their own configuration copy, and the Gym servers receive it as an environment variable (`NEMO_RL_POLICY_API_KEY`) that each server resolves in its own process. Gym's private serialized config carries the environment reference; the head server's `/global_config_dict_yaml` endpoint masks credential strings by default, including this reference. The residual exposure is the server processes' environment and the Gym actor's constructor arguments, the same as for the token-capture secret. The setting covers the vLLM backend only: the Megatron, TRT-LLM and Dynamo exposed servers check no credential and their Gym actors keep `dummy_key` (Dynamo rejects the setting at configuration time rather than ignoring it).
 
-For complete examples, see `examples/nemo_gym/run_grpo_nemo_gym.py`, `examples/nemo_gym/run_distillation_nemo_gym.py`, and their associated configs under `examples/nemo_gym/`.
+For complete examples, see `examples/nemo_gym/run_grpo_nemo_gym.py`, `examples/nemo_gym/run_distillation_nemo_gym.py`, and their associated configs under `examples/nemo_gym/`. For single-answer and OpenCode multi/mixed visual-coding tasks on the existing Megatron/vLLM path, see [Multimodal coding](../guides/mm-coding.md).
 
 ### Multiple vLLM HTTP frontends
 
@@ -81,7 +81,28 @@ Counts greater than one require:
 
 Use multiple frontends when CPU-side HTTP handling, chat-template rendering, or tokenization limits throughput. Additional frontends consume CPU and host memory; they share GPU inference capacity. A count of one keeps the single-frontend construction path.
 
+Prefix-level rollout recovery (`rollout_recovery.target_level: prefix`) works with multiple frontends. A model call's decoding state lives only in the frontend that accepted its request, so each frontend also listens on a loopback control port. Gym's generation-cut call reaches one frontend through the shared socket; that frontend asks every other one to cut the calls it serves and returns one merged receipt. A frontend that does not answer within `token_capture.control_timeout_s` leaves its calls uncut, and they restart from their last saved turn. On a TransferQueue data plane, each frontend also starts `rollout_recovery.prefix_writers` prefix-writer actors (default 1), each needing one free CPU on the generation node.
+
 See the [TP2 SingleController example with token capture](../../examples/configs/recipes/llm/grpo-qwen3-0.6b-1n8g-megatron-vllm-tp2-single-controller-gym-api8.yaml).
+
+### Schedule later turns first
+
+Set `policy.generation.vllm_cfg.prioritize_later_turns: true` to schedule the later turns of rollouts already in flight before the first turns of new ones when the engine is saturated. NeMo RL runs vLLM with `vllm_kwargs.scheduling_policy: priority`, and turns on `priority_by_turn` in Gym's `policy_model` vLLM model server, which sends each model call's request `priority` as minus the number of assistant messages in its history. vLLM schedules a smaller priority first and preempts it last.
+
+The engine's total work does not change, only its order: the first calls of new rollouts wait longer and are preempted first. The priority counts the assistant messages in each call's prompt, not the rollout's progress, so a harness that compacts its history, or a sub-agent with a fresh history, starts again from 0. Model servers that `_copy` `policy_model`, such as judges and user simulators, inherit `priority_by_turn`: a judge call with no assistant history goes out at 0, behind the later turns of other rollouts. Callers that reach the engine through `policy_base_url` directly, without Gym's vLLM model server, always send 0.
+
+| Configuration key | Default | Purpose |
+|---|---|---|
+| `policy.generation.vllm_cfg.prioritize_later_turns` | `false` | Serve vLLM with priority scheduling and have Gym send each model call's turn priority. |
+| `policy.generation.vllm_cfg.turn_priority_aging_s` | `null` | With `prioritize_later_turns`: a waiting call gains one turn of priority per this many seconds in the queue, so the first turns of new rollouts are not starved. `null` keeps strict turn priority. |
+
+With `policy.generation.dynamo: true`, the Dynamo frontend refuses an unknown top-level `priority`, so Gym sends it in its `nemo_rl:gym:` annotation. NeMo RL's chat engine renders it as the request's `priority`, and the engine's adapter hands it to vLLM. Only the engine's vLLM queue is ordered by it. Dynamo's router, which queues requests before an engine only when its frontend gets `--router-queue-threshold` (through `policy.generation.dynamo_cfg.frontend_args.extra_cli_args`), does not read it.
+
+The setting is refused at setup:
+
+- without NeMo Gym rollouts, whose model server sends the priorities; to schedule by priorities another client sends, set `policy.generation.vllm_kwargs.scheduling_policy: priority` instead.
+- with a `policy.generation.vllm_kwargs.scheduling_policy` other than `priority`.
+- when `env.nemo_gym.policy_model` sets `vllm_model.priority_by_turn: false` or `vllm_model.extra_body.priority`.
 
 ### Dataset formats and routing
 

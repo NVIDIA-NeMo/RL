@@ -52,6 +52,7 @@ jobs:
           sparse-checkout: |
             .github/scripts
             skills/review-pr-team
+          persist-credentials: false
 
       - name: Check self-review
         env:

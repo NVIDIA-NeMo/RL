@@ -35,6 +35,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           sparse-checkout: .github/scripts
+          persist-credentials: false
 
       # Reads the live description, so re-running an old job sees the current text.
       - name: Check PR description against the template
