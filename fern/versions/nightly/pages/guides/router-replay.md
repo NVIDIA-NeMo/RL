@@ -24,7 +24,7 @@ vLLM stores the routed experts next to its prefix-cache blocks and returns them 
 
 ### Megatron Inference generation
 
-MInf Router Replay is supported only by the SingleController NeMo-Gym path: launch with `examples/run_grpo_single_controller.py` (`examples/run_grpo.py` rejects this combination) on top of a config that already meets the [Single-Controller requirements](/guides/single-controller), such as `data_plane.enabled: true`. Then set:
+MInf Router Replay is supported only by the SingleController NeMo-Gym path: launch with `examples/run_single_controller.py` (`examples/run_grpo.py` rejects this combination) on top of a config that already meets the [Single-Controller requirements](/guides/single-controller), such as `data_plane.enabled: true`. Then set:
 
 ```yaml
 env:
