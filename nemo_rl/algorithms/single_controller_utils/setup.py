@@ -66,7 +66,6 @@ from nemo_rl.algorithms.grpo import MasterConfig as GRPOMasterConfig
 from nemo_rl.algorithms.loss import ClippedPGLossFn
 from nemo_rl.algorithms.loss.interfaces import LossFunction, make_objective_reduction
 from nemo_rl.algorithms.loss.loss_functions import MseValueLossFn
-from nemo_rl.algorithms.loss.triage import TRIAGE_REPAIR_WEIGHT
 from nemo_rl.algorithms.metric_utils import (
     SetupTimingMetrics,
     print_setup_timing_summary,
@@ -470,8 +469,7 @@ def _register_single_controller_partitions(
             master_config.loss_fn.resolved_normalization
         ).extra_fields
     )
-    if master_config.loss_fn.triage.repair_enabled:
-        partition_fields.append(TRIAGE_REPAIR_WEIGHT)
+    partition_fields.extend(master_config.loss_fn.full_batch_weights)
     if include_multimodal_fields:
         partition_fields.extend(
             field
@@ -1419,6 +1417,8 @@ def _trainer_warmup_skip_reason(
         return "on-policy distillation is not covered"
     if master_config.loss_fn.score_centering:
         return "score centering is not covered"
+    if master_config.loss_fn.full_batch_weights:
+        return "the synthetic warm-up batch lacks full-batch loss weights"
     if sampler_replay_enabled(policy_config["generation"]):
         return "sampler replay is not covered"
     if not steps_left:
@@ -1440,14 +1440,11 @@ def _trainer_warmup_kwargs(
         opd=stage_cfg.teacher_logprobs_required,
         steps_left=current_step < stage_cfg.algo.max_num_steps,
     )
-    train_fields = stage_cfg.train_fields(master_config)
-    if reason is None and TRIAGE_REPAIR_WEIGHT in train_fields:
-        reason = "the synthetic warm-up batch has no TRIAGE Repair weight"
     if reason is not None:
         print(f"  ⚠ Trainer warm-up skipped: {reason}.", flush=True)
         return None
     return {
-        "train_fields": train_fields,
+        "train_fields": stage_cfg.train_fields(master_config),
         "run_logprobs": stage_cfg.policy_logprobs_required,
         "seqlens": warmup_cfg.seqlens,
     }

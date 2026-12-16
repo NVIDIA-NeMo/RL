@@ -16,6 +16,7 @@ import pytest
 import torch
 
 from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
+from nemo_rl.algorithms.loss.interfaces import SequenceMeanReduction
 from nemo_rl.algorithms.loss.triage import (
     TRIAGE_REPAIR_WEIGHT,
     TriageConfig,
@@ -53,12 +54,6 @@ def test_triage_loss_and_gradients_across_microbatches(normalization, tis):
         prev_logprobs=prev,
         generation_logprobs=prev - gap,
     )
-    data[TRIAGE_REPAIR_WEIGHT] = compute_triage_repair_normalizer(
-        tokens,
-        sample_mask=samples,
-        segment_size=cfg.repair_segment_size,
-        token_normalized=token_level,
-    )
     loss_fn = ClippedPGLossFn(
         ClippedPGLossConfig(
             triage=cfg,
@@ -68,6 +63,12 @@ def test_triage_loss_and_gradients_across_microbatches(normalization, tis):
             truncated_importance_sampling_type="tis" if tis else None,
             truncated_importance_sampling_ratio=2.0 if tis else None,
         )
+    )
+    data[TRIAGE_REPAIR_WEIGHT] = compute_triage_repair_normalizer(
+        tokens,
+        samples,
+        loss_fn.objective_reduction,
+        segment_size=cfg.repair_segment_size,
     )
 
     # The first window's mean gap moves from -0.2 to -0.1, clearing the
@@ -172,6 +173,17 @@ def test_tail_gate_only_reweights_negative_gaps(tail_count, weight):
     torch.testing.assert_close(gated, delta < 0)
 
 
+def test_tail_gate_preserves_unit_mean_at_minimum_weight():
+    delta = torch.tensor([[-2.0, -2.0]])
+    gate, _ = compute_triage_gate_weights(
+        delta,
+        advantages=-torch.ones_like(delta),
+        mask=torch.ones_like(delta),
+        cfg=TriageConfig(enabled=True, gate_severe_weight=1e-8),
+    )
+    torch.testing.assert_close(gate, torch.ones_like(delta))
+
+
 @pytest.mark.parametrize("width", [0, 4])
 def test_empty_responses(width):
     empty = torch.zeros(2, width)
@@ -181,7 +193,7 @@ def test_empty_responses(width):
     assert torch.all(compute_triage_repair_penalty(empty, **kwargs) == 0)
     assert torch.all(
         compute_triage_repair_normalizer(
-            empty, sample_mask=torch.ones(2), segment_size=2, token_normalized=False
+            empty, torch.ones(2), SequenceMeanReduction(), segment_size=2
         )
         == 0
     )

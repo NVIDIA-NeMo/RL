@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import warnings
+from collections.abc import Callable
+from functools import partial
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -43,6 +45,7 @@ from nemo_rl.algorithms.loss.interfaces import (
     LossInputType,
     LossType,
     MetricNormalizer,
+    ObjectiveReduction,
     make_objective_reduction,
 )
 from nemo_rl.algorithms.loss.score_centering import compute_score_centering_term
@@ -50,6 +53,7 @@ from nemo_rl.algorithms.loss.triage import (
     TRIAGE_REPAIR_WEIGHT,
     TriageConfig,
     compute_triage_gate_weights,
+    compute_triage_repair_normalizer,
     compute_triage_repair_penalty,
 )
 from nemo_rl.algorithms.utils import (
@@ -180,6 +184,9 @@ class DraftCrossEntropyLossFn(LossFunction):
 
 
 LossNormalization = Literal["global_token_mean", "sequence_mean", "group_token_mean"]
+FullBatchWeightFn = Callable[
+    [torch.Tensor, torch.Tensor, ObjectiveReduction], torch.Tensor
+]
 
 
 class ClippedPGLossConfig(BaseModel, extra="allow"):
@@ -304,6 +311,18 @@ class ClippedPGLossConfig(BaseModel, extra="allow"):
     def resolved_normalization(self) -> LossNormalization:
         """Return the selected mode, treating None as global_token_mean."""
         return self.normalization or "global_token_mean"
+
+    @property
+    def full_batch_weights(self) -> dict[str, FullBatchWeightFn]:
+        """Row weights that need the final masks of an entire optimizer update."""
+        if not self.triage.repair_enabled:
+            return {}
+        return {
+            TRIAGE_REPAIR_WEIGHT: partial(
+                compute_triage_repair_normalizer,
+                segment_size=self.triage.repair_segment_size,
+            )
+        }
 
 
 class ClippedPGLossDataDict(TypedDict):

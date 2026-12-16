@@ -4954,7 +4954,7 @@ class TestTrainerWarmupKwargs:
                     "sampler_replay": {"enabled": sampler_replay},
                 },
             },
-            loss_fn=SimpleNamespace(score_centering=score_centering),
+            loss_fn=ClippedPGLossConfig(score_centering=score_centering),
             async_rl=SimpleNamespace(
                 trainer_warmup=TrainerWarmupConfig(enabled=enabled, seqlens=[64])
             ),

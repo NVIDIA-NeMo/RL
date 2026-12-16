@@ -17,6 +17,8 @@ import torch
 from pydantic import BaseModel, Field, model_validator
 from torch import Tensor
 
+from nemo_rl.algorithms.loss.interfaces import ObjectiveReduction
+
 TRIAGE_REPAIR_WEIGHT = "triage_repair_weight"
 
 
@@ -28,8 +30,8 @@ class TriageConfig(BaseModel, extra="forbid"):
     gate_mean_gap_threshold: float = -0.15
     gate_mean_gap_weight: float = Field(default=0.3, gt=0.0, le=1.0)
     gate_severe_gap_threshold: float = -0.45
-    gate_severe_weight: float = Field(default=0.1, gt=0.0, le=1.0)
-    gate_tail_gap_threshold: float = -1.5
+    gate_severe_weight: float = Field(default=0.1, ge=1e-8, le=1.0)
+    gate_tail_gap_threshold: float = Field(default=-1.5, lt=0.0)
     gate_tail_count: int = Field(default=2, gt=0)
 
     repair_segment_size: int = Field(default=128, gt=0)
@@ -105,9 +107,9 @@ def compute_triage_gate_weights(
     tail = _segment_sum(
         ((delta < cfg.gate_tail_gap_threshold) & active).float(), ids, size
     )
-    tail_weight = 1 - (1 - cfg.gate_severe_weight) * (
-        tail / cfg.gate_tail_count
-    ).clamp_max(1)
+    tail_fraction = (tail / cfg.gate_tail_count).clamp_max(1)
+    # Preserve tiny weights when 1 - gate_severe_weight rounds to 1 in fp32.
+    tail_weight = (1 - tail_fraction) + cfg.gate_severe_weight * tail_fraction
     weight = torch.where(advantage < 0, torch.minimum(mean_weight, tail_weight), 1.0)
     raw = torch.where(active & (delta < 0), weight.gather(1, ids), 1.0)
     mean = (raw * active).sum(-1, keepdim=True) / active.sum(
@@ -132,16 +134,16 @@ def compute_triage_repair_penalty(
 @torch.no_grad()
 def compute_triage_repair_normalizer(
     token_mask: Tensor,
-    *,
     sample_mask: Tensor,
+    reduction: ObjectiveReduction,
+    *,
     segment_size: int,
-    token_normalized: bool,
 ) -> Tensor:
     """Convert the actor's final division into a mean over the update's valid segments."""
-    tokens = token_mask[:, 1:].float()
-    samples = sample_mask.float()
-    _, counts = _get_segment_ids_and_counts(tokens > 0, segment_size)
-    segments = ((counts > 0).sum(-1) * samples).sum()
-    outer = (tokens * samples[:, None]).sum() if token_normalized else samples.sum()
-    weight = torch.where(segments > 0, outer / segments, 0.0)
-    return weight.expand_as(samples).clone()
+    _, counts = _get_segment_ids_and_counts(token_mask[:, 1:] > 0, segment_size)
+    segments = ((counts > 0).sum(-1) * sample_mask.float()).sum()
+    _, _, actor_mass = reduction.local_counts(
+        {"token_mask": token_mask, "sample_mask": sample_mask}
+    )
+    weight = torch.where(segments > 0, actor_mass / segments, 0.0)
+    return weight.expand_as(sample_mask).clone()
