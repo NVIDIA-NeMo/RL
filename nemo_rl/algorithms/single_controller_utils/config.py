@@ -100,6 +100,7 @@ from nemo_rl.experience.rollout_recovery import (
     RecoveryTargetLevel,
 )
 from nemo_rl.experience.rollouts import get_effort_config
+from nemo_rl.modelopt.utils import validate_real_quant_policy_config
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
@@ -2371,12 +2372,7 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         and generation_config["backend"] == "vllm"
         and generation_config.get("real_quant")
     ):
-        raise ValueError(
-            "ModelOpt real-quant rollout is not supported by SingleController: "
-            "setup requires policy-first initialization. Use the non-streaming "
-            "GRPO or distillation entrypoint. Tracked in "
-            "https://github.com/NVIDIA-NeMo/RL/issues/5415."
-        )
+        validate_real_quant_policy_config(master_config.policy)
     if (
         generation_config is not None
         and generation_config["backend"] == "vllm"
