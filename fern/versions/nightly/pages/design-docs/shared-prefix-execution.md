@@ -1,5 +1,6 @@
-# Shared-prefix execution for GRPO (experimental)
-
+---
+title: "Shared-prefix execution for GRPO (experimental)"
+---
 GRPO generates several completions for each prompt. With ordinary sequence packing, every row of a microbatch stores its own copy of the prompt, so the policy runs the prompt again for every completion when it computes log probabilities and when it trains. Shared-prefix execution is a mode of the sequence packer that stores a prompt once per microbatch for the rows that start with it.
 
 The option is `policy.sequence_packing.share_prefixes`, and it is off unless it is set to `true`. It targets single-controller GRPO with a text-only hybrid model on the Megatron backend. A hybrid model is a model that Megatron Bridge builds through `HybridModelProvider`. The option does not change the GRPO objective, the sampled completions or rollout generation.

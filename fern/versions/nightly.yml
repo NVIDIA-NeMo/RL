@@ -428,6 +428,9 @@ navigation:
     - page: Sequence Packing and Dynamic Batching
       path: ./nightly/pages/design-docs/sequence-packing-and-dynamic-batching.md
       slug: sequence-packing-and-dynamic-batching
+    - page: Shared-prefix execution for GRPO (experimental)
+      path: ./nightly/pages/design-docs/shared-prefix-execution.md
+      slug: shared-prefix-execution
     - page: Environment Variable Precedence in NeMo RL
       path: ./nightly/pages/design-docs/env-vars.md
       slug: env-vars
