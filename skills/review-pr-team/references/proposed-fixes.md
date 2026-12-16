@@ -11,3 +11,4 @@ A true finding with a harmful fix is worse than no finding.
 - **Prefer a guard that checks the thing directly (stat the file) over negating a string prefix.** (#4020)
 - **Before widening a type to `Optional`, check whether the value can be None there; often the honest fix is narrowing the producer.** (#3367) Details: [widening-a-type-can-be-the-wrong-direction](details/widening-a-type-can-be-the-wrong-direction.md).
 - **A design sketch must define every helper it calls and drop every field the prototype does not need.** Five dicts became `Metric(values, reduce)` (#4068).
+- **When a new path breaks an existing feature and the fix is in scope, ask for the fix in this PR, not a startup guard "until it lands".** Keep guards for permanent limits or fixes that belong in another repo, and say why (#4979, #5266).

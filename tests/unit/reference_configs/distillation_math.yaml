@@ -256,6 +256,9 @@ policy: &POLICY_BASE
             prioritize_later_turns: false # NeMo-Gym only. true: serve vLLM with vllm_kwargs.scheduling_policy=priority and have Gym's policy model server send each model call's priority from its turn, so later turns of rollouts in flight are scheduled before the first turns of new ones
             expanded_placeholder_token: null # e.g. "<|audio|>": media placeholder that stays one token in the learner prompt and that vLLM expands into a run
             turn_priority_aging_s: null # With prioritize_later_turns: a waiting request gains one turn of priority per this many seconds in the queue, so first turns of new rollouts are not starved. null keeps strict turn priority
+            actor_gil_switch_interval_ms: null # Requires async_engine: true. e.g. 0.5: threads that release the GIL (TransferQueue client, HTTP server) get it back sooner from vLLM's output loop
+            actor_gc_freeze: false # Requires async_engine: true. Freeze the post-startup heap out of later garbage collections
+            actor_gc_threshold: null # Requires async_engine: true. e.g. [50000, 50, 100]: collect less often with many requests in flight
         # vllm_kwargs.hf_overrides is merged with policy.hf_config_overrides: keys set only here are kept, including sub-keys of a nested config, and a key set to different values in both raises at setup
         vllm_kwargs: {}
 

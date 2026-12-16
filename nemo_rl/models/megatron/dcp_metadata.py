@@ -18,6 +18,9 @@ Importing ``megatron.core`` swaps the ``pickle`` that torch DCP uses to read
 ``pathlib.PosixPath``, but Python 3.13 pickles it as ``pathlib._local.PosixPath``,
 so every DCP load in that process fails with "Refusing to unpickle disallowed
 class", including Automodel checkpoint loads.
+
+Remove this module once the pinned Megatron-LM includes the fix for
+https://github.com/NVIDIA/Megatron-LM/issues/10644.
 """
 
 import importlib.abc
