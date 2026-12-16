@@ -54,6 +54,9 @@ Defaults in examples/configs/prorlv2.v2.yaml:
 Steps:
   1) Per prompt-group, compute mean reward, then subtract it (minus_baseline=true):
        a_i = r_i - mean_{j in same prompt} r_j
+     With loss_fn.use_kl_in_reward = true, each response token t then also
+     subtracts the KL return-to-go:
+       a_{i,t} = a_i - reference_policy_kl_penalty * sum_{k >= t} KL_{i,k}
 
   2) Global normalize across *all valid response tokens* in the batch:
        A <- (A - mean(A)) / sqrt(max(var(A), 1e-8))
