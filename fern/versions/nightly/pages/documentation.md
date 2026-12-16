@@ -5,41 +5,75 @@ title: "Documentation Development"
 - [Documentation Development](#documentation-development)
   - [Build the Documentation](#build-the-documentation)
   - [Live Building](#live-building)
+  - [Check the Fern Documentation](#check-the-fern-documentation)
+  - [Sphinx Builds for Older Docs](#sphinx-builds-for-older-docs)
+    - [Checking for Broken Links](#checking-for-broken-links)
+    - [Preview Sphinx Pages](#preview-sphinx-pages)
   - [Run Tests in Python Docstrings](#run-tests-in-python-docstrings)
   - [Write Tests in Python Docstrings](#write-tests-in-python-docstrings)
   - [Documentation Version](#documentation-version)
 
 ## Build the Documentation
 
-The following sections describe how to set up and build the NeMo RL documentation.
+Edit Nightly pages under `fern/versions/nightly/pages/`. When you add or move a page, update its navigation entry in `fern/versions/nightly.yml`.
 
-Switch to the documentation source folder and generate HTML output.
+Run the Fern commands from the repository root with Node.js and npm. The commands use the CLI version pinned in `fern/fern.config.json`.
+
+On a fresh checkout, start Docker and generate the API pages before building the local preview.
+
+```sh
+npx --yes fern-api@5.202.0 docs md generate --library nemo-rl
+```
+
+This reads the Python library source configured in `fern/docs.yml` and writes the generated pages under `fern/api-reference/`. Git ignores this directory, so regenerate it when you need to refresh the API pages.
+
+## Live Building
+
+Start the local Fern server from the repository root. It builds the preview from your working tree and reloads when you save changes.
+
+```sh
+npx --yes fern-api@5.202.0 docs dev --port 3000
+```
+
+1. Open `http://localhost:3000/nemo/rl/development/documentation` in your browser.
+2. In `fern/versions/nightly/pages/documentation.md`, change `## Build the Documentation` to `## Build the Documentation (preview test)` and save.
+3. Confirm the new heading appears in the preview. Restore the original heading and save again.
+
+Press Ctrl+C in the terminal to stop the server.
+
+## Check the Fern Documentation
+
+From the repository root, validate the Fern files and report broken links.
+
+```sh
+npx --yes fern-api@5.202.0 check --local --broken-links
+```
+
+## Sphinx Builds for Older Docs
+
+The older Sphinx site builds from `docs/`. To build Sphinx HTML, run this from the repository root.
 
 ```sh
 cd docs/
 uv run --group docs sphinx-build . _build/html
 ```
 
-* The resulting HTML files are generated in a `_build/html` folder that is created under the project `docs/` folder.
-* The generated python API docs are placed in `apidocs` under the `docs/` folder.
+Sphinx writes the resulting HTML to `docs/_build/html` and the generated Python API source files to `docs/apidocs`.
 
-## Checking for Broken Links
+### Checking for Broken Links
 
-To check for broken http links in the docs, run this command:
+To check links in the Sphinx docs, run this from the repository root.
 
 ```sh
 cd docs/
 uv run --group docs sphinx-build --builder linkcheck . _build/linkcheck
 ```
 
-It will output a JSON file at `_build/linkcheck/output.json` with links it found while building the docs. Records will have a status of `broken` if the link is not reachable. The `docs/conf.py` file is configured to ignore github links because the CI test will often experience rate limit errors.
-Comment out the `linkcheck_ignore` variable there to check all the links.
+Read `docs/_build/linkcheck/output.json` for results. Entries with status `broken` identify unreachable links. Comment out `linkcheck_ignore` in `docs/conf.py` to include GitHub links, which the default check skips to avoid rate limits.
 
-## Live Building
+### Preview Sphinx Pages
 
-When writing documentation, it can be helpful to serve the documentation and have it update live while you edit.
-
-To do so, run:
+To serve the Sphinx docs locally, run this from the repository root.
 
 ```sh
 cd docs/
@@ -50,7 +84,7 @@ Open a web browser and go to `http://${HOST_WHERE_SPHINX_COMMAND_RUN}:12345` to 
 
 ## Run Tests in Python Docstrings
 
-You can test the examples in our Python docstrings (CI does not run these; run them locally when you change an example):
+Use Sphinx to run the Python docstring examples when you change one. Run this from the repository root.
 
 ```sh
 cd docs/
@@ -86,7 +120,7 @@ def add(x: int, y: int) -> int:
 
 ## Documentation Version
 
-The three files below control the version switcher. Before you attempt to publish a new version of the documentation, update these files to match the latest version numbers.
+The three files below control version selection for the older Sphinx site. Update them together when you change its version list.
 
 * docs/versions1.json
 * docs/project.json

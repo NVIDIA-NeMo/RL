@@ -1192,6 +1192,7 @@ jobs:
       - org-member-pre-flight
       - gb200-config
       - pr-branch-up-to-date-check
+      - docs-folder-freeze-check
       - lint-check
       - cicd-wait-in-queue
       - prepare-megatron-lock
