@@ -271,7 +271,7 @@ policy:
       overlap_grad_reduce: false
       overlap_param_gather: true
       average_in_collective: false
-      use_custom_fsdp: false
+      use_megatron_fsdp: false
       data_parallel_sharding_strategy: "optim_grads_params"
 
     # FP8 — overridden by precision recipe in launch script
