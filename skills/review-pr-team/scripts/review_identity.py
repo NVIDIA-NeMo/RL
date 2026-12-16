@@ -69,8 +69,9 @@ class Identity:
         return f"{names.get(self.harness, self.harness)} {self.version}"
 
 
-def skill_revision() -> int:
-    return int((SKILL_DIR / "REVISION").read_text().strip())
+def skill_revision() -> str:
+    """REVISION as written: MAJOR.MINOR.PATCH (an old copy may still hold a bare integer)."""
+    return (SKILL_DIR / "REVISION").read_text().strip()
 
 
 def _jsonl(path: Path):

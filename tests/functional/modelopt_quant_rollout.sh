@@ -30,6 +30,14 @@ assert_not_grep() {
     fi
 }
 
+assert_real_quant_log() {
+    local run_log=$1
+    assert_grep "VllmQuantInternalWorkerExtension" "$run_log"
+    assert_grep "quantization=modelopt" "$run_log"
+    assert_not_grep "FakeQuantWorker" "$run_log"
+    assert_not_grep "VLLM_QUANT_CFG" "$run_log"
+}
+
 run_quant_rollout_case() {
     local case_name=$1
     local quant_cfg=$2
@@ -104,19 +112,53 @@ run_quant_rollout_case() {
         "data[\"train/gen_kl_error\"][\"1\"] < $gen_kl_error_step1_max" \
         "max(data[\"train/token_mult_prob_error\"]) < $token_mult_prob_error_max"
 
-    assert_grep "VllmQuantInternalWorkerExtension" "$run_log"
     if [[ "$real_quant" == "true" ]]; then
-        assert_grep "quantization=modelopt" "$run_log"
-        assert_not_grep "FakeQuantWorker" "$run_log"
-        assert_not_grep "VLLM_QUANT_CFG" "$run_log"
+        assert_real_quant_log "$run_log"
     else
+        assert_grep "VllmQuantInternalWorkerExtension" "$run_log"
         assert_grep "FakeQuantWorker" "$run_log"
         assert_grep "VllmQuantGenerationWorker.*Inserted [1-9][0-9]* quantizers" "$run_log"
         assert_not_grep "quantization=modelopt" "$run_log"
     fi
 }
 
+# SingleController real quant with NeMo-Gym, non-colocated on 1 trainer + 1 vLLM GPU.
+# Reuses the SingleController NeMo-Gym test for data and setup; gates as the legacy case.
+run_sc_gym_real_quant_case() {
+    local case_name=sc_gym_w4a16_real_quant
+    local case_dir="$SCRIPT_DIR/$case_name"
+    local quant_cfg=examples/modelopt/quant_configs/nvfp4_a16_mlp_only.yaml
+    local quant_cfg_hash
+    quant_cfg_hash=$(sha256sum "$PROJECT_ROOT/$quant_cfg" | cut -c1-12)
+    local megatron_cache_root="${NRL_MEGATRON_CHECKPOINT_DIR:-$PROJECT_ROOT/.cache/modelopt_quant_rollout/megatron}"
+    local megatron_cache_dir="$megatron_cache_root/$case_name-$quant_cfg_hash"
+    mkdir -p "$megatron_cache_dir"
+    cd "$PROJECT_ROOT"
+
+    NRL_MEGATRON_CHECKPOINT_DIR="$megatron_cache_dir" \
+    SC_TEST_EXP_NAME=$case_name RUN_CONVERGENCE_CHECKS=0 \
+    bash "$SCRIPT_DIR/grpo_async_gym_single_controller.sh" \
+        ++policy.quant_cfg="$PROJECT_ROOT/$quant_cfg" \
+        ++policy.quant_calib_data=cnn_dailymail \
+        ++policy.quant_calib_size=4 \
+        ++policy.quant_batch_size=1 \
+        ++policy.quant_sequence_length=128 \
+        ++policy.megatron_cfg.gradient_accumulation_fusion=false \
+        ++policy.generation.quant_cfg=null \
+        ++policy.generation.real_quant=true \
+        ++policy.generation.real_quant_export_cpu_offload=false \
+        grpo.max_num_steps=2 \
+        "$@"
+
+    uv run --no-sync --extra modelopt --group test tests/json_dump_tb_logs.py "$case_dir/logs" --output_path "$case_dir/metrics.json"
+    uv run --no-sync --extra modelopt --group test tests/check_metrics.py "$case_dir/metrics.json" \
+        "data[\"train/gen_kl_error\"][\"1\"] < 0.003" \
+        "max(data[\"train/token_mult_prob_error\"]) < 1.05"
+    assert_real_quant_log "$case_dir/run.log"
+}
+
 run_quant_rollout_case w4a16_real_quant examples/modelopt/quant_configs/nvfp4_a16_mlp_only.yaml true 0.003 1.05 Qwen/Qwen2.5-0.5B "$@"
 run_quant_rollout_case w4a8_fake_quant examples/modelopt/quant_configs/nvfp4_w4a8_fp8.yaml false 0.02 1.15 Qwen/Qwen2.5-0.5B "$@"
+run_sc_gym_real_quant_case "$@"
 
-echo "[PASS] ModelOpt W4A16 real-quant and W4A8 fake-quant rollout functional test"
+echo "[PASS] ModelOpt W4A16 real-quant (legacy and SingleController with NeMo-Gym) and W4A8 fake-quant rollout functional test"
