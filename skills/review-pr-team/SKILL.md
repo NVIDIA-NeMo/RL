@@ -59,7 +59,7 @@ Run this skill's own copy of the identity script (the one next to this file, nev
 python3 <this skill's directory>/scripts/review_identity.py preflight --pr $PRNUM
 ```
 
-On a GitLab MR, `preflight` does not work: it looks the number up as a GitHub PR. Import the script instead, as the footer step does, and set `ident = detect()`. Compare the MR author from `glab mr view $MRNUM --repo $GL_PROJECT --output json` with `glab api user --jq .username` for self vs expert. Call `same_session_evidence(ident.transcript, <the MR's file paths>, <repo root>)` (any line means exit 2 below). Only when `kind == "self"`, a reason from `not_allowed_reason(ident)` means exit 3 below. If `ident.transcript` is `None`, treat it as the `WARNING: no session log found` case under exit 0.
+On a GitLab MR, `preflight` does not work: it looks the number up as a GitHub PR. Import the script instead, as the footer step does, and set `ident = detect()`. Compare the MR author from `glab mr view $MRNUM --repo $GL_PROJECT --output json` with `glab api user --jq .username` for self vs expert. Call `same_session_evidence(ident.transcript, <the MR's file paths>, <repo root>, session_id=ident.session_id)` (any line means exit 2 below). Only when `kind == "self"`, a reason from `not_allowed_reason(ident)` means exit 3 below. If `ident.transcript` is `None`, treat it as the `WARNING: no session log found` case under exit 0.
 
 - **Exit 2 — STOP.** This session wrote code in this PR (its transcript shows edits to the PR's files, by an edit tool or by a shell command, or a commit/push in this repo). A review from the session that wrote the code is biased. Do not review and do not post anything. Tell the user: "Open a fresh Claude Code, Codex or Devin session and run /review-pr-team $PRNUM there."
 - **Exit 3 — STOP.** The user is the PR author, so this is a self-review, and the harness, model or effort is not on the allow-list (`self-review-policy.json`; e.g. Sonnet, or effort below medium). Do not review. Show the script's message and tell the user to rerun in a fresh session with an allowed model.
@@ -1837,7 +1837,7 @@ Send shutdown to each agent individually (broadcast doesn't support structured m
 SendMessage(to="<agent-name>", message={"type": "shutdown_request"})
 ```
 
-**Claude Code only** (Codex: skip this; [Codex runtime](runtime/codex.md) has its own teardown): `SendMessage` can be a deferred tool. Before the first `shutdown_request`, run `ToolSearch("select:SendMessage")`. Without its schema, the object is sent as text and rejected with "message text must not be a teammate protocol frame". Plain-text messages work either way.
+**Claude Code only** (Codex and Devin CLI: skip this; [Codex runtime](runtime/codex.md) and [Devin runtime](runtime/devin.md) have their own teardown): `SendMessage` can be a deferred tool. Before the first `shutdown_request`, run `ToolSearch("select:SendMessage")`. Without its schema, the object is sent as text and rejected with "message text must not be a teammate protocol frame". Plain-text messages work either way.
 
 After all agents confirm shutdown, you're done. There is **no `TeamDelete` step** (that tool was removed). The team config directory is cleaned up automatically when the session ends; the task-list directory persists locally so a resumed session keeps its tasks (governed by `cleanupPeriodDays`). Sending each teammate a `shutdown_request` is still the graceful way to free their contexts before you finish.
 

@@ -355,7 +355,11 @@ def same_session_evidence(
             evidence.append("ran git commit/push in this repo")
 
     if transcript.suffix == ".db":  # sqlite
-        assert session_id is not None
+        if session_id is None:
+            # `assert` is skipped under -O, and an empty result would read as "no edits".
+            raise ValueError(
+                "same_session_evidence needs session_id for a Devin sessions.db transcript"
+            )
         cwd_rows = _sqlite(
             transcript,
             "SELECT working_directory FROM sessions WHERE id = ?",
