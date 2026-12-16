@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import types
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from typing import Any, Optional
 
@@ -22,15 +22,12 @@ import vllm  # noqa: F401
 import zmq
 from modelopt.torch.quantization.nn.modules.tensor_quantizer import TensorQuantizer
 
-from nemo_rl.modelopt.models.generation.vllm_quant_moe_amax import (
-    route_moe_input_quantizer_amax,
-)
 from nemo_rl.modelopt.utils import MODELOPT_REAL_QUANT_REFIT_TIMEOUT_MS
 from nemo_rl.models.generation.vllm.checkpoint_engine import VllmCheckpointEngineMixin
-from nemo_rl.models.generation.vllm.patches import modelopt_moe_amax_aliases
 from nemo_rl.models.generation.vllm.speculator_runtime import ModelUpdateCoverage
 from nemo_rl.models.generation.vllm.vllm_backend import (
     VllmInternalWorkerExtension,
+    WeightUpdateFinalizer,
     WeightUpdateTransport,
 )
 
@@ -77,6 +74,19 @@ class VllmQuantInternalWorkerExtension(VllmInternalWorkerExtension):
 
     def _weight_update_errors_are_fatal(self) -> bool:
         return self._is_real_quant_model()
+
+    @contextmanager
+    def _weight_update_lifecycle(
+        self, transport: WeightUpdateTransport
+    ) -> Iterator[WeightUpdateFinalizer]:
+        """Scope fake-quant amax loading to one refit across all packets."""
+        if self._is_real_quant_model():
+            with super()._weight_update_lifecycle(transport) as finalize:
+                yield finalize
+            return
+        with self._patch_named_parameters_to_include_buffers(self.model_runner.model):
+            with super()._weight_update_lifecycle(transport) as finalize:
+                yield finalize
 
     def _synchronize_before_ipc_data_ack(self) -> None:
         """Fence all accelerator streams used by ModelOpt post-load methods."""
@@ -134,54 +144,121 @@ class VllmQuantInternalWorkerExtension(VllmInternalWorkerExtension):
         )
 
     @contextmanager
-    def _patch_named_parameters_to_include_buffers(self, model):
-        """Temporarily expose fake-quant activation amax buffers to loaders."""
-        original_named_parameters = model.named_parameters
-        patched_quantizer_buffers = []
+    def _patch_named_parameters_to_include_buffers(
+        self, model: torch.nn.Module
+    ) -> Iterator[None]:
+        """Expose scalar activation amax buffers to native loaders for one refit.
 
-        def amax_loader(param, loaded_weight, *args, **kwargs):
-            param.copy_(torch.max(param, loaded_weight))
+        Weights arrive pre-folded, so weight-quantizer buffers are skipped.
+        The first load replaces the previous range; later contributions to a
+        fused quantizer take the maximum across packets.
+        """
+        seen: set[int] = set()
+        event: torch.cuda.Event | None = None
+        missing = object()
 
-        def new_named_parameters(self, *args, **kwargs):
-            yield from original_named_parameters(*args, **kwargs)
-            for name, buf in self.named_buffers(*args, **kwargs):
-                if not name.endswith(
-                    VllmQuantInternalWorkerExtension._QUANT_AMAX_SUFFIXES
-                ):
-                    continue
-                if not hasattr(buf, "weight_loader"):
-                    buf.weight_loader = amax_loader
-                    patched_quantizer_buffers.append(buf)
-                yield name, buf
+        @torch.no_grad()
+        def amax_loader(
+            param: torch.Tensor, loaded_weight: torch.Tensor, *args: Any, **kwargs: Any
+        ) -> bool | None:
+            nonlocal event
+            if loaded_weight.numel() != 1:
+                raise ValueError("Fake-quant refit requires scalar activation amax")
+            # Collective packets can load on alternating CUDA streams.
+            stream = torch.cuda.current_stream(param.device) if param.is_cuda else None
+            if stream is not None:
+                if event is None:
+                    event = torch.cuda.Event()
+                else:
+                    stream.wait_event(event)
+            incoming = loaded_weight.to(
+                device=param.device, dtype=param.dtype
+            ).reshape_as(param)
+            if id(param) in seen:
+                param.copy_(torch.maximum(param, incoming))
+            else:
+                param.copy_(incoming)
+                seen.add(id(param))
+            if stream is not None:
+                event.record(stream)
+            return True if kwargs.get("return_success", False) else None
 
-        model.named_parameters = types.MethodType(new_named_parameters, model)
-        try:
+        with ExitStack() as cleanup:
+
+            def patch_attribute(obj: Any, name: str, value: Any) -> None:
+                original = vars(obj).get(name, missing)
+                setattr(obj, name, value)
+                if original is missing:
+                    cleanup.callback(delattr, obj, name)
+                else:
+                    cleanup.callback(setattr, obj, name, original)
+
+            def patch_named_parameters(module: torch.nn.Module) -> None:
+                original_named_parameters = module.named_parameters
+
+                def named_parameters(
+                    owner: torch.nn.Module,
+                    prefix: str = "",
+                    recurse: bool = True,
+                    remove_duplicate: bool = True,
+                ) -> Iterator[tuple[str, torch.Tensor]]:
+                    yielded: set[int] = set()
+                    for name, param in original_named_parameters(
+                        prefix=prefix,
+                        recurse=recurse,
+                        remove_duplicate=remove_duplicate,
+                    ):
+                        yielded.add(id(param))
+                        yield name, param
+                    for name, buf in owner.named_buffers(
+                        prefix=prefix,
+                        recurse=recurse,
+                        remove_duplicate=remove_duplicate,
+                    ):
+                        if name.endswith(self._QUANT_AMAX_SUFFIXES) and (
+                            not remove_duplicate or id(buf) not in yielded
+                        ):
+                            yielded.add(id(buf))
+                            yield name, buf
+
+                patch_attribute(
+                    module,
+                    "named_parameters",
+                    types.MethodType(named_parameters, module),
+                )
+
+            attached: set[int] = set()
+            for module in model.modules():
+                for name, quantizer in module.named_children():
+                    if not f"{name}._amax".endswith(self._QUANT_AMAX_SUFFIXES):
+                        continue
+                    buf = quantizer._buffers.get("_amax")
+                    if buf is None:
+                        continue
+                    if buf.numel() != 1:
+                        raise ValueError(
+                            "Fake-quant refit requires scalar activation amax"
+                        )
+                    if id(buf) not in attached:
+                        patch_attribute(buf, "weight_loader", amax_loader)
+                        attached.add(id(buf))
+                    aliases = [f"{name}._amax"]
+                    if name.endswith("input_quantizer"):
+                        weight_name = f"{name.removesuffix('input_quantizer')}weight"
+                        if isinstance(getattr(module, weight_name, None), torch.Tensor):
+                            # Packed expert mapping includes the weight's full name.
+                            aliases.append(f"{weight_name}_input_quantizer._amax")
+                    for alias in aliases:
+                        existing = getattr(module, alias, missing)
+                        if existing is not missing and existing is not buf:
+                            raise ValueError(
+                                f"Conflicting quantizer buffer alias: {alias}"
+                            )
+                        if existing is missing:
+                            patch_attribute(module, alias, buf)
+            for module in (model, *model.children()):
+                patch_named_parameters(module)
             yield
-        finally:
-            model.named_parameters = original_named_parameters
-            for buf in patched_quantizer_buffers:
-                del buf.weight_loader
-
-    @contextmanager
-    def _attach_input_quantizer_amax_loaders(self, model):
-        """Attach loaders used by vLLM's module-local fake-quant refit path."""
-
-        def input_amax_loader(param, loaded_weight, *args, **kwargs):
-            param.copy_(torch.max(param, loaded_weight))
-
-        attached = []
-        for name, buf in model.named_buffers():
-            if "input_quantizer" not in name:
-                continue
-            if not hasattr(buf, "weight_loader"):
-                buf.weight_loader = input_amax_loader
-                attached.append(buf)
-        try:
-            with modelopt_moe_amax_aliases(model):
-                yield
-        finally:
-            for buf in attached:
-                del buf.weight_loader
 
     def _prepare_reload_weight_iterator(
         self,
@@ -206,14 +283,13 @@ class VllmQuantInternalWorkerExtension(VllmInternalWorkerExtension):
                 coverage.record_loaded(input_names)
             return
 
-        weights = route_moe_input_quantizer_amax(
-            self.model_runner.model,
-            weights,
-            mapper=getattr(self.model_runner.model, "hf_to_vllm_mapper", None),
-        )
-
         remapped_weights = []
         for name, weight in weights:
+            if name.endswith(self._QUANT_AMAX_SUFFIXES):
+                if weight.numel() != 1:
+                    raise ValueError("Fake-quant refit requires scalar activation amax")
+                # Expert loaders classify 3-D tensors as packed weights.
+                weight = weight.reshape(())
             for suffix in self._QUANT_AMAX_SUFFIXES:
                 if (
                     "_bmm_quantizer" in suffix
@@ -224,15 +300,7 @@ class VllmQuantInternalWorkerExtension(VllmInternalWorkerExtension):
                     break
             remapped_weights.append((name, weight))
 
-        with ExitStack() as contexts:
-            for _, child in self.model_runner.model.named_children():
-                contexts.enter_context(
-                    self._patch_named_parameters_to_include_buffers(child)
-                )
-            contexts.enter_context(
-                self._attach_input_quantizer_amax_loaders(self.model_runner.model)
-            )
-            result = super()._load_weights(remapped_weights)
+        result = super()._load_weights(remapped_weights)
         if coverage is not None:
             coverage.record_loaded(input_names)
         return result
