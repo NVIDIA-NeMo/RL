@@ -3367,6 +3367,8 @@ def test_load_model_preserves_native_quant_loader(
         gpu_memory_utilization=0.7,
         precision="bfloat16",
         _create_engine=engines.append,
+        # Covered by test_vllm_plugin_check; this test is about the quant loader.
+        _check_vllm_plugin_loaded=lambda: None,
     )
 
     BaseVllmGenerationWorker._load_model(worker, bundle_indices=[], seed=42)
