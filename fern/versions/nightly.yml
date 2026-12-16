@@ -183,6 +183,9 @@ navigation:
         - page: MiniMax-M3
           path: ./nightly/pages/guides/models/minimax/minimax-m3.md
           slug: minimax-m3
+        - page: MiniMax-M3.1-Flash
+          path: ./nightly/pages/guides/models/minimax/minimax-m3-1-flash.md
+          slug: minimax-m3-1-flash
         slug: minimax
       - section: Muse
         path: ./nightly/pages/guides/models/muse/index.md
