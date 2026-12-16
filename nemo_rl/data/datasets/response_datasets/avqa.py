@@ -107,7 +107,8 @@ class AVQADataset(RawDataset):
         self.val_dataset = None
         self.split_train_validation(split_validation_size, seed)
 
-    def format_data(self, data: dict[str, Any]) -> dict[str, Any]:
+    @classmethod
+    def format_data(cls, data: dict[str, Any]) -> dict[str, Any]:
         audio_raw = data["audio"]
         audio_array, orig_sr = sf.read(io.BytesIO(audio_raw["bytes"]))
 
@@ -136,5 +137,5 @@ class AVQADataset(RawDataset):
                 {"role": "user", "content": user_content},
                 {"role": "assistant", "content": answer},
             ],
-            "task_name": self.task_name,
+            "task_name": cls.task_name,
         }

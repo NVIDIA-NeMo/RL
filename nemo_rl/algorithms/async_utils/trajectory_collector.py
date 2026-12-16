@@ -44,9 +44,10 @@ from nemo_rl.algorithms.ppo import (
 from nemo_rl.algorithms.ppo import (
     MasterConfig as PPOMasterConfig,
 )
-from nemo_rl.data.dataloader import CyclingDataLoader
+from nemo_rl.data.dataloader import AsyncGRPODataloaderSpec, CyclingDataLoader
 from nemo_rl.data.interfaces import DatumSpec
 from nemo_rl.data.multimodal_utils import PackedTensor
+from nemo_rl.data.utils import load_dataloader_state
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.environments.interfaces import EnvironmentInterface
 from nemo_rl.environments.nemo_gym import should_use_nemo_gym
@@ -447,11 +448,20 @@ class AsyncTrajectoryCollector:
             return False
 
     def start_collection(
-        self, dataloader: StatefulDataLoader | CyclingDataLoader
+        self,
+        dataloader: StatefulDataLoader | CyclingDataLoader | AsyncGRPODataloaderSpec,
     ) -> None:
-        """Start collecting trajectories from dataloader."""
+        """Start collection, reconstructing a GRPO loader in the actor."""
+        if isinstance(dataloader, AsyncGRPODataloaderSpec):
+            loader = dataloader.build()
+            if dataloader.checkpoint_path is not None:
+                load_dataloader_state(
+                    loader, dataloader.checkpoint_path, self.master_config.data
+                )
+            self.dataloader = CyclingDataLoader(loader)
+        else:
+            self.dataloader = dataloader
         self.running = True
-        self.dataloader = dataloader
 
         print("Started continuous trajectory collection")
 
