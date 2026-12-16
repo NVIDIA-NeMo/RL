@@ -1,0 +1,32 @@
+# Megatron generation for grpo-nemotron3-super-120BA12B-4n4g-ep16-dapo.yaml. The generation
+# block is the one in grpo-nemotron3-super-120BA12B-4n4g-ep16-dapo-megatron_generation-zero-kl.yaml
+# without batch-invariant mode; training is the base recipe's.
+defaults: ./grpo-nemotron3-super-120BA12B-4n4g-ep16-dapo.yaml
+checkpointing:
+  checkpoint_dir: results/grpo-nemotron3-super-120BA12B-4n4g-ep16-dapo-megatron_generation
+policy:
+  generation:
+    backend: megatron
+    refit_transport: mcore
+    mcore_generation_config:
+      refit_backend: nccl
+      transformer_impl: inference_optimized
+      inference_grouped_gemm_backend: vllm
+      inference_moe_token_dispatcher_type: nvls
+      tensor_model_parallel_size: 2
+      expert_model_parallel_size: 16
+      sequence_parallel: true
+      moe_router_dtype: fp32
+      mamba_inference_ssm_states_dtype: float32
+      buffer_size_gb: 40
+      # The MoE scratch and NVLS dispatcher buffers are sized by max_tokens and stay
+      # resident through training, as do the CUDA graphs.
+      max_tokens: 512
+      max_requests: 256
+      enable_chunked_prefill: true
+      enable_prefix_caching: true
+      moe_pad_experts_for_cuda_graph_inference: false
+logger:
+  log_dir: logs/grpo-nemotron3-super-120BA12B-4n4g-ep16-dapo-megatron_generation
+  wandb:
+    name: grpo-nemotron3-super-120BA12B-4n4g-ep16-dapo-megatron_generation
