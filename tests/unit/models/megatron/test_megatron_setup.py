@@ -29,6 +29,7 @@ import os
 import pickle
 import warnings
 from dataclasses import dataclass, field, fields
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -4624,9 +4625,9 @@ def _handle_import_with_one_rank_seeing_cache(rank: int, tmp_path: Path) -> None
     - "lagging": rank 0 saw the cache, rank 1 did not yet but can read it: both skip.
     - "fresh": no rank saw a cache: both import and nobody waits.
     - "missing": rank 1 never sees rank 0's cache: both raise, naming rank 1.
+    - "all_seen": every rank saw a cache: both skip and nobody waits.
+    - "force_reconvert": force_reconvert_from_hf is set: both import and nobody waits.
     """
-    from functools import partial
-
     torch.distributed.init_process_group(
         "gloo",
         init_method=(tmp_path / "rendezvous").as_uri(),
@@ -4637,9 +4638,10 @@ def _handle_import_with_one_rank_seeing_cache(rank: int, tmp_path: Path) -> None
     try:
         from nemo_rl.models.megatron import community_import, setup
 
-        for case in ("lagging", "fresh", "missing"):
+        for case in ("lagging", "fresh", "missing", "all_seen", "force_reconvert"):
             pretrained_path = tmp_path / case / "model"
-            if rank == 0 and case != "fresh":
+            # "all_seen" and "force_reconvert" write no files, so a wait would raise.
+            if rank == 0 and case in ("lagging", "missing"):
                 iter_dir = pretrained_path / "iter_0000000"
                 iter_dir.mkdir(parents=True)
                 (iter_dir / "run_config.yaml").write_text("{}\n")
@@ -4657,13 +4659,17 @@ def _handle_import_with_one_rank_seeing_cache(rank: int, tmp_path: Path) -> None
                 pretrained_path = tmp_path / case / "stale-view"
 
             imported = []
+            megatron_cfg = (
+                {"force_reconvert_from_hf": True} if case == "force_reconvert" else {}
+            )
+            pt_checkpoint_exists = case == "all_seen" or (rank == 0 and case != "fresh")
 
             def run_import() -> None:
                 setup.handle_model_import(
-                    {"model_name": "test-model", "megatron_cfg": {}},
+                    {"model_name": "test-model", "megatron_cfg": megatron_cfg},
                     "test-model",
                     str(pretrained_path),
-                    pt_checkpoint_exists=rank == 0 and case != "fresh",
+                    pt_checkpoint_exists=pt_checkpoint_exists,
                 )
 
             with (
@@ -4687,11 +4693,13 @@ def _handle_import_with_one_rank_seeing_cache(rank: int, tmp_path: Path) -> None
                         run_import()
                 else:
                     run_import()
-            assert imported == ([rank] if case == "fresh" else []), case
+            should_import = case in ("fresh", "force_reconvert")
+            assert imported == ([rank] if should_import else []), case
     finally:
         torch.distributed.destroy_process_group()
 
 
+@pytest.mark.mcore
 class TestHandleModelImport:
     """Tests for handle_model_import function."""
 
