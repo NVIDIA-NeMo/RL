@@ -2330,7 +2330,6 @@ def _create_megatron_config(
     }
     use_megatron_fsdp = _use_megatron_fsdp(config)
     dist_cfg = DistributedInitConfig()
-    dist_cfg.use_megatron_fsdp = use_megatron_fsdp
     # Bridge creates the model-parallel groups (TP/PP/DP/CP/EP) with an explicit
     # timeout from this field, so it must match the default group's timeout.
     timeout_minutes = _distributed_timeout_minutes(config)
@@ -3021,7 +3020,7 @@ def setup_model_and_optimizer(
     model = get_model(
         megatron_cfg.model,
         megatron_cfg.ddp,
-        use_megatron_fsdp=megatron_cfg.dist.use_megatron_fsdp,
+        use_megatron_fsdp=megatron_cfg.ddp.use_megatron_fsdp,
         use_torch_fsdp2=megatron_cfg.dist.use_torch_fsdp2,
         overlap_param_gather_with_optimizer_step=megatron_cfg.optimizer.overlap_param_gather_with_optimizer_step,
         data_parallel_random_init=megatron_cfg.rng.data_parallel_random_init,

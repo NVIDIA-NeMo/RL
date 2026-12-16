@@ -5476,7 +5476,7 @@ class TestSetupModelAndOptimizer:
         mock_get_model.assert_called_once()
         call_kwargs = mock_get_model.call_args[1]
         assert (
-            call_kwargs["use_megatron_fsdp"] is mock_megatron_cfg.dist.use_megatron_fsdp
+            call_kwargs["use_megatron_fsdp"] is mock_megatron_cfg.ddp.use_megatron_fsdp
         )
         hooks = call_kwargs.get("pre_wrap_hook", [])
         assert [hook.__name__ for hook in hooks] == [
