@@ -13,11 +13,15 @@
 # limitations under the License.
 
 import gc
+import importlib.util
 import os
+import re
+import subprocess
 import traceback
 import warnings
 from datetime import timedelta
 from enum import Enum
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Literal, Optional, cast
 
 import torch
@@ -494,6 +498,61 @@ def get_megatron_checkpoint_dir() -> str:
             )
     print(f"Using default megatron checkpoint dir: {checkpoint_dir}")
     return checkpoint_dir
+
+
+def get_megatron_conversion_cache_tag() -> str:
+    """Return the tag that keys HF -> Megatron conversions by the Megatron-Bridge build.
+
+    Megatron-Bridge can rename checkpoint keys between commits, so a conversion written
+    by one Bridge build may not load under another. The tag is ``<release>_<short
+    commit>`` when Bridge is a git checkout with its own ``.git``, and ``<release>``
+    alone otherwise (for example in a code snapshot or a site-packages install).
+    """
+    # Read package_info.py on its own: importing megatron.bridge pulls in
+    # Megatron-core and every model bridge, which the driver environment lacks.
+    spec = importlib.util.find_spec("megatron.bridge")
+    if spec is None or not spec.submodule_search_locations:
+        raise ModuleNotFoundError("No module named 'megatron.bridge'")
+    bridge_dir = next(iter(spec.submodule_search_locations))
+    info_spec = importlib.util.spec_from_file_location(
+        "_megatron_bridge_package_info", os.path.join(bridge_dir, "package_info.py")
+    )
+    assert info_spec is not None and info_spec.loader is not None
+    package_info = importlib.util.module_from_spec(info_spec)
+    info_spec.loader.exec_module(package_info)
+    # Bridge's __version__ appends the commit of whatever git repo holds its files,
+    # which is NeMo-RL's in a code snapshot, so keep only the release here.
+    tag = package_info.__version__.split("+", 1)[0]
+
+    commit = _megatron_bridge_git_commit(bridge_dir)
+    if commit:
+        tag = f"{tag}_{commit}"
+    return "mbridge_" + re.sub(r"[^A-Za-z0-9._-]", "_", tag)
+
+
+def _megatron_bridge_git_commit(bridge_dir: str) -> Optional[str]:
+    """Return Bridge's short commit, or None when Bridge has no ``.git`` of its own."""
+    if int(os.getenv("NO_VCS_VERSION", "0")):
+        return None
+    # <repo>/src/megatron/bridge -> <repo>. Only Bridge's own .git counts: without it,
+    # git walks up and returns the commit of an enclosing repo such as NeMo-RL.
+    repo = Path(bridge_dir).resolve().parents[2]
+    if not (repo / ".git").exists():
+        return None
+    try:
+        # A checkout owned by another user (e.g. root over a user's tree) is
+        # otherwise refused as "dubious ownership".
+        result = subprocess.run(
+            ["git", "-c", "safe.directory=*", "-C", str(repo)] + ["rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except (subprocess.CalledProcessError, OSError):
+        return None
+    # A fixed length: git's --short grows with the repo's object count, so the
+    # same commit would get different tags in shallow and full clones.
+    return result.stdout.strip()[:7] or None
 
 
 def get_handle_from_tensor(tensor: torch.Tensor) -> tuple[Any]:

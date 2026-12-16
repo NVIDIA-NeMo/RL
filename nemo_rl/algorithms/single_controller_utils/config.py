@@ -98,6 +98,7 @@ from nemo_rl.experience.rollout_recovery import (
     RecoveryTargetLevel,
 )
 from nemo_rl.experience.rollouts import get_effort_config
+from nemo_rl.modelopt.utils import validate_real_quant_policy_config
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
@@ -2217,6 +2218,13 @@ def _validate_rewritten_history_compaction(master_config: MasterConfig) -> None:
 
 def validate_single_controller_config(master_config: MasterConfig) -> None:
     """Validate cross-section SingleController constraints before setup."""
+    generation_config = master_config.policy.get("generation")
+    if (
+        generation_config is not None
+        and generation_config["backend"] == "vllm"
+        and generation_config.get("real_quant")
+    ):
+        validate_real_quant_policy_config(master_config.policy)
     forest = master_config.token_capture.forest
     if forest.enabled and forest.invalidate_rewritten_history:
         _validate_rewritten_history_compaction(master_config)

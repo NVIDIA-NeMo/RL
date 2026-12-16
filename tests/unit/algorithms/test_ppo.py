@@ -1813,7 +1813,9 @@ def test_ppo_rejects_real_quant(colocated: bool) -> None:
     config.policy["generation"].update(quant_cfg=None, real_quant=True)
     config.policy["generation"]["colocated"]["enabled"] = colocated
 
-    with pytest.raises(ValueError, match="real-quant.*PPO.*GRPO or distillation"):
+    with pytest.raises(
+        ValueError, match="real-quant.*legacy PPO.*run_grpo_single_controller"
+    ):
         check_generation(config, entrypoint=EntryPoint.PPO)
 
 

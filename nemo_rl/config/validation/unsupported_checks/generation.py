@@ -51,21 +51,14 @@ def _check_vllm_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None
         path = "policy.generation"
 
     # real_quant
-    if generation.get("real_quant") and entrypoint in (
-        EntryPoint.PPO,
-        EntryPoint.SINGLE_CONTROLLER,
-    ):
-        if entrypoint == EntryPoint.PPO:
-            condition = "using legacy PPO"
-            tracking_url = None
-        else:
-            condition = "using SingleController"
-            tracking_url = "https://github.com/NVIDIA-NeMo/RL/issues/5415"
+    if generation.get("real_quant") and entrypoint == EntryPoint.PPO:
         raise_unsupported_feature(
             feature="ModelOpt real-quant rollout",
-            condition=condition,
-            suggestion="use GRPO or distillation.",
-            tracking_url=tracking_url,
+            condition="using legacy PPO",
+            suggestion=(
+                "use GRPO or distillation, or run PPO with "
+                "examples/run_grpo_single_controller.py."
+            ),
         )
 
     # discard_weights_on_sleep
