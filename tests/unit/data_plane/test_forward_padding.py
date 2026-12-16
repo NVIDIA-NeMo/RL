@@ -39,11 +39,13 @@ def test_model_alignment_applies_to_driver_and_all_dp_workers(
 ):
     # 2336 triggered HybridEP's 64-token alignment assertion in live SC.
     lengths = torch.tensor([2200, 2336], dtype=torch.int32)
+    routes = torch.arange(2 * 2336 * 2 * 2, dtype=torch.int16).reshape(2, 2336, 2, 2)
     batch = BatchedDataDict(
         input_ids=torch.ones(2, 2336, dtype=torch.long),
         input_lengths=lengths,
         token_mask=torch.ones(2, 2336),
         sample_mask=torch.ones(2),
+        routed_experts=routes,
     )
     client = NoOpDataPlaneClient()
     register_train_partition(client, num_samples=2, fields=list(batch))
@@ -71,6 +73,11 @@ def test_model_alignment_applies_to_driver_and_all_dp_workers(
     shards, _ = shard_meta_for_dp(dispatch, dp_world=2)
     worker = TQWorkerMixin()
     worker._dp_client = client
+    unsharded = worker._fetch(dispatch)
+    assert unsharded["input_ids"].shape == (2, expected_length)
+    assert unsharded["routed_experts"].is_nested
+    for i, row in enumerate(unsharded["routed_experts"].unbind()):
+        assert torch.equal(row, routes[i, : lengths[i]])
     for shard in shards:
         local = worker._fetch(shard)
         assert local["input_ids"].shape == (1, expected_length)
@@ -97,41 +104,3 @@ def test_each_model_mints_its_own_alignment_without_reusing_a_stale_target():
     assert policy.extra_info[GLOBAL_FORWARD_PAD_SEQLEN] == 2368
     assert critic.extra_info[GLOBAL_FORWARD_PAD_SEQLEN] == 2336
     assert meta.extra_info[GLOBAL_FORWARD_PAD_SEQLEN] == 4096
-
-
-def test_independent_fetch_keeps_routed_experts_jagged():
-    lengths = torch.tensor([5, 8], dtype=torch.int32)
-    routed_experts = torch.arange(2 * 8 * 2 * 2, dtype=torch.int16).reshape(2, 8, 2, 2)
-    batch = BatchedDataDict(
-        input_ids=torch.ones(2, 8, dtype=torch.long),
-        input_lengths=lengths,
-        token_mask=torch.ones(2, 8),
-        sample_mask=torch.ones(2),
-        routed_experts=routed_experts,
-    )
-    client = NoOpDataPlaneClient()
-    register_train_partition(client, num_samples=2, fields=list(batch))
-    meta = kv_first_write(
-        batch,
-        sample_ids=["a", "b"],
-        dp_client=client,
-        partition_id="train",
-    )
-    driver = TQDriverMixin()
-    driver.cfg = {
-        "make_sequence_length_divisible_by": 16,
-        "dynamic_batching": {"train_mb_tokens": 64},
-    }
-    driver.use_dynamic_batches = False
-    driver.dynamic_batching_args = None
-    driver.use_sequence_packing = False
-    driver.dp_client = client
-    dispatch = driver._isolated_meta(meta, fields=list(batch), task_name="train")
-    worker = TQWorkerMixin()
-    worker._dp_client = client
-    fetched = worker._fetch(dispatch)
-    assert fetched["input_ids"].shape == (2, 16)
-    assert fetched["routed_experts"].is_nested
-    rows = fetched["routed_experts"].unbind()
-    assert torch.equal(rows[0], routed_experts[0, :5])
-    assert torch.equal(rows[1], routed_experts[1, :8])

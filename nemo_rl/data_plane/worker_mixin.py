@@ -656,7 +656,7 @@ class TQWorkerMixin:
         data = _materialize_fetched(
             td,
             local_batch=local_batch,
-            layout="jagged" if layout == "padded" else layout,
+            layout="jagged",
             pad_value_dict=pad_value_dict,
             pad_to_seqlen=pad_to_seqlen,
             tags=meta.tags,
