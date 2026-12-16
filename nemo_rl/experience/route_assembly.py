@@ -138,16 +138,19 @@ class RouteLayout:
             return tuple(n - 1 for n in self.moe_layer_numbers)
         return None
 
-    def select_moe_columns(self, routes: torch.Tensor) -> Optional[torch.Tensor]:
-        """Return ``routes`` as ``[T, num_moe_layers, top_k]`` or None if it fits neither layout."""
-        if int(routes.shape[2]) != self.top_k:
-            return None
+    def copy_moe_columns(self, routes: torch.Tensor, out: torch.Tensor) -> None:
+        """Write the MoE columns of ``routes`` into ``out`` as int16, with no tensor in between.
+
+        ``routes`` must fit one of the two layouts (see :meth:`moe_column_indices`).
+        """
         columns = self.moe_column_indices(int(routes.shape[1]))
-        if columns is None:
-            return None
+        assert columns is not None
         if len(columns) == int(routes.shape[1]):
-            return routes
-        return routes[:, list(columns), :]
+            out.copy_(routes)
+        elif routes.dtype == out.dtype and routes.shape[0] == out.shape[0]:
+            torch.index_select(routes, 1, torch.tensor(columns), out=out)
+        else:
+            out.copy_(routes.index_select(1, torch.tensor(columns)))
 
 
 @dataclass(frozen=True)
@@ -209,6 +212,7 @@ def execute_route_plan(
     *,
     layout: RouteLayout,
     canonical_len: int,
+    out: Optional[torch.Tensor] = None,
 ) -> tuple[Optional[torch.Tensor], Optional[str]]:
     """Assemble one canonical route tensor from staged fragments.
 
@@ -222,6 +226,10 @@ def execute_route_plan(
             the direct-mode finalizer supplies a compressed layout learned
             from the fetched fragments.
         canonical_len: The published row's token length.
+        out: Where to assemble the row, ``[canonical_len, num_moe_layers,
+            topk]`` int16: typically its slice of a batch table, so the row
+            is never copied. Its contents are undefined after a failure. A
+            new tensor is allocated when omitted.
 
     Returns:
         ``(tensor, None)`` on success — ``[canonical_len, num_moe_layers,
@@ -234,11 +242,12 @@ def execute_route_plan(
     if canonical_len != plan.expected_token_length:
         return None, ROUTE_FAILURE_CANONICAL_LENGTH
     num_moe_layers, top_k = layout.dims
-    routed = torch.full(
-        (canonical_len, num_moe_layers, top_k),
-        ROUTE_MISSING_SENTINEL,
-        dtype=torch.int16,
+    routed = (
+        torch.empty((canonical_len, num_moe_layers, top_k), dtype=torch.int16)
+        if out is None
+        else out
     )
+    routed.fill_(ROUTE_MISSING_SENTINEL)
     position = 0
     for span in plan.spans:
         contribution = span.carry_len + span.generation_len
@@ -262,19 +271,24 @@ def execute_route_plan(
                 return None, ROUTE_FAILURE_RANK
             if int(routes.shape[0]) != span.staged_route_len:
                 return None, ROUTE_FAILURE_LENGTH
-            routes = layout.select_moe_columns(routes)
-            if routes is None:
+            if (
+                int(routes.shape[2]) != top_k
+                or layout.moe_column_indices(int(routes.shape[1])) is None
+            ):
                 return None, ROUTE_FAILURE_MODEL_SHAPE
             if span.boundary_rows:
-                routed[position - 1] = routes[0].to(torch.int16)
+                layout.copy_moe_columns(routes[:1], routed[position - 1].unsqueeze(0))
                 routes = routes[1:]
             if mode == "full":
-                routed[position : position + contribution] = routes.to(torch.int16)
+                layout.copy_moe_columns(
+                    routes, routed[position : position + contribution]
+                )
             else:
                 tail_start = position + span.carry_len
-                routed[tail_start : position + contribution] = routes[
-                    -span.generation_len :
-                ].to(torch.int16)
+                layout.copy_moe_columns(
+                    routes[-span.generation_len :],
+                    routed[tail_start : position + contribution],
+                )
         position += contribution
     if plan.spans and position != canonical_len:
         return None, ROUTE_FAILURE_ASSEMBLED_LENGTH
