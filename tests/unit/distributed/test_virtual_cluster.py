@@ -1055,10 +1055,48 @@ def test_init_ray_worker_setup_drops_srun_env_in_trtllm_workers_only():
     env = {**launcher, **kept}
     spec = "importlib.util.find_spec"
 
-    with patch.dict(os.environ, env, clear=True), patch(spec, return_value=object()):
-        hook()
-        assert dict(os.environ) == kept
+    worker_bin = "/opt/ray_venvs/trtllm/bin"
+    fake_exe = "nemo_rl.distributed.ray_worker_setup.sys.executable"
 
-    with patch.dict(os.environ, env, clear=True), patch(spec, return_value=None):
+    with (
+        patch(fake_exe, f"{worker_bin}/python"),
+        patch.dict(os.environ, env, clear=True),
+        patch(spec, return_value=object()),
+    ):
+        hook()
+        expected = {**kept, "PATH": worker_bin}
+        assert dict(os.environ) == expected
+
+    with (
+        patch(fake_exe, f"{worker_bin}/python"),
+        patch.dict(os.environ, env, clear=True),
+        patch(spec, return_value=None),
+    ):
         hook()
         assert dict(os.environ) == env
+
+    # With an existing PATH, the worker venv bin dir is prepended once in TRT-LLM
+    # workers (including when it appears later in PATH) and left untouched in
+    # other workers.
+    for initial_path in (
+        "/opt/nemo_rl_venv/bin:/usr/bin",
+        f"/opt/nemo_rl_venv/bin{os.pathsep}{worker_bin}{os.pathsep}/usr/bin",
+    ):
+        with (
+            patch(fake_exe, f"{worker_bin}/python"),
+            patch.dict(os.environ, {"PATH": initial_path}, clear=True),
+            patch(spec, return_value=object()),
+        ):
+            hook()
+            assert os.environ["PATH"] == f"{worker_bin}{os.pathsep}{initial_path}"
+            # Idempotent on repeated calls.
+            hook()
+            assert os.environ["PATH"] == f"{worker_bin}{os.pathsep}{initial_path}"
+
+    with (
+        patch(fake_exe, f"{worker_bin}/python"),
+        patch.dict(os.environ, {"PATH": "/opt/nemo_rl_venv/bin:/usr/bin"}, clear=True),
+        patch(spec, return_value=None),
+    ):
+        hook()
+        assert os.environ["PATH"] == "/opt/nemo_rl_venv/bin:/usr/bin"
