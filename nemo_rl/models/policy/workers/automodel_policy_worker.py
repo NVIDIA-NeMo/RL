@@ -108,6 +108,7 @@ from nemo_rl.models.policy.utils import (
     ensure_teacher_ipc_buffer,
     get_runtime_env_for_policy_worker,
     iter_named_tensor_buckets,
+    materialize_refit_tensor,
     send_hf_buckets_via_ipc_actor_impl,
 )
 from nemo_rl.models.policy.workers.base_policy_worker import AbstractPolicyWorker
@@ -2165,19 +2166,19 @@ class AutomodelPolicyWorkerImpl(
             self.model = self.move_to_cuda(self.model)
 
         try:
-            bucket_iter = iter_named_tensor_buckets(
-                self._iter_refit_params(include_draft=False),
-                buffer_size_bytes=buffer_size_bytes,
-            )
+            params = self._iter_refit_params(include_draft=False)
             if self.rank != 0:
-                # FSDP2/EP full_tensor() is collective; every rank must drain the iterator.
-                for _ in bucket_iter:
-                    pass
+                # All ranks participate in FSDP2/EP collectives, but only rank 0 sends weights.
+                for _, tensor in params:
+                    materialize_refit_tensor(tensor)
+                    del tensor
                 return
 
             state["weight_version"] = state.get("weight_version", 0) + 1
             broadcast_hf_buckets_via_distributed_impl(
-                bucket_iterator=bucket_iter,
+                bucket_iterator=iter_named_tensor_buckets(
+                    params, buffer_size_bytes=buffer_size_bytes
+                ),
                 rollout_engines=list(rollout_engines),
                 rollout_engine_lock=rollout_engine_lock,
                 group_name=state["group_name"],

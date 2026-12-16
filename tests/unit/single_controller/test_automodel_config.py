@@ -134,7 +134,9 @@ def test_disabled_opd_block_supported(config):
     )
 
 
-def test_sglang_disaggregated_supported_and_colocated_rejected(config):
+def test_sglang_disaggregated_supported_and_colocated_rejected(
+    config: dict[str, Any],
+) -> None:
     generation = config["policy"]["generation"]
     generation["backend"] = "sglang"
     del generation["vllm_cfg"]
@@ -147,6 +149,26 @@ def test_sglang_disaggregated_supported_and_colocated_rejected(config):
         check_unsupported_feature(
             MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
         )
+
+
+def test_router_replay_requires_vllm(config: dict[str, Any]) -> None:
+    config["policy"]["router_replay"] = {"enabled": True}
+    check_unsupported_feature(
+        MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+    )
+
+    config["policy"]["generation"]["backend"] = "sglang"
+    with pytest.raises(
+        ValueError, match=r"policy\.router_replay\.enabled with non-vLLM generation"
+    ):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
+
+    config["policy"]["router_replay"]["enabled"] = False
+    check_unsupported_feature(
+        MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+    )
 
 
 def test_megatron_unchanged(config):

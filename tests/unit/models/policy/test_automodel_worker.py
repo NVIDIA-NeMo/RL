@@ -16,7 +16,8 @@ import contextlib
 import os
 import pprint
 import tempfile
-from collections.abc import Iterable
+import weakref
+from collections.abc import Iterable, Iterator
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
@@ -1254,16 +1255,23 @@ class TestAutomodelSglangDistributedRefit:
         worker._weight_exporter = None
         return worker
 
-    def test_rank0_broadcasts_and_non_rank0_drains_collective(self, monkeypatch):
-        drained = False
+    def test_non_rank0_drains_collectives_without_retaining_weights(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pending = MagicMock()
+        pending.wait.return_value = torch.ones(2, dtype=torch.bfloat16)
 
-        def fake_iter_params(*, include_draft: bool):
-            nonlocal drained
+        def fake_iter_params(
+            *, include_draft: bool
+        ) -> Iterator[tuple[str, torch.Tensor]]:
             assert include_draft is False
-            yield ("w", torch.ones(2, 2, dtype=torch.bfloat16))
-            drained = True
+            weight = torch.ones(2, dtype=torch.bfloat16)
+            previous_weight = weakref.ref(weight)
+            yield "first", weight
+            del weight
+            assert previous_weight() is None
+            yield "second", pending
 
-        # Non-rank-0 must exhaust the collective generator without broadcasting.
         follower = self._make_worker(rank=1)
         follower._iter_refit_params = fake_iter_params
         broadcast_mock = MagicMock()
@@ -1276,38 +1284,47 @@ class TestAutomodelSglangDistributedRefit:
             buffer_size_bytes=1024,
             sglang_quantization_cfg={"scheme": "bf16"},
         )
-        assert drained is True
+        pending.wait.assert_called_once_with()
         broadcast_mock.assert_not_called()
 
-        # Rank 0 increments weight_version and forwards buckets to the broadcast impl.
+    def test_rank0_broadcasts_versioned_buckets(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def fake_iter_params(
+            *, include_draft: bool
+        ) -> Iterator[tuple[str, torch.Tensor]]:
+            assert include_draft is False
+            yield "first", torch.ones(2, 2, dtype=torch.bfloat16)
+            yield "second", torch.ones(2, 2, dtype=torch.bfloat16)
+
         leader = self._make_worker(rank=0)
         leader._iter_refit_params = fake_iter_params
         group = MagicMock(name="sglang_nccl_group")
         leader._refit_transport_state("sglang_dist").update(
             {"group_name": "nemo_rl_sglang", "group": group}
         )
-        received_buckets: list[list[str]] = []
-
-        def capture_broadcast(**kwargs):
-            received_buckets.append(
-                [name for bucket in kwargs["bucket_iterator"] for name, _ in bucket]
-            )
-            return kwargs["weight_version"]
-
-        broadcast_mock.side_effect = capture_broadcast
+        broadcast_mock = MagicMock()
+        monkeypatch.setattr(
+            worker_mod, "broadcast_hf_buckets_via_distributed_impl", broadcast_mock
+        )
         engine = MagicMock()
         lock = MagicMock()
         for expected_version in (1, 2):
             leader.update_weights_to_sglang_distributed(
                 rollout_engines=[engine],
                 rollout_engine_lock=lock,
-                buffer_size_bytes=1024,
+                buffer_size_bytes=8,
                 sglang_quantization_cfg={"scheme": "bf16"},
             )
-            assert broadcast_mock.call_args.kwargs["weight_version"] == expected_version
-            assert broadcast_mock.call_args.kwargs["group_name"] == "nemo_rl_sglang"
-            assert broadcast_mock.call_args.kwargs["model_update_group"] is group
-        assert received_buckets == [["w"], ["w"]]
+            broadcast = broadcast_mock.call_args.kwargs
+            assert broadcast["weight_version"] == expected_version
+            assert broadcast["group_name"] == "nemo_rl_sglang"
+            assert broadcast["model_update_group"] is group
+            buckets = broadcast["bucket_iterator"]
+            assert [[name for name, _ in bucket] for bucket in buckets] == [
+                ["first"],
+                ["second"],
+            ]
 
     def test_cpu_offload_restores_model_to_cpu_on_failure(self, monkeypatch):
         worker = self._make_worker(rank=0, cpu_offload=True)
