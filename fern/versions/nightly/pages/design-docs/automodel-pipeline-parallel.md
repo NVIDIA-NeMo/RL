@@ -36,14 +36,17 @@ The Ray worker layout is `[PP, DP, CP, TP]` and Automodel's mesh is `(pp, dp_rep
 
 ## Constraints
 
-`validate_automodel_pipeline_config` (`nemo_rl/models/policy/utils.py`) runs in `Policy.__init__` before workers start. With PP > 1 it rejects:
+For PP > 1, `check_policy` (`nemo_rl/config/validation/unsupported_checks/policy.py`) rejects these configurations at the entrypoint.
 
-- A missing `pipeline` block or `defer_fsdp_grad_sync`, `M < pipeline_parallel_size`, or `logprob_batch_size != train_micro_batch_size`.
-- Sequence packing, dynamic batching, sequence parallelism, CPU offload, `clear_cache_every_n_steps`, LoRA, draft co-training, router replay, reward models, ModelOpt quantization, VLMs, non-colocated generation, and `refit_transport`.
-- Models with `tie_word_embeddings=true`.
-- Models with MTP: `num_nextn_predict_layers > 0`, or for Qwen3.5, which has no `num_nextn_predict_layers`, `mtp_num_hidden_layers > 0`. The Qwen3.5 PP recipes set `policy.hf_config_overrides.text_config.mtp_num_hidden_layers: 0`.
+- DPO and MPO policies run microbatches of `2 * train_micro_batch_size` for chosen and rejected pairs. Automodel PP does not support these policies or PPO value models.
+- Distillation and XToken distillation teachers need top-k or full logits, which the pipeline worker cannot return. This restriction applies only to the teacher.
+- Automodel PP does not support sequence packing, dynamic batching, sequence parallelism, CPU offload, `clear_cache_every_n_steps`, LoRA, draft co-training, router replay, reward models, ModelOpt quantization, non-colocated generation, or `refit_transport`.
 
-SFT also requires `sft.val_micro_batch_size == policy.train_micro_batch_size`. DPO rejects PP at setup because it runs microbatches of `2 * train_micro_batch_size`. The Automodel value worker rejects PP. Top-k logits and full logits raise `NotImplementedError` in the worker, so distillation and xtoken distillation reject a PP teacher at setup.
+SFT also requires `sft.val_micro_batch_size == policy.train_micro_batch_size`. Before starting workers, `Policy.__init__` calls `validate_automodel_pipeline_config` (`nemo_rl/models/policy/utils.py`) to check the following requirements.
+
+- Set `pipeline` and `defer_fsdp_grad_sync` explicitly. Use `M >= pipeline_parallel_size` and `logprob_batch_size == train_micro_batch_size` when computing logprobs.
+- VLMs and models with `tie_word_embeddings=true` are unsupported.
+- Disable MTP. Automodel reads `num_nextn_predict_layers` or, for Qwen3.5, `mtp_num_hidden_layers`. The Qwen3.5 PP recipes set `policy.hf_config_overrides.text_config.mtp_num_hidden_layers: 0`.
 
 ## Design
 
