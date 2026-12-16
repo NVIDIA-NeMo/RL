@@ -33,7 +33,7 @@ import os
 from abc import abstractmethod
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from dynamo._core import Context, fetch_model
 from dynamo.common.backend import (
@@ -45,6 +45,7 @@ from dynamo.common.backend import (
     WorkerConfig,
 )
 from dynamo.common.backend.publisher import KvEventSource
+from dynamo.common.constants import DisaggregationMode
 from dynamo.llm.exceptions import InvalidArgument
 
 from nemo_rl.models.generation.dynamo.managed_runtime import (
@@ -191,6 +192,7 @@ def start_dynamo_endpoint(
     model_name: str,
     namespace: str,
     engine_env: dict[str, str],
+    role: Literal["aggregated", "prefill", "decode"] = "aggregated",
 ) -> asyncio.Task:
     """Register ``adapter``'s engine with Dynamo and serve it on the running loop.
 
@@ -207,7 +209,12 @@ def start_dynamo_endpoint(
     os.environ.update(engine_env)
     config = WorkerConfig(
         namespace=namespace,
-        component=DYNAMO_COMPONENT,
+        component="prefill" if role == "prefill" else DYNAMO_COMPONENT,
+        disaggregation_mode={
+            "aggregated": DisaggregationMode.AGGREGATED,
+            "prefill": DisaggregationMode.PREFILL,
+            "decode": DisaggregationMode.DECODE,
+        }[role],
         endpoint=DYNAMO_ENDPOINT,
         model_name=model_name,
         served_model_name=model_name,
