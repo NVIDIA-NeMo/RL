@@ -414,10 +414,10 @@ def test_patch_order_matches_bridge_dynamic_images():
 def test_pixel_snapshot_owns_storage_and_preserves_dtype(dtype):
     a = torch.arange(18, dtype=dtype).reshape(3, 2, 3)
     original = packed(a.clone())
-    media = capture_processed_media(
-        engine_prompt([18, 18], [(Span(0, 2), a)]), prev_len=0
-    )
-    a.zero_()
+    prompt = engine_prompt([18, 18], [(Span(0, 2), a)])
+    media = capture_processed_media(prompt, prev_len=0)
+    # Zero the tensor the capture actually read; the CHW input `a` was copied by packing.
+    prompt["mm_kwargs"]["image"][0].get_data()["pixel_values_flat"].zero_()
     torch.testing.assert_close(media.tensors["imgs"][0], original, rtol=0, atol=0)
 
 
