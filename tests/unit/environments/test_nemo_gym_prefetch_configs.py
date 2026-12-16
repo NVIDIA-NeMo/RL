@@ -156,7 +156,7 @@ def _container_repo_paths(value):
 @pytest.mark.parametrize(
     "config_path", PREFETCH_CONFIGS, ids=[os.path.basename(p) for p in PREFETCH_CONFIGS]
 )
-def test_prefetch_config_composes_with_gym_parser(config_path):
+def test_prefetch_config_composes_with_gym_parser(config_path, monkeypatch):
     """Every prefetch config must compose through Gym's own config parser.
 
     This is the static half of the image build's dry run: every ``config_paths``
@@ -168,8 +168,15 @@ def test_prefetch_config_composes_with_gym_parser(config_path):
     The parser does not resolve a server's ``sandbox_provider`` name; Gym does
     that only when the server starts. So this also resolves each one against
     the merged config, the same way server startup does.
+
+    Two more startup checks run on the merged config, because the dry run stops
+    on them: ``competitive_coding_challenges`` validates its own config (it
+    requires ``sandbox_config.image``), and every environment server checks that
+    its sandbox provider can do what the server asks of it. ``CCC_SANDBOX_IMAGE``
+    is unset so a value in the developer's shell cannot stand in for the config.
     """
     pytest.importorskip("nemo_gym")
+    monkeypatch.delenv("CCC_SANDBOX_IMAGE", raising=False)
     from nemo_gym.global_config import (
         GlobalConfigDictParser,
         GlobalConfigDictParserConfig,
@@ -189,17 +196,58 @@ def test_prefetch_config_composes_with_gym_parser(config_path):
         )
     )
     # Server blocks sit at <instance>.<server type>.<server name>.
-    for instance in merged.values():
+    for instance_name, instance in merged.items():
         if not isinstance(instance, Mapping):
             continue
-        for servers in instance.values():
+        for server_kind, servers in instance.items():
             if not isinstance(servers, Mapping):
                 continue
-            for block in servers.values():
-                if isinstance(block, Mapping) and isinstance(
-                    block.get("sandbox_provider"), str
-                ):
+            for server_name, block in servers.items():
+                if not isinstance(block, Mapping):
+                    continue
+                if isinstance(block.get("sandbox_provider"), str):
                     resolve_provider_config(block["sandbox_provider"], merged)
+                server_config = OmegaConf.to_container(block, resolve=True) | {
+                    "name": instance_name
+                }
+                if (
+                    server_kind == "resources_servers"
+                    and server_name == "competitive_coding_challenges"
+                ):
+                    from resources_servers.competitive_coding_challenges.app import (
+                        CompetitiveCodingChallengesResourcesServerConfig,
+                    )
+
+                    CompetitiveCodingChallengesResourcesServerConfig.model_validate(
+                        server_config
+                    )
+                elif server_kind == "environment_servers":
+                    _check_environment_server_sandbox_provider(
+                        server_name, server_config, merged
+                    )
+
+
+def _check_environment_server_sandbox_provider(server_type, server_config, merged):
+    """Build one environment server from the merged config and run its startup provider check."""
+    from nemo_gym.client.server_client import ServerClient
+    from nemo_gym.server_runtime.base_environment_server import BaseEnvironmentServer
+
+    module = importlib.import_module(f"environment_servers.{server_type}.app")
+    server_class = next(
+        value
+        for value in vars(module).values()
+        if isinstance(value, type)
+        and issubclass(value, BaseEnvironmentServer)
+        and value.__module__ == module.__name__
+    )
+    config_class = server_class.model_fields["config"].annotation
+    server_class(
+        config=config_class.model_validate(server_config),
+        server_client=ServerClient(
+            head_server_config={"host": "127.0.0.1", "port": 8000},
+            global_config_dict=merged,
+        ),
+    ).check_sandbox_provider()
 
 
 @pytest.mark.parametrize(
