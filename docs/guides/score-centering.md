@@ -3,7 +3,7 @@
 Score centering adds a correction to the policy-gradient objective when the rollout sampler and training policy assign different probabilities to tokens.
 Enable it with `loss_fn.score_centering: true`; it is disabled by default.
 
-SingleController supports native and NeMo Gym rollouts with async vLLM. The functional test uses Megatron training. This feature is experimental: distributed integration and training convergence need validation for the intended model and layout.
+The current rollout integration requires SingleController, NeMo Gym, vLLM, and token capture with a positive top-k logprob count. The functional test uses Megatron training. This feature is experimental: distributed integration and training convergence need validation for the intended model and layout.
 
 ## Objective
 
@@ -44,7 +44,7 @@ This implementation adds a correction to the existing clipped objective; it does
 
 ## Configuration
 
-For native DAPO scoring, start from a SingleController GRPO math configuration with Megatron training and the TransferQueue data plane. Native rollouts collect sampler candidates automatically. Leave `token_capture.enabled` off. The math environment runs the verifier directly, so the vLLM HTTP server can stay off.
+Apply these settings to a SingleController NeMo Gym GRPO configuration with the TransferQueue data plane and async vLLM serving already configured:
 
 ```yaml
 loss_fn:
@@ -56,10 +56,8 @@ loss_fn:
   truncated_importance_sampling_ratio_min: null
   truncated_importance_sampling_ratio: null
 
-env:
-  should_use_nemo_gym: false
-  math:
-    math_verify_impl: dapo_math_verify
+token_capture:
+  enabled: true
 
 policy:
   sequence_packing:
@@ -69,7 +67,6 @@ policy:
   megatron_cfg:
     enabled: true
     use_fused_linear_logprobs: false
-    reuse_logits_storage: false
   generation:
     backend: vllm
     temperature: 1.0
@@ -78,14 +75,11 @@ policy:
     top_logprobs: 16
     vllm_cfg:
       async_engine: true
-      expose_http_server: false
       logprobs_mode: processed_logprobs
 ```
 
-`top_logprobs` controls how many candidates are recorded; it does not truncate sampling. Setup raises vLLM's `max_logprobs` cap to at least that count when needed; an explicit `-1` (unlimited) cap is preserved. A positive count requires score centering or sampler replay.
-
-For an existing NeMo Gym recipe, keep `env.should_use_nemo_gym: true`, `token_capture.enabled: true` and the policy HTTP server enabled. Dynamo only supports candidate collection through Gym token capture. HTTP requests must omit nonempty `logprob_token_ids`: vLLM would return those specific IDs instead of its top-k head, even if the list contains K IDs. Such requests are rejected.
-Use positive temperature and `processed_logprobs` to keep the reported sampler probabilities consistent with the distribution being sampled. Startup validation rejects nonpositive/nonfinite temperatures. Raw/default logprobs are accepted only at temperature 1 without sampling filters; non-unit temperatures and top-k/top-p filtering require processed logprobs. Native rollouts with `bad_words` also require processed logprobs.
+`top_logprobs` controls how many candidates are recorded; it does not truncate sampling. Setup raises vLLM's `max_logprobs` cap to at least that count when needed; an explicit `-1` (unlimited) cap is preserved. A positive count requires score centering and token capture. Requests must omit nonempty `logprob_token_ids`: vLLM would return those specific IDs instead of its top-k head, even if the list contains K IDs. Such requests are rejected.
+Use positive temperature and `processed_logprobs` to keep the reported sampler probabilities consistent with the distribution being sampled. Startup validation rejects nonpositive/nonfinite temperatures. Raw/default logprobs are accepted only at temperature 1 without sampling filters; non-unit temperatures and top-k/top-p filtering require processed logprobs. Other sampling processors must not change the distribution when using raw logprobs.
 
 ### Sampling filters
 
@@ -113,10 +107,6 @@ For adaptive-ppo-clip, use the TIS example with `truncated_importance_sampling_t
 
 ## Data Flow
 
-Native rollouts request `logprobs=K` from vLLM. Each worker stages only the two candidate columns in TransferQueue. The rollout manager keeps the sampled token IDs and logprobs for scoring and subsequent turns. After filtering, the controller fetches candidates for each accepted group in message order, zero-fills prompt and environment positions, and writes all training fields together. Filtered groups discard staging without fetching candidates or writing training rows. Both paths share steps 5 and 6 below.
-
-NeMo Gym rollouts use the policy HTTP server and require the pinned Gym capture adapter. The worker rejects older adapters that overwrite `top_logprobs` with zero.
-
 1. NeMo-RL configures Gym to send `logprobs=true, top_logprobs=K` in each policy HTTP request. This applies to every request to the policy model server, including uncaptured calls such as a judge routed to `policy_model`.
    Uncaptured responses carry the top-k values over HTTP. Gym's final request preprocessing normalizes a missing/null count to zero when logprobs are enabled and preserves an explicit count.
    The capture adapter leaves that count unchanged.
@@ -127,6 +117,7 @@ NeMo Gym rollouts use the policy HTTP server and require the pinned Gym capture 
 5. The policy replica leader fetches the columns and broadcasts them to its model-parallel workers. The trainer gathers differentiable `policy_logprobs_at_sampler_topk`, aligned with the next-token predictions.
 6. `ClippedPGLossFn` uses those trainer logprobs and the sampler logprobs to compute the correction.
 
+This requires the Gym capture adapter version pinned by this feature. An older adapter that overwrites `top_logprobs` with zero is rejected by the worker.
 The fields above are separate from the teacher/student top-k tensors used by on-policy distillation.
 
 ### Extending Candidate Collection
@@ -146,9 +137,9 @@ Today these functions implement top-k collection. A future candidate-selection s
 - Internal sequence packing supports `sequence_packing.fuse_loss=true`: sampler IDs are packed and shifted per sequence, TP gathers the full-vocabulary logprobs, and CP shards are reconstructed separately for each padded sequence.
   Externally prepacked inputs are rejected. The example above uses the ordinary unpacked path; enable both packing and `fuse_loss` for the packed path.
 - With sampling filters, the sampled token and the head are scored in one pass over the captured support: a gather of the `K` head logits and a logsumexp over the finite ones (under tensor parallelism, one all-reduce of those `K` logits per position), with no vocabulary top-k or softmax.
-- AutoModel supports native rollouts within the [text GRPO baseline](single-controller.md#automodel-full-batch-baseline). It rejects NeMo Gym token capture.
+- The Automodel trainer is not supported: Automodel SC rejects token capture.
 - Full-vocabulary on-policy distillation and fused linear logprobs are rejected because this path needs ordinary vocabulary logits.
-- Extraction checks the generated-token count, candidate count, unique IDs, nonnegative int32-compatible IDs, float32-representable logprobs (`-inf` is kept for candidates the sampler filtered out), logprobs no larger than `1e-5`, and head mass no larger than `1.0001`. Sampler logprobs are preserved without flooring or renormalization. Both rollout paths zero-fill ignored prompt and tool positions.
+- Extraction checks the generated-token count, candidate count, unique IDs, nonnegative int32-compatible IDs, float32-representable logprobs (`-inf` is kept for candidates the sampler filtered out), logprobs no larger than `1e-5`, and head mass no larger than `1.0001`. Sampler logprobs are preserved without flooring or renormalization. These checks apply before staging; ignored prompt/tool positions are still zero-filled by the finalizer.
 
 Storage and transport grow linearly with K. IDs and sampler logprobs alone use `8 * T * K` bytes for T token positions, excluding copies, padding, metadata, and trainer tensors. At 32K positions this is 32 MiB for K=128 or 256 MiB for K=1024. Avoiding HTTP serialization removes JSON overhead; CPU staging, finalization, data-plane transport, replica broadcast, and trainer gathers still carry the top-k data. Large-K performance has not been benchmarked.
 

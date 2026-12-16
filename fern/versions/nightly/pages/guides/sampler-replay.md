@@ -15,7 +15,7 @@ Replay uses `S_q` itself, so:
 ## How It Works
 
 1. Each rollout request asks vLLM for the top `K` log-probabilities per generated token, where `K` is `policy.generation.top_logprobs`. With `processed_logprobs`, these are computed after temperature, top-k, and top-p: kept tokens are renormalized, and tokens the filters removed come back as `-inf`.
-2. Token capture stages the `K` IDs and log-probabilities per token in the data plane. With `K >= top_k`, the finite entries are `S_q`.
+2. Native rollouts and Gym token capture both write the `K` IDs and log-probabilities per token to the data plane. With `K >= top_k`, the finite entries are `S_q`.
 3. The trainer computes each log-probability as the token's logit minus the log-sum-exp of the logits over `S_q`. It gathers only those `K` logits: no vocabulary-wide softmax or top-k. Under tensor parallelism, each rank gathers the logits in its vocabulary shard and one all-reduce of `K` values combines them.
 
 The actor loss and the prev-logprob pass both use this renormalization. The reference KL stays on the full-vocabulary distribution.
@@ -31,17 +31,16 @@ policy:
     sampler_replay:
       enabled: true
     vllm_cfg:
+      async_engine: true
       logprobs_mode: processed_logprobs
-token_capture:
-  enabled: true
 ```
 
 Replay requires:
 
-- SingleController with NeMo Gym and the vLLM generation backend. The legacy GRPO, PPO, and distillation trainers reject the option.
+- SingleController with async vLLM. [Native rollouts](/guides/score-centering#configuration) collect candidates automatically. NeMo Gym also requires `token_capture.enabled: true`. The legacy GRPO, PPO, and distillation trainers reject the option.
 - Top-k or top-p sampling. Top-p requires `top_k`, which bounds `S_q`.
-- `top_logprobs >= top_k`, with token capture enabled.
-- Vocabulary logits: Megatron without fused linear logprobs.
+- `top_logprobs >= top_k`.
+- Vocabulary logits. On Megatron, disable fused linear logprobs. On AutoModel, use native rollouts with `policy.automodel_cfg.context_parallel_size: 1`.
 
 ## Head Size and Top-p
 
