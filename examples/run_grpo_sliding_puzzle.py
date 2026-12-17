@@ -21,6 +21,7 @@ from omegaconf import OmegaConf
 
 from nemo_rl.algorithms.grpo import MasterConfig, grpo_train, setup
 from nemo_rl.algorithms.utils import get_tokenizer, set_seed
+from nemo_rl.config import EntryPoint, check_unsupported_feature
 from nemo_rl.distributed.virtual_cluster import init_ray
 from nemo_rl.environments.games.sliding_puzzle_data import setup_puzzle_data
 from nemo_rl.models.generation import configure_generation_config
@@ -69,6 +70,7 @@ def main():
         config = OmegaConf.to_container(config, resolve=True)
         check_outdated_config(config)
         config = MasterConfig.model_validate(config)
+        check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
         print("Applied CLI overrides")
 
     # Print config

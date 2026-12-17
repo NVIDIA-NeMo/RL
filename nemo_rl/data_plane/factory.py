@@ -24,11 +24,6 @@ from nemo_rl.data_plane.interfaces import (
 from nemo_rl.telemetry.setup import telemetry_enabled_in_env
 
 
-def data_plane_enabled(cfg: DataPlaneConfig | None) -> bool:
-    """Whether the data plane is on. ``None`` (key absent) means off."""
-    return cfg is not None and bool(cfg.get("enabled", False))
-
-
 def maybe_configure_data_plane_env(cfg: DataPlaneConfig | None) -> None:
     """Set backend env vars that must be identical in every process.
 
