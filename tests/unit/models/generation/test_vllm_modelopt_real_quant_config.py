@@ -531,6 +531,78 @@ def test_real_quant_w4a16_layers_process_without_input_scales(
 
 
 @pytest.mark.vllm
+@pytest.mark.parametrize("weight_only", [True, False])
+@pytest.mark.parametrize("kind", ["linear", "gated_moe", "moe"])
+def test_real_quant_reload_counts_match_exported_tensors(
+    kind: str, weight_only: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Compare vLLM's own reload count with the tensors the exporter sends."""
+    # Optional native dependencies are installed only in the vLLM test environment.
+    from vllm.model_executor import parameter
+    from vllm.model_executor.layers.quantization import modelopt
+    from vllm.model_executor.model_loader.reload.layerwise import (
+        finalize_layerwise_reload,
+        get_layerwise_info,
+        initialize_layerwise_reload,
+        record_metadata_for_reloading,
+    )
+    from vllm.model_executor.model_loader.reload.utils import get_layer_size
+
+    from nemo_rl.modelopt.models.generation import (
+        vllm_quant_patch as patch_mod,
+    )
+
+    # One tensor-parallel rank, without initializing vLLM's process groups.
+    monkeypatch.setattr(parameter, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(parameter, "get_tensor_model_parallel_world_size", lambda: 1)
+    algo = "W4A16_NVFP4" if weight_only else "NVFP4"
+    config = modelopt.ModelOptNvFp4Config(algo, is_checkpoint_nvfp4_serialized=True)
+    layer = torch.nn.Module()
+    if kind == "linear":
+        # Kernel selection needs a GPU and does not register tensors.
+        monkeypatch.setattr(modelopt, "select_linear_kernel", lambda *a, **k: None)
+        monkeypatch.setattr(modelopt, "expose_input_quant_key", lambda *a: None)
+        method = modelopt.build_linear_method(config, algo, "")
+        method.create_weights(
+            layer, 32, [16], 32, 16, torch.bfloat16, weight_loader=lambda *a: None
+        )
+        prefixes = ("",)
+    else:
+        # Bypass backend selection, which needs a GPU; create_weights is vLLM's own.
+        method = object.__new__(modelopt.ModelOptNvFp4FusedMoE)
+        method.quant_config = config
+        method.moe = types.SimpleNamespace(is_act_and_mul=kind == "gated_moe")
+        method.use_a16 = weight_only
+        method.use_global_sf = False
+        method.create_weights(
+            layer, 2, 32, 32, torch.bfloat16, weight_loader=lambda *a: None
+        )
+        prefixes = ("w13_", "w2_")
+    layer.quant_method = method
+
+    sent = ("weight", "weight_scale", "weight_scale_2")
+    if not weight_only:
+        sent += ("input_scale",)
+    expected = sum(getattr(layer, p + s).numel() for p in prefixes for s in sent)
+    if weight_only:
+        assert get_layer_size(layer) > expected, (
+            "vLLM no longer counts unsent W4A16 tensors; can "
+            "_skip_unsent_w4a16_input_scales be removed?"
+        )
+    else:
+        assert get_layer_size(layer) == expected
+
+    record_metadata_for_reloading(layer)
+    for _ in range(2):
+        patch_mod._skip_unsent_w4a16_input_scales(layer)
+    initialize_layerwise_reload(layer)
+    try:
+        assert get_layerwise_info(layer).load_numel_total == expected
+    finally:
+        finalize_layerwise_reload(layer, None)
+
+
+@pytest.mark.vllm
 @pytest.mark.parametrize("backend", ["FLASHINFER_CUTLASS", "HPC"])
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 def test_real_quant_fp8_moe_scales_survive_native_reload(
