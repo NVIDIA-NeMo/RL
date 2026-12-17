@@ -38,7 +38,7 @@ def _check_vllm_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None
     if generation.get("vllm_cfg") is None:
         raise ValueError("vLLM generation requires generation.vllm_cfg.")
 
-    if entrypoint not in (EntryPoint.GRPO, EntryPoint.PPO):
+    if entrypoint not in (EntryPoint.GRPO, EntryPoint.PPO, EntryPoint.DISTILLATION):
         return
 
     # resolve config
@@ -49,22 +49,26 @@ def _check_vllm_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None
     megatron_enabled = is_megatron_enabled(megatron)
     transport = generation.get("refit_transport")
 
-    # fp8 importance sampling
-    if (
-        vllm.get("precision") == "fp8"
-        and not config.loss_fn.use_importance_sampling_correction
-    ):
-        raise ValueError(
-            "vLLM FP8 generation requires loss_fn.use_importance_sampling_correction=true."
-        )
+    # grpo and ppo (legacy only)
+    if entrypoint in (EntryPoint.GRPO, EntryPoint.PPO):
+        # fp8 importance sampling
+        if (
+            vllm.get("precision") == "fp8"
+            and not config.loss_fn.use_importance_sampling_correction
+        ):
+            raise ValueError(
+                "vLLM FP8 generation requires loss_fn.use_importance_sampling_correction=true."
+            )
 
-    # fp8 kv cache
-    if kv_cache_dtype.startswith("fp8") and vllm.get("precision") != "fp8":
-        raise ValueError(f"kv_cache_dtype='{kv_cache_dtype}' requires precision='fp8'.")
+        # fp8 kv cache
+        if kv_cache_dtype.startswith("fp8") and vllm.get("precision") != "fp8":
+            raise ValueError(
+                f"kv_cache_dtype='{kv_cache_dtype}' requires precision='fp8'."
+            )
 
     # real quantization
     if (
-        entrypoint == EntryPoint.GRPO
+        entrypoint in (EntryPoint.GRPO, EntryPoint.DISTILLATION)
         and generation.get("real_quant")
         and policy is not None
     ):
@@ -110,7 +114,9 @@ def _check_megatron_generation(
         )
 
     # megatron engine layouts
-    if entrypoint == EntryPoint.GRPO and not generation.get("dynamo"):
+    if entrypoint in (EntryPoint.GRPO, EntryPoint.DISTILLATION) and not generation.get(
+        "dynamo"
+    ):
         from nemo_rl.models.generation.megatron.dynamo_config import (
             reject_role_layouts_without_dynamo,
         )

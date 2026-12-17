@@ -241,6 +241,16 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
     packing_enabled = bool(packing and packing["enabled"])
     use_fused_linear_logprobs = megatron.get("use_fused_linear_logprobs", False)
 
+    # xtoken student and teachers
+    if entrypoint == EntryPoint.XTOKEN_OFF_POLICY_DISTILLATION and (
+        path == "policy" or path.startswith("teachers.")
+    ):
+        raise_unsupported_feature(
+            feature="Megatron",
+            condition=f"using XToken distillation with {path}",
+            suggestion=f"set {path}.automodel_cfg.enabled=true and {path}.megatron_cfg.enabled=false.",
+        )
+
     # draft training
     if draft is not None and draft.enabled:
         # block drafters

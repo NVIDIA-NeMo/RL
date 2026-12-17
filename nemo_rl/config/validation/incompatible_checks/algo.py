@@ -19,19 +19,29 @@ from typing import TYPE_CHECKING, cast
 
 from pydantic import BaseModel
 
-from nemo_rl.config.constants import REWARD_PENALTY_FLAGS
+from nemo_rl.config.constants import REWARD_PENALTY_FLAGS, SFT_V2_WORKER
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_env_config,
     get_grpo_batch_sizes,
     get_packed_sft_dataset_counts,
     get_policy_config,
+    is_automodel_enabled,
     is_megatron_enabled,
     skips_policy_logprob_pass,
     uses_async_rollouts,
 )
+from nemo_rl.data.energon.config import EnergonSourceConfig
+from nemo_rl.data.packing import PackingAlgorithm
+from nemo_rl.models.megatron.alignment import (
+    get_fp8_token_alignment,
+    get_parallel_token_alignment,
+)
 
 if TYPE_CHECKING:
+    from nemo_rl.algorithms.cross_tokenizer_distillation import (
+        MasterConfig as XTokenMasterConfig,
+    )
     from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
     from nemo_rl.algorithms.dpo import MasterConfig as DPOMasterConfig
     from nemo_rl.algorithms.grpo import MasterConfig as GRPOMasterConfig
@@ -43,6 +53,7 @@ if TYPE_CHECKING:
     from nemo_rl.algorithms.single_controller_utils.config import (
         MasterConfig as SingleControllerMasterConfig,
     )
+    from nemo_rl.evals.eval import MasterConfig as EvalMasterConfig
     from nemo_rl.models.generation.megatron.config import MCoreGenerationConfig
 
 
@@ -53,6 +64,22 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     ppo = getattr(config, "ppo", None)
     algo = ppo if ppo is not None else grpo
     penalties = getattr(config, "reward_penalties", None)
+
+    # dpo and mpo
+    if entrypoint in (EntryPoint.DPO, EntryPoint.MPO):
+        # resolve config
+        preference = getattr(config, entrypoint.value)
+
+        # stop after step
+        if (
+            preference.stop_after_step is not None
+            and preference.stop_after_step > preference.max_num_steps
+        ):
+            raise ValueError(
+                f"{entrypoint.value}.stop_after_step must not exceed "
+                f"{entrypoint.value}.max_num_steps, got {preference.stop_after_step} "
+                f"and {preference.max_num_steps}."
+            )
 
     # grpo and ppo (legacy and single controller)
     if entrypoint in (EntryPoint.GRPO, EntryPoint.PPO, EntryPoint.SINGLE_CONTROLLER):
@@ -334,9 +361,25 @@ def check_dpo(config: DPOMasterConfig) -> None:
     pass
 
 
-def check_eval(config: BaseModel) -> None:
+def check_eval(config: EvalMasterConfig) -> None:
     """Check configuration prerequisites and conflicts for evaluation."""
-    pass
+    # resolve config
+    evaluation = config.eval
+    generation = config.generation
+
+    # samples per prompt
+    if evaluation.num_tests_per_prompt < evaluation.k_value:
+        raise ValueError(
+            "num_tests_per_prompt must be greater than or equal to k_value"
+        )
+
+    # sampling
+    if evaluation.num_tests_per_prompt > 1 and not (
+        generation["temperature"] > 0 and generation["top_k"] != 1
+    ):
+        raise ValueError(
+            "temperature > 0 and top_k != 1 are required for multiple samples"
+        )
 
 
 def _check_opd(config: GRPOMasterConfig | SingleControllerMasterConfig) -> None:
@@ -508,7 +551,40 @@ def check_grpo(config: GRPOMasterConfig) -> None:
 
 def check_mpo(config: MPOMasterConfig) -> None:
     """Check configuration prerequisites and conflicts for MPO."""
-    pass
+    # resolve config
+    policy = config.policy
+    packing = policy.get("sequence_packing")
+    megatron = policy.get("megatron_cfg")
+    megatron_enabled = is_megatron_enabled(megatron)
+    cluster = config.cluster
+
+    # pair-safe sequence packing
+    if packing and packing["enabled"]:
+        for key, required in (("pair_grouping_key", "pair_index"), ("fuse_loss", True)):
+            if packing.get(key) != required:
+                raise ValueError(
+                    f"MPO requires policy.sequence_packing.{key}={required!r}, "
+                    f"got {packing.get(key)!r}."
+                )
+
+        # one pair per bin requires equal pair counts across data parallel ranks
+        if megatron_enabled and packing.get("max_sequences_per_bin") == 1:
+            world_size = cluster.num_nodes * cluster.gpus_per_node
+            model_parallel_size = (
+                megatron["tensor_model_parallel_size"]
+                * megatron["pipeline_model_parallel_size"]
+                * megatron["context_parallel_size"]
+            )
+            if world_size % model_parallel_size == 0:
+                dp_size = world_size // model_parallel_size
+                train_gbs = policy["train_global_batch_size"]
+                if train_gbs % dp_size != 0:
+                    raise ValueError(
+                        "policy.train_global_batch_size must be divisible by the data "
+                        "parallel degree when policy.sequence_packing.max_sequences_per_bin=1, "
+                        f"got train_global_batch_size={train_gbs}, DP={dp_size} from "
+                        f"{cluster.num_nodes} nodes x {cluster.gpus_per_node} GPUs."
+                    )
 
 
 def check_ppo(config: PPOMasterConfig) -> None:
@@ -590,6 +666,17 @@ def check_sft(config: SFTMasterConfig) -> None:
     packed_train, packed_validation = get_packed_sft_dataset_counts(config.data)
     megatron = config.policy.get("megatron_cfg")
     megatron_enabled = is_megatron_enabled(megatron)
+    automodel = config.policy.get("automodel_cfg")
+    automodel_enabled = is_automodel_enabled(automodel)
+
+    # automodel pipeline buffers use the training microbatch size
+    if automodel_enabled and automodel.get("pipeline_parallel_size", 1) > 1:
+        if config.sft.val_micro_batch_size != config.policy["train_micro_batch_size"]:
+            raise ValueError(
+                "policy.automodel_cfg.pipeline_parallel_size > 1 requires "
+                "sft.val_micro_batch_size to equal policy.train_micro_batch_size, got "
+                f"{config.sft.val_micro_batch_size} and {config.policy['train_micro_batch_size']}."
+            )
 
     # direct megatron-lm prepacked sft
     if (packed_train or packed_validation) and not megatron_enabled:
@@ -606,10 +693,121 @@ def check_sft(config: SFTMasterConfig) -> None:
                 "Merge them into one packed dataset per split."
             )
 
+    # packed training microbatches
+    if packed_train and config.policy["train_micro_batch_size"] != 1:
+        raise ValueError(
+            "Direct Megatron-LM prepacked SFT requires policy.train_micro_batch_size=1"
+        )
+
+    # packed validation microbatches
+    if packed_validation and config.sft.val_micro_batch_size != 1:
+        raise ValueError(
+            "Direct Megatron-LM prepacked SFT requires sft.val_micro_batch_size=1"
+        )
+
 
 def check_sft_v2(config: SFTV2MasterConfig) -> None:
     """Check configuration prerequisites and conflicts for SFT v2."""
-    pass
+    # resolve config
+    data = config.data
+    energon = data.get("energon")
+    packing = energon.task_encoder.packing if energon is not None else None
+    max_sequence_length = data.get("max_input_seq_length")
+    policy = config.policy
+    worker = policy.get("worker_extension_cls_fqn")
+    megatron = policy.get("megatron_cfg")
+    megatron_enabled = is_megatron_enabled(megatron)
+    checkpoint = megatron.get("checkpoint") if megatron_enabled else None
+    sequence_packing = policy.get("sequence_packing")
+    packing_enabled = bool(sequence_packing and sequence_packing["enabled"])
+    fuse_loss = bool(sequence_packing and sequence_packing.get("fuse_loss"))
+    dynamic_batching = policy["dynamic_batching"]
+
+    # data backend
+    if data.get("backend") != "energon":
+        raise ValueError("SFTv2 requires data.backend=energon.")
+
+    # energon loader
+    if energon is None:
+        raise ValueError("SFTv2 requires data.energon.")
+
+    # policy worker
+    if worker not in (None, SFT_V2_WORKER):
+        raise ValueError(
+            f"SFTv2 requires policy.worker_extension_cls_fqn={SFT_V2_WORKER}, got {worker}."
+        )
+
+    # deferred checkpoint finalization
+    if config.sft.defer_async_checkpoint_finalize and not (
+        checkpoint and checkpoint.get("async_save")
+    ):
+        raise ValueError(
+            "sft.defer_async_checkpoint_finalize requires "
+            "policy.megatron_cfg.checkpoint.async_save=true."
+        )
+
+    # sequence length
+    if max_sequence_length is None:
+        raise ValueError("SFTv2 requires data.max_input_seq_length.")
+
+    # energon packing
+    if packing is None:
+        if packing_enabled or dynamic_batching["enabled"]:
+            raise ValueError("SFTv2 without Energon packing requires fixed batching.")
+    else:
+        # fused loss
+        if not packing_enabled or not fuse_loss:
+            raise ValueError(
+                "Energon packing requires sequence_packing enabled with fuse_loss."
+            )
+
+        # packing algorithm
+        if packing.name not in {algorithm.value for algorithm in PackingAlgorithm}:
+            raise ValueError("Energon SFT requires a supported packing algorithm.")
+
+        # token alignment
+        if megatron_enabled:
+            # resolve config
+            pad_multiple = policy["make_sequence_length_divisible_by"]
+            parallel_multiple = get_parallel_token_alignment(megatron)
+            fp8_multiple = get_fp8_token_alignment(megatron) * parallel_multiple
+
+            # padding multiple
+            if pad_multiple <= 0:
+                raise ValueError(
+                    "Energon packing requires make_sequence_length_divisible_by to be positive."
+                )
+
+            # parallelism
+            if pad_multiple % parallel_multiple != 0:
+                raise ValueError(
+                    "Energon packing requires make_sequence_length_divisible_by to "
+                    f"be a multiple of {parallel_multiple}."
+                )
+
+            # sequence padding
+            if max_sequence_length % pad_multiple != 0:
+                raise ValueError(
+                    "Energon packing requires max_input_seq_length to be divisible by "
+                    "make_sequence_length_divisible_by."
+                )
+
+            # fp8
+            if (
+                fp8_multiple > parallel_multiple
+                and max_sequence_length % fp8_multiple != 0
+            ):
+                raise ValueError(
+                    "Energon packing requires max_input_seq_length to be divisible "
+                    f"by the FP8 packed-token alignment ({fp8_multiple})."
+                )
+
+    # virtual epoch length
+    source = EnergonSourceConfig.model_validate(data["train"])
+    if source.virtual_epoch_length <= 0:
+        raise ValueError(
+            "Energon training requires data.train.virtual_epoch_length > 0 in batches."
+        )
 
 
 def check_single_controller(config: SingleControllerMasterConfig) -> None:
@@ -618,6 +816,47 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     _check_opd(config)
 
 
-def check_xtoken_off_policy_distillation(config: BaseModel) -> None:
+def check_xtoken_off_policy_distillation(config: XTokenMasterConfig) -> None:
     """Check configuration prerequisites and conflicts for XToken off-policy distillation."""
-    pass
+    # resolve config
+    policy = config.policy
+    automodel = policy.get("automodel_cfg")
+    automodel_enabled = is_automodel_enabled(automodel)
+    student_div = policy["make_sequence_length_divisible_by"]
+
+    # student context parallelism
+    if automodel_enabled:
+        student_cp = automodel["context_parallel_size"]
+        if student_div % student_cp != 0:
+            raise ValueError(
+                f"policy.make_sequence_length_divisible_by ({student_div}) must be a "
+                f"multiple of policy.automodel_cfg.context_parallel_size ({student_cp})."
+            )
+
+    # teacher context parallelism
+    for index, teacher in enumerate(config.teachers):
+        # resolve config
+        teacher_automodel = getattr(teacher, "automodel_cfg", None)
+        teacher_automodel_enabled = is_automodel_enabled(teacher_automodel)
+
+        if teacher_automodel_enabled:
+            teacher_cp = teacher_automodel["context_parallel_size"]
+
+            # same-vocabulary teachers forward the student batch
+            if teacher.aligner.projection_matrix_path is None:
+                if student_div % teacher_cp != 0:
+                    raise ValueError(
+                        f"teachers.{index} is a same-vocab teacher, which forwards the "
+                        f"student batch: policy.make_sequence_length_divisible_by "
+                        f"({student_div}) must be a multiple of its "
+                        f"automodel_cfg.context_parallel_size ({teacher_cp})."
+                    )
+            else:
+                # cross-tokenizer teachers use their own padding
+                teacher_div = teacher.make_sequence_length_divisible_by
+                if teacher_div % teacher_cp != 0:
+                    raise ValueError(
+                        f"teachers.{index}.make_sequence_length_divisible_by ({teacher_div}) "
+                        f"must be a multiple of its automodel_cfg.context_parallel_size "
+                        f"({teacher_cp})."
+                    )

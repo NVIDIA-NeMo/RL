@@ -38,6 +38,12 @@ from nemo_rl.algorithms.metric_utils import (
     TRAIN_FP_UTILIZATION_KEY,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.cross_section import (
+    check_cross_section,
+)
+from nemo_rl.config.validation.incompatible_checks.generation import (
+    check_generation as check_generation_compatibility,
+)
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.config.validation.unsupported_checks.other import check_other
 from nemo_rl.config.validation.unsupported_checks.policy import check_policy
@@ -1139,30 +1145,45 @@ def test_distillation_rejects_teacher_automodel_pipeline_parallel(mock_component
         check_policy(master_config, entrypoint=EntryPoint.DISTILLATION)
 
 
-def test_megatron_engines_behind_dynamo_are_refused_outside_the_single_controller(
-    mock_components,
-):
-    """Distillation names the entrypoint to use before touching the config or cluster."""
-    master_config = mock_components["master_config"]
-    master_config.policy["generation"] = {
+def test_distillation_rejects_megatron_dynamo(mock_components):
+    config = mock_components["master_config"]
+    config.policy["generation"] = {
         "backend": "megatron",
         "dynamo": True,
         "mcore_generation_config": {},
     }
+    with pytest.raises(ValueError, match="dynamo=true.*SingleController"):
+        check_generation(config, entrypoint=EntryPoint.DISTILLATION)
 
-    with (
-        patch("nemo_rl.algorithms.distillation.Logger") as mock_logger,
-        pytest.raises(
-            NotImplementedError, match="runs only under the SingleController"
-        ),
-    ):
-        distil_mod.setup(
-            master_config,
-            tokenizer=MagicMock(),
-            train_dataset=MagicMock(),
-            val_dataset=None,
-        )
-    mock_logger.assert_not_called()
+
+@pytest.mark.parametrize("transport", ["vllm_s3_sparse", "vllm_zmq_sparse"])
+def test_distillation_rejects_remote_sparse_refit(mock_components, transport):
+    config = mock_components["master_config"]
+    config.policy["generation"].update(
+        backend="vllm", vllm_cfg={}, refit_transport=transport
+    )
+    with pytest.raises(ValueError, match="remote sparse refit.*distillation"):
+        check_generation(config, entrypoint=EntryPoint.DISTILLATION)
+
+
+@pytest.mark.parametrize(
+    "nodes, resources, message",
+    [
+        (1, {"gpus_per_node": 0}, "gpus_per_node must be explicitly set"),
+        (1, {"gpus_per_node": 1, "num_nodes": 2}, "num_nodes must be 1"),
+        (2, {"gpus_per_node": 2, "num_nodes": 0}, "num_nodes must be > 0"),
+        (2, {"gpus_per_node": 1, "num_nodes": 1}, "equal to cluster.gpus_per_node"),
+    ],
+)
+def test_distillation_checks_non_colocated_resources(nodes, resources, message):
+    config = MasterConfig.model_construct(
+        cluster=ClusterConfig(num_nodes=nodes, gpus_per_node=2),
+        policy={
+            "generation": {"colocated": {"enabled": False, "resources": resources}}
+        },
+    )
+    with pytest.raises(ValueError, match=message):
+        check_cross_section(config, entrypoint=EntryPoint.DISTILLATION)
 
 
 def test_distillation_train_shuts_down_environments_after_failure():
@@ -1511,6 +1532,7 @@ def test_real_quant_distillation_setup_builds_vllm_from_student_config(monkeypat
 
     dataset = MagicMock()
     dataset.__len__.return_value = 1
+    check_generation_compatibility(master_config, entrypoint=EntryPoint.DISTILLATION)
     distil_mod.setup(master_config, MagicMock(), dataset, None)
 
     assert events[0] == "validate"
