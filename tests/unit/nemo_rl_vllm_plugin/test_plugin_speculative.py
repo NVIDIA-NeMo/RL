@@ -42,14 +42,21 @@ def test_targets_match_what_the_replacements_assume(spec_decode):
     should_share = inspect.signature(spec_decode.eagle._should_share)
     assert list(should_share.parameters) == ["eagle", "flag", "draft", "target"]
 
-    # Each loader decides through _should_share.
+    # The eagle and dspark loaders decide through eagle's sharing helpers; the helpers
+    # and the dflash loader call _should_share.
     for loader in (
         spec_decode.eagle.load_eagle_model,
-        spec_decode.eagle.maybe_share_target_embed,
-        spec_decode.dflash.load_dflash_model,
         spec_decode.dspark.load_dspark_model,
     ):
-        assert "_should_share(" in inspect.getsource(loader), loader.__qualname__
+        source = inspect.getsource(loader)
+        assert "share_target_lm_head(" in source, loader.__qualname__
+        assert "maybe_share_target_embed(" in source, loader.__qualname__
+    for decider in (
+        spec_decode.eagle.share_target_lm_head,
+        spec_decode.eagle.maybe_share_target_embed,
+        spec_decode.dflash.load_dflash_model,
+    ):
+        assert "_should_share(" in inspect.getsource(decider), decider.__qualname__
     # dflash binds eagle's _should_share when it loads, so its own global is replaced.
     assert spec_decode.dflash._should_share is spec_decode.eagle._should_share
     # dspark imports it from eagle's module on each call, so replacing eagle's covers it.
