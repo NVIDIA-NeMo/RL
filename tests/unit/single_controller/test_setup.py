@@ -1158,6 +1158,27 @@ def test_fullvocab_recipe_rejects_tropd_before_allocation(tropd_override):
         validate_single_controller_config(config)
 
 
+@pytest.mark.parametrize(
+    ("dump", "opd_full", "ppo_epochs", "expected"),
+    [
+        (False, None, None, False),
+        (True, None, None, True),
+        (True, object(), None, False),
+        (True, None, 1, True),
+        (True, None, 2, False),
+    ],
+)
+def test_loss_returns_row_outputs_only_for_a_dump_it_can_trust(
+    dump, opd_full, ppo_epochs, expected
+):
+    mc = _make_master_config()
+    mc.async_rl.log_full_train_data = dump
+    if ppo_epochs is not None:
+        mc.ppo = PPOConfig.model_construct(**dict(mc.grpo), ppo_epochs=ppo_epochs)
+        mc.grpo = None
+    assert sc_setup_mod._dump_loss_outputs(mc, opd_full=opd_full) is expected
+
+
 def test_generation_top_logprobs_requires_capture():
     mc = _make_master_config(loss_cfg=ClippedPGLossConfig(score_centering=True))
     mc.policy["generation"].update(
