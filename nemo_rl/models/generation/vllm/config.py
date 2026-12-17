@@ -66,7 +66,7 @@ class VllmSpecificArgs(TypedDict):
     # Additional arguments for vLLM inserted by nemo rl based on the context of when vllm is used
     skip_tokenizer_init: bool
     async_engine: bool
-    # Serve the token-in/token-out route from caller-supplied token IDs. See docs/guides/tito-interface.md.
+    # Serve the token-in/token-out route from caller-supplied token IDs. See fern/versions/nightly/pages/guides/tito-interface.md.
     tito_interface: NotRequired[bool]
     # Gym root reasons that fail a call rather than starting a new root.
     # Requires tito_interface; first_call cannot be rejected.
