@@ -1895,6 +1895,84 @@ def test_forest_length_penalty_counts_only_trained_rows(
     )
 
 
+@pytest.mark.parametrize("length_type", ["chars", "all_generated_tokens"])
+def test_forest_length_penalty_reads_each_rollouts_own_inputs(
+    forest: ForestCapture, monkeypatch: pytest.MonkeyPatch, length_type: str
+) -> None:
+    # Rollout 0 fails, so the adjusted rollouts sit at slots 1 and 2. Each must
+    # read its own saved length input (10 and 20 chars) and its own generated
+    # tokens (3 and 1); rollout 0's input (30 chars) would flip the order.
+    config = LengthPenaltyConfig(
+        default=LengthPenaltyParams(
+            length_type=length_type, group_total_length_penalty_coeff=0.2
+        )
+    )
+    forest.finalizer._length_penalty_config = config
+    owners = [f"group-{index}" for index in range(3)]
+    captured = [
+        forest.capture(parents, owner=owner)[0]
+        for owner, parents in zip(
+            owners, [[None, 0], [None, 0, 1], [None]], strict=True
+        )
+    ]
+    finalize = forest.finalizer.finalize_rollout
+
+    def reject(*args: Any, **kwargs: Any) -> Any:
+        row = finalize(*args, **kwargs)
+        if captured[0][1].model_call_id in row.model_call_ids:
+            return replace(row, valid=False, rejection_reason="corrupt")
+        return row
+
+    monkeypatch.setattr(forest.finalizer, "finalize_rollout", reject)
+    length_inputs = [
+        prepare_length_penalty_input(
+            {
+                "full_result": {
+                    "reward": 1.0,
+                    "response": {
+                        "output": [
+                            {"type": "message", "content": [{"text": "x" * chars}]}
+                        ]
+                    },
+                }
+            },
+            {"agent_ref": {"name": "agent"}},
+            config,
+            None,
+        )
+        for chars in (30, 10, 20)
+    ]
+    result = forest.finalizer.finalize_group(
+        "group",
+        owners,
+        [
+            {**receipt(records, terminal=records[-1]), "capture_key": owner}
+            for owner, records in zip(owners, captured, strict=True)
+        ],
+        [1.0] * 3,
+        mask_sample=[False] * 3,
+        fallback_weight_version=7,
+        prompt_idx=99,
+        canonical_sample_ids=[f"group_g{index}" for index in range(3)],
+        logical_selections=[selection(records) for records in captured],
+        reward_checks=[
+            RewardChecks(False, False, False, length_input)
+            for length_input in length_inputs
+        ],
+    )
+    expected, _ = apply_group_length_penalties_from_inputs(
+        length_inputs[1:],
+        [1.0, 1.0],
+        generated_lengths=[3, 1],
+        low_effort=[False, False],
+        config=config,
+    )
+    assert expected[0] != expected[1]
+    assert [
+        observation.reward for observation in result.reward_observations
+    ] == pytest.approx(expected)
+
+
 @pytest.mark.parametrize("scope", ["scored_segment", "all_segments"])
 def test_corrupt_row_dropped_by_the_cap_masks_the_owner_when_checked(
     forest: ForestCapture, scope: str
