@@ -53,7 +53,7 @@ Not yet wired:
 
 ## Install
 
-Nothing to install. `nemo-lens[sdk,aiohttp]` is a base dependency, which is what gets it into the *worker* interpreters — and the `aiohttp` extra has to reach them, because the instrumentor that stamps `traceparent` on Gym's HTTP calls runs inside the `NemoGym` actor: Ray actors run under the `PY_EXECUTABLES` entries in `nemo_rl/distributed/virtual_cluster.py` (`uv run --locked --extra vllm`, `--extra mcore`, ...), and those resolve the base dependencies plus one backend extra.
+Nothing to install. `nemo-lens[sdk,aiohttp]` is a base dependency, which is what gets it into the *worker* interpreters — and the `aiohttp` extra has to reach them, because the instrumentor that stamps `traceparent` on Gym's HTTP calls runs inside the `NemoGym` actor: Ray actors run under the `PY_EXECUTABLES` entries in `nemo_rl/distributed/virtual_cluster.py` (`uv run --frozen --extra vllm`, `--extra mcore`, ...), and those resolve the base dependencies plus one backend extra.
 
 ## Quick start
 

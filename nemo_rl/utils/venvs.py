@@ -76,7 +76,7 @@ def create_local_venv(
     which avoids duplicate logging.
 
     Args:
-        py_executable (str): Command to run with the virtual environment (e.g., "uv.sh run --locked")
+        py_executable (str): Command to run with the virtual environment (e.g., "uv run --frozen")
         venv_name (str): Name of the virtual environment (e.g., "foobar.Worker")
         force_rebuild (bool): If True, force rebuild the venv even if it already exists
 

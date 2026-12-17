@@ -1018,8 +1018,10 @@ def test_actor_registry_honors_system_flag(use_system_executable):
         envs = payload["envs"]
         assert envs[
             "nemo_rl.models.policy.workers.automodel_policy_worker.AutomodelPolicyWorker"
-        ].startswith("uv run")
-        assert envs["nemo_rl.environments.nemo_gym.NemoGym"].startswith("uv run")
+        ].startswith("uv run --frozen")
+        assert envs["nemo_rl.environments.nemo_gym.NemoGym"].startswith(
+            "uv run --frozen"
+        )
 
 
 def test_init_ray_worker_setup_drops_srun_env_in_trtllm_workers_only():

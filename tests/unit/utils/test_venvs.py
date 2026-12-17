@@ -225,7 +225,7 @@ def test_create_local_venv_uses_frozen_base_sync(
     try:
         with patch.object(venv_module.subprocess, "run") as mock_run:
             python_path = create_local_venv(
-                py_executable="uv run --locked --extra vllm", venv_name="frozen_check"
+                py_executable="uv run --frozen --extra vllm", venv_name="frozen_check"
             )
     finally:
         create_local_venv.cache_clear()
