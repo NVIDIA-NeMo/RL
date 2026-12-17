@@ -16,7 +16,7 @@
 set -euo pipefail
 REPO_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 RUN_DIR="${REPO_ROOT}/tests/functional/gdpo_gym_single_controller"
-SC_ENTRYPOINT=${SC_TEST_ENTRYPOINT:-${REPO_ROOT}/examples/run_grpo_single_controller.py}
+SC_ENTRYPOINT=${SC_TEST_ENTRYPOINT:-${REPO_ROOT}/examples/run_single_controller.py}
 rm -rf "${RUN_DIR}"
 mkdir -m 755 -p "${RUN_DIR}"
 export PYTHONPATH="${REPO_ROOT}:${PYTHONPATH:-}"

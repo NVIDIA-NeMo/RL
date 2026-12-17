@@ -18,12 +18,12 @@ import os
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, Type
+from typing import Any
 
 import pytest
 import yaml
 from omegaconf import DictConfig, OmegaConf
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, ValidationError
 
 from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
 from nemo_rl.algorithms.dpo import MasterConfig as DPOMasterConfig
@@ -39,6 +39,7 @@ from nemo_rl.algorithms.opd import get_opd_full_config
 from nemo_rl.algorithms.ppo import MasterConfig as PPOMasterConfig
 from nemo_rl.algorithms.rm import MasterConfig as RMMasterConfig
 from nemo_rl.algorithms.sft import MasterConfig as SFTMasterConfig
+from nemo_rl.algorithms.sft_v2 import MasterConfig as SFTV2MasterConfig
 from nemo_rl.algorithms.single_controller_utils.config import (
     MasterConfig as SingleControllerMasterConfig,
 )
@@ -49,6 +50,7 @@ from nemo_rl.algorithms.single_controller_utils.simulator import SimulatorConfig
 from nemo_rl.algorithms.xtoken_off_policy_distillation import (
     MasterConfig as XTokenOffPolicyDistillationMasterConfig,
 )
+from nemo_rl.config import EntryPoint, check_unsupported_feature
 from nemo_rl.evals.eval import MasterConfig as EvalMasterConfig
 from nemo_rl.experience.interfaces import DEFAULT_POLICY_FAILURE_KINDS
 from nemo_rl.models.megatron.zero_train_gen_mismatch import (
@@ -85,21 +87,19 @@ full_config_files = config_files + [
 
 
 def _validate_config_section(
-    section_config: Dict[str, Any],
-    config_class: Type,
+    section_config: dict[str, Any],
+    config_class: type[BaseModel],
     config_file: str,
-) -> None:
-    """Validate a config section against its TypedDict class using Pydantic.
+) -> BaseModel:
+    """Validate a config section and return its Pydantic model.
 
     Raises AssertionError with formatted error messages if validation fails.
     """
     if not isinstance(section_config, dict):
         raise TypeError("Config must be a dictionary")
 
-    # Use Pydantic's TypeAdapter to validate the TypedDict
-    adapter = TypeAdapter(config_class)
     try:
-        adapter.validate_python(section_config)
+        return config_class.model_validate(section_config)
     except ValidationError as e:
         # Format errors nicely with actual values
         error_messages = []
@@ -165,8 +165,10 @@ def _check_outdated_config(config_file: str, config: DictConfig) -> None:
         raise AssertionError(f"Config file {config_file} is outdated: {e}") from e
 
 
-def _check_required_keys(config_file: str, config: DictConfig) -> None:
-    """Check that a config file in examples/configs has all required keys for its sections."""
+def _check_required_keys(
+    config_file: str, config: DictConfig
+) -> tuple[BaseModel, EntryPoint | None]:
+    """Return the validated model and its entrypoint, if the config has one."""
 
     print(f"\nValidating config file: {config_file}")
 
@@ -176,53 +178,56 @@ def _check_required_keys(config_file: str, config: DictConfig) -> None:
         raise AssertionError(f"Config file {config_file} is empty or invalid")
 
     # Determine which MasterConfig to use based on the config contents
-    master_config_class = None
-    config_type = None
-
     if "/evals/" in config_file:
         master_config_class = EvalMasterConfig
-        config_type = "eval"
+        entrypoint = EntryPoint.EVAL
     elif "/simulator/" in config_file:
         master_config_class = SimulatorConfig
-        config_type = "simulator"
+        entrypoint = None
     elif "async_rl" in config_dict:
         # SingleController configs also carry a grpo or ppo block, so match them first.
         master_config_class = SingleControllerMasterConfig
-        config_type = "single_controller"
+        entrypoint = EntryPoint.SINGLE_CONTROLLER
     elif "teachers" in config_dict or (
         "loss_fn" in config_dict and "projection_matrix_path" in config_dict["loss_fn"]
     ):
         # Match xtoken first because its configs also have a distillation block.
         master_config_class = XTokenOffPolicyDistillationMasterConfig
-        config_type = "xtoken_off_policy_distillation"
+        entrypoint = EntryPoint.XTOKEN_OFF_POLICY_DISTILLATION
     elif "distillation" in config_dict:
         master_config_class = DistillationMasterConfig
-        config_type = "distillation"
+        entrypoint = EntryPoint.DISTILLATION
     elif "dpo" in config_dict:
         master_config_class = DPOMasterConfig
-        config_type = "dpo"
+        entrypoint = EntryPoint.DPO
     elif "mpo" in config_dict:
         master_config_class = MPOMasterConfig
-        config_type = "mpo"
+        entrypoint = EntryPoint.MPO
+    elif "sft" in config_dict and OmegaConf.select(config, "data.backend") == "energon":
+        master_config_class = SFTV2MasterConfig
+        entrypoint = EntryPoint.SFT_V2
     elif "sft" in config_dict:
         master_config_class = SFTMasterConfig
-        config_type = "sft"
+        entrypoint = EntryPoint.SFT
     elif "grpo" in config_dict:
         master_config_class = GRPOMasterConfig
-        config_type = "grpo"
+        entrypoint = EntryPoint.GRPO
     elif "ppo" in config_dict:
         master_config_class = PPOMasterConfig
-        config_type = "ppo"
+        entrypoint = EntryPoint.PPO
     elif "rm" in config_dict:
         master_config_class = RMMasterConfig
-        config_type = "rm"
+        entrypoint = EntryPoint.RM
     else:
         raise AssertionError(
             f"Could not determine algorithm type for config {config_file}."
         )
 
     # Validate the entire config using the appropriate MasterConfig
-    _validate_config_section(config_dict, master_config_class, config_file)
+    master_config = _validate_config_section(
+        config_dict, master_config_class, config_file
+    )
+    return master_config, entrypoint
 
 
 def _check_tp_size_accuracy(config_file: str, config: DictConfig) -> None:
@@ -380,8 +385,14 @@ def test_shipped_config(config_file: str, subtests: pytest.Subtests) -> None:
 
     # Training configs and MM-coding overlays share the full schema checks.
     if config_file in config_files or coding_recipe:
+        entrypoint = None
         with subtests.test(check="required_keys"):
-            _check_required_keys(config_file, deepcopy(config))
+            master_config, entrypoint = _check_required_keys(
+                config_file, deepcopy(config)
+            )
+        if entrypoint is not None:
+            with subtests.test(check="unsupported_feature"):
+                check_unsupported_feature(master_config, entrypoint=entrypoint)
         with subtests.test(check="tp_size_accuracy"):
             _check_tp_size_accuracy(config_file, deepcopy(config))
         with subtests.test(check="automodel_moe_dispatcher"):

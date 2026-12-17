@@ -42,14 +42,14 @@ Each update samples eight responses for each of 32 prompts, with up to 1,024 pro
 Start a [Ray cluster](/environment-start/cluster) with three nodes of four GB200 GPUs each. Run the command from the repository root on the head node:
 
 ```bash
-uv run examples/run_grpo_single_controller.py \
+uv run examples/run_single_controller.py \
   --config examples/configs/recipes/llm/grpo-flint-3n4g-automodel-ep2-single-controller.yaml
 ```
 
 To use a pre-downloaded BF16 Hugging Face checkpoint, point both the model and tokenizer at the shared directory:
 
 ```bash
-uv run examples/run_grpo_single_controller.py \
+uv run examples/run_single_controller.py \
   --config examples/configs/recipes/llm/grpo-flint-3n4g-automodel-ep2-single-controller.yaml \
   policy.model_name=/path/to/flint \
   policy.tokenizer.name=/path/to/flint

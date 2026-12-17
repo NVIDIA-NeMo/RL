@@ -95,7 +95,6 @@ from nemo_rl.experience.rollouts import (
 )
 from nemo_rl.models.generation.interfaces import (
     GenerationInterface,
-    sampler_replay_enabled,
     should_use_async_rollouts,
 )
 from nemo_rl.models.generation.sglang.config import SGLangConfig
@@ -397,10 +396,6 @@ def setup(
     env_configs = master_config.env
     _raise_if_single_controller_masking_options_set(env_configs)
     loss_config: ClippedPGLossConfig = master_config.loss_fn
-    if loss_config.score_centering or sampler_replay_enabled(generation_config):
-        raise ValueError(
-            "Score centering and policy.generation.sampler_replay.enabled require SingleController with NeMo Gym + vLLM and policy.generation.top_logprobs > 0; the legacy PPO trainer does not capture sampler tensors."
-        )
     megatron_cfg = policy_config.get("megatron_cfg")
     make_objective_reduction(loss_config.resolved_normalization).validate_setup(
         trainer="ppo",
@@ -413,29 +408,12 @@ def setup(
     logger_config = master_config.logger
     cluster_config = master_config.cluster
 
-    if loss_config.seq_logprob_error_in_loss:
-        raise ValueError(
-            "loss_fn.seq_logprob_error_in_loss is not supported by the legacy PPO "
-            "trainer. Use the SingleController trainer with ppo.ppo_epochs=1."
-        )
-
     assert generation_config is not None, (
         "A generation config in the PolicyConfig is required for PPO"
     )
     configure_lora_refit(policy_config)
     if generation_config["backend"] == "vllm":
-        if generation_config.get("real_quant"):
-            raise ValueError(
-                "ModelOpt real-quant rollout is not supported by the legacy PPO "
-                "entrypoint: setup requires policy-first initialization. Run PPO "
-                "with examples/run_grpo_single_controller.py instead."
-            )
         vllm_config = cast(VllmConfig, generation_config)
-        if vllm_config["vllm_cfg"].get("discard_weights_on_sleep") is True:
-            raise ValueError(
-                "vllm_cfg.discard_weights_on_sleep is not supported by PPO. "
-                "It requires legacy synchronous GRPO."
-            )
         normalize_nvfp4_pertoken_policy_config(policy_config, entry_point="ppo")
         normalize_vllm_refit_config(vllm_config)
         refit_transport = vllm_config.get("refit_transport")
@@ -473,25 +451,17 @@ def setup(
             "ppo.policy_training_start_step=0, or checkpointing.save_optimizer=false."
         )
 
-    if value_config["megatron_cfg"]["enabled"]:
-        # Context parallelism for the Megatron value model requires sequence packing,
-        # matching Megatron-Core (CP shards are produced/reassembled per packed sequence).
-        if value_config["megatron_cfg"]["context_parallel_size"] > 1:
-            assert value_config["sequence_packing"]["enabled"], (
-                "Context parallelism (CP>1) for the Megatron PPO value model requires "
-                "value.sequence_packing.enabled=true."
-            )
-    else:
-        assert (value_config.get("automodel_cfg") or {}).get("enabled"), (
-            "Exactly one of value.megatron_cfg.enabled or value.automodel_cfg.enabled "
-            "must be true for the PPO value model."
+    # Megatron-Core produces and reassembles CP shards per packed sequence.
+    value_megatron = value_config.get("megatron_cfg")
+    if (
+        value_megatron
+        and value_megatron["enabled"] is True
+        and value_megatron["context_parallel_size"] > 1
+    ):
+        assert value_config["sequence_packing"]["enabled"], (
+            "Context parallelism (CP>1) for the Megatron PPO value model requires "
+            "value.sequence_packing.enabled=true."
         )
-        if value_config["automodel_cfg"]["context_parallel_size"] > 1:
-            assert not value_config["sequence_packing"]["enabled"], (
-                "Automodel context parallelism is incompatible with value sequence "
-                "packing. Set value.sequence_packing.enabled=false when "
-                "value.automodel_cfg.context_parallel_size>1."
-            )
 
     # Set seed for all random number generators
     set_seed(ppo_config.seed)
@@ -601,12 +571,6 @@ def setup(
         colocated=colocated_inference,
         refit_transport=generation_config.get("refit_transport"),
     )
-    if not colocated_inference and backend != "vllm":
-        raise NotImplementedError(
-            "Non-colocated PPO generation currently supports only vLLM; "
-            f"got backend={backend!r}. SGLang does not yet implement the "
-            "cross-cluster collective weight update path."
-        )
 
     reward_model_enabled = "reward_model" in extract_necessary_env_names(data_config)
     segment_size = cluster_config.segment_size
@@ -970,11 +934,6 @@ def setup(
 
         return policy_generation, policy, value_model
 
-    assert backend in ("vllm", "sglang"), (
-        f"PPO requires vllm or sglang generation backend; got {backend!r}. "
-        "The megatron generation backend is not supported."
-    )
-
     if backend == "vllm":
         # vLLM generation: setup config, then initialize with policy
         generation_config = cast(VllmConfig, generation_config)
@@ -1031,6 +990,9 @@ def setup(
             f"  ✓ Using SGLang backend for generation with {policy_config['model_name']}",
             flush=True,
         )
+
+    else:
+        raise AssertionError(f"Unexpected PPO generation backend: {backend}")
 
     # Record when worker initialization completes (for calculating other setup time)
     worker_init_complete_time = time.perf_counter() - setup_start_time
