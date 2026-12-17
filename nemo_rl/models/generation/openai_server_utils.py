@@ -71,6 +71,37 @@ def replace_prefix_tokens(
     ).token_ids
 
 
+def _needs_thinking_close(
+    *,
+    tokenizer: Any,
+    sampled: list[int],
+    history: list[int],
+    rendered: list[int],
+    boundary: int,
+    stops: Collection[int],
+) -> bool:
+    """Keep a template-supplied closing tag only for an open thinking block in the last turn."""
+    if boundary < 1 or not hasattr(tokenizer, "get_added_vocab"):
+        return False
+    added = tokenizer.get_added_vocab()
+    markers = ("<|im_start|>", "<think>", "</think>", "<|im_end|>")
+    if not all(marker in added for marker in markers):
+        return False
+    start, opening, closing, end = (added[marker] for marker in markers)
+    if rendered[boundary - 1 : boundary + 1] != [closing, end] or history[-2:] != [
+        closing,
+        end,
+    ]:
+        return False
+    # A prior turn's opening tag cannot authorize a close in this one.
+    for token in reversed(sampled):
+        if token in stops or token == start or token == closing:
+            return False
+        if token == opening:
+            return True
+    return False
+
+
 def splice_prefix_tokens(
     *,
     tokenizer: Any,
@@ -145,6 +176,11 @@ def splice_prefix_tokens(
     and when the model's prefix ends on one of them that exact id is kept in
     place of the template's, so the spliced prompt still starts with the
     model's tokens verbatim.
+
+    For a cutoff inside an open thinking block, keep the template's
+    </think> before <|im_end|> when both renders agree on that suffix
+    and the tokenizer identifies the markers. Without marker metadata
+    only the usual turn boundary is restored.
     """
     if not model_prefix_token_ids:
         return PrefixSplice(template_token_ids, 0, 0)
@@ -190,6 +226,17 @@ def splice_prefix_tokens(
                 f"Template repr (detokenized): {repr(tokenizer.decode(template_token_ids))}"
             )
         raise AssertionError(message)
+
+    if not model_ended_on_eos and _needs_thinking_close(
+        tokenizer=tokenizer,
+        sampled=model_prefix_token_ids,
+        history=template_prefix_token_ids,
+        rendered=template_token_ids,
+        boundary=template_cut_start,
+        stops=eos_token_ids,
+    ):
+        # Shift the source coordinate too, so later multimodal offsets stay aligned.
+        template_cut_start -= 1
 
     boundary = (
         [model_prefix_token_ids[model_cut_end]]

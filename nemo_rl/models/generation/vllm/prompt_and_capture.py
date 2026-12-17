@@ -383,7 +383,7 @@ async def prepare_prompt(
         measure_only: Whether Gym only measures the prompt. Such a call counts
             a prompt of any length; a generating call's budget is clamped to
             the context.
-        tokenizer: Only for the splice's error message; may be None.
+        tokenizer: Optional marker vocabulary for thinking cutoffs and error diagnostics.
 
     Raises:
         VLLMValidationError: A generating call's prompt leaves no room for

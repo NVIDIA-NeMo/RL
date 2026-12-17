@@ -208,3 +208,49 @@ def test_replace_prefix_tokens_qwen3_think_shift_picks_assistant_eos_not_user_eo
 
     assert result == [11, 12, 99, 99, 99, 55, 2, 70, 71, 2, 40, 41]
     assert 70 in result and 71 in result
+
+
+@pytest.mark.parametrize(
+    ("sampled", "rendered", "expected"),
+    [
+        ([71, 80], [71, 88, 72], [72, 99]),
+        ([71, 80, 72], [71, 88, 72], [99]),
+        ([71, 80, 72, 99], [71, 88, 72], []),
+        ([71, 80, 72, 83], [71, 88, 72, 83], [99]),
+        ([71, 80], [71, 88], [99]),
+        ([71, 80, 99, 70, 83], [71, 88, 72], [99]),
+        ([71, 80, 99, 70, 71, 83], [71, 88, 99, 70, 71, 88, 72], [72, 99]),
+    ],
+)
+def test_thinking_boundary(
+    sampled: list[int], rendered: list[int], expected: list[int]
+) -> None:
+    class Tokenizer:
+        def get_added_vocab(self) -> dict[str, int]:
+            return {"<|im_start|>": 70, "<think>": 71, "</think>": 72, "<|im_end|>": 99}
+
+    prefix = [70, 42, *sampled]
+    history = [70, 42, *rendered, 99]
+    suffix = [70, 84, 99, 70, 42, 71]
+    splice = splice_prefix_tokens(
+        tokenizer=Tokenizer(),
+        model_prefix_token_ids=prefix,
+        template_prefix_token_ids=history,
+        template_token_ids=history + suffix,
+        eos_token_id={99, 100},
+    )
+    assert splice.token_ids == prefix + expected + suffix
+    assert splice.model_cut_end - splice.template_cut_start == len(
+        splice.token_ids
+    ) - len(history + suffix)
+
+
+def test_no_marker_inference_from_ids_alone() -> None:
+    splice = splice_prefix_tokens(
+        tokenizer=None,
+        model_prefix_token_ids=[10, 12, 80],
+        template_prefix_token_ids=[10, 12, 80, 13, 11],
+        template_token_ids=[10, 12, 80, 13, 11, 10],
+        eos_token_id=11,
+    )
+    assert splice.token_ids == [10, 12, 80, 11, 10]
