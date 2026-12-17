@@ -99,6 +99,13 @@ def _aggregate_megatron_flops_metrics(
 
 
 class Policy(ColocatablePolicyInterface, GenerationInterface):
+    # Optional TrainerAPI capabilities (nemo_rl.components.api) this backend
+    # implements; the client returns the declared fallback for the rest.
+    TRAINER_CAPABILITIES: tuple[str, ...] = ("memory_phases", "fp8_kv_scales")
+    # Algorithms that generate with the policy itself call it directly, never through a
+    # GeneratorAPI client, so it declares no generator capabilities.
+    GENERATOR_CAPABILITIES: tuple[str, ...] = ()
+
     def __init__(
         self,
         cluster: RayVirtualCluster,

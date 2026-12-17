@@ -32,8 +32,8 @@ _PREFIX_BATCH_LIMITS = {
 }
 
 
-class _MinimalGeneration(GenerationInterface):
-    """Satisfies the abstract methods only; inherits every optional hook."""
+class _UndeclaredGeneration(GenerationInterface):
+    """Implements the abstract methods but omits ``GENERATOR_CAPABILITIES``."""
 
     def init_collective(self, ip, port, world_size, *, train_world_size):
         return []
@@ -49,6 +49,19 @@ class _MinimalGeneration(GenerationInterface):
 
     def shutdown(self):
         return True
+
+
+class _MinimalGeneration(_UndeclaredGeneration):
+    """Satisfies the abstract members only; inherits every optional hook."""
+
+    GENERATOR_CAPABILITIES = ()
+
+
+def test_a_backend_must_declare_its_generator_capabilities():
+    """Without the tuple the backend cannot be built, instead of claiming every capability."""
+    with pytest.raises(TypeError, match="GENERATOR_CAPABILITIES"):
+        _UndeclaredGeneration()  # type: ignore[abstract]
+    assert _MinimalGeneration().GENERATOR_CAPABILITIES == ()
 
 
 def test_setup_token_capture_default_names_the_backend():

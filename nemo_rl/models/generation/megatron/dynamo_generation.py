@@ -449,6 +449,10 @@ class MegatronDynamoGeneration(GenerationInterface):
     refuses the switch and ``generate_async`` raises.
     """
 
+    # Optional GeneratorAPI capabilities (nemo_rl.components.api) this backend
+    # implements; the client returns the declared fallback for the rest.
+    GENERATOR_CAPABILITIES: tuple[str, ...] = ("token_capture", "fleet_health")
+
     def __init__(
         self,
         config: PolicyConfig,

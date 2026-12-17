@@ -508,6 +508,16 @@ def reject_unenforceable_refit_deadline(
 class GenerationInterface(ABC):
     """Abstract base class defining the interface for RL policies."""
 
+    @property
+    @abstractmethod
+    def GENERATOR_CAPABILITIES(self) -> tuple[str, ...]:
+        """Optional GeneratorAPI capabilities (nemo_rl.components.api) this backend implements.
+
+        Declare it as a class attribute, e.g. ``GENERATOR_CAPABILITIES = ("collective_weights",)``.
+        It is abstract so that a backend that forgets it cannot be constructed, rather than
+        being taken to support every capability.
+        """
+
     @abstractmethod
     def init_collective(
         self, ip: str, port: int, world_size: int, *, train_world_size: int
