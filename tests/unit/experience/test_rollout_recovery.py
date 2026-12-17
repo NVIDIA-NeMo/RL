@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import dataclasses
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TypeVar
@@ -52,6 +53,8 @@ from nemo_rl.experience.rollout_recovery import (
     RolloutRecoveryLedger,
     RolloutSiblingRecord,
     SiblingSealResult,
+    _attempt_staging_keys,
+    _capture_staging_key,
     _receipt_staging_keys,
     _selection_from_state,
     build_rollout_recovery_state,
@@ -3147,3 +3150,45 @@ def test_length_penalty_metadata_survives_sealed_attempt_restore():
     assert (
         restored.get_group("g7").siblings[0].current_attempt.reward_checks == evidence
     )
+
+
+@pytest.mark.nemo_gym
+@pytest.mark.parametrize(
+    "capture_key,model_call_id",
+    [("owner", "call0"), ("group_g0-attempt", "c1"), ("", "call0"), ("owner", "")],
+)
+def test_capture_staging_key_matches_gym(capture_key: str, model_call_id: str) -> None:
+    from nemo_gym.token_id_capture.staging.records import staging_key
+
+    if capture_key and model_call_id:
+        assert _capture_staging_key(capture_key, model_call_id) == staging_key(
+            capture_key, model_call_id
+        )
+        return
+    for build in (staging_key, _capture_staging_key):
+        with pytest.raises(ValueError, match="must be non-empty"):
+            build(capture_key, model_call_id)
+
+
+def test_forest_seal_keys_without_gym(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in [
+        n for n in sys.modules if n == "nemo_gym" or n.startswith("nemo_gym.")
+    ]:
+        monkeypatch.setitem(sys.modules, name, None)
+    monkeypatch.setitem(sys.modules, "nemo_gym", None)
+    receipt = {
+        "capture_key": "owner",
+        "manifest": [
+            {
+                "model_call_id": "call0",
+                "response_id": "r0",
+                "staging_key": "owner/call0",
+            }
+        ],
+        "attempted_call_ids": ["call0", "lost"],
+    }
+    selection = RolloutSelection(("r0",), (ActionOutputFlags(False, False),))
+    assert _attempt_staging_keys("owner", receipt, selection) == [
+        "owner/call0",
+        "owner/lost",
+    ]
