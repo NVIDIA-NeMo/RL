@@ -332,9 +332,10 @@ def reject_outdated_rollout_recovery_granularity(config: dict[str, Any]) -> None
     raise ValueError(message)
 
 
-def reject_outdated_token_level_loss(loss_config: dict[str, Any]) -> None:
+def reject_outdated_token_level_loss(config: dict[str, Any]) -> None:
     """Reject the removed loss selector and explain how to preserve its reduction."""
-    if "token_level_loss" in loss_config:
+    loss_config = config.get("loss_fn")
+    if isinstance(loss_config, dict) and "token_level_loss" in loss_config:
         raise ValueError(
             "loss_fn.token_level_loss was removed. Set loss_fn.normalization="
             "global_token_mean for true or sequence_mean for false, and remove "
@@ -387,6 +388,4 @@ def check_outdated_config(config: dict[str, Any]) -> None:
     reject_outdated_forest_keys(config)
     reject_outdated_rollout_recovery_granularity(config)
     reject_outdated_gdpo_reward_weights(config)
-    loss_config = config.get("loss_fn")
-    if isinstance(loss_config, dict):
-        reject_outdated_token_level_loss(loss_config)
+    reject_outdated_token_level_loss(config)

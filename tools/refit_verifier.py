@@ -83,6 +83,7 @@ from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster, init_ray
 from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.models.generation.constants import SGLANG_BACKEND
+from nemo_rl.models.generation.sglang.config import SGLangConfig
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
 from nemo_rl.models.generation.vllm import VllmGeneration
 from nemo_rl.models.policy.lm_policy import Policy
@@ -722,16 +723,17 @@ def main_sglang():
     if overrides:
         print(f"Overrides: {overrides}")
         config = parse_hydra_overrides(config, overrides)
-    master_config = cast(dict[str, Any], OmegaConf.to_container(config, resolve=True))
-    validate_config(master_config, entrypoint=EntryPoint.NONE, config_type=MasterConfig)
+    raw_config = cast(dict[str, Any], OmegaConf.to_container(config, resolve=True))
+    master_config = validate_config(
+        raw_config, entrypoint=EntryPoint.NONE, config_type=MasterConfig
+    )
 
     init_ray()
 
-    tokenizer = get_tokenizer(master_config["policy"]["tokenizer"])
-
-    policy_config = master_config["policy"]
-    generation_config = master_config["policy"]["generation"]
-    cluster_config = master_config["cluster"]
+    policy_config = master_config.policy
+    tokenizer = get_tokenizer(policy_config["tokenizer"])
+    generation_config = policy_config.get("generation")
+    cluster_config = master_config.cluster
     assert generation_config is not None, "policy.generation must be set in the config"
     assert generation_config["backend"] == "sglang", (
         f"refit_verifier sglang mode requires backend=sglang, got "
@@ -741,14 +743,16 @@ def main_sglang():
         "refit_verifier sglang mode currently only supports colocated inference"
     )
 
-    generation_config = configure_generation_config(generation_config, tokenizer)
+    generation_config = cast(
+        SGLangConfig, configure_generation_config(generation_config, tokenizer)
+    )
     generation_config["model_name"] = policy_config["model_name"]
     generation_config["sglang_cfg"].setdefault(
         "model_path", policy_config["model_name"]
     )
 
-    policy_nodes = cluster_config["num_nodes"]
-    policy_gpus_per_node = cluster_config["gpus_per_node"]
+    policy_nodes = cluster_config.num_nodes
+    policy_gpus_per_node = cluster_config.gpus_per_node
     cluster = RayVirtualCluster(
         name="refit_verifier_cluster",
         bundle_ct_per_node_list=[policy_gpus_per_node] * policy_nodes,

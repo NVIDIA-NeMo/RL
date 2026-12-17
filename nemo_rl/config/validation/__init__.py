@@ -31,6 +31,6 @@ def validate_config(
     # Eval datasets do not use the training data.train layout.
     if entrypoint != EntryPoint.EVAL:
         check_outdated_config(config)
-    validated = config_type(**config)
+    validated = config_type.model_validate(config)
     check_unsupported_feature(validated, entrypoint=entrypoint)
     return validated

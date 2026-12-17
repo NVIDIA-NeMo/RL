@@ -16,7 +16,7 @@ from pathlib import Path
 from unittest.mock import Mock, call
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from nemo_rl.config import EntryPoint, validate_config, validation
 
@@ -56,19 +56,19 @@ def _entrypoints() -> list[Path]:
 )
 def test_every_entrypoint_validates_config(entrypoint):
     tree = ast.parse(entrypoint.read_text())
-    calls = [node.func for node in ast.walk(tree) if isinstance(node, ast.Call)]
-    assert any(
-        isinstance(func, ast.Name) and func.id == "validate_config" for func in calls
-    )
-    assert not any(
-        isinstance(func, ast.Name)
-        and func.id == "MasterConfig"
-        or isinstance(func, ast.Attribute)
-        and isinstance(func.value, ast.Name)
-        and func.value.id == "MasterConfig"
-        and func.attr == "model_validate"
-        for func in calls
-    )
+    path = entrypoint.relative_to(REPO_ROOT)
+    calls = {
+        ast.unparse(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)
+    }
+    assert "validate_config" in calls, f"{path} must call validate_config"
+    for name in calls:
+        assert name not in {"MasterConfig", "MasterConfig.model_validate"}, (
+            f"{path} must not call {name} directly"
+        )
+        assert name.split(".")[-1] not in {
+            "check_outdated_config",
+            "check_unsupported_feature",
+        }, f"{path} must not call {name} directly"
 
 
 def test_validation_order(monkeypatch):
@@ -96,8 +96,22 @@ def test_eval_skips_training_dataset_migration(monkeypatch):
     class Config(BaseModel):
         data: dict[str, str]
 
-    monkeypatch.setattr(validation, "check_unsupported_feature", Mock())
+    check_unsupported = Mock()
+    monkeypatch.setattr(validation, "check_unsupported_feature", check_unsupported)
     raw = {"data": {"dataset_name": "eval"}}
-    validate_config(raw, entrypoint=EntryPoint.EVAL, config_type=Config)
+    model = validate_config(raw, entrypoint=EntryPoint.EVAL, config_type=Config)
+    assert model == Config(data=raw["data"])
+    check_unsupported.assert_called_once_with(model, entrypoint=EntryPoint.EVAL)
+
     with pytest.raises(ValueError, match="data has no train section"):
         validate_config(raw, entrypoint=EntryPoint.GRPO, config_type=Config)
+
+
+def test_non_string_key_raises_validation_error():
+    class Config(BaseModel, extra="forbid"):
+        steps: int
+
+    with pytest.raises(ValidationError, match="invalid_key"):
+        validate_config(
+            {"steps": 3, 1: "invalid"}, entrypoint=EntryPoint.EVAL, config_type=Config
+        )
