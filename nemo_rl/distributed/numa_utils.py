@@ -18,6 +18,13 @@ Uses a GPU→cpulist mapping file written by topology_probe.sh (in ray.sub)
 at node startup. The file path is communicated via the NRL_GPU_CPU_AFFINITY_FILE
 environment variable. See ray.sub for the writer side.
 
+When the mapping file is absent (e.g. single-node ``uv run``, Docker, or generic
+Kubernetes launches outside ``ray.sub``), ``bind_to_gpu_numa()`` falls back to
+discovering the GPU's NUMA node in-process via NVML (``pynvml``) + Linux sysfs
+(``/sys/bus/pci/devices/<bus>/numa_node`` and
+``/sys/devices/system/node/node<N>/cpulist``). The mapping file always takes
+priority when present.
+
 Disable all binding with NRL_DISABLE_NUMA_BINDING=1.
 Disable only memory policy with NRL_DISABLE_NUMA_PREFERRED=1
 (NRL_DISABLE_NUMA_MEMBIND=1 is a deprecated alias).
@@ -33,6 +40,7 @@ import ctypes
 import ctypes.util
 import logging
 import os
+import sys
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -48,17 +56,26 @@ def bind_to_gpu_numa(gpu_id: int) -> bool:
     """Pin the current process to the NUMA-local CPUs and memory of the given GPU.
 
     Reads the GPU→cpulist mapping written by topology_probe.sh at node
-    startup, then calls os.sched_setaffinity() for CPU pinning and
-    numa_set_preferred() for memory policy. Best-effort: failures are
-    logged, never raised.
+    startup. If the mapping file is missing, falls back to resolving the GPU's
+    NUMA-local CPUs in-process via NVML and Linux sysfs. Then calls
+    os.sched_setaffinity() for CPU pinning and numa_set_preferred() for memory
+    policy. Best-effort: failures are logged, never raised.
 
     Args:
         gpu_id: Node-global physical GPU index (``nvidia-smi`` numbering), which
-            is how the affinity file is keyed. Passed explicitly because
-            ``CUDA_VISIBLE_DEVICES`` lists all devices on the node under
+            is how the affinity file and NVML are keyed. Passed explicitly
+            because ``CUDA_VISIBLE_DEVICES`` lists all devices on the node under
             ``RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES=1`` and so does not
             identify a single worker's GPU. In a Ray actor this is
             ``int(ray.get_gpu_ids()[0])``.
+
+            Resolution order:
+              1. When the affinity file exists, look up ``gpu_id`` directly.
+              2. Otherwise (missing file), if CUDA is already initialized and
+                 the current CUDA device's UUID resolves via NVML, use that
+                 UUID (requires the intended CUDA device to be current, which
+                 protects against CUDA-vs-NVML enumeration order mismatches).
+              3. Otherwise, fall back to NVML lookup by explicit ``gpu_id``.
 
     Returns True if CPU binding succeeded, False if skipped or failed.
     The memory policy is set independently and logged separately.
@@ -67,25 +84,176 @@ def bind_to_gpu_numa(gpu_id: int) -> bool:
         return False
 
     gpu = str(gpu_id)
+    cpulist: str | None = None
+    source = GPU_CPU_AFFINITY_PATH
+    used_sysfs_fallback = False
     try:
         with open(GPU_CPU_AFFINITY_PATH) as f:
             for line in f:
                 line = line.strip()
                 if not line:
                     continue
-                idx, cpulist = line.split(":", 1)
+                idx, line_cpulist = line.split(":", 1)
                 if idx == gpu:
-                    cpus = _parse_cpulist(cpulist)
-                    os.sched_setaffinity(0, cpus)
-                    logger.info("NUMA CPU binding: GPU %s → CPUs %s", gpu, cpulist)
-                    _set_numa_preferred(cpus)
-                    return True
-        logger.debug("NUMA binding: GPU %s not found in %s", gpu, GPU_CPU_AFFINITY_PATH)
+                    cpulist = line_cpulist
+                    break
+        if cpulist is None:
+            logger.debug(
+                "NUMA binding: GPU %s not found in %s", gpu, GPU_CPU_AFFINITY_PATH
+            )
+            return False
     except FileNotFoundError:
-        logger.debug("NUMA binding skipped: %s not found", GPU_CPU_AFFINITY_PATH)
+        cpulist = _resolve_gpu_cpulist_from_sysfs(gpu_id)
+        if cpulist is None:
+            logger.info(
+                "NUMA binding skipped for GPU %s: %s not found and sysfs fallback unavailable",
+                gpu,
+                GPU_CPU_AFFINITY_PATH,
+            )
+            return False
+        source = "NVML+sysfs"
+        used_sysfs_fallback = True
     except Exception as exc:
         logger.debug("NUMA binding skipped: %s", exc)
-    return False
+        return False
+
+    try:
+        cpus = _parse_cpulist(cpulist)
+        if not cpus:
+            logger.info(
+                "NUMA binding skipped for GPU %s: empty cpulist from %s", gpu, source
+            )
+            return False
+        if used_sysfs_fallback:
+            inherited = os.sched_getaffinity(0)
+            cpus = cpus & inherited
+            if not cpus:
+                logger.info(
+                    "NUMA binding skipped for GPU %s: inherited CPU affinity is disjoint from %s (%s)",
+                    gpu,
+                    source,
+                    cpulist,
+                )
+                return False
+        os.sched_setaffinity(0, cpus)
+        logger.info(
+            "NUMA CPU binding (%s): GPU %s → CPUs %s", source, gpu, sorted(cpus)
+        )
+        _set_numa_preferred(cpus)
+        return True
+    except Exception as exc:
+        logger.debug("NUMA binding skipped: %s", exc)
+        return False
+
+
+def _normalize_pci_bus_id(bus_id: str | bytes) -> str:
+    """Normalize an NVML PCI bus id to the lowercase sysfs directory name.
+
+    NVML commonly returns an 8-hex-digit PCI domain (``00000000:03:00.0``),
+    whereas Linux sysfs under ``/sys/bus/pci/devices/`` uses a 4-hex-digit
+    domain (``0000:03:00.0``).
+    """
+    raw = bus_id.decode() if isinstance(bus_id, bytes) else bus_id
+    normalized = raw.strip().lower()
+    parts = normalized.split(":")
+    if len(parts) == 3 and len(parts[0]) == 8 and parts[0].startswith("0000"):
+        return f"{parts[0][4:]}:{parts[1]}:{parts[2]}"
+    return normalized
+
+
+def _get_initialized_cuda_device_uuid() -> str | None:
+    """Return the current CUDA device UUID if CUDA is already initialized.
+
+    Avoids importing or initializing CUDA on pre-CUDA callers. When CUDA is
+    already initialized, resolving the device by UUID avoids CUDA-vs-NVML
+    enumeration order mismatches (e.g. ``FASTEST_FIRST`` vs PCI bus order).
+    """
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return None
+    try:
+        if not torch_mod.cuda.is_initialized():
+            return None
+        props = torch_mod.cuda.get_device_properties(torch_mod.cuda.current_device())
+        uuid = getattr(props, "uuid", None)
+        if uuid is None:
+            return None
+        uuid_str = str(uuid)
+        return uuid_str if uuid_str.startswith("GPU-") else f"GPU-{uuid_str}"
+    except Exception:
+        return None
+
+
+def _get_gpu_pci_bus_id(gpu_id: int) -> str | None:
+    """Return the normalized PCI bus id via NVML.
+
+    When CUDA is already initialized and the current CUDA device's UUID resolves
+    via NVML, that current-device UUID takes precedence over ``gpu_id`` (the
+    intended CUDA device must be current; this protects against CUDA-vs-NVML
+    enumeration order mismatches). Otherwise, looks up the device by explicit
+    physical ``gpu_id``.
+    """
+    try:
+        import pynvml
+
+        from nemo_rl.utils.nvml import nvml_context
+    except ImportError:
+        return None
+
+    try:
+        with nvml_context():
+            cuda_uuid = _get_initialized_cuda_device_uuid()
+            handle = None
+            if cuda_uuid is not None:
+                try:
+                    handle = pynvml.nvmlDeviceGetHandleByUUID(cuda_uuid)
+                except Exception:
+                    handle = None
+            if handle is None:
+                handle = pynvml.nvmlDeviceGetHandleByIndex(gpu_id)
+            pci_info = pynvml.nvmlDeviceGetPciInfo(handle)
+            return _normalize_pci_bus_id(pci_info.busId)
+    except Exception as exc:
+        logger.debug("NVML PCI bus lookup failed for GPU %d: %s", gpu_id, exc)
+        return None
+
+
+def _resolve_gpu_cpulist_from_sysfs(
+    gpu_id: int,
+    *,
+    pci_root: str | None = None,
+    node_root: str | None = None,
+) -> str | None:
+    """Resolve the NUMA-local cpulist using NVML + Linux sysfs.
+
+    Used only when the affinity map file is missing. Prefers the current CUDA
+    device's UUID when CUDA is already initialized and resolvable via NVML
+    (requiring the intended CUDA device to be current to avoid CUDA-vs-NVML
+    enumeration order mismatches), otherwise falls back to explicit ``gpu_id``.
+
+    Returns the raw Linux cpulist string (e.g. ``"0-95,192-287"``), or None if
+    NVML is unavailable, the PCI device reports ``numa_node < 0``, or the
+    node's cpulist is missing/empty.
+    """
+    bus_id = _get_gpu_pci_bus_id(gpu_id)
+    if not bus_id:
+        return None
+
+    pci_dir = Path(pci_root or PCI_DEVICES_ROOT) / bus_id
+    numa_node_file = pci_dir / "numa_node"
+    try:
+        numa_node = int(numa_node_file.read_text().strip())
+    except (OSError, ValueError):
+        return None
+    if numa_node < 0:
+        return None
+
+    cpulist_file = Path(node_root or NODE_ROOT) / f"node{numa_node}" / "cpulist"
+    try:
+        cpulist = cpulist_file.read_text().strip()
+    except OSError:
+        return None
+    return cpulist or None
 
 
 def resolve_visible_gpu_id(local_index: int) -> int | None:
@@ -193,6 +361,7 @@ def _parse_cpulist(cpulist: str) -> set[int]:
 
 # ----------------------------------------------------------------------------- sockets
 NODE_ROOT = "/sys/devices/system/node"
+PCI_DEVICES_ROOT = "/sys/bus/pci/devices"
 
 
 def cpu_nodes(root: str = NODE_ROOT) -> dict[int, set[int]]:
