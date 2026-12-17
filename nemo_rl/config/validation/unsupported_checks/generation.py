@@ -18,12 +18,14 @@ from typing import TYPE_CHECKING, cast
 
 from pydantic import BaseModel
 
+from nemo_rl.config.constants import REFITTABLE_FP8_KV_CACHE_DTYPES
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_env_config,
     get_generation_config,
     get_policy_config,
     is_async_grpo_enabled,
+    is_async_ppo_enabled,
     is_automodel_enabled,
 )
 from nemo_rl.config.validation.unsupported_checks.utils import (
@@ -43,6 +45,7 @@ def _check_vllm_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None
     policy = get_policy_config(config)
     router_replay = policy.get("router_replay") if policy is not None else None
     async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
+    async_ppo_enabled = is_async_ppo_enabled(config, entrypoint=entrypoint)
     if entrypoint == EntryPoint.EVAL:
         path = "generation"
     else:
@@ -58,6 +61,17 @@ def _check_vllm_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None
             feature=f"{path}.vllm_cfg.enable_prefix_caching=false",
             condition="using router replay with vLLM generation",
             suggestion=f"set {path}.vllm_cfg.enable_prefix_caching=true.",
+        )
+
+    # fp8 kv-scale synchronization
+    if (
+        async_ppo_enabled
+        and vllm.get("kv_cache_dtype") in REFITTABLE_FP8_KV_CACHE_DTYPES
+    ):
+        raise_unsupported_feature(
+            feature="FP8 KV-scale synchronization",
+            condition="using async PPO",
+            suggestion="set policy.generation.vllm_cfg.kv_cache_dtype=auto.",
         )
 
     # real_quant

@@ -119,7 +119,34 @@ def check_mpo(config: MPOMasterConfig) -> None:
 def check_ppo(config: PPOMasterConfig) -> None:
     """Reject unsupported configurations for ppo."""
     # resolve config
+    ppo = config.ppo
     loss_fn = config.loss_fn
+    privileged_value = config.value.get("privileged_value")
+    async_ppo_enabled = ppo.async_ppo is not None and ppo.async_ppo.enabled
+
+    # value training mode
+    if ppo.value_training_mode != "whole_batch":
+        raise_unsupported_feature(
+            feature="ppo.value_training_mode=split",
+            condition="using legacy PPO",
+            suggestion="set ppo.value_training_mode=whole_batch or use SingleController.",
+        )
+
+    # masked rewards
+    if ppo.masked_reward_policy != "exclude":
+        raise_unsupported_feature(
+            feature="ppo.masked_reward_policy=include",
+            condition="using legacy PPO",
+            suggestion="set ppo.masked_reward_policy=exclude or use SingleController.",
+        )
+
+    # privileged value
+    if privileged_value is not None and privileged_value.enabled:
+        raise_unsupported_feature(
+            feature="value.privileged_value",
+            condition="using legacy PPO",
+            suggestion="use SingleController to train a privileged critic.",
+        )
 
     # seq_logprob_error_in_loss
     if loss_fn.seq_logprob_error_in_loss:
@@ -136,6 +163,41 @@ def check_ppo(config: PPOMasterConfig) -> None:
             condition="using legacy PPO",
             suggestion="use SingleController with NeMo-Gym, vLLM and policy.generation.top_logprobs > 0.",
         )
+
+    # async ppo
+    if async_ppo_enabled:
+        # epoch limit
+        if ppo.max_num_epochs != -1:
+            raise_unsupported_feature(
+                feature="an epoch limit",
+                condition="using async PPO",
+                suggestion="set ppo.max_num_epochs=-1 and use ppo.max_num_steps to control training length.",
+            )
+
+        # sampling and rewards
+        unsupported = [
+            name
+            for name, enabled in (
+                ("ppo.use_dynamic_sampling", ppo.use_dynamic_sampling),
+                ("ppo.reward_scaling", ppo.reward_scaling.enabled),
+                ("ppo.reward_shaping", ppo.reward_shaping.enabled),
+            )
+            if enabled
+        ]
+        if unsupported:
+            raise_unsupported_feature(
+                feature=", ".join(unsupported),
+                condition="using async PPO",
+                suggestion="disable these options.",
+            )
+
+        # nemo gym
+        if config.env.get("should_use_nemo_gym"):
+            raise_unsupported_feature(
+                feature="NeMo Gym rollouts",
+                condition="using async PPO",
+                suggestion="set env.should_use_nemo_gym=false.",
+            )
 
 
 def check_rm(config: RMMasterConfig) -> None:

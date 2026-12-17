@@ -157,3 +157,13 @@ def is_async_grpo_enabled(config: BaseModel, *, entrypoint: EntryPoint) -> bool:
     grpo = getattr(config, "grpo", None)
     async_grpo = getattr(grpo, "async_grpo", None)
     return async_grpo is not None and async_grpo.enabled
+
+
+def is_async_ppo_enabled(config: BaseModel, *, entrypoint: EntryPoint) -> bool:
+    """Return whether the PPO entrypoint runs asynchronous training."""
+    if entrypoint != EntryPoint.PPO:
+        return False
+
+    ppo = getattr(config, "ppo", None)
+    async_ppo = getattr(ppo, "async_ppo", None)
+    return async_ppo is not None and async_ppo.enabled

@@ -36,6 +36,7 @@ from nemo_rl.algorithms.sft import (
     validate,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.config.validation.unsupported_checks.algo import check_sft
 from nemo_rl.data.multimodal_utils import PackedTensor
@@ -480,33 +481,21 @@ def test_direct_packed_sft_rejects_unsupported_options(
         check_sft(config)
 
 
-def test_setup_rejects_missing_megatron_config_for_direct_packed_sft(
-    mock_components,
-):
-    master_config = mock_components["master_config"]
-    master_config.data = {"shuffle": False, "num_workers": 0}
-    master_config.logger = {}
-    master_config.policy["train_micro_batch_size"] = 1
-    master_config.policy["dynamic_batching"] = {"enabled": False}
-    master_config.policy["sequence_packing"] = {"enabled": False}
-    master_config.policy["draft"] = {"enabled": False}
-    master_config.policy["router_replay"] = {"enabled": False}
-    train_dataset = MagicMock()
-    train_dataset.task_data_processors = {"megatron_sft_packed": MagicMock()}
-
+@pytest.mark.parametrize("megatron", [None, {"enabled": False}])
+def test_direct_packed_sft_requires_megatron(megatron):
+    policy = {"automodel_cfg": {"enabled": True}}
+    if megatron is not None:
+        policy["megatron_cfg"] = megatron
+    config = MasterConfig.model_construct(
+        policy=policy, data={"train": {"dataset_name": "megatron_sft_packed"}}
+    )
     with pytest.raises(ValueError, match="requires the Megatron backend"):
-        setup(
-            master_config,
-            mock_components["tokenizer"],
-            train_dataset,
-            None,
-        )
+        check_incompatible_config(config, entrypoint=EntryPoint.SFT)
 
 
 @pytest.mark.parametrize(
     ("policy_update", "sft_update", "message"),
     [
-        ({"megatron_cfg": {"enabled": False}}, {}, "requires the Megatron backend"),
         (
             {"train_micro_batch_size": 2},
             {},
