@@ -34,7 +34,7 @@ try:
 except ImportError:
     pytest.skip("nemo_automodel not available", allow_module_level=True)
 
-from nemo_rl.models.automodel.router_replay import (
+from nemo_rl.router_replay.automodel import (
     enable_routing_replay_in_automodel_kwargs,
     microbatch_replay_context,
     microbatch_routed_experts,

@@ -20,7 +20,7 @@ import torch
 
 @pytest.mark.mcore
 def test_configure_vllm_for_router_replay_preserves_prefix_cache():
-    from nemo_rl.models.megatron.router_replay import (
+    from nemo_rl.router_replay.config import (
         configure_vllm_for_router_replay,
         validate_router_replay_config,
     )
@@ -44,7 +44,7 @@ def test_configure_vllm_for_router_replay_preserves_prefix_cache():
 
 @pytest.mark.mcore
 def test_validate_router_replay_config_allows_prefix_cache_default():
-    from nemo_rl.models.megatron.router_replay import validate_router_replay_config
+    from nemo_rl.router_replay.config import validate_router_replay_config
 
     config = {
         "router_replay": {"enabled": True},
@@ -57,7 +57,7 @@ def test_validate_router_replay_config_allows_prefix_cache_default():
 
 @pytest.mark.mcore
 def test_validate_router_replay_config_allows_megatron_generation():
-    from nemo_rl.models.megatron.router_replay import validate_router_replay_config
+    from nemo_rl.router_replay.config import validate_router_replay_config
 
     config = {
         "router_replay": {"enabled": True},
@@ -74,7 +74,7 @@ def test_validate_router_replay_config_allows_megatron_generation():
 @pytest.mark.mcore
 def test_validate_router_replay_config_rejects_inherited_inference_pp():
     """Inference PP defaults to training PP: no generation key set at all."""
-    from nemo_rl.models.megatron.router_replay import validate_router_replay_config
+    from nemo_rl.router_replay.config import validate_router_replay_config
 
     config = {
         "router_replay": {"enabled": True},
@@ -88,7 +88,7 @@ def test_validate_router_replay_config_rejects_inherited_inference_pp():
 
 @pytest.mark.mcore
 def test_validate_router_replay_config_allows_generation_pp_override_to_one():
-    from nemo_rl.models.megatron.router_replay import validate_router_replay_config
+    from nemo_rl.router_replay.config import validate_router_replay_config
 
     config = {
         "router_replay": {"enabled": True},
@@ -110,7 +110,7 @@ def test_validate_router_replay_config_allows_generation_pp_override_to_one():
 @pytest.mark.mcore
 def test_validate_router_replay_config_allows_async_sched_mode(mcore_generation_config):
     """MCore records routes under its async scheduler, the default mode."""
-    from nemo_rl.models.megatron.router_replay import validate_router_replay_config
+    from nemo_rl.router_replay.config import validate_router_replay_config
 
     config = {
         "router_replay": {"enabled": True},
@@ -127,7 +127,7 @@ def test_validate_router_replay_config_allows_async_sched_mode(mcore_generation_
 @pytest.mark.mcore
 def test_validate_router_replay_config_vllm_ignores_megatron_generation_gates():
     """vLLM configs never go through merged_inference_megatron_cfg."""
-    from nemo_rl.models.megatron.router_replay import validate_router_replay_config
+    from nemo_rl.router_replay.config import validate_router_replay_config
 
     config = {
         "router_replay": {"enabled": True},
@@ -145,7 +145,7 @@ def test_validate_router_replay_config_vllm_ignores_megatron_generation_gates():
 
 @pytest.mark.mcore
 def test_validate_router_replay_config_rejects_unsupported_generation_backend():
-    from nemo_rl.models.megatron.router_replay import validate_router_replay_config
+    from nemo_rl.router_replay.config import validate_router_replay_config
 
     config = {
         "router_replay": {"enabled": True},
@@ -159,7 +159,7 @@ def test_validate_router_replay_config_rejects_unsupported_generation_backend():
 
 @pytest.mark.mcore
 def test_normalize_routed_experts_dense_batch_uses_seq_major_order():
-    from nemo_rl.models.megatron.router_replay import (
+    from nemo_rl.router_replay.megatron import (
         _normalize_routed_experts_for_mcore,
     )
 
@@ -177,7 +177,7 @@ def test_normalize_routed_experts_dense_batch_uses_seq_major_order():
 def test_build_router_replay_tensors_maps_global_moe_layer_order():
     from megatron.core.transformer.moe.router_replay import RouterReplay
 
-    from nemo_rl.models.megatron.router_replay import build_router_replay_tensors
+    from nemo_rl.router_replay.megatron import build_router_replay_tensors
 
     RouterReplay.clear_global_router_replay_instances()
 
@@ -219,7 +219,7 @@ def test_build_router_replay_tensors_maps_global_moe_layer_order():
 def test_build_router_replay_tensors_maps_full_layer_payload_to_moe_layers():
     from megatron.core.transformer.moe.router_replay import RouterReplay
 
-    from nemo_rl.models.megatron.router_replay import build_router_replay_tensors
+    from nemo_rl.router_replay.megatron import build_router_replay_tensors
 
     RouterReplay.clear_global_router_replay_instances()
 
@@ -275,7 +275,7 @@ def test_build_router_replay_tensors_maps_full_layer_payload_to_moe_layers():
 def test_router_replay_exclude_mtp_env_parses_explicit_values(
     monkeypatch, env_value, expected
 ):
-    from nemo_rl.models.megatron.router_replay import (
+    from nemo_rl.router_replay.megatron import (
         _router_replay_exclude_mtp_enabled,
     )
 
@@ -289,7 +289,7 @@ def test_router_replay_exclude_mtp_env_parses_explicit_values(
 
 @pytest.mark.mcore
 def test_router_replay_exclude_mtp_env_rejects_invalid_values(monkeypatch):
-    from nemo_rl.models.megatron.router_replay import (
+    from nemo_rl.router_replay.megatron import (
         _router_replay_exclude_mtp_enabled,
     )
 
@@ -306,7 +306,7 @@ def test_router_replay_excludes_mtp_subtrees_by_default(monkeypatch):
         RouterReplayAction,
     )
 
-    from nemo_rl.models.megatron.router_replay import (
+    from nemo_rl.router_replay.megatron import (
         build_router_replay_assignments,
         clear_router_replay,
         set_router_replay_backward,
@@ -377,7 +377,7 @@ def test_router_replay_can_include_mtp_subtrees_when_env_disabled(monkeypatch):
         RouterReplayAction,
     )
 
-    from nemo_rl.models.megatron.router_replay import (
+    from nemo_rl.router_replay.megatron import (
         build_router_replay_assignments,
         set_router_replay_forward,
     )
@@ -433,7 +433,7 @@ def test_router_replay_can_include_mtp_subtrees_when_env_disabled(monkeypatch):
 def test_router_replay_excluded_mtp_only_rank_noops(monkeypatch):
     from megatron.core.transformer.moe.router_replay import RouterReplay
 
-    from nemo_rl.models.megatron.router_replay import (
+    from nemo_rl.router_replay.megatron import (
         build_router_replay_assignments,
         set_router_replay_forward,
     )
@@ -481,7 +481,7 @@ def test_router_replay_assignments_use_layer_numbers_for_model_chunks():
         RouterReplayAction,
     )
 
-    from nemo_rl.models.megatron.router_replay import (
+    from nemo_rl.router_replay.megatron import (
         build_router_replay_assignments,
         set_router_replay_backward,
         set_router_replay_forward,
@@ -559,7 +559,7 @@ def test_router_replay_assignments_use_layer_numbers_for_model_chunks():
 def test_build_router_replay_tensors_rejects_partial_padded_layer_payload():
     from megatron.core.transformer.moe.router_replay import RouterReplay
 
-    from nemo_rl.models.megatron.router_replay import build_router_replay_tensors
+    from nemo_rl.router_replay.megatron import build_router_replay_tensors
 
     RouterReplay.clear_global_router_replay_instances()
 
@@ -604,7 +604,7 @@ def test_router_replay_actions_are_scoped_to_model_instances():
         RouterReplayAction,
     )
 
-    from nemo_rl.models.megatron.router_replay import (
+    from nemo_rl.router_replay.megatron import (
         clear_router_replay,
         set_router_replay_backward,
         set_router_replay_forward,
@@ -676,7 +676,7 @@ def test_router_replay_actions_are_scoped_to_model_instances():
 def test_router_replay_noops_on_pp_rank_without_local_moe_layers():
     from megatron.core.transformer.moe.router_replay import RouterReplay
 
-    from nemo_rl.models.megatron.router_replay import (
+    from nemo_rl.router_replay.megatron import (
         build_router_replay_assignments,
         set_router_replay_forward,
     )
@@ -717,7 +717,7 @@ def test_router_replay_noops_on_pp_rank_without_local_moe_layers():
 def test_router_replay_requires_instances_on_pp_rank_with_local_moe_layers():
     from megatron.core.transformer.moe.router_replay import RouterReplay
 
-    from nemo_rl.models.megatron.router_replay import build_router_replay_assignments
+    from nemo_rl.router_replay.megatron import build_router_replay_assignments
 
     RouterReplay.clear_global_router_replay_instances()
 
@@ -890,7 +890,7 @@ def test_r3_trace_forward_verifier_records_actual_replayed_topk(tmp_path, monkey
         RouterReplayAction,
     )
 
-    from nemo_rl.utils.r3_trace import r3_trace_stage
+    from nemo_rl.router_replay.trace import r3_trace_stage
 
     monkeypatch.setenv("NRL_R3_TRACE", "1")
     monkeypatch.setenv("NRL_R3_TRACE_VERIFY_FORWARD", "1")
@@ -941,8 +941,8 @@ def test_missing_route_fallback_patch_is_idempotent_inside_r3_trace_verifier(
 ):
     from megatron.core.transformer.moe.router_replay import RouterReplay
 
-    from nemo_rl.models.megatron import router_replay
-    from nemo_rl.utils.r3_trace import r3_trace_stage
+    from nemo_rl.router_replay import megatron as router_replay
+    from nemo_rl.router_replay.trace import r3_trace_stage
 
     monkeypatch.setenv("NRL_R3_TRACE", "1")
     monkeypatch.setenv("NRL_R3_TRACE_VERIFY_FORWARD", "1")
@@ -1127,7 +1127,7 @@ def test_mcore_moe_replay_backward_recompute_matches_parameter_grads(tmp_path):
 def test_build_router_replay_tensors_splits_tokens_for_sequence_parallel(monkeypatch):
     from megatron.core.transformer.moe.router_replay import RouterReplay
 
-    from nemo_rl.models.megatron import router_replay
+    from nemo_rl.router_replay import megatron as router_replay
 
     RouterReplay.clear_global_router_replay_instances()
 
@@ -1181,7 +1181,7 @@ def test_build_router_replay_tensors_splits_tokens_for_sequence_parallel(monkeyp
 def test_build_router_replay_tensors_skips_duplicate_check_by_default(monkeypatch):
     from megatron.core.transformer.moe.router_replay import RouterReplay
 
-    from nemo_rl.models.megatron.router_replay import build_router_replay_tensors
+    from nemo_rl.router_replay.megatron import build_router_replay_tensors
 
     monkeypatch.delenv("NRL_ROUTER_REPLAY_VALIDATE", raising=False)
     RouterReplay.clear_global_router_replay_instances()
@@ -1220,7 +1220,7 @@ def test_build_router_replay_tensors_rejects_duplicate_topk_rows_when_enabled(
 ):
     from megatron.core.transformer.moe.router_replay import RouterReplay
 
-    from nemo_rl.models.megatron.router_replay import build_router_replay_tensors
+    from nemo_rl.router_replay.megatron import build_router_replay_tensors
 
     monkeypatch.setenv("NRL_ROUTER_REPLAY_VALIDATE", "1")
     RouterReplay.clear_global_router_replay_instances()
@@ -1259,7 +1259,7 @@ def test_router_replay_missing_route_sentinel_uses_megatron_topk():
         RouterReplayAction,
     )
 
-    from nemo_rl.models.megatron.router_replay import (
+    from nemo_rl.router_replay.megatron import (
         _install_missing_route_fallback_patch,
     )
 
@@ -1309,7 +1309,7 @@ def test_router_replay_backward_queue_is_fifo_across_replayed_microbatches():
         RouterReplayAction,
     )
 
-    from nemo_rl.models.megatron.router_replay import (
+    from nemo_rl.router_replay.megatron import (
         _install_missing_route_fallback_patch,
     )
 
@@ -1373,7 +1373,7 @@ def test_router_replay_backward_queue_is_fifo_across_replayed_microbatches():
 
 @pytest.mark.mcore
 def test_router_replay_validation_allows_all_negative_fallback_rows(monkeypatch):
-    from nemo_rl.models.megatron.router_replay import _validate_replay_tensor
+    from nemo_rl.router_replay.megatron import _validate_replay_tensor
 
     monkeypatch.setenv("NRL_ROUTER_REPLAY_VALIDATE", "1")
     model_config = SimpleNamespace(num_moe_experts=4)
@@ -1398,7 +1398,7 @@ def test_router_replay_validation_allows_all_negative_fallback_rows(monkeypatch)
 def test_clear_global_router_replay_instances_clears_registry():
     from megatron.core.transformer.moe.router_replay import RouterReplay
 
-    from nemo_rl.models.megatron.router_replay import (
+    from nemo_rl.router_replay.megatron import (
         clear_global_router_replay_instances,
     )
 
@@ -1420,7 +1420,7 @@ def test_reset_global_router_replay_instances_for_model_restores_served_routers(
     """A reference-model build clears the registry; the reset repoints it."""
     from megatron.core.transformer.moe.router_replay import RouterReplay
 
-    from nemo_rl.models.megatron.router_replay import (
+    from nemo_rl.router_replay.megatron import (
         clear_global_router_replay_instances,
         reset_global_router_replay_instances_for_model,
     )
@@ -1466,7 +1466,7 @@ def test_reset_global_router_replay_instances_for_model_drops_other_models():
     """Reshard + KL=0 leaves both models' routers registered; only the served stay."""
     from megatron.core.transformer.moe.router_replay import RouterReplay
 
-    from nemo_rl.models.megatron.router_replay import (
+    from nemo_rl.router_replay.megatron import (
         reset_global_router_replay_instances_for_model,
     )
 
@@ -1504,7 +1504,7 @@ def test_reset_global_router_replay_instances_for_model_drops_other_models():
 def test_reset_global_router_replay_instances_for_model_requires_routers():
     from megatron.core.transformer.moe.router_replay import RouterReplay
 
-    from nemo_rl.models.megatron.router_replay import (
+    from nemo_rl.router_replay.megatron import (
         reset_global_router_replay_instances_for_model,
     )
 
@@ -1522,7 +1522,7 @@ def test_reset_global_router_replay_instances_for_model_skips_mtp_routers(monkey
     layer column that router_replay_dimensions_for_model does not count."""
     from megatron.core.transformer.moe.router_replay import RouterReplay
 
-    from nemo_rl.models.megatron.router_replay import (
+    from nemo_rl.router_replay.megatron import (
         reset_global_router_replay_instances_for_model,
         router_replay_dimensions_for_model,
     )
@@ -1567,7 +1567,7 @@ def test_reset_global_router_replay_instances_for_model_skips_mtp_routers(monkey
 @pytest.mark.mcore
 def test_global_moe_layer_numbers_follow_hybrid_layer_pattern():
     """Nemotron-H places MoE layers by 'E' in the hybrid pattern, not moe_layer_freq."""
-    from nemo_rl.models.megatron.router_replay import (
+    from nemo_rl.router_replay.megatron import (
         _global_moe_layer_numbers,
         router_replay_dimensions,
     )
@@ -1593,7 +1593,7 @@ def test_global_moe_layer_numbers_follow_hybrid_layer_pattern():
 
 @pytest.mark.mcore
 def test_global_moe_layer_numbers_hybrid_pattern_ignores_pipe_and_mtp():
-    from nemo_rl.models.megatron.router_replay import _global_moe_layer_numbers
+    from nemo_rl.router_replay.megatron import _global_moe_layer_numbers
 
     # Deprecated alias, pipeline separator, and one MTP depth after '/'.
     config = SimpleNamespace(
@@ -1605,7 +1605,7 @@ def test_global_moe_layer_numbers_hybrid_pattern_ignores_pipe_and_mtp():
 
 @pytest.mark.mcore
 def test_global_moe_layer_numbers_hybrid_pattern_length_must_match_num_layers():
-    from nemo_rl.models.megatron.router_replay import _global_moe_layer_numbers
+    from nemo_rl.router_replay.megatron import _global_moe_layer_numbers
 
     config = SimpleNamespace(num_layers=5, hybrid_layer_pattern="ME*E")
 
@@ -1615,7 +1615,7 @@ def test_global_moe_layer_numbers_hybrid_pattern_length_must_match_num_layers():
 
 @pytest.mark.mcore
 def test_global_moe_layer_numbers_without_hybrid_pattern_uses_moe_layer_freq():
-    from nemo_rl.models.megatron.router_replay import _global_moe_layer_numbers
+    from nemo_rl.router_replay.megatron import _global_moe_layer_numbers
 
     config = SimpleNamespace(num_layers=4, moe_layer_freq=[0, 1, 0, 1])
 
@@ -1626,8 +1626,8 @@ def test_global_moe_layer_numbers_without_hybrid_pattern_uses_moe_layer_freq():
 def test_router_replay_layout_carries_moe_layers_and_total_layer_count():
     """The deferred executor needs the MoE layer numbers and the total layer
     count, not just the MoE count, to accept vLLM's full-layer route axis."""
-    from nemo_rl.experience.route_assembly import RouteLayout
-    from nemo_rl.models.megatron.router_replay import router_replay_layout
+    from nemo_rl.router_replay.megatron import router_replay_layout
+    from nemo_rl.router_replay.route_assembly import RouteLayout
 
     config = SimpleNamespace(
         num_layers=6,
@@ -1649,7 +1649,7 @@ def test_router_replay_layout_carries_moe_layers_and_total_layer_count():
 def test_route_layout_column_indices_accept_moe_only_and_full_layer_payloads():
     """One rule for both replay paths: a MoE-only payload maps layer i to
     column i, a full-layer payload maps layer n to column n-1, else None."""
-    from nemo_rl.experience.route_assembly import RouteLayout
+    from nemo_rl.router_replay.route_assembly import RouteLayout
 
     layout = RouteLayout(moe_layer_numbers=(2, 5, 6), total_num_layers=6, top_k=3)
 

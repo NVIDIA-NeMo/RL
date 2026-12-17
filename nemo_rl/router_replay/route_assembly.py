@@ -39,7 +39,7 @@ from nemo_rl.data_plane.schema import (
     ROUTED_EXPERTS_FIELD,
 )
 from nemo_rl.experience.route_plan import RouteAssemblyPlan
-from nemo_rl.utils.routed_experts_codec import (
+from nemo_rl.router_replay.codec import (
     encode_routed_experts,
     routed_experts_tensor_metadata,
 )

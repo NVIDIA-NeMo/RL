@@ -732,12 +732,10 @@ class DynamicBatchingConfig(TypedDict):
     sequence_length_round: int
 
 
-class RouterReplayConfigDisabled(TypedDict):
-    enabled: Literal[False]
-
-
-class RouterReplayConfig(TypedDict):
-    enabled: Literal[True]
+from nemo_rl.router_replay.config import (
+    RouterReplayConfig,
+    RouterReplayConfigDisabled,
+)
 
 
 class OnPolicyDistillationFullTransport(TypedDict):

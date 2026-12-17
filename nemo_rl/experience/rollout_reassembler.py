@@ -86,13 +86,6 @@ from nemo_rl.experience.rollout_recovery import (
     _owned_staging_key,
     _receipt_staging_keys,
 )
-from nemo_rl.experience.route_assembly import (
-    ROUTE_MISSING_SENTINEL,
-    RouteFragment,
-    RouteLayout,
-    boundary_route_rows,
-    execute_route_plan,
-)
 from nemo_rl.experience.route_plan import (
     ROUTE_PLAN_SCHEMA_VERSION,
     RouteAssemblyPlan,
@@ -100,6 +93,13 @@ from nemo_rl.experience.route_plan import (
     encode_route_plan,
     encoded_route_plan_size_bytes,
     validate_route_plan,
+)
+from nemo_rl.router_replay.route_assembly import (
+    ROUTE_MISSING_SENTINEL,
+    RouteFragment,
+    RouteLayout,
+    boundary_route_rows,
+    execute_route_plan,
 )
 from nemo_rl.utils.length_penalty import (
     LengthPenaltyConfig,

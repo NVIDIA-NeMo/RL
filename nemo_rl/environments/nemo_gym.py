@@ -156,6 +156,10 @@ from nemo_rl.models.generation.score_centering import (
 )
 from nemo_rl.models.generation.vllm.config import enable_vllm_turn_priority
 from nemo_rl.models.policy import PolicyConfig, TokenizerConfig
+from nemo_rl.router_replay.codec import (
+    decode_routed_experts,
+    slice_routed_experts,
+)
 from nemo_rl.telemetry.instrumentation import (
     accepts_trace_context,
     is_span_group_enabled,
@@ -171,10 +175,6 @@ from nemo_rl.telemetry.setup import (
 )
 from nemo_rl.telemetry.span_groups import RLSpanGroup
 from nemo_rl.utils.config import warn_if_config_path_overridden
-from nemo_rl.utils.routed_experts_codec import (
-    decode_routed_experts,
-    slice_routed_experts,
-)
 from nemo_rl.utils.timer import Timer
 from nemo_rl.utils.venvs import make_actor_runtime_env
 

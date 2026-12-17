@@ -72,12 +72,12 @@ from nemo_rl.models.megatron.draft.hidden_capture import (
     get_capture_context,
 )
 from nemo_rl.models.megatron.opd_full_capture import get_opd_full_capture_context
-from nemo_rl.models.megatron.router_replay import (
+from nemo_rl.models.policy import PolicyConfig
+from nemo_rl.router_replay.megatron import (
     clear_router_replay,
     set_router_replay_backward,
     set_router_replay_forward,
 )
-from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.utils.sequence_lengths import CpuIntTuple, to_cpu_int_tuple
 
 # Union type for any post-processing function (defined after classes below)

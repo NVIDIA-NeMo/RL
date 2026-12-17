@@ -82,7 +82,6 @@ from nemo_rl.data_plane.tq_token_sink import (  # noqa: E402
     StagedPrefix,
     TQTokenSink,
 )
-from nemo_rl.experience.route_assembly import RouteFragment  # noqa: E402
 from nemo_rl.models.generation.prefix_recovery import (  # noqa: E402
     GenerationProgress,
     NoPrefixRecovery,
@@ -134,9 +133,10 @@ from nemo_rl.models.generation.vllm.vllm_worker_async import (  # noqa: E402
     VllmAsyncGenerationWorkerImpl,
     _AsyncLLMHTTPClient,
 )
-from nemo_rl.utils.routed_experts_codec import (  # noqa: E402
+from nemo_rl.router_replay.codec import (  # noqa: E402
     routed_experts_tensor_metadata,
 )
+from nemo_rl.router_replay.route_assembly import RouteFragment  # noqa: E402
 
 pytestmark = pytest.mark.nemo_gym
 
@@ -320,11 +320,9 @@ def test_setup_token_capture_installs_capture_with_vllm_adapter(monkeypatch):
     )
     monkeypatch.setattr(
         "nemo_rl.data_plane.tq_token_sink.TQTokenSink",
-        lambda dp_client,
-        *,
-        staging_partition,
-        capture_media,
-        media_pixel_dtype=None: sink,
+        lambda dp_client, *, staging_partition, capture_media, media_pixel_dtype=None: (
+            sink
+        ),
     )
     worker = _fake_worker()
 
@@ -442,11 +440,9 @@ def test_weight_version_is_stamped_from_worker_state(monkeypatch):
     )
     monkeypatch.setattr(
         "nemo_rl.data_plane.tq_token_sink.TQTokenSink",
-        lambda dp_client,
-        *,
-        staging_partition,
-        capture_media,
-        media_pixel_dtype=None: sink,
+        lambda dp_client, *, staging_partition, capture_media, media_pixel_dtype=None: (
+            sink
+        ),
     )
     worker = _fake_worker()
     asyncio.run(
@@ -485,11 +481,9 @@ def test_owner_sends_child_frontends_every_capture_setting(monkeypatch):
     )
     monkeypatch.setattr(
         "nemo_rl.data_plane.tq_token_sink.TQTokenSink",
-        lambda dp_client,
-        *,
-        staging_partition,
-        capture_media,
-        media_pixel_dtype=None: _MemorySink(),
+        lambda dp_client, *, staging_partition, capture_media, media_pixel_dtype=None: (
+            _MemorySink()
+        ),
     )
     worker = _fake_worker()
     worker._api_server_pool = MagicMock(command=AsyncMock())
@@ -3822,10 +3816,10 @@ def test_request_capture_token_in_prev_len_chains_without_codec(monkeypatch, dty
         pytest.fail("worker-owned capture must not encode or decode route envelopes")
 
     monkeypatch.setattr(
-        "nemo_rl.utils.routed_experts_codec.encode_routed_experts", reject_codec
+        "nemo_rl.router_replay.codec.encode_routed_experts", reject_codec
     )
     monkeypatch.setattr(
-        "nemo_rl.utils.routed_experts_codec.decode_routed_experts", reject_codec
+        "nemo_rl.router_replay.codec.decode_routed_experts", reject_codec
     )
     sink = _MemorySink()
     worker = _worker_with_capture(sink)

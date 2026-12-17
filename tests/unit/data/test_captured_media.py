@@ -66,13 +66,13 @@ from nemo_rl.data_plane.tq_token_sink import (
     TQTokenSource,
 )
 from nemo_rl.experience.rollout_reassembler import RolloutReassembler
-from nemo_rl.experience.route_assembly import verify_route_fragment_integrity
 from nemo_rl.models.generation.openai_server_utils import splice_prefix_tokens
 from nemo_rl.models.generation.prefix_recovery import PrefixRecovery
 from nemo_rl.models.generation.prefix_recovery.recovery import _ResolvedGenerationCut
 from nemo_rl.models.generation.vllm.vllm_worker_async import (
     VllmAsyncGenerationWorkerImpl,
 )
+from nemo_rl.router_replay.route_assembly import verify_route_fragment_integrity
 
 pytestmark = pytest.mark.nemo_gym
 
@@ -1010,9 +1010,9 @@ def test_worker_completion_stages_pixels_and_only_returns_capture_coordinates(
         pytest.fail("captured routes must remain tensors alongside media")
 
     for target in (
-        "nemo_rl.utils.routed_experts_codec.encode_routed_experts",
-        "nemo_rl.utils.routed_experts_codec.decode_routed_experts",
-        "nemo_rl.experience.route_assembly.encode_routed_experts",
+        "nemo_rl.router_replay.codec.encode_routed_experts",
+        "nemo_rl.router_replay.codec.decode_routed_experts",
+        "nemo_rl.router_replay.route_assembly.encode_routed_experts",
     ):
         monkeypatch.setattr(target, forbidden_codec)
     worker = object.__new__(VllmAsyncGenerationWorkerImpl)

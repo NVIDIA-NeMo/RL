@@ -36,7 +36,7 @@ from nemo_rl.data_plane.worker_mixin import (
     _unpack_route_fragments,
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
-from nemo_rl.experience.route_assembly import RouteFragment
+from nemo_rl.router_replay.route_assembly import RouteFragment
 
 
 def _in_group(body, rank: int, world_size: int, tmp_init_file: str, q, backend):
