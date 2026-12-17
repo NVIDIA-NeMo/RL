@@ -31,6 +31,8 @@ from nemo_rl.models.generation.interfaces import (
 from nemo_rl.models.generation.trtllm.config import (
     TrtllmConfig,
     resolve_role_overrides,
+    resolve_trtllm_logprobs_mode,
+    validate_trtllm_kv_cache_config,
 )
 from nemo_rl.models.generation.vllm import VllmConfig
 from nemo_rl.models.generation.vllm.config import (
@@ -323,6 +325,22 @@ def configure_generation_config(
                 config["vllm_cfg"]["skip_tokenizer_init"] = True
 
     elif config["backend"] == "trtllm":
+        # Training replays the sampler's top-k/top-p on the policy logits,
+        # which only matches logprobs TRT-LLM reports after filtering.
+        logprobs_mode = resolve_trtllm_logprobs_mode(cast(TrtllmConfig, config))
+        if (
+            not is_eval
+            and logprobs_mode != "processed_logprobs"
+            and need_top_k_or_top_p_filtering(
+                TrainingSamplingParams(top_k=config["top_k"], top_p=config["top_p"])
+            )
+        ):
+            raise ValueError(
+                "generation.top_k/top_p filtering requires "
+                "generation.trtllm_cfg.logprobs_mode=processed_logprobs, since the "
+                "trainer replays the filters on the policy logits "
+                f"(got {logprobs_mode!r}; unset means TRT-LLM's raw_logprobs)."
+            )
         # Resolve loading before the role engines copy the shared config.
         trtllm_cfg = cast(TrtllmConfig, config)["trtllm_cfg"]
         trtllm_cfg.setdefault(
@@ -330,5 +348,6 @@ def configure_generation_config(
             "dummy" if trtllm_cfg.get("precision") == "fp8" or not is_eval else "auto",
         )
         config = resolve_role_overrides(cast(TrtllmConfig, config))
+        validate_trtllm_kv_cache_config(cast(TrtllmConfig, config))
 
     return config

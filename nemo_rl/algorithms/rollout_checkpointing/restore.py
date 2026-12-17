@@ -44,12 +44,17 @@ from typing import (
 import torch
 
 from nemo_rl.algorithms.async_utils.replay_buffer import (
+    QUEUE_DEQUEUE_VERSION,
+    QUEUE_PROMPT_REF,
+    QUEUE_TRAIN_VERSION,
     REPLACEMENT_RESERVE_FILENAME,
     REPLAY_BUFFER_METADATA_FILENAME,
     DataPlaneMutationCut,
+    RecycledPrompt,
     TQReplayGroupMetadata,
     validate_forest_checkpoint_metadata,
 )
+from nemo_rl.algorithms.async_utils.staleness_sampler import QueueRecycleSampler
 from nemo_rl.algorithms.rollout_checkpointing.inventory import (
     capture_reward_settings,
     list_staging_keys,
@@ -73,6 +78,7 @@ from nemo_rl.experience.rollout_recovery import (
     ParsedRolloutRecoveryState,
     PromptGroupPhase,
     parse_rollout_recovery_state,
+    validate_prompt_identity,
 )
 from nemo_rl.utils.path_utils import (
     load_checkpoint_object,
@@ -279,6 +285,10 @@ class RolloutRestorer(_UsesRolloutParts):
         # Replay groups are only ever restored from a checkpoint.
         assert self._resume.path is not None
         metas = [meta for meta in self._buffer.meta_list if meta is not None]
+        if self._buffer.queue_recycle_enabled:
+            metas.extend(
+                group["meta"] for group in self._buffer.training_owned_replay_groups()
+            )
         await asyncio.to_thread(
             self._privilege_store.restore_from_checkpoint, self._resume.path, metas
         )
@@ -359,8 +369,13 @@ class RolloutRestorer(_UsesRolloutParts):
             # replay-free resume fail-closed: a mismatched/corrupt checkpoint must
             # not silently turn into a different training stream.
             self._groups_to_regenerate = list(groups)
-            removed = await self._buffer.remove(
-                list(range(restored)), remove_in_dp=True
+            claimed = (
+                await self._buffer.discard_queue_training_claims()
+                if self._buffer.queue_recycle_enabled
+                else 0
+            )
+            removed = claimed + await self._buffer.remove(
+                list(range(restored - claimed)), remove_in_dp=True
             )
             if removed != restored:
                 raise RuntimeError(
@@ -376,6 +391,23 @@ class RolloutRestorer(_UsesRolloutParts):
             )
             return 0
 
+        if isinstance(self._sampler, QueueRecycleSampler):
+            # Prefetched claims bypass the next live dequeue. Check their saved
+            # admission clock in case the run tightened its bound on resume.
+            for group in groups:
+                info = group["meta"].extra_info
+                if QUEUE_TRAIN_VERSION not in info:
+                    continue
+                gap = info[QUEUE_DEQUEUE_VERSION] - group["start_weight"]
+                if not self._sampler.admits_dequeue_gap(gap):
+                    raise ValueError(
+                        f"Checkpoint group {group['group_id']!r} has dequeue lag "
+                        f"{gap} outside [0, {self._sampler.max_staleness_versions}) for the current "
+                        "max_staleness_versions. Resume with "
+                        "checkpointing.load_replay_buffer=false to regenerate buffered prompts."
+                    )
+            # The replay buffer restored its own permits for waiting completions.
+            return restored
         # Each buffered group holds one _buffer_capacity permit. Restore fails
         # above if the saved group count exceeds current capacity.
         assert restored <= self._async_cfg.max_buffered_rollouts
@@ -456,6 +488,9 @@ class RolloutRestorer(_UsesRolloutParts):
                 canonical_group_ids = {
                     group["group_id"] for group in canonical_state["groups"]
                 }
+                if self._buffer.queue_recycle_enabled:
+                    canonical_group_ids.update(self._buffer.training_owned_group_ids())
+                    canonical_group_ids.update(self._buffer.recycled_prompt_group_ids)
                 recovery_ledger.discard_canonical_groups(cut, canonical_group_ids)
                 self._rollout_runtime.finalizer_metrics_by_group = {
                     group_id: metrics
@@ -556,6 +591,12 @@ class RolloutRestorer(_UsesRolloutParts):
                     f"group={group['group_id']!r}, expected={prompt_index!r}, "
                     f"actual={restored_prompt_index!r}"
                 )
+            info = group["meta"].extra_info
+            if QUEUE_PROMPT_REF in info:
+                recycled = RecycledPrompt.from_state_dict(info[QUEUE_PROMPT_REF])
+                validate_prompt_identity(
+                    recycled.prompt_ref, prompt, group_id=group["group_id"]
+                )
             self._rollout_manager.reserve_prompt_group(
                 cut,
                 prompt,
@@ -572,6 +613,16 @@ class RolloutRestorer(_UsesRolloutParts):
         # saving is disabled and the native snapshot predates recovery sidecars.
         self._requires_recovery_dispatch = True
         self._groups_to_regenerate = []
+
+    async def load_recycled_prompt(self, recycled: RecycledPrompt) -> DatumSpec:
+        """Reload a stale group's original dataset row and verify its identity."""
+        prompt = await self.load_recovery_prompt(
+            group_id=recycled.group_id, sample_id=recycled.prompt_ref.sample_id
+        )
+        validate_prompt_identity(
+            recycled.prompt_ref, prompt, group_id=recycled.group_id
+        )
+        return prompt
 
     async def load_recovery_prompt(
         self,

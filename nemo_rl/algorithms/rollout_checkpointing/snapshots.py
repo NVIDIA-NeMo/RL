@@ -55,6 +55,7 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
     DataPlaneMutationCut,
     TQReplayGroupMetadata,
     TQReplayMetadataState,
+    is_queue_prefetch_for,
 )
 from nemo_rl.algorithms.metric_utils import (
     ROLLOUT_CHECKPOINT_ATTEMPT_DURATION_KEY,
@@ -608,7 +609,14 @@ class RolloutSnapshotter(_UsesRolloutParts):
         data_plane_capture: CheckpointCapture | None = None
         if snapshot or self._master_config.checkpointing.save_data_plane:
             training_owned_groups = self._buffer.training_owned_replay_groups()
-            if training_owned_groups and not snapshot:
+            progress = self._read_progress()
+            # A full save follows the version increment. Only the batch
+            # prefetched before that update can still own canonical rows.
+            if not snapshot and any(
+                not self._buffer.queue_recycle_enabled
+                or not is_queue_prefetch_for(group, progress.trainer_version)
+                for group in training_owned_groups
+            ):
                 raise RuntimeError(
                     "full trainer checkpoint still owns streamed training rows: "
                     f"groups={[group['group_id'] for group in training_owned_groups]!r}"
@@ -620,9 +628,9 @@ class RolloutSnapshotter(_UsesRolloutParts):
                 )
             data_plane_metadata: dict[str, Any] = dict(
                 self._data_plane_checkpoint_metadata(
-                    train_steps=self._read_progress().train_steps,
-                    trainer_version=self._read_progress().trainer_version,
-                    current_epoch=self._read_progress().current_epoch,
+                    train_steps=progress.train_steps,
+                    trainer_version=progress.trainer_version,
+                    current_epoch=progress.current_epoch,
                     replay_metadata=replay_metadata,
                 )
             )
@@ -644,6 +652,13 @@ class RolloutSnapshotter(_UsesRolloutParts):
                 runtime = self._rollout_runtime
                 # The build runs in a thread. Every ledger mutation needs the
                 # barrier, but these controller maps are copied here on the loop.
+                canonical_group_ids = (
+                    {group["group_id"] for group in replay_metadata["groups"]}
+                    if replay_metadata is not None
+                    else set()
+                )
+                if self._buffer.queue_recycle_enabled:
+                    canonical_group_ids.update(self._buffer.recycled_prompt_group_ids)
                 phases["recovery_state"] = asyncio.to_thread(
                     build_rollout_recovery_state,
                     self._rollout_manager.recovery_ledger,
@@ -660,11 +675,7 @@ class RolloutSnapshotter(_UsesRolloutParts):
                     },
                     reward_settings=capture_reward_settings(self._master_config),
                     multi_harness_routes=self._rollout_manager.multi_harness_routes_state(),
-                    canonical_group_ids={
-                        group["group_id"] for group in replay_metadata["groups"]
-                    }
-                    if replay_metadata is not None
-                    else set(),
+                    canonical_group_ids=canonical_group_ids,
                 )
             if (
                 self._master_config.token_capture.enabled

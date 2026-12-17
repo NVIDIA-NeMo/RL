@@ -270,6 +270,17 @@ def test_teacher_worker_group_turns_off_the_student_manual_gc(monkeypatch):
     assert policy_config["megatron_cfg"]["manual_gc"] is True
 
 
+def test_teacher_worker_group_clears_student_freeze_params_regex(monkeypatch):
+    """Inference-only teachers clear student freeze_params_regex so setup never fails on 0 matches."""
+    policy_config = _student_policy_config_with_manual_gc()
+    policy_config["megatron_cfg"]["freeze_params_regex"] = r"^mtp\."
+
+    cfg = _build_teacher_cfg(monkeypatch, policy_config, megatron_cfg_overrides={})
+
+    assert cfg["megatron_cfg"]["freeze_params_regex"] is None
+    assert policy_config["megatron_cfg"]["freeze_params_regex"] == r"^mtp\."
+
+
 def test_teacher_worker_group_rejects_manual_gc_on_a_teacher(monkeypatch):
     with pytest.raises(ValueError, match="manual_gc is not supported on teachers"):
         _build_teacher_cfg(
@@ -340,6 +351,104 @@ def test_teacher_worker_group_drops_the_student_pretrained_checkpoint(monkeypatc
     assert "pretrained_checkpoint" not in teacher.cfg
     # The student's own config is left alone.
     assert policy_config["pretrained_checkpoint"]["path"] == "/ckpt/sft"
+
+
+@pytest.mark.parametrize(
+    "teacher_overrides",
+    [
+        {},
+        {
+            "fp4_cfg": {"enabled": False},
+            "te_precision_config_file": "examples/te_precision/custom.yaml",
+        },
+    ],
+)
+def test_teacher_worker_group_drops_the_student_nvfp4_rollout_block(
+    monkeypatch, teacher_overrides
+):
+    """A BF16 teacher clears inherited per-token NVFP4 settings unless overridden."""
+    import nemo_rl.distributed.worker_groups as worker_groups
+    from nemo_rl.models.policy.teacher_worker_group import (
+        TeacherConfig,
+        TeacherWorkerGroup,
+    )
+
+    captured = {}
+
+    class FakeWorkerBuilder:
+        def __init__(self, worker_path, cfg, **kwargs):
+            del worker_path, kwargs
+            captured["cfg"] = cfg
+
+    class FakeWorkerGroup:
+        def __init__(self, cluster, worker_builder, **kwargs):
+            del cluster, worker_builder, kwargs
+
+        def shutdown(self, *, cleanup_method: str) -> bool:
+            return True
+
+    monkeypatch.setattr(worker_groups, "RayWorkerBuilder", FakeWorkerBuilder)
+    monkeypatch.setattr(worker_groups, "RayWorkerGroup", FakeWorkerGroup)
+    cluster = MagicMock()
+    cluster.world_size.return_value = 1
+    policy_config = {
+        "model_name": "/ckpt/student",
+        "generation": {
+            "backend": "vllm",
+            "max_new_tokens": 16,
+            "nvfp4_pertoken_rollout": {"enabled": True},
+        },
+        "megatron_cfg": {
+            "enabled": True,
+            "fp4_cfg": {"enabled": True},
+            "te_precision_config_file": "examples/te_precision/attn_bf16_mlp_nvfp4.yaml",
+        },
+        "automodel_cfg": {"enabled": False},
+        "sequence_packing": {"enabled": False},
+        "dynamic_batching": {"enabled": False},
+    }
+    teacher_config = TeacherConfig(
+        alias="teacher",
+        model_name="/ckpt/teacher",
+        tensor_model_parallel_size=1,
+        pipeline_model_parallel_size=1,
+        context_parallel_size=1,
+        expert_model_parallel_size=1,
+        num_nodes=1,
+        gpus_per_node=1,
+        precision="bf16",
+        micro_batch_size=1,
+        megatron_cfg_overrides=teacher_overrides,
+    )
+
+    teacher = TeacherWorkerGroup(
+        teacher_config,
+        cluster,
+        policy_config,
+        MagicMock(),
+        teacher_index=0,
+    )
+
+    assert captured["cfg"]["generation"] == {"backend": "vllm", "max_new_tokens": 16}
+    assert teacher.cfg["generation"] == {"backend": "vllm", "max_new_tokens": 16}
+    if teacher_overrides:
+        assert (
+            captured["cfg"]["megatron_cfg"]["fp4_cfg"] == teacher_overrides["fp4_cfg"]
+        )
+        assert (
+            captured["cfg"]["megatron_cfg"]["te_precision_config_file"]
+            == teacher_overrides["te_precision_config_file"]
+        )
+    else:
+        assert "fp4_cfg" not in captured["cfg"]["megatron_cfg"]
+        assert "te_precision_config_file" not in captured["cfg"]["megatron_cfg"]
+    # The student's own config is left alone.
+    assert policy_config["generation"]["nvfp4_pertoken_rollout"] == {"enabled": True}
+    assert policy_config["megatron_cfg"]["fp4_cfg"] == {"enabled": True}
+    assert (
+        policy_config["megatron_cfg"]["te_precision_config_file"]
+        == "examples/te_precision/attn_bf16_mlp_nvfp4.yaml"
+    )
 
 
 def _disable_opd_full(teacher) -> None:
