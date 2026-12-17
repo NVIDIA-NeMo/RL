@@ -708,15 +708,12 @@ def test_vllm_generation_accepts_null_env_vars():
         patch(
             "nemo_rl.models.generation.vllm.vllm_generation.RayWorkerGroup",
             side_effect=_StopAtWorkerGroup,
-        ),
-        patch.object(
-            VllmGeneration,
-            "_get_tied_worker_bundle_indices",
-            return_value=[(0, [0])],
-        ),
+        ) as worker_group,
         pytest.raises(_StopAtWorkerGroup),
     ):
         VllmGeneration(cluster, config)
+
+    assert worker_group.call_args.kwargs["env_vars"] == {}
 
 
 _VLLM_QUANT_WORKERS = {
