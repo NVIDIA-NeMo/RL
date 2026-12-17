@@ -1793,8 +1793,6 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
                 "variance does not imply zero PPO advantage. This filtering rule "
                 "is GRPO-only."
             )
-        # Reached only for GRPO (PPO is rejected above); name the key accordingly.
-        algo_prefix = "grpo"
         if sampler_requires_single_weight_batch(async_config.sampler):
             raise ValueError(
                 "grpo.use_dynamic_sampling cannot be combined with "
@@ -1815,16 +1813,9 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
                     f"grpo.use_dynamic_sampling requires grpo.{key} to be 0 or null: "
                     "nonzero message-level overrides can train constant-reward groups."
                 )
-        if grpo_cfg.dynamic_sampling_max_gen_batches < 1:
-            raise ValueError(
-                f"{algo_prefix}.dynamic_sampling_max_gen_batches must be >= 1 when "
-                f"{algo_prefix}.use_dynamic_sampling is set (got "
-                f"{grpo_cfg.dynamic_sampling_max_gen_batches}): a step needs at least "
-                "the batch it was admitted with."
-            )
         if algo_cfg.num_generations_per_prompt < 2:
             raise ValueError(
-                f"{algo_prefix}.use_dynamic_sampling requires "
+                "grpo.use_dynamic_sampling requires "
                 "num_generations_per_prompt >= 2: a single generation has no "
                 "within-group spread, so every group would be filtered "
                 f"(got {algo_cfg.num_generations_per_prompt})."
@@ -1894,15 +1885,6 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
                 "(policy.megatron_cfg.enabled=true) to preserve accumulated "
                 "gradients across policy/value model switches."
             )
-
-    # A forced ratio equals the true one only on the first optimizer step taken
-    # on a batch; later epochs would train without any trust region.
-    if master_config.loss_fn.force_on_policy_ratio and algo_cfg.ppo_epochs != 1:
-        raise ValueError(
-            "loss_fn.force_on_policy_ratio=true requires ppo.ppo_epochs=1, got "
-            f"ppo.ppo_epochs={algo_cfg.ppo_epochs}. Set "
-            "loss_fn.force_on_policy_ratio=false to run multiple policy epochs."
-        )
 
     failure_config = async_config.rollout_failure
     drop_budget = (
@@ -2671,11 +2653,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             stacklevel=2,
         )
 
-    # A non-zero reference-policy KL penalty makes the loss read
-    # ``reference_policy_logprobs``, but the SC train pump only computes them
-    # when ``skip_reference_policy_logprobs_calculation`` is false (see
-    # SingleControllerActor._reference_logprobs_required). Catch the
-    # inconsistent pair at setup instead of a mid-training KeyError.
     reference_policy_kl_penalty = getattr(
         master_config.loss_fn, "reference_policy_kl_penalty", 0
     )
@@ -2685,19 +2662,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "loss_fn.reference_policy_kl_penalty="
             f"{reference_policy_kl_penalty} must not be negative; "
             "use 0 to disable the KL penalty."
-        )
-
-    if (
-        reference_policy_kl_penalty
-        and algo_cfg.skip_reference_policy_logprobs_calculation
-    ):
-        raise ValueError(
-            "loss_fn.reference_policy_kl_penalty="
-            f"{reference_policy_kl_penalty} requires reference_policy_logprobs, "
-            "but skip_reference_policy_logprobs_calculation=true skips "
-            "computing them on the SingleController path. Set "
-            "skip_reference_policy_logprobs_calculation=false, or set "
-            "loss_fn.reference_policy_kl_penalty=0."
         )
 
     if (

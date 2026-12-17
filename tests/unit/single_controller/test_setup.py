@@ -1596,6 +1596,11 @@ class TestSetup:
         patched_factories["_build_generation"].assert_called_once()
         patched_factories["_build_trainer"].assert_called_once()
 
+    def test_accepts_null_legacy_async_grpo(self):
+        mc = _make_master_config(megatron_enabled=True)
+        mc.grpo.async_grpo = None
+        check_incompatible_config(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
     def test_reward_penalties_are_typed(self):
         assert isinstance(_make_master_config().reward_penalties, RewardPenaltyConfig)
 
@@ -1692,18 +1697,17 @@ class TestSetup:
         with pytest.raises(ValueError, match="data_plane.enabled=True"):
             setup_single_controller(mc, MagicMock())
 
-    def test_nonzero_kl_rejects_skipping_reference_logprobs(self, patched_factories):
+    def test_nonzero_kl_rejects_skipping_reference_logprobs(self):
         mc = _make_master_config(
-            loss_cfg=ClippedPGLossConfig(reference_policy_kl_penalty=0.01)
+            megatron_enabled=True,
+            loss_cfg=ClippedPGLossConfig(reference_policy_kl_penalty=0.01),
         )
         mc.grpo.skip_reference_policy_logprobs_calculation = True
 
-        with pytest.raises(ValueError, match="requires reference_policy_logprobs"):
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
-
-        patched_factories["setup_response_data"].assert_not_called()
-        patched_factories["_build_clusters"].assert_not_called()
-        patched_factories["_build_trainer"].assert_not_called()
+        with pytest.raises(
+            ValueError, match="requires loss_fn.reference_policy_kl_penalty=0"
+        ):
+            check_incompatible_config(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_reward_kl_rejects_skipping_policy_logprobs(self, patched_factories):
         mc = _make_master_config(

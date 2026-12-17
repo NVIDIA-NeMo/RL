@@ -14,7 +14,6 @@
 
 from __future__ import annotations
 
-import math
 from typing import TYPE_CHECKING, cast
 
 from pydantic import BaseModel
@@ -25,6 +24,8 @@ from nemo_rl.config.utils import (
     get_env_config,
     get_grpo_batch_sizes,
     get_policy_config,
+    is_async_grpo_enabled,
+    is_async_ppo_enabled,
     is_automodel_enabled,
     is_megatron_enabled,
     skips_policy_logprob_pass,
@@ -62,6 +63,9 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     grpo = getattr(config, "grpo", None)
     ppo = getattr(config, "ppo", None)
     algo = ppo if ppo is not None else grpo
+    loss_fn = getattr(config, "loss_fn", None)
+    policy = get_policy_config(config)
+    path = "ppo" if ppo is not None else "grpo"
     penalties = getattr(config, "reward_penalties", None)
 
     # dpo and mpo
@@ -85,31 +89,38 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         scaling = getattr(algo, "reward_scaling", None)
 
         # reward scaling
-        if scaling is not None and scaling.enabled:
-            path = "ppo.reward_scaling" if ppo is not None else "grpo.reward_scaling"
+        if (
+            scaling is not None
+            and scaling.enabled
+            and scaling.source_min >= scaling.source_max
+        ):
+            raise ValueError(
+                f"{path}.reward_scaling.source_min={scaling.source_min} must be less "
+                f"than {path}.reward_scaling.source_max={scaling.source_max}."
+            )
 
-            # finite bounds
-            non_finite = [
-                f"{name}={value}"
-                for name, value in (
-                    ("source_min", scaling.source_min),
-                    ("source_max", scaling.source_max),
-                    ("target_min", scaling.target_min),
-                    ("target_max", scaling.target_max),
-                )
-                if not math.isfinite(value)
-            ]
-            if non_finite:
-                raise ValueError(
-                    f"{path} bounds must be finite, got {', '.join(non_finite)}."
-                )
+        # dynamic sampling
+        if (
+            (entrypoint != EntryPoint.SINGLE_CONTROLLER or grpo is not None)
+            and algo.use_dynamic_sampling
+            and algo.dynamic_sampling_max_gen_batches < 1
+        ):
+            raise ValueError(
+                f"{path}.dynamic_sampling_max_gen_batches must be >= 1 when "
+                f"{path}.use_dynamic_sampling=true."
+            )
 
-            # source interval
-            if scaling.source_min >= scaling.source_max:
-                raise ValueError(
-                    f"{path}.source_min={scaling.source_min} must be less "
-                    f"than {path}.source_max={scaling.source_max}."
-                )
+        # reference policy logprobs
+        if (
+            algo is not None
+            and loss_fn is not None
+            and algo.skip_reference_policy_logprobs_calculation
+            and loss_fn.reference_policy_kl_penalty != 0
+        ):
+            raise ValueError(
+                f"{path}.skip_reference_policy_logprobs_calculation=true requires "
+                "loss_fn.reference_policy_kl_penalty=0."
+            )
 
         # unwanted tokens
         if (
@@ -125,50 +136,44 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # grpo and ppo (legacy only)
     if entrypoint in (EntryPoint.GRPO, EntryPoint.PPO):
         # resolve config
-        legacy = cast("GRPOMasterConfig | PPOMasterConfig", config)
-        algo = grpo if entrypoint == EntryPoint.GRPO else ppo
-        loss_fn = legacy.loss_fn
-        path = entrypoint.value
+        async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
+        async_ppo_enabled = is_async_ppo_enabled(config, entrypoint=entrypoint)
+        async_rl_enabled = async_grpo_enabled or async_ppo_enabled
 
-        # dynamic sampling
-        if algo.use_dynamic_sampling:
-            if algo.dynamic_sampling_max_gen_batches <= 0:
-                raise ValueError(
-                    f"{path}.dynamic_sampling_max_gen_batches must be > 0 when "
-                    f"{path}.use_dynamic_sampling=true."
-                )
-        elif algo.batch_multiplier != 1:
+        # importance sampling correction
+        if (
+            async_rl_enabled
+            and loss_fn is not None
+            and not loss_fn.use_importance_sampling_correction
+        ):
+            raise ValueError(
+                f"Async {path.upper()} requires loss_fn.use_importance_sampling_correction=true."
+            )
+
+        # batch multiplier
+        if not algo.use_dynamic_sampling and algo.batch_multiplier != 1:
             raise ValueError(
                 f"{path}.batch_multiplier must be 1 when {path}.use_dynamic_sampling=false."
             )
 
         # on-policy batch size
-        if loss_fn.force_on_policy_ratio and (
-            algo.num_prompts_per_step * algo.num_generations_per_prompt
-            != legacy.policy["train_global_batch_size"]
+        if (
+            loss_fn is not None
+            and loss_fn.force_on_policy_ratio
+            and policy is not None
+            and algo.num_prompts_per_step * algo.num_generations_per_prompt
+            != policy["train_global_batch_size"]
         ):
             raise ValueError(
                 "loss_fn.force_on_policy_ratio requires train_global_batch_size "
                 "== num_prompts_per_step * num_generations_per_prompt."
             )
 
-        # reference policy logprobs
-        if (
-            algo.skip_reference_policy_logprobs_calculation
-            and loss_fn.reference_policy_kl_penalty != 0
-        ):
-            raise ValueError(
-                f"{path}.skip_reference_policy_logprobs_calculation=true requires "
-                "loss_fn.reference_policy_kl_penalty=0."
-            )
-
     # grpo (legacy and single controller) and ppo (single controller only)
     if entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER):
         # resolve config
-        loss_fn = getattr(config, "loss_fn", None)
         env = get_env_config(config)
         enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
-        path = "ppo" if ppo is not None else "grpo"
 
         # in-loss filtering
         if loss_fn is not None and loss_fn.seq_logprob_error_in_loss:
@@ -306,9 +311,18 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         # resolve config
         async_ppo = ppo.async_ppo
         estimator = ppo.adv_estimator
-        policy = get_policy_config(config)
         megatron = policy.get("megatron_cfg") if policy else None
         megatron_enabled = is_megatron_enabled(megatron)
+
+        # on-policy epochs
+        if (
+            loss_fn is not None
+            and loss_fn.force_on_policy_ratio
+            and ppo.ppo_epochs != 1
+        ):
+            raise ValueError(
+                f"loss_fn.force_on_policy_ratio requires ppo.ppo_epochs=1, got {ppo.ppo_epochs}."
+            )
 
         # masked rewards
         if ppo.masked_reward_policy == "include" and (
@@ -395,12 +409,6 @@ def _check_opd(config: GRPOMasterConfig | SingleControllerMasterConfig) -> None:
     teachers = opd.non_colocated_teachers
     alias = opd.default_teacher_alias
 
-    # divergence chunks
-    if full is not None and full.chunk_size is not None and full.chunk_size < 1:
-        raise ValueError(
-            f"on_policy_distillation.full.chunk_size must be >= 1, got {full.chunk_size}."
-        )
-
     # fallback teacher
     if (
         opd.enabled
@@ -447,6 +455,12 @@ def _check_opd(config: GRPOMasterConfig | SingleControllerMasterConfig) -> None:
 
 def check_grpo(config: GRPOMasterConfig) -> None:
     """Check configuration prerequisites and conflicts for GRPO."""
+    if config.grpo.async_grpo is None:
+        raise ValueError(
+            "Legacy GRPO requires grpo.async_grpo. Set grpo.async_grpo.enabled=false "
+            "for synchronous training or use run_single_controller.py."
+        )
+
     # resolve config
     grpo = config.grpo
     data = config.data
@@ -478,17 +492,11 @@ def check_grpo(config: GRPOMasterConfig) -> None:
         )
 
     # async grpo
-    if async_grpo is not None and async_grpo.enabled:
+    if async_grpo.enabled:
         # async generation
         if not uses_async_rollouts(config, generation):
             raise ValueError(
                 "Async GRPO requires Megatron, or an async vLLM or TRT-LLM generation engine. Set async_engine=true."
-            )
-
-        # importance sampling correction
-        if not loss_fn.use_importance_sampling_correction:
-            raise ValueError(
-                "Async GRPO requires loss_fn.use_importance_sampling_correction=true."
             )
 
         # kv cache recomputation
@@ -609,12 +617,6 @@ def check_ppo(config: PPOMasterConfig) -> None:
             "value.sequence_packing.enabled=true."
         )
 
-    # on-policy epochs
-    if config.loss_fn.force_on_policy_ratio and config.ppo.ppo_epochs != 1:
-        raise ValueError(
-            f"loss_fn.force_on_policy_ratio requires ppo.ppo_epochs=1, got {config.ppo.ppo_epochs}."
-        )
-
     # async ppo
     if config.ppo.async_ppo.enabled:
         # resolve config
@@ -636,12 +638,6 @@ def check_ppo(config: PPOMasterConfig) -> None:
             raise ValueError(
                 "Async PPO requires non-colocated generation. "
                 "Set policy.generation.colocated.enabled=false."
-            )
-
-        # importance sampling correction
-        if not loss_fn.use_importance_sampling_correction:
-            raise ValueError(
-                "Async PPO requires loss_fn.use_importance_sampling_correction=true."
             )
 
         # on-policy ratio

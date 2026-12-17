@@ -23,6 +23,8 @@ from nemo_rl.config.utils import (
     get_draft_config,
     get_generation_config,
     get_policy_config,
+    is_async_grpo_enabled,
+    is_async_ppo_enabled,
     is_automodel_enabled,
     is_megatron_enabled,
     is_validation_enabled,
@@ -70,6 +72,41 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 raise_unsupported_feature(
                     feature="group_token_mean",
                     suggestion="use SingleController GRPO with policy.megatron_cfg.enabled=true and on_policy_distillation.enabled=false.",
+                )
+
+    # grpo and ppo (legacy only)
+    if entrypoint in (EntryPoint.GRPO, EntryPoint.PPO):
+        # resolve config
+        path = entrypoint.value
+        algo = getattr(config, path)
+        async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
+        async_ppo_enabled = is_async_ppo_enabled(config, entrypoint=entrypoint)
+        async_rl_enabled = async_grpo_enabled or async_ppo_enabled
+
+        # score_centering
+        if loss_fn is not None and loss_fn.score_centering:
+            raise_unsupported_feature(
+                feature="score centering",
+                condition=f"using legacy {path.upper()}",
+                suggestion="use SingleController with NeMo-Gym, vLLM and policy.generation.top_logprobs > 0.",
+            )
+
+        # sampling and rewards
+        if async_rl_enabled:
+            unsupported = [
+                name
+                for name, enabled in (
+                    (f"{path}.use_dynamic_sampling", algo.use_dynamic_sampling),
+                    (f"{path}.reward_scaling", algo.reward_scaling.enabled),
+                    (f"{path}.reward_shaping", algo.reward_shaping.enabled),
+                )
+                if enabled
+            ]
+            if unsupported:
+                raise_unsupported_feature(
+                    feature=", ".join(unsupported),
+                    condition=f"using async {path.upper()}",
+                    suggestion="disable these options.",
                 )
 
     # grpo (legacy and single controller) and ppo (single controller only)
@@ -120,7 +157,6 @@ def check_grpo(config: GRPOMasterConfig) -> None:
     """Reject unsupported configurations for grpo."""
     # resolve config
     grpo = config.grpo
-    loss_fn = config.loss_fn
     generation = cast("GenerationConfig", get_generation_config(config))
     backend = generation["backend"]
     disaggregation = generation.get("disaggregation")
@@ -157,33 +193,6 @@ def check_grpo(config: GRPOMasterConfig) -> None:
             condition="using legacy GRPO",
             suggestion="use SingleController or configure overlong filtering and reward normalization for the entire run.",
         )
-
-    # score_centering
-    if loss_fn.score_centering:
-        raise_unsupported_feature(
-            feature="score centering",
-            condition="using legacy GRPO",
-            suggestion="use SingleController with NeMo-Gym, vLLM and policy.generation.top_logprobs > 0.",
-        )
-
-    # async grpo
-    if grpo.async_grpo.enabled:
-        # sampling and rewards
-        unsupported = [
-            name
-            for name, enabled in (
-                ("grpo.use_dynamic_sampling", grpo.use_dynamic_sampling),
-                ("grpo.reward_scaling", grpo.reward_scaling.enabled),
-                ("grpo.reward_shaping", grpo.reward_shaping.enabled),
-            )
-            if enabled
-        ]
-        if unsupported:
-            raise_unsupported_feature(
-                feature=", ".join(unsupported),
-                condition="using async GRPO",
-                suggestion="disable these options.",
-            )
 
 
 def check_mpo(config: MPOMasterConfig) -> None:
@@ -247,14 +256,6 @@ def check_ppo(config: PPOMasterConfig) -> None:
             suggestion="disable it or use SingleController with ppo.ppo_epochs=1.",
         )
 
-    # score_centering
-    if loss_fn.score_centering:
-        raise_unsupported_feature(
-            feature="score centering",
-            condition="using legacy PPO",
-            suggestion="use SingleController with NeMo-Gym, vLLM and policy.generation.top_logprobs > 0.",
-        )
-
     # async ppo
     if async_ppo_enabled:
         # epoch limit
@@ -263,23 +264,6 @@ def check_ppo(config: PPOMasterConfig) -> None:
                 feature="an epoch limit",
                 condition="using async PPO",
                 suggestion="set ppo.max_num_epochs=-1 and use ppo.max_num_steps to control training length.",
-            )
-
-        # sampling and rewards
-        unsupported = [
-            name
-            for name, enabled in (
-                ("ppo.use_dynamic_sampling", ppo.use_dynamic_sampling),
-                ("ppo.reward_scaling", ppo.reward_scaling.enabled),
-                ("ppo.reward_shaping", ppo.reward_shaping.enabled),
-            )
-            if enabled
-        ]
-        if unsupported:
-            raise_unsupported_feature(
-                feature=", ".join(unsupported),
-                condition="using async PPO",
-                suggestion="disable these options.",
             )
 
         # nemo gym
