@@ -16,6 +16,8 @@ EXP_NAME=$EXP_NAME \
     "$@"
 
 # The legacy test's check, on top of the base smoke's stricter ones.
+PROJECT_ROOT=$(realpath "$SCRIPT_DIR/../..")
+cd "$PROJECT_ROOT"
 uv run tests/check_metrics.py "$JSON_METRICS" \
     'max(data["train/token_mult_prob_error"]) < 1.05'
 
