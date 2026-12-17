@@ -69,6 +69,7 @@ from nemo_rl.algorithms.grpo import (
     _shutdown_completed_nemo_gym_startup,
     _startup_pipeline_ready,
     _validate_seq_logprob_error_in_loss,
+    _validate_training_bounds,
     _validate_use_kl_in_reward_compat,
     aggregate_rollout_metrics,
     async_grpo_train,
@@ -1624,6 +1625,29 @@ def test_async_grpo_rejects_discard_weights_on_sleep(mock_grpo_components):
     config.grpo.async_grpo.enabled = True
     with pytest.raises(ValueError, match="discard_weights_on_sleep.*async GRPO"):
         check_generation(config, entrypoint=EntryPoint.GRPO)
+
+
+def test_training_bounds_reject_non_positive_epochs(mock_grpo_components):
+    grpo_config = mock_grpo_components["master_config"].grpo
+
+    for epochs in (0, -1):
+        grpo_config.max_num_epochs = epochs
+        with pytest.raises(ValueError, match="trains zero steps"):
+            _validate_training_bounds(grpo_config, train_sample_count=10)
+
+    # None is GRPO's "no epoch limit": the run is bounded by max_num_steps alone.
+    for epochs in (1, None):
+        grpo_config.max_num_epochs = epochs
+        _validate_training_bounds(grpo_config, train_sample_count=10)
+
+
+def test_training_bounds_reject_an_empty_dataloader(mock_grpo_components):
+    grpo_config = mock_grpo_components["master_config"].grpo
+
+    for epochs in (1, None):
+        grpo_config.max_num_epochs = epochs
+        with pytest.raises(ValueError, match="yields 0 batches"):
+            _validate_training_bounds(grpo_config, train_sample_count=0)
 
 
 def test_multimodal_dedup_rejects_unqualified_transfer_paths(
@@ -4313,7 +4337,13 @@ def test_setup_megatron_kv_consistency_only_applies_to_async_grpo(
     checkpointer.get_resume_paths.return_value = (None, None)
     monkeypatch.setattr(grpo_mod, "Logger", MagicMock())
     monkeypatch.setattr(grpo_mod, "CheckpointManager", lambda _config: checkpointer)
-    monkeypatch.setattr(grpo_mod, "StatefulDataLoader", MagicMock())
+    # setup() rejects a dataloader that yields nothing, and a bare MagicMock
+    # has len() 0.
+    monkeypatch.setattr(
+        grpo_mod,
+        "StatefulDataLoader",
+        MagicMock(**{"return_value.__len__.return_value": 10}),
+    )
     monkeypatch.setattr(grpo_mod, "RayVirtualCluster", MagicMock())
     monkeypatch.setattr(
         grpo_mod, "prepare_segment_topology", lambda *_args: (None, [], {})
@@ -4367,7 +4397,13 @@ def test_setup_automodel_fp8_kv_cache_guard(
     checkpointer.get_resume_paths.return_value = (None, None)
     monkeypatch.setattr(grpo_mod, "Logger", MagicMock())
     monkeypatch.setattr(grpo_mod, "CheckpointManager", lambda _config: checkpointer)
-    monkeypatch.setattr(grpo_mod, "StatefulDataLoader", MagicMock())
+    # setup() rejects a dataloader that yields nothing, and a bare MagicMock
+    # has len() 0.
+    monkeypatch.setattr(
+        grpo_mod,
+        "StatefulDataLoader",
+        MagicMock(**{"return_value.__len__.return_value": 10}),
+    )
     monkeypatch.setattr(grpo_mod, "RayVirtualCluster", MagicMock())
     monkeypatch.setattr(
         grpo_mod, "prepare_segment_topology", lambda *_args: (None, [], {})
@@ -4445,7 +4481,13 @@ def test_setup_restores_adaptive_ppo_clip_state_from_checkpoint(
     checkpointer.get_resume_paths.return_value = (None, None)
     monkeypatch.setattr(grpo_mod, "Logger", MagicMock())
     monkeypatch.setattr(grpo_mod, "CheckpointManager", lambda _config: checkpointer)
-    monkeypatch.setattr(grpo_mod, "StatefulDataLoader", MagicMock())
+    # setup() rejects a dataloader that yields nothing, and a bare MagicMock
+    # has len() 0.
+    monkeypatch.setattr(
+        grpo_mod,
+        "StatefulDataLoader",
+        MagicMock(**{"return_value.__len__.return_value": 10}),
+    )
     monkeypatch.setattr(grpo_mod, "load_dataloader_state", MagicMock())
     built_losses = []
 
@@ -4503,7 +4545,12 @@ def test_noncolocated_inference_requires_explicit_gpus_per_node_single_node(
     with (
         patch("nemo_rl.algorithms.grpo.Logger") as mock_logger,
         patch("nemo_rl.algorithms.grpo.CheckpointManager") as mock_checkpointer,
-        patch("nemo_rl.algorithms.grpo.StatefulDataLoader"),
+        patch(
+            "nemo_rl.algorithms.grpo.StatefulDataLoader",
+            # setup() rejects a dataloader that yields nothing, and a bare
+            # MagicMock has len() 0.
+            **{"return_value.__len__.return_value": 10},
+        ),
         pytest.raises(
             AssertionError,
             match="policy.generation.colocated.resources.gpus_per_node must be explicitly set",
@@ -4717,7 +4764,12 @@ def test_noncolocated_inference_requires_explicit_gpus_per_node_multi_node(
     with (
         patch("nemo_rl.algorithms.grpo.Logger") as mock_logger,
         patch("nemo_rl.algorithms.grpo.CheckpointManager") as mock_checkpointer,
-        patch("nemo_rl.algorithms.grpo.StatefulDataLoader"),
+        patch(
+            "nemo_rl.algorithms.grpo.StatefulDataLoader",
+            # setup() rejects a dataloader that yields nothing, and a bare
+            # MagicMock has len() 0.
+            **{"return_value.__len__.return_value": 10},
+        ),
         pytest.raises(
             AssertionError,
             match="policy.generation.colocated.resources.gpus_per_node must be explicitly set",
@@ -4766,7 +4818,12 @@ def test_noncolocated_opd_teacher_must_fit_on_one_cluster_node(
     with (
         patch("nemo_rl.algorithms.grpo.Logger"),
         patch("nemo_rl.algorithms.grpo.CheckpointManager") as mock_checkpointer,
-        patch("nemo_rl.algorithms.grpo.StatefulDataLoader"),
+        patch(
+            "nemo_rl.algorithms.grpo.StatefulDataLoader",
+            # setup() rejects a dataloader that yields nothing, and a bare
+            # MagicMock has len() 0.
+            **{"return_value.__len__.return_value": 10},
+        ),
         patch(
             "nemo_rl.algorithms.grpo.opd_module.reserve_teacher_clusters"
         ) as mock_reserve_teacher_clusters,
@@ -7285,7 +7342,9 @@ def test_async_grpo_exit_on_max_epochs(mock_grpo_components, tmp_path):
     ] == [20]
     assert grpo_save_state.current_step == 20
     assert grpo_save_state.total_steps == 20
-    assert master_config.grpo.max_num_steps == 20
+    # The bound is the loop's, not the config's: master_config is written into
+    # every checkpoint and logged, so the derived value must not leak into it.
+    assert master_config.grpo.max_num_steps == 100
     cycling_dataloader_cls.assert_called_once_with(
         mock_grpo_components["train_dataloader"]
     )
