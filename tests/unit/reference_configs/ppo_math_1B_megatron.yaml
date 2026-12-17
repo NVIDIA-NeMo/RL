@@ -15,6 +15,11 @@ ppo:
   policy_training_start_step: 0  # number of PPO steps of critic-only warmup before policy training begins
   warm_start_value_checkpoint: null  # step_<n> dir of a critic-pretrain run whose value/ seeds the critic
   val_period: 20
+  # SingleController validation settings. Legacy PPO requires these defaults.
+  val_start_at: -1
+  val_num_generations_per_prompt: 1
+  stop_at_validation_metric: null
+  stop_at_validation_threshold: null
   val_at_start: true
   val_at_end: false
   overlong_filtering: false

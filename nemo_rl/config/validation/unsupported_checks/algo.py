@@ -303,6 +303,19 @@ def check_ppo(config: PPOMasterConfig) -> None:
             suggestion="use SingleController to train a privileged critic.",
         )
 
+    for field in (
+        "val_start_at",
+        "val_num_generations_per_prompt",
+        "stop_at_validation_metric",
+        "stop_at_validation_threshold",
+    ):
+        if getattr(config.ppo, field) != type(config.ppo).model_fields[field].default:
+            raise_unsupported_feature(
+                feature=f"ppo.{field}",
+                condition="using legacy PPO",
+                suggestion="use SingleController or keep the default value.",
+            )
+
     # seq_logprob_error_in_loss
     if loss_fn.seq_logprob_error_in_loss:
         raise_unsupported_feature(
@@ -644,16 +657,23 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
 
     # validation
     if validation_enabled and (
-        grpo is None
-        or backend not in ("vllm", "sglang")
+        backend not in ("vllm", "sglang")
+        or (ppo is not None and backend != "vllm")
         or (backend == "sglang" and config.env.get("should_use_nemo_gym"))
         or generation["colocated"]["enabled"]
         or generation.get("dynamo")
     ):
         raise_unsupported_feature(
             feature="SingleController validation",
-            condition="using PPO, colocated generation, Dynamo, SGLang with Gym or an unsupported generation backend",
-            suggestion="use GRPO with direct, non-colocated vLLM generation or non-colocated SGLang with native environments.",
+            condition="using colocated generation, Dynamo, SGLang with Gym or an unsupported generation backend",
+            suggestion="use direct non-colocated vLLM, or non-colocated SGLang for native GRPO.",
+        )
+
+    if validation_enabled and ppo is not None and config.env.get("should_use_nemo_gym"):
+        raise_unsupported_feature(
+            feature="SingleController validation",
+            condition="using PPO with NeMo Gym",
+            suggestion="use a native environment or disable validation.",
         )
 
     # token capture

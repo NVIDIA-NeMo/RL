@@ -119,7 +119,7 @@ for run_spec in "run1 1" "run2 2"; do
         expected_steps='{"3", "4"}'
     fi
     uv run tests/check_metrics.py "${metrics}" \
-        "set(data[\"validation/accuracy\"]) == ${expected_steps}" \
+        "set(data[\"validation/accuracy\"]) == set(data[\"validation/avg_length\"]) == set(data[\"validation/num_samples\"]) == ${expected_steps}" \
         'all_finite(data["validation/accuracy"])' \
         'all_finite(data["validation/avg_length"])' \
         'min(data["validation/num_samples"]) == max(data["validation/num_samples"]) == 2' \

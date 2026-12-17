@@ -1286,11 +1286,11 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             )
 
     # validation batch size
-    if validation_enabled and grpo is not None:
-        if grpo.val_batch_size is None or grpo.val_batch_size < 1:
+    if validation_enabled:
+        if algo.val_batch_size is None or algo.val_batch_size < 1:
             raise ValueError("Validation batch size must be positive")
-        if grpo.max_val_samples is not None and grpo.max_val_samples < 1:
-            raise ValueError("max_val_samples must be positive or null")
+        if algo.max_val_samples is not None and algo.max_val_samples < 1:
+            raise ValueError("max_val_samples must be positive when set")
 
 
 def check_xtoken_off_policy_distillation(config: XTokenMasterConfig) -> None:

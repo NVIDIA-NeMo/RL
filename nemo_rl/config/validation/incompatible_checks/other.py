@@ -126,11 +126,8 @@ def _check_checkpointing(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         validation_enabled = is_validation_enabled(algo)
 
         # early stopping
-        grpo = config.grpo
-        stop_metric = grpo.stop_at_validation_metric if grpo is not None else None
-        if grpo is not None and (stop_metric is None) != (
-            grpo.stop_at_validation_threshold is None
-        ):
+        stop_metric = algo.stop_at_validation_metric
+        if (stop_metric is None) != (algo.stop_at_validation_threshold is None):
             raise ValueError(
                 "Set both stop_at_validation_metric and stop_at_validation_threshold"
             )
@@ -148,12 +145,12 @@ def _check_checkpointing(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
         # available validation metrics
-        if validation_enabled and grpo is not None:
+        if validation_enabled:
             env = get_env_config(config)
             allowed_metrics = {VALIDATION_ACCURACY_KEY, VALIDATION_NUM_SAMPLES_KEY}
             if not (env and env.get("should_use_nemo_gym")):
                 allowed_metrics.add(VALIDATION_AVG_LENGTH_KEY)
-            if grpo.val_num_generations_per_prompt > 1:
+            if algo.val_num_generations_per_prompt > 1:
                 allowed_metrics.add(VALIDATION_PASS_K_KEY)
             for metric in (val_rank_metric, stop_metric):
                 if metric is not None and metric not in allowed_metrics:

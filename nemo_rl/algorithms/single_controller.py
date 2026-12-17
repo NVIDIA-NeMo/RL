@@ -1170,7 +1170,7 @@ class SingleControllerActor:
         cfg = self._algo_cfg
         return (
             cfg.val_period > 0
-            and (not isinstance(cfg, GRPOConfig) or step >= cfg.val_start_at)
+            and step >= cfg.val_start_at
             and step % cfg.val_period == 0
         ) or (cfg.val_at_end and is_last_step)
 
@@ -1187,8 +1187,6 @@ class SingleControllerActor:
         self, metrics: dict[str, Any], *, initial: bool = False
     ) -> bool:
         cfg = self._algo_cfg
-        if not isinstance(cfg, GRPOConfig):
-            return False
         message = _validation_early_stop_message(
             metrics,
             cfg.stop_at_validation_threshold,
@@ -1223,10 +1221,7 @@ class SingleControllerActor:
         generation = self._master_config.policy["generation"]
         validation = ValidationRollout(
             task_to_env=self._val_env_handles,
-            # PPO evaluates each prompt once regardless of its training group size.
-            num_generations_per_prompt=(
-                cfg.val_num_generations_per_prompt if isinstance(cfg, GRPOConfig) else 1
-            ),
+            num_generations_per_prompt=cfg.val_num_generations_per_prompt,
             sampling_params=GenerationSamplingParams(
                 temperature=generation["val_temperature"],
                 top_p=generation["val_top_p"],
@@ -1292,7 +1287,7 @@ class SingleControllerActor:
 
         metrics = {
             **aggregate_validation_metrics(
-                rewards, total_length, validation.num_generations_per_prompt
+                rewards, total_length, cfg.val_num_generations_per_prompt
             ),
             VALIDATION_NUM_SAMPLES_KEY: len(rewards),
         }

@@ -22,6 +22,7 @@ from pydantic import BaseModel
 from nemo_rl.config.constants import NATIVE_LORA_DTYPE_BY_PRECISION
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
+    get_algo_config,
     get_generation_config,
     get_policy_config,
     get_reward_model_config,
@@ -62,11 +63,9 @@ def _check_validation_sampling(
         return
 
     # resolve config
-    grpo = getattr(config, "grpo", None)
     validation_sampling_enabled = (
         entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
-        and grpo is not None
-        and is_validation_enabled(grpo)
+        and is_validation_enabled(get_algo_config(config))
     )
 
     # unused validation sampling overrides
