@@ -260,6 +260,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     ):
         # resolve config
         overrides = grpo.agent_overrides
+        opd = getattr(config, "on_policy_distillation", None)
 
         # agent overrides
         if overrides is not None:
@@ -301,6 +302,59 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                         f"grpo.agent_overrides.{agent}.overlong_filtering must match "
                         "grpo.overlong_filtering when using dynamic sampling with "
                         "masked_reward_policy 'exclude'."
+                    )
+
+        # on-policy distillation
+        if opd is not None and opd.enabled:
+            # resolve config
+            estimator = grpo.adv_estimator
+            threshold = grpo.seq_logprob_error_threshold
+            full = opd.full
+            teachers = opd.non_colocated_teachers
+            alias = opd.default_teacher_alias
+
+            # fallback teacher
+            if (
+                teachers is not None
+                and teachers.enabled
+                and not opd.strict_agent_name_match
+                and alias is not None
+                and alias not in opd.teacher_model_by_agent_name
+            ):
+                raise ValueError(
+                    f"default_teacher_alias '{alias}' is not a key in teacher_model_by_agent_name "
+                    f"(available: {sorted(opd.teacher_model_by_agent_name)})."
+                )
+
+            # opd advantage estimator
+            if estimator.name == "opd":
+                # student logprobs
+                if loss_fn is not None and skips_policy_logprob_pass(
+                    loss_fn, threshold
+                ):
+                    raise ValueError(
+                        "adv_estimator='opd' requires real prev_logprobs, but the config zeros them "
+                        "(loss_fn.force_on_policy_ratio=True with either "
+                        "grpo.seq_logprob_error_threshold unset or loss_fn.seq_logprob_error_in_loss=True). "
+                        "Set seq_logprob_error_threshold and disable seq_logprob_error_in_loss, "
+                        "or disable force_on_policy_ratio."
+                    )
+
+                # trust region
+                if (
+                    full is not None
+                    and full.enabled
+                    and (
+                        estimator.proximal_teacher_alpha != 1.0
+                        or estimator.subtract_global_baseline
+                    )
+                ):
+                    raise ValueError(
+                        "grpo.adv_estimator.proximal_teacher_alpha < 1 and "
+                        "grpo.adv_estimator.subtract_global_baseline have no effect with "
+                        "on_policy_distillation.full.enabled=true: the full-vocabulary loss "
+                        "ignores advantages. Set proximal_teacher_alpha=1.0 and "
+                        "subtract_global_baseline=false."
                     )
 
     # ppo (legacy and single controller)
@@ -409,64 +463,6 @@ def check_eval(config: EvalMasterConfig) -> None:
         )
 
 
-def _check_opd(config: GRPOMasterConfig | SingleControllerMasterConfig) -> None:
-    """Check on-policy distillation settings for GRPO and SingleController."""
-    opd = config.on_policy_distillation
-    if opd is None:
-        return
-
-    # resolve config
-    grpo = config.grpo
-    estimator = grpo.adv_estimator if grpo is not None else None
-    threshold = grpo.seq_logprob_error_threshold if grpo is not None else None
-    full = opd.full
-    teachers = opd.non_colocated_teachers
-    alias = opd.default_teacher_alias
-
-    # fallback teacher
-    if (
-        opd.enabled
-        and teachers is not None
-        and teachers.enabled
-        and not opd.strict_agent_name_match
-        and alias is not None
-        and alias not in opd.teacher_model_by_agent_name
-    ):
-        raise ValueError(
-            f"default_teacher_alias '{alias}' is not a key in teacher_model_by_agent_name "
-            f"(available: {sorted(opd.teacher_model_by_agent_name)})."
-        )
-
-    # opd advantage estimator
-    if opd.enabled and estimator is not None and estimator.name == "opd":
-        # student logprobs
-        if skips_policy_logprob_pass(config.loss_fn, threshold):
-            raise ValueError(
-                "adv_estimator='opd' requires real prev_logprobs, but the config zeros them "
-                "(loss_fn.force_on_policy_ratio=True with either "
-                "grpo.seq_logprob_error_threshold unset or loss_fn.seq_logprob_error_in_loss=True). "
-                "Set seq_logprob_error_threshold and disable seq_logprob_error_in_loss, "
-                "or disable force_on_policy_ratio."
-            )
-
-        # trust region
-        if (
-            full is not None
-            and full.enabled
-            and (
-                estimator.proximal_teacher_alpha != 1.0
-                or estimator.subtract_global_baseline
-            )
-        ):
-            raise ValueError(
-                "grpo.adv_estimator.proximal_teacher_alpha < 1 and "
-                "grpo.adv_estimator.subtract_global_baseline have no effect with "
-                "on_policy_distillation.full.enabled=true: the full-vocabulary loss "
-                "ignores advantages. Set proximal_teacher_alpha=1.0 and "
-                "subtract_global_baseline=false."
-            )
-
-
 def check_grpo(config: GRPOMasterConfig) -> None:
     """Check configuration prerequisites and conflicts for GRPO."""
     if config.grpo.async_grpo is None:
@@ -481,9 +477,6 @@ def check_grpo(config: GRPOMasterConfig) -> None:
     loss_fn = config.loss_fn
     generation = config.policy["generation"]
     async_grpo = grpo.async_grpo
-
-    # dispatch checks
-    _check_opd(config)
 
     # async grpo
     if async_grpo.enabled:
@@ -777,8 +770,7 @@ def check_sft_v2(config: SFTV2MasterConfig) -> None:
 
 def check_single_controller(config: SingleControllerMasterConfig) -> None:
     """Check configuration prerequisites and conflicts for SingleController."""
-    # dispatch checks
-    _check_opd(config)
+    pass
 
 
 def check_xtoken_off_policy_distillation(config: XTokenMasterConfig) -> None:
