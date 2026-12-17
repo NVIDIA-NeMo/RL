@@ -25,6 +25,7 @@ from nemo_rl.config.utils import (
     get_generation_config,
     get_policy_config,
 )
+from nemo_rl.modelopt.utils import validate_real_quant_policy_config
 
 if TYPE_CHECKING:
     from nemo_rl.models.generation.interfaces import GenerationConfig
@@ -67,8 +68,6 @@ def _check_vllm_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None
         and generation.get("real_quant")
         and policy is not None
     ):
-        from nemo_rl.modelopt.utils import validate_real_quant_policy_config
-
         validate_real_quant_policy_config(policy)
 
     # turn priority
@@ -84,6 +83,7 @@ def _check_vllm_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None
 
     # sparse storage
     if entrypoint == EntryPoint.GRPO and transport in VLLM_SPARSE_REFIT_TRANSPORTS:
+        # importing the vLLM package also loads its workers
         from nemo_rl.models.generation.vllm.config import normalize_vllm_refit_config
 
         refit = normalize_vllm_refit_config(generation.copy())
@@ -108,6 +108,7 @@ def _check_megatron_generation(
     if entrypoint in (EntryPoint.GRPO, EntryPoint.DISTILLATION) and not generation.get(
         "dynamo"
     ):
+        # importing the Megatron generation package also loads the engine
         from nemo_rl.models.generation.megatron.dynamo_config import (
             reject_role_layouts_without_dynamo,
         )
@@ -151,7 +152,7 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     elif backend == "vllm":
         _check_vllm_generation(config, entrypoint=entrypoint)
 
-    # disaggregated generation
+    # only NeMo-Gym reaches disaggregated frontends over HTTP
     if (
         entrypoint == EntryPoint.GRPO
         and disaggregation is not None
@@ -167,6 +168,7 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
         and generation.get("refit_transport") == "nccl_reshard"
     ):
+        # defer torch.distributed until NCCL resharding is requested
         from nemo_rl.weight_sync.nccl_reshard_utils import (
             check_nccl_reshard_refit_support,
         )
