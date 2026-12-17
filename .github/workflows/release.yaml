@@ -55,10 +55,7 @@ defaults:
   run:
     shell: bash -x -e -u -o pipefail {0}
 
-permissions:
-  id-token: write
-  contents: write
-  pull-requests: write
+permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
@@ -67,6 +64,8 @@ concurrency:
 jobs:
   previous-tag:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       tag: ${{ steps.find.outputs.tag }}
     steps:
@@ -106,6 +105,10 @@ jobs:
   release:
     needs: [previous-tag]
     if: ${{ !cancelled() && needs.previous-tag.result == 'success' }}
+    permissions:
+      contents: read
+      pull-requests: read
+      id-token: write
     uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_release_library.yml@ef5bdc50a769fa69c86be05782f8c03233268d38
     with:
       release-ref: ${{ inputs.release-ref || github.sha }}
@@ -131,6 +134,7 @@ jobs:
     needs: [release]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    permissions: {}
     steps:
       - name: Result
         env:
