@@ -68,7 +68,6 @@ def _check_validation_sampling(
         entrypoint == EntryPoint.SINGLE_CONTROLLER
         and backend in ("vllm", "sglang")
         and not generation["colocated"]["enabled"]
-        and not generation.get("dynamo")
         and not enable_nemo_gym
     ):
         return

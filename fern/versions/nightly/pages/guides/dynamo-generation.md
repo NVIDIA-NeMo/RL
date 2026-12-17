@@ -51,6 +51,8 @@ The etcd and nats-server binaries are found in `NEMO_RL_DYNAMO_BIN_DIR` when it 
 
 ## Which requests go through the frontend
 
+SingleController GRPO uses the same [training-time validation settings](/guides/single-controller#training-time-validation) with Dynamo as with direct vLLM. The frontend routes text validation requests to the refitted training fleet. Each request carries its own sampling profile, so the engines keep their training defaults. NeMo Gym validation skips token capture even when training uses it.
+
 | Request | Path |
 |---|---|
 | `generate_async` on text token prompts, router replay (R3) included | Frontend (KV-aware); the engine samples and assembles it exactly as native `generate_async` does |
