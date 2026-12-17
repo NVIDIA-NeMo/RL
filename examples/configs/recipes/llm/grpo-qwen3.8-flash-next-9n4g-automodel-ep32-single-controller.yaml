@@ -91,7 +91,6 @@ policy:
       enable_prefix_caching: true
     vllm_kwargs:
       language_model_only: true
-      mamba_cache_mode: align
       max_num_seqs: 256
     colocated:
       resources:
