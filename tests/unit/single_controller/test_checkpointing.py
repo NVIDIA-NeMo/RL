@@ -1910,14 +1910,16 @@ class TestSaveTrigger:
         assert trainer.gate_open_during_save == [False] * len(expected_dirs)
         assert not actor._rollout_permitted.is_set()
 
-    @pytest.mark.parametrize("early_stop", [False, True])
+    @pytest.mark.parametrize(
+        ("early_stop", "save_period"), [(False, 1), (False, 2), (True, 3)]
+    )
     def test_blocking_engine_refits_for_validation_before_save(
-        self, tmp_path: Path, early_stop: bool
+        self, tmp_path: Path, early_stop: bool, save_period: int
     ) -> None:
         mc = _actor_master_config(
             tmp_path,
             max_num_steps=2,
-            save_period=3 if early_stop else 1,
+            save_period=save_period,
             metric_name="val:accuracy",
         )
         mc.grpo.val_period = 1
@@ -1929,6 +1931,16 @@ class TestSaveTrigger:
 
         def seed(actor: Any) -> None:
             trainer.set_gate_probe(actor._rollout_permitted.is_set)
+
+            select = actor._sampler.select
+
+            async def select_with_gate_check(**kwargs: Any) -> Any:
+                if actor._train_steps > 0:
+                    assert actor._rollout_permitted.is_set()
+                    assert actor._validation_complete.is_set()
+                return await select(**kwargs)
+
+            actor._sampler.select = select_with_gate_check
 
             async def validate() -> dict[str, float]:
                 assert not actor._rollout_permitted.is_set()
@@ -1955,21 +1967,29 @@ class TestSaveTrigger:
             ),
             seed=seed,
         )
-        cycle = [
+        validation = [
             "suspend_deadlines",
             "finish_generation",
             "sync",
             "resume_deadlines",
             "validate",
+        ]
+        validation_and_save = [
+            *validation,
             "suspend_deadlines",
             "finish_generation",
             "save",
         ]
-        expected = ["drain", *cycle]
+        expected = ["drain"]
         if not early_stop:
-            expected.extend(["offload_after_refit", "wake", "resume_deadlines", *cycle])
+            if save_period == 1:
+                expected.extend(validation_and_save)
+                expected.extend(["offload_after_refit", "wake", "resume_deadlines"])
+            else:
+                expected.extend(validation)
+        expected.extend(validation_and_save)
         assert events == expected
-        assert trainer.gate_open_during_save == [False] * actor._train_steps
+        assert trainer.gate_open_during_save == [False] * expected.count("save")
         assert not actor._rollout_permitted.is_set()
         assert (
             _training_info(tmp_path / "checkpoints", actor._train_steps)["val:accuracy"]
