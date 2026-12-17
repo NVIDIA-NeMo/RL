@@ -73,8 +73,8 @@ def build_warmup_batch(
 ) -> BatchedDataDict[Any]:
     """Right-padded CPU batch holding exactly ``train_fields``, in the rollout dtypes.
 
-    The first eighth of each sequence is prompt. Advantages alternate +1 / -1 per
-    sequence; the logprob fields are 0 until the caller fills them.
+    The first eighth of each sequence is prompt. Advantages and rewards alternate
+    +1 / -1 per sequence; the logprob fields are 0 until the caller fills them.
     """
     if not seqlens:
         raise ValueError("seqlens must not be empty")
@@ -99,6 +99,7 @@ def build_warmup_batch(
         "advantages": sign[:, None] * token_mask.to(torch.float32),
         "token_mask": token_mask,
         "sample_mask": torch.ones(rows, dtype=torch.float32),
+        "rewards": sign.clone(),
     }
     missing = [name for name in train_fields if name not in values]
     if missing:
