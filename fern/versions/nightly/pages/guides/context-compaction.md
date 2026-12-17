@@ -210,7 +210,7 @@ flowchart LR
     C --> F[Zero components on execution padding]
 ```
 
-GDPO computes each component's baseline and normalization once per logical rollout, then combines the components using `grpo.adv_estimator.reward_weights` and normalizes across participating logical rollouts in the complete training batch. The resulting advantage is shared by the rollout's segments. Segment counts and execution padding do not affect the statistics. Non-finite components or components that disagree between an owner's rows are rejected before reward scaling can hide the disagreement. GDPO requires the full training batch, so advantage sharding and streaming training chunks remain disabled for GDPO.
+GDPO computes each component's baseline and optional normalization once per logical rollout, then combines the components using `grpo.adv_estimator.reward_weights` and normalizes across participating logical rollouts in the complete training batch. The resulting advantage is shared by the rollout's segments. Segment counts and execution padding do not affect the statistics. Non-finite components or components that disagree between an owner's rows are rejected before reward scaling can hide the disagreement. GDPO requires the full training batch, so advantage sharding and streaming training chunks remain disabled for GDPO.
 
 ## Validation
 
