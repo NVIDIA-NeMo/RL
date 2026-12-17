@@ -1,4 +1,6 @@
-# Token-in/token-out inference interface
+---
+title: "Token-in/token-out inference interface"
+---
 
 Capture diagnostics report why calls start new roots and count tokens in non-first roots.
 
