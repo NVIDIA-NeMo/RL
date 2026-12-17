@@ -569,3 +569,116 @@ class TestTopologySortedPgIndices:
         )
 
         assert cluster.get_topology_sorted_pg_indices() == [0, 1]
+
+
+class TestOccupiedGpuNodeExclusion:
+    """Verify prepare_segment_topology excludes occupied GPU nodes cleanly (#5629)."""
+
+    def test_get_occupied_gpu_node_ids_respects_min_free_gpus(self, monkeypatch):
+        monkeypatch.setattr(virtual_cluster.ray, "is_initialized", lambda: True)
+        monkeypatch.setattr(
+            virtual_cluster.ray,
+            "nodes",
+            lambda: [
+                {"NodeID": "nodeA", "Alive": True, "Resources": {"GPU": 8.0}},
+                {"NodeID": "nodeB", "Alive": True, "Resources": {"GPU": 8.0}},
+                {"NodeID": "nodeC", "Alive": True, "Resources": {"GPU": 8.0}},
+            ],
+        )
+        monkeypatch.setattr(
+            virtual_cluster,
+            "placement_group_table",
+            lambda: {
+                # RM holds all 8 GPUs on nodeA -> 0 free
+                "pg_rm": {
+                    "state": "CREATED",
+                    "bundles": {i: {"GPU": 1.0} for i in range(8)},
+                    "bundles_to_node_id": {i: "nodeA" for i in range(8)},
+                },
+                # Partial reservation on nodeB (4/8 GPUs) -> 4 free
+                "pg_partial": {
+                    "state": "CREATED",
+                    "bundles": {i: {"GPU": 1.0} for i in range(4)},
+                    "bundles_to_node_id": {i: "nodeB" for i in range(4)},
+                },
+                # Removed PG on nodeC must be ignored -> 8 free
+                "pg_removed": {
+                    "state": "REMOVED",
+                    "bundles": {i: {"GPU": 1.0} for i in range(8)},
+                    "bundles_to_node_id": {i: "nodeC" for i in range(8)},
+                },
+            },
+        )
+        # Default (min_free_gpus=None): only fully-occupied nodeA is excluded
+        assert virtual_cluster._get_occupied_gpu_node_ids() == {"nodeA"}
+        # Requesting 8 free GPUs also excludes partially-occupied nodeB (only 4 free)
+        assert virtual_cluster._get_occupied_gpu_node_ids(min_free_gpus=8.0) == {
+            "nodeA",
+            "nodeB",
+        }
+        # Requesting 4 free GPUs keeps nodeB eligible
+        assert virtual_cluster._get_occupied_gpu_node_ids(min_free_gpus=4.0) == {
+            "nodeA"
+        }
+
+    @pytest.mark.parametrize("rm_node", ["nodeA", "nodeB", "nodeC"])
+    def test_prepare_segment_topology_skips_rm_occupied_domain(
+        self, monkeypatch, rm_node
+    ):
+        """3 nodes (domains A, B, C), segment_size=1: train & gen always land on the 2 free domains."""
+        topology = {
+            "nodeA": ("nvlink_domain_A", 0),
+            "nodeB": ("nvlink_domain_B", 1),
+            "nodeC": ("nvlink_domain_C", 2),
+        }
+        monkeypatch.setattr(
+            virtual_cluster, "get_ray_cluster_topology", lambda: dict(topology)
+        )
+        monkeypatch.setattr(
+            virtual_cluster,
+            "_get_occupied_gpu_node_ids",
+            lambda min_free_gpus=None: {rm_node},
+        )
+
+        train_constraints, remaining_ids, used_topology = (
+            virtual_cluster.prepare_segment_topology(1, 1, role="training")
+        )
+        assert train_constraints is not None and len(train_constraints) == 1
+        train_domain = next(iter(train_constraints[0].keys()))
+
+        # Follow-up sub-topology call must NOT re-query _get_occupied_gpu_node_ids
+        def _unexpected_requery(min_free_gpus=None):
+            raise AssertionError("follow-up sub-topology must not re-filter occupancy")
+
+        monkeypatch.setattr(
+            virtual_cluster, "_get_occupied_gpu_node_ids", _unexpected_requery
+        )
+        gen_sub_topology = {nid: used_topology[nid] for nid in remaining_ids}
+        gen_constraints, _, _ = virtual_cluster.prepare_segment_topology(
+            1, 1, topology=gen_sub_topology, role="inference"
+        )
+        assert gen_constraints is not None and len(gen_constraints) == 1
+        gen_domain = next(iter(gen_constraints[0].keys()))
+
+        rm_domain = topology[rm_node][0]
+        assert rm_domain not in {train_domain, gen_domain}
+        assert train_domain != gen_domain
+
+    def test_prepare_segment_topology_raises_when_all_known_domains_occupied(
+        self, monkeypatch
+    ):
+        """Exhausted GPU capacity raises ResourceInsufficientError instead of falling back."""
+        topology = {
+            "nodeA": ("nvlink_domain_A", 0),
+            "nodeB": ("nvlink_domain_B", 1),
+        }
+        monkeypatch.setattr(
+            virtual_cluster, "get_ray_cluster_topology", lambda: dict(topology)
+        )
+        monkeypatch.setattr(
+            virtual_cluster,
+            "_get_occupied_gpu_node_ids",
+            lambda min_free_gpus=None: {"nodeA", "nodeB"},
+        )
+        with pytest.raises(ResourceInsufficientError):
+            virtual_cluster.prepare_segment_topology(1, 1, role="training")

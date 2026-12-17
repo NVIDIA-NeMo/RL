@@ -666,6 +666,66 @@ class ResourceInsufficientError(Exception):
     """Exception raised when the cluster does not have enough resources to satisfy the requested configuration."""
 
 
+def _get_occupied_gpu_node_ids(min_free_gpus: float | None = None) -> set[str]:
+    """Return alive Ray node IDs that lack enough free GPUs due to existing placement groups.
+
+    Used by ``prepare_segment_topology`` on its initial cluster snapshot so
+    clusters planned after a pre-started GPU environment (such as
+    ``RewardModelEnvironment``) do not pin training or generation to NVLink
+    domains whose GPUs are already claimed.
+
+    Args:
+        min_free_gpus: Minimum unreserved GPUs required per node. When ``None``,
+            excludes nodes with zero free GPUs (fully occupied).
+    """
+    if not ray.is_initialized():
+        return set()
+
+    total_gpus: dict[str, float] = {}
+    for node in ray.nodes():
+        if not node.get("Alive", False):
+            continue
+        node_id = node.get("NodeID", "")
+        gpu_count = float(node.get("Resources", {}).get("GPU", 0.0))
+        if node_id and gpu_count > 0.0:
+            total_gpus[node_id] = gpu_count
+    if not total_gpus:
+        return set()
+
+    reserved_gpus: dict[str, float] = {}
+    pg_table = placement_group_table()
+    if not isinstance(pg_table, dict):
+        raise RuntimeError(
+            f"Expected placement_group_table() to return a dict, got {type(pg_table).__name__}"
+        )
+    for pg_info in pg_table.values():
+        if not isinstance(pg_info, dict) or pg_info.get("state") != "CREATED":
+            continue
+        bundles = pg_info.get("bundles", {})
+        bundles_to_node = pg_info.get("bundles_to_node_id", {})
+        for bundle_idx, node_id in bundles_to_node.items():
+            bundle = (
+                bundles[bundle_idx]
+                if isinstance(bundles, list) and bundle_idx < len(bundles)
+                else bundles.get(bundle_idx, {})
+                if isinstance(bundles, dict)
+                else {}
+            )
+            gpu = float(bundle.get("GPU", 0.0))
+            if gpu > 0.0 and node_id:
+                reserved_gpus[node_id] = reserved_gpus.get(node_id, 0.0) + gpu
+
+    occupied: set[str] = set()
+    for nid, total in total_gpus.items():
+        free = total - reserved_gpus.get(nid, 0.0)
+        if min_free_gpus is None:
+            if free <= 0.0:
+                occupied.add(nid)
+        elif free < min_free_gpus:
+            occupied.add(nid)
+    return occupied
+
+
 def get_ray_cluster_topology() -> dict[str, tuple[str, int]]:
     """Query all alive Ray nodes for their NVLink domain and topo_rank.
 
@@ -782,6 +842,7 @@ def prepare_segment_topology(
     *,
     topology: dict[str, tuple[str, int]] | None = None,
     role: str = "training",
+    min_free_gpus: float | None = None,
 ) -> tuple[list[dict[str, float]] | None, list[str], dict[str, tuple[str, int]]]:
     """Compute node resource constraints for topology-aware cluster placement.
 
@@ -791,8 +852,19 @@ def prepare_segment_topology(
     Args:
         segment_size: Nodes per NVLink domain segment. ``None`` disables topology logic.
         num_nodes: Number of nodes to select.
-        topology: Pre-fetched topology dict; fetched automatically when ``None``.
+        topology: Pre-fetched remainder topology dict for follow-up allocations
+            (e.g. inference or multi-teacher OPD slicing ``remaining_node_ids``).
+            When ``None`` (initial cluster snapshot), topology is fetched from
+            Ray and nodes already lacking sufficient unreserved GPUs are excluded
+            before segment selection; when supplied explicitly, occupancy
+            filtering is skipped so earlier domain-only sibling placements do not
+            invalidate the remainder slice.
         role: Label used in progress messages (e.g. ``"training"``, ``"inference"``).
+        min_free_gpus: Minimum unreserved GPUs required on a node (in GPU units)
+            during initial-snapshot occupancy filtering. When ``None`` (default),
+            only fully occupied nodes (0 free GPUs) are excluded; when set to a
+            positive float (e.g. ``float(gpus_per_node)``), nodes with fewer than
+            ``min_free_gpus`` unreserved GPUs are excluded.
 
     Returns:
         ``(node_resource_constraints, remaining_node_ids, topology)``
@@ -808,6 +880,7 @@ def prepare_segment_topology(
     if segment_size is None:
         return None, [], {}
 
+    fetched_initial_snapshot = topology is None
     if topology is None:
         topology = get_ray_cluster_topology()
 
@@ -821,6 +894,24 @@ def prepare_segment_topology(
             flush=True,
         )
         return None, list(topology.keys()), topology
+
+    # Filter occupied GPU nodes only on the initial cluster snapshot so
+    # follow-up calls slicing remaining_node_ids (e.g. multi-teacher OPD) are
+    # never invalidated by domain-only placement of earlier siblings.
+    if fetched_initial_snapshot:
+        occupied_nodes = _get_occupied_gpu_node_ids(min_free_gpus=min_free_gpus)
+        if occupied_nodes:
+            filtered_topology = {
+                nid: info for nid, info in topology.items() if nid not in occupied_nodes
+            }
+            excluded = len(topology) - len(filtered_topology)
+            if excluded > 0:
+                logger.info(
+                    "[TOPOLOGY] Excluding %d occupied GPU node(s) before %s segment selection",
+                    excluded,
+                    role,
+                )
+                topology = filtered_topology
 
     selected_node_ids, remaining_node_ids = select_segment_nodes(
         topology, segment_size, num_nodes

@@ -1199,7 +1199,11 @@ def setup(
             policy_gpus_per_node = cluster_config.gpus_per_node
 
         node_resource_constraints, policy_remaining_ids, policy_topology = (
-            prepare_segment_topology(segment_size, policy_nodes)
+            prepare_segment_topology(
+                segment_size,
+                policy_nodes,
+                min_free_gpus=float(policy_gpus_per_node),
+            )
         )
         if segment_size is not None:
             teacher_segment_topology = {
@@ -1306,17 +1310,25 @@ def setup(
         inference_node_resource_constraints = None
         inference_segment_size = None
         if segment_size is not None:
-            topology = get_ray_cluster_topology()
-            num_alive_nodes = len(topology)
+            initial_topology = get_ray_cluster_topology()
+            num_alive_nodes = len(initial_topology)
             required_nodes = train_nodes + inference_nodes
             assert num_alive_nodes >= required_nodes, (
                 f"Not enough alive Ray nodes for all roles: "
                 f"need {required_nodes} (train={train_nodes} + inference={inference_nodes}), "
                 f"but only {num_alive_nodes} alive nodes found"
             )
+            min_train_node_gpus = (
+                train_gpus_per_node + inference_gpus_per_node
+                if policy_nodes == 1
+                else train_gpus_per_node
+            )
             node_resource_constraints, remaining_node_ids, topology = (
                 prepare_segment_topology(
-                    segment_size, train_nodes, topology=topology, role="training"
+                    segment_size,
+                    train_nodes,
+                    role="training",
+                    min_free_gpus=float(min_train_node_gpus),
                 )
             )
             # Teachers default to the nodes left after training; narrowed further
