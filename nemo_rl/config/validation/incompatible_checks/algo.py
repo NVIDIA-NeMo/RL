@@ -314,6 +314,21 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         estimator = ppo.adv_estimator
         megatron = policy.get("megatron_cfg") if policy else None
         megatron_enabled = is_megatron_enabled(megatron)
+        value = getattr(config, "value", None)
+        value_megatron = value.get("megatron_cfg") if value else None
+        value_megatron_enabled = is_megatron_enabled(value_megatron)
+        value_packing = value.get("sequence_packing") if value else None
+
+        # critic context parallelism
+        if (
+            value_megatron_enabled
+            and value_megatron.get("context_parallel_size", 1) > 1
+            and not (value_packing and value_packing["enabled"])
+        ):
+            raise ValueError(
+                "Context parallelism (CP>1) for the Megatron PPO value model requires "
+                "value.sequence_packing.enabled=true."
+            )
 
         # on-policy epochs
         if (
@@ -468,29 +483,9 @@ def check_grpo(config: GRPOMasterConfig) -> None:
     loss_fn = config.loss_fn
     generation = config.policy["generation"]
     async_grpo = grpo.async_grpo
-    enable_nemo_gym = config.env.get("should_use_nemo_gym")
-    disaggregation = generation.get("disaggregation")
-    megatron = config.policy.get("megatron_cfg")
-    megatron_enabled = is_megatron_enabled(megatron)
 
     # dispatch checks
     _check_opd(config)
-
-    # zero train-gen mismatch
-    if megatron_enabled and (
-        megatron.get("zero_train_gen_mismatch") or megatron.get("batch_invariant_mode")
-    ):
-        from nemo_rl.models.megatron.zero_train_gen_mismatch import (
-            validate_zero_train_gen_kl,
-        )
-
-        validate_zero_train_gen_kl(config.policy, check_environment=False)
-
-    # disaggregated generation
-    if disaggregation is not None and disaggregation.enabled and not enable_nemo_gym:
-        raise ValueError(
-            "policy.generation.disaggregation.enabled requires NeMo-Gym rollouts (env.should_use_nemo_gym=true)."
-        )
 
     # async grpo
     if async_grpo.enabled:
@@ -603,42 +598,18 @@ def check_ppo(config: PPOMasterConfig) -> None:
             "for synchronous training or use run_single_controller.py."
         )
 
-    # resolve config
-    value_megatron = config.value.get("megatron_cfg")
-    value_megatron_enabled = is_megatron_enabled(value_megatron)
-
-    # critic context parallelism
-    if (
-        value_megatron_enabled
-        and value_megatron["context_parallel_size"] > 1
-        and not config.value["sequence_packing"]["enabled"]
-    ):
-        raise ValueError(
-            "Context parallelism (CP>1) for the Megatron PPO value model requires "
-            "value.sequence_packing.enabled=true."
-        )
-
     # async ppo
     if config.ppo.async_ppo.enabled:
         # resolve config
         generation = config.policy["generation"]
-        vllm = generation.get("vllm_cfg")
-        # dynamo enables the async engine during generation setup
-        async_engine = generation.get("dynamo") or (vllm and vllm.get("async_engine"))
         loss_fn = config.loss_fn
 
         # async generation
-        if generation["backend"] != "vllm" or not async_engine:
+        if generation["backend"] == "vllm" and not uses_async_rollouts(
+            config, generation
+        ):
             raise ValueError(
-                "Async PPO requires policy.generation.backend=vllm and "
-                "policy.generation.vllm_cfg.async_engine=true."
-            )
-
-        # colocated generation
-        if generation["colocated"]["enabled"]:
-            raise ValueError(
-                "Async PPO requires non-colocated generation. "
-                "Set policy.generation.colocated.enabled=false."
+                "Async PPO with vLLM requires policy.generation.vllm_cfg.async_engine=true."
             )
 
         # on-policy ratio
