@@ -234,6 +234,7 @@ class VllmGeneration(GenerationInterface):
         "step_metrics",
         "logger_metrics",
         "fleet_health",
+        "collective_weights",
     )
 
     # Dynamo serving (policy.generation.dynamo): __init__ starts etcd, NATS and

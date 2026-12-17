@@ -173,3 +173,34 @@ def test_local_backend_reaches_through_in_process_clients_only() -> None:
     with pytest.raises(LocalOnlyOperationError):
         local_backend(remote)
     assert isinstance(LocalTransport(backend).target, _Generation)
+
+
+def test_weight_shims_apply_only_where_a_class_lacks_the_operation() -> None:
+    from nemo_rl.components.local import generator_shims, trainer_shims
+    from nemo_rl.weight_sync import collective_weight_synchronizer as collective
+
+    assert generator_shims()["receive_weights"] is collective.receive_collective_weights
+    assert trainer_shims()["send_weights"] is collective.send_collective_weights
+
+    class Native:
+        """A backend that implements receive_weights itself."""
+
+        def describe(self) -> GeneratorInfo:
+            return GeneratorInfo(
+                backend="native", model_name="m", capabilities=("collective_weights",)
+            )
+
+        def receive_weights(self, *, refit_timeout_s=None) -> bool:
+            return refit_timeout_s == 5.0
+
+    assert generator_api(Native()).receive_weights(refit_timeout_s=5.0) is True
+
+
+def test_generator_client_reuses_an_existing_client() -> None:
+    from nemo_rl.components.local import generator_client
+
+    backend = _Generation()
+    client = local_generator(backend)
+    assert generator_client(client) is client
+    assert generator_client(client.api) is client
+    assert generator_client(backend).local() is backend

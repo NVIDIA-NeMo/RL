@@ -13,11 +13,16 @@
 # limitations under the License.
 """In-process clients for the existing trainer and generation classes.
 
-``TQPolicy`` and the ``GenerationInterface`` backends predate the role APIs:
-they implement every operation except ``describe()``. Here ``describe()`` is
-derived from what those classes already expose, plus the
-``GENERATOR_CAPABILITIES`` / ``TRAINER_CAPABILITIES`` tuple each declares. A
-backend that defines its own ``describe()`` is used as is.
+``TQPolicy`` and the ``GenerationInterface`` backends predate the role APIs.
+They implement most operations under the API's names; the rest are shims built
+on what those classes already expose:
+
+* ``describe()``, from their configuration and the ``GENERATOR_CAPABILITIES`` /
+  ``TRAINER_CAPABILITIES`` tuple each declares;
+* the blocking collective weight operations (``join_weight_group``,
+  ``send_weights``, ``receive_weights``), from their Ray-future methods.
+
+A backend that defines an operation itself is called directly.
 
 An object that declares no capabilities, such as a test double or the
 simulator's stand-in trainer, keeps receiving every optional call, exactly as
@@ -26,7 +31,7 @@ before clients existed.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from nemo_rl.components.api import (
@@ -92,36 +97,72 @@ def describe_trainer(trainer: Any) -> TrainerInfo:
     )
 
 
-def _own_describe(backend: Any) -> bool:
-    return callable(getattr(type(backend), "describe", None))
+def generator_shims() -> dict[str, Callable[..., Any]]:
+    """Operations derived for ``GenerationInterface`` backends, by name."""
+    # Weight transport code is loaded only when a backend client is built.
+    from nemo_rl.weight_sync import collective_weight_synchronizer as collective
+
+    return {
+        "describe": describe_generation,
+        "join_weight_group": collective.join_generation_group,
+        "receive_weights": collective.receive_collective_weights,
+    }
+
+
+def trainer_shims() -> dict[str, Callable[..., Any]]:
+    """Operations derived for ``TQPolicy``-style trainers, by name."""
+    from nemo_rl.weight_sync import collective_weight_synchronizer as collective
+
+    return {
+        "describe": describe_trainer,
+        "join_weight_group": collective.join_trainer_group,
+        "send_weights": collective.send_collective_weights,
+    }
+
+
+def _missing(backend: Any, shims: dict[str, Callable[..., Any]]) -> dict[str, Any]:
+    # Only operations the backend's class does not define itself.
+    return {
+        name: shim
+        for name, shim in shims.items()
+        if not callable(getattr(type(backend), name, None))
+    }
 
 
 def local_generator(generation: Any) -> ComponentClient[GeneratorAPI]:
     """Wrap an in-process generation backend in a ``GeneratorAPI`` client."""
-    describe = None if _own_describe(generation) else describe_generation
-    return ComponentClient(GeneratorAPI, LocalTransport(generation, describe=describe))
+    shims = _missing(generation, generator_shims())
+    return ComponentClient(GeneratorAPI, LocalTransport(generation, shims=shims))
 
 
 def local_trainer(trainer: Any) -> ComponentClient[TrainerAPI]:
     """Wrap an in-process trainer in a ``TrainerAPI`` client."""
-    describe = None if _own_describe(trainer) else describe_trainer
-    return ComponentClient(TrainerAPI, LocalTransport(trainer, describe=describe))
+    shims = _missing(trainer, trainer_shims())
+    return ComponentClient(TrainerAPI, LocalTransport(trainer, shims=shims))
+
+
+def generator_client(handle: Any) -> ComponentClient[GeneratorAPI]:
+    """A ``GeneratorAPI`` client for a backend object, an API view or a client."""
+    if isinstance(handle, ComponentClient):
+        return handle
+    return client_for(handle) or local_generator(handle)
+
+
+def trainer_client(handle: Any) -> ComponentClient[TrainerAPI]:
+    """A ``TrainerAPI`` client for a backend object, an API view or a client."""
+    if isinstance(handle, ComponentClient):
+        return handle
+    return client_for(handle) or local_trainer(handle)
 
 
 def generator_api(handle: Any) -> Any:
     """The controller's ``GeneratorAPI`` view of a backend or an existing client."""
-    if handle is None:
-        return None
-    client = handle if isinstance(handle, ComponentClient) else local_generator(handle)
-    return client.api
+    return None if handle is None else generator_client(handle).api
 
 
 def trainer_api(handle: Any) -> Any:
     """The controller's ``TrainerAPI`` view of a backend or an existing client."""
-    if handle is None:
-        return None
-    client = handle if isinstance(handle, ComponentClient) else local_trainer(handle)
-    return client.api
+    return None if handle is None else trainer_client(handle).api
 
 
 def generator_info(generator: Any) -> GeneratorInfo:

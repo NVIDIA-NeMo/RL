@@ -20,10 +20,15 @@ broadcasts its weights, and generation workers receive them via the
 established NCCL process group.
 
 Lifecycle per sync:
-  1. policy.offload_before_refit()                 -- optional trainer memory release
-  2. policy.broadcast_weights_for_collective()    -- send via NCCL
-     generation.update_weights_from_collective()  -- receive via NCCL
+  1. trainer.offload_before_refit()     -- optional trainer memory release
+  2. trainer.send_weights()             -- send via NCCL     } concurrently,
+     generator.receive_weights()        -- receive via NCCL  } through clients
   3. Verify transfer success
+
+The synchronizer reaches both components through their role-API clients, so the
+generator may be in-process or remote. The functions below implement the
+blocking send/receive/join operations for backend classes that predate them, on
+top of their Ray-future methods.
 
 Policy and generation run on separate GPUs. Trainer offload is disabled by
 default, but large quantized exports can opt in when their temporary tensors
@@ -31,11 +36,14 @@ need more trainer GPU headroom.
 """
 
 from collections.abc import Sequence
+from concurrent.futures import Future
+from concurrent.futures import wait as wait_futures
 from contextlib import nullcontext
 from typing import Any, Optional
 
 import ray
 
+from nemo_rl.components.local import generator_client, local_backend, trainer_client
 from nemo_rl.utils.timer import Timer
 from nemo_rl.weight_sync.interfaces import (
     WeightSynchronizer,
@@ -71,9 +79,13 @@ def _settle_before_propagating(futures, budget_s, what: str) -> None:
     if not futures:
         return
     try:
-        ready, pending = ray.wait(
-            list(futures), num_returns=len(futures), timeout=budget_s
-        )
+        if all(isinstance(future, Future) for future in futures):
+            # A role-API client's call, possibly to another process.
+            _, pending = wait_futures(list(futures), timeout=budget_s)
+        else:
+            ready, pending = ray.wait(
+                list(futures), num_returns=len(futures), timeout=budget_s
+            )
         if pending:
             print(
                 f"  refit: {len(pending)} of {len(futures)} {what} rank(s) had not "
@@ -82,6 +94,98 @@ def _settle_before_propagating(futures, budget_s, what: str) -> None:
             )
     except Exception:  # noqa: BLE001 - the caller's failure is the one that matters
         pass
+
+
+def _settle_budget(refit_timeout_s: Optional[float]) -> float:
+    """How long to let stragglers unwind: their own deadline, plus a little."""
+    return (refit_timeout_s or 60.0) + 30.0
+
+
+def send_collective_weights(
+    policy: Any,
+    *,
+    kv_scales: Optional[dict[str, float]] = None,
+    refit_timeout_s: Optional[float] = None,
+    buffer_size_bytes: Optional[int] = None,
+    num_buffers: Optional[int] = None,
+    use_legacy_packing: bool = False,
+) -> bool:
+    """TrainerAPI.send_weights for a policy with broadcast_weights_for_collective."""
+    futures = policy.broadcast_weights_for_collective(
+        kv_scales=kv_scales,
+        refit_timeout_s=refit_timeout_s,
+        buffer_size_bytes=buffer_size_bytes,
+        num_buffers=num_buffers,
+        use_legacy_packing=use_legacy_packing,
+    )
+    try:
+        ray.get(futures)
+    except BaseException:
+        # Every rank must be out of the old refit before a caller can rebuild over
+        # the survivors; see _settle_before_propagating.
+        _settle_before_propagating(futures, _settle_budget(refit_timeout_s), "train")
+        raise
+    return True
+
+
+def receive_collective_weights(
+    generation: Any, *, refit_timeout_s: Optional[float] = None
+) -> bool:
+    """GeneratorAPI.receive_weights for a backend with update_weights_from_collective."""
+    results = ray.get(
+        generation.update_weights_from_collective(refit_timeout_s=refit_timeout_s)
+    )
+    return all(result for result in results if result is not None)
+
+
+def join_trainer_group(
+    policy: Any,
+    ip: str,
+    port: int,
+    world_size: int,
+    *,
+    train_world_size: int,
+    nccl_peer: str = "nemo",
+) -> bool:
+    """TrainerAPI.join_weight_group for a policy with init_collective."""
+    ray.get(
+        policy.init_collective(
+            ip, port, world_size, train_world_size=train_world_size, nccl_peer=nccl_peer
+        )
+    )
+    return True
+
+
+def join_generation_group(
+    generation: Any, ip: str, port: int, world_size: int, *, train_world_size: int
+) -> bool:
+    """GeneratorAPI.join_weight_group for a backend with init_collective."""
+    ray.get(
+        generation.init_collective(
+            ip, port, world_size, train_world_size=train_world_size
+        )
+    )
+    return True
+
+
+def initialize_collective_refit_metadata(trainer: Any, generator: Any) -> None:
+    """Negotiate the refit tensor layout through the trainer and generator clients."""
+    state_dict_info = trainer.api.prepare_refit_info()
+    prequant_names = generator.api.prepare_refit_info(state_dict_info)
+    if not prequant_names:
+        return
+    if trainer.info.backend != "megatron":
+        raise ValueError(
+            "vllm_cfg.refit_prequantize requires the Megatron policy backend "
+            "(policy.megatron_cfg.enabled=true); the Automodel workers do not "
+            "implement trainer-side pre-quantized refit."
+        )
+    updated_info = trainer.api.enable_refit_prequantize(prequant_names)
+    if updated_info is None:
+        raise RuntimeError(
+            "Trainer-side refit prequantization did not return updated metadata."
+        )
+    generator.api.prepare_refit_info(updated_info)
 
 
 class CollectiveWeightSynchronizer(WeightSynchronizer):
@@ -119,6 +223,9 @@ class CollectiveWeightSynchronizer(WeightSynchronizer):
         self._refit_timeout_s = refit_timeout_s
         self._policy = policy
         self._generation = generation
+        # Role-API clients; an existing client (a remote generator) is used as is.
+        self._trainer = trainer_client(policy)
+        self._generator = generator_client(generation)
         self._train_cluster = train_cluster
         self._inference_cluster = inference_cluster
         self._offload_policy_before_refit = offload_policy_before_refit
@@ -133,7 +240,7 @@ class CollectiveWeightSynchronizer(WeightSynchronizer):
         kv_scales: Optional[dict[str, float]] = None,
     ) -> None:
         if self._offload_policy_before_refit:
-            self._policy.offload_before_refit()
+            self._trainer.api.offload_before_refit()
 
         timer_context = (
             timer.time("prepare_for_generation/transfer_and_update_weights")
@@ -141,27 +248,32 @@ class CollectiveWeightSynchronizer(WeightSynchronizer):
             else nullcontext()
         )
         with timer_context:
-            sender_spec = self._generation.get_collective_sender_spec()
-            futures_train = self._policy.broadcast_weights_for_collective(
-                kv_scales=kv_scales,
-                refit_timeout_s=self._refit_timeout_s,
-                buffer_size_bytes=sender_spec.buffer_size_bytes,
-                num_buffers=sender_spec.num_buffers,
-                use_legacy_packing=sender_spec.use_legacy_packing,
-            )
-            futures_inference = self._generation.update_weights_from_collective(
-                refit_timeout_s=self._refit_timeout_s
-            )
+            sender_spec = self._generator.api.get_collective_sender_spec()
+            # Both halves must run at once: each blocks until the broadcast completes.
+            futures_train = [
+                self._trainer.submit(
+                    "send_weights",
+                    kv_scales=kv_scales,
+                    refit_timeout_s=self._refit_timeout_s,
+                    buffer_size_bytes=sender_spec.buffer_size_bytes,
+                    num_buffers=sender_spec.num_buffers,
+                    use_legacy_packing=sender_spec.use_legacy_packing,
+                )
+            ]
+            futures_inference = [
+                self._generator.submit(
+                    "receive_weights", refit_timeout_s=self._refit_timeout_s
+                )
+            ]
 
             try:
-                ray.get(futures_train)
+                futures_train[0].result()
             except BaseException:
                 # Every rank must be out of the old refit before the caller can rebuild
                 # over the survivors; see _settle_before_propagating. BOTH sides: the
-                # rebuild dispatches init_collective to the generation ranks too, and
-                # ray.get(futures_train) raising leaves futures_inference running. Settling
-                # only the train half is the same half-applied fix as the widened
-                # signatures in design_vllm_fault_tolerance.md section 8.5.5.
+                # rebuild dispatches init_collective to the generation ranks too, and a
+                # failed send leaves the receive running. (send_weights has already
+                # settled its own ranks, so the train half returns at once.)
                 _settle_before_propagating(
                     futures_train, self._settle_budget_s(), "train"
                 )
@@ -169,8 +281,7 @@ class CollectiveWeightSynchronizer(WeightSynchronizer):
                     futures_inference, self._settle_budget_s(), "generation"
                 )
                 raise
-            results = ray.get(futures_inference)
-            update_success = all(result for result in results if result is not None)
+            update_success = futures_inference[0].result()
 
             if not update_success:
                 raise RuntimeError(
@@ -193,6 +304,7 @@ class CollectiveWeightSynchronizer(WeightSynchronizer):
     def rebind_generation(self, generation: Any) -> None:
         """Use a new copy of the generation and apply the current membership to it."""
         self._generation = generation
+        self._generator = generator_client(generation)
         if self._built_membership is not None:
             generation.set_refit_membership(self._built_membership)
 
@@ -214,7 +326,10 @@ class CollectiveWeightSynchronizer(WeightSynchronizer):
         transport that REQUIRES a worker group, so a missing one there is a
         misconfiguration that should fail loudly rather than silently degrade.
         """
-        worker_group = getattr(self._generation, "worker_group", None)
+        # A remote generator exposes no worker group: no membership to track.
+        worker_group = getattr(
+            local_backend(self._generation, required=False), "worker_group", None
+        )
         if worker_group is None:
             return None
         return desired_membership(
@@ -228,27 +343,36 @@ class CollectiveWeightSynchronizer(WeightSynchronizer):
         # prepare_refit_info is called before init_collective. This matches
         # distillation.py ordering. Neither call depends on the other today,
         # but we document this as the canonical ordering for future reference.
-        initialize_refit_metadata(self._policy, self._generation)
+        initialize_collective_refit_metadata(self._trainer, self._generator)
 
         ip, port = self._train_cluster.get_master_address_and_port()
         train_world_size = self._train_cluster.world_size()
-        inference_world_size = self._generation.get_inference_world_size()
+        inference_world_size = self._generator.info.world_size
         if inference_world_size is None:
             inference_world_size = self._inference_cluster.world_size()
         world_size = train_world_size + inference_world_size
 
-        sender_spec = self._generation.get_collective_sender_spec()
-        futures_train = self._policy.init_collective(
-            ip,
-            port,
-            world_size,
-            train_world_size=train_world_size,
-            nccl_peer=sender_spec.nccl_peer,
-        )
-        futures_inference = self._generation.init_collective(
-            ip, port, world_size, train_world_size=train_world_size
-        )
-        ray.get(futures_train + futures_inference)
+        sender_spec = self._generator.api.get_collective_sender_spec()
+        # Both sides rendezvous on one communicator, so both must be joining at once.
+        joins = [
+            self._trainer.submit(
+                "join_weight_group",
+                ip,
+                port,
+                world_size,
+                train_world_size=train_world_size,
+                nccl_peer=sender_spec.nccl_peer,
+            ),
+            self._generator.submit(
+                "join_weight_group",
+                ip,
+                port,
+                world_size,
+                train_world_size=train_world_size,
+            ),
+        ]
+        for join in joins:
+            join.result()
         # Recorded so the first reconcile can tell "unchanged" from "never built".
         self._built_membership = self._desired_membership([], train_world_size)
 
@@ -260,7 +384,7 @@ class CollectiveWeightSynchronizer(WeightSynchronizer):
         there is nothing bounding them, so fall back to a fixed wait rather than blocking
         the recovery indefinitely.
         """
-        return (self._refit_timeout_s or 60.0) + 30.0
+        return _settle_budget(self._refit_timeout_s)
 
     def reconcile_communicator(
         self, absent_shards: Sequence[int], force: bool = False
@@ -336,6 +460,8 @@ class CollectiveWeightSynchronizer(WeightSynchronizer):
         # ActorDiedError out of reconcile_communicator after the rebuild had already
         # succeeded. Every collective-transport recovery variant failed and every
         # nccl_reshard one passed, because _build on that side records it first.
+        # Membership exists only for an in-process generator (see _desired_membership),
+        # so the rebuild below uses its Ray-level methods directly.
         self._generation.set_refit_membership(membership)
 
         # Re-run for the whole fleet, not just for new shards. A restarted engine has no
