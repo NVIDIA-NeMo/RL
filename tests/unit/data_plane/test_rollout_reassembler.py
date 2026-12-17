@@ -72,6 +72,10 @@ from nemo_rl.experience.reward_penalties import RewardLogContext  # noqa: E402
 from nemo_rl.experience.rollout_reassembler import RolloutReassembler  # noqa: E402
 from nemo_rl.experience.route_assembly import RouteLayout  # noqa: E402
 from nemo_rl.experience.route_plan import decode_route_plan  # noqa: E402
+from nemo_rl.models.generation.megatron.route_fragments import (  # noqa: E402
+    DecodeRoutes,
+    PrefillRoutes,
+)
 from nemo_rl.models.generation.megatron.token_capture import (  # noqa: E402
     TQMegatronTokenStager,
 )
@@ -898,8 +902,49 @@ def test_finalize_group_publishes_routed_experts(tq_client, r3_partitions):
     assert bool(placeholder.eq(-1).all().item())
 
 
-def _stage_minf_call(stager, admission, *, prompt, generated, routes):
-    """Stage one MInf call the way the serving worker does and return its coords."""
+class _PrefillRoutes:
+    """The prompt routes prefill engines staged, keyed by request uid (in memory)."""
+
+    def __init__(self):
+        self.staged = {}
+
+    def take(self, request_uid):
+        return self.staged.pop(request_uid)
+
+    def discard(self, request_uid):
+        self.staged.pop(request_uid, None)
+
+
+def _stage_minf_call(
+    stager, admission, *, prompt, generated, routes, prefill_routes=None
+):
+    """Stage one MInf call the way the serving worker does and return its coords.
+
+    With ``prefill_routes``, stages it as Megatron prefill/decode engines behind
+    Dynamo do: the prefill engine stages the prompt's routes under the request's
+    uid, and the decode engine's adapter stages the finished call with its own
+    routes, from the prompt's end, through ``stage_completed``.
+    """
+    if prefill_routes is not None:
+        uid = f"chatcmpl-{admission.model_call_id}"
+        prefill_routes.staged[uid] = PrefillRoutes(
+            token_offset=0,
+            routes=torch.as_tensor(routes[: len(prompt)]).to(torch.int32),
+            weight_version=4,
+        )
+        coords = stager.stage_completed(
+            admission.model_dump(mode="json"),
+            prompt_token_ids=prompt,
+            generated_token_ids=generated,
+            generated_log_probs=[-0.1] * len(generated),
+            policy_epoch=[[0, 4]],
+            decode_routes=DecodeRoutes(
+                request_uid=uid, token_offset=len(prompt), routes=routes[len(prompt) :]
+            ),
+        )
+        assert not prefill_routes.staged  # Joined and cleared.
+        assert coords["disposition"] == "staged", coords
+        return coords
     result = stager.stage(
         f"minf-{admission.model_call_id}",
         SimpleNamespace(
@@ -936,8 +981,9 @@ def _manifest_from_coords(coords: dict, *, mode: str) -> CallRecord:
     )
 
 
+@pytest.mark.parametrize("dynamo", [False, True], ids=["engine_stager", "dynamo"])
 def test_finalize_group_publishes_minf_routes_staged_through_the_stager(
-    tq_client, r3_partitions
+    tq_client, r3_partitions, dynamo
 ):
     """MInf ``[T - 1, L, K]`` routes survive stager -> TQ -> reassembler end to end.
 
@@ -945,13 +991,17 @@ def test_finalize_group_publishes_minf_routes_staged_through_the_stager(
     runs _delta_align_minf_routing_indices) and asserts the published
     ``[B, S, L, K]`` tensor. Call 1's last token is sampled but never fed in,
     so only call 2's prefill routes it; call 2's leading boundary row fills
-    that slot, leaving ``-1`` only on the row's final token.
+    that slot, leaving ``-1`` only on the row's final token. Behind Dynamo the
+    prefill and decode engines each report their own routes, and the decode
+    engine's stager joins them into the same rows.
     """
-    group_id = "grpr3minf"
+    group_id = f"grpr3minf{int(dynamo)}"
     rollout_id = f"{group_id}_g0"
+    prefill_routes = _PrefillRoutes() if dynamo else None
     stager = TQMegatronTokenStager(
         TQTokenSink(tq_client, staging_partition=_R3_STAGING),
         require_routed_experts=True,
+        prefill_routes=prefill_routes,
     )
     # Call 1: text root, prompt [10, 11] + generated [12, 13] -> 4 tokens, 3 routed.
     routes_c1 = np.arange(3 * 2 * 2, dtype=np.int16).reshape(3, 2, 2)
@@ -963,6 +1013,7 @@ def test_finalize_group_publishes_minf_routes_staged_through_the_stager(
         prompt=[10, 11],
         generated=[12, 13],
         routes=routes_c1,
+        prefill_routes=prefill_routes,
     )
     # Call 2: continuation over the 4-token prefix plus a new user turn
     # [20, 21] and generated [22] -> 7 tokens, 6 routed, staged rows 3..6
@@ -982,6 +1033,7 @@ def test_finalize_group_publishes_minf_routes_staged_through_the_stager(
         prompt=[10, 11, 12, 13, 20, 21],
         generated=[22],
         routes=routes_c2,
+        prefill_routes=prefill_routes,
     )
     receipt = nemo_gym.RolloutReceipt(
         capture_key=rollout_id,

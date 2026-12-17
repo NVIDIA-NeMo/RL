@@ -581,14 +581,14 @@ def test_a_user_supplied_engine_role_is_refused_by_both_classes(dynamo) -> None:
         )
 
 
-def test_megatron_generation_refuses_router_replay_behind_dynamo() -> None:
-    """The KV handoff carries no routing-replay buffers, so the switch refuses router replay."""
+def test_megatron_generation_refuses_router_replay_behind_dynamo_without_gym() -> None:
+    """Only NeMo-Gym's captured calls stage routes; frontend rollouts return none."""
     generation = _megatron_config()
     master_config = _master_config(generation)
     master_config.policy["router_replay"] = {"enabled": True}
     with pytest.raises(
         ValueError,
-        match="router_replay.enabled must be false when policy.generation.dynamo=true",
+        match="needs env.should_use_nemo_gym=true",
     ):
         resolve_generation_class(generation).validate_settings(master_config)
 

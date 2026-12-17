@@ -982,17 +982,20 @@ def test_stage_dynamo_gym_call_uses_the_capture_stager():
             generated_token_ids=[2],
             generated_log_probs=[-0.1],
             policy_epoch=None,
+            decode_routes=None,
         )
 
     stager = MagicMock()
     stager.stage_completed.return_value = {"row": 3}
     worker._dynamo_gym_stager = stager
+    routes = object()
     coords = worker.stage_dynamo_gym_call(
         {"mode": "text"},
         prompt_token_ids=[1],
         generated_token_ids=[2],
         generated_log_probs=[-0.1],
         policy_epoch=[[0, 7]],
+        decode_routes=routes,
     )
 
     assert coords == {"row": 3}
@@ -1002,7 +1005,19 @@ def test_stage_dynamo_gym_call_uses_the_capture_stager():
         generated_token_ids=[2],
         generated_log_probs=[-0.1],
         policy_epoch=[[0, 7]],
+        decode_routes=routes,
     )
+
+
+def test_discard_dynamo_prefill_routes_goes_to_the_capture_stager():
+    worker = _bare_worker(role="decode")
+    worker._dynamo_gym_stager = None
+    worker.discard_dynamo_prefill_routes("uid-1")  # Capture off: nothing to drop.
+
+    stager = MagicMock()
+    worker._dynamo_gym_stager = stager
+    worker.discard_dynamo_prefill_routes("uid-1")
+    stager.discard_prefill_routes.assert_called_once_with("uid-1")
 
 
 @pytest.fixture
@@ -1010,10 +1025,12 @@ def capture_env(monkeypatch):
     """A built engine and faked TQ pieces for setup_token_capture."""
     import nemo_rl.data_plane as data_plane
     import nemo_rl.data_plane.tq_token_sink as tq_token_sink
+    import nemo_rl.models.generation.megatron.route_fragments as route_fragments
     import nemo_rl.models.generation.megatron.token_capture as token_capture
 
     clients: list = []
     stagers: list = []
+    route_stores: list = []
 
     def build_client(dp_cfg, **kwargs):
         clients.append((dp_cfg, kwargs))
@@ -1027,15 +1044,35 @@ def capture_env(monkeypatch):
     monkeypatch.setattr(tq_token_sink, "TQTokenSink", MagicMock(name="TQTokenSink"))
     monkeypatch.setattr(token_capture, "TQMegatronTokenStager", stager_cls)
 
-    def make(role, *, coordinator=True):
+    def route_store(dp_client, *, staging_partition):
+        route_stores.append(staging_partition)
+        return SimpleNamespace(partition=staging_partition)
+
+    monkeypatch.setattr(tq_token_sink, "TQStagingStore", route_store)
+    monkeypatch.setattr(
+        route_fragments,
+        "TQPrefillRouteStager",
+        lambda store, **kwargs: SimpleNamespace(store=store, **kwargs),
+    )
+    monkeypatch.setattr(
+        route_fragments,
+        "TQPrefillRouteSource",
+        lambda store: SimpleNamespace(store=store),
+    )
+
+    def make(role, *, coordinator=True, router_replay=False):
         worker = _bare_worker(role=role)
+        worker._router_replay_enabled = router_replay
+        worker._gen_model = lambda: "gen-model"
         worker._init_inference_engine_state()
         # A spec'd engine: an attribute the base class would set is visible.
         engine = types.SimpleNamespace(is_mp_coordinator=coordinator)
         worker.dynamic_inference_engine = engine
         return worker, engine
 
-    return SimpleNamespace(make=make, clients=clients, stagers=stagers)
+    return SimpleNamespace(
+        make=make, clients=clients, stagers=stagers, route_stores=route_stores
+    )
 
 
 def test_token_capture_attaches_no_engine_hooks_behind_dynamo(capture_env):
@@ -1058,6 +1095,59 @@ def test_token_capture_attaches_no_engine_hooks_behind_dynamo(capture_env):
     # A repeat call builds nothing more.
     worker.setup_token_capture({"dp": 1}, "staging")
     assert len(capture_env.stagers) == 1
+
+
+@pytest.fixture
+def route_dims(monkeypatch):
+    import nemo_rl.models.megatron.router_replay as router_replay_module
+
+    monkeypatch.setattr(
+        router_replay_module,
+        "router_replay_dimensions_for_model",
+        lambda model: (4, 2) if model == "gen-model" else None,
+    )
+
+
+@pytest.mark.parametrize("router_replay", [False, True])
+def test_the_decode_stager_joins_the_prompt_routes_with_router_replay(
+    capture_env, route_dims, router_replay
+):
+    """With router replay the decode stager takes the prompt's routes from TQ."""
+    worker, engine = capture_env.make("decode", router_replay=router_replay)
+
+    worker.setup_token_capture({"dp": 1}, "staging")
+
+    ((_, kwargs),) = capture_env.stagers
+    source = kwargs.pop("prefill_routes")
+    assert kwargs == {
+        "require_routed_experts": router_replay,
+        "expected_route_dims": (4, 2) if router_replay else None,
+    }
+    if router_replay:
+        assert source.store.partition == "staging_prefill_routes"
+        assert capture_env.route_stores == ["staging_prefill_routes"]
+    else:
+        assert source is None and capture_env.route_stores == []
+    assert not hasattr(engine, "routing_stager")
+
+
+def test_the_prefill_leader_stages_the_prompt_routes_with_router_replay(
+    capture_env, route_dims
+):
+    """Only the prefill engine records the prompt's routes; its leader stages them."""
+    worker, engine = capture_env.make("prefill", router_replay=True)
+
+    worker.setup_token_capture({"dp": 1}, "staging")
+
+    assert engine.routing_stager.store.partition == "staging_prefill_routes"
+    assert engine.routing_stager.expected_route_dims == (4, 2)
+    # It stages no call, so it builds no call stager.
+    assert capture_env.stagers == [] and worker._dynamo_gym_stager is None
+    assert len(capture_env.clients) == 1
+
+    # A repeat call builds nothing more.
+    worker.setup_token_capture({"dp": 1}, "staging")
+    assert len(capture_env.clients) == 1
 
 
 @pytest.mark.parametrize(

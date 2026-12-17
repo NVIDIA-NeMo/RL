@@ -46,6 +46,7 @@ if TYPE_CHECKING:
 
     from nemo_rl.data.captured_media import MediaColumnSpec
     from nemo_rl.data_plane.interfaces import DataPlaneConfig
+    from nemo_rl.models.generation.megatron.route_fragments import DecodeRoutes
     from nemo_rl.models.generation.megatron.token_capture import (
         TQMegatronTokenStager,
     )
@@ -473,10 +474,12 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
         Unlike the base class, no ``prompt_preparer`` or ``payload_stager``
         goes on the engine: behind Dynamo the frontend splices the capture
         prefix and the adapter stages the finished call, so an engine-side
-        hook would only see calls it must not touch. Only a decode engine's
-        rank zero builds the stager (and its TQ client): prefill engines
-        generate nothing and never stage. Every rank still marks capture set
-        up, so ``set_rollout_weight_version`` stamps prefill engines too.
+        hook would only see calls it must not touch. A decode engine's rank
+        zero builds the stager (and its TQ client). A prefill engine generates
+        nothing and stages no call; with router replay, its rank zero sets the
+        engine's ``routing_stager`` instead, since only it records the prompt's
+        routes. Every rank still marks capture set up, so
+        ``set_rollout_weight_version`` stamps prefill engines too.
 
         Raises:
             NotImplementedError: For media capture, which these engines do not serve.
@@ -496,24 +499,62 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
                 "Megatron token capture requires an initialized inference engine"
             )
         self._token_capture_enabled = True
-        if self._disaggregation_role != "decode" or not engine.is_mp_coordinator:
+        if not engine.is_mp_coordinator:
             return None
-        if self._dynamo_gym_stager is not None:
+        role = self._disaggregation_role
+        if role == "prefill" and not self._router_replay_enabled:
+            return None
+        if (
+            self._dynamo_gym_stager is not None
+            or getattr(engine, "routing_stager", None) is not None
+        ):
             return None
 
         from nemo_rl.data_plane import build_data_plane_client
-        from nemo_rl.data_plane.tq_token_sink import TQTokenSink
+        from nemo_rl.data_plane.tq_token_sink import TQStagingStore, TQTokenSink
+        from nemo_rl.models.generation.megatron.route_fragments import (
+            TQPrefillRouteSource,
+            TQPrefillRouteStager,
+            prefill_route_partition,
+        )
         from nemo_rl.models.generation.megatron.token_capture import (
             TQMegatronTokenStager,
         )
 
+        expected_route_dims = None
+        if self._router_replay_enabled:
+            from nemo_rl.models.megatron.router_replay import (
+                router_replay_dimensions_for_model,
+            )
+
+            expected_route_dims = router_replay_dimensions_for_model(self._gen_model())
+
         # Own no segment, as the base class's capture does.
         dp_client = build_data_plane_client(dp_cfg, bootstrap=False, segment_size=0)
+        route_store = (
+            TQStagingStore(
+                dp_client, staging_partition=prefill_route_partition(staging_partition)
+            )
+            if self._router_replay_enabled
+            else None
+        )
+        if role == "prefill":
+            # The prompt's routes, which only this engine records (the handoff
+            # carries none): Megatron-LM hands each handoff's to this stager.
+            engine.routing_stager = TQPrefillRouteStager(
+                route_store, expected_route_dims=expected_route_dims
+            )
+            return None
         self._dynamo_gym_stager = TQMegatronTokenStager(
             TQTokenSink(dp_client, staging_partition=staging_partition),
-            # Router replay is refused behind Dynamo
-            # (MegatronDynamoGeneration.validate_settings).
-            require_routed_experts=False,
+            # The decode engine's final record carries its own routes from the
+            # prompt's end; the stager joins them with the prompt's, which the
+            # prefill engine staged under the same request uid.
+            require_routed_experts=self._router_replay_enabled,
+            expected_route_dims=expected_route_dims,
+            prefill_routes=(
+                TQPrefillRouteSource(route_store) if route_store is not None else None
+            ),
         )
         return None
 
@@ -525,6 +566,7 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
         generated_token_ids: list[int],
         generated_log_probs: list[float],
         policy_epoch: Optional[list[list[int]]],
+        decode_routes: Optional["DecodeRoutes"],
     ) -> dict[str, Any]:
         """Stage a NeMo-Gym call this engine's Dynamo adapter served; return its coords.
 
@@ -546,7 +588,18 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
             generated_token_ids=generated_token_ids,
             generated_log_probs=generated_log_probs,
             policy_epoch=policy_epoch,
+            decode_routes=decode_routes,
         )
+
+    def discard_dynamo_prefill_routes(self, request_uid: str) -> None:
+        """Drop the prompt routes a prefill engine staged for a call that stages none.
+
+        Runs on a decode engine's rank zero, off the inference loop. A no-op
+        without router replay.
+        """
+        stager = self._dynamo_gym_stager
+        if stager is not None:
+            stager.discard_prefill_routes(request_uid)
 
     def _start_dynamo_event_reporter(
         self, parent_event_address: str

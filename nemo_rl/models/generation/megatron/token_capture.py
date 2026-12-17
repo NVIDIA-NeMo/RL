@@ -32,7 +32,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
@@ -47,6 +47,11 @@ from nemo_rl.data_plane.tq_token_sink import (
 from nemo_rl.experience.route_assembly import (
     ROUTE_MISSING_SENTINEL,
     boundary_route_rows,
+)
+from nemo_rl.models.generation.megatron.route_fragments import (
+    DecodeRoutes,
+    TQPrefillRouteSource,
+    join_routes,
 )
 from nemo_rl.models.generation.openai_server_utils import replace_prefix_tokens
 from nemo_rl.utils.routed_experts_codec import encode_routed_experts
@@ -456,6 +461,7 @@ class TQMegatronTokenStager:
         *,
         require_routed_experts: bool = False,
         expected_route_dims: tuple[int, int] | None = None,
+        prefill_routes: TQPrefillRouteSource | None = None,
     ) -> None:
         # Deferred: nemo_gym is an optional extra absent in non-gym runs.
         from nemo_gym.token_id_capture.adapters.megatron import (
@@ -474,6 +480,9 @@ class TQMegatronTokenStager:
         )
         self._require_routed_experts = require_routed_experts
         self._expected_route_dims = expected_route_dims
+        # Behind Dynamo with router replay: the prompt routes prefill engines
+        # staged, joined with each decode call's own (stage_completed).
+        self._prefill_routes = prefill_routes
         # MInf hands over float32 pixels; the sink's column is pinned to the
         # vision encoder's weight dtype (the trainer casts pixels to it before
         # encoding anyway), so cast once here and stage half the bytes.
@@ -568,6 +577,35 @@ class TQMegatronTokenStager:
                 return self._stage_result(coords)
             return None
 
+    def _routed_experts_extras(
+        self, routing_indices: Any, *, total_tokens: int, prev_len: int
+    ) -> dict[str, Any] | None:
+        """The capture extras carrying a call's routes in Gym's delta-token layout.
+
+        Args:
+            routing_indices: MInf's ``[T - 1, L, K]`` routes, or None.
+            total_tokens: Prompt plus generated tokens (``T``).
+            prev_len: The admission's ``prev_len``.
+
+        Raises:
+            ValueError: Routes are missing while router replay is enabled, or
+                malformed.
+        """
+        if routing_indices is None:
+            if self._require_routed_experts:
+                raise ValueError(
+                    "MInf payload carries no routing_indices while router replay "
+                    "is enabled"
+                )
+            return None
+        routed_experts = _delta_align_minf_routing_indices(
+            routing_indices,
+            total_tokens=total_tokens,
+            prev_len=prev_len,
+            expected_route_dims=self._expected_route_dims,
+        )
+        return {"routed_experts": encode_routed_experts(routed_experts)}
+
     def stage_completed(
         self,
         admission: dict[str, Any],
@@ -576,6 +614,7 @@ class TQMegatronTokenStager:
         generated_token_ids: list[int],
         generated_log_probs: list[float],
         policy_epoch: Any,
+        decode_routes: Optional[DecodeRoutes] = None,
     ) -> dict[str, Any]:
         """Stage a call the engine served outside its own stager; return its coords.
 
@@ -591,32 +630,82 @@ class TQMegatronTokenStager:
             generated_token_ids: The tokens it generated.
             generated_log_probs: Their log probabilities.
             policy_epoch: The final record's ``(token_index, epoch)`` boundaries.
+            decode_routes: With router replay, the decode engine's routes from
+                the prompt's end. They are joined with the prompt's routes, which
+                the prefill engine staged under the same request uid
+                (``prefill_routes``), into the call's ``[T - 1, L, K]`` routes.
+                None with router replay off.
         """
         # Deferred: nemo_gym is an optional extra absent in non-gym runs.
         from nemo_gym.token_id_capture.staging.records import CaptureAdmission
 
+        weight_version = self._weight_version(
+            SimpleNamespace(policy_epoch=policy_epoch)
+        )
         call = self._capture.begin_call(
             CaptureAdmission.model_validate(admission),
-            weight_version=self._weight_version(
-                SimpleNamespace(policy_epoch=policy_epoch)
-            ),
+            weight_version=weight_version,
         )
+        total_tokens = len(prompt_token_ids) + len(generated_token_ids)
         try:
-            # DRAFT: routing_indices are not staged; router replay stays refused
-            # for Megatron engines behind Dynamo.
+            extras = self._routed_experts_extras(
+                self._join_prefill_routes(
+                    decode_routes,
+                    prompt_len=len(prompt_token_ids),
+                    total_tokens=total_tokens,
+                    weight_version=weight_version,
+                ),
+                total_tokens=total_tokens,
+                prev_len=call.admission.prev_len,
+            )
             coords = self._capture.complete_call(
                 call,
                 prompt_token_ids=prompt_token_ids,
                 generated_token_ids=generated_token_ids,
                 generated_logprobs=generated_log_probs,
-                extras=None,
+                extras=extras,
                 attachments=None,
             )
-        except (TypeError, ValueError, RuntimeError) as error:
+        except (TypeError, ValueError, RuntimeError, TimeoutError) as error:
             coords = self._capture.fail_call(
                 call, reason=f"{type(error).__name__}: {error}"
             )
         return coords.model_dump(mode="json")
+
+    def discard_prefill_routes(self, request_uid: str) -> None:
+        """Drop the prompt routes staged for a call this stager will not stage."""
+        if self._prefill_routes is not None:
+            self._prefill_routes.discard(request_uid)
+
+    def _join_prefill_routes(
+        self,
+        decode_routes: Optional[DecodeRoutes],
+        *,
+        prompt_len: int,
+        total_tokens: int,
+        weight_version: int,
+    ) -> Optional[torch.Tensor]:
+        """The call's ``[T - 1, L, K]`` routes: the prefill engine's, then the decode engine's.
+
+        Raises:
+            ValueError: Decode routes arrived without a prefill route source, or
+                the two do not join (see :func:`join_routes`).
+            TimeoutError: The prefill engine's routes never arrived.
+        """
+        if decode_routes is None:
+            return None
+        if self._prefill_routes is None:
+            raise ValueError(
+                "decode routes arrived, but this stager reads no prefill routes"
+            )
+        prefill = self._prefill_routes.take(decode_routes.request_uid)
+        return join_routes(
+            prefill,
+            decode_routes,
+            prompt_len=prompt_len,
+            total_tokens=total_tokens,
+            weight_version=weight_version,
+        )
 
     def _cast_media_pixels(
         self, media_tensors: dict[str, Any] | None
@@ -655,21 +744,11 @@ class TQMegatronTokenStager:
         generated_token_ids, generated_logprobs = self._adapter.extract_generation(
             payload
         )
-        routing_indices = getattr(payload, "routing_indices", None)
-        if routing_indices is None and self._require_routed_experts:
-            raise ValueError(
-                "MInf offloaded payload carries no routing_indices while router "
-                "replay is enabled"
-            )
-        extras = None
-        if routing_indices is not None:
-            routed_experts = _delta_align_minf_routing_indices(
-                routing_indices,
-                total_tokens=len(prompt_token_ids) + len(generated_token_ids),
-                prev_len=call.admission.prev_len,
-                expected_route_dims=self._expected_route_dims,
-            )
-            extras = {"routed_experts": encode_routed_experts(routed_experts)}
+        extras = self._routed_experts_extras(
+            getattr(payload, "routing_indices", None),
+            total_tokens=len(prompt_token_ids) + len(generated_token_ids),
+            prev_len=call.admission.prev_len,
+        )
         try:
             media = _new_media_tensors(payload, minf_params)
         except (TypeError, ValueError, RuntimeError) as error:
