@@ -1025,6 +1025,40 @@ def test_actor_registry_honors_system_flag(use_system_executable):
         assert envs["nemo_rl.environments.nemo_gym.NemoGym"].startswith(expected_prefix)
 
 
+@pytest.mark.parametrize(
+    "uv_frozen, expected_flag",
+    [
+        pytest.param(None, "--locked", id="unset"),
+        pytest.param("0", "--locked", id="falsy"),
+        pytest.param("1", "--frozen", id="enabled"),
+    ],
+)
+def test_py_executables_and_registry_honor_uv_frozen(
+    uv_frozen: str | None, expected_flag: str
+):
+    env = {k: v for k, v in os.environ.items() if k != "UV_FROZEN"}
+    env["NEMO_RL_PY_EXECUTABLES_SYSTEM"] = "0"
+    if uv_frozen is not None:
+        env["UV_FROZEN"] = uv_frozen
+    result = subprocess.run(
+        [sys.executable, "-c", _REGISTRY_PROBE],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout.strip().splitlines()[-1])
+
+    expected_prefix = f"uv run {expected_flag} "
+    uv_constants = {k: v for k, v in payload["constants"].items() if k != "SYSTEM"}
+    assert "BASE" in uv_constants
+    for name, cmd in uv_constants.items():
+        assert cmd.startswith(expected_prefix), (name, cmd)
+    for fqn, cmd in payload["envs"].items():
+        if cmd != payload["constants"]["SYSTEM"]:
+            assert cmd.startswith(expected_prefix), (fqn, cmd)
+
+
 def test_init_ray_worker_setup_drops_srun_env_in_trtllm_workers_only():
     """TRT-LLM's MPI_Init breaks under srun's launcher env; other workers keep it."""
     from nemo_rl.distributed.virtual_cluster import init_ray
