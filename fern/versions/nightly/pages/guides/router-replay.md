@@ -20,7 +20,7 @@ policy:
 When Router Replay is enabled with vLLM, NeMo RL configures rollout generation to return routed expert indices by setting `enable_return_routed_experts=True` in the vLLM kwargs. The generation payload is then carried through the normal rollout and policy data path as the `routed_experts` field.
 
 Keep `policy.generation.vllm_cfg.enable_prefix_caching=true` with Router Replay.
-vLLM stores the routed experts next to its prefix-cache blocks and returns them for cached prefix tokens too, so it refuses to return routed experts with prefix caching off.
+vLLM stores the routed experts next to its prefix-cache blocks and returns them for cached prefix tokens too, so it refuses to return routed experts with prefix caching off. NeMo RL rejects that combination at or before engine creation.
 
 ### Megatron Inference generation
 
@@ -60,13 +60,11 @@ examples/configs/recipes/llm/grpo-qwen3-30ba3b-10n8g-megatron-cp2-r3-async-singl
 
 ### Automodel Policy Backend
 
-Use [vLLM generation](#vllm-generation) with synchronous GRPO (`examples/run_grpo.py`) or native SingleController GRPO (`examples/run_single_controller.py`).
 With the automodel backend, enabling Router Replay builds every Automodel MoE gate with a replay hook (`moe_overrides.enable_routing_replay`) and replays the rollout routes in the `get_logprobs` forward and in the training forward and backward.
 Reference-policy logprobs never replay rollout routes. Current requirements:
 
 - The model must use an Automodel MoE implementation; the HF / `force_hf` path has no replay hooks and fails at worker setup. A gate class that builds a replay hook but never consults it fails with a `RuntimeError` at the first replayed forward instead of silently routing live.
-- With context parallelism, each rank replays only the routes for its local tokens.
-- Sequence packing, `automodel_cfg.sequence_parallel`, and `token_capture.defer_routed_experts_to_policy` are not supported and fail at setup.
+- Sequence packing and `automodel_cfg.sequence_parallel` are not supported yet and fail at setup, as does `token_capture.defer_routed_experts_to_policy`.
 - vLLM may emit one route slot per MoE layer or one per decoder layer (hybrid models such as NemotronH); both layouts are mapped to the gates automatically.
 - Batch padding is never replayed. Rows other than all-`-1` missing routes that are partially negative, out of range, or repeat an expert are rejected as corrupt.
 

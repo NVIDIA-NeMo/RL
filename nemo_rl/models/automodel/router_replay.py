@@ -59,7 +59,9 @@ def validate_automodel_router_replay_config(config: PolicyConfig) -> None:
     Raises:
         ValueError: If generation is not vLLM (the only backend that returns routes),
             or policy.automodel_cfg is disabled.
-        NotImplementedError: If sequence packing or sequence parallelism is on.
+        NotImplementedError: If sequence packing or sequence
+            parallelism is on; the gate would then see tokens that do not line up with
+            the ``[batch, seq]`` routes.
     """
     if not router_replay_enabled(config):
         return
@@ -305,12 +307,12 @@ def replay_routes(
 
 
 def microbatch_replay_context(
-    gates: list[ReplayGate] | None,
+    gates: Optional[list[ReplayGate]],
     processed_mb: ProcessedMicrobatch,
     *,
     cp_sharder: ContextParallelSharder | None,
 ) -> AbstractContextManager[None]:
-    """Replay rollout routes in the same local token order as the model forward."""
+    """Replay the microbatch's rollout routes on ``gates``; a no-op when ``gates`` is None."""
     if gates is None:
         return nullcontext()
     routed_experts = microbatch_routed_experts(
