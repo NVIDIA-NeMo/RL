@@ -422,32 +422,24 @@ def test_sft_rejects_unsupported_context_parallelism(policy, message):
 
 
 @pytest.mark.parametrize("val_micro_batch_size,raises", [(1, True), (2, False)])
-def test_setup_checks_val_micro_batch_size_for_automodel_pipeline_parallel(
+def test_sft_checks_val_micro_batch_size_for_automodel_pipeline_parallel(
     mock_components, val_micro_batch_size, raises
 ):
-    master_config = mock_components["master_config"]
-    master_config.sft.val_micro_batch_size = val_micro_batch_size
-    master_config.data = {"shuffle": False, "num_workers": 0}
-    master_config.logger = {}
-    master_config.policy.update(
+    config = mock_components["master_config"]
+    config.sft.val_micro_batch_size = val_micro_batch_size
+    config.data = {"train": {}}
+    config.policy.update(
         {
             "automodel_cfg": {"enabled": True, "pipeline_parallel_size": 2},
             "train_micro_batch_size": 2,
         }
     )
 
-    with patch(
-        "nemo_rl.algorithms.sft.Logger",
-        side_effect=AssertionError("setup continued into logger initialization"),
-    ):
-        if raises:
-            ctx = pytest.raises(ValueError, match=r"sft\.val_micro_batch_size to equal")
-        else:
-            ctx = pytest.raises(
-                AssertionError, match="setup continued into logger initialization"
-            )
-        with ctx:
-            setup(master_config, mock_components["tokenizer"], MagicMock(), None)
+    if raises:
+        with pytest.raises(ValueError, match=r"sft\.val_micro_batch_size to equal"):
+            check_incompatible_config(config, entrypoint=EntryPoint.SFT)
+    else:
+        check_incompatible_config(config, entrypoint=EntryPoint.SFT)
 
 
 @pytest.mark.parametrize(
@@ -504,49 +496,20 @@ def test_direct_packed_sft_requires_megatron(megatron):
         ({}, {"val_micro_batch_size": 2}, "requires sft.val_micro_batch_size=1"),
     ],
 )
-def test_setup_rejects_incompatible_direct_packed_policy_before_side_effects(
-    mock_components,
-    policy_update,
-    sft_update,
-    message,
+def test_sft_rejects_incompatible_direct_packed_microbatches(
+    mock_components, policy_update, sft_update, message
 ):
-    master_config = mock_components["master_config"]
-    master_config.data = {"shuffle": False, "num_workers": 0}
-    master_config.logger = {}
-    master_config.policy.update(
-        {
-            "megatron_cfg": {
-                "enabled": True,
-                "use_fused_linear_logprobs": False,
-                "context_parallel_size": 1,
-            },
-            "train_micro_batch_size": 1,
-            "dynamic_batching": {"enabled": False},
-            "sequence_packing": {"enabled": False},
-            "draft": {"enabled": False},
-            "router_replay": {"enabled": False},
-        }
-    )
-    master_config.policy.update(policy_update)
-    for key, value in sft_update.items():
-        setattr(master_config.sft, key, value)
+    config = mock_components["master_config"]
+    config.data = {
+        "train": {"dataset_name": "megatron_sft_packed"},
+        "validation": {"dataset_name": "megatron_sft_packed"},
+    }
+    config.policy.update(megatron_cfg={"enabled": True}, train_micro_batch_size=1)
+    config.policy.update(policy_update)
+    config.sft = config.sft.model_copy(update=sft_update)
 
-    train_dataset = MagicMock()
-    train_dataset.task_data_processors = {"megatron_sft_packed": MagicMock()}
-    val_dataset = MagicMock()
-    val_dataset.task_data_processors = {"megatron_sft_packed": MagicMock()}
-
-    with patch(
-        "nemo_rl.algorithms.sft.Logger",
-        side_effect=AssertionError("setup continued into logger initialization"),
-    ):
-        with pytest.raises((TypeError, ValueError, NotImplementedError), match=message):
-            setup(
-                master_config,
-                mock_components["tokenizer"],
-                train_dataset,
-                val_dataset,
-            )
+    with pytest.raises(ValueError, match=message):
+        check_incompatible_config(config, entrypoint=EntryPoint.SFT)
 
 
 def test_setup_allows_sequence_packing_for_direct_packed_context_parallel_sft(

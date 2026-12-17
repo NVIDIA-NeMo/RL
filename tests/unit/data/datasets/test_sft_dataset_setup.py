@@ -6,6 +6,7 @@ from unittest.mock import Mock
 import pytest
 
 from examples import run_sft
+from nemo_rl.algorithms.sft import SFTConfig
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 
@@ -35,7 +36,8 @@ def test_rejects_duplicate_megatron_sft_packed_entries(train, validation, split)
 
 def test_allows_one_megatron_sft_packed_dataset_per_split():
     config = run_sft.MasterConfig.model_construct(
-        policy={"megatron_cfg": {"enabled": True}},
+        policy={"megatron_cfg": {"enabled": True}, "train_micro_batch_size": 1},
+        sft=SFTConfig(),
         data={
             "train": {"dataset_name": "megatron_sft_packed"},
             "validation": {"dataset_name": "megatron_sft_packed"},
