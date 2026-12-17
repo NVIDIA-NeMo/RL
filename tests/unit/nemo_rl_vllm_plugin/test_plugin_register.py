@@ -187,7 +187,6 @@ def test_vllm_loader_applies_every_change():
             ("vllm.model_executor.models.llama_eagle3", "Eagle3LlamaForCausalLM", "__init__"),
             ("vllm.v1.worker.gpu.spec_decode.eagle.utils", "", "_should_share"),
             ("vllm.v1.worker.gpu.spec_decode.dflash.utils", "", "_should_share"),
-            ("vllm.v1.spec_decode.llm_base_proposer", "SpecDecodeBaseProposer", "_maybe_share_embeddings"),
             ("vllm.model_executor.layers.quantization.fp8", "Fp8LinearMethod", "process_weights_after_loading"),
             ("vllm.model_executor.layers.quantization.fp8", "Fp8MoEMethod", "process_weights_after_loading"),
             ("vllm.model_executor.layers.quantization.modelopt", "ModelOptLinearMethod", "process_weights_after_loading"),
@@ -196,7 +195,12 @@ def test_vllm_loader_applies_every_change():
             ("vllm.model_executor.layers.quantization.modelopt", "ModelOptMxFp8FusedMoE", "apply_monolithic"),
             ("vllm.model_executor.layers.quantization.kv_cache", "BaseKVCacheMethod", "process_weights_after_loading"),
         ]
-        if not on_0_33:
+        if on_0_33:
+            # vLLM 0.35 has no base proposer.
+            wrapped.append(
+                ("vllm.v1.spec_decode.llm_base_proposer", "SpecDecodeBaseProposer", "_maybe_share_embeddings")
+            )
+        else:
             wrapped.append(
                 ("vllm.sampling_params", "SamplingParams", "update_from_generation_config")
             )
