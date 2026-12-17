@@ -19,6 +19,22 @@ env:
         code_gen:
           sandbox_config:
             image: prefetch-placeholder
+    # Same for competitive_coding_challenges.
+    competitive_coding_challenges_resources_server:
+      resources_servers:
+        competitive_coding_challenges:
+          sandbox_config:
+            image: prefetch-placeholder
+    # The bundled code_gen Environment Server grades in a no-network sandbox group, which the
+    # local provider cannot apply. legacy_agent starts no group.
+    code_gen_environment_server:
+      environment_servers:
+        _delete_key: single_agent_turn_legacy
+        legacy_agent:
+          entrypoint: app.py
+          agent_server:
+            type: responses_api_agents
+            name: code_gen_simple_agent
     skip_venv_if_present: true
     port_range_low: 5000
     port_range_high: 5999
@@ -67,9 +83,7 @@ env:
     - resources_servers/single_step_tool_use_with_argument_comparison/configs/single_step_tool_use_with_argument_comparison.yaml
     - resources_servers/reasoning_gym/configs/reasoning_gym.yaml
     - resources_servers/terminus_judge/configs/terminus_judge_string_only.yaml
-    - resources_servers/ns_tools/configs/ns_tools.yaml
     - resources_servers/aviary/configs/bbh_hypotest_opensandbox.yaml
-    - resources_servers/math_formal_lean/configs/math_formal_lean_multi_turn.yaml
     - resources_servers/jailbreak_detection/configs/jailbreak_detection_nemotron_combined_reward_tp8.yaml
     - resources_servers/over_refusal_detection/configs/over_refusal_detection_nemotron_tp8.yaml
     - resources_servers/multichallenge/configs/multichallenge.yaml
