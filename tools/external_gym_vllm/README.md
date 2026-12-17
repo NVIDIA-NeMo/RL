@@ -150,7 +150,7 @@ Each pool container must provide:
 vLLM loads NeMo RL's vLLM plugin in every process it starts, and the plugin applies NeMo RL's fixes to vLLM there (see [vLLM Patches and Plugins](../../fern/versions/nightly/pages/vllm-patches-and-plugins.md)). `serve_vllm_on_ray.py` checks at startup that vLLM will load it and fails otherwise. The NeMo RL image already has it. A stock vLLM image needs one extra layer, built from a NeMo RL checkout whose pinned vLLM matches the image:
 
 ```dockerfile
-FROM vllm/vllm-openai:v0.33.0
+FROM vllm/vllm-openai:v0.35.0
 COPY workspaces/nemo_rl_vllm_plugin /opt/nemo_rl_vllm_plugin
 # --no-deps keeps pip away from the image's vLLM and torch.
 RUN pip install --no-deps /opt/nemo_rl_vllm_plugin
