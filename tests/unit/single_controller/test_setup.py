@@ -104,6 +104,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     validate_single_controller_config,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.unsupported_checks.algo import check_single_controller
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.config.validation.unsupported_checks.other import check_other
@@ -6965,11 +6966,10 @@ def test_forest_startup_accepts_ppo_with_gae(forest_config):
 @pytest.mark.parametrize("enabled", [False, True], ids=["neither", "both"])
 def test_forest_ppo_requires_one_critic_backend(forest_config, enabled):
     mc = _forest_ppo_config(forest_config)
-    mc.policy["megatron_cfg"]["pipeline_model_parallel_size"] = 1
     mc.value["megatron_cfg"]["enabled"] = enabled
     mc.value["automodel_cfg"] = {"enabled": enabled}
     with pytest.raises(ValueError, match="Exactly one of value.megatron_cfg.enabled"):
-        check_policy(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        check_incompatible_config(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_forest_startup_rejects_split_value_training(forest_config):

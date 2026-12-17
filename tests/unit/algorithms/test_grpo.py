@@ -98,6 +98,7 @@ from nemo_rl.algorithms.utils import (
     mask_filtered_logprobs_outside_tokens,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.config.validation.unsupported_checks.algo import check_grpo
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
@@ -1606,13 +1607,36 @@ def test_generation_backend_required(mock_grpo_components, entrypoint, generatio
     config.policy["generation"] = generation
 
     with pytest.raises(ValueError, match="policy.generation.backend"):
-        check_generation(config, entrypoint=entrypoint)
+        check_incompatible_config(config, entrypoint=entrypoint)
 
 
 def test_generation_optional_for_common_checks(mock_grpo_components):
     config = mock_grpo_components["master_config"]
     del config.policy["generation"]
-    check_generation(config, entrypoint=EntryPoint.NONE)
+    check_incompatible_config(config, entrypoint=EntryPoint.NONE)
+
+
+@pytest.mark.parametrize(
+    ("backend", "key"),
+    [
+        ("vllm", "vllm_cfg"),
+        ("megatron", "mcore_generation_config"),
+        ("trtllm", "trtllm_cfg"),
+    ],
+)
+@pytest.mark.parametrize("entrypoint", [EntryPoint.GRPO, EntryPoint.EVAL])
+def test_generation_requires_selected_backend_config(
+    mock_grpo_components, backend, key, entrypoint
+):
+    config = mock_grpo_components["master_config"]
+    generation = config.policy["generation"]
+    generation["backend"] = backend
+    generation.pop(key, None)
+    if entrypoint == EntryPoint.EVAL:
+        config = EvalMasterConfig.model_construct(generation=generation)
+
+    with pytest.raises(ValueError, match=rf"requires generation\.{key}"):
+        check_incompatible_config(config, entrypoint=entrypoint)
 
 
 def test_async_grpo_rejects_discard_weights_on_sleep(mock_grpo_components):
@@ -8223,7 +8247,7 @@ class TestValidateFunction:
             config = config_class.model_construct(policy=sampling_config.policy)
 
         with pytest.raises(ValueError, match="set them equal to"):
-            check_unsupported_feature(config, entrypoint=entrypoint)
+            check_incompatible_config(config, entrypoint=entrypoint)
 
     @pytest.mark.parametrize(
         "entrypoint", [EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER]
@@ -8242,7 +8266,7 @@ class TestValidateFunction:
             )
 
         with pytest.raises(ValueError, match="set them equal to"):
-            check_unsupported_feature(config, entrypoint=entrypoint)
+            check_incompatible_config(config, entrypoint=entrypoint)
 
     def test_grpo_rejects_vllm_router_replay_without_prefix_caching(
         self, sampling_config: MasterConfig
@@ -8277,8 +8301,10 @@ class TestValidateFunction:
             async_rl=AsyncRLConfig(),
         )
 
+        check_incompatible_config(sc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
         check_unsupported_feature(sc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
         with pytest.raises(ValueError, match="validation sampling overrides.*NeMo-Gym"):
             check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
 
