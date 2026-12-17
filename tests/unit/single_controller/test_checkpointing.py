@@ -276,6 +276,8 @@ class _FakeTrainer:
         self._step_metrics = dict(step_metrics or {})
         self.save_calls: list[dict[str, Any]] = []
         self.finalize_calls: int = 0
+        self.abort_calls: int = 0
+        self.finish_calls: int = 0
 
     def prepare_for_lp_inference(self, keep_train_buffers: bool = False) -> None:
         del keep_train_buffers
@@ -312,7 +314,11 @@ class _FakeTrainer:
         pass
 
     def finish_train_step(self) -> dict[str, Any]:
+        self.finish_calls += 1
         return dict(self._step_metrics)
+
+    def abort_train_step(self) -> None:
+        self.abort_calls += 1
 
     def save_checkpoint(
         self,
@@ -372,6 +378,10 @@ class _PollingTrainer(_FakeTrainer):
     def finish_train_step(self) -> dict[str, Any]:
         self._train_step_open = False
         return super().finish_train_step()
+
+    def abort_train_step(self) -> None:
+        self._train_step_open = False
+        super().abort_train_step()
 
     def poll_async_save(self) -> bool:
         # The finalize runs collectives on the training communicator, so the poll
@@ -5866,6 +5876,404 @@ class TestMetricName:
 
         with pytest.raises(ValueError, match="requires train:<name> or val:<name>"):
             check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+class TestNonBlockingValidation:
+    def test_overlaps_next_train_step_and_blocks_next_refit(self, tmp_path):
+        mc = _actor_master_config(tmp_path, max_num_steps=2, save_period=2)
+        mc.grpo.val_period = 1
+        mc.grpo.val_at_end = False
+
+        events: list[str] = []
+        val_started = asyncio.Event()
+        allow_val_finish = asyncio.Event()
+        loop_holder: list[asyncio.AbstractEventLoop] = []
+
+        class OverlapTrainer(_FakeTrainer):
+            def train_microbatches_from_meta(
+                self, meta: KVBatchMeta, *, train_fields: tuple[str, ...]
+            ) -> None:
+                super().train_microbatches_from_meta(meta, train_fields=train_fields)
+                events.append(f"train_mb_{self.finish_calls + 1}")
+
+            def finish_train_step(self) -> dict[str, Any]:
+                result = super().finish_train_step()
+                events.append(f"finish_step_{self.finish_calls}")
+                if self.finish_calls == 2:
+                    # Step 2 finished training while step 1 validation is still active.
+                    assert val_started.is_set()
+                    assert not allow_val_finish.is_set()
+                    loop_holder[0].call_soon_threadsafe(allow_val_finish.set)
+                return result
+
+        trainer = OverlapTrainer()
+        logged_val_steps: list[int] = []
+
+        def seed(actor):
+            loop_holder.append(asyncio.get_running_loop())
+            orig_sync = actor._sync_weights
+
+            async def tracked_sync(**kwargs):
+                events.append(f"refit_v{actor._trainer_version}")
+                return await orig_sync(**kwargs)
+
+            async def validate():
+                step = actor._active_validation_step
+                assert step is not None
+                logged_val_steps.append(step)
+                if step == 1:
+                    events.append("val_1_start")
+                    val_started.set()
+                    await allow_val_finish.wait()
+                    events.append("val_1_done")
+                return {"accuracy": 0.5}
+
+            actor._sync_weights = tracked_sync
+            actor._run_validation = validate
+
+        actor = _run_train_pump(mc, _make_actor_args(trainer=trainer), seed=seed)
+
+        assert actor._train_steps == 2
+        assert logged_val_steps == [1, 2]
+        assert events.index("val_1_start") < events.index("train_mb_2")
+        assert events.index("finish_step_2") < events.index("val_1_done")
+        assert events.index("val_1_done") < events.index("refit_v2")
+        assert actor._pending_validation is None
+        assert not actor._validation_in_progress
+
+    def test_buffer_starvation_unblocks_when_background_validation_completes(
+        self, tmp_path
+    ):
+        mc = _actor_master_config(tmp_path, max_num_steps=2, save_period=2)
+        mc.grpo.val_period = 1
+        mc.grpo.val_at_end = False
+
+        allow_val_finish = asyncio.Event()
+        starved_once = asyncio.Event()
+        unblocked_for_step2 = False
+
+        def seed(actor):
+            orig_sampler = actor._sampler
+
+            class GatedSampler:
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(orig_sampler, name)
+
+                async def evict(self, **kwargs: Any) -> int:
+                    return await orig_sampler.evict(**kwargs)
+
+                async def select(self, **kwargs: Any):
+                    nonlocal unblocked_for_step2
+                    if kwargs["current_train_weight"] == 1:
+                        if not (
+                            actor._validation_complete.is_set()
+                            and actor._rollout_permitted.is_set()
+                        ):
+                            starved_once.set()
+                            return None, 0
+                        unblocked_for_step2 = True
+                    return await orig_sampler.select(**kwargs)
+
+            async def validate():
+                if actor._active_validation_step == 1:
+                    await starved_once.wait()
+                    allow_val_finish.set()
+                return {"accuracy": 0.6}
+
+            actor._sampler = GatedSampler()
+            actor._run_validation = validate
+
+        actor = _run_train_pump(mc, _make_actor_args(trainer=_FakeTrainer()), seed=seed)
+
+        assert starved_once.is_set()
+        assert allow_val_finish.is_set()
+        assert unblocked_for_step2
+        assert actor._train_steps == 2
+
+    def test_early_stop_aborts_overlapped_step_and_saves_validated_step(self, tmp_path):
+        mc = _actor_master_config(
+            tmp_path, max_num_steps=4, save_period=4, metric_name="val:accuracy"
+        )
+        mc.grpo.val_period = 1
+        mc.grpo.stop_at_validation_metric = "accuracy"
+        mc.grpo.stop_at_validation_threshold = 0.75
+
+        step2_started = asyncio.Event()
+        allow_val_finish = asyncio.Event()
+        loop_holder: list[asyncio.AbstractEventLoop] = []
+
+        class Step2SignalTrainer(_FakeTrainer):
+            def train_microbatches_from_meta(
+                self, meta: KVBatchMeta, *, train_fields: tuple[str, ...]
+            ) -> None:
+                super().train_microbatches_from_meta(meta, train_fields=train_fields)
+                if self.finish_calls == 1:
+                    loop_holder[0].call_soon_threadsafe(step2_started.set)
+                    loop_holder[0].call_soon_threadsafe(allow_val_finish.set)
+
+        trainer = Step2SignalTrainer()
+
+        def seed(actor):
+            loop_holder.append(asyncio.get_running_loop())
+
+            async def validate():
+                await allow_val_finish.wait()
+                return {"accuracy": 0.8}
+
+            actor._run_validation = validate
+
+        actor = _run_train_pump(mc, _make_actor_args(trainer=trainer), seed=seed)
+
+        assert step2_started.is_set()
+        assert actor._train_steps == 1
+        assert trainer.finish_calls == 1
+        assert trainer.abort_calls == 1
+        assert _training_info(tmp_path / "checkpoints", 1)["val:accuracy"] == 0.8
+        assert len(trainer.save_calls) == 1
+        assert trainer.save_calls[0]["is_final_checkpoint"] is True
+        assert not actor._validation_complete.is_set()
+        assert not actor._rollout_permitted.is_set()
+
+    def test_early_stop_during_buffer_starvation_exits_without_deadlock(self, tmp_path):
+        mc = _actor_master_config(
+            tmp_path, max_num_steps=4, save_period=4, metric_name="val:accuracy"
+        )
+        mc.grpo.val_period = 1
+        mc.grpo.stop_at_validation_metric = "accuracy"
+        mc.grpo.stop_at_validation_threshold = 0.75
+
+        starved = asyncio.Event()
+        trainer = _FakeTrainer()
+
+        def seed(actor):
+            orig_sampler = actor._sampler
+
+            class StarvingStep2Sampler:
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(orig_sampler, name)
+
+                async def evict(self, **kwargs: Any) -> int:
+                    return await orig_sampler.evict(**kwargs)
+
+                async def select(self, **kwargs: Any):
+                    if kwargs["current_train_weight"] == 1:
+                        starved.set()
+                        return None, 0
+                    return await orig_sampler.select(**kwargs)
+
+            async def validate():
+                await starved.wait()
+                return {"accuracy": 0.9}
+
+            actor._sampler = StarvingStep2Sampler()
+            actor._run_validation = validate
+
+        actor = _run_train_pump(mc, _make_actor_args(trainer=trainer), seed=seed)
+
+        assert starved.is_set()
+        assert actor._train_steps == 1
+        assert trainer.finish_calls == 1
+        assert trainer.abort_calls == 0
+        assert _training_info(tmp_path / "checkpoints", 1)["val:accuracy"] == 0.9
+
+    def test_checkpoint_ranking_updates_and_prunes_top_k_after_overlap(self, tmp_path):
+        mc = _actor_master_config(
+            tmp_path, max_num_steps=3, save_period=1, metric_name="val:accuracy"
+        )
+        mc.grpo.val_period = 1
+        mc.checkpointing.keep_top_k = 1
+        mc.checkpointing.ft_keep_latest_k = 1
+
+        step2_training = asyncio.Event()
+        loop_holder: list[asyncio.AbstractEventLoop] = []
+
+        class SignalTrainer(_FakeTrainer):
+            def train_microbatches_from_meta(
+                self, meta: KVBatchMeta, *, train_fields: tuple[str, ...]
+            ) -> None:
+                super().train_microbatches_from_meta(meta, train_fields=train_fields)
+                if self.finish_calls == 1:
+                    loop_holder[0].call_soon_threadsafe(step2_training.set)
+
+        scores = {1: 0.9, 2: 0.2, 3: 0.5}
+
+        def seed(actor):
+            loop_holder.append(asyncio.get_running_loop())
+
+            async def validate():
+                step = actor._active_validation_step
+                assert step is not None
+                if step == 1:
+                    await step2_training.wait()
+                return {"accuracy": scores[step]}
+
+            actor._run_validation = validate
+
+        actor = _run_train_pump(
+            mc, _make_actor_args(trainer=SignalTrainer()), seed=seed
+        )
+        checkpoint_dir = tmp_path / "checkpoints"
+
+        assert actor._train_steps == 3
+        assert (checkpoint_dir / "step_1").exists()
+        assert not (checkpoint_dir / "step_2").exists()
+        assert (checkpoint_dir / "step_3").exists()
+        assert _training_info(checkpoint_dir, 1)["val:accuracy"] == 0.9
+        assert _training_info(checkpoint_dir, 3)["val:accuracy"] == 0.5
+        assert actor._checkpointer.get_best_checkpoint_path() == str(
+            checkpoint_dir / "step_1"
+        )
+
+    def test_deferred_finalize_updates_tmp_checkpoint_without_midstep_collective(
+        self, tmp_path
+    ):
+        mc = _actor_master_config(
+            tmp_path,
+            max_num_steps=3,
+            save_period=1,
+            metric_name="val:accuracy",
+            defer_finalize=True,
+        )
+        mc.grpo.val_period = 1
+        mc.checkpointing.keep_top_k = 1
+        mc.checkpointing.ft_keep_latest_k = 1
+
+        checkpoint_dir = tmp_path / "checkpoints"
+        # First poll at start of step 2 returns False so tmp_step_1 stays pending
+        # while step 1's background validation finishes.
+        trainer = _PollingTrainer([False, True, True], checkpoint_dir)
+        step2_training = asyncio.Event()
+        loop_holder: list[asyncio.AbstractEventLoop] = []
+
+        orig_train_mb = trainer.train_microbatches_from_meta
+
+        def tracked_train_mb(meta: KVBatchMeta, *, train_fields: tuple[str, ...]):
+            orig_train_mb(meta, train_fields=train_fields)
+            if trainer.finish_calls == 1:
+                loop_holder[0].call_soon_threadsafe(step2_training.set)
+
+        trainer.train_microbatches_from_meta = tracked_train_mb  # type: ignore[method-assign]
+        scores = {1: 0.95, 2: 0.1, 3: 0.4}
+
+        def seed(actor):
+            loop_holder.append(asyncio.get_running_loop())
+
+            async def validate():
+                step = actor._active_validation_step
+                assert step is not None
+                if step == 1:
+                    await step2_training.wait()
+                return {"accuracy": scores[step]}
+
+            actor._run_validation = validate
+
+        actor = _run_train_pump(mc, _make_actor_args(trainer=trainer), seed=seed)
+
+        assert not trainer.polled_inside_a_train_step
+        assert _training_info(checkpoint_dir, 1)["val:accuracy"] == 0.95
+        assert not (checkpoint_dir / "step_2").exists()
+        assert actor._checkpointer.get_best_checkpoint_path() == str(
+            checkpoint_dir / "step_1"
+        )
+
+    def test_validation_exception_surfaces_and_clears_pending_state(self, tmp_path):
+        mc = _actor_master_config(tmp_path, max_num_steps=3, save_period=3)
+        mc.grpo.val_period = 1
+
+        def seed(actor):
+            async def validate():
+                raise RuntimeError("val env crashed")
+
+            actor._run_validation = validate
+
+        actor_holder: list[Any] = []
+
+        def seed_and_capture(actor):
+            actor_holder.append(actor)
+            seed(actor)
+
+        with pytest.raises(RuntimeError, match="val env crashed"):
+            _run_train_pump(
+                mc, _make_actor_args(trainer=_FakeTrainer()), seed=seed_and_capture
+            )
+
+        actor = actor_holder[0]
+        assert actor._pending_validation is None
+        assert not actor._validation_in_progress
+
+    def test_trainer_exception_cancels_background_validation_cleanly(self, tmp_path):
+        mc = _actor_master_config(tmp_path, max_num_steps=3, save_period=3)
+        mc.grpo.val_period = 1
+
+        val_cancelled = asyncio.Event()
+
+        class FailingStep2Trainer(_FakeTrainer):
+            def train_microbatches_from_meta(
+                self, meta: KVBatchMeta, *, train_fields: tuple[str, ...]
+            ) -> None:
+                if self.finish_calls == 1:
+                    raise RuntimeError("trainer OOM")
+                super().train_microbatches_from_meta(meta, train_fields=train_fields)
+
+        actor_holder: list[Any] = []
+
+        def seed(actor):
+            actor_holder.append(actor)
+
+            async def validate():
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    val_cancelled.set()
+                    raise
+                return {"accuracy": 0.5}
+
+            actor._run_validation = validate
+
+        with pytest.raises(RuntimeError, match="trainer OOM"):
+            _run_train_pump(
+                mc, _make_actor_args(trainer=FailingStep2Trainer()), seed=seed
+            )
+
+        actor = actor_holder[0]
+        assert val_cancelled.is_set()
+        assert actor._pending_validation is None
+        assert not actor._validation_in_progress
+
+    def test_colocated_generation_keeps_validation_synchronous(self, tmp_path):
+        mc = _actor_master_config(tmp_path, max_num_steps=2, save_period=2)
+        mc.grpo.val_period = 1
+        mc.grpo.val_at_end = False
+
+        events: list[str] = []
+
+        class TrackingTrainer(_RefitRecordingTrainer):
+            def train_microbatches_from_meta(
+                self, meta: KVBatchMeta, *, train_fields: tuple[str, ...]
+            ) -> None:
+                super().train_microbatches_from_meta(meta, train_fields=train_fields)
+                events.append(f"train_mb_{self.finish_calls + 1}")
+
+        def seed(actor):
+            async def validate():
+                step = actor._active_validation_step
+                events.append(f"val_{step}_start")
+                await asyncio.sleep(0)
+                events.append(f"val_{step}_done")
+                return {"accuracy": 0.5}
+
+            actor._run_validation = validate
+
+        actor = _run_train_pump(
+            mc,
+            _make_actor_args(
+                trainer=TrackingTrainer(events), gen=_FakeGeneration(events=events)
+            ),
+            seed=seed,
+        )
+
+        assert actor._train_steps == 2
+        assert events.index("val_1_done") < events.index("train_mb_2")
 
 
 # ── setup resume-path wiring ─────────────────────────────────────────────────
