@@ -881,6 +881,9 @@ getent passwd "${RUNTIME_UID}" >/dev/null || useradd --no-log-init --uid "${RUNT
 install -d -o "${RUNTIME_UID}" -g "${RUNTIME_GID}" /home/nemo-runtime /nemo_run \
     "${NEMO_GYM_VENV_DIR}" /opt/nemo-rl-source /opt/nemo_rl_cache/uv /opt/nemo_rl_python
 chown "${RUNTIME_UID}:${RUNTIME_GID}" /opt/nemo-rl "${UV_PROJECT_ENVIRONMENT}" "${NEMO_RL_VENV_DIR}"
+# The vLLM plugin is an editable path dependency, not a workspace member, so a re-sync
+# rebuilds it in its folder and setuptools writes its .egg-info there. The folder is small.
+chown -R "${RUNTIME_UID}:${RUNTIME_GID}" /opt/nemo-rl/workspaces/vllm_plugins
 # Sweep up anything still root-owned in the cache and venvs (the arm64 build left
 # nvidia/cusparselt root-owned). The runtime UID must be able to remove and replace files there
 # when it re-syncs offline. Only root-owned entries are touched, so files that already belong to
