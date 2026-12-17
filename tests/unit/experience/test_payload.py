@@ -469,6 +469,7 @@ def test_record_to_train_batch_writes_reward_component_columns() -> None:
         [
             replace(
                 _completion(route_start=10, reward=1.5),
+                env_extras={"is_looping": True},
                 reward_components={"reward/format": 0.5, "reward/correctness": 1.0},
             ),
             replace(
@@ -483,13 +484,14 @@ def test_record_to_train_batch_writes_reward_component_columns() -> None:
         pad_value_dict={"token_ids": 0, "input_ids": 0},
         include_message_violation_fields=False,
     )
-    _, fields, _ = pack_payload(
+    _, fields, tags = pack_payload(
         train_batch,
         weight_version=3,
         group_id="group",
         prompt_idx=17,
     )
 
+    assert [tag["is_looping"] for tag in tags] == [True, None]
     assert torch.equal(fields["reward/correctness"], torch.tensor([1.0, 0.0]))
     assert torch.equal(fields["reward/format"], torch.tensor([0.5, 0.25]))
     assert torch.equal(fields["total_reward"], torch.tensor([1.5, 0.25]))

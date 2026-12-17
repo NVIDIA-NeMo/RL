@@ -83,6 +83,7 @@ from nemo_rl.algorithms.grpo import (
 from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
 from nemo_rl.algorithms.ppo import MasterConfig as PPOMasterConfig
 from nemo_rl.algorithms.reward_functions import (
+    LengthRewardConfig,
     LoopingRewardConfig,
     RewardShapingConfig,
     apply_reward_shaping,
@@ -1629,6 +1630,23 @@ def test_async_grpo_rejects_discard_weights_on_sleep(mock_grpo_components):
     config.grpo.async_grpo.enabled = True
     with pytest.raises(ValueError, match="discard_weights_on_sleep.*async GRPO"):
         check_generation(config, entrypoint=EntryPoint.GRPO)
+
+
+def test_async_grpo_accepts_loop_zeroing_but_rejects_length_shaping(
+    mock_grpo_components,
+) -> None:
+    config = mock_grpo_components["master_config"]
+    config.grpo.async_grpo.enabled = True
+    config.grpo.reward_shaping = RewardShapingConfig(
+        looping_rewards=LoopingRewardConfig(enabled=True)
+    )
+    check_grpo(config)
+
+    config.grpo.reward_shaping.length_rewards = LengthRewardConfig(
+        enabled=True, stop_properly_penalty_coef=0.5
+    )
+    with pytest.raises(ValueError, match=r"grpo\.reward_shaping\.length_rewards"):
+        check_grpo(config)
 
 
 def test_multimodal_dedup_rejects_unqualified_transfer_paths(

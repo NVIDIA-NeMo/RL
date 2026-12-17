@@ -3564,6 +3564,10 @@ class TestSetup:
             tokenizer=tokenizer,
             enable_router_replay=False,
             use_fastokens=False,
+            looping_workload=sc_setup_mod.GymLoopingWorkload(
+                inflight_prompt_groups=mc.async_rl.max_inflight_prompts,
+                generations_per_prompt=mc.grpo.num_generations_per_prompt,
+            ),
             turn_checkpointing_enabled=False,
             generation_prefix_cuts_enabled=False,
             # The vLLM server's bearer token, handed to the Gym model server.
