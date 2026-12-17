@@ -366,11 +366,11 @@ def reject_outdated_gdpo_reward_weights(config: dict[str, Any]) -> None:
 def check_outdated_config(config: dict[str, Any]) -> None:
     """Fail fast on config the code no longer accepts, naming the migration to apply.
 
-    Call this from every entrypoint on the resolved config, before the MasterConfig is
-    built. Validation rejects a missing required key on its own terms, so a check that
-    runs after it can never explain a removal that changed such a key's shape. Add a
-    check here when a previously supported key is removed or its accepted shape changes.
-    Spellings or shapes introduced and replaced within the same unmerged PR need no check.
+    validate_config runs this before building the model. Schema validation rejects
+    a missing required key on its own terms, so a check that runs after it can
+    never explain a removal that changed such a key's shape. Add a check here when
+    a previously supported key is removed or its accepted shape changes. Spellings
+    or shapes introduced and replaced within the same unmerged PR need no check.
 
     Args:
         config: The config as the user wrote it, resolved by OmegaConf.to_container.

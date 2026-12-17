@@ -11,3 +11,29 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
+from typing import TypeVar
+
+from pydantic import BaseModel
+
+from nemo_rl.config.interfaces import EntryPoint
+from nemo_rl.config.validation.outdated_checks import check_outdated_config
+from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
+
+# Let type checkers infer the return type of validate_config from config_type.
+ConfigT = TypeVar("ConfigT", bound=BaseModel)
+
+
+def validate_config(
+    config: object, *, entrypoint: EntryPoint, config_type: type[ConfigT]
+) -> ConfigT:
+    """Validate a resolved configuration and return the model used by the entrypoint."""
+    if not isinstance(config, dict):
+        raise ValueError("Expected a dictionary at the root of the resolved config.")
+
+    # Eval datasets do not use the training data.train layout.
+    if entrypoint != EntryPoint.EVAL:
+        check_outdated_config(config)
+    validated = config_type(**config)
+    check_unsupported_feature(validated, entrypoint=entrypoint)
+    return validated
