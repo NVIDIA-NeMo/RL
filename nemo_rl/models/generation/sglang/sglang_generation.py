@@ -15,10 +15,12 @@
 import asyncio
 import logging
 import os
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Optional, cast
 
 import ray
 import torch
+from ray.util.placement_group import placement_group_table
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -64,6 +66,30 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 logger = logging.getLogger(__name__)
+
+
+def _validate_engine_bundles_single_node(
+    engine_bundle_indices: list[int],
+    bundles_to_node_id: Mapping[int, str],
+) -> None:
+    """Ensure every GPU bundle assigned to one local engine actor lies on the same node.
+
+    Ray's PACK strategy permits a placement group to span nodes when a single
+    node cannot satisfy all bundles. If an engine's local slice crosses a node
+    boundary (e.g. ``[A:2, B:0]`` for ``tp_size=2``), a single-node actor would
+    build a bogus ``CUDA_VISIBLE_DEVICES`` mask on node A and leave node B idle.
+    """
+    if not bundles_to_node_id or len(engine_bundle_indices) <= 1:
+        return
+    node_ids = {
+        bundles_to_node_id[b] for b in engine_bundle_indices if b in bundles_to_node_id
+    }
+    if len(node_ids) > 1:
+        bundle_nodes = {b: bundles_to_node_id.get(b) for b in engine_bundle_indices}
+        raise ValueError(
+            "SGLang engine GPU slice spans multiple Ray nodes; all local GPUs for "
+            f"an engine actor must reside on one node, got bundles→nodes={bundle_nodes}."
+        )
 
 
 class SGLangGeneration(GenerationInterface):
@@ -246,6 +272,11 @@ class SGLangGeneration(GenerationInterface):
         pg = self.pg
         reordered_bundle_indices = self.pg_reordered_bundle_indices
         reordered_gpu_ids = self.pg_reordered_gpu_ids
+        bundles_to_node_id = (
+            placement_group_table(pg).get("bundles_to_node_id", {})
+            if pg is not None
+            else {}
+        )
 
         # Resolve the SGLang venv ONCE (mirrors the once-per-node RayWorkerBuilder path).
         sglang_runtime_env_base = make_actor_runtime_env(
@@ -265,7 +296,17 @@ class SGLangGeneration(GenerationInterface):
             num_cpus = num_gpus
 
             gpu_index = self.gpu_offset + i * num_gpu_per_engine
-            base_gpu_id = int(reordered_gpu_ids[gpu_index])
+            engine_bundle_indices = [
+                int(reordered_bundle_indices[gpu_index + j])
+                for j in range(num_gpu_per_engine)
+            ]
+            _validate_engine_bundles_single_node(
+                engine_bundle_indices, bundles_to_node_id
+            )
+            engine_gpu_ids = [
+                int(reordered_gpu_ids[gpu_index + j]) for j in range(num_gpu_per_engine)
+            ]
+            base_gpu_id = engine_gpu_ids[0]
 
             scheduling_strategy = PlacementGroupSchedulingStrategy(
                 placement_group=pg,
@@ -290,12 +331,16 @@ class SGLangGeneration(GenerationInterface):
             # scheduler subprocess defaults to NCCL_CUMEM_ENABLE=0.
             env_vars["NCCL_CUMEM_ENABLE"] = "0"
 
-            # Explicitly pass CUDA_VISIBLE_DEVICES through to the engine actor so
-            # all engines see the same global value (Ray would otherwise remap it
-            # because we set the NOSET_* flags above).
+            # Keep actor CVD node-wide so Ray can index assigned physical GPU IDs.
             global_cvd = os.environ.get("CUDA_VISIBLE_DEVICES", None)
             if global_cvd:
                 env_vars["CUDA_VISIBLE_DEVICES"] = global_cvd
+
+            colocated_cfg = self.cfg.get("colocated")
+            if colocated_cfg is None:
+                colocated_enabled = self.needs_offload
+            else:
+                colocated_enabled = bool(colocated_cfg["enabled"])
 
             # Resolve the SGLang venv on every node and pin VIRTUAL_ENV /
             # UV_PROJECT_ENVIRONMENT so the actor (and its spawned children)
@@ -317,6 +362,10 @@ class SGLangGeneration(GenerationInterface):
                 "rank": global_rank,
                 "base_gpu_id": base_gpu_id,
                 "num_gpus_per_engine": self.num_gpus_per_engine,
+                "engine_gpu_ids": None if colocated_enabled else engine_gpu_ids,
+                "colocated_engine_gpu_ids": (
+                    engine_gpu_ids if colocated_enabled else None
+                ),
             }
 
             # Create worker actor directly — sglang_worker.py uses lazy imports
