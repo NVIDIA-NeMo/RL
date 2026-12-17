@@ -82,10 +82,7 @@ def filter_multimodal_kwargs_for_model(
         return multimodal_kwargs
     # AutoModel materializes pixels with pad_to_max_shape. A forward that cannot
     # consume imgs_sizes cannot crop that padding, so mixed-resolution batches
-    # would mismatch the placeholder count. This is
-    # the AutoModel Nemotron Omni path (nvidia/Nemotron-3-Nano-Omni-30B-A3B-
-    # Reasoning-BF16), whose HF forward takes pixel_values but not imgs_sizes,
-    # unlike mcore, which consumes native-resolution pre-patchified pixels.
+    # would mismatch the placeholder count.
     imgs_sizes = multimodal_kwargs.get("imgs_sizes")
     if (
         imgs_sizes is not None
@@ -94,9 +91,8 @@ def filter_multimodal_kwargs_for_model(
     ):
         raise ValueError(
             "This AutoModel does not accept `imgs_sizes` and cannot crop padded "
-            "pixel_values, but the batch contains mixed-resolution images. The "
-            "AutoModel backend only supports equal-resolution images/tiles; use "
-            "the Megatron backend for mixed-resolution inputs."
+            "pixel_values, but the batch contains mixed-resolution images. Use "
+            "equal-resolution tiles or a model that consumes image sizes."
         )
     return {
         key: value for key, value in multimodal_kwargs.items() if key in accepted_kwargs

@@ -29,7 +29,7 @@ exit_if_max_steps_reached
 
 cd "$PROJECT_ROOT"
 
-uv run examples/run_grpo_single_controller.py \
+uv run examples/run_single_controller.py \
     --config "$CONFIG_PATH" \
     grpo.max_num_steps="$MAX_STEPS" \
     logger.log_dir="$LOG_DIR" \
@@ -42,11 +42,19 @@ uv run examples/run_grpo_single_controller.py \
     "$@" \
     2>&1 | tee "$RUN_LOG"
 
-uv run tests/json_dump_tb_logs.py "$LOG_DIR" --output_path "$JSON_METRICS"
+metrics_tmp=$(mktemp "$EXP_DIR/metrics.XXXXXX.json")
+trap 'rm -f "$metrics_tmp"' EXIT
+uv run tests/json_dump_tb_logs.py "$LOG_DIR" --output_path "$metrics_tmp"
 
-uv run tests/check_metrics.py "$JSON_METRICS" \
+uv run tests/check_metrics.py "$metrics_tmp" \
+    "'$MAX_STEPS' in data['train/loss']" \
     'all_finite(data["train/loss"])' \
     'all_finite(data["train/grad_norm"])' \
     'min(data["train/grad_norm"]) > 0' \
+    'all_finite(data["train/gen_kl_error"])' \
+    'mean(data["train/gen_kl_error"]) < 0.002' \
     'all_finite(data["train/token_mult_prob_error"])' \
+    'median(data["train/token_mult_prob_error"]) < 1.05' \
     'mean(data["train/reward"], range_start=-10) > 0.6'
+
+mv "$metrics_tmp" "$JSON_METRICS"

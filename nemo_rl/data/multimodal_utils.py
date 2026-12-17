@@ -726,14 +726,8 @@ class PackedTensor:
                 raise IndexError(
                     f"dim_to_pack={self.dim_to_pack} is invalid for tensors with rank {rank}"
                 )
-            # Computed locally, never transported. Two shards padding to
-            # different widths is harmless because the width is scratch the
-            # model discards: mcore crops it via ``imgs_sizes`` before
-            # patchification (see
-            # ``test_dynamic_resolution_padding_is_cropped_before_radio_patchification``),
-            # and the AutoModel path rejects mixed-resolution batches outright,
-            # so every image there is already the same size. Keeping this local
-            # is what lets the data plane stay ignorant of padding.
+            # Padding is local to the microbatch. Models such as native Nano
+            # Omni crop tiles back to imgs_sizes before vision encoding.
             max_shape = [
                 max(tensor.shape[dim] for tensor in non_none_tensors)
                 for dim in range(rank)

@@ -690,6 +690,8 @@ def test_omni_pixels_survive_grouping_and_wire_for_both_trainers(same_turn):
     media = grouped.get_multimodal_dict(as_tensors=False)
     fields = {k: encode_multimodal_for_wire(k, v) for k, v in media.items()}
     reassemble_packed_multimodal(fields, multimodal_row_tags(media, 2))
+    for key in ("pixel_values", "imgs_sizes", "num_frames"):
+        assert fields[key].logical_segment_counts_by_row() == [2, 1]
     batch = BatchedDataDict(fields)
     result = batch.get_multimodal_dict(
         as_tensors=True, pixel_preprocess_mode="pad_to_max_shape"

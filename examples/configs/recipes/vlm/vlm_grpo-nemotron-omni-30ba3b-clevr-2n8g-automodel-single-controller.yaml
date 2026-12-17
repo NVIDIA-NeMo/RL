@@ -1,38 +1,78 @@
-defaults: ./vlm_grpo-nemotron-omni-30ba3b-clevr-1n8g-automodel-ep8.v2.yaml
-cluster:
-  num_nodes: 2
+defaults: ../../vlm_grpo_3B_automodel_single_controller.yaml
 grpo:
-  num_prompts_per_step: 16
-  num_generations_per_prompt: 8
   max_num_steps: 100
-  async_grpo: null
-  val_at_end: true
-policy:
-  train_global_batch_size: 128
-  is_vlm: true
-  generation:
-    colocated:
-      enabled: false
-      resources:
-        num_nodes: 1
-        gpus_per_node: 8
-    vllm_cfg:
-      tensor_parallel_size: 4
-      async_engine: true
 checkpointing:
-  metric_name: null
-  keep_top_k: 1
-  save_data_plane: true
   checkpoint_dir: results/nemotron-omni-clevr-automodel-sc
+  keep_top_k: 1
+policy:
+  model_name: nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16
+  logprob_batch_size: 1
+  max_total_sequence_length: 8192
+  automodel_cfg:
+    activation_checkpointing: true
+    automodel_kwargs:
+      backend:
+        _target_: nemo_automodel.components.models.common.utils.BackendConfig
+        attn: sdpa
+        linear: torch
+        rms_norm: torch_fp32
+        dispatcher: deepep
+        experts: torch_mm
+        fake_balanced_gate: false
+        rope_fusion: false
+        enable_hf_state_dict_adapter: true
+      freeze_config:
+        freeze_vision_tower: true
+        freeze_audio_tower: true
+        freeze_language_model: false
+    expert_parallel_size: 8
+    moe_parallelizer:
+      ignore_router_for_ac: true
+      reshard_after_forward: true
+    env_vars:
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+  optimizer:
+    kwargs:
+      foreach: false
+  generation:
+    max_new_tokens: 4096
+    vllm_cfg:
+      logprobs_mode: raw_logprobs
+      tensor_parallel_size: 4
+      gpu_memory_utilization: 0.5
+      max_model_len: 8192
+      cap_max_tokens_to_context: true
+      enable_prefix_caching: false
+    vllm_kwargs:
+      compilation_config:
+        pass_config:
+          fuse_allreduce_rms: false
+      limit_mm_per_prompt:
+        image: 2
+      max_num_batched_tokens: 16384
+      mamba_ssm_cache_dtype: float32
+      skip_mm_profiling: true
+      kernel_config:
+        enable_flashinfer_autotune: false
+        moe_backend: triton
+    colocated:
+      resources:
+        gpus_per_node: 8
+    bad_words:
+    - <image>
+    - <img>
+    - </img>
+    - <so_embedding>
+    - <so_start>
+    - <so_end>
+data:
+  default:
+    prompt_file: examples/prompts/clevr_cogent_cot_nemotron_omni.txt
 logger:
+  wandb_enabled: true
   wandb:
+    project: grpo-vlm
     name: nemotron-omni-clevr-automodel-sc-ep8-tp4
-data_plane:
-  enabled: true
-async_rl:
-  sampler:
-    name: in_order
-    max_lookahead_versions: 0
-  min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
-  max_inflight_prompts: ${grpo.num_prompts_per_step}
-  max_buffered_rollouts: ${grpo.num_prompts_per_step}
+cluster:
+  gpus_per_node: 8
+  num_nodes: 2
