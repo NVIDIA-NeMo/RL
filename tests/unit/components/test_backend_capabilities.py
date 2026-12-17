@@ -37,8 +37,14 @@ GENERATION_BACKENDS = [
     ("nemo_rl.models.generation.trtllm.trtllm_generation", "TrtllmGeneration"),
 ]
 
-# drain_latest_logger_metrics' default returns get_logger_metrics().
-_ALSO_OVERRIDES = {"logger_metrics": {"get_logger_metrics"}}
+# Capabilities whose operations a backend may implement through other methods:
+# drain_latest_logger_metrics' default returns get_logger_metrics(), and the
+# collective weight operations are shims over init_collective and
+# update_weights_from_collective (nemo_rl.components.local).
+_ALSO_OVERRIDES = {
+    "logger_metrics": {"get_logger_metrics"},
+    "collective_weights": {"init_collective", "update_weights_from_collective"},
+}
 
 
 def _load(module: str, name: str) -> type:
@@ -57,7 +63,7 @@ def test_generation_backend_declares_what_it_overrides(module: str, name: str) -
         capability
         for capability, operations in api_capabilities(GeneratorAPI).items()
         if any(
-            getattr(backend, op) is not getattr(GenerationInterface, op)
+            getattr(backend, op, None) is not getattr(GenerationInterface, op, None)
             for op in operations | _ALSO_OVERRIDES.get(capability, set())
         )
     }
@@ -66,8 +72,11 @@ def test_generation_backend_declares_what_it_overrides(module: str, name: str) -
 
 def test_policy_declares_its_trainer_capabilities() -> None:
     policy = _load("nemo_rl.models.policy.tq_policy", "TQPolicy")
+    from nemo_rl.components.local import trainer_shims
+
     declared = set(policy.TRAINER_CAPABILITIES)
     assert declared <= set(api_capabilities(TrainerAPI))
+    shims = trainer_shims()
     for capability in declared:
         for op in api_capabilities(TrainerAPI)[capability]:
-            assert callable(getattr(policy, op)), op
+            assert callable(getattr(policy, op, None)) or op in shims, op

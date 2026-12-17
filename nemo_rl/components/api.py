@@ -260,12 +260,40 @@ class GeneratorAPI(Protocol):
         """Probe whether one serving shard is alive."""
         ...
 
+    # Receiver half of a collective (NCCL broadcast) weight update. The trainer's
+    # send_weights and this receive_weights run concurrently; neither side calls
+    # the other.
+    @optional("collective_weights")
+    def get_collective_sender_spec(self) -> Any:
+        """Packing the trainer must use when broadcasting to this generator."""
+        ...
+
+    @optional("collective_weights")
+    def prepare_refit_info(
+        self, state_dict_info: dict[str, Any] | None
+    ) -> list[str] | None:
+        """Install the trainer's tensor layout; return names to pre-quantize."""
+        ...
+
+    @optional("collective_weights")
+    def join_weight_group(
+        self, ip: str, port: int, world_size: int, *, train_world_size: int
+    ) -> bool:
+        """Join the trainer's weight-update communicator after its ranks."""
+        ...
+
+    @optional("collective_weights")
+    def receive_weights(self, *, refit_timeout_s: float | None = ...) -> bool:
+        """Receive one full weight broadcast; True when every rank applied it."""
+        ...
+
 
 class TrainerAPI(Protocol):
     """Operations the SingleController invokes on a policy trainer.
 
-    Optional: ``memory_phases`` (moving state on and off the GPU when the
-    trainer shares devices) and ``fp8_kv_scales``. Everything else is core.
+    Optional: ``collective_weights`` (sender half of an NCCL weight update),
+    ``memory_phases`` (moving state on and off the GPU when the trainer shares
+    devices) and ``fp8_kv_scales``. Everything else is core.
     """
 
     def describe(self) -> TrainerInfo: ...
@@ -302,6 +330,43 @@ class TrainerAPI(Protocol):
 
     def sync_params_before_refit(self) -> None:
         """Materialize the latest parameters on every rank before a weight update."""
+        ...
+
+    # Sender half of a collective (NCCL broadcast) weight update.
+    @optional("collective_weights")
+    def prepare_refit_info(self) -> dict[str, Any] | None:
+        """Describe the tensors a weight update will carry."""
+        ...
+
+    @optional("collective_weights")
+    def enable_refit_prequantize(self, param_names: list[str]) -> dict[str, Any] | None:
+        """Quantize the named tensors before sending; return the updated layout."""
+        ...
+
+    @optional("collective_weights")
+    def join_weight_group(
+        self,
+        ip: str,
+        port: int,
+        world_size: int,
+        *,
+        train_world_size: int,
+        nccl_peer: str = ...,
+    ) -> bool:
+        """Create the weight-update communicator as its first ranks."""
+        ...
+
+    @optional("collective_weights")
+    def send_weights(
+        self,
+        *,
+        kv_scales: dict[str, float] | None = ...,
+        refit_timeout_s: float | None = ...,
+        buffer_size_bytes: int | None = ...,
+        num_buffers: int | None = ...,
+        use_legacy_packing: bool = ...,
+    ) -> bool:
+        """Broadcast the current weights once; True when every rank sent them."""
         ...
 
     # Checkpoints.

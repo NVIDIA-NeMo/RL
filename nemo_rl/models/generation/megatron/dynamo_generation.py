@@ -451,7 +451,11 @@ class MegatronDynamoGeneration(GenerationInterface):
 
     # Optional GeneratorAPI capabilities (nemo_rl.components.api) this backend
     # implements; the client returns the declared fallback for the rest.
-    GENERATOR_CAPABILITIES: tuple[str, ...] = ("token_capture", "fleet_health")
+    GENERATOR_CAPABILITIES: tuple[str, ...] = (
+        "token_capture",
+        "fleet_health",
+        "collective_weights",
+    )
 
     def __init__(
         self,
