@@ -31,6 +31,7 @@ import ray.exceptions
 
 from nemo_rl.algorithms.grpo import GRPOConfig
 from nemo_rl.algorithms.single_controller import SingleControllerActor
+from nemo_rl.algorithms.single_controller_utils.simulator import SimulatorConfig
 from nemo_rl.environments.nemo_gym import NemoGymShardSet
 from nemo_rl.experience.failures import RolloutStall
 from nemo_rl.experience.rollout_manager import RolloutStats
@@ -90,6 +91,7 @@ def _make_controller(
     ctrl._rollout_manager = SimpleNamespace(stats=stats)
     ctrl._inflight_rollouts = inflight
     ctrl._train_steps = train_steps
+    ctrl._validation_completed_prompts = 0
     ctrl._logger = _RecordingLogger()
     ctrl._env_handles = env_handles if env_handles is not None else {}
     # These tests cover stall detection, not fleet health or gym routing.
@@ -97,6 +99,8 @@ def _make_controller(
     ctrl._generation_router = None
     # No fleet health, so nothing ever reaches DEAD and there is nothing to restart.
     ctrl._engine_supervisor = None
+    # A training run; the simulator tests set their own.
+    ctrl._simulator = None
     return ctrl
 
 
@@ -144,6 +148,52 @@ async def _run_probe_ticks(ctrl, ticks: int):
 
 
 class TestStallDetection:
+    @pytest.mark.parametrize("step", [0, 1])
+    def test_stalled_startup_or_final_validation_can_abort(self, step):
+        async def run():
+            ctrl = _make_controller(
+                stats=RolloutStats(),
+                inflight=0,
+                stall_timeout_s=0.0,
+                stall_action="abort",
+                train_steps=step,
+                max_num_steps=1,
+            )
+            pending = asyncio.Event()
+            ctrl._run_validation = pending.wait
+            validation = asyncio.create_task(ctrl._validate_current_step())
+            try:
+                with pytest.raises(RolloutStall):
+                    await asyncio.wait_for(ctrl._stall_watchdog_pump(), timeout=1)
+            finally:
+                validation.cancel()
+                await asyncio.gather(validation, return_exceptions=True)
+            assert not ctrl._validation_in_progress
+
+        asyncio.run(run())
+
+    def test_completed_validation_prompts_reset_idle_time(self):
+        ctrl = _make_controller(
+            stats=RolloutStats(),
+            inflight=0,
+            stall_timeout_s=0.0,
+            stall_action="abort",
+            train_steps=1,
+            max_num_steps=1,
+        )
+        ctrl._validation_in_progress = True
+        log_metrics = ctrl._logger.log_metrics
+
+        def log_and_complete_prompt(*args, **kwargs):
+            log_metrics(*args, **kwargs)
+            ctrl._validation_completed_prompts += 1
+
+        ctrl._logger.log_metrics = log_and_complete_prompt
+        asyncio.run(_run_full_ticks(ctrl, 4))
+
+        assert len(ctrl._logger.metrics) >= 5
+        assert all(m["rollout/idle_s"] == 0 for m in ctrl._logger.metrics)
+
     def test_no_stall_is_reported_while_groups_keep_landing(self):
         stats = RolloutStats()
 
@@ -362,6 +412,18 @@ class TestGenerationFleetProbe:
             "every policy worker must be told to stand its refit deadline down once a "
             f"generation shard is confirmed gone; saw {ctrl._stood_down}"
         )
+
+    def test_a_simulator_run_has_no_trainer_deadline_to_stand_down(self, capsys):
+        """The no-op trainer has no policy workers, so a confirmed death reports nothing about them."""
+        monitor = GenerationFleetHealth(
+            shard_count=2, policy=FleetHealthPolicy(unhealthy_threshold=99)
+        )
+        ctrl = self._with_fleet(monitor, worker_alive=[True, False])
+        ctrl._simulator = SimulatorConfig()
+        asyncio.run(ctrl._probe_generation_fleet())
+        assert monitor.state_of(1) is ShardState.DEAD
+        assert ctrl._stood_down == []
+        assert "refit:" not in capsys.readouterr().out
 
     def test_a_timeout_leaves_the_deadline_armed(self):
         """The frozen case, and the reason this is keyed on DEATH rather than silence.

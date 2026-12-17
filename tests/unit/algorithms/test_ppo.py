@@ -20,6 +20,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+import nemo_rl.algorithms.ppo as ppo_mod
 from nemo_rl.algorithms.advantage_estimator import (
     GAEConfig,
     GeneralizedAdvantageEstimator,
@@ -33,6 +34,8 @@ from nemo_rl.algorithms.loss.loss_functions import (
 from nemo_rl.algorithms.metric_utils import TOTAL_FLOPS_KEY
 from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.reward_functions import RewardShapingConfig
+from nemo_rl.config import EntryPoint, check_unsupported_feature
+from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.data import DataConfig
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
@@ -1802,16 +1805,7 @@ def test_ppo_rejects_explicit_vllm_refit_transport_before_cluster_creation(
 
 
 @pytest.mark.parametrize("colocated", [False, True])
-def test_ppo_rejects_real_quant_before_cluster_creation(
-    monkeypatch: pytest.MonkeyPatch, colocated: bool
-) -> None:
-    ppo_mod = _patch_ppo_setup_prerequisites(monkeypatch)
-    cluster_cls = MagicMock()
-    monkeypatch.setattr(ppo_mod, "RayVirtualCluster", cluster_cls)
-    generation_cls = MagicMock(
-        side_effect=AssertionError("must reject before generation construction")
-    )
-    monkeypatch.setattr(ppo_mod, "VllmGeneration", generation_cls)
+def test_ppo_rejects_real_quant(colocated: bool) -> None:
     config = _make_noncolocated_setup_config()
     config.policy["megatron_cfg"]["enabled"] = True
     config.policy["automodel_cfg"]["enabled"] = False
@@ -1819,42 +1813,38 @@ def test_ppo_rejects_real_quant_before_cluster_creation(
     config.policy["generation"].update(quant_cfg=None, real_quant=True)
     config.policy["generation"]["colocated"]["enabled"] = colocated
 
-    with pytest.raises(ValueError, match="real-quant.*PPO.*GRPO or distillation"):
-        ppo_mod.setup(config, MagicMock(), _setup_dataset(), None)
+    with pytest.raises(
+        ValueError, match="real-quant.*legacy PPO.*run_single_controller"
+    ):
+        check_generation(config, entrypoint=EntryPoint.PPO)
 
-    cluster_cls.assert_not_called()
-    generation_cls.assert_not_called()
 
-
-def test_ppo_rejects_in_loss_filter_before_cluster_creation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    ppo_mod = _patch_ppo_setup_prerequisites(monkeypatch)
-    cluster_cls = MagicMock()
-    monkeypatch.setattr(ppo_mod, "RayVirtualCluster", cluster_cls)
+def test_ppo_rejects_in_loss_filter() -> None:
     config = _make_noncolocated_setup_config()
+    config.policy["automodel_cfg"]["context_parallel_size"] = 1
+    config.value["megatron_cfg"]["pipeline_model_parallel_size"] = 1
+    config.policy["generation"].update(
+        temperature=1.0,
+        val_temperature=1.0,
+        top_p=1.0,
+        val_top_p=1.0,
+        top_k=None,
+        val_top_k=None,
+    )
+    config.checkpointing.checkpoint_dir = "results"
     config.loss_fn.seq_logprob_error_in_loss = True
 
-    with pytest.raises(ValueError, match="seq_logprob_error_in_loss.*PPO"):
-        ppo_mod.setup(config, MagicMock(), _setup_dataset(), None)
-
-    cluster_cls.assert_not_called()
+    with pytest.raises(ValueError, match="seq_logprob_error_in_loss.*legacy PPO"):
+        check_unsupported_feature(config, entrypoint=EntryPoint.PPO)
 
 
-def test_ppo_rejects_sampler_support_replay_before_cluster_creation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_ppo_rejects_sampler_support_replay() -> None:
     """Replay reads the captured sampler head, which only SingleController stages."""
-    ppo_mod = _patch_ppo_setup_prerequisites(monkeypatch)
-    cluster_cls = MagicMock()
-    monkeypatch.setattr(ppo_mod, "RayVirtualCluster", cluster_cls)
     config = _make_noncolocated_setup_config()
     config.policy["generation"]["sampler_replay"] = SamplerReplayConfig(enabled=True)
 
-    with pytest.raises(ValueError, match="sampler_replay.*legacy PPO trainer"):
-        ppo_mod.setup(config, MagicMock(), _setup_dataset(), None)
-
-    cluster_cls.assert_not_called()
+    with pytest.raises(ValueError, match="sampler_replay.*legacy PPO"):
+        check_generation(config, entrypoint=EntryPoint.PPO)
 
 
 def test_ppo_forced_ratio_requires_one_policy_epoch(
@@ -1896,22 +1886,12 @@ def test_ppo_rejects_adaptive_ppo_clip_before_cluster_creation(
     cluster_cls.assert_not_called()
 
 
-def test_noncolocated_sglang_is_rejected_before_cluster_creation(monkeypatch):
-    """SGLang has no cross-cluster refit path, so setup must reject it early."""
-    from unittest.mock import MagicMock
-
-    ppo_mod = _patch_ppo_setup_prerequisites(monkeypatch)
-    cluster_cls = MagicMock()
-    monkeypatch.setattr(ppo_mod, "RayVirtualCluster", cluster_cls)
+def test_ppo_rejects_noncolocated_sglang():
+    """SGLang has no cross-cluster refit path."""
     config = _make_noncolocated_setup_config(backend="sglang")
 
-    with pytest.raises(
-        NotImplementedError,
-        match="Non-colocated PPO generation currently supports only vLLM",
-    ):
-        ppo_mod.setup(config, MagicMock(), _setup_dataset(), None)
-
-    cluster_cls.assert_not_called()
+    with pytest.raises(ValueError, match="non-colocated generation.*PPO"):
+        check_generation(config, entrypoint=EntryPoint.PPO)
 
 
 def test_noncolocated_inference_must_leave_training_gpus_single_node(monkeypatch):
@@ -2410,9 +2390,29 @@ def test_ppo_setup_warm_start_takes_weights_but_not_the_seeds_optimizer(
     assert value_kwargs["optimizer_path"] is None
 
 
-def test_colocated_setup_keeps_single_cluster_and_skips_collective(monkeypatch):
+def test_setup_rejects_mask_sample_rules_before_resource_initialization() -> None:
+    config = ppo_mod.MasterConfig.model_construct(
+        policy={"generation": None},
+        value={},
+        env={"mask_sample_rules": [{"field": "evaluation_completed", "equals": False}]},
+    )
+    with (
+        patch.object(ppo_mod, "Logger") as logger,
+        patch.object(ppo_mod, "RayVirtualCluster") as cluster,
+    ):
+        with pytest.raises(ValueError, match="mask_sample_rules.*SingleController"):
+            ppo_mod.setup(config, MagicMock(), MagicMock(), None)
+        logger.assert_not_called()
+        cluster.assert_not_called()
+
+
+@pytest.mark.parametrize("env_config", [{}, {"mask_sample_rules": []}])
+def test_colocated_setup_keeps_single_cluster_and_skips_collective(
+    monkeypatch, env_config
+):
     """The default colocated setup remains unchanged by the cluster split."""
     config = _make_noncolocated_setup_config()
+    config.env = env_config
     config.policy["generation"]["colocated"] = {
         "enabled": True,
         "resources": {"num_nodes": None, "gpus_per_node": None},
@@ -2593,8 +2593,30 @@ def _validate_async_ppo_entry_config(
     _validate_async_ppo_config(master_config, generation)
 
 
-def test_legacy_ppo_entrypoint_rejects_split_value_training(
+def test_ppo_include_masked_rewards_requires_whitening() -> None:
+    with pytest.raises(ValueError, match="normalize_advantages=true"):
+        PPOConfig(
+            masked_reward_policy="include",
+            adv_estimator=GAEConfig(normalize_advantages=False),
+        )
+    with pytest.raises(ValueError, match="requires GAE"):
+        PPOConfig(
+            masked_reward_policy="include", adv_estimator=GAEConfig(name="raw_reward")
+        )
+
+
+@pytest.mark.parametrize(
+    "mode,policy,message",
+    [
+        ("split", "exclude", "value_training_mode=split.*SingleController"),
+        ("whole_batch", "include", "masked_reward_policy=include.*SingleController"),
+    ],
+)
+def test_legacy_ppo_entrypoint_rejects_single_controller_options(
     monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    policy: str,
+    message: str,
 ) -> None:
     from examples import run_ppo
 
@@ -2608,20 +2630,20 @@ def test_legacy_ppo_entrypoint_rejects_split_value_training(
     monkeypatch.setattr(run_ppo, "load_config", lambda _: {})
     monkeypatch.setattr(run_ppo.OmegaConf, "to_container", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(run_ppo, "check_outdated_config", MagicMock())
-    monkeypatch.setattr(
-        run_ppo,
-        "MasterConfig",
-        SimpleNamespace(
-            model_validate=lambda _: SimpleNamespace(
-                ppo=SimpleNamespace(async_ppo={}, value_training_mode="split")
-            )
-        ),
+    config = SimpleNamespace(
+        ppo=PPOConfig(value_training_mode=mode, masked_reward_policy=policy)
     )
+    monkeypatch.setattr(
+        run_ppo, "MasterConfig", SimpleNamespace(model_validate=lambda _: config)
+    )
+    check_features = MagicMock()
+    monkeypatch.setattr(run_ppo, "check_unsupported_feature", check_features)
     monkeypatch.setattr(run_ppo, "init_ray", init_ray)
 
-    with pytest.raises(ValueError, match="value_training_mode=split.*SingleController"):
+    with pytest.raises(ValueError, match=message):
         run_ppo.main()
 
+    check_features.assert_called_once_with(config, entrypoint=EntryPoint.PPO)
     init_ray.assert_not_called()
 
 

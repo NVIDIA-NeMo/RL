@@ -14,7 +14,6 @@
 import copy
 import datetime
 import gc
-import inspect
 import logging
 import os
 import re
@@ -64,13 +63,13 @@ from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
 )
 from nemo_rl.algorithms.loss.interfaces import (
-    SEQ_LOGPROB_KEEP_MASK_KEY,
     LossFunction,
     get_objective_reduction,
 )
 from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossFn
 from nemo_rl.algorithms.loss.utils import (
     metric_normalizer_scales,
+    pop_row_outputs,
     rescale_loss_metrics,
 )
 from nemo_rl.algorithms.loss.wrapper import StreamingObjectiveLoss
@@ -100,11 +99,13 @@ from nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken_config import (
     NvFp4PerTokenRolloutConfig,
 )
 from nemo_rl.models.megatron.common import (
-    _unwrapped_chunks,
     clear_transient_megatron_caches,
     get_aux_loss_track_names,
     get_moe_metrics,
+    model_has_chunkwise_cp,
     model_media_placeholder_token_id,
+    model_needs_router_padding_mask,
+    model_self_packs_for_cp,
     model_slices_context_parallel_inputs,
     validate_forest_routers,
 )
@@ -294,27 +295,6 @@ def _should_use_router_replay(
     )
 
 
-def _model_self_packs_for_cp(model: Any) -> bool:
-    """Whether the model packs sequences + CP-shards inside its own forward.
-
-    Such models (mbridge VLM wrappers) call ``preprocess_packed_seqs`` in their
-    forward, so NeMo-RL must hand them an unpacked ``[B, S]`` batch instead of
-    pre-packing + CP-sharding itself. New wrappers advertise the capability
-    through ``model_owns_packing``. The Qwen3VL type check remains as a
-    compatibility fallback until that upstream model exposes the capability.
-    """
-    from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model import Qwen3VLModel
-    from megatron.core.utils import unwrap_model
-
-    unwrapped = unwrap_model(model)
-    chunks = unwrapped if isinstance(unwrapped, (list, tuple)) else [unwrapped]
-    return any(
-        bool(getattr(chunk, "model_owns_packing", False))
-        or isinstance(chunk, Qwen3VLModel)
-        for chunk in chunks
-    )
-
-
 def _model_self_packs_mtp_loss_mask(model: Any) -> bool:
     """Whether a self-packing model also aligns and CP-shards MTP masks."""
     from megatron.core.utils import unwrap_model
@@ -325,67 +305,6 @@ def _model_self_packs_mtp_loss_mask(model: Any) -> bool:
         bool(getattr(chunk, "model_owns_mtp_loss_mask_packing", False))
         for chunk in chunks
     )
-
-
-def _model_has_chunkwise_cp(model: Any) -> bool:
-    return any(
-        getattr(
-            getattr(owner, "decoder", None),
-            "_has_linear_layer_with_chunkwise_cp",
-            False,
-        )
-        for chunk in _unwrapped_chunks(model)
-        for owner in (chunk, getattr(chunk, "language_model", None))
-    )
-
-
-def _model_needs_router_padding_mask(
-    model: Any,
-    *,
-    pack_sequences: bool = False,
-    allow_unmasked_chunkwise_cp: bool = False,
-) -> bool:
-    """Resolve masks once for nonzero, unfrozen expert-bias updates."""
-    chunks = _unwrapped_chunks(model)
-    # Training/eval mode is transient at setup; rate and frozen buffers define
-    # whether subsequent training can update any expert bias.
-    if not any(
-        getattr(chunk.config, "moe_router_enable_expert_bias", False)
-        and getattr(chunk.config, "moe_router_bias_update_rate", 0.0) != 0.0
-        and any(
-            getattr(module, "expert_bias", None) is not None
-            and not getattr(module, "frozen_expert_bias", False)
-            for module in chunk.modules()
-        )
-        for chunk in chunks
-    ):
-        return False
-    if pack_sequences and _model_self_packs_for_cp(model):
-        raise ValueError(
-            "Expert-bias padding masks are unsupported with model-owned sequence "
-            "packing. Disable sequence packing or expert-bias updates; the model "
-            "does not preserve real-token validity through delegated packing."
-        )
-    for chunk in chunks:
-        if "padding_mask" not in inspect.signature(chunk.forward).parameters:
-            raise ValueError(
-                "Expert-bias padding masks require a model forward that "
-                f"explicitly accepts padding_mask; got {type(chunk).__name__}."
-            )
-    if _model_has_chunkwise_cp(model):
-        if allow_unmasked_chunkwise_cp:
-            log.warning(
-                "HybridBlock chunkwise context parallelism does not support padding "
-                "masks. Proceeding with padding_mask=None for prepacked HybridEP "
-                "training, keeping expert bias enabled. Padding tokens will contribute "
-                "to expert-load counts and may affect bias updates."
-            )
-            return False
-        raise ValueError(
-            "Expert-bias padding masks are unsupported for "
-            "HybridBlock chunkwise context parallelism."
-        )
-    return True
 
 
 def _estimate_refit_tensor_size_in_bytes(
@@ -759,16 +678,6 @@ def _local_survivor_counts(
     )
 
 
-def _pop_keep_masks(metrics: list[dict[str, Any]]) -> Optional[list[float]]:
-    """Remove the per-row in-loss keep masks and join them in row order, if any."""
-    masks = [
-        m.pop(SEQ_LOGPROB_KEEP_MASK_KEY)
-        for m in metrics
-        if SEQ_LOGPROB_KEEP_MASK_KEY in m
-    ]
-    return [keep for mask in masks for keep in mask] if masks else None
-
-
 def _raise_if_no_survivors(kept_toks: torch.Tensor) -> None:
     if kept_toks.item() == 0:
         raise RuntimeError(
@@ -835,14 +744,18 @@ class MegatronPolicyWorkerImpl(
         """Return the route layout from the initialized Megatron model config."""
         return router_replay_layout(self._get_model_config())
 
-    def validate_forest_execution_padding(self) -> None:
+    def configure_forest_router_padding(self) -> None:
         """Reject unqualified dummy-sensitive routers in the actual loaded model.
 
         Policy/reference logprobs and training use this same model (reference
         inference swaps weights only). Inspect nested routers, not just the outer
         VLM config, after checkpoint settings and provider overrides resolve.
+        Also require that the model can mask Forest's artificial rows out of its
+        expert-bias statistics.
         """
-        validate_forest_routers(self.model)
+        validate_forest_routers(
+            self.model, pack_sequences=self.cfg["sequence_packing"]["enabled"]
+        )
 
     def _get_replica_group(self) -> Optional[Any]:
         """Replica group = TP × CP × PP siblings within this DP rank.
@@ -1204,14 +1117,14 @@ class MegatronPolicyWorkerImpl(
         # Whether the model packs sequences + CP-shards inside its own forward
         # (mbridge VLM wrappers like Qwen3VL). If so, NeMo-RL must hand it an
         # unpacked [B, S] batch rather than pre-packing + CP-sharding itself.
-        self.delegate_pack_to_model = _model_self_packs_for_cp(self.model)
+        self.delegate_pack_to_model = model_self_packs_for_cp(self.model)
         self.allow_unmasked_chunkwise_cp = (
-            _model_has_chunkwise_cp(self.model)
+            model_has_chunkwise_cp(self.model)
             and uses_hybridep_flex_dispatcher(self.cfg["megatron_cfg"])
             and self.cfg["sequence_packing"]["enabled"]
             and self.cfg["sequence_packing"].get("fuse_loss", False)
         )
-        self.create_router_padding_mask = _model_needs_router_padding_mask(
+        self.create_router_padding_mask = model_needs_router_padding_mask(
             self.model,
             pack_sequences=self.cfg["sequence_packing"]["enabled"],
             allow_unmasked_chunkwise_cp=self.allow_unmasked_chunkwise_cp,
@@ -1425,8 +1338,8 @@ class MegatronPolicyWorkerImpl(
         CP/TP replicas must not be counted as additional samples.
         """
         metrics = losses_reduced
-        # This path has no critic to hand the per-row keep mask to.
-        _pop_keep_masks(metrics)
+        # This path has no critic to hand the per-row outputs to.
+        pop_row_outputs(metrics)
         counts = _local_survivor_counts(metrics, global_valid_toks.device)
         if parallel_state.is_pipeline_last_stage(ignore_virtual=True):
             torch.distributed.all_reduce(
@@ -2180,7 +2093,7 @@ class MegatronPolicyWorkerImpl(
     def train_microbatch(
         self,
         data: BatchedDataDict[Any],
-    ) -> Optional[list[float]]:
+    ) -> dict[str, Any]:
         """One DP slice of data → one ``forward_backward_func`` invocation.
 
         Wrapped in ``self.model.no_sync()`` so the mcore DDP hooks
@@ -2189,8 +2102,9 @@ class MegatronPolicyWorkerImpl(
         explicitly in ``finish_train_step``. Gradients land in
         ``param.main_grad`` and per-microbatch metrics accumulate in the
         open-step state until ``finish_train_step`` surfaces them. Returns the
-        in-loss filter's per-row keep mask in ``data`` row order, or None when
-        the loss does not filter rows.
+        loss's per-row outputs in ``data`` row order, keyed by the names in its
+        ``row_output_kinds`` and the in-loss keep mask, each present only when
+        the loss returns it.
 
         Multimodal validity-mask and model-owned packing/CP behavior match the
         regular ``train`` path.
@@ -2225,7 +2139,7 @@ class MegatronPolicyWorkerImpl(
         self,
         state: dict[str, Any],
         data: BatchedDataDict[Any],
-    ) -> Optional[list[float]]:
+    ) -> dict[str, Any]:
         if should_reduce_loss_across_context_parallel(data):
             raise NotImplementedError(
                 "Direct packed SFT rows are not supported by the split training API"
@@ -2379,7 +2293,7 @@ class MegatronPolicyWorkerImpl(
         mb_metrics_collected = broadcast_loss_metrics_from_last_stage(
             mb_metrics_collected
         )
-        keep_mask = _pop_keep_masks(mb_metrics_collected)
+        row_outputs = pop_row_outputs(mb_metrics_collected)
 
         for m in mb_metrics_collected:
             draft_payload = m.get(DRAFT_STEP_PAYLOAD_KEY)
@@ -2395,7 +2309,7 @@ class MegatronPolicyWorkerImpl(
             # the global_loss aggregation at finish.
             if "loss" in m:
                 state["mb_losses"].append(m["loss"])
-        return keep_mask
+        return row_outputs
 
     @wrap_with_nvtx_name("megatron_policy_worker/finish_train_step")
     def finish_train_step(self) -> dict[str, Any]:

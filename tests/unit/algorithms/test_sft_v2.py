@@ -24,10 +24,13 @@ import pytest
 
 from nemo_rl.algorithms.sft_v2 import (
     SFT_V2_TEED_METRICS,
+    MasterConfig,
     SFTSingleControllerActor,
     SFTV2SaveState,
     _max_train_steps,
 )
+from nemo_rl.config import EntryPoint, check_unsupported_feature
+from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from nemo_rl.data.energon.config import EnergonLoaderConfig
 from nemo_rl.data.energon.sft_types import StepEnvelope
 from nemo_rl.data_plane import KVBatchMeta
@@ -105,6 +108,7 @@ def _valid_setup_config(
             "enabled": True,
             "context_parallel_size": 1,
             "tensor_model_parallel_size": 1,
+            "pipeline_model_parallel_size": 1,
             "sequence_parallel": False,
             "use_fused_linear_logprobs": True,
         },
@@ -122,7 +126,9 @@ def _valid_setup_config(
         sft=SimpleNamespace(**sft),
         data=data,
         policy=policy,
-        checkpointing=CheckpointingConfig.model_construct(metric_name=metric_name),
+        checkpointing=CheckpointingConfig.model_construct(
+            metric_name=metric_name, checkpoint_dir="results"
+        ),
         cluster=SimpleNamespace(
             num_nodes=1,
             segment_size=1,
@@ -484,14 +490,78 @@ def test_checkpoint_metric_rejects_a_metric_no_step_produces() -> None:
         controller._checkpoint_metric({"loss": 1.5})
 
 
+@pytest.mark.parametrize("enabled", [False, True], ids=["neither", "both"])
+def test_sft_v2_requires_one_policy_backend(enabled: bool) -> None:
+    policy = _valid_setup_config().policy
+    policy["megatron_cfg"]["enabled"] = enabled
+    policy["automodel_cfg"] = {"enabled": enabled}
+    config = MasterConfig.model_construct(policy=policy)
+    with pytest.raises(ValueError, match="Exactly one of policy.megatron_cfg.enabled"):
+        check_policy(config, entrypoint=EntryPoint.SFT_V2)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"sft_overrides": {"val_period": 10}}, "validation is not supported"),
+        ({"data_overrides": {"validation": {"path": "/d"}}}, "validation data"),
+        ({"metric_name": "val:val_loss"}, "metric_name='val:val_loss'"),
+    ],
+)
+def test_sft_v2_rejects_validation(overrides, message) -> None:
+    config = MasterConfig.model_construct(**vars(_valid_setup_config(**overrides)))
+
+    with pytest.raises(ValueError, match=message):
+        check_unsupported_feature(config, entrypoint=EntryPoint.SFT_V2)
+
+
+@pytest.mark.parametrize(
+    ("policy_overrides", "message"),
+    [
+        ({"dynamic_batching": {"enabled": True}}, "dynamic batching"),
+        (
+            {
+                "megatron_cfg": {
+                    "moe_token_dispatcher_type": "flex",
+                    "moe_flex_dispatcher_backend": "hybridep",
+                }
+            },
+            "hybridep flex dispatch",
+        ),
+    ],
+)
+def test_sft_v2_rejects_unsupported_energon_packing(policy_overrides, message) -> None:
+    config = _valid_setup_config(policy_overrides=policy_overrides)
+    config.data["energon"].task_encoder.packing = SimpleNamespace(
+        name="greedy_knapsack"
+    )
+
+    master_config = MasterConfig.model_construct(**vars(config))
+    with pytest.raises(ValueError, match=f"{message}.*Energon packing"):
+        check_unsupported_feature(master_config, entrypoint=EntryPoint.SFT_V2)
+
+
+def test_sft_v2_rejects_non_megatron_policy() -> None:
+    policy = _valid_setup_config().policy
+    policy["megatron_cfg"]["enabled"] = False
+    policy["automodel_cfg"] = {"enabled": True, "context_parallel_size": 1}
+    config = MasterConfig.model_construct(policy=policy)
+    with pytest.raises(ValueError, match="non-Megatron training"):
+        check_policy(config, entrypoint=EntryPoint.SFT_V2)
+
+
+def test_sft_v2_rejects_policy_quantization() -> None:
+    policy = _valid_setup_config().policy
+    policy["quant_cfg"] = "fp8"
+    config = MasterConfig.model_construct(policy=policy)
+    with pytest.raises(ValueError, match="policy.quant_cfg"):
+        check_policy(config, entrypoint=EntryPoint.SFT_V2)
+
+
 @pytest.mark.parametrize(
     ("config_overrides", "message"),
     [
         ({"data_overrides": {"backend": "hf"}}, "requires data.backend=energon"),
-        (
-            {"policy_overrides": {"megatron_cfg": {"enabled": False}}},
-            "only the Megatron policy",
-        ),
         (
             {"policy_overrides": {"sequence_packing": {"enabled": True}}},
             "fixed batching",
@@ -500,7 +570,6 @@ def test_checkpoint_metric_rejects_a_metric_no_step_produces() -> None:
             {"policy_overrides": {"dynamic_batching": {"enabled": True}}},
             "fixed batching",
         ),
-        ({"sft_overrides": {"val_period": 10}}, "has no validation loop"),
         (
             {"sft_overrides": {"defer_async_checkpoint_finalize": True}},
             "requires policy.megatron_cfg.checkpoint.async_save",
@@ -513,10 +582,6 @@ def test_checkpoint_metric_rejects_a_metric_no_step_produces() -> None:
                 },
             },
             "requires policy.megatron_cfg.checkpoint.async_save",
-        ),
-        (
-            {"data_overrides": {"validation": {"path": "/dataset"}}},
-            "reads no validation source",
         ),
         (
             {"data_overrides": {"max_input_seq_length": None}},
@@ -535,14 +600,22 @@ def test_setup_rejects_configs_sft_v2_cannot_run(
         setup_sft_v2(config, MagicMock())
 
 
-def test_setup_rejects_a_validation_checkpoint_metric() -> None:
-    from nemo_rl.algorithms.sft_v2 import setup_sft_v2
+def test_setup_rejects_a_different_policy_worker_before_allocation() -> None:
+    from nemo_rl.algorithms import sft_v2
 
-    with pytest.raises(ValueError, match="training metrics only"):
-        setup_sft_v2(
-            _valid_setup_config(metric_name="val:val_loss"),
-            MagicMock(),
-        )
+    config = _valid_setup_config()
+    config.policy["worker_extension_cls_fqn"] = (
+        "nemo_rl.models.policy.workers.megatron_policy_worker.MegatronPolicyWorker"
+    )
+
+    with (
+        patch.object(sft_v2, "RayVirtualCluster") as cluster_cls,
+        pytest.raises(
+            ValueError, match=r"SFTv2 requires policy\.worker_extension_cls_fqn="
+        ),
+    ):
+        sft_v2.setup_sft_v2(config, MagicMock())
+    cluster_cls.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -570,14 +643,6 @@ def test_setup_rejects_a_validation_checkpoint_metric() -> None:
             1,
             128,
             "Energon SFT requires a supported packing algorithm.",
-        ),
-        (
-            {},
-            True,
-            {},
-            1,
-            128,
-            "Energon packing does not support dynamic batching.",
         ),
         (
             {},
@@ -723,14 +788,6 @@ def test_setup_loaders_passes_canonical_geometry_and_nested_packing(
     ("megatron_overrides", "policy_multiple", "message"),
     [
         ({"context_parallel_size": 2}, 2, "multiple of 4"),
-        (
-            {
-                "moe_token_dispatcher_type": "flex",
-                "moe_flex_dispatcher_backend": "hybridep",
-            },
-            1,
-            "HybridEP",
-        ),
         (
             {"fp8_cfg": {"enabled": True, "fp8_recipe": "blockwise"}},
             1,
@@ -897,3 +954,46 @@ def test_setup_charges_the_placement_wait_to_cluster_init() -> None:
         "policy_init must cover the policy build alone, not the placement wait"
     )
     assert timing.total_setup_time_s == 10.0
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_setup_selects_the_sft_worker_through_config(explicit: bool) -> None:
+    from nemo_rl.algorithms import sft_v2
+
+    sft_worker = "nemo_rl.data.energon.sft_worker.SFTMegatronPolicyWorker"
+    config = _valid_setup_config()
+    if explicit:
+        config.policy["worker_extension_cls_fqn"] = sft_worker
+    probe = MagicMock()
+    probe.get_latest_checkpoint_path.return_value = None
+    probe.load_training_info.return_value = None
+    probe.get_resume_paths.return_value = (None, None)
+    worker_at_build: list[Any] = []
+
+    def build_policy(*args: Any, **kwargs: Any) -> MagicMock:
+        # Policy reads the field while it is built, so it must be set by then.
+        worker_at_build.append(kwargs["config"].get("worker_extension_cls_fqn"))
+        return MagicMock()
+
+    with (
+        patch.object(sft_v2, "set_seed"),
+        patch.object(sft_v2, "CheckpointManager", return_value=probe),
+        patch.object(
+            sft_v2, "prepare_segment_topology", return_value=(None, None, None)
+        ),
+        patch.object(sft_v2, "RayVirtualCluster"),
+        patch.object(sft_v2, "TQPolicy", side_effect=build_policy) as tq_policy,
+        patch.object(sft_v2, "resolve_topology_mapper") as resolve_mapper,
+        patch.object(sft_v2, "NLLLossFn"),
+        patch.object(sft_v2, "_restore_save_state"),
+        patch.object(sft_v2, "_max_train_steps", return_value=10),
+    ):
+        resolve_mapper.return_value.map.return_value = SimpleNamespace(
+            logical_world_size=4, placement_hash="hash"
+        )
+        sft_v2.setup_sft_v2(config, MagicMock())
+
+    assert worker_at_build == [sft_worker]
+    assert config.policy["worker_extension_cls_fqn"] == sft_worker
+    assert tq_policy.call_args.kwargs["config"] is config.policy
+    assert "worker_extension_cls_fqn" not in tq_policy.call_args.kwargs

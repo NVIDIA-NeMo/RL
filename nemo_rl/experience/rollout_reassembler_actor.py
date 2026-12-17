@@ -75,10 +75,16 @@ class ReassemblyRequest:
     logical_selections: Optional[tuple[RolloutSelection, ...]] = None
     reward_checks: tuple[RewardChecks | None, ...] | None = None
     reward_log_contexts: tuple[RewardLogContext | None, ...] | None = None
+    # Each rollout's ``Completion.reward_components``, published as
+    # ``reward/<name>`` columns beside ``total_reward``.
+    reward_components: tuple[Optional[dict[str, float]], ...] | None = None
     # Real agent identity for flat rows, retained for existing checkpoint readers.
     resolved_agent_name: Optional[str] = None
     # Taskset or flat-agent attribution, persisted with sealed receipts.
     attribution_key: Optional[str] = None
+
+    # A missing category tag counts toward the "unknown" group in staleness metrics.
+    rollout_category: str | None = None
 
     @property
     def capture_receipts(self) -> tuple[Optional[dict[str, Any]], ...]:
@@ -153,6 +159,9 @@ class RolloutReassemblerActorConfig:
     forest_penalty_scope: Literal["scored_segment", "all_segments"] | None
     # grpo.agent_overrides is set: stamp rows with their agent name.
     stamp_agent_names: bool = False
+    # ``token_capture.forest.owner_failure_scope`` and ``mask_uncontinued_roots``.
+    owner_failure_scope: Literal["owner", "row"] = "owner"
+    mask_uncontinued_roots: bool = False
     reward_penalty_config: RewardPenaltyConfig | None = None
     length_penalty_config: LengthPenaltyConfig | None = None
     effort_config: EffortLevelsConfig | None = None
@@ -183,7 +192,10 @@ class RolloutReassemblerActor:  # pragma: no cover
             # the malformed-think-tag penalty needs here.
             from nemo_rl.algorithms.utils import get_tokenizer
 
-            tokenizer = get_tokenizer(config.tokenizer_config)
+            # The reassembler's Gym environment does not include Megatron-Core.
+            tokenizer = get_tokenizer(
+                {**config.tokenizer_config, "use_gigatoken": False}
+            )
         self._finalizer = RolloutReassembler(
             self._dp_client,
             partition_id=config.partition_id,
@@ -202,6 +214,8 @@ class RolloutReassemblerActor:  # pragma: no cover
             top_logprobs=config.top_logprobs,
             forest_penalty_scope=config.forest_penalty_scope,
             stamp_agent_names=config.stamp_agent_names,
+            owner_failure_scope=config.owner_failure_scope,
+            mask_uncontinued_roots=config.mask_uncontinued_roots,
         )
 
     def mooncake_checkpoint(self, body: dict[str, Any]) -> dict[str, Any] | None:
@@ -247,6 +261,7 @@ class RolloutReassemblerActor:  # pragma: no cover
             mask_sample=list(request.mask_sample),
             fallback_weight_version=request.fallback_weight_version,
             prompt_idx=request.prompt_idx,
+            rollout_category=request.rollout_category,
             loss_multiplier=request.loss_multiplier,
             infra_failure=list(request.infra_failure)
             if request.infra_failure is not None
@@ -262,6 +277,9 @@ class RolloutReassemblerActor:  # pragma: no cover
             else None,
             reward_log_contexts=list(request.reward_log_contexts)
             if request.reward_log_contexts is not None
+            else None,
+            reward_components=list(request.reward_components)
+            if request.reward_components is not None
             else None,
         )
         assert_metadata_only(result)

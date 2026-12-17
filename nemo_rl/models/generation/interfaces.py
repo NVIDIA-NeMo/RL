@@ -261,12 +261,9 @@ class GenerationConfig(TypedDict):
     top_logprobs: NotRequired[
         int
     ]  # Sampler candidates per token; 0 disables collection.
-    # Validation-only sampling. The exemplar YAMLs default these to the train
-    # values above via interpolation (${.temperature}, ...), so validation
-    # samples exactly like training unless overridden. Only honored on the
-    # NeMo-Gym vLLM and TRT-LLM rollout paths (guarded in grpo.setup()); a
-    # val_top_k override also needs val_temperature or val_top_p to differ, since
-    # the server tells validation requests apart by those two.
+    # Validation sampling defaults to training via YAML interpolation. Native SC
+    # vLLM passes overrides per request. Gym vLLM/TRT-LLM servers use
+    # temperature and top_p to distinguish profiles, so top_k alone cannot differ.
     val_temperature: float
     val_top_p: float
     val_top_k: int | None
@@ -374,6 +371,7 @@ class GenerationDatumSpec(TypedDict):
     - stop_strings: Optional list of strings to stop generation (per sample)
     - max_new_tokens_for_sample: Optional per-sample cap on generated tokens (vLLM
       only); None keeps the configured max_new_tokens for that sample
+    - sampling_params: Optional per-sample override for native vLLM async generation
     - __extra__: Additional model-specific data fields
 
     Example of a batch with 4 entries with different sequence lengths:
@@ -400,6 +398,7 @@ class GenerationDatumSpec(TypedDict):
     input_lengths: torch.Tensor
     stop_strings: NotRequired[list[str]]
     max_new_tokens_for_sample: NotRequired[list[int | None]]
+    sampling_params: NotRequired[list[GenerationSamplingParams]]
     __extra__: Any
 
 
@@ -716,7 +715,9 @@ class GenerationInterface(ABC):
         generation_cut_control_timeout_s: float | None = None,
         prefix_write_max_rows: int,
         prefix_write_max_tokens: int,
+        prefix_writers: int,
         prefix_read_max_rows: int,
+        invalidate_rewritten_history: bool = False,
     ) -> "Optional[MediaColumnSpec]":
         """Install token capture in the serving workers (``token_capture.enabled``).
 
@@ -745,8 +746,14 @@ class GenerationInterface(ABC):
             prefix_write_max_rows: Maximum rows per TQ write at a checkpoint cut.
             prefix_write_max_tokens: Maximum tokens per TQ write at a checkpoint
                 cut; a single larger row is written alone.
+            prefix_writers: Writer actors per engine, or per HTTP frontend on
+                native vLLM, that build and write a cut's rows in parallel, on
+                a TransferQueue data plane.
             prefix_read_max_rows: Maximum rows per TQ read at restore; 1 reads
                 each restore on its own.
+            invalidate_rewritten_history: Whether workers fail the capture of a
+                call whose assistant history matches no captured call, masking
+                its rollout (``token_capture.forest.invalidate_rewritten_history``).
 
         Returns:
             With ``capture_media``, the pixel dtype and patch size the workers

@@ -37,6 +37,9 @@ from nemo_rl.algorithms.metric_utils import (
     TRAIN_FLOPS_PER_GPU_KEY,
     TRAIN_FP_UTILIZATION_KEY,
 )
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.unsupported_checks.generation import check_generation
+from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from nemo_rl.data.interfaces import DatumSpec
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
@@ -1028,6 +1031,7 @@ def test_noncolocated_inference_requires_explicit_gpus_per_node_single_node():
                     "val_top_p": 1.0,
                     "val_top_k": None,
                     "backend": "vllm",
+                    "vllm_cfg": {},
                     "colocated": {
                         "enabled": False,  # Non-colocated
                         "resources": {
@@ -1087,22 +1091,63 @@ def test_noncolocated_inference_requires_explicit_gpus_per_node_single_node():
         setup(master_config, tokenizer, dataset, None)
 
 
-def test_setup_rejects_teacher_automodel_pipeline_parallel(mock_components):
-    from nemo_rl.algorithms.distillation import setup
-
-    master_config = mock_components["master_config"]
-    master_config.teacher["automodel_cfg"] = {
-        "enabled": True,
-        "pipeline_parallel_size": 2,
-    }
-
-    with patch.object(
-        distil_mod,
-        "Logger",
-        side_effect=AssertionError("setup continued into logger initialization"),
+def test_setup_rejects_mask_sample_rules_before_resource_initialization() -> None:
+    master_config = MasterConfig.model_construct(
+        policy={"generation": None},
+        teacher={},
+        loss_fn=DistillationLossConfig(),
+        data={},
+        env={"mask_sample_rules": [{"field": "evaluation_completed", "equals": False}]},
+    )
+    with (
+        patch.object(distil_mod, "Logger") as logger,
+        patch.object(distil_mod, "RayVirtualCluster") as cluster,
+        patch.object(distil_mod, "build_nemo_gym_actors") as gym,
     ):
-        with pytest.raises(ValueError, match="Distillation does not support"):
-            setup(master_config, mock_components["tokenizer"], MagicMock(), None)
+        with pytest.raises(ValueError, match="mask_sample_rules.*SingleController"):
+            distil_mod.setup(master_config, MagicMock(), MagicMock(), None)
+        logger.assert_not_called()
+        cluster.assert_not_called()
+        gym.assert_not_called()
+
+
+def test_distillation_rejects_sglang_generation(mock_components):
+    master_config = mock_components["master_config"]
+    master_config.policy["generation"]["backend"] = "sglang"
+    with pytest.raises(ValueError, match="sglang generation.*distillation"):
+        check_generation(master_config, entrypoint=EntryPoint.DISTILLATION)
+
+
+@pytest.mark.parametrize("backend", ["sglang", "megatron"])
+def test_gym_distillation_recommends_only_vllm(mock_components, backend):
+    config = mock_components["master_config"]
+    config.env["should_use_nemo_gym"] = True
+    config.policy["generation"].update(backend=backend, mcore_generation_config={})
+
+    with pytest.raises(ValueError, match=r"distillation\. Please use vLLM\."):
+        check_generation(config, entrypoint=EntryPoint.DISTILLATION)
+
+
+def test_distillation_rejects_teacher_automodel_pipeline_parallel(mock_components):
+    master_config = mock_components["master_config"]
+    master_config.policy["generation"]["colocated"]["enabled"] = True
+    master_config.policy["automodel_cfg"] = {
+        "enabled": True,
+        "context_parallel_size": 1,
+        "pipeline_parallel_size": 2,
+        "sequence_parallel": False,
+        "cpu_offload": False,
+    }
+    master_config.teacher["automodel_cfg"] = {
+        **master_config.policy["automodel_cfg"],
+        "pipeline_parallel_size": 1,
+    }
+    check_policy(master_config, entrypoint=EntryPoint.DISTILLATION)
+
+    master_config.teacher["automodel_cfg"]["pipeline_parallel_size"] = 2
+
+    with pytest.raises(ValueError, match="pipeline parallelism.*teacher"):
+        check_policy(master_config, entrypoint=EntryPoint.DISTILLATION)
 
 
 def test_megatron_engines_behind_dynamo_are_refused_outside_the_single_controller(
@@ -1193,8 +1238,9 @@ def test_distillation_train_shuts_down_environments_after_success():
     ("refit_transport", "offload_policy_before_refit"),
     [(None, False), (None, True), ("nixl", False)],
 )
+@pytest.mark.parametrize("env_config", [{}, {"mask_sample_rules": []}])
 def test_distillation_setup_non_colocated_smoke(
-    monkeypatch, refit_transport, offload_policy_before_refit
+    monkeypatch, refit_transport, offload_policy_before_refit, env_config
 ):
     """Smoke test: calling setup with a non-colocated config should succeed."""
     from unittest.mock import MagicMock, patch
@@ -1213,6 +1259,7 @@ def test_distillation_setup_non_colocated_smoke(
                     "val_top_p": 1.0,
                     "val_top_k": None,
                     "backend": "vllm",
+                    "vllm_cfg": {},
                     "refit_transport": refit_transport,
                     "refit_cfg": None,
                     "colocated": {
@@ -1331,6 +1378,7 @@ def test_distillation_setup_non_colocated_smoke(
         mock_ray.get = MagicMock(return_value=None)
 
         # Should not raise
+        master_config.env = env_config
         result = distil_mod.setup(master_config, tokenizer, dataset, None)
 
         # Basic shape check of returned tuple
@@ -1706,6 +1754,7 @@ def test_nemo_gym_distillation_runner_uses_setup_actor():
         patch.object(runner, "parse_hydra_overrides", side_effect=lambda cfg, _: cfg),
         patch.object(runner, "OmegaConf") as mock_omegaconf,
         patch.object(runner.MasterConfig, "model_validate", return_value=master_config),
+        patch.object(runner, "check_unsupported_feature") as check_features,
         patch.object(runner, "get_next_experiment_dir", return_value="/tmp/logs/exp"),
         patch.object(runner, "get_tokenizer", return_value=tokenizer),
         patch.object(
@@ -1737,6 +1786,9 @@ def test_nemo_gym_distillation_runner_uses_setup_actor():
 
         runner.main()
 
+    check_features.assert_called_once_with(
+        master_config, entrypoint=EntryPoint.DISTILLATION
+    )
     mock_setup.assert_called_once()
     train_args = mock_train.call_args.args
     assert train_args[7] == {"nemo_gym": nemo_gym_actor}
@@ -1763,6 +1815,7 @@ def test_noncolocated_inference_requires_explicit_gpus_per_node_multi_node():
                     "val_top_p": 1.0,
                     "val_top_k": None,
                     "backend": "vllm",
+                    "vllm_cfg": {},
                     "colocated": {
                         "enabled": False,  # Non-colocated
                         "resources": {

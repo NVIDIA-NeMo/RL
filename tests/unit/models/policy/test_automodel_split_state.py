@@ -15,15 +15,23 @@
 """SC ownership tests with real CPU gradients, optimizer, and mutable MoE state."""
 
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
 import torch
+from torch.utils.checkpoint import checkpoint
 
 pytest.importorskip("nemo_automodel")
 from nemo_automodel.components.moe.config import MoEConfig
-from nemo_automodel.components.moe.layers import Gate
+from nemo_automodel.components.moe.layers import Gate, MoE
+from nemo_automodel.components.moe.parallelizer import (
+    _preserve_gate_load_during_recompute,
+)
 
+from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
+from nemo_rl.algorithms.loss.interfaces import CURR_LOGPROBS_KEY, ROW_OUTPUTS_KEY
+from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.policy.workers import automodel_policy_worker as implementation
 from nemo_rl.utils.timer import Timer
 
@@ -161,6 +169,52 @@ def test_expert_parallel_commit_and_abort(worker, monkeypatch):
     assert cleanup.call_count == 2
 
 
+def test_train_microbatch_returns_curr_logprobs_of_real_microbatches_only(
+    worker, monkeypatch
+):
+    """Row outputs leave the metrics before aggregation; a padding microbatch adds none."""
+    monkeypatch.setattr(
+        implementation, "get_microbatch_iterator", lambda *a, **kw: (None, 1)
+    )
+    rows = [torch.tensor([-1.0, -2.0]), torch.tensor([-3.0])]
+
+    def backward(**kwargs):
+        for row in rows:
+            loss = worker.model(torch.ones(1, 2)).sum() / 2
+            loss.backward()
+            yield (
+                loss,
+                {
+                    "num_valid_samples": 1,
+                    "loss": loss.item(),
+                    ROW_OUTPUTS_KEY: {CURR_LOGPROBS_KEY: [row]},
+                },
+            )
+
+    aggregated: list[list[dict[str, Any]]] = []
+
+    def aggregate(**kw):
+        aggregated.append(kw["all_mb_metrics"])
+        return {"global_loss": torch.tensor(kw["losses"]), "grad_norm": None}
+
+    monkeypatch.setattr(implementation, "automodel_forward_backward", backward)
+    monkeypatch.setattr(implementation, "aggregate_training_statistics", aggregate)
+    worker.begin_train_step(Mock())
+    data = Mock(size=2)
+    data.to.return_value = data
+
+    row_outputs = worker.train_microbatch(data)
+
+    # The second microbatch pads the iterator; only the first one's rows are real.
+    assert list(row_outputs) == [CURR_LOGPROBS_KEY]
+    assert len(row_outputs[CURR_LOGPROBS_KEY]) == 1
+    torch.testing.assert_close(row_outputs[CURR_LOGPROBS_KEY][0], rows[0])
+    state = worker._train_step_state
+    metrics = aggregated[0] if aggregated else state.all_mb_metrics
+    assert metrics and all(ROW_OUTPUTS_KEY not in m for m in metrics)
+    worker.abort_train_step()
+
+
 @pytest.mark.parametrize("backward", [False, True])
 def test_abort_does_not_update(worker, backward):
     before = worker.model.weight.detach().clone()
@@ -248,13 +302,28 @@ def test_moe_abort_restores_router_load_and_finish_updates_bias_once(worker):
     torch.testing.assert_close(gate.e_score_correction_bias, committed)
 
 
-def test_failed_commit_requires_recovery(worker, monkeypatch):
+@pytest.mark.parametrize(
+    "failure", ["clip", "optimizer", "gate_bias", "scheduler", "dispatcher"]
+)
+def test_failed_commit_requires_recovery(worker, monkeypatch, failure):
     worker.begin_train_step(Mock())
     dispatch(worker)
-    monkeypatch.setattr(
-        worker.optimizer, "step", Mock(side_effect=RuntimeError("optimizer failed"))
-    )
-    with pytest.raises(RuntimeError, match="optimizer failed"):
+    failing_call = Mock(side_effect=RuntimeError("commit failed"))
+    if failure == "clip":
+        monkeypatch.setattr(
+            implementation, "scale_grads_and_clip_grad_norm", failing_call
+        )
+    elif failure == "optimizer":
+        monkeypatch.setattr(worker.optimizer, "step", failing_call)
+    elif failure == "gate_bias":
+        monkeypatch.setattr(worker, "_update_moe_gate_bias_if_supported", failing_call)
+    elif failure == "scheduler":
+        monkeypatch.setattr(worker.scheduler, "step", failing_call)
+    else:
+        monkeypatch.setattr(
+            implementation, "release_moe_dispatcher_state", failing_call
+        )
+    with pytest.raises(RuntimeError, match="commit failed"):
         worker.finish_train_step()
     assert worker._train_step_state is None
     assert worker.model.weight.grad is None
@@ -317,7 +386,7 @@ def test_failed_backward_can_abort_and_start_again(worker, monkeypatch):
     worker.begin_train_step(Mock())
     with pytest.raises(RuntimeError, match="backward failed"):
         dispatch(worker)
-    with pytest.raises(RuntimeError, match="exactly one"):
+    with pytest.raises(RuntimeError, match="failed"):
         dispatch(worker)
     worker.abort_train_step()
     monkeypatch.setattr(implementation, "automodel_forward_backward", original)
@@ -327,3 +396,280 @@ def test_failed_backward_can_abort_and_start_again(worker, monkeypatch):
         worker.model.weight.grad, torch.ones_like(worker.model.weight)
     )
     worker.finish_train_step()
+
+
+def partial_batch(worker: Any, *, masked: bool = False) -> None:
+    batch = BatchedDataDict(
+        {
+            "input_ids": torch.ones((1, 3), dtype=torch.int64),
+            "sample_mask": torch.tensor([0.0 if masked else 1.0]),
+            "token_mask": torch.tensor([[0.0, 1.0, 1.0]]),
+        }
+    )
+    batch.to = lambda *args: batch
+    worker.train_microbatch(batch)
+
+
+@pytest.mark.parametrize("token_level", [True, False])
+def test_streaming_retains_gradients_until_one_update(
+    worker: Any, monkeypatch: pytest.MonkeyPatch, token_level: bool
+) -> None:
+    worker.begin_train_step(
+        ClippedPGLossFn(
+            ClippedPGLossConfig(
+                normalization="global_token_mean" if token_level else "sequence_mean"
+            )
+        )
+    )
+    before = worker.model.weight.detach().clone()
+    partial_batch(worker)
+    first_grad = worker.model.weight.grad.clone()
+    partial_batch(worker)
+    torch.testing.assert_close(worker.model.weight.grad, first_grad * 2)
+    torch.testing.assert_close(worker.model.weight, before)
+    assert not worker.optimizer.state
+    assert worker.scheduler.last_epoch == 0
+    seen = []
+    original_clip = implementation.scale_grads_and_clip_grad_norm
+
+    def capture(*args, **kwargs):
+        seen.append(worker.model.weight.grad.clone())
+        return original_clip(*args, **kwargs)
+
+    monkeypatch.setattr(implementation, "scale_grads_and_clip_grad_norm", capture)
+    worker.finish_train_step()
+    torch.testing.assert_close(seen[0], first_grad * 2 / (4 if token_level else 2))
+    assert worker.scheduler.last_epoch == 1
+    assert worker.model.weight.grad is None
+
+
+def test_streaming_zero_tokens_requires_abort(worker: Any) -> None:
+    worker.begin_train_step(ClippedPGLossFn(ClippedPGLossConfig()))
+    partial_batch(worker, masked=True)
+    with pytest.raises(ValueError, match="no valid response"):
+        worker.finish_train_step()
+    assert not worker.optimizer.state
+    assert worker.scheduler.last_epoch == 0
+    with pytest.raises(RuntimeError, match="failed"):
+        partial_batch(worker)
+    worker.abort_train_step()
+    assert worker.model.weight.grad is None
+
+
+def test_streaming_failure_after_successful_chunk_cannot_commit(
+    worker: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker.cfg["train_global_batch_size"] = 6
+    worker.begin_train_step(ClippedPGLossFn(ClippedPGLossConfig()))
+    partial_batch(worker)
+    monkeypatch.setattr(
+        implementation,
+        "automodel_forward_backward",
+        Mock(side_effect=RuntimeError("chunk failed")),
+    )
+    with pytest.raises(RuntimeError, match="chunk failed"):
+        partial_batch(worker)
+    with pytest.raises(RuntimeError, match="no failure"):
+        worker.finish_train_step()
+    worker.abort_train_step()
+    assert not worker.optimizer.state
+    assert worker.model.weight.grad is None
+
+
+def test_streaming_rejects_aux_before_forward(
+    worker: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate = object.__new__(Gate)
+    torch.nn.Module.__init__(gate)
+    gate._cumulative_expert_load = None
+    gate.aux_loss_coeff = 0.01
+    worker.model.add_module("gate", gate)
+    with pytest.raises(ValueError, match="router_aux_loss_coef"):
+        worker.validate_streaming_moe_aux_loss()
+    forward = Mock()
+    monkeypatch.setattr(implementation, "automodel_forward_backward", forward)
+    worker.begin_train_step(ClippedPGLossFn(ClippedPGLossConfig()))
+    with pytest.raises(ValueError, match="auxiliary loss"):
+        partial_batch(worker)
+    forward.assert_not_called()
+    worker.abort_train_step()
+
+
+@pytest.mark.parametrize("activation_checkpointing", [False, True])
+def test_streaming_real_gate_bias_commits_once_and_abort_restores(
+    worker: Any, monkeypatch: pytest.MonkeyPatch, activation_checkpointing: bool
+) -> None:
+    gate = Gate(
+        MoEConfig(
+            n_routed_experts=2,
+            n_shared_experts=0,
+            n_activated_experts=1,
+            n_expert_groups=0,
+            n_limited_groups=0,
+            train_gate=True,
+            gate_bias_update_factor=0.01,
+            aux_loss_coeff=0.0,
+            score_func="sigmoid",
+            route_scale=1.0,
+            dim=2,
+            inter_dim=4,
+            moe_inter_dim=4,
+            norm_topk_prob=True,
+            dtype=torch.float32,
+        )
+    )
+    with torch.no_grad():
+        gate.weight.copy_(torch.tensor([[1.0, 0.0], [-1.0, 0.0]]))
+    worker.model.add_module("gate", gate)
+    block = torch.nn.Module()
+    block.moe = object.__new__(MoE)
+    torch.nn.Module.__init__(block.moe)
+    block.moe.gate = gate
+    update = Mock(wraps=gate.update_bias)
+    worker.model.update_moe_gate_bias = update
+
+    def backward(**kwargs: Any) -> list[tuple[torch.Tensor, dict[str, Any]]]:
+        def forward(inputs: torch.Tensor) -> torch.Tensor:
+            weights, _, _ = gate(inputs, torch.ones(1, dtype=torch.bool), None)
+            return worker.model(inputs).sum() + weights.sum()
+
+        inputs = torch.ones(1, 2, requires_grad=True)
+        if activation_checkpointing:
+            loss = checkpoint(
+                forward,
+                inputs,
+                use_reentrant=False,
+                context_fn=_preserve_gate_load_during_recompute(block),
+            )
+        else:
+            loss = forward(inputs)
+        loss.backward()
+        return [(loss, {"num_valid_samples": 1, "loss": loss.item()})]
+
+    monkeypatch.setattr(implementation, "automodel_forward_backward", backward)
+    worker.begin_train_step(ClippedPGLossFn(ClippedPGLossConfig()))
+    partial_batch(worker)
+    gate.eval()
+    with torch.no_grad():
+        gate(torch.ones(1, 2), torch.ones(1, dtype=torch.bool), None)
+    torch.testing.assert_close(gate._cumulative_expert_load, torch.tensor([1, 0]))
+    partial_batch(worker)
+    torch.testing.assert_close(gate._cumulative_expert_load, torch.tensor([2, 0]))
+    torch.testing.assert_close(gate.e_score_correction_bias, torch.zeros(2))
+    worker.finish_train_step()
+    update.assert_called_once()
+    torch.testing.assert_close(
+        gate.e_score_correction_bias, torch.tensor([-0.01, 0.01])
+    )
+    assert gate._cumulative_expert_load is None
+    worker.begin_train_step(ClippedPGLossFn(ClippedPGLossConfig()))
+    partial_batch(worker)
+    worker.abort_train_step()
+    torch.testing.assert_close(
+        gate.e_score_correction_bias, torch.tensor([-0.01, 0.01])
+    )
+    assert gate._cumulative_expert_load is None
+    update.assert_called_once()
+
+
+def test_context_parallel_dp_scaling_and_replica_leader(
+    worker: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker.dp_size = 2
+    worker.cp_size = 2
+    worker.cp_mesh = Mock()
+    worker.moe_mesh = SimpleNamespace(mesh_dim_names=("ep", "ep_shard"))
+    loss_post_processor_cls = Mock()
+    forward = Mock(wraps=implementation.automodel_forward_backward)
+    clip = Mock(wraps=implementation.scale_grads_and_clip_grad_norm)
+    monkeypatch.setattr(implementation, "LossPostProcessor", loss_post_processor_cls)
+    monkeypatch.setattr(implementation, "automodel_forward_backward", forward)
+    monkeypatch.setattr(implementation, "scale_grads_and_clip_grad_norm", clip)
+
+    def _mesh(cp_rank: int) -> dict[str, Any]:
+        return {
+            "tp": SimpleNamespace(get_local_rank=lambda: 0),
+            "cp": SimpleNamespace(get_local_rank=lambda: cp_rank),
+            "pp": SimpleNamespace(get_local_rank=lambda: 0),
+        }
+
+    worker.device_mesh = _mesh(cp_rank=0)
+    worker.begin_train_step(Mock())
+    dispatch(worker)
+    leader_result = worker.finish_train_step_presharded()
+
+    assert loss_post_processor_cls.call_args.kwargs["cp_mesh"] is worker.cp_mesh
+    assert loss_post_processor_cls.call_args.kwargs["cp_size"] == 2
+    assert forward.call_args.kwargs["cp_size"] == 2
+    assert forward.call_args.kwargs["dp_size"] == 2
+    assert clip.call_args.kwargs["dp_group_size"] == 4
+    assert clip.call_args.kwargs["moe_mesh"] is worker.moe_mesh
+    assert clip.call_args.kwargs["ep_axis_name"] == "ep"
+    assert leader_result["is_replica_leader"] is True
+
+    worker.device_mesh = _mesh(cp_rank=1)
+    worker.begin_train_step(Mock())
+    dispatch(worker)
+    follower_result = worker.finish_train_step_presharded()
+    assert follower_result["is_replica_leader"] is False
+
+
+@pytest.mark.parametrize("token_level", [True, False])
+def test_streaming_context_parallel_normalizes_and_cleans_up(
+    worker: Any, monkeypatch: pytest.MonkeyPatch, token_level: bool
+) -> None:
+    worker.dp_size = 2
+    worker.cp_size = 2
+    worker.cp_mesh = Mock()
+    worker.moe_mesh = SimpleNamespace(mesh_dim_names=("ep", "ep_shard"))
+    worker.device_mesh = {
+        "tp": SimpleNamespace(get_local_rank=lambda: 0),
+        "cp": SimpleNamespace(get_local_rank=lambda: 0),
+        "pp": SimpleNamespace(get_local_rank=lambda: 0),
+    }
+    cleanup = Mock()
+    forward = Mock(wraps=implementation.automodel_forward_backward)
+    monkeypatch.setattr(implementation, "release_moe_dispatcher_state", cleanup)
+    monkeypatch.setattr(implementation, "automodel_forward_backward", forward)
+
+    # Simulate dp_size=2 all_reduce (each DP rank has 2 seqs, 4 toks -> 4 seqs, 8 toks).
+    def dp_all_reduce(tensor, **kwargs):
+        assert kwargs.get("group") is worker.dp_mesh.get_group()
+        if tensor.dtype == torch.float64:
+            tensor.mul_(worker.dp_size)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", dp_all_reduce)
+
+    seen_grad = []
+    clip_calls: list[dict[str, Any]] = []
+
+    def clip_wrapper(max_norm, models, **kwargs):
+        seen_grad.append(worker.model.weight.grad.clone())
+        clip_calls.append(kwargs)
+        return torch.nn.utils.clip_grad_norm_(models[0].parameters(), max_norm)
+
+    monkeypatch.setattr(implementation, "scale_grads_and_clip_grad_norm", clip_wrapper)
+
+    worker.begin_train_step(
+        ClippedPGLossFn(
+            ClippedPGLossConfig(
+                normalization="global_token_mean" if token_level else "sequence_mean"
+            )
+        )
+    )
+    partial_batch(worker)
+    first_grad = worker.model.weight.grad.clone()
+    assert cleanup.call_count == 1
+    partial_batch(worker)
+    assert cleanup.call_count == 2
+    torch.testing.assert_close(worker.model.weight.grad, first_grad * 2)
+
+    result = worker.finish_train_step_presharded()
+    # Global counts across DP=2: 8 tokens or 4 sequences.
+    torch.testing.assert_close(seen_grad[0], first_grad * 2 / (8 if token_level else 4))
+    assert forward.call_args.kwargs["cp_size"] == 2
+    assert clip_calls[0]["dp_group_size"] == 4
+    assert clip_calls[0]["ep_axis_name"] == "ep"
+    assert cleanup.call_count == 3
+    assert result["is_replica_leader"] is True
+    assert worker.model.weight.grad is None

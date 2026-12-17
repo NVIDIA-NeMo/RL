@@ -18,6 +18,7 @@ import json
 import math
 import os
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -138,6 +139,10 @@ from nemo_rl.experience.interfaces import (
     NEMO_GYM_ROLLOUT_INDEX_KEY,
     NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY,
 )
+from nemo_rl.experience.mask_sample_rules import (
+    copy_rule_fields,
+    parse_mask_sample_rules,
+)
 from nemo_rl.experience.reward_penalties import scored_text_checks
 from nemo_rl.models.generation.dynamo.config import (
     dynamo_enabled,
@@ -149,6 +154,7 @@ from nemo_rl.models.generation.interfaces import (
 from nemo_rl.models.generation.score_centering import (
     build_score_centering_request_overrides,
 )
+from nemo_rl.models.generation.vllm.config import enable_vllm_turn_priority
 from nemo_rl.models.policy import PolicyConfig, TokenizerConfig
 from nemo_rl.telemetry.instrumentation import (
     accepts_trace_context,
@@ -360,13 +366,18 @@ def _require_nemo_gym_response_without_capture(
 
 
 def _normalize_nemo_gym_episode_result(
-    row: dict, reply: Any, *, token_capture_enabled: bool = False
+    row: dict,
+    reply: Any,
+    *,
+    token_capture_enabled: bool = False,
+    skip_postprocess: bool = False,
 ) -> dict:
     """Validate an episode reply and retain its training result and IDs.
 
     Replies to flat rows and successful flat compatibility-server replies are
     opaque and must not be unwrapped just because a verifier returns a field
     called ``result``. Reported episode failures are exceptions, never scored rollouts.
+    Validation skips the response requirement for reconstructing training tokens.
     """
     if not is_nemo_gym_task(row):
         return reply
@@ -394,9 +405,10 @@ def _normalize_nemo_gym_episode_result(
             if reply.get("_ng_failure_terminal"):
                 raise GymTerminalEpisodeFailure(detail)
             raise GymTransportError(detail)
-        _require_nemo_gym_response_without_capture(
-            row, reply, token_capture_enabled=token_capture_enabled
-        )
+        if not skip_postprocess:
+            _require_nemo_gym_response_without_capture(
+                row, reply, token_capture_enabled=token_capture_enabled
+            )
         return reply
 
     # Gym is only installed in the rollout worker's optional environment.
@@ -446,9 +458,10 @@ def _normalize_nemo_gym_episode_result(
         raise RolloutDataFailure(
             "NeMo-Gym episode training results must contain a finite scalar reward"
         )
-    _require_nemo_gym_response_without_capture(
-        row, result, token_capture_enabled=token_capture_enabled
-    )
+    if not skip_postprocess:
+        _require_nemo_gym_response_without_capture(
+            row, result, token_capture_enabled=token_capture_enabled
+        )
     return {
         **result,
         "_ng_episode_id": response.episode_id.model_dump(),
@@ -538,6 +551,25 @@ def should_use_nemo_gym(master_config: NemoGymCompatibleConfig) -> bool:
     )
 
     return True
+
+
+def reject_turn_priority_without_nemo_gym(
+    master_config: NemoGymCompatibleConfig,
+) -> None:
+    """Refuse ``prioritize_later_turns`` when NeMo Gym does not run the rollouts.
+
+    Only Gym's policy model server sends a per-call priority; NeMo RL's own
+    rollouts send none, so every request would get 0 and the switch would do nothing.
+    """
+    generation_config = master_config.policy["generation"]
+    if not (generation_config.get("vllm_cfg") or {}).get("prioritize_later_turns"):
+        return
+    if not should_use_nemo_gym(master_config):
+        raise ValueError(
+            "policy.generation.vllm_cfg.prioritize_later_turns requires NeMo-Gym "
+            "rollouts (env.should_use_nemo_gym=true). Set it to false, or set "
+            "policy.generation.vllm_kwargs.scheduling_policy=priority on its own."
+        )
 
 
 def set_nemo_gym_log_dir(env_config: dict[str, Any], log_dir: str) -> None:
@@ -757,6 +789,9 @@ class NemoGymConfig(TypedDict):
     # server, switches run_rollouts to receipt mode, and assembles receipts
     # from the manifest control route. None/absent = legacy token-echo path.
     token_capture: NotRequired[Dict[str, Any] | None]
+    # Dotted fields of env.mask_sample_rules, derived by the actor builder. Forest
+    # results keep them beside the top-level scalars so the rules still match.
+    mask_sample_rule_fields: NotRequired[tuple[str, ...]]
     # Internal checkpoint topology. These are derived by the actor builder,
     # never read from user YAML.
     checkpoint_instance: GymCheckpointInstance
@@ -798,28 +833,64 @@ def _mask_undrained_receipt(receipt: dict) -> dict:
 _POLICY_API_KEY_ENV = "NEMO_RL_POLICY_API_KEY"
 
 
-def _reject_typed_environment_servers(global_config: Mapping[str, Any]) -> None:
-    """Refuse turn recovery behind an environment server with a typed episode protocol.
+def _reject_queued_environment_servers(global_config: Mapping[str, Any]) -> None:
+    """Refuse turn recovery behind an environment server that queues episodes.
 
-    A restored attempt reaches Gym as the attempt-qualified rollout id
-    ``<id>-a<N>``. An agent decodes it, including behind the ``legacy_agent``
-    relay, but a typed environment server builds ``EpisodeId`` from it
-    directly, which Gym rejects, so every restored turn would be re-run from
-    scratch until its row budget is spent.
+    With ``max_concurrent_episodes`` set, a request beyond the limit waits for a
+    slot before it claims checkpoint state, so Gym's checkpoint does not report
+    it. A checkpoint parks the running episodes, which keep their slots, so the
+    queued request cannot start and every snapshot times out waiting for it.
     """
-    typed = sorted(
+    queued = sorted(
         f"{instance}={server_type}"
         for instance, entry in global_config.items()
         if isinstance(entry, Mapping)
-        for server_type in entry.get("environment_servers") or {}
-        if server_type != "legacy_agent"
+        for server_type, server_config in (
+            entry.get("environment_servers") or {}
+        ).items()
+        if isinstance(server_config, Mapping)
+        and server_config.get("max_concurrent_episodes") is not None
     )
-    if typed:
+    if queued:
         raise ValueError(
             "rollout_recovery.target_level='turn' or 'prefix' does not support "
-            f"environment servers with a typed episode protocol yet: {typed}; route these "
-            "rows through a legacy_agent environment server or use 'sibling'"
+            f"environment servers with max_concurrent_episodes set: {queued}; "
+            "set it to null or use 'sibling'"
         )
+
+
+def validate_rewritten_history_compaction(
+    gym: Mapping[str, Any], *, config_path: str = "env.nemo_gym"
+) -> None:
+    """Reject explicit compaction overrides incompatible with the rewrite guard."""
+    for entry_name, entry in gym.items():
+        if not isinstance(entry, Mapping):
+            continue
+        agents = entry.get("responses_api_agents")
+        if agents is None:
+            continue
+        for agent_name, agent in agents.items():
+            path = f"{config_path}.{entry_name}.responses_api_agents.{agent_name}"
+            conflicts = []
+            if (
+                agent_name == "browsecomp_agent"
+                and agent.get("keep_rounds") is not None
+            ):
+                conflicts.append(f"{path}.keep_rounds")
+            history = agent.get("context_history")
+            if (
+                history is not None
+                and history.get("enabled")
+                and (history.get("policy") or {}).get("type") != "identity"
+            ):
+                conflicts.append(f"{path}.context_history.enabled")
+            if conflicts:
+                raise ValueError(
+                    "token_capture.forest.invalidate_rewritten_history conflicts "
+                    f"with explicitly enabled context compaction: {', '.join(conflicts)}. "
+                    "Disable context compaction, or explicitly set "
+                    "context_history.policy.type=identity."
+                )
 
 
 def _external_staging_backend(token_capture: Dict[str, Any]) -> str:
@@ -1040,6 +1111,40 @@ def get_pad_dynamic_image_shapes(env_config: Mapping[str, Any]) -> bool:
     return bool(nemo_gym_config.get("pad_dynamic_image_shapes"))
 
 
+def _remove_capture_dir(token_capture: Optional[Mapping[str, Any]]) -> None:
+    """Remove this actor's capture ledgers unless token_capture.capture_dir_cleanup is off.
+
+    Nothing reads the ledgers once the actor's servers have stopped,
+    because a checkpoint commit has already copied the ledger rows it needs.
+    Without this, the node's disk keeps every run's ledgers.
+    Only this actor's own directory is removed.
+    The run's directory and the layers between it and the actor's directory
+    are removed by the last actor on the node to empty them.
+    """
+    if not token_capture or not token_capture["capture_dir_cleanup"]:
+        return
+    instance_dir = Path(token_capture["capture_dir"])
+    run_dir = Path(token_capture["capture_root"])
+    if not instance_dir.exists():
+        # Shutdown already ran, or Gym never created the directory.
+        return
+    shutil.rmtree(
+        instance_dir,
+        onexc=lambda _fn, path, exc: print(
+            f"Failed to remove token capture path {path}: {exc}"
+        ),
+    )
+    for parent in instance_dir.parents:
+        if not parent.is_relative_to(run_dir):
+            break
+        try:
+            parent.rmdir()
+        except OSError:
+            # Another actor on this node still has ledgers here,
+            # or the directory is already gone.
+            break
+
+
 def _shut_down_gym_servers(run_helper: Any) -> None:
     """Interrupt Gym's servers, run ``RunHelper.shutdown()``, then stop what is left.
 
@@ -1184,6 +1289,11 @@ class NemoGym(EnvironmentInterface):
             if self._forest_training
             else None
         )
+        self._max_rows_per_rollout = (
+            capture_config["forest"]["max_rows_per_rollout"]
+            if capture_config and self._forest_training
+            else None
+        )
         # Populated by _spinup. Declared here so a restarted actor -- Ray recreates it
         # through __init__, which does not start the Gym servers -- reports what
         # actually happened instead of an AttributeError from deep inside a rollout.
@@ -1266,6 +1376,7 @@ class NemoGym(EnvironmentInterface):
 
         from nemo_gym.cli import GlobalConfigDictParserConfig, RunHelper
         from nemo_gym.config import MODEL_CALL_SAMPLING_BLOCK
+        from nemo_gym.global_config import get_global_config_dict
         from nemo_gym.rollout_collection import RolloutCollectionHelper
         from nemo_gym.server_utils import (
             HEAD_SERVER_KEY_NAME,
@@ -1289,14 +1400,8 @@ class NemoGym(EnvironmentInterface):
         initial_global_config_dict.pop(MULTI_HARNESS_CONFIG_KEY, None)
         # Policy information
         initial_global_config_dict["policy_model_name"] = self.cfg["model_name"]
-        # The Gym model server sends this as the bearer token of every request to
-        # the generation server. A server that checks no key accepts any value, and
-        # Gym's client requires a non-empty string, hence the placeholder. A real
-        # key is not written into the config: the head server serves the merged
-        # global config unredacted (GET /global_config_dict_yaml) and server
-        # commands inline the YAML, so the config carries only the variable name
-        # and each Gym server resolves the value from its own environment (a copy
-        # of this actor's).
+        # Gym requires a nonempty bearer token; env references keep real keys out of
+        # private config. The head's public config masks the reference by default.
         if self.cfg.get("policy_api_key"):
             os.environ[_POLICY_API_KEY_ENV] = self.cfg["policy_api_key"]
             initial_global_config_dict["policy_api_key"] = (
@@ -1448,6 +1553,13 @@ Depending on your data shape, you may want to change these values."""
                 else "fingerprint",
                 "control_auth_token_env": _TOKEN_CAPTURE_CONTROL_ENV,
             }
+            if (
+                self._forest_training
+                and _external_staging_backend(token_capture) == "vllm_worker"
+            ):
+                initial_global_config_dict["token_id_capture"][
+                    "allow_system_suffix"
+                ] = True
             # Gym resolves the credential inside each serving process. Keep
             # only the variable name in serialized config and inherit the
             # secret through the server process environment.
@@ -1479,6 +1591,9 @@ Depending on your data shape, you may want to change these values."""
             rh, self.rh = self.rh, None
             rh.shutdown()
             raise
+
+        # Gym moves the head server to a fresh port when its bind fails; follow it.
+        self.head_server_port = get_global_config_dict()[HEAD_SERVER_KEY_NAME]["port"]
 
         # Setup for rollout collection
         self.head_server_config = BaseServerConfig(
@@ -1544,7 +1659,9 @@ Depending on your data shape, you may want to change these values."""
         if not self.cfg["turn_checkpointing_enabled"]:
             raise RuntimeError("Gym checkpoint coordination is not enabled")
         if self._checkpoint_adapter is None:
-            _reject_typed_environment_servers(self._control_client().global_config_dict)
+            _reject_queued_environment_servers(
+                self._control_client().global_config_dict
+            )
             self._checkpoint_adapter = GymCheckpointAdapter(
                 instance=self.cfg["checkpoint_instance"],
                 client=self._control_client(),
@@ -1614,6 +1731,20 @@ Depending on your data shape, you may want to change these values."""
         await self._require_checkpoint_adapter().forget(
             checkpoint_id,
             rollout_ids,
+            deadline_ts=deadline_ts,
+        )
+
+    async def checkpoint_release(
+        self,
+        checkpoint_id: str,
+        kept: tuple[str, ...],
+        *,
+        deadline_ts: float,
+    ) -> dict[str, str]:
+        """Delete external state, such as sandbox snapshots, no kept checkpoint uses."""
+        return await self._require_checkpoint_adapter().release(
+            checkpoint_id,
+            kept,
             deadline_ts=deadline_ts,
         )
 
@@ -1831,6 +1962,8 @@ Depending on your data shape, you may want to change these values."""
         timer_prefix: str,
         deduplicate_multimodal_data: bool = False,
         per_prompt: bool = False,
+        *,
+        skip_postprocess: bool = False,
     ) -> AsyncGenerator[
         tuple[int, dict | None, dict, dict | None] | GymAdmissionClosed | GymRowFailure,
         None,
@@ -1852,6 +1985,7 @@ Depending on your data shape, you may want to change these values."""
         wall clock they happened in.
 
         Args:
+            skip_postprocess: Return scored Gym responses without training postprocessing.
             per_prompt: Whether the caller dispatches this once per prompt.
                 Decided by the caller because ``in_per_prompt_scope`` reads a
                 ``ContextVar`` in the calling process, and this is a separate
@@ -1890,6 +2024,7 @@ Depending on your data shape, you may want to change these values."""
                 nemo_gym_examples,
                 timer_prefix,
                 deduplicate_multimodal_data,
+                skip_postprocess=skip_postprocess,
             )
             try:
                 while True:
@@ -1907,6 +2042,8 @@ Depending on your data shape, you may want to change these values."""
         nemo_gym_examples: list[dict],
         timer_prefix: str,
         deduplicate_multimodal_data: bool = False,
+        *,
+        skip_postprocess: bool = False,
     ) -> AsyncGenerator[
         tuple[int, dict | None, dict, dict | None] | GymAdmissionClosed | GymRowFailure,
         None,
@@ -2013,6 +2150,7 @@ Depending on your data shape, you may want to change these values."""
                         nemo_gym_row,
                         nemo_gym_result,
                         token_capture_enabled=capture_mode,
+                        skip_postprocess=skip_postprocess,
                     )
                 except (GymTransportError, RolloutDataFailure) as error:
                     return nemo_gym_row, error
@@ -2034,7 +2172,9 @@ Depending on your data shape, you may want to change these values."""
             # they keep streaming, and the caller unwinds this one row.
             return nemo_gym_row, failure
 
-        capture_mode = self._forest_training or self._token_capture_enabled
+        capture_mode = (
+            self._forest_training or self._token_capture_enabled
+        ) and not skip_postprocess
         active_postprocessors = 0
 
         async def finish_capture(
@@ -2089,7 +2229,11 @@ Depending on your data shape, you may want to change these values."""
                         finish_row(attribution_key),
                     )
                     continue
-                if not capture_mode:
+                if skip_postprocess:
+                    nemo_rl_result = self._skipped_capture_result(
+                        nemo_gym_row, nemo_rl_result
+                    )
+                elif not capture_mode:
                     with timer.time(label=f"{timer_prefix}/postprocess_results"):
                         nemo_rl_result = self._postprocess_nemo_gym_to_nemo_rl_result(
                             nemo_gym_row,
@@ -2118,6 +2262,7 @@ Depending on your data shape, you may want to change these values."""
                 task.cancel()
             if capture_tasks:
                 await asyncio.gather(*capture_tasks, return_exceptions=True)
+            if capture_tasks or skip_postprocess:
                 # Older Gym returns a plain iterator; newer versions expose
                 # client-task cleanup. Neither acknowledges server-side writes.
                 close = getattr(nemo_gym_result_iterator, "aclose", None)
@@ -2177,7 +2322,7 @@ Depending on your data shape, you may want to change these values."""
         """Return a skipped rollout's Gym result with no tokens and ``receipt=None``.
 
         Gym captured none of its model calls, so there is no manifest to read.
-        Nothing reads this yet; single-controller validation (#5044) must use ``full_result``.
+        SingleController validation reads the reward from ``full_result``.
         """
         return {
             "message_log": [],
@@ -2255,7 +2400,12 @@ Depending on your data shape, you may want to change these values."""
         from nemo_gym.token_id_capture import UNCOMMITTED_CALL_REASON
         from nemo_gym.token_id_capture.staging.records import RolloutManifest
 
-        from nemo_rl.environments.call_selection import resolve_selection_policy
+        from nemo_rl.environments.call_selection import (
+            LENGTH_FINISH_REASONS,
+            TerminalNotIdentified,
+            resolve_scored_terminal,
+            resolve_selection_policy,
+        )
         from nemo_rl.experience.rollout_reassembler import (
             ActionOutputFlags,
             RolloutSelection,
@@ -2288,6 +2438,7 @@ Depending on your data shape, you may want to change these values."""
         )
         selected = []
         terminal_response_id = None
+        terminal_failure = None
         if not capture_failed:
             try:
                 assert self._selection_policy is not None
@@ -2307,6 +2458,10 @@ Depending on your data shape, you may want to change these values."""
                 if any(f.model_call_id in selected_call_ids for f in parsed.failures):
                     capture_failed = True
                     selected = []
+            except TerminalNotIdentified as error:
+                # Mask the owner rather than fail the run; reported per step.
+                print(f"⚠️ Rollout {owner!r} masked: {error}", file=sys.stderr)
+                terminal_failure = str(error)
             except ValueError as error:
                 raise ValueError(f"Rollout {owner!r}: {error}") from error
         if any(r.response_status is None for r in selected):
@@ -2321,16 +2476,13 @@ Depending on your data shape, you may want to change these values."""
                 r.response_status == "completed"
                 or (
                     r.response_status == "incomplete"
-                    and r.finish_reason in ("length", "max_tokens", "max_output_tokens")
+                    and r.finish_reason in LENGTH_FINISH_REASONS
                 )
             )
             for r in selected
         ):
             raise ValueError("Selected capture is missing output validation evidence")
-        truncated = any(
-            r.finish_reason in ("length", "max_tokens", "max_output_tokens")
-            for r in selected
-        )
+        truncated = any(r.finish_reason in LENGTH_FINISH_REASONS for r in selected)
         receipt = self._assemble_receipt(
             owner,
             manifest,
@@ -2338,13 +2490,39 @@ Depending on your data shape, you may want to change these values."""
             reward=float(reward),
         )
         selected_call_ids = {r.model_call_id for r in selected}
+        if selected:
+            # The receipt sees the selection's terminal as declared; record the
+            # stage that actually named it when the policy chose the same call.
+            try:
+                named, terminal_selection, attribution_reason = resolve_scored_terminal(
+                    list(parsed.records), result
+                )
+            except ValueError:
+                pass
+            else:
+                if named.response_id == terminal_response_id:
+                    receipt.update(
+                        terminal_selection=terminal_selection,
+                        terminal_attribution_reason=attribution_reason or None,
+                    )
         if capture_failed:
             receipt.update(capture_poisoned=True, failure_reason="capture_incomplete")
+        elif terminal_failure is not None:
+            receipt.update(
+                capture_poisoned=True,
+                failure_reason="terminal_not_identified",
+                # No call was scored; drop any call _assemble_receipt named.
+                terminal_model_call_id=None,
+                terminal_selection=(
+                    "declared" if result.get("terminal_response_id") else "heuristic"
+                ),
+                terminal_attribution_reason=terminal_failure,
+            )
         elif any(
             r.response_status in ("failed", "unknown")
             or (
                 r.response_status == "incomplete"
-                and r.finish_reason not in ("length", "max_tokens", "max_output_tokens")
+                and r.finish_reason not in LENGTH_FINISH_REASONS
             )
             for r in selected
         ):
@@ -2372,6 +2550,7 @@ Depending on your data shape, you may want to change these values."""
                 for r in selected
             ),
             truncated=truncated,
+            max_rows_per_rollout=self._max_rows_per_rollout,
         )
         full_result: dict[str, Any] = {
             key: value
@@ -2382,6 +2561,10 @@ Depending on your data shape, you may want to change these values."""
         full_result["instance_config"] = {
             "mask_sample": result["instance_config"]["mask_sample"]
         }
+        # env.mask_sample_rules may read nested fields the filter above drops.
+        rule_fields = self.cfg.get("mask_sample_rule_fields")
+        if rule_fields:
+            copy_rule_fields(result, full_result, rule_fields)
         return {
             "message_log": [],
             "input_message_log": [],
@@ -2975,6 +3158,9 @@ output prompt token ids till seen: {output_item_dict["prompt_token_ids"][: len(s
             # Ray reaps this actor, so no atexit handler runs: whatever the span
             # processor is still holding is dropped unless it is flushed here.
             shutdown_telemetry()
+        # After the flush: removing a long run's ledgers can outlast the shutdown timeout.
+        # getattr: tests build actors with __new__ and set only rh.
+        _remove_capture_dir(getattr(self, "cfg", {}).get("token_capture"))
 
     def step(self, message_log_batch, metadata):
         # This is not used since NeMo-Gym will handle the rollouts entirely.
@@ -3081,6 +3267,10 @@ def setup_nemo_gym_config(config, tokenizer) -> None:
     if generation_config["backend"] == "vllm":
         generation_config["vllm_cfg"]["async_engine"] = True
         generation_config["vllm_cfg"]["expose_http_server"] = True
+        if generation_config["vllm_cfg"].get("prioritize_later_turns"):
+            enable_vllm_turn_priority(generation_config)
+            # Each actor applies it to its own composed config (_apply_turn_priority).
+            config.env.setdefault("nemo_gym", {})["turn_priority"] = True
     elif generation_config["backend"] == "megatron":
         # Megatron Inference is always async; should_use_async_rollouts rejects
         # an explicit mcore_generation_config.async_engine key.
@@ -3184,9 +3374,14 @@ def build_nemo_gym_config(
         ),
         turn_checkpointing_enabled=turn_checkpointing_enabled,
         generation_prefix_cuts_enabled=generation_prefix_cuts_enabled,
+        mask_sample_rule_fields=_mask_sample_rule_fields(env_configs),
         token_capture=token_capture,
         policy_api_key=policy_api_key,
     )
+
+
+def _mask_sample_rule_fields(env_configs: Mapping[str, Any]) -> tuple[str, ...]:
+    return tuple(rule.field for rule in parse_mask_sample_rules(env_configs))
 
 
 def _apply_dynamo_dialect(nemo_gym_dict: dict[str, Any], *, frontends: int) -> None:
@@ -3225,6 +3420,37 @@ def _apply_dynamo_dialect(nemo_gym_dict: dict[str, Any], *, frontends: int) -> N
     nemo_gym_dict["policy_model"] = policy_model
 
 
+def _apply_turn_priority(nemo_gym_dict: dict[str, Any]) -> None:
+    """Have Gym's `policy_model` server in one NemoGym actor's config send each call's vLLM priority.
+
+    Set for ``policy.generation.vllm_cfg.prioritize_later_turns``, whose engine
+    runs the priority scheduling policy. Sets ``policy_model`` on
+    ``nemo_gym_dict`` in place, so pass a per-actor copy; the nested
+    policy_model levels are copied, so dicts shared with the user's config are
+    not mutated.
+    """
+    policy_model = dict(nemo_gym_dict.get("policy_model") or {})
+    models = dict(policy_model.get("responses_api_models") or {})
+    vllm_model = dict(models.get("vllm_model") or {})
+    if vllm_model.get("priority_by_turn") is False:
+        raise ValueError(
+            "policy.generation.vllm_cfg.prioritize_later_turns turns on Gym's "
+            "vllm_model.priority_by_turn, but env.nemo_gym.policy_model sets it to "
+            "false. Remove one of the two."
+        )
+    if "priority" in (vllm_model.get("extra_body") or {}):
+        raise ValueError(
+            "policy.generation.vllm_cfg.prioritize_later_turns sends each model "
+            "call's priority from its turn, but env.nemo_gym.policy_model's "
+            "vllm_model.extra_body sets one priority for every call. Remove "
+            "extra_body.priority."
+        )
+    vllm_model["priority_by_turn"] = True
+    models["vllm_model"] = vllm_model
+    policy_model["responses_api_models"] = models
+    nemo_gym_dict["policy_model"] = policy_model
+
+
 def _build_gym_actor_config(
     nemo_gym_dict: dict[str, Any],
     *,
@@ -3235,13 +3461,17 @@ def _build_gym_actor_config(
     checkpoint_instance: GymCheckpointInstance,
     turn_checkpointing_enabled: bool,
     generation_prefix_cuts_enabled: bool,
+    mask_sample_rule_fields: tuple[str, ...],
     token_capture: Optional[dict[str, Any]] = None,
     policy_api_key: Optional[str] = None,
+    checkpoint_state_root: Optional[str] = None,
 ) -> NemoGymConfig:
     """Turn one already-resolved Gym config mapping into a ``NemoGymConfig``.
 
     Shared by the unsharded path and by each shard, so every actor gets the
     same treatment of NeMo-RL-side keys regardless of how it was composed.
+    With ``turn_checkpointing_enabled``, a ``checkpoint_state_root`` gives this
+    instance its ``checkpoint.state_dir`` under it.
     """
     postprocess_cfg = NemoGymPostprocessConfig.model_validate(nemo_gym_dict)
     nemo_gym_dict = {
@@ -3277,6 +3507,8 @@ def _build_gym_actor_config(
     nemo_gym_dict.pop(MULTI_HARNESS_CONFIG_KEY, None)
     if nemo_gym_dict.pop("dynamo_dialect", False):
         _apply_dynamo_dialect(nemo_gym_dict, frontends=len(base_urls))
+    if nemo_gym_dict.pop("turn_priority", False):
+        _apply_turn_priority(nemo_gym_dict)
     external_service_readiness = extract_external_service_readiness(nemo_gym_dict)
     port_range = {
         key: value
@@ -3320,6 +3552,9 @@ def _build_gym_actor_config(
             instance_token_capture["capture_dir"] = str(
                 checkpoint_instance.live_capture_dir(capture_root)
             )
+            # The actor removes its directory on shutdown.
+            # It needs the run's root to clean up the layers above its own.
+            instance_token_capture["capture_root"] = capture_root
 
     if turn_checkpointing_enabled:
         if instance_token_capture is None or not instance_token_capture.get("enabled"):
@@ -3337,6 +3572,11 @@ def _build_gym_actor_config(
             "lease_grace_seconds": 3.0
             * float(instance_token_capture.get("control_timeout_s") or 60.0),
         }
+        if checkpoint_state_root is not None:
+            # Required by Gym servers that checkpoint sandboxes.
+            nemo_gym_dict["checkpoint"]["state_dir"] = str(
+                checkpoint_instance.state_dir(checkpoint_state_root)
+            )
         # The copy above is shallow; keep the caller's policy_model untouched.
         nemo_gym_dict["policy_model"] = copy.deepcopy(
             nemo_gym_dict.get("policy_model", {})
@@ -3364,6 +3604,7 @@ def _build_gym_actor_config(
         external_service_readiness=external_service_readiness,
         initial_global_config_dict=nemo_gym_dict,
         token_capture=instance_token_capture,
+        mask_sample_rule_fields=mask_sample_rule_fields,
         checkpoint_instance=checkpoint_instance,
         turn_checkpointing_enabled=turn_checkpointing_enabled,
         **port_range,
@@ -3718,6 +3959,7 @@ def build_nemo_gym_actors(
     policy_api_key: Optional[str] = None,
     pg_ready_timeout: float = DEFAULT_SHARD_PG_READY_TIMEOUT_SECONDS,
     spinup_timeout: float = DEFAULT_SHARD_SPINUP_TIMEOUT_SECONDS,
+    checkpoint_state_root: Optional[str] = None,
 ) -> NemoGymShardSet:
     """Create and spin up every NeMo-Gym actor this job needs.
 
@@ -3735,6 +3977,11 @@ def build_nemo_gym_actors(
         generation_prefix_cuts_enabled: Let Gym cut active model calls at a
             checkpoint so a restore resumes them from their decoded prefix.
             Requires ``turn_checkpointing_enabled``.
+        checkpoint_state_root: An absolute directory that belongs to this run
+            and its restarts. With ``turn_checkpointing_enabled``, each actor's
+            Gym servers record under it the external state their checkpoints
+            keep, such as sandbox snapshots, which Gym servers that checkpoint
+            sandboxes require.
 
     Returns:
         A :class:`NemoGymShardSet` whose actors are all running and validated.
@@ -3746,6 +3993,7 @@ def build_nemo_gym_actors(
     """
     nemo_gym_dict = dict(env_configs["nemo_gym"])
     plan = parse_shard_plan(nemo_gym_dict)
+    mask_sample_rule_fields = _mask_sample_rule_fields(env_configs)
     # Checked before any actor starts; servers are matched to agents after.
     multi_harness = parse_multi_harness(nemo_gym_dict.get(MULTI_HARNESS_CONFIG_KEY))
 
@@ -3759,9 +4007,11 @@ def build_nemo_gym_actors(
             use_fastokens=use_fastokens,
             turn_checkpointing_enabled=turn_checkpointing_enabled,
             generation_prefix_cuts_enabled=generation_prefix_cuts_enabled,
+            mask_sample_rule_fields=mask_sample_rule_fields,
             token_capture=token_capture,
             policy_api_key=policy_api_key,
             multi_harness=multi_harness,
+            checkpoint_state_root=checkpoint_state_root,
         )
 
     return _build_sharded_gym_actors(
@@ -3774,11 +4024,13 @@ def build_nemo_gym_actors(
         use_fastokens=use_fastokens,
         turn_checkpointing_enabled=turn_checkpointing_enabled,
         generation_prefix_cuts_enabled=generation_prefix_cuts_enabled,
+        mask_sample_rule_fields=mask_sample_rule_fields,
         token_capture=token_capture,
         policy_api_key=policy_api_key,
         pg_ready_timeout=pg_ready_timeout,
         spinup_timeout=spinup_timeout,
         multi_harness=multi_harness,
+        checkpoint_state_root=checkpoint_state_root,
     )
 
 
@@ -3792,9 +4044,11 @@ def _build_single_gym_actor(
     use_fastokens: bool,
     turn_checkpointing_enabled: bool,
     generation_prefix_cuts_enabled: bool,
+    mask_sample_rule_fields: tuple[str, ...],
     token_capture: Optional[dict[str, Any]],
     policy_api_key: Optional[str] = None,
     multi_harness: MultiHarnessConfig | None = None,
+    checkpoint_state_root: Optional[str] = None,
 ) -> NemoGymShardSet:
     """Start one actor and read its resolved taskset routes."""
     actor_config = _build_gym_actor_config(
@@ -3809,8 +4063,10 @@ def _build_single_gym_actor(
         ),
         turn_checkpointing_enabled=turn_checkpointing_enabled,
         generation_prefix_cuts_enabled=generation_prefix_cuts_enabled,
+        mask_sample_rule_fields=mask_sample_rule_fields,
         token_capture=token_capture,
         policy_api_key=policy_api_key,
+        checkpoint_state_root=checkpoint_state_root,
     )
 
     actor_options: dict[str, Any] = {
@@ -3866,11 +4122,13 @@ def _build_sharded_gym_actors(
     use_fastokens: bool,
     turn_checkpointing_enabled: bool,
     generation_prefix_cuts_enabled: bool,
+    mask_sample_rule_fields: tuple[str, ...],
     token_capture: Optional[dict[str, Any]],
     policy_api_key: Optional[str] = None,
     pg_ready_timeout: float,
     spinup_timeout: float,
     multi_harness: MultiHarnessConfig | None = None,
+    checkpoint_state_root: Optional[str] = None,
 ) -> NemoGymShardSet:
     instances = _shard_instances(plan)
 
@@ -3900,6 +4158,16 @@ def _build_sharded_gym_actors(
         shard.name: apply_shard_overlay(base_gym_dict, plan, shard)
         for shard in plan.shards
     }
+    forest = token_capture.get("forest") if token_capture is not None else None
+    if (
+        forest is not None
+        and forest["enabled"]
+        and forest["invalidate_rewritten_history"]
+    ):
+        for shard_name, merged in merged_by_shard.items():
+            validate_rewritten_history_compaction(
+                merged, config_path=f"env.nemo_gym.shards[{shard_name!r}]"
+            )
     # The driver resolves one set of multi-harness routes for all shards, so a
     # shard's override of the block would be ignored. Refuse it instead.
     for shard_name, merged in merged_by_shard.items():
@@ -3965,8 +4233,10 @@ def _build_sharded_gym_actors(
                     ),
                     turn_checkpointing_enabled=turn_checkpointing_enabled,
                     generation_prefix_cuts_enabled=generation_prefix_cuts_enabled,
+                    mask_sample_rule_fields=mask_sample_rule_fields,
                     token_capture=token_capture,
                     policy_api_key=policy_api_key,
+                    checkpoint_state_root=checkpoint_state_root,
                 )
             )
             shard_set.handles.setdefault(shard.name, []).append(actor)
