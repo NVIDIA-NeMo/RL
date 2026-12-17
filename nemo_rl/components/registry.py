@@ -41,8 +41,10 @@ ENTRY_POINT_GROUPS: dict[Role, str] = {
     "generator": "nemo_rl.generator_backends",
 }
 
-# Populated as built-in backends gain role implementations.
-BUILTIN_BACKENDS: dict[Role, dict[str, str]] = {"generator": {}}
+# Builders for NeMo-RL's own backends; see nemo_rl.components.backends.
+BUILTIN_BACKENDS: dict[Role, dict[str, str]] = {
+    "generator": {"vllm": "nemo_rl.components.backends:build_vllm_generator"},
+}
 
 _RUNTIME_BACKENDS: dict[Role, dict[str, str]] = {"generator": {}}
 

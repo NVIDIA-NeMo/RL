@@ -112,7 +112,7 @@ def _load_simulator_config(
     return simulator, recipe_overrides
 
 
-def _load_config(
+def load_recipe(
     config_path: str,
     overrides: list[str],
     *,
@@ -159,7 +159,7 @@ def _load_config(
     return master_config
 
 
-def _configure_generation(
+def configure_generation(
     config: MasterConfig,
     tokenizer: PreTrainedTokenizerBase,
     *,
@@ -218,7 +218,7 @@ def run_single_controller(
     simulator = None
     if simulator_config_path is not None:
         simulator, overrides = _load_simulator_config(simulator_config_path, overrides)
-    config = _load_config(config_path, overrides, simulator=simulator)
+    config = load_recipe(config_path, overrides, simulator=simulator)
 
     print("Final config:")
     pprint.pprint(config)
@@ -259,7 +259,7 @@ def run_single_controller(
                     tokenizer = processor.tokenizer
                 else:
                     tokenizer = get_tokenizer(config.policy["tokenizer"])
-                _configure_generation(config, tokenizer, simulator=simulator)
+                configure_generation(config, tokenizer, simulator=simulator)
 
             # Its own phase rather than part of the tokenizer block: it resolves
             # and can launch gym resource servers, so it is one of the phases
