@@ -4,7 +4,7 @@ title: "GLM-5.3-Flash"
 This guide describes text-only GRPO training of GLM-5.3-Flash with the AutoModel training backend, non-colocated FP8 vLLM generation, and the SingleController runtime.
 
 > [!IMPORTANT]
-> **Status: Functionally Ready.** The reference recipe has been validated with a 20-step full-batch SingleController run on 30 H100 nodes, and its 10-step functional test is registered in [`release.txt`](https://github.com/NVIDIA-NeMo/RL/blob/main/tests/test_suites/release.txt). Long-run convergence has not been established; see [Known Limitations](#known-limitations) for precision alignment and validation coverage.
+> **Status: Functionally Ready.** The 30-node reference run completed 20 steps with vLLM 0.33.0. See [Reference Training Curves](#reference-training-curves).
 
 ## Support Status
 
@@ -61,7 +61,7 @@ See the [SingleController guide](/guides/single-controller) and [Cluster Setup](
 
 ## Important Recipe Settings
 
-- AutoModel detects the FP8 checkpoint and converts its weights to BF16 for training.
+- AutoModel detects the FP8 checkpoint and converts its weights to BF16 for training. During refit, the four mHC base and scale parameters retain their source FP32 precision.
 - `policy.automodel_cfg.moe_parallelizer.reshard_after_forward: true` reshards expert weights after each forward pass to avoid backward-pass OOMs across 42 MoE layers.
 - `policy.make_sequence_length_divisible_by: 1024` aligns forward batches for the HybridEP dispatcher.
 - The optimizer is Transformer Engine `FusedAdam` with `master_weights: true`, `store_param_remainders: true`, and BF16 moments; `policy.offload_optimizer_for_logprob: true` offloads optimizer states during log-probability computation.
@@ -69,13 +69,11 @@ See the [SingleController guide](/guides/single-controller) and [Cluster Setup](
 
 ## Reference Training Curves
 
-The following curves show raw step-level metrics from a 20-step run of the reference 30-node H100 SingleController recipe (`train/reward` reaches `0.45` at step 20, matching the colocated V1 `grpo_train` baseline over the same horizon).
-
 ![GLM-5.3-Flash AutoModel SingleController GRPO training reward, mean response length, loss, generation KL error, approximate entropy, and gradient norm across 20 steps](../../../assets/glm/glm-5.3-flash-sc-grpo-20steps.png)
 
 ## Known Limitations
 
 - Validation covers text-only GRPO with the vision tower frozen. Multimodal training and generation have not been validated.
-- Training uses dequantized BF16 weights while vLLM generation uses FP8 weights, producing a baseline `train/gen_kl_error` around `0.010`. Training-side quantization-aware training (QAT) is not enabled in this recipe; for extended QAT precision alignment details, see the [`jqizhang/glm-5.3-flash-support` guide](https://github.com/NVIDIA-NeMo/RL/blob/jqizhang/glm-5.3-flash-support/docs/guides/models/glm/glm5-3-flash.md).
+- Training uses BF16 weights and generation uses FP8 weights. The recipe does not enable quantization-aware training (QAT).
 - Online validation, sequence packing, dynamic batching, Context Parallelism, Pipeline Parallelism, MTP, and colocated execution are outside the validated AutoModel SingleController scope.
 - Long-run convergence has not been established beyond the 20-step functional validation.
