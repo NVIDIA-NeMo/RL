@@ -977,7 +977,7 @@ def calculate_rewards(
     task_names = batch["task_name"]
 
     # Group messages by task type
-    task_groups: dict[str, list[tuple[int, LLMMessageLogType]]] = {}
+    task_groups: dict[str, list[tuple[int, LLMMessageLogType | VLMMessageLogType]]] = {}
     for i, task_name in enumerate(task_names):
         if task_name not in task_groups:
             task_groups[task_name] = []

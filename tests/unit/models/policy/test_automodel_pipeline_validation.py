@@ -20,6 +20,10 @@ from typing import Any
 import pydantic
 import pytest
 
+from nemo_rl.algorithms.grpo import MasterConfig
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.unsupported_checks.policy import check_policy
+from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
 from nemo_rl.models.policy.utils import validate_automodel_pipeline_config
 
 
@@ -48,6 +52,9 @@ def _config(**automodel_overrides: Any) -> dict[str, Any]:
 
 
 def _validate(config: dict[str, Any], *, is_vlm: bool = False, model_config=None):
+    check_policy(
+        MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.GRPO
+    )
     validate_automodel_pipeline_config(config, is_vlm=is_vlm, model_config=model_config)
 
 
@@ -140,7 +147,7 @@ def test_logprob_batch_size_must_match_train_micro_batch_size():
         ),
         (
             lambda c: c["dynamic_batching"].update(enabled=True),
-            "dynamic_batching.enabled",
+            "dynamic_batching",
         ),
         (
             lambda c: c["automodel_cfg"].update(sequence_parallel=True),
@@ -155,7 +162,7 @@ def test_logprob_batch_size_must_match_train_micro_batch_size():
             lambda c: c["automodel_cfg"]["lora_cfg"].update(enabled=True),
             "lora_cfg.enabled",
         ),
-        (lambda c: c.update(draft={"enabled": True}), "draft.enabled"),
+        (lambda c: c.update(draft=Eagle3DraftConfig(enabled=True)), "draft.enabled"),
         (lambda c: c.update(router_replay={"enabled": True}), "router_replay"),
         (
             lambda c: c.update(reward_model_cfg={"enabled": True}),
@@ -175,8 +182,10 @@ def test_logprob_batch_size_must_match_train_micro_batch_size():
 def test_rejects_unsupported_combinations(mutate, name):
     config = _config()
     mutate(config)
-    with pytest.raises(ValueError, match="does not support") as excinfo:
-        _validate(config)
+    with pytest.raises(ValueError, match="is not supported") as excinfo:
+        check_policy(
+            MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.GRPO
+        )
     assert name in str(excinfo.value)
 
 
