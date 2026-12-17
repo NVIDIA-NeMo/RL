@@ -39,6 +39,7 @@ from nemo_rl.algorithms.async_utils.staleness_sampler import (
     QueueRecycleSamplerConfig,
     ReadyFirstSamplerConfig,
     SamplerConfig,
+    WeightFifoSamplerConfig,
     require_drop_accounting_members,
     required_buffer_capacity_for_config,
     sampler_requires_single_weight_batch,
@@ -2527,6 +2528,25 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         required_capacity=required_capacity,
         sampler_name=async_config.sampler.name,
     )
+
+    if (
+        isinstance(async_config.sampler, WeightFifoSamplerConfig)
+        and async_config.min_groups_for_streaming_train == algo_cfg.num_prompts_per_step
+        and algo_cfg.num_prompts_per_step > 1
+    ):
+        # Once the live batch is ready, all lookahead prompts must be able to
+        # start before refit. FIFO cannot fill a split batch with newer weights.
+        lookahead_prompts = (
+            algo_cfg.num_prompts_per_step * async_config.sampler.max_staleness_versions
+        )
+        if async_config.max_inflight_prompts < lookahead_prompts:
+            raise ValueError(
+                "Full-batch weight_fifo requires async_rl.max_inflight_prompts "
+                f"({async_config.max_inflight_prompts}) to be at least {lookahead_prompts} "
+                "(num_prompts_per_step × async_rl.sampler.max_staleness_versions). "
+                "Increase concurrency or reduce lookahead to avoid splitting a "
+                "prompt batch across weight versions at refit."
+            )
 
     if isinstance(async_config.sampler, ReadyFirstSamplerConfig):
         if not master_config.loss_fn.use_importance_sampling_correction:
