@@ -97,7 +97,11 @@ def _check_resources(
             policy_nodes -= reward["num_nodes"]
         if policy_nodes <= 0 or policy_gpus <= 0:
             raise ValueError(
-                "The reward model must leave nodes and GPUs for the policy."
+                "The reward model must leave nodes and GPUs for the policy. "
+                f"Got policy_nodes={policy_nodes}, policy_gpus={policy_gpus}, "
+                f"cluster.num_nodes={cluster.num_nodes}, cluster.gpus_per_node={cluster.gpus_per_node}, "
+                f"reward_nodes={cluster.num_nodes - policy_nodes}, "
+                f"reward_gpus_on_shared_node={cluster.gpus_per_node - policy_gpus}."
             )
 
     # non-colocated teachers
@@ -108,6 +112,9 @@ def _check_resources(
         and opd.non_colocated_teachers is not None
         and opd.non_colocated_teachers.enabled
     ):
+        # resolve config
+        nodes_before_teachers = policy_nodes
+
         # async generation
         if not uses_async_rollouts(config, generation):
             raise ValueError("Non-colocated OPD teachers require async rollouts.")
@@ -131,7 +138,10 @@ def _check_resources(
         # training nodes
         if policy_nodes <= 0:
             raise ValueError(
-                "policy_nodes must be > 0 after reserving OPD teacher nodes."
+                "policy_nodes must be > 0 after reserving OPD teacher nodes. "
+                f"Got policy_nodes={policy_nodes}, cluster.num_nodes={cluster.num_nodes}, "
+                f"reward_nodes={cluster.num_nodes - nodes_before_teachers}, "
+                f"teacher_nodes={nodes_before_teachers - policy_nodes}."
             )
 
     # non-colocated generation
@@ -146,37 +156,44 @@ def _check_resources(
         if policy_nodes == 1:
             if gpus is None or gpus <= 0:
                 raise ValueError(
-                    f"{path}.gpus_per_node must be explicitly set to a value > 0 when policy_nodes = 1."
+                    f"{path}.gpus_per_node must be explicitly set to a value > 0 "
+                    f"when policy_nodes = 1, got {gpus}."
                 )
 
             # inference nodes
             if nodes not in (None, 1):
                 raise ValueError(
-                    f"{path}.num_nodes must be 1 or set to null when policy_nodes = 1."
+                    f"{path}.num_nodes must be 1 or set to null when policy_nodes = 1, got {nodes}."
                 )
 
             # training gpus
             if gpus >= policy_gpus:
                 raise ValueError(
-                    "Not enough GPUs for training after reserving non-colocated generation resources."
+                    "Not enough GPUs for training after reserving non-colocated generation resources. "
+                    f"Got cluster.gpus_per_node={cluster.gpus_per_node}, "
+                    f"reward_gpus={cluster.gpus_per_node - policy_gpus}, "
+                    f"{path}.gpus_per_node={gpus}, training_gpus={policy_gpus - gpus}."
                 )
         else:
             # dedicated inference nodes
             if nodes is None or nodes <= 0:
                 raise ValueError(
-                    f"{path}.num_nodes must be > 0 for multi-node generation."
+                    f"{path}.num_nodes must be > 0 for multi-node generation, got {nodes}."
                 )
 
             # full-node allocation
             if gpus != cluster.gpus_per_node:
                 raise ValueError(
-                    f"{path}.gpus_per_node must be explicitly set and equal to cluster.gpus_per_node."
+                    f"{path}.gpus_per_node must be explicitly set and equal to "
+                    f"cluster.gpus_per_node={cluster.gpus_per_node}, got {gpus}."
                 )
 
             # training nodes
             if nodes >= policy_nodes:
                 raise ValueError(
-                    "Non-colocated generation requires both training and inference resources."
+                    "Non-colocated generation requires both training and inference resources. "
+                    f"Got policy_nodes={policy_nodes}, {path}.num_nodes={nodes}, "
+                    f"training_nodes={policy_nodes - nodes}."
                 )
 
 

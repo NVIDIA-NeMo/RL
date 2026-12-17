@@ -23,11 +23,3 @@ REFITTABLE_FP8_KV_CACHE_DTYPES = ("fp8", "fp8_e4m3")
 
 # SFT v2 policy worker
 SFT_V2_WORKER = "nemo_rl.data.energon.sft_worker.SFTMegatronPolicyWorker"
-
-# reward penalties
-REWARD_PENALTY_FLAGS = (
-    "penalize_duplicated_reasoning",
-    "penalize_empty_final_answer",
-    "penalize_unwanted_tokens",
-    "penalize_malformed_think_tag",
-)

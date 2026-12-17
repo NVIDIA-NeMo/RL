@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, cast
 
 from pydantic import BaseModel
 
-from nemo_rl.config.constants import REWARD_PENALTY_FLAGS, SFT_V2_WORKER
+from nemo_rl.config.constants import SFT_V2_WORKER
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_env_config,
@@ -107,7 +107,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         ):
             raise ValueError(
                 f"{path}.dynamic_sampling_max_gen_batches must be >= 1 when "
-                f"{path}.use_dynamic_sampling=true."
+                f"{path}.use_dynamic_sampling=true, got {algo.dynamic_sampling_max_gen_batches}."
             )
 
         # reference policy logprobs
@@ -119,7 +119,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         ):
             raise ValueError(
                 f"{path}.skip_reference_policy_logprobs_calculation=true requires "
-                "loss_fn.reference_policy_kl_penalty=0."
+                f"loss_fn.reference_policy_kl_penalty=0, got {loss_fn.reference_policy_kl_penalty}."
             )
 
         # unwanted tokens
@@ -242,9 +242,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 )
 
             # reward penalties
-            if penalties is not None and any(
-                getattr(penalties, flag) for flag in REWARD_PENALTY_FLAGS
-            ):
+            if penalties is not None and penalties.any_enabled:
                 raise ValueError(
                     "reward_penalties require the NeMo-Gym path (env.should_use_nemo_gym=true)."
                 )
@@ -318,7 +316,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         value_megatron_enabled = is_megatron_enabled(value_megatron)
         value_packing = value.get("sequence_packing") if value else None
 
-        # critic context parallelism
+        # the Megatron critic splits and reassembles CP shards per packed sequence
         if (
             value_megatron_enabled
             and value_megatron.get("context_parallel_size", 1) > 1
@@ -329,7 +327,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 "value.sequence_packing.enabled=true."
             )
 
-        # on-policy epochs
+        # forcing the ratio to one removes the trust region on later epochs
         if (
             loss_fn is not None
             and loss_fn.force_on_policy_ratio
@@ -347,7 +345,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 "ppo.masked_reward_policy=include requires GAE with normalize_advantages=true."
             )
 
-        # critic warmup
+        # policy optimizer state appears after critic warmup and changes the checkpoint layout
         if (
             megatron_enabled
             and ppo.policy_training_start_step > 0
@@ -682,7 +680,7 @@ def check_sft(config: SFTMasterConfig) -> None:
     for split, count in (("train", packed_train), ("validation", packed_validation)):
         if count > 1:
             raise ValueError(
-                f"data.{split} contains multiple megatron_sft_packed datasets. "
+                f"data.{split} contains multiple megatron_sft_packed datasets ({count}). "
                 "Merge them into one packed dataset per split."
             )
 
