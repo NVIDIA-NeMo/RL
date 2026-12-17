@@ -1016,12 +1016,13 @@ def test_actor_registry_honors_system_flag(use_system_executable):
         assert payload["all_system"], (payload["envs"], payload["constants"])
     else:
         envs = payload["envs"]
+        from nemo_rl.utils.venvs import uv_lock_flag
+
+        expected_prefix = f"uv run {uv_lock_flag()}"
         assert envs[
             "nemo_rl.models.policy.workers.automodel_policy_worker.AutomodelPolicyWorker"
-        ].startswith("uv run --frozen")
-        assert envs["nemo_rl.environments.nemo_gym.NemoGym"].startswith(
-            "uv run --frozen"
-        )
+        ].startswith(expected_prefix)
+        assert envs["nemo_rl.environments.nemo_gym.NemoGym"].startswith(expected_prefix)
 
 
 def test_init_ray_worker_setup_drops_srun_env_in_trtllm_workers_only():

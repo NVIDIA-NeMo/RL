@@ -36,6 +36,15 @@ G_VENV_BUILD_LOCKS: dict[tuple[str, str, frozenset[str]], Lock] = {}
 G_VENV_CACHE_LOCK = Lock()
 
 
+def uv_lock_flag() -> str:
+    """Return ``--frozen`` when ``UV_FROZEN`` is truthy, else ``--locked``."""
+    return (
+        "--frozen"
+        if os.environ.get("UV_FROZEN", "").strip().lower() in {"1", "true", "yes", "on"}
+        else "--locked"
+    )
+
+
 def driver_env_for_workers() -> dict[str, str]:
     """Return a copy of os.environ without the names listed in NRL_WORKER_ENV_EXCLUDE."""
     excluded = {
@@ -142,7 +151,7 @@ def create_local_venv(
     # pre-materialized in the image; pruning and re-adding hardlinked packages would copy
     # them up into the image's final layer.
     subprocess.run(
-        ["uv", "sync", "--frozen", "--inexact", "--directory", git_root],
+        ["uv", "sync", uv_lock_flag(), "--inexact", "--directory", git_root],
         env=env,
         check=True,
     )
