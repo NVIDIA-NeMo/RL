@@ -20,3 +20,11 @@ VLLM_SPARSE_REFIT_TRANSPORTS = ("vllm_s3_sparse", "vllm_zmq_sparse")
 
 # vLLM KV caches with separately refittable scales
 REFITTABLE_FP8_KV_CACHE_DTYPES = ("fp8", "fp8_e4m3")
+
+# reward penalties
+REWARD_PENALTY_FLAGS = (
+    "penalize_duplicated_reasoning",
+    "penalize_empty_final_answer",
+    "penalize_unwanted_tokens",
+    "penalize_malformed_think_tag",
+)

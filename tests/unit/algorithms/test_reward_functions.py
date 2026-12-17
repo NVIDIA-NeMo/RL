@@ -29,13 +29,29 @@ from nemo_rl.algorithms.reward_functions import (
     RewardShapingConfig,
     apply_reward_shaping,
 )
+from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.data.interfaces import DatumSpec
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from tests.unit.algorithms.utils import create_mock_batch_with_responses
 
 
+def _check_reward_scaling(scaling, algorithm_type=GRPOConfig):
+    algo = algorithm_type(reward_scaling=scaling)
+    config = MasterConfig.model_construct(
+        grpo=algo if algorithm_type is GRPOConfig else None,
+        ppo=algo if algorithm_type is PPOConfig else None,
+        policy={
+            "megatron_cfg": {"enabled": True},
+            "generation": {"backend": "vllm", "vllm_cfg": {}},
+        },
+    )
+    check_incompatible_config(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
 class TestRewardScalingValidation:
-    """Validate active bounds at configuration construction on every path."""
+    """Validate active reward scaling bounds for GRPO and PPO."""
 
     @pytest.mark.parametrize(
         ("target_min", "target_max"), [(-1.0, 1.0), (1.0, 1.0), (1.0, -1.0)]
@@ -46,15 +62,18 @@ class TestRewardScalingValidation:
         config = RewardScalingConfig(
             enabled=True, target_min=target_min, target_max=target_max
         )
+        _check_reward_scaling(config)
         assert (config.target_min, config.target_max) == (target_min, target_max)
 
     @pytest.mark.parametrize(("source_min", "source_max"), [(1.0, 1.0), (1.0, 0.0)])
     def test_rejects_empty_or_inverted_source_interval(
         self, source_min: float, source_max: float
     ) -> None:
-        with pytest.raises(ValidationError, match="reward_scaling.source_min"):
-            RewardScalingConfig(
-                enabled=True, source_min=source_min, source_max=source_max
+        with pytest.raises(ValueError, match="reward_scaling.source_min"):
+            _check_reward_scaling(
+                RewardScalingConfig(
+                    enabled=True, source_min=source_min, source_max=source_max
+                )
             )
 
     @pytest.mark.parametrize(
@@ -62,13 +81,15 @@ class TestRewardScalingValidation:
     )
     @pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
     def test_rejects_non_finite_bounds(self, bound: str, value: float) -> None:
-        with pytest.raises(ValidationError, match="bounds must be finite"):
-            RewardScalingConfig(
-                enabled=True,
-                source_min=value if bound == "source_min" else 0.0,
-                source_max=value if bound == "source_max" else 1.0,
-                target_min=value if bound == "target_min" else 0.0,
-                target_max=value if bound == "target_max" else 1.0,
+        with pytest.raises(ValueError, match="bounds must be finite"):
+            _check_reward_scaling(
+                RewardScalingConfig(
+                    enabled=True,
+                    source_min=value if bound == "source_min" else 0.0,
+                    source_max=value if bound == "source_max" else 1.0,
+                    target_min=value if bound == "target_min" else 0.0,
+                    target_max=value if bound == "target_max" else 1.0,
+                )
             )
 
     def test_ignores_unused_invalid_bounds_when_disabled(self) -> None:
@@ -79,6 +100,7 @@ class TestRewardScalingValidation:
             target_min=math.nan,
             target_max=math.inf,
         )
+        _check_reward_scaling(config)
         assert not config.enabled
 
     @pytest.mark.parametrize("algorithm_type", [GRPOConfig, PPOConfig])
@@ -96,9 +118,10 @@ class TestRewardScalingValidation:
         algorithm_type: type[GRPOConfig] | type[PPOConfig],
         bounds: dict[str, float],
     ) -> None:
-        with pytest.raises(ValidationError) as error:
-            algorithm_type(reward_scaling={"enabled": True, **bounds})
-        assert error.value.errors()[0]["loc"] == ("reward_scaling",)
+        with pytest.raises(ValueError, match="reward_scaling"):
+            _check_reward_scaling(
+                RewardScalingConfig(enabled=True, **bounds), algorithm_type
+            )
 
 
 class TestRewardShapingValidation:

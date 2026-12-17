@@ -34,10 +34,13 @@ from nemo_rl.algorithms.loss.interfaces import LossInputType, MetricNormalizer
 from nemo_rl.algorithms.loss.utils import reconstruct_opd_full_teacher_logits
 from nemo_rl.algorithms.loss.wrapper import _SEQ_METRIC_MAX, _SEQ_METRIC_MIN
 from nemo_rl.algorithms.opd import (
+    OnPolicyDistillationConfig,
     OnPolicyDistillationFullConfig,
     get_opd_full_config,
     opd_full_teacher_index_field,
 )
+from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
+from nemo_rl.config.validation.incompatible_checks.algo import check_single_controller
 from nemo_rl.data_plane.column_io import TOKEN_ALIGNED_FIELDS
 from nemo_rl.data_plane.schema import (
     OPD_FULL_FIELDS,
@@ -73,10 +76,15 @@ def _loss_fn(*, opd_full=None, **cfg_overrides) -> ClippedPGLossFn:
 
 
 def test_opd_full_config_rejects_a_degenerate_chunk_size():
+    full = OnPolicyDistillationFullConfig(chunk_size=0)
+    config = MasterConfig.model_construct(
+        on_policy_distillation=OnPolicyDistillationConfig(full=full)
+    )
     with pytest.raises(ValueError, match="chunk_size must be >= 1"):
-        OnPolicyDistillationFullConfig(chunk_size=0)
+        check_single_controller(config)
     # None means "the whole sequence in one chunk" and must stay legal.
-    OnPolicyDistillationFullConfig(chunk_size=None)
+    full.chunk_size = None
+    check_single_controller(config)
 
 
 def test_get_opd_full_config_requires_both_switches():
