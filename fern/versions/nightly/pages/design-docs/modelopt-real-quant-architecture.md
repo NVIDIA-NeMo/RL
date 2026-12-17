@@ -108,6 +108,7 @@ This consumer requires Bridge [online KV export #6726](https://github.com/NVIDIA
 - Real-quant rollout requires a Megatron policy and vLLM generation.
 - Runtime support remains recipe-, model-, and pinned-vLLM-version specific.
 - IPC and collective transports are supported. NIXL, custom checkpoint engines, `nccl_reshard`, and sparse-delta refit bypass the native layerwise lifecycle and are rejected.
+- Native KV refit currently requires one KV format on every standard attention layer. This is a temporary limit: ModelOpt's functional export emits one model-wide KV format, and vLLM's ModelOpt loader does not read per-layer KV formats, although vLLM 0.35.0 can select the KV-cache dtype per layer.
 - Native KV refit supports standard attention, not MLA. Learner P-QDQ remains deferred; native KV storage alone does not establish exact learner/inference attention parity.
 - A partial refit requires generation-worker restart.
 
