@@ -177,6 +177,13 @@ from nemo_rl.algorithms.single_controller_utils.utils import (
     aggregate_step_metrics,
     reduce_advantage_pump_metrics,
 )
+from nemo_rl.components.api import GeneratorAPI, GeneratorInfo, TrainerAPI
+from nemo_rl.components.local import (
+    generator_api,
+    generator_info,
+    local_backend,
+    trainer_api,
+)
 from nemo_rl.data.interfaces import DatumSpec
 from nemo_rl.data.llm_message_utils import get_keys_from_message_log
 from nemo_rl.data.multimodal_utils import present_multimodal_fields
@@ -229,7 +236,6 @@ from nemo_rl.experience.route_plan import decode_route_plan
 from nemo_rl.models.generation.engine_supervisor import EngineSupervisor
 from nemo_rl.models.generation.fleet_health import ShardState
 from nemo_rl.models.generation.interfaces import GenerationSamplingParams
-from nemo_rl.models.policy.tq_policy import TQPolicy
 from nemo_rl.models.value.tq_value import TQValue
 from nemo_rl.telemetry.instrumentation import (
     NO_SPAN,
@@ -569,8 +575,10 @@ class SingleControllerActor:
             )
         else:
             data_plane_checkpoint_metadata = actor_args.data_plane_checkpoint_metadata
-        self._gen: Generation = actor_args.gen_handle
-        self._trainer: TQPolicy = actor_args.trainer_handle
+        # The controller reaches both components only through their role APIs;
+        # in-process backends sit behind a pass-through client.
+        self._gen: GeneratorAPI = generator_api(actor_args.gen_handle)
+        self._trainer: TrainerAPI = trainer_api(actor_args.trainer_handle)
         self._value: Optional[TQValue] = getattr(actor_args, "value_handle", None)
         self._dataloader = actor_args.dataloader
         self._weight_synchronizer = actor_args.weight_synchronizer
@@ -627,7 +635,7 @@ class SingleControllerActor:
                 master_config,
                 env_handles=self._env_handles,
                 rollout_manager=self._rollout_manager,
-                generation=self._gen,
+                generation=local_backend(self._gen),
             )
         )
         # These two keep the getattr for a genuinely different reason: None is a
@@ -638,7 +646,9 @@ class SingleControllerActor:
         self._finalizer_actors = list(actor_args.finalizer_actors)
         for actor in (*self._finalizer_actors, *self._advantage_actors):
             self._trainer.add_data_plane_snapshot_source(actor)
-        gen_snapshots = getattr(self._gen, "get_data_plane_snapshots", None)
+        gen_snapshots = getattr(
+            local_backend(self._gen, required=False), "get_data_plane_snapshots", None
+        )
         if gen_snapshots is not None:
             self._trainer.add_data_plane_snapshot_fn(gen_snapshots)
         self._storage_units = tuple(actor_args.storage_units)
@@ -684,7 +694,7 @@ class SingleControllerActor:
         _fleet_health_cfg = master_config.async_rl.generation_fleet_health
         self._engine_supervisor = (
             EngineSupervisor(
-                generation=self._gen,
+                generation=local_backend(self._gen),
                 monitor=self._gen_fleet,
                 restart_timeout_s=_fleet_health_cfg.restart_timeout_s,
                 restart_backoff_s=_fleet_health_cfg.restart_backoff_s,
@@ -737,7 +747,7 @@ class SingleControllerActor:
         self._inference_cluster = actor_args.inference_cluster
         if isinstance(self._weight_synchronizer, RemoteWeightSynchronizer):
             # The proxy arrived pickled inside actor_args, with only its actor handle.
-            self._weight_synchronizer.attach(self._gen)
+            self._weight_synchronizer.attach(local_backend(self._gen))
 
         restored_trainer_version = (
             actor_args.save_state.trainer_version
@@ -1311,6 +1321,11 @@ class SingleControllerActor:
             step_finished=step == 0,
         )
         return metrics
+
+    @property
+    def _gen_info(self) -> GeneratorInfo:
+        """What the generator reported about itself (backend, facts, capabilities)."""
+        return generator_info(self._gen)
 
     def _maybe_start_trainer_warmup(self) -> None:
         """Run the warm-up beside the first rollouts if setup chose it and did not run it."""
@@ -3301,8 +3316,10 @@ class SingleControllerActor:
         last_completed_step_metrics: dict[str, Any] | None = None
         last_step_val_metrics: dict[str, Any] | None = None
         while self._train_steps < self._algo_cfg.max_num_steps:
-            maybe_gpu_profile_step(self._trainer, self._train_steps + 1)
-            if NRL_NSYS_WORKER_PATTERNS and self._gen is not self._trainer:
+            trainer_backend = local_backend(self._trainer)
+            maybe_gpu_profile_step(trainer_backend, self._train_steps + 1)
+            gen_backend = local_backend(self._gen, required=False)
+            if NRL_NSYS_WORKER_PATTERNS and gen_backend not in (None, trainer_backend):
                 # Profiling loads concrete backend types only when requested.
                 from nemo_rl.models.generation.megatron.megatron_generation import (
                     MegatronGeneration,
@@ -3311,9 +3328,9 @@ class SingleControllerActor:
                 from nemo_rl.models.generation.vllm import VllmGeneration
 
                 if isinstance(
-                    self._gen, (VllmGeneration, MegatronGeneration, TrtllmGeneration)
+                    gen_backend, (VllmGeneration, MegatronGeneration, TrtllmGeneration)
                 ):
-                    maybe_gpu_profile_step(self._gen, self._train_steps + 1)
+                    maybe_gpu_profile_step(gen_backend, self._train_steps + 1)
             version_during_step = self._trainer_version
             self._step_assembler.begin_step(version_during_step)
             groups_dispatched = 0
@@ -3643,7 +3660,7 @@ class SingleControllerActor:
 
                     # Safe mid-loop: colocated steps are assembled whole, so the loop closes after this.
                     # The gate reopens at the post-step _sync_weights wake, or after the save on save-bound steps.
-                    if self._gen.blocks_training():
+                    if self._gen_info.blocks_training:
                         self._rollout_permitted.clear()
                         # Deadline clocks measure inference service time, not wall clock:
                         # the switch to training must not tick them down.
@@ -3687,7 +3704,7 @@ class SingleControllerActor:
                                     await asyncio.to_thread(
                                         self._trainer.offload_to_cpu
                                     )
-                                    if self._gen.blocks_training():
+                                    if self._gen_info.blocks_training:
                                         await asyncio.to_thread(
                                             self._trainer.finish_inference
                                         )
@@ -3886,7 +3903,7 @@ class SingleControllerActor:
                             int(s) for s in train_meta.sequence_lengths
                         )
 
-                    if getattr(self._gen, "requires_kv_scale_sync", False):
+                    if self._gen_info.requires_kv_scale_sync:
                         # The static list cannot name the VLM extras -- which of
                         # pixel_values / image_grid_thw / ... exist is
                         # per-processor -- so without the union this path
@@ -4068,7 +4085,7 @@ class SingleControllerActor:
                                 self._trainer.finish_train_step
                             )
                         step_open = False
-                    if is_policy_training_step and not self._gen.blocks_training():
+                    if is_policy_training_step and not self._gen_info.blocks_training:
                         # Publish exactly one policy version before full-batch
                         # critic training, allowing new rollouts during its epochs.
                         # A generation engine sharing the training GPUs must
@@ -4096,7 +4113,7 @@ class SingleControllerActor:
                         )
 
                     with self._timer.time("value_training_prep"):
-                        if self._gen.blocks_training() and is_policy_training_step:
+                        if self._gen_info.blocks_training and is_policy_training_step:
                             # Gather updated parameters before offload's eval()
                             # refreshes inference caches. Generation stays asleep
                             # until critic training finishes.
@@ -4105,7 +4122,7 @@ class SingleControllerActor:
                             )
                         if not self._value_dedicated:
                             await asyncio.to_thread(self._trainer.offload_to_cpu)
-                        if self._gen.blocks_training():
+                        if self._gen_info.blocks_training:
                             await asyncio.to_thread(self._trainer.finish_inference)
                     # GAE has produced the frozen predictions and targets for
                     # every row. Critic epochs replay every selected chunk.
@@ -4416,8 +4433,8 @@ class SingleControllerActor:
                 # splits it: offload before the save, wake after it.
                 defer_refit_for_save = (
                     will_save_checkpoint
-                    and self._gen.blocks_training()
-                    and self._gen.wake_carries_weight_updates()
+                    and self._gen_info.blocks_training
+                    and self._gen_info.wake_carries_weight_updates
                 )
 
                 # ---- 6. Refit the model ----
@@ -4425,7 +4442,7 @@ class SingleControllerActor:
                 # But a colocated engine that was stood down still needs to be woken up via reshard.
                 if not early_refit_done and (
                     (is_policy_training_step and not skipped_step)
-                    or self._gen.blocks_training()
+                    or self._gen_info.blocks_training
                 ):
                     if defer_refit_for_save:
                         # Refit-deferral (colocated): the engine is about to be saved; let it sleep.
@@ -4862,7 +4879,7 @@ class SingleControllerActor:
                 # condemns every shard within unhealthy_threshold ticks and ends the run
                 # as GenerationFleetExhausted -- a healthy fleet reported as a dead one.
                 raise RuntimeError(
-                    f"generation backend {type(self._gen).__name__} does not implement "
+                    f"generation backend {self._gen_info.backend} does not implement "
                     "shard_liveness_ref, so async_rl.generation_fleet_health cannot probe "
                     "it. Turn fleet health off for this backend, or implement the method "
                     "over the backend's own worker group."
@@ -4989,7 +5006,7 @@ class SingleControllerActor:
         if self._simulator is not None and self._simulator.uses_no_op_trainer:
             return
         try:
-            for worker in self._trainer.worker_group.workers:
+            for worker in local_backend(self._trainer).worker_group.workers:
                 worker.stand_down_refit_watchdog.remote()
         except Exception as error:  # noqa: BLE001 - the probe must not die of this
             print(
@@ -5904,10 +5921,7 @@ class SingleControllerActor:
 
         t0 = time.monotonic()
         kv_scales = None
-        if (
-            getattr(self._gen, "requires_kv_scale_sync", False)
-            and calibration_data is not None
-        ):
+        if self._gen_info.requires_kv_scale_sync and calibration_data is not None:
             print("▶ Computing KV cache scales...", flush=True)
             calibration_result = await asyncio.to_thread(
                 self._trainer.calibrate_qkv_fp8_scales,

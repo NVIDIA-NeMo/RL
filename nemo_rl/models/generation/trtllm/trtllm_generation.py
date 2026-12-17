@@ -58,6 +58,10 @@ if TYPE_CHECKING:
 class TrtllmGeneration(GenerationInterface):
     """TRT-LLM generation backend (requires trtllm_cfg.async_engine=true)."""
 
+    # Optional GeneratorAPI capabilities (nemo_rl.components.api) this backend
+    # implements; the client returns the declared fallback for the rest.
+    GENERATOR_CAPABILITIES: tuple[str, ...] = ("token_capture", "logger_metrics")
+
     @classmethod
     def validate_settings(cls, master_config: "MasterConfig") -> None:
         """Reject conflicting TRT-LLM SingleController settings."""

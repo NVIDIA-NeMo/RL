@@ -133,6 +133,7 @@ from nemo_rl.algorithms.single_controller_utils.setup import (
 from nemo_rl.algorithms.single_controller_utils.step_assembly import (
     StepAssembly as _StepAssembly,
 )
+from nemo_rl.components.local import local_backend
 from nemo_rl.data import ResponseDatasetConfig
 from nemo_rl.data.dataloader import MultipleDataloaderWrapper
 from nemo_rl.data.interfaces import DatumSpec
@@ -4535,7 +4536,7 @@ class TestDataPlaneCheckpoint:
             )
             try:
                 assert await asyncio.to_thread(entered.wait, 10)
-                assert not actor._trainer.save_calls
+                assert not local_backend(actor._trainer).save_calls
                 assert not (tmp_path / "checkpoints" / "step_1").exists()
 
                 async def mutate() -> None:
@@ -4570,7 +4571,7 @@ class TestDataPlaneCheckpoint:
         assert not actor._dp_client.save_calls
         published = tmp_path / "checkpoints" / "step_1"
         assert published.exists() == (failure is None)
-        assert len(actor._trainer.save_calls) == int(failure is None)
+        assert len(local_backend(actor._trainer).save_calls) == int(failure is None)
         if failure is None:
             assert torch.load(published / "train_dataloader.pt", weights_only=True) == {
                 "cursor": {"offset": 1}
