@@ -147,7 +147,7 @@ Each pool container must provide:
 - NeMo RL's vLLM plugin, `nemo-rl-vllm-plugin`, installed in that environment; and
 - the `ray` command on `PATH`.
 
-vLLM loads NeMo RL's vLLM plugin in every process it starts, and the plugin applies NeMo RL's fixes to vLLM there (see [vLLM Patches and Plugins](../../docs/vllm-patches-and-plugins.md)). `serve_vllm_on_ray.py` checks at startup that vLLM will load it and fails otherwise. The NeMo RL image already has it. A stock vLLM image needs one extra layer, built from a NeMo RL checkout whose pinned vLLM matches the image:
+vLLM loads NeMo RL's vLLM plugin in every process it starts, and the plugin applies NeMo RL's fixes to vLLM there (see [vLLM Patches and Plugins](../../fern/versions/nightly/pages/vllm-patches-and-plugins.md)). `serve_vllm_on_ray.py` checks at startup that vLLM will load it and fails otherwise. The NeMo RL image already has it. A stock vLLM image needs one extra layer, built from a NeMo RL checkout whose pinned vLLM matches the image:
 
 ```dockerfile
 FROM vllm/vllm-openai:v0.33.0
