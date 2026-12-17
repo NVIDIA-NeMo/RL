@@ -1004,7 +1004,12 @@ def test_continued_attempt_trains_calls_its_earlier_attempt_staged(
     assert request.capture_receipts == request.receipts
     result = actor.finalize(request)
 
-    assert result.cleanup == request.cleanup
+    # The plan covers every row the actor published and both attempts' staged calls.
+    assert result.cleanup.sample_ids == tuple(result.meta.sample_ids)
+    assert result.cleanup.staging_keys == tuple(r.staging_key for r in records)
+    assert set(result.cleanup.sample_ids) == {
+        key for partition, key in forest.plane.rows if partition == "canonical"
+    }
 
     assert result.valid_row_count == 2
     assert_loss_once(forest, records, records)
