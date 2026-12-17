@@ -30,6 +30,9 @@ cd "$PROJECT_ROOT"
 DATA_DIR="$PROJECT_ROOT/3rdparty/Gym-workspace/Gym/data/workplace_assistant"
 cd 3rdparty/Gym-workspace/Gym
 if [[ ! -s "$DATA_DIR/train.jsonl" || ! -s "$DATA_DIR/validation.jsonl" ]]; then
+    if [[ ! -f env.yaml ]]; then
+        printf 'hf_token: %s\n' "${HF_TOKEN:?HF_TOKEN is not set}" > env.yaml
+    fi
     uv run ng_prepare_data "+config_paths=[resources_servers/workplace_assistant/configs/workplace_assistant.yaml]" \
     +output_dirpath=data/workplace_assistant \
     +mode=train_preparation \
@@ -38,7 +41,7 @@ if [[ ! -s "$DATA_DIR/train.jsonl" || ! -s "$DATA_DIR/validation.jsonl" ]]; then
 fi
 cd "$PROJECT_ROOT"
 
-uv run examples/run_grpo_single_controller.py \
+uv run examples/run_single_controller.py \
     --config "$CONFIG_PATH" \
     ppo.max_num_steps=$MAX_STEPS \
     logger.log_dir="$LOG_DIR" \

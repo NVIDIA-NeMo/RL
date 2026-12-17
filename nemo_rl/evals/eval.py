@@ -17,7 +17,7 @@ import json
 import os
 from collections import Counter
 from itertools import combinations
-from typing import Literal, NotRequired, Optional, TypedDict
+from typing import Literal, NotRequired, Optional, TypedDict, cast
 
 import ray
 import torch
@@ -36,6 +36,7 @@ from nemo_rl.environments.math_environment import MathEnvConfig
 from nemo_rl.environments.vlm_environment import VLMEnvConfig
 from nemo_rl.models.generation.interfaces import GenerationConfig
 from nemo_rl.models.generation.vllm import VllmGeneration
+from nemo_rl.models.generation.vllm.config import VllmConfig
 from nemo_rl.models.policy import TokenizerConfig
 
 # ===============================================================================
@@ -103,7 +104,7 @@ def setup(
     """
     # Extract individual configs for easier access
     eval_config = master_config.eval
-    generation_config = master_config.generation
+    generation_config = cast(VllmConfig, master_config.generation)
     cluster_config = master_config.cluster
 
     # Set seed for reproducibility
@@ -150,10 +151,6 @@ def setup(
     #           Model
     # ==========================
     print("\n▶ Setting up model...")
-    # check backend
-    backend = generation_config["backend"]
-    assert backend == "vllm", "Only vLLM backend is supported for evaluation"
-
     # initialize vllm generation
     vllm_generation = VllmGeneration(cluster=cluster, config=generation_config)
     print(

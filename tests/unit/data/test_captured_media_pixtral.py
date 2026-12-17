@@ -25,6 +25,7 @@ from nemo_rl.data.captured_media import (
     MediaCaptureRejected,
     capture_processed_media,
     media_capture_family,
+    pack_images,
 )
 from nemo_rl.data.multimodal_utils import _patchify_segments
 
@@ -213,8 +214,11 @@ def test_pixtral_rejects_video():
 def test_omni_still_requires_one_contiguous_run():
     pixels = torch.rand(3, 56, 84)
     prompt = prompt_with_image(pixels)
+    packed = pack_images(
+        pixels.unsqueeze(0), torch.tensor([[56, 84]]), patch_size=PATCH
+    )
     prompt["mm_kwargs"]["image"][0] = SimpleNamespace(
-        get_data=lambda: {"pixel_values_flat": pixels, "imgs_sizes": [56, 84]}
+        get_data=lambda: {"pixel_values_flat": packed[0], "imgs_sizes": [56, 84]}
     )
     with pytest.raises(MediaCaptureRejected, match="contiguous"):
         capture(prompt, media_family="omni", spatial_merge_size=None)
