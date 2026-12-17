@@ -173,10 +173,11 @@ def detect(env: dict[str, str] | None = None, home: Path | None = None) -> Ident
             try:
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
-                meta = {}
+                meta = None
             if isinstance(meta, dict):
-                transcript = session_dir
                 raw_model = meta.get("model") or "unknown"
+            if (meta_path.parent / "log.jsonl").is_file():
+                transcript = session_dir
         elif sid and db.is_file():
             rows = _sqlite(db, "SELECT model FROM sessions WHERE id = ?", (sid,))
             transcript = db if rows else None
@@ -411,7 +412,7 @@ def same_session_evidence(
             rows = list(_jsonl(log_path))
             status_by_id: dict[str, str] = {}
             for row in rows:
-                if row.get("kind") != "tool_call_update":
+                if row.get("kind") not in ("tool_call_update", "tool_call_state"):
                     continue
                 raw_update = row.get("update")
                 if isinstance(raw_update, str):
