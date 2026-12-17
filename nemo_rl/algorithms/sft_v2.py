@@ -38,8 +38,8 @@ from nemo_rl.algorithms.metric_utils import (
 from nemo_rl.algorithms.sft import SFTConfig
 from nemo_rl.algorithms.utils import set_seed
 from nemo_rl.config.constants import SFT_V2_WORKER
+from nemo_rl.config.utils import get_energon_train_source
 from nemo_rl.data import DataConfig
-from nemo_rl.data.energon.config import EnergonSourceConfig
 from nemo_rl.data.energon.sft_types import StepEnvelope
 from nemo_rl.data.energon.topology import (
     DataLoaderPlacementPlan,
@@ -189,7 +189,7 @@ def _energon_fanout_attributes(data_config: Mapping[str, Any]) -> dict[str, int]
 
 
 def _max_train_steps(master_config: MasterConfig) -> int:
-    source = EnergonSourceConfig.model_validate(master_config.data["train"])
+    source = get_energon_train_source(master_config.data)
     return min(
         master_config.sft.max_num_steps,
         master_config.sft.max_num_epochs * source.virtual_epoch_length,

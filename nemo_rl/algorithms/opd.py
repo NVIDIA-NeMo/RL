@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING, Any, Literal, Optional
 
 import ray
 import torch
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PositiveInt
 from tensordict import TensorDict
 
 from nemo_rl.data.multimodal_utils import teacher_multimodal_fields
@@ -135,7 +135,7 @@ class OnPolicyDistillationFullConfig(BaseModel, extra="allow"):
     payload_dtype: Literal["bfloat16", "float16", "float32"] = "bfloat16"
     # Sequence-dimension chunk for the distributed divergence kernels, bounding
     # the live fp32 vocabulary working set. None processes the sequence at once.
-    chunk_size: Optional[int] = None
+    chunk_size: PositiveInt | None = None
     # Student-side cache policy for the teacher LM-head shard (hidden path only).
     #   none    -- keep resident on GPU for the whole run
     #   offload -- park on CPU between train steps, stage back in per step

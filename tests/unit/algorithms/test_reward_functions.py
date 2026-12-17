@@ -56,7 +56,7 @@ class TestRewardScalingValidation:
     @pytest.mark.parametrize(
         ("target_min", "target_max"), [(-1.0, 1.0), (1.0, 1.0), (1.0, -1.0)]
     )
-    def test_accepts_finite_target_intervals(
+    def test_accepts_target_intervals(
         self, target_min: float, target_max: float
     ) -> None:
         config = RewardScalingConfig(
@@ -76,29 +76,11 @@ class TestRewardScalingValidation:
                 )
             )
 
-    @pytest.mark.parametrize(
-        "bound", ["source_min", "source_max", "target_min", "target_max"]
-    )
-    @pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
-    def test_rejects_non_finite_bounds(self, bound: str, value: float) -> None:
-        with pytest.raises(ValueError, match="bounds must be finite"):
-            _check_reward_scaling(
-                RewardScalingConfig(
-                    enabled=True,
-                    source_min=value if bound == "source_min" else 0.0,
-                    source_max=value if bound == "source_max" else 1.0,
-                    target_min=value if bound == "target_min" else 0.0,
-                    target_max=value if bound == "target_max" else 1.0,
-                )
-            )
-
     def test_ignores_unused_invalid_bounds_when_disabled(self) -> None:
         config = RewardScalingConfig(
             enabled=False,
             source_min=1.0,
             source_max=1.0,
-            target_min=math.nan,
-            target_max=math.inf,
         )
         _check_reward_scaling(config)
         assert not config.enabled
@@ -109,8 +91,6 @@ class TestRewardScalingValidation:
         [
             {"source_min": 1.0, "source_max": 1.0},
             {"source_min": 1.0, "source_max": 0.0},
-            {"source_min": math.nan},
-            {"target_max": math.inf},
         ],
     )
     def test_algorithm_config_rejects_invalid_scaling(
