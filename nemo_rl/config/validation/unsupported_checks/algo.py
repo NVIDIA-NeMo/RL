@@ -347,9 +347,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
 
     # validation
     if validation_enabled and (
-        grpo is None
-        or backend != "vllm"
-        or generation["colocated"]["enabled"]
+        grpo is None or backend != "vllm" or generation["colocated"]["enabled"]
     ):
         raise_unsupported_feature(
             feature="SingleController validation",

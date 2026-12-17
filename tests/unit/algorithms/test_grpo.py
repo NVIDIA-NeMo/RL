@@ -8255,10 +8255,12 @@ class TestValidateFunction:
         ):
             check_unsupported_feature(sampling_config, entrypoint=EntryPoint.GRPO)
 
-    def test_native_validation_sampling_overrides(self, sampling_config):
+    @pytest.mark.parametrize("dynamo", [False, True])
+    def test_native_validation_sampling_overrides(self, sampling_config, dynamo):
         config = sampling_config
         generation = config.policy["generation"]
         generation["colocated"]["enabled"] = False
+        generation["dynamo"] = dynamo
         generation["val_top_k"] = 5
         sc = SingleControllerMasterConfig.model_construct(
             policy=config.policy,
