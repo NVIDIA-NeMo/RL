@@ -64,6 +64,21 @@ FANOUT_METHODS = [
             "interfaces.py",
         ],
     ),
+    (
+        "connect_sglang_rollout_engines_distributed",
+        [
+            "workers/base_policy_worker.py",
+            "interfaces.py",
+        ],
+    ),
+    (
+        "update_weights_to_sglang_distributed",
+        [
+            "workers/automodel_policy_worker.py",
+            "workers/megatron_policy_worker.py",
+            "interfaces.py",
+        ],
+    ),
 ]
 
 # The same contract on the generation side, and worse there: VllmGeneration picks the
@@ -94,15 +109,8 @@ GEN_FANOUT = [
     ("nccl_reshard_refit", "vllm_worker_async.py", "nccl_reshard_refit_async"),
 ]
 
-# One level up again: CollectiveWeightSynchronizer holds a GenerationInterface and calls
-# update_weights_from_collective on it, so EVERY backend has to take what it sends --
-# not just the one the author happened to test. Missing this cost a red
-# L1_Functional_Tests_Dynamo: the Dynamo backend arrived from upstream while this branch
-# was adding refit_timeout_s to the call, and nothing connected the two until a GPU job
-# failed. SGLang and Megatron cannot reach that synchronizer today (SGLang is rejected
-# for non-colocated, Megatron routes to its own), but they implement the same interface
-# method and are listed so the contract stays uniform rather than "uniform where it
-# currently matters".
+# SGLang and Megatron use dedicated synchronizers, but their GenerationInterface
+# methods must still accept the same keywords as CollectiveWeightSynchronizer sends.
 GENERATION = REPO_ROOT / "nemo_rl" / "models" / "generation"
 GENERATION_BACKENDS = [
     "interfaces.py",
@@ -352,7 +360,7 @@ def test_the_reshard_group_does_not_double_count_the_shard_offset():
 def test_the_reshard_preconditions_are_checked_on_the_single_controller_path():
     """The guard had one caller, in grpo.setup, which SC does not go through.
 
-    run_grpo_single_controller calls setup_single_controller directly, so every
+    run_single_controller calls setup_single_controller directly, so every
     nccl_reshard precondition -- colocated.enabled, enable_eplb and the rest -- went
     unenforced there and a bad config reached the first refit before anything noticed.
     """

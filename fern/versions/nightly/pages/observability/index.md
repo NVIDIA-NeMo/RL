@@ -54,7 +54,7 @@ Keeping the settings in the config file is what makes a run's telemetry reproduc
 
 The instrumented entry points — those in the table below, plus `examples/run_sft_v2.py` — call `init_telemetry_driver(config, algorithm="<algo>")` **before** `init_ray()` (so the resolved `NEMO_RL_OTEL_*` settings are snapshotted into the Ray `runtime_env` and inherited by every worker) and `shutdown_telemetry()` from a `finally` block wrapping the whole run, so buffered spans are flushed even when the run fails.
 
-Not every entry point is wired up: `run_eval.py`, `run_grpo_sliding_puzzle.py`, `run_vlm_grpo.py`, `run_vlm_mpo.py`, `run_vlm_sft.py` and `run_xtoken_off_policy_distillation.py` emit nothing today. A run launched through one of those produces no spans and no metrics, whatever `telemetry.enabled` says.
+Not every entry point is wired up: `run_eval.py`, `run_grpo_sliding_puzzle.py`, `run_vlm_grpo.py`, `run_vlm_mpo.py`, `run_vlm_sft.py` and `run_cross_tokenizer_distillation.py` emit nothing today. A run launched through one of those produces no spans and no metrics, whatever `telemetry.enabled` says.
 
 | Algorithm | Entry point | Representative spans |
 |---|---|---|
@@ -64,7 +64,7 @@ Not every entry point is wired up: `run_eval.py`, `run_grpo_sliding_puzzle.py`, 
 | DPO | `examples/run_dpo.py` | `rl.dpo.step`, `rl.dpo.policy_training` |
 | RM | `examples/run_rm.py` | `rl.rm.step` |
 | Distillation | `examples/run_distillation.py` | `rl.distillation.step`, `rl.distillation.generation`, `rl.distillation.teacher_logprob_inference`, `rl.distillation.policy_training` |
-| SingleController (GRPO + PPO) | `examples/run_grpo_single_controller.py` | `rl.sc.step`, `rl.sc.generate_and_push`, `rl.sc.policy_and_reference_logprobs`, `rl.sc.advantage_calculation`, `rl.sc.policy_training`, `rl.data_plane.*` |
+| SingleController (GRPO + PPO) | `examples/run_single_controller.py` | `rl.sc.step`, `rl.sc.generate_and_push`, `rl.sc.policy_and_reference_logprobs`, `rl.sc.advantage_calculation`, `rl.sc.policy_training`, `rl.data_plane.*` |
 | SingleController simulator (rollout-only) | `examples/run_single_controller_simulator.py` | the SingleController spans above, from the same actor, without the logprob, advantage and policy-training spans; `rl.sc.policy_optimizer_step` wraps the simulated hold instead of a GPU step |
 | vLLM generation | `nemo_rl/models/generation/vllm/vllm_generation.py` | `rl.vllm.generate`, `rl.vllm.generate_text` |
 

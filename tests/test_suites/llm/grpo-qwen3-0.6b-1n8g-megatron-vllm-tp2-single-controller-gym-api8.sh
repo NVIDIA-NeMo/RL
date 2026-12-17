@@ -53,7 +53,7 @@ jq -c '.responses_create_params.tools |= (.[0:1])' \
 jq -c '.responses_create_params.tools |= (.[0:1])' \
     3rdparty/Gym-workspace/Gym/data/workplace_assistant/validation.jsonl > "$VALIDATION_PATH"
 
-PYTHONUNBUFFERED=1 uv run examples/run_grpo_single_controller.py \
+PYTHONUNBUFFERED=1 uv run examples/run_single_controller.py \
     --config "$CONFIG_PATH" \
     grpo.max_num_steps=$MAX_STEPS \
     grpo.val_at_start=true \

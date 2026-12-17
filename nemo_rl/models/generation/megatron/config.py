@@ -287,6 +287,7 @@ def merged_inference_megatron_cfg(
         **overrides,
         "activation_checkpointing": False,
         "context_parallel_size": 1,
+        "freeze_params_regex": None,
     }
     # inference_optimized layers hard-require SP with TP>1. Raise with the
     # config key: the colocated build bypasses validate_and_set_config, so this
