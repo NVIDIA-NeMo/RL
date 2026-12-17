@@ -1702,6 +1702,13 @@ def test_prioritize_later_turns_without_nemo_gym_rollouts(prioritize_later_turns
         check_generation(config, entrypoint=EntryPoint.GRPO)
 
 
+def test_non_vllm_generation_ignores_vllm_turn_priority():
+    config = _turn_priority_config(
+        {"should_use_nemo_gym": False}, backend="trtllm", trtllm_cfg={}
+    )
+    check_generation(config, entrypoint=EntryPoint.GRPO)
+
+
 def test_prioritize_later_turns_with_nemo_gym_rollouts_is_accepted():
     config = _turn_priority_config(
         {"should_use_nemo_gym": True},

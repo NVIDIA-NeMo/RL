@@ -44,3 +44,20 @@ def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 f"Exactly one of {path}.megatron_cfg.enabled or "
                 f"{path}.automodel_cfg.enabled must be true."
             )
+
+        # zero train-gen mismatch
+        if (
+            entrypoint == EntryPoint.GRPO
+            and path == "policy"
+            and megatron_enabled
+            and (
+                megatron.get("zero_train_gen_mismatch")
+                or megatron.get("batch_invariant_mode")
+            )
+        ):
+            # defer the Megatron dependency until this check is needed
+            from nemo_rl.models.megatron.zero_train_gen_mismatch import (
+                validate_zero_train_gen_kl,
+            )
+
+            validate_zero_train_gen_kl(policy, check_environment=False)

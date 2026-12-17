@@ -127,6 +127,7 @@ from nemo_rl.experience.interfaces import (
 from nemo_rl.experience.rollouts import calculate_rewards
 from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.models.generation.interfaces import (
+    DisaggConfig,
     SamplerReplayConfig,
     should_use_async_rollouts,
 )
@@ -1564,6 +1565,47 @@ def test_generation_requires_selected_backend_config(
 
     with pytest.raises(ValueError, match=rf"requires generation\.{key}"):
         check_incompatible_config(config, entrypoint=entrypoint)
+
+
+def test_disaggregated_generation_requires_gym_and_trtllm(grpo_validation_config):
+    config = grpo_validation_config
+    config.policy["generation"]["disaggregation"] = DisaggConfig(enabled=True)
+    with pytest.raises(ValueError, match="disaggregation.enabled requires NeMo-Gym"):
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+    config.env["should_use_nemo_gym"] = True
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+    with pytest.raises(ValueError, match="disaggregation.enabled.*TRT-LLM"):
+        check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
+
+
+def test_sparse_refit_requires_bucket_and_non_colocated_generation(
+    grpo_validation_config,
+):
+    config = grpo_validation_config
+    generation = config.policy["generation"]
+    generation["refit_transport"] = "vllm_s3_sparse"
+    with pytest.raises(ValueError, match="s3_bucket"):
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+    generation["refit_cfg"] = {"sparse": {"storage": {"s3_bucket": "bucket"}}}
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+    with pytest.raises(ValueError, match="vllm_s3_sparse.*colocated generation"):
+        check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
+
+
+def test_offload_before_refit_checks_colocation_and_transport(grpo_validation_config):
+    config = grpo_validation_config
+    config.policy["offload_policy_before_refit"] = True
+    generation = config.policy["generation"]
+    with pytest.raises(ValueError, match="offload_policy_before_refit.*non-colocated"):
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+    generation["colocated"] = {"enabled": False, "resources": {"gpus_per_node": 1}}
+    generation["refit_transport"] = "nixl"
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+    with pytest.raises(ValueError, match="offload_policy_before_refit.*nixl"):
+        check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
 
 
 def test_async_grpo_rejects_discard_weights_on_sleep(mock_grpo_components):

@@ -159,16 +159,7 @@ def check_grpo(config: GRPOMasterConfig) -> None:
     grpo = config.grpo
     generation = cast("GenerationConfig", get_generation_config(config))
     backend = generation["backend"]
-    disaggregation = generation.get("disaggregation")
     opd = config.on_policy_distillation
-
-    # disaggregated generation
-    if disaggregation is not None and disaggregation.enabled and backend != "trtllm":
-        raise_unsupported_feature(
-            feature="policy.generation.disaggregation.enabled",
-            condition=f"using {backend} generation",
-            suggestion="use TRT-LLM or disable disaggregation.",
-        )
 
     # full-vocabulary distillation
     if opd is not None and opd.enabled and opd.full is not None and opd.full.enabled:
