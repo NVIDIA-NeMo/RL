@@ -25,8 +25,11 @@ import pathlib
 from argparse import Namespace
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
+
+from nemo_rl.config import EntryPoint
 
 REPO = pathlib.Path(__file__).resolve().parents[3]
 
@@ -55,7 +58,9 @@ def test_generic_launchers_reject_nemo_gym_configs(
         logger=SimpleNamespace(log_dir="logs"),
         checkpointing=SimpleNamespace(enabled=False),
     )
+    check_features = MagicMock()
     common_fakes = {
+        "check_unsupported_feature": check_features,
         "register_omegaconf_resolvers": lambda: None,
         "parse_args": lambda: (Namespace(config="config.yaml"), []),
         "load_config": lambda _: {},
@@ -85,6 +90,7 @@ def test_generic_launchers_reject_nemo_gym_configs(
         with pytest.raises(ReachedRay):
             module.main()
         assert calls == ["init_ray"]
+    check_features.assert_called_once_with(config, entrypoint=EntryPoint.GRPO)
 
 
 def test_grpo_trainer_wires_deduplicate_multimodal_data_into_repeat_interleave():

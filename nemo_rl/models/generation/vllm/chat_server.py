@@ -23,6 +23,7 @@ where vLLM is installed.
 
 import asyncio
 import copy
+import functools
 import json
 import logging
 import secrets
@@ -504,6 +505,8 @@ class NeMoRLOpenAIServingMixin:
     # OnlineRenderer.preprocess_chat (tool_parser/reasoning_parser were
     # folded into a single `parser`), so this override now applies via
     # the renderer subclass.
+    # vLLM 0.35 passes ``tok_params`` (None unless the caller built one);
+    # forwarding it lets vLLM build it after the budget change below.
     async def preprocess_chat(
         self,
         request,
@@ -515,6 +518,7 @@ class NeMoRLOpenAIServingMixin:
         parser=None,
         *,
         skip_mm_cache: bool = False,
+        tok_params=None,
     ):
         host = self._host
         admission = host._capture_admission(request)
@@ -533,6 +537,7 @@ class NeMoRLOpenAIServingMixin:
                 tool_dicts=tool_dicts,
                 parser=parser,
                 skip_mm_cache=skip_mm_cache,
+                tok_params=tok_params,
             ),
             admission=admission,
         )
@@ -542,6 +547,9 @@ class NeMoRLOpenAIServingMixin:
         plan = await prepare_prompt(
             rendered,
             resolve_prefix=host._resolve_admission_prefix,
+            run_blocking=functools.partial(
+                host._run_capture_io, host._capture_read_executor
+            ),
             turn_end_token_ids=turn_end_token_ids(
                 self._model_stop_token_ids, self.renderer.tokenizer
             ),
@@ -635,6 +643,7 @@ class FrontendRenderer(NeMoRLOpenAIServingMixin, OnlineRenderer):
         parser=None,
         *,
         skip_mm_cache: bool = False,
+        tok_params=None,
     ):
         rendered = await self._render_chat_call(
             request,
@@ -646,6 +655,7 @@ class FrontendRenderer(NeMoRLOpenAIServingMixin, OnlineRenderer):
                 tool_dicts=tool_dicts,
                 parser=parser,
                 skip_mm_cache=True,
+                tok_params=tok_params,
             ),
             admission=request._frontend_admission,
         )
@@ -694,6 +704,9 @@ class ResumedCallReplyMixin:
                 prefix_token_ids=restored_token_ids,
                 engine_prompt_token_ids=request._restored_prompt_token_ids,
                 tokenizer=self.renderer.tokenizer,
+                default_skip_special_tokens=self.default_sampling_params.get(
+                    "skip_special_tokens", True
+                ),
             )
             yield final_res
 

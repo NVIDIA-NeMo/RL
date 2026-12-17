@@ -207,3 +207,40 @@ def test_resumed_reply_matches_the_uninterrupted_reply(case: RestoreCase, style)
         len(prompt) + len(output),
     )
     assert list(response.prompt_token_ids) == prompt
+
+
+@pytest.mark.parametrize(
+    ("requested", "default", "expected"),
+    [
+        (None, True, True),
+        (None, False, False),
+        (False, True, False),
+        (True, False, True),
+    ],
+)
+def test_restored_prefix_decodes_with_the_resolved_skip_special_tokens(
+    monkeypatch, requested, default, expected
+):
+    """An unset request value takes the server default, as vLLM resolves it.
+
+    vLLM 0.35's decoder rejects ``skip_special_tokens=None``.
+    """
+    from nemo_rl.models.generation.prefix_recovery import restore
+
+    seen = {}
+
+    def detokenize(tokenizer, **kwargs):
+        seen.update(kwargs)
+        return ""
+
+    monkeypatch.setattr(restore, "_detokenize_restored_prefix", detokenize)
+    request = SimpleNamespace(skip_special_tokens=requested)
+    restore_reply_text(
+        request,
+        SimpleNamespace(outputs=[SimpleNamespace(text="tail")]),
+        prefix_token_ids=[1],
+        engine_prompt_token_ids=[0, 1],
+        tokenizer=None,
+        default_skip_special_tokens=default,
+    )
+    assert seen["skip_special_tokens"] is expected

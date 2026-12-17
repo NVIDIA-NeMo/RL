@@ -475,10 +475,10 @@ class SingleControllerActor:
             and self._async_cfg.min_groups_for_streaming_train
             < self._algo_cfg.num_prompts_per_step
         )
-        self._automodel_grpo_group_multiple = actor_args.automodel_grpo_group_multiple
         self._ppo_group_multiple = actor_args.ppo_group_multiple
         self._ppo_min_remaining_groups = actor_args.ppo_min_remaining_groups
         self._value_dedicated: bool = dedicated_value_enabled(master_config)
+        self._grpo_group_multiple = actor_args.grpo_group_multiple
         # GRPO has no epoch knob: it makes one optimizer step per RL step.
         self._ppo_epochs: int = self._algo_cfg.ppo_epochs if self._is_ppo else 1
         self._critic_ppo_epochs: int = (
@@ -3185,6 +3185,10 @@ class SingleControllerActor:
         step it was stamped for, the step being assembled, or none. Without this the
         pump waits on a group no one is generating.
 
+        A shrunk GRPO target is rounded down to whole multiples of the group
+        multiple, because a remainder cannot shard evenly across the policy. Up to
+        ``multiple - 1`` ready groups of such a step stay in the buffer.
+
         Steps explicitly allowed to close short return their remaining target even
         below the floor, letting the train pump drain their groups and abort
         accumulated gradients. The final floor check decides whether to train or
@@ -3202,7 +3206,8 @@ class SingleControllerActor:
         """
         num_prompts_per_step = self._algo_cfg.num_prompts_per_step
         dropped = self._rollout_runtime.batch_shortfall.get(step, 0)
-        target = num_prompts_per_step - dropped
+        kept = num_prompts_per_step - dropped
+        target = kept - kept % self._grpo_group_multiple
         fraction = self._async_cfg.rollout_failure.min_step_batch_fraction
         # ceil, so the floor is never rounded down into allowing one more drop than the
         # fraction states. With fraction > 0 this is always >= 1, which also rules out
@@ -3213,10 +3218,17 @@ class SingleControllerActor:
             # gradients must be aborted if the final count falls below the floor.
             return target
         if target < floor:
+            unaligned = ""
+            if target < kept:
+                unaligned = (
+                    f"Groups train in multiples of {self._grpo_group_multiple}, "
+                    f"so {kept - target} more cannot train. "
+                )
             raise RuntimeError(
                 f"training step {step} lost {dropped} of {num_prompts_per_step} prompt "
                 f"group(s), leaving {target}, below the floor of {floor} set by "
                 f"async_rl.rollout_failure.min_step_batch_fraction={fraction}. "
+                f"{unaligned}"
                 "Either the generation fleet is failing a whole step's worth of "
                 "prompts, or the drop budgets are set too high to catch it: they are "
                 "run-scoped and cannot bound how short a single step gets."
@@ -3224,14 +3236,14 @@ class SingleControllerActor:
         return target
 
     def _streaming_selection_kwargs(self) -> dict[str, int]:
-        """Keep fixed AutoModel dispatches aligned before claiming prompt groups."""
+        """Align each training chunk to whole policy shards before claiming groups."""
         if self._streaming_ppo:
             return {
                 "group_multiple": self._ppo_group_multiple,
                 "min_remaining_groups": self._ppo_min_remaining_groups,
             }
-        if self._automodel_grpo_group_multiple > 1:
-            return {"group_multiple": self._automodel_grpo_group_multiple}
+        if self._grpo_group_multiple > 1:
+            return {"group_multiple": self._grpo_group_multiple}
         return {}
 
     async def _train_pump(self) -> None:
@@ -3494,12 +3506,21 @@ class SingleControllerActor:
                         if train_meta is None:
                             if self._rollout_exhausted.is_set():
                                 buffered_groups = len(self._buffer)
-                                if groups_dispatched == 0 and buffered_groups == 0:
-                                    print(
-                                        "train_pump: rollout exhausted and "
-                                        "buffer drained",
-                                        flush=True,
-                                    )
+                                if (
+                                    groups_dispatched == 0
+                                    and buffered_groups < self._grpo_group_multiple
+                                ):
+                                    if buffered_groups == 0:
+                                        print(
+                                            "train_pump: rollout exhausted and "
+                                            "buffer drained",
+                                            flush=True,
+                                        )
+                                    else:
+                                        print(
+                                            f"train_pump: rollout exhausted and {buffered_groups} unaligned groups remain",
+                                            flush=True,
+                                        )
                                     if (
                                         self._algo_cfg.val_at_end
                                         and last_completed_step_metrics is not None
@@ -4295,7 +4316,8 @@ class SingleControllerActor:
 
                 completed_step = self._train_steps + 1
                 is_last_step = completed_step >= self._algo_cfg.max_num_steps or (
-                    self._rollout_exhausted.is_set() and len(self._buffer) == 0
+                    self._rollout_exhausted.is_set()
+                    and len(self._buffer) < self._grpo_group_multiple
                 )
                 should_validate = self._should_validate(
                     step=completed_step, is_last_step=is_last_step
