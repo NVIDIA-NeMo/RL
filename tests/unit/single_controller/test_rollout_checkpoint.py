@@ -1230,6 +1230,8 @@ def test_bootstrap_anchor_ignores_rollout_warmup_discard(
     resumed["async_rl"]["rollout_warmup_discard_groups"] = discard_groups
     identity = bootstrap_compatibility_identity(cast(Any, _DumpedConfig(resumed)))
     validate_bootstrap_anchor(anchor, identity=identity)
+    # Listing it in the excluded paths would change every existing anchor's identity.
+    assert "async_rl.rollout_warmup_discard_groups" not in identity.excluded_paths
 
 
 @pytest.mark.parametrize("counter", [None, 0, 123])

@@ -430,7 +430,7 @@ class SingleControllerActor:
 
     # async_rl.rollout_warmup_discard_groups still to be discarded.
     _rollout_warmup_discards_left: int = 0
-    # Groups a restart continued from environment state; never discarded.
+    # Restored groups none of whose rollouts restart from the prompt; never discarded.
     _rollout_warmup_exempt_groups: frozenset[str] = frozenset()
 
     # Closed across training rollout drain, refit and validation.

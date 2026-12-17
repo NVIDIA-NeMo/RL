@@ -4128,7 +4128,7 @@ def test_run_pumps_snapshots_generation_before_dispatch(
     )
     ctrl._trainer_version = 0
     ctrl._rollout_restorer = SimpleNamespace(
-        restore=AsyncMock(return_value=False), continued_group_ids=frozenset()
+        restore=AsyncMock(return_value=False), continued_group_ids=frozenset({"g"})
     )
     ctrl._trainer_warmup_kwargs = None
     ctrl._algo_cfg = GRPOConfig(val_period=0)
@@ -4161,6 +4161,7 @@ def test_run_pumps_snapshots_generation_before_dispatch(
         asyncio.run(ctrl._run_pumps())
 
     assert events == ["snapshot", "dispatch"]
+    assert ctrl._rollout_warmup_exempt_groups == {"g"}
 
 
 @pytest.mark.parametrize(
