@@ -20,6 +20,8 @@ EXP_NAME=$EXP_NAME \
 
 # Present only if the sparse synchronizer ran; a fallback to the collective
 # refit logs no refit/ metrics and fails here.
+PROJECT_ROOT=$(realpath "$SCRIPT_DIR/../..")
+cd "$PROJECT_ROOT"
 uv run tests/check_metrics.py "$JSON_METRICS" \
     'min(data["refit/transfer/payloads"]) > 0' \
     'min(data["refit/delta/changed_pct"]) > 0' \
