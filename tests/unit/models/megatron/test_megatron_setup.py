@@ -5276,6 +5276,22 @@ class TestFreezeMoeRouterWeights:
         assert routers["mtp_qb"].weight.requires_grad
         assert routers["mtp_aux"].weight.requires_grad
 
+    def test_freezes_every_model_chunk(self):
+        # Virtual pipeline parallelism gives each rank several model chunks.
+        from nemo_rl.models.megatron.setup import freeze_moe_router_weights
+
+        chunks = [
+            {name: _router(kind) for name, kind in _ROUTING.items()} for _ in range(2)
+        ]
+
+        freeze_moe_router_weights([_language_model(routers) for routers in chunks])
+
+        for routers in chunks:
+            assert {
+                name: router.frozen_expert_bias for name, router in routers.items()
+            } == {name: kind == "quantile_balancing" for name, kind in _ROUTING.items()}
+            assert not routers["decoder_qb"].weight.requires_grad
+
     def test_megatron_skips_frozen_quantile_balancing_bias_updates(self):
         from megatron.core.distributed.finalize_model_grads import (
             _update_router_expert_bias_with_quantile,
