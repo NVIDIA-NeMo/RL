@@ -207,7 +207,7 @@ def main(is_vlm: bool = False):
         print(f"Overrides: {overrides}")
         config = parse_hydra_overrides(config, overrides)
 
-    config = OmegaConf.to_container(config, resolve=True)
+    config = cast(dict[str, Any], OmegaConf.to_container(config, resolve=True))
     config = validate_config(
         config, entrypoint=EntryPoint.SFT, config_type=MasterConfig
     )

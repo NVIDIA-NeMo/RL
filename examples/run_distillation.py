@@ -14,6 +14,7 @@
 
 import argparse
 import os
+from typing import Any, cast
 
 from omegaconf import OmegaConf
 
@@ -62,7 +63,7 @@ def main() -> None:
     if overrides:
         config = parse_hydra_overrides(config, overrides)
 
-    config = OmegaConf.to_container(config, resolve=True)
+    config = cast(dict[str, Any], OmegaConf.to_container(config, resolve=True))
     config = validate_config(
         config, entrypoint=EntryPoint.DISTILLATION, config_type=MasterConfig
     )

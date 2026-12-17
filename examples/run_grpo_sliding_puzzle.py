@@ -18,7 +18,7 @@ import os
 import pprint
 import random
 import time
-from typing import Any, Iterator, Mapping
+from typing import Any, Iterator, Mapping, cast
 
 from omegaconf import OmegaConf
 from torch.utils.data import IterableDataset
@@ -216,7 +216,7 @@ def main():
             print(f"Overrides: {overrides}")
             config = parse_hydra_overrides(config, overrides)
 
-        config = OmegaConf.to_container(config, resolve=True)
+        config = cast(dict[str, Any], OmegaConf.to_container(config, resolve=True))
         config = validate_config(
             config, entrypoint=EntryPoint.GRPO, config_type=MasterConfig
         )

@@ -69,7 +69,7 @@ import argparse
 import copy
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Callable
+from typing import Any, Callable, cast
 
 import ray
 import torch
@@ -722,7 +722,7 @@ def main_sglang():
     if overrides:
         print(f"Overrides: {overrides}")
         config = parse_hydra_overrides(config, overrides)
-    master_config = OmegaConf.to_container(config, resolve=True)
+    master_config = cast(dict[str, Any], OmegaConf.to_container(config, resolve=True))
     validate_config(master_config, entrypoint=EntryPoint.NONE, config_type=MasterConfig)
 
     init_ray()

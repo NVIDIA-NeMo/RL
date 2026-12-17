@@ -16,6 +16,7 @@ import argparse
 import os
 import pprint
 import sys
+from typing import Any, cast
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -102,7 +103,7 @@ def main():
         print(f"Overrides: {override_conf}")
         config = OmegaConf.merge(config, override_conf)
 
-    config = OmegaConf.to_container(config, resolve=True)
+    config = cast(dict[str, Any], OmegaConf.to_container(config, resolve=True))
     config = validate_config(
         config, entrypoint=EntryPoint.EVAL, config_type=MasterConfig
     )

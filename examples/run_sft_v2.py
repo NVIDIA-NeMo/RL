@@ -20,6 +20,7 @@ import argparse
 import os
 import pprint
 import warnings
+from typing import Any, cast
 
 import ray
 from omegaconf import OmegaConf
@@ -73,7 +74,7 @@ def main() -> None:
     config = load_config(args.config)
     if overrides:
         config = parse_hydra_overrides(config, overrides)
-    resolved = OmegaConf.to_container(config, resolve=True)
+    resolved = cast(dict[str, Any], OmegaConf.to_container(config, resolve=True))
     master_config = validate_config(
         resolved, entrypoint=EntryPoint.SFT_V2, config_type=MasterConfig
     )
