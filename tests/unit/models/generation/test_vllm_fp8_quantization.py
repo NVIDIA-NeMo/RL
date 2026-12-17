@@ -1078,7 +1078,10 @@ def test_process_mxfp8_moe_refit_rejects_non_flashinfer_backend(fp8_module):
     from nemo_rl_vllm_plugin import fp8_refit
     from vllm.model_executor.layers.fused_moe.oracle.fp8 import Fp8MoeBackend
 
-    quant_method = types.SimpleNamespace(mxfp8_backend=Fp8MoeBackend.DEEPGEMM)
+    # vLLM's FusedMoEMethodBase.__init__ always sets moe_kernel to None.
+    quant_method = types.SimpleNamespace(
+        mxfp8_backend=Fp8MoeBackend.DEEPGEMM, moe_kernel=None
+    )
 
     with pytest.raises(
         NotImplementedError,
@@ -1858,6 +1861,7 @@ def test_process_mxfp8_moe_rejects_non_trtllm_backend_before_mutation(
     quant_method = types.SimpleNamespace(
         mxfp8_backend=Fp8MoeBackend.DEEPGEMM,
         experts_cls=types.SimpleNamespace(is_monolithic=lambda: True),
+        moe_kernel=None,
     )
     layer = types.SimpleNamespace(marker=object())
 
