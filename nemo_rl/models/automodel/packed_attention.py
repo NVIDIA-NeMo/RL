@@ -96,28 +96,26 @@ def configure_packed_attention(model: nn.Module) -> None:
 def _qwen35_packed_forward_kwargs(processed_inputs: ProcessedInputs) -> dict[str, Any]:
     flash = processed_inputs.flash_attn_kwargs
     cu_seqlens = flash.cu_seqlens_q.to(torch.int32)
-    positions = torch.arange(
-        processed_inputs.seq_len, dtype=cu_seqlens.dtype, device=cu_seqlens.device
-    )
-    padding = positions >= cu_seqlens[-1]
+    valid_tokens = int(cu_seqlens[-1])
+    positions = torch.arange(processed_inputs.seq_len, device=cu_seqlens.device)
+    padding = positions >= valid_tokens
     # Native Gated DeltaNet reads 1-based document IDs and ignores ID 0.
     document_ids = torch.searchsorted(cu_seqlens[1:], positions, right=True) + 1
     document_ids = document_ids.masked_fill(padding, 0)
-    max_seqlen = flash.max_seqlen_q
-    trailing_padding = processed_inputs.seq_len - int(cu_seqlens[-1])
-    if trailing_padding:
-        # TE THD expects boundaries covering all QKV tokens. Treat the
-        # trailing physical padding as its own attention segment.
-        cu_seqlens = torch.cat(
-            (cu_seqlens, cu_seqlens.new_tensor([processed_inputs.seq_len]))
-        )
-        max_seqlen = max(max_seqlen, trailing_padding)
-    return {
+    kwargs: dict[str, Any] = {
         "_packed_seq_ids": document_ids.unsqueeze(0),
         "padding_mask": padding.unsqueeze(0),
+        "packed_token_indices": positions[:valid_tokens],
         "cu_seqlens": cu_seqlens,
-        "max_seqlen": max_seqlen,
+        "max_seqlen": flash.max_seqlen_q,
     }
+    if valid_tokens < processed_inputs.seq_len:
+        # TE needs physical offsets for THD, while Gated DeltaNet uses valid tokens.
+        padded_offsets = cu_seqlens.clone()
+        padded_offsets[-1] = processed_inputs.seq_len
+        kwargs["cu_seqlens_padded"] = padded_offsets
+        kwargs["pad_between_seqs"] = True
+    return kwargs
 
 
 def _qwen35_adapter_configured(model: nn.Module) -> bool:

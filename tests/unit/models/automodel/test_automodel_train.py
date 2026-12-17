@@ -179,7 +179,11 @@ def test_qwen35_packing_preserves_document_boundaries(model_kind: str):
                 flash_attn_kwargs=get_flash_attention_kwargs(lengths),
                 seq_len=tokens.shape[1],
             )
-            return model_forward(model, _prepare_cp1(model, inputs).model_batch).logits
+            model_batch = _prepare_cp1(model, inputs).model_batch
+            assert model_batch["packed_token_indices"].tolist() == list(range(26))
+            assert model_batch["cu_seqlens"].tolist() == [0, 12, 26]
+            assert model_batch["cu_seqlens_padded"].tolist() == [0, 12, 32]
+            return model_forward(model, model_batch).logits
 
         with torch.no_grad():
             packed = logits(tokens)
