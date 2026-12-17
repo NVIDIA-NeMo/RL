@@ -200,6 +200,10 @@ class PPOConfig(BaseModel, extra="allow"):
     max_num_steps: int = 100000
     max_rollout_turns: int = 1
     val_period: int = 20
+    val_start_at: int = -1
+    val_num_generations_per_prompt: int = 1
+    stop_at_validation_metric: str | None = None
+    stop_at_validation_threshold: float | None = None
     val_batch_size: int = 256
     val_at_start: bool = True
     # Whether to run validation on the last training step. Setting this to True ensures the

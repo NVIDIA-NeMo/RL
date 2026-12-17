@@ -2504,13 +2504,11 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         if rank_metric and rank_metric.startswith("val:")
         else None
     )
-    stop_metric = None
-    if isinstance(algo_cfg, GRPOConfig):
-        stop_metric = algo_cfg.stop_at_validation_metric
-        if (stop_metric is None) != (algo_cfg.stop_at_validation_threshold is None):
-            raise ValueError(
-                "Set both stop_at_validation_metric and stop_at_validation_threshold"
-            )
+    stop_metric = algo_cfg.stop_at_validation_metric
+    if (stop_metric is None) != (algo_cfg.stop_at_validation_threshold is None):
+        raise ValueError(
+            "Set both stop_at_validation_metric and stop_at_validation_threshold"
+        )
     if not validation_enabled and (
         val_rank_metric is not None or stop_metric is not None
     ):
@@ -2527,10 +2525,7 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         if (
             algo_cfg.val_batch_size is None
             or algo_cfg.val_batch_size < 1
-            or (
-                isinstance(algo_cfg, GRPOConfig)
-                and algo_cfg.val_num_generations_per_prompt < 1
-            )
+            or algo_cfg.val_num_generations_per_prompt < 1
         ):
             raise ValueError(
                 "Validation batch size and generations per prompt must be positive"
@@ -2543,10 +2538,7 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         }
         if not should_use_nemo_gym(master_config):
             allowed_metrics.add(VALIDATION_AVG_LENGTH_KEY)
-        if (
-            isinstance(algo_cfg, GRPOConfig)
-            and algo_cfg.val_num_generations_per_prompt > 1
-        ):
+        if algo_cfg.val_num_generations_per_prompt > 1:
             allowed_metrics.add(VALIDATION_PASS_K_KEY)
         for metric in (val_rank_metric, stop_metric):
             if metric is not None and metric not in allowed_metrics:

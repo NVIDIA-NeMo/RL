@@ -35,6 +35,7 @@ from nemo_rl.algorithms.metric_utils import TOTAL_FLOPS_KEY
 from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.reward_functions import RewardShapingConfig
 from nemo_rl.config import EntryPoint, check_unsupported_feature
+from nemo_rl.config.validation.unsupported_checks.algo import check_ppo
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.data import DataConfig
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -1817,6 +1818,23 @@ def test_ppo_rejects_real_quant(colocated: bool) -> None:
         ValueError, match="real-quant.*legacy PPO.*run_single_controller"
     ):
         check_generation(config, entrypoint=EntryPoint.PPO)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("val_start_at", 5),
+        ("val_num_generations_per_prompt", 2),
+        ("stop_at_validation_metric", "accuracy"),
+        ("stop_at_validation_threshold", 0.0),
+    ],
+)
+def test_legacy_ppo_rejects_sc_validation(field: str, value: int | str | float) -> None:
+    config = _make_noncolocated_setup_config()
+    check_ppo(config)
+    setattr(config.ppo, field, value)
+    with pytest.raises(ValueError, match=f"ppo.{field}.*legacy PPO"):
+        check_ppo(config)
 
 
 def test_ppo_rejects_in_loss_filter() -> None:
