@@ -19,13 +19,25 @@ from unittest.mock import AsyncMock, MagicMock, call
 import pytest
 import torch
 
+from nemo_rl.data_plane.adapters.transfer_queue_env import NIXL_UCX_TLS
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+from nemo_rl.models.generation.trtllm import ucx_env
 from nemo_rl.models.generation.trtllm.config import resolve_role_overrides
 from nemo_rl.models.generation.trtllm.trtllm_worker_async import (
     TrtllmAsyncGenerationWorkerImpl,
 )
 
 pytestmark = pytest.mark.trtllm
+
+
+@pytest.fixture(autouse=True)
+def _no_host_ucx_env(monkeypatch):
+    # Every disagg engine runs configure_kv_transfer_ucx_env; keep the runner's
+    # UCX env and sysfs out of it, and undo what it writes.
+    monkeypatch.setattr(ucx_env, "rdma_rails", lambda: [])
+    for var in ("UCX_TLS", "UCX_IB_GID_INDEX", "UCX_NET_DEVICES"):
+        monkeypatch.setenv(var, "")
+        monkeypatch.delenv(var)
 
 
 def _config():
@@ -583,7 +595,7 @@ def test_a_disaggregated_engine_fixes_ucx_tls_before_the_engine_starts(
 
     _engine_kwargs(recorded_async_llm, _disagg_worker_config(trtllm_kwargs))
 
-    assert seen["UCX_TLS"] == "rc,cuda_copy,cuda_ipc,self,sm"
+    assert seen["UCX_TLS"] == NIXL_UCX_TLS
 
 
 def test_an_aggregated_engine_leaves_ucx_tls_alone(recorded_async_llm, monkeypatch):
