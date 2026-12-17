@@ -295,9 +295,39 @@ def test_local_and_remote_splices_agree_at_last_history_stop(
     )
 
 
-def test_tokenizer_without_added_token_mapping() -> None:
-    class Tokenizer:
-        def get_added_vocab(self) -> dict[str, int]:
-            raise NotImplementedError
+def test_thinking_close_must_be_present_in_full_render() -> None:
+    # Only the history render keeps </think>. Copying token 88 from the full
+    # render would append ordinary content to the sampled prefix.
+    prefix = [70, 42, 71, 80]
+    suffix = [70, 83, 99, 70, 42, 71]
+    splice = splice_prefix_tokens(
+        tokenizer=None,
+        thinking_markers=(70, 71, 72, 99),
+        model_prefix_token_ids=prefix,
+        template_prefix_token_ids=[70, 42, 71, 88, 72, 99],
+        template_token_ids=[70, 42, 88, 99, *suffix],
+        eos_token_id=99,
+    )
+    assert splice == PrefixSplice(prefix + [99] + suffix, len(prefix), 3)
 
-    assert thinking_marker_ids(Tokenizer()) is None
+
+class _NoAddedVocab:
+    def get_added_vocab(self) -> dict[str, int]:
+        raise NotImplementedError
+
+
+class _NoThinkingTokens:
+    def get_added_vocab(self) -> dict[str, int]:
+        return {"<|im_start|>": 10, "<|im_end|>": 11}
+
+
+@pytest.mark.parametrize(
+    "tokenizer",
+    [
+        pytest.param(_NoAddedVocab(), id="not-implemented"),
+        pytest.param(_NoThinkingTokens(), id="no-thinking-tokens"),
+        pytest.param(object(), id="no-get-added-vocab"),
+    ],
+)
+def test_tokenizer_without_thinking_markers(tokenizer: object) -> None:
+    assert thinking_marker_ids(tokenizer) is None
