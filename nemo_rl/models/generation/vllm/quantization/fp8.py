@@ -1406,9 +1406,9 @@ def process_weights_after_loading_moe(self, layer) -> None:
     Preserve parameter storage when the converted layout is compatible, and retain
     weight_loader when the backend requires a different shape or dtype.
 
-    Updated for vLLM >= 0.25, which passes a RoutedExperts module as `layer` and
-    sets up the MoE kernel via make_fp8_moe_kernel(routing_tables=...); 0.29
-    dropped the kernel factory's `layer=` kwarg.
+    vLLM passes a RoutedExperts module as `layer`. The kernel is built once, on
+    the first load, by vLLM's own `_init_moe_kernel`; refits copy into the same
+    storage and keep it.
     """
     from vllm.model_executor.layers.quantization.fp8 import (
         convert_to_fp8_moe_kernel_format,
@@ -1421,10 +1421,10 @@ def process_weights_after_loading_moe(self, layer) -> None:
     w13_input_scale = layer.w13_input_scale
     w2_input_scale = layer.w2_input_scale
 
-    # Use vLLM's backend-specific weight conversion (handles deepgemm,
-    # flashinfer, triton, etc. based on self.fp8_backend).
+    # Use vLLM's weight conversion for the selected experts (vLLM 0.35 picks
+    # it by experts class, not by fp8_backend).
     w13, w2, w13_scale, w2_scale = convert_to_fp8_moe_kernel_format(
-        fp8_backend=self.fp8_backend,
+        experts_cls=self.experts_cls,
         layer=layer,
         w13=w13,
         w2=w2,
@@ -1460,18 +1460,11 @@ def process_weights_after_loading_moe(self, layer) -> None:
     # but without replace_parameter). Gate on is None, not hasattr, because
     # FusedMoEMethodBase.__init__ always sets moe_kernel=None. Also skips refit
     # calls (finalize_layerwise_reload) which lack set_current_vllm_config context.
+    # vLLM 0.35's _init_moe_kernel also runs the experts' own load hooks
+    # (process_weights_after_loading, keep_constants).
     self.moe_quant_config = self.get_fused_moe_quant_config(layer)
     if self.moe_quant_config and self.moe_kernel is None:
-        from vllm.model_executor.layers.quantization.fp8 import make_fp8_moe_kernel
-
-        assert self.experts_cls is not None
-        self.moe_kernel = make_fp8_moe_kernel(
-            moe_quant_config=self.moe_quant_config,
-            moe_config=self.moe,
-            fp8_backend=self.fp8_backend,
-            experts_cls=self.experts_cls,
-            routing_tables=layer._expert_routing_tables(),
-        )
+        self._init_moe_kernel(layer)
 
 
 def _mxfp8_moe_row_permutations(
@@ -1818,6 +1811,9 @@ def process_weights_after_loading_mxfp8_moe(self, layer) -> None:
             experts_cls=self.experts_cls,
             routing_tables=layer._expert_routing_tables(),
         )
+        # The experts' own load hooks, as vLLM 0.35's MXFP8 methods run them.
+        self.moe_kernel.fused_experts.process_weights_after_loading(layer)
+        self.moe_kernel.fused_experts.keep_constants(layer)
     else:
         assert self.moe_quant_config is not None
         for kernel_scale, runtime_scale, scale_name in (

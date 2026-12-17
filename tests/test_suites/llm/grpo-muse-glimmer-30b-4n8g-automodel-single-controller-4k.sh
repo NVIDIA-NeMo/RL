@@ -26,7 +26,7 @@ NUM_MINUTES=20
 
 cd "$PROJECT_ROOT"
 run_log_dir=$(mktemp -d "$LOG_DIR/run-XXXXXX")
-uv run examples/run_grpo_single_controller.py \
+uv run examples/run_single_controller.py \
     --config "$CONFIG_PATH" \
     grpo.max_num_steps="$MAX_STEPS" \
     grpo.num_prompts_per_step=8 \

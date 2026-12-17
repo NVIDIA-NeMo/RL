@@ -35,9 +35,12 @@ from nemo_rl.algorithms.sft import (
     sft_train,
     validate,
 )
+from nemo_rl.config import EntryPoint, check_unsupported_feature
+from nemo_rl.config.validation.unsupported_checks.algo import check_sft
 from nemo_rl.data.multimodal_utils import PackedTensor
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
+from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
 from nemo_rl.utils.checkpoint import CheckpointingConfig
 from nemo_rl.utils.timer import Timer
 
@@ -374,16 +377,46 @@ def test_ft_save_period_triggers_periodic_saves(mock_components):
     assert saved_steps == [2, 4, 5]
 
 
-def test_setup_rejects_deferred_checkpoint_finalize(mock_components):
-    master_config = mock_components["master_config"]
-    master_config.sft.defer_async_checkpoint_finalize = True
+def test_sft_rejects_deferred_checkpoint_finalize():
+    config = MasterConfig.model_construct(
+        sft=SFTConfig.model_construct(defer_async_checkpoint_finalize=True),
+        data={"train": {"dataset_name": "sft"}},
+        policy={
+            "megatron_cfg": {"enabled": True, "pipeline_model_parallel_size": 1},
+            "dynamic_batching": {"enabled": False},
+        },
+    )
+    with pytest.raises(ValueError, match="defer_async_checkpoint_finalize.*SFT v1"):
+        check_unsupported_feature(config, entrypoint=EntryPoint.SFT)
 
-    with patch(
-        "nemo_rl.algorithms.sft.Logger",
-        side_effect=AssertionError("setup continued into logger initialization"),
-    ):
-        with pytest.raises(ValueError, match="only supported by SFT v2"):
-            setup(master_config, mock_components["tokenizer"], MagicMock(), None)
+
+@pytest.mark.parametrize(
+    ("policy", "message"),
+    [
+        (
+            {
+                "automodel_cfg": {"enabled": True, "context_parallel_size": 2},
+                "sequence_packing": {"enabled": True},
+            },
+            r"context parallel \+ sequence packing.*Automodel",
+        ),
+        (
+            {
+                "megatron_cfg": {
+                    "enabled": True,
+                    "pipeline_model_parallel_size": 1,
+                    "context_parallel_size": 2,
+                },
+                "draft": Eagle3DraftConfig(enabled=True),
+            },
+            r"draft training \+ context parallel.*Megatron",
+        ),
+    ],
+)
+def test_sft_rejects_unsupported_context_parallelism(policy, message):
+    config = MasterConfig.model_construct(policy=policy)
+    with pytest.raises(ValueError, match=message):
+        check_unsupported_feature(config, entrypoint=EntryPoint.SFT)
 
 
 @pytest.mark.parametrize("val_micro_batch_size,raises", [(1, True), (2, False)])
@@ -415,39 +448,35 @@ def test_setup_checks_val_micro_batch_size_for_automodel_pipeline_parallel(
             setup(master_config, mock_components["tokenizer"], MagicMock(), None)
 
 
-def test_setup_rejects_only_unmask_final_for_direct_packed_sft_before_side_effects(
-    mock_components,
+@pytest.mark.parametrize(
+    ("section", "value", "message"),
+    [
+        ("draft", Eagle3DraftConfig(enabled=True), "policy.draft.enabled"),
+        ("dynamic_batching", {"enabled": True}, "dynamic_batching"),
+        ("router_replay", {"enabled": True}, "router_replay"),
+        ("sequence_packing", {"fuse_loss": True}, "fuse_loss"),
+        (
+            "megatron_cfg",
+            {"enabled": True, "use_fused_linear_logprobs": True},
+            "policy.megatron_cfg.use_fused_linear_logprobs",
+        ),
+        ("only_unmask_final", True, "sft.only_unmask_final"),
+    ],
+)
+def test_direct_packed_sft_rejects_unsupported_options(
+    mock_components, section, value, message
 ):
-    master_config = mock_components["master_config"]
-    master_config.sft.only_unmask_final = True
-    master_config.data = {"shuffle": False, "num_workers": 0}
-    master_config.logger = {}
-    master_config.policy["megatron_cfg"] = {
-        "enabled": True,
-        "context_parallel_size": 1,
-    }
-    master_config.policy["train_micro_batch_size"] = 1
-    master_config.policy["dynamic_batching"] = {"enabled": False}
-    master_config.policy["sequence_packing"] = {"enabled": False}
-    master_config.policy["draft"] = {"enabled": False}
-    master_config.policy["router_replay"] = {"enabled": False}
-    train_dataset = MagicMock()
-    train_dataset.task_data_processors = {"megatron_sft_packed": MagicMock()}
+    config = mock_components["master_config"]
+    train = {"dataset_name": "megatron_sft_packed"}
+    config.data = {"train": train}
+    config.policy["dynamic_batching"] = {"enabled": False}
+    if section == "only_unmask_final":
+        config.sft.only_unmask_final = value
+    else:
+        config.policy[section] = value
 
-    with patch(
-        "nemo_rl.algorithms.sft.Logger",
-        side_effect=AssertionError("setup continued into logger initialization"),
-    ):
-        with pytest.raises(
-            ValueError,
-            match=r"sft\.only_unmask_final=true.*direct Megatron-LM prepacked SFT",
-        ):
-            setup(
-                master_config,
-                mock_components["tokenizer"],
-                train_dataset,
-                None,
-            )
+    with pytest.raises(ValueError, match=message):
+        check_sft(config)
 
 
 def test_setup_rejects_missing_megatron_config_for_direct_packed_sft(
@@ -477,21 +506,10 @@ def test_setup_rejects_missing_megatron_config_for_direct_packed_sft(
     ("policy_update", "sft_update", "message"),
     [
         ({"megatron_cfg": {"enabled": False}}, {}, "requires the Megatron backend"),
-        ({"draft": {"enabled": True}}, {}, "does not support draft training"),
-        (
-            {"dynamic_batching": {"enabled": True}},
-            {},
-            "requires dynamic batching to be disabled",
-        ),
         (
             {"train_micro_batch_size": 2},
             {},
             "requires policy.train_micro_batch_size=1",
-        ),
-        (
-            {"router_replay": {"enabled": True}},
-            {},
-            "does not support router replay",
         ),
         ({}, {"val_micro_batch_size": 2}, "requires sft.val_micro_batch_size=1"),
     ],

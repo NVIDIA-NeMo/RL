@@ -44,7 +44,7 @@ from nemo_rl.algorithms.loss.interfaces import (
     MetricNormalizer,
     get_objective_reduction,
 )
-from nemo_rl.algorithms.loss.utils import metric_normalizer_scales
+from nemo_rl.algorithms.loss.utils import metric_normalizer_scales, pop_row_outputs
 from nemo_rl.algorithms.metric_utils import LEARNING_RATE_KEY
 from nemo_rl.data_plane.worker_mixin import TQWorkerMixin
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -1234,8 +1234,13 @@ class AutomodelPolicyWorkerImpl(
         self.model.train()
         self._train_step_state = state
 
-    def train_microbatch(self, data: BatchedDataDict[Any]) -> None:
-        """Accumulate one aligned dispatch without committing the optimizer."""
+    def train_microbatch(self, data: BatchedDataDict[Any]) -> dict[str, Any]:
+        """Accumulate one aligned dispatch without committing the optimizer.
+
+        Returns the loss's per-row outputs in ``data`` row order, keyed by the
+        names in its ``row_output_kinds`` and the in-loss keep mask, each present
+        only when the loss returns it.
+        """
         state = self._train_step_state
         if state is None:
             raise RuntimeError("begin_train_step must precede train_microbatch")
@@ -1248,7 +1253,7 @@ class AutomodelPolicyWorkerImpl(
                 "AutoModel SC accepts exactly one full-batch dispatch per step"
             )
         try:
-            self._train_microbatch_body(state, data)
+            return self._train_microbatch_body(state, data)
         except Exception:
             state.failed = True
             raise
@@ -1290,7 +1295,7 @@ class AutomodelPolicyWorkerImpl(
 
     def _train_microbatch_body(
         self, state: _TrainStepState, data: BatchedDataDict[Any]
-    ) -> None:
+    ) -> dict[str, Any]:
         """Run a dispatch, retaining numerator gradients for partial batches."""
         global_rows = self._train_dispatch_rows(state, data.size)
         if not state.dispatched:
@@ -1356,8 +1361,11 @@ class AutomodelPolicyWorkerImpl(
             )
             mb_losses = []
             all_mb_metrics = []
+            row_outputs: dict[str, list[Any]] = {}
             for mb_idx, (_, loss_metrics) in enumerate(mb_results):
                 if mb_idx < iterator_len:
+                    for key, rows in pop_row_outputs([loss_metrics]).items():
+                        row_outputs.setdefault(key, []).extend(rows)
                     if not state.deferred_normalization:
                         loss_metrics[LEARNING_RATE_KEY] = self.optimizer.param_groups[
                             0
@@ -1380,6 +1388,7 @@ class AutomodelPolicyWorkerImpl(
                 )
             state.global_rows += global_rows
             state.num_chunks += 1
+        return row_outputs
 
     def _finalize_streaming_metrics(self, state: _TrainStepState) -> None:
         """Normalize accumulated gradients and metrics once for the entire step."""
