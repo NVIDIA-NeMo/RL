@@ -541,6 +541,20 @@ def l0_nemo_gym(scripted_openai_base_url):
                         }
                     }
                 },
+                # The bundled code_gen Environment Server grades in a no-network sandbox
+                # group, which the local provider cannot apply. legacy_agent starts no group.
+                "code_gen_environment_server": {
+                    "environment_servers": {
+                        "_delete_key": "single_agent_turn_legacy",
+                        "legacy_agent": {
+                            "entrypoint": "app.py",
+                            "agent_server": {
+                                "type": "responses_api_agents",
+                                "name": "code_gen_simple_agent",
+                            },
+                        },
+                    }
+                },
                 "skip_venv_if_present": True,
             }
         },

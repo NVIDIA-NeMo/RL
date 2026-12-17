@@ -1,6 +1,6 @@
 # SingleController variant of grpo_rm_1B.yaml: rewards come from a reward-model
 # environment instead of the math verifier. Run with:
-# uv run examples/run_grpo_single_controller.py --config examples/configs/grpo_rm_1B_megatron_single_controller.yaml
+# uv run examples/run_single_controller.py --config examples/configs/grpo_rm_1B_megatron_single_controller.yaml
 #
 # Training and Megatron generation share GPUs (colocated), as in grpo_rm_1B.yaml.
 # The reward model gets its own GPUs (env.reward_model.resources). On one node

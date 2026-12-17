@@ -87,12 +87,18 @@ class TrtllmSpecificArgs(TrtllmEngineKnobs):
     """``trtllm_cfg``: the per-engine knobs plus what every engine shares."""
 
     model_name: NotRequired[str]
+    pipeline_parallel_size: NotRequired[int]
     max_model_len: int
     precision: str
     # "auto" | "dummy", mirroring vllm_cfg.load_format. Defaults to "dummy" for
     # training and "auto" for evaluation; an explicit value is kept. Shared by
     # both engine roles, so it is not a per-role override.
     load_format: NotRequired[str]
+    # Logprobs mode: "processed_logprobs" (post temperature/top-k/top-p) or
+    # "raw_logprobs" (pre-processing). Unset falls back to raw logprobs,
+    # matching vllm_cfg.logprobs_mode. Training with top-k/top-p filtering
+    # requires "processed_logprobs".
+    logprobs_mode: NotRequired[Literal["processed_logprobs", "raw_logprobs"]]
     # With precision="fp8", use MXFP8 (UE8M0 1x32 scales) instead of 128x128 block-FP8.
     is_mx: NotRequired[bool]
     expose_http_server: NotRequired[bool]
@@ -345,3 +351,44 @@ def resolve_disagg_server_config(config: TrtllmConfig) -> TrtllmDisaggServerConf
             f"layout belongs in generation.disaggregation."
         )
     return TrtllmDisaggServerConfig.model_validate(raw)
+
+
+_VALID_TRTLLM_LOGPROBS_MODES = ("processed_logprobs", "raw_logprobs")
+
+
+def resolve_trtllm_logprobs_mode(
+    config: TrtllmConfig,
+) -> Literal["processed_logprobs", "raw_logprobs"] | None:
+    """Return the configured ``trtllm_cfg.logprobs_mode`` (``None`` means raw).
+
+    Mirrors ``resolve_vllm_logprobs_mode``: validates explicit values and leaves
+    unset as ``None`` (which maps to TRT-LLM's ``"raw"`` logprobs mode).
+    """
+    logprobs_mode = (config.get("trtllm_cfg") or {}).get("logprobs_mode")
+    if logprobs_mode is not None and logprobs_mode not in _VALID_TRTLLM_LOGPROBS_MODES:
+        raise ValueError(
+            f"Unsupported generation.trtllm_cfg.logprobs_mode={logprobs_mode!r}; "
+            f"expected one of {_VALID_TRTLLM_LOGPROBS_MODES}."
+        )
+    return cast(Literal["processed_logprobs", "raw_logprobs"] | None, logprobs_mode)
+
+
+def to_trtllm_sampling_logprobs_mode(
+    logprobs_mode: str | None,
+    *,
+    greedy: bool = False,
+) -> Literal["processed", "raw"]:
+    """Map NeMo-RL's ``logprobs_mode`` to TRT-LLM's ``SamplingParams.logprobs_mode``.
+
+    Greedy decoding always uses ``"raw"``; otherwise ``"processed_logprobs"``
+    maps to ``"processed"`` and ``"raw_logprobs"`` or ``None`` (unset) maps to
+    ``"raw"``.
+    """
+    if logprobs_mode is not None and logprobs_mode not in _VALID_TRTLLM_LOGPROBS_MODES:
+        raise ValueError(
+            f"Unsupported generation.trtllm_cfg.logprobs_mode={logprobs_mode!r}; "
+            f"expected one of {_VALID_TRTLLM_LOGPROBS_MODES}."
+        )
+    if greedy or logprobs_mode != "processed_logprobs":
+        return "raw"
+    return "processed"
