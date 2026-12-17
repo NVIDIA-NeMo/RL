@@ -696,6 +696,33 @@ def test_vllm_generation_leaves_shared_gpu_metrics_to_training_workers(
     assert worker_group.call_args.kwargs["nsys_gpu_metrics_on_shared_gpu"] is False
 
 
+@pytest.mark.parametrize(
+    ("recipe_env", "expected"), [({}, "0"), ({"TORCH_DIST_USE_NCCL2": "1"}, "1")]
+)
+def test_vllm_generation_defaults_torch_dist_use_nccl2_off(recipe_env, expected):
+    """torch stays on the classic NCCL backend unless the recipe sets the variable."""
+    config = deepcopy(basic_vllm_test_config)
+    config["vllm_cfg"]["env_vars"] = recipe_env
+    cluster = MagicMock()
+    cluster.world_size.return_value = 1
+    cluster.num_gpus_per_node = 1
+
+    with (
+        patch("nemo_rl.models.generation.vllm.vllm_generation.RayWorkerBuilder"),
+        patch(
+            "nemo_rl.models.generation.vllm.vllm_generation.RayWorkerGroup",
+            side_effect=_StopAtWorkerGroup,
+        ) as worker_group,
+        patch.object(
+            VllmGeneration, "_get_tied_worker_bundle_indices", return_value=[(0, [0])]
+        ),
+        pytest.raises(_StopAtWorkerGroup),
+    ):
+        VllmGeneration(cluster, config)
+
+    assert worker_group.call_args.kwargs["env_vars"]["TORCH_DIST_USE_NCCL2"] == expected
+
+
 _VLLM_QUANT_WORKERS = {
     False: "nemo_rl.modelopt.models.generation.vllm_quant_worker.VllmQuantGenerationWorker",
     True: "nemo_rl.modelopt.models.generation.vllm_quant_worker.VllmQuantAsyncGenerationWorker",
