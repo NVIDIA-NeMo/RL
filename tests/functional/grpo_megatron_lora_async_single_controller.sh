@@ -89,7 +89,7 @@ assert result.get("train_steps", 0) >= 1, result
 assert result.get("trainer_version", 0) >= 1, result
 ' "$PROBE_RESULT_JSON"
 
-run_sc examples/run_grpo_single_controller.py "$RUN_LOG" \
+run_sc examples/run_single_controller.py "$RUN_LOG" \
     grpo.max_num_steps=3 \
     logger.tensorboard_enabled=true \
     logger.log_dir="$LOG_DIR" \

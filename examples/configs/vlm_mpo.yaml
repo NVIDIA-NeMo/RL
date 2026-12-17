@@ -31,10 +31,12 @@ checkpointing:
   save_period: 50
   checkpoint_must_save_by: null
   save_optimizer: true
+  publish_hooks: []
 
 policy:
   model_name: nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16
   tokenizer:
+    use_gigatoken: false # Gigatoken supports text tokenizers only
     name: ${policy.model_name}
     chat_template_kwargs: null
     fix_mistral_regex: true

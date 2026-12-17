@@ -16,7 +16,7 @@ import warnings
 from collections import defaultdict
 from dataclasses import asdict, dataclass, fields
 from functools import partial
-from typing import Any, Callable, Optional, cast
+from typing import Any, Callable, Optional
 
 import numpy as np
 import torch
@@ -40,7 +40,7 @@ from nemo_rl.distributed.virtual_cluster import (
     RayVirtualCluster,
     prepare_segment_topology,
 )
-from nemo_rl.models.policy import AutomodelConfig, PolicyConfig
+from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.models.policy.interfaces import PolicyInterface
 from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.telemetry.config import TelemetryConfig
@@ -168,7 +168,6 @@ def setup(
     loss_fn_factory: Callable[[Any, PolicyConfig, Any], Any] | None = None,
     save_state_cls: type = DPOSaveState,
     initial_save_state_fn: Callable[[], Any] = _initial_dpo_save_state,
-    allow_sequence_packing: bool = False,
     cluster_name: str = "dpo_cluster",
     algorithm_config_name: str = "dpo",
 ) -> tuple[
@@ -201,40 +200,6 @@ def setup(
     checkpointing_pretrained = checkpointing_config.pretrained_checkpoint
     if checkpointing_pretrained is not None:
         policy_config["pretrained_checkpoint"] = checkpointing_pretrained
-
-    # DPO runs microbatches of 2 * train_micro_batch_size (chosen/rejected pairs).
-    automodel_cfg = policy_config.get("automodel_cfg")
-    if (
-        automodel_cfg is not None
-        and automodel_cfg["enabled"]
-        and cast(AutomodelConfig, automodel_cfg)["pipeline_parallel_size"] > 1
-    ):
-        raise ValueError(
-            "DPO does not support policy.automodel_cfg.pipeline_parallel_size > 1."
-        )
-
-    # Make sure we are not using dynamic batching or sequence packing.
-    # Anything that changes the order of data within a batch is currently incompatible with DPO.
-    assert not policy_config["dynamic_batching"]["enabled"], (
-        "Dynamic batching is currently not supported with DPO. "
-        "See https://github.com/NVIDIA-NeMo/RL/issues/719"
-    )
-    if not allow_sequence_packing:
-        assert not policy_config["sequence_packing"]["enabled"], (
-            "Sequence packing is currently not supported with DPO. "
-            "See https://github.com/NVIDIA-NeMo/RL/issues/719"
-        )
-
-    # Add a guardrail for linear CE fusion loss: if sequence packing is enabled for DPO in the future,
-    # we need to validate the fusion path with cu_seqlens-based logprob aggregation first and then remove this guardrail.
-    if policy_config["sequence_packing"]["enabled"]:
-        assert not (
-            policy_config["megatron_cfg"]["enabled"]
-            and policy_config["megatron_cfg"]["use_fused_linear_logprobs"]
-        ), (
-            "Linear CE fusion loss is not supported with sequence packing in DPO. "
-            "The fusion path has not been validated with cu_seqlens-based logprob aggregation."
-        )
 
     # ==========================
     #         Logger

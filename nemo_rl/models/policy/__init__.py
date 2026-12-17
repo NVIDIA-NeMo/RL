@@ -16,6 +16,7 @@ from typing import Annotated, Any, Literal, NotRequired, TypedDict, Union
 
 from pydantic import BaseModel, Field
 
+from nemo_rl.config.constants import BLOCK_DRAFT_ALGOS
 from nemo_rl.models.generation.interfaces import GenerationConfig
 from nemo_rl.models.policy.draft_config import (
     DFlashDraftConfig,
@@ -672,9 +673,6 @@ class MegatronConfig(TypedDict):
     zero_train_gen_mismatch: NotRequired[bool]
 
 
-# Block drafters propose a whole anchored block per step and exist only on
-# the Automodel co-training path; eagle3 additionally runs on Megatron.
-BLOCK_DRAFT_ALGOS = ("dspark", "dflash")
 DRAFT_ALGOS = ("eagle3", *BLOCK_DRAFT_ALGOS)
 
 
@@ -693,6 +691,8 @@ class TokenizerConfig(TypedDict):
     # Opt-in fastokens Rust-backed BPE tokenizer for NeMo-RL tokenization.
     # Defaults to off when absent; NRL_USE_FASTOKENS overrides this and also sets VLLM_USE_FASTOKENS.
     use_fastokens: NotRequired[bool]
+    # Use Gigatoken for driver and Megatron HTTP server text encoding.
+    use_gigatoken: NotRequired[bool]
 
 
 class PytorchOptimizerConfig(TypedDict):

@@ -26,7 +26,7 @@ from unittest.mock import patch
 import ray
 import torch
 
-from examples import run_grpo_single_controller
+from examples import run_single_controller
 from nemo_rl.algorithms.single_controller import SingleControllerActor
 from nemo_rl.algorithms.single_controller_utils import entrypoint_utils
 from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
@@ -281,7 +281,7 @@ def run_probe() -> None:
             {SCORING_WORKER: ACTOR_ENVIRONMENT_REGISTRY[ASYNC_WORKER]},
         ),
     ):
-        run_grpo_single_controller.main()
+        run_single_controller.main()
 
 
 if __name__ == "__main__":

@@ -160,7 +160,7 @@ def reject_megatron_dynamo_outside_single_controller(
     if dynamo_enabled(generation_config):
         raise NotImplementedError(
             "policy.generation.dynamo=true with backend=megatron runs only under "
-            "the SingleController (examples/run_grpo_single_controller.py); use "
+            "the SingleController (examples/run_single_controller.py); use "
             "that entrypoint or remove policy.generation.dynamo"
         )
     reject_role_layouts_without_dynamo(generation_config)
