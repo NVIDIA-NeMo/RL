@@ -60,12 +60,14 @@ policy:
         freeze_language_model: false
   generation:
     max_new_tokens: 256
-    # Also stop on punctuation and line breaks to vary response lengths.
-    stop_token_ids: [200001, 200008, 24, 26, 198, 368]
+    # Stop at the first whitespace to vary lengths on the untrained slice.
+    stop_token_ids: [200001, 200008]
+    stop_strings: [" ", "\n"]
     vllm_kwargs:
       language_model_only: true
       mm_encoder_tp_mode: data
     vllm_cfg:
+      skip_tokenizer_init: false
       tensor_parallel_size: 4
       expert_parallel_size: 4
       gpu_memory_utilization: 0.6
