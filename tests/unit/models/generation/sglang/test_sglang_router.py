@@ -69,6 +69,31 @@ def test_router_retry_options_preserve_defaults_and_forward_overrides(
     assert (args.retry_max_retries, args.cb_failure_threshold) == expected
 
 
+def test_router_policy_and_assignment_mode_forward_overrides(monkeypatch):
+    args = SimpleNamespace(router_policy="cache_aware", assignment_mode="random")
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang_router.launch_router",
+        SimpleNamespace(RouterArgs=lambda: args),
+    )
+    monkeypatch.setattr(sglang_router, "get_host_info", lambda: ("host", "127.0.0.1"))
+    monkeypatch.setattr(sglang_router, "_get_free_port_local", lambda *_: 19001)
+    router = RouterActor.__ray_metadata__.modified_class()
+    start = Mock()
+    monkeypatch.setattr(router, "start", start)
+
+    assert router.init(
+        {
+            "sglang_router_port": 19000,
+            "router_policy": "manual",
+            "router_assignment_mode": "min_load",
+        }
+    ) == ("127.0.0.1", 19000)
+    start.assert_called_once_with(args)
+    assert args.router_policy == "manual"
+    assert args.assignment_mode == "min_load"
+
+
 @pytest.mark.parametrize("key", ["retry_max_retries", "cb_failure_threshold"])
 @pytest.mark.parametrize("value", [0, -1, True, 1.5, "3", None])
 def test_router_retry_options_reject_invalid_values_before_launch(

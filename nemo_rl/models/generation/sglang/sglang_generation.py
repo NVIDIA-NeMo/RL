@@ -1089,6 +1089,7 @@ class SGLangGeneration(GenerationInterface):
         sampling_params,
         input_ids,
         index: int,
+        routing_key: str | None = None,
     ):
         """Generate using traditional SGLang router with token-based workflow."""
         url = f"http://{self.router_ip}:{self.router_port}/generate"
@@ -1099,8 +1100,9 @@ class SGLangGeneration(GenerationInterface):
             "return_logprob": True,
             "input_ids": input_ids,
         }
+        headers = {"X-SMG-Routing-Key": routing_key} if routing_key else None
 
-        output = await self._http_client.post(url, payload)
+        output = await self._http_client.post(url, payload, headers=headers)
 
         if "output_token_logprobs" in output["meta_info"]:
             response_tokens = [

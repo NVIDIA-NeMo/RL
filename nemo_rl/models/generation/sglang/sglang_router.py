@@ -74,6 +74,8 @@ class RouterActor:
         router_args.port = router_port
         if router_cfg.get("router_policy") is not None:
             router_args.router_policy = router_cfg["router_policy"]
+        if router_cfg.get("router_assignment_mode") is not None:
+            router_args.assignment_mode = router_cfg["router_assignment_mode"]
         router_args.prometheus_port = _get_free_port_local(
             DEFAULT_SGLANG_PROMETHEUS_PORT_RANGE_LOW,
             DEFAULT_SGLANG_PROMETHEUS_PORT_RANGE_HIGH,
