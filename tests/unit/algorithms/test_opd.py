@@ -58,8 +58,10 @@ class _MockTeacherWorkerGroup:
 def _make_collector(**overrides):
     """Build a bare AsyncTrajectoryCollector (bypass Ray) for unit testing."""
     import threading
+    from collections import deque
 
     from nemo_rl.algorithms.async_utils import AsyncTrajectoryCollector
+    from nemo_rl.algorithms.async_utils.trajectory_collector import _TeacherCallQueue
 
     # AsyncTrajectoryCollector is @ray.remote-decorated; unwrap to the real class.
     real_cls = AsyncTrajectoryCollector.__ray_metadata__.modified_class
@@ -68,12 +70,19 @@ def _make_collector(**overrides):
         "alias_to_group_alias": {},
         "on_policy_distillation_cfg": {},
         "_has_distillation_teachers": False,
+        "_max_samples_per_teacher_call": None,
     }
     defaults.update(overrides)
     obj = object.__new__(real_cls)
     for k, v in defaults.items():
         setattr(obj, k, v)
     obj._teacher_locks = {k: threading.Lock() for k in obj.teacher_worker_groups}
+    obj._teacher_call_queues = {
+        k: _TeacherCallQueue(
+            condition=threading.Condition(), pending=deque(), call_in_flight=False
+        )
+        for k in obj.teacher_worker_groups
+    }
     return obj
 
 
@@ -386,6 +395,213 @@ def test_compute_teacher_logprobs_default_alias_fallback_routes():
     result, _ = collector._compute_teacher_logprobs(input_ids, agent_refs)
     assert result.shape == (B, S)
     assert torch.allclose(result, torch.tensor(7.0))
+
+
+# ---------------------------------------------------------------------------
+# Teacher calls shared by waiting prompt groups (max_samples_per_teacher_call)
+# ---------------------------------------------------------------------------
+
+
+class _EchoTeacherWorkerGroup(_MockTeacherWorkerGroup):
+    """Returns every token id as its logprob and records each call's batch.
+
+    The first call blocks until ``release_first_call`` is set, so a test can
+    line up more prompt groups behind a busy teacher.
+    """
+
+    def __init__(self, dp_size=1, fail_on_call=None):
+        import threading
+
+        super().__init__(dp_size=dp_size)
+        self.calls: list[BatchedDataDict] = []
+        self.first_call_started = threading.Event()
+        self.release_first_call = threading.Event()
+        self._fail_on_call = fail_on_call
+
+    def get_logprobs(self, data):
+        dp_size = self.sharding_annotations.get_axis_size("data_parallel")
+        assert data["input_ids"].shape[0] % dp_size == 0
+        self.calls.append(data)
+        if len(self.calls) == 1:
+            self.first_call_started.set()
+            assert self.release_first_call.wait(timeout=30)
+        if len(self.calls) == self._fail_on_call:
+            raise RuntimeError("teacher down")
+        return BatchedDataDict(
+            {"reference_logprobs": data["input_ids"].to(torch.float32)}
+        )
+
+
+def _make_shared_call_collector(twg, max_samples_per_teacher_call):
+    from types import SimpleNamespace
+
+    return _make_collector(
+        teacher_worker_groups={"math": twg},
+        alias_to_group_alias={"math_agent": "math"},
+        on_policy_distillation_cfg={
+            "teacher_model_by_agent_name": {"math_agent": "/ckpt/math"},
+        },
+        _has_distillation_teachers=True,
+        _max_samples_per_teacher_call=max_samples_per_teacher_call,
+        tokenizer=SimpleNamespace(pad_token_id=0),
+    )
+
+
+def _prompt_group(group_index, num_samples, seq_len):
+    """Token ids that are unique across prompt groups, and their lengths."""
+    input_ids = 1000 * (group_index + 1) + torch.arange(num_samples * seq_len).reshape(
+        num_samples, seq_len
+    )
+    return input_ids, torch.full((num_samples,), seq_len)
+
+
+def _score_behind_busy_teacher(collector, twg, prompt_groups):
+    """Score prompt groups from one thread each.
+
+    The teacher is held on the first prompt group until all the others wait
+    for it, in order. Returns each thread's result or the exception it raised.
+    """
+    import threading
+    import time
+
+    outcomes: list[torch.Tensor | Exception | None] = [None] * len(prompt_groups)
+
+    def score(position):
+        input_ids, input_lengths = prompt_groups[position]
+        try:
+            outcomes[position], _ = collector._compute_teacher_logprobs(
+                input_ids,
+                [{"name": "math_agent"}] * input_ids.shape[0],
+                input_lengths=input_lengths,
+            )
+        except Exception as error:
+            outcomes[position] = error
+
+    threads = [
+        threading.Thread(target=score, args=(position,))
+        for position in range(len(prompt_groups))
+    ]
+    threads[0].start()
+    assert twg.first_call_started.wait(timeout=30)
+    pending = collector._teacher_call_queues["math"].pending
+    for num_waiting, thread in enumerate(threads[1:], start=1):
+        thread.start()
+        deadline = time.monotonic() + 30
+        while len(pending) < num_waiting:
+            assert time.monotonic() < deadline
+            time.sleep(0.001)
+    twg.release_first_call.set()
+    for thread in threads:
+        thread.join(timeout=30)
+        assert not thread.is_alive()
+    return outcomes
+
+
+def test_compute_teacher_logprobs_scores_waiting_prompt_groups_in_one_call():
+    """Prompt groups that wait for a busy teacher share its next call."""
+    twg = _EchoTeacherWorkerGroup()
+    collector = _make_shared_call_collector(twg, max_samples_per_teacher_call=8)
+    prompt_groups = [
+        _prompt_group(0, num_samples=2, seq_len=5),
+        _prompt_group(1, num_samples=2, seq_len=3),
+        _prompt_group(2, num_samples=2, seq_len=6),
+        _prompt_group(3, num_samples=2, seq_len=4),
+    ]
+
+    outcomes = _score_behind_busy_teacher(collector, twg, prompt_groups)
+
+    for (input_ids, _), outcome in zip(prompt_groups, outcomes):
+        assert torch.equal(outcome, input_ids.to(torch.float32))
+    assert [call["input_ids"].shape for call in twg.calls] == [(2, 5), (6, 6)]
+    shared_call = twg.calls[1]
+    # Shorter prompt groups are right-padded with the pad token id.
+    assert torch.equal(shared_call["input_ids"][:2, :3], prompt_groups[1][0])
+    assert torch.all(shared_call["input_ids"][:2, 3:] == 0)
+    assert shared_call["input_lengths"].tolist() == [3, 3, 6, 6, 4, 4]
+
+
+def test_compute_teacher_logprobs_limits_samples_per_shared_call():
+    """A shared call takes the oldest prompt groups up to the sample limit."""
+    twg = _EchoTeacherWorkerGroup()
+    collector = _make_shared_call_collector(twg, max_samples_per_teacher_call=4)
+    group_sizes = [2, 2, 2, 6, 2]
+    prompt_groups = [
+        _prompt_group(group_index, num_samples=num_samples, seq_len=4)
+        for group_index, num_samples in enumerate(group_sizes)
+    ]
+
+    outcomes = _score_behind_busy_teacher(collector, twg, prompt_groups)
+
+    for (input_ids, _), outcome in zip(prompt_groups, outcomes):
+        assert torch.equal(outcome, input_ids.to(torch.float32))
+    # The 6-sample prompt group exceeds the limit and is scored on its own.
+    expected_calls = [
+        prompt_groups[0][0],
+        torch.cat([prompt_groups[1][0], prompt_groups[2][0]]),
+        prompt_groups[3][0],
+        prompt_groups[4][0],
+    ]
+    assert len(twg.calls) == len(expected_calls)
+    for call, expected in zip(twg.calls, expected_calls):
+        assert torch.equal(call["input_ids"], expected)
+
+
+def test_compute_teacher_logprobs_pads_shared_call_to_dp_size():
+    """Rows of a shared call are padded once, after the prompt groups are joined."""
+    twg = _EchoTeacherWorkerGroup(dp_size=4)
+    collector = _make_shared_call_collector(twg, max_samples_per_teacher_call=8)
+    prompt_groups = [
+        _prompt_group(0, num_samples=1, seq_len=4),
+        _prompt_group(1, num_samples=3, seq_len=4),
+        _prompt_group(2, num_samples=3, seq_len=4),
+    ]
+
+    outcomes = _score_behind_busy_teacher(collector, twg, prompt_groups)
+
+    for (input_ids, _), outcome in zip(prompt_groups, outcomes):
+        assert torch.equal(outcome, input_ids.to(torch.float32))
+    assert [call["input_ids"].shape[0] for call in twg.calls] == [4, 8]
+    assert twg.calls[1]["input_lengths"].shape == (8,)
+
+
+def test_compute_teacher_logprobs_failed_shared_call_fails_each_prompt_group():
+    """Every prompt group of a failed call raises; the teacher stays usable."""
+    twg = _EchoTeacherWorkerGroup(fail_on_call=2)
+    collector = _make_shared_call_collector(twg, max_samples_per_teacher_call=8)
+    prompt_groups = [
+        _prompt_group(group_index, num_samples=2, seq_len=4) for group_index in range(3)
+    ]
+
+    outcomes = _score_behind_busy_teacher(collector, twg, prompt_groups)
+
+    assert torch.equal(outcomes[0], prompt_groups[0][0].to(torch.float32))
+    for outcome in outcomes[1:]:
+        assert isinstance(outcome, RuntimeError)
+        assert "group=math" in str(outcome)
+        assert str(outcome.__cause__) == "teacher down"
+
+    input_ids, input_lengths = _prompt_group(3, num_samples=2, seq_len=4)
+    result, _ = collector._compute_teacher_logprobs(
+        input_ids, [{"name": "math_agent"}] * 2, input_lengths=input_lengths
+    )
+    assert torch.equal(result, input_ids.to(torch.float32))
+
+
+def test_compute_teacher_logprobs_multimodal_prompt_group_keeps_its_own_call():
+    """A prompt group with multimodal inputs does not join a shared call."""
+    twg = _RecordingTeacherWorkerGroup(fill_value=3.0, dp_size=1)
+    collector = _make_shared_call_collector(twg, max_samples_per_teacher_call=8)
+
+    result, _ = collector._compute_teacher_logprobs(
+        torch.randint(0, 100, (2, 8)),
+        [{"name": "math_agent"}] * 2,
+        multimodal_data={"pixel_values": _row_marked_packed_tensor([0, 1])},
+    )
+
+    assert torch.allclose(result, torch.tensor(3.0))
+    assert twg.received is not None
+    assert _received_row_markers(twg.received["pixel_values"]) == [0.0, 1.0]
+    assert not collector._teacher_call_queues["math"].pending
 
 
 # ---------------------------------------------------------------------------
