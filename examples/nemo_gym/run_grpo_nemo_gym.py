@@ -38,7 +38,7 @@ from nemo_rl.algorithms.grpo import (
     setup,
 )
 from nemo_rl.algorithms.utils import get_tokenizer
-from nemo_rl.config import EntryPoint, check_unsupported_feature
+from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.data.utils import setup_response_data
 from nemo_rl.distributed.virtual_cluster import init_ray
 from nemo_rl.environments.nemo_gym import (
@@ -59,7 +59,6 @@ from nemo_rl.utils.config import (
     register_omegaconf_resolvers,
 )
 from nemo_rl.utils.logger import get_next_experiment_dir, log_container_init_timing
-from nemo_rl.utils.outdated_config_checks import check_outdated_config
 from nemo_rl.utils.timer import Timer
 
 
@@ -151,9 +150,9 @@ def main() -> None:
             config = parse_hydra_overrides(config, overrides)
 
         config = OmegaConf.to_container(config, resolve=True)
-        check_outdated_config(config)
-        config = MasterConfig.model_validate(config)
-        check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
+        config = validate_config(
+            config, entrypoint=EntryPoint.GRPO, config_type=MasterConfig
+        )
         materialize_vllm_video_config(config.policy, config.data)
         print("Applied CLI overrides")
 

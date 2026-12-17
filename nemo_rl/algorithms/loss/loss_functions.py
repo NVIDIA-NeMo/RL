@@ -54,9 +54,9 @@ from nemo_rl.algorithms.utils import (
     calculate_kl,
     compute_seq_logprob_errors,
 )
+from nemo_rl.config.validation.outdated_checks import reject_outdated_token_level_loss
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.telemetry.vocabulary import TeedMetric, register_teed_metrics
-from nemo_rl.utils.outdated_config_checks import reject_outdated_token_level_loss
 from nemo_rl.utils.tensor_ops import masked_mean
 
 if TYPE_CHECKING:

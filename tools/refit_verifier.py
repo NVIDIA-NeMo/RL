@@ -78,7 +78,7 @@ from transformers import AutoTokenizer
 
 from nemo_rl.algorithms.grpo import MasterConfig, refit_policy_generation
 from nemo_rl.algorithms.utils import get_tokenizer
-from nemo_rl.config import EntryPoint, check_unsupported_feature
+from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster, init_ray
 from nemo_rl.models.generation import configure_generation_config
@@ -91,7 +91,6 @@ from nemo_rl.utils.config import (
     parse_hydra_overrides,
     register_omegaconf_resolvers,
 )
-from nemo_rl.utils.outdated_config_checks import check_outdated_config
 from nemo_rl.weight_sync.factory import create_weight_synchronizer
 
 
@@ -724,10 +723,7 @@ def main_sglang():
         print(f"Overrides: {overrides}")
         config = parse_hydra_overrides(config, overrides)
     master_config = OmegaConf.to_container(config, resolve=True)
-    check_outdated_config(master_config)
-    check_unsupported_feature(
-        MasterConfig.model_validate(master_config), entrypoint=EntryPoint.NONE
-    )
+    validate_config(master_config, entrypoint=EntryPoint.NONE, config_type=MasterConfig)
 
     init_ray()
 

@@ -20,7 +20,7 @@ from omegaconf import OmegaConf
 
 from nemo_rl.algorithms.ppo import MasterConfig, async_ppo_train, ppo_train, setup
 from nemo_rl.algorithms.utils import get_tokenizer
-from nemo_rl.config import EntryPoint, check_unsupported_feature
+from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.data.utils import setup_response_data
 from nemo_rl.distributed.virtual_cluster import init_ray
 from nemo_rl.models.generation import configure_generation_config
@@ -32,7 +32,6 @@ from nemo_rl.utils.config import (
     register_omegaconf_resolvers,
 )
 from nemo_rl.utils.logger import get_next_experiment_dir
-from nemo_rl.utils.outdated_config_checks import check_outdated_config
 
 
 def parse_args() -> tuple[argparse.Namespace, list[str]]:
@@ -110,9 +109,9 @@ def main() -> None:
         config = parse_hydra_overrides(config, overrides)
 
     config = OmegaConf.to_container(config, resolve=True)
-    check_outdated_config(config)
-    config = MasterConfig.model_validate(config)
-    check_unsupported_feature(config, entrypoint=EntryPoint.PPO)
+    config = validate_config(
+        config, entrypoint=EntryPoint.PPO, config_type=MasterConfig
+    )
     print("Applied CLI overrides")
 
     if config.ppo.async_ppo is None:

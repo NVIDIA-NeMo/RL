@@ -29,12 +29,11 @@ def test_project_configs_validate(config_path):
     from flow_grpo.algorithms.flow_grpo import MasterConfig
     from omegaconf import OmegaConf
 
-    from nemo_rl.config import EntryPoint, check_unsupported_feature
+    from nemo_rl.config import EntryPoint, validate_config
     from nemo_rl.utils.config import load_config
 
     config = OmegaConf.to_container(load_config(str(config_path)), resolve=True)
-    master = MasterConfig.model_validate(config)
-    check_unsupported_feature(master, entrypoint=EntryPoint.NONE)
+    validate_config(config, entrypoint=EntryPoint.NONE, config_type=MasterConfig)
 
 
 def test_master_config_rejects_kl_with_full_param():
