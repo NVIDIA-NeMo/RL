@@ -263,8 +263,12 @@ def validate_forest_routers(model: Any, *, pack_sequences: bool) -> bool:
                     "Forest execution padding requires dropless per-token MoE "
                     "routing; quantile_balancing routing qualifies only with "
                     "moe_router_quantile_balancing_estimation_scope=global_batch "
-                    "and a frozen router expert bias (frozen_expert_bias, set by "
-                    "policy.megatron_cfg.freeze_moe_router=true)"
+                    "(set it in megatron_cfg.model_overrides) and a frozen router "
+                    "expert bias (frozen_expert_bias, set by "
+                    "megatron_cfg.freeze_moe_router=true on the policy or the PPO "
+                    "critic); got "
+                    f"qb_estimation_scope={module.qb_estimation_scope!r}, "
+                    f"frozen_expert_bias={module.frozen_expert_bias}"
                 )
             if (
                 not isinstance(module, TopKRouter)

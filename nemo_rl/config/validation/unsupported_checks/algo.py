@@ -425,11 +425,11 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 for _, params in grpo_length_penalty.resolved_agent_params()
             )
         ):
-            # all_generated_tokens counts published rows only; capped rows are never fetched.
+            # The length penalty counts published rows only, and the cap does not publish the rows it drops.
             raise_unsupported_feature(
                 feature="grpo.length_penalty length_type=all_generated_tokens",
-                condition="token_capture.forest.max_rows_per_rollout drops rows it cannot count",
-                suggestion="unset token_capture.forest.max_rows_per_rollout or use length_type tokens or chars.",
+                condition="token_capture.forest.max_rows_per_rollout drops rows that the length penalty cannot count",
+                suggestion="set token_capture.forest.max_rows_per_rollout=null or set length_type to tokens or chars.",
             )
 
         # on_policy_distillation
