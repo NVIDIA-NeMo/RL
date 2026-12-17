@@ -61,6 +61,7 @@ from nemo_rl.algorithms.logits_sampling_utils import (
 )
 from nemo_rl.algorithms.loss.interfaces import (
     ObjectiveReduction,
+    RowOutputKind,
     make_objective_reduction,
 )
 from nemo_rl.algorithms.reward_functions import apply_reward_shaping
@@ -91,6 +92,7 @@ from nemo_rl.algorithms.single_controller_utils.utils import (
     squeeze_trailing_unit_dim,
     tensor_field,
 )
+from nemo_rl.algorithms.utils import get_gdpo_reward_component_keys
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.async_utils import call_data_plane
 from nemo_rl.data_plane.grouping import group_index_column, row_group_ids
@@ -464,11 +466,78 @@ class AdvantageComputer:
             if config.train_data_dump_dir is not None
             else None
         )
+        # Rows this process dumped for _dumped_step, in add order, so the
+        # loss's per-row outputs can follow them once the step has trained.
+        self._dumped_step: Optional[int] = None
+        self._dumped_rows: list[tuple[KVBatchMeta, torch.Tensor]] = []
 
     def flush_train_data_dump(self) -> None:
         """Wait until this process's dump chunks are written (before the merge)."""
         if self._train_data_dump is not None:
             self._train_data_dump.flush()
+
+    async def dump_row_outputs(
+        self,
+        step: int,
+        kinds: dict[str, RowOutputKind],
+        untrained_sample_ids: set[str],
+    ) -> list[ChunkReceipt]:
+        """Add the loss's per-row outputs the policy workers wrote back to the rows dumped for ``step``.
+
+        Call after the step's optimizer update and before its rows are cleared.
+        Rows of a chunk consumed without a training forward get empty per-token
+        columns and NaN per-sample columns.
+
+        Args:
+            step: Optimizer step whose dumped rows trained.
+            kinds: The loss's declared outputs to add, by column name.
+            untrained_sample_ids: Rows of the chunks consumed without training.
+
+        Returns:
+            Receipts for the late chunks, to be passed on to finish_step.
+        """
+        assert self._train_data_dump is not None
+        dumped = self._dumped_rows if self._dumped_step == step else []
+        self._dumped_rows = []
+        receipts = []
+        for meta, input_lengths in dumped:
+            if untrained_sample_ids.isdisjoint(meta.sample_ids):
+                data = await call_data_plane(
+                    self._dp_client,
+                    "get_samples",
+                    sample_ids=meta.sample_ids,
+                    partition_id=meta.partition_id,
+                    select_fields=list(kinds),
+                )
+                columns = {name: tensor_field(data, name) for name in kinds}
+            else:
+                # A chunk trains whole or not at all.
+                assert untrained_sample_ids.issuperset(meta.sample_ids)
+                columns = {
+                    name: torch.zeros(len(meta.sample_ids), 0)
+                    if kind == "token"
+                    else torch.full((len(meta.sample_ids),), torch.nan)
+                    for name, kind in kinds.items()
+                }
+                input_lengths = torch.zeros_like(input_lengths)
+            receipts.append(
+                await asyncio.to_thread(
+                    self._train_data_dump.add_late_chunk,
+                    TrainChunk(
+                        step=step,
+                        sample_ids=list(meta.sample_ids),
+                        tags=None,
+                        input_lengths=input_lengths,
+                        sequences={
+                            k: v for k, v in columns.items() if kinds[k] == "token"
+                        },
+                        scalars={
+                            k: v for k, v in columns.items() if kinds[k] == "sample"
+                        },
+                    ),
+                )
+            )
+        return receipts
 
     async def run(self, request: AdvantageRequest) -> AdvantageOutcome:
         """Run one call's advantage stage and return its reduced results."""
@@ -485,6 +554,19 @@ class AdvantageComputer:
         input_fields = cfg.input_fields()
         if meta.fields is not None and "is_placeholder" in meta.fields:
             input_fields.append("is_placeholder")
+        repeated_batch_fields = list(adv_cfg.repeated_batch_fields)
+        if not cfg.is_ppo and cfg.algo.adv_estimator.name == "gdpo":
+            component_fields = get_gdpo_reward_component_keys(
+                dict.fromkeys(meta.fields or [])
+            )
+            if len(component_fields) < 2:
+                raise ValueError(
+                    "GDPO requires multiple reward/<name> columns in the rollout payload"
+                )
+            repeated_batch_fields = list(
+                dict.fromkeys([*repeated_batch_fields, *component_fields])
+            )
+            input_fields = list(dict.fromkeys([*input_fields, *component_fields]))
         if logical and adv_cfg.prompt_ids_field not in input_fields:
             input_fields.append(adv_cfg.prompt_ids_field)
 
@@ -516,9 +598,13 @@ class AdvantageComputer:
             tensor_field(data, adv_cfg.reward_field)
         ).float()
         # Scale before baselines/metrics; keep DataPlane rewards raw for replay.
-        rewards = scale_rewards(
-            BatchedDataDict({"total_reward": rewards}), cfg.algo.reward_scaling
-        )["total_reward"]
+        repeated_batch = BatchedDataDict({"total_reward": rewards})
+        for field_name in repeated_batch_fields:
+            repeated_batch[field_name] = squeeze_trailing_unit_dim(
+                tensor_field(data, field_name)
+            )
+        repeated_batch = scale_rewards(repeated_batch, cfg.algo.reward_scaling)
+        rewards = repeated_batch["total_reward"]
         token_mask = tensor_field(data, adv_cfg.token_mask_field).float()
         sample_mask = squeeze_trailing_unit_dim(
             tensor_field(data, adv_cfg.sample_mask_field)
@@ -712,13 +798,7 @@ class AdvantageComputer:
             participation = sample_mask
         advantage_valid_mask = _binary_participation(participation)
 
-        repeated_batch: dict[str, torch.Tensor] = {
-            "total_reward": rewards,
-        }
-        for field_name in adv_cfg.repeated_batch_fields:
-            repeated_batch[field_name] = squeeze_trailing_unit_dim(
-                tensor_field(data, field_name)
-            )
+        repeated_batch["total_reward"] = rewards
 
         kwargs: dict[str, torch.Tensor] = {}
         if cfg.policy_logprobs_required:
@@ -943,6 +1023,10 @@ class AdvantageComputer:
                     },
                 ),
             )
+            if self._dumped_step != request.train_step:
+                self._dumped_step = request.train_step
+                self._dumped_rows = []
+            self._dumped_rows.append((meta, tensor_field(data, INPUT_LENGTHS)))
             train_data_dump_s = time.perf_counter() - dump_started
 
         fields_to_put = {adv_cfg.output_field: advantages}

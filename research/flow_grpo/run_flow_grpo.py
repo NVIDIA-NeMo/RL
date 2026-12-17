@@ -32,6 +32,7 @@ from omegaconf import OmegaConf
 from torch.utils.data import DataLoader
 
 from nemo_rl.algorithms.utils import set_seed
+from nemo_rl.config import EntryPoint, check_unsupported_feature
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster, init_ray
 from nemo_rl.utils.checkpoint import CheckpointManager
 from nemo_rl.utils.config import (
@@ -77,6 +78,7 @@ def main() -> None:
     # Validate against the schema; field defaults live on the BaseModels
     # (config-conventions v2), so downstream code reads values directly.
     master = MasterConfig.model_validate(cfg)
+    check_unsupported_feature(master, entrypoint=EntryPoint.NONE)
 
     master.logger.log_dir = get_next_experiment_dir(master.logger.log_dir)
     print(f"📊 log_dir: {master.logger.log_dir}")

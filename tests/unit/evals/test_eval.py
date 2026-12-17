@@ -20,14 +20,23 @@ import pytest
 import torch
 from pydantic import ValidationError
 
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.evals.eval import (
     EvalConfig,
+    MasterConfig,
     _run_env_eval_impl,
     eval_cons_k,
     eval_pass_k,
     run_env_eval,
 )
+
+
+def test_eval_requires_generation_backend():
+    config = MasterConfig.model_construct(generation={})
+    with pytest.raises(ValueError, match=r"^generation\.backend is required"):
+        check_generation(config, entrypoint=EntryPoint.EVAL)
 
 
 def test_eval_pass_k_basic():

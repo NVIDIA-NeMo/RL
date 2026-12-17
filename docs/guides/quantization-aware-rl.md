@@ -11,7 +11,7 @@ There are two vLLM rollout modes:
 - **Fake-quant rollout**: vLLM receives folded full-precision weights and runs fake-quantized layers. This is the default when `policy.generation.quant_cfg` is set.
 - **Real-quant rollout**: vLLM receives canonical packed weights and format-owned sidecars during every refit. Enable this with `policy.generation.real_quant: true`; `policy.quant_cfg` is the sole source of the rollout quantization format. ModelOpt owns packing and scale semantics, Megatron-Bridge owns distributed topology and Hugging Face naming, and vLLM selects the native runtime method.
 
-Real-quant rollout is supported by the non-streaming GRPO and distillation entrypoints. PPO and SingleController do not yet initialize the policy before the rollout engine to obtain its deployment metadata; those entrypoints reject real-quant mode at setup. SingleController support is tracked in [#5415](https://github.com/NVIDIA-NeMo/RL/issues/5415). This restriction does not apply to fake quantization.
+Real-quant rollout is supported by the non-streaming GRPO and distillation entrypoints and by SingleController (`examples/run_grpo_single_controller.py`). SingleController GRPO has nightly coverage; SingleController PPO is covered by unit tests only. The legacy non-streaming PPO entrypoint rejects real-quant mode at setup. This restriction does not apply to fake quantization.
 
 See [Verified Configurations](#verified-configurations) for the workflow + recipe combinations that have been empirically validated, and [Supported Quantization Formats](#supported-quantization-formats) for the full set of available formats. Results are recipe- and model-specific: the generic W4A4 `NVFP4_DEFAULT_CFG` has known GRPO convergence issues, while the routed-expert Qwen3 W4A4 real-quant recipe below completed the documented single-seed campaign.
 
@@ -36,6 +36,7 @@ The following table records prior recipe campaigns and the validation level reac
 | QA-GRPO real quantization rollout | Mixed MXFP8/W4A16 | `examples/modelopt/quant_configs/mxfp8_attention_nvfp4_mlp.yaml` with `policy.generation.real_quant: true` | ✅ Completed 150-step native-loader run (manual) | `examples/configs/recipes/llm/grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-mxfp8-nvfp4-mixed.yaml` |
 | QA-GRPO real quantization rollout | Grouped-MoE W4A4 | `examples/modelopt/quant_configs/nvfp4_experts.yaml` with `policy.generation.real_quant: true` | ✅ Two-step Qwen3.5 native-loader run | `examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-2n8g-megatron-ep16tp2cp2.yaml` with TP1/CP1/EP16 policy and TP4 rollout overrides |
 | QA-GRPO real quantization rollout | W4A16 | `examples/modelopt/quant_configs/nvfp4_a16_mlp_only.yaml` with `policy.generation.real_quant: true` | Historical convergence; native-loader revalidation pending | `examples/configs/recipes/llm/grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-nvfp4-w4a16.yaml` |
+| QA-GRPO real quantization rollout (SingleController, non-colocated) | W4A16 | `examples/modelopt/quant_configs/nvfp4_a16_mlp_only.yaml` with `policy.generation.real_quant: true` | ✅ 150-step native-loader run, matches legacy `run_grpo.py` (manual); nightly | `examples/configs/recipes/llm/grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-nvfp4-w4a16-noncolocated-single-controller.yaml` |
 | QA-GRPO real quantization rollout | W4A16 | `examples/modelopt/quant_configs/nvfp4_experts_weightonly.yaml` with `policy.generation.real_quant: true` | Historical hybrid MoE/Mamba convergence; native-loader revalidation pending | `examples/configs/recipes/llm/grpo-nanov3-30ba3b-4n4g-megatron-qa-nvfp4-w4a16-real.yaml` |
 | QA-GRPO real quantization rollout | W4A4 | `examples/modelopt/quant_configs/nvfp4_experts.yaml` with `policy.generation.real_quant: true` | Historical 300-step Qwen3-30B-A3B run; native-loader revalidation pending | `examples/configs/recipes/llm/grpo-qwen3-30ba3b-4n4g-megatron-qa-nvfp4-w4a4-real.yaml` |
 
@@ -254,7 +255,8 @@ mv checkpoints/grpo-qwen3-8b-base-dapo-2n-long-w4a16 checkpoints/grpo-qwen3-8b-b
 
 # Converted Megatron checkpoint: under `$NRL_MEGATRON_CHECKPOINT_DIR` if set,
 # else `$HF_HOME/nemo_rl` or `~/.cache/huggingface/nemo_rl`. The subdirectory is
-# named after the HF model; see "Megatron Checkpoint Directory" below.
+# named after the HF model and the Megatron-Bridge version (`<model>__mbridge_<version>`);
+# see "Megatron Checkpoint Directory" below.
 MEGATRON_CKPT_ROOT="${NRL_MEGATRON_CHECKPOINT_DIR:-${HF_HOME:-$HOME/.cache/huggingface}/nemo_rl}"
 mv "$MEGATRON_CKPT_ROOT/<hf-model-subdir>" "$MEGATRON_CKPT_ROOT/<hf-model-subdir>.old"
 ```
@@ -402,6 +404,8 @@ uv run --extra mcore --extra modelopt \
 - **Automodel backend**: Quantization support for the Automodel policy worker is not yet implemented.
 - **Real-quant rollout**: The native-loader path has end-to-end functional coverage for dense W4A16 and two-step grouped-MoE W4A4 coverage. Other W4A4, MoE, and hybrid MoE/Mamba recipes still require architecture-specific validation. The policy recipe must leave unsupported or sensitive paths in BF16.
 - **Real-quant refit transport**: NIXL, custom checkpoint engines, `nccl_reshard`, and remote sparse-delta transports are not supported because they bypass vLLM's native layerwise reload lifecycle.
+- **Fake-quant refit transport**: `nccl_reshard` is not supported because its bulk weight path skips ModelOpt weight folding and amax export.
+- **SingleController refit watchdog**: a failed native layerwise reload leaves the vLLM worker unusable, so a real-quant refit aborted by `async_rl.generation_fleet_health.refit_timeout_s` cannot be retried. Set the timeout above the measured real-quant refit time, or to `null`.
 - **Router Replay (R3)**: R3 is supported on the Megatron policy path.
 - **Real-quant activation formats**: Runtime support is the intersection of formats emitted by ModelOpt and complete fused-layer combinations accepted by the pinned vLLM. The architecture supports mixed formats without downstream format branches, but only entries in the validation table above should be treated as empirically validated.
 - **Pinned vLLM format limits**: The [vLLM 0.33.0 ModelOpt schema support table](../design-docs/modelopt-real-quant-architecture.md#formats) distinguishes uniform and mixed schemas, including dense-versus-MoE limits. MXFP4 export support and vLLM's separate GPT-OSS loader do not imply support through this ModelOpt rollout/refit path.

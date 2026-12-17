@@ -354,7 +354,7 @@ class PromptRef:
             raise ValueError("prompt sample_id must not be empty")
 
 
-def _validate_prompt_identity(
+def validate_prompt_identity(
     prompt_ref: PromptRef,
     prompt_payload: DatumSpec,
     *,
@@ -923,7 +923,7 @@ class RolloutRecoveryLedger:
         """Attach a dataset-reconstructed prompt after identity validation."""
         cut.require_live()
         record = self._require_group(group_id)
-        _validate_prompt_identity(
+        validate_prompt_identity(
             record.prompt_ref,
             prompt_payload,
             group_id=group_id,
@@ -1873,7 +1873,7 @@ class RolloutRecoveryLedger:
                     f"cannot checkpoint recovery group {record.group_id!r} before "
                     "its prompt is rehydrated"
                 )
-            _validate_prompt_identity(
+            validate_prompt_identity(
                 record.prompt_ref,
                 prompt_payload,
                 group_id=record.group_id,
