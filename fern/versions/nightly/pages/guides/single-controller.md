@@ -24,10 +24,13 @@ AutoModel supports text GRPO on dense and MoE models with full-parameter trainin
 AutoModel requires `async_rl.sampler.name=in_order` and supports any lookahead. For full-batch dispatch, set `async_rl.min_groups_for_streaming_train` to `grpo.num_prompts_per_step`.
 With `PP=1`, both full-batch and [streaming](#automodel-streaming) dispatch support [DAPO dynamic sampling](#dynamic-sampling) with fixed or dynamic microbatches.
 Pipeline parallelism (`PP>1`) requires full-parameter training and full-batch execution with fixed microbatches and dynamic sampling disabled.
-Packing, CPU offload, HSDP, draft training, VLM, PPO, distillation, and token capture remain unsupported.
+Packing, CPU offload, HSDP, draft training, PPO, distillation, and token capture remain unsupported.
 Set both prompt-drop budgets and `loss_fn.positive_example_nll_weight` to zero for all AutoModel SC runs.
 Set MoE auxiliary-loss coefficients to zero when using streaming, dynamic sampling, or dynamic batching.
 Explicit unsupported settings fail at setup.
+
+Vision-language GRPO requires full-batch execution, TP=1, CP=1, and disaggregated async vLLM. LoRA is unsupported for vision-language models.
+The CLEVR recipes for [Nano Omni](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-clevr-2n8g-automodel-single-controller.yaml) and [Qwen2.5-VL](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/vlm/vlm_grpo-qwen2.5-vl-3b-clevr-1n8g-automodel-single-controller.yaml) use disaggregated async vLLM and zero lookahead.
 
 The base AutoModel SC configuration uses fixed microbatches. The [Qwen3.5-35B-A3B EP16CP2 recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16cp2-single-controller-full-batch.yaml) enables dynamic batching with the following settings.
 
