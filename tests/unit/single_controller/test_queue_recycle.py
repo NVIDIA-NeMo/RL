@@ -528,7 +528,7 @@ async def test_restore_prefetch_with_tightened_dequeue_bound(
     ctrl._partition_id = "rollouts"
     ctrl._async_cfg.max_buffered_rollouts = 3
     ctrl._algo_cfg.num_generations_per_prompt = 2
-    ctrl._master_config.checkpointing.load_replay_buffer = reuse
+    ctrl._master_config.checkpointing.load.load_replay_buffer = reuse
     ctrl._resume = ResumeSource(
         path=str(tmp_path),
         data_plane_metadata={
@@ -549,7 +549,7 @@ async def test_restore_prefetch_with_tightened_dequeue_bound(
         ]
     elif bound == 6:
         with pytest.raises(
-            ValueError, match=r"older.*checkpointing.load_replay_buffer=false"
+            ValueError, match=r"older.*checkpointing.load.load_replay_buffer=false"
         ):
             await restore_replay()
     else:

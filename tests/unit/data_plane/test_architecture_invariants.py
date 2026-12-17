@@ -56,7 +56,7 @@ def test_generic_launchers_reject_nemo_gym_configs(
         env={"should_use_nemo_gym": use_nemo_gym},
         data_plane=None,
         logger=SimpleNamespace(log_dir="logs"),
-        checkpointing=SimpleNamespace(enabled=False),
+        checkpointing=SimpleNamespace(save=SimpleNamespace(enabled=False)),
     )
     check_features = MagicMock()
     common_fakes = {

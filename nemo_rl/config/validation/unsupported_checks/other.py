@@ -56,11 +56,11 @@ def _check_checkpointing(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         )
 
     # data-plane snapshots
-    if is_msc and checkpointing.save_data_plane:
+    if is_msc and checkpointing.save.save_data_plane:
         raise_unsupported_feature(
-            feature="checkpointing.save_data_plane=true",
+            feature="checkpointing.save.save_data_plane=true",
             condition="using an msc:// checkpointing.checkpoint_dir",
-            suggestion="set checkpointing.save_data_plane=false or use a local or shared filesystem.",
+            suggestion="set checkpointing.save.save_data_plane=false or use a local or shared filesystem.",
         )
 
 

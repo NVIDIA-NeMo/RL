@@ -215,7 +215,7 @@ def check_sft_v2(config: SFTV2MasterConfig) -> None:
     data = config.data
     energon = data.get("energon")
     data_validation = data.get("validation")
-    metric_name = config.checkpointing.metric_name
+    metric_name = config.checkpointing.save.metric_name
 
     # energon packing
     if energon is not None and energon.task_encoder.packing is not None:
@@ -255,10 +255,10 @@ def check_sft_v2(config: SFTV2MasterConfig) -> None:
             suggestion="set data.validation=null.",
         )
 
-    # checkpointing.metric_name
+    # checkpointing.save.metric_name
     if metric_name is not None and metric_name.startswith("val:"):
         raise_unsupported_feature(
-            feature=f"checkpointing.metric_name={metric_name!r}",
+            feature=f"checkpointing.save.metric_name={metric_name!r}",
             condition="using SFT v2",
             suggestion="use 'train:<metric>' or null.",
         )

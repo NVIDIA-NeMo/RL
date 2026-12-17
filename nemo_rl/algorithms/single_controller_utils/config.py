@@ -1944,8 +1944,8 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
             )
     if (
         getattr(algo_cfg, "policy_training_start_step", 0) > 0
-        and master_config.checkpointing.enabled
-        and master_config.checkpointing.save_optimizer
+        and master_config.checkpointing.save.enabled
+        and master_config.checkpointing.save.save_optimizer
         and policy_megatron_cfg is not None
         and policy_megatron_cfg.get("enabled")
         and cast(MegatronConfig, policy_megatron_cfg)
@@ -1956,7 +1956,7 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
             "policy.megatron_cfg.checkpoint.ckpt_assume_constant_structure=true "
             "is incompatible with PPO critic warmup when optimizer checkpointing "
             "is enabled. Set ckpt_assume_constant_structure=false, "
-            "ppo.policy_training_start_step=0, or checkpointing.save_optimizer=false."
+            "ppo.policy_training_start_step=0, or checkpointing.save.save_optimizer=false."
         )
 
     _validate_privileged_value(master_config)
@@ -2489,15 +2489,15 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         algo_cfg.val_period > 0 or algo_cfg.val_at_start or algo_cfg.val_at_end
     )
     rank_metric = (
-        master_config.checkpointing.metric_name
-        if master_config.checkpointing.enabled
+        master_config.checkpointing.save.metric_name
+        if master_config.checkpointing.save.enabled
         else None
     )
     if rank_metric is not None and not (
         rank_metric.startswith(("train:", "val:")) and rank_metric.split(":", 1)[1]
     ):
         raise ValueError(
-            "checkpointing.metric_name requires train:<name> or val:<name>"
+            "checkpointing.save.metric_name requires train:<name> or val:<name>"
         )
     val_rank_metric = (
         rank_metric.removeprefix("val:")
