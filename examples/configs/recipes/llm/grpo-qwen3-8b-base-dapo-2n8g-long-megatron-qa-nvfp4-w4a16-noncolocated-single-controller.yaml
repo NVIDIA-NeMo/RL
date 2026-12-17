@@ -3,7 +3,7 @@
 # receives the GPU-resident real-quant export over collective refit
 # (real_quant_export_cpu_offload: false, inherited).
 # Launch with:
-#   uv run examples/run_grpo_single_controller.py \
+#   uv run examples/run_single_controller.py \
 #     --config examples/configs/recipes/llm/grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-nvfp4-w4a16-noncolocated-single-controller.yaml
 defaults: grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-nvfp4-w4a16.yaml
 grpo:

@@ -87,6 +87,7 @@ class TrtllmSpecificArgs(TrtllmEngineKnobs):
     """``trtllm_cfg``: the per-engine knobs plus what every engine shares."""
 
     model_name: NotRequired[str]
+    pipeline_parallel_size: NotRequired[int]
     max_model_len: int
     precision: str
     # "auto" | "dummy", mirroring vllm_cfg.load_format. Defaults to "dummy" for

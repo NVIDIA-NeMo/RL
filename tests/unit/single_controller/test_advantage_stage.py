@@ -713,6 +713,7 @@ class _InlineActor:
             return outcome
 
         self.run = SimpleNamespace(remote=_run)
+        self.dump_row_outputs = SimpleNamespace(remote=computer.dump_row_outputs)
         self.computer = computer
 
 
@@ -779,6 +780,9 @@ def _controller(
     ctrl._train_data_dump = JsonDebugWriter(dump_dir) if dump_dir is not None else None
     ctrl._timer = Timer()
     ctrl._train_data_dump_receipts = []
+    ctrl._loss_fn = SimpleNamespace(
+        row_output_kinds={"curr_logprobs": "token", "seq_logprob_error": "sample"}
+    )
     ctrl._train_steps = 0
     ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
     ctrl._advantage_actors = [
@@ -1067,6 +1071,100 @@ def test_training_dump_is_complete_however_the_stage_was_split(
     # The serialization is timed wherever it ran, and reported back as a
     # number so the controller's metric survives the move onto the pool.
     assert len(ctrl._timer.get_elapsed("train_data_dump")) == max(num_actors, 1)
+
+
+@pytest.mark.parametrize("trained", [True, False])
+@pytest.mark.parametrize("num_actors", [0, 3])
+def test_training_dump_adds_each_rows_loss_outputs_after_training(
+    tmp_path: Path, num_actors: int, trained: bool
+) -> None:
+    """Rows are dumped before training; their training-forward outputs join them after.
+
+    A chunk consumed without a training forward has no outputs to add, so its
+    rows get an empty per-token column and a null per-sample value instead of
+    a failed read.
+    """
+    store = _RowStore(_rows())
+    ctrl = _controller("grpo", num_actors, store, dump_dir=str(tmp_path))
+    asyncio.run(ctrl._advantage_stage(_pool_meta()))
+    untrained = set() if trained else set(_pool_meta().sample_ids)
+    if trained:
+        # What the policy workers write back after the step trains.
+        for sid, row in store.rows.items():
+            row["curr_logprobs"] = -torch.arange(SEQ, dtype=torch.float32) - int(
+                sid[1:]
+            )
+            row["seq_logprob_error"] = torch.tensor(1.5 + int(sid[1:]))
+    late_receipts = asyncio.run(ctrl._dump_row_outputs(untrained))
+    computers = [ctrl._advantage_computer] + [
+        actor.computer for actor in ctrl._advantage_actors
+    ]
+    for computer in computers:
+        computer.flush_train_data_dump()
+    ctrl._train_data_dump.finish_step(0, ctrl._train_data_dump_receipts, late_receipts)
+
+    rows = [
+        json.loads(line)
+        for line in (tmp_path / "train_data_step1.jsonl").read_text().splitlines()
+    ]
+    assert len(rows) == NUM_GROUPS * GROUP_SIZE
+    for row in rows:
+        if not trained:
+            assert row["curr_logprobs"] == [[]]
+            assert row["seq_logprob_error"] == [None]
+            continue
+        stored = store.rows[row["sample_id"][0]]
+        torch.testing.assert_close(
+            torch.tensor(row["curr_logprobs"][0]), stored["curr_logprobs"]
+        )
+        assert row["seq_logprob_error"] == [stored["seq_logprob_error"].item()]
+    # A second call has nothing left to add: the rows were handed over once.
+    assert asyncio.run(ctrl._dump_row_outputs(set())) == []
+
+
+def _half(meta, first: bool):
+    cut = NUM_GROUPS // 2 * GROUP_SIZE
+    sl = slice(0, cut) if first else slice(cut, None)
+    return replace(meta, sample_ids=meta.sample_ids[sl], tags=meta.tags[sl])
+
+
+@pytest.mark.parametrize("num_actors", [0, 3])
+def test_one_step_mixes_trained_and_untrained_chunks(
+    tmp_path: Path, num_actors: int
+) -> None:
+    """Two chunks in one step: the trained one gets its logprobs, the other an empty column."""
+    store = _RowStore(_rows())
+    ctrl = _controller("grpo", num_actors, store, dump_dir=str(tmp_path))
+    trained, untrained = _half(_pool_meta(), True), _half(_pool_meta(), False)
+    asyncio.run(ctrl._advantage_stage(trained))
+    asyncio.run(ctrl._advantage_stage(untrained))
+    for sid in trained.sample_ids:
+        store.rows[sid]["curr_logprobs"] = -torch.arange(
+            SEQ, dtype=torch.float32
+        ) - int(sid[1:])
+        store.rows[sid]["seq_logprob_error"] = torch.tensor(1.5 + int(sid[1:]))
+    late = asyncio.run(ctrl._dump_row_outputs(set(untrained.sample_ids)))
+    for computer in [ctrl._advantage_computer] + [
+        a.computer for a in ctrl._advantage_actors
+    ]:
+        computer.flush_train_data_dump()
+    ctrl._train_data_dump.finish_step(0, ctrl._train_data_dump_receipts, late)
+
+    rows = [
+        json.loads(line)
+        for line in (tmp_path / "train_data_step1.jsonl").read_text().splitlines()
+    ]
+    assert len(rows) == NUM_GROUPS * GROUP_SIZE
+    for row in rows:
+        sid = row["sample_id"][0]
+        if sid in untrained.sample_ids:
+            assert row["curr_logprobs"] == [[]]
+            assert row["seq_logprob_error"] == [None]
+        else:
+            torch.testing.assert_close(
+                torch.tensor(row["curr_logprobs"][0]), store.rows[sid]["curr_logprobs"]
+            )
+            assert row["seq_logprob_error"] == [1.5 + int(sid[1:])]
 
 
 class _JaggedRowStore(_RowStore):

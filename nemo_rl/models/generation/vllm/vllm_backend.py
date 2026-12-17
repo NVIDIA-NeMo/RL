@@ -47,10 +47,8 @@ from nemo_rl.models.generation.vllm.lora_utils import (
 )
 from nemo_rl.models.generation.vllm.patches import (
     finalize_radio_layerscale_loading,
-    load_draft_weights_with_stable_kv_buffers,
     prefetch_radio_checkpoint_index,
     radio_layerscale_full_reload,
-    refresh_glm_weight_caches,
     uses_identity_radio,
 )
 from nemo_rl.models.generation.vllm.speculator_runtime import (
@@ -1295,12 +1293,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         if strict_cotraining:
             _assert_drafter_owns_modules(self.model_runner, draft_model, draft_weights)
         draft_weights = self._trim_vocab_padding(draft_model, draft_weights)
-        if self._speculative_method() in ("dspark", "dflash"):
-            load_draft_weights_with_stable_kv_buffers(
-                draft_model, draft_weights, vllm_version=vllm.__version__
-            )
-        else:
-            draft_model.load_weights(weights=draft_weights)
+        draft_model.load_weights(weights=draft_weights)
         return True
 
     def _mtp_drafter_refit_enabled(self) -> bool:
@@ -1714,11 +1707,6 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
 
         return fp8.is_fp8_model(self.model_runner.vllm_config)
 
-    def _uses_glm5_next_cache_refresh(self) -> bool:
-        model = getattr(getattr(self, "model_runner", None), "model", None)
-        config = getattr(model, "config", None)
-        return getattr(config, "model_type", None) in {"glm5_next", "glm5_next_text"}
-
     def _validate_native_layerwise_refit(
         self, transport: WeightUpdateTransport | None = None
     ) -> None:
@@ -1841,8 +1829,6 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
 
         with set_current_vllm_config(self.model_runner.vllm_config):
             self.model_runner.reload_weights(**kwargs)
-        if self._uses_glm5_next_cache_refresh():
-            refresh_glm_weight_caches(self.model_runner.model)
 
     def _get_native_layerwise_reload_targets(self) -> list[torch.nn.Module]:
         """Select modules whose runtime layout must be restored before loading.
@@ -1914,8 +1900,6 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                             model, reloaded_module_ids
                         )
                     _refresh_hpc_modules_after_layerwise_reload(model)
-                    if self._uses_glm5_next_cache_refresh():
-                        refresh_glm_weight_caches(model)
                     self._maybe_process_draft_after_loading(
                         process_weights_after_loading
                     )
@@ -1975,8 +1959,6 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                 process_weights_after_loading(
                     self.model_runner.model, self.model_config, self.device
                 )
-                if self._uses_glm5_next_cache_refresh():
-                    refresh_glm_weight_caches(self.model_runner.model)
                 self._maybe_process_draft_after_loading(process_weights_after_loading)
             self._maybe_process_mtp_drafter_after_loading()
 

@@ -49,6 +49,9 @@ tests/test_suites/llm/ppo-nemotron3.5-super-vl-120BA12B-20n4g-megatron-noncoloca
 # Qwen3.8-Flash-Next 180B (text DAPO GRPO, AutoModel EP32 + vLLM TEP4 SingleController): 8 + 1 x 4 GPUs, 72 GPU-hours
 tests/test_suites/llm/grpo-qwen3.8-flash-next-9n4g-automodel-ep32-single-controller.sh
 
+# Flint (text DAPO GRPO, AutoModel EP2 + vLLM TP1 SingleController): 2 + 1 x 4 GPUs, 24 GPU-hours
+tests/test_suites/llm/grpo-flint-3n4g-automodel-ep2-single-controller.sh
+
 #######
 # SFT #
 #######

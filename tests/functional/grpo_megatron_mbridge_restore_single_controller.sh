@@ -94,7 +94,7 @@ COMMON_OVERRIDES=(
 # ---------------------------------------------------------------------------
 echo "[INFO] Phase 1: SC run on ${DONOR_MODEL} (triggers HF→bridge conversion)"
 uv run --no-sync coverage run -a --data-file=$PROJECT_ROOT/tests/.coverage --source=$PROJECT_ROOT/nemo_rl \
-    $PROJECT_ROOT/examples/run_grpo_single_controller.py \
+    $PROJECT_ROOT/examples/run_single_controller.py \
     --config "$EXEMPLAR_CONFIG" \
     policy.model_name="$DONOR_MODEL" \
     "${COMMON_OVERRIDES[@]}" \
@@ -133,7 +133,7 @@ checkpointing:
 YAML
 
     uv run --no-sync coverage run -a --data-file=$PROJECT_ROOT/tests/.coverage --source=$PROJECT_ROOT/nemo_rl \
-        $PROJECT_ROOT/examples/run_grpo_single_controller.py \
+        $PROJECT_ROOT/examples/run_single_controller.py \
         --config "$temp_config" \
         policy.model_name="$MODEL_NAME" \
         "${COMMON_OVERRIDES[@]}" \

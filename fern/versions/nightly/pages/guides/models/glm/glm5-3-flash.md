@@ -53,7 +53,7 @@ The associated [`grpo-glm-5.3-flash-30n8g-automodel-ep72-single-controller-full-
 From the repository root in a 30-node allocation with 8 H100 GPUs per node, launch the SingleController GRPO entry point:
 
 ```bash
-uv run examples/run_grpo_single_controller.py \
+uv run examples/run_single_controller.py \
   --config examples/configs/recipes/llm/grpo-glm-5.3-flash-30n8g-automodel-ep72-single-controller-full-batch.yaml
 ```
 
