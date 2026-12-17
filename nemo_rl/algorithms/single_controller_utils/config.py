@@ -49,10 +49,8 @@ from nemo_rl.algorithms.grpo import (
     _REWARD_PENALTY_FLAGS,
     GRPOConfig,
     RewardPenaltyConfig,
-    _validate_fused_linear_logprobs_config,
     _validate_seq_logprob_error_in_loss,
     uses_fused_linear_logprobs,
-    validate_gym_val_sampling,
 )
 from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
@@ -106,7 +104,7 @@ from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
     resolve_vllm_logprobs_mode,
 )
-from nemo_rl.models.policy import AutomodelConfig, MegatronConfig, PolicyConfig
+from nemo_rl.models.policy import MegatronConfig, PolicyConfig
 from nemo_rl.models.value import ValueConfig
 from nemo_rl.models.value.config import PrivilegedValueConfig
 from nemo_rl.telemetry.config import TelemetryConfig
@@ -1703,34 +1701,6 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
             "settings"
         )
 
-    # An enabled one here describes shaping this run does not do. length_penalty is
-    # implemented for GRPO, so it only appears here for PPO; overlong_filtering is
-    # applied in the advantage stage from the raw completion flags in the TransferQueue.
-    unsupported = [
-        name
-        for name, enabled in (
-            (
-                "ppo.length_penalty",
-                master_config.ppo is not None
-                and getattr(algo_cfg, "length_penalty", None) is not None,
-            ),
-        )
-        if enabled
-    ]
-    if unsupported:
-        names = ", ".join(unsupported)
-        raise NotImplementedError(
-            f"{names} not supported for PPO on the SingleController path -- the "
-            "run would silently skip the shaping. Disable them. GRPO supports "
-            "grpo.length_penalty."
-        )
-
-    if algo_cfg.adv_estimator.name == "gdpo" and master_config.token_capture.enabled:
-        raise NotImplementedError(
-            "GDPO requires per-component rewards, which token capture does not "
-            "preserve. Set token_capture.enabled=false to use GDPO."
-        )
-
     if (
         algo_cfg.adv_estimator.name == "gdpo"
         and master_config.loss_fn.use_kl_in_reward
@@ -1778,20 +1748,16 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
 
     async_config = master_config.async_rl
     generation_config = master_config.policy["generation"]
-    if generation_config["colocated"]["enabled"]:
-        if generation_config["backend"] != "megatron":
-            raise ValueError(
-                "The SingleController path requires policy.generation.colocated.enabled=false "
-                f"for the {generation_config['backend']!r} backend: SC drives rollout via "
-                "RolloutManager.generate_and_push, which is only supported on the disaggregated "
-                "async engine. Colocated generation is supported only with backend='megatron'."
-            )
-        if async_config.min_groups_for_streaming_train != algo_cfg.num_prompts_per_step:
-            raise ValueError(
-                "colocated megatron generation requires async_rl.min_groups_for_streaming_train "
-                f"({async_config.min_groups_for_streaming_train}) == "
-                f"num_prompts_per_step ({algo_cfg.num_prompts_per_step})."
-            )
+    if (
+        generation_config["backend"] == "megatron"
+        and generation_config["colocated"]["enabled"]
+        and async_config.min_groups_for_streaming_train != algo_cfg.num_prompts_per_step
+    ):
+        raise ValueError(
+            "colocated megatron generation requires async_rl.min_groups_for_streaming_train "
+            f"({async_config.min_groups_for_streaming_train}) == "
+            f"num_prompts_per_step ({algo_cfg.num_prompts_per_step})."
+        )
 
     # Capacity is sized from the peak window whatever the algorithm, so an inert
     # setting still costs buffer and fails setup naming the wrong cause.
@@ -1905,17 +1871,6 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
     if master_config.policy.get("is_vlm", False):
         _validate_vlm_critic_compatibility(master_config.policy, value_config)
 
-    # Only megatron_value_worker mixes in TQWorkerMixin; TQValue fans out
-    # setup_data_plane unconditionally, so an Automodel critic dies in Ray with the
-    # model already on GPU. ppo_math_1B.yaml ships automodel_cfg.enabled=true.
-    value_megatron_cfg = value_config.get("megatron_cfg", {})
-    if not value_megatron_cfg.get("enabled"):
-        raise ValueError(
-            "PPO on the SingleController path requires a Megatron critic "
-            "(value.megatron_cfg.enabled=true). The Automodel value worker does not "
-            "carry TQWorkerMixin, so it has no data-plane setup to call (#2625)."
-        )
-
     policy_megatron_cfg = master_config.policy.get("megatron_cfg")
     if async_config.min_groups_for_streaming_train < algo_cfg.num_prompts_per_step:
         # Policy chunks accumulate into one optimizer update; critic epochs
@@ -1932,29 +1887,6 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
                 "Streaming PPO requires a Megatron policy "
                 "(policy.megatron_cfg.enabled=true) to preserve accumulated "
                 "gradients across policy/value model switches."
-            )
-        policy_megatron_cfg = cast(MegatronConfig, policy_megatron_cfg)
-        ddp_config = policy_megatron_cfg.get("distributed_data_parallel_config")
-        if ddp_config is not None and (
-            ddp_config.get("use_custom_fsdp") or ddp_config.get("use_megatron_fsdp")
-        ):
-            raise ValueError(
-                "Streaming PPO requires classic Megatron DDP; policy gradient "
-                "offload during an open step does not support Megatron FSDP."
-            )
-        fp8_config = policy_megatron_cfg.get("fp8_cfg")
-        if (
-            fp8_config is not None
-            and fp8_config.get("enabled")
-            and fp8_config.get("fp8_param")
-            and fp8_config.get("fp8_recipe") == "mxfp8"
-            and policy_megatron_cfg["optimizer"]["use_distributed_optimizer"]
-        ):
-            raise ValueError(
-                "Streaming PPO does not support MXFP8 parameters with "
-                "the distributed optimizer: parameters and accumulated gradients "
-                "share storage even when overlap_param_gather=false. Disable "
-                "policy.megatron_cfg.fp8_cfg.fp8_param or use full-batch PPO."
             )
 
     # A forced ratio equals the true one only on the first optimizer step taken
@@ -2276,86 +2208,6 @@ def validate_automodel_grpo_chunk_alignment(
         )
 
 
-def _validate_automodel_single_controller_config(master_config: MasterConfig) -> None:
-    """Fail before allocating workers for unsupported AutoModel SC combinations."""
-    policy = master_config.policy
-    automodel = policy.get("automodel_cfg")
-    if automodel is None or not automodel["enabled"]:
-        return
-    automodel = cast(AutomodelConfig, automodel)
-    algo_cfg = algo_config(master_config)
-    async_cfg = master_config.async_rl
-    sampler = async_cfg.sampler
-    streaming = async_cfg.min_groups_for_streaming_train < algo_cfg.num_prompts_per_step
-    generation = policy["generation"]
-    lora = automodel.get("lora_cfg")
-    draft = policy.get("draft")
-    router_replay = policy.get("router_replay")
-    # The optimizer needs a complete batch across the step.
-    unsupported = {
-        "ppo": is_ppo_run(master_config),
-        "loss_fn.positive_example_nll_weight": (
-            streaming and master_config.loss_fn.positive_example_nll_weight != 0
-        ),
-        "on_policy_distillation.enabled": opd_module.is_opd_enabled(master_config),
-        "grpo.use_dynamic_sampling": algo_cfg.use_dynamic_sampling,
-        "token_capture.enabled": master_config.token_capture.enabled,
-        "async_rl.sampler.name": not isinstance(sampler, InOrderSamplerConfig),
-        "async_rl.min_groups_for_streaming_train": (
-            not 1
-            <= async_cfg.min_groups_for_streaming_train
-            <= algo_cfg.num_prompts_per_step
-        ),
-        "async_rl.rollout_failure.max_skipped_prompts": bool(
-            async_cfg.rollout_failure.max_skipped_prompts
-        ),
-        "async_rl.rollout_failure.max_consecutive_dropped_prompts": bool(
-            async_cfg.rollout_failure.max_consecutive_dropped_prompts
-        ),
-        "policy.generation.backend": generation["backend"] != "vllm",
-        "policy.generation.colocated.enabled": generation["colocated"]["enabled"],
-        "policy.generation.vllm_cfg.async_engine": (
-            generation["backend"] == "vllm"
-            and not cast(VllmConfig, generation)["vllm_cfg"]["async_engine"]
-        ),
-        "policy.sequence_packing.enabled": policy["sequence_packing"]["enabled"],
-        "policy.dynamic_batching.enabled": policy["dynamic_batching"]["enabled"],
-        "policy.automodel_cfg.tensor_parallel_size": (
-            automodel["tensor_parallel_size"] != 1
-        ),
-        "policy.router_replay.enabled with context_parallel_size > 1": (
-            router_replay is not None
-            and router_replay["enabled"]
-            and automodel["context_parallel_size"] > 1
-        ),
-        "policy.automodel_cfg.dp_replicate_size": (
-            automodel.get("dp_replicate_size") not in (None, 1)
-        ),
-        "policy.automodel_cfg.cpu_offload": automodel["cpu_offload"],
-        "policy.automodel_cfg.custom_parallel_plan": (
-            automodel.get("custom_parallel_plan") is not None
-        ),
-        "policy.automodel_cfg.sequence_parallel": automodel["sequence_parallel"],
-        "policy.automodel_cfg.lora_cfg.enabled": lora is not None and lora["enabled"],
-        "policy.is_vlm": bool(policy.get("is_vlm")),
-        "policy.tokenizer.use_processor": bool(
-            policy["tokenizer"].get("use_processor")
-        ),
-        "policy.draft.enabled": draft is not None and draft.enabled,
-        "policy.quant_cfg": policy.get("quant_cfg") is not None,
-        "policy.precision": policy["precision"] not in ("bfloat16", "float32"),
-    }
-    rejected = [key for key, is_unsupported in unsupported.items() if is_unsupported]
-    if rejected:
-        raise ValueError(
-            "AutoModel SC supports text GRPO on in_order sampling, full-batch or "
-            "streaming, no prompt drops, disaggregated async vLLM, fixed "
-            "microbatches, FSDP2 with TP=1, "
-            "and unquantized bf16/fp32 full-parameter training. "
-            f"Unsupported: {', '.join(rejected)}"
-        )
-
-
 def _validate_rewritten_history_compaction(master_config: MasterConfig) -> None:
     """Reject explicit Gym compaction settings incompatible with the rewrite guard."""
     gym = master_config.env.get("nemo_gym")
@@ -2373,30 +2225,9 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         and generation_config.get("real_quant")
     ):
         validate_real_quant_policy_config(master_config.policy)
-    if (
-        generation_config is not None
-        and generation_config["backend"] == "vllm"
-        and cast(VllmConfig, generation_config)["vllm_cfg"].get(
-            "discard_weights_on_sleep"
-        )
-        is True
-    ):
-        raise NotImplementedError(
-            "generation.vllm_cfg.discard_weights_on_sleep is not supported by "
-            "SingleController. See #4659."
-        )
     forest = master_config.token_capture.forest
     if forest.enabled and forest.invalidate_rewritten_history:
         _validate_rewritten_history_compaction(master_config)
-    if (
-        forest.enabled
-        and forest.invalidate_rewritten_history
-        and master_config.policy["generation"]["backend"] != "vllm"
-    ):
-        raise ValueError(
-            "token_capture.forest.invalidate_rewritten_history requires the vllm "
-            "generation backend"
-        )
     if master_config.loss_fn.seq_logprob_error_in_loss:
         _validate_seq_logprob_error_in_loss(master_config)
     megatron_cfg = master_config.policy.get("megatron_cfg")
@@ -2460,8 +2291,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             )
 
     _validate_algo_settings(master_config)
-    _validate_automodel_single_controller_config(master_config)
-    _validate_fused_linear_logprobs_config(master_config.policy)
 
     # The sampler's drop-accounting members are read on the async SC path regardless
     # of dynamic sampling, so a custom sampler missing one must fail validation here.
@@ -2607,6 +2436,15 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "policy.megatron_cfg.reuse_logits_storage"
             )
 
+    automodel = master_config.policy.get("automodel_cfg")
+    if (
+        automodel
+        and automodel["enabled"]
+        and async_config.min_groups_for_streaming_train < 1
+    ):
+        raise ValueError(
+            "Automodel requires async_rl.min_groups_for_streaming_train >= 1"
+        )
     if algo_cfg.num_prompts_per_step < async_config.min_groups_for_streaming_train:
         raise ValueError(
             f"num_prompts_per_step ({algo_cfg.num_prompts_per_step}) "
@@ -2680,19 +2518,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "Validation checkpoint ranking and early stopping require validation to be enabled"
         )
     if validation_enabled:
-        # PPO, Megatron generation, and SGLang still need validation integration.
-        if (
-            not isinstance(algo_cfg, GRPOConfig)
-            or generation_cfg["backend"] != "vllm"
-            # Colocated vLLM is unsupported by SC training setup.
-            or generation_cfg["colocated"]["enabled"]
-            # Dynamo lacks native sampling overrides. Gym validation is unverified.
-            or generation_cfg.get("dynamo")
-        ):
-            raise NotImplementedError(
-                "SingleController validation requires GRPO with direct, "
-                "non-colocated vLLM generation"
-            )
         if val_rank_metric is not None and not (
             algo_cfg.val_period > 0 or algo_cfg.val_at_end
         ):
@@ -2713,9 +2538,7 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             VALIDATION_ACCURACY_KEY,
             VALIDATION_NUM_SAMPLES_KEY,
         }
-        if should_use_nemo_gym(master_config):
-            validate_gym_val_sampling(generation_cfg)
-        else:
+        if not should_use_nemo_gym(master_config):
             allowed_metrics.add(VALIDATION_AVG_LENGTH_KEY)
         if algo_cfg.val_num_generations_per_prompt > 1:
             allowed_metrics.add(VALIDATION_PASS_K_KEY)
@@ -2747,24 +2570,9 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             raise ValueError(
                 "token_capture.forest.enabled requires token_capture.enabled=true"
             )
-        if (
-            forest_algo_cfg.invalid_tool_call_advantage is not None
-            or forest_algo_cfg.malformed_thinking_advantage is not None
-        ):
-            raise ValueError(
-                "forest training does not support message-level advantage overrides"
-            )
-        # _validate_algo_settings already rejects ppo.length_penalty on every SingleController PPO run.
-        if (
-            master_config.grpo is not None
-            and master_config.grpo.length_penalty is not None
-        ):
-            raise ValueError("Forest training does not support grpo.length_penalty")
         if token_capture_config.defer_routed_experts_to_policy:
             raise ValueError("forest training requires direct routed-expert assembly")
         validate_forest_objective(forest_algo_cfg, master_config.loss_fn)
-        if opd_module.is_opd_enabled(master_config):
-            raise ValueError("Forest does not support on-policy distillation")
         # Validate the fixed-batch policy and critic shapes before
         # workers/generation start. Setup recomputes Q from the actual DP meshes.
         forest_execution_row_multiple(
@@ -2798,14 +2606,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         raise ValueError(
             "token_capture.defer_routed_experts_to_policy requires "
             "token_capture.enabled=true"
-        )
-    policy_config = master_config.policy
-    if token_capture_config.defer_routed_experts_to_policy and not (
-        "megatron_cfg" in policy_config and policy_config["megatron_cfg"]["enabled"]
-    ):
-        raise NotImplementedError(
-            "token_capture.defer_routed_experts_to_policy is only wired for the Megatron "
-            "policy; the Automodel worker does not assemble deferred routes."
         )
     if (
         token_capture_config.enabled
@@ -2881,21 +2681,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         algo_cfg.invalid_tool_call_advantage is not None
         or algo_cfg.malformed_thinking_advantage is not None
     )
-    if penalties_enabled and token_capture_config.enabled:
-        # TODO(token-capture): thread the per-message violation flags through
-        # capture receipts/staging so RolloutReassembler can emit
-        # invalid_tool_call_mask/malformed_thinking_mask; then drop this guard.
-        # Checked before the gym-path validation: the conflict exists
-        # regardless of how the rollout path is configured.
-        raise NotImplementedError(
-            "invalid_tool_call_advantage/malformed_thinking_advantage require "
-            "the invalid_tool_call_mask/malformed_thinking_mask train-batch "
-            "columns, which the token-capture finalizer does not emit — the "
-            "first streamed group would crash the train pump with a KeyError "
-            "at the advantage stage. Set grpo.invalid_tool_call_advantage=null "
-            "and grpo.malformed_thinking_advantage=null to run with token "
-            "capture; mask support on the capture path is a follow-up."
-        )
     if penalties_enabled and not should_use_nemo_gym(master_config):
         raise ValueError(
             "invalid_tool_call_advantage and malformed_thinking_advantage on the "

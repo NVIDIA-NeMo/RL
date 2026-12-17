@@ -382,7 +382,6 @@ debugging.md
 nsys-profiling.md
 fp8.md
 guides/use-custom-vllm.md
-vllm-patches-and-plugins.md
 ```
 
 ```{toctree}

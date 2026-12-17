@@ -20,6 +20,24 @@ import pytest
 
 
 @pytest.fixture
+def require_vllm():
+    """Skip the test unless the installed vLLM is in a range, e.g. ``">=0.33,<0.34"``.
+
+    For a test of code a change runs on one vLLM range only.
+    """
+    from nemo_rl_vllm_plugin.versions import installed_vllm
+    from packaging.specifiers import SpecifierSet
+    from packaging.version import Version
+
+    def require(spec: str) -> None:
+        installed = installed_vllm()
+        if not SpecifierSet(spec).contains(Version(installed), prereleases=True):
+            pytest.skip(f"tests code for vLLM {spec}; vLLM {installed} is installed")
+
+    return require
+
+
+@pytest.fixture
 def vllm_module_copy(monkeypatch):
     """Import a fresh copy of an installed vLLM module under a private name.
 

@@ -244,3 +244,51 @@ def test_ray_extra_env_vars_merge_is_additive(monkeypatch, existing, extra, expe
     actor.forward_env_vars_to_ray_workers(extra)
 
     assert os.environ["VLLM_RAY_EXTRA_ENV_VARS_TO_COPY"] == expected
+
+
+@pytest.fixture
+def isolated_auto_config(monkeypatch):
+    from transformers import CONFIG_MAPPING
+
+    # AutoConfig has no unregister API; keep registrations local to each test.
+    monkeypatch.setattr(CONFIG_MAPPING, "_extra_content", {})
+
+
+@pytest.mark.vllm
+@pytest.mark.usefixtures("isolated_auto_config")
+def test_register_flint_config_lets_auto_config_read_flint(tmp_path):
+    from unittest.mock import patch
+
+    from transformers import CONFIG_MAPPING, AutoConfig
+
+    (tmp_path / "config.json").write_text('{"model_type": "flint", "num_experts": 256}')
+    assert "flint" not in CONFIG_MAPPING, (
+        "Transformers now supports Flint natively. Remove register_flint_config and "
+        "delete this test."
+    )
+    actor.register_flint_config()
+
+    config = AutoConfig.from_pretrained(tmp_path)
+    assert config.model_type == "flint"
+    assert config.num_experts == 256
+
+    with patch.object(AutoConfig, "register") as register:
+        actor.register_flint_config()
+        register.assert_not_called()
+
+
+@pytest.mark.usefixtures("isolated_auto_config")
+def test_register_flint_config_skips_a_vllm_without_flint(monkeypatch):
+    """External Gym pools can run older vLLM images whose configs lack Flint."""
+    from transformers import CONFIG_MAPPING
+
+    configs = types.ModuleType("vllm.transformers_utils.configs")
+    transformers_utils = types.ModuleType("vllm.transformers_utils")
+    transformers_utils.configs = configs
+    monkeypatch.setitem(sys.modules, "vllm", types.ModuleType("vllm"))
+    monkeypatch.setitem(sys.modules, "vllm.transformers_utils", transformers_utils)
+    monkeypatch.setitem(sys.modules, "vllm.transformers_utils.configs", configs)
+
+    actor.register_flint_config()
+
+    assert "flint" not in CONFIG_MAPPING

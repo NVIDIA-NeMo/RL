@@ -129,7 +129,7 @@ trap cleanup EXIT
 # line for the same reason (job 5892910); this one was written without it and job 6262310
 # paid for that exactly as predicted: the step gate saw 0 steps for 26 minutes and then
 # 150 at once, so the kill had nothing left to land on.
-PYTHONUNBUFFERED=1 uv run "$PROJECT_ROOT/examples/run_grpo_single_controller.py" \
+PYTHONUNBUFFERED=1 uv run "$PROJECT_ROOT/examples/run_single_controller.py" \
     --config "$PROJECT_ROOT/examples/nemo_gym/grpo_qwen3_30ba3b_instruct.yaml" \
     policy.model_name=Qwen/Qwen3-0.6B \
     policy.automodel_cfg.enabled=false \
