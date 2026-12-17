@@ -150,9 +150,16 @@ def build_logical_owner_batch(
     )
     if reward_components is not None:
         for name, values in reward_components.items():
-            if values.shape != (meta.size,) or not torch.isfinite(values).all():
+            if values.shape != (meta.size,):
                 raise ValueError(
-                    f"Forest reward component {name} must be finite and row-aligned"
+                    f"Forest reward component {name} has shape {tuple(values.shape)}, "
+                    f"expected {(meta.size,)}"
+                )
+            finite = torch.isfinite(values)
+            if not finite.all():
+                row = (~finite).nonzero()[0].item()
+                raise ValueError(
+                    f"Forest reward component {name} is non-finite at row {row}"
                 )
     representatives, validity, group_ids = [], [], []
     row_owner = torch.full((meta.size,), -1, dtype=torch.long, device=rewards.device)

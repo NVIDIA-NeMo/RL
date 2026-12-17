@@ -333,11 +333,12 @@ def test_forest_gdpo_rejects_invalid_component_rows(bad: str) -> None:
     ctrl = _gdpo_controller(meta, data)
     if bad == "clipped":
         ctrl._algo_cfg.reward_scaling.enabled = True
-    expected = (
-        r"reward/quality in group a, slot 0, rows \[0, 1\]"
-        if bad in ("inconsistent", "clipped")
-        else "Forest reward component reward/quality must be finite and row-aligned"
-    )
+    if bad in ("inconsistent", "clipped"):
+        expected = r"reward/quality in group a, slot 0, rows \[0, 1\]"
+    elif bad == "shape":
+        expected = r"reward/quality has shape \(3, 2\), expected \(3,\)"
+    else:
+        expected = "reward/quality is non-finite at row 0"
     with pytest.raises(ValueError, match=expected):
         asyncio.run(ctrl._advantage_stage(meta))
     assert not ctrl._dp_client.puts
