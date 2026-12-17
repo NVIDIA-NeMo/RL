@@ -58,7 +58,8 @@ def dispatch_limit_recipe(tmp_path: Path) -> str:
     )
     recipe = tmp_path / "config.yaml"
     recipe.write_text(
-        f"defaults: {base}\npolicy:\n  train_max_physical_rows_per_dispatch: 64\n"
+        f"defaults: {base}\npolicy:\n"
+        "  train_max_physical_rows_per_dispatch: ${policy.train_global_batch_size}\n"
     )
     return str(recipe)
 
@@ -88,7 +89,7 @@ def test_load_config_keeps_missing_dispatch_limit_distinct_from_null(
     inherited = entrypoint_utils._load_config(
         dispatch_limit_recipe, [], simulator=None
     ).policy
-    assert inherited[train_key] == 64
+    assert inherited[train_key] == inherited["train_global_batch_size"]
     assert logprob_key not in inherited
 
     uncapped = entrypoint_utils._load_config(
