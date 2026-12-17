@@ -34,12 +34,23 @@ from nemo_rl.algorithms.metric_utils import (
     TRAIN_FP_UTILIZATION_KEY,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.named_sharding import NamedSharding
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
 from nemo_rl.utils.checkpoint import CheckpointingConfig
 from nemo_rl.utils.timer import Timer
+
+
+def test_dpo_rejects_stop_after_final_step():
+    config = MasterConfig.model_construct(
+        dpo=DPOConfig(max_num_steps=10, stop_after_step=11)
+    )
+    with pytest.raises(
+        ValueError, match="dpo.stop_after_step must not exceed dpo.max_num_steps"
+    ):
+        check_incompatible_config(config, entrypoint=EntryPoint.DPO)
 
 
 def test_get_dpo_save_state_handles_legacy_checkpoint_and_filters_metrics():

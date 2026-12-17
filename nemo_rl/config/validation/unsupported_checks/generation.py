@@ -18,7 +18,10 @@ from typing import TYPE_CHECKING, cast
 
 from pydantic import BaseModel
 
-from nemo_rl.config.constants import REFITTABLE_FP8_KV_CACHE_DTYPES
+from nemo_rl.config.constants import (
+    REFITTABLE_FP8_KV_CACHE_DTYPES,
+    VLLM_SPARSE_REFIT_TRANSPORTS,
+)
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_env_config,
@@ -111,6 +114,18 @@ def _check_vllm_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None
                 suggestion="set policy.megatron_cfg.pipeline_model_parallel_size=1.",
             )
 
+    # remote sparse refit
+    if (
+        entrypoint == EntryPoint.DISTILLATION
+        and refit_transport in VLLM_SPARSE_REFIT_TRANSPORTS
+    ):
+        raise_unsupported_feature(
+            feature="remote sparse refit",
+            condition="using distillation",
+            suggestion="set policy.generation.refit_transport=null.",
+            tracking_url="https://github.com/NVIDIA-NeMo/RL/issues/3275",
+        )
+
     # ppo refit
     if entrypoint == EntryPoint.PPO and refit_transport is not None:
         raise_unsupported_feature(
@@ -159,10 +174,14 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
     router_replay = policy.get("router_replay") if policy is not None else None
 
     # dynamo
-    if entrypoint == EntryPoint.GRPO and generation and generation.get("dynamo"):
+    if (
+        entrypoint in (EntryPoint.GRPO, EntryPoint.DISTILLATION)
+        and generation
+        and generation.get("dynamo")
+    ):
         raise_unsupported_feature(
             feature="policy.generation.dynamo=true with backend=megatron",
-            condition="using legacy GRPO",
+            condition=f"using legacy {entrypoint.value}",
             suggestion="use SingleController or disable Dynamo.",
         )
 

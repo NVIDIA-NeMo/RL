@@ -28,6 +28,7 @@ from nemo_rl.config.utils import (
 )
 
 if TYPE_CHECKING:
+    from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
     from nemo_rl.algorithms.grpo import MasterConfig as GRPOMasterConfig
     from nemo_rl.algorithms.ppo import MasterConfig as PPOMasterConfig
     from nemo_rl.models.generation.interfaces import GenerationConfig
@@ -67,11 +68,17 @@ def _check_resources(
     config: BaseModel, generation: GenerationConfig | None, *, entrypoint: EntryPoint
 ) -> None:
     """Check the node and GPU budget for training, generation and auxiliary models."""
-    if generation is None or entrypoint not in (EntryPoint.GRPO, EntryPoint.PPO):
+    if generation is None or entrypoint not in (
+        EntryPoint.GRPO,
+        EntryPoint.PPO,
+        EntryPoint.DISTILLATION,
+    ):
         return
 
     # resolve config
-    legacy = cast("GRPOMasterConfig | PPOMasterConfig", config)
+    legacy = cast(
+        "GRPOMasterConfig | PPOMasterConfig | DistillationMasterConfig", config
+    )
     cluster = legacy.cluster
     colocated = generation["colocated"]
     policy_nodes = cluster.num_nodes
@@ -79,7 +86,10 @@ def _check_resources(
     opd = getattr(config, "on_policy_distillation", None)
 
     # reward model
-    if "reward_model" in get_required_env_names(legacy.data):
+    if entrypoint in (
+        EntryPoint.GRPO,
+        EntryPoint.PPO,
+    ) and "reward_model" in get_required_env_names(legacy.data):
         reward = legacy.env["reward_model"]["resources"]
         if cluster.num_nodes == 1:
             policy_gpus -= reward["gpus_per_node"]
