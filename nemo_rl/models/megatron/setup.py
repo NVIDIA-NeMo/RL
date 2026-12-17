@@ -2420,6 +2420,7 @@ def _create_freeze_params_regex_hook(
             global_matched = int(matched_tensor.item())
             rank = torch.distributed.get_rank()
         else:
+            device = "cpu"
             global_matched = matched_count
             rank = 0
         if global_matched == 0:
@@ -2685,7 +2686,7 @@ def setup_model_and_optimizer(
 
     torch.distributed.barrier()
 
-    pre_wrap_hook = []
+    pre_wrap_hook: list[Callable[..., Any]] = []
 
     use_peft = policy_cfg["megatron_cfg"].get("peft", {}).get("enabled", False)
     if not use_peft and policy_cfg["megatron_cfg"].get("peft", {}).get("restore_from"):
