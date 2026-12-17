@@ -12,6 +12,7 @@ The rules live in `references/`, one file per theme. Before writing or changing 
 
 | File | Covers |
 |------|--------|
+| [code-placement](references/code-placement.md) | where new code goes: backend-neutral modules, worker classes, packing, Gym |
 | [comments-docstrings-and-docs](references/comments-docstrings-and-docs.md) | comments, docstrings and docs a change adds, edits or moves |
 | [config](references/config.md) | config a change adds, reads or overrides, and config models built in tests |
 | [config-validation](references/config-validation.md) | validation of user configs loaded from YAML |
@@ -20,6 +21,10 @@ The rules live in `references/`, one file per theme. Before writing or changing 
 | [error-handling](references/error-handling.md) | exceptions a change catches, and misconfigurations it must reject |
 | [linting-and-formatting](references/linting-and-formatting.md) | style of the Python and shell a change writes: naming, signatures, types, imports |
 | [reuse-and-precedent](references/reuse-and-precedent.md) | helpers, mechanisms, components, files and CI a change adds, where the repo may already have one |
+
+## Changing These Skills
+
+A PR that changes anything under `skills/review-pr-team/`, `skills/contributing/` or `skills/testing/` bumps `skills/review-pr-team/REVISION` one step: PATCH for a typo or rewording, MINOR for a new or changed rule, MAJOR for a rewrite. CI fails the PR otherwise. Details: **Skill revision** in [`review-pr-team/SKILL.md`](../review-pr-team/SKILL.md).
 
 ## PR Title Format
 

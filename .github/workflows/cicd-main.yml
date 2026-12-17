@@ -161,9 +161,13 @@ jobs:
             doc:
               - '**.md'
               - docs/**
+              - fern/versions/*.yml
+              - fern/versions/*/pages/**
             src:
               - '!**.md'
               - '!docs/**'
+              - '!fern/versions/*.yml'
+              - '!fern/versions/*/pages/**'
 
       - name: Evaluate conditions
         id: evaluate
@@ -389,6 +393,34 @@ jobs:
           else
             echo "✅ PR is acceptably fresh ($COMMITS_BEHIND commits behind, limit is $MAX_COMMITS_BEHIND)"
           fi
+
+  docs-folder-freeze-check:
+    name: Check that docs/ is unchanged
+    permissions:
+      pull-requests: read
+    needs: [pre-flight]
+    # Release branches have no fern/ folder, so their docs still live in docs/.
+    if: ${{ startsWith(github.ref, 'refs/heads/pull-request/') && needs.pre-flight.outputs.base_ref == 'main' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail if the PR changes a file under docs/
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          pr_number="${REF_NAME#pull-request/}"
+          # A file moved out of docs/ is listed under its new path, so check the old path too.
+          changed_docs=$(gh api "repos/$REPO/pulls/$pr_number/files" --paginate \
+            --jq '.[] | select(((.filename | startswith("docs/")) or ((.previous_filename // "") | startswith("docs/")))) | "\(.status): \(.previous_filename // .filename)"')
+
+          if [[ -n "$changed_docs" ]]; then
+            echo "::error::This PR changes files under docs/. The docs are moving to Fern, so docs/ is frozen. Put the change under fern/ instead."
+            echo "Files changed under docs/:"
+            echo "$changed_docs"
+            exit 1
+          fi
+          echo "✅ No files changed under docs/"
 
   lint-check:
     name: Lint check
@@ -1044,6 +1076,7 @@ jobs:
       - pre-flight
       - org-member-pre-flight
       - pr-branch-up-to-date-check
+      - docs-folder-freeze-check
       - lint-check
       - cicd-wait-in-queue
       - prepare-megatron-lock
@@ -1068,6 +1101,7 @@ jobs:
               (needs.cicd-wait-in-queue.result == 'success' || needs.cicd-wait-in-queue.result == 'skipped') &&
               (needs.prepare-megatron-lock.result == 'success' || needs.prepare-megatron-lock.result == 'skipped') &&
               (needs.pr-branch-up-to-date-check.result == 'success' || needs.pr-branch-up-to-date-check.result == 'skipped') &&
+              (needs.docs-folder-freeze-check.result == 'success' || needs.docs-folder-freeze-check.result == 'skipped') &&
               (
                 needs.pre-flight.outputs.test_level != 'none' &&
                 (
@@ -1162,6 +1196,7 @@ jobs:
       - org-member-pre-flight
       - gb200-config
       - pr-branch-up-to-date-check
+      - docs-folder-freeze-check
       - lint-check
       - cicd-wait-in-queue
       - prepare-megatron-lock
