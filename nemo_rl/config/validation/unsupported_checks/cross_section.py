@@ -79,7 +79,7 @@ def _check_validation_sampling(
     # native singlecontroller validation supports validation sampling
     if (
         entrypoint == EntryPoint.SINGLE_CONTROLLER
-        and backend == "vllm"
+        and backend in ("vllm", "sglang")
         and not generation["colocated"]["enabled"]
         and not generation.get("dynamo")
         and not enable_nemo_gym

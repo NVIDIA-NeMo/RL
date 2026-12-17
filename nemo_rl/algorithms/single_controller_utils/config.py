@@ -2518,6 +2518,18 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "Validation checkpoint ranking and early stopping require validation to be enabled"
         )
     if validation_enabled:
+        if generation_cfg["backend"] == "sglang":
+            temperature = generation_cfg["val_temperature"]
+            if not math.isfinite(temperature) or temperature < 0:
+                raise ValueError(
+                    "SGLang val_temperature must be finite and nonnegative"
+                )
+            if not 0 < generation_cfg["val_top_p"] <= 1:
+                raise ValueError("SGLang val_top_p must be in (0, 1]")
+            # SGLang normalizes temperatures below its sampling epsilon to top_k=1.
+            top_k = generation_cfg["val_top_k"]
+            if temperature >= 1e-6 and top_k is not None and top_k != -1 and top_k < 1:
+                raise ValueError("SGLang val_top_k must be null, -1 or positive")
         if val_rank_metric is not None and not (
             algo_cfg.val_period > 0 or algo_cfg.val_at_end
         ):

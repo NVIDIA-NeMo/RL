@@ -422,6 +422,7 @@ def test_sampling_override_is_request_local(use_async: bool) -> None:
     generation = _make_minimal_sglang_gen_for_clamp_test(
         context_length=8, max_new_tokens=16
     )
+    generation.sglang_cfg["top_p"] = 0.9
     generation.sglang_cfg["top_k"] = 12
     calls = []
 
@@ -470,7 +471,7 @@ def test_sampling_override_is_request_local(use_async: bool) -> None:
     assert [(p["temperature"], p["top_p"], p.get("top_k")) for p in ordered] == [
         (0.7, 0.8, 5),
         (0.0, 1.0, None),
-        (1.0, 1.0, 12),
+        (1.0, 0.9, 12),
     ]
 
 

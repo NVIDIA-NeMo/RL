@@ -680,16 +680,12 @@ class SGLangGeneration(GenerationInterface):
         Returns:
             Dictionary of sampling parameters compatible with SGLang API.
         """
-        if override is None:
-            temperature = self.sglang_cfg["temperature"]
-            top_p = self.sglang_cfg.get("top_p", 1.0)
-            top_k = self.sglang_cfg.get("top_k")
-        else:
-            temperature, top_p, top_k = (
-                override.temperature,
-                override.top_p,
-                override.top_k,
-            )
+        profile = (
+            GenerationSamplingParams.from_generation_config(self.sglang_cfg)
+            if override is None
+            else override
+        )
+        temperature, top_p, top_k = profile.temperature, profile.top_p, profile.top_k
 
         sampling_params: dict[str, Any] = {
             "temperature": 0.0 if greedy else temperature,
