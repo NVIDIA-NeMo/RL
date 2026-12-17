@@ -139,29 +139,10 @@ class MasterConfig(BaseModel, extra="allow"):
     telemetry: Optional[TelemetryConfig] = None
 
 
-def _uses_direct_megatron_sft_packing(
-    dataset: Optional[AllTaskProcessedDataset],
-) -> bool:
-    if dataset is None:
-        return False
-    task_data_processors = dataset.task_data_processors
-    return (
-        isinstance(task_data_processors, dict)
-        and "megatron_sft_packed" in task_data_processors
-    )
-
-
 def _validate_direct_megatron_sft_setup(
     train_dataset: Optional[AllTaskProcessedDataset],
     val_dataset: Optional[AllTaskProcessedDataset],
-    loss_fn: NLLLossFn,
 ) -> None:
-    direct_train = _uses_direct_megatron_sft_packing(train_dataset)
-    direct_validation = _uses_direct_megatron_sft_packing(val_dataset)
-    uses_direct_packing = direct_train or direct_validation
-    if not uses_direct_packing:
-        return
-
     for dataset in (train_dataset, val_dataset):
         if dataset is None or not isinstance(dataset.task_data_processors, dict):
             continue
@@ -172,11 +153,6 @@ def _validate_direct_megatron_sft_setup(
             raise ValueError(
                 "SFT cannot mix direct Megatron-LM prepacked and regular datasets"
             )
-
-    if type(loss_fn) is not NLLLossFn:
-        raise TypeError(
-            "Direct Megatron-LM prepacked SFT requires the standard NLLLossFn."
-        )
 
 
 def _build_sft_collate_fn(
@@ -240,7 +216,7 @@ def setup(
         and megatron_cfg.get("use_fused_linear_logprobs")
     )
     loss_fn = NLLLossFn(use_fused_linear_logprobs=use_fused_linear_logprobs)
-    _validate_direct_megatron_sft_setup(train_dataset, val_dataset, loss_fn)
+    _validate_direct_megatron_sft_setup(train_dataset, val_dataset)
 
     checkpointing_pretrained = checkpointing_config.pretrained_checkpoint
     if checkpointing_pretrained is not None:

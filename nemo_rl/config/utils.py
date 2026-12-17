@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, Iterator, TypeIs, cast
 from pydantic import BaseModel
 
 from nemo_rl.config.interfaces import EntryPoint
+from nemo_rl.data.energon.config import EnergonSourceConfig
 from nemo_rl.models.policy.draft_config import coerce_draft_config
 
 if TYPE_CHECKING:
@@ -118,6 +119,11 @@ def get_policy_configs(
 # =============================================================================
 # Derived config values
 # =============================================================================
+
+
+def get_energon_train_source(data: DataConfig) -> EnergonSourceConfig:
+    """Read the training split as an Energon source."""
+    return EnergonSourceConfig.model_validate(data["train"])
 
 
 def get_packed_sft_dataset_counts(data: DataConfig) -> tuple[int, int]:

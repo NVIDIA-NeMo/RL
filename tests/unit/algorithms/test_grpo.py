@@ -8972,6 +8972,7 @@ def test_grpo_config_rejects_zero_validation_generations():
         ),
         ({"stop_at_validation_metric": "accuracy"}, "stop_at_validation_threshold"),
         ({"batch_multiplier": 2}, "batch_multiplier"),
+        ({"async_grpo": None}, "Legacy GRPO requires grpo.async_grpo"),
         (
             {"use_dynamic_sampling": True, "dynamic_sampling_max_gen_batches": 0},
             "dynamic_sampling_max_gen_batches",

@@ -674,7 +674,7 @@ class TestPPOValidation:
         mc.ppo.ppo_epochs = 4
 
         with pytest.raises(ValueError, match="requires ppo.ppo_epochs=1"):
-            validate_single_controller_config(mc)
+            check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize("ready_first", [False, True])
     def test_accepts_forced_ratio_with_one_policy_epoch(
@@ -687,7 +687,7 @@ class TestPPOValidation:
         mc.loss_fn.force_on_policy_ratio = True
         mc.ppo.ppo_epochs = 1
 
-        validate_single_controller_config(mc)
+        check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @staticmethod
     def _warmup_ckpt_config(*, constant_structure: bool) -> MasterConfig:
@@ -1117,7 +1117,7 @@ class TestDynamicSamplingValidation:
         with pytest.raises(
             ValueError, match="dynamic_sampling_max_gen_batches must be >= 1"
         ):
-            validate_single_controller_config(mc)
+            check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize(
         ("mode", "reserve"),
