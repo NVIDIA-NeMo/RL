@@ -13,8 +13,6 @@
 # limitations under the License.
 """Prefill and decode engines' MoE routes, staged through TQ and joined per request."""
 
-from types import SimpleNamespace
-
 import pytest
 import torch
 
@@ -78,17 +76,15 @@ def _rows(store, clock=None, timeout_s=1.0, **kwargs):
 
 
 def _fragment(uid, routes, *, token_offset=0):
-    """Megatron-LM's ``RoutingFragment``, as a prefill engine reports it."""
-    return SimpleNamespace(
-        request_uid=uid, token_offset=token_offset, routing_indices=routes.numpy()
-    )
+    """A prefill handoff's uid, routing offset and routing, as Megatron-LM stages it."""
+    return uid, token_offset, routes.numpy()
 
 
 def test_prefill_routes_round_trip_through_tq_and_join_to_the_aggregated_routes(
     store,
 ):
     aggregated = _routes(T - 1)
-    _rows(store, expected_route_dims=(L, K)).put(_fragment("req-1", aggregated[:P]))
+    _rows(store, expected_route_dims=(L, K)).put(*_fragment("req-1", aggregated[:P]))
 
     joined = join_routes(
         _rows(store).take("req-1"),
@@ -101,7 +97,7 @@ def test_prefill_routes_round_trip_through_tq_and_join_to_the_aggregated_routes(
 
 
 def test_take_clears_the_row_and_times_out_without_one(store):
-    _rows(store).put(_fragment("req-2", _routes(P)))
+    _rows(store).put(*_fragment("req-2", _routes(P)))
     _rows(store).take("req-2")
 
     clock = _Clock()
@@ -118,7 +114,7 @@ def test_take_waits_for_a_write_still_in_flight(store):
     def sleep(seconds):
         clock.sleep(seconds)
         if clock.sleeps == 2:  # The prefill engine's write lands mid-wait.
-            writer.put(_fragment("req-3", _routes(P)))
+            writer.put(*_fragment("req-3", _routes(P)))
 
     source = PrefillRouteRows(
         store, timeout_s=10.0, poll_interval_s=0.25, clock=clock, sleep=sleep
@@ -127,7 +123,7 @@ def test_take_waits_for_a_write_still_in_flight(store):
 
 
 def test_discard_drops_a_row_and_tolerates_a_missing_one(store):
-    _rows(store).put(_fragment("req-4", _routes(P)))
+    _rows(store).put(*_fragment("req-4", _routes(P)))
     rows = _rows(store)
     rows.discard("req-4")
     rows.discard("req-4")  # Already gone: nothing to do.
@@ -155,7 +151,7 @@ def test_discard_drops_a_row_and_tolerates_a_missing_one(store):
 )
 def test_a_malformed_prefill_fragment_is_refused(store, stager_kwargs, fragment, match):
     with pytest.raises(ValueError, match=match):
-        _rows(store, **stager_kwargs).put(fragment)
+        _rows(store, **stager_kwargs).put(*fragment)
 
 
 @pytest.mark.parametrize(

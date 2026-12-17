@@ -1105,7 +1105,7 @@ def test_the_decode_stager_joins_the_prompt_routes_with_router_replay(
         "join_prefill_routes": router_replay,
     }
     assert worker._dynamo_gym_stager is stager
-    assert not hasattr(engine, "routing_stager")
+    assert not hasattr(engine, "payload_stager")
 
 
 def test_the_prefill_leader_stages_the_prompt_routes_with_router_replay(
@@ -1122,7 +1122,8 @@ def test_the_prefill_leader_stages_the_prompt_routes_with_router_replay(
         "expected_route_dims": (4, 2),
         "join_prefill_routes": True,
     }
-    assert engine.routing_stager is stager
+    # As on an aggregated engine; Megatron-LM passes it each handoff.
+    assert engine.payload_stager is stager
     # It stages no call itself.
     assert worker._dynamo_gym_stager is None
 

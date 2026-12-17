@@ -469,16 +469,17 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
         *,
         capture_media: bool = False,
     ) -> Optional["MediaColumnSpec"]:
-        """Build the stager ``stage_dynamo_gym_call`` uses; attach nothing to the engine.
+        """Build the stager ``stage_dynamo_gym_call`` uses.
 
-        Unlike the base class, no ``prompt_preparer`` or ``payload_stager``
-        goes on the engine: behind Dynamo the frontend splices the capture
-        prefix and the adapter stages the finished call, so an engine-side
-        hook would only see calls it must not touch. A decode engine's rank
-        zero builds the stager (and its TQ client). A prefill engine generates
-        nothing and stages no call; with router replay, its rank zero builds the
-        same stager as the engine's ``routing_stager``, since only it records
-        the prompt's routes. Every rank still marks capture set up, so
+        Unlike the base class, no ``prompt_preparer`` goes on the engine, nor a
+        ``payload_stager`` on a decode engine: behind Dynamo the frontend
+        splices the capture prefix and the adapter stages the finished call, so
+        an engine-side hook would only see calls it must not touch. A decode
+        engine's rank zero builds the stager (and its TQ client). A prefill
+        engine generates nothing and stages no call; with router replay, its
+        rank zero sets the same stager as the engine's ``payload_stager``, as on
+        an aggregated engine, for the handoffs Megatron-LM passes there: only it
+        records the prompt's routes. Every rank still marks capture set up, so
         ``set_rollout_weight_version`` stamps prefill engines too.
 
         Raises:
@@ -506,7 +507,7 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
             return None
         if (
             self._dynamo_gym_stager is not None
-            or getattr(engine, "routing_stager", None) is not None
+            or getattr(engine, "payload_stager", None) is not None
         ):
             return None
 
@@ -536,8 +537,10 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
             join_prefill_routes=self._router_replay_enabled,
         )
         if role == "prefill":
-            # Megatron-LM hands each handoff's prompt routes to the stager.
-            engine.routing_stager = stager
+            # As on an aggregated engine. A prefill engine completes no call
+            # here, so the stager only sees its handoffs (handoff=True), whose
+            # payloads carry the prompt's routes.
+            engine.payload_stager = stager
         else:
             # The adapter stages each finished call; the stager joins the
             # prompt's routes with the decode engine's own.

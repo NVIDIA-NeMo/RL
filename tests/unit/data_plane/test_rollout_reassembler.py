@@ -914,10 +914,15 @@ def _stage_minf_call(
     """
     if prefill_stager is not None:
         uid = f"chatcmpl-{admission.model_call_id}"
-        prefill_stager.stage_routing(
+        # Megatron-LM's prefill engine hands each handoff to its payload stager.
+        prefill_stager.stage(
+            uid,
             SimpleNamespace(
-                request_uid=uid, token_offset=0, routing_indices=routes[: len(prompt)]
-            )
+                routing_token_offset=0, routing_indices=routes[: len(prompt)]
+            ),
+            finished_metadata=SimpleNamespace(policy_epoch=[[0, 4]]),
+            offload_params=None,
+            handoff=True,
         )
         coords = stager.stage_completed(
             admission.model_dump(mode="json"),
@@ -1085,6 +1090,42 @@ def test_finalize_group_publishes_minf_routes_staged_through_the_stager(
         routes_c2[5].tolist(),
         sentinel,
     ]
+
+
+@pytest.mark.parametrize("join_prefill_routes", [False, True])
+def test_a_prefill_handoff_is_never_staged_as_a_call(join_prefill_routes):
+    """Megatron-LM passes each prefill handoff to the payload stager (handoff=True).
+
+    It is not a completion, so it begins no capture call, even with an admission.
+    Joining prefill routes, the stager keeps the prompt's routes for the decode
+    engine's stager under the request's uid.
+    """
+    from unittest import mock
+
+    from nemo_gym.token_id_capture import NG_CAPTURE_FIELD
+
+    sink = mock.Mock(media_pixel_dtype=None)
+    stager = TQMegatronTokenStager(
+        sink, require_routed_experts=True, join_prefill_routes=join_prefill_routes
+    )
+    routes = np.arange(3 * 2 * 2, dtype=np.int32).reshape(3, 2, 2)
+
+    result = stager.stage(
+        "chatcmpl-1",
+        SimpleNamespace(routing_token_offset=0, routing_indices=routes),
+        finished_metadata=SimpleNamespace(policy_epoch=[[0, 4]]),
+        offload_params={NG_CAPTURE_FIELD: {"mode": "token_in"}},
+        handoff=True,
+    )
+
+    assert result is None
+    sink.stage.assert_not_called()
+    if join_prefill_routes:
+        ((key, fields), _) = sink.store.put.call_args
+        assert key == "prefill_routes/chatcmpl-1"
+        assert torch.equal(fields["routed_experts"][0], torch.as_tensor(routes))
+    else:
+        sink.store.put.assert_not_called()
 
 
 def test_finalize_group_router_replay_without_routes_fails_loudly(

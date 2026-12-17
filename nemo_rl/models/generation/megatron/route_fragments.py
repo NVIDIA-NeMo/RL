@@ -87,8 +87,8 @@ class PrefillRouteRows:
     """Prefill routes as keyed rows of the token-capture staging partition.
 
     A prefill engine writes a request's ``[P, L, K]`` prompt routes with :meth:`put`
-    (Megatron-LM hands each handoff's ``RoutingFragment`` to its ``routing_stager`` on a
-    worker thread, without waiting, so the write overlaps the KV handoff and decode). The
+    (Megatron-LM hands each handoff to its payload stager on a worker thread, without
+    waiting, so the write overlaps the KV handoff and decode). The
     decode engine reads them with :meth:`take` when it stages the call, waiting up to
     ``timeout_s`` for a write still in flight, or drops them with :meth:`discard` for a
     call it stages without routes.
@@ -111,13 +111,21 @@ class PrefillRouteRows:
         self._clock = clock
         self._sleep = sleep
 
-    def put(self, fragment: Any) -> None:
-        """Write one ``RoutingFragment``; raises on a malformed one (the engine logs it)."""
-        if fragment.token_offset != 0:
+    def put(self, request_uid: str, token_offset: int, routes: Any) -> None:
+        """Write one request's prompt routes; raises on malformed ones (the engine logs it).
+
+        Args:
+            request_uid: The request's uid, which the handoff keeps.
+            token_offset: The routes' first token: 0, since prefill runs the prompt.
+            routes: The ``[P, L, K]`` routes.
+        """
+        if routes is None:
+            raise ValueError(f"prefill handoff of request {request_uid} has no routes")
+        if token_offset != 0:
             raise ValueError(
-                f"prefill routes must start at token 0, got {fragment.token_offset}"
+                f"prefill routes must start at token 0, got {token_offset}"
             )
-        routes = _as_routes(fragment.routing_indices, where="prefill")
+        routes = _as_routes(routes, where="prefill")
         if self._expected_route_dims is not None and tuple(routes.shape[1:]) != tuple(
             self._expected_route_dims
         ):
@@ -126,8 +134,7 @@ class PrefillRouteRows:
                 f"match the served model's {tuple(self._expected_route_dims)}"
             )
         self._store.put(
-            prefill_route_key(fragment.request_uid),
-            {ROUTED_EXPERTS_FIELD: routes.unsqueeze(0)},
+            prefill_route_key(request_uid), {ROUTED_EXPERTS_FIELD: routes.unsqueeze(0)}
         )
 
     def take(self, request_uid: str) -> torch.Tensor:

@@ -483,9 +483,9 @@ class TQMegatronTokenStager:
         # Behind Dynamo with router replay: the prompt routes prefill engines
         # staged, joined with each decode call's own (stage_completed).
         # Behind Dynamo with router replay, the prompt's routes come from the
-        # prefill engine: there this stager is the engine's routing_stager and
-        # writes them (stage_routing); on the decode engine stage_completed
-        # takes and joins them.
+        # prefill engine: there this stager is the engine's payload_stager and
+        # writes them when it hands a request off (stage with handoff=True); on
+        # the decode engine stage_completed takes and joins them.
         self._prefill_routes = (
             PrefillRouteRows(sink.store, expected_route_dims=expected_route_dims)
             if join_prefill_routes
@@ -549,10 +549,23 @@ class TQMegatronTokenStager:
         *,
         finished_metadata: Any,
         offload_params: dict[str, Any] | None = None,
+        handoff: bool = False,
     ) -> RequestPayloadStageResult | None:
-        """Stage an admitted request, or decline ordinary non-capture traffic."""
+        """Stage an admitted request, or decline ordinary non-capture traffic.
+
+        A prefill engine also calls this for each request it hands off to a decode
+        engine (``handoff=True``). That is not a completion: behind Dynamo with
+        router replay, it writes the prompt's routes, which only the prefill engine
+        records, for the decode engine's stager to join; otherwise it does nothing.
+        """
         if not isinstance(uid, str) or not uid:
             raise ValueError("MInf request UID must be a non-empty string")
+        if handoff:
+            if self._prefill_routes is not None:
+                self._prefill_routes.put(
+                    uid, payload.routing_token_offset, payload.routing_indices
+                )
+            return None
         # Deferred: nemo_gym is an optional extra absent in non-gym runs.
         from nemo_gym.token_id_capture import NG_CAPTURE_FIELD
 
@@ -678,16 +691,6 @@ class TQMegatronTokenStager:
                 call, reason=f"{type(error).__name__}: {error}"
             )
         return coords.model_dump(mode="json")
-
-    def stage_routing(self, fragment: Any) -> None:
-        """Megatron-LM ``RoutingFragmentStager``: write a prefill engine's prompt routes.
-
-        Raises:
-            RuntimeError: This stager joins no prefill routes.
-        """
-        if self._prefill_routes is None:
-            raise RuntimeError("this stager joins no prefill routes")
-        self._prefill_routes.put(fragment)
 
     def discard_prefill_routes(self, request_uid: str) -> None:
         """Drop the prompt routes staged for a call this stager will not stage."""
