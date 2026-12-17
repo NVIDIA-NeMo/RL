@@ -79,6 +79,8 @@ Define helpers before callers. Within each function, use the following order and
 
 For example, [`check_generation`](../../../../nemo_rl/config/validation/unsupported_checks/generation.py) resolves the generation settings, dispatches Megatron checks when applicable, then checks `refit_transport` directly.
 
+**Return early only before the first validation check.** A guard may follow `# resolve config` when it needs the resolved settings to decide whether the checks apply. For example, `_check_validation_sampling` can skip native SingleController validation after reading the backend and environment. Once validation begins, wrap conditional checks in `if` blocks so readers can see which checks run without tracking scattered returns.
+
 Throughout `unsupported_checks/`, keep `config` for the top-level argument. Omit `_config`, `_configs`, `_cfg` and `_cfgs` from local variables and helper parameters. Preserve getter names, types, config keys and user-facing paths. For example, write `automodel = policy.get("automodel_cfg")`.
 
 **Only [cross_section.py](../../../../nemo_rl/config/validation/unsupported_checks/cross_section.py) requires one private helper per feature.**
@@ -86,7 +88,7 @@ Throughout `unsupported_checks/`, keep `config` for the top-level argument. Omit
 - Group all checks for one feature in its helper. Give each helper its own call under `# dispatch checks` in `check_cross_section`.
 - Resolve only general-purpose sections such as `policy`, `generation`, `data` and `env` in `check_cross_section` and pass them to the helpers that use them.
 - Pass `config` directly to helpers that need feature-specific or algorithm-specific settings. Read those settings inside the helper.
-- Keep early returns inside the helper so a missing generation section cannot skip unrelated checks.
+- If only one feature needs a config section, handle its absence at the start of that feature's helper so other checks still run.
 
 ```text
 check_cross_section(config, entrypoint):

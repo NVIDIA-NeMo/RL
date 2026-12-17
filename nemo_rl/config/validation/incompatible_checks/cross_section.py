@@ -124,49 +124,50 @@ def _check_resources(
                 "policy_nodes must be > 0 after reserving OPD teacher nodes."
             )
 
-    if colocated["enabled"]:
-        return
+    # non-colocated generation
+    if not colocated["enabled"]:
+        # resolve config
+        resources = colocated.get("resources") or {}
+        nodes = resources.get("num_nodes")
+        gpus = resources.get("gpus_per_node")
+        path = "policy.generation.colocated.resources"
 
-    # resolve config
-    resources = colocated.get("resources") or {}
-    nodes = resources.get("num_nodes")
-    gpus = resources.get("gpus_per_node")
-    path = "policy.generation.colocated.resources"
+        # shared node
+        if policy_nodes == 1:
+            if gpus is None or gpus <= 0:
+                raise ValueError(
+                    f"{path}.gpus_per_node must be explicitly set to a value > 0 when policy_nodes = 1."
+                )
 
-    # shared node
-    if policy_nodes == 1:
-        if gpus is None or gpus <= 0:
-            raise ValueError(
-                f"{path}.gpus_per_node must be explicitly set to a value > 0 when policy_nodes = 1."
-            )
+            # inference nodes
+            if nodes not in (None, 1):
+                raise ValueError(
+                    f"{path}.num_nodes must be 1 or set to null when policy_nodes = 1."
+                )
 
-        # inference nodes
-        if nodes not in (None, 1):
-            raise ValueError(
-                f"{path}.num_nodes must be 1 or set to null when policy_nodes = 1."
-            )
+            # training gpus
+            if gpus >= policy_gpus:
+                raise ValueError(
+                    "Not enough GPUs for training after reserving non-colocated generation resources."
+                )
+        else:
+            # dedicated inference nodes
+            if nodes is None or nodes <= 0:
+                raise ValueError(
+                    f"{path}.num_nodes must be > 0 for multi-node generation."
+                )
 
-        # training gpus
-        if gpus >= policy_gpus:
-            raise ValueError(
-                "Not enough GPUs for training after reserving non-colocated generation resources."
-            )
-    else:
-        # dedicated inference nodes
-        if nodes is None or nodes <= 0:
-            raise ValueError(f"{path}.num_nodes must be > 0 for multi-node generation.")
+            # full-node allocation
+            if gpus != cluster.gpus_per_node:
+                raise ValueError(
+                    f"{path}.gpus_per_node must be explicitly set and equal to cluster.gpus_per_node."
+                )
 
-        # full-node allocation
-        if gpus != cluster.gpus_per_node:
-            raise ValueError(
-                f"{path}.gpus_per_node must be explicitly set and equal to cluster.gpus_per_node."
-            )
-
-        # training nodes
-        if nodes >= policy_nodes:
-            raise ValueError(
-                "Non-colocated generation requires both training and inference resources."
-            )
+            # training nodes
+            if nodes >= policy_nodes:
+                raise ValueError(
+                    "Non-colocated generation requires both training and inference resources."
+                )
 
 
 def check_cross_section(config: BaseModel, *, entrypoint: EntryPoint) -> None:
