@@ -16,6 +16,7 @@
 import json
 import os
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -32,7 +33,10 @@ def test_project_configs_validate(config_path):
     from nemo_rl.config import EntryPoint, validate_config
     from nemo_rl.utils.config import load_config
 
-    config = OmegaConf.to_container(load_config(str(config_path)), resolve=True)
+    config = cast(
+        dict[str, Any],
+        OmegaConf.to_container(load_config(str(config_path)), resolve=True),
+    )
     validate_config(config, entrypoint=EntryPoint.NONE, config_type=MasterConfig)
 
 

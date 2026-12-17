@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import TypeVar
+from typing import Any, TypeVar
 
 from pydantic import BaseModel
 
@@ -25,12 +25,9 @@ ConfigT = TypeVar("ConfigT", bound=BaseModel)
 
 
 def validate_config(
-    config: object, *, entrypoint: EntryPoint, config_type: type[ConfigT]
+    config: dict[str, Any], *, entrypoint: EntryPoint, config_type: type[ConfigT]
 ) -> ConfigT:
     """Validate a resolved configuration and return the model used by the entrypoint."""
-    if not isinstance(config, dict):
-        raise ValueError("Expected a dictionary at the root of the resolved config.")
-
     # Eval datasets do not use the training data.train layout.
     if entrypoint != EntryPoint.EVAL:
         check_outdated_config(config)

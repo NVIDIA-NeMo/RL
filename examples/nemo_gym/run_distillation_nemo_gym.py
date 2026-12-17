@@ -15,6 +15,7 @@
 import argparse
 import os
 import pprint
+from typing import Any, cast
 
 # Increase the W&B single object size warning threshold. Initially 100_000 (100 KB) -> 10_000_000 (10 MB)
 import wandb.util
@@ -80,7 +81,7 @@ def main() -> None:
         print(f"Overrides: {overrides}")
         config = parse_hydra_overrides(config, overrides)
 
-    config = OmegaConf.to_container(config, resolve=True)
+    config = cast(dict[str, Any], OmegaConf.to_container(config, resolve=True))
     config = validate_config(
         config, entrypoint=EntryPoint.DISTILLATION, config_type=MasterConfig
     )

@@ -30,6 +30,7 @@ Notes:
 
 import argparse
 import os
+from typing import Any, cast
 
 from omegaconf import OmegaConf
 from rich.pretty import pprint
@@ -226,7 +227,7 @@ if __name__ == "__main__":
         print(f"Overrides: {overrides}")
         config = parse_hydra_overrides(config, overrides)
 
-    config = OmegaConf.to_container(config, resolve=True)
+    config = cast(dict[str, Any], OmegaConf.to_container(config, resolve=True))
     config = validate_config(
         config, entrypoint=EntryPoint.NONE, config_type=MasterConfig
     )

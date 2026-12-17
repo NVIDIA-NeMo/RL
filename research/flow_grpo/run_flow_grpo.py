@@ -16,6 +16,7 @@
 import argparse
 import os
 import pprint
+from typing import Any, cast
 
 from flow_grpo.actor_environments import REWARD_WORKER, register_actor_environments
 from flow_grpo.algorithms.flow_grpo import (
@@ -69,7 +70,7 @@ def main() -> None:
     cfg = load_config(args.config)
     if overrides:
         cfg = parse_hydra_overrides(cfg, overrides)
-    cfg = OmegaConf.to_container(cfg, resolve=True)
+    cfg = cast(dict[str, Any], OmegaConf.to_container(cfg, resolve=True))
     print("Final config:")
     pprint.pprint(cfg)
 
