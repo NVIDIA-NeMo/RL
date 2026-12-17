@@ -522,6 +522,11 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
         draft = get_draft_config(policy)
         is_vlm = policy.get("is_vlm")
         dapo = grpo is not None and grpo.use_dynamic_sampling
+        supported_samplers = (
+            ("in_order",)
+            if streaming
+            else ("in_order", "ready_first", "weight_fifo", "windowed")
+        )
 
         # streaming training
         if grpo is not None and streaming and is_vlm:
@@ -586,7 +591,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 dapo and automodel["pipeline_parallel_size"] != 1
             ),
             "token_capture.enabled": token_capture.enabled,
-            "async_rl.sampler.name": sampler.name != "in_order",
+            "async_rl.sampler.name": sampler.name not in supported_samplers,
             "async_rl.rollout_failure.max_skipped_prompts": failure.max_skipped_prompts,
             "async_rl.rollout_failure.max_consecutive_dropped_prompts": (
                 failure.max_consecutive_dropped_prompts
@@ -599,10 +604,16 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 condition="using SingleController with Automodel",
                 suggestion=(
                     "use full-parameter or LoRA GRPO on text in bf16 or fp32 with TP=1, "
-                    "in_order sampling and no prompt drops, or switch to Megatron. "
+                    f"a supported async_rl.sampler.name ({', '.join(supported_samplers)}), "
+                    "and no prompt drops, or switch to Megatron. "
                     "For VLM, use full-batch, full-parameter GRPO with CP=1 and vLLM. "
                     "For LoRA, set policy.automodel_cfg.lora_cfg.expert_weight_format=unquantized. "
                     "AutoModel DAPO requires PP=1."
+                ),
+                tracking_url=(
+                    "https://github.com/NVIDIA-NeMo/RL/issues/5090"
+                    if "async_rl.sampler.name" in enabled
+                    else None
                 ),
             )
 

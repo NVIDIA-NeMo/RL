@@ -182,7 +182,7 @@ class _ReadyGroupBuffer:
 
     @property
     def start_weight_list(self) -> list[int]:
-        return [0] * len(self.meta_list)
+        return [meta.tags[0]["weight_version"] for meta in self.meta_list]
 
     def training_owned_group_ids(self) -> set[str]:
         return set()
@@ -192,7 +192,7 @@ class _ReadyGroupBuffer:
     ) -> None:
         del group_ids, completed_version
 
-    def add_groups(self, count: int) -> None:
+    def add_groups(self, count: int, *, weight_version: int = 0) -> None:
         for _ in range(count):
             group = f"group-{self._groups_added}"
             self._groups_added += 1
@@ -202,7 +202,7 @@ class _ReadyGroupBuffer:
                     task_name=None,
                     sample_ids=[f"{group}_g{i}" for i in range(self._generations)],
                     sequence_lengths=[16] * self._generations,
-                    tags=[{"weight_version": 0, GROUP_ID_TAG: group}]
+                    tags=[{"weight_version": weight_version, GROUP_ID_TAG: group}]
                     * self._generations,
                 )
             )
