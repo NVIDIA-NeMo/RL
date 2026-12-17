@@ -17,8 +17,8 @@ The Megatron generation worker installs these two adapters on the dynamic
 inference engine of the model-parallel coordinator:
 
 - ``TQMegatronPromptPreparer`` resolves a Gym-authorized ``staging_chain``
-  prefix from TransferQueue and splices it into the rendered prompt before
-  the engine admits the request.
+  prefix from TransferQueue and joins it to the request's suffix using token
+  append, an enabled chat bridge, or the default prefix splice before admission.
 - ``TQMegatronTokenStager`` canonicalizes the finished completion through
   Gym's capture core and writes the same TQ row the vLLM worker writes.
 
@@ -48,6 +48,7 @@ from nemo_rl.experience.route_assembly import (
     boundary_route_rows,
 )
 from nemo_rl.models.generation.openai_server_utils import replace_prefix_tokens
+from nemo_rl.models.generation.tito import TITO_APPEND_FIELD, bridge_suffix
 from nemo_rl.utils.routed_experts_codec import encode_routed_experts
 
 if TYPE_CHECKING:
@@ -127,14 +128,23 @@ class TQMegatronPromptPreparer:
     Same shape as the vLLM worker's ``_resolve_admission_prefix``:
     ``prepare_prompt`` resolves the admission through
     ``resolve_admission_prefix_chains`` over a worker-local ``ChainPrefixCache``,
-    then splices the result with the shared ``replace_prefix_tokens`` using the
-    rendered prior-turn tokens and EOS ids the Megatron endpoint carried in
-    ``offload_params``.
+    then prepends it to submitted suffix tokens for ``ng_tito_append`` requests.
+    For rendered chat prompts, it uses ``bridge_suffix`` when enabled or the
+    default ``replace_prefix_tokens`` with the endpoint's prior-turn tokens and
+    EOS ids in ``offload_params``.
     """
 
-    def __init__(self, source: TQTokenSource) -> None:
+    def __init__(self, source: TQTokenSource, *, bridge: bool) -> None:
+        """Resolve prefixes from ``source``.
+
+        Args:
+            source: Reads staged calls.
+            bridge: Continue a chat request with ``bridge_suffix`` instead of
+                ``replace_prefix_tokens``.
+        """
         # Same cached chain resolution as the vLLM worker (see ChainPrefixCache).
         self._chain_prefix = ChainPrefixCache(source)
+        self._bridge = bridge
 
     def prepare_prompt(
         self,
@@ -142,7 +152,7 @@ class TQMegatronPromptPreparer:
         *,
         offload_params: dict[str, Any] | None = None,
     ) -> RequestPromptPreparationResult:
-        """Resolve the admission's staged prefix and splice it into the prompt.
+        """Resolve the admission's staged prefix and prepare its continuation.
 
         Returns the prompt unchanged when ``offload_params`` carries no
         ``ng_capture`` admission or the admission is text mode; a text-mode
@@ -151,11 +161,13 @@ class TQMegatronPromptPreparer:
         itself. Otherwise the
         admission's ``staging_chain`` (or inline prefix) is resolved through the
         worker-local ``ChainPrefixCache`` into expanded token ids plus the number
-        of media items the parent chain staged. Those ids are spliced over the
-        endpoint's re-rendered history with ``replace_prefix_tokens``, using the
-        template prefix tokens and EOS ids the endpoint placed in
-        ``offload_params``; the splice metadata is skipped only when the
-        endpoint sent none and the admission has no ``staging_chain``.
+        of media items the parent chain staged. A request with ``ng_tito_append``
+        carries only the suffix tokens: the resolved prefix is prepended to it,
+        and simultaneous chat splice metadata is rejected. Otherwise, chat
+        splice metadata selects ``bridge_suffix`` when bridging is enabled or
+        ``replace_prefix_tokens`` by default, using the endpoint's template
+        prefix tokens and EOS ids. Without that metadata, an inline admission
+        keeps its prompt unchanged, while a ``staging_chain`` admission fails.
 
         The returned ``offload_params`` copy is updated with:
 
@@ -173,13 +185,13 @@ class TQMegatronPromptPreparer:
           placeholders after it.
 
         Args:
-            prompt: The endpoint's rendered prompt. Must be a token-id list
-                when a token-in admission is present.
+            prompt: The endpoint's rendered prompt, or submitted suffix tokens
+                for ``ng_tito_append``. A token-in admission requires a token-id list.
             offload_params: Request metadata the endpoint attached; may carry
                 the Gym admission and the prompt splice metadata.
 
         Returns:
-            The (possibly spliced) prompt and the updated ``offload_params``.
+            The prepared prompt and the updated ``offload_params``.
 
         Raises:
             ValueError: The resolved prefix length differs from the admission's
@@ -249,7 +261,14 @@ class TQMegatronPromptPreparer:
             PREFIX_TEMPLATE_TOKEN_IDS_FIELD
         )
         eos_token_ids = updated_offload_params.get(PREFIX_EOS_TOKEN_ID_FIELD)
-        if template_prefix_token_ids is not None or eos_token_ids is not None:
+        if updated_offload_params.get(TITO_APPEND_FIELD) is True:
+            if template_prefix_token_ids is not None or eos_token_ids is not None:
+                raise ValueError(
+                    "A token-in/token-out request carries the tokens after its "
+                    "parent, not a rendered history to splice"
+                )
+            prompt = prefix_token_ids + prompt
+        elif template_prefix_token_ids is not None or eos_token_ids is not None:
             if not isinstance(template_prefix_token_ids, list) or any(
                 type(token_id) is not int for token_id in template_prefix_token_ids
             ):
@@ -262,13 +281,24 @@ class TQMegatronPromptPreparer:
                 or any(type(token_id) is not int for token_id in eos_token_ids)
             ):
                 raise ValueError("MInf capture request carries no valid EOS token ids")
-            prompt = replace_prefix_tokens(
-                tokenizer=None,
-                model_prefix_token_ids=prefix_token_ids,
-                template_prefix_token_ids=template_prefix_token_ids,
-                template_token_ids=prompt,
-                eos_token_id=eos_token_ids,
-            )
+            if self._bridge:
+                prompt = prefix_token_ids + bridge_suffix(
+                    parent_token_ids=prefix_token_ids,
+                    rendered_token_ids=prompt,
+                    turn_close_token_ids=(
+                        eos_token_ids
+                        if isinstance(eos_token_ids, list)
+                        else [eos_token_ids]
+                    ),
+                )
+            else:
+                prompt = replace_prefix_tokens(
+                    tokenizer=None,
+                    model_prefix_token_ids=prefix_token_ids,
+                    template_prefix_token_ids=template_prefix_token_ids,
+                    template_token_ids=prompt,
+                    eos_token_id=eos_token_ids,
+                )
         elif admission.staging_chain:
             raise ValueError(
                 "MInf staged-prefix request carries no prompt splice metadata"
