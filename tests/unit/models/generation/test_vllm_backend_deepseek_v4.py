@@ -50,11 +50,15 @@ def test_collective_reload_api_guard(monkeypatch, model_type, fp8_enabled):
 
     if model_type == "deepseek_v4" and fp8_enabled:
         with pytest.raises(RuntimeError, match="Set refit_with_reload_api=False"):
-            ext._update_weights_from_collective(refit_with_reload_api=True)
+            ext._update_weights_from_collective(
+                refit_with_reload_api=True, refit_per_tensor_sources=False
+            )
         receiver.assert_not_called()
         ext.model_runner.reload_weights.assert_not_called()
     else:
-        assert ext._update_weights_from_collective(refit_with_reload_api=True)
+        assert ext._update_weights_from_collective(
+            refit_with_reload_api=True, refit_per_tensor_sources=False
+        )
         receiver.assert_called_once()
         ext.model_runner.reload_weights.assert_called_once()
 

@@ -622,6 +622,8 @@ policy:
       # false: use NeMo-RL's legacy refit loader; true: opt into vLLM reload_weights for generic refit.
       # Per-token NVFP4 rollout uses native reload automatically over the default transport (CUDA IPC / NCCL).
       refit_with_reload_api: false
+      # false: rank 0 sends every tensor of the NCCL refit; true: the policy names the sender of each.
+      refit_per_tensor_sources: false
       tensor_parallel_size: 1
       pipeline_parallel_size: 1
       expert_parallel_size: 1  # When EP > 1, EP must be a multiple of TP since vLLM's EP = DP * TP

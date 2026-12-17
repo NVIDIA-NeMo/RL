@@ -35,6 +35,18 @@ def test_producer_rejects_nonpositive_buffer_size(buffer_size_bytes):
         )
 
 
+def test_producer_rejects_sources_with_legacy_packing():
+    with pytest.raises(ValueError, match="sourced=True"):
+        packed_broadcast_producer(
+            iterator=iter([]),
+            group=None,
+            src=0,
+            post_iter_func=lambda x: x,
+            use_legacy_packing=True,
+            sources=[],
+        )
+
+
 class MockCommunicationGroup:
     """Mock communication group for testing broadcast operations."""
 
@@ -386,76 +398,185 @@ def test_packed_broadcast_multiple_batches():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
-def test_packed_broadcast_producer_carries_export_dependency_across_streams(
-    monkeypatch,
-):
-    """Each buffer's stream must wait for the previous buffer's export before packing.
+def test_packed_broadcast_producer_exports_on_the_callers_stream(monkeypatch):
+    """The export and the packing run on the caller's stream, the broadcasts on side streams.
 
-    ``full_tensor()`` registers the completion of its all-gather only on the
-    stream that was current when it ran. When the iterator yields several views
-    of one gathered tensor (per-expert weights) and the packer switches streams
-    between them, the new stream has to inherit that dependency, and it must do
-    so through an event recorded *before* the previous broadcast so the two
-    buffers still overlap. The old code only synchronized the reused buffer's
-    own stream and fails this test.
+    Tensors made on a side stream cannot reuse the memory the caller's stream
+    holds cached. Each broadcast's stream must wait for the caller's stream
+    after the export of its buffer, and consecutive buffers alternate side
+    streams so that packing one overlaps the broadcast of the one before.
     """
     # Streams are identified by their CUDA handle: torch.cuda.current_stream()
-    # returns a fresh Python wrapper on every call, so object identity would
-    # never match the Stream objects the packer holds.
-    events: list = []  # ("record", event_id, cuda_stream) / ("wait", cuda_stream, event_id) / ("broadcast", cuda_stream)
+    # returns a fresh Python wrapper on every call.
+    events: list = []  # ("export", stream) / ("wait", waiting, waited) / ("broadcast", stream)
 
-    real_event_cls = torch.cuda.Event
+    real_wait_stream = torch.cuda.Stream.wait_stream
 
-    class _Event(real_event_cls):
-        def record(self, stream=None):
-            stream = stream if stream is not None else torch.cuda.current_stream()
-            events.append(("record", id(self), stream.cuda_stream))
-            return super().record(stream)
+    def wait_stream(self, stream):
+        events.append(("wait", self.cuda_stream, stream.cuda_stream))
+        return real_wait_stream(self, stream)
 
-    real_wait_event = torch.cuda.Stream.wait_event
-
-    def wait_event(self, event):
-        events.append(("wait", self.cuda_stream, id(event)))
-        return real_wait_event(self, event)
-
-    monkeypatch.setattr(torch.cuda, "Event", _Event)
-    monkeypatch.setattr(torch.cuda.Stream, "wait_event", wait_event)
+    monkeypatch.setattr(torch.cuda.Stream, "wait_stream", wait_stream)
 
     params = [(name, t.cuda()) for name, t in create_mock_model_params()]
+
+    def exported():
+        for item in params:
+            events.append(("export", torch.cuda.current_stream().cuda_stream))
+            yield item
 
     class _Group:
         def broadcast(self, tensor, src):
             events.append(("broadcast", torch.cuda.current_stream().cuda_stream))
 
+    caller = torch.cuda.current_stream().cuda_stream
     with patch(
         "nemo_rl.utils.packed_tensor.get_target_packed_tensor_size",
         return_value=2000,
     ):
         packed_broadcast_producer(
-            iterator=iter(params),
+            iterator=exported(),
             group=_Group(),
             src=0,
             post_iter_func=lambda x: x[1],
             num_buffers=2,
         )
 
+    assert {e[1] for e in events if e[0] == "export"} == {caller}
     broadcasts = [i for i, e in enumerate(events) if e[0] == "broadcast"]
     assert len(broadcasts) >= 3, "need at least one buffer reuse to be meaningful"
-    for prev_b, next_b in zip(broadcasts[:-1], broadcasts[1:]):
-        prev_stream = events[prev_b][1]
-        next_stream = events[next_b][1]
-        assert prev_stream != next_stream, "buffers must alternate streams"
-        # An event recorded on the previous stream before its broadcast ...
-        recorded = {
-            e[1] for e in events[:prev_b] if e[0] == "record" and e[2] == prev_stream
-        }
-        # ... is waited on by the next stream before the next broadcast.
-        waited = {
-            e[2]
-            for e in events[prev_b:next_b]
-            if e[0] == "wait" and e[1] == next_stream
-        }
-        assert recorded & waited, (
-            "next buffer's stream did not wait on an export event recorded on the "
-            "previous stream before the previous broadcast"
+    previous_stream = None
+    for b in broadcasts:
+        stream = events[b][1]
+        assert stream != caller, "a broadcast ran on the caller's stream"
+        assert stream != previous_stream, "buffers must alternate streams"
+        previous_stream = stream
+        last_export = max(i for i, e in enumerate(events[:b]) if e[0] == "export")
+        assert ("wait", stream, caller) in events[last_export:b], (
+            "a broadcast's stream did not wait for the caller's stream after the "
+            "export of its buffer"
+        )
+
+
+class SourcedGroup:
+    """One rank of a refit group; every broadcast reads what its sender sent.
+
+    Ranks run one after another and share ``sent``, the buffer of each
+    broadcast keyed by its position, recorded by the rank that sends it. A
+    receiving rank gets that buffer if its sender has already run.
+    """
+
+    def __init__(self, rank, sent):
+        self.rank = rank
+        self.sent = sent
+        self.calls = []
+
+    def broadcast(self, tensor, src):
+        position = len(self.calls)
+        self.calls.append((src, tensor.numel()))
+        if self.rank == src:
+            self.sent[position] = (src, tensor.clone())
+        elif position in self.sent:
+            sender, sent = self.sent[position]
+            assert sender == src
+            tensor.copy_(sent)
+
+
+def owned_params(params, sources, rank):
+    """The params as a rank exports them: a meta tensor where another rank sends."""
+    for (name, tensor), source in zip(params, sources):
+        yield name, tensor if source == rank else tensor.to("meta")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_packed_broadcast_sources_roundtrip():
+    """Tensors sent by several ranks arrive bitwise equal and in order.
+
+    A buffer holds the tensors of one sender, and every rank, sender or not,
+    makes the same broadcasts with the same sizes and senders.
+    """
+    params = [(name, tensor.cuda()) for name, tensor in create_mock_model_params()]
+    sources = [0, 1, 1, 2, 0, 2, 2]
+    sent = {}
+    producers = [SourcedGroup(rank, sent) for rank in range(3)]
+    consumer_group = SourcedGroup(3, sent)
+    unpacked = []
+    with patch(
+        "nemo_rl.utils.packed_tensor.get_target_packed_tensor_size",
+        return_value=2000,
+    ):
+        for group in producers:
+            packed_broadcast_producer(
+                iterator=owned_params(params, sources, group.rank),
+                group=group,
+                src=0,
+                post_iter_func=lambda x: x[1],
+                sources=sources,
+            )
+        packed_broadcast_consumer(
+            iterator=iter(create_mock_state_dict_info(params).items()),
+            group=consumer_group,
+            src=0,
+            post_unpack_func=unpacked.extend,
+            sourced=True,
+        )
+
+    # The sources, then buffers of [800], [40], [2400], [80], [2400], [2+80] bytes.
+    assert consumer_group.calls == [
+        (0, len(sources)),
+        (0, 800),
+        (1, 40),
+        (1, 2400),
+        (2, 80),
+        (0, 2400),
+        (2, 82),
+    ]
+    assert all(group.calls == consumer_group.calls for group in producers)
+    assert [name for name, _ in unpacked] == [name for name, _ in params]
+    for (_, received), (_, original) in zip(unpacked, params):
+        assert received.dtype == original.dtype
+        assert torch.equal(received, original)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_packed_broadcast_producer_rejects_sources_that_differ_from_src():
+    params = [(name, tensor.cuda()) for name, tensor in create_mock_model_params()]
+    sources = [0] * len(params)
+    sent = {}
+    packed_broadcast_producer(
+        iterator=iter(params),
+        group=SourcedGroup(0, sent),
+        src=0,
+        post_iter_func=lambda x: x[1],
+        buffer_size_bytes=2000,
+        sources=sources,
+    )
+
+    with pytest.raises(ValueError, match="names other senders"):
+        packed_broadcast_producer(
+            iterator=iter(params),
+            group=SourcedGroup(1, sent),
+            src=0,
+            post_iter_func=lambda x: x[1],
+            buffer_size_bytes=2000,
+            sources=[1] + sources[1:],
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize(
+    ("num_sources", "message"), [(6, "more tensors"), (8, "fewer tensors")]
+)
+def test_packed_broadcast_producer_rejects_a_source_count_that_differs(
+    num_sources, message
+):
+    params = [(name, tensor.cuda()) for name, tensor in create_mock_model_params()]
+    with pytest.raises(ValueError, match=message):
+        packed_broadcast_producer(
+            iterator=iter(params),
+            group=SourcedGroup(0, {}),
+            src=0,
+            post_iter_func=lambda x: x[1],
+            buffer_size_bytes=2000,
+            sources=[0] * num_sources,
         )
