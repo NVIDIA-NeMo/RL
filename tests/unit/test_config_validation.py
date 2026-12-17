@@ -51,6 +51,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 )
 from nemo_rl.algorithms.single_controller_utils.simulator import SimulatorConfig
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.outdated_checks import check_outdated_config
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.evals.eval import MasterConfig as EvalMasterConfig
@@ -393,6 +394,8 @@ def test_shipped_config(config_file: str, subtests: pytest.Subtests) -> None:
                 config_file, deepcopy(config)
             )
         if entrypoint is not None:
+            with subtests.test(check="incompatible_config"):
+                check_incompatible_config(master_config, entrypoint=entrypoint)
             with subtests.test(check="unsupported_feature"):
                 check_unsupported_feature(master_config, entrypoint=entrypoint)
         with subtests.test(check="tp_size_accuracy"):
