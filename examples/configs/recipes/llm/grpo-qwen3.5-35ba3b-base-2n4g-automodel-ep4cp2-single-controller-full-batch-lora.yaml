@@ -12,9 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-defaults: grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16cp2-single-controller-full-batch.yaml
+defaults: grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16-single-controller-full-batch.yaml
 policy:
+  make_sequence_length_divisible_by: 128
+  optimizer:
+    kwargs:
+      lr: 1.0e-05
   automodel_cfg:
+    context_parallel_size: 2
+    expert_parallel_size: 4
     lora_cfg:
       enabled: true
       dim: 32
@@ -22,9 +28,19 @@ policy:
       target_modules: ["*self_attn.*_proj", "*mlp.experts"]
   generation:
     lora_refit_mode: merged
+    vllm_cfg:
+      tensor_parallel_size: 1
+      expert_parallel_size: 1
+      enforce_eager: false
+    colocated:
+      resources:
+        gpus_per_node: ${cluster.gpus_per_node}
 checkpointing:
-  checkpoint_dir: results/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16cp2-single-controller-full-batch-lora
+  checkpoint_dir: results/grpo-qwen3.5-35ba3b-base-2n4g-automodel-ep4cp2-single-controller-full-batch-lora
 logger:
-  log_dir: logs/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16cp2-single-controller-full-batch-lora
+  log_dir: logs/grpo-qwen3.5-35ba3b-base-2n4g-automodel-ep4cp2-single-controller-full-batch-lora
   wandb:
-    name: grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16cp2-single-controller-full-batch-lora
+    name: grpo-qwen3.5-35ba3b-base-2n4g-automodel-ep4cp2-single-controller-full-batch-lora
+cluster:
+  num_nodes: 2
+  gpus_per_node: 4
