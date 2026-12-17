@@ -991,8 +991,7 @@ class RolloutReassembler:
         every row, placeholders included, publishes them as ``reward/<name>``
         columns the way ``record_to_train_batch`` does. A rollout that lacks a
         component another rollout of the group has gets 0.0 for it. Forest
-        segments share their logical owner's components; execution padding
-        publishes zeros.
+        segments share their logical owner's components. Step padding is zeroed later.
         """
         assert len(rollout_ids) == len(receipts) == len(rewards) == len(mask_sample), (
             "rollout_ids, receipts, rewards, and mask_sample must be parallel"
@@ -1522,19 +1521,10 @@ class RolloutReassembler:
         }
         if logical is not None and component_columns:
             slots = torch.tensor(
-                [
-                    tag["logical_slot"] if tag["logical_slot"] is not None else 0
-                    for tag in logical.tags
-                ],
-                dtype=torch.long,
-            )
-            padding = torch.tensor(
-                [tag["is_execution_padding"] for tag in logical.tags],
-                dtype=torch.bool,
+                [tag["logical_slot"] for tag in logical.tags], dtype=torch.long
             )
             component_columns = {
-                name: values[slots].masked_fill(padding, 0.0)
-                for name, values in component_columns.items()
+                name: values[slots] for name, values in component_columns.items()
             }
         train_batch.update(component_columns)
         if sampler_topk_token_ids is not None:

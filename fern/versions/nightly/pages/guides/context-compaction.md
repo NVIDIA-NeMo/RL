@@ -1,9 +1,9 @@
 ---
 title: "Context compaction with framework-owned training rows"
 ---
-This opt-in SingleController GRPO and PPO path lets a harness rewrite its semantic history while NeMo-RL owns the resulting training rows. It builds on the ordinary worker token/media capture path. It does not patch upstream vLLM.
+This opt-in SingleController GRPO, GDPO and PPO path lets a harness rewrite its semantic history while NeMo-RL owns the resulting training rows. It builds on the ordinary worker token/media capture path. It does not patch upstream vLLM.
 
-The underlying mechanism is **forest training**: selected captured calls become training paths with one reward per logical rollout. GRPO shares one advantage across the rollout's rows, while PPO runs GAE on each row. Compaction is one use case; branches and independent context roots use the same reconstruction.
+The underlying mechanism is **forest training**: selected captured calls become training paths with one reward per logical rollout. GRPO and GDPO share one advantage across the rollout's rows, while PPO runs GAE on each row. Compaction is one use case; branches and independent context roots use the same reconstruction.
 The walkthrough below uses the default `returned_history` selection policy.
 
 The editable SVG figures below are adapted from Terry Kong’s review illustrations: [data flow](https://terrykong.github.io/gh-pages-poc/terryk/pr-4124-data-flow.html), [calls to rows](https://terrykong.github.io/gh-pages-poc/terryk/pr-4124-calls-to-rows.html), [compaction guards](https://terrykong.github.io/gh-pages-poc/terryk/pr-4124-dropped-group.html), and [batch size](https://terrykong.github.io/gh-pages-poc/terryk/pr-4124-cc-batch-size.html). The reference figures retain his layout and visual conventions, updated for the implementation described here; the three introductory figures expand the same example step by step. Token IDs and row counts in the figures are illustrative.
@@ -40,7 +40,7 @@ Now the harness rewrites its next context before call 3, then rejects call 4 and
 
 ![Complete capture graph, accepted-history selection, backward endpoint walks and two reconstructed training rows.](../assets/context-compaction/selecting-training-rows.svg)
 
-RL selects calls using the returned history, finds endpoints in that selected graph, and reconstructs two rows. Those rows belong to one logical rollout with one reward; GRPO shares one advantage across them, while PPO runs GAE on each row. The rewritten prompt is conditioning context, not a newly generated span eligible for loss in call 3.
+RL selects calls using the returned history, finds endpoints in that selected graph, and reconstructs two rows. Those rows belong to one logical rollout with one reward; GRPO and GDPO share one advantage across them, while PPO runs GAE on each row. The rewritten prompt is conditioning context, not a newly generated span eligible for loss in call 3.
 
 ### Detailed ownership and validation rules
 
@@ -104,7 +104,7 @@ Completed attempt receipts retain unselected records for cleanup. Before publica
 
 ## Configuration and supported scope
 
-Enable `token_capture.enabled: true` and `token_capture.forest.enabled: true` on a SingleController GRPO or PPO configuration. The Forest keys live in the `token_capture.forest` block and apply only while it is enabled. The former `token_capture.context_compaction` and `token_capture.forest_training` keys are now `token_capture.forest.enabled`, and `token_capture.selection_policy` is now `token_capture.forest.selection_policy`; the old keys are rejected with a migration message. For the included example, select Gym's `simple_agent_with_compaction` and configure its `context_history` policy/guards. RL sets Gym's internal `parent_resolution: source_history` with external `vllm_worker` staging and `rebuild_response: false`. RL also enables Gym's `allow_system_suffix` gate for this backend. This requires Gym's system-suffix support (Gym PR #5771); older Gym versions reject the automatically enabled gate at startup.
+Enable `token_capture.enabled: true` and `token_capture.forest.enabled: true` on a SingleController GRPO, GDPO or PPO configuration. The Forest keys live in the `token_capture.forest` block and apply only while it is enabled. The former `token_capture.context_compaction` and `token_capture.forest_training` keys are now `token_capture.forest.enabled`, and `token_capture.selection_policy` is now `token_capture.forest.selection_policy`; the old keys are rejected with a migration message. For the included example, select Gym's `simple_agent_with_compaction` and configure its `context_history` policy/guards. RL sets Gym's internal `parent_resolution: source_history` with external `vllm_worker` staging and `rebuild_response: false`. RL also enables Gym's `allow_system_suffix` gate for this backend. This requires Gym's system-suffix support (Gym PR #5771); older Gym versions reject the automatically enabled gate at startup.
 
 Appended system messages reuse captured tokens only when the full rendered prompt starts with the separately rendered historical prefix; otherwise capture starts a new root with the complete prompt. A harness that adds system messages after an answer needs a chat template that keeps them in place. Captured calls whose template drops or moves such an instruction are rejected with HTTP 400 and `system_message_reordered`, in both forest and ordinary token-in capture.
 
@@ -115,7 +115,7 @@ The compatibility check adds one text-only marker render for a captured call wit
 - `returned_history` (default) matches ordinary returned history or call references to capture records. It preserves the existing evidence requirements and excludes calls absent from that history.
 - `all_captured` includes recorded calls across abandoned retries and independent branches. Unscored leaves with `failed` or `unknown` status, or an `incomplete` status with a non-length finish reason such as `content_filter`, are excluded.
   These calls remain selected if they have children or are the scored call, so completion checks can mask the rollout. Missing required completion metadata remains an error. Length-limited calls remain eligible, subject to the existing logical-rollout `overlong_filtering` policy. This policy does not require the full execution history. The scored terminal is named by `terminal_response_id` or the returned response's identity/content; without such a witness, the parent-link heuristic prefers roots with children, chooses the earliest-admitted eligible root, and follows continuations to a single leaf. A declared terminal that no witness confirms, or a rollout neither stage resolves (such as a fork on that path), is masked; `finalize/terminal_not_identified_rollouts` counts these rollouts.
-  For `A → B` and `A → C`, both branches train; it does not choose the latest sibling. Shared `A` contributes loss once, and both rows share the rollout's reward; GRPO also shares its advantage, while PPO runs GAE on each row.
+  For `A → B` and `A → C`, both branches train; it does not choose the latest sibling. Shared `A` contributes loss once, and both rows share the rollout's reward; GRPO and GDPO also share one advantage, while PPO runs GAE on each row.
 
 `token_capture.forest.max_rows_per_rollout` caps physical Forest rows per rollout, before execution padding, for any selection policy. `null` (the default) keeps every row. When the plan exceeds the limit, retain the first planned row containing the scored call and the first N-1 other rows, kept in planning order. A fork under one root can produce multiple rows and each counts toward the limit; `finalize/segments_dropped_by_cap` counts the dropped rows. Capture-status, completion-metadata, and parent-link checks, together with rollout-level truncation, still cover all selected calls. Staged data is fetched and verified (including token/hash checks) only for retained paths, unless `penalty_scope: all_segments` runs a token penalty or `mask_uncontinued_roots: true` enables root masking. In either case, dropped rows are also verified. A dropped row that fails verification masks the rollout under the default owner scope; under `owner_failure_scope: row`, it does not invalidate a verified scored row and is excluded from token penalties. Verified capped rows remain eligible for token penalties unless identified as uncontinued roots. The cap does not change terminal attribution or bypass the checks that run before row limiting.
 
@@ -166,7 +166,7 @@ The learner must use non-interleaved Megatron with fixed batches or ordinary seq
 
 `g` labels the prompt group, `r` a rollout within that group, and `s` a reconstructed training segment (physical row) within that rollout. For example, `g1·r0·s1` is the second segment of rollout `r0` in prompt group `g1`.
 
-The figure illustrates fixed-batch padding, computed once per training batch using data-parallel size and compatible microbatch sizes. With packing, the row count only needs to be divisible by the data-parallel size; the existing packer balances the resulting bins. Logical rewards remain per rollout; GRPO shares one advantage across the rollout's rows, while PPO runs GAE on each row. Padding has no reward vote or loss. Packing preserves separate attention contexts for the rows and does not share prefix computation. Model-specific packing restrictions still apply.
+The figure illustrates fixed-batch padding, computed once per training batch using data-parallel size and compatible microbatch sizes. With packing, the row count only needs to be divisible by the data-parallel size; the existing packer balances the resulting bins. Logical rewards remain per rollout; GRPO and GDPO share one advantage across the rollout's rows, while PPO runs GAE on each row. Padding has no reward vote or loss. Packing preserves separate attention contexts for the rows and does not share prefix computation. Model-specific packing restrictions still apply.
 
 Optional `grpo.advantage_clip_low` and `grpo.advantage_clip_high` clamp each logical rollout's advantage before it is broadcast to its rows. Filtered owners and execution padding retain zero advantages, even when zero lies outside the configured clipping interval.
 
@@ -179,7 +179,7 @@ Optional `token_capture.min_valid_fraction_per_group` compares the fraction of v
 
 With PPO, the critic scores every physical row and GAE runs per row with that row's own values; every row of a logical rollout carries the rollout's reward. The logical rollout still decides validity as above. By default (`ppo.masked_reward_policy: exclude`), GAE and advantage whitening exclude loss-masked rows. SingleController PPO's `include` policy retains verified real response tokens for GAE and whitening without changing policy or critic loss masks; execution padding remains excluded. The critic trains on all of a step's rows as one optimizer step, and execution padding is sized for both the policy's and the critic's data-parallel and microbatch shapes. Forest PPO requires `ppo.value_training_mode: whole_batch`. Each physical row is its own GAE episode: the reward sits on the row's last response token and values do not bootstrap across rows, which matters when `gae_lambda < 1`.
 
-Batch cardinality counts logical rollouts; GRPO advantages are per logical rollout, PPO advantages are per physical row. The environment-filtered metric also counts each flagged rollout once, excluding padding. By default, any selected generation stopping for a length limit marks the entire rollout truncated; `grpo.overlong_filtering` or `ppo.overlong_filtering` then excludes all its rows. With `owner_failure_scope: row`, only paths containing a length stop are filtered; termination metrics still count each logical rollout once. This differs from checking only whether the final physical row reaches the sequence limit. Reward shaping and message-level advantage overrides remain unsupported for forest training. Reward penalties apply once per logical rollout: text checks read the scored response, token checks the scored segment up to the scored call, and `token_capture.forest.penalty_scope: all_segments` also checks every other segment in full, including rows dropped by `max_rows_per_rollout`. Future length penalties must use the rollout's total generated tokens across all rows, preserving one reward per logical rollout.
+Batch cardinality counts logical rollouts; GRPO and GDPO advantages are per logical rollout, PPO advantages are per physical row. The environment-filtered metric also counts each flagged rollout once, excluding padding. By default, any selected generation stopping for a length limit marks the entire rollout truncated; `grpo.overlong_filtering` or `ppo.overlong_filtering` then excludes all its rows. With `owner_failure_scope: row`, only paths containing a length stop are filtered; termination metrics still count each logical rollout once. This differs from checking only whether the final physical row reaches the sequence limit. Reward shaping and message-level advantage overrides remain unsupported for forest training. Reward penalties apply once per logical rollout: text checks read the scored response, token checks the scored segment up to the scored call, and `token_capture.forest.penalty_scope: all_segments` also checks every other segment in full, including rows dropped by `max_rows_per_rollout`. Future length penalties must use the rollout's total generated tokens across all rows, preserving one reward per logical rollout.
 
 Forest pads each training batch once to the row multiple; published groups are not padded. Padding repeats the batch's last row with its loss masked out.
 A rollout snapshot taken during a step keeps that step's padding copies; resume deletes them before checking the replay inventory. When a step trains in chunks (streaming GRPO or PPO), each chunk is padded separately.
@@ -193,9 +193,24 @@ Two `token_capture.forest` options change which rows train when part of a rollou
 
 Captured-rollout length metrics are emitted after tensor verification, with one observation per logical rollout. `gen_tokens_per_sample` sums uniquely owned generated tokens across its rows; `max_gen_tokens_per_turn` is the largest actual model generation, and `total_tokens_per_sample` is its longest verified context chain. Rewritten input, shared-prefix copies, and execution padding do not count as generated output. Environment masking does not erase verified generations; unverifiable owners contribute zero. These are generation statistics before learner-side filtering, not counts of tokens ultimately used in the loss.
 
-The implementation supports concurrent capture through Responses and Chat, bounded resampling of definite responses, ordinary text/images supported by the foundation processor path, token-level GRPO, PPO with GAE, and direct route assembly. It retains existing forest-training guards on deferred route assembly, incompatible objectives, message-level advantage overrides and non-unit dataset loss multipliers. Buffered Responses SSE is supported through a non-streaming upstream call. Incremental engine streaming, provider-managed conversation state, assistant prefill, and engine prompt truncation are rejected. Ordinary capture keeps its existing path with the option disabled.
+The implementation supports concurrent capture through Responses and Chat, bounded resampling of definite responses, ordinary text/images supported by the foundation processor path, token-level GRPO and GDPO, PPO with GAE, and direct route assembly. It retains existing forest-training guards on deferred route assembly, incompatible objectives, message-level advantage overrides and non-unit dataset loss multipliers. Buffered Responses SSE is supported through a non-streaming upstream call. Incremental engine streaming, provider-managed conversation state, assistant prefill, and engine prompt truncation are rejected. Ordinary capture keeps its existing path with the option disabled.
 
 Both repositories must use the paired capture schema v3 revision, including the `ReplaySummary` representation on this route. Earlier experimental v3 ledgers that persisted `ReplayContext.items` are rejected, as are prior v2 staged checkpoints; there is no automatic migration of those older capture formats. Source normalization and token/media digest versions are unchanged by the summary representation.
+
+## GDPO reward components
+
+Set `grpo.adv_estimator.name: gdpo` to use Forest training with multiple named reward components. Each rollout's components survive capture and checkpoint recovery and are copied to all of its selected training rows. Missing components are filled with zero, as in ordinary capture. Execution padding carries zeros. At least two named components are required.
+
+```mermaid
+flowchart LR
+    A[Verifier reward components] --> B[Captured result and recovery ledger]
+    B --> C[Forest rows grouped by rollout]
+    C --> D[GDPO on one representative per rollout]
+    D --> E[Shared advantage on selected segments]
+    C --> F[Zero components on execution padding]
+```
+
+GDPO computes each component's baseline and normalization once per logical rollout, then combines the components using `grpo.adv_estimator.reward_weights` and normalizes across participating logical rollouts in the complete training batch. The resulting advantage is shared by the rollout's segments. Segment counts and execution padding do not affect the statistics. Non-finite components or components that disagree between an owner's rows are rejected before reward scaling can hide the disagreement. GDPO requires the full training batch, so advantage sharding and streaming training chunks remain disabled for GDPO.
 
 ## Validation
 
@@ -206,3 +221,32 @@ The functional test is `tests/functional/grpo_async_gym_single_controller_contex
 A focused two-GPU run completed all ten steps: eight logical rollouts produced between eight and seventeen valid rows per step, peak TMPE was 1.02362, peak generation KL error was 0.001031, and reward reached 0.5. This qualifies the BrowseComp tool-result hiding path; it does not replace native-agent policy or multimodal validation.
 
 The capture smoke and BrowseComp compaction test run in both Lfast and L1. They use the committed Gym revision containing the merged shared capture infrastructure from Gym #4128, with matching lockfile metadata, and do not require the optional native compaction-agent migration in Gym #3368.
+
+### GDPO training validation
+
+A three-step functionality run used two RTX A6000 48 GB GPUs with `Qwen/Qwen2.5-1.5B-Instruct`: one GPU for Megatron training and one for vLLM rollouts. Token capture and Forest training were enabled. The run used two prompts per step, four generations per prompt, a maximum sequence length of 2,048 and a generation limit of 256 tokens. The three reward components were correctness, format and schema validity, with weights 1, 0.5 and 0.25. The training worker used PyTorch 2.13.0+cu130; generation used vLLM 0.33.0 with PyTorch 2.14.0+cu130 on Python 3.13.14.
+
+| Step | Training loss | Reward | Gradient norm | Global valid sequences |
+| --- | --- | --- | --- | --- |
+| 1 | 0 | 2 | 0 | 8 |
+| 2 | -0.0097918501 | 1.875 | 5.0790753 | 8 |
+| 3 | 0 | 2 | 0 | 8 |
+
+The original five functional assertions passed: three loss records, finite losses, positive reward, valid training samples and nonzero capture-finalizer activity. The recorded valid logical owner count was positive at each step. Three model/optimizer and data-plane checkpoints saved on local NVMe storage. This smoke test did not measure convergence or verify GPU checkpoint reload.
+
+The selected CPU checks passed 1,295 cases initially. After installing Gym's optional `tenacity==9.1.4` dependency in the isolated test environment, all four previously skipped Aviary run-mode cases passed separately, bringing the selected scope to 1,299 passing cases with no remaining skips. Five GPU rollout integration cases also passed: asynchronous rollout, truncation, original-path agreement, NeMo Gym rollout and NeMo Gym original-path agreement. Ruff checks, import sorting, formatting, shell syntax, whitespace checks and Pyrefly passed; Pyrefly retained the existing baseline of 142 suppressed errors.
+
+The real-capture reward-component regression fails before the compact-result filter preserves `reward_components` and passes with the fix. Numerical owner-level tests cover weighted components, normalization, leave-one-out baselines, masking, reordered rows, unequal segment counts and execution padding.
+
+The Forest GDPO functional command is included in `L1_Functional_Tests_SingleController_2.sh`. To repeat the training and checkpoint-save check in a prepared environment, set `CHECKPOINT_DIR` to a fresh directory on fast local storage and run:
+
+```bash
+bash tests/functional/gdpo_gym_single_controller.sh \
+    ++token_capture.enabled=true \
+    ++token_capture.forest.enabled=true \
+    checkpointing.enabled=true \
+    checkpointing.checkpoint_dir="${CHECKPOINT_DIR}" \
+    checkpointing.save_period=1 \
+    checkpointing.metric_name=null \
+    ++checkpointing.save_data_plane=true
+```

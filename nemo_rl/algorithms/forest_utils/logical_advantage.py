@@ -156,14 +156,15 @@ def build_logical_owner_batch(
                 )
     representatives, validity, group_ids = [], [], []
     row_owner = torch.full((meta.size,), -1, dtype=torch.long, device=rewards.device)
-    for group_index, slots in enumerate(groups.values()):
-        for rows in slots.values():
+    for group_index, (group, slots) in enumerate(groups.items()):
+        for slot, rows in slots.items():
             first = rows[0]
-            if reward_components is not None and any(
-                not torch.equal(values[rows], values[first].expand(len(rows)))
-                for values in reward_components.values()
-            ):
-                raise ValueError("Forest owner rows disagree on reward components")
+            for name, values in (reward_components or {}).items():
+                if not torch.equal(values[rows], values[first].expand(len(rows))):
+                    raise ValueError(
+                        f"Forest owner rows disagree on reward components: {name} "
+                        f"in group {group}, slot {slot}, rows {rows}"
+                    )
             if any(
                 rewards[row] != rewards[first]
                 or not torch.equal(prompt_ids[row], prompt_ids[first])
