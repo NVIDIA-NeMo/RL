@@ -3412,7 +3412,9 @@ class MegatronPolicyWorkerImpl(
             seq_length=padded_seq_length,
             mbs=micro_batch_size,
             num_microbatches=num_microbatches,
-            post_processing_fn=TopkLogitsPostProcessor(cfg=self.cfg, k=k),
+            post_processing_fn=TopkLogitsPostProcessor(
+                cfg=self.cfg, k=k, sampling_params=self.sampling_params
+            ),
             forward_only=True,
             defer_fp32_logits=self.defer_fp32_logits,
             sampling_params=self.sampling_params,

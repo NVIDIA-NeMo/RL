@@ -2134,6 +2134,21 @@ def _validate_chunking_config(config: PolicyConfig) -> None:
                 "training top-k/top-p filtering; set policy.generation.top_k=null "
                 "and policy.generation.top_p=1.0, or disable the reuse"
             )
+        draft = config.get("draft")
+        if (
+            draft is not None
+            and draft.get("enabled")
+            and generation is not None
+            and generation.get("temperature", 1.0) != 1.0
+        ):
+            raise ValueError(
+                "policy.megatron_cfg.reuse_logits_storage=true is not supported "
+                "with policy.draft.enabled=true and policy.generation.temperature != 1.0: "
+                "in-place temperature scaling for the policy loss mutates the shared "
+                "logits before draft distillation reads raw teacher targets. Set "
+                "policy.megatron_cfg.reuse_logits_storage=false or "
+                "policy.generation.temperature=1.0."
+            )
 
 
 def _create_checkpoint_config(
