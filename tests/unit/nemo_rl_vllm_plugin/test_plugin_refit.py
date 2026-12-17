@@ -19,7 +19,9 @@
 * the RADIO identity check and checkpoint-index prefetch decide whether a refit may
   fill omitted LayerScales.
 * ``load_draft_weights_with_stable_kv_buffers`` keeps a DSpark/DFlash draft's context
-  KV buffers in place across refits, and only on the vLLM it was checked on.
+  KV buffers in place across refits, and only on the vLLM it was checked on. vLLM
+  0.35 refills them in place itself.
+* ``finalize_radio_layerscale_loading`` fills the LayerScales a refit omitted.
 """
 
 import json
@@ -75,7 +77,8 @@ def test_draft_refit_rejects_unsupported_vllm_version(monkeypatch):
 @pytest.mark.vllm
 @pytest.mark.parametrize("has_bias", [False, True])
 @pytest.mark.parametrize("quantized", [False, True])
-def test_stable_refit_tracks_actual_vllm_producer(has_bias, quantized):
+def test_stable_refit_tracks_actual_vllm_producer(has_bias, quantized, require_vllm):
+    require_vllm("==0.33.0")
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
     from vllm.model_executor.models.qwen3_dflash import DFlashQwen3Model
 
@@ -125,6 +128,64 @@ def test_stable_refit_tracks_actual_vllm_producer(has_bias, quantized):
             actual = getattr(backbone, name)
             assert actual.data_ptr() == tensor.data_ptr(), name
             torch.testing.assert_close(actual, draft.produced[name])
+
+
+@pytest.mark.vllm
+@pytest.mark.parametrize("has_bias", [False, True])
+@pytest.mark.parametrize("quantized", [False, True])
+def test_installed_vllm_refills_draft_context_kv_buffers_in_place(
+    has_bias, quantized, require_vllm
+):
+    """Why the draft refit change maps to None on vLLM 0.35: its own loader keeps the
+    captured buffers and refills them in place."""
+    require_vllm(">=0.35,<0.36")
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.model_executor.models.qwen3_dflash import DFlashQwen3Model
+
+    assert versions.implementation(refit.DRAFT_STABLE_KV_BUFFERS) is None
+    attention = SimpleNamespace(
+        q_size=4,
+        qkv_proj=SimpleNamespace(
+            weight=torch.zeros(12, 4),
+            bias=torch.zeros(12) if has_bias else None,
+            quant_method=object() if quantized else UnquantizedLinearMethod(),
+        ),
+        k_norm=torch.nn.LayerNorm(2),
+    )
+    backbone = SimpleNamespace(hidden_norm=torch.nn.LayerNorm(4))
+
+    def load_weights(value: int) -> dict[str, torch.Tensor]:
+        attention.qkv_proj.weight.fill_(value)
+        if has_bias:
+            attention.qkv_proj.bias.fill_(value)
+        with torch.no_grad():
+            attention.k_norm.weight.fill_(value)
+        DFlashQwen3Model._build_context_kv_buffers(backbone, [attention], has_bias)
+        # Discover tensor outputs from the owner rather than copying names.
+        return {
+            name: tensor
+            for name, tensor in vars(backbone).items()
+            if isinstance(tensor, torch.Tensor)
+        }
+
+    # Keep the tensors alive so a freed buffer's address can't be reused.
+    captured = load_weights(0)
+    assert captured
+    refilled = ["_k_norm_weights"]
+    if not quantized:
+        refilled.append("_fused_kv_weight")
+        if has_bias:
+            refilled.append("_fused_kv_bias")
+    for value in (1, 2):
+        produced = load_weights(value)
+        assert produced.keys() == captured.keys()
+        for name, tensor in produced.items():
+            assert tensor.data_ptr() == captured[name].data_ptr(), name
+        for name in refilled:
+            assert produced[name] is captured[name], name
+            torch.testing.assert_close(
+                produced[name], torch.full_like(produced[name], value)
+            )
 
 
 @pytest.fixture
@@ -244,6 +305,8 @@ def test_modelopt_moe_amax_aliases_satisfy_installed_vllm_loader(
                 is_act_and_mul=False,
             )
             self.expert_map_manager = SimpleNamespace(num_fused_shared_experts=0)
+            # vLLM >= 0.34 reads this before resolving the parameter name.
+            self.shared_expert_online_loader = None
             self.ckpt_gate_proj_name = "up_proj"
             self.ckpt_down_proj_name = "down_proj"
             self.ckpt_up_proj_name = ""
@@ -297,7 +360,7 @@ def test_radio_identity_requires_the_local_checkpoint_index(tmp_path):
     assert not refit._radio_has_identity_checkpoint(_IDENTITY_RADIO, config)
 
 
-_IDENTITY_RADIO = SimpleNamespace(model_type="radio", initializer_factor=1.0)
+_IDENTITY_RADIO = SimpleNamespace(model_type="radio", layerscale_value=1.0)
 _REVISION = "a" * 40  # any immutable 40-hex commit
 
 
@@ -311,7 +374,7 @@ def _write_index(path, *vision_keys):
     [
         (_IDENTITY_RADIO, None, True),
         (_IDENTITY_RADIO, "vision_model.radio_model.model.blocks.0.ls1", False),
-        (SimpleNamespace(model_type="radio", initializer_factor=0.5), None, False),
+        (SimpleNamespace(model_type="radio", layerscale_value=0.5), None, False),
         (SimpleNamespace(model_type=""), None, False),
     ],
 )
@@ -393,3 +456,36 @@ def test_radio_index_prefetch_warns_only_for_unavailable_metadata(
     else:
         refit.prefetch_radio_checkpoint_index(model_config)
         assert "RADIO refits that omit LayerScales will fail" in caplog.text
+
+
+@pytest.mark.vllm
+def test_refit_finish_fills_vllms_radio_layerscale(monkeypatch, require_vllm):
+    """A refit that omits LayerScales fills vLLM's own RadioLayerScale params.
+
+    If vLLM renames the LayerScale parameter again, the finish step skips every
+    layer with no error; building the real class catches that here.
+    """
+    require_vllm(">=0.35,<0.36")
+    from vllm.model_executor.model_loader.reload import layerwise
+    from vllm.model_executor.models.radio import RadioLayerScale
+
+    scale = RadioLayerScale(SimpleNamespace(layerscale_value=0.5, hidden_size=4))
+    scale.lambda1.weight_loader = lambda param, weight: param.data.copy_(weight)
+    radio = torch.nn.Module()
+    radio.layer_scale1 = scale
+    radio._nemo_rl_loaded_layerscale = set()
+    monkeypatch.setattr(
+        layerwise,
+        "get_layerwise_info",
+        lambda _layer: SimpleNamespace(
+            kernel_tensors=[{"lambda1": torch.zeros(4)}], loaded_weights=[]
+        ),
+    )
+    monkeypatch.setattr(refit, "_radio_has_identity_checkpoint", lambda *_: True)
+
+    refit.finalize_radio_layerscale_loading(
+        SimpleNamespace(vision_model=radio), model_config=None
+    )
+
+    torch.testing.assert_close(scale.lambda1.data, torch.ones(4))
+    assert radio._nemo_rl_loaded_layerscale == {"layer_scale1.lambda1"}

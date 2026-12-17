@@ -6,7 +6,7 @@
 # environment, so the cheaper built-in math env exercises it just as well and
 # needs no dataset preparation step in CI.
 # Launch with:
-#   uv run examples/run_grpo_single_controller.py \
+#   uv run examples/run_single_controller.py \
 #     --config examples/configs/recipes/llm/dapo-nanov3.5-30BA3B-4n8g-megatron-vllm-noncolocated-single-controller.yaml
 defaults: ./dapo-nanov3.5-30BA3B-4n8g-automodel-ep8.yaml
 grpo:

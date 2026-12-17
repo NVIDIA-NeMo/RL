@@ -201,8 +201,14 @@ def test_vllm_loader_applies_every_change():
         from vllm.plugins import load_general_plugins
         from nemo_rl_vllm_plugin import compile_cache, distributed, models
         from nemo_rl_vllm_plugin.patching import _EDITS_ATTR, ORIGINAL_ATTR
+        from nemo_rl_vllm_plugin.versions import installed_vllm
+        from packaging.specifiers import SpecifierSet
+        from packaging.version import Version
 
         load_general_plugins()
+        on_0_33 = SpecifierSet(">=0.33,<0.34").contains(
+            Version(installed_vllm()), prereleases=True
+        )
         # Most changes apply when vLLM imports their module, so import each one now.
         wrapped = [
             ("vllm.v1.executor.ray_executor_v2", "RayExecutorV2", "_build_runtime_env"),
@@ -218,6 +224,19 @@ def test_vllm_loader_applies_every_change():
             ("vllm.model_executor.layers.quantization.modelopt", "ModelOptMxFp8FusedMoE", "apply_monolithic"),
             ("vllm.model_executor.layers.quantization.kv_cache", "BaseKVCacheMethod", "process_weights_after_loading"),
         ]
+        if not on_0_33:
+            wrapped.append(
+                ("vllm.sampling_params", "SamplingParams", "update_from_generation_config")
+            )
+        # vLLM 0.35 loads and routes native RADIO names itself.
+        if on_0_33:
+            radio = models.RADIO_LAYERSCALE_EDITS + models.RADIO_NATIVE_NAME_EDITS
+            native = models.NANO_VL_NATIVE_NAME_EDITS
+            glm = models.GLM_SEQUENCE_PARALLEL_MOE_EDITS
+        else:
+            radio = models.RADIO_LAYERSCALE_EDITS_V0_35
+            native = ()
+            glm = models.GLM_SEQUENCE_PARALLEL_MOE_EDITS_V0_35
         nano = "vllm.model_executor.models.nano_nemotron_vl"
         layernorm = models.NANO_VL_FINAL_LAYERNORM_EDITS
         rewritten = {  # (module, owner, name) -> every edit the plugin makes to it
@@ -225,10 +244,9 @@ def test_vllm_loader_applies_every_change():
                 compile_cache.PER_DEVICE_FOLDER_EDITS,
             ("vllm.compilation.decorators", "", "_support_torch_compile"):
                 compile_cache.PER_DEVICE_FOLDER_EDITS,
-            ("vllm.model_executor.models.radio", "RadioModel", "load_weights"):
-                models.RADIO_LAYERSCALE_EDITS + models.RADIO_NATIVE_NAME_EDITS,
+            ("vllm.model_executor.models.radio", "RadioModel", "load_weights"): radio,
             (nano, "NemotronH_Nano_VL_V2", "load_weights"):
-                models.NANO_VL_NATIVE_NAME_EDITS
+                native
                 + layernorm["load_weights"]
                 + models.NANO_VL_PROJECTOR_EDITS,
             (nano, "NemotronH_Nano_VL_V2", "__init__"): layernorm["__init__"],
@@ -237,7 +255,7 @@ def test_vllm_loader_applies_every_change():
             (nano, "NemotronH_Nano_VL_V2", "extract_feature_dynamic"):
                 layernorm["extract_feature_dynamic"],
             ("vllm.model_executor.models.deepseek_v2", "DeepseekV2DecoderLayer", "__init__"):
-                models.GLM_SEQUENCE_PARALLEL_MOE_EDITS,
+                glm,
             ("vllm.distributed.device_communicators.shm_broadcast", "MessageQueue", "__init__"):
                 distributed.MESSAGE_QUEUE_BIND_EDITS,
         }

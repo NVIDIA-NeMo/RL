@@ -334,7 +334,10 @@ def install_inner_worker_nsight() -> None:
 CHANGES = (
     Change(
         "deferred-capture nsight on vLLM's inner workers",
-        by_vllm={">=0.33,<0.34": install_inner_worker_nsight},
+        by_vllm={
+            ">=0.33,<0.34": install_inner_worker_nsight,
+            ">=0.35,<0.36": install_inner_worker_nsight,
+        },
         env=envs.NSYS_WORKER_PATTERNS,
     ),
 )

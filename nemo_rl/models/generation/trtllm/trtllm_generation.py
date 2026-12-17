@@ -69,10 +69,6 @@ class TrtllmGeneration(GenerationInterface):
                 for role in ("prefill", "decode")
             )
         pp = trtllm_cfg.get("pipeline_parallel_size", 1)
-        assert pp == 1, (
-            "TRT-LLM backend does not support pipeline parallelism yet "
-            f"(pipeline_parallel_size={pp}, must be 1)."
-        )
         # GPUs held by the *widest single engine*. Deliberately not a replica's
         # width: this decides use_unified_pg, which exists so one tied worker
         # group can take bundles across nodes, and the tied group is an engine

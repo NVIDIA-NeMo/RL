@@ -104,15 +104,7 @@ def setup(
     """
     # Extract individual configs for easier access
     eval_config = master_config.eval
-    assert master_config.generation["backend"] == "vllm", (
-        "Only vLLM backend is supported for evaluation"
-    )
     generation_config = cast(VllmConfig, master_config.generation)
-    if generation_config["vllm_cfg"].get("discard_weights_on_sleep") is True:
-        raise ValueError(
-            "vllm_cfg.discard_weights_on_sleep is not supported by evaluation. "
-            "It requires legacy synchronous GRPO."
-        )
     cluster_config = master_config.cluster
 
     # Set seed for reproducibility

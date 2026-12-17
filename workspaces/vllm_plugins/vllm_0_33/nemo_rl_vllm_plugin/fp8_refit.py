@@ -514,6 +514,74 @@ def process_weights_after_loading_moe(self, layer) -> None:
         )
 
 
+def process_weights_after_loading_moe_v0_35(self, layer) -> None:
+    """This function is used to process the weights after loading for a FusedMoE layer.
+
+    Preserve parameter storage when the converted layout is compatible, and retain
+    weight_loader when the backend requires a different shape or dtype.
+
+    For vLLM 0.35, which passes a RoutedExperts module as `layer`. The kernel is
+    built once, on the first load, by vLLM's own `_init_moe_kernel`; refits copy
+    into the same storage and keep it.
+    """
+    from vllm.model_executor.layers.quantization.fp8 import (
+        convert_to_fp8_moe_kernel_format,
+    )
+
+    w13 = layer.w13_weight.data
+    w2 = layer.w2_weight.data
+    w13_scale = getattr(layer, f"w13_{self.weight_scale_name}").data
+    w2_scale = getattr(layer, f"w2_{self.weight_scale_name}").data
+    w13_input_scale = layer.w13_input_scale
+    w2_input_scale = layer.w2_input_scale
+
+    # Use vLLM's weight conversion for the selected experts (vLLM 0.35 picks
+    # it by experts class, not by fp8_backend).
+    w13, w2, w13_scale, w2_scale = convert_to_fp8_moe_kernel_format(
+        experts_cls=self.experts_cls,
+        layer=layer,
+        w13=w13,
+        w2=w2,
+        w13_scale=w13_scale,
+        w2_scale=w2_scale,
+        w13_input_scale=w13_input_scale,
+        w2_input_scale=w2_input_scale,
+    )
+
+    converted_weights = (
+        ("w13_weight", w13),
+        ("w2_weight", w2),
+        (f"w13_{self.weight_scale_name}", w13_scale),
+        (f"w2_{self.weight_scale_name}", w2_scale),
+    )
+    is_deepseek_v4 = fp8.config().is_deepseek_v4
+    if not is_deepseek_v4:
+        for name, converted_weight in converted_weights:
+            parameter = getattr(layer, name)
+            if (
+                parameter.shape != converted_weight.shape
+                or parameter.dtype != converted_weight.dtype
+            ):
+                raise ValueError(
+                    f"FP8 MoE refit does not support {name} layout changes with this model/backend"
+                )
+    for name, converted_weight in converted_weights:
+        if is_deepseek_v4:
+            replace_parameter(layer, name, converted_weight)
+        else:
+            getattr(layer, name).copy_(converted_weight)
+
+    # Set up the MoE kernel on initial load only (same as upstream _setup_kernel
+    # but without replace_parameter). Gate on is None, not hasattr, because
+    # FusedMoEMethodBase.__init__ always sets moe_kernel=None. Also skips refit
+    # calls (finalize_layerwise_reload) which lack set_current_vllm_config context.
+    # vLLM 0.35's _init_moe_kernel also runs the experts' own load hooks
+    # (process_weights_after_loading, keep_constants).
+    self.moe_quant_config = self.get_fused_moe_quant_config(layer)
+    if self.moe_quant_config and self.moe_kernel is None:
+        self._init_moe_kernel(layer)
+
+
 def _mxfp8_moe_row_permutations(
     layer,
     w13_weight: torch.Tensor,
@@ -873,6 +941,19 @@ def process_weights_after_loading_mxfp8_moe(self, layer) -> None:
                 )
             # Keep the storage already captured by the kernel and CUDA Graph.
             kernel_scale.copy_(runtime_scale)
+
+
+def process_weights_after_loading_mxfp8_moe_v0_35(self, layer) -> None:
+    """``process_weights_after_loading_mxfp8_moe`` for vLLM 0.35.
+
+    vLLM 0.35's MXFP8 methods run the experts' own load hooks once the kernel is
+    built, so run them after the first load builds it.
+    """
+    first_load = self.moe_kernel is None
+    process_weights_after_loading_mxfp8_moe(self, layer)
+    if first_load:
+        self.moe_kernel.fused_experts.process_weights_after_loading(layer)
+        self.moe_kernel.fused_experts.keep_constants(layer)
 
 
 def apply_monolithic_mxfp8_moe(

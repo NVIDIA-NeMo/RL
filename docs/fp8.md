@@ -17,7 +17,16 @@ This module provides a suite of tools to enable FP8 quantization for large langu
 
 ## Integration with NeMo RL
 
-NeMo RL's vLLM plugin ([`nemo_rl_vllm_plugin.fp8`](../workspaces/vllm_plugins/vllm_0_33/nemo_rl_vllm_plugin/fp8.py)) changes vLLM's fp8 post-load steps, so each refit loads new weights into the same parameters. `init_fp8` turns these changes on in every vLLM process by setting `NRL_VLLM_FP8_CONFIG`. See [vLLM Patches and Plugins](vllm-patches-and-plugins.md).
+NeMo RL applies monkey patches to several core `vLLM` components to enable FP8 generation for reinforcement learning.  
+When the `init_fp8` function is called, it modifies the following:
+
+### RayExecutorV2
+- For multi-GPU inference, the executor is patched to ensure that every worker process applies the same FP8 patches **before model initialization**.
+
+### Quantization Utilities
+- Functions within `vllm.model_executor.layers.quantization` are replaced with custom implementations that support:
+  - **Power-of-2 scaling**
+  - Other custom features
 
 ### Weight Loading
 - A custom `load_weights` function performs on-the-fly quantization of model weights from higher-precision formats to FP8.
@@ -45,8 +54,6 @@ FP8 generations are recommended to be configured with the following settings:
                 # Use FP32 scaling factors. Rounding scaling factors to the nearest pow2 may improve quantization 
                 # fidelity however this feature is still under research.
                 pow2_weight_scaling_factors: False
-                # Only MXFP8 uses this, and it always uses pow2 activation scales (False is
-                # refused). Block fp8 refuses True: vLLM's CUDA activation quantization ignores it.
                 pow2_activation_scaling_factors: False
 ```
 

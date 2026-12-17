@@ -1,6 +1,7 @@
-# vLLM Patches and Plugins
-
-Sometimes NeMo RL needs vLLM to behave differently at one spot. Every such change lives in NeMo RL's vLLM plugin. There is one plugin package per vLLM minor version, each in its own folder under [`workspaces/vllm_plugins/`](https://github.com/NVIDIA-NeMo/RL/tree/main/workspaces/vllm_plugins): [`vllm_0_33`](https://github.com/NVIDIA-NeMo/RL/tree/main/workspaces/vllm_plugins/vllm_0_33) (`nemo-rl-vllm-plugin-0-33`) is the one for the vLLM NeMo RL pins today. Each package is complete on its own, has the same import package (`nemo_rl_vllm_plugin`) and entry point, and supports only its own vLLM minor version, so a new vLLM never makes an old package more complex. Install exactly one. This page covers the three ways to make a change, how to pick one, which vLLM versions each change supports, how each is tested, what to do when vLLM is bumped, and the rules every change follows. Reviews and the `contributing` agent skill check changes against it (`skills/contributing/references/vllm-patches-and-plugins.md`).
+---
+title: "vLLM Patches and Plugins"
+---
+Sometimes NeMo RL needs vLLM to behave differently at one spot. Every such change lives in NeMo RL's vLLM plugin. There is one plugin package per vLLM minor version, each in its own folder under [`workspaces/vllm_plugins/`](https://github.com/NVIDIA-NeMo/RL/tree/main/workspaces/vllm_plugins): [`vllm_0_35`](https://github.com/NVIDIA-NeMo/RL/tree/main/workspaces/vllm_plugins/vllm_0_35) (`nemo-rl-vllm-plugin-0-35`) is the one for the vLLM NeMo RL pins today, and [`vllm_0_33`](https://github.com/NVIDIA-NeMo/RL/tree/main/workspaces/vllm_plugins/vllm_0_33) (`nemo-rl-vllm-plugin-0-33`) stays for vLLM 0.33. Each package is complete on its own, has the same import package (`nemo_rl_vllm_plugin`) and entry point, and supports only its own vLLM minor version, so a new vLLM never makes an old package more complex. Install exactly one. This page covers the three ways to make a change, how to pick one, which vLLM versions each change supports, how each is tested, what to do when vLLM is bumped, and the rules every change follows. Reviews and the `contributing` agent skill check changes against it (`skills/contributing/references/vllm-patches-and-plugins.md`).
 
 ## The Plugin
 
@@ -89,7 +90,7 @@ A change checked on only some patch releases says so: the DSpark/DFlash draft re
 
 `on_import(module, fix)` (`nemo_rl_vllm_plugin.patching`) runs the fix when vLLM imports that module, so the plugin does not import every model in every process. The check imports the module right away instead, so each change runs and fails where it is listed.
 
-- A range is a PEP 440 specifier. A dev build from a vLLM release branch uses the range its version is in (`0.33.1.dev5+gabc` is in `>=0.33,<0.34`). A build from vLLM `main` reports a release candidate (`0.33.0rc1.dev5+gabc`) and is in no range; see [Use a custom vLLM](guides/use-custom-vllm.md).
+- A range is a PEP 440 specifier. A dev build from a vLLM release branch uses the range its version is in (`0.33.1.dev5+gabc` is in `>=0.33,<0.34`). A build from vLLM `main` reports a release candidate (`0.33.0rc1.dev5+gabc`) and is in no range; see [Use a custom vLLM](/development/use-custom-vllm).
 - A range with code has an upper bound, because later vLLM is untested. `None` (nothing to apply) may be open-ended. Ranges do not overlap.
 - If any enabled change has no range for the installed vLLM, `register()` raises before it applies anything, naming every such change. There is no switch to skip this: an untested vLLM gets a clear error instead of a half-applied plugin.
 - One feature env var can turn on several changes, each only for some of its values: fp8 refit's `NRL_VLLM_FP8_CONFIG` turns on the MXFP8 change only for an MXFP8 config. Give each such change a `when` test of the value.
@@ -120,7 +121,7 @@ Each step says what to check, not which test file, so it stays true as tests mov
 
 ## How Each Change Is Tested
 
-Tests live in `tests/unit/nemo_rl_vllm_plugin/`. They run on CPU; the ones that need vLLM are `vllm`-marked and run against the installed vLLM, so the vLLM bump PR fails, not a later GPU job.
+Tests live in `tests/unit/nemo_rl_vllm_plugin/`. They run on CPU; the ones that need vLLM are `vllm`-marked and run against the installed vLLM, so the vLLM bump PR fails, not a later GPU job. A test of the code for one range only starts with the `require_vllm` fixture (`require_vllm(">=0.33,<0.34")`), which skips it on any other vLLM.
 
 | Kind | One test per change checks | Fails on the bump when |
 |---|---|---|

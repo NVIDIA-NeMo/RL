@@ -118,7 +118,7 @@ def implementation(
         raise UnsupportedVllmError(
             f"nemo-rl-vllm-plugin's change {change.name!r} was tested on vLLM "
             f"{', '.join(change.by_vllm)}, not vLLM {vllm_version}. Use a vLLM in those "
-            "ranges, or add this version to the change (docs/vllm-patches-and-plugins.md, "
+            "ranges, or add this version to the change (fern/versions/nightly/pages/vllm-patches-and-plugins.md, "
             '"When vLLM Is Bumped").'
         )
     if len(ranges) > 1:

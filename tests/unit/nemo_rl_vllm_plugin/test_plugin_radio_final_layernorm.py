@@ -23,6 +23,9 @@ import pytest
 import torch
 from nemo_rl_vllm_plugin import models
 from nemo_rl_vllm_plugin.patching import rewrite, rewritten_source
+from nemo_rl_vllm_plugin.versions import installed_vllm
+from packaging.specifiers import SpecifierSet
+from packaging.version import Version
 from torch import nn
 
 pytestmark = pytest.mark.vllm
@@ -31,9 +34,19 @@ _RADIO = f"{models.MODELS}.radio"
 _NANO_VL = f"{models.MODELS}.nano_nemotron_vl"
 
 
+def _on_vllm_0_33() -> bool:
+    return SpecifierSet(">=0.33,<0.34").contains(
+        Version(installed_vllm()), prereleases=True
+    )
+
+
 def _apply_nano_vl_fixes(model_cls) -> None:
-    """Apply the plugin's three NemotronH_Nano_VL_V2 fixes, in the plugin's order."""
-    rewrite(model_cls, "load_weights", models.NANO_VL_NATIVE_NAME_EDITS)
+    """Apply the plugin's NemotronH_Nano_VL_V2 fixes for this vLLM, in the plugin's order.
+
+    vLLM 0.35 routes native RADIO names itself, so only 0.33 gets that fix.
+    """
+    if _on_vllm_0_33():
+        rewrite(model_cls, "load_weights", models.NANO_VL_NATIVE_NAME_EDITS)
     model_cls._apply_vision_final_layernorm = models._apply_vision_final_layernorm
     for method, edits in models.NANO_VL_FINAL_LAYERNORM_EDITS.items():
         rewrite(model_cls, method, edits)
@@ -177,6 +190,8 @@ def test_final_norm_applied_before_projection_in_both_paths(patched_model, frame
         )
         model.mlp1.bias.copy_(torch.tensor([1.0, -0.5, 2.0, -1.0]))
     model.vision_model = lambda pixels, **kwargs: (None, features)
+    # No on-device input normalization: the pixels pass through unchanged.
+    model.input_norm = None
     model.patch_size = model.video_temporal_patch_size = 1
     model.downsample_ratio = 1
     model.pixel_shuffle = lambda features, **kwargs: features
@@ -217,12 +232,16 @@ def test_final_norm_constructor_keeps_startup_disabled(patched_model, mtp_layers
 
 
 @pytest.fixture
-def composed_radio_modules(vllm_module_copy):
-    """Fresh copies of vLLM's RADIO and Nemotron VL modules with every plugin fix."""
+def composed_radio_modules(vllm_module_copy, require_vllm):
+    """Fresh copies of vLLM's RADIO and Nemotron VL modules with every plugin fix.
+
+    The refit test below builds vLLM 0.35's RADIO layout (``layer_scale{1,2}.lambda1``).
+    """
+    require_vllm(">=0.35,<0.36")
     radio_module = vllm_module_copy(_RADIO)
-    # The order the plugin applies them in.
-    rewrite(radio_module.RadioModel, "load_weights", models.RADIO_LAYERSCALE_EDITS)
-    rewrite(radio_module.RadioModel, "load_weights", models.RADIO_NATIVE_NAME_EDITS)
+    rewrite(
+        radio_module.RadioModel, "load_weights", models.RADIO_LAYERSCALE_EDITS_V0_35
+    )
     nano_module = vllm_module_copy(_NANO_VL)
     _apply_nano_vl_fixes(nano_module.NemotronH_Nano_VL_V2)
     return radio_module, nano_module
@@ -264,7 +283,7 @@ def test_composed_native_vision_refit(
     from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
     from vllm.model_executor.model_loader.reload import record_metadata_for_reloading
     from vllm.model_executor.models.utils import AutoWeightsLoader
-    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
     from nemo_rl.modelopt.models.generation.vllm_quant_backend import (
         VllmQuantInternalWorkerExtension,
@@ -304,19 +323,18 @@ def test_composed_native_vision_refit(
         model._vision_final_layernorm_enabled = False
         radio = radio_module.RadioModel.__new__(radio_module.RadioModel)
         nn.Module.__init__(radio)
-        radio.config = SimpleNamespace(model_type="radio", initializer_factor=1.0)
-        radio.model = nn.Module()
-        radio.model.encoder = nn.Module()
+        radio.config = SimpleNamespace(model_type="radio", layerscale_value=1.0)
+        radio.encoder = nn.Module()
         layer = nn.Module()
-        layer.ls1 = nn.Parameter(torch.ones(4, dtype=torch.bfloat16))
-        layer.ls2 = nn.Parameter(torch.ones(4, dtype=torch.bfloat16))
-        layer.attn = nn.Module()
-        layer.attn.proj = nn.Linear(4, 4).bfloat16()
-        radio.model.encoder.layers = nn.ModuleList([layer])
-        radio.model.patch_generator = nn.Module()
-        radio.model.patch_generator.video_embedder = nn.Linear(
-            4, 4, bias=False
-        ).bfloat16()
+        for index in (1, 2):
+            scale = nn.Module()
+            scale.lambda1 = nn.Parameter(torch.ones(4, dtype=torch.bfloat16))
+            setattr(layer, f"layer_scale{index}", scale)
+        layer.attention = nn.Module()
+        layer.attention.proj = nn.Linear(4, 4).bfloat16()
+        radio.encoder.layer = nn.ModuleList([layer])
+        radio.embeddings = nn.Module()
+        radio.embeddings.video_patch_projection = nn.Linear(4, 4, bias=False).bfloat16()
         model.vision_model = radio
         DummyModelLoader(LoadConfig(load_format="dummy")).load_weights(model, config)
         expected = {name: param.clone() for name, param in model.named_parameters()}
@@ -330,10 +348,23 @@ def test_composed_native_vision_refit(
         runner.vllm_config = VllmConfig()
         runner.vllm_config.model_config = config
         runner.lora_config = None
-        runner.mm_budget = None
-        runner.encoder_cache = {}
-        runner.late_interaction_runner = {}
-        runner.drafter = None
+
+        class _EncoderCache:
+            # The two reset hooks the v2 runner forwards to its encoder cache.
+            def __init__(self):
+                self.encoder_outputs: dict[str, torch.Tensor] = {}
+                self.mm_inputs: dict[str, torch.Tensor] = {}
+
+            def reset_encoder_cache(self):
+                self.encoder_outputs.clear()
+
+            def reset_mm_cache(self):
+                self.mm_inputs.clear()
+
+        runner.encoder_cache = _EncoderCache()
+        runner.pooling_runner = None
+        runner.ec_connector = SimpleNamespace(reset=lambda: None)
+        runner.speculator = None
         worker_cls = (
             VllmQuantInternalWorkerExtension
             if real_quant
@@ -350,15 +381,15 @@ def test_composed_native_vision_refit(
         }
         for leaf in ("weight", "bias"):
             mapping[f"vision_model.encoder.layer.0.attention.output.dense.{leaf}"] = (
-                f"vision_model.model.encoder.layers.0.attn.proj.{leaf}"
+                f"vision_model.encoder.layer.0.attention.proj.{leaf}"
             )
         for index in (1, 2):
             mapping[f"vision_model.encoder.layer.0.layer_scale{index}.lambda1"] = (
-                f"vision_model.model.encoder.layers.0.ls{index}"
+                f"vision_model.encoder.layer.0.layer_scale{index}.lambda1"
             )
         mapping[
             "vision_model.radio_model.model.patch_generator.video_embedder.weight"
-        ] = "vision_model.model.patch_generator.video_embedder.weight"
+        ] = "vision_model.embeddings.video_patch_projection.weight"
         index_keys = {
             name: "weights.safetensors"
             for name in mapping
@@ -369,22 +400,28 @@ def test_composed_native_vision_refit(
         )
 
         def forward():
-            features = layer.attn.proj(inputs) * layer.ls1 + inputs * layer.ls2
-            features = features + radio.model.patch_generator.video_embedder(inputs)
+            features = (
+                layer.attention.proj(inputs) * layer.layer_scale1.lambda1
+                + inputs * layer.layer_scale2.lambda1
+            )
+            features = features + radio.embeddings.video_patch_projection(inputs)
             return model.mlp1(model._apply_vision_final_layernorm(features))
 
         def reference():
             state = expected
-            prefix = "vision_model.model.encoder.layers.0."
+            prefix = "vision_model.encoder.layer.0."
             features = nn.functional.linear(
                 inputs,
-                state[prefix + "attn.proj.weight"],
-                state[prefix + "attn.proj.bias"],
+                state[prefix + "attention.proj.weight"],
+                state[prefix + "attention.proj.bias"],
             )
-            features = features * state[prefix + "ls1"] + inputs * state[prefix + "ls2"]
+            features = (
+                features * state[prefix + "layer_scale1.lambda1"]
+                + inputs * state[prefix + "layer_scale2.lambda1"]
+            )
             features = features + nn.functional.linear(
                 inputs,
-                state["vision_model.model.patch_generator.video_embedder.weight"],
+                state["vision_model.embeddings.video_patch_projection.weight"],
             )
             features = nn.functional.layer_norm(
                 features.float(),
@@ -408,7 +445,9 @@ def test_composed_native_vision_refit(
             if step == 0 and scale_source != "explicit":
                 names = [name for name in names if "layer_scale" not in name]
                 for index in (1, 2):
-                    expected[f"vision_model.model.encoder.layers.0.ls{index}"].fill_(1)
+                    expected[
+                        f"vision_model.encoder.layer.0.layer_scale{index}.lambda1"
+                    ].fill_(1)
             elif step == 2:
                 names = [name for name in names if name.startswith("mlp1.")]
             elif step == 3:
@@ -443,8 +482,8 @@ def test_composed_native_vision_refit(
                     post_unpack_func([item])
 
             monkeypatch.setattr(vllm_backend, "packed_broadcast_consumer", consume)
-            runner.encoder_cache["stale"] = inputs
-            runner.late_interaction_runner["stale"] = inputs
+            runner.encoder_cache.encoder_outputs["stale"] = inputs
+            runner.encoder_cache.mm_inputs["stale"] = inputs
             with set_current_vllm_config(runner.vllm_config):
                 if scale_source == "unverified":
                     if real_quant:
@@ -458,7 +497,8 @@ def test_composed_native_vision_refit(
             for name, param in model.named_parameters():
                 torch.testing.assert_close(param, expected[name], rtol=0, atol=0)
                 assert param.data_ptr() == pointers[name]
-            assert not runner.encoder_cache and not runner.late_interaction_runner
+            assert not runner.encoder_cache.encoder_outputs
+            assert not runner.encoder_cache.mm_inputs
             assert "load_weights" not in vars(model)
             if device == "cuda":
                 if graph is None:
