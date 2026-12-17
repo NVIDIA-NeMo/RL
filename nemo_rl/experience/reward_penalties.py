@@ -129,7 +129,21 @@ def has_malformed_think_tag(
     decode: Callable[[Sequence[int]], str],
     template_closed: bool = False,
 ) -> bool:
-    """Check tag counts and spelled-out tags, counting a verified retry close once."""
+    """Check one captured turn using the tag rules from ``apply_reward_penalties``.
+
+    With tag IDs, balanced prompt tags allow no generated tags and one unmatched
+    open requires one close. Other imbalances fail. Decoding also catches tags
+    spelled with ordinary tokens.
+
+    Args:
+        carry: New prompt tokens for this turn.
+        generation: Tokens sampled on this turn.
+        think_tag_ids: Single-token opening and closing IDs, when available.
+        thinking_tags: Opening and closing strings for the decoded check.
+        decode: Converts the sampled tokens to text.
+        template_closed: Only capture can count a template close once for this
+            length-limited turn after verifying it in the next prompt.
+    """
     if think_tag_ids is not None:
         think_open, think_close = think_tag_ids
         prompt_open, prompt_close = carry.count(think_open), carry.count(think_close)

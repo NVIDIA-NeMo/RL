@@ -1621,6 +1621,30 @@ def test_megatron_prompt_preparer_rejects_inconsistent_media_prefix(
         )
 
 
+def test_megatron_prompt_preparer_preserves_template_close() -> None:
+    admission = nemo_gym.CaptureAdmission(
+        capture_key="minf-r0",
+        model_call_id="c2",
+        parent_call_id="c1",
+        prev_len=3,
+        mode="token_in",
+        required_prefix_token_ids=[10, 1, 30],
+        parent_chain_hash=_digest("chain:c1"),
+    )
+    preparer = TQMegatronPromptPreparer(
+        MagicMock(spec=TQTokenSource), thinking_markers=(10, 1, 2, 11)
+    )
+    result = preparer.prepare_prompt(
+        [10, 1, 99, 2, 11, 10, 1],
+        offload_params={
+            "ng_capture": admission.model_dump(mode="json"),
+            PREFIX_TEMPLATE_TOKEN_IDS_FIELD: [10, 1, 99, 2, 11],
+            PREFIX_EOS_TOKEN_ID_FIELD: 11,
+        },
+    )
+    assert result.prompt == [10, 1, 30, 2, 11, 10, 1]
+
+
 @pytest.mark.parametrize("eos", ["2", [], [2, "11"], [True], 2.0])
 def test_megatron_prompt_preparer_rejects_malformed_eos_ids(eos):
     """Only an int or a non-empty list of ints is a usable EOS set."""

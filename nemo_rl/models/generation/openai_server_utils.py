@@ -49,6 +49,9 @@ class PrefixSplice:
     template_cut_start: int
 
 
+ThinkingMarkers = tuple[int, int, int, int]
+
+
 def replace_prefix_tokens(
     tokenizer: Any,
     model_prefix_token_ids: list[int],
@@ -56,6 +59,7 @@ def replace_prefix_tokens(
     template_token_ids: list[int],
     *,
     eos_token_id: int | Collection[int],
+    thinking_markers: ThinkingMarkers | None = None,
 ) -> list[int]:
     """Replace a rendered history with the exact previously generated tokens.
 
@@ -68,10 +72,8 @@ def replace_prefix_tokens(
         template_prefix_token_ids=template_prefix_token_ids,
         template_token_ids=template_token_ids,
         eos_token_id=eos_token_id,
+        thinking_markers=thinking_markers,
     ).token_ids
-
-
-ThinkingMarkers = tuple[int, int, int, int]
 
 
 def thinking_marker_ids(tokenizer: Any) -> ThinkingMarkers | None:
@@ -197,10 +199,10 @@ def splice_prefix_tokens(
     place of the template's, so the spliced prompt still starts with the
     model's tokens verbatim.
 
-    For a cutoff inside an open thinking block, keep the template's
-    </think> before <|im_end|> when both renders agree on that suffix
-    and the tokenizer identifies the markers. Without marker metadata
-    only the usual turn boundary is restored.
+    After a thinking cutoff, both renders must end the turn with adjacent
+    </think><|im_end|> tokens (as in Nemotron-3). With intervening separators
+    (as in qwen3_history.jinja) or no explicit thinking_markers, restore only
+    the turn boundary. The tokenizer is used solely for error diagnostics.
     """
     if not model_prefix_token_ids:
         return PrefixSplice(template_token_ids, 0, 0)
@@ -248,7 +250,7 @@ def splice_prefix_tokens(
         raise AssertionError(message)
 
     if not model_ended_on_eos and _needs_thinking_close(
-        markers=thinking_markers or thinking_marker_ids(tokenizer),
+        markers=thinking_markers,
         sampled=model_prefix_token_ids,
         history=template_prefix_token_ids,
         rendered=template_token_ids,

@@ -215,6 +215,8 @@ def test_replace_prefix_tokens_qwen3_think_shift_picks_assistant_eos_not_user_eo
     ("sampled", "rendered", "expected"),
     [
         ([71, 80], [71, 88, 72], [72, 99]),
+        # Qwen3 history separates the closing tag from the turn end.
+        ([71, 80], [71, 88, 72, 198, 198], [99]),
         ([71, 80, 72], [71, 88, 72], [99]),
         ([71, 80, 72, 99], [71, 88, 72], []),
         ([71, 80, 72, 83], [71, 88, 72, 83], [99]),
@@ -234,7 +236,8 @@ def test_thinking_boundary(
     history = [70, 42, *rendered, 99]
     suffix = [70, 84, 99, 70, 42, 71]
     splice = splice_prefix_tokens(
-        tokenizer=Tokenizer(),
+        tokenizer=None,
+        thinking_markers=thinking_marker_ids(Tokenizer()),
         model_prefix_token_ids=prefix,
         template_prefix_token_ids=history,
         template_token_ids=history + suffix,
@@ -246,9 +249,14 @@ def test_thinking_boundary(
     ) - len(history + suffix)
 
 
-def test_no_marker_inference_from_ids_alone() -> None:
+@pytest.mark.parametrize("with_tokenizer", [False, True])
+def test_no_marker_inference_from_ids_alone(with_tokenizer: bool) -> None:
+    class Tokenizer:
+        def get_added_vocab(self) -> dict[str, int]:
+            return {"<|im_start|>": 10, "<think>": 12, "</think>": 13, "<|im_end|>": 11}
+
     splice = splice_prefix_tokens(
-        tokenizer=None,
+        tokenizer=Tokenizer() if with_tokenizer else None,
         model_prefix_token_ids=[10, 12, 80],
         template_prefix_token_ids=[10, 12, 80, 13, 11],
         template_token_ids=[10, 12, 80, 13, 11, 10],
@@ -274,7 +282,7 @@ def test_local_and_remote_splices_agree_at_last_history_stop(
     def splice(local: bool) -> PrefixSplice:
         return splice_prefix_tokens(
             tokenizer=tokenizer if local else None,
-            thinking_markers=None if local else thinking_marker_ids(tokenizer),
+            thinking_markers=thinking_marker_ids(tokenizer),
             model_prefix_token_ids=prefix,
             template_prefix_token_ids=history,
             template_token_ids=template,

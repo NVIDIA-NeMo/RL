@@ -246,6 +246,38 @@ def test_malformed_think_tag_string_check_catches_spelled_out_tags():
 
 
 @pytest.mark.parametrize(
+    "markers",
+    [
+        pytest.param(None, id="no-markers"),
+        pytest.param((10, 5, THINK_CLOSE, 11), id="open-marker-mismatch"),
+        pytest.param((10, THINK_OPEN, 6, 11), id="close-marker-mismatch"),
+    ],
+)
+def test_cutoff_credit_requires_matching_markers(
+    markers: tuple[int, int, int, int] | None,
+) -> None:
+    closing = markers[2] if markers else THINK_CLOSE
+    reward, counts, _ = finalize_capture_reward(
+        0.75,
+        checks=None,
+        penalty_config=RewardPenaltyConfig(
+            penalize_malformed_think_tag=True,
+            token_ids=RewardPenaltyTokenIdsConfig(
+                think_open=THINK_OPEN, think_close=THINK_CLOSE
+            ),
+        ),
+        effort_config=None,
+        token_ids=[10, THINK_OPEN, 30, closing, 11, 10, THINK_OPEN, 31, THINK_CLOSE],
+        link_spans=[("a", 2, 1), ("b", 4, 2)],
+        cutoff_call_ids=frozenset({"a"}),
+        thinking_markers=markers,
+        decode=_decode,
+        thinking_tags=["<think>", "</think>"],
+    )
+    assert (reward, counts["malformed_think_tag"]) == (0.0, 1)
+
+
+@pytest.mark.parametrize(
     ("first", "retry_prompt", "retry", "expected"),
     [
         ([30], [2, 11, 10, 1], [31, 2], 0.75),
