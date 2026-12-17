@@ -1,7 +1,7 @@
 # SingleController variant of grpo-qwen3-30ba3b-base-8n4g-megatron-te-nvfp4-pertoken.yaml:
 # 4 nodes train, the other 4 serve non-colocated per-token NVFP4 vLLM rollouts.
 # Launch with:
-#   uv run examples/run_grpo_single_controller.py \
+#   uv run examples/run_single_controller.py \
 #     --config examples/configs/recipes/llm/grpo-qwen3-30ba3b-base-8n4g-megatron-te-nvfp4-pertoken-single-controller.yaml
 defaults: ./grpo-qwen3-30ba3b-base-8n4g-megatron-te-nvfp4-pertoken.yaml
 
