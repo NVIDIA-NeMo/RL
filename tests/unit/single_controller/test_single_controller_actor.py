@@ -5702,6 +5702,35 @@ def test_ppo_blocks_rollout_snapshots_until_full_batch_critic_finishes(
     assert calls.count("refit") == (0 if warmup else 1)
 
 
+def test_ppo_awaits_pending_validation_before_early_refit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from nemo_rl.algorithms.single_controller import _PendingValidation
+
+    ctrl, _, calls = _streaming_ppo_controller(monkeypatch)
+
+    async def run() -> None:
+        async def pending_val() -> dict[str, float]:
+            await asyncio.sleep(0.01)
+            calls.append("val_done")
+            return {"accuracy": 0.5}
+
+        ctrl._pending_validation = _PendingValidation(
+            step=0,
+            task=asyncio.create_task(pending_val()),
+            checkpoint_saved=False,
+            step_metrics={},
+            is_policy_training_step=True,
+        )
+        await asyncio.wait_for(ctrl._train_pump(), timeout=1.0)
+
+    asyncio.run(run())
+
+    assert ctrl._pending_validation is None
+    assert calls.index("val_done") < calls.index("policy.finish_train_step")
+    assert calls.index("val_done") < calls.index("refit")
+
+
 def test_full_batch_ppo_keeps_shared_generation_asleep_until_critic_finishes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

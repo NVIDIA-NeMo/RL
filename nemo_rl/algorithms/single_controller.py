@@ -1208,20 +1208,15 @@ class SingleControllerActor:
             log.warning("Skipping generation step metrics: %s", error)
             return {}
 
-    def _has_validation_early_stop(self) -> bool:
-        return (
-            isinstance(self._algo_cfg, GRPOConfig)
-            and self._algo_cfg.stop_at_validation_threshold is not None
-        )
-
     def _should_early_stop(
         self, metrics: dict[str, Any], *, initial: bool = False
     ) -> bool:
-        cfg = cast(GRPOConfig, self._algo_cfg)
+        if not isinstance(self._algo_cfg, GRPOConfig):
+            return False
         message = _validation_early_stop_message(
             metrics,
-            cfg.stop_at_validation_threshold,
-            cfg.stop_at_validation_metric,
+            self._algo_cfg.stop_at_validation_threshold,
+            self._algo_cfg.stop_at_validation_metric,
             initial=initial,
         )
         if message is not None:
@@ -1233,20 +1228,14 @@ class SingleControllerActor:
         if self._validation_complete is not None:
             self._validation_complete.set()
 
-    def _validation_checkpoint_metadata(
-        self, val_metrics: dict[str, Any]
-    ) -> dict[str, Any]:
-        metadata = {"val_reward": val_metrics[VALIDATION_ACCURACY_KEY]}
-        metric_name = self._master_config.checkpointing.metric_name
-        if metric_name is not None and metric_name.startswith("val:"):
-            metadata[metric_name] = val_metrics[metric_name.split(":", 1)[1]]
-        return metadata
-
     async def _update_checkpoint_with_val_metrics(
         self, step: int, val_metrics: dict[str, Any]
     ) -> bool:
         """Attach validation metrics to step's checkpoint and re-run top-k pruning."""
-        metadata = self._validation_checkpoint_metadata(val_metrics)
+        metadata = {"val_reward": val_metrics[VALIDATION_ACCURACY_KEY]}
+        metric_name = self._master_config.checkpointing.metric_name
+        if metric_name is not None and metric_name.startswith("val:"):
+            metadata[metric_name] = val_metrics[metric_name.split(":", 1)[1]]
         if self._pending_checkpoint is not None and self._pending_checkpoint[1] == step:
             checkpoint_path, _ = self._pending_checkpoint
             await asyncio.to_thread(
@@ -1288,16 +1277,13 @@ class SingleControllerActor:
     async def _run_background_validation(self, step: int) -> dict[str, Any]:
         """Run validation while training continues and reopen rollout gates on completion."""
         metrics = await self._validate_current_step(step=step, background=True)
-        try:
-            await asyncio.to_thread(self._gen.get_step_metrics, keep_snapshot=True)
-        except RayActorError as error:
-            log.warning("Skipping post-validation generation snapshot: %s", error)
-        cfg = cast(GRPOConfig, self._algo_cfg)
+        await self._read_generation_step_metrics()
         will_early_stop = (
-            _validation_early_stop_message(
+            isinstance(self._algo_cfg, GRPOConfig)
+            and _validation_early_stop_message(
                 metrics,
-                cfg.stop_at_validation_threshold,
-                cfg.stop_at_validation_metric,
+                self._algo_cfg.stop_at_validation_threshold,
+                self._algo_cfg.stop_at_validation_metric,
             )
             is not None
         )
@@ -1317,6 +1303,35 @@ class SingleControllerActor:
             await self._update_checkpoint_with_val_metrics(pending.step, val_metrics)
         early_stop = self._should_early_stop(val_metrics)
         return pending, val_metrics, early_stop
+
+    async def _finish_pending_validation(
+        self,
+        *,
+        step_open: bool = False,
+        consumed_metas: list[KVBatchMeta] | None = None,
+        consumed_training_claim_ids: list[str] | None = None,
+        consumed_group_count: int = 0,
+        version_during_step: int | None = None,
+        step_finalizer_group_ids: set[str] | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Collect pending validation and abort any uncommitted step on early stop."""
+        pending, val_metrics, early_stop = await self._collect_pending_validation()
+        if early_stop:
+            await self._abort_step_for_early_stop(
+                pending,
+                val_metrics,
+                step_open=step_open,
+                consumed_metas=consumed_metas or [],
+                consumed_training_claim_ids=consumed_training_claim_ids or [],
+                consumed_group_count=consumed_group_count,
+                version_during_step=(
+                    self._trainer_version
+                    if version_during_step is None
+                    else version_during_step
+                ),
+                step_finalizer_group_ids=step_finalizer_group_ids or set(),
+            )
+        return val_metrics, early_stop
 
     async def _cancel_pending_validation(self) -> None:
         """Cancel and drain any background validation task during teardown."""
@@ -3468,22 +3483,10 @@ class SingleControllerActor:
                 and self._pending_validation.task.done()
             ):
                 (
-                    pending,
-                    pending_val_metrics,
+                    last_step_val_metrics,
                     pending_early_stop,
-                ) = await self._collect_pending_validation()
-                last_step_val_metrics = pending_val_metrics
+                ) = await self._finish_pending_validation()
                 if pending_early_stop:
-                    await self._abort_step_for_early_stop(
-                        pending,
-                        pending_val_metrics,
-                        step_open=False,
-                        consumed_metas=[],
-                        consumed_training_claim_ids=[],
-                        consumed_group_count=0,
-                        version_during_step=self._trainer_version,
-                        step_finalizer_group_ids=set(),
-                    )
                     break
             maybe_gpu_profile_step(self._trainer, self._train_steps + 1)
             if self._gen is not self._trainer and isinstance(
@@ -3756,29 +3759,24 @@ class SingleControllerActor:
                                 and self._pending_validation.task.done()
                             ):
                                 (
-                                    pending,
-                                    pending_val_metrics,
-                                    pending_early_stop,
-                                ) = await self._collect_pending_validation()
-                                last_step_val_metrics = pending_val_metrics
-                                if pending_early_stop:
+                                    last_step_val_metrics,
+                                    early_stop_from_pending,
+                                ) = await self._finish_pending_validation(
+                                    step_open=step_open,
+                                    consumed_metas=consumed_metas,
+                                    consumed_training_claim_ids=consumed_training_claim_ids,
+                                    consumed_group_count=consumed_group_count,
+                                    version_during_step=version_during_step,
+                                    step_finalizer_group_ids=step_finalizer_group_ids,
+                                )
+                                if early_stop_from_pending:
                                     if starvation_span is not None:
-                                        starvation_span.set_attribute(
-                                            "rl.starvation_polls", starvation_polls
+                                        safe_set_span_attributes(
+                                            starvation_span,
+                                            {RL_IDLE_POLLS_ATTR: starvation_polls},
                                         )
                                         starvation_span.end()
                                         starvation_span = None
-                                    await self._abort_step_for_early_stop(
-                                        pending,
-                                        pending_val_metrics,
-                                        step_open=step_open,
-                                        consumed_metas=consumed_metas,
-                                        consumed_training_claim_ids=consumed_training_claim_ids,
-                                        consumed_group_count=consumed_group_count,
-                                        version_during_step=version_during_step,
-                                        step_finalizer_group_ids=step_finalizer_group_ids,
-                                    )
-                                    early_stop_from_pending = True
                                     break
                             # Safe to span the select: a starved poll never
                             # reaches the data plane, so nothing below is
@@ -4237,6 +4235,31 @@ class SingleControllerActor:
                     with self._timer.time("queue_prefetch_wait"):
                         await self._sampler.finish_prefetch()
                     queue_recycle_metrics = self._sampler.drain_metrics()
+                if (
+                    not skipped_step
+                    and self._pending_validation is not None
+                    and (
+                        self._is_ppo
+                        or (
+                            isinstance(self._algo_cfg, GRPOConfig)
+                            and self._algo_cfg.stop_at_validation_threshold is not None
+                        )
+                    )
+                ):
+                    with self._timer.time("validation_wait"):
+                        (
+                            last_step_val_metrics,
+                            pending_early_stop,
+                        ) = await self._finish_pending_validation(
+                            step_open=step_open,
+                            consumed_metas=consumed_metas,
+                            consumed_training_claim_ids=consumed_training_claim_ids,
+                            consumed_group_count=consumed_group_count,
+                            version_during_step=version_during_step,
+                            step_finalizer_group_ids=step_finalizer_group_ids,
+                        )
+                    if pending_early_stop:
+                        break
                 if skipped_step:
                     if step_open:
                         await asyncio.to_thread(self._trainer.abort_train_step)
@@ -4342,29 +4365,6 @@ class SingleControllerActor:
                             num_epochs=self._critic_ppo_epochs,
                         )
                 else:
-                    if (
-                        self._pending_validation is not None
-                        and self._has_validation_early_stop()
-                    ):
-                        with self._timer.time("validation_wait"):
-                            (
-                                pending,
-                                pending_val_metrics,
-                                pending_early_stop,
-                            ) = await self._collect_pending_validation()
-                        last_step_val_metrics = pending_val_metrics
-                        if pending_early_stop:
-                            await self._abort_step_for_early_stop(
-                                pending,
-                                pending_val_metrics,
-                                step_open=step_open,
-                                consumed_metas=consumed_metas,
-                                consumed_training_claim_ids=consumed_training_claim_ids,
-                                consumed_group_count=consumed_group_count,
-                                version_during_step=version_during_step,
-                                step_finalizer_group_ids=step_finalizer_group_ids,
-                            )
-                            break
                     if not no_op_trainer and not step_open:
                         raise RuntimeError(
                             "SingleController has no valid response tokens after "
@@ -4555,23 +4555,7 @@ class SingleControllerActor:
 
                 if self._pending_validation is not None:
                     with self._timer.time("validation_wait"):
-                        (
-                            pending,
-                            pending_val_metrics,
-                            pending_early_stop,
-                        ) = await self._collect_pending_validation()
-                    if pending_early_stop:
-                        if (
-                            self._master_config.checkpointing.enabled
-                            and not pending.checkpoint_saved
-                        ):
-                            await self._save_checkpoint(
-                                pending.step_metrics,
-                                is_policy_training_step=pending.is_policy_training_step,
-                                is_final_checkpoint=True,
-                                val_metrics=pending_val_metrics,
-                            )
-                        break
+                        await self._collect_pending_validation()
 
                 completed_step = self._train_steps + 1
                 is_last_step = completed_step >= self._algo_cfg.max_num_steps or (
@@ -4756,15 +4740,7 @@ class SingleControllerActor:
                         val_metrics = await self._validate_current_step(
                             step=self._train_steps
                         )
-                        try:
-                            await asyncio.to_thread(
-                                self._gen.get_step_metrics, keep_snapshot=True
-                            )
-                        except RayActorError as error:
-                            log.warning(
-                                "Skipping post-validation generation snapshot: %s",
-                                error,
-                            )
+                        await self._read_generation_step_metrics()
                         early_stop = self._should_early_stop(val_metrics)
                         will_save_checkpoint |= (
                             early_stop and self._master_config.checkpointing.enabled
@@ -4902,16 +4878,10 @@ class SingleControllerActor:
         if not self._master_config.checkpointing.enabled:
             return
         await self._finish_pending_save(blocking=True)
-        metadata = self._validation_checkpoint_metadata(val_metrics)
-        async with self._rollout_snapshots.trainer_checkpoint():
-            updated = await asyncio.to_thread(
-                self._checkpointer.update_published_training_info,
-                self._train_steps,
-                metadata,
-            )
-            if updated:
-                await asyncio.to_thread(self._checkpointer.remove_old_checkpoints)
-                return
+        if await self._update_checkpoint_with_val_metrics(
+            self._train_steps, val_metrics
+        ):
+            return
         await self._save_checkpoint(
             step_metrics,
             is_policy_training_step=True,
