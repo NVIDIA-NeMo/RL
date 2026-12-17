@@ -4,13 +4,13 @@
 
 Use `nemo_rl/config/validation/unsupported_checks/` when a feature or combination is valid in principle but NeMo-RL has no implementation for the selected path. The final config must contain enough information to decide. For example, DPO cannot use dynamic batching.
 
-- **Keep incompatible configuration checks out of `unsupported_checks/`.** Conflicting settings and missing prerequisites belong to compatibility validation. For example, Automodel PP lacks LoRA support, so check that combination here. A pipeline schedule with fewer microbatches than stages violates a scheduling requirement, so validate it separately.
+- **Keep incompatible configuration checks out of `unsupported_checks/`.** Conflicting settings and missing prerequisites belong in [incompatible config checks](incompatible-config-checks.md). For example, Automodel PP lacks LoRA support, so check that combination here. A pipeline schedule with fewer microbatches than stages violates a scheduling requirement, so validate it separately.
 - Use the schema for types, names and value ranges. Validate required inputs, metadata and shape or batch alignment where the schema or setup code defines them. Check conditions that depend on actual data, hardware or initialized objects at runtime.
-- For a feature with both a support restriction and a prerequisite, check each in its own place. For example, `generation.py` checks that Megatron generation uses router replay only on SingleController. SingleController setup checks that token capture is enabled for router replay.
+- For a feature with both a support restriction and a prerequisite, check each in its own place. For example, `generation.py` checks that Megatron generation uses router replay only on SingleController. The requirement to enable token capture for router replay belongs in `incompatible_checks/algo.py`.
 
 ## Call from the entrypoint
 
-Follow [run_grpo.py](../../../../examples/run_grpo.py). Pass the resolved dictionary to the shared validator. It runs support checks on the model with schema defaults applied.
+Follow [run_grpo.py](../../../../examples/run_grpo.py). Pass the resolved dictionary to the shared validator. It runs support checks after schema and compatibility validation.
 
 ```python
 from nemo_rl.config import EntryPoint, validate_config
@@ -20,7 +20,7 @@ config = validate_config(config, entrypoint=EntryPoint.GRPO, config_type=MasterC
 
 **Treat the validated config and its nested sections as read-only.** Checks must not change values, fill in defaults or normalize settings. Leave defaults and normalization to the schema or the code that prepares the config.
 
-Select the entrypoint by the execution path. A tool that reuses the GRPO schema solely to verify refitting passes `EntryPoint.NONE` and still runs all common checks. Add an enum member in `config/interfaces.py` only for a distinct support path and handle it explicitly in the dispatcher. Unknown entrypoints raise `ValueError`.
+Select the entrypoint by the execution path. A tool that reuses the GRPO schema solely to verify refitting passes `EntryPoint.NONE` and still runs all common checks. Add an enum member in `config/interfaces.py` only for a distinct support path and handle it explicitly in both dispatchers. Unknown entrypoints raise `ValueError`.
 
 Keep dispatch in [unsupported_checks/__init__.py](../../../../nemo_rl/config/validation/unsupported_checks/__init__.py). Run common checks first, then call the selected algorithm check. **Do not call these validators from backend setup or workers.** Keep training module imports used only for annotations under `TYPE_CHECKING` so importing validation stays lightweight.
 
