@@ -64,6 +64,7 @@ from nemo_rl.data_plane.schema import (  # noqa: E402
 from nemo_rl.data_plane.tq_token_sink import (  # noqa: E402
     MEDIA_STAGING_FIELDS,
     STAGING_FIELDS,
+    TQStagingStore,
     TQTokenSink,
     TQTokenSource,
 )
@@ -74,7 +75,8 @@ from nemo_rl.experience.route_assembly import RouteLayout  # noqa: E402
 from nemo_rl.experience.route_plan import decode_route_plan  # noqa: E402
 from nemo_rl.models.generation.megatron.route_fragments import (  # noqa: E402
     DecodeRoutes,
-    PrefillRoutes,
+    TQPrefillRouteSource,
+    TQPrefillRouteStager,
 )
 from nemo_rl.models.generation.megatron.token_capture import (  # noqa: E402
     TQMegatronTokenStager,
@@ -902,35 +904,23 @@ def test_finalize_group_publishes_routed_experts(tq_client, r3_partitions):
     assert bool(placeholder.eq(-1).all().item())
 
 
-class _PrefillRoutes:
-    """The prompt routes prefill engines staged, keyed by request uid (in memory)."""
-
-    def __init__(self):
-        self.staged = {}
-
-    def take(self, request_uid):
-        return self.staged.pop(request_uid)
-
-    def discard(self, request_uid):
-        self.staged.pop(request_uid, None)
-
-
 def _stage_minf_call(
-    stager, admission, *, prompt, generated, routes, prefill_routes=None
+    stager, admission, *, prompt, generated, routes, prefill_stager=None
 ):
     """Stage one MInf call the way the serving worker does and return its coords.
 
-    With ``prefill_routes``, stages it as Megatron prefill/decode engines behind
-    Dynamo do: the prefill engine stages the prompt's routes under the request's
-    uid, and the decode engine's adapter stages the finished call with its own
-    routes, from the prompt's end, through ``stage_completed``.
+    With ``prefill_stager``, stages it as Megatron prefill/decode engines behind
+    Dynamo do: the prefill engine writes the prompt's routes to the staging
+    partition under the request's uid, and the decode engine's adapter stages
+    the finished call with its own routes, from the prompt's end, through
+    ``stage_completed``, which takes the prompt's and joins them.
     """
-    if prefill_routes is not None:
+    if prefill_stager is not None:
         uid = f"chatcmpl-{admission.model_call_id}"
-        prefill_routes.staged[uid] = PrefillRoutes(
-            token_offset=0,
-            routes=torch.as_tensor(routes[: len(prompt)]).to(torch.int32),
-            weight_version=4,
+        prefill_stager.stage_routing(
+            SimpleNamespace(
+                request_uid=uid, token_offset=0, routing_indices=routes[: len(prompt)]
+            )
         )
         coords = stager.stage_completed(
             admission.model_dump(mode="json"),
@@ -942,7 +932,6 @@ def _stage_minf_call(
                 request_uid=uid, token_offset=len(prompt), routes=routes[len(prompt) :]
             ),
         )
-        assert not prefill_routes.staged  # Joined and cleared.
         assert coords["disposition"] == "staged", coords
         return coords
     result = stager.stage(
@@ -997,11 +986,14 @@ def test_finalize_group_publishes_minf_routes_staged_through_the_stager(
     """
     group_id = f"grpr3minf{int(dynamo)}"
     rollout_id = f"{group_id}_g0"
-    prefill_routes = _PrefillRoutes() if dynamo else None
+    # Behind Dynamo, the prompt's routes are extra keyed rows of the same staging
+    # partition, which the reassembler below never sees.
+    store = TQStagingStore(tq_client, staging_partition=_R3_STAGING)
+    prefill_stager = TQPrefillRouteStager(store) if dynamo else None
     stager = TQMegatronTokenStager(
         TQTokenSink(tq_client, staging_partition=_R3_STAGING),
         require_routed_experts=True,
-        prefill_routes=prefill_routes,
+        prefill_routes=TQPrefillRouteSource(store) if dynamo else None,
     )
     # Call 1: text root, prompt [10, 11] + generated [12, 13] -> 4 tokens, 3 routed.
     routes_c1 = np.arange(3 * 2 * 2, dtype=np.int16).reshape(3, 2, 2)
@@ -1013,7 +1005,7 @@ def test_finalize_group_publishes_minf_routes_staged_through_the_stager(
         prompt=[10, 11],
         generated=[12, 13],
         routes=routes_c1,
-        prefill_routes=prefill_routes,
+        prefill_stager=prefill_stager,
     )
     # Call 2: continuation over the 4-token prefix plus a new user turn
     # [20, 21] and generated [22] -> 7 tokens, 6 routed, staged rows 3..6
@@ -1033,7 +1025,7 @@ def test_finalize_group_publishes_minf_routes_staged_through_the_stager(
         prompt=[10, 11, 12, 13, 20, 21],
         generated=[22],
         routes=routes_c2,
-        prefill_routes=prefill_routes,
+        prefill_stager=prefill_stager,
     )
     receipt = nemo_gym.RolloutReceipt(
         capture_key=rollout_id,

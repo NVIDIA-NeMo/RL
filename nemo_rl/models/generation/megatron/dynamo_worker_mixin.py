@@ -515,7 +515,6 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
         from nemo_rl.models.generation.megatron.route_fragments import (
             TQPrefillRouteSource,
             TQPrefillRouteStager,
-            prefill_route_partition,
         )
         from nemo_rl.models.generation.megatron.token_capture import (
             TQMegatronTokenStager,
@@ -531,10 +530,10 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
 
         # Own no segment, as the base class's capture does.
         dp_client = build_data_plane_client(dp_cfg, bootstrap=False, segment_size=0)
+        # With router replay, prefill writes and decode takes the prompt's routes
+        # as extra keyed rows of the same staging partition.
         route_store = (
-            TQStagingStore(
-                dp_client, staging_partition=prefill_route_partition(staging_partition)
-            )
+            TQStagingStore(dp_client, staging_partition=staging_partition)
             if self._router_replay_enabled
             else None
         )

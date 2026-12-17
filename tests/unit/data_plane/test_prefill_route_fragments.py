@@ -18,18 +18,18 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from nemo_rl.data_plane.tq_token_sink import TQStagingStore
+from nemo_rl.data_plane.schema import ROUTED_EXPERTS_FIELD
+from nemo_rl.data_plane.tq_token_sink import STAGING_FIELDS, TQStagingStore
 from nemo_rl.models.generation.megatron.route_fragments import (
-    PREFILL_ROUTE_FIELDS,
     DecodeRoutes,
-    PrefillRoutes,
     TQPrefillRouteSource,
     TQPrefillRouteStager,
     join_routes,
-    prefill_route_partition,
 )
 
-_PARTITION = prefill_route_partition("route_fragments_staging")
+# The token-capture staging partition, as the single controller registers it
+# with router replay on: prefill routes are extra rows in it.
+_PARTITION = "route_fragments_staging"
 P, G, L, K = 5, 4, 3, 2  # Prompt and generated tokens, MoE layers, top-k.
 T = P + G
 
@@ -44,9 +44,9 @@ def _routes(rows, start=0):
 def store(_session_tq_client_simple):
     _session_tq_client_simple.register_partition(
         partition_id=_PARTITION,
-        fields=list(PREFILL_ROUTE_FIELDS),
+        fields=list(STAGING_FIELDS) + [ROUTED_EXPERTS_FIELD],
         num_samples=16,
-        consumer_tasks=["join"],
+        consumer_tasks=["finalize", "prev_lp", "train"],
     )
     return TQStagingStore(_session_tq_client_simple, staging_partition=_PARTITION)
 
@@ -77,13 +77,10 @@ def _source(store, clock=None, timeout_s=1.0):
     )
 
 
-def _fragment(uid, routes, *, policy_epoch=((0, 4),)):
+def _fragment(uid, routes, *, token_offset=0):
     """Megatron-LM's ``RoutingFragment``, as a prefill engine reports it."""
     return SimpleNamespace(
-        request_uid=uid,
-        token_offset=0,
-        routing_indices=routes.numpy(),
-        policy_epoch=[list(boundary) for boundary in policy_epoch],
+        request_uid=uid, token_offset=token_offset, routing_indices=routes.numpy()
     )
 
 
@@ -95,15 +92,11 @@ def test_prefill_routes_round_trip_through_tq_and_join_to_the_aggregated_routes(
         _fragment("req-1", aggregated[:P])
     )
 
-    prefill = _source(store).take("req-1")
-
-    assert (prefill.token_offset, prefill.weight_version) == (0, 4)
     joined = join_routes(
-        prefill,
+        _source(store).take("req-1"),
         DecodeRoutes(request_uid="req-1", token_offset=P, routes=aggregated[P:]),
         prompt_len=P,
         total_tokens=T,
-        weight_version=4,
     )
     assert joined.dtype == torch.int32
     assert torch.equal(joined, aggregated)
@@ -132,7 +125,7 @@ def test_take_waits_for_a_write_still_in_flight(store):
     source = TQPrefillRouteSource(
         store, timeout_s=10.0, poll_interval_s=0.25, clock=clock, sleep=sleep
     )
-    assert torch.equal(source.take("req-3").routes, _routes(P))
+    assert torch.equal(source.take("req-3"), _routes(P))
 
 
 def test_discard_drops_a_row_and_tolerates_a_missing_one(store):
@@ -144,86 +137,82 @@ def test_discard_drops_a_row_and_tolerates_a_missing_one(store):
         source.take("req-4")
 
 
-def test_the_prefill_stager_rejects_routes_for_another_model(store):
-    stager = TQPrefillRouteStager(store, expected_route_dims=(L + 1, K))
-    with pytest.raises(ValueError, match="do not match the served model"):
-        stager.stage_routing(_fragment("req-5", _routes(P)))
-    with pytest.raises(ValueError, match="non-empty uid"):
-        TQPrefillRouteStager(store).stage_routing(_fragment("", _routes(P)))
-
-
-def _join(
-    prefill_routes,
-    decode_routes,
-    *,
-    prefill_offset=0,
-    decode_offset=P,
-    prefill_version=4,
-    version=4,
-):
-    return join_routes(
-        PrefillRoutes(
-            token_offset=prefill_offset,
-            routes=prefill_routes,
-            weight_version=prefill_version,
+@pytest.mark.parametrize(
+    ("stager_kwargs", "fragment", "match"),
+    [
+        pytest.param(
+            {"expected_route_dims": (L + 1, K)},
+            _fragment("req-5", _routes(P)),
+            "do not match the served model",
+            id="another_model",
         ),
-        DecodeRoutes(request_uid="r", token_offset=decode_offset, routes=decode_routes),
-        prompt_len=P,
-        total_tokens=T,
-        weight_version=version,
-    )
+        pytest.param({}, _fragment("", _routes(P)), "non-empty uid", id="no_uid"),
+        pytest.param(
+            {},
+            _fragment("req-6", _routes(P), token_offset=2),
+            "must start at token 0",
+            id="not_from_the_start",
+        ),
+    ],
+)
+def test_the_prefill_stager_refuses_a_malformed_fragment(
+    store, stager_kwargs, fragment, match
+):
+    with pytest.raises(ValueError, match=match):
+        TQPrefillRouteStager(store, **stager_kwargs).stage_routing(fragment)
 
 
 @pytest.mark.parametrize(
-    ("kwargs", "match"),
+    ("prefill", "decode", "decode_offset", "match"),
     [
         pytest.param(
-            dict(prefill_routes=_routes(P - 1), decode_routes=_routes(G - 1, P)),
+            _routes(P - 1),
+            _routes(G - 1, P),
+            P,
             r"prefill routes cover tokens \[0, 4\); expected \[0, 5\)",
             id="short_prefill",
         ),
         pytest.param(
-            dict(prefill_routes=_routes(P), decode_routes=_routes(G, P)),
+            _routes(P),
+            _routes(G, P),
+            P,
             r"decode routes cover tokens \[5, 9\); expected \[5, 8\)",
             id="decode_covers_the_last_token",
         ),
         pytest.param(
-            dict(
-                prefill_routes=_routes(P),
-                decode_routes=_routes(G - 1, P),
-                decode_offset=P - 1,
-            ),
+            _routes(P),
+            _routes(G - 1, P),
+            P - 1,
             r"decode routes cover tokens \[4, 7\)",
             id="decode_overlaps_prefill",
         ),
         pytest.param(
-            dict(prefill_routes=_routes(P), decode_routes=_routes(G - 1, P)[:, :, :1]),
+            _routes(P),
+            _routes(G - 1, P)[:, :, :1],
+            P,
             r"differ from decode's",
             id="different_top_k",
         ),
-        pytest.param(
-            dict(
-                prefill_routes=_routes(P),
-                decode_routes=_routes(G - 1, P),
-                prefill_version=3,
-            ),
-            r"recorded at policy epoch 3, the call was admitted at 4",
-            id="stale_prefill_weights",
-        ),
     ],
 )
-def test_join_refuses_routes_that_do_not_cover_every_token_once(kwargs, match):
+def test_join_refuses_routes_that_do_not_cover_every_token_once(
+    prefill, decode, decode_offset, match
+):
     with pytest.raises(ValueError, match=match):
-        _join(**kwargs)
+        join_routes(
+            prefill,
+            DecodeRoutes(request_uid="r", token_offset=decode_offset, routes=decode),
+            prompt_len=P,
+            total_tokens=T,
+        )
 
 
 def test_a_one_token_generation_joins_the_prompts_routes_alone():
     """With G = 1, decode samples from prefill's logits and routes no tokens."""
     joined = join_routes(
-        PrefillRoutes(token_offset=0, routes=_routes(P), weight_version=4),
+        _routes(P),
         DecodeRoutes(request_uid="r", token_offset=P, routes=torch.zeros(0, L, K)),
         prompt_len=P,
         total_tokens=P + 1,
-        weight_version=4,
     )
     assert torch.equal(joined, _routes(P))

@@ -653,7 +653,6 @@ class TQMegatronTokenStager:
                     decode_routes,
                     prompt_len=len(prompt_token_ids),
                     total_tokens=total_tokens,
-                    weight_version=weight_version,
                 ),
                 total_tokens=total_tokens,
                 prev_len=call.admission.prev_len,
@@ -683,7 +682,6 @@ class TQMegatronTokenStager:
         *,
         prompt_len: int,
         total_tokens: int,
-        weight_version: int,
     ) -> Optional[torch.Tensor]:
         """The call's ``[T - 1, L, K]`` routes: the prefill engine's, then the decode engine's.
 
@@ -698,13 +696,11 @@ class TQMegatronTokenStager:
             raise ValueError(
                 "decode routes arrived, but this stager reads no prefill routes"
             )
-        prefill = self._prefill_routes.take(decode_routes.request_uid)
         return join_routes(
-            prefill,
+            self._prefill_routes.take(decode_routes.request_uid),
             decode_routes,
             prompt_len=prompt_len,
             total_tokens=total_tokens,
-            weight_version=weight_version,
         )
 
     def _cast_media_pixels(

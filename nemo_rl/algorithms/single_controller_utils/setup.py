@@ -512,27 +512,6 @@ def _register_single_controller_partitions(
             num_samples=num_rollout_samples,
             consumer_tasks=["finalize", "prev_lp", "train"],
         )
-        generation_config = policy_config["generation"]
-        if (
-            r3_enabled
-            and generation_config["backend"] == "megatron"
-            and dynamo_enabled(generation_config)
-        ):
-            from nemo_rl.models.generation.megatron.route_fragments import (
-                PREFILL_ROUTE_FIELDS,
-                prefill_route_partition,
-            )
-
-            # Megatron prefill engines behind Dynamo stage each request's prompt
-            # routes here; the decode engine's stager reads and clears them.
-            dp_client.register_partition(
-                partition_id=prefill_route_partition(
-                    token_capture_cfg.staging_partition
-                ),
-                fields=list(PREFILL_ROUTE_FIELDS),
-                num_samples=num_rollout_samples,
-                consumer_tasks=["join"],
-            )
 
 
 def _non_colocated_teacher_node_count(master_config: MasterConfig) -> int:

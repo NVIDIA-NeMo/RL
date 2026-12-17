@@ -1124,8 +1124,8 @@ def test_the_decode_stager_joins_the_prompt_routes_with_router_replay(
         "expected_route_dims": (4, 2) if router_replay else None,
     }
     if router_replay:
-        assert source.store.partition == "staging_prefill_routes"
-        assert capture_env.route_stores == ["staging_prefill_routes"]
+        assert source.store.partition == "staging"
+        assert capture_env.route_stores == ["staging"]
     else:
         assert source is None and capture_env.route_stores == []
     assert not hasattr(engine, "routing_stager")
@@ -1139,7 +1139,7 @@ def test_the_prefill_leader_stages_the_prompt_routes_with_router_replay(
 
     worker.setup_token_capture({"dp": 1}, "staging")
 
-    assert engine.routing_stager.store.partition == "staging_prefill_routes"
+    assert engine.routing_stager.store.partition == "staging"
     assert engine.routing_stager.expected_route_dims == (4, 2)
     # It stages no call, so it builds no call stager.
     assert capture_env.stagers == [] and worker._dynamo_gym_stager is None
