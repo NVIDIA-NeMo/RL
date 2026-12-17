@@ -58,6 +58,7 @@ from nemo_rl.models.generation.prefix_recovery.restore import (
     plan_restore,
 )
 from nemo_rl.models.generation.tito import TitoRootRejected, bridge_suffix
+from nemo_rl.models.generation.vllm.tito import IncrementalContinuation
 from nemo_rl.models.generation.vllm.utils import (
     OffPolicySamplingError,
     remap_multimodal_placeholders,
@@ -370,6 +371,7 @@ async def prepare_prompt(
     measure_only: bool,
     tokenizer: Any = None,
     bridge: bool = False,
+    incremental: Optional[IncrementalContinuation] = None,
     run_blocking: Callable[..., Awaitable[Any]] = asyncio.to_thread,
 ) -> PreparedPrompt:
     """Prepare a rendered call's prompt: the ids the engine runs, and its output budget.
@@ -388,6 +390,8 @@ async def prepare_prompt(
         tokenizer: Only for the splice's error message; may be None.
         bridge: Continue captured tokens using turn-close boundaries instead of
             rendering and splicing the historical prefix.
+        incremental: A verified captured continuation whose prefix was already
+            read and whose suffix was tokenized without a historical render.
 
     Raises:
         VLLMValidationError: A generating call's prompt leaves no room for
@@ -396,7 +400,9 @@ async def prepare_prompt(
     """
     prefix = rendered.required_prefix_token_ids
     serving = rendered.serving_admission
-    if serving is not None and serving.mode == "token_in":
+    if incremental is not None:
+        prefix = incremental.parent_token_ids
+    elif serving is not None and serving.mode == "token_in":
         prefix = await run_blocking(resolve_prefix, serving)
         if bridge and len(prefix) != serving.prev_len:
             raise ValueError(
@@ -409,7 +415,9 @@ async def prepare_prompt(
         )
     splice = None
     prompt_token_ids = rendered.template_token_ids
-    if bridge and prefix:
+    if incremental is not None:
+        prompt_token_ids = incremental.prompt_token_ids
+    elif bridge and prefix:
         suffix = bridge_suffix(
             parent_token_ids=list(prefix),
             rendered_token_ids=rendered.template_token_ids,
