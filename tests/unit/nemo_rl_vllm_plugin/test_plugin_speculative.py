@@ -25,31 +25,14 @@ from nemo_rl_vllm_plugin.versions import implementation
 
 @pytest.fixture
 def spec_decode(monkeypatch):
-    """vLLM's spec-decode modules; every target is restored after the test.
-
-    vLLM 0.33 also decides in ``SpecDecodeBaseProposer``; 0.35 has no base proposer.
-    """
+    """vLLM's spec-decode modules; every target is restored after the test."""
     from vllm.v1.worker.gpu.spec_decode.dflash import utils as dflash_utils
     from vllm.v1.worker.gpu.spec_decode.dspark import utils as dspark_utils
     from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
 
     for module in (eagle_utils, dflash_utils):
         monkeypatch.setattr(module, "_should_share", module._should_share)
-    base_proposer = proposer = None
-    if implementation(speculative.CHANGES[2]) is not None:
-        from vllm.v1.spec_decode import llm_base_proposer as base_proposer
-
-        proposer = base_proposer.SpecDecodeBaseProposer
-        monkeypatch.setattr(
-            proposer, "_maybe_share_embeddings", proposer._maybe_share_embeddings
-        )
-    return SimpleNamespace(
-        eagle=eagle_utils,
-        dflash=dflash_utils,
-        dspark=dspark_utils,
-        base_proposer=base_proposer,
-        proposer=proposer,
-    )
+    return SimpleNamespace(eagle=eagle_utils, dflash=dflash_utils, dspark=dspark_utils)
 
 
 @pytest.mark.vllm
@@ -73,24 +56,15 @@ def test_targets_match_what_the_replacements_assume(spec_decode):
     assert "_should_share" not in vars(spec_decode.dspark)
     dspark_loader = inspect.getsource(spec_decode.dspark.load_dspark_model)
     assert f"from {speculative.EAGLE_UTILS} import (" in dspark_loader
-
-    if spec_decode.proposer is None:
-        # The base-proposer change maps to None only because the module is gone.
-        assert importlib.util.find_spec(speculative.BASE_PROPOSER) is None
-        return
-    share_embeddings = inspect.signature(spec_decode.proposer._maybe_share_embeddings)
-    assert list(share_embeddings.parameters) == ["self", "target_language_model"]
-    assert "self._maybe_share_embeddings(" in inspect.getsource(
-        spec_decode.base_proposer
-    )
+    # vLLM 0.33's SpecDecodeBaseProposer made a second embed_tokens decision; 0.35 has
+    # none, so no change covers it. Fails if it comes back.
+    assert importlib.util.find_spec("vllm.v1.spec_decode.llm_base_proposer") is None
 
 
 def _apply_all() -> None:
     for change in speculative.CHANGES:
         assert change.env == envs.DRAFT_DISABLE_MODULE_SHARING
-        apply = implementation(change)
-        if apply is not None:
-            apply()
+        implementation(change)()
 
 
 @pytest.mark.vllm
@@ -100,15 +74,11 @@ def test_apply_replaces_every_target_once(spec_decode):
         (spec_decode.eagle, "_should_share"),
         (spec_decode.dflash, "_should_share"),
     ]
-    if spec_decode.proposer is not None:
-        targets.append((spec_decode.proposer, "_maybe_share_embeddings"))
     installed = [getattr(owner, name) for owner, name in targets]
     for function in installed:
         assert hasattr(function, ORIGINAL_ATTR)
     for module in (spec_decode.eagle, spec_decode.dflash):
         assert module._should_share(None, "has_own_embed_tokens", None, None) is False
-    if spec_decode.proposer is not None:
-        assert spec_decode.proposer._maybe_share_embeddings(None, None) is None
 
     _apply_all()
     assert [getattr(owner, name) for owner, name in targets] == installed

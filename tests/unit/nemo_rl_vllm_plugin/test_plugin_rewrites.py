@@ -35,7 +35,6 @@ pytestmark = pytest.mark.vllm
 
 M = "vllm.model_executor.models"
 
-V0_33 = ">=0.33,<0.34"
 V0_35 = ">=0.35,<0.36"
 
 # (module, owner within the module or "" for a module function, function,
@@ -47,10 +46,6 @@ REWRITES = [
         "VllmBackend",
         "__call__",
         {
-            V0_33: (
-                compile_cache.name_torch_compile_cache_per_device,
-                "5d2e0bdf704337c1948fe0d673ef0d7646a3e1302335a2168e5a7ae965e32667",  # pragma: allowlist secret
-            ),
             V0_35: (
                 compile_cache.name_torch_compile_cache_per_device,
                 "f4690449f0d9abcd6be4b48d6028291a68c01b7e429182bd2aac5fde3a979a71",  # pragma: allowlist secret
@@ -62,10 +57,6 @@ REWRITES = [
         "",
         "_support_torch_compile",
         {
-            V0_33: (
-                compile_cache.name_aot_compile_cache_per_device,
-                "c785b3c0c4259e483b7c2a4adb3f0e032d3993bb07eb15a71b27b179994704fb",  # pragma: allowlist secret
-            ),
             V0_35: (
                 compile_cache.name_aot_compile_cache_per_device,
                 "c81efd79b8e0f3a4045f07d58ff859b469edce03f1bedd822b38cda361a0129a",  # pragma: allowlist secret
@@ -77,49 +68,17 @@ REWRITES = [
         "RadioModel",
         "load_weights",
         {
-            V0_33: (
-                models.fill_radio_layerscale,
-                "de3eca20ad866f9e8b47e0959f1e0f524dcc8bc4b889b453d8807051c9cfa77b",  # pragma: allowlist secret
-            ),
             V0_35: (
-                models.fill_radio_layerscale_v0_35,
+                models.fill_radio_layerscale,
                 "7199e9a005f40a722b26af2001d91df32f574782315bda991759c02b82a72cb7",  # pragma: allowlist secret
             ),
         },
     ),
     (
-        f"{M}.radio",
-        "RadioModel",
-        "load_weights",
-        {
-            V0_33: (
-                models.load_native_radio_names,
-                "de3eca20ad866f9e8b47e0959f1e0f524dcc8bc4b889b453d8807051c9cfa77b",  # pragma: allowlist secret
-            ),
-            V0_35: (None, None),  # vLLM 0.35 loads native names (vllm#58468)
-        },
-    ),
-    (
         f"{M}.nano_nemotron_vl",
         "NemotronH_Nano_VL_V2",
         "load_weights",
         {
-            V0_33: (
-                models.route_native_radio_names_to_vision_model,
-                "834c46a822f5f2175fbabd545effa15f1721cb55e7c3f696b8615393ba4f8668",  # pragma: allowlist secret
-            ),
-            V0_35: (None, None),  # vLLM 0.35 routes every vision_model.* name
-        },
-    ),
-    (
-        f"{M}.nano_nemotron_vl",
-        "NemotronH_Nano_VL_V2",
-        "load_weights",
-        {
-            V0_33: (
-                models.load_nano_vl_projector_through_hooks,
-                "834c46a822f5f2175fbabd545effa15f1721cb55e7c3f696b8615393ba4f8668",  # pragma: allowlist secret
-            ),
             V0_35: (
                 models.load_nano_vl_projector_through_hooks,
                 "51d1d18ff5369d171ad606d23f8525045b3425b500b657914fc037f8a8cd392a",  # pragma: allowlist secret
@@ -131,10 +90,6 @@ REWRITES = [
         "NemotronH_Nano_VL_V2",
         "__init__",
         {
-            V0_33: (
-                models.match_final_vision_layernorm,
-                "d619ee4742f9808455149da28e50d1be0e2d0deb7351a2524020940bb2835980",  # pragma: allowlist secret
-            ),
             V0_35: (
                 models.match_final_vision_layernorm,
                 "828d40f81a2dc732a812ec8b0081dd6c8ee8512d947c7d3328e44964e1c590d5",  # pragma: allowlist secret
@@ -146,10 +101,6 @@ REWRITES = [
         "NemotronH_Nano_VL_V2",
         "extract_feature_dynamic",
         {
-            V0_33: (
-                models.match_final_vision_layernorm,
-                "312115ea5974956486b385c858546b785dc09fa71d69640d82f9a98a933a37a8",  # pragma: allowlist secret
-            ),
             V0_35: (
                 models.match_final_vision_layernorm,
                 "04a35a5b747b36c5aceb4b05908901c9c317cf84e3e47281dddfb64c1f8df330",  # pragma: allowlist secret
@@ -161,10 +112,6 @@ REWRITES = [
         "NemotronH_Nano_VL_V2",
         "extract_feature",
         {
-            V0_33: (
-                models.match_final_vision_layernorm,
-                "afbbdb6f2b09c91784db9c656b2f6809e2d860a87ed6cb39d890ea831d86711c",  # pragma: allowlist secret
-            ),
             V0_35: (
                 models.match_final_vision_layernorm,
                 "6e9c4b947d64c03207880d8b427e2a0264c9a7278714327de05134e8c26797f9",  # pragma: allowlist secret
@@ -176,12 +123,8 @@ REWRITES = [
         "DeepseekV2DecoderLayer",
         "__init__",
         {
-            V0_33: (
-                models.keep_glm_moe_local_sequence_parallel,
-                "bfbe4abc03a31f475a6a954a1ddaf53958afe5c59d200019d43502eac5c1cc1d",  # pragma: allowlist secret
-            ),
             V0_35: (
-                models.keep_glm_moe_local_sequence_parallel_v0_35,
+                models.keep_glm_moe_local_sequence_parallel,
                 "88009239d52962926333b4b416e12f1699ffc29d7d9630a8648dafbc3fe05462",  # pragma: allowlist secret
             ),
         },
@@ -191,10 +134,6 @@ REWRITES = [
         "MessageQueue",
         "__init__",
         {
-            V0_33: (
-                distributed.bind_message_queue_in_port_band,
-                "4e4b88d58ea26f0d08525543bdbbb28cb72df9f99b599ab45e5785eca076daf9",  # pragma: allowlist secret
-            ),
             V0_35: (
                 distributed.bind_message_queue_in_port_band,
                 "4e4b88d58ea26f0d08525543bdbbb28cb72df9f99b599ab45e5785eca076daf9",  # pragma: allowlist secret
@@ -364,13 +303,6 @@ def test_stacked_load_weights_rewrites_compose():
             models.NANO_VL_FINAL_LAYERNORM_EDITS["load_weights"],
         ),
     ]
-    if _installed_range({V0_33: None, V0_35: None}) == V0_33:
-        stacked.append(
-            (
-                models.route_native_radio_names_to_vision_model,
-                models.NANO_VL_NATIVE_NAME_EDITS,
-            )
-        )
     for fix, _ in stacked:
         fix()
     source = rewritten_source(NemotronH_Nano_VL_V2.load_weights)

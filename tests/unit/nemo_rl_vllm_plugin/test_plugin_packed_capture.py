@@ -46,7 +46,7 @@ class _PackedLogprob:
     decoded_token: str | None
 
 
-def _installed_vllm(monkeypatch: pytest.MonkeyPatch, version: str = "0.33.0") -> None:
+def _installed_vllm(monkeypatch: pytest.MonkeyPatch, version: str = "0.35.0") -> None:
     monkeypatch.setattr(versions, "installed_vllm", lambda: version)
 
 
@@ -154,7 +154,7 @@ def test_hook_packs_a_slotted_processor(monkeypatch: pytest.MonkeyPatch) -> None
     processor = SimpleNamespace(
         request_states={"call": state}, add_request=lambda request: None
     )
-    hook = actor.PackedCaptureLogprobsV0_35(
+    hook = actor.PackedCaptureLogprobs(
         processor, lambda: True, history_factory=PackedSelectedLogprobs
     )
     try:

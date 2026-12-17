@@ -21,8 +21,8 @@ Fixes are always applied; features are applied only when their env var
 (``nemo_rl_vllm_plugin.envs``) turns them on.
 
 This package imports only the standard library at the top of each module, and only
-vLLM and vLLM's own dependencies (torch, ray, packaging, transformers) inside
-functions. Two exceptions:
+vLLM and vLLM's own dependencies (torch, ray, packaging) inside functions. Two
+exceptions:
 
 - ``fp8_refit`` and ``mxfp8_utils`` hold replacement code and import vLLM and torch at
   the top; they are imported only inside functions, or by NeMo RL's vLLM workers.
@@ -45,7 +45,6 @@ CHANGE_MODULES = (
     "compile_cache",
     "speculative",
     "nsight",
-    "sampling",
     "actor",
     "fp8",
     "modelopt_quant",

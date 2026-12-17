@@ -21,7 +21,7 @@ import pytest
 
 @pytest.fixture
 def require_vllm():
-    """Skip the test unless the installed vLLM is in a range, e.g. ``">=0.33,<0.34"``.
+    """Skip the test unless the installed vLLM is in a range, e.g. ``"==0.35.0"``.
 
     For a test of code a change runs on one vLLM range only.
     """

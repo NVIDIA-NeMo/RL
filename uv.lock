@@ -4377,7 +4377,7 @@ dependencies = [
     { name = "nccl-extensions" },
     { name = "nccl4py" },
     { name = "nemo-lens", extra = ["aiohttp", "fastapi", "sdk"] },
-    { name = "nemo-rl-vllm-plugin-0-33" },
+    { name = "nemo-rl-vllm-plugin-0-35" },
     { name = "ninja" },
     { name = "nixl" },
     { name = "num2words" },
@@ -4588,9 +4588,9 @@ test = [
 ]
 
 [[package]]
-name = "nemo-rl-vllm-plugin-0-33"
+name = "nemo-rl-vllm-plugin-0-35"
 version = "0.8.0"
-source = { editable = "workspaces/vllm_plugins/vllm_0_33" }
+source = { editable = "workspaces/vllm_plugins/vllm_0_35" }
 
 [[package]]
 name = "networkx"

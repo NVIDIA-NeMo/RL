@@ -303,7 +303,7 @@ COPY --from=nemo-rl --link research/ ./research/
 # Only its metadata comes in here, so editing the plugin does not rebuild this hour-long
 # layer; its source arrives with the rest of the tree in the release stage.
 # Only the plugin for the pinned vLLM (the [tool.uv.sources] path in pyproject.toml).
-COPY --from=nemo-rl workspaces/vllm_plugins/vllm_0_33/pyproject.toml ./workspaces/vllm_plugins/vllm_0_33/
+COPY --from=nemo-rl workspaces/vllm_plugins/vllm_0_35/pyproject.toml ./workspaces/vllm_plugins/vllm_0_35/
 # Megatron-LM also ships a megatron.bridge package; leave it out so Megatron-Bridge is the only provider.
 COPY --from=nemo-rl --link \
     --exclude=TensorRT-LLM-workspace \
@@ -364,8 +364,8 @@ fi
 # Do everything in one layer to prevent large layers.
 
 # An empty package for the plugin's editable install; the release stage copies the real one.
-mkdir -p workspaces/vllm_plugins/vllm_0_33/nemo_rl_vllm_plugin
-touch workspaces/vllm_plugins/vllm_0_33/nemo_rl_vllm_plugin/__init__.py
+mkdir -p workspaces/vllm_plugins/vllm_0_35/nemo_rl_vllm_plugin
+touch workspaces/vllm_plugins/vllm_0_35/nemo_rl_vllm_plugin/__init__.py
 apt-get update
 # DeepEP's multinode link needs the exact filename libnvidia-ml.so.1; the CUDA base
 # only ships stubs/libnvidia-ml.so. Purged again after the syncs below.

@@ -40,11 +40,11 @@ project-includes = [
   "docs/*.py",
   "tools/**/*.py",
   "docker/*.py",
-  "workspaces/vllm_plugins/vllm_0_33/**/*.py",
+  "workspaces/vllm_plugins/vllm_0_35/**/*.py",
 ]
 # The vLLM plugin for the pinned vLLM; its import root is its own folder. Each vLLM
 # version's plugin has the same import package, so only the pinned one is checked.
-search-path = [".", "workspaces/vllm_plugins/vllm_0_33"]
+search-path = [".", "workspaces/vllm_plugins/vllm_0_35"]
 
 # Errors that existed when a file was last baselined. `pyrefly check` reports only
 # errors not recorded here. Entries match on path, error kind and column, not on line
