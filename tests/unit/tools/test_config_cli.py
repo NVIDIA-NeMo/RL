@@ -284,6 +284,17 @@ def test_vendored_loader_drift_against_upstream_source() -> None:
     assert up_src == ven_src
 
 
+def test_vendored_merge_drift_against_upstream_source() -> None:
+    # The vendored merge must stay an exact copy too, so both loaders compose alike
+    cli = _load_cli_module()
+
+    import nemo_rl.utils.config as upstream
+
+    up_src = inspect.getsource(upstream.merge_with_override).strip()
+    ven_src = inspect.getsource(cli.merge_with_override).strip()
+    assert up_src == ven_src
+
+
 def test_infer_base_from_defaults(cli: Any, tmp_path: Path) -> None:
     """Test that _infer_base_from_defaults correctly resolves the base path."""
     parent = tmp_path / "parent.yaml"
