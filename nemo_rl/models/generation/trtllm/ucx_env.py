@@ -1,0 +1,126 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""UCX environment for the NIXL KV cache transceiver of disaggregated TRT-LLM engines."""
+
+import logging
+import os
+from pathlib import Path
+from typing import Any, Optional
+
+from nemo_rl.data_plane.adapters.transfer_queue_env import rail_link_layers, rdma_rails
+
+log = logging.getLogger(__name__)
+
+# The list the NIXL data plane and the NIXL checkpoint-engine refit already use.
+NIXL_KV_TRANSFER_UCX_TLS = "rc,cuda_copy,cuda_ipc,self,sm"
+
+# TRT-LLM resolves DEFAULT (and an unset backend) to NIXL.
+_NIXL_BACKENDS = frozenset({"NIXL", "DEFAULT"})
+
+_SYSFS_IB = Path("/sys/class/infiniband")
+
+
+def ucx_tls_enables_cuda(tls: str) -> bool:
+    """Mirror of NIXL 1.5's ``tlsEnablesCudaSupport`` (``src/plugins/ucx/config.cpp``)."""
+    deny_list = tls.startswith("^")
+    tokens = set((tls[1:] if deny_list else tls).split(","))
+    has_cuda = bool(tokens & {"all", "cuda", "cuda_copy", "\\cuda_copy"})
+    return not has_cuda if deny_list else has_cuda
+
+
+def routable_roce_v2_gid_index(device: str) -> Optional[int]:
+    """Lowest port-1 GID index that is RoCE v2 and neither empty nor link-local."""
+    port = _SYSFS_IB / device / "ports" / "1"
+    indices = sorted(
+        int(p.name)
+        for p in (port / "gid_attrs" / "types").glob("*")
+        if p.name.isdigit()
+    )
+    for i in indices:
+        try:
+            gid_type = (port / "gid_attrs" / "types" / str(i)).read_text().strip()
+            gid = (port / "gids" / str(i)).read_text().strip()
+        except OSError:
+            continue
+        if gid_type != "RoCE v2" or gid.startswith("fe80:") or not gid.strip("0:"):
+            continue
+        return i
+    return None
+
+
+def _configure_roce_rails() -> None:
+    """Point UCX at the RoCE fabric rails, through their routable GID.
+
+    UCX otherwise uses GID index 1 on these rails, a link-local address that
+    cannot reach another node, and ``UCX_NET_DEVICES=all`` lets it use the
+    management NIC. Only runs on RoCE hosts where every rail agrees on the index.
+    """
+    if os.environ.get("UCX_IB_GID_INDEX"):
+        return
+    rails = rdma_rails()
+    layers = rail_link_layers()
+    if not rails or any(layers.get(r) != "Ethernet" for r in rails):
+        return
+    indices = {routable_roce_v2_gid_index(r) for r in rails}
+    if len(indices) != 1 or None in indices:
+        log.warning(
+            "RoCE rails %s have no common routable RoCE v2 GID (%s); leaving "
+            "UCX_IB_GID_INDEX unset, so cross-node KV transfer may fail",
+            rails,
+            sorted(map(str, indices)),
+        )
+        return
+    devices = ",".join(f"{r}:1" for r in rails)
+    (gid_index,) = indices
+    log.warning(
+        "Setting UCX_IB_GID_INDEX=%s and UCX_NET_DEVICES=%s (was %s) for NIXL "
+        "KV transfer over RoCE",
+        gid_index,
+        devices,
+        os.environ.get("UCX_NET_DEVICES"),
+    )
+    os.environ["UCX_IB_GID_INDEX"] = str(gid_index)
+    os.environ["UCX_NET_DEVICES"] = devices
+
+
+def configure_kv_transfer_ucx_env(transceiver_cfg: Any) -> None:
+    """Set the UCX env NIXL needs for KV transfer, for NIXL/DEFAULT transceivers.
+
+    Some clusters inject ``UCX_TLS=tcp`` into every container, which NIXL >= 1.5
+    rejects on GPU nodes; on RoCE fabrics UCX also needs the rails' routable GID
+    to cross nodes. Call before ``AsyncLLM``: TRT-LLM's Ray executor copies this
+    process's ``os.environ`` to every GPU worker.
+
+    Args:
+        transceiver_cfg: The engine's ``cache_transceiver_config`` (a dict from
+            ``trtllm_kwargs``, a ``CacheTransceiverConfig``, or None).
+    """
+    if isinstance(transceiver_cfg, dict):
+        backend = transceiver_cfg.get("backend")
+    else:
+        backend = getattr(transceiver_cfg, "backend", None)
+    if str(backend or "DEFAULT").upper() not in _NIXL_BACKENDS:
+        return
+    tls = os.environ.get("UCX_TLS")
+    # Unset is fine: NIXL validates only an explicit UCX_TLS.
+    if tls is not None and not ucx_tls_enables_cuda(tls):
+        log.warning(
+            "Replacing UCX_TLS=%s with %s: NIXL's UCX backend for the KV cache "
+            "transceiver needs a CUDA transport on GPU nodes",
+            tls,
+            NIXL_KV_TRANSFER_UCX_TLS,
+        )
+        os.environ["UCX_TLS"] = NIXL_KV_TRANSFER_UCX_TLS
+    _configure_roce_rails()

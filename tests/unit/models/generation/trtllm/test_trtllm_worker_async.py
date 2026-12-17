@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call
 
@@ -566,6 +567,33 @@ def test_a_disaggregated_engine_reads_its_role_block(recorded_async_llm):
     kwargs = _engine_kwargs(recorded_async_llm, cfg)
 
     assert kwargs["max_batch_size"] == 2
+
+
+@pytest.mark.parametrize(
+    "trtllm_kwargs", [None, {"cache_transceiver_config": {"backend": "NIXL"}}]
+)
+def test_a_disaggregated_engine_fixes_ucx_tls_before_the_engine_starts(
+    recorded_async_llm, monkeypatch, trtllm_kwargs
+):
+    monkeypatch.setenv("UCX_TLS", "tcp")
+    seen = {}
+    recorded_async_llm.side_effect = lambda **_: seen.setdefault(
+        "UCX_TLS", os.environ["UCX_TLS"]
+    )
+
+    _engine_kwargs(recorded_async_llm, _disagg_worker_config(trtllm_kwargs))
+
+    assert seen["UCX_TLS"] == "rc,cuda_copy,cuda_ipc,self,sm"
+
+
+def test_an_aggregated_engine_leaves_ucx_tls_alone(recorded_async_llm, monkeypatch):
+    monkeypatch.setenv("UCX_TLS", "tcp")
+    cfg = _config()
+    cfg["colocated"] = {"enabled": False}
+
+    _engine_kwargs(recorded_async_llm, cfg)
+
+    assert os.environ["UCX_TLS"] == "tcp"
 
 
 @pytest.mark.parametrize("disaggregation", [None, {"enabled": False}])
