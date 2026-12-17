@@ -22,7 +22,6 @@ This guide describes text-only GRPO training of GLM-5.3-Flash with the AutoModel
 - **Sequence length**: Up to 2,048 prompt tokens plus up to 2,048 response tokens, for a maximum total sequence length of 4,096.
 - **Reference allocation**: 30 nodes with 8 H100 GPUs per node.
 - **Modality**: Text-only generation (`policy.generation.vllm_kwargs.language_model_only: true`) with the vision tower frozen.
-- **MTP**: This recipe runs without multi-token prediction.
 
 Recipe YAML files under `examples/configs/recipes/` are the source of truth for resource, parallelism, dataset, and checkpointing settings.
 

@@ -1335,8 +1335,9 @@ def _build_glm_cache_modules() -> tuple[type[torch.nn.Module], type[torch.nn.Mod
 def test_glm_cache_workaround_still_needed() -> None:
     installed = Version(importlib.metadata.version("vllm"))
     assert installed < Version("0.34.0"), (
-        f"vLLM {installed} refreshes GLM caches after refit. "
-        "Remove refresh_glm_weight_caches and its call sites."
+        f"vLLM {installed} is installed. Recheck upstream fixes #60991 and #64692. "
+        "If both caches refresh correctly after refit, remove "
+        "refresh_glm_weight_caches and its call sites."
     )
 
 
