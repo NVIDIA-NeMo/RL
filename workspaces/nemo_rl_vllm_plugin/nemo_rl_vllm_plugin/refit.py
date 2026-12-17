@@ -16,7 +16,8 @@
 
 Not applied by ``register()``: only NeMo RL's refit path needs them. They read vLLM's
 model objects, and import vLLM, torch and vLLM's own dependencies (huggingface_hub,
-httpx) inside functions.
+httpx) inside functions. The RADIO helpers read vLLM 0.35's RADIO layout
+(``layer_scale{1,2}.lambda1``, ``config.layerscale_value``).
 """
 
 import json
@@ -49,10 +50,10 @@ def _immutable_revision(model_config: "ModelConfig") -> str | None:
 
 
 def _is_identity_radio(radio_config: Any) -> bool:
-    # vLLM builds its own RadioConfig and sets ls1/ls2 to initializer_factor.
+    # vLLM builds a Transformers RadioConfig; its LayerScales start at layerscale_value.
     return (
         getattr(radio_config, "model_type", None) == "radio"
-        and getattr(radio_config, "initializer_factor", None) == 1.0
+        and getattr(radio_config, "layerscale_value", None) == 1.0
     )
 
 
@@ -149,35 +150,27 @@ def finalize_radio_layerscale_loading(
 
     updates = []
     for prefix, layer in radio.named_modules():
-        names = {name for name in ("ls1", "ls2") if name in layer._parameters}
-        if not names:
+        # vLLM 0.35's RadioLayerScale holds its scale as its only parameter, ``lambda1``.
+        if "lambda1" not in layer._parameters:
             continue
         info = get_layerwise_info(layer)
         if info.kernel_tensors is None:
             continue
-        pending = {name for name, _ in info.loaded_weights}
-        for name in names - pending:
-            full_name = f"{prefix}.{name}"
-            if full_name not in initialized:
-                updates.append((full_name, layer, name, None))
-            elif pending:
-                # A partially updated parent must retain its omitted partner.
-                updates.append((full_name, layer, name, info.kernel_tensors[0][name]))
+        if any(name == "lambda1" for name, _ in info.loaded_weights):
+            continue
+        full_name = f"{prefix}.lambda1"
+        if full_name not in initialized:
+            updates.append((full_name, layer, info.kernel_tensors[0]["lambda1"]))
 
-    if any(weight is None for _, _, _, weight in updates):
-        if not _radio_has_identity_checkpoint(
-            getattr(radio, "config", None), model_config
-        ):
-            raise ValueError(
-                "RADIO refit omitted uninitialized LayerScale weights without a "
-                "verified identity-only checkpoint; export the explicit policy scales"
-            )
-    for full_name, layer, name, weight in updates:
-        param = getattr(layer, name)
-        if weight is None:
-            info = get_layerwise_info(layer)
-            weight = torch.ones_like(info.kernel_tensors[0][name])
-        param.weight_loader(param, weight)
+    if updates and not _radio_has_identity_checkpoint(
+        getattr(radio, "config", None), model_config
+    ):
+        raise ValueError(
+            "RADIO refit omitted uninitialized LayerScale weights without a "
+            "verified identity-only checkpoint; export the explicit policy scales"
+        )
+    for full_name, layer, template in updates:
+        layer.lambda1.weight_loader(layer.lambda1, torch.ones_like(template))
         initialized.add(full_name)
 
 
@@ -267,7 +260,7 @@ def load_draft_weights_with_stable_kv_buffers(
 
     Raises:
         UnsupportedVllmError: The change has no range for the installed vLLM. The
-            buffer layout was checked on vLLM 0.33.0 only.
+            buffer layout was checked on vLLM 0.33.0; 0.35 needs no change.
         RuntimeError: The load changed a buffer's shape.
     """
     load = implementation(DRAFT_STABLE_KV_BUFFERS)
@@ -302,8 +295,12 @@ def _load_draft_weights_with_stable_kv_buffers_v0_33_0(
 
 DRAFT_STABLE_KV_BUFFERS = Change(
     "DSpark/DFlash draft refit keeps its context KV buffers",
-    # Only 0.33.0: check the buffer layout again before widening the range.
-    by_vllm={"==0.33.0": _load_draft_weights_with_stable_kv_buffers_v0_33_0},
+    by_vllm={
+        # Only 0.33.0: check the buffer layout again before widening the range.
+        "==0.33.0": _load_draft_weights_with_stable_kv_buffers_v0_33_0,
+        # vLLM 0.35's loaders refill the captured buffers in place (refill_derived).
+        ">=0.35,<0.36": None,
+    },
     at_startup=False,
 )
 CHANGES = (DRAFT_STABLE_KV_BUFFERS,)

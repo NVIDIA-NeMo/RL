@@ -12,7 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Run the fixed vLLM RADIO loader on legacy, native and hybrid names."""
+"""Load every RADIO weight name NeMo RL refits, on each vLLM.
+
+On vLLM 0.33 the plugin's native-name fix loads transformers-native names; these tests
+run the fixed loader on legacy, native and hybrid names. vLLM 0.35 maps those names
+itself through ``RadioModel.hf_to_vllm_mapper``, so the fix maps to None there; the
+mapper tests fail if a later vLLM stops mapping a name the Automodel policy sends at
+refit, which would otherwise drop the vision weights without an error.
+"""
 
 import pytest
 import torch
@@ -25,8 +32,11 @@ _RADIO = f"{models.MODELS}.radio"
 
 
 @pytest.mark.parametrize("native_first", [False, True])
-def test_native_names_and_layerscale_rewrites_stack(vllm_module_copy, native_first):
+def test_native_names_and_layerscale_rewrites_stack(
+    vllm_module_copy, require_vllm, native_first
+):
     """Both RADIO fixes edit RadioModel.load_weights; each lands in either order."""
+    require_vllm(">=0.33,<0.34")
     radio_model = vllm_module_copy(_RADIO).RadioModel
     fixes = [models.RADIO_LAYERSCALE_EDITS, models.RADIO_NATIVE_NAME_EDITS]
     if native_first:
@@ -60,8 +70,9 @@ class _QKVParam(torch.nn.Parameter):
 
 
 @pytest.fixture
-def radio_model(vllm_module_copy):
+def radio_model(vllm_module_copy, require_vllm):
     """A stand-in RADIO model loaded through RadioModel.load_weights with both fixes."""
+    require_vllm(">=0.33,<0.34")
     radio_model_cls = vllm_module_copy(_RADIO).RadioModel
     # The order the plugin applies them in.
     rewrite(radio_model_cls, "load_weights", models.RADIO_LAYERSCALE_EDITS)
@@ -229,3 +240,92 @@ def test_hybrid_names_from_automodel_r060_write_qkv_shards(radio_model):
             "model.encoder.layers.0.ls2",
         },
     )
+
+
+@pytest.fixture
+def mapper(require_vllm):
+    require_vllm(">=0.35,<0.36")
+    from vllm.model_executor.models.radio import RadioModel
+
+    return RadioModel.hf_to_vllm_mapper
+
+
+@pytest.mark.parametrize(
+    ("checkpoint_name", "vllm_name", "shard_id"),
+    [
+        # Automodel main: transformers-native names.
+        (
+            "encoder.layer.0.attention.attention.query.weight",
+            "encoder.layer.0.attention.qkv.weight",
+            "q",
+        ),
+        (
+            "encoder.layer.0.attention.attention.key.weight",
+            "encoder.layer.0.attention.qkv.weight",
+            "k",
+        ),
+        (
+            "encoder.layer.0.attention.attention.value.weight",
+            "encoder.layer.0.attention.qkv.weight",
+            "v",
+        ),
+        (
+            "encoder.layer.0.attention.output.dense.weight",
+            "encoder.layer.0.attention.proj.weight",
+            None,
+        ),
+        (
+            "encoder.layer.0.layer_scale1.lambda1",
+            "encoder.layer.0.layer_scale1.lambda1",
+            None,
+        ),
+        (
+            "embeddings.patch_projection.weight",
+            "embeddings.patch_projection.weight",
+            None,
+        ),
+        # Automodel r0.6.0: native suffixes under the legacy block prefix.
+        (
+            "radio_model.model.blocks.0.attention.attention.query.weight",
+            "encoder.layer.0.attention.qkv.weight",
+            "q",
+        ),
+        (
+            "radio_model.model.blocks.0.attn.proj.weight",
+            "encoder.layer.0.attention.proj.weight",
+            None,
+        ),
+        (
+            "radio_model.model.blocks.0.layer_scale2.lambda1",
+            "encoder.layer.0.layer_scale2.lambda1",
+            None,
+        ),
+        # Legacy remote-code names.
+        (
+            "radio_model.model.blocks.0.attn.qkv.weight",
+            "encoder.layer.0.attention.qkv.weight",
+            None,
+        ),
+        (
+            "radio_model.model.blocks.0.ls1",
+            "encoder.layer.0.layer_scale1.lambda1",
+            None,
+        ),
+        (
+            "radio_model.model.patch_generator.pos_embed",
+            "embeddings.position_embedding",
+            None,
+        ),
+    ],
+)
+def test_vllm_radio_mapper_maps_refit_names(
+    mapper, checkpoint_name, vllm_name, shard_id
+):
+    assert mapper._map_name_with_shard(checkpoint_name) == (vllm_name, shard_id)
+
+
+@pytest.mark.parametrize(
+    "checkpoint_name", ["radio_model.input_conditioner.norm_mean", "summary_idxs"]
+)
+def test_vllm_radio_mapper_drops_processor_only_names(mapper, checkpoint_name):
+    assert mapper._map_name_with_shard(checkpoint_name) is None

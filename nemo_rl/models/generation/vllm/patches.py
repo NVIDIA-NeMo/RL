@@ -40,9 +40,21 @@ def _forward_env_vars_to_ray_workers(extra_env_vars: list[str] | None) -> None:
 
 
 def _apply_vllm_patches(*, extra_env_vars: list[str] | None = None) -> None:
-    """Prepare this process for a vLLM engine: forward env vars to its Ray workers.
+    """Prepare this process for a vLLM engine: forward env vars, register Flint's config.
 
     NeMo RL's changes to vLLM's code are applied by its vLLM plugin
     (workspaces/nemo_rl_vllm_plugin), which vLLM loads in every process it starts.
     """
+    # Keep the generation environment's dependencies out of worker module imports.
+    from transformers import CONFIG_MAPPING, AutoConfig
+
     _forward_env_vars_to_ray_workers(extra_env_vars)
+
+    # ModelFlag calls AutoConfig before vLLM registers Flint. Remove when the
+    # vLLM environment uses Transformers >= 5.21.0 (huggingface/transformers#49824).
+    if "flint" not in CONFIG_MAPPING:
+        from vllm.transformers_utils import configs
+
+        # External Gym pools can use older vLLM images without Flint support.
+        if hasattr(configs, "FlintConfig"):
+            AutoConfig.register("flint", configs.FlintConfig)

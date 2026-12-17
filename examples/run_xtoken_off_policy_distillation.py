@@ -27,6 +27,7 @@ from nemo_rl.algorithms.xtoken_off_policy_distillation import (
     setup,
     xtoken_off_policy_distillation_train,
 )
+from nemo_rl.config import EntryPoint, check_unsupported_feature
 from nemo_rl.data.utils import setup_response_data
 from nemo_rl.distributed.virtual_cluster import init_ray
 from nemo_rl.utils.config import (
@@ -68,6 +69,9 @@ def main() -> None:
     check_outdated_config(config)
 
     config = MasterConfig.model_validate(config)
+    check_unsupported_feature(
+        config, entrypoint=EntryPoint.XTOKEN_OFF_POLICY_DISTILLATION
+    )
     # Per-teacher same-vocab vs cross-tokenizer is determined solely by
     # `teachers[i].aligner.projection_matrix_path` (null => same-vocab direct
     # KL; set => cross-tokenizer). The consistency check (a same-vocab teacher

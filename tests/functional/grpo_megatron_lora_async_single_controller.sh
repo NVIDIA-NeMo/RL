@@ -29,7 +29,7 @@ cd "$PROJECT_ROOT"
 # One batch of lookahead matches the legacy async test's trajectory-age limit.
 # The in-order sampler still delivers eight complete prompt groups per update.
 uv run --group test coverage run -a --data-file="$PROJECT_ROOT/tests/.coverage" --source="$PROJECT_ROOT/nemo_rl" \
-    examples/run_grpo_single_controller.py \
+    examples/run_single_controller.py \
     --config examples/configs/grpo_math_1B_megatron_single_controller.yaml \
     policy.model_name=Qwen/Qwen2.5-0.5B \
     policy.precision=bfloat16 \

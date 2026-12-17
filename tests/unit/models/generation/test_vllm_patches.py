@@ -19,14 +19,85 @@ tests/unit/nemo_rl_vllm_plugin/. This module covers the rest: the
 ``VLLM_RAY_EXTRA_ENV_VARS_TO_COPY`` merge is what carries
 ``RAY_ENABLE_UV_RUN_RUNTIME_ENV`` and every user ``extra_env_vars`` to the Ray
 workers. It must add to what the caller set, not replace it, and it is plain
-string handling, so it is cheap to pin.
+string handling, so it is cheap to pin. ``_apply_vllm_patches`` also registers
+vLLM's Flint config with Transformers.
 """
 
+import logging
 import os
+import sys
+import types
+from pathlib import Path
+from unittest.mock import patch
 
 import pytest
+from transformers import CONFIG_MAPPING, AutoConfig
 
 from nemo_rl.models.generation.vllm import patches
+
+
+@pytest.fixture
+def isolated_auto_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    # AutoConfig has no unregister API; keep worker registrations local to each test.
+    monkeypatch.setattr(CONFIG_MAPPING, "_extra_content", {})
+
+
+def _install_fake_vllm_modules(monkeypatch):
+    vllm_module = types.ModuleType("vllm")
+    logger_module = types.ModuleType("vllm.logger")
+    logger_module.init_logger = lambda name: logging.getLogger(name)
+    vllm_module.logger = logger_module
+    monkeypatch.setitem(sys.modules, "vllm", vllm_module)
+    monkeypatch.setitem(sys.modules, "vllm.logger", logger_module)
+    # External Gym can run vLLM 0.32, whose configs module lacks FlintConfig.
+    transformers_utils = types.ModuleType("vllm.transformers_utils")
+    transformers_utils.configs = types.ModuleType("vllm.transformers_utils.configs")
+    monkeypatch.setitem(sys.modules, "vllm.transformers_utils", transformers_utils)
+    monkeypatch.setitem(
+        sys.modules, "vllm.transformers_utils.configs", transformers_utils.configs
+    )
+
+
+def _stub_vllm_patches(monkeypatch, captured_extra_env_vars):
+    monkeypatch.setattr(
+        patches,
+        "_forward_env_vars_to_ray_workers",
+        lambda extra: captured_extra_env_vars.append(extra),
+    )
+
+
+@pytest.mark.vllm
+@pytest.mark.usefixtures("isolated_auto_config")
+def test_apply_vllm_patches_registers_flint(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _stub_vllm_patches(monkeypatch, [])
+    (tmp_path / "config.json").write_text('{"model_type": "flint", "num_experts": 256}')
+
+    assert "flint" not in CONFIG_MAPPING, (
+        "Transformers now supports Flint natively. Remove the Flint registration "
+        "from _apply_vllm_patches and delete this test."
+    )
+    patches._apply_vllm_patches()
+
+    config = AutoConfig.from_pretrained(tmp_path)
+    assert config.model_type == "flint"
+    assert config.num_experts == 256
+
+    with patch.object(AutoConfig, "register") as register:
+        patches._apply_vllm_patches()
+        register.assert_not_called()
+
+
+@pytest.mark.usefixtures("isolated_auto_config")
+def test_apply_vllm_patches_forwards_extra_env_vars(monkeypatch):
+    _install_fake_vllm_modules(monkeypatch)
+    captured_extra_env_vars = []
+    _stub_vllm_patches(monkeypatch, captured_extra_env_vars)
+
+    patches._apply_vllm_patches(extra_env_vars=["USER_VAR"])
+
+    assert captured_extra_env_vars == [["USER_VAR"]]
 
 
 def test_vllm_worker_forwards_extra_env_vars_to_vllm_patches(monkeypatch):

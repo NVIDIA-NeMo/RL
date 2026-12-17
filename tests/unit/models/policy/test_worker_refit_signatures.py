@@ -352,7 +352,7 @@ def test_the_reshard_group_does_not_double_count_the_shard_offset():
 def test_the_reshard_preconditions_are_checked_on_the_single_controller_path():
     """The guard had one caller, in grpo.setup, which SC does not go through.
 
-    run_grpo_single_controller calls setup_single_controller directly, so every
+    run_single_controller calls setup_single_controller directly, so every
     nccl_reshard precondition -- colocated.enabled, enable_eplb and the rest -- went
     unenforced there and a bad config reached the first refit before anything noticed.
     """
