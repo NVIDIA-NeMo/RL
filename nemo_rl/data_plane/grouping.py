@@ -41,6 +41,14 @@ def row_group_ids(meta: KVBatchMeta) -> list[str]:
     return [tag[GROUP_ID_TAG] for tag in meta.tags]
 
 
+def row_owner_group_ids(meta: KVBatchMeta) -> list[str]:
+    """Return each row's dispatch group for Forest or its ordinary prompt group."""
+    if has_logical_owners(meta):
+        assert meta.tags is not None
+        return [tag["dispatch_group_id"] for tag in meta.tags]
+    return row_group_ids(meta)
+
+
 def prompt_group_ids(meta: KVBatchMeta) -> list[str]:
     """Return the distinct prompt-group ids of ``meta``'s rows, in row order.
 
@@ -49,10 +57,7 @@ def prompt_group_ids(meta: KVBatchMeta) -> list[str]:
     disagree about what a group is. Forest rows carry ``dispatch_group_id``;
     others carry ``GROUP_ID_TAG``.
     """
-    if has_logical_owners(meta):
-        assert meta.tags is not None
-        return list(dict.fromkeys(tag["dispatch_group_id"] for tag in meta.tags))
-    return list(dict.fromkeys(row_group_ids(meta)))
+    return list(dict.fromkeys(row_owner_group_ids(meta)))
 
 
 def group_index_column(group_ids: list[str]) -> torch.Tensor:

@@ -72,6 +72,10 @@ mkdir -p "$SNAPSHOT_DIR"
 echo2 "Copying git-tracked files and submodules..."
 # Materialized so a git failure trips set -e instead of marking an empty snapshot complete.
 TRACKED_FILES=$(git ls-files --recurse-submodules --cached --full-name)
+# Megatron-LM also ships a megatron.bridge package; nemo_rl puts the Megatron-LM checkout on
+# sys.path, so leave it out to keep Megatron-Bridge the only provider (the image does the same).
+MLM_BRIDGE_PREFIX=3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/3rdparty/Megatron-LM/megatron/bridge/
+TRACKED_FILES=$(printf '%s\n' "$TRACKED_FILES" | awk -v p="$MLM_BRIDGE_PREFIX" 'index($0, p) != 1')
 # The dir may hold run outputs (logs, ckpts, continue.sh), so never delete it; --ignore-existing
 # keeps already-copied code frozen, and rsync's temp-file+rename leaves no truncated files.
 rsync -a --ignore-existing --files-from=<(printf '%s\n' "$TRACKED_FILES") ./ "$SNAPSHOT_DIR"/
