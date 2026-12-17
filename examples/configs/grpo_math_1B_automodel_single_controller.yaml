@@ -43,6 +43,8 @@ async_rl:
   # Add detailed per-lag counts to the prompt-group staleness summaries.
   log_staleness_buckets: false
   sampler:
+    # Full batches also support ready_first, weight_fifo and windowed.
+    # These use max_staleness_versions instead of max_lookahead_versions.
     name: in_order
     max_lookahead_versions: 0
   recompute_kv_cache_after_weight_updates: true
