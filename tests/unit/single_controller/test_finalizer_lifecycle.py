@@ -152,7 +152,7 @@ def _forest_request() -> ReassemblyRequest:
 
 
 def _hide_gym(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The controller venv may lack the nemo_gym extra (run 8's image does).
+    # The controller's environment does not always have the nemo_gym extra.
     for name in [
         n for n in sys.modules if n == "nemo_gym" or n.startswith("nemo_gym.")
     ]:
@@ -1154,32 +1154,51 @@ def test_dropped_actor_group_cleans_ownership_and_returns_uncommitted() -> None:
     assert ctrl._available_finalizers.get_nowait() is actor
 
 
-def test_forest_drop_clears_the_actors_cleanup_plan_without_gym(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("outcome", "error"),
+    [
+        ("dropped", None),
+        ("no_metadata", "no metadata for non-dropped group"),
+        ("below_valid_fraction", None),
+        ("zero_variance", None),
+        ("commit_failed", "commit failed"),
+    ],
+)
+def test_forest_rejection_clears_the_actors_cleanup_plan_without_gym(
+    monkeypatch: pytest.MonkeyPatch, outcome: str, error: str | None
 ) -> None:
     _hide_gym(monkeypatch)
+    # Not a plan the request can make, so a branch that skips the actor's plan fails.
     plan = FinalizationCleanup(
         sample_ids=("group_g0_s0", "group_g0_s1"), staging_keys=("group_g0/call",)
     )
-    result = FinalizedGroup(
-        meta=None,
-        group_min_wv=3,
-        group_max_wv=3,
-        staging_keys=[],
-        dropped=True,
-        drop_reason="test",
-        cleanup=plan,
-    )
+    rewards = [1.0, 1.0] if outcome == "zero_variance" else [1.0, 0.0]
+    result = replace(_signal_result(rewards), cleanup=plan)
     ctrl = _controller(SimpleNamespace(finalize=_RemoteFinalize(result=result)))
-    ctrl._master_config.token_capture.forest_training = True
+    ctrl._master_config.token_capture.forest.enabled = True
+    if outcome in ("dropped", "no_metadata"):
+        result.meta = None
+        result.dropped = outcome == "dropped"
+    elif outcome == "below_valid_fraction":
+        _below_threshold(ctrl, spares=[])
+        result.metrics = {
+            "finalize/valid_logical_owner_count": 1.0,
+            "finalize/logical_owner_count": 2.0,
+        }
+    elif outcome == "zero_variance":
+        _dynamic_sampling(ctrl, spares=[{"idx": 7}])
+    else:
+        ctrl._buffer.commit_finalized.side_effect = RuntimeError("commit failed")
 
-    committed = asyncio.run(
-        ctrl._finalize_with_actor(
-            _forest_request(), {}, target_step=None, replacements_used=0
-        )
+    finalize = ctrl._finalize_with_actor(
+        _forest_request(), {}, target_step=3, replacements_used=0
     )
+    if error is None:
+        asyncio.run(finalize)
+    else:
+        with pytest.raises(RuntimeError, match=error):
+            asyncio.run(finalize)
 
-    assert committed is None
     assert ctrl._dp_client.clear_calls == [
         {"sample_ids": ["group_g0_s0", "group_g0_s1"], "partition_id": "canonical"},
         {"sample_ids": ["group_g0/call"], "partition_id": "staging"},
