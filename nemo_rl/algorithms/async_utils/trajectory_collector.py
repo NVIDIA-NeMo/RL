@@ -19,7 +19,7 @@ import concurrent.futures
 import threading as _threading
 import time
 from collections import defaultdict, deque
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterator
 from typing import Any, Optional, cast
 
 import ray
@@ -274,6 +274,14 @@ class AsyncTrajectoryCollector:
         # actor thread, hence the lock.
         self._pending_lock: _threading.Lock = _threading.Lock()
         self._pending_batch: Optional[BatchedDataDict[DatumSpec]] = pending_batch
+        # The pending batch and its rollout rows, built while the loop waits for
+        # a weight update. Collection thread only.
+        self._prepared_rollout: Optional[
+            tuple[BatchedDataDict[DatumSpec], BatchedDataDict[DatumSpec]]
+        ] = None
+        # Dataloader state from before a pull ahead of dispatch, while that batch
+        # waits whole in the pending slot. Under the pending lock.
+        self._pulled_ahead_state: Optional[dict] = None
 
         # Frontier-aligned checkpointing. Every yielded prompt is stamped
         # with a monotonic ordinal equal to its position in the dataloader
@@ -515,6 +523,9 @@ class AsyncTrajectoryCollector:
     ) -> None:
         """Body of :meth:`_collection_loop`, inside the driver's trace context."""
         dataloader_exhausted = False
+        # Set when a pull made while waiting for a weight update ran out; the
+        # loop stops where it would have pulled that batch.
+        exhausted_while_preparing = False
         dataloader_iter = iter(dataloader)
         try:
             while self.running:
@@ -547,6 +558,13 @@ class AsyncTrajectoryCollector:
                         )
                         self._last_limit_warning_version = self.current_weight_version
 
+                    # Prepare the next batch while this one generates (it needs no new
+                    # weights); after the clear, so an update landing meanwhile ends the wait.
+                    if not exhausted_while_preparing:
+                        exhausted_while_preparing = not self._prepare_next_batch(
+                            dataloader_iter
+                        )
+
                     # Efficiently wait for generation limits to be cleared (no polling!)
                     with (
                         efficiency_span(
@@ -570,20 +588,16 @@ class AsyncTrajectoryCollector:
                 with self._pending_lock:
                     batch = self._pending_batch
                     self._pending_batch = None
+                    self._pulled_ahead_state = None
                 if batch is None:
-                    pre_pull_state = self._capture_dataloader_state()
+                    if exhausted_while_preparing:
+                        dataloader_exhausted = True
+                        break
                     try:
-                        batch = next(dataloader_iter)
+                        batch, _ = self._pull_batch(dataloader_iter)
                     except StopIteration:
                         dataloader_exhausted = True
                         break
-                    first_ordinal = self._next_nemo_gym_task_index
-                    if self._stamp_task_indices(batch) and pre_pull_state is not None:
-                        with self._snapshot_lock:
-                            self._dataloader_snapshots.append(
-                                (first_ordinal, pre_pull_state)
-                            )
-                    batch = self._filter_covered_rows(batch)
                     if batch is None:
                         continue
 
@@ -614,6 +628,72 @@ class AsyncTrajectoryCollector:
                 )
             else:
                 print("🛑 Trajectory collection stopped")
+
+    def _pull_batch(
+        self, dataloader_iter: Iterator[BatchedDataDict[DatumSpec]]
+    ) -> tuple[Optional[BatchedDataDict[DatumSpec]], Optional[dict]]:
+        """Pull the next dataloader batch, stamped and snapshotted for checkpoints.
+
+        Returns:
+            The batch without rows a frontier restore already covers, or
+            ``None`` when it covers them all; and the dataloader state from
+            before the pull, ``None`` without a ``state_dict``.
+
+        Raises:
+            StopIteration: The dataloader is exhausted.
+        """
+        pre_pull_state = self._capture_dataloader_state()
+        batch = next(dataloader_iter)
+        first_ordinal = self._next_nemo_gym_task_index
+        if self._stamp_task_indices(batch) and pre_pull_state is not None:
+            with self._snapshot_lock:
+                self._dataloader_snapshots.append((first_ordinal, pre_pull_state))
+        return self._filter_covered_rows(batch), pre_pull_state
+
+    def _prepare_next_batch(
+        self, dataloader_iter: Iterator[BatchedDataDict[DatumSpec]]
+    ) -> bool:
+        """Fill the pending slot and build its rollout rows ahead of dispatch.
+
+        The pull runs under the pending lock, so a checkpoint never sees the
+        cursor past a batch that is not yet pending, and
+        ``get_dataloader_state`` reports the cursor from before it while the
+        batch is pending. A batch whose dispatch attaches NeMo-Gym image
+        payloads first is left to ``_process_batch``.
+
+        Returns:
+            False when the dataloader is exhausted.
+        """
+        started_at = time.perf_counter()
+        with self._pending_lock:
+            while self._pending_batch is None:
+                try:
+                    self._pending_batch, pre_pull_state = self._pull_batch(
+                        dataloader_iter
+                    )
+                except StopIteration:
+                    self._pulled_ahead_state = None
+                    return False
+                if self._pulled_ahead_state is None:
+                    self._pulled_ahead_state = pre_pull_state
+            batch = self._pending_batch
+        if self._prepared_rollout is not None and self._prepared_rollout[0] is batch:
+            return True
+        if (
+            should_use_nemo_gym(self.master_config)
+            and self._deduplicate_multimodal_data
+        ):
+            return True
+        repeated_batch = batch.repeat_interleave(
+            self._num_generations_per_prompt,
+            share_immutable_media=self._deduplicate_multimodal_data,
+        )
+        self._prepared_rollout = (batch, repeated_batch)
+        print(
+            f"📦 Prepared {batch.size} prompts ({repeated_batch.size} rollouts) for "
+            f"the next dispatch in {time.perf_counter() - started_at:.2f}s"
+        )
+        return True
 
     def _stamp_task_indices(self, batch: BatchedDataDict[DatumSpec]) -> bool:
         """Assign one stable, monotonic task index to every prompt in a batch.
@@ -749,7 +829,9 @@ class AsyncTrajectoryCollector:
                 "from it may skip in-flight prompts."
             )
         return {
-            "dataloader_state": self.get_dataloader_state(),
+            # The live cursor: a fallback checkpoint saves the pending batch
+            # beside it.
+            "dataloader_state": self._live_dataloader_state(),
             "base_ordinal": None,
             "frontier_aligned": False,
         }
@@ -923,10 +1005,20 @@ class AsyncTrajectoryCollector:
                     self.processor,
                     env_config=self.master_config.env,
                 )
-            repeated_batch = rollout_batch.repeat_interleave(
-                num_generations,
-                share_immutable_media=self._deduplicate_multimodal_data,
-            )
+            # A gap-fill slice repeats its own rows; the prepared rows cover
+            # the whole batch.
+            prepared_rollout, self._prepared_rollout = self._prepared_rollout, None
+            if (
+                prepared_rollout is not None
+                and prepared_rollout[0] is batch
+                and num_prompts_to_generate == num_prompts_in_batch
+            ):
+                repeated_batch = prepared_rollout[1]
+            else:
+                repeated_batch = rollout_batch.repeat_interleave(
+                    num_generations,
+                    share_immutable_media=self._deduplicate_multimodal_data,
+                )
             print_multimodal_payload_metrics(
                 collect_multimodal_payload_metrics(
                     repeated_batch,
@@ -1168,7 +1260,19 @@ class AsyncTrajectoryCollector:
             time.sleep(0.5)
 
     def get_dataloader_state(self) -> dict:
-        """Get the current dataloader state for checkpointing."""
+        """Get the dataloader state for checkpointing.
+
+        While a batch pulled ahead of its dispatch waits whole in the pending
+        slot, the state from before that pull, so a caller that saves only
+        this state re-yields the batch on resume.
+        """
+        with self._pending_lock:
+            if self._pulled_ahead_state is not None:
+                return self._pulled_ahead_state
+            return self._live_dataloader_state()
+
+    def _live_dataloader_state(self) -> dict:
+        """The dataloader's current state."""
         if self.dataloader is not None:
             return self.dataloader.state_dict()
         return {}
