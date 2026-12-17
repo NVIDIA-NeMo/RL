@@ -876,21 +876,27 @@ def _stub_vllm_patches(monkeypatch, captured_extra_env_vars):
 
 @pytest.mark.vllm
 @pytest.mark.usefixtures("isolated_auto_config")
-def test_apply_vllm_patches_registers_flint(
+def test_apply_vllm_patches_registers_flint_and_muse_spark(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    from vllm.transformers_utils.configs import MuseSparkConfig
+
     _stub_vllm_patches(monkeypatch, [])
     (tmp_path / "config.json").write_text('{"model_type": "flint", "num_experts": 256}')
 
+    assert "muse_spark" not in CONFIG_MAPPING, (
+        "Remove the Muse Spark registration when Transformers supports it natively."
+    )
     assert "flint" not in CONFIG_MAPPING, (
         "Transformers now supports Flint natively. Remove the Flint registration "
-        "from _apply_vllm_patches and delete this test."
+        "from _apply_vllm_patches and update this test."
     )
     patches._apply_vllm_patches()
 
     config = AutoConfig.from_pretrained(tmp_path)
     assert config.model_type == "flint"
     assert config.num_experts == 256
+    assert CONFIG_MAPPING["muse_spark"] is MuseSparkConfig
 
     with patch.object(AutoConfig, "register") as register:
         patches._apply_vllm_patches()
