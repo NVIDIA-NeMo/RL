@@ -41,6 +41,6 @@ Reuse the [config getters](../../../../nemo_rl/config/utils.py). Iterate over `g
 
 Follow the [shared check organization rules](unsupported-feature-checks.md#organize-the-checks) for naming, comments, block order and helper placement. Only `cross_section.py` uses one private helper per feature. Call each helper once under `# dispatch checks`.
 
-Place early exits before `# resolve config`. Separate independent checks with a blank line even when they share an outer condition.
+Follow the shared rule for early returns. Separate independent checks with a blank line even when they share an outer condition.
 
 Raise `ValueError` with the conflicting paths and values, the requirement and a concrete correction. For example, if both training backends are enabled, tell the user to disable one of the two flags on the affected block. Test the error through `check_incompatible_config` with the matching entrypoint.
