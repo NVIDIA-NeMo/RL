@@ -68,9 +68,12 @@ def _check_validation_sampling(
 
     # val_top_k
     # Gym servers use temperature and top_p to select the top_k profile.
-    if (
-        generation["val_temperature"] == generation["temperature"]
-        and generation["val_top_p"] == generation["top_p"]
+    if not any(
+        val_key in generation and generation.get(val_key) != generation.get(key)
+        for val_key, key in (
+            ("val_temperature", "temperature"),
+            ("val_top_p", "top_p"),
+        )
     ):
         raise_unsupported_feature(
             feature="generation.val_top_k overrides",
