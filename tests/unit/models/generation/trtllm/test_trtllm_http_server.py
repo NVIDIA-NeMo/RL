@@ -72,6 +72,7 @@ def test_http_sampling_params_match_the_direct_path():
         sampling_config={"temperature": 0.8, "top_p": 0.9, "top_k": 20},
         stop_token_ids=[9],
         max_tokens=4,
+        logprobs_mode="processed_logprobs",
     )
 
     sampling_params_cls.assert_called_once_with(
@@ -82,6 +83,7 @@ def test_http_sampling_params_match_the_direct_path():
         stop_token_ids=[9],
         include_stop_str_in_output=True,
         logprobs=True,
+        logprobs_mode="processed",
         logprobs_simple_format=True,
     )
 
@@ -105,8 +107,48 @@ def test_http_sampling_params_map_null_top_k_and_empty_stop_tokens():
         stop_token_ids=None,
         include_stop_str_in_output=True,
         logprobs=True,
+        logprobs_mode="raw",
         logprobs_simple_format=True,
     )
+
+
+@pytest.mark.parametrize(
+    ("sampling_config", "logprobs_mode", "expected_mode"),
+    [
+        ({"temperature": 0.8, "top_p": 0.9, "top_k": 20}, None, "raw"),
+        ({"temperature": 0.8, "top_p": 0.9, "top_k": 20}, "raw_logprobs", "raw"),
+        (
+            {"temperature": 0.8, "top_p": 0.9, "top_k": 20},
+            "processed_logprobs",
+            "processed",
+        ),
+        (
+            {"temperature": 0.0, "top_p": 1.0, "top_k": None},
+            "processed_logprobs",
+            "raw",
+        ),
+        (
+            {"temperature": 1.0, "top_p": 1.0, "top_k": 1},
+            "processed_logprobs",
+            "raw",
+        ),
+    ],
+)
+def test_http_sampling_params_selects_logprobs_mode(
+    sampling_config, logprobs_mode, expected_mode
+):
+    """Map trtllm_cfg.logprobs_mode to TRT-LLM LogprobMode, keeping raw for greedy."""
+    sampling_params_cls = MagicMock()
+
+    _build_sampling_params(
+        sampling_params_cls,
+        sampling_config=sampling_config,
+        stop_token_ids=None,
+        max_tokens=8,
+        logprobs_mode=logprobs_mode,
+    )
+
+    assert sampling_params_cls.call_args.kwargs["logprobs_mode"] == expected_mode
 
 
 def test_response_text_excludes_stops_without_mutating_training_tokens():

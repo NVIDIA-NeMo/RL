@@ -46,6 +46,18 @@ _spec.loader.exec_module(ci_label)
         (["docker/prune_uv_cache.py"], "CI:L1"),
         (["docker/dynamo/install.sh"], "CI:L1"),
         (["docker/README.md"], "CI:docs"),
+        (
+            [
+                "fern/versions/nightly/pages/guides/grpo.md",
+                "fern/versions/nightly.yml",
+            ],
+            "CI:docs",
+        ),
+        (["fern/versions/nightly/pages/assets/minimax/curve.png"], "CI:docs"),
+        (["fern/legacy-api-fragments.js"], "CI:Lfast"),
+        (["fern/docs.yml"], "CI:Lfast"),
+        (["fern/versions/nightly.yml", "nemo_rl/algorithms/grpo.py"], "CI:Lfast"),
+        (["fern/versions/nightly.yml", "uv.lock"], "CI:L1"),
         ([], "CI:Lfast"),
     ],
 )
