@@ -19,6 +19,7 @@ import torch
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
 from nemo_rl.data.multimodal_utils import PackedTensor
+from nemo_rl.data.segmented_row import SegmentedRow
 
 # OpenAI-API-like message log, but every messsage may contain associated tensors (i.e. tokenized strings and logprobs) in addition to the original "content" string
 LLMMessageLogType = list[dict[str, Union[str, torch.Tensor]]]
@@ -26,7 +27,7 @@ VLMMessageLogType = list[dict[str, Union[str, torch.Tensor, PackedTensor]]]
 
 # Flattened message log where all tensors and data are concatenated together for a conversation
 # Converts a conversation from list-of-turns format to key-value format with concatenated tensors
-FlatMessagesType = dict[str, Union[list[str], torch.Tensor, PackedTensor]]
+FlatMessagesType = dict[str, Union[list[str], torch.Tensor, PackedTensor, SegmentedRow]]
 
 PathLike = Union[str, "os.PathLike[Any]"]
 TokenizerType = PreTrainedTokenizerBase

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any, Optional, Union, cast
 
 import torch
@@ -31,6 +31,7 @@ from nemo_rl.data.multimodal_utils import (
     get_multimodal_default_settings_from_processor,
     load_media_from_message,
 )
+from nemo_rl.data.segmented_row import SegmentedRow, validate_segmented_rows
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
 Tensor = torch.Tensor
@@ -59,18 +60,21 @@ def _validated_packed_values(key: str, values: list[Any]) -> list[PackedTensor]:
 
 def message_log_to_flat_messages(
     message_log: LLMMessageLogType,
+    segmented_keys: Collection[str] = (),
 ) -> FlatMessagesType:
     """Converts a message log (sequence of message turns) into a flattened representation.
 
     This function takes a message log (list of dict messages with 'role', 'content', 'token_ids', etc.)
-    and converts it to a flat dictionary where all tensors of the same key are concatenated and
-    all strings of the same key are put into lists.
+    and converts it to a flat dictionary where all tensors of the same key are concatenated (or
+    wrapped in a :class:`SegmentedRow` when listed in ``segmented_keys``) and all strings of the
+    same key are put into lists.
 
     Args:
         message_log: List of message dictionaries with 'role', 'content', and potentially 'token_ids'
+        segmented_keys: Tensor keys to keep as unconcatenated :class:`SegmentedRow` views.
 
     Returns:
-        FlatMessagesType: Dictionary mapping keys to concatenated tensors and string lists
+        FlatMessagesType: Dictionary mapping keys to concatenated tensors, segmented rows, and string lists
 
     Examples:
     ```{doctest}
@@ -123,18 +127,22 @@ def message_log_to_flat_messages(
             if key in msg:
                 result[key].append(msg[key])
 
-    # Concatenate tensors for each key
+    # Concatenate tensors for each key (or keep per-turn references for segmented keys)
+    segmented = set(segmented_keys)
     concat: FlatMessagesType = {}
     for key in result:
         if result[key] and isinstance(result[key][0], Tensor):
-            try:
-                concat[key] = torch.cat(result[key])
-            except RuntimeError as e:
-                if "same number of dimensions" in str(e):
-                    raise RuntimeError(
-                        f"tensors for {key=} must have same number of dimensions: {[t.shape for t in result[key]]}"
-                    ) from e
-                raise
+            if key in segmented:
+                concat[key] = SegmentedRow.from_segments(result[key], key=key)
+            else:
+                try:
+                    concat[key] = torch.cat(result[key])
+                except RuntimeError as e:
+                    if "same number of dimensions" in str(e):
+                        raise RuntimeError(
+                            f"tensors for {key=} must have same number of dimensions: {[t.shape for t in result[key]]}"
+                        ) from e
+                    raise
         packed_values = _validated_packed_values(key, result[key])
         if packed_values:
             try:
@@ -289,12 +297,14 @@ def batched_message_log_to_flat_message(
     message_log_batch: list[LLMMessageLogType],
     pad_value_dict: Optional[dict[str, int]] = None,
     make_sequence_length_divisible_by: int = 1,
+    segmented_keys: Collection[str] = (),
 ) -> tuple[BatchedDataDict[FlatMessagesType], Tensor]:
     """Process and pad a batch of message logs for model input.
 
     For each message log in the batch:
     1. Converts it to a flat representation using message_log_to_flat_messages
-    2. Pads all resulting tensors to the same length for batching
+    2. Pads all resulting tensors to the same length for batching (keys in
+       ``segmented_keys`` stay as per-row :class:`SegmentedRow` lists)
     3. Returns a BatchedDataDict and sequence lengths tensor
 
     Padding is always applied to the right side of sequences.
@@ -303,6 +313,7 @@ def batched_message_log_to_flat_message(
         message_log_batch: List of LLMMessageLogType (each a conversation with multiple turns)
         pad_value_dict: Dictionary mapping keys to padding values (default is 0)
         make_sequence_length_divisible_by: forces the data to be divisible by this value
+        segmented_keys: Tensor keys to keep unpadded as a ``list[SegmentedRow]``.
 
     Returns:
         BatchedDataDict[FlatMessagesType]: Dictionary containing padded stacked tensors
@@ -370,7 +381,10 @@ def batched_message_log_to_flat_message(
         return BatchedDataDict(), torch.empty(0)
 
     # Process each message log into a flat representation
-    sequenced_lists = [message_log_to_flat_messages(ml) for ml in message_log_batch]
+    sequenced_lists = [
+        message_log_to_flat_messages(ml, segmented_keys=segmented_keys)
+        for ml in message_log_batch
+    ]
     all_keys = {k for seq in sequenced_lists for k in seq}
 
     # Find max length and identify tensor keys
@@ -382,6 +396,9 @@ def batched_message_log_to_flat_message(
             if isinstance(value, Tensor):
                 tensor_keys.append(key)
                 max_len = max(max_len, value.size(0))
+            elif isinstance(value, SegmentedRow):
+                tensor_keys.append(key)
+                max_len = max(max_len, len(value))
 
     if max_len % make_sequence_length_divisible_by != 0:
         max_len = (
@@ -405,7 +422,12 @@ def batched_message_log_to_flat_message(
         # Use maximum here since there may be keys that aren't populated for all messages yet.
         # For example, logprobs don't get populated for non-generated tokens until post-processing.
         seq_len = max(
-            (v.size(0) for v in seq.values() if isinstance(v, Tensor)), default=0
+            (
+                v.size(0) if isinstance(v, Tensor) else len(v)
+                for v in seq.values()
+                if isinstance(v, (Tensor, SegmentedRow))
+            ),
+            default=0,
         )
         input_lengths.append(seq_len)
     input_lengths_tensor = torch.tensor(input_lengths, dtype=torch.int32)
@@ -429,6 +451,33 @@ def batched_message_log_to_flat_message(
                 for value in values
             ]
             result[key] = PackedTensor.flattened_concat(aligned_values)
+            continue
+        if any(isinstance(value, SegmentedRow) for value in values):
+            invalid_segmented = [
+                type(value).__name__
+                for value in values
+                if value is not None and not isinstance(value, SegmentedRow)
+            ]
+            if invalid_segmented:
+                raise TypeError(
+                    f"Segmented key {key!r} also contains non-SegmentedRow "
+                    f"values: {invalid_segmented}"
+                )
+            present_rows = [
+                value for value in values if isinstance(value, SegmentedRow)
+            ]
+            try:
+                validate_segmented_rows(present_rows)
+            except RuntimeError as e:
+                e.add_note(f"[key={key!r}]")
+                raise
+            row_template = present_rows[0]
+            result[key] = [
+                value
+                if isinstance(value, SegmentedRow)
+                else SegmentedRow.empty_like(row_template)
+                for value in values
+            ]
             continue
         if not values or not isinstance(values[0], Tensor):
             result[key] = values

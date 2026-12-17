@@ -197,9 +197,9 @@ def microbatch_routed_experts(
 ) -> torch.Tensor:
     """The microbatch's ``routed_experts`` (token-aligned with ``input_ids``), padding unreplayed.
 
-    Right padding of ``routed_experts`` is 0 on the driver path (``[0, ..., 0]`` rows would
-    repeat one expert) and -1 from the data plane; positions past each sequence's
-    ``input_lengths`` get the missing-route sentinel so they keep the live selection.
+    Positions past each sequence's ``input_lengths`` get the missing-route
+    sentinel (``-1``) so they keep the live selection regardless of how the
+    batch was right-padded.
 
     Raises:
         ValueError: If the microbatch has no ``routed_experts`` or they are not

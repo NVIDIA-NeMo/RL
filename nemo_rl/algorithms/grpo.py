@@ -92,6 +92,7 @@ from nemo_rl.data.utils import (
     save_dataloader_state,
 )
 from nemo_rl.data_plane.interfaces import DataPlaneConfig
+from nemo_rl.data_plane.schema import MICROBATCH_PADDED_FIELDS
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import (
     TOPO_RANK_UNKNOWN,
@@ -4249,6 +4250,7 @@ def _grpo_train_impl(
                         make_sequence_length_divisible_by=master_config.policy[
                             "make_sequence_length_divisible_by"
                         ],
+                        segmented_keys=MICROBATCH_PADDED_FIELDS,
                     )
 
                     # Create training data from flattened messages
@@ -4277,12 +4279,10 @@ def _grpo_train_impl(
                         )
                     )
                     # Router replay (R3) on the legacy driver path:
-                    # routed_experts already rides flat_messages
-                    # (attached to message_log during rollout, then batched into
-                    # a [B, S, L, K] tensor by batched_message_log_to_flat_message),
-                    # but the train_data whitelist above drops it. Copy it back so
-                    # the Megatron worker's train-stage router-replay guard finds
-                    # it.
+                    # routed_experts already rides flat_messages as per-row
+                    # SegmentedRow entries (padded per microbatch on the policy
+                    # worker), but the train_data whitelist above drops it.
+                    # Copy it back so the worker's router-replay guard finds it.
                     _preserve_router_replay_routed_experts(
                         train_data, flat_messages, master_config.policy
                     )
@@ -6108,6 +6108,7 @@ def async_grpo_train(
                         make_sequence_length_divisible_by=master_config.policy[
                             "make_sequence_length_divisible_by"
                         ],
+                        segmented_keys=MICROBATCH_PADDED_FIELDS,
                     )
 
                     # Create training data. Advantages are added after logprobs.
