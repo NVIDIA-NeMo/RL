@@ -1832,6 +1832,79 @@ def test_run_async_nemo_gym_rollout_warns_when_max_seq_len_exceeds_engine():
             asyncio.run(_consume_rollout())
 
 
+def test_native_rollout_groups_stream_without_waiting_for_the_batch(monkeypatch):
+    """A prompt group is yielded once its own samples finish, while another still runs."""
+    release_group_0 = asyncio.Event()
+
+    async def fake_sample_rollout(sample_idx, initial_sample_state, **kwargs):
+        if sample_idx < 2:
+            await release_group_0.wait()
+        final_state = {
+            "message_log": initial_sample_state["message_log"],
+            "extra_env_info": initial_sample_state["extra_env_info"],
+            "task_name": initial_sample_state["task_name"],
+            "total_reward": torch.tensor(float(sample_idx)),
+            "idx": initial_sample_state["idx"],
+        }
+        return final_state, {
+            "turn_count": 1,
+            "total_tokens": 1,
+            "assistant_tokens": 1,
+            "env_tokens": 0,
+            "terminated": True,
+            "truncated": False,
+            "max_turns_reached": False,
+            "total_reward": float(sample_idx),
+            "turn_gen_tokens": [1],
+            "turn_input_tokens": [1],
+            "turn_total_tokens": [1],
+            "max_gen_tokens_per_turn": 1,
+            "per_worker_token_counts": {},
+        }
+
+    monkeypatch.setattr(
+        rollouts_mod, "run_sample_multi_turn_rollout", fake_sample_rollout
+    )
+    input_batch = BatchedDataDict(
+        {
+            "message_log": [
+                [{"role": "user", "content": f"prompt-{i}"}] for i in range(4)
+            ],
+            "extra_env_info": [{"sample": i} for i in range(4)],
+            "task_name": ["test"] * 4,
+            "idx": [100, 101, 102, 103],
+            "loss_multiplier": torch.arange(4),
+        }
+    )
+
+    async def collect():
+        groups = run_async_multi_turn_rollout_groups(
+            policy_generation=None,
+            input_batch=input_batch,
+            tokenizer=None,
+            task_to_env={},
+            max_seq_len=128,
+            num_generations=2,
+        )
+        first = await asyncio.wait_for(anext(groups), timeout=5.0)
+        release_group_0.set()
+        return [first] + [group async for group in groups]
+
+    groups = asyncio.run(collect())
+
+    assert [group.group_index for group in groups] == [1, 0]
+    for group in groups:
+        start = 2 * group.group_index
+        assert group.final_batch["idx"] == [100 + start, 101 + start]
+        assert torch.equal(
+            group.final_batch["total_reward"],
+            torch.tensor([float(start), float(start + 1)]),
+        )
+        assert torch.equal(
+            group.final_batch["loss_multiplier"], torch.arange(start, start + 2)
+        )
+
+
 def test_native_rollout_groups_match_whole_batch(monkeypatch):
     """One native batch can be split without changing data or metric semantics."""
 
