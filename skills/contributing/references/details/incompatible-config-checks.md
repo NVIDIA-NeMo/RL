@@ -5,7 +5,7 @@
 Use [incompatible_checks](../../../../nemo_rl/config/validation/incompatible_checks/) when the validated `MasterConfig` and execution entrypoint are enough to identify conflicting settings or a missing prerequisite. Ask what the user must change to make the settings consistent.
 
 - **Conflicting settings.** A training block must select exactly one of Megatron and Automodel. Report both backend flags and the affected block, such as `value` for a PPO critic.
-- **Missing prerequisite.** Selecting vLLM requires a `vllm_cfg` block. Report the actual path, such as `generation.vllm_cfg` for Eval or `policy.generation.vllm_cfg` for GRPO.
+- **Missing prerequisite.** Report a missing generation backend as `generation.backend` for Eval or `policy.generation.backend` for GRPO. For a missing backend block, name the required setting, such as `generation.vllm_cfg` for vLLM.
 - **Unused settings.** Validation sampling overrides require a validation path that reads them. When validation is off, tell the user to match the training sampling values.
 
 Keep types, individual field ranges and allowed names in the schema. Check conditions that need actual data, hardware or initialized objects at runtime. Use [unsupported feature checks](unsupported-feature-checks.md) for valid combinations that the selected implementation cannot run.
@@ -39,24 +39,8 @@ Follow these steps in order and stop at the first match.
 
 Reuse the [config getters](../../../../nemo_rl/config/utils.py). Iterate over `get_policy_configs(config)` for checks shared by training blocks and use the returned path in errors. Check prerequisites before reading dependent fields.
 
-Keep `config` for the top-level model. Use names like `policy`, `generation` and `megatron` for local variables and helper parameters. Omit the suffixes `_config`, `_configs`, `_cfg` and `_cfgs`. Preserve getter names, schema fields and user-facing paths.
+Follow the [shared check organization rules](unsupported-feature-checks.md#organize-the-checks) for naming, comments, block order and helper placement. Only `cross_section.py` uses one private helper per feature. Call each helper once under `# dispatch checks`.
 
-Place early exits before `# resolve config`. Then use the following order, omitting empty steps.
-
-1. `# resolve config` reads the settings needed at this level.
-2. `# dispatch checks` calls the relevant helpers.
-3. Give each independent check a short lowercase comment naming the feature or key, without a final period. Separate checks with a blank line, including inside shared conditions.
-
-In `algo.py`, `policy.py`, `generation.py` and `other.py`, add checks directly to the existing algorithm, backend or section function. **Only `cross_section.py` uses one private helper per feature.** Define helpers before callers. Resolve shared sections once in `check_cross_section`. Pass the full model when a helper needs feature-specific settings and read them inside that helper. Keep feature-specific early exits inside the helper so unrelated checks still run.
-
-```text
-check_cross_section(config, entrypoint):
-    # resolve config
-    section = get_section_config(config)
-
-    # dispatch checks
-    _check_feature_a(config, section, entrypoint)
-    _check_feature_b(section)
-```
+Place early exits before `# resolve config`. Separate independent checks with a blank line even when they share an outer condition.
 
 Raise `ValueError` with the conflicting paths and values, the requirement and a concrete correction. For example, if both training backends are enabled, tell the user to disable one of the two flags on the affected block. Test the error through `check_incompatible_config` with the matching entrypoint.

@@ -22,6 +22,8 @@ from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.models.policy.draft_config import coerce_draft_config
 
 if TYPE_CHECKING:
+    from nemo_rl.algorithms.grpo import GRPOConfig
+    from nemo_rl.algorithms.ppo import PPOConfig
     from nemo_rl.data import DataConfig
     from nemo_rl.models.generation.interfaces import GenerationConfig
     from nemo_rl.models.policy import (
@@ -129,6 +131,22 @@ def is_automodel_enabled(
 ) -> TypeIs[AutomodelConfig]:
     """Return whether the Automodel training backend is enabled."""
     return automodel is not None and automodel["enabled"] is True
+
+
+def is_validation_enabled(algo: GRPOConfig | PPOConfig | None) -> bool:
+    """Return whether validation runs at the start, periodically or at the end."""
+    return algo is not None and (
+        algo.val_period > 0 or algo.val_at_start or algo.val_at_end
+    )
+
+
+def is_validation_sampling_overridden(generation: GenerationConfig) -> bool:
+    """Return whether validation uses different sampling parameters from training."""
+    return (
+        generation.get("val_temperature") != generation.get("temperature")
+        or generation.get("val_top_p") != generation.get("top_p")
+        or generation.get("val_top_k") != generation.get("top_k")
+    )
 
 
 def is_async_grpo_enabled(config: BaseModel, *, entrypoint: EntryPoint) -> bool:

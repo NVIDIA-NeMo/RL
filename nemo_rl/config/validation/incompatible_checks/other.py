@@ -18,5 +18,8 @@ from nemo_rl.config.interfaces import EntryPoint
 
 
 def check_other(config: BaseModel, *, entrypoint: EntryPoint) -> None:
-    """Check compatibility within the remaining configuration sections."""
+    """Check compatibility within the remaining configuration sections.
+
+    If the checks for a section grow too large, move them into a separate module.
+    """
     pass
