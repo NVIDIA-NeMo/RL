@@ -40,6 +40,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     MasterConfig,
     validate_single_controller_config,
 )
+from nemo_rl.config import EntryPoint, check_unsupported_feature
 from nemo_rl.utils.config import (
     load_config,
     parse_hydra_overrides,
@@ -69,6 +70,7 @@ def compose_and_validate_config(
         raise TypeError("OSWorld recipe did not resolve to a mapping")
     check_outdated_config(cast(dict[str, Any], resolved))
     master_config = MasterConfig.model_validate(resolved)
+    check_unsupported_feature(master_config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     validate_single_controller_config(master_config)
     return master_config
 
@@ -121,15 +123,15 @@ def main() -> None:
 
     # Import the runtime driver only after validation so --validate-only remains
     # a model-free configuration check.
-    from examples import run_grpo_single_controller  # noqa: PLC0415
+    from examples import run_single_controller  # noqa: PLC0415
 
     sys.argv = [
-        str(Path(run_grpo_single_controller.__file__)),
+        str(Path(run_single_controller.__file__)),
         "--config",
         str(config_path),
         *overrides,
     ]
-    run_grpo_single_controller.main()
+    run_single_controller.main()
 
 
 if __name__ == "__main__":
