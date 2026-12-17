@@ -57,6 +57,7 @@ from nemo_rl.models.generation.prefix_recovery.restore import (
     mark_restored_terminal,
     plan_restore,
 )
+from nemo_rl.models.generation.tito import TitoRootRejected, bridge_suffix
 from nemo_rl.models.generation.vllm.utils import (
     OffPolicySamplingError,
     remap_multimodal_placeholders,
@@ -368,6 +369,7 @@ async def prepare_prompt(
     max_model_len: int,
     measure_only: bool,
     tokenizer: Any = None,
+    bridge: bool = False,
     run_blocking: Callable[..., Awaitable[Any]] = asyncio.to_thread,
 ) -> PreparedPrompt:
     """Prepare a rendered call's prompt: the ids the engine runs, and its output budget.
@@ -384,6 +386,8 @@ async def prepare_prompt(
             a prompt of any length; a generating call's budget is clamped to
             the context.
         tokenizer: Only for the splice's error message; may be None.
+        bridge: Continue captured tokens using turn-close boundaries instead of
+            rendering and splicing the historical prefix.
 
     Raises:
         VLLMValidationError: A generating call's prompt leaves no room for
@@ -394,9 +398,30 @@ async def prepare_prompt(
     serving = rendered.serving_admission
     if serving is not None and serving.mode == "token_in":
         prefix = await run_blocking(resolve_prefix, serving)
+        if bridge and len(prefix) != serving.prev_len:
+            raise ValueError(
+                f"Parent {serving.parent_call_id} resolved to {len(prefix)} "
+                f"tokens but the admission records {serving.prev_len}"
+            )
+    if bridge and serving is not None and serving.generation_cut is not None:
+        raise ValueError(
+            "The token-in/token-out interface does not restore generation prefixes"
+        )
     splice = None
     prompt_token_ids = rendered.template_token_ids
-    if prefix is not None:
+    if bridge and prefix:
+        suffix = bridge_suffix(
+            parent_token_ids=list(prefix),
+            rendered_token_ids=rendered.template_token_ids,
+            turn_close_token_ids=turn_end_token_ids,
+        )
+        prompt_token_ids = list(prefix) + suffix
+        splice = PrefixSplice(
+            prompt_token_ids,
+            len(prefix),
+            len(rendered.template_token_ids) - len(suffix),
+        )
+    elif not bridge and prefix is not None:
         # The render includes the history whenever a prefix will be spliced.
         assert rendered.history_token_ids is not None
         splice = splice_prefix_tokens(
@@ -599,7 +624,9 @@ def error_reply(error: Exception) -> Optional[ErrorReply]:
     message = str(error)
     # Gym detects a context overflow by this text.
     overflow = "maximum context length" in message
-    if isinstance(error, (MediaCaptureRejected, SystemMessageReordered)):
+    if isinstance(
+        error, (MediaCaptureRejected, SystemMessageReordered, TitoRootRejected)
+    ):
         # First, since it is a ValueError too. A stable code lets Gym and the
         # worker log distinguish a capture refusal from an engine error.
         return ErrorReply(
