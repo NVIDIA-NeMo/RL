@@ -215,3 +215,28 @@ def test_failed_venv_build_is_retried_and_releases_placement_group(
         == python_path
     )
     assert make_pg.call_count == build.call_count == remove_pg.call_count == 2
+
+
+def test_create_local_venv_uses_frozen_base_sync(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("NEMO_RL_VENV_DIR", str(tmp_path))
+    create_local_venv.cache_clear()
+    try:
+        with patch.object(venv_module.subprocess, "run") as mock_run:
+            python_path = create_local_venv(
+                py_executable="uv run --locked --extra vllm", venv_name="frozen_check"
+            )
+    finally:
+        create_local_venv.cache_clear()
+
+    assert python_path == str(tmp_path / "frozen_check" / "bin" / "python")
+    sync_call = mock_run.call_args_list[1]
+    assert sync_call.args[0] == [
+        "uv",
+        "sync",
+        "--frozen",
+        "--inexact",
+        "--directory",
+        venv_module.git_root,
+    ]
