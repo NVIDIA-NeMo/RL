@@ -176,13 +176,20 @@ def configure_lora_refit(policy_config: "PolicyConfig") -> None:
     configure_vllm_lora_refit(policy_config)
 
 
-def validate_automodel_pipeline_config(
+def validate_automodel_pipeline_policy_config(
     config: "PolicyConfig",
     *,
     is_vlm: bool,
-    model_config: "PretrainedConfig",
 ) -> None:
-    """Reject unsupported PP settings on the driver before creating workers."""
+    """Reject unsupported PP policy settings before allocating workers.
+
+    Args:
+        config: Policy configuration dictionary.
+        is_vlm: Whether multimodal/VLM processing is enabled.
+
+    Raises:
+        ValueError: If ``pipeline_parallel_size`` or an associated PP setting is invalid.
+    """
     from nemo_rl.models.policy import AutomodelPipelineConfig
 
     automodel_cfg = cast("AutomodelConfig", config["automodel_cfg"])
@@ -224,6 +231,18 @@ def validate_automodel_pipeline_config(
 
     if is_vlm:
         raise ValueError("PP > 1 does not support multimodal (VLM) models.")
+
+
+def validate_automodel_pipeline_config(
+    config: "PolicyConfig",
+    *,
+    is_vlm: bool,
+    model_config: "PretrainedConfig",
+) -> None:
+    """Reject unsupported PP settings on the driver before creating workers."""
+    validate_automodel_pipeline_policy_config(config, is_vlm=is_vlm)
+    if cast("AutomodelConfig", config["automodel_cfg"])["pipeline_parallel_size"] == 1:
+        return
 
     text_config = getattr(model_config, "text_config", None) or model_config
     if getattr(text_config, "tie_word_embeddings", False):
