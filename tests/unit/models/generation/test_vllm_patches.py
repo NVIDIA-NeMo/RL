@@ -35,16 +35,20 @@ import asyncio
 import gc
 import inspect
 import json
+import logging
 import os
 import sys
 import types
 import weakref
 from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 import torch
+from transformers import CONFIG_MAPPING, AutoConfig
 
 from nemo_rl.models.generation.score_centering import (
     extract_output_score_centering_samples,
@@ -55,51 +59,16 @@ from nemo_rl.models.generation.vllm.packed_logprobs import PackedSelectedLogprob
 from nemo_rl.models.generation.vllm.utils import extract_generation_logprobs
 
 
-def test_draft_refit_preserves_captured_context_kv_storage():
-    class Draft:
-        def __init__(self):
-            with torch.inference_mode():
-                self.model = SimpleNamespace(
-                    _fused_kv_weight=torch.zeros(2, 3),
-                    _fused_kv_bias=None,
-                    _k_norm_weights=torch.zeros(2, 3),
-                )
-
-        def load_weights(self, weights):
-            self.model._fused_kv_weight = dict(weights)["kv"].clone()
-            self.model._k_norm_weights = dict(weights)["norm"].clone()
-
-    draft = Draft()
-    captured_kv = draft.model._fused_kv_weight
-    captured_norm = draft.model._k_norm_weights
-    for refit_value in (1, 2):
-        kv = torch.full_like(captured_kv, refit_value)
-        norm = torch.full_like(captured_norm, refit_value + 2)
-        patches.load_draft_weights_with_stable_kv_buffers(
-            draft, [("kv", kv), ("norm", norm)], vllm_version="0.33.0"
-        )
-        assert draft.model._fused_kv_weight is captured_kv
-        assert draft.model._k_norm_weights is captured_norm
-        torch.testing.assert_close(captured_kv, kv)
-        torch.testing.assert_close(captured_norm, norm)
-
-
-def test_draft_refit_rejects_unsupported_vllm_version():
-    def load_weights(weights):
-        pytest.fail("Draft weights were loaded with an unsupported vLLM version")
-
-    draft = SimpleNamespace(load_weights=load_weights)
-    with pytest.raises(RuntimeError, match=r"requires vLLM 0\.33\.0.*found 0\.34\.0"):
-        patches.load_draft_weights_with_stable_kv_buffers(
-            draft, [], vllm_version="0.34.0"
-        )
-
-
 @pytest.mark.vllm
 @pytest.mark.parametrize("has_bias", [False, True])
 @pytest.mark.parametrize("quantized", [False, True])
-def test_stable_refit_tracks_actual_vllm_producer(has_bias, quantized):
-    import vllm
+def test_installed_vllm_refills_draft_context_kv_buffers_in_place(has_bias, quantized):
+    """DSpark/DFlash draft refit relies on vLLM refilling these tensors in place.
+
+    vLLM rebuilds the drafter's context K/V tensors on every load, and CUDA
+    graphs captured at startup read them by address. If a new vLLM replaces
+    them instead, refit leaves the graphs reading the startup weights.
+    """
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
     from vllm.model_executor.models.qwen3_dflash import DFlashQwen3Model
 
@@ -114,41 +83,38 @@ def test_stable_refit_tracks_actual_vllm_producer(has_bias, quantized):
     )
     backbone = SimpleNamespace(hidden_norm=torch.nn.LayerNorm(4))
 
-    class Draft:
-        model = backbone
+    def load_weights(value: int) -> dict[str, torch.Tensor]:
+        attention.qkv_proj.weight.fill_(value)
+        if has_bias:
+            attention.qkv_proj.bias.fill_(value)
+        with torch.no_grad():
+            attention.k_norm.weight.fill_(value)
+        DFlashQwen3Model._build_context_kv_buffers(backbone, [attention], has_bias)
+        # Discover tensor outputs from the owner rather than copying names.
+        return {
+            name: tensor
+            for name, tensor in vars(backbone).items()
+            if isinstance(tensor, torch.Tensor)
+        }
 
-        def load_weights(self, weights):
-            value = dict(weights)["value"].item()
-            attention.qkv_proj.weight.fill_(value)
-            if has_bias:
-                attention.qkv_proj.bias.fill_(value)
-            with torch.no_grad():
-                attention.k_norm.weight.fill_(value)
-            DFlashQwen3Model._build_context_kv_buffers(backbone, [attention], has_bias)
-            # Discover tensor outputs from the owner rather than copying names.
-            self.produced = {
-                name: tensor.clone()
-                for name, tensor in vars(backbone).items()
-                if isinstance(tensor, torch.Tensor)
-            }
-
-    draft = Draft()
-    draft.load_weights([("value", torch.tensor(0))])
-    captured = {
-        name: tensor
-        for name, tensor in vars(backbone).items()
-        if isinstance(tensor, torch.Tensor)
-    }
+    # Keep the tensors alive so a freed buffer's address can't be reused.
+    captured = load_weights(0)
     assert captured
+    refilled = ["_k_norm_weights"]
+    if not quantized:
+        refilled.append("_fused_kv_weight")
+        if has_bias:
+            refilled.append("_fused_kv_bias")
     for value in (1, 2):
-        patches.load_draft_weights_with_stable_kv_buffers(
-            draft, [("value", torch.tensor(value))], vllm_version=vllm.__version__
-        )
-        assert draft.produced.keys() == captured.keys()
-        for name, tensor in captured.items():
-            actual = getattr(backbone, name)
-            assert actual.data_ptr() == tensor.data_ptr(), name
-            torch.testing.assert_close(actual, draft.produced[name])
+        produced = load_weights(value)
+        assert produced.keys() == captured.keys()
+        for name, tensor in produced.items():
+            assert tensor.data_ptr() == captured[name].data_ptr(), name
+        for name in refilled:
+            assert produced[name] is captured[name], name
+            torch.testing.assert_close(
+                produced[name], torch.full_like(produced[name], value)
+            )
 
 
 @pytest.fixture
@@ -268,6 +234,8 @@ def test_modelopt_moe_amax_aliases_satisfy_installed_vllm_loader(
                 is_act_and_mul=False,
             )
             self.expert_map_manager = SimpleNamespace(num_fused_shared_experts=0)
+            # vLLM >= 0.34 reads this before resolving the parameter name.
+            self.shared_expert_online_loader = None
             self.ckpt_gate_proj_name = "up_proj"
             self.ckpt_down_proj_name = "down_proj"
             self.ckpt_up_proj_name = ""
@@ -311,6 +279,38 @@ def test_modelopt_moe_amax_aliases_satisfy_installed_vllm_loader(
     assert not hasattr(experts, "w2_input_quantizer._amax")
 
 
+@pytest.mark.vllm
+def test_refit_finish_fills_vllms_radio_layerscale(monkeypatch):
+    """A refit that omits LayerScales fills vLLM's own RadioLayerScale params.
+
+    If vLLM renames the LayerScale parameter again, the finish step skips every
+    layer with no error; building the real class catches that here.
+    """
+    from vllm.model_executor.model_loader.reload import layerwise
+    from vllm.model_executor.models.radio import RadioLayerScale
+
+    scale = RadioLayerScale(SimpleNamespace(layerscale_value=0.5, hidden_size=4))
+    scale.lambda1.weight_loader = lambda param, weight: param.data.copy_(weight)
+    radio = torch.nn.Module()
+    radio.layer_scale1 = scale
+    radio._nemo_rl_loaded_layerscale = set()
+    monkeypatch.setattr(
+        layerwise,
+        "get_layerwise_info",
+        lambda _layer: SimpleNamespace(
+            kernel_tensors=[{"lambda1": torch.zeros(4)}], loaded_weights=[]
+        ),
+    )
+    monkeypatch.setattr(patches, "_radio_has_identity_checkpoint", lambda *_: True)
+
+    patches.finalize_radio_layerscale_loading(
+        SimpleNamespace(vision_model=radio), model_config=None
+    )
+
+    torch.testing.assert_close(scale.lambda1.data, torch.ones(4))
+    assert radio._nemo_rl_loaded_layerscale == {"layer_scale1.lambda1"}
+
+
 def test_radio_identity_requires_the_local_checkpoint_index(tmp_path):
     (tmp_path / "model.safetensors").touch()
     config = SimpleNamespace(
@@ -321,7 +321,7 @@ def test_radio_identity_requires_the_local_checkpoint_index(tmp_path):
     assert not patches._radio_has_identity_checkpoint(_IDENTITY_RADIO, config)
 
 
-_IDENTITY_RADIO = SimpleNamespace(model_type="radio", initializer_factor=1.0)
+_IDENTITY_RADIO = SimpleNamespace(model_type="radio", layerscale_value=1.0)
 _REVISION = "a" * 40  # any immutable 40-hex commit
 
 
@@ -335,7 +335,7 @@ def _write_index(path, *vision_keys):
     [
         (_IDENTITY_RADIO, None, True),
         (_IDENTITY_RADIO, "vision_model.radio_model.model.blocks.0.ls1", False),
-        (SimpleNamespace(model_type="radio", initializer_factor=0.5), None, False),
+        (SimpleNamespace(model_type="radio", layerscale_value=0.5), None, False),
         (SimpleNamespace(model_type=""), None, False),
     ],
 )
@@ -419,6 +419,70 @@ def test_radio_index_prefetch_warns_only_for_unavailable_metadata(
     else:
         patches.prefetch_radio_checkpoint_index(model_config)
         assert "RADIO refits that omit LayerScales will fail" in caplog.text
+
+
+@pytest.fixture
+def isolated_auto_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    # AutoConfig has no unregister API; keep worker registrations local to each test.
+    monkeypatch.setattr(CONFIG_MAPPING, "_extra_content", {})
+
+
+def _install_fake_vllm_modules(monkeypatch):
+    vllm_module = types.ModuleType("vllm")
+    logger_module = types.ModuleType("vllm.logger")
+    logger_module.init_logger = lambda name: logging.getLogger(name)
+    vllm_module.logger = logger_module
+    monkeypatch.setitem(sys.modules, "vllm", vllm_module)
+    monkeypatch.setitem(sys.modules, "vllm.logger", logger_module)
+    # External Gym can run vLLM 0.32, whose configs module lacks FlintConfig.
+    transformers_utils = types.ModuleType("vllm.transformers_utils")
+    transformers_utils.configs = types.ModuleType("vllm.transformers_utils.configs")
+    monkeypatch.setitem(sys.modules, "vllm.transformers_utils", transformers_utils)
+    monkeypatch.setitem(
+        sys.modules, "vllm.transformers_utils.configs", transformers_utils.configs
+    )
+
+
+def _stub_vllm_patches(monkeypatch, captured_extra_env_vars):
+    monkeypatch.setattr(
+        patches,
+        "_forward_env_vars_to_ray_workers",
+        lambda extra: captured_extra_env_vars.append(extra),
+    )
+
+
+@pytest.mark.vllm
+@pytest.mark.usefixtures("isolated_auto_config")
+def test_apply_vllm_patches_registers_flint(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _stub_vllm_patches(monkeypatch, [])
+    (tmp_path / "config.json").write_text('{"model_type": "flint", "num_experts": 256}')
+
+    assert "flint" not in CONFIG_MAPPING, (
+        "Transformers now supports Flint natively. Remove the Flint registration "
+        "from _apply_vllm_patches and delete this test."
+    )
+    patches._apply_vllm_patches()
+
+    config = AutoConfig.from_pretrained(tmp_path)
+    assert config.model_type == "flint"
+    assert config.num_experts == 256
+
+    with patch.object(AutoConfig, "register") as register:
+        patches._apply_vllm_patches()
+        register.assert_not_called()
+
+
+@pytest.mark.usefixtures("isolated_auto_config")
+def test_apply_vllm_patches_forwards_extra_env_vars(monkeypatch):
+    _install_fake_vllm_modules(monkeypatch)
+    captured_extra_env_vars = []
+    _stub_vllm_patches(monkeypatch, captured_extra_env_vars)
+
+    patches._apply_vllm_patches(extra_env_vars=["USER_VAR"])
+
+    assert captured_extra_env_vars == [["USER_VAR"]]
 
 
 def test_vllm_worker_forwards_extra_env_vars_to_vllm_patches(monkeypatch):
@@ -666,7 +730,7 @@ class _PackedLogprob:
     decoded_token: str | None
 
 
-def _installed_vllm(monkeypatch: pytest.MonkeyPatch, version: str = "0.33.0") -> None:
+def _installed_vllm(monkeypatch: pytest.MonkeyPatch, version: str = "0.35.0") -> None:
     monkeypatch.setattr(
         "nemo_rl.models.generation.vllm.patches.importlib.metadata.version",
         lambda name: version,
@@ -746,6 +810,53 @@ def test_hook_only_changes_eligible_requests(
     processor.request_states.clear()
     gc.collect()
     assert reference() is None
+
+
+def test_hook_packs_a_slotted_processor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """vLLM 0.35's LogprobsProcessor is a slotted dataclass: no per-instance methods."""
+
+    class FlatLogprobs(list):
+        pass
+
+    logprob_module = types.ModuleType("vllm.logprobs")
+    logprob_module.FlatLogprobs = FlatLogprobs
+    logprob_module.Logprob = _PackedLogprob
+    params = types.ModuleType("vllm.sampling_params")
+    params.RequestOutputKind = SimpleNamespace(FINAL_ONLY="final")
+    monkeypatch.setitem(sys.modules, "vllm.logprobs", logprob_module)
+    monkeypatch.setitem(sys.modules, "vllm.sampling_params", params)
+    _installed_vllm(monkeypatch)
+
+    @dataclass(slots=True)
+    class Processor:
+        logprobs: object
+        num_logprobs: int
+        num_prompt_logprobs: int | None
+        cumulative_logprob: float
+
+        def _update_sample_logprobs(self, lists: object) -> None:
+            raise AssertionError("Original updater must remain unused in this test")
+
+    lp = Processor(FlatLogprobs(), 0, None, 0.0)
+    state = SimpleNamespace(logprobs_processor=lp, output_kind="final")
+    processor = SimpleNamespace(
+        request_states={"call": state}, add_request=lambda request: None
+    )
+    hook = patches.PackedCaptureLogprobs(
+        processor, lambda: True, history_factory=PackedSelectedLogprobs
+    )
+    try:
+        processor.add_request(SimpleNamespace(request_id="call"))
+        assert state.logprobs_processor is lp
+        assert isinstance(lp, Processor)
+        assert isinstance(lp.logprobs, PackedSelectedLogprobs)
+        lp._update_sample_logprobs(
+            (np.array([[7]]), np.array([[-0.5]]), np.array([1]), None)
+        )
+        assert lp.cumulative_logprob == -0.5
+        assert list(lp.logprobs) == [{7: _PackedLogprob(-0.5, 1, None)}]
+    finally:
+        hook.close()
 
 
 @pytest.mark.vllm
@@ -914,7 +1025,7 @@ def test_packed_capture_close_preserves_later_installer(
     assert processor.add_request is later
 
 
-@pytest.mark.parametrize("version", ["0.32.1", "0.34.0"])
+@pytest.mark.parametrize("version", ["0.34.0", "0.36.0"])
 def test_packed_capture_refuses_an_unchecked_vllm(
     monkeypatch: pytest.MonkeyPatch, version: str
 ) -> None:

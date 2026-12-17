@@ -1,5 +1,6 @@
-# vLLM Patches and Plugins
-
+---
+title: "vLLM Patches and Plugins"
+---
 Sometimes NeMo RL needs vLLM to behave differently at one spot. Every such change lives in one package, NeMo RL's vLLM plugin [`workspaces/nemo_rl_vllm_plugin`](https://github.com/NVIDIA-NeMo/RL/tree/main/workspaces/nemo_rl_vllm_plugin) (`nemo-rl-vllm-plugin`). This page covers the three ways to make a change, how to pick one, which vLLM versions each change supports, how each is tested, what to do when vLLM is bumped, and the rules every change follows. Reviews and the `contributing` agent skill check changes against it (`skills/contributing/references/vllm-patches-and-plugins.md`).
 
 ## The Plugin
@@ -91,7 +92,7 @@ Change(
 
 `on_import(module, fix)` (`nemo_rl_vllm_plugin.patching`) runs the fix when vLLM imports that module, so the plugin does not import every model in every process. The check imports the module right away instead, so each change runs and fails where it is listed.
 
-- A range is a PEP 440 specifier. A dev build from a vLLM release branch uses the range its version is in (`0.33.1.dev5+gabc` is in `>=0.33,<0.34`). A build from vLLM `main` reports a release candidate (`0.33.0rc1.dev5+gabc`) and is in no range; see [Use a custom vLLM](guides/use-custom-vllm.md).
+- A range is a PEP 440 specifier. A dev build from a vLLM release branch uses the range its version is in (`0.33.1.dev5+gabc` is in `>=0.33,<0.34`). A build from vLLM `main` reports a release candidate (`0.33.0rc1.dev5+gabc`) and is in no range; see [Use a custom vLLM](/development/use-custom-vllm).
 - A range with code has an upper bound, because later vLLM is untested. `None` (nothing to apply) may be open-ended. Ranges do not overlap.
 - If any enabled change has no range for the installed vLLM, `register()` raises before it applies anything, naming every such change. There is no switch to skip this: an untested vLLM gets a clear error instead of a half-applied plugin.
 - A change NeMo RL applies to an object it built (`at_startup=False`) asks `implementation(change)` for its code when NeMo RL calls it.
@@ -119,7 +120,7 @@ Each step says what to check, not which test file, so it stays true as tests mov
 
 ## How Each Change Is Tested
 
-Tests live in `tests/unit/nemo_rl_vllm_plugin/`. They run on CPU; the ones that need vLLM are `vllm`-marked and run against the installed vLLM, so the vLLM bump PR fails, not a later GPU job.
+Tests live in `tests/unit/nemo_rl_vllm_plugin/`. They run on CPU; the ones that need vLLM are `vllm`-marked and run against the installed vLLM, so the vLLM bump PR fails, not a later GPU job. A test of the code for one range only starts with the `require_vllm` fixture (`require_vllm(">=0.33,<0.34")`), which skips it on any other vLLM.
 
 | Kind | One test per change checks | Fails on the bump when |
 |---|---|---|

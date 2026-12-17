@@ -1,15 +1,18 @@
 ---
 name: nemo-rl-docs
 license: Apache-2.0
-description: "Documentation conventions for NeMo-RL. Covers docs/index.md updates and docstring format. Do NOT use for: bug fixes, test fixes, dependency bumps, refactoring, CI/CD changes, performance tuning, or any task that does not involve writing or updating documentation."
-when_to_use: Adding or updating documentation; adding a new markdown file; reviewing docstrings; 'docs/index.md', 'docstring format', 'Sphinx', 'where do I add docs', during code review.
+description: "Use when adding or updating NeMo-RL documentation, choosing between Fern and Sphinx for a PR, updating documentation navigation, or reviewing docstrings."
+when_to_use: Adding or updating documentation, adding or moving a Markdown page, updating Fern or Sphinx navigation, or reviewing docstrings.
 ---
 
 # Documentation Conventions
 
-## Keep docs/index.md Up to Date
+## Choose the Documentation Tree
 
-When a new markdown doc is added under `docs/**/*.md` or a markdown file is renamed, ensure that @docs/index.md is updated and the document appears in the most appropriate section.
+Use the PR's target branch to choose where to edit.
+
+- **PRs targeting `main`** use Nightly Fern. Edit pages under `fern/versions/nightly/pages/`. When adding, renaming, moving, or removing a page, update the appropriate section of `fern/versions/nightly.yml`. CI rejects additions, edits, deletions, and renames that touch `docs/`, including renames out of that directory.
+- **PRs targeting release branches** use Sphinx. Edit pages under `docs/`. When adding, renaming, moving, or removing a page, update the appropriate section of `docs/index.md`.
 
 ## Docstring Format
 
@@ -19,6 +22,6 @@ For interfaces that may be used outside a file, prefer docstrings over comments.
 
 ## Document New Features
 
-When a new feature is added, update or create documentation in the `docs/` directory that most closely matches the feature. Look at existing docs to find the best fit — if none exists, create a new doc and add it to @docs/index.md.
+Update the existing page that best fits the new feature. If none fits, add a page in the documentation tree for the target branch and update its navigation or index.
 
 Documentation changes are **not required** for bug fixes or CI-related changes.

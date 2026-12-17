@@ -50,12 +50,13 @@ class _Radio(torch.nn.Module):
 
 @pytest.mark.vllm
 def test_radio_layerscale_keeps_values_loaded_by_earlier_refit_batches(
-    vllm_module_copy,
+    vllm_module_copy, require_vllm
 ):
     """Load explicit LayerScales, fill the rest once, and keep both on later batches.
 
     Refit calls load_weights once per batch; a later batch must not reset LayerScale.
     """
+    require_vllm(">=0.33,<0.34")
     radio_model_cls = vllm_module_copy(f"{models.MODELS}.radio").RadioModel
     rewrite(radio_model_cls, "load_weights", models.RADIO_LAYERSCALE_EDITS)
     model = _Radio()
@@ -72,3 +73,58 @@ def test_radio_layerscale_keeps_values_loaded_by_earlier_refit_batches(
         radio_model_cls.load_weights(model, [])
     assert torch.allclose(layer.ls1, torch.full((4,), 0.1))
     assert torch.allclose(layer.ls2, torch.ones(4))
+
+
+class _LayerScale(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.lambda1 = torch.nn.Parameter(torch.full((4,), float("nan")))
+
+
+class _NativeLayer(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.layer_scale1 = _LayerScale()
+        self.layer_scale2 = _LayerScale()
+
+
+class _NativeEncoder(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.layer = torch.nn.ModuleList([_NativeLayer()])
+
+
+@pytest.mark.vllm
+def test_radio_layerscale_v0_35_keeps_values_loaded_by_earlier_refit_batches(
+    vllm_module_copy, require_vllm
+):
+    """vLLM 0.35 loads explicit LayerScales itself; the fix fills the rest, once.
+
+    The legacy ls1 name goes through vLLM's own name mapper to layer_scale1.lambda1.
+    """
+    require_vllm(">=0.35,<0.36")
+    radio_model_cls = vllm_module_copy(f"{models.MODELS}.radio").RadioModel
+    rewrite(radio_model_cls, "load_weights", models.RADIO_LAYERSCALE_EDITS_V0_35)
+
+    class Radio(torch.nn.Module):
+        hf_to_vllm_mapper = radio_model_cls.hf_to_vllm_mapper
+
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(layerscale_value=1.0)
+            self.encoder = _NativeEncoder()
+
+    model = Radio()
+    layer = model.encoder.layer[0]
+    with torch.no_grad():
+        radio_model_cls.load_weights(
+            model, [("radio_model.model.blocks.0.ls1", torch.full((4,), 0.1))]
+        )
+        assert torch.allclose(layer.layer_scale1.lambda1, torch.full((4,), 0.1))
+        assert torch.allclose(layer.layer_scale2.lambda1, torch.ones(4))
+
+        # A later batch carrying no vision weights (e.g. LLM-only) must not
+        # reset the explicitly loaded scale back to layerscale_value.
+        radio_model_cls.load_weights(model, [])
+    assert torch.allclose(layer.layer_scale1.lambda1, torch.full((4,), 0.1))
+    assert torch.allclose(layer.layer_scale2.lambda1, torch.ones(4))

@@ -6,4 +6,4 @@ Research projects are workspace members too, but they live in `research/`.
 
 | Package | What it is |
 |---|---|
-| [`nemo_rl_vllm_plugin`](nemo_rl_vllm_plugin/) | Every change NeMo RL makes to vLLM, as a vLLM plugin that loads in every vLLM process. Installs into a stock vLLM image too. See [vLLM Patches and Plugins](../docs/vllm-patches-and-plugins.md). |
+| [`nemo_rl_vllm_plugin`](nemo_rl_vllm_plugin/) | Every change NeMo RL makes to vLLM, as a vLLM plugin that loads in every vLLM process. Installs into a stock vLLM image too. See [vLLM Patches and Plugins](../fern/versions/nightly/pages/vllm-patches-and-plugins.md). |

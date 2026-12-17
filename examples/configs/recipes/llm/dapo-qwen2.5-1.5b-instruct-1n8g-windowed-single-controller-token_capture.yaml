@@ -5,7 +5,7 @@
 # Hard math yields many all-wrong groups, so the zero-variance filter and its
 # replacement path run every step.
 # Launch with:
-#   uv run examples/run_grpo_single_controller.py \
+#   uv run examples/run_single_controller.py \
 #     --config examples/configs/recipes/llm/dapo-qwen2.5-1.5b-instruct-1n8g-windowed-single-controller-token_capture.yaml
 defaults: ../../grpo_math_1B_megatron_single_controller.yaml
 grpo:

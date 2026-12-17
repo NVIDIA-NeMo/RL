@@ -23,7 +23,7 @@ Fixes are always applied; features are applied only when their env var
 This package imports only the standard library at the top of each module, and only
 vLLM and vLLM's own dependencies (torch, ray, packaging) inside functions. It never
 imports ``nemo_rl``, so it also installs into a stock vLLM image. See
-docs/vllm-patches-and-plugins.md.
+fern/versions/nightly/pages/vllm-patches-and-plugins.md.
 """
 
 import importlib
@@ -31,7 +31,7 @@ import importlib
 from nemo_rl_vllm_plugin.versions import Change, implementations
 
 # Every module that lists its changes in a CHANGES tuple.
-CHANGE_MODULES = ("distributed", "models", "compile_cache", "nsight")
+CHANGE_MODULES = ("distributed", "models", "compile_cache", "nsight", "sampling")
 
 
 def changes() -> list[Change]:

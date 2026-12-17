@@ -101,6 +101,51 @@ def fill_radio_layerscale() -> None:
     rewrite(RadioModel, "load_weights", RADIO_LAYERSCALE_EDITS)
 
 
+# vLLM 0.35's RadioModel.load_weights loads explicit LayerScale weights itself, legacy
+# ls1/ls2 names included (its name mapper routes them to layer_scale{1,2}.lambda1). Fill
+# only the ones the checkpoint did not supply, with config.layerscale_value.
+RADIO_LAYERSCALE_EDITS_V0_35 = (
+    (
+        """        return loaded
+""",
+        """        layerscale_value = getattr(self.config, "layerscale_value", 1.0)
+        ever_loaded_ls = getattr(self, "_nemo_rl_loaded_layerscale", set())
+        ever_loaded_ls.update(n for n in loaded if n.endswith(".lambda1"))
+        self._nemo_rl_loaded_layerscale = ever_loaded_ls
+        for ls_name, ls_param in self.named_parameters():
+            if (
+                ls_name.endswith(".lambda1")
+                and ls_name not in ever_loaded_ls
+                and not ls_param.is_meta
+            ):
+                from vllm.model_executor.model_loader.weight_utils import (
+                    default_weight_loader,
+                )
+
+                # Native reload defers defaults until the complete refit ends.
+                weight_loader = getattr(ls_param, "weight_loader", default_weight_loader)
+                weight_loader(ls_param, torch.full_like(ls_param, layerscale_value))
+                ever_loaded_ls.add(ls_name)
+                loaded.add(ls_name)
+        return loaded
+""",
+    ),
+)
+
+
+def fill_radio_layerscale_v0_35() -> None:
+    """Give RADIO LayerScale weights the checkpoint did not supply their identity value.
+
+    vLLM 0.35 loads explicit LayerScale weights, but folded checkpoints ship none, so
+    with ``load_format=dummy`` they keep their random initialization (see
+    ``fill_radio_layerscale``). Remove once vLLM includes the fill drafted in
+    https://github.com/terrykong/vllm/pull/1.
+    """
+    from vllm.model_executor.models.radio import RadioModel
+
+    rewrite(RadioModel, "load_weights", RADIO_LAYERSCALE_EDITS_V0_35)
+
+
 # Map transformers-native RADIO names (and Automodel r0.6.0's legacy-prefixed form) onto
 # vLLM's keys, and write q/k/v as shards of the fused QKVParallelLinear.
 RADIO_NATIVE_NAME_EDITS = (
@@ -365,8 +410,8 @@ NANO_VL_FINAL_LAYERNORM_EDITS = {
 def match_final_vision_layernorm() -> None:
     """Make vLLM's Super Omni final vision LayerNorm match the Megatron scoring path.
 
-    vLLM 0.33 runs the layer in the LLM dtype after the BF16 cast, applies it even
-    when no checkpoint weights were loaded, and reads only the ``vision_projector.``
+    vLLM 0.33 and 0.35 run the layer in the LLM dtype after the BF16 cast, apply it
+    even when no checkpoint weights were loaded, and read only the ``vision_projector.``
     weight names. References: RL #4036. Remove once vLLM includes the fix drafted in
     https://github.com/terrykong/vllm/pull/2.
     """
@@ -397,7 +442,7 @@ NANO_VL_PROJECTOR_EDITS = (
 def load_nano_vl_projector_through_hooks() -> None:
     """Load the Nano Nemotron VL projector through each parameter's weight loader.
 
-    vLLM 0.33.0 writes ``mlp1`` through ``default_weight_loader``, which native
+    vLLM 0.33 and 0.35 write ``mlp1`` through ``default_weight_loader``, which native
     layerwise reload drops. Remove once vLLM includes
     https://github.com/vllm-project/vllm/pull/71870.
     """
@@ -427,6 +472,25 @@ GLM_SEQUENCE_PARALLEL_MOE_EDITS = (
 )
 
 
+# vLLM 0.35 dropped the pipeline-parallel term from the same condition.
+GLM_SEQUENCE_PARALLEL_MOE_EDITS_V0_35 = (
+    (
+        """        self.use_sequence_parallel_moe = (
+            parallel_config.use_sequence_parallel_moe and is_moe_layer
+        )
+""",
+        """        self.use_sequence_parallel_moe = (
+            parallel_config.use_sequence_parallel_moe
+            and is_moe_layer
+            # vLLM 0.25.1's decoder-level SP-MoE path corrupts iterative
+            # decoding for GLM-5.1/5.2. Retain the vLLM 0.24 MoE-local path.
+            and getattr(config, "model_type", None) != "glm_moe_dsa"
+        )
+""",
+    ),
+)
+
+
 def keep_glm_moe_local_sequence_parallel() -> None:
     """Turn off decoder-level sequence-parallel MoE for GLM DSA models.
 
@@ -440,6 +504,13 @@ def keep_glm_moe_local_sequence_parallel() -> None:
     rewrite(DeepseekV2DecoderLayer, "__init__", GLM_SEQUENCE_PARALLEL_MOE_EDITS)
 
 
+def keep_glm_moe_local_sequence_parallel_v0_35() -> None:
+    """The same fix for vLLM 0.35's condition (see the function above)."""
+    from vllm.model_executor.models.deepseek_v2 import DeepseekV2DecoderLayer
+
+    rewrite(DeepseekV2DecoderLayer, "__init__", GLM_SEQUENCE_PARALLEL_MOE_EDITS_V0_35)
+
+
 MODELS = "vllm.model_executor.models"
 
 # Each fix runs when vLLM imports its model's module.
@@ -449,23 +520,35 @@ CHANGES = (
         by_vllm={
             ">=0.33,<0.34": on_import(
                 f"{MODELS}.llama_eagle3", keep_eagle3_draft_lm_head
-            )
+            ),
+            ">=0.35,<0.36": on_import(
+                f"{MODELS}.llama_eagle3", keep_eagle3_draft_lm_head
+            ),
         },
     ),
     Change(
         "fill RADIO LayerScale weights",
-        by_vllm={">=0.33,<0.34": on_import(f"{MODELS}.radio", fill_radio_layerscale)},
+        by_vllm={
+            ">=0.33,<0.34": on_import(f"{MODELS}.radio", fill_radio_layerscale),
+            ">=0.35,<0.36": on_import(f"{MODELS}.radio", fill_radio_layerscale_v0_35),
+        },
     ),
     Change(
         "load transformers-native RADIO weight names",
-        by_vllm={">=0.33,<0.34": on_import(f"{MODELS}.radio", load_native_radio_names)},
+        # vLLM 0.35 loads native names itself (vllm#58468).
+        by_vllm={
+            ">=0.33,<0.34": on_import(f"{MODELS}.radio", load_native_radio_names),
+            ">=0.35,<0.36": None,
+        },
     ),
     Change(
         "route native RADIO names to Nano VL's vision tower",
         by_vllm={
             ">=0.33,<0.34": on_import(
                 f"{MODELS}.nano_nemotron_vl", route_native_radio_names_to_vision_model
-            )
+            ),
+            # vLLM 0.35 sends every vision_model.* name to the vision tower.
+            ">=0.35,<0.36": None,
         },
     ),
     Change(
@@ -473,7 +556,10 @@ CHANGES = (
         by_vllm={
             ">=0.33,<0.34": on_import(
                 f"{MODELS}.nano_nemotron_vl", match_final_vision_layernorm
-            )
+            ),
+            ">=0.35,<0.36": on_import(
+                f"{MODELS}.nano_nemotron_vl", match_final_vision_layernorm
+            ),
         },
     ),
     Change(
@@ -481,7 +567,10 @@ CHANGES = (
         by_vllm={
             ">=0.33,<0.34": on_import(
                 f"{MODELS}.nano_nemotron_vl", load_nano_vl_projector_through_hooks
-            )
+            ),
+            ">=0.35,<0.36": on_import(
+                f"{MODELS}.nano_nemotron_vl", load_nano_vl_projector_through_hooks
+            ),
         },
     ),
     Change(
@@ -489,7 +578,10 @@ CHANGES = (
         by_vllm={
             ">=0.33,<0.34": on_import(
                 f"{MODELS}.deepseek_v2", keep_glm_moe_local_sequence_parallel
-            )
+            ),
+            ">=0.35,<0.36": on_import(
+                f"{MODELS}.deepseek_v2", keep_glm_moe_local_sequence_parallel_v0_35
+            ),
         },
     ),
 )

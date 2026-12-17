@@ -18,7 +18,6 @@ import importlib.metadata
 import json
 import os
 import time
-import weakref
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -36,7 +35,7 @@ if TYPE_CHECKING:
 
 # PackedCaptureLogprobs replaces private OutputProcessor/LogprobsProcessor state
 # that was checked on this vLLM release.
-_PACKED_CAPTURE_VLLM_RELEASE = (0, 33)
+_PACKED_CAPTURE_VLLM_RELEASE = (0, 35)
 
 
 class PackedCaptureLogprobs:
@@ -83,25 +82,11 @@ class PackedCaptureLogprobs:
                 return result
             if len(lp.logprobs):
                 raise RuntimeError("Install packed capture before the first token")
-            width = lp.num_logprobs + 1
-            history = history_factory(Logprob, width=width)
-            lp.logprobs = history
-            reference = weakref.ref(lp)
-
-            def update(lists: Any) -> None:
-                current = reference()
-                if current is None:
-                    raise RuntimeError("Captured logprob processor was released")
-                token_ids, values, ranks, _ = lists
-                before = len(history)
-                # vLLM pads every row to the step's widest top-k; native vLLM keeps
-                # the sampled token and this request's own top-k, the first columns.
-                history.append_arrays(token_ids[:, :width], values[:, :width], ranks)
-                current.cumulative_logprob = history.cumulative_after(
-                    current.cumulative_logprob, start=before
-                )
-
-            lp._update_sample_logprobs = update
+            lp.logprobs = history_factory(Logprob, width=lp.num_logprobs + 1)
+            # vLLM 0.35's LogprobsProcessor is a slotted dataclass, so a method
+            # cannot be set on one instance. Swap the class in place instead: the
+            # subclass adds no slots, so the object keeps its layout and identity.
+            lp.__class__ = _packed_logprobs_processor(type(lp))
             return result
 
         self._wrapper = add_request
@@ -113,37 +98,28 @@ class PackedCaptureLogprobs:
         self._closed = True
 
 
-def load_draft_weights_with_stable_kv_buffers(
-    draft_model: Any,
-    weights: list[tuple[str, "torch.Tensor"]],
-    *,
-    vllm_version: str,
-) -> None:
-    """Refresh the draft while retaining the KV buffer addresses CUDA graphs use."""
-    import torch
+@functools.cache
+def _packed_logprobs_processor(base: type) -> type:
+    """Return a subclass of ``base`` whose sample update appends to a packed history."""
 
-    if vllm_version != "0.33.0":
-        raise RuntimeError(
-            f"DSpark/DFlash draft refit requires vLLM 0.33.0 for stable context KV "
-            f"buffers, but found {vllm_version}. Install the pinned vLLM or "
-            "revalidate the context KV buffer layout before updating the patch."
+    def _update_sample_logprobs(self: Any, logprobs_lists: Any) -> None:
+        history = self.logprobs
+        width = history.width
+        token_ids, values, ranks, _ = logprobs_lists
+        before = len(history)
+        # vLLM pads every row to the step's widest top-k; native vLLM keeps
+        # the sampled token and this request's own top-k, the first columns.
+        history.append_arrays(token_ids[:, :width], values[:, :width], ranks)
+        self.cumulative_logprob = history.cumulative_after(
+            self.cumulative_logprob, start=before
         )
-    backbone = getattr(draft_model, "model", None)
-    # The Qwen3 DSpark and DFlash loaders rebuild these private context KV tensors.
-    buffer_names = ("_fused_kv_weight", "_fused_kv_bias", "_k_norm_weights")
-    buffers = {name: getattr(backbone, name, None) for name in buffer_names}
-    draft_model.load_weights(weights=weights)
-    for name, captured in buffers.items():
-        if captured is None:
-            continue
-        updated = getattr(backbone, name)
-        if updated is captured:
-            continue
-        if updated is None or updated.shape != captured.shape:
-            raise RuntimeError(f"Draft refit changed the layout of {name}.")
-        with torch.inference_mode():
-            captured.copy_(updated)
-        setattr(backbone, name, captured)
+
+    # No new slots, so instances of ``base`` can switch to this class in place.
+    return type(
+        f"Packed{base.__name__}",
+        (base,),
+        {"__slots__": (), "_update_sample_logprobs": _update_sample_logprobs},
+    )
 
 
 def _forward_env_vars_to_ray_workers(extra_env_vars: list[str] | None) -> None:
@@ -183,10 +159,10 @@ def _immutable_revision(model_config: "ModelConfig") -> str | None:
 
 
 def _is_identity_radio(radio_config: Any) -> bool:
-    # vLLM builds its own RadioConfig and sets ls1/ls2 to initializer_factor.
+    # vLLM builds a Transformers RadioConfig; its LayerScales start at layerscale_value.
     return (
         getattr(radio_config, "model_type", None) == "radio"
-        and getattr(radio_config, "initializer_factor", None) == 1.0
+        and getattr(radio_config, "layerscale_value", None) == 1.0
     )
 
 
@@ -283,35 +259,27 @@ def finalize_radio_layerscale_loading(
 
     updates = []
     for prefix, layer in radio.named_modules():
-        names = {name for name in ("ls1", "ls2") if name in layer._parameters}
-        if not names:
+        # vLLM 0.35's RadioLayerScale holds its scale as its only parameter, ``lambda1``.
+        if "lambda1" not in layer._parameters:
             continue
         info = get_layerwise_info(layer)
         if info.kernel_tensors is None:
             continue
-        pending = {name for name, _ in info.loaded_weights}
-        for name in names - pending:
-            full_name = f"{prefix}.{name}"
-            if full_name not in initialized:
-                updates.append((full_name, layer, name, None))
-            elif pending:
-                # A partially updated parent must retain its omitted partner.
-                updates.append((full_name, layer, name, info.kernel_tensors[0][name]))
+        if any(name == "lambda1" for name, _ in info.loaded_weights):
+            continue
+        full_name = f"{prefix}.lambda1"
+        if full_name not in initialized:
+            updates.append((full_name, layer, info.kernel_tensors[0]["lambda1"]))
 
-    if any(weight is None for _, _, _, weight in updates):
-        if not _radio_has_identity_checkpoint(
-            getattr(radio, "config", None), model_config
-        ):
-            raise ValueError(
-                "RADIO refit omitted uninitialized LayerScale weights without a "
-                "verified identity-only checkpoint; export the explicit policy scales"
-            )
-    for full_name, layer, name, weight in updates:
-        param = getattr(layer, name)
-        if weight is None:
-            info = get_layerwise_info(layer)
-            weight = torch.ones_like(info.kernel_tensors[0][name])
-        param.weight_loader(param, weight)
+    if updates and not _radio_has_identity_checkpoint(
+        getattr(radio, "config", None), model_config
+    ):
+        raise ValueError(
+            "RADIO refit omitted uninitialized LayerScale weights without a "
+            "verified identity-only checkpoint; export the explicit policy scales"
+        )
+    for full_name, layer, template in updates:
+        layer.lambda1.weight_loader(layer.lambda1, torch.ones_like(template))
         initialized.add(full_name)
 
 
@@ -467,4 +435,16 @@ def _apply_vllm_patches(*, extra_env_vars: list[str] | None = None) -> None:
     NeMo RL's changes to vLLM's code are applied by its vLLM plugin
     (workspaces/nemo_rl_vllm_plugin), which vLLM loads in every process it starts.
     """
+    # Keep the generation environment's dependencies out of worker module imports.
+    from transformers import CONFIG_MAPPING, AutoConfig
+
     _forward_env_vars_to_ray_workers(extra_env_vars)
+
+    # ModelFlag calls AutoConfig before vLLM registers Flint. Remove when the
+    # vLLM environment uses Transformers >= 5.21.0 (huggingface/transformers#49824).
+    if "flint" not in CONFIG_MAPPING:
+        from vllm.transformers_utils import configs
+
+        # External Gym pools can use older vLLM images without Flint support.
+        if hasattr(configs, "FlintConfig"):
+            AutoConfig.register("flint", configs.FlintConfig)
