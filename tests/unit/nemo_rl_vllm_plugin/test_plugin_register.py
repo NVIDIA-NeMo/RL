@@ -186,9 +186,13 @@ def test_vllm_loader_applies_every_change():
             ("vllm.model_executor.models.llama_eagle3", "Eagle3LlamaForCausalLM", "__init__"),
             ("vllm.v1.worker.gpu.spec_decode.eagle.utils", "", "_should_share"),
             ("vllm.v1.worker.gpu.spec_decode.dflash.utils", "", "_should_share"),
-            ("vllm.v1.spec_decode.llm_base_proposer", "SpecDecodeBaseProposer", "_maybe_share_embeddings"),
         ]
-        if not on_0_33:
+        if on_0_33:
+            # vLLM 0.35 has no base proposer.
+            wrapped.append(
+                ("vllm.v1.spec_decode.llm_base_proposer", "SpecDecodeBaseProposer", "_maybe_share_embeddings")
+            )
+        else:
             wrapped.append(
                 ("vllm.sampling_params", "SamplingParams", "update_from_generation_config")
             )
