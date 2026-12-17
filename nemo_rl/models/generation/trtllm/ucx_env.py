@@ -19,21 +19,26 @@ import os
 from pathlib import Path
 from typing import Any, Optional
 
-from nemo_rl.data_plane.adapters.transfer_queue_env import rail_link_layers, rdma_rails
+from nemo_rl.data_plane.adapters.transfer_queue_env import (
+    NIXL_UCX_TLS,
+    rail_link_layers,
+    rdma_rails,
+)
 
 log = logging.getLogger(__name__)
 
-# The list the NIXL data plane and the NIXL checkpoint-engine refit already use.
-NIXL_KV_TRANSFER_UCX_TLS = "rc,cuda_copy,cuda_ipc,self,sm"
-
-# TRT-LLM resolves DEFAULT (and an unset backend) to NIXL.
+# DEFAULT resolves to NIXL unless a legacy TRTLLM_USE_*_KVCACHE selector is set; an
+# unset backend builds no transceiver (TRT-LLM create_kv_cache_transceiver).
 _NIXL_BACKENDS = frozenset({"NIXL", "DEFAULT"})
 
 _SYSFS_IB = Path("/sys/class/infiniband")
 
 
 def ucx_tls_enables_cuda(tls: str) -> bool:
-    """Mirror of NIXL 1.5's ``tlsEnablesCudaSupport`` (``src/plugins/ucx/config.cpp``)."""
+    """Mirror of NIXL's ``tlsEnablesCudaSupport``; re-check it on a NIXL bump.
+
+    https://github.com/ai-dynamo/nixl/blob/e72c52c78478d2e1ca9e9c57b872114e113ad767/src/plugins/ucx/config.cpp#L30-L42
+    """
     deny_list = tls.startswith("^")
     tokens = set((tls[1:] if deny_list else tls).split(","))
     has_cuda = bool(tokens & {"all", "cuda", "cuda_copy", "\\cuda_copy"})
@@ -104,14 +109,14 @@ def configure_kv_transfer_ucx_env(transceiver_cfg: Any) -> None:
     process's ``os.environ`` to every GPU worker.
 
     Args:
-        transceiver_cfg: The engine's ``cache_transceiver_config`` (a dict from
-            ``trtllm_kwargs``, a ``CacheTransceiverConfig``, or None).
+        transceiver_cfg: The ``cache_transceiver_config`` passed to ``AsyncLLM`` (a
+            dict from ``trtllm_kwargs``, a ``CacheTransceiverConfig``, or None).
     """
     if isinstance(transceiver_cfg, dict):
         backend = transceiver_cfg.get("backend")
     else:
         backend = getattr(transceiver_cfg, "backend", None)
-    if str(backend or "DEFAULT").upper() not in _NIXL_BACKENDS:
+    if backend is None or str(backend).upper() not in _NIXL_BACKENDS:
         return
     tls = os.environ.get("UCX_TLS")
     # Unset is fine: NIXL validates only an explicit UCX_TLS.
@@ -120,7 +125,7 @@ def configure_kv_transfer_ucx_env(transceiver_cfg: Any) -> None:
             "Replacing UCX_TLS=%s with %s: NIXL's UCX backend for the KV cache "
             "transceiver needs a CUDA transport on GPU nodes",
             tls,
-            NIXL_KV_TRANSFER_UCX_TLS,
+            NIXL_UCX_TLS,
         )
-        os.environ["UCX_TLS"] = NIXL_KV_TRANSFER_UCX_TLS
+        os.environ["UCX_TLS"] = NIXL_UCX_TLS
     _configure_roce_rails()

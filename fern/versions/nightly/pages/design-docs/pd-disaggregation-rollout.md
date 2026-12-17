@@ -135,7 +135,12 @@ policy:
 
 Colocated generation is not supported yet; set `colocated.enabled: false`.
 
-With `backend: NIXL`, run with `export UCX_NET_DEVICES=all` so the KV transfer uses the RDMA HCAs instead of the image's management NIC (see `tests/test_suites/llm/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1.sh`).
+With `backend: NIXL` (or `DEFAULT`), the TRT-LLM worker sets the UCX environment for the KV transfer before it starts the engine (`nemo_rl/models/generation/trtllm/ucx_env.py`):
+
+- It replaces a `UCX_TLS` without a CUDA transport (for example the `UCX_TLS=tcp` some clusters inject into every container) with `rc,cuda_copy,cuda_ipc,self,sm`. NIXL 1.5 refuses to create its UCX backend otherwise.
+- On RoCE, if `UCX_IB_GID_INDEX` is unset, it sets it to the rails' routable RoCE v2 GID and sets `UCX_NET_DEVICES` to the fabric rails. UCX otherwise uses a link-local GID, and KV transfer between nodes times out.
+
+Set `UCX_IB_GID_INDEX` yourself to keep your own `UCX_NET_DEVICES` and GID choice. On InfiniBand the worker leaves `UCX_NET_DEVICES` alone, so set it to the RDMA HCAs (for example `export UCX_NET_DEVICES=all`) instead of the image's management NIC.
 
 GPU budget:
 

@@ -318,7 +318,8 @@ class TrtllmAsyncGenerationWorkerImpl:
                     transceiver_cfg["transceiver_runtime"] = "CPP"
                 extra_trtllm_kwargs["cache_transceiver_config"] = transceiver_cfg
             configure_kv_transfer_ucx_env(
-                extra_trtllm_kwargs.get("cache_transceiver_config")
+                llm_kwargs.get("cache_transceiver_config")
+                or extra_trtllm_kwargs.get("cache_transceiver_config")
             )
 
         moe_tp = engine_cfg.get("moe_tensor_parallel_size")

@@ -17,19 +17,26 @@ from types import SimpleNamespace
 
 import pytest
 
+from nemo_rl.data_plane.adapters.transfer_queue_env import NIXL_UCX_TLS
 from nemo_rl.models.generation.trtllm import ucx_env
 from nemo_rl.models.generation.trtllm.ucx_env import (
-    NIXL_KV_TRANSFER_UCX_TLS,
     configure_kv_transfer_ucx_env,
     routable_roce_v2_gid_index,
     ucx_tls_enables_cuda,
 )
+
+pytestmark = pytest.mark.trtllm
 
 
 @pytest.fixture(autouse=True)
 def _no_host_rails(monkeypatch):
     # Keep the host's real sysfs out of every test; RoCE tests fake their own.
     monkeypatch.setattr(ucx_env, "rdma_rails", lambda: [])
+    # setenv-then-delenv makes monkeypatch restore these after the test, even
+    # when the code under test sets them on an env that did not have them.
+    for var in ("UCX_TLS", "UCX_IB_GID_INDEX", "UCX_NET_DEVICES"):
+        monkeypatch.setenv(var, "")
+        monkeypatch.delenv(var)
 
 
 @pytest.mark.parametrize(
@@ -55,11 +62,9 @@ def test_ucx_tls_enables_cuda_matches_nixl(tls, enables):
 @pytest.mark.parametrize(
     "transceiver_cfg",
     [
-        None,
         {"backend": "NIXL"},
         {"backend": "nixl", "kv_transfer_timeout_ms": 1},
         {"backend": "DEFAULT"},
-        {},
         SimpleNamespace(backend="DEFAULT"),
     ],
 )
@@ -69,7 +74,7 @@ def test_a_tcp_only_ucx_tls_is_replaced_for_nixl(monkeypatch, transceiver_cfg):
 
     configure_kv_transfer_ucx_env(transceiver_cfg)
 
-    assert os.environ["UCX_TLS"] == NIXL_KV_TRANSFER_UCX_TLS
+    assert os.environ["UCX_TLS"] == NIXL_UCX_TLS
 
 
 @pytest.mark.parametrize("tls", ["tcp,cuda_copy", "^ib,gdr_copy", "all"])
@@ -94,6 +99,18 @@ def test_non_nixl_backends_leave_ucx_tls_alone(monkeypatch, backend):
     monkeypatch.setenv("UCX_TLS", "tcp")
 
     configure_kv_transfer_ucx_env({"backend": backend})
+
+    assert os.environ["UCX_TLS"] == "tcp"
+
+
+@pytest.mark.parametrize(
+    "transceiver_cfg", [None, {}, {"backend": None}, SimpleNamespace(backend=None)]
+)
+def test_no_transceiver_leaves_ucx_tls_alone(monkeypatch, transceiver_cfg):
+    # TRT-LLM builds no KV cache transceiver when the backend is unset.
+    monkeypatch.setenv("UCX_TLS", "tcp")
+
+    configure_kv_transfer_ucx_env(transceiver_cfg)
 
     assert os.environ["UCX_TLS"] == "tcp"
 
@@ -132,6 +149,17 @@ def test_a_rail_with_only_link_local_gids_has_no_index(monkeypatch, tmp_path):
     assert routable_roce_v2_gid_index("mlx5_0") is None
 
 
+def test_an_unreadable_gid_slot_is_skipped(monkeypatch, tmp_path):
+    monkeypatch.setattr(ucx_env, "_SYSFS_IB", tmp_path)
+    _write_gid_table(tmp_path, "mlx5_0", _OCI_RAIL_GIDS)
+    # The kernel fails the type read of an empty GID slot; a directory fails it the same way.
+    types_dir = tmp_path / "mlx5_0" / "ports" / "1" / "gid_attrs" / "types"
+    (types_dir / "3").unlink()
+    (types_dir / "3").mkdir()
+
+    assert routable_roce_v2_gid_index("mlx5_0") is None
+
+
 def _fake_roce_host(monkeypatch, tmp_path, rails, tables):
     for rail, table in zip(rails, tables):
         _write_gid_table(tmp_path, rail, table)
@@ -153,13 +181,22 @@ def test_roce_rails_get_their_routable_gid_and_device_list(monkeypatch, tmp_path
     assert os.environ["UCX_NET_DEVICES"] == "mlx5_0:1,mlx5_1:1"
 
 
-def test_rails_that_disagree_on_the_gid_are_left_alone(monkeypatch, tmp_path):
-    _fake_roce_host(
-        monkeypatch,
-        tmp_path,
-        ["mlx5_0", "mlx5_1"],
+@pytest.mark.parametrize(
+    "tables",
+    [
+        # One rail has a routable GID, the other has none.
         [_OCI_RAIL_GIDS, _OCI_RAIL_GIDS[:2]],
-    )
+        # Each rail has a routable GID, but at different indices.
+        [_OCI_RAIL_GIDS, _OCI_RAIL_GIDS[:2] + [("RoCE v2", _OCI_RAIL_GIDS[3][1])]],
+        # No rail has a routable GID.
+        [_OCI_RAIL_GIDS[:2], _OCI_RAIL_GIDS[:2]],
+    ],
+    ids=["one-unroutable", "different-indices", "no-routable-gid"],
+)
+def test_rails_without_one_common_routable_gid_are_left_alone(
+    monkeypatch, tmp_path, tables
+):
+    _fake_roce_host(monkeypatch, tmp_path, ["mlx5_0", "mlx5_1"], tables)
 
     configure_kv_transfer_ucx_env({"backend": "NIXL"})
 
