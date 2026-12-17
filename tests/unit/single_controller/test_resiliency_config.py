@@ -33,6 +33,7 @@ from nemo_rl.algorithms.async_utils.staleness_sampler import (
     QueueRecycleSampler,
     QueueRecycleSamplerConfig,
     SamplerConfig,
+    WeightFifoSamplerConfig,
 )
 from nemo_rl.algorithms.grpo import GRPOConfig
 from nemo_rl.algorithms.loss import ClippedPGLossConfig
@@ -332,6 +333,30 @@ def test_queue_recycle_inflight_limits(
         max_inflight_prompts=inflight_prompts,
     )
     cfg.grpo.max_num_epochs = None
+    with expectation:
+        check_single_controller(cfg)
+
+
+@pytest.mark.parametrize(
+    "groups,lookahead,inflight,expectation",
+    [
+        (2, 0, 1, nullcontext()),
+        (1, 2, 1, nullcontext()),
+        (2, 1, 1, pytest.raises(ValueError, match="weight_fifo.*max_inflight_prompts")),
+        (2, 1, 2, nullcontext()),
+        (2, 2, 3, pytest.raises(ValueError, match="weight_fifo.*at least 4")),
+        (2, 2, 4, nullcontext()),
+    ],
+)
+def test_full_batch_weight_fifo_inflight_limits(
+    groups: int, lookahead: int, inflight: int, expectation: AbstractContextManager
+) -> None:
+    cfg = _master_config(
+        sampler=WeightFifoSamplerConfig(max_staleness_versions=lookahead),
+        num_prompts_per_step=groups,
+        max_inflight_prompts=inflight,
+        max_buffered_rollouts=groups * (lookahead + 1),
+    )
     with expectation:
         check_single_controller(cfg)
 

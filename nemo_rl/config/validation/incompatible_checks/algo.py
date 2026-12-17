@@ -985,6 +985,25 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             "the ready_first sampler requires loss_fn.use_importance_sampling_correction=true"
         )
 
+    # full-batch weight_fifo concurrency
+    if (
+        sampler.name == "weight_fifo"
+        and min_groups == algo.num_prompts_per_step
+        and algo.num_prompts_per_step > 1
+    ):
+        # All lookahead prompts must be able to start before refit. FIFO
+        # cannot fill a split batch with groups from newer weights.
+        lookahead_prompts = algo.num_prompts_per_step * sampler.max_staleness_versions
+        if async_rl.max_inflight_prompts < lookahead_prompts:
+            raise ValueError(
+                "Full-batch weight_fifo requires async_rl.max_inflight_prompts "
+                f"({async_rl.max_inflight_prompts}) to be at least {lookahead_prompts} "
+                f"(num_prompts_per_step={algo.num_prompts_per_step} × "
+                f"async_rl.sampler.max_staleness_versions={sampler.max_staleness_versions}). "
+                "Increase concurrency or reduce lookahead to avoid splitting a "
+                "prompt batch across weight versions at refit."
+            )
+
     # queue recycling concurrency
     if sampler.name == "queue_recycle":
         validate_queue_recycle_concurrency(
