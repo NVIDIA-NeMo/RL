@@ -60,6 +60,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     validate_single_controller_config,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.incompatible_checks.algo import check_common
 from nemo_rl.config.validation.incompatible_checks.generation import (
     check_generation as check_generation_compatibility,
@@ -292,6 +293,17 @@ def test_single_controller_real_quant_uses_shared_validation(make_config) -> Non
 
 
 class TestPPOValidation:
+    def test_megatron_critic_requires_sequence_packing(self):
+        mc = _ppo_master_config(megatron_enabled=True)
+        mc.value["megatron_cfg"]["context_parallel_size"] = 2
+        mc.value["sequence_packing"] = {"enabled": False}
+
+        with pytest.raises(ValueError, match="value.sequence_packing.enabled=true"):
+            check_incompatible_config(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+        mc.value["sequence_packing"]["enabled"] = True
+        check_incompatible_config(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
     @pytest.mark.parametrize(
         ("invalid_setting", "message"),
         [

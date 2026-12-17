@@ -2435,12 +2435,8 @@ def test_async_ppo_dynamo_enables_async_engine_during_setup():
     ("mutate", "message"),
     [
         (
-            lambda cfg: cfg.policy["generation"].update(backend="sglang"),
-            "backend=vllm.*async_engine=true",
-        ),
-        (
             lambda cfg: cfg.policy["generation"]["vllm_cfg"].update(async_engine=False),
-            "backend=vllm.*async_engine=true",
+            "async_engine=true",
         ),
         (
             lambda cfg: setattr(
@@ -2451,10 +2447,6 @@ def test_async_ppo_dynamo_enables_async_engine_during_setup():
         (
             lambda cfg: setattr(cfg.loss_fn, "force_on_policy_ratio", True),
             "force_on_policy_ratio",
-        ),
-        (
-            lambda cfg: cfg.policy["generation"]["colocated"].update(enabled=True),
-            "non-colocated",
         ),
     ],
 )
@@ -2478,6 +2470,14 @@ def test_ppo_rejects_skipped_reference_logprobs_with_kl_penalty(async_enabled):
 @pytest.mark.parametrize(
     ("mutate", "message"),
     [
+        (
+            lambda cfg: cfg.policy["generation"].update(backend="sglang"),
+            "sglang generation.*async PPO",
+        ),
+        (
+            lambda cfg: cfg.policy["generation"]["colocated"].update(enabled=True),
+            "colocated generation.*async PPO",
+        ),
         (
             lambda cfg: setattr(cfg.ppo, "use_dynamic_sampling", True),
             "ppo.use_dynamic_sampling",
