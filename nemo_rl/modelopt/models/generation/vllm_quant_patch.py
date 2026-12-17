@@ -303,7 +303,7 @@ def _skip_unsent_w4a16_input_scales(model: torch.nn.Module) -> None:
 
     for layer in model.modules():
         method = getattr(layer, "quant_method", None)
-        # W4A16 is the only ModelOpt linear spec without activation quantization.
+        # Weight-only linear specs; only W4A16 registers an input_scale.
         if isinstance(method, ModelOptLinearMethod) and method.spec.activation is None:
             names = ("input_scale",)
         elif isinstance(method, ModelOptNvFp4FusedMoE) and method.use_a16:
