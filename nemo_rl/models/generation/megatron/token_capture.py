@@ -50,7 +50,7 @@ from nemo_rl.experience.route_assembly import (
 )
 from nemo_rl.models.generation.megatron.route_fragments import (
     DecodeRoutes,
-    TQPrefillRouteSource,
+    PrefillRouteRows,
     join_routes,
 )
 from nemo_rl.models.generation.openai_server_utils import replace_prefix_tokens
@@ -461,7 +461,7 @@ class TQMegatronTokenStager:
         *,
         require_routed_experts: bool = False,
         expected_route_dims: tuple[int, int] | None = None,
-        prefill_routes: TQPrefillRouteSource | None = None,
+        join_prefill_routes: bool = False,
     ) -> None:
         # Deferred: nemo_gym is an optional extra absent in non-gym runs.
         from nemo_gym.token_id_capture.adapters.megatron import (
@@ -482,7 +482,15 @@ class TQMegatronTokenStager:
         self._expected_route_dims = expected_route_dims
         # Behind Dynamo with router replay: the prompt routes prefill engines
         # staged, joined with each decode call's own (stage_completed).
-        self._prefill_routes = prefill_routes
+        # Behind Dynamo with router replay, the prompt's routes come from the
+        # prefill engine: there this stager is the engine's routing_stager and
+        # writes them (stage_routing); on the decode engine stage_completed
+        # takes and joins them.
+        self._prefill_routes = (
+            PrefillRouteRows(sink.store, expected_route_dims=expected_route_dims)
+            if join_prefill_routes
+            else None
+        )
         # MInf hands over float32 pixels; the sink's column is pinned to the
         # vision encoder's weight dtype (the trainer casts pixels to it before
         # encoding anyway), so cast once here and stage half the bytes.
@@ -633,7 +641,7 @@ class TQMegatronTokenStager:
             decode_routes: With router replay, the decode engine's routes from
                 the prompt's end. They are joined with the prompt's routes, which
                 the prefill engine staged under the same request uid
-                (``prefill_routes``), into the call's ``[T - 1, L, K]`` routes.
+                (``join_prefill_routes``), into the call's ``[T - 1, L, K]`` routes.
                 None with router replay off.
         """
         # Deferred: nemo_gym is an optional extra absent in non-gym runs.
@@ -670,6 +678,16 @@ class TQMegatronTokenStager:
                 call, reason=f"{type(error).__name__}: {error}"
             )
         return coords.model_dump(mode="json")
+
+    def stage_routing(self, fragment: Any) -> None:
+        """Megatron-LM ``RoutingFragmentStager``: write a prefill engine's prompt routes.
+
+        Raises:
+            RuntimeError: This stager joins no prefill routes.
+        """
+        if self._prefill_routes is None:
+            raise RuntimeError("this stager joins no prefill routes")
+        self._prefill_routes.put(fragment)
 
     def discard_prefill_routes(self, request_uid: str) -> None:
         """Drop the prompt routes staged for a call this stager will not stage."""

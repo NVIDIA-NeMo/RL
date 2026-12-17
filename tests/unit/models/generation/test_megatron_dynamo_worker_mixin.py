@@ -1025,40 +1025,23 @@ def capture_env(monkeypatch):
     """A built engine and faked TQ pieces for setup_token_capture."""
     import nemo_rl.data_plane as data_plane
     import nemo_rl.data_plane.tq_token_sink as tq_token_sink
-    import nemo_rl.models.generation.megatron.route_fragments as route_fragments
     import nemo_rl.models.generation.megatron.token_capture as token_capture
 
     clients: list = []
     stagers: list = []
-    route_stores: list = []
 
     def build_client(dp_cfg, **kwargs):
         clients.append((dp_cfg, kwargs))
         return MagicMock(name="dp_client")
 
     def stager_cls(sink, **kwargs):
-        stagers.append((sink, kwargs))
-        return MagicMock(name="TQMegatronTokenStager")
+        stager = MagicMock(name="TQMegatronTokenStager")
+        stagers.append((sink, kwargs, stager))
+        return stager
 
     monkeypatch.setattr(data_plane, "build_data_plane_client", build_client)
     monkeypatch.setattr(tq_token_sink, "TQTokenSink", MagicMock(name="TQTokenSink"))
     monkeypatch.setattr(token_capture, "TQMegatronTokenStager", stager_cls)
-
-    def route_store(dp_client, *, staging_partition):
-        route_stores.append(staging_partition)
-        return SimpleNamespace(partition=staging_partition)
-
-    monkeypatch.setattr(tq_token_sink, "TQStagingStore", route_store)
-    monkeypatch.setattr(
-        route_fragments,
-        "TQPrefillRouteStager",
-        lambda store, **kwargs: SimpleNamespace(store=store, **kwargs),
-    )
-    monkeypatch.setattr(
-        route_fragments,
-        "TQPrefillRouteSource",
-        lambda store: SimpleNamespace(store=store),
-    )
 
     def make(role, *, coordinator=True, router_replay=False):
         worker = _bare_worker(role=role)
@@ -1070,9 +1053,7 @@ def capture_env(monkeypatch):
         worker.dynamic_inference_engine = engine
         return worker, engine
 
-    return SimpleNamespace(
-        make=make, clients=clients, stagers=stagers, route_stores=route_stores
-    )
+    return SimpleNamespace(make=make, clients=clients, stagers=stagers)
 
 
 def test_token_capture_attaches_no_engine_hooks_behind_dynamo(capture_env):
@@ -1117,37 +1098,37 @@ def test_the_decode_stager_joins_the_prompt_routes_with_router_replay(
 
     worker.setup_token_capture({"dp": 1}, "staging")
 
-    ((_, kwargs),) = capture_env.stagers
-    source = kwargs.pop("prefill_routes")
+    ((_, kwargs, stager),) = capture_env.stagers
     assert kwargs == {
         "require_routed_experts": router_replay,
         "expected_route_dims": (4, 2) if router_replay else None,
+        "join_prefill_routes": router_replay,
     }
-    if router_replay:
-        assert source.store.partition == "staging"
-        assert capture_env.route_stores == ["staging"]
-    else:
-        assert source is None and capture_env.route_stores == []
+    assert worker._dynamo_gym_stager is stager
     assert not hasattr(engine, "routing_stager")
 
 
 def test_the_prefill_leader_stages_the_prompt_routes_with_router_replay(
     capture_env, route_dims
 ):
-    """Only the prefill engine records the prompt's routes; its leader stages them."""
+    """Only the prefill engine records the prompt's routes; the same stager writes them."""
     worker, engine = capture_env.make("prefill", router_replay=True)
 
     worker.setup_token_capture({"dp": 1}, "staging")
 
-    assert engine.routing_stager.store.partition == "staging"
-    assert engine.routing_stager.expected_route_dims == (4, 2)
-    # It stages no call, so it builds no call stager.
-    assert capture_env.stagers == [] and worker._dynamo_gym_stager is None
-    assert len(capture_env.clients) == 1
+    ((_, kwargs, stager),) = capture_env.stagers
+    assert kwargs == {
+        "require_routed_experts": True,
+        "expected_route_dims": (4, 2),
+        "join_prefill_routes": True,
+    }
+    assert engine.routing_stager is stager
+    # It stages no call itself.
+    assert worker._dynamo_gym_stager is None
 
     # A repeat call builds nothing more.
     worker.setup_token_capture({"dp": 1}, "staging")
-    assert len(capture_env.clients) == 1
+    assert len(capture_env.stagers) == 1 and len(capture_env.clients) == 1
 
 
 @pytest.mark.parametrize(

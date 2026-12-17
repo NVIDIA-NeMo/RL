@@ -64,7 +64,6 @@ from nemo_rl.data_plane.schema import (  # noqa: E402
 from nemo_rl.data_plane.tq_token_sink import (  # noqa: E402
     MEDIA_STAGING_FIELDS,
     STAGING_FIELDS,
-    TQStagingStore,
     TQTokenSink,
     TQTokenSource,
 )
@@ -75,8 +74,6 @@ from nemo_rl.experience.route_assembly import RouteLayout  # noqa: E402
 from nemo_rl.experience.route_plan import decode_route_plan  # noqa: E402
 from nemo_rl.models.generation.megatron.route_fragments import (  # noqa: E402
     DecodeRoutes,
-    TQPrefillRouteSource,
-    TQPrefillRouteStager,
 )
 from nemo_rl.models.generation.megatron.token_capture import (  # noqa: E402
     TQMegatronTokenStager,
@@ -986,15 +983,19 @@ def test_finalize_group_publishes_minf_routes_staged_through_the_stager(
     """
     group_id = f"grpr3minf{int(dynamo)}"
     rollout_id = f"{group_id}_g0"
-    # Behind Dynamo, the prompt's routes are extra keyed rows of the same staging
+
+    # Behind Dynamo, prefill and decode engines each build this stager; the
+    # prompt's routes pass between them as extra keyed rows of the same staging
     # partition, which the reassembler below never sees.
-    store = TQStagingStore(tq_client, staging_partition=_R3_STAGING)
-    prefill_stager = TQPrefillRouteStager(store) if dynamo else None
-    stager = TQMegatronTokenStager(
-        TQTokenSink(tq_client, staging_partition=_R3_STAGING),
-        require_routed_experts=True,
-        prefill_routes=TQPrefillRouteSource(store) if dynamo else None,
-    )
+    def build_stager():
+        return TQMegatronTokenStager(
+            TQTokenSink(tq_client, staging_partition=_R3_STAGING),
+            require_routed_experts=True,
+            join_prefill_routes=dynamo,
+        )
+
+    stager = build_stager()
+    prefill_stager = build_stager() if dynamo else None
     # Call 1: text root, prompt [10, 11] + generated [12, 13] -> 4 tokens, 3 routed.
     routes_c1 = np.arange(3 * 2 * 2, dtype=np.int16).reshape(3, 2, 2)
     coords_c1 = _stage_minf_call(

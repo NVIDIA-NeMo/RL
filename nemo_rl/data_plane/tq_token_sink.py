@@ -534,6 +534,11 @@ class TQTokenSink:
         self._prefix_writer = writer
 
     @property
+    def store(self) -> TQStagingStore:
+        """The keyed-row store over this sink's staging partition."""
+        return self._store
+
+    @property
     def media_pixel_dtype(self) -> torch.dtype | None:
         """The pixel dtype this partition's media column is pinned to (``None`` for text)."""
         return self._media_pixel_dtype

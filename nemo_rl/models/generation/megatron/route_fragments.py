@@ -20,19 +20,20 @@ recorded, keyed by the request's uid, which the handoff keeps:
 
 - the prefill engine's rank zero writes the prompt's ``[P, L, K]`` routes to the
   token-capture staging partition, as one extra keyed row in its existing
-  ``routed_experts`` column (:class:`TQPrefillRouteStager`, Megatron-LM's
-  ``routing_stager``), while the KV handoff and decode go on;
+  ``routed_experts`` column, while the KV handoff and decode go on;
 - the decode engine's final record carries its own ``[G - 1, L, K]`` routes from
   position ``P`` (:class:`DecodeRoutes`), which the Dynamo adapter keeps in
   its process;
 - when the decode engine's adapter stages the captured call, the stager takes
-  the prompt's routes (:class:`TQPrefillRouteSource`) and joins both
+  the prompt's routes and joins both
   (:func:`join_routes`) into the ``[P + G - 1, L, K]`` routes an aggregated
   engine reports, so the call's row, Gym's commitments and the reassembler see
   the same routes as with aggregated inference.
 
-Everything on the staging partition is read and cleared by key, so the extra
-row is invisible to the reassembler. The weights need no separate check: the
+Both engines run the same ``TQMegatronTokenStager`` as an aggregated engine, which
+moves these rows through :class:`PrefillRouteRows`. Everything on the staging
+partition is read and cleared by key, so the extra row is invisible to the
+reassembler. The weights need no separate check: the
 handoff carries the request's ``policy_epoch``, so the decode engine stamps the
 call with the epoch the prefill engine admitted it under.
 """
@@ -82,12 +83,15 @@ class DecodeRoutes:
     routes: Any
 
 
-class TQPrefillRouteStager:
-    """Megatron-LM ``RoutingFragmentStager`` writing a prefill engine's routes to TQ.
+class PrefillRouteRows:
+    """Prefill routes as keyed rows of the token-capture staging partition.
 
-    The engine calls :meth:`stage_routing` on a worker thread once per prefill
-    handoff, without waiting for it, so the write overlaps the KV handoff and
-    decode. One staging row per request, keyed by its uid.
+    A prefill engine writes a request's ``[P, L, K]`` prompt routes with :meth:`put`
+    (Megatron-LM hands each handoff's ``RoutingFragment`` to its ``routing_stager`` on a
+    worker thread, without waiting, so the write overlaps the KV handoff and decode). The
+    decode engine reads them with :meth:`take` when it stages the call, waiting up to
+    ``timeout_s`` for a write still in flight, or drops them with :meth:`discard` for a
+    call it stages without routes.
     """
 
     def __init__(
@@ -95,11 +99,19 @@ class TQPrefillRouteStager:
         store: TQStagingStore,
         *,
         expected_route_dims: Optional[tuple[int, int]] = None,
+        timeout_s: float = 60.0,
+        poll_interval_s: float = 0.05,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._store = store
         self._expected_route_dims = expected_route_dims
+        self._timeout_s = timeout_s
+        self._poll_interval_s = poll_interval_s
+        self._clock = clock
+        self._sleep = sleep
 
-    def stage_routing(self, fragment: Any) -> None:
+    def put(self, fragment: Any) -> None:
         """Write one ``RoutingFragment``; raises on a malformed one (the engine logs it)."""
         if fragment.token_offset != 0:
             raise ValueError(
@@ -117,30 +129,6 @@ class TQPrefillRouteStager:
             prefill_route_key(fragment.request_uid),
             {ROUTED_EXPERTS_FIELD: routes.unsqueeze(0)},
         )
-
-
-class TQPrefillRouteSource:
-    """Reads, then clears, the prefill routes of requests a decode engine finished.
-
-    A prefill engine stages its routes while the request decodes, so they are
-    almost always there when decode finishes; :meth:`take` waits up to
-    ``timeout_s`` for a write still in flight.
-    """
-
-    def __init__(
-        self,
-        store: TQStagingStore,
-        *,
-        timeout_s: float = 60.0,
-        poll_interval_s: float = 0.05,
-        clock: Callable[[], float] = time.monotonic,
-        sleep: Callable[[float], None] = time.sleep,
-    ) -> None:
-        self._store = store
-        self._timeout_s = timeout_s
-        self._poll_interval_s = poll_interval_s
-        self._clock = clock
-        self._sleep = sleep
 
     def take(self, request_uid: str) -> torch.Tensor:
         """Wait for one request's ``[P, L, K]`` prefill routes, then remove them from TQ.

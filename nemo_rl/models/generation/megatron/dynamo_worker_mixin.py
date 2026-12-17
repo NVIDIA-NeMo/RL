@@ -476,9 +476,9 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
         prefix and the adapter stages the finished call, so an engine-side
         hook would only see calls it must not touch. A decode engine's rank
         zero builds the stager (and its TQ client). A prefill engine generates
-        nothing and stages no call; with router replay, its rank zero sets the
-        engine's ``routing_stager`` instead, since only it records the prompt's
-        routes. Every rank still marks capture set up, so
+        nothing and stages no call; with router replay, its rank zero builds the
+        same stager as the engine's ``routing_stager``, since only it records
+        the prompt's routes. Every rank still marks capture set up, so
         ``set_rollout_weight_version`` stamps prefill engines too.
 
         Raises:
@@ -511,11 +511,7 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
             return None
 
         from nemo_rl.data_plane import build_data_plane_client
-        from nemo_rl.data_plane.tq_token_sink import TQStagingStore, TQTokenSink
-        from nemo_rl.models.generation.megatron.route_fragments import (
-            TQPrefillRouteSource,
-            TQPrefillRouteStager,
-        )
+        from nemo_rl.data_plane.tq_token_sink import TQTokenSink
         from nemo_rl.models.generation.megatron.token_capture import (
             TQMegatronTokenStager,
         )
@@ -530,31 +526,22 @@ class MegatronDynamoGenerationMixin(MegatronGenerationMixin):
 
         # Own no segment, as the base class's capture does.
         dp_client = build_data_plane_client(dp_cfg, bootstrap=False, segment_size=0)
-        # With router replay, prefill writes and decode takes the prompt's routes
-        # as extra keyed rows of the same staging partition.
-        route_store = (
-            TQStagingStore(dp_client, staging_partition=staging_partition)
-            if self._router_replay_enabled
-            else None
-        )
-        if role == "prefill":
-            # The prompt's routes, which only this engine records (the handoff
-            # carries none): Megatron-LM hands each handoff's to this stager.
-            engine.routing_stager = TQPrefillRouteStager(
-                route_store, expected_route_dims=expected_route_dims
-            )
-            return None
-        self._dynamo_gym_stager = TQMegatronTokenStager(
+        # The same stager an aggregated engine stages its calls with. With router
+        # replay it also carries the prompt's routes from prefill to decode: the
+        # handoff carries none, and only the prefill engine records them.
+        stager = TQMegatronTokenStager(
             TQTokenSink(dp_client, staging_partition=staging_partition),
-            # The decode engine's final record carries its own routes from the
-            # prompt's end; the stager joins them with the prompt's, which the
-            # prefill engine staged under the same request uid.
             require_routed_experts=self._router_replay_enabled,
             expected_route_dims=expected_route_dims,
-            prefill_routes=(
-                TQPrefillRouteSource(route_store) if route_store is not None else None
-            ),
+            join_prefill_routes=self._router_replay_enabled,
         )
+        if role == "prefill":
+            # Megatron-LM hands each handoff's prompt routes to the stager.
+            engine.routing_stager = stager
+        else:
+            # The adapter stages each finished call; the stager joins the
+            # prompt's routes with the decode engine's own.
+            self._dynamo_gym_stager = stager
         return None
 
     def stage_dynamo_gym_call(

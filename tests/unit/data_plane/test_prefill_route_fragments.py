@@ -22,8 +22,7 @@ from nemo_rl.data_plane.schema import ROUTED_EXPERTS_FIELD
 from nemo_rl.data_plane.tq_token_sink import STAGING_FIELDS, TQStagingStore
 from nemo_rl.models.generation.megatron.route_fragments import (
     DecodeRoutes,
-    TQPrefillRouteSource,
-    TQPrefillRouteStager,
+    PrefillRouteRows,
     join_routes,
 )
 
@@ -66,10 +65,11 @@ class _Clock:
         self.now += seconds
 
 
-def _source(store, clock=None, timeout_s=1.0):
+def _rows(store, clock=None, timeout_s=1.0, **kwargs):
     clock = clock or _Clock()
-    return TQPrefillRouteSource(
+    return PrefillRouteRows(
         store,
+        **kwargs,
         timeout_s=timeout_s,
         poll_interval_s=0.25,
         clock=clock,
@@ -88,12 +88,10 @@ def test_prefill_routes_round_trip_through_tq_and_join_to_the_aggregated_routes(
     store,
 ):
     aggregated = _routes(T - 1)
-    TQPrefillRouteStager(store, expected_route_dims=(L, K)).stage_routing(
-        _fragment("req-1", aggregated[:P])
-    )
+    _rows(store, expected_route_dims=(L, K)).put(_fragment("req-1", aggregated[:P]))
 
     joined = join_routes(
-        _source(store).take("req-1"),
+        _rows(store).take("req-1"),
         DecodeRoutes(request_uid="req-1", token_offset=P, routes=aggregated[P:]),
         prompt_len=P,
         total_tokens=T,
@@ -103,38 +101,38 @@ def test_prefill_routes_round_trip_through_tq_and_join_to_the_aggregated_routes(
 
 
 def test_take_clears_the_row_and_times_out_without_one(store):
-    TQPrefillRouteStager(store).stage_routing(_fragment("req-2", _routes(P)))
-    _source(store).take("req-2")
+    _rows(store).put(_fragment("req-2", _routes(P)))
+    _rows(store).take("req-2")
 
     clock = _Clock()
     with pytest.raises(TimeoutError, match="no prefill routes for request req-2"):
-        _source(store, clock, timeout_s=1.0).take("req-2")
+        _rows(store, clock, timeout_s=1.0).take("req-2")
     # It polled until the deadline, without waiting in real time.
     assert clock.now >= 1.0 and clock.sleeps == 4
 
 
 def test_take_waits_for_a_write_still_in_flight(store):
     clock = _Clock()
-    stager = TQPrefillRouteStager(store)
+    writer = _rows(store)
 
     def sleep(seconds):
         clock.sleep(seconds)
         if clock.sleeps == 2:  # The prefill engine's write lands mid-wait.
-            stager.stage_routing(_fragment("req-3", _routes(P)))
+            writer.put(_fragment("req-3", _routes(P)))
 
-    source = TQPrefillRouteSource(
+    source = PrefillRouteRows(
         store, timeout_s=10.0, poll_interval_s=0.25, clock=clock, sleep=sleep
     )
     assert torch.equal(source.take("req-3"), _routes(P))
 
 
 def test_discard_drops_a_row_and_tolerates_a_missing_one(store):
-    TQPrefillRouteStager(store).stage_routing(_fragment("req-4", _routes(P)))
-    source = _source(store)
-    source.discard("req-4")
-    source.discard("req-4")  # Already gone: nothing to do.
+    _rows(store).put(_fragment("req-4", _routes(P)))
+    rows = _rows(store)
+    rows.discard("req-4")
+    rows.discard("req-4")  # Already gone: nothing to do.
     with pytest.raises(TimeoutError):
-        source.take("req-4")
+        rows.take("req-4")
 
 
 @pytest.mark.parametrize(
@@ -155,11 +153,9 @@ def test_discard_drops_a_row_and_tolerates_a_missing_one(store):
         ),
     ],
 )
-def test_the_prefill_stager_refuses_a_malformed_fragment(
-    store, stager_kwargs, fragment, match
-):
+def test_a_malformed_prefill_fragment_is_refused(store, stager_kwargs, fragment, match):
     with pytest.raises(ValueError, match=match):
-        TQPrefillRouteStager(store, **stager_kwargs).stage_routing(fragment)
+        _rows(store, **stager_kwargs).put(fragment)
 
 
 @pytest.mark.parametrize(
