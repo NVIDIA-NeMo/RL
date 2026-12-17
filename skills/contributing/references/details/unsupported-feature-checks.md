@@ -30,7 +30,7 @@ Follow these steps in order and stop at the first match.
 
 1. **First check whether a feature is specific to one entrypoint or an entrypoint lacks the entire feature.** Group the related checks directly in that entrypoint's `check_*` function in `algo.py`, even when they span multiple configuration sections or apply to several algorithms within that entrypoint.
 2. **Check whether a shared feature belongs to an existing backend or section.** Keep its checks in `policy.py`, `generation.py` or `other.py`, even if only one entrypoint lacks support or the check reads another section.
-3. **Keep algorithm-specific restrictions in the corresponding algorithm function in `algo.py`.** Treat restrictions that read only `loss_fn` as algorithm-specific, even when several algorithms use the same loss. For example, check `loss_fn.score_centering` in both `check_grpo` and `check_ppo`.
+3. **Algorithms own their losses.** Keep checks for algorithm and loss features in `algo.py`. Never put a loss check in `cross_section.py`, even when it also reads policy, draft or distillation settings. Use the corresponding `check_*` for one entrypoint. Put shared checks directly in `check_common` and guard them with the entrypoints they apply to.
 4. **Use `cross_section.py` only as a last resort.** Choose it only for a shared feature that spans multiple sections and has no single owner in steps 1–3. Group all checks for that feature in one private helper.
 
 **When ownership is unclear, ask which checks you would remove together after implementing the missing functionality.** Prefer to group those checks together. The number of affected entrypoints alone cannot determine where a check belongs.
@@ -44,6 +44,8 @@ Follow these steps in order and stop at the first match.
 | Checkpointing, data, data plane or environment | `other.py`, in the section helper called by `check_other`. Split out a module when a section grows large. |
 
 ### Examples
+
+**Example — loss normalization and filtering.** Keep `group_token_mean` and `loss_fn.seq_logprob_error_in_loss` in `algo.check_common` even though both check the training backend. Check normalization for GRPO, PPO and SingleController. Check in-loss filtering for GRPO and SingleController, including SingleController PPO.
 
 **Example — SFT v2 validation.** SFT v2 lacks a validation loop. Adding that loop would let us lift the restrictions on validation scheduling, `data.validation` and `val:` checkpoint metrics together. Keep all three in `check_sft_v2`.
 

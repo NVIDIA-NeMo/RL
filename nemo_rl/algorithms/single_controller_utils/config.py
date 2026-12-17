@@ -46,10 +46,8 @@ from nemo_rl.algorithms.async_utils.staleness_sampler import (
     sampler_uses_queue_recycling,
 )
 from nemo_rl.algorithms.grpo import (
-    _REWARD_PENALTY_FLAGS,
     GRPOConfig,
     RewardPenaltyConfig,
-    _validate_seq_logprob_error_in_loss,
     uses_fused_linear_logprobs,
 )
 from nemo_rl.algorithms.logits_sampling_utils import (
@@ -59,7 +57,6 @@ from nemo_rl.algorithms.logits_sampling_utils import (
 from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.loss.interfaces import make_objective_reduction
 from nemo_rl.algorithms.loss.loss_functions import MseValueLossConfig
-from nemo_rl.algorithms.loss.utils import skips_policy_logprob_pass
 from nemo_rl.algorithms.metric_utils import (
     VALIDATION_ACCURACY_KEY,
     VALIDATION_AVG_LENGTH_KEY,
@@ -71,6 +68,8 @@ from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.ppo_utils.privileged_value import privilege_budget_tokens
 from nemo_rl.algorithms.single_controller_utils.debug_writer import DebugWriterConfig
 from nemo_rl.algorithms.single_controller_utils.watchdog import WatchdogConfig
+from nemo_rl.config.constants import REWARD_PENALTY_FLAGS
+from nemo_rl.config.utils import skips_policy_logprob_pass
 from nemo_rl.data import DataConfig
 from nemo_rl.data_plane.interfaces import DataPlaneConfig
 from nemo_rl.data_plane.schema import (
@@ -84,7 +83,6 @@ from nemo_rl.distributed.virtual_cluster import (
 )
 from nemo_rl.environments.call_selection import resolve_selection_policy
 from nemo_rl.environments.nemo_gym import (
-    reject_turn_priority_without_nemo_gym,
     should_use_nemo_gym,
     validate_rewritten_history_compaction,
 )
@@ -1700,17 +1698,6 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
 
     if (
         master_config.grpo is not None
-        and master_config.grpo.length_penalty is not None
-        and not should_use_nemo_gym(master_config)
-    ):
-        raise ValueError(
-            "grpo.length_penalty requires env.should_use_nemo_gym=true on SingleController"
-        )
-
-    reject_turn_priority_without_nemo_gym(master_config)
-
-    if (
-        master_config.grpo is not None
         and master_config.grpo.agent_overrides is not None
         and not master_config.token_capture.enabled
     ):
@@ -1748,7 +1735,7 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
         )
 
     if algo_cfg.adv_estimator.name == "gdpo" and any(
-        getattr(master_config.reward_penalties, flag) for flag in _REWARD_PENALTY_FLAGS
+        getattr(master_config.reward_penalties, flag) for flag in REWARD_PENALTY_FLAGS
     ):
         raise NotImplementedError(
             "reward_penalties zero only the scalar reward, which GDPO does not "
@@ -1961,22 +1948,6 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
                 "cluster.num_nodes must leave at least one full policy node after "
                 "reserving generation and dedicated value nodes"
             )
-    if (
-        getattr(algo_cfg, "policy_training_start_step", 0) > 0
-        and master_config.checkpointing.enabled
-        and master_config.checkpointing.save_optimizer
-        and policy_megatron_cfg is not None
-        and policy_megatron_cfg.get("enabled")
-        and cast(MegatronConfig, policy_megatron_cfg)
-        .get("checkpoint", {})
-        .get("ckpt_assume_constant_structure")
-    ):
-        raise ValueError(
-            "policy.megatron_cfg.checkpoint.ckpt_assume_constant_structure=true "
-            "is incompatible with PPO critic warmup when optimizer checkpointing "
-            "is enabled. Set ckpt_assume_constant_structure=false, "
-            "ppo.policy_training_start_step=0, or checkpointing.save_optimizer=false."
-        )
 
     _validate_privileged_value(master_config)
 
@@ -2247,17 +2218,8 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
     forest = master_config.token_capture.forest
     if forest.enabled and forest.invalidate_rewritten_history:
         _validate_rewritten_history_compaction(master_config)
-    if master_config.loss_fn.seq_logprob_error_in_loss:
-        _validate_seq_logprob_error_in_loss(master_config)
-    megatron_cfg = master_config.policy.get("megatron_cfg")
     loss_config = master_config.loss_fn
     reduction = make_objective_reduction(loss_config.resolved_normalization)
-    reduction.validate_setup(
-        trainer="single_controller",
-        algorithm="ppo" if is_ppo_run(master_config) else "grpo",
-        megatron_enabled=megatron_cfg is not None and megatron_cfg["enabled"],
-        on_policy_distillation=opd_module.is_opd_enabled(master_config),
-    )
     # Also checked in ClippedPGLossFn.__init__; here it fails before the cluster starts.
     reduction.validate_loss_options(
         sequence_level_importance_ratios=loss_config.sequence_level_importance_ratios,
@@ -2353,15 +2315,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "snapshots need each step's policy checkpoint published before the "
                 "next optimizer step, and a deferred finalize publishes it later."
             )
-
-    reward_penalties_enabled = any(
-        getattr(master_config.reward_penalties, flag) for flag in _REWARD_PENALTY_FLAGS
-    )
-    if reward_penalties_enabled and not master_config.env.get("should_use_nemo_gym"):
-        raise ValueError(
-            "reward_penalties require the NeMo-Gym rollout path "
-            "(env.should_use_nemo_gym=true) on SingleController"
-        )
 
     generation_cfg = master_config.policy["generation"]
     if (
@@ -2696,17 +2649,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
     # configs can omit it. Only apply rollout-path validation when it is present.
     env_config = getattr(master_config, "env", None)
 
-    penalties_enabled = (
-        algo_cfg.invalid_tool_call_advantage is not None
-        or algo_cfg.malformed_thinking_advantage is not None
-    )
-    if penalties_enabled and not should_use_nemo_gym(master_config):
-        raise ValueError(
-            "invalid_tool_call_advantage and malformed_thinking_advantage on the "
-            "active algorithm block require the NeMo-Gym rollout path "
-            "(env.should_use_nemo_gym=true) on SingleController."
-        )
-
     opd_enabled = opd_module.is_opd_enabled(master_config)
     if opd_enabled and is_ppo_run(master_config):
         raise ValueError(
@@ -2742,8 +2684,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "on_policy_distillation.teacher_model_by_agent_name must contain "
                 "at least one teacher mapping."
             )
-        opd_module.assert_prev_logprobs_available(master_config)
-        opd_module.assert_trust_region_supported(master_config)
         _validate_opd_full_config(master_config, opd_config)
 
     if (

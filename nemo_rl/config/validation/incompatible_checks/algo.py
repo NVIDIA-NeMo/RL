@@ -14,11 +14,22 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import math
+from typing import TYPE_CHECKING, cast
 
 from pydantic import BaseModel
 
-from nemo_rl.config.utils import get_packed_sft_dataset_counts, is_megatron_enabled
+from nemo_rl.config.constants import REWARD_PENALTY_FLAGS
+from nemo_rl.config.interfaces import EntryPoint
+from nemo_rl.config.utils import (
+    get_env_config,
+    get_grpo_batch_sizes,
+    get_packed_sft_dataset_counts,
+    get_policy_config,
+    is_megatron_enabled,
+    skips_policy_logprob_pass,
+    uses_async_rollouts,
+)
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
@@ -32,6 +43,285 @@ if TYPE_CHECKING:
     from nemo_rl.algorithms.single_controller_utils.config import (
         MasterConfig as SingleControllerMasterConfig,
     )
+    from nemo_rl.models.generation.megatron.config import MCoreGenerationConfig
+
+
+def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
+    """Check configuration prerequisites and conflicts shared across algorithms."""
+    # resolve config
+    grpo = getattr(config, "grpo", None)
+    ppo = getattr(config, "ppo", None)
+    algo = ppo if ppo is not None else grpo
+    penalties = getattr(config, "reward_penalties", None)
+
+    # grpo and ppo (legacy and single controller)
+    if entrypoint in (EntryPoint.GRPO, EntryPoint.PPO, EntryPoint.SINGLE_CONTROLLER):
+        scaling = getattr(algo, "reward_scaling", None)
+
+        # reward scaling
+        if scaling is not None and scaling.enabled:
+            path = "ppo.reward_scaling" if ppo is not None else "grpo.reward_scaling"
+
+            # finite bounds
+            non_finite = [
+                f"{name}={value}"
+                for name, value in (
+                    ("source_min", scaling.source_min),
+                    ("source_max", scaling.source_max),
+                    ("target_min", scaling.target_min),
+                    ("target_max", scaling.target_max),
+                )
+                if not math.isfinite(value)
+            ]
+            if non_finite:
+                raise ValueError(
+                    f"{path} bounds must be finite, got {', '.join(non_finite)}."
+                )
+
+            # source interval
+            if scaling.source_min >= scaling.source_max:
+                raise ValueError(
+                    f"{path}.source_min={scaling.source_min} must be less "
+                    f"than {path}.source_max={scaling.source_max}."
+                )
+
+        # unwanted tokens
+        if (
+            penalties is not None
+            and penalties.penalize_unwanted_tokens
+            and (penalties.token_ids is None or not penalties.token_ids.unwanted)
+        ):
+            raise ValueError(
+                "reward_penalties.token_ids.unwanted must be set when "
+                "reward_penalties.penalize_unwanted_tokens is true."
+            )
+
+    # grpo and ppo (legacy only)
+    if entrypoint in (EntryPoint.GRPO, EntryPoint.PPO):
+        # resolve config
+        legacy = cast("GRPOMasterConfig | PPOMasterConfig", config)
+        algo = grpo if entrypoint == EntryPoint.GRPO else ppo
+        loss_fn = legacy.loss_fn
+        path = entrypoint.value
+
+        # dynamic sampling
+        if algo.use_dynamic_sampling:
+            if algo.dynamic_sampling_max_gen_batches <= 0:
+                raise ValueError(
+                    f"{path}.dynamic_sampling_max_gen_batches must be > 0 when "
+                    f"{path}.use_dynamic_sampling=true."
+                )
+        elif algo.batch_multiplier != 1:
+            raise ValueError(
+                f"{path}.batch_multiplier must be 1 when {path}.use_dynamic_sampling=false."
+            )
+
+        # on-policy batch size
+        if loss_fn.force_on_policy_ratio and (
+            algo.num_prompts_per_step * algo.num_generations_per_prompt
+            != legacy.policy["train_global_batch_size"]
+        ):
+            raise ValueError(
+                "loss_fn.force_on_policy_ratio requires train_global_batch_size "
+                "== num_prompts_per_step * num_generations_per_prompt."
+            )
+
+        # reference policy logprobs
+        if (
+            algo.skip_reference_policy_logprobs_calculation
+            and loss_fn.reference_policy_kl_penalty != 0
+        ):
+            raise ValueError(
+                f"{path}.skip_reference_policy_logprobs_calculation=true requires "
+                "loss_fn.reference_policy_kl_penalty=0."
+            )
+
+    # grpo (legacy and single controller) and ppo (single controller only)
+    if entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER):
+        # resolve config
+        loss_fn = getattr(config, "loss_fn", None)
+        env = get_env_config(config)
+        enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
+        path = "ppo" if ppo is not None else "grpo"
+
+        # in-loss filtering
+        if loss_fn is not None and loss_fn.seq_logprob_error_in_loss:
+            # threshold
+            if algo.seq_logprob_error_threshold is None:
+                raise ValueError(
+                    "loss_fn.seq_logprob_error_in_loss requires seq_logprob_error_threshold"
+                )
+
+            # normalization
+            if (
+                not loss_fn.force_on_policy_ratio
+                or loss_fn.resolved_normalization != "global_token_mean"
+            ):
+                raise ValueError(
+                    "loss_fn.seq_logprob_error_in_loss requires force_on_policy_ratio=true "
+                    "and normalization=global_token_mean"
+                )
+
+            # advantage estimator
+            if loss_fn.use_kl_in_reward or (
+                ppo is None and algo.adv_estimator.name != "grpo"
+            ):
+                raise ValueError(
+                    "loss_fn.seq_logprob_error_in_loss requires the grpo advantage estimator "
+                    "(or PPO) without use_kl_in_reward"
+                )
+
+            # policy epochs
+            if ppo is not None and ppo.ppo_epochs != 1:
+                raise ValueError(
+                    "loss_fn.seq_logprob_error_in_loss requires ppo.ppo_epochs=1, got "
+                    f"ppo.ppo_epochs={ppo.ppo_epochs}"
+                )
+
+            # reward statistics
+            if ppo is None and algo.masked_reward_policy == "exclude":
+                raise ValueError(
+                    "grpo.masked_reward_policy=exclude is incompatible with "
+                    "loss_fn.seq_logprob_error_in_loss=true. Set masked_reward_policy to "
+                    "exclude_infra or include, or seq_logprob_error_in_loss=false to filter "
+                    "before advantage calculation."
+                )
+
+            # advantage normalization
+            if ppo is not None and ppo.adv_estimator.normalize_advantages:
+                raise ValueError(
+                    "ppo.adv_estimator.normalize_advantages=true is incompatible with "
+                    "loss_fn.seq_logprob_error_in_loss=true. Set normalize_advantages=false "
+                    "and ppo.masked_reward_policy=exclude, or set "
+                    "seq_logprob_error_in_loss=false to filter before advantage calculation. "
+                    "Normalization then follows ppo.masked_reward_policy: exclude uses "
+                    "the filtered batch; include retains real loss-masked response tokens."
+                )
+
+        # native rollouts
+        if not enable_nemo_gym:
+            # message-level advantages
+            if algo is not None and (
+                algo.invalid_tool_call_advantage is not None
+                or algo.malformed_thinking_advantage is not None
+            ):
+                raise ValueError(
+                    f"{path}.invalid_tool_call_advantage / {path}.malformed_thinking_advantage "
+                    "require the NeMo-Gym path (env.should_use_nemo_gym=true)."
+                )
+
+            # reward penalties
+            if penalties is not None and any(
+                getattr(penalties, flag) for flag in REWARD_PENALTY_FLAGS
+            ):
+                raise ValueError(
+                    "reward_penalties require the NeMo-Gym path (env.should_use_nemo_gym=true)."
+                )
+
+            # length penalty
+            if grpo is not None and grpo.length_penalty is not None:
+                raise ValueError(
+                    "grpo.length_penalty requires the NeMo-Gym path (env.should_use_nemo_gym=true)."
+                )
+
+    # grpo (legacy and single controller)
+    if entrypoint == EntryPoint.GRPO or (
+        entrypoint == EntryPoint.SINGLE_CONTROLLER and grpo is not None
+    ):
+        # resolve config
+        overrides = grpo.agent_overrides
+
+        # agent overrides
+        if overrides is not None:
+            if not overrides:
+                raise ValueError(
+                    "grpo.agent_overrides must name at least one attribution key (or be null)."
+                )
+            for agent, override in overrides.items():
+                if not agent:
+                    raise ValueError(
+                        "grpo.agent_overrides keys must be non-empty attribution keys."
+                    )
+                if (
+                    override.overlong_filtering is None
+                    and override.normalize_rewards is None
+                ):
+                    raise ValueError(
+                        f"grpo.agent_overrides.{agent} sets nothing. Set "
+                        "overlong_filtering and/or normalize_rewards."
+                    )
+
+                # reward normalization
+                if (
+                    override.normalize_rewards is not None
+                    and grpo.adv_estimator.name != "grpo"
+                ):
+                    raise ValueError(
+                        f"grpo.agent_overrides.{agent}.normalize_rewards needs "
+                        f"grpo.adv_estimator.name 'grpo', got {grpo.adv_estimator.name}."
+                    )
+
+                # dynamic sampling uses the run-wide filter to select voters
+                if (
+                    override.overlong_filtering not in (None, grpo.overlong_filtering)
+                    and grpo.use_dynamic_sampling
+                    and grpo.masked_reward_policy == "exclude"
+                ):
+                    raise ValueError(
+                        f"grpo.agent_overrides.{agent}.overlong_filtering must match "
+                        "grpo.overlong_filtering when using dynamic sampling with "
+                        "masked_reward_policy 'exclude'."
+                    )
+
+    # ppo (legacy and single controller)
+    if entrypoint == EntryPoint.PPO or (
+        entrypoint == EntryPoint.SINGLE_CONTROLLER and ppo is not None
+    ):
+        # resolve config
+        async_ppo = ppo.async_ppo
+        estimator = ppo.adv_estimator
+        policy = get_policy_config(config)
+        megatron = policy.get("megatron_cfg") if policy else None
+        megatron_enabled = is_megatron_enabled(megatron)
+
+        # masked rewards
+        if ppo.masked_reward_policy == "include" and (
+            estimator.name != "gae" or not estimator.normalize_advantages
+        ):
+            raise ValueError(
+                "ppo.masked_reward_policy=include requires GAE with normalize_advantages=true."
+            )
+
+        # critic warmup
+        if (
+            megatron_enabled
+            and ppo.policy_training_start_step > 0
+            and config.checkpointing.enabled
+            and config.checkpointing.save_optimizer
+            and "checkpoint" in megatron
+            and megatron["checkpoint"].get("ckpt_assume_constant_structure")
+        ):
+            raise ValueError(
+                "policy.megatron_cfg.checkpoint.ckpt_assume_constant_structure=true "
+                "is incompatible with PPO critic warmup when optimizer checkpointing "
+                "is enabled. Set ckpt_assume_constant_structure=false, "
+                "ppo.policy_training_start_step=0, or checkpointing.save_optimizer=false."
+            )
+
+        # async generation lead
+        if async_ppo is not None and async_ppo.warmup_generation_lead_steps is not None:
+            if (
+                async_ppo.warmup_generation_lead_steps
+                < async_ppo.max_trajectory_age_steps
+            ):
+                raise ValueError(
+                    "ppo.async_ppo.warmup_generation_lead_steps must be greater than "
+                    "or equal to ppo.async_ppo.max_trajectory_age_steps."
+                )
+            if async_ppo.enabled and ppo.policy_training_start_step == 0:
+                raise ValueError(
+                    "ppo.async_ppo.warmup_generation_lead_steps requires policy_training_start_step > 0."
+                )
 
 
 def check_distillation(config: DistillationMasterConfig) -> None:
@@ -49,9 +339,171 @@ def check_eval(config: BaseModel) -> None:
     pass
 
 
+def _check_opd(config: GRPOMasterConfig | SingleControllerMasterConfig) -> None:
+    """Check on-policy distillation settings for GRPO and SingleController."""
+    opd = config.on_policy_distillation
+    if opd is None:
+        return
+
+    # resolve config
+    grpo = config.grpo
+    estimator = grpo.adv_estimator if grpo is not None else None
+    threshold = grpo.seq_logprob_error_threshold if grpo is not None else None
+    full = opd.full
+    teachers = opd.non_colocated_teachers
+    alias = opd.default_teacher_alias
+
+    # divergence chunks
+    if full is not None and full.chunk_size is not None and full.chunk_size < 1:
+        raise ValueError(
+            f"on_policy_distillation.full.chunk_size must be >= 1, got {full.chunk_size}."
+        )
+
+    # fallback teacher
+    if (
+        opd.enabled
+        and teachers is not None
+        and teachers.enabled
+        and not opd.strict_agent_name_match
+        and alias is not None
+        and alias not in opd.teacher_model_by_agent_name
+    ):
+        raise ValueError(
+            f"default_teacher_alias '{alias}' is not a key in teacher_model_by_agent_name "
+            f"(available: {sorted(opd.teacher_model_by_agent_name)})."
+        )
+
+    # opd advantage estimator
+    if opd.enabled and estimator is not None and estimator.name == "opd":
+        # student logprobs
+        if skips_policy_logprob_pass(config.loss_fn, threshold):
+            raise ValueError(
+                "adv_estimator='opd' requires real prev_logprobs, but the config zeros them "
+                "(loss_fn.force_on_policy_ratio=True with either "
+                "grpo.seq_logprob_error_threshold unset or loss_fn.seq_logprob_error_in_loss=True). "
+                "Set seq_logprob_error_threshold and disable seq_logprob_error_in_loss, "
+                "or disable force_on_policy_ratio."
+            )
+
+        # trust region
+        if (
+            full is not None
+            and full.enabled
+            and (
+                estimator.proximal_teacher_alpha != 1.0
+                or estimator.subtract_global_baseline
+            )
+        ):
+            raise ValueError(
+                "grpo.adv_estimator.proximal_teacher_alpha < 1 and "
+                "grpo.adv_estimator.subtract_global_baseline have no effect with "
+                "on_policy_distillation.full.enabled=true: the full-vocabulary loss "
+                "ignores advantages. Set proximal_teacher_alpha=1.0 and "
+                "subtract_global_baseline=false."
+            )
+
+
 def check_grpo(config: GRPOMasterConfig) -> None:
     """Check configuration prerequisites and conflicts for GRPO."""
-    pass
+    # resolve config
+    grpo = config.grpo
+    data = config.data
+    loss_fn = config.loss_fn
+    generation = config.policy["generation"]
+    async_grpo = grpo.async_grpo
+    enable_nemo_gym = config.env.get("should_use_nemo_gym")
+    disaggregation = generation.get("disaggregation")
+    megatron = config.policy.get("megatron_cfg")
+    megatron_enabled = is_megatron_enabled(megatron)
+
+    # dispatch checks
+    _check_opd(config)
+
+    # zero train-gen mismatch
+    if megatron_enabled and (
+        megatron.get("zero_train_gen_mismatch") or megatron.get("batch_invariant_mode")
+    ):
+        from nemo_rl.models.megatron.zero_train_gen_mismatch import (
+            validate_zero_train_gen_kl,
+        )
+
+        validate_zero_train_gen_kl(config.policy, check_environment=False)
+
+    # disaggregated generation
+    if disaggregation is not None and disaggregation.enabled and not enable_nemo_gym:
+        raise ValueError(
+            "policy.generation.disaggregation.enabled requires NeMo-Gym rollouts (env.should_use_nemo_gym=true)."
+        )
+
+    # async grpo
+    if async_grpo is not None and async_grpo.enabled:
+        # async generation
+        if not uses_async_rollouts(config, generation):
+            raise ValueError(
+                "Async GRPO requires Megatron, or an async vLLM or TRT-LLM generation engine. Set async_engine=true."
+            )
+
+        # importance sampling correction
+        if not loss_fn.use_importance_sampling_correction:
+            raise ValueError(
+                "Async GRPO requires loss_fn.use_importance_sampling_correction=true."
+            )
+
+        # kv cache recomputation
+        if generation["backend"] == "megatron":
+            recompute_kv_cache = async_grpo.recompute_kv_cache_after_weight_updates
+            mcore = cast("MCoreGenerationConfig", generation)["mcore_generation_config"]
+            kv_cache_mode = mcore["kv_cache_management_mode"]
+            if recompute_kv_cache != (kv_cache_mode == "recompute"):
+                raise ValueError(
+                    "grpo.async_grpo.recompute_kv_cache_after_weight_updates="
+                    f"{recompute_kv_cache} conflicts with policy.generation."
+                    f"mcore_generation_config.kv_cache_management_mode={kv_cache_mode!r}: "
+                    "with policy.generation.backend='megatron' the two must agree. "
+                    "Either set the flag to true with kv_cache_management_mode="
+                    "'recompute', or leave the flag false with 'persist'/'offload'."
+                )
+
+    # pass at k
+    if (
+        grpo.stop_at_validation_metric == "pass_k"
+        and grpo.val_num_generations_per_prompt <= 1
+    ):
+        raise ValueError(
+            "grpo.stop_at_validation_metric='pass_k' requires "
+            "grpo.val_num_generations_per_prompt > 1."
+        )
+
+    # early stopping
+    if (
+        grpo.stop_at_validation_metric is not None
+        and grpo.stop_at_validation_threshold is None
+    ):
+        raise ValueError(
+            "grpo.stop_at_validation_threshold must be set when "
+            "grpo.stop_at_validation_metric is set."
+        )
+
+    # multiple dataloaders
+    if data.get("use_multiple_dataloader"):
+        step_size, loader_size = get_grpo_batch_sizes(grpo, data)
+        if loader_size <= 0 or step_size % loader_size:
+            raise ValueError(
+                "grpo.num_prompts_per_step must be a multiple of a positive "
+                "data.num_prompts_per_dataloader after applying batch_multiplier, "
+                f"got {step_size} and {loader_size}."
+            )
+
+    # kl in reward
+    if (
+        loss_fn.use_kl_in_reward
+        and loss_fn.reference_policy_kl_penalty != 0
+        and skips_policy_logprob_pass(loss_fn, grpo.seq_logprob_error_threshold)
+    ):
+        raise ValueError(
+            "loss_fn.use_kl_in_reward with nonzero loss_fn.reference_policy_kl_penalty "
+            "requires real prev_logprobs. Disable loss_fn.force_on_policy_ratio."
+        )
 
 
 def check_mpo(config: MPOMasterConfig) -> None:
@@ -65,6 +517,27 @@ def check_ppo(config: PPOMasterConfig) -> None:
         raise ValueError(
             "Legacy PPO requires ppo.async_ppo. Set ppo.async_ppo.enabled=false "
             "for synchronous training or use run_single_controller.py."
+        )
+
+    # resolve config
+    value_megatron = config.value.get("megatron_cfg")
+    value_megatron_enabled = is_megatron_enabled(value_megatron)
+
+    # critic context parallelism
+    if (
+        value_megatron_enabled
+        and value_megatron["context_parallel_size"] > 1
+        and not config.value["sequence_packing"]["enabled"]
+    ):
+        raise ValueError(
+            "Context parallelism (CP>1) for the Megatron PPO value model requires "
+            "value.sequence_packing.enabled=true."
+        )
+
+    # on-policy epochs
+    if config.loss_fn.force_on_policy_ratio and config.ppo.ppo_epochs != 1:
+        raise ValueError(
+            f"loss_fn.force_on_policy_ratio requires ppo.ppo_epochs=1, got {config.ppo.ppo_epochs}."
         )
 
     # async ppo
@@ -141,7 +614,8 @@ def check_sft_v2(config: SFTV2MasterConfig) -> None:
 
 def check_single_controller(config: SingleControllerMasterConfig) -> None:
     """Check configuration prerequisites and conflicts for SingleController."""
-    pass
+    # dispatch checks
+    _check_opd(config)
 
 
 def check_xtoken_off_policy_distillation(config: BaseModel) -> None:

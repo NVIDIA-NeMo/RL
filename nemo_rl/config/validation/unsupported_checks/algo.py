@@ -18,10 +18,12 @@ from typing import TYPE_CHECKING, cast
 
 from pydantic import BaseModel
 
+from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_draft_config,
     get_generation_config,
     get_packed_sft_dataset_counts,
+    get_policy_config,
     is_automodel_enabled,
     is_megatron_enabled,
     is_validation_enabled,
@@ -43,6 +45,61 @@ if TYPE_CHECKING:
         MasterConfig as SingleControllerMasterConfig,
     )
     from nemo_rl.models.generation.interfaces import GenerationConfig
+
+
+def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
+    """Check feature support across algorithms."""
+    # resolve config
+    loss_fn = getattr(config, "loss_fn", None)
+    ppo = getattr(config, "ppo", None)
+    opd = getattr(config, "on_policy_distillation", None)
+    opd_enabled = opd is not None and opd.enabled
+    policy = get_policy_config(config)
+    megatron = policy.get("megatron_cfg") if policy else None
+    megatron_enabled = is_megatron_enabled(megatron)
+
+    # grpo and ppo (legacy and single controller)
+    if entrypoint in (EntryPoint.GRPO, EntryPoint.PPO, EntryPoint.SINGLE_CONTROLLER):
+        # group token mean
+        if loss_fn is not None and loss_fn.resolved_normalization == "group_token_mean":
+            if (
+                entrypoint != EntryPoint.SINGLE_CONTROLLER
+                or ppo is not None
+                or not megatron_enabled
+                or opd_enabled
+            ):
+                raise_unsupported_feature(
+                    feature="group_token_mean",
+                    suggestion="use SingleController GRPO with policy.megatron_cfg.enabled=true and on_policy_distillation.enabled=false.",
+                )
+
+    # grpo (legacy and single controller) and ppo (single controller only)
+    if entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER):
+        # in-loss filtering
+        if loss_fn is not None and loss_fn.seq_logprob_error_in_loss:
+            # resolve config
+            draft = get_draft_config(policy) if policy else None
+
+            # training backend
+            if not megatron_enabled:
+                raise_unsupported_feature(
+                    feature="loss_fn.seq_logprob_error_in_loss",
+                    condition="using Automodel",
+                    suggestion="use the Megatron backend.",
+                )
+
+            # auxiliary losses
+            if (
+                megatron.get("mtp_num_layers")
+                or (draft is not None and draft.enabled)
+                or loss_fn.positive_example_nll_weight != 0
+                or opd_enabled
+            ):
+                raise_unsupported_feature(
+                    feature="MTP, draft, positive-example NLL or distillation losses",
+                    condition="using loss_fn.seq_logprob_error_in_loss",
+                    suggestion="set loss_fn.seq_logprob_error_in_loss=false.",
+                )
 
 
 def check_distillation(config: DistillationMasterConfig) -> None:
@@ -67,6 +124,24 @@ def check_grpo(config: GRPOMasterConfig) -> None:
     loss_fn = config.loss_fn
     generation = cast("GenerationConfig", get_generation_config(config))
     backend = generation["backend"]
+    disaggregation = generation.get("disaggregation")
+    opd = config.on_policy_distillation
+
+    # disaggregated generation
+    if disaggregation is not None and disaggregation.enabled and backend != "trtllm":
+        raise_unsupported_feature(
+            feature="policy.generation.disaggregation.enabled",
+            condition=f"using {backend} generation",
+            suggestion="use TRT-LLM or disable disaggregation.",
+        )
+
+    # full-vocabulary distillation
+    if opd is not None and opd.enabled and opd.full is not None and opd.full.enabled:
+        raise_unsupported_feature(
+            feature="on_policy_distillation.full",
+            condition="using legacy GRPO",
+            suggestion="use SingleController.",
+        )
 
     # deduplicate_multimodal_data
     if grpo.deduplicate_multimodal_data and backend != "vllm":
@@ -124,6 +199,22 @@ def check_ppo(config: PPOMasterConfig) -> None:
     loss_fn = config.loss_fn
     privileged_value = config.value.get("privileged_value")
     async_ppo_enabled = ppo.async_ppo is not None and ppo.async_ppo.enabled
+
+    # dedicated critic
+    if config.value.get("dedicated"):
+        raise_unsupported_feature(
+            feature="value.dedicated=true",
+            condition="using legacy PPO",
+            suggestion="use SingleController PPO.",
+        )
+
+    # adaptive clipping
+    if loss_fn.truncated_importance_sampling_type == "adaptive-ppo-clip":
+        raise_unsupported_feature(
+            feature="loss_fn.truncated_importance_sampling_type='adaptive-ppo-clip'",
+            condition="using the legacy PPO trainer",
+            suggestion="use GRPO or SingleController to advance the entropy controller.",
+        )
 
     # value training mode
     if ppo.value_training_mode != "whole_batch":

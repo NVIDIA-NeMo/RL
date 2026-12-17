@@ -14,18 +14,23 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from pydantic import BaseModel
 
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_generation_config,
+    get_required_env_names,
     is_validation_enabled,
     is_validation_sampling_overridden,
+    iter_teacher_models,
+    uses_async_rollouts,
 )
 
 if TYPE_CHECKING:
+    from nemo_rl.algorithms.grpo import MasterConfig as GRPOMasterConfig
+    from nemo_rl.algorithms.ppo import MasterConfig as PPOMasterConfig
     from nemo_rl.models.generation.interfaces import GenerationConfig
 
 
@@ -59,6 +64,120 @@ def _check_validation_sampling(
         )
 
 
+def _check_resources(
+    config: BaseModel, generation: GenerationConfig | None, *, entrypoint: EntryPoint
+) -> None:
+    """Check the node and GPU budget for training, generation and auxiliary models."""
+    if generation is None or entrypoint not in (EntryPoint.GRPO, EntryPoint.PPO):
+        return
+
+    # resolve config
+    legacy = cast("GRPOMasterConfig | PPOMasterConfig", config)
+    cluster = legacy.cluster
+    colocated = generation["colocated"]
+    policy_nodes = cluster.num_nodes
+    policy_gpus = cluster.gpus_per_node
+    opd = getattr(config, "on_policy_distillation", None)
+
+    # reward model
+    if "reward_model" in get_required_env_names(legacy.data):
+        reward = legacy.env["reward_model"]["resources"]
+        if cluster.num_nodes == 1:
+            policy_gpus -= reward["gpus_per_node"]
+        else:
+            policy_nodes -= reward["num_nodes"]
+        if policy_nodes <= 0 or policy_gpus <= 0:
+            raise ValueError(
+                "The reward model must leave nodes and GPUs for the policy."
+            )
+
+    # non-colocated teachers
+    if (
+        entrypoint == EntryPoint.GRPO
+        and opd is not None
+        and opd.enabled
+        and opd.non_colocated_teachers is not None
+        and opd.non_colocated_teachers.enabled
+    ):
+        # resolve config
+        teachers = opd.non_colocated_teachers
+        defaults = teachers.default_teacher_cfg
+
+        # async generation
+        if not uses_async_rollouts(config, generation):
+            raise ValueError("Non-colocated OPD teachers require async rollouts.")
+
+        # teacher placement
+        for alias, _ in iter_teacher_models(
+            opd.teacher_model_by_agent_name,
+            deduplicate=opd.deduplicate_shared_teacher_checkpoints,
+        ):
+            override = teachers.teacher_overrides.get(alias)
+            gpus = defaults.gpus_per_node
+            nodes = defaults.num_nodes
+            if override is not None:
+                if override.gpus_per_node is not None:
+                    gpus = override.gpus_per_node
+                if override.num_nodes is not None:
+                    nodes = override.num_nodes
+            if gpus > cluster.gpus_per_node:
+                raise ValueError(
+                    f"OPD teacher '{alias}' requests gpus_per_node={gpus} > "
+                    f"cluster.gpus_per_node={cluster.gpus_per_node}. Each teacher placement group must fit on one node."
+                )
+            policy_nodes -= nodes
+
+        # training nodes
+        if policy_nodes <= 0:
+            raise ValueError(
+                "policy_nodes must be > 0 after reserving OPD teacher nodes."
+            )
+
+    if colocated["enabled"]:
+        return
+
+    # resolve config
+    resources = colocated.get("resources") or {}
+    nodes = resources.get("num_nodes")
+    gpus = resources.get("gpus_per_node")
+    path = "policy.generation.colocated.resources"
+
+    # shared node
+    if policy_nodes == 1:
+        if gpus is None or gpus <= 0:
+            raise ValueError(
+                f"{path}.gpus_per_node must be explicitly set to a value > 0 when policy_nodes = 1."
+            )
+
+        # inference nodes
+        if nodes not in (None, 1):
+            raise ValueError(
+                f"{path}.num_nodes must be 1 or set to null when policy_nodes = 1."
+            )
+
+        # training gpus
+        if gpus >= policy_gpus:
+            raise ValueError(
+                "Not enough GPUs for training after reserving non-colocated generation resources."
+            )
+    else:
+        # dedicated inference nodes
+        if nodes is None or nodes <= 0:
+            raise ValueError(f"{path}.num_nodes must be > 0 for multi-node generation.")
+
+        # full-node allocation
+        if gpus != cluster.gpus_per_node:
+            raise ValueError(
+                f"{path}.gpus_per_node must be explicitly set and equal to cluster.gpus_per_node."
+            )
+
+        # training nodes
+        if nodes >= policy_nodes:
+            raise ValueError(
+                "Non-colocated generation requires both training and inference resources."
+            )
+
+
 def check_cross_section(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Check shared features whose compatibility depends on multiple config sections.
 
@@ -71,3 +190,4 @@ def check_cross_section(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # dispatch checks
     _check_validation_sampling(config, generation, entrypoint=entrypoint)
+    _check_resources(config, generation, entrypoint=entrypoint)

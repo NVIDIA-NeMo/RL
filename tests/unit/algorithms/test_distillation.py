@@ -39,6 +39,7 @@ from nemo_rl.algorithms.metric_utils import (
 )
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
+from nemo_rl.config.validation.unsupported_checks.other import check_other
 from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from nemo_rl.data.interfaces import DatumSpec
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -1091,24 +1092,12 @@ def test_noncolocated_inference_requires_explicit_gpus_per_node_single_node():
         setup(master_config, tokenizer, dataset, None)
 
 
-def test_setup_rejects_mask_sample_rules_before_resource_initialization() -> None:
-    master_config = MasterConfig.model_construct(
-        policy={"generation": None},
-        teacher={},
-        loss_fn=DistillationLossConfig(),
-        data={},
+def test_distillation_rejects_mask_sample_rules():
+    config = MasterConfig.model_construct(
         env={"mask_sample_rules": [{"field": "evaluation_completed", "equals": False}]},
     )
-    with (
-        patch.object(distil_mod, "Logger") as logger,
-        patch.object(distil_mod, "RayVirtualCluster") as cluster,
-        patch.object(distil_mod, "build_nemo_gym_actors") as gym,
-    ):
-        with pytest.raises(ValueError, match="mask_sample_rules.*SingleController"):
-            distil_mod.setup(master_config, MagicMock(), MagicMock(), None)
-        logger.assert_not_called()
-        cluster.assert_not_called()
-        gym.assert_not_called()
+    with pytest.raises(ValueError, match="mask_sample_rules.*SingleController"):
+        check_other(config, entrypoint=EntryPoint.DISTILLATION)
 
 
 def test_distillation_rejects_sglang_generation(mock_components):

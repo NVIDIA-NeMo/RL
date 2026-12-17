@@ -56,6 +56,7 @@ def check_unsupported_feature(config: BaseModel, *, entrypoint: EntryPoint) -> N
     check_other(config, entrypoint=entrypoint)
 
     # dispatch algorithm-specific checks
+    algo.check_common(config, entrypoint=entrypoint)
     if entrypoint == EntryPoint.DISTILLATION:
         algo.check_distillation(cast("DistillationMasterConfig", config))
     elif entrypoint == EntryPoint.DPO:

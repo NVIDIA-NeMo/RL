@@ -16,10 +16,16 @@ from unittest.mock import ANY, MagicMock, patch
 
 import pytest
 
-from nemo_rl.models.generation.vllm.config import VllmRefitConfig
+from nemo_rl.algorithms.grpo import MasterConfig
+from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossConfig
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.generation import check_generation
+from nemo_rl.models.generation.vllm.config import (
+    VllmRefitConfig,
+    normalize_vllm_refit_config,
+)
 from nemo_rl.weight_sync.vllm_remote_sparse_weight_synchronizer import (
     VllmRemoteSparseWeightSynchronizer,
-    validate_vllm_remote_sparse_refit,
 )
 
 _MODULE = "nemo_rl.weight_sync.vllm_remote_sparse_weight_synchronizer"
@@ -80,15 +86,26 @@ def _valid_config() -> dict:
     }
 
 
+def _check_sparse_refit(generation, *, colocated=False, megatron_enabled=True):
+    config = MasterConfig.model_construct(
+        policy={
+            "megatron_cfg": {"enabled": megatron_enabled},
+            "generation": {
+                **generation,
+                "backend": "vllm",
+                "colocated": {"enabled": colocated},
+            },
+        },
+        loss_fn=ClippedPGLossConfig(use_importance_sampling_correction=True),
+    )
+    check_generation(config, entrypoint=EntryPoint.GRPO)
+
+
 def test_validate_remote_sparse_refit_accepts_supported_scope():
     config = _valid_config()
-    assert (
-        validate_vllm_remote_sparse_refit(
-            config, colocated=False, megatron_enabled=True
-        )
-        == "s3"
-    )
-    assert config["refit_cfg"] == VllmRefitConfig(
+    _check_sparse_refit(config)
+    assert config == _valid_config()
+    assert normalize_vllm_refit_config(config) == VllmRefitConfig(
         sparse={
             "delta_compression": {"encoding": "overwrite"},
             "storage": {"s3_bucket": "bucket"},
@@ -96,10 +113,16 @@ def test_validate_remote_sparse_refit_accepts_supported_scope():
     )
 
 
+def test_reject_unknown_refit_transport():
+    config = _valid_config()
+    config["refit_transport"] = "unknown"
+    with pytest.raises(ValueError, match="Unknown vLLM refit transport"):
+        normalize_vllm_refit_config(config)
+
+
 @pytest.mark.parametrize(
     ("change", "kwargs"),
     [
-        ({"refit_transport": "unknown"}, {}),
         ({}, {"colocated": True}),
         ({}, {"megatron_enabled": False}),
         ({"refit_cfg": {"sparse": {"storage": {"s3_bucket": None}}}}, {}),
@@ -128,7 +151,7 @@ def test_validate_remote_sparse_refit_rejects_unsupported_scope(change, kwargs):
     arguments.update(kwargs)
 
     with pytest.raises(ValueError):
-        validate_vllm_remote_sparse_refit(config, **arguments)
+        _check_sparse_refit(config, **arguments)
 
 
 class TestVllmRemoteSparseWeightSynchronizer:
