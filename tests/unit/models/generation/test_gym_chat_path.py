@@ -891,7 +891,9 @@ CASES = [
         },
         mode="token_in",
     ),
-    # ...and structured content cannot prove that, so it roots a new segment.
+    # ...and with structured content the worker must prove it; the tiny Qwen3's
+    # template cannot render the probe's structured system message, so nothing is
+    # proven and the call roots a new segment.
     _Case(
         "empty_tool_content_structured",
         messages=[HISTORY[0], TOOL_TURN, TOOL_RESULT],

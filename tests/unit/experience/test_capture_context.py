@@ -505,12 +505,19 @@ async def test_worker_proves_structured_empty_tool_content_with_its_template(
 
     probes = []
 
+    # vLLM 0.35 raises every chat-template error as VLLMValidationError, which
+    # is not a ValueError; the fake vLLM's is.
+    class TemplateRejected(Exception):
+        pass
+
+    monkeypatch.setattr(chat_server, "VLLMValidationError", TemplateRejected)
+
     async def render_messages_async(messages, params):
         # A structured content format: null parses to no parts, "" to one
         # empty text part. The template either ignores the part count or not.
         probes.append(params)
         if template == "fails":
-            raise ValueError("template error")
+            raise TemplateRejected("template error")
         parts = [
             0 if m["content"] is None else 1
             for m in messages
@@ -553,29 +560,51 @@ async def test_worker_proves_structured_empty_tool_content_with_its_template(
         chat_template_content_format="openai",
         chat_template_kwargs={"enable_thinking": True},
     )
+    built = []
+
+    def build_chat_params(*server_template_and_format):
+        def with_defaults(server_kwargs):
+            built.append((*server_template_and_format, server_kwargs))
+            return params
+
+        return SimpleNamespace(with_defaults=with_defaults)
+
     request = SimpleNamespace(
         ng_capture=candidate(requires_empty_tool_content_equivalence=True).model_dump(),
         required_prefix_token_ids=None,
-        build_chat_params=lambda template, content_format: SimpleNamespace(
-            with_defaults=lambda kwargs: params
-        ),
+        build_chat_params=build_chat_params,
     )
     request.model_copy = lambda update=None: request
+    server = ("server template", "openai", {"enable_thinking": True})
     for _ in range(2):
         with pytest.raises(Decided):
-            await renderer.preprocess_chat(
-                request, HISTORY + [OBSERVATION], None, "openai", {}
-            )
+            await renderer.preprocess_chat(request, HISTORY + [OBSERVATION], *server)
     assert decided == [template == "alike"] * 2
     # One render per form, then the answer is remembered.
     assert len(probes) == 2
+    # The probe resolves the call's settings from the server defaults.
+    assert built == [server] * 2
     assert probes[0].chat_template == "template"
     assert probes[0].chat_template_content_format == "openai"
     assert probes[0].chat_template_kwargs == {
         "enable_thinking": True,
         "add_generation_prompt": True,
         "continue_final_message": False,
+        "tools": None,
     }
+    # A call with tools is proven again with its tools, once for any tool list.
+    for tools in ([{"type": "function"}], [{"type": "function"}] * 2):
+        with pytest.raises(Decided):
+            await renderer.preprocess_chat(
+                request, HISTORY + [OBSERVATION], *server, tool_dicts=tools
+            )
+    assert len(probes) == 4
+    assert probes[2].chat_template_kwargs["tools"] == [{"type": "function"}]
+    # Other template options are proven again.
+    params.chat_template_kwargs = {"enable_thinking": False}
+    with pytest.raises(Decided):
+        await renderer.preprocess_chat(request, HISTORY + [OBSERVATION], *server)
+    assert len(probes) == 6
 
 
 def _recording(render_one):

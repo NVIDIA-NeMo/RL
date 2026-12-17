@@ -206,14 +206,8 @@ def empty_tool_content_probe(content: str | None) -> list[dict[str, Any]]:
 class EmptyToolContentProofs:
     """Whether a chat template renders null and empty tool-call content alike.
 
-    A harness may send back an assistant tool-call turn the server answered
-    with ``content: null`` as ``content: ""``. Gym then asks the framework to
-    prove that the renderer treats the two alike
-    (``requires_empty_tool_content_equivalence``). A structured content format
-    parses null to no parts and ``""`` to one empty text part, so the template
-    sees different inputs. This renders :func:`empty_tool_content_probe` both
-    ways and compares the prompts, once per key (the template, its content
-    format and options), and remembers the answer for the worker's lifetime.
+    vLLM's structured content formats parse null to no parts and ``""`` to one
+    empty text part; :meth:`check` compares the two probe renders once per key.
     """
 
     def __init__(self) -> None:
@@ -234,8 +228,14 @@ class EmptyToolContentProofs:
             empty_prompt = await render(empty_tool_content_probe(""))
             proven = null_prompt is not None and null_prompt == empty_prompt
             self._proven[key] = proven
-            LOGGER.info(
-                "The chat template renders null and empty assistant tool content %s.",
-                "alike" if proven else "differently",
-            )
+            if null_prompt is None or empty_prompt is None:
+                LOGGER.info(
+                    "The chat template cannot render the empty tool-content probe; "
+                    "calls that need the proof start a new segment."
+                )
+            else:
+                LOGGER.info(
+                    "The chat template renders null and empty assistant tool content %s.",
+                    "alike" if proven else "differently",
+                )
         return self._proven[key]

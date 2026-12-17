@@ -1155,9 +1155,9 @@ class RolloutReassembler:
                 len(manifest_rows) - token_in_calls
             )
             metrics["finalize/token_in_rate"] = token_in_calls / len(manifest_rows)
-        # Why each chain started, overall and per agent: Gym stamps a
-        # root_reason on every text root ("unknown" on rows without one).
-        # Counts, pooled into step rates by pool_capture_root_metrics.
+        # Why each chain started, overall and per agent, by Gym's root_reason.
+        # Without Forest, Gym sets it only for model_server_changed, so most
+        # roots count as "unknown". Pooled into rates by pool_capture_root_metrics.
         for receipt, context in zip(receipts, log_contexts, strict=True):
             records = [
                 record

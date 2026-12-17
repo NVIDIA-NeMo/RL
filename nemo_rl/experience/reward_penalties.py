@@ -645,8 +645,8 @@ def capture_token_penalty_counts(
 CAPTURE_PENALTY_METRICS = {spec.name: spec.metric for spec in CAPTURE_PENALTIES}
 
 
-# Per-group finalizer counts of captured calls and of the calls that started a
-# new chain, by Gym's root_reason, overall and per agent (``<key>/<agent>``).
+# Per-group finalizer counts of captured calls (``<key>[/<agent>]``) and of the
+# calls that started a new chain by Gym's root_reason (``<key>/<reason>[/<agent>]``).
 # pool_capture_root_metrics turns them into step rates.
 CAPTURE_CALL_COUNT = "finalize/capture_call_count"
 CAPTURE_ROOT_COUNT = "finalize/capture_root_count"
@@ -655,14 +655,9 @@ CAPTURE_ROOT_COUNT = "finalize/capture_root_count"
 def pool_capture_root_metrics(metrics: dict[str, list[float]]) -> dict[str, float]:
     """Pool per-group chain-start counts into rates over the step's captured calls.
 
-    ``finalize/capture_root_count/<reason>[/<agent>]`` counts the calls that
-    started a new chain for ``reason``: Gym's ``root_reason`` on the row, or
-    ``unknown`` when the row has none. Each count is summed over the step's
-    groups and divided by the captured calls of the same scope, so
-    ``capture_root_rate/<reason>`` covers all calls and
-    ``<agent>/capture_root_rate/<reason>`` the agent's calls. Every reason seen
-    in the step is reported for every agent with calls, so an absent reason
-    reads as zero rather than as a gap.
+    A rate divides by the captured calls of its own scope (all, or one agent's).
+    Every reason seen in the step is reported for every agent with calls, as zero
+    when the agent had none.
     """
     calls: dict[str, float] = {}
     roots: dict[tuple[str, str], float] = {}

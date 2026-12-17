@@ -112,7 +112,7 @@ from nemo_rl.models.generation.vllm.utils import (
 )
 
 LOGGER = logging.getLogger(__name__)
-# One per process: the chat template, its content format and options key each answer.
+# One per process, keyed by template, content format, options and whether tools are set.
 G_EMPTY_TOOL_CONTENT_PROOFS = EmptyToolContentProofs()
 
 
@@ -308,8 +308,8 @@ class NeMoRLOpenAIServingMixin:
     ) -> bool:
         """Whether the call's template renders null and empty tool-call content alike.
 
-        Proven once per template, content format and template options with a
-        probe conversation (:class:`EmptyToolContentProofs`).
+        Proven once per template, content format, template options and whether the
+        call has tools, with a probe conversation (:class:`EmptyToolContentProofs`).
         """
         params = request.build_chat_params(
             render_kwargs["default_template"],
@@ -319,10 +319,13 @@ class NeMoRLOpenAIServingMixin:
             "add_generation_prompt": True,
             "continue_final_message": False,
         }
+        tools = render_kwargs["tool_dicts"]
         probe_params = ChatParams(
             chat_template=params.chat_template,
             chat_template_content_format=params.chat_template_content_format,
-            chat_template_kwargs=options,
+            # As in vLLM's preprocess_chat: whether the call has tools picks the
+            # template (the processor's or a "tool_use" one) and the "auto" format.
+            chat_template_kwargs=options | {"tools": tools},
         )
 
         async def render(messages: list[dict[str, Any]]) -> object:
@@ -341,6 +344,7 @@ class NeMoRLOpenAIServingMixin:
         key = (
             params.chat_template,
             params.chat_template_content_format,
+            tools is None,
             json.dumps(options, sort_keys=True, default=repr),
         )
         return await G_EMPTY_TOOL_CONTENT_PROOFS.check(key, render)
