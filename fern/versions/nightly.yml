@@ -258,6 +258,9 @@ navigation:
     - page: Context compaction with framework-owned training rows
       path: ./nightly/pages/guides/context-compaction.md
       slug: context-compaction
+    - page: Token-in/token-out inference interface
+      path: ./nightly/pages/guides/tito-interface.md
+      slug: tito-interface
     - page: Quantization-Aware RL (QARL)
       path: ./nightly/pages/guides/quantization-aware-rl.md
       slug: quantization-aware-rl
