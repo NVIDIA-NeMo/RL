@@ -62,7 +62,7 @@ from nemo_rl.algorithms.metric_utils import (
     rollout_checkpoint_reason_key,
 )
 from nemo_rl.telemetry.instrumentation import (
-    COLLECTOR_LOOP_CATEGORIES,
+    COLLECTOR_WALL_CLOCK_CATEGORIES,
     RL_BUCKET_ATTR,
     RL_EFFICIENCY_CATEGORY_ATTR,
     RL_ITERATION_ATTR,
@@ -530,11 +530,11 @@ def efficiency_measurements() -> dict[str, str]:
     # W&B summary only needs "not the driver's clock". Here the split matters:
     # calling the collection-loop waits thread_seconds would tell a consumer
     # they can exceed wall time, which is untrue of a single-threaded
-    # Event.wait().
+    # Event.wait(), and of the collector's single clock of generation idle time.
     for category in THREAD_ACCUMULATED_EFFICIENCY_CATEGORIES:
         measurements[category] = (
             COLLECTOR_WALL_CLOCK_MEASUREMENT
-            if category in COLLECTOR_LOOP_CATEGORIES
+            if category in COLLECTOR_WALL_CLOCK_CATEGORIES
             else THREAD_SECONDS_MEASUREMENT
         )
     return measurements
