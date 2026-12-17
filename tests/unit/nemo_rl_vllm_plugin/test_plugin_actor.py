@@ -280,7 +280,9 @@ def test_register_flint_config_lets_auto_config_read_flint(tmp_path):
 @pytest.mark.usefixtures("isolated_auto_config")
 def test_register_flint_config_skips_a_vllm_without_flint(monkeypatch):
     """External Gym pools can run older vLLM images whose configs lack Flint."""
-    from transformers import CONFIG_MAPPING
+    from unittest.mock import patch
+
+    from transformers import AutoConfig
 
     configs = types.ModuleType("vllm.transformers_utils.configs")
     transformers_utils = types.ModuleType("vllm.transformers_utils")
@@ -289,6 +291,7 @@ def test_register_flint_config_skips_a_vllm_without_flint(monkeypatch):
     monkeypatch.setitem(sys.modules, "vllm.transformers_utils", transformers_utils)
     monkeypatch.setitem(sys.modules, "vllm.transformers_utils.configs", configs)
 
-    actor.register_flint_config()
-
-    assert "flint" not in CONFIG_MAPPING
+    # A Transformers that already knows Flint also registers nothing.
+    with patch.object(AutoConfig, "register") as register:
+        actor.register_flint_config()
+    register.assert_not_called()
