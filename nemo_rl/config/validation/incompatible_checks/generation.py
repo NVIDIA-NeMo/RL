@@ -593,13 +593,23 @@ def _check_sglang(generation: GenerationConfig) -> None:
             f"generation.sglang_cfg.quantization.scheme must be 'bf16', got {quantization_scheme!r}."
         )
 
-    # managed router retry budgets
+    # managed router retry budgets and assignment mode
     if not router.get("use_external_router"):
         for key in ("retry_max_retries", "cb_failure_threshold"):
             if key in router:
                 value = router[key]
                 if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                     raise ValueError(f"{key} must be a positive integer, got {value!r}")
+
+        # Values sglang-router accepts for --assignment-mode; any other value
+        # panics inside the Rust router instead of failing validation.
+        router_assignment_modes = ("random", "min_load", "min_group")
+        mode = router.get("router_assignment_mode")
+        if mode is not None and mode not in router_assignment_modes:
+            raise ValueError(
+                f"router_assignment_mode must be one of {router_assignment_modes}, "
+                f"got {mode!r}"
+            )
 
 
 def _check_trtllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
