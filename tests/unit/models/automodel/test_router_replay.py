@@ -34,6 +34,8 @@ try:
 except ImportError:
     pytest.skip("nemo_automodel not available", allow_module_level=True)
 
+from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+from nemo_rl.models.automodel.data import ProcessedInputs, ProcessedMicrobatch
 from nemo_rl.models.automodel.router_replay import (
     enable_routing_replay_in_automodel_kwargs,
     microbatch_replay_context,
@@ -199,7 +201,17 @@ def test_replay_moe_layer_layout_with_missing_route_fallback():
     routed = torch.tensor(
         [[[[7, 8], [9, 10]], [[-1, -1], [11, 12]], [[13, 14], [15, 16]]]]
     )
-    with replay_routes(gates, routed):
+    microbatch = ProcessedMicrobatch(
+        data_dict=BatchedDataDict(
+            input_lengths=torch.tensor([3]), routed_experts=routed
+        ),
+        processed_inputs=ProcessedInputs(
+            input_ids=torch.zeros(1, 3, dtype=torch.long), seq_len=3
+        ),
+        original_batch_size=1,
+        original_seq_len=3,
+    )
+    with microbatch_replay_context(gates, microbatch, cp_sharder=None):
         first, second = _apply_all(model)
     assert torch.equal(first, torch.tensor([[7, 8], [2, 3], [13, 14]]))
     assert torch.equal(second, torch.tensor([[9, 10], [11, 12], [15, 16]]))

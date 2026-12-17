@@ -327,10 +327,25 @@ def test_context_parallel_supported(
     validate_single_controller_config(master)
 
 
-def test_router_replay_requires_prefix_caching(config: dict[str, Any]) -> None:
-    config["policy"]["router_replay"] = {"enabled": True}
-    config["policy"]["generation"]["vllm_cfg"]["enable_prefix_caching"] = False
-    with pytest.raises(ValueError, match="enable_prefix_caching=false"):
-        check_unsupported_feature(
-            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
-        )
+@pytest.mark.parametrize(
+    "is_replay_enabled,prefix_caching,error",
+    [
+        (True, False, "enable_prefix_caching=false"),
+        (True, None, None),
+        (False, False, None),
+    ],
+)
+def test_router_replay_requires_prefix_caching(
+    config: dict[str, Any],
+    is_replay_enabled: bool,
+    prefix_caching: bool | None,
+    error: str | None,
+) -> None:
+    config["policy"]["router_replay"] = {"enabled": is_replay_enabled}
+    config["policy"]["generation"]["vllm_cfg"]["enable_prefix_caching"] = prefix_caching
+    master = MasterConfig(**config)
+    if error:
+        with pytest.raises(ValueError, match=error):
+            check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    else:
+        check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)

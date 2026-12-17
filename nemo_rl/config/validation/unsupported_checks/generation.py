@@ -44,11 +44,25 @@ def _check_vllm_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None
     # resolve config
     generation = cast("VllmConfig", generation)
     vllm = generation["vllm_cfg"]
+    policy = get_policy_config(config)
+    router_replay = policy.get("router_replay") if policy is not None else None
     async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
     if entrypoint == EntryPoint.EVAL:
         path = "generation"
     else:
         path = "policy.generation"
+
+    # router replay
+    if (
+        router_replay
+        and router_replay["enabled"]
+        and vllm.get("enable_prefix_caching") is False
+    ):
+        raise_unsupported_feature(
+            feature=f"{path}.vllm_cfg.enable_prefix_caching=false",
+            condition="using router replay with vLLM generation",
+            suggestion=f"set {path}.vllm_cfg.enable_prefix_caching=true.",
+        )
 
     # real_quant
     if generation.get("real_quant") and entrypoint == EntryPoint.PPO:
@@ -148,7 +162,6 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     policy = get_policy_config(config)
     automodel = policy.get("automodel_cfg") if policy else None
     automodel_enabled = is_automodel_enabled(automodel)
-    router_replay = policy.get("router_replay") if policy else None
     env = get_env_config(config)
     enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
 
@@ -181,20 +194,6 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 feature="policy.generation.vllm_cfg.async_engine=false",
                 condition="using SingleController with Automodel",
                 suggestion="set policy.generation.vllm_cfg.async_engine=true.",
-            )
-
-        # router replay
-        if (
-            backend == "vllm"
-            and router_replay
-            and router_replay["enabled"]
-            and cast("VllmConfig", generation)["vllm_cfg"].get("enable_prefix_caching")
-            is False
-        ):
-            raise_unsupported_feature(
-                feature="policy.generation.vllm_cfg.enable_prefix_caching=false",
-                condition="using Automodel router replay with SingleController",
-                suggestion="set policy.generation.vllm_cfg.enable_prefix_caching=true.",
             )
 
     # async grpo backend
