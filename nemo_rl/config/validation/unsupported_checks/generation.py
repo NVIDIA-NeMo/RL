@@ -37,12 +37,8 @@ if TYPE_CHECKING:
 
 def _check_vllm_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported vLLM generation configurations."""
-    generation = get_generation_config(config)
-    if generation is None or generation.get("vllm_cfg") is None:
-        raise ValueError("vLLM generation requires generation.vllm_cfg.")
-
     # resolve config
-    generation = cast("VllmConfig", generation)
+    generation = cast("VllmConfig", get_generation_config(config))
     vllm = generation["vllm_cfg"]
     async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
     if entrypoint == EntryPoint.EVAL:
@@ -83,12 +79,6 @@ def _check_vllm_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None
 
 def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported Megatron generation configurations."""
-    generation = get_generation_config(config)
-    if generation is None or generation.get("mcore_generation_config") is None:
-        raise ValueError(
-            "Megatron generation requires generation.mcore_generation_config."
-        )
-
     # resolve config
     policy = get_policy_config(config)
     router_replay = policy.get("router_replay") if policy is not None else None
@@ -107,12 +97,9 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
 
 def _check_trtllm_generation(config: BaseModel) -> None:
     """Reject unsupported TRT-LLM generation configurations."""
-    generation = get_generation_config(config)
-    if generation is None or generation.get("trtllm_cfg") is None:
-        raise ValueError("TRT-LLM generation requires generation.trtllm_cfg.")
-
     # resolve config
-    trtllm = cast("TrtllmConfig", generation)["trtllm_cfg"]
+    generation = cast("TrtllmConfig", get_generation_config(config))
+    trtllm = generation["trtllm_cfg"]
 
     # pipeline parallelism
     if trtllm.get("pipeline_parallel_size", 1) > 1:
@@ -127,15 +114,6 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported generation configurations."""
     generation = get_generation_config(config)
     if generation is None or not generation.get("backend"):
-        if entrypoint == EntryPoint.EVAL:
-            raise ValueError("generation.backend is required.")
-        if entrypoint in (
-            EntryPoint.GRPO,
-            EntryPoint.PPO,
-            EntryPoint.DISTILLATION,
-            EntryPoint.SINGLE_CONTROLLER,
-        ):
-            raise ValueError("policy.generation.backend is required.")
         return
 
     # resolve config

@@ -23,6 +23,7 @@ from nemo_rl.config.utils import (
     get_generation_config,
     is_automodel_enabled,
     is_megatron_enabled,
+    is_validation_enabled,
 )
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
@@ -287,9 +288,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
         algo is not None
         and async_rl.min_groups_for_streaming_train < algo.num_prompts_per_step
     )
-    validation_enabled = algo is not None and (
-        algo.val_period > 0 or algo.val_at_start or algo.val_at_end
-    )
+    validation_enabled = is_validation_enabled(algo)
 
     # automodel training
     if automodel_enabled:

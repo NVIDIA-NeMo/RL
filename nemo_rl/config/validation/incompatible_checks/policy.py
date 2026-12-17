@@ -15,8 +15,32 @@
 from pydantic import BaseModel
 
 from nemo_rl.config.interfaces import EntryPoint
+from nemo_rl.config.utils import (
+    get_policy_configs,
+    is_automodel_enabled,
+    is_megatron_enabled,
+)
 
 
 def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Check training policy and backend settings for conflicts."""
-    pass
+    for path, policy in get_policy_configs(config):
+        megatron = policy.get("megatron_cfg")
+        automodel = policy.get("automodel_cfg")
+        if (
+            entrypoint in (EntryPoint.EVAL, EntryPoint.NONE)
+            and megatron is None
+            and automodel is None
+        ):
+            continue
+
+        # resolve config
+        megatron_enabled = is_megatron_enabled(megatron)
+        automodel_enabled = is_automodel_enabled(automodel)
+
+        # training backend selection
+        if megatron_enabled == automodel_enabled:
+            raise ValueError(
+                f"Exactly one of {path}.megatron_cfg.enabled or "
+                f"{path}.automodel_cfg.enabled must be true."
+            )

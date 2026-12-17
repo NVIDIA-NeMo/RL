@@ -30,6 +30,7 @@ from nemo_rl.algorithms.sft_v2 import (
     _max_train_steps,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from nemo_rl.data.energon.config import EnergonLoaderConfig
@@ -498,7 +499,7 @@ def test_sft_v2_requires_one_policy_backend(enabled: bool) -> None:
     policy["automodel_cfg"] = {"enabled": enabled}
     config = MasterConfig.model_construct(policy=policy)
     with pytest.raises(ValueError, match="Exactly one of policy.megatron_cfg.enabled"):
-        check_policy(config, entrypoint=EntryPoint.SFT_V2)
+        check_incompatible_config(config, entrypoint=EntryPoint.SFT_V2)
 
 
 @pytest.mark.parametrize(
