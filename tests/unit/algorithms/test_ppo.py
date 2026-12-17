@@ -35,12 +35,14 @@ from nemo_rl.algorithms.metric_utils import TOTAL_FLOPS_KEY
 from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.reward_functions import RewardShapingConfig
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.data import DataConfig
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
 from nemo_rl.models.generation.interfaces import SamplerReplayConfig
+from nemo_rl.models.value.config import PrivilegedValueConfig
 from nemo_rl.utils.checkpoint import CheckpointingConfig, CheckpointManager
 from nemo_rl.utils.logger import LoggerConfig
 
@@ -2584,14 +2586,16 @@ def _call_async_ppo_until_guard(
     )
 
 
-def _validate_async_ppo_entry_config(
-    master_config: SimpleNamespace, *, requires_kv_scale_sync: bool = False
-) -> None:
-    from examples.run_ppo import _validate_async_ppo_config
-
-    generation = MagicMock()
-    generation.requires_kv_scale_sync = requires_kv_scale_sync
-    _validate_async_ppo_config(master_config, generation)
+def _make_ppo_validation_config():
+    config = _make_noncolocated_setup_config()
+    config.policy["automodel_cfg"]["context_parallel_size"] = 1
+    config.value["megatron_cfg"]["pipeline_model_parallel_size"] = 1
+    config.checkpointing.checkpoint_dir = "results"
+    config.policy["generation"]["vllm_cfg"]["async_engine"] = True
+    config.ppo.async_ppo = ppo_mod.AsyncPPOConfig(enabled=True)
+    config.ppo.max_num_epochs = -1
+    config.loss_fn.use_importance_sampling_correction = True
+    return config
 
 
 def test_ppo_include_masked_rewards_requires_whitening() -> None:
@@ -2614,36 +2618,35 @@ def test_ppo_include_masked_rewards_requires_whitening() -> None:
     ],
 )
 def test_legacy_ppo_entrypoint_rejects_single_controller_options(
-    monkeypatch: pytest.MonkeyPatch,
-    mode: str,
-    policy: str,
-    message: str,
+    mode: str, policy: str, message: str
 ) -> None:
-    from examples import run_ppo
-
-    init_ray = MagicMock()
-    monkeypatch.setattr(run_ppo, "register_omegaconf_resolvers", MagicMock())
-    monkeypatch.setattr(
-        run_ppo,
-        "parse_args",
-        lambda: (SimpleNamespace(config="test.yaml"), []),
-    )
-    monkeypatch.setattr(run_ppo, "load_config", lambda _: {})
-    monkeypatch.setattr(run_ppo.OmegaConf, "to_container", lambda *_args, **_kwargs: {})
-    config = SimpleNamespace(
-        ppo=PPOConfig(value_training_mode=mode, masked_reward_policy=policy)
-    )
-    validate = MagicMock(return_value=config)
-    monkeypatch.setattr(run_ppo, "validate_config", validate)
-    monkeypatch.setattr(run_ppo, "init_ray", init_ray)
-
+    config = _make_ppo_validation_config()
+    config.ppo = PPOConfig(value_training_mode=mode, masked_reward_policy=policy)
     with pytest.raises(ValueError, match=message):
-        run_ppo.main()
+        check_unsupported_feature(config, entrypoint=EntryPoint.PPO)
 
-    validate.assert_called_once_with(
-        {}, entrypoint=EntryPoint.PPO, config_type=run_ppo.MasterConfig
+
+def test_legacy_ppo_rejects_privileged_value():
+    config = _make_ppo_validation_config()
+    config.value["privileged_value"] = PrivilegedValueConfig(
+        enabled=True, max_total_tokens=128, prefix_builder_fqn="test.build_prefix"
     )
-    init_ray.assert_not_called()
+    with pytest.raises(ValueError, match="value.privileged_value.*SingleController"):
+        check_unsupported_feature(config, entrypoint=EntryPoint.PPO)
+
+
+def test_legacy_ppo_requires_async_ppo_block():
+    config = _make_ppo_validation_config()
+    config.ppo.async_ppo = None
+    with pytest.raises(ValueError, match="requires ppo.async_ppo"):
+        check_incompatible_config(config, entrypoint=EntryPoint.PPO)
+
+
+def test_async_ppo_dynamo_enables_async_engine_during_setup():
+    config = _make_ppo_validation_config()
+    config.policy["generation"]["dynamo"] = True
+    config.policy["generation"]["vllm_cfg"]["async_engine"] = False
+    check_incompatible_config(config, entrypoint=EntryPoint.PPO)
 
 
 @pytest.mark.parametrize(
@@ -2673,11 +2676,11 @@ def test_legacy_ppo_entrypoint_rejects_single_controller_options(
         ),
     ],
 )
-def test_async_ppo_launcher_entry_guards(mutate, message):
-    config = _make_async_ppo_config()
+def test_async_ppo_requires_compatible_settings(mutate, message):
+    config = _make_ppo_validation_config()
     mutate(config)
     with pytest.raises(ValueError, match=message):
-        _validate_async_ppo_entry_config(config)
+        check_incompatible_config(config, entrypoint=EntryPoint.PPO)
 
 
 def test_async_ppo_training_loop_rejects_skipped_reference_logprobs_with_kl_penalty():
@@ -2693,19 +2696,19 @@ def test_async_ppo_training_loop_rejects_skipped_reference_logprobs_with_kl_pena
     [
         (
             lambda cfg: setattr(cfg.ppo, "use_dynamic_sampling", True),
-            "Dynamic sampling",
+            "ppo.use_dynamic_sampling",
         ),
         (
             lambda cfg: setattr(cfg.ppo.reward_scaling, "enabled", True),
-            "Reward scaling",
+            "ppo.reward_scaling",
         ),
         (
             lambda cfg: setattr(cfg.ppo.reward_shaping, "enabled", True),
-            "Reward shaping",
+            "ppo.reward_shaping",
         ),
         (
             lambda cfg: cfg.data.update(use_multiple_dataloader=True),
-            "Multiple dataloaders",
+            "data.use_multiple_dataloader",
         ),
         (
             lambda cfg: cfg.env.update(should_use_nemo_gym=True),
@@ -2718,16 +2721,18 @@ def test_async_ppo_training_loop_rejects_skipped_reference_logprobs_with_kl_pena
     ],
 )
 def test_async_ppo_rejects_unsupported_features(mutate, message):
-    config = _make_async_ppo_config()
+    config = _make_ppo_validation_config()
     mutate(config)
-    with pytest.raises(NotImplementedError, match=message):
-        _validate_async_ppo_entry_config(config)
+    with pytest.raises(ValueError, match=message):
+        check_unsupported_feature(config, entrypoint=EntryPoint.PPO)
 
 
-def test_async_ppo_rejects_fp8_kv_scale_sync():
-    config = _make_async_ppo_config()
-    with pytest.raises(NotImplementedError, match="FP8 KV-scale"):
-        _validate_async_ppo_entry_config(config, requires_kv_scale_sync=True)
+@pytest.mark.parametrize("dtype", ["fp8", "fp8_e4m3"])
+def test_async_ppo_rejects_fp8_kv_scale_sync(dtype):
+    config = _make_ppo_validation_config()
+    config.policy["generation"]["vllm_cfg"]["kv_cache_dtype"] = dtype
+    with pytest.raises(ValueError, match="FP8 KV-scale.*async PPO"):
+        check_unsupported_feature(config, entrypoint=EntryPoint.PPO)
 
 
 def test_async_ppo_config_warmup_lead_defaults_to_training_age():
