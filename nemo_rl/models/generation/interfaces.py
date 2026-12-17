@@ -269,8 +269,9 @@ class GenerationConfig(TypedDict):
     # Number of sampler candidates per token. Zero disables collection.
     top_logprobs: NotRequired[Annotated[int, Field(strict=True, ge=0)]]
     # Validation sampling defaults to training via YAML interpolation. Native SC
-    # vLLM and SGLang pass overrides per request. Gym vLLM/TRT-LLM servers use
-    # temperature and top_p to distinguish profiles, so top_k alone cannot differ.
+    # vLLM, SGLang and Megatron pass overrides per request. Gym vLLM/TRT-LLM
+    # servers distinguish profiles by temperature and top_p, so top_k alone cannot differ.
+    # The Megatron Gym server uses the same top_k for both profiles.
     val_temperature: float
     val_top_p: float
     val_top_k: int | None
