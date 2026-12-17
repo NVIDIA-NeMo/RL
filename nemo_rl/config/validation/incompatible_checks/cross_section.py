@@ -60,8 +60,8 @@ def _check_validation_sampling(
         else:
             path = "policy.generation"
         raise ValueError(
-            f"This run does not use {path}.val_temperature, val_top_p or val_top_k. "
-            "Remove the overrides or set them equal to temperature, top_p and top_k, respectively."
+            f"This run does not use {path}.val_temperature, val_top_p or val_top_k, "
+            "so set them equal to temperature, top_p and top_k, respectively."
         )
 
 

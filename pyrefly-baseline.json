@@ -541,13 +541,6 @@
       "severity": "error"
     },
     {
-      "column": 25,
-      "path": "nemo_rl/algorithms/distillation.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `object | None` is not assignable to parameter `refit_transport` with type `str | None` in function `nemo_rl.weight_sync.factory.validate_offload_policy_before_refit`",
-      "severity": "error"
-    },
-    {
       "column": 20,
       "path": "nemo_rl/algorithms/distillation.py",
       "name": "unsupported-operation",
@@ -846,13 +839,6 @@
       "path": "nemo_rl/algorithms/grpo.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `GenerationConfig` is not assignable to parameter `config` with type `TrtllmConfig` in function `nemo_rl.models.generation.trtllm.trtllm_generation.TrtllmGeneration.init_cluster_placement_groups`",
-      "severity": "error"
-    },
-    {
-      "column": 25,
-      "path": "nemo_rl/algorithms/grpo.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `object | None` is not assignable to parameter `refit_transport` with type `str | None` in function `nemo_rl.weight_sync.factory.validate_offload_policy_before_refit`",
       "severity": "error"
     },
     {
@@ -2099,13 +2085,6 @@
       "path": "nemo_rl/algorithms/ppo.py",
       "name": "bad-typed-dict-key",
       "concise_description": "TypedDict `AutomodelConfigDisabled` does not have key `context_parallel_size`",
-      "severity": "error"
-    },
-    {
-      "column": 25,
-      "path": "nemo_rl/algorithms/ppo.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `object | None` is not assignable to parameter `refit_transport` with type `str | None` in function `nemo_rl.weight_sync.factory.validate_offload_policy_before_refit`",
       "severity": "error"
     },
     {

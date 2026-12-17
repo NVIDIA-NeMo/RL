@@ -241,10 +241,13 @@ def is_validation_enabled(algo: GRPOConfig | PPOConfig | None) -> bool:
 
 def is_validation_sampling_overridden(generation: GenerationConfig) -> bool:
     """Return whether validation uses different sampling parameters from training."""
-    return (
-        generation.get("val_temperature") != generation.get("temperature")
-        or generation.get("val_top_p") != generation.get("top_p")
-        or generation.get("val_top_k") != generation.get("top_k")
+    return any(
+        val_key in generation and generation.get(val_key) != generation.get(key)
+        for val_key, key in (
+            ("val_temperature", "temperature"),
+            ("val_top_p", "top_p"),
+            ("val_top_k", "top_k"),
+        )
     )
 
 

@@ -1018,86 +1018,6 @@ def test_check_vocab_equality_config_vocab_size_mismatch_raises(
         check_vocab_equality(student_tokenizer, "student-model", "teacher-model")
 
 
-def test_noncolocated_inference_requires_explicit_gpus_per_node_single_node():
-    """Test that non-colocated inference requires explicit gpus_per_node when cluster.num_nodes=1."""
-    from unittest.mock import MagicMock, patch
-
-    from nemo_rl.algorithms.distillation import setup
-
-    # Create minimal config with non-colocated inference but gpus_per_node=None
-    master_config = MasterConfig.model_construct(
-        **{
-            "policy": {
-                "offload_policy_before_refit": False,
-                "offload_optimizer_for_refit": True,
-                "generation": {
-                    "temperature": 1.0,
-                    "top_p": 1.0,
-                    "top_k": None,
-                    "val_temperature": 1.0,
-                    "val_top_p": 1.0,
-                    "val_top_k": None,
-                    "backend": "vllm",
-                    "vllm_cfg": {},
-                    "colocated": {
-                        "enabled": False,  # Non-colocated
-                        "resources": {
-                            "gpus_per_node": None,  # This should trigger error
-                            "num_nodes": None,
-                        },
-                    },
-                },
-                "automodel_cfg": {
-                    "enabled": False,
-                },
-            },
-            "teacher": {
-                "automodel_cfg": {
-                    "enabled": False,
-                },
-            },
-            "loss_fn": DistillationLossConfig(
-                kl_type="forward",
-                mixed_kl_weight=0.5,
-                zero_outside_topk=False,
-            ),
-            "distillation": DistillationConfig.model_construct(
-                seed=42,
-                topk_logits_k=64,
-                num_prompts_per_step=1,
-                val_period=0,
-                val_at_start=False,
-                val_at_end=False,
-            ),
-            "data": {"shuffle": False},
-            "logger": LoggerConfig.model_construct(),  # Config extraction requires this key
-            "checkpointing": CheckpointingConfig.model_construct(),  # Config extraction requires this key
-            "cluster": ClusterConfig(
-                num_nodes=1,  # Single node
-                gpus_per_node=8,
-            ),
-        }
-    )
-
-    tokenizer = MagicMock()
-    dataset = MagicMock()
-    dataset.__len__ = MagicMock(return_value=10)
-
-    # Mock everything we don't need to test
-    with (
-        patch("nemo_rl.algorithms.distillation.Logger") as mock_logger,
-        patch("nemo_rl.algorithms.distillation.CheckpointManager") as mock_checkpointer,
-        patch("nemo_rl.algorithms.distillation.StatefulDataLoader"),
-        pytest.raises(
-            AssertionError,
-            match="policy.generation.colocated.resources.gpus_per_node must be explicitly set",
-        ),
-    ):
-        # Configure mocks to skip checkpoint loading
-        mock_checkpointer.return_value.get_latest_checkpoint_path.return_value = None
-        setup(master_config, tokenizer, dataset, None)
-
-
 def test_distillation_rejects_mask_sample_rules():
     config = MasterConfig.model_construct(
         env={"mask_sample_rules": [{"field": "evaluation_completed", "equals": False}]},
@@ -1169,6 +1089,12 @@ def test_distillation_rejects_remote_sparse_refit(mock_components, transport):
 @pytest.mark.parametrize(
     "nodes, resources, message",
     [
+        (1, {"gpus_per_node": None}, "gpus_per_node must be explicitly set"),
+        (
+            2,
+            {"gpus_per_node": None, "num_nodes": 1},
+            "gpus_per_node must be explicitly set",
+        ),
         (1, {"gpus_per_node": 0}, "gpus_per_node must be explicitly set"),
         (1, {"gpus_per_node": 1, "num_nodes": 2}, "num_nodes must be 1"),
         (2, {"gpus_per_node": 2, "num_nodes": 0}, "num_nodes must be > 0"),
@@ -1804,85 +1730,3 @@ def test_nemo_gym_distillation_runner_uses_setup_actor():
     train_args = mock_train.call_args.args
     assert train_args[7] == {"nemo_gym": nemo_gym_actor}
     assert train_args[8] is train_args[7]
-
-
-def test_noncolocated_inference_requires_explicit_gpus_per_node_multi_node():
-    """Test that non-colocated inference requires explicit gpus_per_node when cluster.num_nodes>1."""
-    from unittest.mock import MagicMock, patch
-
-    from nemo_rl.algorithms.distillation import setup
-
-    # Create minimal config with non-colocated inference but gpus_per_node=None
-    master_config = MasterConfig.model_construct(
-        **{
-            "policy": {
-                "offload_policy_before_refit": False,
-                "offload_optimizer_for_refit": True,
-                "generation": {
-                    "temperature": 1.0,
-                    "top_p": 1.0,
-                    "top_k": None,
-                    "val_temperature": 1.0,
-                    "val_top_p": 1.0,
-                    "val_top_k": None,
-                    "backend": "vllm",
-                    "vllm_cfg": {},
-                    "colocated": {
-                        "enabled": False,  # Non-colocated
-                        "resources": {
-                            "gpus_per_node": None,  # This should trigger error
-                            "num_nodes": 1,  # Use 1 node for inference
-                        },
-                    },
-                },
-                "automodel_cfg": {
-                    "enabled": False,
-                },
-            },
-            "teacher": {
-                "automodel_cfg": {
-                    "enabled": False,
-                },
-            },
-            "loss_fn": DistillationLossConfig(
-                kl_type="forward",
-                mixed_kl_weight=0.5,
-                zero_outside_topk=False,
-            ),
-            "distillation": DistillationConfig.model_construct(
-                seed=42,
-                topk_logits_k=64,
-                max_num_epochs=10,
-                max_num_steps=100,
-                num_prompts_per_step=1,
-                val_period=0,
-                val_at_start=False,
-                val_at_end=False,
-            ),
-            "data": {"shuffle": False},
-            "logger": LoggerConfig.model_construct(),  # Config extraction requires this key
-            "checkpointing": CheckpointingConfig.model_construct(),  # Config extraction requires this key
-            "cluster": ClusterConfig(
-                num_nodes=2,  # Multi-node
-                gpus_per_node=8,
-            ),
-        }
-    )
-
-    tokenizer = MagicMock()
-    dataset = MagicMock()
-    dataset.__len__ = MagicMock(return_value=10)
-
-    # Mock everything we don't need to test
-    with (
-        patch("nemo_rl.algorithms.distillation.Logger") as mock_logger,
-        patch("nemo_rl.algorithms.distillation.CheckpointManager") as mock_checkpointer,
-        patch("nemo_rl.algorithms.distillation.StatefulDataLoader"),
-        pytest.raises(
-            AssertionError,
-            match="policy.generation.colocated.resources.gpus_per_node must be explicitly set",
-        ),
-    ):
-        # Configure mocks to skip checkpoint loading
-        mock_checkpointer.return_value.get_latest_checkpoint_path.return_value = None
-        setup(master_config, tokenizer, dataset, None)
