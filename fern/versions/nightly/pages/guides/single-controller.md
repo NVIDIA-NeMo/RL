@@ -21,8 +21,11 @@ uv run examples/run_single_controller.py --config <your-sc.yaml>
 ### AutoModel full-batch baseline
 
 AutoModel supports text GRPO on dense and MoE models with full-parameter training or [LoRA](#automodel-lora) using FSDP2, TP=1, CP>=1, and disaggregated generation with async vLLM or native SGLang.
-AutoModel requires `async_rl.sampler.name=in_order` and supports any lookahead. For full-batch dispatch, set `async_rl.min_groups_for_streaming_train` to `grpo.num_prompts_per_step`.
+For full-batch execution, set `async_rl.min_groups_for_streaming_train` equal to `grpo.num_prompts_per_step`.
+Choose `in_order` (the default), `ready_first`, `weight_fifo` or `windowed` from the [shared sampler modes](#sampler-modes).
+AutoModel does not support `queue_recycle` or `custom`.
 With `PP=1`, both full-batch and [streaming](#automodel-streaming) dispatch support [DAPO dynamic sampling](#dynamic-sampling) with fixed or dynamic microbatches.
+`weight_fifo` requires dynamic sampling to be disabled because replacement prompts can start on a newer policy version.
 Pipeline parallelism (`PP>1`) requires full-parameter training and full-batch execution with fixed microbatches and dynamic sampling disabled.
 Packing, CPU offload, HSDP, draft training, VLM, PPO, distillation, and token capture remain unsupported.
 Set both prompt-drop budgets and `loss_fn.positive_example_nll_weight` to zero for all AutoModel SC runs.
@@ -57,6 +60,27 @@ One full-batch dispatch still runs multiple backend forward/backward passes.
 The optimizer and scheduler advance once, in `finish_train_step`.
 If a dispatch or commit fails, restart from a checkpoint.
 The existing synchronous AutoModel training path retains its broader configuration support.
+
+For example, run `ready_first` with one batch of lookahead on two GPUs.
+The same overrides work with `weight_fifo` or `windowed` by changing the sampler name.
+
+```bash
+uv run examples/run_single_controller.py \
+  --config examples/configs/grpo_math_1B_automodel_single_controller.yaml \
+  async_rl.sampler.name=ready_first +async_rl.sampler.max_staleness_versions=1 \
+  grpo.num_prompts_per_step=2 grpo.num_generations_per_prompt=4 \
+  async_rl.max_inflight_prompts=4 async_rl.max_buffered_rollouts=4 \
+  loss_fn.use_importance_sampling_correction=true
+```
+
+Only `in_order` uses `max_lookahead_versions`.
+For `ready_first` and `weight_fifo`, set `max_buffered_rollouts` to at least `num_prompts_per_step × (1 + max_staleness_versions)`.
+Setting `max_inflight_prompts` to the same value lets all admitted prompts run concurrently.
+`ready_first` keeps late groups even when their lag exceeds that setting and always requires importance sampling correction.
+`weight_fifo` waits for a full batch from the oldest eligible policy version.
+`windowed` needs at least one batch of buffer space and evicts groups that exceed the lag bound.
+Evictions can leave the last batch incomplete when the dataset runs out. Set `grpo.max_num_epochs=null` to cycle the data until `grpo.max_num_steps` is reached.
+Run `bash tests/functional/automodel_sc_samplers.sh` to check all three samplers on two GPUs.
 
 Run the checkpoint/resume integration smoke on two GPUs:
 
@@ -99,7 +123,7 @@ Run `bash tests/functional/automodel_sc_full_batch_smoke.sh --lora` to test chec
 ### AutoModel streaming
 
 Text GRPO with the per-prompt `grpo` advantage estimator also accepts `0 < async_rl.min_groups_for_streaming_train < grpo.num_prompts_per_step`.
-The `in_order` sampler accepts the same lookahead settings as full-batch dispatch.
+Streaming requires `in_order` and accepts the same lookahead settings as full-batch dispatch.
 The trainer processes ready prompt groups while the remaining groups generate. The optimizer and scheduler advance once per trained step, followed by one refit.
 With static batching, the sampler aligns chunks to the training microbatches on every DP rank, and to the logprob microbatches when a policy or reference logprob pass runs.
 With dynamic batching, chunks need only align to the DP split. Each dispatch is divided into synchronized token-budget microbatches.

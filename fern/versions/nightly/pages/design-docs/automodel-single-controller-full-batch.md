@@ -8,9 +8,10 @@ This lets the shared controller own rollout admission, training dispatch, and we
 The [single-controller guide](/guides/single-controller) describes the controller, sampler, and rollout architecture shared with the Megatron backend.
 This document describes the AutoModel worker contract and its full-batch execution.
 
-Supported scope is text GRPO, full-parameter training or LoRA with FSDP2, TP=1, CP>=1, fixed or dynamic microbatches, disaggregated async vLLM or SGLang, and `in_order` sampling at any lookahead.
+Supported scope is text GRPO, full-parameter training or LoRA with FSDP2, TP=1, CP>=1, fixed or dynamic microbatches, and disaggregated async vLLM or SGLang.
 Pipeline parallelism (`PP>1`) requires full-parameter training and full-batch execution with fixed microbatches.
-Lookahead zero and one are covered by nightly recipes; lookahead four has been exercised in a 50-step functional run (see [Enabling lookahead](#enabling-lookahead)).
+Full-batch training uses the same [samplers as Megatron](/guides/single-controller#sampler-modes) for `in_order`, `ready_first`, `weight_fifo` and `windowed`.
+For `in_order`, nightly recipes cover lookahead zero and one, and a 50-step functional run exercised lookahead four (see [Enabling lookahead](#enabling-lookahead)).
 Dense and MoE models use the same lifecycle.
 Expert parallelism uses AutoModel's existing MoE mesh, dispatcher, gradient synchronization, and distributed clipping.
 Configure expert parallelism and the dispatcher through the existing AutoModel settings.
@@ -58,6 +59,9 @@ For example, GBS=32, DP=16, and MBS=1 gives two forward/backward microbatches pe
 The full-batch restriction describes the dispatch boundary, not the number of model forward/backward calls.
 
 ### Enabling lookahead
+
+This example uses `in_order`.
+For the other three samplers, see the [AutoModel full-batch configuration](/guides/single-controller#automodel-full-batch-baseline).
 
 The exemplar defaults to lookahead zero; the Gemma4 E2B recipe above ships with lookahead one.
 To overlap up to `N` future rollout batches with training while keeping one complete RL batch per optimizer update, apply these overrides to an AutoModel single-controller configuration, shown here for `N = 1`:
