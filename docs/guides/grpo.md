@@ -427,6 +427,23 @@ policy:
 - A sampling temperature other than 1.0 is not supported with fused linear logprobs (set `policy.generation.temperature: 1.0`). Temperature scaling divides the model output, which on the fused path is the gathered logprob rather than the logits, so it would compute `log_softmax(z)[y] / T` instead of `log_softmax(z / T)[y]`.
 - The `fused_linear_logprobs_chunk_size` parameter controls the trade-off between memory savings and compute throughput. The default value of 256 is a good starting point.
 
+### Tiled LM-Head Logprobs (AutoModel)
+
+On the AutoModel (FSDP2) backend, you can avoid materializing the full `[batch_size, seq_length, vocab_size]` logit tensor during GRPO training and logprob passes by setting a positive `policy.logprob_chunk_size`:
+
+```yaml
+policy:
+  logprob_chunk_size: 256  # tokens per sequence tile; null or unset disables tiling
+```
+
+When enabled, each tile projects `batch_size * logprob_chunk_size` rows through `lm_head`, computes per-token log probabilities in FP32, and discards the tile logits before moving to the next chunk. During backward, tile logits are recomputed from saved hidden states and gradients are accumulated across tiles.
+
+**Notes:**
+
+- Supported with both unpacked and sequence-packed batches (`policy.sequence_packing.enabled: true`) and arbitrary `policy.generation.temperature` values.
+- Leaving `policy.logprob_chunk_size` as `null` or unset disables tiled projection and uses the standard dense path.
+- Automatically falls back to the dense logit path when incompatible features are active: TP > 1 or CP > 1, top-k/top-p training-time filtering or sampler support replay, score centering, online draft co-training, non-plain/sharded `lm_head` modules, or models with post-projection logit transformations (e.g., softcapping, Granite `logits_scaling`, Falcon-H1 `lm_head_multiplier`, Nemotron-Flash, or DeepSeek-V4).
+
 ## Loss
 For the optional correction based on the sampler's captured top-k distribution, see [Score Centering](score-centering.md).
 

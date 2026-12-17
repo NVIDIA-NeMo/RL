@@ -76,6 +76,10 @@ from nemo_rl.models.automodel.router_replay import (
     ReplayGate,
     microbatch_replay_context,
 )
+from nemo_rl.models.automodel.tiled_logprobs import (
+    is_plain_linear_lm_head,
+    tiled_lm_head_logprobs_context,
+)
 from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.utils.sequence_lengths import to_cpu_int_tuple
 
@@ -337,6 +341,96 @@ def _cp_gather_logits(
     return cp_sharder.gather_token_tensor(logits, seq_dim=seq_dim, trim=True)
 
 
+def _has_post_projection_logit_transform(model: nn.Module) -> bool:
+    """Return True if ``model`` transforms logits after ``lm_head`` (e.g. softcap/scaling)."""
+    config = getattr(model, "config", None)
+    if config is None:
+        return False
+    # DeepSeek-V4 casts FP32 head logits back to hidden-state dtype after projection.
+    if getattr(config, "model_type", None) == "deepseek_v4":
+        return True
+    try:
+        from nemo_automodel.components.distributed.optimized_tp_plans import (
+            is_nemotron_flash_config,
+        )
+
+        if is_nemotron_flash_config(config):
+            return True
+    except Exception:
+        if getattr(config, "model_type", None) == "nemotron_flash":
+            return True
+    configs = [config]
+    text_config = getattr(config, "text_config", None)
+    if text_config is not None:
+        configs.append(text_config)
+    for cfg in configs:
+        if getattr(cfg, "final_logit_softcapping", None):
+            return True
+        logit_scale = getattr(cfg, "logit_scale", None)
+        if logit_scale is not None and logit_scale != 1.0:
+            return True
+        logits_scaling = getattr(cfg, "logits_scaling", None)
+        if logits_scaling is not None and logits_scaling != 1.0:
+            return True
+        lm_head_multiplier = getattr(cfg, "lm_head_multiplier", None)
+        if lm_head_multiplier is not None and lm_head_multiplier != 1.0:
+            return True
+        output_multiplier = getattr(cfg, "output_multiplier", None)
+        if output_multiplier is not None and output_multiplier != 1.0:
+            return True
+        if getattr(cfg, "use_mup", False):
+            return True
+    return False
+
+
+def _resolve_tiled_lm_head_chunk_size(
+    model: nn.Module,
+    post_processing_fn: PostProcessingFunction,
+    cp_sharder: Optional[ContextParallelSharder],
+    sampling_params: Optional[TrainingSamplingParams],
+) -> Optional[int]:
+    """Return ``logprob_chunk_size`` when tiled ``lm_head`` logprob projection applies.
+
+    Active for TP=1, CP=1 local-vocabulary GRPO training and logprob passes
+    without top-k/top-p filtering, sampler replay, score centering, draft
+    co-training, or post-projection logit transformations, when
+    ``model.lm_head`` is a plain or FSDP2-wrapped ``nn.Linear``.
+    """
+    if cp_sharder is not None:
+        return None
+    if not isinstance(post_processing_fn, (LossPostProcessor, LogprobsPostProcessor)):
+        return None
+    for sp in (sampling_params, getattr(post_processing_fn, "sampling_params", None)):
+        if need_top_k_or_top_p_filtering(sp) or replays_sampler_support(sp):
+            return None
+    if _has_post_projection_logit_transform(model):
+        return None
+
+    chunk_size = post_processing_fn.cfg.get("logprob_chunk_size")
+    if chunk_size is None:
+        return None
+    if chunk_size <= 0:
+        raise ValueError("logprob_chunk_size must be positive")
+
+    if isinstance(post_processing_fn, LossPostProcessor):
+        if post_processing_fn.loss_fn.input_type != LossInputType.LOGPROB:
+            return None
+        if post_processing_fn.draft_runtime is not None:
+            return None
+        if getattr(post_processing_fn.loss_fn, "score_centering", False):
+            return None
+        if (
+            post_processing_fn.tp_mesh is not None
+            and post_processing_fn.tp_mesh.size() != 1
+        ):
+            return None
+
+    if not is_plain_linear_lm_head(getattr(model, "lm_head", None)):
+        return None
+
+    return int(chunk_size)
+
+
 def forward_with_post_processing_fn(
     model: nn.Module,
     prepared: PreparedModelForward,
@@ -377,8 +471,54 @@ def forward_with_post_processing_fn(
         raise RuntimeError(
             "ContextParallelSharder is required when context_parallel_size > 1"
         )
-    # Model forward pass
-    outputs = model_forward(model, prepared.model_batch)
+
+    tiled_chunk_size = _resolve_tiled_lm_head_chunk_size(
+        model, post_processing_fn, cp_sharder, sampling_params
+    )
+    if tiled_chunk_size is not None:
+        target_ids = processed_mb.processed_inputs.input_ids[:, 1:]
+        temperature = (
+            float(sampling_params.temperature)
+            if sampling_params is not None and need_temperature_scaling(sampling_params)
+            else 1.0
+        )
+        with tiled_lm_head_logprobs_context(
+            model,
+            target_ids,
+            chunk_size=tiled_chunk_size,
+            temperature=temperature,
+        ) as captured:
+            outputs = model_forward(model, prepared.model_batch)
+
+        token_logprobs = captured["token_logprobs"]
+        if token_logprobs is not None:
+            del outputs
+            if isinstance(post_processing_fn, LossPostProcessor):
+                assert (
+                    global_valid_seqs is not None and global_valid_toks is not None
+                ), (
+                    "global_valid_seqs and global_valid_toks must be provided for loss computation"
+                )
+                loss, loss_metrics = post_processing_fn.from_precomputed_logprobs(
+                    token_logprobs,
+                    processed_mb.data_dict,
+                    processed_mb.processed_inputs,
+                    global_valid_seqs,
+                    global_valid_toks,
+                )
+                return loss, loss_metrics, processed_mb
+            assert isinstance(post_processing_fn, LogprobsPostProcessor)
+            final_logprobs = post_processing_fn.finalize_local_logprobs(
+                token_logprobs,
+                processed_mb.data_dict,
+                processed_mb.processed_inputs,
+                processed_mb.original_batch_size,
+                processed_mb.original_seq_len,
+            )
+            return final_logprobs, {"logprobs": final_logprobs}, processed_mb
+    else:
+        # Model forward pass
+        outputs = model_forward(model, prepared.model_batch)
 
     # Extract logits from model outputs
     logits = extract_logits(model, outputs)
@@ -861,6 +1001,51 @@ class LossPostProcessor:
 
         return loss, loss_metrics
 
+    def from_precomputed_logprobs(
+        self,
+        token_logprobs: torch.Tensor,
+        data_dict: BatchedDataDict[Any],
+        processed_inputs: ProcessedInputs,
+        global_valid_seqs: torch.Tensor,
+        global_valid_toks: torch.Tensor,
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        """Compute loss directly from precomputed next-token log-probabilities."""
+        if self.enable_seq_packing:
+            cu_seqlens_q_cpu = to_cpu_int_tuple(
+                processed_inputs.flash_attn_kwargs.cu_seqlens_q
+            )
+            padded_logprobs = torch.cat(
+                [
+                    token_logprobs,
+                    token_logprobs.new_zeros((token_logprobs.shape[0], 1)),
+                ],
+                dim=1,
+            )
+
+            def _prepare_precomputed(logits, data, loss_fn, **_kwargs):
+                seq_len = data["input_ids"].shape[1] - 1
+                return {"next_token_logprobs": logits[:, :seq_len]}, data
+
+            loss_fn = SequencePackingLossWrapper(
+                loss_fn=self.loss_fn,
+                prepare_fn=_prepare_precomputed,
+                cu_seqlens_q=cu_seqlens_q_cpu,
+                cu_seqlens_q_padded=cu_seqlens_q_cpu,
+            )
+            return loss_fn(
+                padded_logprobs,
+                data_dict,
+                global_valid_seqs,
+                global_valid_toks,
+            )
+
+        return self.loss_fn(
+            next_token_logprobs=token_logprobs,
+            data=data_dict,
+            global_valid_seqs=global_valid_seqs,
+            global_valid_toks=global_valid_toks,
+        )
+
 
 class LogprobsPostProcessor:
     """Post-processor for computing log probabilities from model outputs."""
@@ -971,6 +1156,26 @@ class LogprobsPostProcessor:
                 token_logprobs = self._compute_local_logprobs(
                     logits, processed_inputs.input_ids
                 )
+
+        return self.finalize_local_logprobs(
+            token_logprobs,
+            data_dict,
+            processed_inputs,
+            original_batch_size,
+            original_seq_len,
+        )
+
+    def finalize_local_logprobs(
+        self,
+        token_logprobs: torch.Tensor,
+        data_dict: BatchedDataDict[Any],
+        processed_inputs: ProcessedInputs,
+        original_batch_size: int,
+        original_seq_len: int,
+    ) -> torch.Tensor:
+        """Prepend BOS slot, unpack or zero-mask padding, and return [B, S] logprobs."""
+        input_lengths = data_dict["input_lengths"]
+        seq_len = processed_inputs.seq_len
 
         # Prepend 0 for first token to maintain sequence length
         token_logprobs = torch.cat(
