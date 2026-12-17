@@ -5207,15 +5207,28 @@ def _module(**children: Any) -> torch.nn.Module:
 
 
 def _language_model(routers: dict[str, torch.nn.Module]) -> torch.nn.Module:
-    """Decoder routers at the layer and nested under it, plus MTP routers."""
+    """Decoder routers at the layer and nested under it, plus MTP routers.
+
+    Two decoder MoEs, one in a shortcut block, also hold a non-router ``experts`` weight.
+    """
     return _module(
         decoder=_module(
             layers=torch.nn.ModuleList(
                 [
-                    _module(mlp=_module(router=routers["decoder_qb"])),
+                    _module(
+                        mlp=_module(
+                            router=routers["decoder_qb"],
+                            experts=torch.nn.Linear(4, 4, bias=False),
+                        )
+                    ),
                     _module(mlp=_module(router=routers["decoder_aux"])),
                     _module(
-                        moe_layer=_module(mlp=_module(router=routers["nested_qb"]))
+                        moe_layer=_module(
+                            mlp=_module(
+                                router=routers["nested_qb"],
+                                experts=torch.nn.Linear(4, 4, bias=False),
+                            )
+                        )
                     ),
                 ]
             )
@@ -5275,6 +5288,9 @@ class TestFreezeMoeRouterWeights:
         assert not routers["nested_qb"].weight.requires_grad
         assert routers["mtp_qb"].weight.requires_grad
         assert routers["mtp_aux"].weight.requires_grad
+        layers = language.decoder.layers
+        assert layers[0].mlp.experts.weight.requires_grad
+        assert layers[2].moe_layer.mlp.experts.weight.requires_grad
 
     def test_freezes_every_model_chunk(self):
         # Virtual pipeline parallelism gives each rank several model chunks.
