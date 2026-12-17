@@ -634,6 +634,8 @@ class ModelOptNvFp4PerTokenFusedMoE(ModelOptNvFp4FusedMoE):
             routing_tables=layer._expert_routing_tables(),
             per_token_activation=True,
         )
+        # Same order as vLLM 0.35's ModelOptNvFp4FusedMoE.
+        self.moe_kernel.fused_experts.keep_constants(layer)
         self.moe_kernel.fused_experts.process_weights_after_loading(layer)
 
 

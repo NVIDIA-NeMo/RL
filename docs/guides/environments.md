@@ -204,7 +204,7 @@ NeMo Gym's `code_gen` environment runs each candidate program's tests in a fresh
 | `OPENSANDBOX_DOMAIN` | The OpenSandbox endpoint, for example `https://opensandbox.example.com`. If unset, the provider uses an in-cluster address that works only inside the OpenSandbox Kubernetes cluster. |
 | `OPENSANDBOX_API_KEY` | Your OpenSandbox access key. If unset, the config fails to load. Only NeMo Gym reads it, so it stays out of the configuration NeMo RL logs. |
 
-To run without OpenSandbox, for example for a local test, remove the `opensandbox.yaml` entry from `env.nemo_gym.config_paths` and grade `code_gen` with Gym's local provider:
+To run without OpenSandbox, for example for a local test, remove the `opensandbox.yaml` entry from `env.nemo_gym.config_paths`, grade `code_gen` with Gym's local provider, and route its Environment Server through `legacy_agent`. The bundled `code_gen` Environment Server grades in a sandbox with no network access, which the local provider cannot apply:
 
 ```yaml
 env:
@@ -214,6 +214,14 @@ env:
         code_gen:
           sandbox_provider: {local: {}}
           sandbox_config: {image: local}
+    code_gen_environment_server:
+      environment_servers:
+        _delete_key: single_agent_turn_legacy
+        legacy_agent:
+          entrypoint: app.py
+          agent_server:
+            type: responses_api_agents
+            name: code_gen_simple_agent
 ```
 
 The local provider runs the model's code directly on the host, without isolation. Use it only for tests.
