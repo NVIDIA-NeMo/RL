@@ -366,13 +366,18 @@ def _require_nemo_gym_response_without_capture(
 
 
 def _normalize_nemo_gym_episode_result(
-    row: dict, reply: Any, *, token_capture_enabled: bool = False
+    row: dict,
+    reply: Any,
+    *,
+    token_capture_enabled: bool = False,
+    skip_postprocess: bool = False,
 ) -> dict:
     """Validate an episode reply and retain its training result and IDs.
 
     Replies to flat rows and successful flat compatibility-server replies are
     opaque and must not be unwrapped just because a verifier returns a field
     called ``result``. Reported episode failures are exceptions, never scored rollouts.
+    Validation skips the response requirement for reconstructing training tokens.
     """
     if not is_nemo_gym_task(row):
         return reply
@@ -400,9 +405,10 @@ def _normalize_nemo_gym_episode_result(
             if reply.get("_ng_failure_terminal"):
                 raise GymTerminalEpisodeFailure(detail)
             raise GymTransportError(detail)
-        _require_nemo_gym_response_without_capture(
-            row, reply, token_capture_enabled=token_capture_enabled
-        )
+        if not skip_postprocess:
+            _require_nemo_gym_response_without_capture(
+                row, reply, token_capture_enabled=token_capture_enabled
+            )
         return reply
 
     # Gym is only installed in the rollout worker's optional environment.
@@ -452,9 +458,10 @@ def _normalize_nemo_gym_episode_result(
         raise RolloutDataFailure(
             "NeMo-Gym episode training results must contain a finite scalar reward"
         )
-    _require_nemo_gym_response_without_capture(
-        row, result, token_capture_enabled=token_capture_enabled
-    )
+    if not skip_postprocess:
+        _require_nemo_gym_response_without_capture(
+            row, result, token_capture_enabled=token_capture_enabled
+        )
     return {
         **result,
         "_ng_episode_id": response.episode_id.model_dump(),
@@ -1955,6 +1962,8 @@ Depending on your data shape, you may want to change these values."""
         timer_prefix: str,
         deduplicate_multimodal_data: bool = False,
         per_prompt: bool = False,
+        *,
+        skip_postprocess: bool = False,
     ) -> AsyncGenerator[
         tuple[int, dict | None, dict, dict | None] | GymAdmissionClosed | GymRowFailure,
         None,
@@ -1976,6 +1985,7 @@ Depending on your data shape, you may want to change these values."""
         wall clock they happened in.
 
         Args:
+            skip_postprocess: Return scored Gym responses without training postprocessing.
             per_prompt: Whether the caller dispatches this once per prompt.
                 Decided by the caller because ``in_per_prompt_scope`` reads a
                 ``ContextVar`` in the calling process, and this is a separate
@@ -2014,6 +2024,7 @@ Depending on your data shape, you may want to change these values."""
                 nemo_gym_examples,
                 timer_prefix,
                 deduplicate_multimodal_data,
+                skip_postprocess=skip_postprocess,
             )
             try:
                 while True:
@@ -2031,6 +2042,8 @@ Depending on your data shape, you may want to change these values."""
         nemo_gym_examples: list[dict],
         timer_prefix: str,
         deduplicate_multimodal_data: bool = False,
+        *,
+        skip_postprocess: bool = False,
     ) -> AsyncGenerator[
         tuple[int, dict | None, dict, dict | None] | GymAdmissionClosed | GymRowFailure,
         None,
@@ -2137,6 +2150,7 @@ Depending on your data shape, you may want to change these values."""
                         nemo_gym_row,
                         nemo_gym_result,
                         token_capture_enabled=capture_mode,
+                        skip_postprocess=skip_postprocess,
                     )
                 except (GymTransportError, RolloutDataFailure) as error:
                     return nemo_gym_row, error
@@ -2158,7 +2172,9 @@ Depending on your data shape, you may want to change these values."""
             # they keep streaming, and the caller unwinds this one row.
             return nemo_gym_row, failure
 
-        capture_mode = self._forest_training or self._token_capture_enabled
+        capture_mode = (
+            self._forest_training or self._token_capture_enabled
+        ) and not skip_postprocess
         active_postprocessors = 0
 
         async def finish_capture(
@@ -2213,7 +2229,11 @@ Depending on your data shape, you may want to change these values."""
                         finish_row(attribution_key),
                     )
                     continue
-                if not capture_mode:
+                if skip_postprocess:
+                    nemo_rl_result = self._skipped_capture_result(
+                        nemo_gym_row, nemo_rl_result
+                    )
+                elif not capture_mode:
                     with timer.time(label=f"{timer_prefix}/postprocess_results"):
                         nemo_rl_result = self._postprocess_nemo_gym_to_nemo_rl_result(
                             nemo_gym_row,
@@ -2242,6 +2262,7 @@ Depending on your data shape, you may want to change these values."""
                 task.cancel()
             if capture_tasks:
                 await asyncio.gather(*capture_tasks, return_exceptions=True)
+            if capture_tasks or skip_postprocess:
                 # Older Gym returns a plain iterator; newer versions expose
                 # client-task cleanup. Neither acknowledges server-side writes.
                 close = getattr(nemo_gym_result_iterator, "aclose", None)
@@ -2301,7 +2322,7 @@ Depending on your data shape, you may want to change these values."""
         """Return a skipped rollout's Gym result with no tokens and ``receipt=None``.
 
         Gym captured none of its model calls, so there is no manifest to read.
-        Nothing reads this yet; single-controller validation (#5044) must use ``full_result``.
+        SingleController validation reads the reward from ``full_result``.
         """
         return {
             "message_log": [],
