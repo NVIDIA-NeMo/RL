@@ -32,6 +32,7 @@ checkpointing:
   save_period: 50
   checkpoint_must_save_by: null
   save_optimizer: true
+  publish_hooks: []
   # pretrained_checkpoint: load weights from an existing megatron-bridge or
   # Megatron-LM checkpoint instead of converting from HuggingFace.
   # pretrained_checkpoint:
@@ -41,6 +42,7 @@ checkpointing:
 policy:
   model_name: "meta-llama/Llama-3.2-1B-Instruct"
   tokenizer:
+    use_gigatoken: false # Accelerate text encoding in the driver and Megatron HTTP server (requires mcore).
     name: "meta-llama/Llama-3.2-1B-Instruct"
     chat_template_kwargs: null # can be used to pass kwargs to the chat template, e.g., enable_thinking=true
 
