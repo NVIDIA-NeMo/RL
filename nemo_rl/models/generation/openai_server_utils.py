@@ -22,7 +22,7 @@ token-in/token-out via ``generate(input_ids)`` and never re-templates messages,
 so it has no retokenization drift to correct.
 """
 
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -71,9 +71,29 @@ def replace_prefix_tokens(
     ).token_ids
 
 
+ThinkingMarkers = tuple[int, int, int, int]
+
+
+def thinking_marker_ids(tokenizer: Any) -> ThinkingMarkers | None:
+    """Resolve the ChatML turn and thinking delimiters for local or remote splicing."""
+    get_vocab = getattr(tokenizer, "get_added_vocab", None)
+    if not callable(get_vocab):
+        return None
+    try:
+        added = get_vocab()
+    except NotImplementedError:
+        return None
+    if not isinstance(added, Mapping):
+        return None
+    names = ("<|im_start|>", "<think>", "</think>", "<|im_end|>")
+    if not all(name in added for name in names):
+        return None
+    return added[names[0]], added[names[1]], added[names[2]], added[names[3]]
+
+
 def _needs_thinking_close(
     *,
-    tokenizer: Any,
+    markers: ThinkingMarkers | None,
     sampled: list[int],
     history: list[int],
     rendered: list[int],
@@ -81,17 +101,16 @@ def _needs_thinking_close(
     stops: Collection[int],
 ) -> bool:
     """Keep a template-supplied closing tag only for an open thinking block in the last turn."""
-    if boundary < 1 or not hasattr(tokenizer, "get_added_vocab"):
+    if not markers or boundary < 1:
         return False
-    added = tokenizer.get_added_vocab()
-    markers = ("<|im_start|>", "<think>", "</think>", "<|im_end|>")
-    if not all(marker in added for marker in markers):
+    start, opening, closing, end = markers
+    if rendered[boundary - 1 : boundary + 1] != [closing, end]:
         return False
-    start, opening, closing, end = (added[marker] for marker in markers)
-    if rendered[boundary - 1 : boundary + 1] != [closing, end] or history[-2:] != [
-        closing,
-        end,
-    ]:
+    # Compare at the last turn boundary, before any trailing template separators.
+    history_end = next(
+        (i for i in range(len(history) - 1, -1, -1) if history[i] in stops), -1
+    )
+    if history_end < 1 or history[history_end - 1 : history_end + 1] != [closing, end]:
         return False
     # A prior turn's opening tag cannot authorize a close in this one.
     for token in reversed(sampled):
@@ -109,6 +128,7 @@ def splice_prefix_tokens(
     template_prefix_token_ids: list[int],
     template_token_ids: list[int],
     eos_token_id: int | Collection[int],
+    thinking_markers: ThinkingMarkers | None = None,
 ) -> PrefixSplice:
     """This is a subroutine used inside the OpenAI-compatible Chat Completion server.
 
@@ -228,7 +248,7 @@ def splice_prefix_tokens(
         raise AssertionError(message)
 
     if not model_ended_on_eos and _needs_thinking_close(
-        tokenizer=tokenizer,
+        markers=thinking_markers or thinking_marker_ids(tokenizer),
         sampled=model_prefix_token_ids,
         history=template_prefix_token_ids,
         rendered=template_token_ids,

@@ -19,6 +19,7 @@ from nemo_rl.models.generation.openai_server_utils import (
     PrefixSplice,
     replace_prefix_tokens,
     splice_prefix_tokens,
+    thinking_marker_ids,
 )
 
 
@@ -254,3 +255,41 @@ def test_no_marker_inference_from_ids_alone() -> None:
         eos_token_id=11,
     )
     assert splice.token_ids == [10, 12, 80, 11, 10]
+
+
+@pytest.mark.parametrize("separator", [[], [198], [198, 198]])
+@pytest.mark.parametrize("history_end", [[72, 99], [99], [72, 100]])
+def test_local_and_remote_splices_agree_at_last_history_stop(
+    separator: list[int], history_end: list[int]
+) -> None:
+    class Tokenizer:
+        def get_added_vocab(self) -> dict[str, int]:
+            return {"<|im_start|>": 70, "<think>": 71, "</think>": 72, "<|im_end|>": 99}
+
+    tokenizer = Tokenizer()
+    prefix = [70, 42, 71, 80]
+    template = [70, 42, 71, 88, 72, 99, *separator, 70, 83, 99]
+    history = [70, 42, 71, 88, *history_end, *separator]
+
+    def splice(local: bool) -> PrefixSplice:
+        return splice_prefix_tokens(
+            tokenizer=tokenizer if local else None,
+            thinking_markers=None if local else thinking_marker_ids(tokenizer),
+            model_prefix_token_ids=prefix,
+            template_prefix_token_ids=history,
+            template_token_ids=template,
+            eos_token_id={99, 100},
+        )
+
+    cut = 4 if history_end == [72, 99] else 5
+    assert (
+        splice(True) == splice(False) == PrefixSplice(prefix + template[cut:], 4, cut)
+    )
+
+
+def test_tokenizer_without_added_token_mapping() -> None:
+    class Tokenizer:
+        def get_added_vocab(self) -> dict[str, int]:
+            raise NotImplementedError
+
+    assert thinking_marker_ids(Tokenizer()) is None
