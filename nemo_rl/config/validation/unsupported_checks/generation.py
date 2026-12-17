@@ -27,6 +27,8 @@ from nemo_rl.config.utils import (
     is_async_grpo_enabled,
     is_async_ppo_enabled,
     is_automodel_enabled,
+    is_megatron_enabled,
+    uses_async_rollouts,
 )
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
@@ -46,6 +48,12 @@ def _check_vllm_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None
     router_replay = policy.get("router_replay") if policy is not None else None
     async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
     async_ppo_enabled = is_async_ppo_enabled(config, entrypoint=entrypoint)
+    megatron = policy.get("megatron_cfg") if policy else None
+    automodel = policy.get("automodel_cfg") if policy else None
+    megatron_enabled = is_megatron_enabled(megatron)
+    automodel_enabled = is_automodel_enabled(automodel)
+    kv_cache_dtype = vllm.get("kv_cache_dtype", "auto")
+    refit_transport = generation.get("refit_transport")
     if entrypoint == EntryPoint.EVAL:
         path = "generation"
     else:
@@ -72,6 +80,44 @@ def _check_vllm_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None
             feature="FP8 KV-scale synchronization",
             condition="using async PPO",
             suggestion="set policy.generation.vllm_cfg.kv_cache_dtype=auto.",
+        )
+
+    # fp8 kv cache
+    if (
+        entrypoint == EntryPoint.GRPO
+        and kv_cache_dtype in REFITTABLE_FP8_KV_CACHE_DTYPES
+    ) or (entrypoint == EntryPoint.PPO and kv_cache_dtype.startswith("fp8")):
+        # automodel
+        if automodel_enabled:
+            raise_unsupported_feature(
+                feature="the Automodel backend",
+                condition="using FP8 KV cache",
+                suggestion="use Megatron or set policy.generation.vllm_cfg.kv_cache_dtype=auto.",
+            )
+
+        # async rollouts
+        if uses_async_rollouts(config, generation):
+            raise_unsupported_feature(
+                feature="async rollouts",
+                condition="using FP8 KV cache",
+                suggestion="set policy.generation.vllm_cfg.kv_cache_dtype=auto.",
+            )
+
+        # pipeline parallelism
+        if megatron_enabled and megatron["pipeline_model_parallel_size"] != 1:
+            raise_unsupported_feature(
+                feature="pipeline parallelism",
+                condition="using FP8 KV cache",
+                suggestion="set policy.megatron_cfg.pipeline_model_parallel_size=1.",
+            )
+
+    # ppo refit
+    if entrypoint == EntryPoint.PPO and refit_transport is not None:
+        raise_unsupported_feature(
+            feature=f"policy.generation.refit_transport={refit_transport}",
+            condition="using legacy PPO",
+            suggestion="set policy.generation.refit_transport=null.",
+            tracking_url="https://github.com/NVIDIA-NeMo/RL/issues/3275",
         )
 
     # real_quant
@@ -109,7 +155,16 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
     """Reject unsupported Megatron generation configurations."""
     # resolve config
     policy = get_policy_config(config)
+    generation = get_generation_config(config)
     router_replay = policy.get("router_replay") if policy is not None else None
+
+    # dynamo
+    if entrypoint == EntryPoint.GRPO and generation and generation.get("dynamo"):
+        raise_unsupported_feature(
+            feature="policy.generation.dynamo=true with backend=megatron",
+            condition="using legacy GRPO",
+            suggestion="use SingleController or disable Dynamo.",
+        )
 
     # router_replay
     if (

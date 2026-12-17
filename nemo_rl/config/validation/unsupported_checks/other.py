@@ -182,6 +182,23 @@ def _check_data_plane(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         )
 
 
+def _check_env(config: BaseModel, *, entrypoint: EntryPoint) -> None:
+    # resolve config
+    env = get_env_config(config)
+
+    # sample masking
+    if (
+        entrypoint in (EntryPoint.GRPO, EntryPoint.PPO, EntryPoint.DISTILLATION)
+        and env
+        and env.get("mask_sample_rules")
+    ):
+        raise_unsupported_feature(
+            feature="env.mask_sample_rules",
+            condition=f"using legacy {entrypoint.value}",
+            suggestion="use SingleController.",
+        )
+
+
 def check_other(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Check feature support in other configuration sections.
 
@@ -191,3 +208,4 @@ def check_other(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     _check_checkpointing(config, entrypoint=entrypoint)
     _check_data(config, entrypoint=entrypoint)
     _check_data_plane(config, entrypoint=entrypoint)
+    _check_env(config, entrypoint=entrypoint)

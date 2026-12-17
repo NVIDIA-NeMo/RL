@@ -26,7 +26,6 @@ from transformers import AutoConfig, AutoTokenizer
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
 from nemo_rl.algorithms.grpo import (
-    _raise_if_single_controller_masking_options_set,
     aggregate_rollout_metrics,
     refit_policy_generation,
 )
@@ -59,7 +58,6 @@ from nemo_rl.distributed.virtual_cluster import (
 from nemo_rl.environments.interfaces import EnvironmentInterface
 from nemo_rl.environments.nemo_gym import (
     build_nemo_gym_actors,
-    reject_turn_priority_without_nemo_gym,
     set_nemo_gym_log_dir,
     should_use_nemo_gym,
     validate_dataset_agent_coverage,
@@ -116,7 +114,6 @@ from nemo_rl.weight_sync.checkpoint_engine_config import (
 )
 from nemo_rl.weight_sync.factory import (
     create_weight_synchronizer,
-    validate_offload_policy_before_refit,
 )
 from nemo_rl.weight_sync.interfaces import initialize_refit_metadata
 
@@ -258,7 +255,6 @@ def setup(
     loss_config = master_config.loss_fn
     data_config = master_config.data
     env_configs = getattr(master_config, "env", {}) or {}
-    _raise_if_single_controller_masking_options_set(env_configs)
     distillation_config = master_config.distillation
     logger_config = master_config.logger
     cluster_config = master_config.cluster
@@ -278,7 +274,6 @@ def setup(
     configure_lora_refit(policy_config)
     # Refuse before any cluster, logger or data side effect.
     reject_megatron_dynamo_outside_single_controller(generation_config)
-    reject_turn_priority_without_nemo_gym(master_config)
     if generation_config["backend"] == "vllm":
         vllm_config = cast(VllmConfig, generation_config)
         normalize_nvfp4_pertoken_policy_config(
@@ -299,15 +294,6 @@ def setup(
         checkpoint_engine_config = checkpoint_engine_refit_config(vllm_config)
 
     offload_policy_before_refit = policy_config["offload_policy_before_refit"]
-    validate_offload_policy_before_refit(
-        enabled=offload_policy_before_refit,
-        megatron_enabled=bool(
-            (policy_config.get("megatron_cfg") or {}).get("enabled", False)
-        ),
-        generation_backend=generation_config["backend"],
-        colocated=generation_config["colocated"]["enabled"],
-        refit_transport=generation_config.get("refit_transport"),
-    )
 
     # Set random seed
     set_seed(distillation_config.seed)

@@ -772,13 +772,6 @@
       "severity": "error"
     },
     {
-      "column": 49,
-      "path": "nemo_rl/algorithms/grpo.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `DataConfig` is not assignable to parameter `data_config` with type `dict[Unknown, Unknown]` in function `nemo_rl.data.datasets.utils.extract_necessary_env_names`",
-      "severity": "error"
-    },
-    {
       "column": 20,
       "path": "nemo_rl/algorithms/grpo.py",
       "name": "unsupported-operation",
@@ -2102,13 +2095,6 @@
       "severity": "error"
     },
     {
-      "column": 74,
-      "path": "nemo_rl/algorithms/ppo.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `DataConfig` is not assignable to parameter `data_config` with type `dict[Unknown, Unknown]` in function `nemo_rl.data.datasets.utils.extract_necessary_env_names`",
-      "severity": "error"
-    },
-    {
       "column": 41,
       "path": "nemo_rl/algorithms/ppo.py",
       "name": "bad-index",
@@ -2715,13 +2701,6 @@
       "path": "nemo_rl/data/utils.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `Any | None` is not assignable to parameter `data_config` with type `DataConfig` in function `get_train_dataset_name`",
-      "severity": "error"
-    },
-    {
-      "column": 53,
-      "path": "nemo_rl/data/utils.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `DataConfig` is not assignable to parameter `data_config` with type `dict[Unknown, Unknown]` in function `nemo_rl.data.datasets.utils.extract_necessary_env_names`",
       "severity": "error"
     },
     {

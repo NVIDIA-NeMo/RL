@@ -103,6 +103,7 @@ from nemo_rl.algorithms.single_controller_utils.simulator import (
     validate_simulator_config,
 )
 from nemo_rl.algorithms.utils import set_seed
+from nemo_rl.config.utils import get_required_env_names
 from nemo_rl.data import DataConfig, ResponseDatasetConfig
 from nemo_rl.data.captured_media import media_capture_family
 from nemo_rl.data.collate_fn import rl_collate_fn
@@ -112,7 +113,6 @@ from nemo_rl.data.multimodal_utils import (
     per_token_multimodal_schema,
 )
 from nemo_rl.data.utils import (
-    extract_necessary_env_names,
     load_dataloader_state,
     setup_response_data,
 )
@@ -651,7 +651,7 @@ def _reward_model_reservation(master_config: MasterConfig) -> tuple[int, int]:
     the node with the student; on more, it takes whole nodes. NeMo-Gym runs build
     no native environments, so they reserve nothing.
     """
-    env_names = extract_necessary_env_names(cast(dict[str, Any], master_config.data))
+    env_names = get_required_env_names(master_config.data)
     if "reward_model" not in env_names or should_use_nemo_gym(master_config):
         return 0, 0
     resources = master_config.env["reward_model"]["resources"]
@@ -1718,24 +1718,6 @@ def setup_single_controller(
     else:
         nvfp4_entry_point = "single_controller"
     normalize_nvfp4_pertoken_policy_config(policy_config, entry_point=nvfp4_entry_point)
-
-    # Every nccl_reshard precondition, checked once, here, before any GPU work.
-    #
-    # This guard existed but had exactly one production caller -- grpo.setup -- which the
-    # single-controller path does not go through: run_single_controller goes straight
-    # to setup_single_controller. So on SC none of it was enforced, and a config violating
-    # e.g. colocated.enabled or enable_eplb got as far as the first refit before anything
-    # noticed. This PR makes that worse rather than better: recovery rebuilds the reshard
-    # communicators, so a bad config now has a second, later chance to fail.
-    #
-    # Deliberately after validate_single_controller_config, so the SC-specific errors a
-    # reader is more likely to have caused come first.
-    if generation_config.get("refit_transport") == "nccl_reshard":
-        from nemo_rl.weight_sync.nccl_reshard_utils import (
-            check_nccl_reshard_refit_support,
-        )
-
-        check_nccl_reshard_refit_support(master_config)
 
     if dp_config is None or not dp_config.get("enabled", False):
         raise ValueError(

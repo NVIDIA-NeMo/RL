@@ -60,6 +60,10 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     validate_single_controller_config,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.algo import check_common
+from nemo_rl.config.validation.incompatible_checks.generation import (
+    check_generation as check_generation_compatibility,
+)
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.config.validation.unsupported_checks.algo import check_single_controller
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
@@ -348,9 +352,9 @@ class TestPPOValidation:
         mc.ppo.invalid_tool_call_advantage = -5.0
 
         with pytest.raises(
-            ValueError, match="active algorithm block require the NeMo-Gym"
+            ValueError, match="ppo.invalid_tool_call_advantage.*NeMo-Gym"
         ):
-            validate_single_controller_config(mc)
+            check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize("missing", ["value", "value_loss_fn"])
     def test_rejects_ppo_without_its_critic_blocks(self, missing):
@@ -702,11 +706,12 @@ class TestPPOValidation:
         mc = self._warmup_ckpt_config(constant_structure=True)
 
         with pytest.raises(ValueError, match="ckpt_assume_constant_structure=true"):
-            validate_single_controller_config(mc)
+            check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_accepts_varying_ckpt_structure_with_warmup(self):
-        validate_single_controller_config(
-            self._warmup_ckpt_config(constant_structure=False)
+        check_common(
+            self._warmup_ckpt_config(constant_structure=False),
+            entrypoint=EntryPoint.SINGLE_CONTROLLER,
         )
 
     @staticmethod
@@ -816,14 +821,10 @@ class TestPPOValidation:
         mc.grpo.length_penalty = LengthPenaltyConfig()
         mc.env = {"should_use_nemo_gym": use_gym}
         if use_gym:
-            mc.policy["generation"]["vllm_cfg"] = {
-                "async_engine": True,
-                "expose_http_server": True,
-            }
-            validate_single_controller_config(mc)
+            check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
         else:
             with pytest.raises(ValueError, match="length_penalty requires"):
-                validate_single_controller_config(mc)
+                check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize("use_gym", [False, True])
     def test_prioritize_later_turns_requires_gym(self, use_gym):
@@ -836,12 +837,14 @@ class TestPPOValidation:
         }
         mc.policy["generation"]["vllm_kwargs"] = {"scheduling_policy": "priority"}
         if use_gym:
-            validate_single_controller_config(mc)
+            check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
         else:
             with pytest.raises(
                 ValueError, match="prioritize_later_turns requires NeMo-Gym"
             ):
-                validate_single_controller_config(mc)
+                check_generation_compatibility(
+                    mc, entrypoint=EntryPoint.SINGLE_CONTROLLER
+                )
 
     @pytest.mark.parametrize("algorithm", ["grpo", "ppo"])
     def test_accepts_absent_length_penalty(self, algorithm: str):
@@ -1640,7 +1643,7 @@ class TestInLossSeqFilterForPPO:
         mc.ppo.adv_estimator.normalize_advantages = True
 
         with pytest.raises(ValueError, match="normalize_advantages"):
-            validate_single_controller_config(mc)
+            check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
         mc.loss_fn.seq_logprob_error_in_loss = False
         validate_single_controller_config(mc)
@@ -1661,14 +1664,14 @@ class TestInLossSeqFilterForPPO:
         mc.ppo.ppo_epochs = 4
 
         with pytest.raises(ValueError, match="requires ppo.ppo_epochs=1"):
-            validate_single_controller_config(mc)
+            check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_rejects_kl_in_reward(self) -> None:
         mc = _in_loss_ppo_config()
         mc.loss_fn.use_kl_in_reward = True
 
         with pytest.raises(ValueError, match="without use_kl_in_reward"):
-            validate_single_controller_config(mc)
+            check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_dynamic_sampling_rejects_weight_fifo():

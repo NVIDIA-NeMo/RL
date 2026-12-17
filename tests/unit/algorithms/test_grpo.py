@@ -15,7 +15,7 @@
 import math
 import os
 from concurrent.futures import Future
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -59,17 +59,11 @@ from nemo_rl.algorithms.grpo import (
     _logprob_sample_mask,
     _maybe_restore_async_replay_buffer_checkpoint,
     _needs_hf_refit_handshake,
-    _raise_if_length_penalty_enabled_without_nemo_gym,
-    _raise_if_reward_penalties_enabled_without_nemo_gym,
-    _raise_if_single_controller_masking_options_set,
     _resolve_logprob_skip_flags,
-    _resolve_message_level_advantage_penalties,
     _restore_adaptive_loss_state,
     _save_async_replay_buffer_checkpoint,
     _shutdown_completed_nemo_gym_startup,
     _startup_pipeline_ready,
-    _validate_seq_logprob_error_in_loss,
-    _validate_use_kl_in_reward_compat,
     aggregate_rollout_metrics,
     async_grpo_train,
     compute_and_apply_seq_logprob_error_masking,
@@ -99,7 +93,11 @@ from nemo_rl.algorithms.utils import (
 )
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
+from nemo_rl.config.validation.incompatible_checks.algo import check_common
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
+from nemo_rl.config.validation.unsupported_checks.algo import (
+    check_common as check_common_support,
+)
 from nemo_rl.config.validation.unsupported_checks.algo import check_grpo
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.config.validation.unsupported_checks.other import check_other
@@ -1448,14 +1446,9 @@ def test_apply_configured_message_level_advantage_penalties_uses_config(
     master_config.grpo.invalid_tool_call_advantage = -4.0
     master_config.grpo.malformed_thinking_advantage = -6.0
 
-    with patch(
-        "nemo_rl.algorithms.grpo.should_use_nemo_gym", return_value=True
-    ) as should_use_nemo_gym:
-        _apply_configured_message_level_advantage_penalties(
-            train_data, message_logs, master_config, log_config=True
-        )
-
-    should_use_nemo_gym.assert_called_once_with(master_config)
+    _apply_configured_message_level_advantage_penalties(
+        train_data, message_logs, master_config, log_config=True
+    )
     torch.testing.assert_close(
         train_data["advantages"], torch.tensor([[0.0, -4.0, -4.0]])
     )
@@ -1464,26 +1457,14 @@ def test_apply_configured_message_level_advantage_penalties_uses_config(
     assert "Malformed thinking advantage: -6.0" in captured.out
 
 
-def test_resolve_message_level_advantage_penalties_requires_nemo_gym(
-    mock_grpo_components,
-):
-    master_config = mock_grpo_components["master_config"]
-    master_config.grpo.invalid_tool_call_advantage = -5.0
-
-    with patch("nemo_rl.algorithms.grpo.should_use_nemo_gym", return_value=False):
-        with pytest.raises(ValueError, match="NeMo-Gym path"):
-            _resolve_message_level_advantage_penalties(master_config)
+def test_message_level_advantage_penalties_require_nemo_gym(grpo_validation_config):
+    grpo_validation_config.grpo.invalid_tool_call_advantage = -5.0
+    with pytest.raises(ValueError, match="NeMo-Gym path"):
+        check_incompatible_config(grpo_validation_config, entrypoint=EntryPoint.GRPO)
 
 
-def test_raise_if_reward_penalties_enabled_without_nemo_gym_noops_when_all_flags_false(
-    mock_grpo_components,
-):
-    master_config = mock_grpo_components["master_config"]
-    master_config.reward_penalties = RewardPenaltyConfig()
-
-    _raise_if_reward_penalties_enabled_without_nemo_gym(
-        master_config, enable_nemo_gym=False
-    )
+def test_default_penalties_allow_native_rollouts(grpo_validation_config):
+    check_incompatible_config(grpo_validation_config, entrypoint=EntryPoint.GRPO)
 
 
 def test_completed_nemo_gym_startup_is_shutdown_after_sibling_failure():
@@ -1505,91 +1486,37 @@ def test_completed_nemo_gym_startup_is_shutdown_after_sibling_failure():
         "penalize_malformed_think_tag",
     ],
 )
-def test_raise_if_reward_penalties_enabled_without_nemo_gym_raises(
-    mock_grpo_components,
-    penalty_flag,
-):
-    master_config = mock_grpo_components["master_config"]
-    penalty_kwargs: dict[str, Any] = {penalty_flag: True}
+def test_reward_penalties_require_nemo_gym(grpo_validation_config, penalty_flag):
+    config = grpo_validation_config
+    penalty_kwargs = {penalty_flag: True}
     if penalty_flag == "penalize_unwanted_tokens":
         penalty_kwargs["token_ids"] = {"unwanted": [2]}
-    master_config.reward_penalties = RewardPenaltyConfig(**penalty_kwargs)
-
+    config.reward_penalties = RewardPenaltyConfig(**penalty_kwargs)
     with pytest.raises(ValueError, match="reward_penalties require the NeMo-Gym path"):
-        _raise_if_reward_penalties_enabled_without_nemo_gym(
-            master_config, enable_nemo_gym=False
-        )
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+    config.env["should_use_nemo_gym"] = True
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
 
 
-def test_raise_if_reward_penalties_enabled_without_nemo_gym_allows_nemo_gym(
-    mock_grpo_components,
-):
-    master_config = mock_grpo_components["master_config"]
-    master_config.reward_penalties = RewardPenaltyConfig(
-        penalize_empty_final_answer=True
-    )
-
-    _raise_if_reward_penalties_enabled_without_nemo_gym(
-        master_config, enable_nemo_gym=True
-    )
-
-
-def test_raise_if_single_controller_masking_options_set_noops_on_defaults(
-    mock_grpo_components,
-):
-    _raise_if_single_controller_masking_options_set(
-        mock_grpo_components["master_config"].env
-    )
-
-
-def test_raise_if_single_controller_masking_options_set_rejects_rules(
-    mock_grpo_components,
-):
-    master_config = mock_grpo_components["master_config"]
-    master_config.env["mask_sample_rules"] = [
+def test_grpo_rejects_mask_sample_rules(grpo_validation_config):
+    config = grpo_validation_config
+    check_other(config, entrypoint=EntryPoint.GRPO)
+    config.env["mask_sample_rules"] = [
         {"field": "evaluation_completed", "equals": False}
     ]
-
-    with pytest.raises(ValueError, match="SingleController"):
-        _raise_if_single_controller_masking_options_set(master_config.env)
-
-
-def test_raise_if_length_penalty_enabled_without_nemo_gym_noops_when_unset(
-    mock_grpo_components,
-):
-    master_config = mock_grpo_components["master_config"]
-    master_config.grpo.length_penalty = None
-
-    _raise_if_length_penalty_enabled_without_nemo_gym(
-        master_config, enable_nemo_gym=False
-    )
+    with pytest.raises(ValueError, match="mask_sample_rules.*SingleController"):
+        check_other(config, entrypoint=EntryPoint.GRPO)
 
 
-def test_raise_if_length_penalty_enabled_without_nemo_gym_raises(
-    mock_grpo_components,
-):
-    master_config = mock_grpo_components["master_config"]
-    master_config.grpo.length_penalty = LengthPenaltyConfig.model_validate(
-        {"default": {"total_bonus": 0.1}}
-    )
-
+def test_length_penalty_requires_nemo_gym(grpo_validation_config):
+    config = grpo_validation_config
+    config.grpo.length_penalty = LengthPenaltyConfig(default={"total_bonus": 0.1})
     with pytest.raises(ValueError, match="grpo.length_penalty requires the NeMo-Gym"):
-        _raise_if_length_penalty_enabled_without_nemo_gym(
-            master_config, enable_nemo_gym=False
-        )
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
 
-
-def test_raise_if_length_penalty_enabled_without_nemo_gym_allows_nemo_gym(
-    mock_grpo_components,
-):
-    master_config = mock_grpo_components["master_config"]
-    master_config.grpo.length_penalty = LengthPenaltyConfig.model_validate(
-        {"default": {"total_bonus": 0.1}}
-    )
-
-    _raise_if_length_penalty_enabled_without_nemo_gym(
-        master_config, enable_nemo_gym=True
-    )
+    config.env["should_use_nemo_gym"] = True
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
 
 
 @pytest.mark.parametrize(
@@ -4304,9 +4231,8 @@ def test_dapo_dynamic_sampling_filters_on_raw_metric_after_overlong_shaping(
     ("async_enabled", "recompute"),
     [(None, None), (False, False), (False, True), (True, False), (True, True)],
 )
-def test_setup_megatron_kv_consistency_only_applies_to_async_grpo(
+def test_megatron_kv_consistency_only_applies_to_async_grpo(
     mock_grpo_components: dict[str, Any],
-    monkeypatch: pytest.MonkeyPatch,
     kv_cache_mode: str,
     async_enabled: bool | None,
     recompute: bool | None,
@@ -4326,37 +4252,17 @@ def test_setup_megatron_kv_consistency_only_applies_to_async_grpo(
     master_config.policy.update(
         model_name="test-model",
         automodel_cfg={"enabled": False},
-        megatron_cfg={"enabled": False},
+        megatron_cfg={"enabled": True},
     )
     master_config.policy["generation"].update(
         backend="megatron",
         mcore_generation_config={"kv_cache_management_mode": kv_cache_mode},
     )
-    checkpointer = MagicMock()
-    checkpointer.get_latest_checkpoint_path.return_value = None
-    checkpointer.load_training_info.return_value = None
-    checkpointer.get_resume_paths.return_value = (None, None)
-    monkeypatch.setattr(grpo_mod, "Logger", MagicMock())
-    monkeypatch.setattr(grpo_mod, "CheckpointManager", lambda _config: checkpointer)
-    monkeypatch.setattr(grpo_mod, "StatefulDataLoader", MagicMock())
-    monkeypatch.setattr(grpo_mod, "RayVirtualCluster", MagicMock())
-    monkeypatch.setattr(
-        grpo_mod, "prepare_segment_topology", lambda *_args: (None, [], {})
-    )
-
-    class PolicyInitReached(Exception):
-        pass
-
-    policy_init = MagicMock(side_effect=PolicyInitReached)
-    monkeypatch.setattr(grpo_mod, "Policy", policy_init)
-    mismatch = async_enabled and recompute != (kv_cache_mode == "recompute")
-    with (
-        pytest.raises(ValueError, match="recompute_kv_cache_after_weight_updates")
-        if mismatch
-        else pytest.raises(PolicyInitReached)
-    ):
-        grpo_mod.setup(master_config, MagicMock(), MagicMock(), None)
-    assert policy_init.call_count == int(not mismatch)
+    if async_enabled and recompute != (kv_cache_mode == "recompute"):
+        with pytest.raises(ValueError, match="recompute_kv_cache_after_weight_updates"):
+            check_incompatible_config(master_config, entrypoint=EntryPoint.GRPO)
+    else:
+        check_incompatible_config(master_config, entrypoint=EntryPoint.GRPO)
 
 
 @pytest.mark.parametrize(
@@ -4369,11 +4275,9 @@ def test_setup_megatron_kv_consistency_only_applies_to_async_grpo(
         ("auto", "bfloat16", None),
     ],
 )
-def test_setup_automodel_fp8_kv_cache_guard(
-    mock_grpo_components, monkeypatch, kv_cache_dtype, precision, error
+def test_automodel_fp8_kv_cache_guard(
+    mock_grpo_components, kv_cache_dtype, precision, error
 ):
-    import nemo_rl.algorithms.grpo as grpo_mod
-
     master_config = mock_grpo_components["master_config"]
     master_config.grpo.val_period = 0
     master_config.grpo.batch_multiplier = 1
@@ -4386,37 +4290,9 @@ def test_setup_automodel_fp8_kv_cache_guard(
     master_config.policy["generation"]["vllm_cfg"].update(
         async_engine=False, precision=precision, kv_cache_dtype=kv_cache_dtype
     )
-    checkpointer = MagicMock()
-    checkpointer.get_latest_checkpoint_path.return_value = None
-    checkpointer.load_training_info.return_value = None
-    checkpointer.get_resume_paths.return_value = (None, None)
-    monkeypatch.setattr(grpo_mod, "Logger", MagicMock())
-    monkeypatch.setattr(grpo_mod, "CheckpointManager", lambda _config: checkpointer)
-    monkeypatch.setattr(grpo_mod, "StatefulDataLoader", MagicMock())
-    monkeypatch.setattr(grpo_mod, "RayVirtualCluster", MagicMock())
-    monkeypatch.setattr(
-        grpo_mod, "prepare_segment_topology", lambda *_args: (None, [], {})
-    )
-
-    class GenerationInitReached(Exception):
-        pass
-
-    generation_init = MagicMock(side_effect=GenerationInitReached)
-    monkeypatch.setattr(grpo_mod, "VllmGeneration", generation_init)
-    policy_init = MagicMock(
-        side_effect=AssertionError("Policy initialization is unexpected")
-    )
-    monkeypatch.setattr(grpo_mod, "Policy", policy_init)
-
-    with (
-        pytest.raises(AssertionError, match=error)
-        if error
-        else pytest.raises(GenerationInitReached)
-    ):
-        grpo_mod.setup(master_config, MagicMock(), MagicMock(), None)
-
-    assert generation_init.call_count == int(error is None)
-    policy_init.assert_not_called()
+    with pytest.raises(ValueError, match=error) if error else nullcontext():
+        check_incompatible_config(master_config, entrypoint=EntryPoint.GRPO)
+        check_generation(master_config, entrypoint=EntryPoint.GRPO)
 
 
 def test_legacy_grpo_rejects_agent_overrides(mock_grpo_components):
@@ -4497,74 +4373,29 @@ def test_setup_restores_adaptive_ppo_clip_state_from_checkpoint(
     assert loss_fn.cur_adaptive_ppo_clip_k == 0.5
 
 
-def test_noncolocated_inference_requires_explicit_gpus_per_node_single_node(
-    mock_grpo_components,
+@pytest.mark.parametrize("nodes", [1, 2])
+def test_noncolocated_inference_requires_explicit_gpus_per_node(
+    grpo_validation_config, nodes
 ):
-    """Test that non-colocated inference requires explicit gpus_per_node when policy_nodes=1."""
-    from unittest.mock import MagicMock, patch
-
-    from nemo_rl.algorithms.grpo import setup
-
-    master_config = mock_grpo_components["master_config"]
-    master_config.policy["generation"]["colocated"] = {
-        "enabled": False,  # Non-colocated
-        "resources": {
-            "gpus_per_node": None,  # This should trigger error
-            "num_nodes": None,
-        },
+    config = grpo_validation_config
+    config.cluster.num_nodes = nodes
+    config.policy["generation"]["colocated"] = {
+        "enabled": False,
+        "resources": {"gpus_per_node": None, "num_nodes": 1},
     }
-    master_config.grpo.val_period = 0
-    master_config.grpo.batch_multiplier = 1
-    master_config.cluster.num_nodes = 1  # Single node, so policy_nodes=1
-    master_config.cluster.gpus_per_node = 8
-    master_config.data["shuffle"] = False
-    master_config.data["num_workers"] = 1
-
-    tokenizer = MagicMock()
-    dataset = MagicMock()
-    dataset.__len__ = MagicMock(return_value=10)
-
-    # Mock everything we don't need to test
-    with (
-        patch("nemo_rl.algorithms.grpo.Logger") as mock_logger,
-        patch("nemo_rl.algorithms.grpo.CheckpointManager") as mock_checkpointer,
-        patch("nemo_rl.algorithms.grpo.StatefulDataLoader"),
-        pytest.raises(
-            AssertionError,
-            match="policy.generation.colocated.resources.gpus_per_node must be explicitly set",
-        ),
+    with pytest.raises(
+        ValueError, match="resources.gpus_per_node must be explicitly set"
     ):
-        # Configure mocks to skip checkpoint loading
-        mock_checkpointer.return_value.get_latest_checkpoint_path.return_value = None
-        setup(master_config, tokenizer, dataset, None)
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
 
 
-def test_megatron_engines_behind_dynamo_are_refused_outside_the_single_controller(
-    mock_grpo_components,
-):
-    """Legacy GRPO names the entrypoint to use before touching the config or cluster."""
-    from nemo_rl.algorithms.grpo import setup
-
-    master_config = mock_grpo_components["master_config"]
-    master_config.policy["generation"] = {
-        "backend": "megatron",
-        "dynamo": True,
-        "mcore_generation_config": {},
-    }
-
-    with (
-        patch("nemo_rl.algorithms.grpo.Logger") as mock_logger,
-        pytest.raises(
-            NotImplementedError, match="runs only under the SingleController"
-        ),
-    ):
-        setup(
-            master_config,
-            tokenizer=MagicMock(),
-            dataset=MagicMock(),
-            val_dataset=None,
-        )
-    mock_logger.assert_not_called()
+def test_grpo_rejects_megatron_engines_behind_dynamo(grpo_validation_config):
+    config = grpo_validation_config
+    config.policy["generation"].update(
+        backend="megatron", dynamo=True, mcore_generation_config={}
+    )
+    with pytest.raises(ValueError, match="dynamo=true.*SingleController"):
+        check_generation(config, entrypoint=EntryPoint.GRPO)
 
 
 def test_setup_hands_the_vllm_http_server_api_key_to_nemo_gym(monkeypatch) -> None:
@@ -4710,103 +4541,54 @@ def test_setup_hands_the_vllm_http_server_api_key_to_nemo_gym(monkeypatch) -> No
     assert gym_kwargs["policy_api_key"] == "per-job-key"
 
 
-def test_noncolocated_inference_requires_explicit_gpus_per_node_multi_node(
-    mock_grpo_components,
+def test_grpo_teacher_budget_accounts_for_overrides_and_shared_checkpoints(
+    grpo_validation_config,
 ):
-    """Test that non-colocated inference requires explicit gpus_per_node when policy_nodes>1."""
-    from unittest.mock import MagicMock, patch
-
-    from nemo_rl.algorithms.grpo import setup
-
-    master_config = mock_grpo_components["master_config"]
-    master_config.policy["generation"]["colocated"] = {
-        "enabled": False,  # Non-colocated
-        "resources": {
-            "gpus_per_node": None,  # This should trigger error
-            "num_nodes": 1,  # Use 1 node for inference
-        },
-    }
-    master_config.grpo.val_period = 0
-    master_config.grpo.batch_multiplier = 1
-    # Multi-node, so policy_nodes=1 after subtracting inference
-    master_config.cluster.num_nodes = 2
-    master_config.cluster.gpus_per_node = 8
-    master_config.data["shuffle"] = False
-    master_config.data["num_workers"] = 1
-
-    tokenizer = MagicMock()
-    dataset = MagicMock()
-    dataset.__len__ = MagicMock(return_value=10)
-
-    # Mock everything we don't need to test
-    with (
-        patch("nemo_rl.algorithms.grpo.Logger") as mock_logger,
-        patch("nemo_rl.algorithms.grpo.CheckpointManager") as mock_checkpointer,
-        patch("nemo_rl.algorithms.grpo.StatefulDataLoader"),
-        pytest.raises(
-            AssertionError,
-            match="policy.generation.colocated.resources.gpus_per_node must be explicitly set",
-        ),
-    ):
-        # Configure mocks to skip checkpoint loading
-        mock_checkpointer.return_value.get_latest_checkpoint_path.return_value = None
-        setup(master_config, tokenizer, dataset, None)
-
-
-def test_noncolocated_opd_teacher_must_fit_on_one_cluster_node(
-    mock_grpo_components,
-):
-    """Reject teacher placement groups wider than a physical cluster node."""
-    from unittest.mock import MagicMock, patch
-
-    from nemo_rl.algorithms.grpo import setup
-    from nemo_rl.algorithms.opd import OnPolicyDistillationConfig
-
-    master_config = mock_grpo_components["master_config"]
-    master_config.cluster.num_nodes = 3
-    master_config.cluster.gpus_per_node = 4
-    master_config.grpo.val_period = 0
-    master_config.grpo.batch_multiplier = 1
-    master_config.on_policy_distillation = OnPolicyDistillationConfig.model_validate(
-        {
-            "enabled": True,
-            "teacher_model_by_agent_name": {
-                "default_teacher": "/checkpoints/default_teacher"
-            },
-            "non_colocated_teachers": {
-                "enabled": True,
-                "default_teacher_cfg": {
-                    "num_nodes": 1,
-                },
-            },
-        }
+    from nemo_rl.algorithms.opd import (
+        NonColocatedTeachersConfig,
+        OnPolicyDistillationConfig,
+        TeacherResourceOverrides,
     )
-    master_config.data["shuffle"] = False
-    master_config.data["num_workers"] = 1
 
-    tokenizer = MagicMock()
-    dataset = MagicMock()
-    dataset.__len__ = MagicMock(return_value=10)
-
-    with (
-        patch("nemo_rl.algorithms.grpo.Logger"),
-        patch("nemo_rl.algorithms.grpo.CheckpointManager") as mock_checkpointer,
-        patch("nemo_rl.algorithms.grpo.StatefulDataLoader"),
-        patch(
-            "nemo_rl.algorithms.grpo.opd_module.reserve_teacher_clusters"
-        ) as mock_reserve_teacher_clusters,
-        pytest.raises(
-            AssertionError,
-            match=(
-                "OPD teacher 'default_teacher' requests gpus_per_node=8 > "
-                "cluster.gpus_per_node=4"
-            ),
+    config = grpo_validation_config
+    config.cluster.num_nodes = 2
+    config.on_policy_distillation = OnPolicyDistillationConfig(
+        enabled=True,
+        teacher_model_by_agent_name={"a": "shared", "b": "shared"},
+        non_colocated_teachers=NonColocatedTeachersConfig(
+            enabled=True,
+            teacher_overrides={
+                "a": TeacherResourceOverrides(gpus_per_node=2),
+                "b": TeacherResourceOverrides(gpus_per_node=2),
+            },
         ),
-    ):
-        mock_checkpointer.return_value.get_latest_checkpoint_path.return_value = None
-        setup(master_config, tokenizer, dataset, None)
+    )
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
 
-    mock_reserve_teacher_clusters.assert_not_called()
+    config.on_policy_distillation.deduplicate_shared_teacher_checkpoints = False
+    with pytest.raises(ValueError, match="after reserving OPD teacher nodes"):
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+
+def test_noncolocated_opd_teacher_must_fit_on_one_cluster_node(grpo_validation_config):
+    from nemo_rl.algorithms.opd import (
+        NonColocatedTeachersConfig,
+        OnPolicyDistillationConfig,
+    )
+
+    config = grpo_validation_config
+    config.cluster.num_nodes = 3
+    config.cluster.gpus_per_node = 4
+    config.on_policy_distillation = OnPolicyDistillationConfig(
+        enabled=True,
+        teacher_model_by_agent_name={"default_teacher": "/checkpoints/default_teacher"},
+        non_colocated_teachers=NonColocatedTeachersConfig(enabled=True),
+    )
+    with pytest.raises(
+        ValueError,
+        match="OPD teacher 'default_teacher' requests gpus_per_node=8 > cluster.gpus_per_node=4",
+    ):
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
 
 
 @pytest.mark.parametrize(
@@ -5069,6 +4851,7 @@ def test_real_quant_setup_builds_vllm_from_policy_config(
 
     dataset = MagicMock()
     dataset.__len__.return_value = 1
+    check_incompatible_config(master_config, entrypoint=EntryPoint.GRPO)
     grpo_mod.setup(master_config, MagicMock(), dataset, None)
 
     assert events[:7] == [
@@ -8225,6 +8008,10 @@ class TestValidateFunction:
             "enabled": True,
             "pipeline_model_parallel_size": 1,
         }
+        config.policy["generation"]["colocated"]["resources"] = {
+            "num_nodes": 1,
+            "gpus_per_node": 1,
+        }
         config.policy["generation"]["trtllm_cfg"] = {"pipeline_parallel_size": 1}
         return config
 
@@ -9062,11 +8849,13 @@ def test_validate_single_forward_config(mock_grpo_components, draft) -> None:
         config.policy["draft"] = draft
     else:
         config.policy.pop("draft", None)
-    _validate_seq_logprob_error_in_loss(config)
+    check_common(config, entrypoint=EntryPoint.GRPO)
+    check_common_support(config, entrypoint=EntryPoint.GRPO)
 
     del config.policy["megatron_cfg"]
-    with pytest.raises(ValueError, match="requires the Megatron backend"):
-        _validate_seq_logprob_error_in_loss(config)
+    with pytest.raises(ValueError, match="Megatron backend"):
+        check_common(config, entrypoint=EntryPoint.GRPO)
+        check_common_support(config, entrypoint=EntryPoint.GRPO)
 
 
 @pytest.mark.parametrize(
@@ -9101,7 +8890,8 @@ def test_single_forward_rejects_unsupported_configs(
             else:
                 setattr(obj, key, value)
     with pytest.raises(ValueError, match=message):
-        _validate_seq_logprob_error_in_loss(config)
+        check_common(config, entrypoint=EntryPoint.GRPO)
+        check_common_support(config, entrypoint=EntryPoint.GRPO)
 
 
 def _fused_linear_logprobs_policy(**generation: Any) -> dict[str, Any]:
@@ -9167,15 +8957,98 @@ def test_fused_linear_logprobs_config_skips_unfused_policy():
     check_policy(config, entrypoint=EntryPoint.GRPO)
 
 
-def test_validate_use_kl_in_reward_rejects_force_on_policy_ratio():
-    with pytest.raises(AssertionError, match="use_kl_in_reward"):
-        _validate_use_kl_in_reward_compat(_cfg(force=True, kl_reward=True))
+@pytest.fixture
+def grpo_validation_config(mock_grpo_components):
+    config = mock_grpo_components["master_config"]
+    config.policy["megatron_cfg"] = {"enabled": True, "pipeline_model_parallel_size": 1}
+    return config
 
 
-def test_validate_use_kl_in_reward_allows_zero_kl_penalty():
-    # kl_coef=0 zeros the KL term regardless, so a zero-placeholder
-    # prev_logprobs can't corrupt the advantage.
-    _validate_use_kl_in_reward_compat(_cfg(force=True, kl_reward=True, kl_penalty=0.0))
+def test_grpo_config_rejects_zero_validation_generations():
+    with pytest.raises(ValueError, match="val_num_generations_per_prompt"):
+        GRPOConfig(val_num_generations_per_prompt=0)
+
+
+@pytest.mark.parametrize(
+    "settings, message",
+    [
+        (
+            {
+                "stop_at_validation_metric": "pass_k",
+                "stop_at_validation_threshold": 0.5,
+            },
+            "pass_k",
+        ),
+        ({"stop_at_validation_metric": "accuracy"}, "stop_at_validation_threshold"),
+        ({"batch_multiplier": 2}, "batch_multiplier"),
+        (
+            {"use_dynamic_sampling": True, "dynamic_sampling_max_gen_batches": 0},
+            "dynamic_sampling_max_gen_batches",
+        ),
+        (
+            {"skip_reference_policy_logprobs_calculation": True},
+            "reference_policy_kl_penalty",
+        ),
+    ],
+)
+def test_grpo_rejects_incompatible_training_settings(
+    grpo_validation_config, settings, message
+):
+    config = grpo_validation_config
+    config.grpo = config.grpo.model_copy(update=settings)
+    with pytest.raises(ValueError, match=message):
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+
+def test_grpo_checks_scaled_dataloader_batches(grpo_validation_config):
+    config = grpo_validation_config
+    config.grpo.use_dynamic_sampling = True
+    config.grpo.num_prompts_per_step = 6
+    config.data.update(use_multiple_dataloader=True, num_prompts_per_dataloader=3)
+    config.grpo.batch_multiplier = 1.5
+    with pytest.raises(ValueError, match="num_prompts_per_dataloader"):
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+    config.grpo.batch_multiplier = 2
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+
+@pytest.mark.parametrize("backend", ["vllm", "trtllm"])
+def test_async_grpo_accounts_for_gym_engine_setup(grpo_validation_config, backend):
+    config = grpo_validation_config
+    config.grpo.async_grpo.enabled = True
+    generation = config.policy["generation"]
+    generation.update(
+        backend=backend,
+        colocated={"enabled": False, "resources": {"gpus_per_node": 1, "num_nodes": 1}},
+    )
+    generation[f"{backend}_cfg"] = {"async_engine": False}
+    with pytest.raises(ValueError, match="async_engine=true"):
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+    config.env["should_use_nemo_gym"] = True
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+    assert not generation[f"{backend}_cfg"]["async_engine"]
+
+
+def test_grpo_forced_ratio_requires_one_global_batch(grpo_validation_config):
+    config = grpo_validation_config
+    config.loss_fn.force_on_policy_ratio = True
+    config.grpo.num_generations_per_prompt = 2
+    with pytest.raises(ValueError, match="train_global_batch_size"):
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+
+def test_validate_use_kl_in_reward_requires_real_logprobs(grpo_validation_config):
+    config = grpo_validation_config
+    config.loss_fn.force_on_policy_ratio = True
+    config.loss_fn.use_kl_in_reward = True
+    config.loss_fn.reference_policy_kl_penalty = 0.1
+    with pytest.raises(ValueError, match="use_kl_in_reward"):
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+    config.loss_fn.reference_policy_kl_penalty = 0.0
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
 
 
 @pytest.mark.parametrize(

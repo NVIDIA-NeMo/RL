@@ -1158,7 +1158,7 @@ def test_fullvocab_recipe_rejects_tropd_before_allocation(tropd_override):
         update=tropd_override
     )
     with pytest.raises(ValueError, match="ignores advantages"):
-        validate_single_controller_config(config)
+        check_incompatible_config(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize(
@@ -1599,31 +1599,20 @@ class TestSetup:
     def test_reward_penalties_are_typed(self):
         assert isinstance(_make_master_config().reward_penalties, RewardPenaltyConfig)
 
-    def test_reward_penalties_require_gym_before_setup_factories(
-        self, patched_factories
-    ):
-        mc = _make_master_config()
+    def test_reward_penalties_require_gym(self):
+        mc = _make_master_config(megatron_enabled=True)
         mc.reward_penalties = RewardPenaltyConfig(penalize_empty_final_answer=True)
 
         with pytest.raises(ValueError, match="reward_penalties require the NeMo-Gym"):
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
+            check_incompatible_config(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
-        patched_factories["setup_response_data"].assert_not_called()
-        patched_factories["_build_clusters"].assert_not_called()
-
-    def test_invalid_reward_penalty_config_fails_before_setup_factories(
-        self, patched_factories
-    ):
-        mc = _make_master_config(env={"should_use_nemo_gym": True})
-        mc.reward_penalties = RewardPenaltyConfig.model_construct(
-            penalize_unwanted_tokens=True
+    def test_unwanted_token_penalty_requires_explicit_ids(self):
+        mc = _make_master_config(
+            megatron_enabled=True, env={"should_use_nemo_gym": True}
         )
-
+        mc.reward_penalties = RewardPenaltyConfig(penalize_unwanted_tokens=True)
         with pytest.raises(ValueError, match="reward_penalties.token_ids.unwanted"):
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
-
-        patched_factories["setup_response_data"].assert_not_called()
-        patched_factories["_build_clusters"].assert_not_called()
+            check_incompatible_config(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_token_capture_rejects_message_level_advantage_penalties(self):
         mc = _make_master_config(env={"should_use_nemo_gym": True})
@@ -6624,10 +6613,11 @@ def test_master_config_reports_the_reward_scaling_field_path(
         "source_max": 1.0,
     }
 
-    with pytest.raises(ValidationError) as error:
-        MasterConfig(**config)
-
-    assert error.value.errors()[0]["loc"] == (algorithm, "reward_scaling")
+    master_config = MasterConfig(**config)
+    with pytest.raises(ValueError, match=rf"{algorithm}\.reward_scaling\.source_min"):
+        check_incompatible_config(
+            master_config, entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
 
 
 @pytest.mark.parametrize(
