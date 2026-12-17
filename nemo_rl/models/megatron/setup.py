@@ -2554,9 +2554,8 @@ def _create_freeze_parameter_patterns_pre_wrap_hook(
     """Create a hook that freezes parameters whose names contain a pattern.
 
     This deliberately matches the AutoModel backend's substring semantics
-    (``pattern in parameter_name``). The hook runs last in the pre-wrap list,
-    so parameters added by the PEFT or draft hooks are included before the
-    optimizer is built.
+    (``pattern in parameter_name``). The hook runs after the PEFT and draft
+    hooks, so parameters they add are included before the optimizer is built.
     """
     patterns = tuple(freeze_patterns)
 
