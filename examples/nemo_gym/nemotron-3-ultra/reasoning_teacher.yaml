@@ -2,8 +2,8 @@
 # Nemotron 3 Ultra — Reasoning Teacher (non-STEM RLVR, GBS=2048, 65k context)
 # =============================================================================
 # General reasoning teacher trained against verifiable rewards on a
-# non-STEM RLVR data blend (math, MCQA, equivalence-judging, code, NS-tools).
-# The output checkpoint serves the `code_gen`, `ns_tools`, `math_with_judge`,
+# non-STEM RLVR data blend (math, MCQA, equivalence-judging, code).
+# The output checkpoint serves the `code_gen`, `math_with_judge`,
 # `equivalence_llm_judge`, and `mcqa` agent slots in MOPD.
 #
 # Starts from the Student RLVR output. Smaller batch (GBS=2048) and smaller
