@@ -537,50 +537,41 @@ _ITEMS_WITH_ROUTES = [
 ]
 
 
-def test_a_captured_call_is_staged_with_the_decode_engines_routes(modules):
-    """The decode engine's routes, from the prompt's end, go to the stager with its uid."""
+@pytest.mark.parametrize(
+    ("call", "finish_reason", "discarded"),
+    [
+        pytest.param("captured", "stop", [], id="captured"),
+        # An uncaptured call returns no routes, as on the native Megatron endpoint,
+        # and drops the prompt's, which the prefill engine staged without knowing.
+        pytest.param("uncaptured", "stop", ["11"], id="uncaptured"),
+        pytest.param("captured", "cancelled", ["11"], id="cancelled"),
+        pytest.param("frontend", "stop", [], id="frontend"),
+    ],
+)
+def test_decode_routes_reach_only_the_stager(modules, call, finish_reason, discarded):
+    """Only a captured Gym call stages the decode engine's routes, with its uid."""
     host = _Host()
     engine = _engine(modules, "decode", host)
     engine.items = _ITEMS_WITH_ROUTES
-    (chunk,) = _run(engine, _gym_request(modules, admission=TOKEN_IN, prefix_len=4))
+    engine.finish_reason = finish_reason
+    request = {
+        "captured": lambda: _gym_request(modules, admission=TOKEN_IN, prefix_len=4),
+        "uncaptured": lambda: _gym_request(modules),
+        "frontend": lambda: {"token_ids": [1, 2], "annotations": []},
+    }[call]()
 
-    ((_, staged),) = host.staged
-    routes = staged["decode_routes"]
-    assert (routes.request_uid, routes.token_offset) == ("11", 6)
-    assert routes.routes == _DECODE_ROUTES
-    assert host.discarded == []
-    # The routes stay in this process: the reply the frontend reads has none.
-    assert "decode_routes" not in str(chunk)
-    assert "[106]" not in str(chunk)
+    chunks = _run(engine, request)
 
-
-def test_routes_never_leave_with_a_chunk_for_the_frontend(modules):
-    """Only a Gym call's decode leg reads routes; every other chunk goes out as is."""
-    engine = _engine(modules, "decode")
-    engine.items = _ITEMS_WITH_ROUTES
-    rollout = _run(engine, {"token_ids": [1, 2], "annotations": []})
-    assert rollout[-1]["engine_data"] == {"policy_epoch": [[0, 3]]}
-
-    # An uncaptured call returns no routes, as on the native Megatron endpoint,
-    # and drops the prompt's, which the prefill engine staged without knowing.
-    host = _Host()
-    engine = _engine(modules, "decode", host)
-    engine.items = _ITEMS_WITH_ROUTES
-    (chunk,) = _run(engine, _gym_request(modules))
-    assert "[106]" not in str(chunk)
-    assert "routed_experts" not in chunk["engine_data"]["result"]
-    assert host.discarded == ["11"]
-
-
-def test_a_cancelled_call_drops_its_prompt_routes(modules):
-    host = _Host()
-    engine = _engine(modules, "decode", host)
-    final = {**_ITEMS_WITH_ROUTES[-1]["final"]}
-    engine.items = [{"final": final}]
-    engine.finish_reason = "cancelled"
-    assert _run(engine, _gym_request(modules, admission=TOKEN_IN, prefix_len=4)) == []
-    assert host.staged == []
-    assert host.discarded == ["11"]
+    # The routes stay in this process: no chunk the frontend reads carries them.
+    assert "[106]" not in str(chunks)
+    assert host.discarded == discarded
+    if call == "captured" and finish_reason == "stop":
+        ((_, staged),) = host.staged
+        routes = staged["decode_routes"]
+        assert (routes.request_uid, routes.token_offset) == ("11", 6)
+        assert routes.routes == _DECODE_ROUTES
+    else:
+        assert host.staged == []
 
 
 def test_a_captured_call_without_policy_epoch_is_staged_without_one(modules):

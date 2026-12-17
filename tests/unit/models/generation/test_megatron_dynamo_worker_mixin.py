@@ -1009,15 +1009,14 @@ def test_stage_dynamo_gym_call_uses_the_capture_stager():
     )
 
 
-def test_discard_dynamo_prefill_routes_goes_to_the_capture_stager():
+@pytest.mark.parametrize("capture", [False, True])
+def test_discard_dynamo_prefill_routes_goes_to_the_capture_stager(capture):
     worker = _bare_worker(role="decode")
-    worker._dynamo_gym_stager = None
-    worker.discard_dynamo_prefill_routes("uid-1")  # Capture off: nothing to drop.
-
-    stager = MagicMock()
+    stager = MagicMock() if capture else None
     worker._dynamo_gym_stager = stager
-    worker.discard_dynamo_prefill_routes("uid-1")
-    stager.discard_prefill_routes.assert_called_once_with("uid-1")
+    worker.discard_dynamo_prefill_routes("uid-1")  # Capture off: nothing to drop.
+    if capture:
+        stager.discard_prefill_routes.assert_called_once_with("uid-1")
 
 
 @pytest.fixture
@@ -1089,47 +1088,32 @@ def route_dims(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("router_replay", [False, True])
-def test_the_decode_stager_joins_the_prompt_routes_with_router_replay(
-    capture_env, route_dims, router_replay
+@pytest.mark.parametrize(
+    ("role", "router_replay"),
+    [("decode", False), ("decode", True), ("prefill", True)],
+)
+def test_each_role_builds_one_stager_that_joins_routes_with_router_replay(
+    capture_env, route_dims, role, router_replay
 ):
-    """With router replay the decode stager takes the prompt's routes from TQ."""
-    worker, engine = capture_env.make("decode", router_replay=router_replay)
+    """Prefill hands the stager to its engine (handoffs); decode stages Gym calls."""
+    worker, engine = capture_env.make(role, router_replay=router_replay)
 
     worker.setup_token_capture({"dp": 1}, "staging")
+    worker.setup_token_capture({"dp": 1}, "staging")  # A repeat builds nothing more.
 
     ((_, kwargs, stager),) = capture_env.stagers
+    assert len(capture_env.clients) == 1
     assert kwargs == {
         "require_routed_experts": router_replay,
         "expected_route_dims": (4, 2) if router_replay else None,
         "join_prefill_routes": router_replay,
     }
-    assert worker._dynamo_gym_stager is stager
-    assert not hasattr(engine, "payload_stager")
-
-
-def test_the_prefill_leader_stages_the_prompt_routes_with_router_replay(
-    capture_env, route_dims
-):
-    """Only the prefill engine records the prompt's routes; the same stager writes them."""
-    worker, engine = capture_env.make("prefill", router_replay=True)
-
-    worker.setup_token_capture({"dp": 1}, "staging")
-
-    ((_, kwargs, stager),) = capture_env.stagers
-    assert kwargs == {
-        "require_routed_experts": True,
-        "expected_route_dims": (4, 2),
-        "join_prefill_routes": True,
-    }
-    # As on an aggregated engine; Megatron-LM passes it each handoff.
-    assert engine.payload_stager is stager
-    # It stages no call itself.
-    assert worker._dynamo_gym_stager is None
-
-    # A repeat call builds nothing more.
-    worker.setup_token_capture({"dp": 1}, "staging")
-    assert len(capture_env.stagers) == 1 and len(capture_env.clients) == 1
+    if role == "prefill":
+        assert engine.payload_stager is stager
+        assert worker._dynamo_gym_stager is None
+    else:
+        assert worker._dynamo_gym_stager is stager
+        assert not hasattr(engine, "payload_stager")
 
 
 @pytest.mark.parametrize(

@@ -80,29 +80,35 @@ def _fragment(uid, routes, *, token_offset=0):
     return uid, token_offset, routes.numpy()
 
 
+@pytest.mark.parametrize("generated", [G, 1], ids=["decode_routes", "one_token"])
 def test_prefill_routes_round_trip_through_tq_and_join_to_the_aggregated_routes(
-    store,
+    store, generated
 ):
-    aggregated = _routes(T - 1)
-    _rows(store, expected_route_dims=(L, K)).put(*_fragment("req-1", aggregated[:P]))
+    """With one generated token, decode samples from prefill's logits and routes none."""
+    uid, total = f"req-join-{generated}", P + generated
+    aggregated = _routes(total - 1)
+    _rows(store, expected_route_dims=(L, K)).put(*_fragment(uid, aggregated[:P]))
 
     joined = join_routes(
-        _rows(store).take("req-1"),
-        DecodeRoutes(request_uid="req-1", token_offset=P, routes=aggregated[P:]),
+        _rows(store).take(uid),
+        DecodeRoutes(request_uid=uid, token_offset=P, routes=aggregated[P:]),
         prompt_len=P,
-        total_tokens=T,
+        total_tokens=total,
     )
     assert joined.dtype == torch.int32
     assert torch.equal(joined, aggregated)
 
 
-def test_take_clears_the_row_and_times_out_without_one(store):
-    _rows(store).put(*_fragment("req-2", _routes(P)))
-    _rows(store).take("req-2")
+@pytest.mark.parametrize("remove", ["take", "discard"])
+def test_a_taken_or_discarded_row_is_gone(store, remove):
+    uid, rows = f"req-gone-{remove}", _rows(store)
+    rows.put(*_fragment(uid, _routes(P)))
+    getattr(rows, remove)(uid)
+    rows.discard(uid)  # Already gone: nothing to do.
 
     clock = _Clock()
-    with pytest.raises(TimeoutError, match="no prefill routes for request req-2"):
-        _rows(store, clock, timeout_s=1.0).take("req-2")
+    with pytest.raises(TimeoutError, match=f"no prefill routes for request {uid}"):
+        _rows(store, clock, timeout_s=1.0).take(uid)
     # It polled until the deadline, without waiting in real time.
     assert clock.now >= 1.0 and clock.sleeps == 4
 
@@ -120,15 +126,6 @@ def test_take_waits_for_a_write_still_in_flight(store):
         store, timeout_s=10.0, poll_interval_s=0.25, clock=clock, sleep=sleep
     )
     assert torch.equal(source.take("req-3"), _routes(P))
-
-
-def test_discard_drops_a_row_and_tolerates_a_missing_one(store):
-    _rows(store).put(*_fragment("req-4", _routes(P)))
-    rows = _rows(store)
-    rows.discard("req-4")
-    rows.discard("req-4")  # Already gone: nothing to do.
-    with pytest.raises(TimeoutError):
-        rows.take("req-4")
 
 
 @pytest.mark.parametrize(
@@ -197,14 +194,3 @@ def test_join_refuses_routes_that_do_not_cover_every_token_once(
             prompt_len=P,
             total_tokens=T,
         )
-
-
-def test_a_one_token_generation_joins_the_prompts_routes_alone():
-    """With G = 1, decode samples from prefill's logits and routes no tokens."""
-    joined = join_routes(
-        _routes(P),
-        DecodeRoutes(request_uid="r", token_offset=P, routes=torch.zeros(0, L, K)),
-        prompt_len=P,
-        total_tokens=P + 1,
-    )
-    assert torch.equal(joined, _routes(P))
