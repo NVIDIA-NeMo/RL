@@ -54,6 +54,10 @@ from nemo_rl.models.generation.trtllm.config import (
 class TrtllmGeneration(GenerationInterface):
     """TRT-LLM generation backend (requires trtllm_cfg.async_engine=true)."""
 
+    # Optional GeneratorAPI capabilities (nemo_rl.components.api) this backend
+    # implements; the client returns the declared fallback for the rest.
+    GENERATOR_CAPABILITIES: tuple[str, ...] = ("logger_metrics",)
+
     @staticmethod
     def init_cluster_placement_groups(
         cluster: RayVirtualCluster,
