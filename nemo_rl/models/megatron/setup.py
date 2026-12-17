@@ -2638,7 +2638,7 @@ def freeze_moe_router_weights(megatron_model: Any) -> None:
             model_module = model_module.thinker
         # NemotronVLModel / NemotronOmniModel wrap the GPT under
         # `.llava_model.language_model`; unwrap that layer first so the
-        # generic `.language_model.decoder.layers` walk below finds the
+        # generic `.language_model.decoder` walk below finds the
         # MoE router.
         if getattr(model_module, "llava_model", None) is not None and hasattr(
             model_module.llava_model, "language_model"
@@ -2646,14 +2646,11 @@ def freeze_moe_router_weights(megatron_model: Any) -> None:
             model_module = model_module.llava_model
         if hasattr(model_module, "language_model"):
             model_module = model_module.language_model
-        for layer in model_module.decoder.layers:
-            # Hybrid/hyper-connection wrappers (e.g. HyperConnectionHybridLayer)
-            # store the underlying transformer block under `.inner_layer`.
-            inner = getattr(layer, "inner_layer", None)
-            if inner is None:
-                inner = layer
-            if hasattr(inner, "mlp") and hasattr(inner.mlp, "router"):
-                inner.mlp.router.weight.requires_grad = False
+        for module in model_module.decoder.modules():
+            # Every Megatron TopKRouter has routing_type, nested ones included
+            # (`inner_layer` wrappers, shortcut MoE blocks).
+            if hasattr(module, "routing_type"):
+                module.weight.requires_grad = False
         mtp = getattr(model_module, "mtp", None)
         for module in (
             *model_module.decoder.modules(),

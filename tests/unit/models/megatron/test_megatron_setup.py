@@ -5020,6 +5020,7 @@ class TestSetupModelAndOptimizer:
                 layer = torch.nn.Module()
                 layer.mlp = torch.nn.Module()
                 layer.mlp.router = torch.nn.Linear(4, 4, bias=False)
+                layer.mlp.router.routing_type = "aux_loss"
                 return layer
 
             direct_layer = _router_layer()
@@ -5268,9 +5269,10 @@ class TestFreezeMoeRouterWeights:
         assert {
             name: router.frozen_expert_bias for name, router in routers.items()
         } == {name: kind == "quantile_balancing" for name, kind in _ROUTING.items()}
-        # Which router weights train is unchanged: decoder layers only.
+        # Decoder router weights are frozen, nested ones included. MTP weights still train.
         assert not routers["decoder_qb"].weight.requires_grad
         assert not routers["decoder_aux"].weight.requires_grad
+        assert not routers["nested_qb"].weight.requires_grad
         assert routers["mtp_qb"].weight.requires_grad
         assert routers["mtp_aux"].weight.requires_grad
 
