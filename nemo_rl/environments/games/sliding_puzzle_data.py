@@ -181,20 +181,33 @@ def build_puzzle_data(
 
     SingleController calls this when the config sets
     ``data.custom_training_data_builder`` to its dotted path.
+
+    Raises:
+        ValueError: Validation is enabled without ``grpo.max_val_samples``. Puzzles
+            are generated endlessly, so that is the only bound on a validation pass.
     """
+    grpo = config.grpo
+    validation_enabled = grpo.val_period > 0 or grpo.val_at_start or grpo.val_at_end
+    if validation_enabled and grpo.max_val_samples is None:
+        raise ValueError(
+            "The sliding puzzle generates validation puzzles endlessly, so "
+            "validation needs grpo.max_val_samples to bound each pass."
+        )
     ds_length = (
-        config.grpo.num_prompts_per_step
-        * config.grpo.num_generations_per_prompt
-        * config.grpo.max_num_steps
+        grpo.num_prompts_per_step * grpo.num_generations_per_prompt * grpo.max_num_steps
     )
-    dataset, val_dataset, task_to_env, _ = setup_puzzle_data(
+    dataset, val_dataset, task_to_env, val_task_to_env = setup_puzzle_data(
         tokenizer=tokenizer,
         env_cfg=config.env,
         task_name=TASK_NAME,
         length=ds_length,
-        val_length=config.grpo.max_val_samples,
+        # No validation split is built when validation is off.
+        val_length=grpo.max_val_samples if validation_enabled else 0,
         add_system_prompt=config.data["add_system_prompt"],
     )
     return CustomTrainingData(
-        train_dataset=dataset, val_dataset=val_dataset, task_to_env=task_to_env
+        train_dataset=dataset,
+        val_dataset=val_dataset if validation_enabled else None,
+        task_to_env=task_to_env,
+        val_task_to_env=val_task_to_env,
     )

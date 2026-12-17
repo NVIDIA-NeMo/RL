@@ -108,6 +108,7 @@ from nemo_rl.config.validation.unsupported_checks.algo import check_single_contr
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.config.validation.unsupported_checks.other import check_other
 from nemo_rl.config.validation.unsupported_checks.policy import check_policy
+from nemo_rl.data.interfaces import CustomTrainingData
 from nemo_rl.data.multimodal_utils import WIRE_MULTIMODAL_FIELDS
 from nemo_rl.data_plane import DATA_PLANE_CHECKPOINT_SCHEMA_VERSION
 from nemo_rl.data_plane.schema import (
@@ -2530,6 +2531,41 @@ class TestSetup:
         ):
             setup_single_controller(mc, MagicMock(pad_token_id=0))
 
+    @pytest.mark.parametrize(
+        ("entrypoint", "env", "match"),
+        [
+            (EntryPoint.GRPO, {}, "when using the grpo entrypoint"),
+            (EntryPoint.PPO, {}, "when using the ppo entrypoint"),
+            (
+                EntryPoint.SINGLE_CONTROLLER,
+                {"should_use_nemo_gym": True},
+                "when using NeMo-Gym",
+            ),
+        ],
+        ids=["legacy_grpo", "legacy_ppo", "single_controller_nemo_gym"],
+    )
+    def test_custom_training_data_builder_unsupported(self, entrypoint, env, match):
+        """Only the SingleController native rollout path calls the builder."""
+        mc = _make_master_config(env=env)
+        mc.data["custom_training_data_builder"] = "my_task.data.build"
+
+        with pytest.raises(
+            ValueError, match=f"data.custom_training_data_builder.*{match}"
+        ):
+            check_other(mc, entrypoint=entrypoint)
+
+    @pytest.mark.parametrize("builder", ["my_task.data.build", None])
+    def test_custom_training_data_builder_allowed(self, builder):
+        """Native SC accepts a builder; null disables it anywhere."""
+        mc = _make_master_config()
+        mc.data["custom_training_data_builder"] = builder
+
+        check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        if builder is None:
+            # Legacy GRPO rejects the data plane on its own; this checks only null.
+            mc.data_plane["enabled"] = False
+            check_other(mc, entrypoint=EntryPoint.GRPO)
+
     def test_multiple_dataloader_not_supported(self):
         mc = _make_master_config(use_multiple_dataloader=True)
         with pytest.raises(
@@ -3122,73 +3158,47 @@ class TestSetup:
         puzzle_env = MagicMock(name="puzzle_env")
         train_dataset = list(range(8))
         builder = MagicMock(
-            return_value=sc_setup_mod.CustomTrainingData(
+            return_value=CustomTrainingData(
                 train_dataset=train_dataset,
                 val_dataset=None,
                 task_to_env={"sliding_puzzle_game": puzzle_env},
             )
         )
 
-        with patch("hydra.utils.get_method", return_value=builder) as get_method:
+        with patch.object(
+            sc_setup_mod, "get_method", return_value=builder
+        ) as get_method:
             actor_args, _ = setup_single_controller(mc, tokenizer)
 
         get_method.assert_called_once_with(builder_path)
         builder.assert_called_once_with(mc, tokenizer)
         patched_factories["setup_response_data"].assert_not_called()
         assert actor_args.env_handles == {"sliding_puzzle_game": puzzle_env}
+        # No val_task_to_env: validation reuses the training environments.
+        assert actor_args.val_env_handles == {"sliding_puzzle_game": puzzle_env}
         dataloader_args, _ = patched_factories["StatefulDataLoader"].call_args
         assert dataloader_args[0] is train_dataset
 
-    def test_custom_training_data_builder_rejected_on_nemo_gym_path(
-        self, patched_factories
-    ):
-        """The builder is never called (so no env actor starts) on the NeMo-Gym path."""
+    def test_custom_training_data_separate_validation_envs(self, patched_factories):
+        """A builder's val_task_to_env scores validation instead of task_to_env."""
         mc = _make_master_config()
         mc.data["custom_training_data_builder"] = "my_task.data.build"
-
-        with (
-            patch.object(sc_setup_mod, "should_use_nemo_gym", return_value=True),
-            patch("hydra.utils.get_method") as get_method,
-            pytest.raises(ValueError, match="needs the native rollout path"),
-        ):
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
-        get_method.assert_not_called()
-        patched_factories["setup_response_data"].assert_not_called()
-
-    def test_custom_training_data_replaces_config_built_data(self, patched_factories):
-        """Datasets and envs passed in directly are used; nothing is built from config."""
-        mc = _make_master_config(env={"math": {"some": "value"}})
-        puzzle_env = MagicMock(name="puzzle_env")
-        train_dataset = list(range(8))
-        training_data = sc_setup_mod.CustomTrainingData(
-            train_dataset=train_dataset,
-            val_dataset=None,
-            task_to_env={"sliding_puzzle_game": puzzle_env},
-        )
-
-        actor_args, _ = setup_single_controller(
-            mc, MagicMock(pad_token_id=0), training_data=training_data
-        )
-
-        patched_factories["setup_response_data"].assert_not_called()
-        assert actor_args.env_handles == {"sliding_puzzle_game": puzzle_env}
-        dataloader_args, _ = patched_factories["StatefulDataLoader"].call_args
-        assert dataloader_args[0] is train_dataset
-
-    def test_custom_training_data_rejected_on_nemo_gym_path(self, patched_factories):
-        mc = _make_master_config()
-        training_data = sc_setup_mod.CustomTrainingData(
-            train_dataset=[], val_dataset=None, task_to_env={}
-        )
-
-        with (
-            patch.object(sc_setup_mod, "should_use_nemo_gym", return_value=True),
-            pytest.raises(ValueError, match="needs the native rollout path"),
-        ):
-            setup_single_controller(
-                mc, MagicMock(pad_token_id=0), training_data=training_data
+        train_env = MagicMock(name="train_env")
+        val_env = MagicMock(name="val_env")
+        builder = MagicMock(
+            return_value=CustomTrainingData(
+                train_dataset=list(range(8)),
+                val_dataset=None,
+                task_to_env={"sliding_puzzle_game": train_env},
+                val_task_to_env={"sliding_puzzle_game": val_env},
             )
-        patched_factories["setup_response_data"].assert_not_called()
+        )
+
+        with patch.object(sc_setup_mod, "get_method", return_value=builder):
+            actor_args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+        assert actor_args.env_handles == {"sliding_puzzle_game": train_env}
+        assert actor_args.val_env_handles == {"sliding_puzzle_game": val_env}
 
     def test_vlm_processor_used_for_data_and_environment_setup(self, patched_factories):
         mc = _make_master_config(env={"clevr-cogent": {"some": "value"}})
@@ -7410,18 +7420,3 @@ def test_partition_warmup_registers_reducer_columns(patched_factories, normaliza
     assert (GROUP_TOKEN_MEAN_WEIGHT in warmup_fields) is (
         normalization == "group_token_mean"
     )
-
-
-def test_sliding_puzzle_config_names_an_importable_builder():
-    """The SC puzzle config's builder path resolves to the puzzle builder."""
-    from hydra.utils import get_method
-
-    from nemo_rl.environments.games.sliding_puzzle_data import build_puzzle_data
-
-    config_path = (
-        Path(__file__).resolve().parents[3]
-        / "examples/configs/grpo_sliding_puzzle_single_controller.yaml"
-    )
-    data_config = OmegaConf.load(config_path).data
-
-    assert get_method(data_config.custom_training_data_builder) is build_puzzle_data

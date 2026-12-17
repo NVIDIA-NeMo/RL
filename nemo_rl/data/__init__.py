@@ -106,8 +106,8 @@ class DataConfig(TypedDict):
     # that builds the training datasets and environments in code, for tasks the
     # data/env sections cannot describe (e.g.
     # nemo_rl.environments.games.sliding_puzzle_data.build_puzzle_data).
-    # SingleController only, native rollout path. Unset: build from data/env.
-    custom_training_data_builder: NotRequired[str]
+    # SingleController only, native rollout path. Unset or null: build from data/env.
+    custom_training_data_builder: NotRequired[str | None]
     # dataset configs
     train: (
         ResponseDatasetConfig

@@ -106,9 +106,12 @@ class CustomTrainingData:
     """
 
     train_dataset: Any
-    # Unused until SC runs validation; kept so a builder returns both splits.
+    # Used when validation is enabled (grpo.val_period / val_at_start / val_at_end);
+    # None when the task builds no validation split.
     val_dataset: Any
     task_to_env: dict[str, "EnvironmentInterface"]
+    # Environments that score validation rollouts; None reuses task_to_env.
+    val_task_to_env: Optional[dict[str, "EnvironmentInterface"]] = None
 
 
 @dataclass

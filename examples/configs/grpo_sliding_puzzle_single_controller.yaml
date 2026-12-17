@@ -1,6 +1,6 @@
 # SingleController variant of grpo_sliding_puzzle.yaml: multi-turn GRPO on the
 # sliding puzzle game. Run with:
-# uv run examples/run_grpo_single_controller.py --config examples/configs/grpo_sliding_puzzle_single_controller.yaml
+# uv run examples/run_single_controller.py --config examples/configs/grpo_sliding_puzzle_single_controller.yaml
 #
 # data.custom_training_data_builder builds the puzzle dataset and environment in
 # code, so the inherited dataset settings are not used for training.

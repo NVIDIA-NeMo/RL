@@ -43,7 +43,7 @@ mkdir -p $EXP_DIR $LOG_DIR
 
 cd $PROJECT_ROOT
 uv run coverage run -a --data-file=$PROJECT_ROOT/tests/.coverage --source=$PROJECT_ROOT/nemo_rl \
-    $PROJECT_ROOT/examples/run_grpo_single_controller.py \
+    $PROJECT_ROOT/examples/run_single_controller.py \
     --config examples/configs/grpo_sliding_puzzle_single_controller.yaml \
     policy.model_name=Qwen/Qwen2.5-0.5B-Instruct \
     cluster.gpus_per_node=2 \
