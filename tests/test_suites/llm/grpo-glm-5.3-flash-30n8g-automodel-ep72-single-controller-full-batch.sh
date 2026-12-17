@@ -36,18 +36,22 @@ uv run examples/run_grpo_single_controller.py \
     checkpointing.checkpoint_dir="$CKPT_DIR" \
     "$@" 2>&1 | tee "$RUN_LOG"
 
-uv run tests/json_dump_tb_logs.py "$LOG_DIR" --output_path "$JSON_METRICS"
-# Unlike a throughput benchmark, an incomplete regression run must fail.
-uv run tests/check_metrics.py "$JSON_METRICS" \
-    "set(data[\"train/loss\"]) == {str(i) for i in range(1, $MAX_STEPS + 1)}" \
-    'all_finite(data["train/loss"])' \
-    'all_finite(data["train/grad_norm"])' \
+test -d "$CKPT_DIR/step_$MAX_STEPS/policy/weights"
+test -s "$CKPT_DIR/step_$MAX_STEPS/policy/optimizer/optim/.metadata"
+
+# Retries use the published metrics file to skip completed runs.
+uv run tests/json_dump_tb_logs.py "$LOG_DIR" --output_path "$JSON_METRICS.pending"
+checks=()
+for metric in loss grad_norm weight_version_lag_max gen_kl_error token_mult_prob_error reward; do
+    checks+=("set(data['train/$metric']) == {str(i) for i in range(1, $MAX_STEPS + 1)}")
+    checks+=("all_finite(data['train/$metric'])")
+done
+uv run tests/check_metrics.py "$JSON_METRICS.pending" "${checks[@]}" \
     'max(data["train/weight_version_lag_max"]) == 0' \
     'max(data["train/gen_kl_error"]) < 0.02' \
     'median(data["train/token_mult_prob_error"]) < 1.15' \
     'mean(data["train/reward"]) > 0.35'
-test -d "$CKPT_DIR/step_$MAX_STEPS/policy/weights"
-test -d "$CKPT_DIR/step_$MAX_STEPS/policy/optimizer"
+mv "$JSON_METRICS.pending" "$JSON_METRICS"
 
 # Clean up checkpoint directory after successful run to save space.
 rm -rf "$CKPT_DIR"

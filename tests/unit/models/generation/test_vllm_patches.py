@@ -36,6 +36,7 @@ source-sensitive compatibility patches:
 import ast
 import asyncio
 import gc
+import importlib.metadata
 import inspect
 import json
 import logging
@@ -51,6 +52,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from packaging.version import Version
 
 from nemo_rl.models.generation.score_centering import (
     extract_output_score_centering_samples,
@@ -1327,6 +1329,15 @@ def _build_glm_cache_modules() -> tuple[type[torch.nn.Module], type[torch.nn.Mod
 
     Indexer.__module__ = "vllm.models.glm5next.common.attention"
     return Glm5NextLinearAttention, Indexer
+
+
+@pytest.mark.vllm
+def test_glm_cache_workaround_still_needed() -> None:
+    installed = Version(importlib.metadata.version("vllm"))
+    assert installed < Version("0.34.0"), (
+        f"vLLM {installed} refreshes GLM caches after refit. "
+        "Remove refresh_glm_weight_caches and its call sites."
+    )
 
 
 def test_refresh_glm_weight_caches_in_place_and_twice() -> None:
