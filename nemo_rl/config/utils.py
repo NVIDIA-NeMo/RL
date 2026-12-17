@@ -47,6 +47,36 @@ def get_data_config(config: BaseModel) -> DataConfig | None:
     return cast("DataConfig", dict(data)) if isinstance(data, BaseModel) else data
 
 
+def get_packed_sft_dataset_counts(data: DataConfig) -> tuple[int, int]:
+    """Count direct Megatron packed datasets in the train and validation splits."""
+    data_default = data.get("default")
+    default_name = data_default.get("dataset_name") if data_default else None
+    default_split_size = (
+        data_default.get("split_validation_size", 0) if data_default else 0
+    )
+    train_count = validation_count = 0
+    for split_name, split in (
+        ("train", data["train"]),
+        ("validation", data.get("validation")),
+    ):
+        if split is None:
+            continue
+        for dataset in split if isinstance(split, list) else [split]:
+            if isinstance(dataset, BaseModel):
+                # Energon sources do not use the response dataset loader.
+                continue
+            if dataset.get("dataset_name", default_name) != "megatron_sft_packed":
+                continue
+            if split_name == "train":
+                train_count += 1
+                # A training dataset can also register a validation processor.
+                if dataset.get("split_validation_size", default_split_size) > 0:
+                    validation_count += 1
+            else:
+                validation_count += 1
+    return train_count, validation_count
+
+
 def get_env_config(config: BaseModel) -> dict[str, Any] | None:
     """Read environment settings from the top-level config."""
     env = getattr(config, "env", None)
@@ -157,3 +187,13 @@ def is_async_grpo_enabled(config: BaseModel, *, entrypoint: EntryPoint) -> bool:
     grpo = getattr(config, "grpo", None)
     async_grpo = getattr(grpo, "async_grpo", None)
     return async_grpo is not None and async_grpo.enabled
+
+
+def is_async_ppo_enabled(config: BaseModel, *, entrypoint: EntryPoint) -> bool:
+    """Return whether the PPO entrypoint runs asynchronous training."""
+    if entrypoint != EntryPoint.PPO:
+        return False
+
+    ppo = getattr(config, "ppo", None)
+    async_ppo = getattr(ppo, "async_ppo", None)
+    return async_ppo is not None and async_ppo.enabled

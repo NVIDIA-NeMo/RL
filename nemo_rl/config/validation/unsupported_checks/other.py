@@ -17,7 +17,11 @@ from typing import TYPE_CHECKING, cast
 from pydantic import BaseModel
 
 from nemo_rl.config.interfaces import EntryPoint
-from nemo_rl.config.utils import get_data_config, is_async_grpo_enabled
+from nemo_rl.config.utils import (
+    get_data_config,
+    is_async_grpo_enabled,
+    is_async_ppo_enabled,
+)
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
@@ -72,13 +76,18 @@ def _check_data(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # resolve config
     data_backend = data.get("backend")
     async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
+    async_ppo_enabled = is_async_ppo_enabled(config, entrypoint=entrypoint)
 
     # use_multiple_dataloader
     if data.get("use_multiple_dataloader") and (
-        async_grpo_enabled or entrypoint == EntryPoint.SINGLE_CONTROLLER
+        async_grpo_enabled
+        or async_ppo_enabled
+        or entrypoint == EntryPoint.SINGLE_CONTROLLER
     ):
         if async_grpo_enabled:
             condition = "using async GRPO"
+        elif async_ppo_enabled:
+            condition = "using async PPO"
         else:
             condition = "using SingleController"
         raise_unsupported_feature(
