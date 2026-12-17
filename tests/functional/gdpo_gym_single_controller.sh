@@ -35,7 +35,7 @@ for _ in $(seq 1 60); do
 done > "${RUN_DIR}/train.jsonl"
 
 uv run --group test coverage run -a --data-file="${REPO_ROOT}/tests/.coverage" --source="${REPO_ROOT}/nemo_rl" \
-    "${REPO_ROOT}/examples/run_grpo_single_controller.py" \
+    "${REPO_ROOT}/examples/run_single_controller.py" \
     --config "${REPO_ROOT}/examples/nemo_gym/gdpo_example_tool_call_multireward.yaml" \
     policy.model_name=Qwen/Qwen2.5-1.5B-Instruct \
     policy.automodel_cfg.enabled=false \

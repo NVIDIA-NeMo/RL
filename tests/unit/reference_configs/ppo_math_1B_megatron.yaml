@@ -114,6 +114,7 @@ checkpointing:
   save_period: 10
   checkpoint_must_save_by: null
   save_optimizer: true
+  publish_hooks: []
   ft_keep_latest_k: null
   ft_save_period: null
   pretrained_checkpoint: null
@@ -123,6 +124,7 @@ checkpointing:
 policy:
   model_name: "Qwen/Qwen2.5-1.5B"
   tokenizer:
+    use_gigatoken: false
     name: ${policy.model_name}
     chat_template_kwargs: null
   hf_config_overrides: {}
@@ -357,6 +359,7 @@ value:
     num_nodes: null
   model_name: ${policy.model_name}
   tokenizer:
+    use_gigatoken: false
     name: ${value.model_name}
     chat_template_kwargs: null
   hf_config_overrides: {}
