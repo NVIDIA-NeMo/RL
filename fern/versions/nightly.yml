@@ -491,6 +491,8 @@ navigation:
       slug: nemo-rl-transformers-compat
   - folder: ../api-reference/nemo-rl/nemo-rl/nemo_rl/algorithms
     collapsed: true
+  - folder: ../api-reference/nemo-rl/nemo-rl/nemo_rl/config
+    collapsed: true
   - folder: ../api-reference/nemo-rl/nemo-rl/nemo_rl/data
     collapsed: true
   - folder: ../api-reference/nemo-rl/nemo-rl/nemo_rl/data_plane

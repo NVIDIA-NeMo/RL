@@ -54,19 +54,15 @@ def test_forest_block_has_no_moved_keys(config):
 
 
 @pytest.mark.parametrize("legacy", [True, False, None])
-def test_token_level_loss_requires_explicit_migration(legacy: bool | None) -> None:
+@pytest.mark.parametrize("extra", [{}, {"normalization": "global_token_mean"}])
+def test_token_level_loss_requires_explicit_migration(
+    legacy: bool | None, extra: dict[str, str]
+) -> None:
     with pytest.raises(
         ValueError,
         match=r"loss_fn\.token_level_loss was removed.*global_token_mean.*sequence_mean",
     ):
-        check_outdated_config(
-            {
-                "loss_fn": {
-                    "token_level_loss": legacy,
-                    "normalization": "global_token_mean",
-                }
-            }
-        )
+        check_outdated_config({"loss_fn": {"token_level_loss": legacy, **extra}})
 
 
 @pytest.mark.parametrize(
