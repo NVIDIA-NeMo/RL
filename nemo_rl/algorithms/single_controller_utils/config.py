@@ -68,7 +68,6 @@ from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.ppo_utils.privileged_value import privilege_budget_tokens
 from nemo_rl.algorithms.single_controller_utils.debug_writer import DebugWriterConfig
 from nemo_rl.algorithms.single_controller_utils.watchdog import WatchdogConfig
-from nemo_rl.config.constants import REWARD_PENALTY_FLAGS
 from nemo_rl.config.utils import skips_policy_logprob_pass
 from nemo_rl.data import DataConfig
 from nemo_rl.data_plane.interfaces import DataPlaneConfig
@@ -1714,8 +1713,9 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
             "grpo.length_penalty to use GDPO."
         )
 
-    if algo_cfg.adv_estimator.name == "gdpo" and any(
-        getattr(master_config.reward_penalties, flag) for flag in REWARD_PENALTY_FLAGS
+    if (
+        algo_cfg.adv_estimator.name == "gdpo"
+        and master_config.reward_penalties.any_enabled
     ):
         raise NotImplementedError(
             "reward_penalties zero only the scalar reward, which GDPO does not "

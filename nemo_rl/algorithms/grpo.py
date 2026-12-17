@@ -333,6 +333,16 @@ class RewardPenaltyConfig(BaseModel, extra="allow"):
     # think-tag IDs are inferred from configured tag strings when possible.
     token_ids: Optional[RewardPenaltyTokenIdsConfig] = None
 
+    @property
+    def any_enabled(self) -> bool:
+        """Return whether any reward penalty is enabled."""
+        return (
+            self.penalize_duplicated_reasoning
+            or self.penalize_empty_final_answer
+            or self.penalize_unwanted_tokens
+            or self.penalize_malformed_think_tag
+        )
+
 
 class AgentOverrideConfig(BaseModel, extra="forbid"):
     """Per-environment GRPO settings for one attribution key (``grpo.agent_overrides``).
