@@ -38,6 +38,7 @@ from nemo_rl.algorithms.grpo import (
     setup,
 )
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config import EntryPoint, check_unsupported_feature
 from nemo_rl.data.utils import setup_response_data
 from nemo_rl.distributed.virtual_cluster import init_ray
 from nemo_rl.environments.nemo_gym import (
@@ -152,6 +153,7 @@ def main() -> None:
         config = OmegaConf.to_container(config, resolve=True)
         check_outdated_config(config)
         config = MasterConfig.model_validate(config)
+        check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
         materialize_vllm_video_config(config.policy, config.data)
         print("Applied CLI overrides")
 
@@ -297,26 +299,6 @@ The validation set you pass in will directly be used for validation with no addi
             )
         # Check if async mode is enabled
         elif config.grpo.async_grpo.enabled:
-            # Async GRPO does not support dynamic sampling, reward scaling, or reward shaping (DAPO features)
-            if config.grpo.use_dynamic_sampling:
-                raise NotImplementedError(
-                    "use_dynamic_sampling is not supported with async GRPO"
-                )
-            if config.grpo.reward_scaling.enabled:
-                raise NotImplementedError(
-                    "reward_scaling is not supported with async GRPO"
-                )
-            if config.grpo.reward_shaping.enabled:
-                raise NotImplementedError(
-                    "reward_shaping is not supported with async GRPO"
-                )
-
-            # Async GRPO does not support multiple dataloaders
-            if config.data["use_multiple_dataloader"]:
-                raise NotImplementedError(
-                    "use_multiple_dataloader is not supported with async GRPO"
-                )
-
             from nemo_rl.algorithms.grpo import async_grpo_train
 
             print("🚀 Running async GRPO training")

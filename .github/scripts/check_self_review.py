@@ -28,7 +28,8 @@ around it are ignored), followed by space-separated key=value pairs, for example
 kind=self harness=claude-code/2.1.330 model=claude-opus-5-5 effort=medium review-pr-team=v2
 reviewed=3672697. Only reviews by the PR author with kind=self count.
 
-Also fails the job when a PR changes skills/review-pr-team/ without bumping its REVISION by one.
+Also fails the job when a PR changes skills/review-pr-team/, skills/contributing/ or
+skills/testing/ without bumping skills/review-pr-team/REVISION (MAJOR.MINOR.PATCH) by one step.
 
 The pure functions (parse_marker, not_accepted_reason, evaluate, revision_bump_problem) have no
 GitHub dependency so other CI systems can reuse them; `main` is the GitHub Actions entry point.
@@ -48,8 +49,23 @@ from pathlib import Path
 
 CONTEXT = "Self-review"
 SKILL_DIR = "skills/review-pr-team/"
+# Folders the review reads; a change to any of them bumps SKILL_DIR/REVISION.
+REVISION_DIRS = (SKILL_DIR, "skills/contributing/", "skills/testing/")
 _FOOTER = re.compile(r"^[ \t`]*nemo-rl-review:[ \t]*(.*?)[ \t`]*$", re.M)
-_REVISION = re.compile(r"v(\d+)")
+_REVISION = re.compile(r"v(\d+(?:\.\d+\.\d+)?)")
+
+
+def parse_version(text: str | None) -> tuple[int, int, int] | None:
+    """REVISION as (major, minor, patch); an old bare integer N reads as 0.N.0."""
+    parts = (text or "").strip().split(".")
+    if not all(p.isdigit() for p in parts) or len(parts) not in (1, 3):
+        return None
+    nums = [int(p) for p in parts]
+    return (0, nums[0], 0) if len(nums) == 1 else (nums[0], nums[1], nums[2])
+
+
+def _fmt(v: tuple[int, int, int]) -> str:
+    return ".".join(map(str, v))
 
 
 @dataclass
@@ -76,7 +92,7 @@ def parse_marker(body: str) -> dict[str, str] | None:
 
 
 def not_accepted_reason(
-    marker: dict[str, str], policy: dict, main_rev: int
+    marker: dict[str, str], policy: dict, main_rev: tuple[int, int, int]
 ) -> str | None:
     """Why this self-review's footer is rejected, or None if it is accepted."""
     harness = marker.get("harness", "").split("/", 1)[0]
@@ -93,10 +109,15 @@ def not_accepted_reason(
     match = _REVISION.fullmatch(marker.get("review-pr-team", ""))
     if not match:
         return "no skill revision in the footer"
-    rev = int(match.group(1))
-    if main_rev - rev > policy["max_revision_lag"]:
+    rev = parse_version(match.group(1))
+    # Patch bumps never age a review; max_revision_lag counts minor versions.
+    too_old = rev[0] < main_rev[0] or (
+        rev[0] == main_rev[0] and main_rev[1] - rev[1] > policy["max_revision_lag"]
+    )
+    if too_old:
         return (
-            f"review-pr-team v{rev} is too old (main is v{main_rev}); update the skill"
+            f"review-pr-team v{_fmt(rev)} is too old (main is v{_fmt(main_rev)}); "
+            "update the skill"
         )
     return None
 
@@ -108,7 +129,7 @@ def evaluate(
     reviews: list[Review],
     threads: list[Thread],
     policy: dict,
-    main_rev: int,
+    main_rev: tuple[int, int, int],
 ) -> tuple[str, str]:
     """Return (commit status state, description) for the author's self-review."""
     own = [
@@ -121,11 +142,11 @@ def evaluate(
             return (
                 "failure",
                 "Self-review found without the review-pr-team footer — rerun "
-                f"/review-pr-team {pr_number} in a fresh Claude Code or Codex session",
+                f"/review-pr-team {pr_number} in a fresh Claude Code, Codex or Devin session",
             )
         return (
             "failure",
-            f"No self-review — run /review-pr-team {pr_number} in a fresh Claude Code or Codex session",
+            f"No self-review — run /review-pr-team {pr_number} in a fresh Claude Code, Codex or Devin session",
         )
     latest = max(own, key=lambda r: r.submitted_at)
     reason = not_accepted_reason(parse_marker(latest.body), policy, main_rev)
@@ -143,16 +164,26 @@ def evaluate(
 
 
 def revision_bump_problem(
-    changed_files: list[str], base_rev: int, head_rev: int
+    changed_files: list[str],
+    base_rev: tuple[int, int, int] | None,
+    head_rev: tuple[int, int, int] | None,
 ) -> str | None:
-    """A PR that changes the review skill must bump its REVISION by exactly one over its base."""
-    if not any(f.startswith(SKILL_DIR) for f in changed_files):
+    """A PR that changes a folder the review reads must bump REVISION by exactly one step."""
+    touched = sorted(
+        {d for d in REVISION_DIRS for f in changed_files if f.startswith(d)}
+    )
+    if not touched:
         return None
-    if head_rev == base_rev + 1:
+    base = base_rev or (0, 0, 0)
+    major, minor, patch = base
+    steps = [(major, minor, patch + 1), (major, minor + 1, 0), (major + 1, 0, 0)]
+    if head_rev in steps:
         return None
     return (
-        f"This PR changes {SKILL_DIR} but {SKILL_DIR}REVISION is {head_rev}; "
-        f"set it to {base_rev + 1} (base is {base_rev})."
+        f"This PR changes {', '.join(touched)} but {SKILL_DIR}REVISION is "
+        f"{_fmt(head_rev) if head_rev else 'missing or unreadable'}; set it to one of "
+        f"{', '.join(map(_fmt, steps))} (base is {_fmt(base)}; see Skill revision in "
+        f"{SKILL_DIR}SKILL.md for which)."
     )
 
 
@@ -228,15 +259,12 @@ class GitHub:
             cursor = conn["pageInfo"]["endCursor"]
 
 
-def _read_rev(text: str | None) -> int:
-    try:
-        return int((text or "").strip())
-    except ValueError:
-        return 0
+def _read_rev(text: str | None) -> tuple[int, int, int] | None:
+    return parse_version(text)
 
 
-def _rev_at(gh: GitHub, ref: str) -> int:
-    """The skill REVISION at a commit, read as data; 0 when the file doesn't exist there."""
+def _rev_at(gh: GitHub, ref: str) -> tuple[int, int, int] | None:
+    """The skill REVISION at a commit, read as data; None when the file doesn't exist there."""
     try:
         return _read_rev(
             gh.call("GET", f"/contents/{SKILL_DIR}REVISION?ref={ref}", raw=True)
@@ -244,7 +272,7 @@ def _rev_at(gh: GitHub, ref: str) -> int:
     except urllib.error.HTTPError as err:
         if err.code != 404:
             raise
-        return 0
+        return None
 
 
 def main() -> int:
@@ -254,7 +282,9 @@ def main() -> int:
     number, head, author = pr["number"], pr["head"]["sha"], pr["user"]["login"]
     policy = json.loads(Path(SKILL_DIR, "self-review-policy.json").read_text())
     main_rev_path = Path(SKILL_DIR, "REVISION")
-    main_rev = _read_rev(main_rev_path.read_text() if main_rev_path.exists() else None)
+    main_rev = _read_rev(
+        main_rev_path.read_text() if main_rev_path.exists() else None
+    ) or (0, 0, 0)
 
     reviews = [
         Review(
@@ -287,8 +317,8 @@ def main() -> int:
     print(f"{CONTEXT}: {state} — {description}")
 
     changed = [f["filename"] for f in gh.pages(f"/pulls/{number}/files")]
-    base_rev = head_rev = 0
-    if any(f.startswith(SKILL_DIR) for f in changed):
+    base_rev = head_rev = None
+    if any(f.startswith(REVISION_DIRS) for f in changed):
         base_rev = _rev_at(gh, pr["base"]["sha"])
         head_rev = _rev_at(gh, head)
     problem = revision_bump_problem(changed, base_rev, head_rev)

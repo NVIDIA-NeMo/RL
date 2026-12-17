@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import os
 import pprint
 import tempfile
@@ -389,6 +390,70 @@ def test_update_moe_gate_bias_noop_when_unsupported():
 
     # Should be a no-op and must not raise.
     AutomodelPolicyWorkerImpl._update_moe_gate_bias_if_supported(worker)
+
+
+@pytest.mark.automodel
+@pytest.mark.skipif(not NEMO_AUTOMODEL_AVAILABLE, reason="nemo_automodel not available")
+@pytest.mark.parametrize("num_rows", [1, 2, 3])
+def test_score_returns_one_score_per_row_including_single_row(monkeypatch, num_rows):
+    """score() keeps the batch dim, even for the one-row batches SingleController sends.
+
+    The real ScorePostProcessor already squeezes the reward head's size-1 dim; a
+    second squeeze in score() turned a one-row batch into a 0-d tensor.
+    """
+    micro_batch_size = 2
+    worker = object.__new__(AutomodelPolicyWorkerImpl)
+    worker.pipeline = None
+    worker.cfg = {"batch_size": micro_batch_size}
+    worker.model = _FakeTrainableModel()
+    worker.dp_mesh = MagicMock()
+    worker.device_mesh = MagicMock()
+    worker.cp_size = 1
+    worker.tokenizer = SimpleNamespace(pad_token_id=0)
+    worker.sampling_params = None
+    worker._autocast_context = contextlib.nullcontext
+
+    monkeypatch.setattr(torch.cuda.nvtx, "range_push", lambda _name: None)
+    monkeypatch.setattr(torch.cuda.nvtx, "range_pop", lambda: None)
+    monkeypatch.setattr(BatchedDataDict, "to", lambda self, _device: self)
+    monkeypatch.setattr(worker_mod, "check_sequence_dim", lambda _data: (1, 4))
+    # One microbatch per micro_batch_size rows; each carries its rows' ids.
+    row_ids = torch.arange(num_rows)
+    microbatches = [
+        SimpleNamespace(processed_inputs=row_ids[start : start + micro_batch_size])
+        for start in range(0, num_rows, micro_batch_size)
+    ]
+    monkeypatch.setattr(
+        worker_mod,
+        "get_microbatch_iterator",
+        lambda *args, **kwargs: (iter(microbatches), len(microbatches)),
+    )
+    monkeypatch.setattr(
+        worker_mod,
+        "prepare_model_forward",
+        lambda _model, ids, **kwargs: SimpleNamespace(
+            model_context_factory=contextlib.nullcontext, ids=ids
+        ),
+    )
+
+    def forward(*, prepared, post_processing_fn, **kwargs):
+        # A reward head emits [rows, 1]; score each row with its id.
+        logits = prepared.ids.to(torch.float32).unsqueeze(-1)
+        return post_processing_fn(logits), {}, None
+
+    monkeypatch.setattr(worker_mod, "forward_with_post_processing_fn", forward)
+
+    data = BatchedDataDict(
+        {
+            "input_ids": torch.ones(num_rows, 4, dtype=torch.long),
+            "input_lengths": torch.full((num_rows,), 4),
+        }
+    )
+    out = AutomodelPolicyWorkerImpl.score(worker, data)
+
+    assert out["scores"].shape == (num_rows,)
+    assert out["scores"].dtype == torch.float32
+    assert out["scores"].tolist() == row_ids.to(torch.float32).tolist()
 
 
 @pytest.fixture
@@ -1200,6 +1265,46 @@ def test_prepare_refit_info_preserves_fp32_router_correction_bias():
 
     assert refit_info["e_score_correction_bias"][1] == torch.float32
     assert refit_info["ordinary_buffer"][1] == torch.bfloat16
+
+
+@pytest.mark.automodel
+@pytest.mark.skipif(not NEMO_AUTOMODEL_AVAILABLE, reason="nemo_automodel not available")
+@pytest.mark.parametrize("source_dtype", [torch.float32, torch.bfloat16, torch.float64])
+def test_refit_ssm_a_log_precision_and_metadata(source_dtype: torch.dtype) -> None:
+    """Metadata and payload must preserve native FP32 A_log values through refit."""
+    model = nn.Module()
+    model.linear_attn = nn.Module()
+    model.linear_attn.A_log = nn.Parameter(
+        torch.tensor([0.123456, 0.876543], dtype=source_dtype)
+    )
+    model.linear_attn.dt_bias = nn.Parameter(torch.ones(2, dtype=torch.float32))
+    expected_dtype = torch.float32 if source_dtype == torch.float32 else torch.bfloat16
+
+    worker = object.__new__(AutomodelPolicyWorkerImpl)
+    worker.model = model
+    worker.pipeline = None
+    worker._weight_exporter = None
+    worker.dtype = torch.bfloat16
+    worker.draft_model = None
+    worker.lora_enabled = False
+    metadata = worker.prepare_refit_info()
+    payload = dict(automodel_params_generator(model, worker.dtype))
+
+    assert metadata["linear_attn.A_log"] == (torch.Size([2]), expected_dtype)
+    assert payload["linear_attn.A_log"].dtype == expected_dtype
+    torch.testing.assert_close(
+        payload["linear_attn.A_log"],
+        model.linear_attn.A_log.to(expected_dtype),
+        rtol=0,
+        atol=0,
+    )
+    if source_dtype == torch.float32:
+        assert not torch.equal(
+            payload["linear_attn.A_log"], model.linear_attn.A_log.bfloat16().float()
+        )
+    # dt_bias follows the inference model dtype; its contract differs from A_log.
+    assert metadata["linear_attn.dt_bias"][1] == torch.bfloat16
+    assert payload["linear_attn.dt_bias"].dtype == torch.bfloat16
 
 
 @pytest.mark.automodel

@@ -16,8 +16,9 @@
 Rules (first match wins):
   CI:L1    any dependency or container file (including the docker/ .sh and .py
            build helpers), or a 3rdparty/ submodule bump
-  CI:docs  every file is docs, skill text, or a .github/ file the main CI run
-           does not read
+  CI:docs  every file is docs (including Fern pages, page images and
+           navigation), skill text, or a .github/ file the main CI run does not
+           read
   CI:Lfast everything else
 
 The bot never picks CI:L0 or CI:L2. A CI:* or "Skip CICD" label set by a repo
@@ -52,6 +53,10 @@ L1_GLOBS = (
 DOCS_GLOBS = (
     "*.md",
     "docs/*",
+    # Fern pages, their images and the navigation files. The adapter script
+    # (fern/legacy-api-fragments.js) and fern/docs.yml are left out on purpose.
+    "fern/versions/*.yml",
+    "fern/versions/*/pages/*",
     "skills/*",
     ".agents/*",
     ".claude/*",

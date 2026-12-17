@@ -53,7 +53,11 @@ from nemo_rl.algorithms.loss import (
     SequencePackingLossWrapper,
     prepare_loss_input,
 )
-from nemo_rl.algorithms.loss.interfaces import LossFunction, LossInputType
+from nemo_rl.algorithms.loss.interfaces import (
+    ROW_OUTPUT_KEYS,
+    LossFunction,
+    LossInputType,
+)
 from nemo_rl.algorithms.loss.loss_input import sampler_support_logprobs
 from nemo_rl.algorithms.utils import mask_filtered_logprobs_outside_tokens
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -502,9 +506,9 @@ def post_process_logits(
 def scale_metrics_for_global_batches(
     metrics: dict[str, Any], num_global_batches: int
 ) -> None:
-    """Average additive metrics over global batches in place, leaving min/max unchanged."""
+    """Average additive metrics over global batches in place, leaving min/max and per-row outputs unchanged."""
     for k in metrics.keys():
-        if "_min" in k or "_max" in k:
+        if "_min" in k or "_max" in k or k in ROW_OUTPUT_KEYS:
             continue
 
         metrics[k] /= num_global_batches
@@ -782,7 +786,6 @@ class LossPostProcessor:
         local_vocab_group = None
         if (
             chunk_size is not None
-            and token_layout is None
             and self.loss_fn.input_type == LossInputType.LOGPROB
             and not need_top_k_or_top_p_filtering(self.sampling_params)
             and not isinstance(logits, DTensor)
