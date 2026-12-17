@@ -1151,7 +1151,11 @@ class AsyncTrajectoryCollector:
 
         while True:
             with self._threads_lock:
-                finished = {t for t in self._inflight_threads if not t.is_alive()}
+                # A registered worker that has not started yet is still pending.
+                # Dropping it would let its batch generate during the refit.
+                finished = {
+                    t for t in self._inflight_threads if not self._may_still_run(t)
+                }
                 for t in finished:
                     self._inflight_threads.remove(t)
 
@@ -1286,11 +1290,11 @@ class AsyncTrajectoryCollector:
 
     @staticmethod
     def _may_still_run(thread: _threading.Thread) -> bool:
-        """Whether *thread* could still be opening spans.
+        """Whether *thread* could still generate or open spans.
 
         ``is_alive()`` alone is false for a worker that has been registered but
-        has not reached ``start()`` yet, which would drop it from both the join
-        set and the warning.
+        has not reached ``start()`` yet, which would drop it from the refit
+        wait, the telemetry join set and the warning.
         """
         return thread.is_alive() or thread.ident is None
 
