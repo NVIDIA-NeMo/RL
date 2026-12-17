@@ -125,6 +125,52 @@ def test_hook_only_changes_eligible_requests(
     assert reference() is None
 
 
+def test_hook_packs_a_slotted_processor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """vLLM 0.35's LogprobsProcessor is a slotted dataclass: no per-instance methods."""
+
+    class FlatLogprobs(list):
+        pass
+
+    logprob_module = types.ModuleType("vllm.logprobs")
+    logprob_module.FlatLogprobs = FlatLogprobs
+    logprob_module.Logprob = _PackedLogprob
+    params = types.ModuleType("vllm.sampling_params")
+    params.RequestOutputKind = SimpleNamespace(FINAL_ONLY="final")
+    monkeypatch.setitem(sys.modules, "vllm.logprobs", logprob_module)
+    monkeypatch.setitem(sys.modules, "vllm.sampling_params", params)
+
+    @dataclass(slots=True)
+    class Processor:
+        logprobs: object
+        num_logprobs: int
+        num_prompt_logprobs: int | None
+        cumulative_logprob: float
+
+        def _update_sample_logprobs(self, lists: object) -> None:
+            raise AssertionError("Original updater must remain unused in this test")
+
+    lp = Processor(FlatLogprobs(), 0, None, 0.0)
+    state = SimpleNamespace(logprobs_processor=lp, output_kind="final")
+    processor = SimpleNamespace(
+        request_states={"call": state}, add_request=lambda request: None
+    )
+    hook = actor.PackedCaptureLogprobsV0_35(
+        processor, lambda: True, history_factory=PackedSelectedLogprobs
+    )
+    try:
+        processor.add_request(SimpleNamespace(request_id="call"))
+        assert state.logprobs_processor is lp
+        assert isinstance(lp, Processor)
+        assert isinstance(lp.logprobs, PackedSelectedLogprobs)
+        lp._update_sample_logprobs(
+            (np.array([[7]]), np.array([[-0.5]]), np.array([1]), None)
+        )
+        assert lp.cumulative_logprob == -0.5
+        assert list(lp.logprobs) == [{7: _PackedLogprob(-0.5, 1, None)}]
+    finally:
+        hook.close()
+
+
 @pytest.mark.vllm
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 # A width of 3 is a step shared with a top-2 request: vLLM pads every row to it.
@@ -156,7 +202,8 @@ def test_packed_capture_matches_installed_vllm_selected_logprobs(
         },
         add_request=lambda request: None,
     )
-    hook = actor.PackedCaptureLogprobs(
+    # The installed vLLM's class: 0.35's LogprobsProcessor has slots.
+    hook = versions.implementation(actor.PACKED_CAPTURE)(
         processor, lambda: True, history_factory=PackedSelectedLogprobs
     )
     try:
@@ -209,7 +256,8 @@ def test_packed_topk_capture_matches_installed_vllm(padding: int) -> None:
         },
         add_request=lambda request: None,
     )
-    hook = actor.PackedCaptureLogprobs(
+    # The installed vLLM's class: 0.35's LogprobsProcessor has slots.
+    hook = versions.implementation(actor.PACKED_CAPTURE)(
         processor, lambda: True, history_factory=PackedSelectedLogprobs
     )
     rng = np.random.default_rng(0)
@@ -291,7 +339,7 @@ def test_packed_capture_close_preserves_later_installer(
     assert processor.add_request is later
 
 
-@pytest.mark.parametrize("version", ["0.32.1", "0.34.0"])
+@pytest.mark.parametrize("version", ["0.32.1", "0.34.0", "0.36.0"])
 def test_packed_capture_refuses_an_unchecked_vllm(
     monkeypatch: pytest.MonkeyPatch, version: str
 ) -> None:

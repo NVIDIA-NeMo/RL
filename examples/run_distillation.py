@@ -19,6 +19,7 @@ from omegaconf import OmegaConf
 
 from nemo_rl.algorithms.distillation import MasterConfig, distillation_train, setup
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config import EntryPoint, check_unsupported_feature
 from nemo_rl.data.utils import setup_response_data
 from nemo_rl.distributed.virtual_cluster import init_ray
 from nemo_rl.models.generation import configure_generation_config
@@ -65,6 +66,7 @@ def main() -> None:
     config = OmegaConf.to_container(config, resolve=True)
     check_outdated_config(config)
     config = MasterConfig.model_validate(config)
+    check_unsupported_feature(config, entrypoint=EntryPoint.DISTILLATION)
     print("Applied CLI overrides")
 
     # Get the next experiment directory with incremented ID

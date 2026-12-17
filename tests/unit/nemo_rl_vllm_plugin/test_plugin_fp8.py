@@ -22,6 +22,7 @@ import textwrap
 import pytest
 from nemo_rl_vllm_plugin import envs, fp8
 from nemo_rl_vllm_plugin.patching import ORIGINAL_ATTR, import_now
+from nemo_rl_vllm_plugin.versions import implementation
 
 WEIGHTS = "fp8 refit keeps linear and MoE parameters"
 MXFP8 = "MXFP8 refit keeps linear and MoE parameters"
@@ -117,7 +118,7 @@ def test_every_change_replaces_its_vllm_targets(vllm_targets):
     originals = {(id(o), a): getattr(o, a) for o, a in vllm_targets}
     with import_now():
         for change in fp8.CHANGES:
-            [apply] = change.by_vllm.values()
+            apply = implementation(change)
             apply()
             apply()  # a second apply leaves the first in place
 
@@ -173,6 +174,8 @@ def test_applying_the_hooks_does_not_import_fp8_refit():
         fp8.keep_fp8_parameters()
         fp8.keep_mxfp8_parameters()
         fp8.keep_kv_cache_scales()
+        fp8.keep_fp8_parameters_v0_35()  # already wrapped: nothing changes
+        fp8.keep_mxfp8_parameters_v0_35()
         assert "nemo_rl_vllm_plugin.fp8_refit" not in sys.modules
         print("ok")
         """

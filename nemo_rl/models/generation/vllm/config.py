@@ -27,6 +27,7 @@ from pydantic import (
     PositiveInt,
 )
 
+from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
 from nemo_rl.models.generation.dynamo.config import DynamoCfg
 from nemo_rl.models.generation.interfaces import (
     GenerationConfig,
@@ -43,7 +44,6 @@ from nemo_rl.models.generation.vllm.worker_utils import resolve_vllm_dp_size
 
 VllmRefitTransportName = Literal["s3", "zmq"]
 VllmRefitSelector = Literal["vllm_s3_sparse", "vllm_zmq_sparse", "nixl", "nccl_reshard"]
-VLLM_SPARSE_REFIT_TRANSPORTS = frozenset({"vllm_s3_sparse", "vllm_zmq_sparse"})
 
 
 # TODO(rohitrango): Move model-specific video fields behind ProcessorInterface.

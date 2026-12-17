@@ -189,7 +189,10 @@ class RolloutReassemblerActor:  # pragma: no cover
             # the malformed-think-tag penalty needs here.
             from nemo_rl.algorithms.utils import get_tokenizer
 
-            tokenizer = get_tokenizer(config.tokenizer_config)
+            # The reassembler's Gym environment does not include Megatron-Core.
+            tokenizer = get_tokenizer(
+                {**config.tokenizer_config, "use_gigatoken": False}
+            )
         self._finalizer = RolloutReassembler(
             self._dp_client,
             partition_id=config.partition_id,

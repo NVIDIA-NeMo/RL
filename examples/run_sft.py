@@ -23,6 +23,7 @@ from transformers import AutoTokenizer
 
 from nemo_rl.algorithms.sft import MasterConfig, setup, sft_train
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config import EntryPoint, check_unsupported_feature
 from nemo_rl.data import DataConfig
 from nemo_rl.data.datasets import (
     AllTaskProcessedDataset,
@@ -210,6 +211,7 @@ def main(is_vlm: bool = False):
     config = OmegaConf.to_container(config, resolve=True)
     check_outdated_config(config)
     config = MasterConfig.model_validate(config)
+    check_unsupported_feature(config, entrypoint=EntryPoint.SFT)
     print("Applied CLI overrides")
 
     # Print config
@@ -233,12 +235,7 @@ def main(is_vlm: bool = False):
         tokenizer = get_tokenizer(config.policy["tokenizer"], get_processor=is_vlm)
 
         # setup data
-        if config.data.get("backend") == "energon":
-            raise ValueError(
-                "Energon backend is not supported for V1, use `run_sft_v2.py` instead."
-            )
-        else:
-            dataset, val_dataset = setup_data(tokenizer, config.data, config.policy)
+        dataset, val_dataset = setup_data(tokenizer, config.data, config.policy)
 
         (
             policy,

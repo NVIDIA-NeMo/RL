@@ -65,6 +65,16 @@ def _run_serve_wrapper_check(
             else 3
         )
         sys.modules["ray"] = ray
+        # A vLLM without Flint's config, so registering it does nothing.
+        transformers = types.ModuleType("transformers")
+        transformers.CONFIG_MAPPING = {{}}
+        transformers.AutoConfig = types.SimpleNamespace(register=None)
+        sys.modules["transformers"] = transformers
+        configs = types.ModuleType("vllm.transformers_utils.configs")
+        sys.modules["vllm"] = types.ModuleType("vllm")
+        sys.modules["vllm.transformers_utils"] = types.ModuleType("vllm.transformers_utils")
+        sys.modules["vllm.transformers_utils"].configs = configs
+        sys.modules["vllm.transformers_utils.configs"] = configs
         if {hide_package!r}:  # a stock image: the package is not installed at all
             sys.modules["nemo_rl_vllm_plugin"] = None
         value = {entry_point_value!r}

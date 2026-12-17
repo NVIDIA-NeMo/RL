@@ -64,14 +64,16 @@ CHANGES = (
     Change(
         "torch.compile cache folder per GPU",
         by_vllm={
-            ">=0.33,<0.34": on_import(BACKENDS, name_torch_compile_cache_per_device)
+            ">=0.33,<0.34": on_import(BACKENDS, name_torch_compile_cache_per_device),
+            ">=0.35,<0.36": on_import(BACKENDS, name_torch_compile_cache_per_device),
         },
         env=envs.COMPILE_CACHE_PER_DEVICE,
     ),
     Change(
         "AOT compile cache folder per GPU",
         by_vllm={
-            ">=0.33,<0.34": on_import(DECORATORS, name_aot_compile_cache_per_device)
+            ">=0.33,<0.34": on_import(DECORATORS, name_aot_compile_cache_per_device),
+            ">=0.35,<0.36": on_import(DECORATORS, name_aot_compile_cache_per_device),
         },
         env=envs.COMPILE_CACHE_PER_DEVICE,
     ),

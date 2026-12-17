@@ -179,12 +179,14 @@ def test_build_sampling_params_null_top_k_maps_to_zero():
         stop_token_ids=[9],
         include_stop_str_in_output=True,
         logprobs=True,
+        logprobs_mode="raw",
         logprobs_simple_format=True,
     )
 
 
 def test_build_sampling_params_supports_async_greedy_and_sampling_modes():
     worker = _worker()
+    worker.cfg["trtllm_cfg"]["logprobs_mode"] = "processed_logprobs"
 
     worker._build_sampling_params(greedy=True)
     worker.TrtSamplingParams.assert_called_once_with(
@@ -195,6 +197,7 @@ def test_build_sampling_params_supports_async_greedy_and_sampling_modes():
         stop_token_ids=[9],
         include_stop_str_in_output=True,
         logprobs=True,
+        logprobs_mode="raw",
         logprobs_simple_format=True,
     )
 
@@ -208,8 +211,14 @@ def test_build_sampling_params_supports_async_greedy_and_sampling_modes():
         stop_token_ids=[9],
         include_stop_str_in_output=True,
         logprobs=True,
+        logprobs_mode="processed",
         logprobs_simple_format=True,
     )
+
+    worker.TrtSamplingParams.reset_mock()
+    worker.cfg["trtllm_cfg"]["logprobs_mode"] = "raw_logprobs"
+    worker._build_sampling_params(greedy=False)
+    assert worker.TrtSamplingParams.call_args.kwargs["logprobs_mode"] == "raw"
 
 
 @pytest.mark.asyncio

@@ -147,9 +147,6 @@ def test_every_entrypoint_checks_outdated_config(entrypoint):
         f"{rel} resolves a config but never calls check_outdated_config(). Add the "
         "call just after OmegaConf.to_container, before the config is used."
     )
-    # The rest is about ordering against the MasterConfig build, which this one has not.
-    if entrypoint == REPO_ROOT / "tools" / "refit_verifier.py":
-        return
 
     build_lines = _call_lines(tree, "MasterConfig")
     assert build_lines, (
@@ -161,6 +158,19 @@ def test_every_entrypoint_checks_outdated_config(entrypoint):
         f"{rel} calls check_outdated_config() after building the MasterConfig. "
         "Validation rejects a missing required key first, so the migration message "
         "would never be reached; move the call before the build."
+    )
+
+
+@pytest.mark.parametrize(
+    "entrypoint", _entrypoints(), ids=lambda p: str(p.relative_to(REPO_ROOT))
+)
+def test_every_entrypoint_checks_unsupported_features(entrypoint):
+    """setup() no longer runs the moved checks, so every launcher must call this."""
+    tree = ast.parse(entrypoint.read_text())
+    rel = entrypoint.relative_to(REPO_ROOT)
+    assert _call_lines(tree, "check_unsupported_feature"), (
+        f"{rel} builds a MasterConfig but never calls check_unsupported_feature(); "
+        "add it right after the MasterConfig is built."
     )
 
 

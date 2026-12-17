@@ -301,14 +301,21 @@ def _register_moe_fakequant_v0_33() -> None:
     _register_routed_experts_quant_module()
 
 
+# The vLLM 0.35 bump left NeMo RL's ModelOpt backend unchanged: same code on 0.35.
 MOE_FAKEQUANT = Change(
     "ModelOpt MoE fake quant on RoutedExperts",
-    by_vllm={">=0.33,<0.34": _register_moe_fakequant_v0_33},
+    by_vllm={
+        ">=0.33,<0.34": _register_moe_fakequant_v0_33,
+        ">=0.35,<0.36": _register_moe_fakequant_v0_33,
+    },
     at_startup=False,
 )
 MOE_RELOAD_SCALES = Change(
     "ModelOpt MoE reload keeps scale storage",
-    by_vllm={">=0.33,<0.34": _preserve_moe_reload_scales},
+    by_vllm={
+        ">=0.33,<0.34": _preserve_moe_reload_scales,
+        ">=0.35,<0.36": _preserve_moe_reload_scales,
+    },
     at_startup=False,
 )
 CHANGES = (MOE_FAKEQUANT, MOE_RELOAD_SCALES)

@@ -1037,7 +1037,7 @@ def test_process_mxfp8_moe_refit_uses_batched_flashinfer_shuffle(
         )
     )
 
-    fp8_refit.process_weights_after_loading_mxfp8_moe(quant_method, layer)
+    fp8_refit.process_weights_after_loading_mxfp8_moe_v0_35(quant_method, layer)
 
     assert len(calls) == 1
     selected_path, args = calls[0]
@@ -1084,7 +1084,7 @@ def test_process_mxfp8_moe_refit_rejects_non_flashinfer_backend(fp8_module):
         NotImplementedError,
         match="only supports FLASHINFER_TRTLLM",
     ):
-        fp8_refit.process_weights_after_loading_mxfp8_moe(quant_method, object())
+        fp8_refit.process_weights_after_loading_mxfp8_moe_v0_35(quant_method, object())
 
 
 @pytest.mark.parametrize("replace_runtime_scales", [False, True])
@@ -1133,7 +1133,15 @@ def test_process_mxfp8_moe_initializes_kernel_once(
         weight_block_size=[32, 32],
         get_fused_moe_quant_config=make_quant_config,
     )
-    kernel = object()
+    hook_calls = []
+    kernel = types.SimpleNamespace(
+        fused_experts=types.SimpleNamespace(
+            process_weights_after_loading=lambda layer: hook_calls.append(
+                ("process_weights_after_loading", layer)
+            ),
+            keep_constants=lambda layer: hook_calls.append(("keep_constants", layer)),
+        )
+    )
     kernel_calls = []
     shuffle_calls = []
 
@@ -1158,7 +1166,12 @@ def test_process_mxfp8_moe_initializes_kernel_once(
 
     monkeypatch.setattr(vllm_fp8, "make_fp8_moe_kernel", make_kernel)
 
-    fp8_refit.process_weights_after_loading_mxfp8_moe(quant_method, layer)
+    fp8_refit.process_weights_after_loading_mxfp8_moe_v0_35(quant_method, layer)
+    # vLLM 0.35's MXFP8 MoE methods run keep_constants last, unlike NVFP4.
+    assert hook_calls == [
+        ("process_weights_after_loading", layer),
+        ("keep_constants", layer),
+    ]
 
     runtime_parameters = (
         layer.w13_weight,
@@ -1178,7 +1191,7 @@ def test_process_mxfp8_moe_initializes_kernel_once(
         layer.w2_weight_scale = torch.nn.Parameter(
             torch.zeros_like(layer.w2_weight_scale), requires_grad=False
         )
-    fp8_refit.process_weights_after_loading_mxfp8_moe(quant_method, layer)
+    fp8_refit.process_weights_after_loading_mxfp8_moe_v0_35(quant_method, layer)
 
     assert quant_method.moe_kernel is kernel
     assert quant_method.moe_quant_config is quant_config
@@ -1292,7 +1305,12 @@ def test_process_mxfp8_moe_padding_preserves_refit_tensors(
         intermediate_size=32 * tp_size,
         moe_parallel_config=types.SimpleNamespace(tp_size=tp_size),
     )
-    kernel = object()
+    kernel = types.SimpleNamespace(
+        fused_experts=types.SimpleNamespace(
+            process_weights_after_loading=lambda layer: None,
+            keep_constants=lambda layer: None,
+        )
+    )
     kernel_configs = []
     quant_method = types.SimpleNamespace(
         moe=moe_config,
@@ -1322,7 +1340,7 @@ def test_process_mxfp8_moe_padding_preserves_refit_tensors(
         lambda value: value,
     )
 
-    fp8_refit.process_weights_after_loading_mxfp8_moe(quant_method, layer)
+    fp8_refit.process_weights_after_loading_mxfp8_moe_v0_35(quant_method, layer)
 
     assert tuple(layer.w13_weight.shape) == (1, w13_rows, 128)
     assert tuple(layer.w2_weight.shape) == (1, 128, 32)
@@ -1390,7 +1408,7 @@ def test_process_mxfp8_moe_padding_preserves_refit_tensors(
         layer.w13_weight_scale_from_checkpoint.fill_(4)
         layer.w2_weight_scale_from_checkpoint.fill_(4)
 
-    fp8_refit.process_weights_after_loading_mxfp8_moe(quant_method, layer)
+    fp8_refit.process_weights_after_loading_mxfp8_moe_v0_35(quant_method, layer)
 
     assert all(
         id(getattr(layer, name)) == parameter_id
@@ -1452,7 +1470,7 @@ def test_process_mxfp8_moe_padding_rejects_modular_kernel(fp8_module, monkeypatc
     )
 
     with pytest.raises(NotImplementedError, match="requires a monolithic kernel"):
-        fp8_refit.process_weights_after_loading_mxfp8_moe(method, layer)
+        fp8_refit.process_weights_after_loading_mxfp8_moe_v0_35(method, layer)
 
 
 @pytest.mark.parametrize("requires_padding", [False, True])
@@ -1847,7 +1865,7 @@ def test_process_mxfp8_moe_rejects_non_trtllm_backend_before_mutation(
         NotImplementedError,
         match="only supports FLASHINFER_TRTLLM",
     ):
-        fp8_refit.process_weights_after_loading_mxfp8_moe(quant_method, layer)
+        fp8_refit.process_weights_after_loading_mxfp8_moe_v0_35(quant_method, layer)
 
     assert not hasattr(layer, "weight_block_size")
 
@@ -2397,32 +2415,37 @@ def test_process_fp8_moe_preserves_storage_and_loaders(
         converted[name] = torch.ones(target_shape, dtype=target_dtype)
     layer.w13_input_scale = None
     layer.w2_input_scale = None
-    monkeypatch.setattr(
-        vllm_fp8,
-        "convert_to_fp8_moe_kernel_format",
-        lambda **_kwargs: tuple(value.clone() for value in converted.values()),
-    )
+    import inspect
+
+    signature = inspect.signature(vllm_fp8.convert_to_fp8_moe_kernel_format)
+
+    def convert(**kwargs):
+        signature.bind(**kwargs)  # TypeError on any kwarg the installed vLLM lacks
+        return tuple(value.clone() for value in converted.values())
+
+    monkeypatch.setattr(vllm_fp8, "convert_to_fp8_moe_kernel_format", convert)
     kernel = object()
     quant_config = object()
     method = types.SimpleNamespace(
         weight_scale_name="weight_scale_inv",
-        fp8_backend=object(),
+        experts_cls=object(),
         moe_kernel=kernel,
         get_fused_moe_quant_config=lambda _layer: quant_config,
     )
     params = {name: getattr(layer, name) for name in shapes}
     pointers = {name: param.data_ptr() for name, param in params.items()}
 
-    fp8_refit.process_weights_after_loading_moe(method, layer)
+    fp8_refit.process_weights_after_loading_moe_v0_35(method, layer)
     if change_layout != "none":
-        # On a layout change vLLM keeps the parameter object and gives it new
-        # storage; later refits must then reuse that storage.
+        # On a layout change vLLM keeps the parameter object; later refits must
+        # then reuse its storage. Since vLLM 0.34 a converted tensor no larger
+        # than the loaded one is copied into the existing storage instead of
+        # rebinding, so the first conversion may or may not move it.
         for name, param in params.items():
             assert getattr(layer, name) is param
-            assert param.data_ptr() != pointers[name]
         pointers = {name: param.data_ptr() for name, param in params.items()}
     for _ in range(2):
-        fp8_refit.process_weights_after_loading_moe(method, layer)
+        fp8_refit.process_weights_after_loading_moe_v0_35(method, layer)
         for name, expected in converted.items():
             param = getattr(layer, name)
             assert param is params[name]
@@ -2454,7 +2477,7 @@ def test_process_fp8_moe_rejects_non_dsv4_layout_change(
     layer.w13_input_scale = None
     layer.w2_input_scale = None
     method = types.SimpleNamespace(
-        weight_scale_name="weight_scale_inv", fp8_backend=object()
+        weight_scale_name="weight_scale_inv", experts_cls=object()
     )
 
     def convert(**_kwargs):
@@ -2470,7 +2493,7 @@ def test_process_fp8_moe_rejects_non_dsv4_layout_change(
 
     monkeypatch.setattr(vllm_fp8, "convert_to_fp8_moe_kernel_format", convert)
     with pytest.raises(ValueError, match="does not support .* layout changes"):
-        fp8_refit.process_weights_after_loading_moe(method, layer)
+        fp8_refit.process_weights_after_loading_moe_v0_35(method, layer)
 
 
 def test_process_fp8_moe_dsv4_shape_change_after_restore(fp8_module, monkeypatch):
@@ -2508,13 +2531,13 @@ def test_process_fp8_moe_dsv4_shape_change_after_restore(fp8_module, monkeypatch
     )
     method = types.SimpleNamespace(
         weight_scale_name="weight_scale_inv",
-        fp8_backend=object(),
+        experts_cls=object(),
         moe_kernel=object(),
         get_fused_moe_quant_config=lambda _layer: object(),
     )
 
     for _ in range(2):
-        fp8_refit.process_weights_after_loading_moe(method, layer)
+        fp8_refit.process_weights_after_loading_moe_v0_35(method, layer)
         assert layer.w2_weight.shape == (2, 2, 4)
         assert layer.w2_weight.weight_loader is weight_loader
         restore_checkpoint_layout()
@@ -2547,7 +2570,11 @@ def test_deepseek_v4_two_refits_preserve_kernel_fp32_scale_references(
 
     def make_kernel(*, moe_quant_config, **_kwargs):
         kernel = types.SimpleNamespace(
-            fused_experts=types.SimpleNamespace(quant_config=moe_quant_config)
+            fused_experts=types.SimpleNamespace(
+                quant_config=moe_quant_config,
+                process_weights_after_loading=lambda layer: None,
+                keep_constants=lambda layer: None,
+            )
         )
         kernels.append(kernel)
         return kernel
@@ -2564,7 +2591,7 @@ def test_deepseek_v4_two_refits_preserve_kernel_fp32_scale_references(
     monkeypatch.setattr(
         vllm_fp8.Fp8MoEMethod,
         "process_weights_after_loading",
-        fp8_refit.process_weights_after_loading_moe,
+        fp8_refit.process_weights_after_loading_moe_v0_35,
     )
     monkeypatch.setattr(vllm_fp8, "convert_to_fp8_moe_kernel_format", convert)
     monkeypatch.setattr(vllm_fp8, "make_fp8_moe_kernel", make_kernel)

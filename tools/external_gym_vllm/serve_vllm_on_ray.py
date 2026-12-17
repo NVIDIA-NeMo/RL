@@ -30,7 +30,10 @@ INSTALL_PLUGIN = (
 
 try:
     from nemo_rl_vllm_plugin import check_loaded_by_vllm
-    from nemo_rl_vllm_plugin.actor import forward_env_vars_to_ray_workers
+    from nemo_rl_vllm_plugin.actor import (
+        forward_env_vars_to_ray_workers,
+        register_flint_config,
+    )
 except ImportError as e:
     # A stock vLLM image without the plugin fails here, before check_loaded_by_vllm.
     raise SystemExit(
@@ -43,6 +46,7 @@ def main() -> None:
     worker_python = sys.executable
     check_loaded_by_vllm(fix=INSTALL_PLUGIN)
     forward_env_vars_to_ray_workers(None)
+    register_flint_config()
     ray.init(address="auto", runtime_env={"py_executable": worker_python})
 
     # vLLM is available only in the generation worker environment.
