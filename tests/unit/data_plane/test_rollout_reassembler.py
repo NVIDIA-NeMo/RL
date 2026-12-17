@@ -1917,6 +1917,83 @@ class _TagTokenizer:
 
 
 @pytest.mark.parametrize(
+    ("finish_reason", "reward_call_id", "expected"),
+    [
+        ("length", None, 0.75),
+        ("max_tokens", None, 0.75),
+        ("max_output_tokens", None, 0.75),
+        ("stop", None, 0.0),
+        ("content_filter", None, 0.0),
+        (None, None, 0.0),
+        ("length", "c1", 0.0),
+    ],
+)
+def test_thinking_close_belongs_to_the_selected_cutoff(
+    finish_reason: str | None, reward_call_id: str | None, expected: float
+) -> None:
+    from nemo_rl.algorithms.grpo import RewardPenaltyConfig, RewardPenaltyTokenIdsConfig
+    from tests.unit.data_plane.token_capture_test_fixtures import _manifest, _record
+    from tests.unit.experience.test_logical_owner_finalization import MemoryDataPlane
+
+    class Tokenizer(_TagTokenizer):
+        def get_added_vocab(self) -> dict[str, int]:
+            return {"<|im_start|>": 10, "<think>": 12, "</think>": 13, "<|im_end|>": 11}
+
+    root = _record(
+        rollout_id="r",
+        model_call_id="c1",
+        parent_call_id=None,
+        prev_len=0,
+        token_ids=[10, 12, 30],
+        token_mask=[0, 0, 1],
+        logprobs=[0, 0, -0.5],
+        weight_version=1,
+    )
+    retry = _record(
+        rollout_id="r",
+        model_call_id="c2",
+        parent_call_id="c1",
+        prev_len=root.cum_len,
+        parent_chain_hash=root.chain_hash,
+        cumulative_prefix=root.token_ids_delta,
+        token_ids=[13, 11, 10, 12, 31, 13, 32],
+        token_mask=[0, 0, 0, 0, 1, 1, 1],
+        logprobs=[0, 0, 0, 0, -0.5, -0.5, -0.5],
+        weight_version=1,
+    )
+    client = MemoryDataPlane()
+    sink = TQTokenSink(client, staging_partition=STAGING_PARTITION)
+    for record in (root, retry):
+        assert sink.stage(record).ok
+    receipt = RolloutReceipt(
+        capture_key="r",
+        terminal_model_call_id="c2",
+        terminal_selection="declared",
+        manifest=[
+            _manifest(retry),
+            _manifest(root).model_copy(update={"finish_reason": finish_reason}),
+        ],
+    )
+    finalizer = _finalizer(
+        client,
+        tokenizer=Tokenizer("text"),
+        thinking_tags=("<think>", "</think>"),
+        reward_penalty_config=RewardPenaltyConfig(
+            penalize_malformed_think_tag=True,
+            token_ids=RewardPenaltyTokenIdsConfig(think_open=12, think_close=13),
+        ),
+    )
+    row = finalizer.finalize_rollout(
+        "r", receipt.model_dump(), reward=0.75, reward_call_id=reward_call_id
+    )
+    assert row.valid, row.rejection_reason
+    assert row.token_ids == root.token_ids_delta + retry.token_ids_delta
+    assert row.token_mask == root.token_mask_delta + retry.token_mask_delta
+    assert row.reward == expected
+    assert row.penalty_counts["malformed_think_tag"] == int(expected == 0)
+
+
+@pytest.mark.parametrize(
     "decoded_text,expected_reward", [("plain answer", -2.0), ("<think>", 0.0)]
 )
 def test_malformed_think_tag_penalty_decodes_each_generation(

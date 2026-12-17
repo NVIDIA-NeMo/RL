@@ -101,6 +101,7 @@ from nemo_rl.experience.route_plan import (
     encoded_route_plan_size_bytes,
     validate_route_plan,
 )
+from nemo_rl.models.generation.openai_server_utils import thinking_marker_ids
 from nemo_rl.utils.length_penalty import (
     LengthPenaltyConfig,
     apply_group_length_penalties_from_inputs,
@@ -492,6 +493,12 @@ class RolloutReassembler:
         # Decodes generations for the malformed-think-tag string check.
         self._tokenizer = tokenizer
         self._thinking_tags = thinking_tags
+        self._thinking_markers = (
+            thinking_marker_ids(tokenizer)
+            if reward_penalty_config is not None
+            and reward_penalty_config.penalize_malformed_think_tag
+            else None
+        )
         self._effort_config = effort_config
         self._dp_client = dp_client
         self._partition_id = partition_id
@@ -637,6 +644,11 @@ class RolloutReassembler:
             NotImplementedError,
         ) as error:
             return rejected(f"rebuild_failed:{error}", staging_keys)
+        cutoff_call_ids = frozenset(
+            call_id
+            for call_id, _, _ in row.link_spans
+            if records_by_call[call_id].finish_reason in LENGTH_FINISH_REASONS
+        )
         penalty_counts: dict[str, int] = {}
         reward_metrics: dict[str, float] = {}
         # Forest applies shaping once, using the scored call rather than an arbitrary
@@ -658,6 +670,8 @@ class RolloutReassembler:
                     link_spans=reward_spans,
                     decode=self._decode if self._tokenizer is not None else None,
                     thinking_tags=self._thinking_tags,
+                    thinking_markers=self._thinking_markers,
+                    cutoff_call_ids=cutoff_call_ids,
                 )
             except ValueError as error:
                 return rejected(f"reward_processing:{error}", staging_keys)
@@ -672,6 +686,8 @@ class RolloutReassembler:
                 link_spans=row.link_spans,
                 decode=self._decode if self._tokenizer is not None else None,
                 thinking_tags=self._thinking_tags,
+                thinking_markers=self._thinking_markers,
+                cutoff_call_ids=cutoff_call_ids,
             )
         weight_versions = [record.weight_version for record in parsed.manifest]
         min_wv, max_wv = min(weight_versions), max(weight_versions)
