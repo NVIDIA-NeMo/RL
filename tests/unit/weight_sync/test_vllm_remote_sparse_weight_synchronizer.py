@@ -80,6 +80,17 @@ def _valid_config() -> dict:
     }
 
 
+def test_validate_remote_sparse_refit_accepts_async_engine_with_http_server():
+    config = _valid_config()
+    config["vllm_cfg"].update(async_engine=True, expose_http_server=True)
+    assert (
+        validate_vllm_remote_sparse_refit(
+            config, colocated=False, megatron_enabled=True
+        )
+        == "s3"
+    )
+
+
 def test_validate_remote_sparse_refit_accepts_supported_scope():
     config = _valid_config()
     assert (
@@ -117,6 +128,18 @@ def test_validate_remote_sparse_refit_accepts_supported_scope():
         ),
         (
             {"vllm_cfg": {"precision": "bfloat16", "kv_cache_dtype": "fp8_e4m3"}},
+            {},
+        ),
+        # The async engine has no refit endpoints without its HTTP server.
+        (
+            {
+                "vllm_cfg": {
+                    "precision": "bfloat16",
+                    "kv_cache_dtype": "auto",
+                    "async_engine": True,
+                    "expose_http_server": False,
+                }
+            },
             {},
         ),
     ],
