@@ -242,7 +242,7 @@ def test_run_single_rollout_accumulates_reward_components(monkeypatch) -> None:
             {},
         )
 
-    def calculate_rewards(_batch, _task_to_env):
+    async def calculate_rewards(_batch, _task_to_env):
         rewards = turn_rewards.pop(0)
         return EnvironmentReturn(
             observations=[{"role": "user", "content": "next"}],
@@ -258,7 +258,7 @@ def test_run_single_rollout_accumulates_reward_components(monkeypatch) -> None:
             return SimpleNamespace(input_ids=torch.tensor([[7]]))
 
     monkeypatch.setattr(
-        "nemo_rl.experience.rollout_manager.calculate_rewards", calculate_rewards
+        "nemo_rl.experience.rollout_manager.calculate_rewards_async", calculate_rewards
     )
     manager = object.__new__(AsyncRolloutImpl)
     manager._policy_generation = None
@@ -320,7 +320,7 @@ def test_run_single_rollout_preserves_native_media_across_turns(monkeypatch) -> 
             {},
         )
 
-    def calculate_rewards(_batch, _task_to_env):
+    async def calculate_rewards(_batch, _task_to_env):
         return EnvironmentReturn(
             observations=[{"role": "user", "content": "next"}],
             metadata=[None],
@@ -335,7 +335,7 @@ def test_run_single_rollout_preserves_native_media_across_turns(monkeypatch) -> 
             return SimpleNamespace(input_ids=torch.tensor([[7]]))
 
     monkeypatch.setattr(
-        "nemo_rl.experience.rollout_manager.calculate_rewards", calculate_rewards
+        "nemo_rl.experience.rollout_manager.calculate_rewards_async", calculate_rewards
     )
     manager = object.__new__(AsyncRolloutImpl)
     manager._policy_generation = None
