@@ -1247,9 +1247,18 @@ class ReplayBufferImpl(ReplayBufferProtocol):
             self.last_target_weight_already_generated = -1
 
 
-@ray.remote  # pragma: no cover
+@ray.remote(concurrency_groups={"checkpoint": 1})  # pragma: no cover
 class ReplayBuffer(ReplayBufferImpl):
-    pass
+    @ray.method(concurrency_group="checkpoint")
+    def save_to_path(self, path: str) -> int:
+        """Write the checkpoint on the actor's checkpoint thread.
+
+        The buffer's other methods keep running on the default thread while
+        the file is written: the trajectory collector's add does not wait for
+        the write. state_dict snapshots the buffer under its lock, and a
+        trajectory is not changed after add.
+        """
+        return super().save_to_path(path)
 
 
 class TQReplayBuffer:
