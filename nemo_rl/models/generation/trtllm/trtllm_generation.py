@@ -56,7 +56,7 @@ class TrtllmGeneration(GenerationInterface):
 
     # Optional GeneratorAPI capabilities (nemo_rl.components.api) this backend
     # implements; the client returns the declared fallback for the rest.
-    GENERATOR_CAPABILITIES: tuple[str, ...] = ("logger_metrics",)
+    GENERATOR_CAPABILITIES: tuple[str, ...] = ("logger_metrics", "collective_weights")
 
     @staticmethod
     def init_cluster_placement_groups(

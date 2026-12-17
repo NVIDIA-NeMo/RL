@@ -80,7 +80,7 @@ class SGLangGeneration(GenerationInterface):
 
     # Optional GeneratorAPI capabilities (nemo_rl.components.api) this backend
     # implements; the client returns the declared fallback for the rest.
-    GENERATOR_CAPABILITIES: tuple[str, ...] = ("refit_pause",)
+    GENERATOR_CAPABILITIES: tuple[str, ...] = ("refit_pause", "collective_weights")
 
     # The instance built here owns the engines, router and lock; a copy unpickled in
     # another process does not (see ``__getstate__``). Class default for shutdown().

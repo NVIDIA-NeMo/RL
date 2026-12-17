@@ -229,7 +229,7 @@ def test_unsupported_capability_is_a_not_implemented_error() -> None:
         client.api.capture()
 
 
-def test_describe_hook_serves_classes_without_describe() -> None:
+def test_shims_serve_operations_a_class_predates() -> None:
     class Legacy:
         def stats(self) -> dict[str, Any]:
             return {"legacy": 1}
@@ -238,7 +238,9 @@ def test_describe_hook_serves_classes_without_describe() -> None:
         assert isinstance(target, Legacy)
         return ComponentInfo(backend="legacy", model_name="m", capabilities=("stats",))
 
-    client = ComponentClient(ExampleAPI, LocalTransport(Legacy(), describe=derive))
+    client = ComponentClient(
+        ExampleAPI, LocalTransport(Legacy(), shims={"describe": derive})
+    )
     assert client.info.backend == "legacy"
     assert client.api.stats() == {"legacy": 1}
 

@@ -48,8 +48,20 @@ GENERATOR_CAPABILITIES = {
     "step_metrics": {"snapshot_step_metrics", "get_step_metrics"},
     "logger_metrics": {"drain_latest_logger_metrics"},
     "fleet_health": {"shard_liveness_ref"},
+    "collective_weights": {
+        "get_collective_sender_spec",
+        "prepare_refit_info",
+        "join_weight_group",
+        "receive_weights",
+    },
 }
 TRAINER_CAPABILITIES = {
+    "collective_weights": {
+        "prepare_refit_info",
+        "enable_refit_prequantize",
+        "join_weight_group",
+        "send_weights",
+    },
     "memory_phases": {
         "prepare_for_training",
         "prepare_for_lp_inference",

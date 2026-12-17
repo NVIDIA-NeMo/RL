@@ -82,17 +82,21 @@ class LocalTransport:
     in_process = True
 
     def __init__(
-        self, target: Any, *, describe: Callable[[Any], Any] | None = None
+        self,
+        target: Any,
+        *,
+        shims: Mapping[str, Callable[..., Any]] | None = None,
     ) -> None:
         """Wrap ``target``.
 
         Args:
             target: The in-process backend object.
-            describe: Derives ``describe()`` for a backend class that predates
-                the role APIs; None calls the backend's own ``describe()``.
+            shims: Operations implemented on behalf of a backend class that
+                predates them, called as ``shim(target, **inputs)``. Every other
+                operation calls the backend's own method.
         """
         self.target = target
-        self._describe = describe
+        self._shims = dict(shims or {})
         self._executor: ThreadPoolExecutor | None = None
 
     def __getstate__(self) -> dict[str, Any]:
@@ -102,8 +106,9 @@ class LocalTransport:
         return state
 
     def call(self, operation: str, inputs: dict[str, Any]) -> Any:
-        if operation == "describe" and self._describe is not None:
-            return self._describe(self.target)
+        shim = self._shims.get(operation)
+        if shim is not None:
+            return shim(self.target, **inputs)
         return getattr(self.target, operation)(**inputs)
 
     def submit(self, operation: str, inputs: dict[str, Any]) -> Future[Any]:
