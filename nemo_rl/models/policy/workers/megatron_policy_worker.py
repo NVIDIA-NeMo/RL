@@ -49,7 +49,6 @@ from megatron.core.distributed.fsdp.mcore_fsdp_adapter import (
     FullyShardedDataParallelV2,
 )
 from megatron.core.optimizer import ChainedOptimizer
-from megatron.core.optimizer import optimizer as mcore_optimizer
 from megatron.core.optimizer.optimizer import GRAD_NORM_GROUP_ATTR
 from megatron.core.rerun_state_machine import get_rerun_state_machine
 from megatron.core.tensor_parallel.random import get_cuda_rng_tracker
@@ -3683,12 +3682,11 @@ class MegatronPolicyWorkerImpl(
         """Scale sparse attention indexer gradients to the response-token denominator."""
         if factor == 1.0:
             return
-        # SSA backends with separate indexer clipping can tag the indexer's own group.
-        indexer_group = getattr(mcore_optimizer, "DSA_INDEXER_GRAD_NORM_GROUP", None)
         for name, param in self.model.named_parameters():
             if "indexer" not in name.split(".") or not param.requires_grad:
                 continue
-            if getattr(param, GRAD_NORM_GROUP_ATTR, None) not in (None, indexer_group):
+            # MTP and draft groups handle their own gradient scaling.
+            if getattr(param, GRAD_NORM_GROUP_ATTR, None) is not None:
                 continue
             main_grad = getattr(param, "main_grad", None)
             if main_grad is not None:
