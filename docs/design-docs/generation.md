@@ -92,6 +92,8 @@ Health intervals and timeouts are positive, finite seconds; the first-wait grace
 
 The two router knobs require positive integers and configure only a router launched by NeMo-RL. Omitting them retains the pinned router's defaults. An external router owns its own retry/circuit configuration. The independent client budget still applies with `use_external_router: true`.
 
+For launched routers, `router_policy` selects the sglang-router load-balancing policy (for example `cache_aware`, `round_robin`, or `manual`) and forwards to `RouterArgs.policy`. When `router_policy: manual` is used, `router_assignment_mode` (`random`, `min_load`, or `min_group`) sets how new keys are assigned to workers; requests without a per-trajectory `X-SMG-Routing-Key` header get no stickiness and pick a worker per request.
+
 Despite their names, `retry_max_retries` and client `max_retries` count **total attempts including the first**, not additional retries. A client attempt can therefore contain several router attempts. Distributed HTTP dispatch uses the client budget, and its existing local fallback gets that budget again if the actor call fails. These settings permit tuning bounded nonstreaming recovery; they do not guarantee survival after fleet loss or retry exhaustion. A streaming response that has already started cannot be replayed.
 
 ## VLLM Backend

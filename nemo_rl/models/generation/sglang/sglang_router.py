@@ -33,13 +33,24 @@ from nemo_rl.utils.venvs import make_actor_runtime_env
 logger = logging.getLogger(__name__)
 
 
+# Values sglang-router 0.3.2 accepts for --assignment-mode; any other value
+# panics inside the Rust router instead of raising here.
+_ROUTER_ASSIGNMENT_MODES = ("random", "min_load", "min_group")
+
+
 def _validate_router_retry_options(router_cfg: SGLangRouterConfig) -> None:
-    """Reject invalid managed-router attempt and circuit-breaker budgets."""
+    """Reject invalid managed-router retry, circuit-breaker, and routing options."""
     for key in ("retry_max_retries", "cb_failure_threshold"):
         if key in router_cfg:
             value = router_cfg[key]
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(f"{key} must be a positive integer, got {value!r}")
+
+    mode = router_cfg.get("router_assignment_mode")
+    if mode is not None and mode not in _ROUTER_ASSIGNMENT_MODES:
+        raise ValueError(
+            f"router_assignment_mode must be one of {_ROUTER_ASSIGNMENT_MODES}, got {mode!r}"
+        )
 
 
 def run_router(args):
@@ -73,7 +84,7 @@ class RouterActor:
         router_args.host = router_ip
         router_args.port = router_port
         if router_cfg.get("router_policy") is not None:
-            router_args.router_policy = router_cfg["router_policy"]
+            router_args.policy = router_cfg["router_policy"]
         if router_cfg.get("router_assignment_mode") is not None:
             router_args.assignment_mode = router_cfg["router_assignment_mode"]
         router_args.prometheus_port = _get_free_port_local(

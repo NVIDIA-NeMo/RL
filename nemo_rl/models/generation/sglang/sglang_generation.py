@@ -737,6 +737,7 @@ class SGLangGeneration(GenerationInterface):
         input_lengths = data["input_lengths"]
         batch_stop_strings: list[list[str]] = data.get("stop_strings", [])
         stop_strings = self._merge_stop_strings(batch_stop_strings)
+        routing_keys: list[str | None] | None = data.get("routing_keys")
 
         batch_size = len(input_lengths)
         padded_input_length = input_ids.size(1)
@@ -747,7 +748,7 @@ class SGLangGeneration(GenerationInterface):
 
         # Build per-sample requests (each sample gets its own sampling params because
         # max_new_tokens is adjusted against the per-sample input length).
-        sample_requests: list[tuple[int, dict[str, Any], list[int]]] = []
+        sample_requests: list[tuple[int, dict[str, Any], list[int], str | None]] = []
         skip_results: set[int] = set()
         skip_max_length = 0
         for i in range(batch_size):
@@ -773,7 +774,12 @@ class SGLangGeneration(GenerationInterface):
                 max_new_tokens=max_new_tokens,
                 stop_strings=stop_strings[i] if i < len(stop_strings) else None,
             )
-            sample_requests.append((i, sample_sampling_params, valid_input_ids))
+            sample_routing_key = (
+                routing_keys[i] if routing_keys and i < len(routing_keys) else None
+            )
+            sample_requests.append(
+                (i, sample_sampling_params, valid_input_ids, sample_routing_key)
+            )
 
         # Dispatch concurrently to the SGLang router with bounded concurrency.
         # Max concurrency = per-engine concurrency * number of engines.
@@ -787,16 +793,18 @@ class SGLangGeneration(GenerationInterface):
         semaphore = asyncio.Semaphore(max_concurrency)
 
         async def _bounded_generate_one_sample(
-            idx: int, sp: dict[str, Any], ids: list[int]
+            idx: int, sp: dict[str, Any], ids: list[int], routing_key: str | None
         ):
             async with semaphore:
-                return await self.generate_one_sample(sp, ids, idx)
+                return await self.generate_one_sample(
+                    sp, ids, idx, routing_key=routing_key
+                )
 
         async def _dispatch_all() -> dict[int, tuple[list[int], list[float], bool]]:
             gathered = await asyncio.gather(
                 *(
-                    _bounded_generate_one_sample(idx, sp, ids)
-                    for idx, sp, ids in sample_requests
+                    _bounded_generate_one_sample(idx, sp, ids, rk)
+                    for idx, sp, ids, rk in sample_requests
                 )
             )
             # generate_one_sample returns (index, tokens, logprobs, truncated).
@@ -969,10 +977,17 @@ class SGLangGeneration(GenerationInterface):
 
         # batch_size == 1, so no task fan-out / as_completed is needed. Just
         # await the single coroutine directly.
+        routing_keys: list[str | None] | None = data.get("routing_keys")
+        routing_key = (
+            routing_keys[sample_idx]
+            if routing_keys and sample_idx < len(routing_keys)
+            else None
+        )
         _, new_tokens, new_logprobs, is_truncated = await self.generate_one_sample(
             sampling_params,
             valid_input_ids,
             sample_idx,
+            routing_key=routing_key,
         )
 
         # Build the single-sample output tensor: [input | generated].
