@@ -109,6 +109,21 @@ class _SerializableModelConfig:
 
 
 @pytest.mark.mcore
+def test_mcore_dcp_metadata_unpickler_accepts_this_pythons_posix_path():
+    """DCP ``.metadata`` with this Python's PosixPath loads through Megatron-core's restricted unpickler."""
+    import io
+
+    # Importing nemo_rl installs the allowlist extension for Megatron-core.
+    from megatron.core.safe_globals import SafeDCPUnpickler
+
+    payload = pickle.dumps({"path": Path("/ckpt/__0_0.distcp")})
+
+    assert SafeDCPUnpickler(io.BytesIO(payload)).load() == {
+        "path": Path("/ckpt/__0_0.distcp")
+    }
+
+
+@pytest.mark.mcore
 def test_resolve_optimizer_fp8_moment_dtypes():
     from nemo_rl.models.megatron.setup import _resolve_optimizer_dtype_kwargs
 
@@ -186,6 +201,14 @@ def test_load_checkpoint_checkpoint_state_migration_hook_dne():
 class TestValidateModelPaths:
     """Tests for validate_model_paths function."""
 
+    @pytest.fixture(autouse=True)
+    def _fixed_conversion_cache_tag(self):
+        with patch(
+            "nemo_rl.models.megatron.setup.get_megatron_conversion_cache_tag",
+            return_value="mbridge_test",
+        ):
+            yield
+
     def test_model_name_is_hf_model(self, tmp_path):
         """Test with a HuggingFace model name (not a local path)."""
         from nemo_rl.models.megatron.setup import validate_model_paths
@@ -201,7 +224,7 @@ class TestValidateModelPaths:
             )
 
         assert hf_model_name == "meta-llama/Llama-3.2-1B"
-        assert pretrained_path == f"{tmp_path}/meta-llama/Llama-3.2-1B"
+        assert pretrained_path == f"{tmp_path}/meta-llama/Llama-3.2-1B__mbridge_test"
         assert pt_checkpoint_exists is False
 
     def test_model_name_is_local_path(self, tmp_path):
@@ -252,6 +275,7 @@ class TestValidateModelPaths:
         assert alias_path == target_path
         assert target_path == (
             f"{tmp_path}/checkpoints/model_{str(target.resolve()).replace('/', '_')}"
+            "__mbridge_test"
         )
 
     @pytest.mark.parametrize("complete", [True, False])
@@ -260,7 +284,7 @@ class TestValidateModelPaths:
         from nemo_rl.models.megatron.setup import validate_model_paths
 
         # Create the checkpoint directory structure
-        checkpoint_dir = tmp_path / "checkpoints" / "test-model"
+        checkpoint_dir = tmp_path / "checkpoints" / "test-model__mbridge_test"
         iter_dir = checkpoint_dir / "iter_0000000"
         iter_dir.mkdir(parents=True)
         if complete:
@@ -311,14 +335,41 @@ class TestValidateModelPaths:
                 yarn_config
             )
 
-        assert base_pretrained_path == f"{tmp_path}/checkpoints/test-model"
+        assert (
+            base_pretrained_path == f"{tmp_path}/checkpoints/test-model__mbridge_test"
+        )
         assert "__hfovr_" not in base_pretrained_path
         assert yarn_pretrained_path.startswith(
             f"{tmp_path}/checkpoints/test-model__hfovr_"
         )
+        assert yarn_pretrained_path.endswith("__mbridge_test")
         assert yarn_pretrained_path != base_pretrained_path
         assert base_checkpoint_exists is False
         assert yarn_checkpoint_exists is False
+
+    def test_megatron_bridge_build_keys_the_conversion_cache(self, tmp_path):
+        """A conversion written by one Megatron-Bridge build is not reused by another."""
+        from nemo_rl.models.megatron.setup import validate_model_paths
+
+        config = {"model_name": "test-model"}
+        paths = []
+        for tag in ("mbridge_0.9.0_aaaaaaa", "mbridge_0.9.0_bbbbbbb"):
+            with (
+                patch(
+                    "nemo_rl.models.megatron.setup.get_megatron_checkpoint_dir",
+                    return_value=str(tmp_path / "checkpoints"),
+                ),
+                patch(
+                    "nemo_rl.models.megatron.setup.get_megatron_conversion_cache_tag",
+                    return_value=tag,
+                ),
+            ):
+                paths.append(validate_model_paths(config)[1])
+
+        assert paths == [
+            f"{tmp_path}/checkpoints/test-model__mbridge_0.9.0_aaaaaaa",
+            f"{tmp_path}/checkpoints/test-model__mbridge_0.9.0_bbbbbbb",
+        ]
 
     def test_pretrained_checkpoint_megatron_bridge_valid(self, tmp_path):
         """megatron_bridge format: path must be an iter dir containing run_config.yaml."""
@@ -1062,6 +1113,34 @@ class TestApplyMoeConfig:
         _apply_moe_config(model_cfg, config)
 
         assert model_cfg.inference_flashinfer_mxfp8_token_capacity == 512
+
+    @pytest.mark.parametrize(
+        "transformer_impl", ["inference_optimized", "transformer_engine"]
+    )
+    @pytest.mark.parametrize(
+        ("num_groups", "group_topk", "expected"),
+        [(1, 1, (None, None)), (8, 4, (8, 4)), (None, None, (None, None))],
+    )
+    def test_single_router_group_is_cleared_on_every_model(
+        self, transformer_impl, num_groups, group_topk, expected
+    ):
+        """Training and generation must both drop a single group, or they route on different kernels."""
+        from nemo_rl.models.megatron.setup import _apply_moe_config
+
+        model_cfg = MagicMock()
+        model_cfg.num_moe_experts = 128
+        model_cfg.moe_router_num_groups = num_groups
+        model_cfg.moe_router_group_topk = group_topk
+        megatron_cfg = self._base_moe_megatron_cfg()
+        megatron_cfg["transformer_impl"] = transformer_impl
+        megatron_cfg["moe_router_dtype"] = "fp32"
+
+        _apply_moe_config(model_cfg, {"megatron_cfg": megatron_cfg})
+
+        assert (
+            model_cfg.moe_router_num_groups,
+            model_cfg.moe_router_group_topk,
+        ) == expected
 
     @pytest.mark.parametrize(
         ("transformer_impl", "num_moe_experts", "moe_router_dtype", "raises"),
@@ -5058,6 +5137,7 @@ class TestSetupReferenceModelState:
 class TestFinalizeMegatronSetup:
     """Tests for finalize_megatron_setup function."""
 
+    @pytest.mark.parametrize("use_gigatoken", [None, False, True])
     @patch("nemo_rl.models.megatron.setup.ProcessGroupCollection")
     @patch("nemo_rl.models.megatron.setup._update_model_config_funcs")
     @patch("nemo_rl.models.megatron.setup.build_tokenizer")
@@ -5070,6 +5150,7 @@ class TestFinalizeMegatronSetup:
         mock_build_tokenizer,
         mock_update_model_config,
         mock_pg_collection,
+        use_gigatoken,
     ):
         """Test basic finalize_megatron_setup."""
         from nemo_rl.models.megatron.setup import finalize_megatron_setup
@@ -5103,6 +5184,8 @@ class TestFinalizeMegatronSetup:
                 },
             }
         }
+        if use_gigatoken is not None:
+            config["tokenizer"] = {"use_gigatoken": use_gigatoken}
 
         result = finalize_megatron_setup(
             config=config,
@@ -5125,6 +5208,9 @@ class TestFinalizeMegatronSetup:
         mock_get_model_config.assert_called_once_with(mock_model)
         assert mock_update_model_config.call_args.args[1] is runtime_model_config
         mock_build_tokenizer.assert_called_once()
+        assert mock_build_tokenizer.call_args.args[0].use_gigatoken is bool(
+            use_gigatoken
+        )
         mock_auto_bridge.from_hf_pretrained.assert_called_once_with(
             "test-model", trust_remote_code=True
         )

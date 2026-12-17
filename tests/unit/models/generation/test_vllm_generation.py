@@ -82,6 +82,7 @@ from nemo_rl.models.generation.vllm.vllm_worker import (
     BaseVllmGenerationWorker,
     VllmGenerationWorkerImpl,
     _context_capped_max_new_tokens,
+    _engine_defaults_kept_from_vllm_033,
     _resolve_enable_prefix_caching,
 )
 from nemo_rl.models.generation.vllm.vllm_worker_async import (
@@ -1621,6 +1622,18 @@ def test_resolve_enable_prefix_caching_uses_cuda_capability_for_auto(monkeypatch
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (7, 5))
 
     assert _resolve_enable_prefix_caching({}) is False
+
+
+def test_engine_defaults_kept_from_vllm_033():
+    assert _engine_defaults_kept_from_vllm_033({}) == {
+        "enable_extensible_kv_cache": False,
+        "numa_bind": False,
+    }
+
+
+def test_engine_defaults_kept_from_vllm_033_yield_to_user_vllm_kwargs():
+    user = {"numa_bind": True, "enable_extensible_kv_cache": True}
+    assert _engine_defaults_kept_from_vllm_033(user) == {}
 
 
 basic_lora_test_config: LoRAConfig = {
@@ -5412,8 +5425,11 @@ def test_vllm_http_server(cluster, tokenizer):
         d.pop("ec_transfer_params", None)
         # vLLM 0.29 added `completion_tokens_details` to UsageInfo.
         d.get("usage", {}).pop("completion_tokens_details", None)
+        # Since vLLM 0.34, `prompt_tokens_details` and `annotations` are omitted
+        # when they are None.
+        d.get("usage", {}).pop("prompt_tokens_details", None)
         message = d["choices"][0]["message"]
-        for key in ("reasoning", "reasoning_content"):
+        for key in ("reasoning", "reasoning_content", "annotations"):
             message.pop(key, None)
         message.pop("generation_log_probs", None)
 
@@ -6701,9 +6717,18 @@ def test_vllm_megatron_weight_update_memory(cluster, tokenizer):
         peak_allocated = max(peak_allocated, status["peak_memory_allocated_mb"])
         peak_reserved = max(peak_reserved, status["peak_memory_reserved_mb"])
 
-    # Check memory stats - should be minimal after refit
-    assert current_allocated <= 0.1, "Memory should be minimal after refit completed"
-    assert current_reserved <= 2.1, "Memory should be minimal after refit completed"
+    # Check memory stats - should be minimal after refit. Transformer Engine 2.22+
+    # keeps one cuBLAS workspace (32 MiB + 1 KiB on Hopper and newer) allocated for
+    # the life of the process, so allow that much. The allocator reserves it as a
+    # 34 MiB segment (large blocks round up to 2 MiB).
+    te_cublas_workspace_mb = (32 * 1024 * 1024 + 1024) / (1024 * 1024)
+    te_cublas_workspace_reserved_mb = 34
+    assert current_allocated <= te_cublas_workspace_mb + 0.1, (
+        f"Memory should be minimal after refit completed, got {current_allocated} MB"
+    )
+    assert current_reserved <= te_cublas_workspace_reserved_mb + 2.1, (
+        f"Memory should be minimal after refit completed, got {current_reserved} MB"
+    )
 
     # Memory thresholds for Qwen2.5-0.5B model on 2 GPUs with Megatron
     assert peak_allocated < 6000, (
