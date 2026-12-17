@@ -210,7 +210,8 @@ def test_component_modules_import_without_backend_frameworks() -> None:
     code = (
         "import sys\n"
         "import nemo_rl.components.api, nemo_rl.components.client, "
-        "nemo_rl.components.registry\n"
+        "nemo_rl.components.registry, nemo_rl.components.wire, "
+        "nemo_rl.components.http\n"
         "heavy = {'torch', 'ray', 'vllm', 'megatron', 'tensordict', 'transfer_queue'}\n"
         "loaded = heavy & {name.split('.')[0] for name in sys.modules}\n"
         "assert not loaded, loaded\n"
