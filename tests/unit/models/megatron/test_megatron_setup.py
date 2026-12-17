@@ -4851,6 +4851,8 @@ class TestSetupModelAndOptimizer:
         mock_pg_collection,
     ):
         """Test setup_model_and_optimizer with MoE router freezing."""
+        from megatron.core.transformer.module import Float16Module
+
         from nemo_rl.models.megatron.setup import setup_model_and_optimizer
 
         # Setup mocks
@@ -4887,22 +4889,200 @@ class TestSetupModelAndOptimizer:
         policy_cfg = {
             "megatron_cfg": {
                 "freeze_moe_router": True,  # Enable MoE router freezing
+                "freeze_config": {"unfreeze_indexer": True},
+                "freeze_params_regex": r"^decoder\.indexer\.",
             }
         }
+
+        def _replace_indexer(megatron_model):
+            chunks = (
+                megatron_model if isinstance(megatron_model, list) else [megatron_model]
+            )
+            for model_module in chunks:
+                target = (
+                    model_module.module
+                    if isinstance(model_module, Float16Module)
+                    else model_module
+                )
+                target.decoder.indexer = torch.nn.Linear(4, 4, bias=False)
 
         result = setup_model_and_optimizer(
             policy_cfg=policy_cfg,
             megatron_cfg=mock_megatron_cfg,
             load_optimizer=True,
+            additional_pre_wrap_hooks=[_replace_indexer],
         )
 
         # Verify get_model was called (the mixed_precision_wrapper should be CustomFloat16Module)
         mock_get_model.assert_called_once()
         call_kwargs = mock_get_model.call_args[1]
-        # Check that pre_wrap_hook is not empty when freeze_moe_router is True
-        assert len(call_kwargs.get("pre_wrap_hook", [])) > 0
+        hooks = call_kwargs.get("pre_wrap_hook", [])
+        assert len(hooks) == 4
+
+        # Verify hooks handle both production list-of-unwrapped-chunks and Float16Module
+        # inputs, unwrap inner_layer, and run freeze_params_regex last.
+        def _make_fake_model():
+            def _router_layer():
+                layer = torch.nn.Module()
+                layer.mlp = torch.nn.Module()
+                layer.mlp.router = torch.nn.Linear(4, 4, bias=False)
+                return layer
+
+            direct_layer = _router_layer()
+            wrapped_layer = torch.nn.Module()
+            wrapped_layer.inner_layer = _router_layer()
+            model = torch.nn.Module()
+            model.decoder = torch.nn.Module()
+            model.decoder.layers = torch.nn.ModuleList([direct_layer, wrapped_layer])
+            model.decoder.indexer = torch.nn.Linear(4, 4, bias=False)
+            model.proj = torch.nn.Linear(4, 4, bias=False)
+            model.freeze = lambda unfreeze_indexer=False: (
+                model.decoder.indexer.weight.requires_grad_(True)
+                if unfreeze_indexer
+                else None
+            )
+            return model, direct_layer, wrapped_layer
+
+        chunk_specs = [_make_fake_model(), _make_fake_model()]
+        chunk_list = [m for m, _, _ in chunk_specs]
+        for hook in hooks:
+            hook(chunk_list)
+        for model, direct_layer, wrapped_layer in chunk_specs:
+            assert direct_layer.mlp.router.weight.requires_grad is False
+            assert wrapped_layer.inner_layer.mlp.router.weight.requires_grad is False
+            assert model.decoder.indexer.weight.requires_grad is False
+            assert model.proj.weight.requires_grad is True
+
+        wrapped_model, direct_layer, wrapped_layer = _make_fake_model()
+        fp16_wrapped = Float16Module.__new__(Float16Module)
+        torch.nn.Module.__init__(fp16_wrapped)
+        fp16_wrapped.module = wrapped_model
+        for hook in hooks:
+            hook(fp16_wrapped)
+        assert direct_layer.mlp.router.weight.requires_grad is False
+        assert wrapped_layer.inner_layer.mlp.router.weight.requires_grad is False
+        assert wrapped_model.decoder.indexer.weight.requires_grad is False
+        assert wrapped_model.proj.weight.requires_grad is True
+
+        # A pattern matching zero parameters across all ranks fails loud.
+        from nemo_rl.models.megatron.setup import _create_freeze_params_regex_hook
+
+        no_match_hook = _create_freeze_params_regex_hook(r"^does_not_exist\.")
+        with pytest.raises(ValueError, match="matched 0 parameters across all ranks"):
+            no_match_hook([wrapped_model])
 
         assert result.param_sync_func == mock_model_chunk.start_param_sync
+
+    def test_moe_float16_module_re_enables_float32_bias_through_inner_layer(self):
+        """MoEFloat16Module.re_enable_float32_expert_bias reaches direct, wrapped, VLM, and MTP routers."""
+        from nemo_rl.models.megatron.setup import MoEFloat16Module
+
+        def _make_router():
+            router = torch.nn.Module()
+            router._maintain_float32_expert_bias = MagicMock()
+            return router
+
+        def _make_layer():
+            layer = torch.nn.Module()
+            layer.mlp = torch.nn.Module()
+            layer.mlp.router = _make_router()
+            return layer
+
+        direct_layer = _make_layer()
+        wrapped_layer = torch.nn.Module()
+        wrapped_layer.inner_layer = _make_layer()
+        mtp_router = _make_router()
+
+        fake_model = torch.nn.Module()
+        fake_model.thinker = torch.nn.Module()
+        fake_model.thinker.language_model = torch.nn.Module()
+        fake_model.thinker.language_model.decoder = torch.nn.Module()
+        fake_model.thinker.language_model.decoder.layers = torch.nn.ModuleList(
+            [direct_layer, wrapped_layer]
+        )
+        fake_model.thinker.language_model.mtp = torch.nn.Module()
+        fake_model.thinker.language_model.mtp.router = mtp_router
+
+        moe_fp16 = MoEFloat16Module.__new__(MoEFloat16Module)
+        torch.nn.Module.__init__(moe_fp16)
+        moe_fp16.module = fake_model
+        moe_fp16.re_enable_float32_expert_bias()
+        direct_layer.mlp.router._maintain_float32_expert_bias.assert_called_once()
+        wrapped_router = wrapped_layer.inner_layer.mlp.router
+        wrapped_router._maintain_float32_expert_bias.assert_called_once()
+        mtp_router._maintain_float32_expert_bias.assert_called_once()
+
+    def test_freeze_params_regex_rejects_asymmetric_tied_embedding_freeze_under_pp(
+        self, monkeypatch
+    ):
+        """Under PP > 1 with tied embeddings, freezing only one side fails fast."""
+        from nemo_rl.models.megatron import setup as setup_mod
+
+        embd_group = object()
+
+        def _fake_model(*, share_tied: bool = True):
+            model = torch.nn.Module()
+            model.embedding = torch.nn.Module()
+            model.embedding.word_embeddings = torch.nn.Linear(4, 4, bias=False)
+            model.share_embeddings_and_output_weights = share_tied
+            model.config = SimpleNamespace(mtp_num_layers=0)
+            model.shared_embedding_or_output_weight = (
+                lambda: model.embedding.word_embeddings.weight
+            )
+            return model
+
+        def _run_with_peer_state(*, peer_has_weight: int, peer_frozen: int):
+            model = _fake_model()
+
+            def _fake_all_reduce(tensor, op=None, group=None):
+                if group is embd_group:
+                    tensor[0] += peer_has_weight
+                    tensor[1] += peer_frozen
+
+            monkeypatch.setattr(
+                setup_mod.torch.distributed, "is_initialized", lambda: True
+            )
+            monkeypatch.setattr(
+                setup_mod.torch.distributed, "get_backend", lambda: "gloo"
+            )
+            monkeypatch.setattr(setup_mod.torch.distributed, "get_rank", lambda: 0)
+            monkeypatch.setattr(
+                setup_mod.torch.distributed,
+                "get_world_size",
+                lambda group=None: 2 if group is embd_group else 2,
+            )
+            monkeypatch.setattr(
+                setup_mod.torch.distributed,
+                "get_process_group_ranks",
+                lambda group: [0, 1],
+            )
+            monkeypatch.setattr(
+                setup_mod.torch.distributed, "all_reduce", _fake_all_reduce
+            )
+            monkeypatch.setattr(
+                setup_mod.parallel_state, "model_parallel_is_initialized", lambda: True
+            )
+            monkeypatch.setattr(
+                setup_mod.parallel_state,
+                "get_embedding_group",
+                lambda check_initialized=False: embd_group,
+            )
+            monkeypatch.setattr(
+                setup_mod.parallel_state,
+                "is_pipeline_first_stage",
+                lambda ignore_virtual=True: True,
+            )
+            hook = setup_mod._create_freeze_params_regex_hook(
+                r"^embedding\.word_embeddings\."
+            )
+            hook([model])
+
+        # Stage 0 froze word_embeddings while stage 1 left output_layer unfrozen -> fail fast.
+        with pytest.raises(ValueError, match="only a subset of pipeline stages"):
+            _run_with_peer_state(peer_has_weight=1, peer_frozen=0)
+
+        # Both stages froze their side of the tied embedding -> allowed.
+        _run_with_peer_state(peer_has_weight=1, peer_frozen=1)
 
 
 @pytest.mark.mcore
