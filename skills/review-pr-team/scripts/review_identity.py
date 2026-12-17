@@ -97,6 +97,9 @@ def _sqlite(path: Path, query: str, params: tuple = ()) -> list[tuple]:
 def _devin_session_id(cli_dir: Path) -> str | None:
     by_pid: dict[int, list[str]] = {}
     for p in (cli_dir / "session_locks").glob("*.lock"):
+        # Skip internal non-session locks (e.g. __import__.lock) that share the active PID.
+        if p.stem.startswith("__"):
+            continue
         try:
             text = p.read_text().strip()
         except OSError:
@@ -162,13 +165,22 @@ def detect(env: dict[str, str] | None = None, home: Path | None = None) -> Ident
     if env.get("CHISEL_SESSION_DB"):
         db = Path(env["CHISEL_SESSION_DB"])
         sid = _devin_session_id(db.parent)
-        rows = (
-            _sqlite(db, "SELECT model FROM sessions WHERE id = ?", (sid,))
-            if sid and db.is_file()
-            else []
-        )
-        transcript = db if rows else None
-        raw_model = rows[0][0] if rows and rows[0][0] else "unknown"
+        session_dir = db.parent / "sessions" / sid if sid else None
+        meta_path = session_dir / "meta.json" if session_dir else None
+        transcript = None
+        raw_model = "unknown"
+        if meta_path and meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                meta = {}
+            if isinstance(meta, dict):
+                transcript = session_dir
+                raw_model = meta.get("model") or "unknown"
+        elif sid and db.is_file():
+            rows = _sqlite(db, "SELECT model FROM sessions WHERE id = ?", (sid,))
+            transcript = db if rows else None
+            raw_model = rows[0][0] if rows and rows[0][0] else "unknown"
         base, _, tail = raw_model.rpartition("-")
         model, effort = (
             (base, tail)
@@ -337,6 +349,35 @@ def _js_strings(code: str) -> list[str]:
     return out
 
 
+def _record_devin_tool_calls(
+    tool_calls: list[dict],
+    failed_ids: set[str],
+    devin_cwd: str | None,
+    repo_root: str,
+    record,
+) -> None:
+    for tc in tool_calls:
+        if tc.get("id") in failed_ids:
+            continue
+        name, args = tc.get("name"), tc.get("arguments")
+        if name in DEVIN_EDIT_TOOLS and isinstance(args, dict):
+            path = args.get("file_path") or args.get("notebook_path") or ""
+            record([_repo_path(path, devin_cwd, repo_root) or ""], False)
+        elif name == "apply_patch" and args:
+            text = args if isinstance(args, str) else json.dumps(args)
+            record(
+                [
+                    _repo_path(p, devin_cwd, repo_root) or ""
+                    for p in _PATCH_FILE.findall(text)
+                ],
+                False,
+            )
+        elif name in ("exec", "shell_command") and isinstance(args, dict):
+            workdir = args.get("workdir")
+            shell_dir = _resolve(devin_cwd, workdir) if workdir else devin_cwd
+            record(*_shell_actions(args.get("command", ""), shell_dir, repo_root))
+
+
 def same_session_evidence(
     transcript: Path | None,
     pr_files: list[str],
@@ -354,7 +395,57 @@ def same_session_evidence(
         if committed:
             evidence.append("ran git commit/push in this repo")
 
-    if transcript.suffix == ".db":  # sqlite
+    if transcript.is_dir():  # Devin file session store (sessions/<id>/)
+        devin_cwd = None
+        meta_path = transcript / "meta.json"
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                meta = {}
+            if isinstance(meta, dict):
+                devin_cwd = meta.get("working_directory")
+
+        log_path = transcript / "log.jsonl"
+        if log_path.is_file():
+            rows = list(_jsonl(log_path))
+            status_by_id: dict[str, str] = {}
+            for row in rows:
+                if row.get("kind") != "tool_call_update":
+                    continue
+                raw_update = row.get("update")
+                if isinstance(raw_update, str):
+                    try:
+                        update = json.loads(raw_update)
+                    except json.JSONDecodeError:
+                        continue
+                elif isinstance(raw_update, dict):
+                    update = raw_update
+                else:
+                    continue
+                if isinstance(update, dict):
+                    tid = row.get("id") or update.get("toolCallId")
+                    status = update.get("status")
+                    if tid and status:
+                        status_by_id[tid] = status
+
+            failed_devin = {
+                tid
+                for tid, st in status_by_id.items()
+                if st in ("failed", "cancelled", "error")
+            }
+            for row in rows:
+                if row.get("kind") != "node":
+                    continue
+                msg = (row.get("node") or {}).get("message") or {}
+                _record_devin_tool_calls(
+                    msg.get("tool_calls") or [],
+                    failed_devin,
+                    devin_cwd,
+                    repo_root,
+                    record,
+                )
+    elif transcript.suffix == ".db":  # sqlite
         if session_id is None:
             # `assert` is skipped under -O, and an empty result would read as "no edits".
             raise ValueError(
@@ -382,28 +473,13 @@ def same_session_evidence(
             "SELECT chat_message FROM message_nodes WHERE session_id = ?",
             (session_id,),
         ):
-            for tc in json.loads(raw).get("tool_calls") or []:
-                if tc.get("id") in failed_devin:
-                    continue
-                name, args = tc.get("name"), tc.get("arguments")
-                if name in DEVIN_EDIT_TOOLS and isinstance(args, dict):
-                    path = args.get("file_path") or args.get("notebook_path") or ""
-                    record([_repo_path(path, devin_cwd, repo_root) or ""], False)
-                elif name == "apply_patch" and args:
-                    text = args if isinstance(args, str) else json.dumps(args)
-                    record(
-                        [
-                            _repo_path(p, devin_cwd, repo_root) or ""
-                            for p in _PATCH_FILE.findall(text)
-                        ],
-                        False,
-                    )
-                elif name in ("exec", "shell_command") and isinstance(args, dict):
-                    workdir = args.get("workdir")
-                    shell_dir = _resolve(devin_cwd, workdir) if workdir else devin_cwd
-                    record(
-                        *_shell_actions(args.get("command", ""), shell_dir, repo_root)
-                    )
+            _record_devin_tool_calls(
+                json.loads(raw).get("tool_calls") or [],
+                failed_devin,
+                devin_cwd,
+                repo_root,
+                record,
+            )
     else:  # jsonl
         # Subagents (Agent tool, forks) log their tool calls in <sid>/subagents/, not in <sid>.jsonl.
         subagents = sorted((transcript.with_suffix("") / "subagents").glob("*.jsonl"))
