@@ -16,7 +16,7 @@
 The core accepts token IDs and returns token IDs. A chat adapter in front of it
 renders messages, continues a captured parent with the tokens of the appended
 messages and parses the reply. Those tokens come from :func:`bridge_suffix`. See
-``docs/guides/tito-interface.md``.
+``fern/versions/nightly/pages/guides/tito-interface.md``.
 """
 
 from collections.abc import Collection

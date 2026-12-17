@@ -103,6 +103,16 @@ def test_mcore_energon_floor_is_within_megatron_lm_range(
     )
 
 
+def test_transformer_engine_metadata_matches_megatron_lm() -> None:
+    def te(path: Path) -> list[dict]:
+        metadata = tomllib.loads(path.read_text())["tool"]["uv"]["dependency-metadata"]
+        return [m for m in metadata if m["name"] == "transformer-engine"]
+
+    assert te(REPO_ROOT / "pyproject.toml") == te(MEGATRON_LM_PYPROJECT), (
+        "Re-copy Megatron-LM's transformer-engine dependency-metadata into pyproject.toml"
+    )
+
+
 @pytest.mark.parametrize("package", ["av", "opencv-python-headless", "pynvvideocodec"])
 def test_royalty_sensitive_codecs_are_excluded(package: str) -> None:
     lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text())
