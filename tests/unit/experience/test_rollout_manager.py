@@ -85,7 +85,6 @@ from nemo_rl.experience.rollout_manager import (
     ValidationRollout,
     _nemo_gym_metric_namespace,
     _nemo_gym_task_indices,
-    _refresh_osworld_trajectory_identity,
 )
 from nemo_rl.experience.rollout_recovery import (
     ROLLOUT_RECOVERY_SCHEMA_VERSION,
@@ -2634,20 +2633,62 @@ def test_nemo_gym_build_inputs_rejects_dataset_trajectory_identity():
         impl._build_inputs(sample, task_index=0, rollout_ids=["owner-0", "owner-1"])
 
 
-def test_osworld_trajectory_identity_follows_replaced_rollout_id_and_attempt():
-    impl = _nemo_gym_impl(True)
-    impl._num_generations_per_prompt = 2
-    row = impl._build_inputs(
-        _osworld_sample(), task_index=0, rollout_ids=["owner-0", "owner-1"]
-    )[1]
+@pytest.mark.parametrize("returned", [1, 0], ids=["partial", "whole-group"])
+def test_osworld_trajectory_identity_on_stream_resend(returned: int) -> None:
+    dispatched: list[list[dict]] = []
 
-    row["_ng_rollout_id"] = "owner-1-retry"
-    row[NEMO_GYM_GROUP_ATTEMPT_KEY] = 3
-    _refresh_osworld_trajectory_identity(row)
+    async def stream(rows: list[dict]) -> AsyncIterator[asyncio.Future]:
+        for row in rows:
+            owner = row["_ng_rollout_id"]
+            result = {
+                "input_message_log": [],
+                "message_log": [],
+                "full_result": {"reward": 1.0},
+                "receipt": {"capture_key": owner, "manifest": []},
+                "rollout_id": owner,
+                "scored_text_checks": (False, False),
+            }
+            ref = asyncio.get_running_loop().create_future()
+            ref.set_result((row["_rowidx"], row["agent_ref"], result, None))
+            yield ref
 
-    assert row["trajectory_identity"]["rollout_id"] == "owner-1-retry"
-    assert row["trajectory_identity"]["attempt_index"] == 3
-    assert row["trajectory_identity"]["rollout_index"] == 1
+    def remote(
+        rows: list[dict], timer_prefix: str, *, per_prompt: bool
+    ) -> AsyncIterator[asyncio.Future]:
+        # The dispatcher reuses and re-stamps row dicts after a short stream.
+        dispatched.append(deepcopy(rows))
+        return stream(rows[:returned] if len(dispatched) == 1 else rows)
+
+    method = Mock()
+    method.options.return_value.remote.side_effect = remote
+    manager = _make_capture_manager(_FakeCaptureBuffer())
+    manager._impl = _make_gym_impl(method, row_attempts=2)
+    sample = _osworld_sample() | {"idx": 7, "message_log": []}
+    sample["extra_env_info"]["task_source"] = "osworld"
+    request, _ = _run(manager.generate_for_finalization(sample))
+
+    first, resent = dispatched
+    assert [row["_rowidx"] for row in first] == [0, 1]
+    assert [row["_rowidx"] for row in resent] == ([1] if returned else [0, 1])
+    if returned:
+        assert request.rollout_ids[0] == first[0]["_ng_rollout_id"]
+    for row in resent:
+        index = row["_rowidx"]
+        original = first[index]
+        attempt = original[NEMO_GYM_GROUP_ATTEMPT_KEY] + (0 if returned else 1)
+        assert row["_ng_rollout_id"] != original["_ng_rollout_id"]
+        assert row["_ng_rollout_id"] == request.rollout_ids[index]
+        assert row[NEMO_GYM_GROUP_ID_KEY] == original[NEMO_GYM_GROUP_ID_KEY]
+        assert row[NEMO_GYM_GROUP_ID_KEY] == request.group_id
+        assert row[NEMO_GYM_GROUP_ATTEMPT_KEY] == attempt
+        assert row[NEMO_GYM_ROLLOUT_INDEX_KEY] == index
+        assert row["trajectory_identity"] == {
+            **original["trajectory_identity"],
+            "rollout_id": row["_ng_rollout_id"],
+            "group_id": request.group_id,
+            "attempt_index": attempt,
+            "rollout_index": index,
+        }
 
 
 @pytest.mark.parametrize("dataset_task_index", [None, 99])
