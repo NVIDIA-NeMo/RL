@@ -274,7 +274,10 @@ from nemo_rl.weight_sync.refit_actor import RemoteWeightSynchronizer
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.ppo_utils.privileged_value import PrivilegePrefixStore
-    from nemo_rl.experience.rollout_reassembler import FinalizedGroup
+    from nemo_rl.experience.rollout_reassembler import (
+        FinalizationCleanup,
+        FinalizedGroup,
+    )
     from nemo_rl.experience.rollout_reassembler_actor import ReassemblyRequest
 
 Generation = Union[VllmGeneration, SGLangGeneration, MegatronGeneration]
@@ -1609,79 +1612,64 @@ class SingleControllerActor:
             **kwargs,
         )
 
-    @staticmethod
-    def _request_staging_keys(request: "ReassemblyRequest") -> list[str]:
-        """Return the full receipt-manifest staging ownership for a request."""
-        keys: list[str] = []
-        for receipt in request.capture_receipts:
-            if receipt is None:
-                continue
-            manifest = receipt.get("manifest")
-            if not isinstance(manifest, list):
-                continue
-            for record in manifest:
-                if isinstance(record, dict) and isinstance(
-                    record.get("staging_key"), str
-                ):
-                    keys.append(record["staging_key"])
-        return list(dict.fromkeys(keys))
-
     async def _cleanup_known_finalization_request_unlocked(
         self,
         cut: DataPlaneMutationCut,
-        request: "ReassemblyRequest",
+        group_id: str,
+        cleanup: "FinalizationCleanup",
     ) -> None:
         """Clear known request ownership while holding a barrier mutation slot."""
         cut.require_live()
         errors: list[BaseException] = []
-        try:
-            await self._call_dp(
-                "clear_samples",
-                sample_ids=list(request.cleanup_sample_ids),
-                partition_id=self._partition_id,
-            )
-        except Exception as error:
-            errors.append(
-                RuntimeError(
-                    "pre-publication canonical cleanup failed for "
-                    f"group={request.group_id!r}, "
-                    f"ids={request.cleanup_sample_ids!r}"
-                )
-            )
-            errors[-1].__cause__ = error
-        staging_keys = self._request_staging_keys(request)
-        if staging_keys:
+        if cleanup.sample_ids:
             try:
                 await self._call_dp(
                     "clear_samples",
-                    sample_ids=staging_keys,
+                    sample_ids=list(cleanup.sample_ids),
+                    partition_id=self._partition_id,
+                )
+            except Exception as error:
+                errors.append(
+                    RuntimeError(
+                        "pre-publication canonical cleanup failed for "
+                        f"group={group_id!r}, ids={cleanup.sample_ids!r}"
+                    )
+                )
+                errors[-1].__cause__ = error
+        if cleanup.staging_keys:
+            try:
+                await self._call_dp(
+                    "clear_samples",
+                    sample_ids=list(cleanup.staging_keys),
                     partition_id=self._master_config.token_capture.staging_partition,
                 )
             except Exception as error:
                 errors.append(
                     RuntimeError(
                         "pre-publication staging cleanup failed for "
-                        f"group={request.group_id!r}, keys={staging_keys!r}"
+                        f"group={group_id!r}, keys={cleanup.staging_keys!r}"
                     )
                 )
                 errors[-1].__cause__ = error
         if errors:
             raise BaseExceptionGroup(
-                f"known-outcome cleanup failed for group {request.group_id}",
+                f"known-outcome cleanup failed for group {group_id}",
                 errors,
             )
-        self._buffer.abort(request.group_id)
-        if request.group_id in self._rollout_recovery_ledger:
-            self._rollout_recovery_ledger.discard_group(cut, request.group_id)
+        self._buffer.abort(group_id)
+        if group_id in self._rollout_recovery_ledger:
+            self._rollout_recovery_ledger.discard_group(cut, group_id)
 
     async def _cleanup_known_finalization_request(
         self, request: "ReassemblyRequest"
     ) -> None:
-        """Clear a known request outcome without racing a native TQ snapshot."""
+        """Clear a request no finalizer actor received, without racing a TQ snapshot."""
         async with self._data_plane_checkpoint_barrier.mutation(
             "group_removals"
         ) as cut:
-            await self._cleanup_known_finalization_request_unlocked(cut, request)
+            await self._cleanup_known_finalization_request_unlocked(
+                cut, request.group_id, request.unpublished_cleanup
+            )
 
     def _valid_fraction_counts(
         self, finalized: "FinalizedGroup"
@@ -1847,6 +1835,8 @@ class SingleControllerActor:
                     raise
                 else:
                     actor_reusable = True
+                cleanup = finalized.cleanup
+                assert cleanup is not None, "the finalizer actor plans cleanup"
 
                 zero_variance = (
                     not finalized.dropped
@@ -1858,7 +1848,7 @@ class SingleControllerActor:
                 if finalized.dropped:
                     try:
                         await self._cleanup_known_finalization_request_unlocked(
-                            cut, request
+                            cut, request.group_id, cleanup
                         )
                     except BaseException as cleanup_error:
                         raise RuntimeError(
@@ -1874,7 +1864,7 @@ class SingleControllerActor:
                 elif finalized.meta is None:
                     try:
                         await self._cleanup_known_finalization_request_unlocked(
-                            cut, request
+                            cut, request.group_id, cleanup
                         )
                     except BaseException as cleanup_error:
                         raise RuntimeError(
@@ -1888,7 +1878,7 @@ class SingleControllerActor:
                 elif (counts := self._valid_fraction_counts(finalized)) is not None:
                     try:
                         await self._cleanup_known_finalization_request_unlocked(
-                            cut, request
+                            cut, request.group_id, cleanup
                         )
                     except BaseException as cleanup_error:
                         raise RuntimeError(
@@ -1913,7 +1903,7 @@ class SingleControllerActor:
                 elif self._dynamic_sampling_enabled and zero_variance:
                     try:
                         await self._cleanup_known_finalization_request_unlocked(
-                            cut, request
+                            cut, request.group_id, cleanup
                         )
                     except BaseException as cleanup_error:
                         raise RuntimeError(
@@ -1993,7 +1983,7 @@ class SingleControllerActor:
                     except BaseException as commit_error:
                         try:
                             await self._cleanup_known_finalization_request_unlocked(
-                                cut, request
+                                cut, request.group_id, cleanup
                             )
                         except BaseException as cleanup_error:
                             raise BaseExceptionGroup(
