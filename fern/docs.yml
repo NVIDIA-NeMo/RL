@@ -435,8 +435,6 @@ redirects:
     destination: "/nemo/rl/:version/nemo-rl/nemo_rl/distributed/worker_groups"
   - source: "/nemo/rl/:version/apidocs/nemo_rl/nemo_rl.environments.call_selection.html"
     destination: "/nemo/rl/:version/nemo-rl/nemo_rl/environments/call_selection"
-  - source: "/nemo/rl/:version/apidocs/nemo_rl/nemo_rl.environments.code_environment.html"
-    destination: "/nemo/rl/:version/nemo-rl/nemo_rl/environments/code_environment"
   - source: "/nemo/rl/:version/apidocs/nemo_rl/nemo_rl.environments.code_jaccard_environment.html"
     destination: "/nemo/rl/:version/nemo-rl/nemo_rl/environments/code_jaccard_environment"
   - source: "/nemo/rl/:version/apidocs/nemo_rl/nemo_rl.environments.dapo_math_verifier.html"
