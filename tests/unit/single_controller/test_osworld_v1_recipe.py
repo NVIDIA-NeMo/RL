@@ -78,7 +78,7 @@ def _resolve_gym_config(config):
     )
 
 
-def test_osworld_v2_recipe_composes_to_initial_cc_envelope(monkeypatch):
+def test_osworld_v1_recipe_composes_to_initial_cc_envelope(monkeypatch):
     monkeypatch.setenv("NANO_OMNI_MODEL_NAME", "/models/nemotron-omni")
     monkeypatch.setenv(
         "NANO_OMNI_CHAT_TEMPLATE",
@@ -203,7 +203,7 @@ def test_osworld_eval_recipe_resolves_agent_profile(monkeypatch, checkpoint):
     assert reward_from_score(agent.reward_mode, 1.0, "DONE") == 1.0
 
 
-def test_osworld_v2_recipe_uses_expected_gym_context_management(monkeypatch):
+def test_osworld_v1_recipe_uses_expected_gym_context_management(monkeypatch):
     monkeypatch.setenv("NANO_OMNI_MODEL_NAME", "/models/nemotron-omni")
     monkeypatch.setenv(
         "NANO_OMNI_CHAT_TEMPLATE",
@@ -245,7 +245,7 @@ def test_osworld_v2_recipe_uses_expected_gym_context_management(monkeypatch):
     assert generation["vllm_kwargs"]["limit_mm_per_prompt"] == {"image": 9}
 
 
-def test_osworld_v2_recipe_resolves_paired_gym_configs(monkeypatch):
+def test_osworld_v1_recipe_resolves_paired_gym_configs(monkeypatch):
     monkeypatch.setenv("NANO_OMNI_MODEL_NAME", "/models/nemotron-omni")
     monkeypatch.setenv(
         "NANO_OMNI_CHAT_TEMPLATE",
@@ -377,12 +377,12 @@ def test_opensandbox_checkpoint_recipe_composes_and_validates(monkeypatch):
         "/models/nemotron-omni/chat_template.jinja",
     )
     monkeypatch.setenv("OSWORLD_GRPO_TRAIN_DATA", "/data/osworld-train.jsonl")
-    monkeypatch.setenv("OSWORLD_CHECKPOINT_DIR", "/checkpoints/osworld-v2")
+    monkeypatch.setenv("OSWORLD_CHECKPOINT_DIR", "/checkpoints/osworld-v1")
 
     config = _load_training_recipe([], config_path=CHECKPOINT_CONFIG)
 
     assert config.checkpointing.enabled is True
-    assert config.checkpointing.checkpoint_dir == "/checkpoints/osworld-v2"
+    assert config.checkpointing.checkpoint_dir == "/checkpoints/osworld-v1"
     assert config.checkpointing.save_optimizer is True
     assert config.checkpointing.save_data_plane is True
     assert config.policy["megatron_cfg"]["checkpoint"]["async_save"] is False
