@@ -1345,9 +1345,9 @@ def setup(
                 # so cross-node all-reduce uses NVLink, not InfiniBand.
                 #
                 # For vLLM: total GPUs per instance = TP * PP (separate dimensions).
-                # For SGLang: gpus_per_server already includes all parallelism
+                # For SGLang: num_gpus_per_engine already includes all parallelism
                 #   dimensions (TP, DP-attention, PP are internal subdivisions),
-                #   so we use it directly without multiplying by pp_size.
+                #   so use it directly without multiplying by pp_size.
                 # For Megatron: the NVLink-domain span of the parallelism the
                 #   generation workers actually run with.
                 if generation_config["backend"] == "megatron":
@@ -1365,9 +1365,15 @@ def setup(
                     gpus_per_instance = replica_width(
                         cast(TrtllmConfig, generation_config)
                     )
+                elif generation_config["backend"] == "sglang":
+                    gpus_per_instance = generation_config["sglang_cfg"][
+                        "sglang_server_config"
+                    ]["num_gpus_per_engine"]
                 else:
-                    sglang_cfg = generation_config.get("sglang_cfg", {})
-                    gpus_per_instance = sglang_cfg.get("gpus_per_server", 1)
+                    raise ValueError(
+                        "Unsupported generation backend for topology placement: "
+                        f"{generation_config['backend']!r}"
+                    )
                 nodes_per_instance = (
                     gpus_per_instance + inference_gpus_per_node - 1
                 ) // inference_gpus_per_node
@@ -1437,6 +1443,12 @@ def setup(
                 # Megatron inference reuses the training parallelism config.
                 MegatronGeneration.init_cluster_placement_groups(
                     inference_cluster, policy_config
+                )
+            elif generation_config["backend"] == "sglang":
+                # Match SGLangGeneration.__init__: all engines share one PG.
+                inference_cluster._init_placement_groups(
+                    strategy="PACK",
+                    use_unified_pg=True,
                 )
             else:
                 {
