@@ -32,8 +32,8 @@ class WatchdogConfig(BaseModel, extra="allow"):
     stall_action: Literal["warn", "abort"] = "warn"
     # Poll NeMo-Gym's own RunHelper for dead subprocess servers each tick.
     gym_subprocess_check: bool = True
-    # Consecutive ticks whose NeMo-Gym check failed or went unanswered before
-    # stall_action "abort" ends the run. A tick whose check passes resets the count.
+    # Health checks in a row that one NeMo-Gym actor fails or leaves unanswered
+    # before stall_action "abort" ends the run. A check it passes resets its count.
     gym_unhealthy_threshold: PositiveInt = 1
 
     @model_validator(mode="after")

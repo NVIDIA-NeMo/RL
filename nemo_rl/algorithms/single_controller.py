@@ -4675,7 +4675,7 @@ class SingleControllerActor:
         max_num_steps = self._algo_cfg.max_num_steps
         last_progress = (-1, -1, -1)
         last_progress_at = time.monotonic()
-        consecutive_gym_failures = 0
+        gym_failures: dict[str, int] = {}  # failed checks in a row, by instance label
 
         while True:
             await asyncio.sleep(watchdog_cfg.interval_s)
@@ -4723,26 +4723,29 @@ class SingleControllerActor:
                 # routed through stall_action so "warn" means warn -- see
                 # _check_env_health.
                 problems = await self._check_env_health(watchdog_cfg.interval_s)
+                # One count per actor: an actor whose check passes starts from zero.
+                gym_failures = {
+                    label: gym_failures.get(label, 0) + 1 for label in problems
+                }
                 if problems:
-                    consecutive_gym_failures += 1
-                    detail = "; ".join(problems)
+                    detail = "; ".join(problems.values())
                     if watchdog_cfg.stall_action == "abort":
                         threshold = watchdog_cfg.gym_unhealthy_threshold
-                        if consecutive_gym_failures >= threshold:
-                            raise RuntimeError(
-                                "environment health check failed (consecutive ticks "
-                                f"with a failed check: {consecutive_gym_failures}, "
-                                f"gym_unhealthy_threshold={threshold}) -- {detail}"
-                            )
-                        # Below the threshold a failed check only reports.
-                        detail += (
-                            " (consecutive ticks with a failed check: "
-                            f"{consecutive_gym_failures}, run ends at "
+                        reached = max(gym_failures.values()) >= threshold
+                        # Each count follows its own actor's problem. Below the
+                        # threshold a failed check only reports.
+                        ends = "" if reached else "run ends at "
+                        detail = "; ".join(
+                            f"{problem} (consecutive failed checks: "
+                            f"{gym_failures[label]}, {ends}"
                             f"gym_unhealthy_threshold={threshold})"
+                            for label, problem in problems.items()
                         )
+                        if reached:
+                            raise RuntimeError(
+                                f"environment health check failed -- {detail}"
+                            )
                     print(f"WARNING: environment health -- {detail}", flush=True)
-                else:
-                    consecutive_gym_failures = 0
 
             if self._gen_fleet is not None and not self._recovering_from_refit:
                 # Raises once too few shards remain for the run to be worth continuing.
@@ -5228,12 +5231,13 @@ class SingleControllerActor:
                     health.dp_shard_idx, weight_version=self._trainer_version
                 )
 
-    async def _check_env_health(self, timeout_s: float) -> list[str]:
+    async def _check_env_health(self, timeout_s: float) -> dict[str, str]:
         """Ask every NeMo-Gym actor whether its servers are alive.
 
-        Returns the problems found, empty when everything is well. It *reports* rather
-        than raises so the caller can route the verdict through ``stall_action``, the
-        same way the stall path does.
+        Returns the problem of each failing actor, keyed by its instance label, and an
+        empty mapping when everything is well. It *reports* rather than raises so the
+        caller can route the verdict through ``stall_action``, the same way the stall
+        path does.
 
         Each probe is bounded. A probe that does not answer within one tick IS the
         unhealthy signal; it is not a reason to stop watching.
@@ -5245,7 +5249,7 @@ class SingleControllerActor:
         """
         nemo_gym = self._env_handles.get("nemo_gym")
         if nemo_gym is None:
-            return []
+            return {}
         return await as_nemo_gym_shard_set(nemo_gym).check_health(timeout_s)
 
     async def _abort_stale_inflight(self) -> int:

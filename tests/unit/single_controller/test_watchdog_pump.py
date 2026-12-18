@@ -792,7 +792,7 @@ class TestEnvHealthCheck:
         )
         problems = asyncio.run(ctrl._check_env_health(timeout_s=5.0))
         assert len(problems) == 1, problems
-        assert "instance 'nemo_gym' reported unhealthy" in problems[0]
+        assert "instance 'nemo_gym' reported unhealthy" in problems["nemo_gym"]
 
     def test_the_check_can_be_disabled(self):
         class _Handle:
@@ -846,7 +846,7 @@ class TestEnvHealthCheck:
 
 
 class TestEnvHealthThreshold:
-    """``gym_unhealthy_threshold`` ticks in a row with a failed check end an ``abort`` run."""
+    """``gym_unhealthy_threshold`` failed checks in a row of one actor end an ``abort`` run."""
 
     @staticmethod
     def _scripted(outcomes: list[bool]) -> tuple[SimpleNamespace, list[bool]]:
@@ -888,7 +888,7 @@ class TestEnvHealthThreshold:
         out = capsys.readouterr().out
         for count in (1, 2):
             assert (
-                f"(consecutive ticks with a failed check: {count}, "
+                f"(consecutive failed checks: {count}, "
                 "run ends at gym_unhealthy_threshold=3)"
             ) in out
         # Both failed checks print a warning that names the actor and the reason.
@@ -905,7 +905,7 @@ class TestEnvHealthThreshold:
         with pytest.raises(
             RuntimeError,
             match=re.escape(
-                "(consecutive ticks with a failed check: 3, gym_unhealthy_threshold=3)"
+                "(consecutive failed checks: 3, gym_unhealthy_threshold=3)"
             ),
         ):
             asyncio.run(_run_full_ticks(ctrl, 5))
@@ -920,7 +920,7 @@ class TestEnvHealthThreshold:
         with pytest.raises(
             RuntimeError,
             match=re.escape(
-                "(consecutive ticks with a failed check: 2, gym_unhealthy_threshold=2)"
+                "(consecutive failed checks: 2, gym_unhealthy_threshold=2)"
             ),
         ):
             asyncio.run(_run_full_ticks(ctrl, 6))
@@ -935,7 +935,7 @@ class TestEnvHealthThreshold:
         with pytest.raises(
             RuntimeError,
             match=re.escape(
-                "(consecutive ticks with a failed check: 3, gym_unhealthy_threshold=3)"
+                "(consecutive failed checks: 3, gym_unhealthy_threshold=3)"
             ),
         ):
             asyncio.run(_run_full_ticks(ctrl, 8))
@@ -943,7 +943,7 @@ class TestEnvHealthThreshold:
         assert made == [False, False, True, False, False, False]
 
     def test_actors_that_fail_in_one_tick_count_once(self):
-        """The count is of ticks: two actors that fail in the same tick add one."""
+        """Two actors that fail in the same tick each add one to their own count."""
         tools, tools_made = self._scripted([False])
         search, search_made = self._scripted([False])
         ctrl = self._aborting(
@@ -954,14 +954,27 @@ class TestEnvHealthThreshold:
         with pytest.raises(
             RuntimeError,
             match=re.escape(
-                "(consecutive ticks with a failed check: 2, gym_unhealthy_threshold=2)"
+                "(consecutive failed checks: 2, gym_unhealthy_threshold=2)"
             ),
         ):
             asyncio.run(_run_full_ticks(ctrl, 4))
 
-        # Each actor failed in both ticks; four failed checks made two ticks.
+        # Each actor failed in both ticks, so each count reached 2 at the second tick.
         assert tools_made == [False, False]
         assert search_made == [False, False]
+
+    def test_actors_that_fail_in_turn_do_not_add_up(self):
+        """Each actor needs its own failed checks in a row to end the run."""
+        tools, tools_made = self._scripted([False, True] * 10)
+        search, search_made = self._scripted([True, False] * 10)
+        ctrl = self._aborting(
+            NemoGymShardSet(handles={"tools": [tools], "search": [search]}),
+            gym_unhealthy_threshold=3,
+        )
+
+        asyncio.run(_run_full_ticks(ctrl, 10))
+
+        assert len(tools_made) >= 10 and len(search_made) >= 10
 
     def test_a_threshold_of_one_ends_the_run_at_the_first_failed_check(self):
         handle, made = self._scripted([False])
