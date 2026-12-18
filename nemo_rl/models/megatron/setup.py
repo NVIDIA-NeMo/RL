@@ -61,6 +61,7 @@ from megatron.bridge.training.setup import (
 )
 from megatron.bridge.training.state import GlobalState, TrainState
 from megatron.bridge.training.tokenizers.tokenizer import build_tokenizer
+from megatron.bridge.training.utils.checkpoint_utils import is_hf_checkpoint_dir
 from megatron.bridge.training.utils.pg_utils import get_pg_collection
 from megatron.bridge.utils.cuda_graph import set_cuda_graph_modules
 from megatron.bridge.utils.vocab_utils import calculate_padded_vocab_size
@@ -645,11 +646,17 @@ def validate_and_set_config(
         skip_weight_load=skip_weight_load,
     )
 
-    final_padded_vocab_size = calculate_padded_vocab_size(
-        megatron_cfg.model.vocab_size,
-        megatron_cfg.model.make_vocab_size_divisible_by,
-        config["megatron_cfg"]["tensor_model_parallel_size"],
-    )
+    model_vocab_size = int(megatron_cfg.model.vocab_size)
+    if megatron_cfg.model.should_pad_vocab:
+        final_padded_vocab_size = calculate_padded_vocab_size(
+            model_vocab_size,
+            megatron_cfg.model.make_vocab_size_divisible_by,
+            megatron_cfg.model.tensor_model_parallel_size,
+        )
+    else:
+        # Match ModelProvider.provide(): an unpadded output head uses the raw
+        # configured vocabulary even when a larger divisible size exists.
+        final_padded_vocab_size = model_vocab_size
 
     return RuntimeConfig(
         megatron_cfg,
@@ -675,6 +682,13 @@ def _get_hf_config_overrides_hash(overrides: dict[str, Any]) -> str:
     """Return a short stable hash for hf_config_overrides."""
     canonical = _canonicalize_hf_config_overrides(overrides)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+
+
+def _use_megatron_fsdp(config: PolicyConfig) -> bool:
+    """Return whether the Megatron-Core FSDP data-parallel path is enabled."""
+    return cast(MegatronConfig, config["megatron_cfg"])[
+        "distributed_data_parallel_config"
+    ]["use_megatron_fsdp"]
 
 
 def _resolve_iter_dir_from_root(
@@ -887,8 +901,14 @@ def _create_peft_warm_start_hook(
     return peft_warm_start_hook
 
 
-def validate_model_paths(config: PolicyConfig) -> tuple[str, str, bool]:
+def validate_model_paths(
+    config: PolicyConfig, *, skip_weight_load: bool = False
+) -> tuple[str, str, bool]:
     """Validate and setup model paths.
+
+    Args:
+        config: Policy config.
+        skip_weight_load: This policy never loads the checkpoint (weights arrive via refit).
 
     Returns:
         A ``(hf_model_name, pretrained_path, pt_checkpoint_exists)`` tuple where:
@@ -979,6 +999,25 @@ def validate_model_paths(config: PolicyConfig) -> tuple[str, str, bool]:
 
     # Existing HF path: cfg["model_name"] is an HF model name or local HF checkpoint.
     hf_model_name = config["model_name"]
+
+    # Megatron-FSDP loads HF weights into its shards directly: no torch_dist conversion.
+    if _use_megatron_fsdp(config):
+        if os.path.isdir(hf_model_name):
+            hf_snapshot_path = hf_model_name
+        else:
+            from huggingface_hub import snapshot_download
+
+            hf_snapshot_path = snapshot_download(
+                repo_id=hf_model_name,
+                local_files_only=os.getenv("HF_HUB_OFFLINE") == "1",
+            )
+        if not skip_weight_load and not is_hf_checkpoint_dir(hf_snapshot_path):
+            raise ValueError(
+                f"Invalid Hugging Face checkpoint at {hf_snapshot_path!r}. "
+                "Expected config.json and at least one model weight file."
+            )
+        return hf_model_name, hf_snapshot_path, True
+
     hf_config_overrides = config.get("hf_config_overrides", {}) or {}
 
     hf_model_subdir = hf_model_name
@@ -1032,13 +1071,17 @@ def setup_model_config(
     """
     pretrained_ckpt = config.get("pretrained_checkpoint")
     fmt = pretrained_ckpt["format"] if pretrained_ckpt is not None else None
+    use_megatron_fsdp = _use_megatron_fsdp(config)
     validate_router_replay_config(config)
 
-    derive_provider_from_hf = fmt == "megatron_lm" or (
-        skip_weight_load and fmt != "megatron_bridge"
+    derive_provider_from_hf = (
+        fmt == "megatron_lm"
+        or (fmt is None and use_megatron_fsdp)
+        or (skip_weight_load and fmt != "megatron_bridge")
     )
 
     if derive_provider_from_hf:
+        # These paths need the HF architecture to construct the model provider.
         from transformers import AutoConfig
 
         hf_config_overrides = config.get("hf_config_overrides", {}) or {}
@@ -1186,6 +1229,7 @@ def setup_model_config(
         optimizer_path,
         load_main_params_from_ckpt,
         ckpt_cfg=None if skip_weight_load else config["megatron_cfg"].get("checkpoint"),
+        use_megatron_fsdp=use_megatron_fsdp,
     )
 
     # Validate training configuration
@@ -1195,7 +1239,7 @@ def setup_model_config(
 
     # Create final megatron config
     megatron_cfg = _create_megatron_config(
-        model_cfg, checkpoint_config, config, hf_model_name, dtype, fp8_param_enabled
+        model_cfg, checkpoint_config, config, dtype, fp8_param_enabled
     )
 
     _validate_dtype_config(dtype, megatron_cfg.model, megatron_cfg.optimizer)
@@ -2142,6 +2186,7 @@ def _create_checkpoint_config(
     optimizer_path: Optional[str],
     load_main_params_from_ckpt: bool = False,
     ckpt_cfg: Optional[dict[str, Any]] = None,
+    use_megatron_fsdp: bool = False,
 ) -> CheckpointConfig:
     """Create checkpoint configurations.
 
@@ -2172,6 +2217,10 @@ def _create_checkpoint_config(
         load_rng=weights_path is not None,
         load_main_params_from_ckpt=load_main_params_from_ckpt,
     )
+    if use_megatron_fsdp:
+        # Megatron-FSDP checkpoints use DTensor/DCP and are not interchangeable
+        # with the ordinary Megatron torch_dist format.
+        kwargs["ckpt_format"] = "fsdp_dtensor"
     # Forward checkpoint knobs only when explicitly set in YAML; otherwise Megatron
     # Bridge's own CheckpointConfig defaults apply (the exemplar configs own the
     # values). async_save is presence-checked exactly like the sibling Bridge knobs
@@ -2255,7 +2304,6 @@ def _create_megatron_config(
     model_cfg: Any,
     checkpoint_config: CheckpointConfig,
     config: PolicyConfig,
-    hf_model_name: str,
     dtype: torch.dtype,
     fp8_param_enabled: bool = False,
 ) -> ConfigContainer:
@@ -2280,6 +2328,7 @@ def _create_megatron_config(
         "overlap_param_gather": overlap_param_gather,
         "reuse_grad_buf_for_mxfp8_param_ag": reuse_grad_buf_for_mxfp8_param_ag,
     }
+    use_megatron_fsdp = _use_megatron_fsdp(config)
     dist_cfg = DistributedInitConfig()
     # Bridge creates the model-parallel groups (TP/PP/DP/CP/EP) with an explicit
     # timeout from this field, so it must match the default group's timeout.
@@ -2290,6 +2339,10 @@ def _create_megatron_config(
         dist_cfg.use_gloo_process_groups = config["megatron_cfg"][
             "use_gloo_process_groups"
         ]
+
+    ddp_config = cast(MegatronConfig, config["megatron_cfg"])[
+        "distributed_data_parallel_config"
+    ]
 
     return ConfigContainer(
         model=model_cfg,
@@ -2307,6 +2360,9 @@ def _create_megatron_config(
             grad_reduce_in_fp32=config["megatron_cfg"][
                 "distributed_data_parallel_config"
             ]["grad_reduce_in_fp32"],
+            reduce_scatter_with_fp32_accumulation=ddp_config[
+                "reduce_scatter_with_fp32_accumulation"
+            ],
             overlap_grad_reduce=config["megatron_cfg"][
                 "distributed_data_parallel_config"
             ]["overlap_grad_reduce"],
@@ -2314,6 +2370,7 @@ def _create_megatron_config(
             # we need to set average_in_collective=False with calculate_per_token_loss=T
             # otherwise, mcore throws an assertion error.
             average_in_collective=False,  # Required with calculate_per_token_loss=True
+            use_megatron_fsdp=use_megatron_fsdp,
             use_distributed_optimizer=config["megatron_cfg"]["optimizer"][
                 "use_distributed_optimizer"
             ],
@@ -2327,7 +2384,8 @@ def _create_megatron_config(
         dataset=None,
         tokenizer=TokenizerConfig(
             tokenizer_type="HuggingFaceTokenizer",
-            tokenizer_model=hf_model_name,
+            # Use the configured tokenizer, which can differ from model_name.
+            tokenizer_model=config["tokenizer"]["name"],
         ),
     )
 
@@ -2702,7 +2760,10 @@ def setup_model_and_optimizer(
     )
     pretrained_checkpoint_exists = (
         megatron_cfg.checkpoint.pretrained_checkpoint is not None
-        and checkpoint_exists(megatron_cfg.checkpoint.pretrained_checkpoint)
+        and (
+            checkpoint_exists(megatron_cfg.checkpoint.pretrained_checkpoint)
+            or is_hf_checkpoint_dir(megatron_cfg.checkpoint.pretrained_checkpoint)
+        )
     )
     preload_policy_from_pretrained_for_draft = (
         draft_enabled
@@ -2903,6 +2964,7 @@ def setup_model_and_optimizer(
     model = get_model(
         megatron_cfg.model,
         megatron_cfg.ddp,
+        use_megatron_fsdp=megatron_cfg.ddp.use_megatron_fsdp,
         use_torch_fsdp2=megatron_cfg.dist.use_torch_fsdp2,
         overlap_param_gather_with_optimizer_step=megatron_cfg.optimizer.overlap_param_gather_with_optimizer_step,
         data_parallel_random_init=megatron_cfg.rng.data_parallel_random_init,
@@ -3057,6 +3119,9 @@ def handle_model_import(
         # megatron_bridge: user-supplied checkpoint is already in bridge format.
         # megatron_lm: bridge loads the checkpoint directly (no conversion needed).
         # validate_model_paths() already confirmed both exist, so nothing to do.
+        return
+
+    if _use_megatron_fsdp(config):
         return
 
     force_reconvert = config["megatron_cfg"].get("force_reconvert_from_hf", False)
@@ -3429,7 +3494,7 @@ def finalize_megatron_setup(
     tokenizer_config = TokenizerConfig(
         tokenizer_type="HuggingFaceTokenizer",
         use_gigatoken=bool((config.get("tokenizer") or {}).get("use_gigatoken")),
-        tokenizer_model=hf_model_name,
+        tokenizer_model=config["tokenizer"]["name"],
         hf_tokenizer_kwargs={
             "trust_remote_code": True,
             "use_fast": True,

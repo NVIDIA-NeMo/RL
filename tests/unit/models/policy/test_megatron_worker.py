@@ -3744,7 +3744,7 @@ def test_worker_initialization_preserves_only_restored_rng(
         traced_worker_init=lambda *_args, **_kwargs: lambda method: method,
         _preserve_rng_state=preserve_rng,
         get_rank_safe=lambda: 0,
-        validate_model_paths=lambda _: ("model", "pretrained", True),
+        validate_model_paths=lambda *_args, **_kwargs: ("model", "pretrained", True),
         validate_and_set_config=MagicMock(return_value=runtime),
         setup_model_and_optimizer=MagicMock(return_value=components),
         setup_reference_model_state=MagicMock(side_effect=reference),
@@ -4009,8 +4009,10 @@ def create_megatron_test_config(
             },
             "distributed_data_parallel_config": {
                 "grad_reduce_in_fp32": False,
+                "reduce_scatter_with_fp32_accumulation": False,
                 "overlap_grad_reduce": True,
                 "overlap_param_gather": False,
+                "use_megatron_fsdp": False,
                 "data_parallel_sharding_strategy": "optim_grads_params",
             },
             "fp8_cfg": {
