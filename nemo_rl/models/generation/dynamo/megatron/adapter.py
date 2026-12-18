@@ -26,11 +26,13 @@ annotation. This adapter then:
    sends it to next, with the same annotations and ``extra_args``;
 2. on a decode engine, builds the engine's sampling from the rendered request,
    as Megatron-LM's chat endpoint does (:func:`gym_sampling_request`);
-3. runs Megatron-LM's decode leg, reads the request's ``policy_epoch`` from
-   its final chunk's ``engine_data``, stages a captured call in this process (the
-   engine's rank zero, which holds its token-capture stager), and answers
-   with one chunk whose ``engine_data`` carries the output the frontend builds
-   the reply from and the call's
+3. runs Megatron-LM's decode leg, submitting a captured call with its capture
+   admission as ``offload_params``: the engine's payload stager stages the
+   call when it finishes (with router replay, joining the prompt's routes the
+   prefill engine staged), so no tokens or routes come back for it, only its
+   commit coordinates in the final record's ``payload_stage_metadata``;
+4. answers with one chunk whose ``engine_data`` carries the output the
+   frontend builds the reply from and the call's
    :class:`~nemo_rl.models.generation.gym_call.GymCallResult`.
 
 Everything else (NeMo RL's rollouts, probes, the KV handoff and its
@@ -42,6 +44,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 from collections.abc import AsyncGenerator
+from contextvars import ContextVar
 from typing import Any, Optional, Protocol
 
 from dynamo.llm.exceptions import InvalidArgument
@@ -65,17 +68,21 @@ class GymCallHost(Protocol):
         """The chat settings the frontend renders with (``megatron_chat_spec``)."""
         ...
 
-    def stage_dynamo_gym_call(
-        self,
-        admission: dict[str, Any],
-        *,
-        prompt_token_ids: list[int],
-        generated_token_ids: list[int],
-        generated_log_probs: list[float],
-        policy_epoch: Optional[list[list[int]]],
-    ) -> dict[str, Any]:
-        """Stage a captured call in one TQ write; returns its commit coordinates."""
+    def discard_dynamo_prefill_routes(self, request_uid: str) -> None:
+        """Drop the prompt routes a prefill engine staged for a call that stages none."""
         ...
+
+
+# Set while a Gym call's decode leg runs in this task, to the offload_params
+# the call is submitted with (empty for an uncaptured call): its final chunk
+# then carries the request's uid and commit coordinates, which stay in this
+# process. Every other chunk (NeMo RL's own rollouts, prefill legs) leaves the
+# process for the frontend.
+_GYM_CALL_OFFLOAD: ContextVar[Optional[dict[str, Any]]] = ContextVar(
+    "nemo_rl_megatron_gym_call_offload", default=None
+)
+_UID_KEY = "nemo_rl_request_uid"
+_COORDS_KEY = "nemo_rl_commit_coords"
 
 
 def gym_sampling_request(
@@ -122,6 +129,32 @@ class NemoRLMegatronLLMEngine(MegatronLLMEngine):
     def __init__(self, config: Any, registration_model: str, *, host: GymCallHost):
         super().__init__(config, registration_model)
         self._host = host
+
+    def _offload_params(self, request: dict[str, Any]) -> Optional[dict[str, Any]]:
+        """A captured Gym call's capture admission, for the engine's payload stager."""
+        return _GYM_CALL_OFFLOAD.get() or None
+
+    def _final_engine_data(self, final: dict[str, Any]) -> Optional[dict[str, Any]]:
+        """Megatron-LM's ``engine_data``, plus the uid and commit coords a Gym call reads."""
+        engine_data = super()._final_engine_data(final)
+        if _GYM_CALL_OFFLOAD.get() is None:
+            return engine_data
+        engine_data = {**(engine_data or {}), _UID_KEY: final.get("uid")}
+        stage_metadata = final.get("payload_stage_metadata")
+        if stage_metadata:
+            # Deferred: nemo_gym is an optional extra absent in non-gym runs.
+            from nemo_gym.token_id_capture import NG_COMMIT_COORDS_FIELD
+
+            engine_data[_COORDS_KEY] = stage_metadata.get(NG_COMMIT_COORDS_FIELD)
+        return engine_data
+
+    async def _discard_prefill_routes(self, engine_data: dict[str, Any]) -> None:
+        """Drop the prompt routes staged for a call the engine did not stage."""
+        request_uid = engine_data.get(_UID_KEY)
+        if request_uid:
+            await asyncio.to_thread(
+                self._host.discard_dynamo_prefill_routes, str(request_uid)
+            )
 
     async def start(self, worker_id: int) -> Any:
         """Register as Megatron-LM does, with the chat settings the frontend renders with."""
@@ -188,17 +221,25 @@ class NemoRLMegatronLLMEngine(MegatronLLMEngine):
         plan: PreparedPrompt,
         context: Any,
     ) -> Optional[dict[str, Any]]:
-        """Run the decode leg, then stage or answer the call in one chunk."""
+        """Run the decode leg, which stages a captured call, then answer it in one chunk."""
         token_ids: list[int] = []
         log_probs: list[float] = []
         last: dict[str, Any] = {}
-        async for chunk in super().generate(request, context):
-            token_ids += chunk.get("token_ids") or []
-            log_probs += chunk.get("log_probs") or []
-            last = chunk
+        # The decode leg runs in this task, so only it is submitted with these.
+        offload_token = _GYM_CALL_OFFLOAD.set(_capture_offload_params(plan))
+        try:
+            async for chunk in super().generate(request, context):
+                token_ids += chunk.get("token_ids") or []
+                log_probs += chunk.get("log_probs") or []
+                last = chunk
+        finally:
+            _GYM_CALL_OFFLOAD.reset(offload_token)
+        engine_data = last.get("engine_data") or {}
         finish_reason = last.get("finish_reason")
         if finish_reason == "cancelled":
             # Nothing was staged: capture begins and completes in one write.
+            # Drop the prompt routes the prefill engine staged for the call.
+            await self._discard_prefill_routes(engine_data)
             return None
         prompt_token_ids = plan.prompt_token_ids
         output: dict[str, Any] = {
@@ -206,29 +247,22 @@ class NemoRLMegatronLLMEngine(MegatronLLMEngine):
             "finish_reason": finish_reason,
         }
         if plan.admission is not None:
-            admission = dict(plan.admission)
-            if admission["mode"] == "token_in":
-                # Gym verifies the engine's prompt against the model's own prefix,
-                # as the native Megatron prompt preparer sets it.
-                admission["required_prefix_token_ids"] = prompt_token_ids[
-                    : plan.prefix_len
-                ]
-            coords = await asyncio.to_thread(
-                self._host.stage_dynamo_gym_call,
-                admission,
-                prompt_token_ids=prompt_token_ids,
-                generated_token_ids=token_ids,
-                generated_log_probs=log_probs,
-                # Megatron-LM's final chunk carries the request's
-                # (token_index, epoch) boundaries in engine_data.
-                policy_epoch=(last.get("engine_data") or {}).get("policy_epoch"),
-            )
+            # The engine's payload stager staged the call before it replied.
+            coords = engine_data.get(_COORDS_KEY)
+            if coords is None:
+                raise RuntimeError(
+                    "a captured NeMo-Gym call finished on a Megatron engine behind "
+                    "Dynamo without commit coordinates: is token capture set up "
+                    "on the engine?"
+                )
             result = GymCallResult(ng_commit_coords=coords)
         else:
             if wire["request"].get("logprobs"):
                 output["log_probs"] = log_probs
-            # DRAFT: router replay stays refused behind Dynamo
-            # (MegatronDynamoGeneration.validate_settings).
+            # An uncaptured call returns no routes, as on the native Megatron
+            # endpoint: Megatron stages routes only with a captured call. Drop
+            # the prompt's, which the prefill engine staged without knowing.
+            await self._discard_prefill_routes(engine_data)
             result = GymCallResult(
                 prompt_token_ids=prompt_token_ids,
                 generation_token_ids=token_ids,
@@ -247,6 +281,30 @@ class NemoRLMegatronLLMEngine(MegatronLLMEngine):
         if last.get("completion_usage") is not None:
             chunk["completion_usage"] = last["completion_usage"]
         return chunk
+
+
+def _capture_offload_params(plan: PreparedPrompt) -> dict[str, Any]:
+    """The ``offload_params`` a Gym call's decode leg is submitted with.
+
+    A captured call carries its capture admission, which the engine's payload
+    stager stages the call with. Gym verifies the engine's prompt against the
+    model's own prefix, as the native Megatron prompt preparer sets it; only its
+    length travels, and the stager slices it from the prompt the engine ran. An
+    uncaptured call gets none (an empty dict marks the Gym call).
+    """
+    if plan.admission is None:
+        return {}
+    # Deferred: nemo_gym is an optional extra absent in non-gym runs.
+    from nemo_gym.token_id_capture import NG_CAPTURE_FIELD
+
+    from nemo_rl.models.generation.megatron.token_capture import (
+        CAPTURE_PREFIX_LEN_FIELD,
+    )
+
+    offload_params: dict[str, Any] = {NG_CAPTURE_FIELD: dict(plan.admission)}
+    if plan.admission["mode"] == "token_in":
+        offload_params[CAPTURE_PREFIX_LEN_FIELD] = plan.prefix_len
+    return offload_params
 
 
 def _refusal(status: int, message: str) -> dict[str, Any]:

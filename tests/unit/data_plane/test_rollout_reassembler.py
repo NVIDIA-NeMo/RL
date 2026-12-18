@@ -73,6 +73,7 @@ from nemo_rl.experience.rollout_reassembler import RolloutReassembler  # noqa: E
 from nemo_rl.experience.route_assembly import RouteLayout  # noqa: E402
 from nemo_rl.experience.route_plan import decode_route_plan  # noqa: E402
 from nemo_rl.models.generation.megatron.token_capture import (  # noqa: E402
+    CAPTURE_PREFIX_LEN_FIELD,
     TQMegatronTokenStager,
 )
 from tests.unit.data_plane.token_capture_test_fixtures import (  # noqa: E402
@@ -898,19 +899,50 @@ def test_finalize_group_publishes_routed_experts(tq_client, r3_partitions):
     assert bool(placeholder.eq(-1).all().item())
 
 
-def _stage_minf_call(stager, admission, *, prompt, generated, routes):
-    """Stage one MInf call the way the serving worker does and return its coords."""
+def _stage_minf_call(
+    stager, admission, *, prompt, generated, routes, prefill_stager=None
+):
+    """Stage one MInf call the way the serving worker does and return its coords.
+
+    With ``prefill_stager``, stages it as Megatron prefill/decode engines behind
+    Dynamo do: the prefill engine writes the prompt's routes to the staging
+    partition under the request's uid, and the decode engine stages the finished
+    call with its own routes, from the prompt's end, taking the prompt's and
+    joining them. Its Dynamo adapter sends Gym's required prefix as its length.
+    """
+    capture = admission.model_dump(mode="json")
+    offload_params = {"ng_capture": capture}
+    uid = f"minf-{admission.model_call_id}"
+    routing_token_offset = 0
+    if prefill_stager is not None:
+        # Megatron-LM's prefill engine hands each handoff to its payload stager.
+        prefill_stager.stage(
+            uid,
+            SimpleNamespace(
+                routing_token_offset=0, routing_indices=routes[: len(prompt)]
+            ),
+            finished_metadata=SimpleNamespace(policy_epoch=[[0, 4]]),
+            offload_params=None,
+            handoff=True,
+        )
+        routing_token_offset = len(prompt)
+        routes = routes[len(prompt) :]
+        prefix = capture.pop("required_prefix_token_ids", None)
+        if prefix:
+            assert prompt[: len(prefix)] == prefix
+            offload_params[CAPTURE_PREFIX_LEN_FIELD] = len(prefix)
     result = stager.stage(
-        f"minf-{admission.model_call_id}",
+        uid,
         SimpleNamespace(
             prompt_token_ids=prompt,
             generated_token_ids=generated,
             generated_log_probs=[-0.1] * len(generated),
             # MInf hands routes over as a numpy int16 array, not a torch tensor.
+            routing_token_offset=routing_token_offset,
             routing_indices=routes,
         ),
         finished_metadata=SimpleNamespace(policy_epoch=[(0, 4)]),
-        offload_params={"ng_capture": admission.model_dump(mode="json")},
+        offload_params=offload_params,
     )
     assert result is not None
     coords = result.response_metadata["ng_commit_coords"]
@@ -936,8 +968,9 @@ def _manifest_from_coords(coords: dict, *, mode: str) -> CallRecord:
     )
 
 
+@pytest.mark.parametrize("dynamo", [False, True], ids=["engine_stager", "dynamo"])
 def test_finalize_group_publishes_minf_routes_staged_through_the_stager(
-    tq_client, r3_partitions
+    tq_client, r3_partitions, dynamo
 ):
     """MInf ``[T - 1, L, K]`` routes survive stager -> TQ -> reassembler end to end.
 
@@ -945,14 +978,25 @@ def test_finalize_group_publishes_minf_routes_staged_through_the_stager(
     runs _delta_align_minf_routing_indices) and asserts the published
     ``[B, S, L, K]`` tensor. Call 1's last token is sampled but never fed in,
     so only call 2's prefill routes it; call 2's leading boundary row fills
-    that slot, leaving ``-1`` only on the row's final token.
+    that slot, leaving ``-1`` only on the row's final token. Behind Dynamo the
+    prefill and decode engines each report their own routes, and the decode
+    engine's stager joins them into the same rows.
     """
-    group_id = "grpr3minf"
+    group_id = f"grpr3minf{int(dynamo)}"
     rollout_id = f"{group_id}_g0"
-    stager = TQMegatronTokenStager(
-        TQTokenSink(tq_client, staging_partition=_R3_STAGING),
-        require_routed_experts=True,
-    )
+
+    # Behind Dynamo, prefill and decode engines each build this stager; the
+    # prompt's routes pass between them as extra keyed rows of the same staging
+    # partition, which the reassembler below never sees.
+    def build_stager():
+        return TQMegatronTokenStager(
+            TQTokenSink(tq_client, staging_partition=_R3_STAGING),
+            require_routed_experts=True,
+            join_prefill_routes=dynamo,
+        )
+
+    stager = build_stager()
+    prefill_stager = build_stager() if dynamo else None
     # Call 1: text root, prompt [10, 11] + generated [12, 13] -> 4 tokens, 3 routed.
     routes_c1 = np.arange(3 * 2 * 2, dtype=np.int16).reshape(3, 2, 2)
     coords_c1 = _stage_minf_call(
@@ -963,6 +1007,7 @@ def test_finalize_group_publishes_minf_routes_staged_through_the_stager(
         prompt=[10, 11],
         generated=[12, 13],
         routes=routes_c1,
+        prefill_stager=prefill_stager,
     )
     # Call 2: continuation over the 4-token prefix plus a new user turn
     # [20, 21] and generated [22] -> 7 tokens, 6 routed, staged rows 3..6
@@ -982,6 +1027,7 @@ def test_finalize_group_publishes_minf_routes_staged_through_the_stager(
         prompt=[10, 11, 12, 13, 20, 21],
         generated=[22],
         routes=routes_c2,
+        prefill_stager=prefill_stager,
     )
     receipt = nemo_gym.RolloutReceipt(
         capture_key=rollout_id,
@@ -1040,6 +1086,42 @@ def test_finalize_group_publishes_minf_routes_staged_through_the_stager(
         routes_c2[5].tolist(),
         sentinel,
     ]
+
+
+@pytest.mark.parametrize("join_prefill_routes", [False, True])
+def test_a_prefill_handoff_is_never_staged_as_a_call(join_prefill_routes):
+    """Megatron-LM passes each prefill handoff to the payload stager (handoff=True).
+
+    It is not a completion, so it begins no capture call, even with an admission.
+    Joining prefill routes, the stager keeps the prompt's routes for the decode
+    engine's stager under the request's uid.
+    """
+    from unittest import mock
+
+    from nemo_gym.token_id_capture import NG_CAPTURE_FIELD
+
+    sink = mock.Mock(media_pixel_dtype=None)
+    stager = TQMegatronTokenStager(
+        sink, require_routed_experts=True, join_prefill_routes=join_prefill_routes
+    )
+    routes = np.arange(3 * 2 * 2, dtype=np.int32).reshape(3, 2, 2)
+
+    result = stager.stage(
+        "chatcmpl-1",
+        SimpleNamespace(routing_token_offset=0, routing_indices=routes),
+        finished_metadata=SimpleNamespace(policy_epoch=[[0, 4]]),
+        offload_params={NG_CAPTURE_FIELD: {"mode": "token_in"}},
+        handoff=True,
+    )
+
+    assert result is None
+    sink.stage.assert_not_called()
+    if join_prefill_routes:
+        ((key, fields), _) = sink.store.put.call_args
+        assert key == "prefill_routes/chatcmpl-1"
+        assert torch.equal(fields["routed_experts"][0], torch.as_tensor(routes))
+    else:
+        sink.store.put.assert_not_called()
 
 
 def test_finalize_group_router_replay_without_routes_fails_loudly(
