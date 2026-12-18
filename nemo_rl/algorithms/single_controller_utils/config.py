@@ -148,7 +148,8 @@ class RolloutFailureConfig(BaseModel, extra="allow"):
     """Fault tolerance for a rollout that fails.
 
     The budgets at the top level are consumed by ``generate_and_push``, which sits above
-    the native/NeMo-Gym split, so they govern **both** paths. Everything path-specific
+    the native/NeMo-Gym split, so they govern **both** paths, and by
+    ``generate_for_finalization``, the dispatch under token capture. Everything path-specific
     lives in the ``native`` and ``nemo_gym`` sub-blocks, so the structure itself says
     which knob applies where -- these used to dangle on ``async_rl`` among unrelated
     pump and buffer settings, where a native-path operator could set the most
@@ -171,7 +172,7 @@ class RolloutFailureConfig(BaseModel, extra="allow"):
     substitute a fresh prompt so the step keeps its configured batch size.
     """
 
-    # ── shared: consumed by generate_and_push, above the impl split ──
+    # ── shared: consumed by generate_and_push (above the impl split) and generate_for_finalization ──
     # Attempts for infrastructure failures (timeout, dead shard, transport). Each retry
     # re-enters shard selection, so it lands elsewhere. Exhausting this means the fleet
     # is broken rather than the prompt; whether that ends the run is then decided by
@@ -2639,17 +2640,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         warnings.warn(
             "token_capture.num_reassembler_workers exceeds "
             "async_rl.max_buffered_rollouts; excess finalizer actors cannot be busy",
-            stacklevel=2,
-        )
-    if (
-        token_capture_config.enabled
-        and async_config.rollout_failure.max_skipped_prompts
-    ):
-        warnings.warn(
-            "async_rl.rollout_failure.max_skipped_prompts does nothing with "
-            "token_capture.enabled=true: the capture dispatch path re-raises a "
-            "deterministic failure instead of skipping the prompt, so the run "
-            "ends on the first prompt that exhausts max_data_attempts.",
             stacklevel=2,
         )
 
