@@ -647,7 +647,9 @@ To enable the importance sampling correction, set the config `use_importance_sam
 
 With `truncated_importance_sampling_type: seq-mask-tis`, the gate keeps or masks an entire physical row (a segment for Forest training). `is_correction_gating: ratio` (the default) compares the geometric mean of the valid-token importance ratios against `[truncated_importance_sampling_ratio_min, truncated_importance_sampling_ratio]`. `binary_kl` instead compares the mean sampled-token Bernoulli KL from rollout to training probabilities, and `tv` compares the mean absolute difference $|p_{\text{rollout}} - p_{\text{train}}|$. For `binary_kl` and `tv`, set `truncated_importance_sampling_ratio` to the upper divergence threshold $\delta$ and omit `truncated_importance_sampling_ratio_min` (defaults to `0.0`) or set it $\le 0$.
 
-Passing the gate does not cap individual token importance weights. To bound the actor importance weights separately, set `actor_importance_sampling_ratio_min` and `actor_importance_sampling_ratio_max`. The defaults (`0.0` and `null`) leave finite importance weights unchanged, while setting both to `1.0` applies pure sequence-level trust-region gating without per-token IS reweighting; non-finite weights are always mapped to `0.0`.
+Passing the gate does not cap individual token importance weights. To bound them separately, set `actor_importance_sampling_ratio_min` and `actor_importance_sampling_ratio_max`. The defaults (`0.0` and `null`) leave finite weights unchanged. Setting both to `1.0` gives each retained finite weight a value of `1.0`; rejected and non-finite weights stay at `0.0`.
+
+With `truncated_importance_sampling_type: icepop`, the filter checks the raw ratio against `[truncated_importance_sampling_ratio_min, truncated_importance_sampling_ratio]` before applying the actor bounds. For example, a ratio of `100` fails the `[0.5, 5.0]` filter even if `actor_importance_sampling_ratio_max` is `2.0`.
 
 ##### Adaptive PPO clip
 
@@ -917,13 +919,15 @@ Assuming other tokens have near-zero divergence, this single token's metrics wit
 Ideally, all KL divergence metrics should be close to 0, with values below 1e-3 considered acceptable. Investigate any metric that shows spikes above this threshold.
 
 ### Sampling Importance Ratio
-This feature is controlled by the parameter `sampling_importance_ratio`. It adjusts the weighting of samples based on the ratio between the target policy and the behavior policy, helping to correct for distributional shift in off-policy learning. Not to be confused with the clipped importance ratio in PPO/GRPO, this is the importance ratio between $\pi_{\text{training}}$ and $\pi_{\text{inference}}$.
+`sampling_importance_ratio` reports the mean actor importance weight between $\pi_{\text{training}}$ and $\pi_{\text{inference}}$, not the clipped PPO/GRPO policy ratio. The metric is always reported when `loss_fn.metrics_level` is `full`. In `minimal` mode, it is only reported when `use_importance_sampling_correction` is enabled.
 
-This is simply $\frac{1}{|T|}\sum_{t \in \text{tokens}}\text{exp}(\text{log}(\pi_{\text{training}}(t)) - \text{log}(\pi_{\text{inference}}(t)))$ when raw ratios are logged.
+For raw token ratios, the metric is $\frac{1}{|T|}\sum_{t \in T}\frac{\pi_{\text{training}}(t)}{\pi_{\text{inference}}(t)}$, where $T$ is the set of valid tokens.
 
 Similar to [Multiplicative Token Probability Error](#multiplicative-token-probability-error), the raw ratio measures the bias between your inference backend and training framework rather than the variance, since it does not take the absolute value of the error. With some noise, the raw ratio should hover around 1.
 
-This metric is always reported when `loss_fn.metrics_level` is `full`. In `minimal` mode, it is only reported when `use_importance_sampling_correction` is enabled. When [Importance Sampling Correction](#importance-sampling-correction) is enabled, the logged `sampling_importance_ratio` reports the mean of the effective actor importance weights after truncation, sequence/token filtering, and any `actor_importance_sampling_ratio_{min,max}` clamping. In particular, pinning both `actor_importance_sampling_ratio_min` and `actor_importance_sampling_ratio_max` to `1.0` fixes the effective actor weights (and therefore this metric) to `1.0`, so use the KL or probability-error metrics rather than `sampling_importance_ratio` to diagnose raw inference/trainer mismatch under clamped bounds.
+With [Importance Sampling Correction](#importance-sampling-correction), the metric reflects truncation, filtering, and actor weight bounds. Setting `actor_importance_sampling_ratio_min` and `actor_importance_sampling_ratio_max` to `1.0` fixes only **retained finite weights** at `1.0`. Filtered tokens contribute zero and still count in the mean.
+
+For example, suppose two rows have the same number of valid tokens. If `seq-mask-tis` keeps one row and rejects the other, their token weights are `1` and `0`, so `sampling_importance_ratio` is `0.5`. Use the KL or probability-error metrics to diagnose raw inference/trainer mismatch when weights are bounded.
 
 ### Entropy
 This feature is controlled by the parameter `approx_entropy`. It estimates the entropy of the policy distribution, which can be used to encourage exploration and prevent premature convergence during training. We roughly approximate the entropy of the LLM's distribution throughout training by calculating:
@@ -1046,7 +1050,7 @@ loss_fn:
   actor_importance_sampling_ratio_max: null
 ```
 
-Optionally set a finite upper cap such as `actor_importance_sampling_ratio_max: 2.0` to bound per-token IS weights inside kept sequences, or set both `actor_importance_sampling_ratio_min: 1.0` and `actor_importance_sampling_ratio_max: 1.0` for a gating-only ablation that removes per-token IS reweighting ($w_{i,t} = 1$) while keeping the sequence trust-region gate.
+Optionally set a finite upper cap such as `actor_importance_sampling_ratio_max: 2.0` to bound per-token IS weights inside kept sequences, or set both `actor_importance_sampling_ratio_min: 1.0` and `actor_importance_sampling_ratio_max: 1.0` for a gating-only ablation ($w_{i,t} = 1$ for retained finite weights) while keeping the sequence trust-region gate.
 
 ## LoRA Configuration
 

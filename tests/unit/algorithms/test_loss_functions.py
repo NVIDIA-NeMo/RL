@@ -1800,6 +1800,56 @@ def test_clipped_pg_loss_icepop_importance_sampling():
     torch.testing.assert_close(actual_loss, expected_loss, atol=1e-4, rtol=1e-3)
 
 
+@pytest.mark.parametrize(
+    ("trainer_lp", "rollout_lp", "gate_min", "actor_min", "expected_weight"),
+    [
+        (math.log(0.1), math.log(0.001), 0.5, 0.0, 0.0),  # 100 > 5
+        (math.log(0.1), math.log(0.5), 0.5, 1.0, 0.0),  # 0.2 < 0.5
+        (math.log(0.4), math.log(0.1), 0.5, 1.0, 2.0),  # retained, capped
+        (math.log(0.4), math.log(0.5), 0.5, 1.0, 1.0),  # retained, floored
+        (-1.0, math.nan, 0.0, 1.0, 0.0),
+        (-1.0, -math.inf, 0.0, 1.0, 0.0),
+        (-1000.0, -1.0, 0.5, 1.0, 0.0),  # underflow to zero, rejected
+        (-1000.0, -1.0, 0.0, 1.0, 1.0),  # finite zero, retained
+    ],
+)
+def test_icepop_gates_raw_ratio_before_actor_bounds(
+    trainer_lp: float,
+    rollout_lp: float,
+    gate_min: float,
+    actor_min: float,
+    expected_weight: float,
+) -> None:
+    data, _, _, _ = _setup_clipped_pg_test_data(seq_len=2, device="cpu")
+    data["advantages"][0, 1] = 1.0
+    data["generation_logprobs"][0, 1] = rollout_lp
+    curr_lp = torch.tensor([[trainer_lp]], requires_grad=True)
+    loss_fn = ClippedPGLossFn(
+        ClippedPGLossConfig(
+            reference_policy_kl_penalty=0.0,
+            use_importance_sampling_correction=True,
+            force_on_policy_ratio=True,
+            truncated_importance_sampling_type="icepop",
+            truncated_importance_sampling_ratio_min=gate_min,
+            truncated_importance_sampling_ratio=5.0,
+            actor_importance_sampling_ratio_min=actor_min,
+            actor_importance_sampling_ratio_max=2.0,
+        )
+    )
+
+    loss, metrics = loss_fn(
+        next_token_logprobs=curr_lp,
+        data=data,
+        global_valid_seqs=torch.tensor(1.0),
+        global_valid_toks=torch.tensor(1.0),
+    )
+    loss.backward()
+
+    assert metrics["is_oob_ratio"] == float(expected_weight == 0.0)
+    assert metrics["sampling_importance_ratio"] == pytest.approx(expected_weight)
+    torch.testing.assert_close(curr_lp.grad, torch.tensor([[-expected_weight]]))
+
+
 def test_clipped_pg_loss_reports_is_oob_ratio_tis():
     device = "cpu"
     data, _, seq_len, _ = _setup_clipped_pg_test_data(device=device)
@@ -1929,6 +1979,36 @@ def test_seq_mask_tis_divergence_gate(gating, expected_loss, expected_oob, ratio
     # Kept rows keep raw token IS: row 0 is [1, 1, 1], row 1 is [1.25, 1, 1].
     torch.testing.assert_close(loss, torch.tensor(expected_loss))
     assert metrics["is_oob_ratio"] == pytest.approx(expected_oob)
+
+
+def test_seq_mask_tis_pinned_weights_include_rejected_row_in_mean() -> None:
+    data, _, _, _ = _setup_clipped_pg_test_data(batch_size=2, seq_len=3, device="cpu")
+    data["advantages"][:, 1:] = 1.0
+    data["generation_logprobs"][:, 1:] = torch.tensor([[0.5], [0.2]]).log()
+    loss_fn = ClippedPGLossFn(
+        ClippedPGLossConfig(
+            reference_policy_kl_penalty=0.0,
+            use_importance_sampling_correction=True,
+            force_on_policy_ratio=True,
+            truncated_importance_sampling_type="seq-mask-tis",
+            truncated_importance_sampling_ratio_min=0.5,
+            truncated_importance_sampling_ratio=1.5,
+            actor_importance_sampling_ratio_min=1.0,
+            actor_importance_sampling_ratio_max=1.0,
+        )
+    )
+
+    loss, metrics = loss_fn(
+        next_token_logprobs=torch.full((2, 2), math.log(0.4)),
+        data=data,
+        global_valid_seqs=torch.tensor(2.0),
+        global_valid_toks=torch.tensor(4.0),
+    )
+
+    # Raw row ratios 0.8 and 2.0 become token weights [1, 1] and [0, 0].
+    assert metrics["is_oob_ratio"] == pytest.approx(0.5)
+    assert metrics["sampling_importance_ratio"] == pytest.approx(0.5)
+    torch.testing.assert_close(loss, torch.tensor(-0.5))
 
 
 def test_seq_mask_tis_divergence_gate_validation():

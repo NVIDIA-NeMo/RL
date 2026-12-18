@@ -1035,18 +1035,7 @@ class ClippedPGLossFn(LossFunction):
             actor_importance_weights_expanded = torch.exp(
                 prev_logprobs - generation_logprobs
             )
-        if actor_importance_weights_expanded is not None:
-            is_min = self.actor_importance_sampling_ratio_min
-            is_max = self.actor_importance_sampling_ratio_max
-            finite_weights = torch.isfinite(actor_importance_weights_expanded)
-            clamped_weights = actor_importance_weights_expanded.clamp(
-                min=is_min, max=is_max
-            )
-            actor_importance_weights_expanded = torch.where(
-                finite_weights,
-                clamped_weights,
-                torch.zeros_like(actor_importance_weights_expanded),
-            )
+
         # ---- Truncated Importance Sampling ----
         # "tis"          – clamp IS weights to [min, max], where min defaults to 0
         # "icepop"       – zero out tokens whose IS weight ∉ [min, max]   (ref bounds: 0.5–5)
@@ -1065,7 +1054,36 @@ class ClippedPGLossFn(LossFunction):
         # whose importance weight falls outside the truncation bounds. Each microbatch
         # contributes its out-of-bounds count divided by the *global* valid token/seq
         # count, so the np.sum aggregation in grpo.py recovers the correct global fraction.
-        if self.truncated_importance_sampling_ratio is not None:
+        is_icepop = self.truncated_importance_sampling_type == "icepop"
+        if actor_importance_weights_expanded is not None:
+            raw_weights = actor_importance_weights_expanded
+            kept_mask = torch.isfinite(raw_weights)
+            if is_icepop:
+                # Actor bounds must not bring an out-of-range ratio back into the gate.
+                assert self.truncated_importance_sampling_ratio_min is not None
+                assert self.truncated_importance_sampling_ratio is not None
+                kept_mask = (
+                    kept_mask
+                    & (raw_weights >= self.truncated_importance_sampling_ratio_min)
+                    & (raw_weights <= self.truncated_importance_sampling_ratio)
+                )
+                _is_filter_metrics = {
+                    "is_oob_ratio": masked_mean(
+                        (~kept_mask).float(),
+                        mask,
+                        global_normalization_factor=global_valid_toks,
+                    ),
+                }
+            actor_importance_weights_expanded = torch.where(
+                kept_mask,
+                raw_weights.clamp(
+                    min=self.actor_importance_sampling_ratio_min,
+                    max=self.actor_importance_sampling_ratio_max,
+                ),
+                0.0,
+            )
+
+        if self.truncated_importance_sampling_ratio is not None and not is_icepop:
             if self.truncated_importance_sampling_type == "tis":
                 tis_min = self.truncated_importance_sampling_ratio_min
                 if tis_min is None:
@@ -1085,26 +1103,6 @@ class ClippedPGLossFn(LossFunction):
                     actor_importance_weights_expanded,
                     min=tis_min,
                     max=self.truncated_importance_sampling_ratio,
-                )
-            elif self.truncated_importance_sampling_type == "icepop":
-                token_kept_mask = (
-                    actor_importance_weights_expanded
-                    >= self.truncated_importance_sampling_ratio_min
-                ) & (
-                    actor_importance_weights_expanded
-                    <= self.truncated_importance_sampling_ratio
-                )
-                _is_filter_metrics = {
-                    "is_oob_ratio": masked_mean(
-                        (~token_kept_mask).float(),
-                        mask,
-                        global_normalization_factor=global_valid_toks,
-                    ),
-                }
-                actor_importance_weights_expanded = torch.where(
-                    token_kept_mask,
-                    actor_importance_weights_expanded,
-                    torch.zeros_like(actor_importance_weights_expanded),
                 )
             elif self.truncated_importance_sampling_type == "adaptive-ppo-clip":
                 tis_min, tis_max = self._get_adaptive_ppo_clip_bounds()
