@@ -220,9 +220,6 @@ EXCLUDED_UNIT_TESTS=(
     # Reward model environment — requires model loading (~75s)
     --ignore=unit/environments/test_reward_model_environment.py
 
-    # Code environment — exclude vllm integration (~82s)
-    --deselect=tests/unit/environments/test_code_environment.py::test_vllm_execute_code
-
     ###########################################################################
     # UTILS
     ###########################################################################

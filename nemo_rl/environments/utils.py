@@ -46,9 +46,6 @@ ENV_REGISTRY: Dict[str, EnvRegistryEntry] = {
     "math_multi_reward": {
         "actor_class_fqn": "nemo_rl.environments.math_environment.MathMultiRewardEnvironment",
     },
-    "code": {
-        "actor_class_fqn": "nemo_rl.environments.code_environment.CodeEnvironment",
-    },
     "reward_model": {
         "actor_class_fqn": "nemo_rl.environments.reward_model_environment.RewardModelEnvironment",
     },
