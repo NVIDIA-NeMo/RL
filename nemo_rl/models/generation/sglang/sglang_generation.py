@@ -15,6 +15,7 @@
 import asyncio
 import logging
 import os
+import threading
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Optional, cast
 
 import ray
@@ -133,6 +134,9 @@ class SGLangGeneration(GenerationInterface):
     # Logical engines ``_recover`` restarted that are not in the router yet.
     # ``__init__`` does not set it: every instance starts from this class default.
     _unregistered_engine_ids: frozenset[int] = frozenset()
+    # Set by ``stop_fault_tolerance``; once set, this instance starts no engine,
+    # not even from a refit thread that is still running.
+    _closing: bool = False
 
     @classmethod
     def validate_settings(cls, master_config: "MasterConfig") -> None:
@@ -166,6 +170,7 @@ class SGLangGeneration(GenerationInterface):
         # __del__ also runs when validation or resource allocation fails.
         # Establish inert cleanup state before either can raise.
         self._health_monitor: RolloutHealthMonitor | None = None
+        self._engine_start_lock = threading.Lock()
         # Set by ``grpo.setup``; ``refit_policy_generation`` dispatches on it.
         self.weight_synchronizer: WeightSynchronizer | None = None
         self._async_loop: AsyncLoopThread | None = None
@@ -338,12 +343,18 @@ class SGLangGeneration(GenerationInterface):
 
             # Create worker actor directly — sglang_worker.py uses lazy imports
             # so it's importable in SYSTEM env; the actor runs in sglang env.
-            engine = SGLangGenerationWorker.options(**actor_options).remote(
-                *init_args, **init_kwargs
-            )
+            with self._engine_start_lock:
+                if self._closing:
+                    raise RuntimeError(
+                        "Fault tolerance was stopped for this SGLangGeneration, so it "
+                        "starts no engine."
+                    )
+                engine = SGLangGenerationWorker.options(**actor_options).remote(
+                    *init_args, **init_kwargs
+                )
+                self.all_engines[i] = engine
 
             local_all_engines.append((global_rank, engine))
-            self.all_engines[i] = engine
 
         self.num_new_engines = len(local_all_engines)
 
@@ -576,9 +587,12 @@ class SGLangGeneration(GenerationInterface):
         """Stop the health monitor and shut down the engines this process restarted.
 
         A copy's replacements are out of reach of the driver's ``shutdown``, which
-        only holds the startup handles. A second call is a no-op.
+        only holds the startup handles. A refit still running in another thread
+        cannot start an engine afterwards. A second call is a no-op.
         """
-        monitor, self._health_monitor = self._health_monitor, None
+        with self._engine_start_lock:
+            self._closing = True
+            monitor, self._health_monitor = self._health_monitor, None
         if monitor is not None:
             monitor.stop()
             monitor.shutdown_restarted_engines()
@@ -684,7 +698,9 @@ class SGLangGeneration(GenerationInterface):
         the config pickle as they are. ``HttpClient`` drops its own
         loop-bound ``httpx`` client. A running health monitor cannot cross
         processes: its thread would keep restarting engines in this
-        process while the copy still holds the dead handles.
+        process while the copy still holds the dead handles. The engine-start
+        lock stays behind, and the copy may start engines although the driver
+        stopped fault tolerance before pickling it.
         """
         if self._health_monitor is not None:
             raise NotImplementedError(
@@ -694,14 +710,17 @@ class SGLangGeneration(GenerationInterface):
                 "stop_fault_tolerance() first and start_fault_tolerance() on the copy."
             )
         state = self.__dict__.copy()
+        del state["_engine_start_lock"]
         state["_async_loop"] = None
         state["_owns_engines"] = False
+        state["_closing"] = False
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        """Restore a client copy with its own event-loop thread."""
+        """Restore a client copy with its own event-loop thread and lock."""
         self.__dict__.update(state)
         self._async_loop = AsyncLoopThread()
+        self._engine_start_lock = threading.Lock()
 
     def _merge_stop_strings(self, batch_stop_strings) -> list[list[str]]:
         """Merge stop strings from config and batch.

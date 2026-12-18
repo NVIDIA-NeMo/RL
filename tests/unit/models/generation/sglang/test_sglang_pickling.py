@@ -20,6 +20,7 @@ fakes, so these run in the base (unmarked) unit-test shard.
 
 import asyncio
 import pickle
+import threading
 from unittest.mock import MagicMock
 
 import httpx
@@ -47,6 +48,7 @@ def _make_driver_generation() -> SGLangGeneration:
     gen = SGLangGeneration.__new__(SGLangGeneration)
     gen._owns_engines = True
     gen._health_monitor = None
+    gen._engine_start_lock = threading.Lock()
     gen.weight_synchronizer = None
     gen._router_actor = None
     gen.rollout_engine_lock = None

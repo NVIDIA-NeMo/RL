@@ -20,6 +20,7 @@ so these run in the base (unmarked) unit-test shard.
 """
 
 import os
+import pickle
 import sys
 import threading
 import time
@@ -485,6 +486,7 @@ def _make_generation(monitor):
     gen.num_new_engines = 0
     gen.rollout_engine_lock = None
     gen._health_monitor = monitor
+    gen._engine_start_lock = threading.Lock()
     gen._router_actor = None
     gen._http_client = None
     gen._async_loop = None
@@ -1115,3 +1117,62 @@ def test_replacements_reuse_the_runtime_env_built_at_construction(
     assert env_vars == [gen._engine_runtime_env["env_vars"]] * 2
     assert env_vars[0]["RAY_RAYLET_PID"] == "driver"
     assert env_vars[0]["CUDA_VISIBLE_DEVICES"] == "0,1"
+
+
+def test_stopping_fault_tolerance_during_a_refit_probe_starts_no_engine(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_ray: _FakeRay,
+    monitor_factory: Callable[..., RolloutHealthMonitor],
+) -> None:
+    """Teardown lands while a cancelled refit's thread is still in the liveness probe."""
+    gen = _make_generation(None)
+    del gen._recover
+    gen.needs_offload = False
+    _stub_engine_boot(monkeypatch, fake_ray, gen)
+    probing, release = threading.Event(), threading.Event()
+
+    def probe() -> bool:
+        probing.set()
+        release.wait(WAIT_TIMEOUT)
+        return False
+
+    survivor = _FakeEngine()
+    gen.all_engines = [_FakeEngine(alive_fn=probe), survivor]
+    gen._health_monitor = monitor_factory(gen)
+    errors: list[Exception] = []
+
+    def refit() -> None:
+        try:
+            gen.recover_updatable_engines()
+        except Exception as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=refit)
+    thread.start()
+    assert probing.wait(WAIT_TIMEOUT)
+    gen.stop_fault_tolerance()
+    release.set()
+    thread.join(WAIT_TIMEOUT)
+
+    assert not thread.is_alive()
+    assert gen.all_engines == [None, survivor]
+    assert [type(exc) for exc in errors] == [RuntimeError]
+
+
+def test_a_copy_pickled_after_fault_tolerance_stops_can_restart_engines(
+    monkeypatch: pytest.MonkeyPatch, fake_ray: _FakeRay
+) -> None:
+    """The driver stops fault tolerance before shipping the handle to the controller."""
+    gen = _make_generation(None)
+    del gen._recover
+    gen.needs_offload = False
+    _stub_engine_boot(monkeypatch, fake_ray, gen)
+    gen.stop_fault_tolerance()
+
+    copy = pickle.loads(pickle.dumps(gen))
+    try:
+        copy._health_monitor = _RecordingMonitor()
+        SGLangGeneration._recover(copy)
+        assert all(isinstance(engine, _FakeEngine) for engine in copy.all_engines)
+    finally:
+        assert copy.shutdown() is True
