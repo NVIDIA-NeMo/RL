@@ -85,11 +85,13 @@ The KV-only examples are:
 
 Use constant amax for both FP8 and NVFP4 KV. It needs no K/V calibration or amax transfer. In Qwen3-8B W4A16 GRPO with a native NVFP4 KV cache, calibrated amax did not lower the rollout/trainer mismatch over 10 steps and slightly widened its tail: 8 tokens differed by more than 15 nats in log-probability, against 2 with constant amax, out of 5–6M tokens per run.
 
-All three recipes also cast the query to FP8 with scale 1 (the same entry as ModelOpt's `q_fp8_cast` unit). In vLLM 0.33 these read-side entries match only some attention backends. The FP8 query cast matches FlashInfer TRT-LLM-gen on Blackwell and FlashAttention 3 with an FP8 KV cache on Hopper; FlashInfer on other GPUs keeps the query in BF16. `fp8_upcast` matches only FlashInfer TRT-LLM-gen on Blackwell; the FlashInfer NVFP4 path on Ampere, Hopper and SM120 reads K/V in BF16. If your rollout backend keeps the query in BF16, remove the `*q_bmm_quantizer` entry.
+All three recipes also cast the query to FP8 with scale 1 (the same entry as ModelOpt's `q_fp8_cast` unit). In vLLM 0.33, this matches FlashInfer TRT-LLM-gen on Blackwell (SM100) and FlashAttention 3 with an FP8 KV cache on Hopper. With an FP8 KV cache on Hopper, FlashInfer defaults to an FP8 query for native prefill and a model-dtype query (BF16 or FP16) for XQA decode, so one `*q_bmm_quantizer` setting cannot match both phases. Remove that entry if your rollout backend keeps the query in the model dtype throughout. For NVFP4 KV, `fp8_upcast` models the FlashInfer TRT-LLM-gen FP8 read on SM100; the FlashInfer NVFP4 path on Ampere, Hopper and SM120 reads K/V in the model dtype instead.
 
 NVFP4 K/V quantization has shown training-quality degradation in current experiments. It is intended for studying QARL-based recovery of PTQ accuracy and alternative recipes, including mixed formats and quantizing K/V in only selected layers.
 
-These recipes enable only the attention K/V quantizers, isolating K/V fake quantization from weight and other activation quantization. To combine K/V quantization with other formats, define all required quantizers in a single recipe.
+These recipes quantize the attention Q, K and V inputs and leave weights and other activations unchanged. To combine attention quantization with other formats, define all required quantizers in a single recipe.
+
+A converted Megatron checkpoint with saved ModelOpt state restores its saved quantizer settings. For fake-quant rollout, use the recipe that created the checkpoint, or convert the policy again before switching to the query cast and NVFP4 read settings above.
 
 This fake-quant path does not enable vLLM's native KV-cache storage: leave `policy.generation.real_quant` unset and keep `kv_cache_dtype: auto`. To store K/V natively with the same recipes, see [Native FP8 and NVFP4 KV Caches](#native-fp8-and-nvfp4-kv-caches).
 
@@ -160,9 +162,9 @@ For NVFP4 MoE refit, the resolved vLLM backend must be `VLLM_CUTLASS`, `FLASHINF
 
 ### Native FP8 and NVFP4 KV Caches
 
-ModelOpt KV quantizers can also select native FP8 or NVFP4 cache storage with `real_quant: true`, either alongside quantized weights or with BF16 weights. Keep `generation.quant_cfg: null`, `generation.vllm_cfg.precision: bfloat16`, and `generation.vllm_cfg.kv_cache_dtype: auto`; the policy-produced `quantization_config` selects the native cache format. The existing dynamic per-token/head FP8 and simulated KV paths above retain their own configuration.
+ModelOpt KV quantizers can also select native FP8 or NVFP4 cache storage with `real_quant: true`, either alongside quantized weights or with BF16 weights. Keep `generation.quant_cfg: null`, `generation.vllm_cfg.precision: bfloat16`, and `generation.vllm_cfg.kv_cache_dtype: auto`, and do not set `generation.vllm_kwargs.kv_cache_dtype` (setup rejects any value other than `auto`); the policy-produced `quantization_config` selects the native cache format. The existing dynamic per-token/head FP8 and simulated KV paths above retain their own configuration.
 
-For KV-only quantization, use the recommended constant-amax policy recipes, `kv_cache_fp8.yaml` (FP8) or `kv_cache_nvfp4_constant.yaml` (NVFP4); `kv_cache_nvfp4.yaml` exports calibrated NVFP4 scales instead. For example:
+For KV-only quantization, apply the following overrides to `examples/modelopt/qa_grpo_math_megatron.yaml` and keep its `policy.quant_calib_data` and `policy.quant_calib_size`: ModelOpt requires calibration inputs at setup even when the K/V range is fixed. The recommended constant-amax recipes are `kv_cache_fp8.yaml` (FP8) and `kv_cache_nvfp4_constant.yaml` (NVFP4); `kv_cache_nvfp4.yaml` calibrates the NVFP4 global range instead.
 
 ```yaml
 policy:
@@ -183,7 +185,7 @@ To combine weight and KV quantization, enable the K/V quantizers in the same pol
 
 Each complete refit carries Q/K/V scale companions through the existing weight stream. Native vLLM reload updates the persistent attention buffers. Changed scales invalidate cached launch coefficients and recapture CUDA graphs after the KV cache wakes up. Unchanged scales reuse graphs, except with attention/output quantization fusion, whose weight-side scale caches require recapture after each refit.
 
-Native KV caches support standard attention; MLA is unsupported. Learner P (the softmax output) QDQ remains deferred, so this does not establish exact learner/inference attention parity. On Blackwell, vLLM's NVFP4 KV kernels also round the attention output to FP8, which these recipes do not simulate. Combined W4A16 plus native FP8 or NVFP4 KV GRPO has run on the current stack; resume at the current pins, multi-seed convergence and performance qualification remain pending.
+Native KV caches support standard attention; MLA is unsupported. Learner P (the softmax output) QDQ remains deferred, so this does not establish exact learner/inference attention parity. On Blackwell, vLLM's NVFP4 KV kernels also round the attention output to FP8, which these recipes do not simulate. Combined W4A16 with native FP8 or NVFP4 KV has run in GRPO on vLLM 0.33.0. Combined runs and resume on the pinned vLLM 0.35.0, multi-seed convergence and performance qualification remain pending.
 
 ### Minimal Configuration
 
