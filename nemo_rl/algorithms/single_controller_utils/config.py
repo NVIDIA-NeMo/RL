@@ -2378,26 +2378,30 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             raise ValueError(
                 "policy.generation.top_logprobs requires token_capture.enabled=true"
             )
-    if score_centering:
-        if top_logprobs == 0:
-            raise ValueError(
-                "loss_fn.score_centering requires policy.generation.top_logprobs > 0"
-            )
+    if score_centering and top_logprobs == 0:
+        raise ValueError(
+            "loss_fn.score_centering requires policy.generation.top_logprobs > 0"
+        )
+    if score_centering or (
+        master_config.loss_fn.triage.enabled and generation_cfg["backend"] == "vllm"
+    ):
+        feature = "loss_fn.score_centering" if score_centering else "loss_fn.triage"
         temperature = generation_cfg["temperature"]
         logprobs_mode = resolve_vllm_logprobs_mode(cast(VllmConfig, generation_cfg))
         if temperature <= 0 or not math.isfinite(temperature):
             raise ValueError(
-                "loss_fn.score_centering requires a finite positive sampling temperature"
+                f"{feature} requires a finite positive sampling temperature"
             )
         if logprobs_mode not in (None, "raw_logprobs", "processed_logprobs"):
             raise ValueError(
-                "loss_fn.score_centering requires log probabilities, not raw/processed logits"
+                f"{feature} requires log probabilities, not raw/processed logits"
             )
         if logprobs_mode != "processed_logprobs" and temperature != 1.0:
             raise ValueError(
-                "loss_fn.score_centering requires policy.generation.vllm_cfg.logprobs_mode="
+                f"{feature} requires policy.generation.vllm_cfg.logprobs_mode="
                 "processed_logprobs when policy.generation.temperature != 1.0"
             )
+    if score_centering:
         if (
             need_top_k_or_top_p_filtering(
                 TrainingSamplingParams(

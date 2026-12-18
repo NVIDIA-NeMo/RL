@@ -21,8 +21,8 @@ from nemo_rl.algorithms.loss.triage import (
     TRIAGE_REPAIR_WEIGHT,
     TriageConfig,
     compute_triage_gate_weights,
-    compute_triage_repair_penalty,
     compute_triage_repair_normalizer,
+    compute_triage_repair_penalty,
 )
 from nemo_rl.algorithms.loss.wrapper import StreamingObjectiveLoss
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -123,6 +123,43 @@ def test_triage_loss_and_gradients_across_microbatches(normalization, tis):
         torch.testing.assert_close(
             torch.autograd.grad(loss, current)[0], expected_grad, rtol=1e-5, atol=1e-7
         )
+
+
+@pytest.mark.parametrize("threshold", [float("nan"), float("-inf")])
+def test_reject_nonfinite_repair_threshold(threshold):
+    with pytest.raises(ValueError, match="repair_gap_threshold"):
+        TriageConfig(repair_gap_threshold=threshold)
+
+
+def test_filtered_first_token_keeps_response_windows():
+    # The two surviving gaps straddle the original boundary. Re-anchoring
+    # would average them to zero and suppress both Gate and Repair.
+    cfg = TriageConfig(enabled=True, gate_segment_size=2, repair_segment_size=2)
+    loss_fn = ClippedPGLossFn(
+        ClippedPGLossConfig(triage=cfg, reference_policy_kl_penalty=0.0)
+    )
+    tokens = torch.tensor([[0.0, 1.0, 1.0, 1.0]]).repeat(2, 1)
+    samples = torch.ones(2)
+    prev = torch.full_like(tokens, -2.0)
+    data = BatchedDataDict(
+        token_mask=tokens,
+        sample_mask=samples,
+        advantages=torch.tensor([[-1.0], [1.0]]).expand_as(tokens),
+        generation_logprobs=prev - torch.tensor([0.0, 0.0, -0.6, 0.6]),
+        prev_logprobs=prev,
+    )
+    data[TRIAGE_REPAIR_WEIGHT] = compute_triage_repair_normalizer(
+        tokens, samples, loss_fn.objective_reduction, segment_size=2
+    )
+    _, metrics = loss_fn(
+        next_token_logprobs=prev[:, 1:],
+        data=data,
+        global_valid_seqs=samples.sum(),
+        global_valid_toks=tokens.sum(),
+        policy_support_mask=torch.tensor([[False, True, True]]).repeat(2, 1),
+    )
+    assert metrics["triage_gated_token_fraction"] == pytest.approx(1 / 6)
+    assert metrics["triage_repair_loss"] > 0
 
 
 def test_gate_only_scales_score_centering_gradient():

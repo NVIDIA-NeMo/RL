@@ -392,6 +392,9 @@ def bootstrap_compatibility_identity(
     dumped = master_config.model_dump(mode="json")
     # Preserve the fingerprint and exclusion list stored by earlier versions.
     dumped.get("async_rl", {}).pop("log_staleness_buckets", None)
+    loss = dumped.get("loss_fn")
+    if isinstance(loss, dict) and loss.get("triage", {}).get("enabled") is False:
+        loss.pop("triage")
     capture = dumped.get("token_capture")
     if capture is not None:
         forest = capture.get("forest")

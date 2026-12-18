@@ -22,7 +22,7 @@ from nemo_rl.algorithms.loss.interfaces import ObjectiveReduction
 TRIAGE_REPAIR_WEIGHT = "triage_repair_weight"
 
 
-class TriageConfig(BaseModel, extra="forbid"):
+class TriageConfig(BaseModel, extra="forbid", allow_inf_nan=False):
     """Response-relative segment sizes, gap thresholds and loss weights."""
 
     enabled: bool = False
@@ -63,26 +63,34 @@ def _segment_sum(values: Tensor, ids: Tensor, size: int) -> Tensor:
     return out.scatter_add_(1, ids, values)
 
 
-def _get_segment_ids_and_counts(active: Tensor, size: int) -> tuple[Tensor, Tensor]:
-    """Anchor windows at the first response token, preserving internal mask gaps."""
+def _get_segment_ids_and_counts(
+    active: Tensor, size: int, response_mask: Tensor | None = None
+) -> tuple[Tensor, Tensor]:
+    """Anchor windows before policy filtering and count only active tokens."""
     width = active.shape[-1]
     if width == 0:
         return active.long(), active.float()
-    start = active.long().argmax(dim=-1, keepdim=True)
+    response = active if response_mask is None else response_mask > 0
+    start = response.long().argmax(dim=-1, keepdim=True)
     positions = torch.arange(width, device=active.device)
     ids = (positions - start).clamp_min(0) // size
     return ids, _segment_sum(active.float(), ids, size)
 
 
 def _segment_stats(
-    delta: Tensor, *, advantages: Tensor, active: Tensor, size: int
+    delta: Tensor,
+    *,
+    advantages: Tensor,
+    active: Tensor,
+    size: int,
+    response_mask: Tensor | None,
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Return token segment ids, mean gap and summed advantage per segment.
 
     Only the sign of the mean advantage matters. Fractional sample weights
     belong in the outer reduction, not in the segment statistics.
     """
-    ids, counts = _get_segment_ids_and_counts(active, size)
+    ids, counts = _get_segment_ids_and_counts(active, size, response_mask)
     gap = _segment_sum(delta * active.float(), ids, size) / counts.clamp_min(1)
     advantage = _segment_sum(advantages.detach().float() * active, ids, size)
     return ids, gap, advantage
@@ -90,13 +98,22 @@ def _segment_stats(
 
 @torch.no_grad()
 def compute_triage_gate_weights(
-    delta: Tensor, *, advantages: Tensor, mask: Tensor, cfg: TriageConfig
+    delta: Tensor,
+    *,
+    advantages: Tensor,
+    mask: Tensor,
+    cfg: TriageConfig,
+    response_mask: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Return mean-one weights per response and the raw gated-token indicator."""
     active = mask > 0
     size = cfg.gate_segment_size
     ids, gap, advantage = _segment_stats(
-        delta.float(), advantages=advantages, active=active, size=size
+        delta.float(),
+        advantages=advantages,
+        active=active,
+        size=size,
+        response_mask=response_mask,
     )
     mean_weight = torch.where(
         gap < cfg.gate_mean_gap_threshold, cfg.gate_mean_gap_weight, 1.0
@@ -119,11 +136,20 @@ def compute_triage_gate_weights(
 
 
 def compute_triage_repair_penalty(
-    delta: Tensor, *, advantages: Tensor, mask: Tensor, cfg: TriageConfig
+    delta: Tensor,
+    *,
+    advantages: Tensor,
+    mask: Tensor,
+    cfg: TriageConfig,
+    response_mask: Tensor | None = None,
 ) -> Tensor:
     """Sum one-sided pseudo-Huber penalties on positive-advantage segments per row."""
     _, gap, advantage = _segment_stats(
-        delta, advantages=advantages, active=mask > 0, size=cfg.repair_segment_size
+        delta,
+        advantages=advantages,
+        active=mask > 0,
+        size=cfg.repair_segment_size,
+        response_mask=response_mask,
     )
     violation = torch.relu(cfg.repair_gap_threshold - gap)
     beta = cfg.repair_huber_beta

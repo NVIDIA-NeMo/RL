@@ -49,7 +49,7 @@ def _master_config(**loss_options):
         **loss_options,
     )
     config = _make_master_config(megatron_enabled=True, loss_cfg=loss)
-    config.policy["generation"].update(top_k=None, top_p=1.0)
+    config.policy["generation"].update(top_k=None, top_p=1.0, temperature=1.0)
     config.async_rl.trainer_warmup.enabled = True
     return config
 
@@ -84,6 +84,18 @@ def test_repair_uses_final_masks_for_the_whole_update(num_actors, normalization)
     outer = sum(lengths) if normalization == "global_token_mean" else len(lengths)
     for row in store.rows.values():
         assert row[TRIAGE_REPAIR_WEIGHT].item() == pytest.approx(outer / segments)
+
+
+def test_triage_matches_vllm_temperature_without_head_capture():
+    config = _master_config()
+    generation = config.policy["generation"]
+    generation["vllm_cfg"]["logprobs_mode"] = "raw_logprobs"
+    validate_single_controller_config(config)
+    generation["temperature"] = 0.7
+    with pytest.raises(ValueError, match="loss_fn.triage requires.*processed_logprobs"):
+        validate_single_controller_config(config)
+    generation["vllm_cfg"]["logprobs_mode"] = "processed_logprobs"
+    validate_single_controller_config(config)
 
 
 def test_only_repair_requires_a_full_update():

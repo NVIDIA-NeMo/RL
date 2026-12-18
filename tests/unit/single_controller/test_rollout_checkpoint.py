@@ -206,6 +206,15 @@ def test_old_bootstrap_anchor_accepts_staleness_bucket_logging(
     )
 
 
+def test_only_enabled_triage_changes_bootstrap_fingerprint() -> None:
+    def fingerprint(loss: dict[str, Any]) -> str:
+        return bootstrap_fingerprint(cast(Any, _DumpedConfig({"loss_fn": loss})))
+
+    legacy = fingerprint({})
+    assert fingerprint({"triage": {"enabled": False}}) == legacy
+    assert fingerprint({"triage": {"enabled": True}}) != legacy
+
+
 def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
     base = {
         "env": {},

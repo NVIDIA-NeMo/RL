@@ -1169,11 +1169,14 @@ class ClippedPGLossFn(LossFunction):
         gate = None
         if self.triage.enabled:
             triage_gap = curr_logprobs - generation_logprobs
+            # Match the window boundaries used by the full-batch normalizer.
+            response_mask = data["token_mask"][:, 1:]
             # Frozen, mean-one weights preserve the existing actor denominator.
             gate, gated = compute_triage_gate_weights(
                 triage_gap,
                 advantages=advantages,
                 mask=mask,
+                response_mask=response_mask,
                 cfg=self.triage,
             )
             gate = gate.to(curr_logprobs.dtype)
@@ -1212,6 +1215,7 @@ class ClippedPGLossFn(LossFunction):
                 triage_gap,
                 advantages=advantages,
                 mask=mask,
+                response_mask=response_mask,
                 cfg=self.triage,
             )
             # The stage supplies the actor divisor divided by the update's segment count.
