@@ -24,6 +24,7 @@ property that matters: "no group has landed" is the symptom, whatever the cause.
 """
 
 import asyncio
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -864,7 +865,7 @@ class TestEnvHealthThreshold:
         return SimpleNamespace(health_check=SimpleNamespace(remote=_check)), made
 
     @staticmethod
-    def _aborting(handle: SimpleNamespace, **kwargs):
+    def _aborting(handle: object, **kwargs):
         """Build a controller under ``stall_action="abort"`` that checks ``handle``."""
         return _make_controller(
             stats=RolloutStats(),
@@ -895,7 +896,12 @@ class TestEnvHealthThreshold:
         handle, made = self._scripted([False])
         ctrl = self._aborting(handle, gym_unhealthy_threshold=3)
 
-        with pytest.raises(RuntimeError, match="environment health check failed"):
+        with pytest.raises(
+            RuntimeError,
+            match=re.escape(
+                "(consecutive ticks with a failed check: 3, gym_unhealthy_threshold=3)"
+            ),
+        ):
             asyncio.run(_run_full_ticks(ctrl, 5))
 
         assert made == [False, False, False]
@@ -905,10 +911,51 @@ class TestEnvHealthThreshold:
         handle, made = self._scripted([False, True, False, False])
         ctrl = self._aborting(handle, gym_unhealthy_threshold=2)
 
-        with pytest.raises(RuntimeError, match="environment health check failed"):
+        with pytest.raises(
+            RuntimeError,
+            match=re.escape(
+                "(consecutive ticks with a failed check: 2, gym_unhealthy_threshold=2)"
+            ),
+        ):
             asyncio.run(_run_full_ticks(ctrl, 6))
 
         assert made == [False, True, False, False]
+
+    def test_a_passing_check_sets_the_count_to_zero(self):
+        """After a passing check the run needs the full threshold of failed checks again."""
+        handle, made = self._scripted([False, False, True, False])
+        ctrl = self._aborting(handle, gym_unhealthy_threshold=3)
+
+        with pytest.raises(
+            RuntimeError,
+            match=re.escape(
+                "(consecutive ticks with a failed check: 3, gym_unhealthy_threshold=3)"
+            ),
+        ):
+            asyncio.run(_run_full_ticks(ctrl, 8))
+
+        assert made == [False, False, True, False, False, False]
+
+    def test_actors_that_fail_in_one_tick_count_once(self):
+        """The count is of ticks: two actors that fail in the same tick add one."""
+        tools, tools_made = self._scripted([False])
+        search, search_made = self._scripted([False])
+        ctrl = self._aborting(
+            NemoGymShardSet(handles={"tools": [tools], "search": [search]}),
+            gym_unhealthy_threshold=2,
+        )
+
+        with pytest.raises(
+            RuntimeError,
+            match=re.escape(
+                "(consecutive ticks with a failed check: 2, gym_unhealthy_threshold=2)"
+            ),
+        ):
+            asyncio.run(_run_full_ticks(ctrl, 4))
+
+        # Each actor failed in both ticks; four failed checks made two ticks.
+        assert tools_made == [False, False]
+        assert search_made == [False, False]
 
     def test_a_threshold_of_one_ends_the_run_at_the_first_failed_check(self):
         handle, made = self._scripted([False])

@@ -4730,7 +4730,9 @@ class SingleControllerActor:
                         threshold = watchdog_cfg.gym_unhealthy_threshold
                         if consecutive_gym_failures >= threshold:
                             raise RuntimeError(
-                                f"environment health check failed -- {detail}"
+                                "environment health check failed (consecutive ticks "
+                                f"with a failed check: {consecutive_gym_failures}, "
+                                f"gym_unhealthy_threshold={threshold}) -- {detail}"
                             )
                         # Below the threshold a failed check only reports.
                         detail += (
