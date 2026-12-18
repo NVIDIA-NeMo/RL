@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 from nemo_rl.models.generation.openai_server_utils import (
     replace_prefix_tokens,
 )
+from nemo_rl.models.generation.trtllm.config import to_trtllm_sampling_logprobs_mode
 
 logger = logging.getLogger(__name__)
 
@@ -349,6 +350,7 @@ def _build_sampling_params(
     sampling_config: dict[str, Any],
     stop_token_ids: list[int] | None,
     max_tokens: int,
+    logprobs_mode: str | None = None,
 ) -> Any:
     """Build the TRT-LLM sampling params for one HTTP rollout request.
 
@@ -362,22 +364,31 @@ def _build_sampling_params(
         sampling_config: NeMo-RL generation config (temperature / top_p / top_k).
         stop_token_ids: Extra stop tokens from the generation config, if any.
         max_tokens: Output cap for this request, already clamped to the context window.
+        logprobs_mode: Configured ``trtllm_cfg.logprobs_mode``
+            (``"processed_logprobs"`` / ``"raw_logprobs"`` / ``None``).
 
     Returns:
         A ``SamplingParams`` instance to hand to ``llm.generate_async``.
     """
     # TRT-LLM spells "no top-k restriction" as 0, the generation config as null.
     top_k_cfg = sampling_config["top_k"]
+    temperature = float(sampling_config["temperature"])
+    top_p = float(sampling_config["top_p"])
+    top_k = int(top_k_cfg) if top_k_cfg is not None else 0
     stop_ids = list(stop_token_ids or [])
     return sampling_params_cls(
-        temperature=float(sampling_config["temperature"]),
-        top_p=float(sampling_config["top_p"]),
-        top_k=int(top_k_cfg) if top_k_cfg is not None else 0,
+        temperature=temperature,
+        top_p=top_p,
+        top_k=top_k,
         max_tokens=int(max_tokens),
         stop_token_ids=stop_ids or None,
         # Include generated stop tokens so generation_token_ids stays contiguous with the next turn's prompt.
         include_stop_str_in_output=True,
         logprobs=True,
+        logprobs_mode=to_trtllm_sampling_logprobs_mode(
+            logprobs_mode,
+            greedy=temperature <= 0.0 or top_k == 1,
+        ),
         logprobs_simple_format=True,
     )
 
@@ -391,6 +402,7 @@ def create_app(
     sampling_config: dict[str, Any],
     val_sampling_config: dict[str, Any],
     stop_token_ids: list[int] | None = None,
+    logprobs_mode: str | None = None,
     default_chat_template_kwargs: dict[str, Any] | None = None,
     tool_parser: str | None = None,
     reasoning_parser: str | None = None,
@@ -606,6 +618,7 @@ def create_app(
             sampling_config=active_sampling_config,
             stop_token_ids=stop_token_ids,
             max_tokens=max_tokens,
+            logprobs_mode=logprobs_mode,
         )
         try:
             _conv_params = None
@@ -962,6 +975,7 @@ def start_server(
     sampling_config: dict[str, Any],
     val_sampling_config: dict[str, Any],
     stop_token_ids: list[int] | None = None,
+    logprobs_mode: str | None = None,
     host: str = "0.0.0.0",
     port: int = 0,
     default_chat_template_kwargs: dict[str, Any] | None = None,
@@ -1009,6 +1023,7 @@ def start_server(
         sampling_config=sampling_config,
         val_sampling_config=val_sampling_config,
         stop_token_ids=stop_token_ids,
+        logprobs_mode=logprobs_mode,
         default_chat_template_kwargs=default_chat_template_kwargs,
         tool_parser=tool_parser,
         reasoning_parser=reasoning_parser,

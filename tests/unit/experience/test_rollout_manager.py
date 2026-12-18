@@ -76,10 +76,12 @@ from nemo_rl.experience.rollout_manager import (
     RolloutOutcome,
     RolloutRetryPolicy,
     RolloutStats,
+    ValidationRollout,
     _nemo_gym_metric_namespace,
     _nemo_gym_task_indices,
 )
 from nemo_rl.experience.rollout_recovery import (
+    ROLLOUT_RECOVERY_SCHEMA_VERSION,
     PromptGroupPhase,
     RecoveryGranularity,
     RecoveryTargetLevel,
@@ -92,6 +94,7 @@ from nemo_rl.experience.rollouts import (
     run_async_multi_turn_rollout,
     run_async_nemo_gym_rollout,
 )
+from nemo_rl.models.generation.interfaces import GenerationSamplingParams
 from nemo_rl.utils.timer import Timer
 
 # Fixtures shared with the heavyweight rollout tests.
@@ -125,7 +128,13 @@ def _with_cut(buffer, callback):
     return _run(apply())
 
 
-def test_generate_response_forwards_all_vllm_media_to_generation() -> None:
+@pytest.mark.parametrize(
+    "sampling_params",
+    [None, GenerationSamplingParams(temperature=0.0, top_p=0.9, top_k=17)],
+)
+def test_generate_response_forwards_vllm_inputs(
+    sampling_params: GenerationSamplingParams | None,
+) -> None:
     captured: dict[str, BatchedDataDict] = {}
 
     class _Generation:
@@ -179,10 +188,17 @@ def test_generate_response_forwards_all_vllm_media_to_generation() -> None:
                 "vllm_content": "rendered prompt",
                 "vllm_multi_modal_data": {"image": native_image},
             },
+            output_caps=[12],
+            sampling_params=sampling_params,
         )
     )
 
     generation_data = captured["data"]
+    assert generation_data["max_new_tokens_for_sample"] == [12]
+    if sampling_params is None:
+        assert "sampling_params" not in generation_data
+    else:
+        assert generation_data["sampling_params"] == [sampling_params]
     assert generation_data["input_ids"].tolist() == [[1, 2, 3, 4, 5]]
     assert generation_data["input_lengths"].tolist() == [5]
     assert generation_data["stop_strings"] == [["<stop>"]]
@@ -1260,6 +1276,49 @@ def test_result_to_completion_drops_mask_flag_when_gate_off():
     assert completion.env_extras["instance_config"]["other_key"] == "kept"
 
 
+def _component_result(reward, reward_components=None):
+    result = _mask_gate_result()
+    result["full_result"] = {"reward": reward}
+    if reward_components is not None:
+        result["full_result"]["reward_components"] = reward_components
+    return result
+
+
+def test_results_to_completions_carries_gym_reward_components():
+    completions, _, _ = _nemo_gym_impl(True)._results_to_completions(
+        [
+            _component_result(3.0, {"correctness": 1.0, "format": 2.0}),
+            _component_result(0.0),
+        ]
+    )
+    assert completions[0].reward_components == {
+        "reward/correctness": 1.0,
+        "reward/format": 2.0,
+    }
+    assert completions[1].reward_components == {
+        "reward/correctness": 0.0,
+        "reward/format": 0.0,
+    }
+
+
+def test_results_to_completions_leaves_single_reward_components_unset():
+    completions, _, _ = _nemo_gym_impl(True)._results_to_completions(
+        [_component_result(1.0)]
+    )
+    assert completions[0].reward_components is None
+
+
+def test_results_to_completions_preserves_mcqa_scalar_and_named_scores():
+    completions, _, _ = _nemo_gym_impl(True)._results_to_completions(
+        [_component_result(1.0, {"strict_boxed": 1.0, "normalized": 1.0})]
+    )
+    assert completions[0].reward == 1.0
+    assert completions[0].reward_components == {
+        "reward/strict_boxed": 1.0,
+        "reward/normalized": 1.0,
+    }
+
+
 def test_gate_off_keeps_the_mask_flag_in_the_per_agent_metrics():
     """Dropping the flag from the completions must not drop it from the metrics:
     the gate-off mode exists for flags too coarse to honor, which is when the
@@ -1380,6 +1439,51 @@ def _mask_gate_receipt_result():
             "mask_sample": True,
             "instance_config": {"mask_sample": True, "other_key": "kept"},
         },
+    }
+
+
+def test_receipt_completion_carries_gym_reward_components():
+    result = _mask_gate_receipt_result()
+    result["full_result"]["reward"] = 1.5
+    result["full_result"]["reward_components"] = {"correctness": 1.0, "format": 0.5}
+    completion = _nemo_gym_impl(True)._results_to_completions([result])[0][0]
+    assert completion.reward == 1.5
+    assert completion.reward_components == {
+        "reward/correctness": 1.0,
+        "reward/format": 0.5,
+    }
+
+
+def test_forest_receipt_completion_skips_gym_reward_components():
+    from nemo_rl.experience.rollout_reassembler import (
+        ActionOutputFlags,
+        RolloutSelection,
+    )
+
+    result = _mask_gate_receipt_result()
+    result["full_result"]["reward"] = 1.5
+    result["full_result"]["reward_components"] = {"correctness": 1.0, "format": 0.5}
+    result["logical_selection"] = RolloutSelection(
+        response_ids=("resp-0",),
+        action_flags=(ActionOutputFlags(False, False),),
+    )
+    impl = _nemo_gym_impl(True)
+    impl._forest_training = True
+    completion = impl._results_to_completions([result])[0][0]
+    assert completion.reward == 1.5
+    assert completion.reward_components is None
+
+
+@pytest.mark.parametrize(("reward", "expected"), [(0.25, 0.25), (None, 0.0)])
+def test_receipt_completion_keeps_independent_scalar_and_components(reward, expected):
+    result = _mask_gate_receipt_result()
+    result["full_result"]["reward"] = reward
+    result["full_result"]["reward_components"] = {"correctness": 1.0, "format": 0.5}
+    completion = _nemo_gym_impl(True)._results_to_completions([result])[0][0]
+    assert completion.reward == expected
+    assert completion.reward_components == {
+        "reward/correctness": 1.0,
+        "reward/format": 0.5,
     }
 
 
@@ -2049,6 +2153,20 @@ def test_nemo_gym_receipt_rollout_metrics_leave_token_metrics_to_finalizer(
     assert not any("tokens" in key for key in metrics)
 
 
+def test_reward_penalty_keeps_gym_reward_components():
+    impl = _nemo_gym_impl(True, {"penalize_empty_final_answer": True})
+    result = _reward_penalty_result([{"type": "message", "content": [{"text": ""}]}])
+    result["full_result"]["reward_components"] = {"correctness": 0.5, "format": 0.5}
+    result["reward_original"] = 1.0
+    completions, penalty_counts, _ = impl._results_to_completions([result])
+    assert completions[0].reward == 0.0
+    assert penalty_counts["empty_final_answer"] == 1
+    assert completions[0].reward_components == {
+        "reward/correctness": 0.5,
+        "reward/format": 0.5,
+    }
+
+
 def _reward_penalty_result(output, assistant_overrides=None, assistant_tokens=None):
     assistant_message = {
         "role": "assistant",
@@ -2175,7 +2293,6 @@ def test_nemo_gym_build_inputs_stamps_logical_group_coordinates():
 
 
 def test_nemo_gym_build_inputs_removes_a_leftover_skip_mark():
-    # The single controller trains on every rollout it collects, so none skips capture.
     impl = _nemo_gym_impl(True)
     impl._num_generations_per_prompt = 2
     extra_env_info = {
@@ -2187,6 +2304,70 @@ def test_nemo_gym_build_inputs_removes_a_leftover_skip_mark():
 
     assert [NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY in row for row in rows] == [False, False]
     assert extra_env_info[NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY] is True
+
+
+def test_nemo_gym_validation_reads_reward_without_capture():
+    impl = _nemo_gym_impl(True)
+    impl._num_generations_per_prompt = 3
+    impl._next_nemo_gym_task_index = 0
+
+    class RunRollouts:
+        def options(self, *, num_returns):
+            assert num_returns == "streaming"
+            return self
+
+        def remote(self, rows, timer_prefix, *, per_prompt, skip_postprocess=False):
+            assert skip_postprocess is True
+            assert len(rows) == 2
+            for row in rows:
+                assert row[NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY] is True
+                assert row[NEMO_GYM_MODEL_SAMPLING_KEY]["temperature"] == 0.7
+
+            async def result_ref(row_index):
+                return (
+                    row_index,
+                    None,
+                    {
+                        "receipt": None,
+                        "message_log": [],
+                        "full_result": {
+                            "reward": row_index,
+                            "response": {
+                                "usage": {"output_tokens": row_index + 2},
+                                "output": [{"text": "scored"}],
+                            },
+                        },
+                    },
+                    None,
+                )
+
+            async def stream():
+                for row in rows:
+                    yield result_ref(row["_rowidx"])
+
+            return stream()
+
+    impl._task_to_env = {"nemo_gym": SimpleNamespace(run_rollouts=RunRollouts())}
+    record = _run(
+        impl.run_validation_rollout(
+            {
+                "idx": 0,
+                "message_log": [],
+                "extra_env_info": {"agent_ref": {"name": "validation_agent"}},
+            },
+            ValidationRollout(
+                task_to_env={},
+                num_generations_per_prompt=2,
+                sampling_params=GenerationSamplingParams(
+                    temperature=0.7, top_p=1.0, top_k=None
+                ),
+            ),
+        )
+    )
+    assert [completion.reward for completion in record.completions] == [0.0, 1.0]
+    assert impl.get_next_nemo_gym_task_index() == 1
+    assert all("scored" in c.message_log[0]["content"] for c in record.completions)
+    assert record.rollout_metrics["mean_gen_tokens_per_sample"] == 2.5
 
 
 def test_nemo_gym_build_inputs_preserves_explicit_group_identity():
@@ -3851,6 +4032,153 @@ def test_capture_completion_preserves_checks_and_raw_reward_until_finalization()
     assert impl._compute_reward_penalty_metrics(counts, 0) == {}
     metrics = impl._compute_rollout_metrics(completions, "agent")
     assert not any(k.startswith(("total_reward/", "agent/reward/")) for k in metrics)
+
+
+@pytest.mark.parametrize("granularity", list(RecoveryGranularity))
+def test_capture_manager_forwards_reward_components_to_reassembly(
+    monkeypatch, granularity
+):
+    components = {"reward/correctness": 0.5, "reward/format": 0.0}
+    original = _receipt_record
+
+    def with_components(*args, **kwargs):
+        record = original(*args, **kwargs)
+        for completion in record.completions:
+            completion.reward_components = dict(components)
+        return record
+
+    monkeypatch.setattr(f"{__name__}._receipt_record", with_components)
+    mgr = _make_capture_manager(
+        _FakeCaptureBuffer(),
+        recovery_config=RolloutRecoveryConfig(
+            target_level=RecoveryTargetLevel(granularity.value)
+        ),
+    )
+    request, _ = _run(mgr.generate_for_finalization({"prompt": "p", "idx": 0}))
+    assert request.reward_components == (components, components)
+
+
+@pytest.mark.parametrize("granularity", list(RecoveryGranularity))
+def test_forest_capture_manager_skips_reward_components_sealing_and_forwarding(
+    monkeypatch, granularity
+):
+    from nemo_rl.experience.rollout_reassembler import (
+        ActionOutputFlags,
+        RolloutSelection,
+    )
+
+    selection = RolloutSelection(
+        response_ids=("resp-0",),
+        action_flags=(ActionOutputFlags(False, False),),
+    )
+    components = {"reward/correctness": 0.5, "reward/format": 0.0}
+    original = _receipt_record
+
+    def with_forest_and_components(*args, **kwargs):
+        record = original(*args, **kwargs)
+        for completion in record.completions:
+            for entry in completion.env_extras["ng_receipt"]["manifest"]:
+                entry["model_call_id"] = "call"
+            completion.env_extras["ng_logical_selection"] = selection
+            completion.reward_components = dict(components)
+        return record
+
+    monkeypatch.setattr(
+        "nemo_rl.experience.rollout_recovery._owned_staging_key",
+        lambda owner, call_id, source: f"{source or owner}/{call_id}",
+    )
+    monkeypatch.setattr(f"{__name__}._receipt_record", with_forest_and_components)
+    mgr = _make_capture_manager(
+        _FakeCaptureBuffer(),
+        recovery_config=RolloutRecoveryConfig(
+            target_level=RecoveryTargetLevel(granularity.value)
+        ),
+    )
+    mgr._forest_training = True
+    request, _ = _run(mgr.generate_for_finalization({"prompt": "p", "idx": 0}))
+    assert request.logical_selections == (selection, selection)
+    assert request.reward_components is None
+    group = mgr.recovery_ledger.get_group(request.group_id)
+    assert [s.current_attempt.reward_components for s in group.siblings] == [None, None]
+
+
+def _components_by_generation(monkeypatch, by_generation):
+    """Give sibling ``i`` of a capture manager's group ``by_generation[i]``.
+
+    Returns the ``verify_fields`` to build that manager with.
+    """
+    original = _receipt_record
+
+    def with_components(*args, **kwargs):
+        record = original(*args, **kwargs)
+        for completion in record.completions:
+            index = completion.env_extras.pop("generation_index")
+            completion.reward_components = by_generation[index]
+        return record
+
+    monkeypatch.setattr(f"{__name__}._receipt_record", with_components)
+    return [{"generation_index": index} for index in range(len(by_generation))]
+
+
+@pytest.mark.parametrize("saved_schema", [11, ROLLOUT_RECOVERY_SCHEMA_VERSION])
+def test_restored_sibling_reward_components_join_the_regenerated_siblings(
+    monkeypatch, saved_schema
+):
+    sealed_components = {"reward/correctness": 0.0, "reward/format": 0.5}
+    new_components = {"reward/correctness": 1.0, "reward/format": 0.5}
+    verify_fields = _components_by_generation(monkeypatch, [None, new_components])
+    first = _make_capture_manager(_FakeCaptureBuffer())
+    prompt = {"prompt": "p", "idx": 9}
+    group_id = _with_cut(
+        first._tq_buffer,
+        lambda cut: first.reserve_prompt_group(cut, prompt, target_step=7),
+    )
+    ledger = first.recovery_ledger
+    _with_cut(first._tq_buffer, lambda cut: ledger.mark_group_dispatched(cut, group_id))
+    gate_id = ledger.get_group(group_id).gate_rollout_id(0)
+    _with_cut(
+        first._tq_buffer,
+        lambda cut: ledger.mark_sibling_sealed(
+            cut,
+            group_id,
+            generation_index=0,
+            gate_rollout_id=gate_id,
+            receipt={
+                "capture_key": gate_id,
+                "manifest": [{"staging_key": f"{gate_id}/call"}],
+            },
+            reward=0.5,
+            mask_sample=False,
+            resolved_agent_name="resolved-agent",
+            reward_components=sealed_components,
+        ),
+    )
+    state = ledger.state_dict()
+    if saved_schema == 11:
+        state["schema_version"] = saved_schema
+        for sibling in state["groups"][0]["siblings"]:
+            for attempt in sibling["attempts"]:
+                del attempt["reward_components"]
+
+    restored = _make_capture_manager(_FakeCaptureBuffer(), verify_fields=verify_fields)
+    _with_cut(
+        restored._tq_buffer,
+        lambda cut: restored.recovery_ledger.load_state_dict(cut, state),
+    )
+    _with_cut(
+        restored._tq_buffer,
+        lambda cut: restored.recovery_ledger.prepare_for_restart(cut),
+    )
+    request, _ = _run(
+        restored.generate_for_finalization(
+            prompt, target_step=7, lineage_group_id=group_id
+        )
+    )
+    assert restored._impl.seen_generation_indices == [1]
+    assert request.reward_components == (
+        None if saved_schema == 11 else sealed_components,
+        new_components,
+    )
 
 
 @pytest.mark.parametrize("granularity", list(RecoveryGranularity))
