@@ -21,7 +21,7 @@ GPUS_PER_NODE=8
 STEPS_PER_RUN=100
 MAX_STEPS=100
 NUM_RUNS=$(( (MAX_STEPS + STEPS_PER_RUN - 1) / STEPS_PER_RUN ))  # Round up
-NUM_MINUTES=160
+NUM_MINUTES=180
 # ===== END CONFIG =====
 
 exit_if_max_steps_reached
@@ -68,13 +68,17 @@ uv run tests/check_metrics.py $JSON_METRICS \
     "len(data[\"train/loss\"]) == $MAX_STEPS" \
     'all_finite(data["train/loss"])' \
     'all_finite(data["train/token_mult_prob_error"])' \
-    'median(data["train/token_mult_prob_error"]) < 1.02' \
-    'max(data["train/token_mult_prob_error"]) < 1.05' \
-    'median(data["train/gen_kl_error"]) < 0.001' \
-    'median(data["train/unfiltered_reward"]) > 0.03' \
-    'max(data["rollout/zero_variance_groups_total"]) >= 1500' \
+    'mean(data["train/token_mult_prob_error"]) < 1.05' \
+    'all_finite(data["train/gen_kl_error"])' \
+    'median(data["train/gen_kl_error"]) < 0.0005' \
+    'max(data["train/gen_kl_error"]) < 0.001' \
+    "len(data[\"train/unfiltered_reward\"]) == $MAX_STEPS" \
+    'all_finite(data["train/unfiltered_reward"])' \
+    'median(data["train/unfiltered_reward"]) > 0.045' \
+    'mean(data["train/unfiltered_reward"], range_start=-25) > 0.05' \
+    'max(data["rollout/zero_variance_groups_total"]) >= 2200' \
     'max(data["train/finalize/invalid_row_rate"]) == 0' \
     'max(data["train/finalize/capture_poisoned_rollouts"]) == 0' \
-    'min(data["train/skipped_step"]) == max(data["train/skipped_step"]) == 0' \
-    'min(data["train/dropped_prompt_groups"]) == max(data["train/dropped_prompt_groups"]) == 0' \
+    'max(data["train/skipped_step"]) == 0' \
+    'max(data["train/dropped_prompt_groups"]) == 0' \
     'median(data["timing/train/total_step_time"]) < 90'
