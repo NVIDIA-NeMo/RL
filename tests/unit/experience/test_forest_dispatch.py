@@ -278,6 +278,7 @@ def test_validity_normalization_is_confined_to_forest_training(
     env.rch = Helper()
     env.head_server_config = object()
     env._tokenizer = object()
+    env._looping_assessor = None
     env._token_capture_enabled = mode != "legacy"
     env._forest_training = mode == "forest_training"
     env._require_spinup = lambda: None
