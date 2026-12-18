@@ -645,6 +645,43 @@ def capture_token_penalty_counts(
 CAPTURE_PENALTY_METRICS = {spec.name: spec.metric for spec in CAPTURE_PENALTIES}
 
 
+# Per-group finalizer counts of captured calls (``<key>[/<agent>]``) and of the
+# calls that started a new chain by Gym's root_reason (``<key>/<reason>[/<agent>]``).
+# pool_capture_root_metrics turns them into step rates.
+CAPTURE_CALL_COUNT = "finalize/capture_call_count"
+CAPTURE_ROOT_COUNT = "finalize/capture_root_count"
+
+
+def pool_capture_root_metrics(metrics: dict[str, list[float]]) -> dict[str, float]:
+    """Pool per-group chain-start counts into rates over the step's captured calls.
+
+    A rate divides by the captured calls of its own scope (all, or one agent's).
+    Every reason seen in the step is reported for every agent with calls, as zero
+    when the agent had none.
+    """
+    calls: dict[str, float] = {}
+    roots: dict[tuple[str, str], float] = {}
+    for name, values in metrics.items():
+        if name == CAPTURE_CALL_COUNT or name.startswith(f"{CAPTURE_CALL_COUNT}/"):
+            calls[name.removeprefix(CAPTURE_CALL_COUNT).removeprefix("/")] = sum(values)
+        elif name.startswith(f"{CAPTURE_ROOT_COUNT}/"):
+            reason, _, scope = name.removeprefix(f"{CAPTURE_ROOT_COUNT}/").partition(
+                "/"
+            )
+            roots[(reason, scope)] = sum(values)
+    reasons = sorted({reason for reason, _ in roots})
+    result: dict[str, float] = {}
+    for scope, count in calls.items():
+        if not count:
+            continue
+        prefix = f"{scope}/" if scope else ""
+        for reason in reasons:
+            started = roots.get((reason, scope), 0.0)
+            result[f"{prefix}capture_root_count/{reason}"] = started
+            result[f"{prefix}capture_root_rate/{reason}"] = started / count
+    return result
+
+
 def aggregate_capture_reward_metrics(
     metrics: dict[str, list[float]],
     observations: Sequence[FinalizedReward],

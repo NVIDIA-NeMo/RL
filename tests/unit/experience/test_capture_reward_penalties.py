@@ -32,6 +32,7 @@ from nemo_rl.experience.reward_penalties import (
     has_duplicated_reasoning,
     has_empty_final_answer,
     has_malformed_think_tag,
+    pool_capture_root_metrics,
     scored_text_checks,
 )
 from nemo_rl.experience.rollouts import (
@@ -317,6 +318,40 @@ def test_termination_rates_pool_truncated_valid_rows():
     assert metrics["b/truncation_rate"] == 1.0
     # No finalizer counts (echo path): termination rates come from completions.
     assert "truncation_rate" not in aggregate_capture_reward_metrics({}, observations)
+
+
+def test_capture_root_rates_pool_counts_over_calls():
+    # Group 1: one OpenCode rollout (10 calls). Group 2: one OpenCode rollout
+    # (10 calls) and two Pi rollouts (20 calls).
+    metrics = pool_capture_root_metrics(
+        {
+            "finalize/capture_call_count": [10.0, 30.0],
+            "finalize/capture_call_count/opencode": [10.0, 10.0],
+            "finalize/capture_call_count/pi": [20.0],
+            "finalize/capture_root_count/first_call": [1.0, 3.0],
+            "finalize/capture_root_count/first_call/opencode": [1.0, 1.0],
+            "finalize/capture_root_count/first_call/pi": [2.0],
+            "finalize/capture_root_count/worker_rooted": [3.0, 1.0],
+            "finalize/capture_root_count/worker_rooted/opencode": [3.0, 1.0],
+            "finalize/token_in_rate": [0.6, 0.9],
+        }
+    )
+    assert metrics == {
+        "capture_root_count/first_call": 4.0,
+        "capture_root_rate/first_call": 0.1,
+        "capture_root_count/worker_rooted": 4.0,
+        "capture_root_rate/worker_rooted": 0.1,
+        "opencode/capture_root_count/first_call": 2.0,
+        "opencode/capture_root_rate/first_call": 0.1,
+        "opencode/capture_root_count/worker_rooted": 4.0,
+        "opencode/capture_root_rate/worker_rooted": 0.2,
+        # A reason the agent never hit reads as zero, not as a gap.
+        "pi/capture_root_count/first_call": 2.0,
+        "pi/capture_root_rate/first_call": 0.1,
+        "pi/capture_root_count/worker_rooted": 0.0,
+        "pi/capture_root_rate/worker_rooted": 0.0,
+    }
+    assert pool_capture_root_metrics({}) == {}
 
 
 def _input(*messages):
