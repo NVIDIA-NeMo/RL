@@ -2465,8 +2465,8 @@ Depending on your data shape, you may want to change these values."""
                 print(f"⚠️ Rollout {owner!r} masked: {error}", file=sys.stderr)
                 terminal_failure = str(error)
             except NoAcceptedCapturedGenerationsError as error:
-                # The agent ended before accepting any model call, e.g. every
-                # attempt of its first turn failed. Nothing here is trainable.
+                # Only an explicit empty selection is maskable. Contradictory
+                # history (e.g. a missing referenced call) stays a hard error.
                 capture_failed = True
                 capture_failure_reason = "capture_no_accepted_generations"
                 selected = []
