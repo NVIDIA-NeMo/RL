@@ -14,13 +14,13 @@ allowed-tools: Bash Read Grep Glob
 
 # dry-run-validate
 
-Run this before submitting a NeMo-RL SingleController job (`sbatch ray.sub` or `run_single_controller.py`) so misconfigurations and OOMs fail in seconds on CPU instead of after cluster initialization.
+Run this before submitting a NeMo-RL SingleController job (`sbatch ray.sub` or `run_single_controller.py`) to catch configuration errors and assess memory risk before allocating GPUs.
 
 Workflow:
-1. **Deterministic Gate (`tools/dry_run_validate.py`)** — emits Tier 1 + Tier 2 checks and the resolved `expanded_config.yaml`.
+1. **Preflight checks (`tools/dry_run_validate.py`)** — emits Tier 1 + Tier 2 checks and the resolved `expanded_config.yaml`.
 2. **LLM Semantic Audit** — inspects `report.json` and `expanded_config.yaml` for silent-degradation, inheritance, and cross-module issues, then gives a final verdict.
 
-## Step 1: Run the Deterministic Validator
+## Step 1: Run the Validator
 
 ```bash
 OUT_DIR=$(mktemp -d /tmp/nrl-dry-run-XXXXXX)
@@ -40,11 +40,21 @@ OUT_DIR=$(mktemp -d /tmp/nrl-dry-run-XXXXXX)
 
 Read the text and JSON reports first. If expansion failed, report NO-GO with the error and stop. Only successful expansion produces the YAML needed for Step 3.
 
-## Step 2: Evaluate Deterministic Tier 1 & Tier 2 Results
+## Step 2: Evaluate Configuration and Memory Checks
 
 Read `$OUT_DIR/report.json` (or `$OUT_DIR/report.txt`):
-- **Tier 1 `FAIL`:** Config expansion, outdated keys, SingleController incompatibilities, Slurm/topology mismatches, parallelism non-divisibility, or batch/dynamic-batching misalignment. Forces **NO-GO**.
-- **Tier 2** — A policy estimate above physical VRAM or a rollout pool too small for one full sequence forces NO-GO. Treat a policy estimate inside the safety margin as a warning and report the remaining headroom.
+- **Blocking checks** — Any `FAIL` forces **NO-GO**. This includes Tier 1 configuration and topology errors, invalid model metadata and a vLLM pool that cannot hold the model and one full-length sequence under the configured assumptions. An independent blocker takes precedence over a training warning.
+- **Training memory** — Treat `policy_vram` as an order-of-magnitude estimate at the configured token budget. Use the reported severity, which compares the unrounded peak including CUDA context against per-GPU capacity. The existing `--safety-margin` reserves a fraction of capacity (default 0.10). Report the estimated peak, capacity and headroom after the margin.
+
+| Estimated training peak | Policy check | Verdict if no other issue applies |
+|---|---|---|
+| Below capacity minus the margin | `PASS` | **GO** |
+| From capacity minus the margin through physical capacity, inclusive | `WARN` | **GO WITH WARNINGS** |
+| Above physical capacity | `FAIL` | **NO-GO** |
+
+For an 80 GiB GPU at the default margin, 72 GiB and 80 GiB both warn. Above 80 GiB, hold the full launch because of OOM risk. Actual occupancy and temporary buffers vary. Reduce the token budget or increase sharding, then rerun the check. For a warning, verify peak memory on a representative step including backward and the optimizer before scaling up.
+
+- **Megatron logits** — With `policy.megatron_cfg.use_fused_linear_logprobs=false`, the model produces the full local logits before `policy.logprob_chunk_size` limits loss processing. With fusion enabled, the projection uses `policy.megatron_cfg.fused_linear_logprobs_chunk_size`. An FP32 output head requires the unfused path. Top-k or top-p filtering can also cast the full logits to FP32 before chunking when sampler replay is off, including a single sequence that fills a packed batch. With dynamic batching, each row can contribute a full chunk up to the local token budget. Backward buffers, storage reuse and allocator reservations can change the measured peak.
 - **Validation coverage** — If the report says production checks were skipped after an import error, flag the reduced coverage and verify the missing rules in Step 3. Classic recipes skip SingleController checks by design.
 
 ## Step 3: LLM Semantic Audit of `expanded_config.yaml`
@@ -58,8 +68,15 @@ Inspect `$OUT_DIR/expanded_config.yaml` and `defaults_chain` from `report.json`:
 
 ## Step 4: Final Verdict
 
-End with a concise report grounded in `report.json` and `expanded_config.yaml`:
+Apply these rules in order and report the first matching verdict.
+
+1. **NO-GO** for any `FAIL` or confirmed blocker from the audit.
+2. **GO WITH WARNINGS** for any remaining `WARN`, audit risk or unverified required check. This includes missing or skipped memory estimates, unsupported rollout backends and incomplete production validation. The CLI exits zero on warnings alone and nonzero for a failed check.
+3. **GO** when the applicable checks passed and the audit found no unresolved risks. A passing estimate cannot guarantee that a workload will fit.
+
+End with a concise report grounded in the available artifacts.
+
 - **Verdict:** `GO`, `GO WITH WARNINGS`, or `NO-GO`
-- **Deterministic Summary:** Cluster split, `policy_dp`/replicas, Slurm match, policy VRAM breakdown, and rollout VRAM/KV-cache capacity.
+- **Summary** — Give the cluster split, `policy_dp`, replicas and Slurm match. Label training VRAM and rollout KV-cache capacity as estimates. Report any measured peaks separately.
 - **Semantic Audit Findings:** Flat list ordered by severity (`Blocker`, `Risk`, `Note`) with exact dotted keys and concrete Hydra override fixes.
 - **Artifacts:** `$OUT_DIR` path (`expanded_config.yaml`, `report.json`).

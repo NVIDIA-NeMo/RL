@@ -46,6 +46,7 @@ from typing import TYPE_CHECKING, Any, Literal, Optional, cast
 
 import yaml
 from omegaconf import OmegaConf
+from pydantic import BaseModel
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -747,6 +748,33 @@ def run_sc_compatibility_checks(
     return None
 
 
+def _validated_megatron_policy(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Normalize the policy and check fusion when controller validation is skipped."""
+    from nemo_rl.models.policy import PolicyConfig
+
+    # Match MasterConfig's extra handling so backend-specific generation
+    # settings survive validation of the shared GenerationConfig TypedDict.
+    class PolicyEnvelope(BaseModel, extra="allow"):
+        policy: PolicyConfig
+
+    policy = PolicyEnvelope(policy=cfg["policy"]).policy
+    if not (policy.get("megatron_cfg") or {}).get("use_fused_linear_logprobs"):
+        return dict(policy)
+
+    from nemo_rl.config import EntryPoint
+    from nemo_rl.config.validation.unsupported_checks.policy import _check_megatron
+
+    entrypoint = EntryPoint.NONE
+    if _is_single_controller_config(cfg):
+        entrypoint = EntryPoint.SINGLE_CONTROLLER
+    elif _is_ppo(cfg):
+        entrypoint = EntryPoint.PPO
+    elif cfg.get("grpo") is not None:
+        entrypoint = EntryPoint.GRPO
+    _check_megatron(policy, path="policy", entrypoint=entrypoint)
+    return dict(policy)
+
+
 def _check_policy_parallelism(
     policy: dict[str, Any], topo: TopologySummary, results: list[CheckResult]
 ) -> None:
@@ -762,6 +790,38 @@ def _check_policy_parallelism(
                 "policy_parallel",
                 "FAIL",
                 "Megatron logprob chunking requires policy.megatron_cfg.defer_fp32_logits=true.",
+            )
+        if pcfg.get("use_fused_linear_logprobs"):
+            from nemo_rl.models.policy import PolicyConfig
+            from nemo_rl.models.policy.utils import validate_fp32_lm_head_config
+
+            validate_fp32_lm_head_config(
+                cast(PolicyConfig, policy),
+                megatron_enabled=True,
+                automodel_enabled=False,
+            )
+        if (
+            pcfg.get("use_fused_linear_logprobs")
+            and pcfg.get("context_parallel_size", 1) > 1
+        ):
+            _add(
+                results,
+                1,
+                "policy_parallel",
+                "FAIL",
+                "Megatron fused linear logprobs require policy.megatron_cfg.context_parallel_size=1.",
+            )
+        if (
+            pcfg.get("use_fused_linear_logprobs")
+            and (pcfg.get("fused_linear_logprobs_chunk_size") or 0) <= 0
+        ):
+            _add(
+                results,
+                1,
+                "policy_parallel",
+                "FAIL",
+                "Set policy.megatron_cfg.fused_linear_logprobs_chunk_size to a positive integer. "
+                f"Got {pcfg.get('fused_linear_logprobs_chunk_size')!r}.",
             )
         tp = int(pcfg.get("tensor_model_parallel_size", 1))
         pp = int(pcfg.get("pipeline_model_parallel_size", 1))
@@ -1478,6 +1538,30 @@ class _TrainingMemory:
         )
 
 
+def _uses_full_fp32_logits(policy: dict[str, Any]) -> bool:
+    """Check whether the head or the loss materializes a full FP32 tensor."""
+    if _deep_get(policy, "megatron_cfg", "fp32_lm_head"):
+        return True
+    generation = policy.get("generation")
+    if not generation:
+        return False
+    from nemo_rl.algorithms.logits_sampling_utils import (
+        TrainingSamplingParams,
+        need_top_k_or_top_p_filtering,
+        replays_sampler_support,
+    )
+    from nemo_rl.models.generation.interfaces import sampler_replay_enabled
+
+    params = TrainingSamplingParams(
+        top_k=generation.get("top_k"),
+        top_p=generation.get("top_p", 1.0),
+        sampler_replay=sampler_replay_enabled(generation),
+    )
+    # A single packed row can fill the budget. Ordinary filtering casts it
+    # before chunking, while sampler replay casts only the active chunk.
+    return need_top_k_or_top_p_filtering(params) and not replays_sampler_support(params)
+
+
 def _training_memory(
     policy: dict[str, Any],
     topo: TopologySummary,
@@ -1556,6 +1640,7 @@ def _training_memory(
             / cp
         )
         b_eff = 1
+        chunk_rows = 1
     elif _deep_get(policy, "dynamic_batching", "enabled", default=False):
         s_eff = (
             int(
@@ -1566,8 +1651,15 @@ def _training_memory(
             / cp
         )
         b_eff = 1
+        # Dynamic batches can project a chunk of every row at once.
+        # Bound the row count by the local batch, then cap by the token budget.
+        global_batch = int(policy.get("train_global_batch_size") or 0)
+        chunk_rows = (
+            math.ceil(global_batch / dp) if global_batch > 0 else math.ceil(s_eff)
+        )
     else:
         s_eff, b_eff = max_seq / cp, mbs
+        chunk_rows = mbs
 
     layers_per_stage = math.ceil(arch.num_layers / pp)
     if act_ckpt:
@@ -1583,17 +1675,34 @@ def _training_memory(
         )
 
     layer_act_gb = (layers_per_stage * act_per_layer * max(pp, 1)) / GIB
-    chunk = policy.get("logprob_chunk_size")
-    s_logits = (
-        min(s_eff, float(chunk)) if isinstance(chunk, int) and chunk > 0 else s_eff
+    if value_head:
+        # The critic projects each token to a scalar instead of vocabulary logits.
+        return _TrainingMemory(weights_gb, grads_gb, opt_gb, layer_act_gb, 0.0)
+
+    megatron = topo.policy_backend == "megatron"
+    fused_linear = megatron and bool(
+        _deep_get(policy, "megatron_cfg", "use_fused_linear_logprobs")
     )
-    # Calibrated on GH200: Megatron fused vocab-parallel CE (~2.5x fp32 logits) vs unfused HF/PyTorch CE (~5.5x).
-    logits_mult = 2.5 if topo.policy_backend == "megatron" else 5.5
-    logits_gb = ((b_eff * s_logits * arch.vocab_size * 4.0 * logits_mult) / tp) / GIB
-    # The critic projects each token to a scalar instead of vocabulary logits.
-    return _TrainingMemory(
-        weights_gb, grads_gb, opt_gb, layer_act_gb, 0.0 if value_head else logits_gb
+    chunk = (
+        policy["megatron_cfg"]["fused_linear_logprobs_chunk_size"]
+        if fused_linear
+        else policy.get("logprob_chunk_size")
     )
+    local_tokens = b_eff * s_eff
+    projected_tokens = local_tokens
+    if isinstance(chunk, int) and chunk > 0:
+        projected_tokens = min(local_tokens, chunk_rows * chunk)
+    # Keep the calibrated FP32 workspace estimate for the active chunk.
+    logits_mult = 2.5 if megatron else 5.5
+    vocab_per_rank = math.ceil(arch.vocab_size / tp)
+    logits_gb = projected_tokens * vocab_per_rank * 4.0 * logits_mult / GIB
+    if megatron and not fused_linear:
+        # The unfused projection materializes all local logits before the loss
+        # slices them. The calibrated estimate can already include this storage.
+        output_bytes = 4.0 if _uses_full_fp32_logits(policy) else param_bytes
+        input_gb = local_tokens * vocab_per_rank * output_bytes / GIB
+        logits_gb = max(logits_gb, input_gb)
+    return _TrainingMemory(weights_gb, grads_gb, opt_gb, layer_act_gb, logits_gb)
 
 
 def _critic_peak(
@@ -1621,6 +1730,17 @@ def _critic_peak(
     return max(critic.peak, inference_peak)
 
 
+def _training_verdict(
+    peak_gb: float, capacity_gb: float, budget_gb: float
+) -> tuple[Severity, str]:
+    """Classify the estimated peak before rounding for display."""
+    if peak_gb > capacity_gb:
+        return "FAIL", "High OOM risk. Estimated peak exceeds physical VRAM"
+    if peak_gb >= budget_gb:
+        return "WARN", "Estimated peak reaches the safety margin"
+    return "PASS", "Estimated peak within usable VRAM budget"
+
+
 def estimate_policy_vram(
     cfg: dict[str, Any],
     topo: TopologySummary,
@@ -1629,7 +1749,7 @@ def estimate_policy_vram(
     cuda_context_gb: float,
     safety_margin: float,
 ) -> list[CheckResult]:
-    """Estimate per-GPU policy VRAM following Megatron-LM theoretical memory formulas."""
+    """Estimate per-GPU training demand at the configured token budget."""
     results: list[CheckResult] = []
     policy = cfg.get("policy") or {}
     training = _training_memory(policy, topo, arch)
@@ -1652,21 +1772,12 @@ def estimate_policy_vram(
     model_peak_gb = max(training.peak, critic_gb or 0.0)
 
     margin_gb = gpu_vram_gb * safety_margin
-    usable_gb = gpu_vram_gb - total_ctx_gb - margin_gb
+    budget_gb = gpu_vram_gb - margin_gb
     total_est_gb = model_peak_gb + total_ctx_gb
-    headroom_gb = usable_gb - model_peak_gb
-
-    if total_est_gb > gpu_vram_gb:
-        sev, verdict = (
-            "FAIL",
-            "LIKELY OOM (exceeds GPU VRAM after PyTorch CUDA context)",
-        )
-    elif topo.colocated_ppo_critic and critic_gb is None:
+    headroom_gb = budget_gb - total_est_gb
+    sev, verdict = _training_verdict(total_est_gb, gpu_vram_gb, budget_gb)
+    if sev == "PASS" and topo.colocated_ppo_critic and critic_gb is None:
         sev, verdict = "WARN", "Policy only, critic capacity unverified"
-    elif model_peak_gb > usable_gb:
-        sev, verdict = "WARN", "TIGHT (fits raw VRAM, but intrudes into safety margin)"
-    else:
-        sev, verdict = "PASS", "FITS within usable VRAM budget"
 
     critic_str = f", critic phase peak={critic_gb:.1f}" if critic_gb is not None else ""
     _add(
@@ -1677,7 +1788,7 @@ def estimate_policy_vram(
         f"Policy GPU VRAM ({topo.policy_backend}): {verdict} — "
         f"est={total_est_gb:.1f} GiB (weights={weights_gb:.1f}, grads={grads_gb:.1f}, "
         f"opt={opt_gb:.1f}, act={layer_act_gb:.1f}, logits={logits_gb:.1f}{critic_str}, cuda_ctx={total_ctx_gb:.1f}) "
-        f"vs budget={gpu_vram_gb - margin_gb:.1f}/{gpu_vram_gb:.0f} GiB "
+        f"vs budget={budget_gb:.1f}/{gpu_vram_gb:.0f} GiB "
         f"(safety_margin={margin_gb:.1f} GiB, headroom={headroom_gb:+.1f} GiB)",
         weights_gb=round(weights_gb, 2),
         grads_gb=round(grads_gb, 2),
@@ -1887,7 +1998,16 @@ def parse_args() -> tuple[argparse.Namespace, list[str]]:
     p.add_argument(
         "--json", action="store_true", help="Output structured JSON report to stdout"
     )
-    return p.parse_known_args()
+    args, overrides = p.parse_known_args()
+    if not 0 <= args.safety_margin < 1:
+        p.error("--safety-margin must be a fraction in [0, 1)")
+    if args.gpu_vram_gb is not None and not (
+        math.isfinite(args.gpu_vram_gb) and args.gpu_vram_gb > 0
+    ):
+        p.error("--gpu-vram-gb must be finite and positive")
+    if not math.isfinite(args.cuda_context_gb) or args.cuda_context_gb < 0:
+        p.error("--cuda-context-gb must be finite and nonnegative")
+    return args, overrides
 
 
 def _resolve_gpu_vram(args: argparse.Namespace) -> tuple[float, str]:
@@ -1966,15 +2086,20 @@ def main() -> int:
     arch: Optional[ModelArch] = None
 
     if cfg is not None:
+        runtime_cfg = cfg
         try:
             master = run_sc_compatibility_checks(cfg, all_results)
-            topology_cfg = cfg
-            if master is not None and master.on_policy_distillation is not None:
-                from nemo_rl.algorithms.opd import _opd_cfg
+            if master is not None:
+                # Keep the expanded YAML intact while using the runtime's normalized flags.
+                runtime_cfg = {**cfg, "policy": master.policy}
+                if master.on_policy_distillation is not None:
+                    from nemo_rl.algorithms.opd import _opd_cfg
 
-                topology_cfg = {**cfg, "on_policy_distillation": _opd_cfg(master)}
+                    runtime_cfg["on_policy_distillation"] = _opd_cfg(master)
+            elif _deep_get(cfg, "policy", "megatron_cfg", "enabled"):
+                runtime_cfg = {**cfg, "policy": _validated_megatron_policy(cfg)}
             topo, topo_results = check_topology_and_parallelism(
-                topology_cfg, slurm_nodes, slurm_gpus, dedicated_ray_head
+                runtime_cfg, slurm_nodes, slurm_gpus, dedicated_ray_head
             )
             all_results.extend(topo_results)
             all_results.extend(check_external_paths(cfg))
@@ -2039,7 +2164,7 @@ def main() -> int:
                     )
                     all_results.extend(
                         estimate_policy_vram(
-                            cfg,
+                            runtime_cfg,
                             topo,
                             arch,
                             gpu_vram_gb,
@@ -2049,7 +2174,7 @@ def main() -> int:
                     )
                     all_results.extend(
                         estimate_rollout_vram(
-                            cfg,
+                            runtime_cfg,
                             topo,
                             arch,
                             gpu_vram_gb,
