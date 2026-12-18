@@ -1,6 +1,6 @@
-#!/usr/bin/env -S uv run --no-project --python 3.12 --script -q
+#!/usr/bin/env -S uv run --no-project --python 3.13 --script -q
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.13"
 # dependencies = ["omegaconf", "hydra-core", "pydantic", "pyyaml"]
 # ///
 # Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
@@ -30,6 +30,8 @@ from __future__ import annotations
 import argparse
 import contextlib
 import glob
+import importlib.abc
+import importlib.machinery
 import importlib.util
 import json
 import math
@@ -84,6 +86,8 @@ class TopologySummary:
     gpus_per_node: int
     teacher_nodes: int
     value_nodes: int
+    reward_model_nodes: int
+    reward_model_gpus_per_node: int
     policy_nodes: int
     colocated: bool
     colocated_ppo_critic: bool
@@ -206,11 +210,41 @@ def _trace_defaults_chain(config_path: Path) -> list[str]:
     return chain
 
 
-def _non_colocated_teacher_nodes(cfg: dict[str, Any]) -> int:
-    opd = _deep_get(cfg, "grpo", "opd") or _deep_get(cfg, "ppo", "opd") or cfg.get("opd")
-    if not isinstance(opd, dict) or not opd.get("enabled", False):
+def _non_colocated_teacher_nodes(cfg: dict[str, Any], gpus_per_node: int, results: list[CheckResult]) -> int:
+    """Mirror _non_colocated_teacher_node_count() from single_controller_utils/setup.py."""
+    opd = cfg.get("on_policy_distillation")
+    if isinstance(opd, dict) and opd.get("enabled", False):
+        non_coloc = opd.get("non_colocated_teachers")
+        if not isinstance(non_coloc, dict) or not non_coloc.get("enabled", False):
+            return 0
+        default_cfg = non_coloc.get("default_teacher_cfg") or {}
+        overrides = non_coloc.get("teacher_overrides") or {}
+        teacher_map = opd.get("teacher_model_by_agent_name") or {}
+        dedup = bool(opd.get("deduplicate_shared_teacher_checkpoints", True))
+        if not teacher_map:
+            t_gpn = int(default_cfg.get("gpus_per_node", 0) or 0)
+            if t_gpn > gpus_per_node:
+                _add(results, 1, "topology", "FAIL",
+                     f"OPD default_teacher_cfg.gpus_per_node={t_gpn} exceeds cluster.gpus_per_node={gpus_per_node}.")
+            return int(default_cfg.get("num_nodes", 0) or 0)
+        total, seen = 0, set()
+        for alias, model_name in teacher_map.items():
+            if dedup and model_name in seen:
+                continue
+            seen.add(model_name)
+            merged = {**default_cfg, **(overrides.get(alias) or {})}
+            t_gpn = int(merged.get("gpus_per_node", 0) or 0)
+            if t_gpn > gpus_per_node:
+                _add(results, 1, "topology", "FAIL",
+                     f"OPD teacher {alias!r} requests gpus_per_node={t_gpn}, exceeding cluster.gpus_per_node={gpus_per_node}.")
+            total += int(merged.get("num_nodes", 1) or 1)
+        return total
+
+    # Legacy fallback for older grpo.opd / ppo.opd / opd layouts
+    legacy = _deep_get(cfg, "grpo", "opd") or _deep_get(cfg, "ppo", "opd") or cfg.get("opd")
+    if not isinstance(legacy, dict) or not legacy.get("enabled", False):
         return 0
-    teachers = opd.get("teachers") or {}
+    teachers = legacy.get("teachers") or {}
     items = teachers.values() if isinstance(teachers, dict) else (teachers if isinstance(teachers, list) else ())
     return sum(
         int(_deep_get(t, "resources", "num_nodes", default=0) or 0)
@@ -222,7 +256,59 @@ def _non_colocated_teacher_nodes(cfg: dict[str, Any]) -> int:
 def _dedicated_value_nodes(cfg: dict[str, Any]) -> int:
     if not _is_ppo(cfg):
         return 0
-    return int(_deep_get(cfg, "value", "resources", "num_nodes", default=0) or 0)
+    val = cfg.get("value")
+    if not isinstance(val, dict) or not val.get("dedicated"):
+        return 0
+    return int(_deep_get(val, "resources", "num_nodes", default=0) or 0)
+
+
+def _reward_model_reservation(
+    cfg: dict[str, Any], num_nodes: int, gpus_per_node: int, results: list[CheckResult]
+) -> Optional[tuple[int, int]]:
+    """Mirror _reward_model_reservation() from single_controller_utils/setup.py."""
+    if _deep_get(cfg, "env", "should_use_nemo_gym", default=False):
+        return 0, 0
+    data_cfg = cfg.get("data") or {}
+    env_names: set[str] = set()
+    for key in ("train", "validation", "default"):
+        entries = data_cfg.get(key)
+        for entry in (entries if isinstance(entries, list) else [entries]):
+            if isinstance(entry, dict) and entry.get("env_name"):
+                env_names.add(str(entry["env_name"]))
+    if "reward_model" not in env_names:
+        return 0, 0
+
+    rm_cfg = _deep_get(cfg, "env", "reward_model") or {}
+    res = rm_cfg.get("resources") or {}
+    rm_nodes = int(res.get("num_nodes", 0) or 0)
+    rm_gpn = int(res.get("gpus_per_node", 0) or 0)
+    if rm_nodes <= 0 or rm_gpn <= 0:
+        _add(results, 1, "topology", "FAIL",
+             f"env.reward_model.resources requires positive num_nodes and gpus_per_node; got num_nodes={rm_nodes}, gpus_per_node={rm_gpn}.")
+        return None
+    if rm_gpn > gpus_per_node:
+        _add(results, 1, "topology", "FAIL",
+             f"env.reward_model.resources.gpus_per_node={rm_gpn} exceeds cluster.gpus_per_node={gpus_per_node}.")
+        return None
+    if _is_single_controller_config(cfg):
+        rm_auto = rm_cfg.get("automodel_cfg") or {}
+        rm_mp = (
+            int(rm_auto.get("tensor_parallel_size", 1) or 1)
+            * int(rm_auto.get("context_parallel_size", 1) or 1)
+            * int(rm_auto.get("pipeline_parallel_size", 1) or 1)
+        )
+        rm_dp = (rm_nodes * rm_gpn) // max(rm_mp, 1)
+        if rm_dp > 1:
+            _add(results, 1, "topology", "FAIL",
+                 f"env.reward_model would run {rm_dp} DP copies ({rm_nodes * rm_gpn} GPUs / MP={rm_mp}); SingleController supports 1 DP copy.")
+            return None
+    if num_nodes == 1:
+        if rm_nodes != 1:
+            _add(results, 1, "topology", "FAIL",
+                 f"env.reward_model.resources.num_nodes={rm_nodes} exceeds cluster.num_nodes=1.")
+            return None
+        return 0, rm_gpn
+    return rm_nodes, 0
 
 
 def _detect_policy_backend(policy: dict[str, Any]) -> str:
@@ -270,6 +356,7 @@ def expand_config(
     )
 
     try:
+        _ensure_dry_run_import_stubs()
         from nemo_rl.utils.outdated_config_checks import check_outdated_config
 
         check_outdated_config(raw)
@@ -282,8 +369,89 @@ def expand_config(
     return raw, defaults_chain, results
 
 
+_STUBS_INSTALLED = False
+_OPTIONAL_RUNTIME_ROOTS = (
+    "torch", "transformers", "ray", "numpy", "nemo", "datasets", "PIL",
+    "requests", "multistorageclient", "tensordict", "pyarrow", "scipy",
+    "einops", "accelerate", "huggingface_hub", "vllm", "sglang", "megatron",
+    "tqdm", "rich", "wandb", "mlflow", "tensorboard", "swanlab", "aiohttp",
+    "httpx", "fastapi", "uvicorn", "pydantic_settings", "psutil", "pynvml",
+    "nvtx", "tensorrt_llm", "cloudpickle", "torchdata", "prometheus_client",
+    "zmq", "openai", "anthropic", "tiktoken", "sentencepiece", "tokenizers",
+    "regex", "matplotlib", "soundfile", "librosa", "cv2", "torchaudio",
+    "torchvision", "av", "decord", "qwen_vl_utils", "absl", "sympy",
+    "math_verify", "latex2sympy2_extended", "word2number", "fire", "pandas",
+    "h5py", "lxml", "bs4", "nltk", "rouge_score", "sacrebleu",
+)
+
+
+class _AnyStubMeta(type):
+    def __getattr__(cls, _name: str) -> Any:
+        return _AnyStub
+
+    def __getitem__(cls, _item: Any) -> Any:
+        return _AnyStub
+
+    def __or__(cls, _other: Any) -> Any:
+        return _AnyStub
+
+    def __ror__(cls, _other: Any) -> Any:
+        return _AnyStub
+
+
+class _AnyStub(metaclass=_AnyStubMeta):
+    def __init__(self, *_a: Any, **_kw: Any) -> None:
+        pass
+
+    def __call__(self, *a: Any, **kw: Any) -> Any:
+        return a[0] if (len(a) == 1 and callable(a[0]) and not kw) else self
+
+    def __getattr__(self, _name: str) -> Any:
+        return _AnyStub()
+
+    def __getitem__(self, _item: Any) -> Any:
+        return _AnyStub()
+
+    def __or__(self, _other: Any) -> Any:
+        return _AnyStub
+
+    def __ror__(self, _other: Any) -> Any:
+        return _AnyStub
+
+
+class _StubModule(types.ModuleType):
+    __path__: list[str] = []
+    __version__ = "0.0.0"
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return _AnyStub
+
+
+class _MissingRuntimeFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
+    def __init__(self, roots: tuple[str, ...]) -> None:
+        self.roots = {r for r in roots if importlib.util.find_spec(r) is None}
+
+    def find_spec(self, fullname: str, _path: Any, _target: Any = None) -> Any:
+        if fullname.split(".", 1)[0] in self.roots:
+            return importlib.machinery.ModuleSpec(fullname, self, is_package=True)
+        return None
+
+    def create_module(self, spec: Any) -> types.ModuleType:
+        return _StubModule(spec.name)
+
+    def exec_module(self, _module: types.ModuleType) -> None:
+        pass
+
+
 def _ensure_dry_run_import_stubs() -> None:
-    """Stub optional runtime-only telemetry/storage deps for config validation."""
+    """Stub missing runtime-only deps so pure-Python config validators run on CPU-only envs."""
+    global _STUBS_INSTALLED
+    if _STUBS_INSTALLED:
+        return
+    _STUBS_INSTALLED = True
+
     @contextlib.contextmanager
     def _noop_cm(*_a: Any, **_kw: Any):
         yield None
@@ -307,10 +475,9 @@ def _ensure_dry_run_import_stubs() -> None:
             if not hasattr(_nl, attr):
                 setattr(_nl, attr, stub)
 
-    if "multistorageclient" not in sys.modules and importlib.util.find_spec("multistorageclient") is None:
-        msc = types.ModuleType("multistorageclient")
-        msc.torch = types.SimpleNamespace(save=_noop_fn, load=_noop_fn)
-        sys.modules["multistorageclient"] = msc
+    finder = _MissingRuntimeFinder(_OPTIONAL_RUNTIME_ROOTS)
+    if finder.roots:
+        sys.meta_path.append(finder)
 
 
 def run_sc_compatibility_checks(cfg: dict[str, Any]) -> list[CheckResult]:
@@ -329,10 +496,13 @@ def run_sc_compatibility_checks(cfg: dict[str, Any]) -> list[CheckResult]:
             MasterConfig,
             validate_single_controller_config,
         )
+        from nemo_rl.config import EntryPoint, check_unsupported_feature
 
-        validate_single_controller_config(MasterConfig.model_validate(cfg))
+        master = MasterConfig.model_validate(cfg)
+        check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        validate_single_controller_config(master)
         _add(results, 1, "sc_validator", "PASS",
-             "Passed production MasterConfig.model_validate() + validate_single_controller_config()")
+             "Passed production MasterConfig.model_validate() + check_unsupported_feature() + validate_single_controller_config()")
         if legacy_val is not None:
             _add(results, 1, "sc_compat", "FAIL",
                  f"SingleController requires `{legacy_key}: null`; use `async_rl.*` instead.")
@@ -451,14 +621,23 @@ def _check_gen_parallelism(gen: dict[str, Any], topo: TopologySummary, results: 
             _add(results, 1, "gen_parallel", "WARN",
                  f"vLLM TP={vtp} exceeds inference_gpus_per_node={topo.inference_gpus_per_node} (cross-node TP).")
     elif topo.generation_backend == "sglang":
-        stp = int(_deep_get(gen, "sglang_cfg", "tensor_parallel_size", default=1) or 1)
+        scfg = gen.get("sglang_cfg") or {}
+        stp = int(scfg.get("tp_size") or scfg.get("tensor_parallel_size") or 1)
+        gpus_per_engine = int(_deep_get(scfg, "sglang_server_config", "num_gpus_per_engine") or stp)
         topo.gen_tp = stp
-        if inf_gpus % stp != 0:
-            _add(results, 1, "gen_parallel", "FAIL", f"SGLang TP={stp} does not divide inference GPUs ({inf_gpus}).")
+        if gpus_per_engine != stp:
+            _add(results, 1, "gen_parallel", "WARN",
+                 f"SGLang sglang_server_config.num_gpus_per_engine={gpus_per_engine} differs from sglang_cfg.tp_size={stp}.")
+        if inf_gpus % gpus_per_engine != 0:
+            _add(results, 1, "gen_parallel", "FAIL",
+                 f"SGLang GPUs/engine ({gpus_per_engine}, tp_size={stp}) does not divide inference GPUs ({inf_gpus}).")
         else:
-            topo.gen_num_engines = inf_gpus // stp
+            topo.gen_num_engines = inf_gpus // gpus_per_engine
             _add(results, 1, "gen_parallel", "PASS",
-                 f"SGLang parallelism valid: TP={stp} -> {topo.gen_num_engines} engine replica(s)")
+                 f"SGLang parallelism valid: tp_size={stp}, gpus_per_engine={gpus_per_engine} -> {topo.gen_num_engines} engine replica(s)")
+        if stp > topo.inference_gpus_per_node:
+            _add(results, 1, "gen_parallel", "WARN",
+                 f"SGLang tp_size={stp} exceeds inference_gpus_per_node={topo.inference_gpus_per_node} (cross-node TP).")
 
 
 def _check_batch_alignment(
@@ -538,14 +717,24 @@ def check_topology_and_parallelism(
         _add(results, 1, "slurm_alloc", sev,
              f"Config requests cluster.gpus_per_node={gpus_per_node}, but target allocation has {slurm_gpus_per_node} GPU(s)/node.")
 
-    teacher_nodes = _non_colocated_teacher_nodes(cfg)
+    teacher_nodes = _non_colocated_teacher_nodes(cfg, gpus_per_node, results)
     value_nodes = _dedicated_value_nodes(cfg)
+    rm_res = _reward_model_reservation(cfg, num_nodes, gpus_per_node, results)
+    if rm_res is None:
+        return None, results
+    rm_nodes, rm_gpus_per_node = rm_res
     colocated_ppo_critic = _is_ppo(cfg) and value_nodes == 0
-    policy_nodes = num_nodes - teacher_nodes - value_nodes
+    policy_nodes = num_nodes - teacher_nodes - value_nodes - rm_nodes
+    student_gpus_per_node = gpus_per_node - rm_gpus_per_node
     if policy_nodes <= 0:
         _add(results, 1, "topology", "FAIL",
              f"cluster.num_nodes={num_nodes} leaves {policy_nodes} student node(s) after "
-             f"teacher_nodes={teacher_nodes} and value_nodes={value_nodes}.")
+             f"teacher_nodes={teacher_nodes}, value_nodes={value_nodes}, reward_model_nodes={rm_nodes}.")
+        return None, results
+    if student_gpus_per_node <= 0:
+        _add(results, 1, "topology", "FAIL",
+             f"cluster.gpus_per_node={gpus_per_node} leaves no GPU for student after reserving "
+             f"env.reward_model.resources.gpus_per_node={rm_gpus_per_node}.")
         return None, results
 
     policy = cfg.get("policy") or {}
@@ -555,7 +744,7 @@ def check_topology_and_parallelism(
 
     if colocated:
         train_nodes = inference_nodes = policy_nodes
-        train_gpus_per_node = inference_gpus_per_node = gpus_per_node
+        train_gpus_per_node = inference_gpus_per_node = student_gpus_per_node
     else:
         inf_res = _deep_get(gen, "colocated", "resources") or {}
         inf_gpus = inf_res.get("gpus_per_node")
@@ -564,21 +753,21 @@ def check_topology_and_parallelism(
                  "Non-colocated generation requires policy.generation.colocated.resources.gpus_per_node > 0.")
             return None, results
         inference_gpus_per_node = int(inf_gpus)
-        if inference_gpus_per_node > gpus_per_node:
+        if inference_gpus_per_node > student_gpus_per_node:
             _add(results, 1, "topology", "FAIL",
-                 f"Inference gpus_per_node ({inference_gpus_per_node}) exceeds cluster.gpus_per_node ({gpus_per_node}).")
+                 f"Inference gpus_per_node ({inference_gpus_per_node}) exceeds available student gpus_per_node ({student_gpus_per_node}).")
             return None, results
         inference_nodes = int(inf_res.get("num_nodes") or 1)
         if policy_nodes == 1:
             train_nodes = 1
-            train_gpus_per_node = gpus_per_node - inference_gpus_per_node
+            train_gpus_per_node = student_gpus_per_node - inference_gpus_per_node
             if train_gpus_per_node <= 0:
                 _add(results, 1, "topology", "FAIL",
-                     f"Single-node split leaves {train_gpus_per_node} training GPUs ({gpus_per_node} - {inference_gpus_per_node}).")
+                     f"Single-node split leaves {train_gpus_per_node} training GPUs ({student_gpus_per_node} - {inference_gpus_per_node}).")
                 return None, results
         else:
             train_nodes = policy_nodes - inference_nodes
-            train_gpus_per_node = gpus_per_node
+            train_gpus_per_node = student_gpus_per_node
             if train_nodes <= 0:
                 _add(results, 1, "topology", "FAIL",
                      f"Non-colocated split leaves train_nodes={train_nodes} (policy_nodes={policy_nodes} - inference_nodes={inference_nodes}).")
@@ -586,7 +775,9 @@ def check_topology_and_parallelism(
 
     topo = TopologySummary(
         total_nodes=num_nodes, gpus_per_node=gpus_per_node,
-        teacher_nodes=teacher_nodes, value_nodes=value_nodes, policy_nodes=policy_nodes,
+        teacher_nodes=teacher_nodes, value_nodes=value_nodes,
+        reward_model_nodes=rm_nodes, reward_model_gpus_per_node=rm_gpus_per_node,
+        policy_nodes=policy_nodes,
         colocated=colocated, colocated_ppo_critic=colocated_ppo_critic,
         train_nodes=train_nodes, train_gpus_per_node=train_gpus_per_node,
         train_total_gpus=train_nodes * train_gpus_per_node,
@@ -597,12 +788,14 @@ def check_topology_and_parallelism(
 
     mode = "colocated" if colocated else "non-colocated"
     critic_note = " (with colocated PPO critic)" if colocated_ppo_critic else ""
+    rm_note = f", reward_model={rm_nodes}n" if rm_nodes else (f", reward_model={rm_gpus_per_node}g" if rm_gpus_per_node else "")
     _add(
         results, 1, "topology", "PASS",
         f"Cluster split ({mode}): train={train_nodes}n x {train_gpus_per_node}g ({topo.train_total_gpus} GPUs){critic_note}, "
         f"inference={inference_nodes}n x {inference_gpus_per_node}g ({topo.inference_total_gpus} GPUs)"
         + (f", value={value_nodes}n" if value_nodes else "")
-        + (f", teacher={teacher_nodes}n" if teacher_nodes else ""),
+        + (f", teacher={teacher_nodes}n" if teacher_nodes else "")
+        + rm_note,
     )
 
     _check_policy_parallelism(policy, topo, results)
