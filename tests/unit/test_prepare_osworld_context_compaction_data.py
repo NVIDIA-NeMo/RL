@@ -52,7 +52,7 @@ def test_documented_preparation_preserves_recipe_output_budget(
 ):
     root = Path(__file__).resolve().parents[2]
     examples = root / "examples/nemo_gym"
-    readme = (examples / "osworld_v2/README.md").read_text()
+    readme = (examples / "osworld_v1/README.md").read_text()
     logical_lines = readme.replace("\\\n", "")
     commands = re.findall(
         r"^python examples/nemo_gym/prepare_osworld_context_compaction_data\.py .*$",
@@ -100,7 +100,7 @@ def test_prepare_rows_strips_group_rollout_indices_key():
     assert NEMO_GYM_GROUP_ROLLOUT_INDICES_KEY not in prepared
 
 
-def test_prepare_rows_adds_v2_routing_and_keeps_only_stable_provenance():
+def test_prepare_rows_adds_single_controller_routing_and_keeps_only_stable_provenance():
     source = _row("task-7", proxy=False, possibility_of_env_change="low")
     source.update(
         {

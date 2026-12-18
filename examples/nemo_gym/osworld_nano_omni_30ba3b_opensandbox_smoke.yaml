@@ -1,4 +1,4 @@
-# OSWorld v2 context-compaction smoke for Nemotron Omni.
+# OSWorld v1 context-compaction smoke test on NeMo RL v2 for Nemotron Omni.
 #
 # This recipe is intentionally limited to the first supported SingleController
 # envelope: one prompt, two logical generations, K=2 context compaction, no
@@ -52,7 +52,7 @@ loss_fn:
 
 checkpointing:
   enabled: false
-  checkpoint_dir: ${oc.env:OSWORLD_RESULTS_DIR,logs/osworld-v2-cc}/checkpoints
+  checkpoint_dir: ${oc.env:OSWORLD_RESULTS_DIR,logs/osworld-v1-cc}/checkpoints
   metric_name: null
 
 rollout_checkpointing:
@@ -211,12 +211,12 @@ async_rl:
       max_row_attempts: 1
 
 logger:
-  log_dir: ${oc.env:OSWORLD_RESULTS_DIR,logs/osworld-v2-cc}
+  log_dir: ${oc.env:OSWORLD_RESULTS_DIR,logs/osworld-v1-cc}
   wandb_enabled: false
   tensorboard_enabled: true
   monitor_gpus: true
   wandb:
-    name: osworld-v2-cc-k2-smoke
+    name: osworld-v1-cc-k2-smoke
 
 cluster:
   gpus_per_node: 8

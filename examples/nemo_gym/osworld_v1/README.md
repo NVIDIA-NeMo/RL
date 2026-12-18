@@ -1,6 +1,8 @@
-# NeMo RL v2 + OSWorld
+# OSWorld v1 on NeMo RL v2
 
-This directory documents the OSWorld training and evaluation recipes on NeMo RL:
+OSWorld v1 here refers to the 361 tasks in the pinned OSWorld-Verified
+`test_nogdrive` manifest (369 tasks minus the 8 that require Google Drive).
+NeMo RL v2 refers to the training framework. The OpenSandbox recipe uses:
 
 - NeMo RL v2 `SingleController` + `TransferQueue` data plane
 - 4 nodes x 8 GPUs (`osworld_nano_omni_30ba3b_opensandbox_checkpoint.yaml`)
@@ -194,7 +196,7 @@ aggregate completed episodes with `reward == 1` over total completed episodes.
 ## 6. AgentENV same-state training
 
 `osworld_nano_omni_30ba3b_agentenv_same_state.yaml` extends the
-checkpointed OSWorld v2 recipe for AgentENV microVMs with same-state group
+checkpointed OSWorld v1 recipe for AgentENV microVMs with same-state group
 forks (`B=32` prompts × `N=4` siblings, `rollout_recovery.target_level:
 prompt_group`), Dr.GRPO (`grpo.adv_estimator.normalize_rewards: false`,
 `use_leave_one_out_baseline: false`), token-level IS correction capped at
@@ -211,6 +213,9 @@ uv run --no-sync examples/run_grpo_single_controller.py \
   --config examples/nemo_gym/osworld_nano_omni_30ba3b_agentenv_same_state.yaml
 ```
 
+The AgentENV template selects a VM image, not a benchmark version. The
+input JSONL determines which tasks run.
+
 AgentENV-specific environment variables:
 
 - `AGENTENV_URL`, `AGENTENV_API_KEY`, `AGENTENV_TEMPLATE`: endpoint, credential, and OSWorld template for your AgentENV deployment (optional `AGENTENV_TEMPLATE_WEIGHTS`).
@@ -226,6 +231,6 @@ strict same-state training, use a Gym revision containing
 an unavailable snapshot fails the request, and `prompt_group` recovery retries
 all siblings under a new attempt instead of mixing desktop states.
 
-Optional Slurm wrapper scripts for OSWorld v2 deployment are tracked separately
+Optional Slurm wrapper scripts for OSWorld v1 deployment are tracked separately
 in [RL #5637](https://github.com/NVIDIA-NeMo/RL/pull/5637) and its AgentENV
 deployment follow-up branch.

@@ -1,4 +1,4 @@
-# OSWorld same-state training for Nemotron Nano Omni on AgentENV microVMs.
+# OSWorld v1 same-state training for Nemotron Nano Omni on AgentENV microVMs.
 #
 # B=32 prompts x N=4 same-state forks = 128 trajectories per optimizer step.
 # Gym runs each prompt group's task setup once and forks one guest per rollout
@@ -143,7 +143,7 @@ checkpointing:
   keep_top_k: 1
 
 logger:
-  log_dir: ${oc.env:OSWORLD_RESULTS_DIR,logs/osworld-v2-flashreinforce-b32n4}
+  log_dir: ${oc.env:OSWORLD_RESULTS_DIR,logs/osworld-v1-agentenv-b32n4}
   wandb:
     project: nemo-rl-osworld
-    name: osworld-v2-flashreinforce-b32n4
+    name: osworld-v1-agentenv-b32n4
