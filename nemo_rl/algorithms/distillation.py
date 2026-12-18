@@ -59,6 +59,7 @@ from nemo_rl.distributed.virtual_cluster import (
 from nemo_rl.environments.interfaces import EnvironmentInterface
 from nemo_rl.environments.nemo_gym import (
     build_nemo_gym_actors,
+    reject_turn_priority_without_nemo_gym,
     set_nemo_gym_log_dir,
     should_use_nemo_gym,
     validate_dataset_agent_coverage,
@@ -71,7 +72,6 @@ from nemo_rl.experience.rollouts import (
 )
 from nemo_rl.models.generation.interfaces import (
     GenerationInterface,
-    sampler_replay_enabled,
     should_use_async_rollouts,
 )
 from nemo_rl.models.generation.megatron.dynamo_config import (
@@ -84,7 +84,7 @@ from nemo_rl.models.generation.vllm.config import (
     normalize_nvfp4_pertoken_policy_config,
     normalize_vllm_refit_config,
 )
-from nemo_rl.models.policy import AutomodelConfig, PolicyConfig
+from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.models.policy.interfaces import ColocatablePolicyInterface
 from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.models.policy.utils import configure_lora_refit
@@ -254,11 +254,6 @@ def setup(
     # Extract configuration
     policy_config = master_config.policy
     generation_config = policy_config["generation"]
-    if generation_config is not None and sampler_replay_enabled(generation_config):
-        raise ValueError(
-            "policy.generation.sampler_replay.enabled requires SingleController with "
-            "NeMo Gym + vLLM; distillation does not capture sampler tensors."
-        )
     teacher_config = master_config.teacher
     loss_config = master_config.loss_fn
     data_config = master_config.data
@@ -273,18 +268,6 @@ def setup(
     if checkpointing_pretrained is not None:
         policy_config["pretrained_checkpoint"] = checkpointing_pretrained
 
-    # The teacher's get_topk_logits has no pipeline-parallel implementation.
-    teacher_automodel_cfg = teacher_config.get("automodel_cfg")
-    if (
-        teacher_automodel_cfg is not None
-        and teacher_automodel_cfg["enabled"]
-        and cast(AutomodelConfig, teacher_automodel_cfg)["pipeline_parallel_size"] > 1
-    ):
-        raise ValueError(
-            "Distillation does not support "
-            "teacher.automodel_cfg.pipeline_parallel_size > 1."
-        )
-
     assert generation_config is not None, (
         "A generation config in the PolicyConfig is required for distillation"
     )
@@ -295,11 +278,12 @@ def setup(
     configure_lora_refit(policy_config)
     # Refuse before any cluster, logger or data side effect.
     reject_megatron_dynamo_outside_single_controller(generation_config)
+    reject_turn_priority_without_nemo_gym(master_config)
     if generation_config["backend"] == "vllm":
+        vllm_config = cast(VllmConfig, generation_config)
         normalize_nvfp4_pertoken_policy_config(
             policy_config, entry_point="distillation"
         )
-        vllm_config = cast(VllmConfig, generation_config)
         normalize_vllm_refit_config(vllm_config)
         if real_quant:
             from nemo_rl.modelopt.utils import validate_real_quant_policy_config
@@ -324,26 +308,6 @@ def setup(
         colocated=generation_config["colocated"]["enabled"],
         refit_transport=generation_config.get("refit_transport"),
     )
-
-    # Disallow SP + packing for the Automodel path
-    for cfg, who in ((policy_config, "student"), (teacher_config, "teacher")):
-        # Automodel sequence parallel is supported; ensure CP and SP are not enabled together
-        # This incompatibility is enforced in Automodel workers during initialization.
-        # Additionally, SP may not be compatible with sequence packing for some models.
-        # Refer to https://github.com/NVIDIA-NeMo/RL/issues/1178 for more details.
-        # Therefore, we disable SP + packing for distillation.
-        automodel_cfg = cfg.get("automodel_cfg") or {}
-        automodel_enabled = automodel_cfg.get("enabled", False)
-        sequence_packing_enabled = (
-            "sequence_packing" in cfg and cfg["sequence_packing"]["enabled"]
-        )
-        sequence_parallel_enabled = bool(automodel_cfg.get("sequence_parallel"))
-
-        if automodel_enabled and sequence_packing_enabled and sequence_parallel_enabled:
-            raise AssertionError(
-                f"Distillation does not support Automodel sequence parallel + sequence packing ({who} policy). "
-                "Please refer to https://github.com/NVIDIA-NeMo/RL/issues/1178 for more details."
-            )
 
     # Set random seed
     set_seed(distillation_config.seed)
@@ -440,11 +404,6 @@ def setup(
             flush=True,
         )
     else:
-        assert generation_config["backend"] != "megatron", (
-            "Non-colocated inference is not supported for Megatron generation backends. "
-            "Please use vLLM backend for generation."
-        )
-
         # train resources will be updated through overall and inference resources below
         train_gpus_per_node = cluster_config.gpus_per_node
         train_nodes = cluster_config.num_nodes
@@ -607,7 +566,8 @@ def setup(
 
         student_policy = init_student_policy()
         prepare_real_quant_generation_config(
-            student_policy, cast(VllmConfig, generation_config)
+            cast(VllmConfig, generation_config),
+            student_policy.get_real_quantization_config(),
         )
         if colocated_inference:
             student_policy.offload_after_refit()

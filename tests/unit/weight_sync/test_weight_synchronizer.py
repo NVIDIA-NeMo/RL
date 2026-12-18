@@ -1574,16 +1574,14 @@ class TestFactory:
         )
         assert isinstance(sync, SGLangDisaggregatedWeightSynchronizer)
 
-    def test_non_colocated_sglang_rejects_automodel_at_setup(self):
-        with pytest.raises(
-            NotImplementedError, match="Megatron policy backend.*issues/3745"
-        ):
-            create_weight_synchronizer(
-                policy=_mock_policy(),
-                generation=_mock_generation(),
-                generation_backend=SGLANG_BACKEND,
-                colocated=False,
-            )
+    def test_non_colocated_sglang_returns_sglang_disaggregated_for_automodel(self):
+        sync = create_weight_synchronizer(
+            policy=_mock_policy(),
+            generation=_mock_generation(),
+            generation_backend=SGLANG_BACKEND,
+            colocated=False,
+        )
+        assert isinstance(sync, SGLangDisaggregatedWeightSynchronizer)
 
     def test_non_colocated_missing_clusters_raises(self):
         policy = _mock_policy()

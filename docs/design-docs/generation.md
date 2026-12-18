@@ -303,6 +303,50 @@ policy:
 
 The current engine has one prompt contract for all requests. Supporting different prompt styles in one engine would require a future per-request endpoint or engine configuration.
 
+## TensorRT-LLM Backend
+
+The TensorRT-LLM backend (`nemo_rl/models/generation/trtllm/`) implements {py:class}`GenerationInterface <nemo_rl.models.generation.interfaces.GenerationInterface>` on top of [TensorRT-LLM](https://github.com/NVIDIA/TensorRT-LLM)'s PyTorch `AsyncLLM` engine (`orchestrator_type="ray"`).
+
+### Key Features
+
+- **Async RL & in-flight weight updates**: `control_action(drain=False)` at scheduler step boundary with optional atomic KV recompute (`recompute_kv_cache_after_weight_updates`) and prefix-cache invalidation.
+- **Colocated sleep/wakeup & non-colocated deployment**: GPU time-multiplexing via `release()` / `resume()` with CUDA-IPC/ZMQ refit (`colocated.enabled: true`), or dedicated generation nodes with NCCL collective refit, cross-node TP (`pp == 1`), and MoE TP/EP partitioning (`colocated.enabled: false`).
+- **Prefill/Decode (PD) disaggregation**: Asymmetric per-role engines (`prefill_engine` / `decode_engine`), NIXL/UCX KV transceiver, stateful conversation routing, and multi-frontend `OpenAIDisaggServer` with `frontend_tokenize`, `gen_tokids_ctxbytes`, and `gen_strip_message_history` to reduce host overhead and scale out easily (see [NemoRL<>TRTLLM Disaggregation Rollout](pd-disaggregation-rollout.md)).
+- **Shard-to-shard (`nccl_reshard`) weight refit**: Direct EP-local routed-expert transfer across PP stages with direct MoE module loading for both aggregated and disaggregated deployments (see [Weight Refit: Choosing a Transport](../guides/refit.md) and [NCCL Reshard Refit](nccl-reshard-refit.md)).
+- **Online FP8 / MXFP8 routed-expert refit**: BF16 training with online 128x128 block-FP8 (`precision: fp8`) and MXFP8 (`is_mx: true`) local-expert-only conversion during refit, plus `load_format: dummy` fast startup (see [TensorRT-LLM Routed-Expert FP8](../guides/refit.md#tensorrt-llm-routed-expert-fp8)).
+- **End-to-end Agentic RL & multi-turn serving**: NeMo-Gym and SWE-bench integration (`expose_http_server: true`), tool-calling (`qwen3`, `qwen3_coder`) and reasoning (`deepseek-r1`) parsers, prefix token splicing, per-token logprobs, and exact token IDs.
+- **Container builds**: The release container builds TensorRT-LLM with UCX and NIXL by default (`SKIP_TRTLLM_BUILD=1` skips it; `BUILD_CUSTOM_TRTLLM_ARCH` in `tools/build-custom-trtllm.sh` defaults to `90-real;100-real` and can be set to e.g. `100-real;103-real` for GB200/GB300; see [Build Docker Images](../docker.md)).
+
+### Configuration
+
+```yaml
+policy:
+  generation:
+    backend: trtllm
+    refit_transport: null            # null (IPC / NCCL) or nccl_reshard
+    trtllm_cfg:
+      async_engine: true
+      tensor_parallel_size: 2
+      precision: bfloat16            # bfloat16 | float16 | fp8 (add is_mx: true for MXFP8)
+      max_model_len: 4096
+      max_batch_size: 64
+      max_num_tokens: 16384
+      gpu_memory_utilization: 0.7
+      expose_http_server: false      # true for NeMo-Gym and PD disaggregation
+    trtllm_kwargs: {}                # extra AsyncLLM kwargs (kv_cache_config, moe_config, ...)
+```
+
+All schema fields live in `nemo_rl/models/generation/trtllm/config.py`. For PD disaggregation settings (`policy.generation.disaggregation`, per-role `prefill_engine`/`decode_engine`, and `disagg_server`), see [NemoRL<>TRTLLM Disaggregation Rollout](pd-disaggregation-rollout.md#configuration).
+
+### Example Recipes
+
+| Model | Policy Backend | Rollout Mode | Scale | Recipe |
+|---|---|---|---|---|
+| Qwen3-1.7B | Automodel | Colocated, Sync GRPO | 2n4g | [`grpo-qwen3-1.7b-2n4g-automodel-trtllm.yaml`](../../examples/configs/recipes/llm/grpo-qwen3-1.7b-2n4g-automodel-trtllm.yaml) |
+| Qwen3.5-35B-A3B-Base | Megatron | Non-colocated, MXFP8, `nccl_reshard` | 4n4g | [`grpo-qwen3.5-35ba3b-4n4g-megatron-trtllm-mxfp8-noncolocated-reshard.yaml`](../../examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-4n4g-megatron-trtllm-mxfp8-noncolocated-reshard.yaml) |
+| Qwen3-1.7B | Megatron | Async GRPO, PD Disagg, NeMo-Gym (SWE1) | 2n4g | [`grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1.yaml`](../../examples/configs/recipes/llm/grpo-qwen3-1.7b-2n4g-megatron-trtllm-disagg-swe1.yaml) |
+| Qwen3-30B-A3B-Thinking-2507 | Megatron | Async GRPO, PD Disagg, `nccl_reshard`, NeMo-Gym (SWE1) | 4n4g | [`grpo-qwen3-30ba3b-thinking-swe1-4n4g-megatron-trtllm-bf16-async-disagg-reshard-gym.yaml`](../../examples/configs/recipes/llm/grpo-qwen3-30ba3b-thinking-swe1-4n4g-megatron-trtllm-bf16-async-disagg-reshard-gym.yaml) |
+
 ## Usage Examples
 
 ### Using VLLM Backend

@@ -338,6 +338,18 @@ def test_a_gym_call_is_rendered_spliced_and_routed_with_its_capture_plan() -> No
     assert chunk["usage"]["prompt_tokens"] == 6
 
 
+@pytest.mark.parametrize("priority", [None, 0, -2])
+def test_gyms_turn_priority_is_rendered_as_the_requests_priority(priority) -> None:
+    pool = _Pool(_rendered())
+    # The frontend refuses a top-level priority, so Gym's rides in the annotation.
+    extras = {} if priority is None else {"priority": priority}
+
+    _serve(pool, _Router(), _call(extras))
+
+    (body,) = pool.bodies
+    assert body.get("priority") == priority
+
+
 def test_a_media_call_forwards_the_request_it_rendered() -> None:
     pool, router = _Pool(_rendered(has_media=True)), _Router()
 
@@ -382,6 +394,21 @@ def _dynamos_media_marker():
     code = compile(ast.Module([function], []), "request_processor.py", "exec")
     exec(code, {"Sequence": Sequence}, namespace)
     return namespace["mark_forwarded_mm_hashes_for_routing"]
+
+
+@pytest.mark.parametrize(
+    "mm_hash,media_id",
+    [
+        (CAT, CAT_ID),
+        # vLLM 0.35 tags the digest of an item's content...
+        ("content:" + CAT, CAT_ID),
+        # ...and a caller's own ID, which the router does not know, even a hex one.
+        ("uuid:" + CAT, None),
+        ("0123456789abcdef-photo", None),
+    ],
+)
+def test_the_router_reads_a_media_id_from_vllms_hash(mm_hash, media_id) -> None:
+    assert chat_engine.media_router_id(mm_hash) == media_id
 
 
 def _named(*media_ids: int) -> dict:

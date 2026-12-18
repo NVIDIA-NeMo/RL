@@ -30,6 +30,7 @@ from nemo_automodel.components.moe.parallelizer import (
 )
 
 from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
+from nemo_rl.algorithms.loss.interfaces import CURR_LOGPROBS_KEY, ROW_OUTPUTS_KEY
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.policy.workers import automodel_policy_worker as implementation
 from nemo_rl.utils.timer import Timer
@@ -166,6 +167,52 @@ def test_expert_parallel_commit_and_abort(worker, monkeypatch):
     assert worker.model.weight.grad is None
     assert worker.scheduler.last_epoch == 1
     assert cleanup.call_count == 2
+
+
+def test_train_microbatch_returns_curr_logprobs_of_real_microbatches_only(
+    worker, monkeypatch
+):
+    """Row outputs leave the metrics before aggregation; a padding microbatch adds none."""
+    monkeypatch.setattr(
+        implementation, "get_microbatch_iterator", lambda *a, **kw: (None, 1)
+    )
+    rows = [torch.tensor([-1.0, -2.0]), torch.tensor([-3.0])]
+
+    def backward(**kwargs):
+        for row in rows:
+            loss = worker.model(torch.ones(1, 2)).sum() / 2
+            loss.backward()
+            yield (
+                loss,
+                {
+                    "num_valid_samples": 1,
+                    "loss": loss.item(),
+                    ROW_OUTPUTS_KEY: {CURR_LOGPROBS_KEY: [row]},
+                },
+            )
+
+    aggregated: list[list[dict[str, Any]]] = []
+
+    def aggregate(**kw):
+        aggregated.append(kw["all_mb_metrics"])
+        return {"global_loss": torch.tensor(kw["losses"]), "grad_norm": None}
+
+    monkeypatch.setattr(implementation, "automodel_forward_backward", backward)
+    monkeypatch.setattr(implementation, "aggregate_training_statistics", aggregate)
+    worker.begin_train_step(Mock())
+    data = Mock(size=2)
+    data.to.return_value = data
+
+    row_outputs = worker.train_microbatch(data)
+
+    # The second microbatch pads the iterator; only the first one's rows are real.
+    assert list(row_outputs) == [CURR_LOGPROBS_KEY]
+    assert len(row_outputs[CURR_LOGPROBS_KEY]) == 1
+    torch.testing.assert_close(row_outputs[CURR_LOGPROBS_KEY][0], rows[0])
+    state = worker._train_step_state
+    metrics = aggregated[0] if aggregated else state.all_mb_metrics
+    assert metrics and all(ROW_OUTPUTS_KEY not in m for m in metrics)
+    worker.abort_train_step()
 
 
 @pytest.mark.parametrize("backward", [False, True])
@@ -523,3 +570,106 @@ def test_streaming_real_gate_bias_commits_once_and_abort_restores(
     )
     assert gate._cumulative_expert_load is None
     update.assert_called_once()
+
+
+def test_context_parallel_dp_scaling_and_replica_leader(
+    worker: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    worker.dp_size = 2
+    worker.cp_size = 2
+    worker.cp_mesh = Mock()
+    worker.moe_mesh = SimpleNamespace(mesh_dim_names=("ep", "ep_shard"))
+    loss_post_processor_cls = Mock()
+    forward = Mock(wraps=implementation.automodel_forward_backward)
+    clip = Mock(wraps=implementation.scale_grads_and_clip_grad_norm)
+    monkeypatch.setattr(implementation, "LossPostProcessor", loss_post_processor_cls)
+    monkeypatch.setattr(implementation, "automodel_forward_backward", forward)
+    monkeypatch.setattr(implementation, "scale_grads_and_clip_grad_norm", clip)
+
+    def _mesh(cp_rank: int) -> dict[str, Any]:
+        return {
+            "tp": SimpleNamespace(get_local_rank=lambda: 0),
+            "cp": SimpleNamespace(get_local_rank=lambda: cp_rank),
+            "pp": SimpleNamespace(get_local_rank=lambda: 0),
+        }
+
+    worker.device_mesh = _mesh(cp_rank=0)
+    worker.begin_train_step(Mock())
+    dispatch(worker)
+    leader_result = worker.finish_train_step_presharded()
+
+    assert loss_post_processor_cls.call_args.kwargs["cp_mesh"] is worker.cp_mesh
+    assert loss_post_processor_cls.call_args.kwargs["cp_size"] == 2
+    assert forward.call_args.kwargs["cp_size"] == 2
+    assert forward.call_args.kwargs["dp_size"] == 2
+    assert clip.call_args.kwargs["dp_group_size"] == 4
+    assert clip.call_args.kwargs["moe_mesh"] is worker.moe_mesh
+    assert clip.call_args.kwargs["ep_axis_name"] == "ep"
+    assert leader_result["is_replica_leader"] is True
+
+    worker.device_mesh = _mesh(cp_rank=1)
+    worker.begin_train_step(Mock())
+    dispatch(worker)
+    follower_result = worker.finish_train_step_presharded()
+    assert follower_result["is_replica_leader"] is False
+
+
+@pytest.mark.parametrize("token_level", [True, False])
+def test_streaming_context_parallel_normalizes_and_cleans_up(
+    worker: Any, monkeypatch: pytest.MonkeyPatch, token_level: bool
+) -> None:
+    worker.dp_size = 2
+    worker.cp_size = 2
+    worker.cp_mesh = Mock()
+    worker.moe_mesh = SimpleNamespace(mesh_dim_names=("ep", "ep_shard"))
+    worker.device_mesh = {
+        "tp": SimpleNamespace(get_local_rank=lambda: 0),
+        "cp": SimpleNamespace(get_local_rank=lambda: 0),
+        "pp": SimpleNamespace(get_local_rank=lambda: 0),
+    }
+    cleanup = Mock()
+    forward = Mock(wraps=implementation.automodel_forward_backward)
+    monkeypatch.setattr(implementation, "release_moe_dispatcher_state", cleanup)
+    monkeypatch.setattr(implementation, "automodel_forward_backward", forward)
+
+    # Simulate dp_size=2 all_reduce (each DP rank has 2 seqs, 4 toks -> 4 seqs, 8 toks).
+    def dp_all_reduce(tensor, **kwargs):
+        assert kwargs.get("group") is worker.dp_mesh.get_group()
+        if tensor.dtype == torch.float64:
+            tensor.mul_(worker.dp_size)
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", dp_all_reduce)
+
+    seen_grad = []
+    clip_calls: list[dict[str, Any]] = []
+
+    def clip_wrapper(max_norm, models, **kwargs):
+        seen_grad.append(worker.model.weight.grad.clone())
+        clip_calls.append(kwargs)
+        return torch.nn.utils.clip_grad_norm_(models[0].parameters(), max_norm)
+
+    monkeypatch.setattr(implementation, "scale_grads_and_clip_grad_norm", clip_wrapper)
+
+    worker.begin_train_step(
+        ClippedPGLossFn(
+            ClippedPGLossConfig(
+                normalization="global_token_mean" if token_level else "sequence_mean"
+            )
+        )
+    )
+    partial_batch(worker)
+    first_grad = worker.model.weight.grad.clone()
+    assert cleanup.call_count == 1
+    partial_batch(worker)
+    assert cleanup.call_count == 2
+    torch.testing.assert_close(worker.model.weight.grad, first_grad * 2)
+
+    result = worker.finish_train_step_presharded()
+    # Global counts across DP=2: 8 tokens or 4 sequences.
+    torch.testing.assert_close(seen_grad[0], first_grad * 2 / (8 if token_level else 4))
+    assert forward.call_args.kwargs["cp_size"] == 2
+    assert clip_calls[0]["dp_group_size"] == 4
+    assert clip_calls[0]["ep_axis_name"] == "ep"
+    assert cleanup.call_count == 3
+    assert result["is_replica_leader"] is True
+    assert worker.model.weight.grad is None
