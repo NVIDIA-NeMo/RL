@@ -64,13 +64,6 @@ class XTokenLossConfig(TypedDict):
             ``cross_tokenizer_distillation.setup`` from
             ``teachers[i].aligner.projection_matrix_path``; not a user loss_fn
             key in YAML.
-        gold_loss: If True, switch to the gold-loss formulation: split the
-            vocab into an exact-token-mapped *common* set (KL) and an
-            *uncommon* set (sorted L1).
-        xtoken_loss: Modifier inside the gold-loss path. If True, relaxes
-            the exact-map threshold to ``>= 0.6`` (vs ``== 1.0``) and adds
-            a collision-replacement rule so multi-token projections can
-            still contribute exact maps. Requires ``gold_loss=True``.
         temperature: Softmax temperature applied symmetrically to student
             and teacher logits before KL.
         vocab_topk: Microbatch-global top-k size. Used by the P-KL path
@@ -79,7 +72,7 @@ class XTokenLossConfig(TypedDict):
             path, which uses the full vocab. Computed inside the loss fn from
             full teacher logits.
         uncommon_topk: Cap on the L1 uncommon-tail sort in the gold path.
-            Defaults to 8192. Inert when ``gold_loss=False``.
+            Defaults to 8192. Inert for teachers with ``gold_loss=False``.
         reverse_kl: If True, compute KL(student || teacher) instead of
             KL(teacher || student).
         exact_token_match_only: If True, only aligned pairs flagged as
@@ -106,10 +99,20 @@ class XTokenLossConfig(TypedDict):
             sizes, used to size each projection matrix's teacher-side (V_t) axis.
             Runtime-injected symmetrically to ``student_vocab_size`` from each
             ``len(teacher_tokenizer)``; not a user loss_fn key in YAML.
+        teacher_gold_loss: Per-teacher list of ``teachers[i].gold_loss``. True
+            switches that cross-tokenizer teacher to the gold-loss formulation:
+            split the vocab into an exact-token-mapped *common* set (KL) and an
+            *uncommon* set (sorted L1). False keeps P-KL. Runtime-injected by
+            ``cross_tokenizer_distillation.setup``; not a user loss_fn key in
+            YAML.
+        teacher_xtoken_loss: Per-teacher list of ``teachers[i].xtoken_loss``, a
+            modifier inside the gold-loss path. True relaxes the exact-map
+            threshold to ``>= 0.6`` (vs ``== 1.0``) and adds a
+            collision-replacement rule so multi-token projections can still
+            contribute exact maps. Requires that teacher's ``gold_loss=True``.
+            Runtime-injected the same way.
     """
 
-    gold_loss: bool
-    xtoken_loss: bool
     temperature: float
     vocab_topk: int
     uncommon_topk: int
@@ -118,9 +121,7 @@ class XTokenLossConfig(TypedDict):
     kl_loss_weight: float
     ce_loss_scale: float
     dynamic_loss_scaling: bool
-    # Multi-teacher aggregation (user loss_fn knobs). gold_loss/xtoken_loss above
-    # are the global defaults; teachers[i].gold_loss / .xtoken_loss can override
-    # them per teacher in kd_loss_mode="sum".
+    # Multi-teacher aggregation (user loss_fn knobs).
     kd_loss_mode: str  # "sum" | "averaged_logits" | "select_teacher"
     normalize_teacher_by_vocab: (
         bool  # sum-mode only: scale each teacher's KD by log(V_t_i)/log(min_j V_t_j)
@@ -135,8 +136,8 @@ class XTokenLossConfig(TypedDict):
     teacher_vocab_sizes: NotRequired[list[int]]
     projection_matrix_paths: NotRequired[list[Optional[str]]]
     teacher_weights: NotRequired[list[float]]
-    teacher_gold_loss: NotRequired[list[Optional[bool]]]
-    teacher_xtoken_loss: NotRequired[list[Optional[bool]]]
+    teacher_gold_loss: NotRequired[list[bool]]
+    teacher_xtoken_loss: NotRequired[list[bool]]
 
 
 class XTokenLossDataDict(TypedDict):
@@ -169,7 +170,8 @@ class XTokenLossDataDict(TypedDict):
 class XTokenLossFn(CrossTokenizerDistillationLossFn):
     """Cross-tokenizer distillation loss.
 
-    Mode is selected by the ``(gold_loss, xtoken_loss)`` flags:
+    Each cross-tokenizer teacher's mode is selected by its own
+    ``(gold_loss, xtoken_loss)`` settings:
 
     - ``(False, False)`` -> P-KL: full-vocab projection KL (student logits
       mapped through the projection matrix M) plus a standard next-token
@@ -188,11 +190,11 @@ class XTokenLossFn(CrossTokenizerDistillationLossFn):
       and a collision-replacement rule lets multi-token projections still
       contribute exact maps.
 
-    ``(False, True)`` is rejected in ``__init__``: xtoken_loss is a modifier
-    inside the gold path and is undefined for P-KL.
+    ``(False, True)`` is rejected: xtoken_loss is a modifier inside the gold
+    path and is undefined for P-KL.
 
     Multi-teacher: ``setup`` injects per-teacher metadata (projection paths,
-    weights, vocab sizes, per-teacher gold/xtoken overrides). The per-teacher KD
+    weights, vocab sizes, gold/xtoken settings). The per-teacher KD
     terms are aggregated by ``kd_loss_mode`` (``sum`` / ``averaged_logits`` /
     ``select_teacher``) and combined with a single student CE term. A teacher
     with a ``None`` projection path is a *same-tokenizer* teacher: projection and
@@ -256,13 +258,6 @@ class XTokenLossFn(CrossTokenizerDistillationLossFn):
     }
 
     def __init__(self, cfg: XTokenLossConfig):
-        if cfg["xtoken_loss"] and not cfg["gold_loss"]:
-            raise ValueError(
-                "xtoken_loss=True requires gold_loss=True; xtoken_loss is "
-                "a modifier inside the gold path (relaxes the exact-map "
-                "threshold and adds collision resolution) and is undefined "
-                "in the P-KL path."
-            )
         # Only kd_loss_mode="sum" uses sum_weights_metric / normalize_teacher_by_vocab;
         # reject them under the other modes instead of silently ignoring them.
         if cfg.get("sum_weights_metric") is not None and cfg["kd_loss_mode"] != "sum":
@@ -290,8 +285,6 @@ class XTokenLossFn(CrossTokenizerDistillationLossFn):
                 f"of teacher logits); got teacher_weights={list(_weights)}."
             )
         # Global loss knobs (shared across all teachers).
-        self.gold_loss = cfg["gold_loss"]
-        self.xtoken_loss = cfg["xtoken_loss"]
         self.temperature = cfg["temperature"]
         self.vocab_topk = cfg["vocab_topk"]
         self.uncommon_topk = cfg["uncommon_topk"]
@@ -447,27 +440,6 @@ class XTokenLossFn(CrossTokenizerDistillationLossFn):
     # ------------------------------------------------------------------ #
     # Multi-teacher aggregation
     # ------------------------------------------------------------------ #
-    def _resolve_gold_xtoken(self, i: int, use_per_teacher: bool) -> tuple[bool, bool]:
-        """Effective ``(gold_loss, xtoken_loss)`` for teacher ``i``.
-
-        Per-teacher overrides are honored only when ``use_per_teacher`` is set
-        (``sum`` mode); ``select_teacher`` / ``averaged_logits`` use the global
-        flags. A ``None`` override falls back to the global value.
-        """
-        if not use_per_teacher:
-            return self.gold_loss, self.xtoken_loss
-        gold = (
-            self.teacher_gold_loss[i]
-            if self.teacher_gold_loss[i] is not None
-            else self.gold_loss
-        )
-        xtoken = (
-            self.teacher_xtoken_loss[i]
-            if self.teacher_xtoken_loss[i] is not None
-            else self.xtoken_loss
-        )
-        return gold, xtoken
-
     def _compute_teacher_kd(
         self,
         i: int,
@@ -477,7 +449,6 @@ class XTokenLossFn(CrossTokenizerDistillationLossFn):
         aligns_by_idx: dict[int, LocalizedAlignment],
         global_valid_toks: torch.Tensor,
         *,
-        use_per_teacher_flags: bool,
         tp_group: Optional[torch.distributed.ProcessGroup],
         cp_group: Optional[torch.distributed.ProcessGroup],
     ) -> tuple[torch.Tensor, dict[str, Any]]:
@@ -503,7 +474,8 @@ class XTokenLossFn(CrossTokenizerDistillationLossFn):
         align = aligns_by_idx[i]
         proj_path = self.projection_matrix_paths[i]
         v_t = self.teacher_vocab_sizes[i]
-        gold, xtoken = self._resolve_gold_xtoken(i, use_per_teacher_flags)
+        gold = self.teacher_gold_loss[i]
+        xtoken = self.teacher_xtoken_loss[i]
         if xtoken and not gold:
             raise ValueError(f"teacher {i}: xtoken_loss=True requires gold_loss=True.")
 

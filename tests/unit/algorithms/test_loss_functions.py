@@ -2764,8 +2764,6 @@ def _ct_loss_cfg(projection_path, *, gold_loss):
     # Per-teacher metadata as ``setup`` injects it: parallel lists, one entry
     # per teacher (here a single teacher).
     return {
-        "gold_loss": gold_loss,
-        "xtoken_loss": False,
         "temperature": _CT_TEMPERATURE,
         "vocab_topk": 4,
         "uncommon_topk": 8192,
@@ -2781,8 +2779,8 @@ def _ct_loss_cfg(projection_path, *, gold_loss):
         "projection_matrix_paths": [projection_path],
         "teacher_vocab_sizes": [_CT_V_TEACHER],
         "teacher_weights": [1.0],
-        "teacher_gold_loss": [None],
-        "teacher_xtoken_loss": [None],
+        "teacher_gold_loss": [gold_loss],
+        "teacher_xtoken_loss": [False],
     }
 
 
@@ -2847,7 +2845,7 @@ def test_cross_tokenizer_gold_loss_matches_reference(tmp_path):
         align,
         projection_matrix_path=loss_fn.projection_matrix_paths[0],
         teacher_vocab_size=loss_fn.teacher_vocab_sizes[0],
-        xtoken_loss=loss_fn.xtoken_loss,
+        xtoken_loss=loss_fn.teacher_xtoken_loss[0],
     )
 
     assert torch.isfinite(loss)
@@ -2908,7 +2906,7 @@ def test_cross_tokenizer_gold_loss_all_samples_masked_is_zero(tmp_path):
         align,
         projection_matrix_path=loss_fn.projection_matrix_paths[0],
         teacher_vocab_size=loss_fn.teacher_vocab_sizes[0],
-        xtoken_loss=loss_fn.xtoken_loss,
+        xtoken_loss=loss_fn.teacher_xtoken_loss[0],
     )
     assert n_valid.item() == 0
     assert torch.equal(loss.detach(), torch.zeros(()))
@@ -2939,7 +2937,7 @@ def test_cross_tokenizer_gold_metrics_are_local_chunk_means(tmp_path, monkeypatc
             align,
             projection_matrix_path=loss_fn.projection_matrix_paths[0],
             teacher_vocab_size=loss_fn.teacher_vocab_sizes[0],
-            xtoken_loss=loss_fn.xtoken_loss,
+            xtoken_loss=loss_fn.teacher_xtoken_loss[0],
         )
 
     # One process: the WORLD chunk count is this rank's count.
