@@ -168,11 +168,23 @@ rollouts per task. The 361 tasks (including 29 infeasible tasks) are also the
 training source, not a held-out set. Accuracy averages binary rewards over
 rollouts; pass@4 counts tasks solved at least once.
 
+Both evaluators keep only the two most recent images in the prompt. When a
+later prompt no longer extends the previous token sequence, the legacy runner
+keeps only the contiguous prefix for token logging. Token lengths may therefore
+undercount the episode. Accuracy and pass@4 use the full episode reward already
+returned by Gym. Router replay stays enabled for training only.
+
 The checkpoint evaluator sets `checkpointing.load_optimizer: false` and
 `grpo.val_at_resume: true`. For a cross-runner smoke test, point
 `OSWORLD_GRPO_VAL_DATA` at a small shard and enable `logger.wandb_enabled=true`.
 Check that the log reports the expected restored step, fresh validation at
 that step and an early exit before the first optimizer update.
+
+If OpenSandbox rejects `networkPolicy` alongside `poolRef`, confirm that the
+pool already enforces the required network restrictions before using
+`sandbox_provider_overrides.opensandbox.create.network_rule: inherit` under
+`env.nemo_gym.osworld_nano_omni_agent.responses_api_agents.osworld_agent`.
+This leaves the policy to the pool instead of requesting one per VM.
 
 ```bash
 # SFT evaluation

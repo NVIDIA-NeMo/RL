@@ -27,6 +27,9 @@ checkpointing:
 
 policy:
   train_global_batch_size: 2
+  # Evaluation does not replay expert routes during a training forward pass.
+  router_replay:
+    enabled: false
   max_total_sequence_length: 49152
   make_sequence_length_divisible_by: 32
   sequence_packing:
@@ -98,10 +101,9 @@ env:
     is_trajectory_collection: false
     num_workers: 32
     model_endpoint_readiness_timeout_seconds: 1800
-    # Validation consumes only reward and episode-length metrics. CC semantic
-    # responses do not carry training receipts, so re-tokenize assistant text
-    # locally instead of rejecting an otherwise valid evaluated episode.
-    allow_token_free_results: true
+    # Fixed image history can change a later prompt's token prefix. Keep the
+    # contiguous part of the token log; Gym has already scored the full episode.
+    truncate_noncontiguous_episodes: true
     policy_model:
       responses_api_models:
         vllm_model:

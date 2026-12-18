@@ -24,6 +24,8 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     validate_single_controller_config,
 )
 from nemo_rl.algorithms.single_controller_utils.entrypoint_utils import _load_config
+from nemo_rl.environments.nemo_gym import build_nemo_gym_config
+from nemo_rl.models.megatron.router_replay import router_replay_enabled
 from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
 from nemo_rl.utils.outdated_config_checks import check_outdated_config
 
@@ -168,6 +170,19 @@ def test_osworld_eval_recipe_uses_current_grpo_config(monkeypatch, checkpoint):
         assert config.checkpointing.load_optimizer is False
     assert not raw["token_capture"]["forest"]["enabled"]
     assert config.loss_fn.resolved_normalization == "global_token_mean"
+
+    # The legacy actor rejects prefix truncation with route replay or receipts.
+    actor = build_nemo_gym_config(
+        config.env,
+        base_urls=["http://unused.invalid/v1"],
+        model_name=config.policy["model_name"],
+        enable_router_replay=router_replay_enabled(config.policy),
+        use_fastokens=False,
+        turn_checkpointing_enabled=False,
+        token_capture=raw["token_capture"],
+    )
+    assert actor["truncate_noncontiguous_episodes"]
+    assert not actor["require_routed_experts"]
 
 
 @pytest.mark.parametrize("checkpoint", [False, True])
