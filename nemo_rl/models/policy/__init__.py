@@ -663,6 +663,10 @@ class MegatronConfig(TypedDict):
     # Supported keys are model-specific, such as freeze_vision_model,
     # freeze_vision_projection, and freeze_language_model.
     freeze_config: NotRequired[dict[str, Any]]
+    # Optional regex matched against named_parameters() in a pre-wrap hook to
+    # freeze arbitrary submodules (e.g. r"\.indexer\.") on models without a
+    # dedicated freeze() method. Default: None (disabled).
+    freeze_params_regex: NotRequired[str | None]
     # Megatron-Core batch-invariant kernels (bitwise train/generation parity).
     batch_invariant_mode: NotRequired[bool]
     batch_invariant_backend: NotRequired[Literal["deepgemm", "te_native", "triton"]]
@@ -694,6 +698,8 @@ class TokenizerConfig(TypedDict):
     # Opt-in fastokens Rust-backed BPE tokenizer for NeMo-RL tokenization.
     # Defaults to off when absent; NRL_USE_FASTOKENS overrides this and also sets VLLM_USE_FASTOKENS.
     use_fastokens: NotRequired[bool]
+    # Use Gigatoken for driver and Megatron HTTP server text encoding.
+    use_gigatoken: NotRequired[bool]
 
 
 class PytorchOptimizerConfig(TypedDict):

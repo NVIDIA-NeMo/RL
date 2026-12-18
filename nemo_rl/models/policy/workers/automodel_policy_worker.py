@@ -44,7 +44,7 @@ from nemo_rl.algorithms.loss.interfaces import (
     MetricNormalizer,
     get_objective_reduction,
 )
-from nemo_rl.algorithms.loss.utils import metric_normalizer_scales
+from nemo_rl.algorithms.loss.utils import metric_normalizer_scales, pop_row_outputs
 from nemo_rl.algorithms.metric_utils import LEARNING_RATE_KEY
 from nemo_rl.data_plane.worker_mixin import TQWorkerMixin
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -103,9 +103,13 @@ from nemo_rl.models.policy.interfaces import (
 )
 from nemo_rl.models.policy.utils import (
     LoraRefitMode,
+    broadcast_hf_buckets_via_distributed_impl,
     enable_deterministic_algorithms,
     ensure_teacher_ipc_buffer,
     get_runtime_env_for_policy_worker,
+    iter_named_tensor_buckets,
+    materialize_refit_tensor,
+    send_hf_buckets_via_ipc_actor_impl,
 )
 from nemo_rl.models.policy.workers.base_policy_worker import AbstractPolicyWorker
 from nemo_rl.models.policy.workers.checkpoint_engine import (
@@ -244,9 +248,10 @@ def _refit_tensor_dtype(
     Integer/bool buffers (e.g. the reduced-vocab draft's d2t index map) must
     keep their dtype — token ids are not representable in bf16. FP32
     ``e_score_correction_bias`` tensors are inference-critical MoE router
-    state and must also stay FP32. SSM ``A_log`` parameters also remain FP32
-    in the inference model; downcasting their refit payload loses precision
-    before the inference loader copies them into FP32 storage.
+    state and must also stay FP32. SSM ``A_log`` and mHC hyper-connection
+    ``hc_{attn,ffn}_{base,scale}`` parameters also remain FP32 in the
+    inference model; downcasting their refit payload loses precision before
+    the inference loader copies them into FP32 storage.
 
     Without optimizer-owned FP32 master weights, Automodel loads the model
     in FP32. With optimizer-owned masters, it loads the model in the runtime
@@ -261,6 +266,10 @@ def _refit_tensor_dtype(
     preserve_fp32 = fqn.rsplit(".", maxsplit=1)[-1] in {
         "e_score_correction_bias",
         "A_log",
+        "hc_attn_base",
+        "hc_attn_scale",
+        "hc_ffn_base",
+        "hc_ffn_scale",
     }
     if preserve_fp32 and tensor.dtype == torch.float32:
         return tensor.dtype
@@ -371,7 +380,8 @@ def _module_params_generator(
     Args:
         model: The model whose parameters to generate.
         target_dtype: The default dtype for refit tensors. Source-FP32
-            ``e_score_correction_bias`` and ``A_log`` tensors retain FP32.
+            ``e_score_correction_bias``, ``A_log``, and
+            ``hc_{attn,ffn}_{base,scale}`` tensors retain FP32.
 
     Yields:
         Tuples of (fully_qualified_name, tensor) where tensors are converted to
@@ -1212,8 +1222,13 @@ class AutomodelPolicyWorkerImpl(
         self.model.train()
         self._train_step_state = state
 
-    def train_microbatch(self, data: BatchedDataDict[Any]) -> None:
-        """Accumulate one aligned dispatch without committing the optimizer."""
+    def train_microbatch(self, data: BatchedDataDict[Any]) -> dict[str, Any]:
+        """Accumulate one aligned dispatch without committing the optimizer.
+
+        Returns the loss's per-row outputs in ``data`` row order, keyed by the
+        names in its ``row_output_kinds`` and the in-loss keep mask, each present
+        only when the loss returns it.
+        """
         state = self._train_step_state
         if state is None:
             raise RuntimeError("begin_train_step must precede train_microbatch")
@@ -1226,14 +1241,14 @@ class AutomodelPolicyWorkerImpl(
                 "AutoModel SC accepts exactly one full-batch dispatch per step"
             )
         try:
-            self._train_microbatch_body(state, data)
+            return self._train_microbatch_body(state, data)
         except Exception:
             state.failed = True
             raise
 
     def _train_microbatch_body(
         self, state: _TrainStepState, data: BatchedDataDict[Any]
-    ) -> None:
+    ) -> dict[str, Any]:
         """Run a dispatch, retaining numerator gradients for partial batches."""
         sizes = torch.tensor([data.size, -data.size], device="cuda")
         torch.distributed.all_reduce(
@@ -1315,8 +1330,11 @@ class AutomodelPolicyWorkerImpl(
             )
             mb_losses = []
             all_mb_metrics = []
+            row_outputs: dict[str, list[Any]] = {}
             for mb_idx, (_, loss_metrics) in enumerate(mb_results):
                 if mb_idx < iterator_len:
+                    for key, rows in pop_row_outputs([loss_metrics]).items():
+                        row_outputs.setdefault(key, []).extend(rows)
                     if not state.deferred_normalization:
                         loss_metrics[LEARNING_RATE_KEY] = self.optimizer.param_groups[
                             0
@@ -1339,6 +1357,7 @@ class AutomodelPolicyWorkerImpl(
                 )
             state.local_rows += minimum
             state.num_chunks += 1
+        return row_outputs
 
     def _finalize_streaming_metrics(self, state: _TrainStepState) -> None:
         """Normalize accumulated gradients and metrics once for the entire step."""
@@ -2106,11 +2125,6 @@ class AutomodelPolicyWorkerImpl(
         if self.cpu_offload:
             self.model = self.move_to_cuda(self.model)
 
-        from nemo_rl.models.policy.utils import (
-            iter_named_tensor_buckets,
-            send_hf_buckets_via_ipc_actor_impl,
-        )
-
         bucket_iter = iter_named_tensor_buckets(
             self._iter_refit_params(include_draft=False),
             buffer_size_bytes=buffer_size_bytes,
@@ -2120,6 +2134,66 @@ class AutomodelPolicyWorkerImpl(
             rollout_engines=list(rollout_engines),
             worker_state=self._refit_transport_state("sglang_ipc"),
         )
+
+    @torch.no_grad()
+    @wrap_with_nvtx_name("automodel_policy_worker/update_weights_to_sglang_distributed")
+    def update_weights_to_sglang_distributed(
+        self,
+        *,
+        rollout_engines: list[ray.actor.ActorHandle],
+        rollout_engine_lock: ray.actor.ActorHandle,
+        buffer_size_bytes: int,
+        target_precision: str = "bf16",
+        sglang_quantization_cfg: dict[str, Any] | None = None,
+    ) -> None:
+        """Broadcast HF tensor buckets to disaggregated SGLang engines from rank 0."""
+        if sglang_quantization_cfg is not None:
+            configured_precision = sglang_quantization_cfg["scheme"]
+            if target_precision != configured_precision:
+                raise ValueError(
+                    "SGLang refit target precision does not match its quantization "
+                    f"config: target={target_precision!r}, "
+                    f"configured={configured_precision!r}."
+                )
+        if target_precision != "bf16":
+            raise ValueError(
+                "The Automodel policy only supports BF16 SGLang refits; "
+                f"got target_precision={target_precision!r}."
+            )
+
+        state = self._refit_transport_state("sglang_dist")
+        if self.rank == 0 and state.get("group") is None:
+            raise RuntimeError(
+                "connect_sglang_rollout_engines_distributed must be called "
+                "before update_weights_to_sglang_distributed."
+            )
+
+        if self.cpu_offload:
+            self.model = self.move_to_cuda(self.model)
+
+        try:
+            params = self._iter_refit_params(include_draft=False)
+            if self.rank != 0:
+                # All ranks participate in FSDP2/EP collectives, but only rank 0 sends weights.
+                for _, tensor in params:
+                    materialize_refit_tensor(tensor)
+                    del tensor
+                return
+
+            state["weight_version"] = state.get("weight_version", 0) + 1
+            broadcast_hf_buckets_via_distributed_impl(
+                bucket_iterator=iter_named_tensor_buckets(
+                    params, buffer_size_bytes=buffer_size_bytes
+                ),
+                rollout_engines=list(rollout_engines),
+                rollout_engine_lock=rollout_engine_lock,
+                group_name=state["group_name"],
+                model_update_group=state["group"],
+                weight_version=state["weight_version"],
+            )
+        finally:
+            if self.cpu_offload:
+                self.model = self.move_to_cpu(self.model)
 
     def _checkpoint_engine_params(
         self,

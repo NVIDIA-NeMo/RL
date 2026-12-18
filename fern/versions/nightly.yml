@@ -176,6 +176,9 @@ navigation:
         - page: GLM-5.1 and GLM-5.2
           path: ./nightly/pages/guides/models/glm/glm5.md
           slug: glm5
+        - page: GLM-5.3-Flash
+          path: ./nightly/pages/guides/models/glm/glm5-3-flash.md
+          slug: glm5-3-flash
         slug: glm
       - section: Gemma
         path: ./nightly/pages/guides/models/gemma/index.md
@@ -267,9 +270,9 @@ navigation:
     - page: YaRN Long-Context Training
       path: ./nightly/pages/guides/yarn-long-context.md
       slug: yarn-long-context
-    - page: Cross-Tokenizer (X-Token) Off-Policy Distillation
-      path: ./nightly/pages/guides/xtoken-off-policy-distillation.md
-      slug: xtoken-off-policy-distillation
+    - page: Cross-Tokenizer Off-Policy Distillation
+      path: ./nightly/pages/guides/cross-tokenizer-distillation.md
+      slug: cross-tokenizer-distillation
     - page: 'Weight Refit: Choosing a Transport'
       path: ./nightly/pages/guides/refit.md
       slug: refit
@@ -493,6 +496,8 @@ navigation:
       path: ../api-reference/nemo-rl/nemo-rl/nemo_rl/transformers_compat.mdx
       slug: nemo-rl-transformers-compat
   - folder: ../api-reference/nemo-rl/nemo-rl/nemo_rl/algorithms
+    collapsed: true
+  - folder: ../api-reference/nemo-rl/nemo-rl/nemo_rl/config
     collapsed: true
   - folder: ../api-reference/nemo-rl/nemo-rl/nemo_rl/data
     collapsed: true

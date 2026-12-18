@@ -57,7 +57,7 @@ def _check_vllm_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None
             condition="using legacy PPO",
             suggestion=(
                 "use GRPO or distillation, or run PPO with "
-                "examples/run_grpo_single_controller.py."
+                "examples/run_single_controller.py."
             ),
         )
 
@@ -162,19 +162,19 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # single controller with automodel
     if entrypoint == EntryPoint.SINGLE_CONTROLLER and automodel_enabled:
         # generation backend
-        if backend != "vllm":
+        if backend not in ("vllm", "sglang"):
             raise_unsupported_feature(
                 feature=f"policy.generation.backend={backend}",
                 condition="using SingleController with Automodel",
-                suggestion="set policy.generation.backend=vllm.",
+                suggestion="set policy.generation.backend to vllm or sglang.",
             )
 
         # gym and dynamo enable the async engine during setup
-        vllm = cast("VllmConfig", generation)["vllm_cfg"]
         if (
-            not enable_nemo_gym
+            backend == "vllm"
+            and not enable_nemo_gym
             and not generation.get("dynamo")
-            and not vllm["async_engine"]
+            and not cast("VllmConfig", generation)["vllm_cfg"]["async_engine"]
         ):
             raise_unsupported_feature(
                 feature="policy.generation.vllm_cfg.async_engine=false",

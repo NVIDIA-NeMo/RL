@@ -200,6 +200,7 @@ class TeacherWorkerGroup:
         if "peft" in cfg["megatron_cfg"]:
             cfg["megatron_cfg"]["peft"]["enabled"] = False
         cfg.pop("draft", None)
+        cfg["megatron_cfg"]["freeze_params_regex"] = None
         # Router replay keeps the student's rollout and training logprobs
         # consistent. A frozen teacher has no training pass, and its
         # TQ fetch does not carry routed_experts, so replay must stay off.

@@ -8,7 +8,7 @@ This lets the shared controller own rollout admission, training dispatch, and we
 The [single-controller guide](/guides/single-controller) describes the controller, sampler, and rollout architecture shared with the Megatron backend.
 This document describes the AutoModel worker contract and its full-batch execution.
 
-Supported scope is text GRPO, full-parameter FSDP2, TP=1, CP>=1, fixed microbatches, disaggregated async vLLM, and `in_order` sampling at any lookahead.
+Supported scope is text GRPO, full-parameter FSDP2, TP=1, CP>=1, fixed microbatches, disaggregated async vLLM or SGLang, and `in_order` sampling at any lookahead.
 Lookahead zero and one are covered by nightly recipes; lookahead four has been exercised in a 50-step functional run (see [Enabling lookahead](#enabling-lookahead)).
 Dense and MoE models use the same lifecycle.
 Expert parallelism uses AutoModel's existing MoE mesh, dispatcher, gradient synchronization, and distributed clipping.
@@ -23,7 +23,7 @@ Configuration validation rejects unsupported combinations before allocation.
 Start from `examples/configs/grpo_math_1B_automodel_single_controller.yaml`:
 
 ```bash
-uv run examples/run_grpo_single_controller.py \
+uv run examples/run_single_controller.py \
   --config examples/configs/grpo_math_1B_automodel_single_controller.yaml
 ```
 
@@ -232,7 +232,7 @@ Mean reward increases from 0.3653 in updates 1–50 for both paths to 0.4494 for
 To reproduce the SC batch configuration with the Gemma4 recipe above, return it to lookahead zero and widen the batch:
 
 ```bash
-uv run examples/run_grpo_single_controller.py \
+uv run examples/run_single_controller.py \
   --config examples/configs/recipes/llm/grpo-gemma4-e2b-it-1n8g-automodel-single-controller-full-batch-lag1.yaml \
   async_rl.sampler.max_lookahead_versions=0 \
   async_rl.max_inflight_prompts=32 \

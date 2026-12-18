@@ -182,6 +182,14 @@ def my_data_processor(
 
 We have an example of this as `math_data_processor` in [processors.py](https://github.com/NVIDIA-NeMo/RL/blob/main/nemo_rl/data/processors.py).
 
+#### Gigatoken text tokenization
+
+Set `policy.tokenizer.use_gigatoken: true` to accelerate text encoding in the training driver and in the Megatron HTTP generation server used by NeMo Gym when `expose_http_server` is enabled. In-process Megatron generation receives token IDs from the driver. The setting defaults to `false`.
+
+Launch with `uv run --extra mcore examples/run_grpo.py ...` to install the `mcore` extra in the driver environment. Use a fast Hugging Face BPE text tokenizer and disable fastokens in the effective configuration, including any `NRL_USE_FASTOKENS` environment override.
+
+Tokenizers transferred to Ray actors retain their Hugging Face state and use the Hugging Face backend. Separately configured generation engines continue to use their own tokenizers.
+
 #### Multiple Dataloaders
 
 By default, NeMo RL uses a single dataloader that aggregates data from multiple datasets. For scenarios requiring fine-grained control over the number of prompts loaded from each dataset, NeMo RL provides support for multiple dataloaders.
@@ -955,7 +963,7 @@ grpo:
 ```
 Note that this method only has an effect when training involves more than one reward function.
 
-GDPO also runs on the Single-Controller path, for multi-reward native environments and for NeMo Gym rollouts, with token capture disabled; see [Known Missing Features](/guides/single-controller#known-missing-features) for its limits there.
+GDPO also runs on the Single-Controller path, for multi-reward native environments and for NeMo Gym rollouts, with or without token capture; see [Known Missing Features](/guides/single-controller#known-missing-features) for its limits there.
 
 #### Per-reward weights
 

@@ -407,14 +407,6 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                     suggestion="set token_capture.defer_routed_experts_to_policy=false.",
                 )
 
-        # gdpo
-        if algo.adv_estimator.name == "gdpo":
-            raise_unsupported_feature(
-                feature="GDPO",
-                condition="using token capture, which does not preserve per-component rewards",
-                suggestion="set token_capture.enabled=false.",
-            )
-
         # message-level advantage overrides
         if (
             algo.invalid_tool_call_advantage is not None

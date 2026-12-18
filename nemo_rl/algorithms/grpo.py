@@ -912,7 +912,7 @@ def setup(
     if opd_module.get_opd_full_config(master_config) is not None:
         raise ValueError(
             "on_policy_distillation.full is only implemented on the "
-            "SingleController runtime (examples/run_grpo_single_controller.py). "
+            "SingleController runtime (examples/run_single_controller.py). "
             "This entry point never reads it, so leaving it enabled here would "
             "silently train the sampled-token top-k objective instead of the "
             "full-vocabulary reverse KL."
@@ -2583,7 +2583,7 @@ def _raise_if_single_controller_masking_options_set(
     if env_config.get(ENV_MASK_SAMPLE_RULES_KEY):
         raise ValueError(
             f"env.{ENV_MASK_SAMPLE_RULES_KEY} is only supported by the "
-            "SingleController driver (examples/run_grpo_single_controller.py)."
+            "SingleController driver (examples/run_single_controller.py)."
         )
 
 

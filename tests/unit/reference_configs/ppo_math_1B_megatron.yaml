@@ -124,6 +124,7 @@ checkpointing:
 policy:
   model_name: "Qwen/Qwen2.5-1.5B"
   tokenizer:
+    use_gigatoken: false
     name: ${policy.model_name}
     chat_template_kwargs: null
   hf_config_overrides: {}
@@ -192,6 +193,7 @@ policy:
     pipeline_dtype: ${policy.precision}
     sequence_parallel: false
     freeze_moe_router: true
+    freeze_params_regex: null
     moe_router_dtype: "fp64"
     moe_router_load_balancing_type: "none"
     moe_router_bias_update_rate: 0.0
@@ -359,6 +361,7 @@ value:
     num_nodes: null
   model_name: ${policy.model_name}
   tokenizer:
+    use_gigatoken: false
     name: ${value.model_name}
     chat_template_kwargs: null
   hf_config_overrides: {}
@@ -435,6 +438,7 @@ value:
     pipeline_dtype: ${value.precision}
     sequence_parallel: false
     freeze_moe_router: true
+    freeze_params_regex: null
     moe_router_dtype: "fp64"
     moe_router_load_balancing_type: "none"
     moe_router_bias_update_rate: 0.0

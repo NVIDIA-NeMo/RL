@@ -25,6 +25,7 @@ import os
 import threading
 import time
 import warnings
+from collections.abc import Iterable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
@@ -441,8 +442,12 @@ def _register_single_controller_partitions(
     master_config: MasterConfig,
     partition_id: str,
     include_multimodal_fields: bool,
+    row_output_fields: Iterable[str] = (),
 ) -> None:
     """Warm all SingleController partitions before concurrent data-plane use.
+
+    ``row_output_fields`` are the loss's declared per-row outputs, which the
+    policy workers write back for the training-data dump.
 
     VLM token capture (``include_multimodal_fields`` with capture enabled) adds
     the media columns the generation workers (vLLM or Megatron Inference) stage
@@ -470,6 +475,9 @@ def _register_single_controller_partitions(
         )
         if master_config.policy["generation"]["top_logprobs"] > 0:
             partition_fields.extend(SAMPLER_TOPK_FIELDS)
+    partition_fields.extend(
+        field for field in sorted(row_output_fields) if field not in partition_fields
+    )
     # Reducers declare their columns before any producer can publish values.
     partition_fields.extend(
         make_objective_reduction(
@@ -1541,6 +1549,17 @@ def _trainer_warmup_kwargs(
     }
 
 
+def _dump_loss_outputs(master_config: MasterConfig, *, opd_full: Any) -> bool:
+    """Whether the loss returns its per-row outputs for the training-data dump."""
+    return (
+        master_config.async_rl.log_full_train_data
+        and opd_full is None
+        and not (
+            is_ppo_run(master_config) and algo_config(master_config).ppo_epochs > 1
+        )
+    )
+
+
 def setup_single_controller(
     master_config: MasterConfig,
     tokenizer: PreTrainedTokenizerBase,
@@ -1612,7 +1631,7 @@ def setup_single_controller(
     # Every nccl_reshard precondition, checked once, here, before any GPU work.
     #
     # This guard existed but had exactly one production caller -- grpo.setup -- which the
-    # single-controller path does not go through: run_grpo_single_controller goes straight
+    # single-controller path does not go through: run_single_controller goes straight
     # to setup_single_controller. So on SC none of it was enforced, and a config violating
     # e.g. colocated.enabled or enable_eplb got as far as the first refit before anything
     # noticed. This PR makes that worse rather than better: recovery rebuilds the reshard
@@ -2599,11 +2618,15 @@ def setup_single_controller(
             build_tasks["trainer"] = trainer_factory
 
     dataset_agent_names = None
+    opd_full = opd_module.get_opd_full_config(master_config)
+    dump_loss_outputs = _dump_loss_outputs(master_config, opd_full=opd_full)
     loss_fn = ClippedPGLossFn(
         master_config.loss_fn,
         use_fused_linear_logprobs=uses_fused_linear_logprobs(master_config.policy),
-        opd_full=opd_module.get_opd_full_config(master_config),
+        opd_full=opd_full,
         seq_logprob_error_threshold=algo_cfg.seq_logprob_error_threshold,
+        return_curr_logprobs=dump_loss_outputs,
+        return_seq_logprob_error=dump_loss_outputs,
     )
     _restore_adaptive_loss_state(loss_fn, save_state)
 
@@ -2934,6 +2957,7 @@ def setup_single_controller(
             master_config=master_config,
             partition_id=partition_id,
             include_multimodal_fields=processor is not None,
+            row_output_fields=loss_fn.row_output_kinds,
         )
     media_columns = None
     # Mooncake memory owners when storage_unit_segment_size > 0.

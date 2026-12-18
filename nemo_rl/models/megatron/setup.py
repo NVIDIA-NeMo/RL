@@ -17,6 +17,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import threading
 import time
 import warnings
@@ -318,6 +319,7 @@ from nemo_rl.models.generation.megatron.config import (
     dedicated_inference_megatron_cfg,
 )
 from nemo_rl.models.megatron.community_import import (
+    _wait_for_published_conversion,
     import_model_from_hf_name,
     iter_vlm_config_overrides,
     megatron_conversion_is_complete,
@@ -2390,6 +2392,101 @@ def _create_draft_pre_wrap_hook(
     return draft_pre_wrap_hook
 
 
+def _create_freeze_params_regex_hook(
+    freeze_params_regex: str,
+) -> Callable[[Any], None]:
+    """Build a pre-wrap hook that freezes parameters matching ``freeze_params_regex``."""
+    freeze_pattern = re.compile(freeze_params_regex)
+
+    def freeze_by_regex(megatron_model: Any) -> None:
+        model_chunks = (
+            megatron_model if isinstance(megatron_model, list) else [megatron_model]
+        )
+        matched_count = 0
+        for model_module in model_chunks:
+            if isinstance(model_module, Float16Module):
+                model_module = model_module.module
+            for name, param in model_module.named_parameters():
+                if freeze_pattern.search(name):
+                    param.requires_grad = False
+                    matched_count += 1
+        if torch.distributed.is_initialized():
+            device = "cuda" if "nccl" in torch.distributed.get_backend() else "cpu"
+            matched_tensor = torch.tensor(
+                [matched_count], dtype=torch.long, device=device
+            )
+            torch.distributed.all_reduce(
+                matched_tensor, op=torch.distributed.ReduceOp.SUM
+            )
+            global_matched = int(matched_tensor.item())
+            rank = torch.distributed.get_rank()
+        else:
+            device = "cpu"
+            global_matched = matched_count
+            rank = 0
+        if global_matched == 0:
+            raise ValueError(
+                f"freeze_params_regex={freeze_params_regex!r} matched 0 parameters "
+                "across all ranks; check the pattern against Megatron parameter names."
+            )
+        if (
+            torch.distributed.is_initialized()
+            and parallel_state.model_parallel_is_initialized()
+        ):
+            embd_group = parallel_state.get_embedding_group(check_initialized=False)
+            if (
+                embd_group is not None
+                and torch.distributed.get_world_size(embd_group) > 1
+                and rank in torch.distributed.get_process_group_ranks(embd_group)
+            ):
+                chunk = (
+                    model_chunks[0]
+                    if parallel_state.is_pipeline_first_stage(ignore_virtual=True)
+                    else model_chunks[-1]
+                )
+                if isinstance(chunk, Float16Module):
+                    chunk = chunk.module
+                if not hasattr(chunk, "shared_embedding_or_output_weight") and hasattr(
+                    chunk, "language_model"
+                ):
+                    chunk = chunk.language_model
+                cfg = getattr(chunk, "config", None)
+                is_shared = getattr(
+                    chunk, "share_embeddings_and_output_weights", False
+                ) or bool(getattr(cfg, "mtp_num_layers", 0))
+                weight = (
+                    chunk.shared_embedding_or_output_weight()
+                    if is_shared and hasattr(chunk, "shared_embedding_or_output_weight")
+                    else None
+                )
+                counts = torch.tensor(
+                    [
+                        int(weight is not None),
+                        int(weight is not None and not weight.requires_grad),
+                    ],
+                    dtype=torch.long,
+                    device=device,
+                )
+                torch.distributed.all_reduce(
+                    counts, op=torch.distributed.ReduceOp.SUM, group=embd_group
+                )
+                has_weight, frozen_count = int(counts[0].item()), int(counts[1].item())
+                if 0 < frozen_count < has_weight:
+                    raise ValueError(
+                        f"freeze_params_regex={freeze_params_regex!r} froze shared "
+                        "embedding/output weights on only a subset of pipeline stages; "
+                        "match both `embedding.word_embeddings` and `output_layer` "
+                        "under PP > 1."
+                    )
+        if rank == 0:
+            print(
+                f"freeze_params_regex={freeze_params_regex!r}: matched "
+                f"{global_matched} parameter tensors across all ranks"
+            )
+
+    return freeze_by_regex
+
+
 _BRIDGE_SIGNAL_HANDLER_PATCHED = False
 
 
@@ -2590,7 +2687,7 @@ def setup_model_and_optimizer(
 
     torch.distributed.barrier()
 
-    pre_wrap_hook = []
+    pre_wrap_hook: list[Callable[..., Any]] = []
 
     use_peft = policy_cfg["megatron_cfg"].get("peft", {}).get("enabled", False)
     if not use_peft and policy_cfg["megatron_cfg"].get("peft", {}).get("restore_from"):
@@ -2638,11 +2735,25 @@ def setup_model_and_optimizer(
                 if hasattr(model_module, "language_model"):
                     model_module = model_module.language_model
                 for layer in model_module.decoder.layers:
-                    if hasattr(layer, "mlp") and hasattr(layer.mlp, "router"):
-                        layer.mlp.router.weight.requires_grad = False
+                    # Hybrid/hyper-connection wrappers (e.g. HyperConnectionHybridLayer)
+                    # store the underlying transformer block under `.inner_layer`.
+                    inner = getattr(layer, "inner_layer", None)
+                    if inner is None:
+                        inner = layer
+                    if hasattr(inner, "mlp") and hasattr(inner.mlp, "router"):
+                        inner.mlp.router.weight.requires_grad = False
 
         mixed_precision_wrapper = MoEFloat16Module
         pre_wrap_hook.extend([freeze_moe_router])
+
+    freeze_params_regex = cast(MegatronConfig, policy_cfg["megatron_cfg"]).get(
+        "freeze_params_regex"
+    )
+    freeze_by_regex_hook = (
+        _create_freeze_params_regex_hook(freeze_params_regex)
+        if freeze_params_regex
+        else None
+    )
 
     freeze_config = policy_cfg["megatron_cfg"].get("freeze_config")
     if freeze_config:
@@ -2778,6 +2889,9 @@ def setup_model_and_optimizer(
 
     if additional_pre_wrap_hooks:
         pre_wrap_hook.extend(additional_pre_wrap_hooks)
+
+    if freeze_by_regex_hook is not None:
+        pre_wrap_hook.append(freeze_by_regex_hook)
 
     # Model, optimizer, and learning rate.
     pg_collection = ProcessGroupCollection.use_mpu_process_groups()
@@ -2924,7 +3038,8 @@ def handle_model_import(
         pretrained_path: Output directory for the Megatron checkpoint.
         pt_checkpoint_exists: Whether a Megatron checkpoint already exists at
             ``pretrained_path``. If True and ``force_reconvert_from_hf`` is
-            False, the import is skipped.
+            False, the import is skipped. In a distributed run, if any rank
+            sees the checkpoint, every rank waits until it sees it and skips.
         model_post_wrap_hook: Optional callable forwarded to
             :func:`import_model_from_hf_name`. Invoked on each Megatron model
             chunk after it is built (and before DDP wrapping).
@@ -2945,6 +3060,19 @@ def handle_model_import(
         return
 
     force_reconvert = config["megatron_cfg"].get("force_reconvert_from_hf", False)
+
+    if (
+        not force_reconvert
+        and torch.distributed.is_initialized()
+        and torch.distributed.get_world_size() > 1
+    ):
+        # Each rank probed the shared cache by itself; if some skip the import while
+        # others run it, they hang in mismatched collectives, so lagging ranks wait.
+        seen: list[bool | None] = [None] * torch.distributed.get_world_size()
+        torch.distributed.all_gather_object(seen, pt_checkpoint_exists)
+        if any(seen) and not all(seen):
+            _wait_for_published_conversion(pretrained_path)
+            pt_checkpoint_exists = True
 
     if pt_checkpoint_exists and not force_reconvert:
         print(f"Checkpoint already exists at {pretrained_path}. Skipping import.")
@@ -3300,6 +3428,7 @@ def finalize_megatron_setup(
 
     tokenizer_config = TokenizerConfig(
         tokenizer_type="HuggingFaceTokenizer",
+        use_gigatoken=bool((config.get("tokenizer") or {}).get("use_gigatoken")),
         tokenizer_model=hf_model_name,
         hf_tokenizer_kwargs={
             "trust_remote_code": True,
@@ -3352,18 +3481,9 @@ class MoEFloat16Module(Float16Module):
         `_maintain_float32_expert_bias()` helper which recreates or casts the
         expert bias tensors to float32 as required by Megatron-LM.
         """
-        module = self.module
-        # Handle VLM models where language model is nested
-        if hasattr(module, "language_model"):
-            module = module.language_model
-        if hasattr(module, "decoder") and hasattr(module.decoder, "layers"):
-            for layer in module.decoder.layers:
-                mlp = getattr(layer, "mlp", None)
-                router = getattr(mlp, "router", None) if mlp is not None else None
-                if router is not None and hasattr(
-                    router, "_maintain_float32_expert_bias"
-                ):
-                    router._maintain_float32_expert_bias()
+        for submodule in self.module.modules():
+            if hasattr(submodule, "_maintain_float32_expert_bias"):
+                submodule._maintain_float32_expert_bias()
 
 
 def make_policy_like_config(config: ValueConfig) -> dict:

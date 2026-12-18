@@ -34,6 +34,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from nemo_rl.algorithms.loss.interfaces import (
+    CURR_LOGPROBS_KEY,
+    SEQ_LOGPROB_KEEP_MASK_KEY,
+)
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.schema import (
     DP_TRAIN_FIELDS,
@@ -55,12 +59,20 @@ class _SplitStubWorker(TQWorkerMixin):
         fetched=None,
         row_order=None,
         keep_mask=None,
+        curr_logprob_rows=None,
+        sample_rows=None,
     ):
         self.calls: list[tuple] = []
         self._leader = is_leader
         self._fetched = fetched
         self._row_order = row_order
-        self._keep_mask = keep_mask
+        self._row_outputs = {}
+        if keep_mask is not None:
+            self._row_outputs[SEQ_LOGPROB_KEEP_MASK_KEY] = keep_mask
+        if curr_logprob_rows is not None:
+            self._row_outputs[CURR_LOGPROBS_KEY] = curr_logprob_rows
+        if sample_rows is not None:
+            self._row_outputs["seq_logprob_error"] = sample_rows
 
     def _fetch(self, meta):
         self.calls.append(("fetch", meta))
@@ -82,7 +94,7 @@ class _SplitStubWorker(TQWorkerMixin):
 
     def train_microbatch(self, data):
         self.calls.append(("train_microbatch", data))
-        return self._keep_mask
+        return self._row_outputs
 
     def finish_train_step(self):
         self.calls.append(("finish",))
@@ -135,6 +147,84 @@ class TestPreshardedWrappers:
         assert name == "write_back" and written_meta is meta
         # s2 kept (1.0); s0 rejected; s1 kept with its own weight.
         assert fields["sample_mask"].tolist() == [0.0, 0.5, 1.0]
+
+    def test_curr_logprobs_land_in_meta_order_in_the_logprob_layout(self):
+        """Packing reordered the rows; each row's logprobs follow its sample id."""
+        meta = KVBatchMeta(
+            partition_id="train", task_name="train", sample_ids=["s0", "s1", "s2"]
+        )
+        w = _SplitStubWorker(
+            fetched={"input_ids": torch.zeros(3, 4, dtype=torch.long)},
+            row_order=[2, 0, 1],
+            # A row padded wider than the batch keeps only the batch's width.
+            curr_logprob_rows=[
+                torch.tensor([-2.0, -2.5, -2.75, -9.0]),
+                torch.tensor([-1.0]),
+                torch.tensor([-3.0, -3.5]),
+            ],
+        )
+        w.train_microbatch_presharded(meta=meta)
+        name, written_meta, fields = w.calls[-1]
+        assert name == "write_back" and written_meta is meta
+        assert fields["curr_logprobs"].tolist() == [
+            [0.0, -1.0, 0.0, 0.0],
+            [0.0, -3.0, -3.5, 0.0],
+            [0.0, -2.0, -2.5, -2.75],
+        ]
+
+    def test_missing_curr_logprobs_rows_fail_loudly(self):
+        w = _SplitStubWorker(
+            fetched={"input_ids": torch.zeros(2, 3, dtype=torch.long)},
+            curr_logprob_rows=[torch.tensor([-1.0])],
+        )
+        with pytest.raises(RuntimeError, match="1 curr_logprobs rows"):
+            w.train_microbatch_presharded(meta=_meta())
+
+    def test_keep_mask_and_curr_logprobs_share_one_write_back(self):
+        w = _SplitStubWorker(
+            fetched={
+                "sample_mask": torch.tensor([1.0, 1.0]),
+                "input_ids": torch.zeros(2, 3, dtype=torch.long),
+            },
+            keep_mask=[0.0, 1.0],
+            curr_logprob_rows=[torch.tensor([-1.0, -2.0]), torch.tensor([-3.0])],
+        )
+        w.train_microbatch_presharded(meta=_meta())
+        write_backs = [c for c in w.calls if c[0] == "write_back"]
+        assert len(write_backs) == 1
+        fields = write_backs[0][2]
+        assert fields["sample_mask"].tolist() == [0.0, 1.0]
+        assert fields["curr_logprobs"].tolist() == [[0.0, -1.0, -2.0], [0.0, -3.0, 0.0]]
+
+    def test_per_sample_output_is_written_back_in_meta_order(self):
+        w = _SplitStubWorker(
+            fetched={"input_ids": torch.zeros(2, 3, dtype=torch.long)},
+            row_order=[1, 0],
+            sample_rows=[0.5, float("nan")],
+        )
+        w.train_microbatch_presharded(meta=_meta())
+        (write_back,) = [c for c in w.calls if c[0] == "write_back"]
+        values = write_back[2]["seq_logprob_error"]
+        assert values.dtype == torch.float32 and values.shape == (2,)
+        assert values[0].isnan() and values[1].item() == 0.5
+
+    @pytest.mark.parametrize(
+        ("row_kwargs", "row_order", "name"),
+        [
+            ({"sample_rows": [0.5]}, None, "seq_logprob_error"),
+            ({"sample_rows": [0.5]}, [1, 0], "seq_logprob_error"),
+            ({"sample_rows": []}, None, "seq_logprob_error"),
+            ({"curr_logprob_rows": []}, None, "curr_logprobs"),
+        ],
+    )
+    def test_row_count_mismatch_fails_loudly(self, row_kwargs, row_order, name):
+        w = _SplitStubWorker(
+            fetched={"input_ids": torch.zeros(2, 3, dtype=torch.long)},
+            row_order=row_order,
+            **row_kwargs,
+        )
+        with pytest.raises(RuntimeError, match=f"{name} rows"):
+            w.train_microbatch_presharded(meta=_meta())
 
     def test_mismatched_keep_mask_fails_loudly(self):
         w = _SplitStubWorker(

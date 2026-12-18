@@ -35,6 +35,7 @@ pre-publication ``route_assembly:<reason>`` rejection.
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import time
 from collections import Counter, defaultdict
@@ -76,7 +77,7 @@ from nemo_rl.data_plane.tq_token_sink import (
 )
 from nemo_rl.environments.call_selection import LENGTH_FINISH_REASONS
 from nemo_rl.experience.metric_utils import calculate_single_metric, pct
-from nemo_rl.experience.payload import pack_payload
+from nemo_rl.experience.payload import pack_payload, reward_component_columns
 from nemo_rl.experience.reward_penalties import (
     CAPTURE_PENALTIES,
     FinalizedReward,
@@ -495,6 +496,34 @@ class RolloutReassembler:
         # Decodes generations for the malformed-think-tag string check.
         self._tokenizer = tokenizer
         self._thinking_tags = thinking_tags
+        self._thinking_markers = None
+        if (
+            reward_penalty_config is not None
+            and reward_penalty_config.penalize_malformed_think_tag
+        ):
+            # Importing the generation package also loads the vLLM workers.
+            from nemo_rl.models.generation.openai_server_utils import (
+                thinking_marker_ids,
+            )
+
+            ids = thinking_marker_ids(tokenizer, thinking_tags or ())
+            cfg = reward_penalty_config.token_ids
+            if ids is None:
+                reason = "the tokenizer lacks single-token thinking tags"
+            elif ids.turn_end is None:
+                reason = "the tokenizer lacks <|im_end|>"
+            elif cfg is None or (cfg.think_open, cfg.think_close) != (
+                ids.open,
+                ids.close,
+            ):
+                reason = f"reward_penalties.token_ids must match think_open={ids.open} and think_close={ids.close}"
+            else:
+                reason = None
+                self._thinking_markers = ids
+            if reason:
+                logging.getLogger(__name__).warning(
+                    "Thinking-cutoff close credit is off because %s.", reason
+                )
         self._effort_config = effort_config
         self._dp_client = dp_client
         self._partition_id = partition_id
@@ -640,6 +669,11 @@ class RolloutReassembler:
             NotImplementedError,
         ) as error:
             return rejected(f"rebuild_failed:{error}", staging_keys)
+        cutoff_call_ids = frozenset(
+            call_id
+            for call_id, _, _ in row.link_spans
+            if records_by_call[call_id].finish_reason in LENGTH_FINISH_REASONS
+        )
         penalty_counts: dict[str, int] = {}
         reward_metrics: dict[str, float] = {}
         # Forest applies shaping once, using the scored call rather than an arbitrary
@@ -661,6 +695,8 @@ class RolloutReassembler:
                     link_spans=reward_spans,
                     decode=self._decode if self._tokenizer is not None else None,
                     thinking_tags=self._thinking_tags,
+                    thinking_markers=self._thinking_markers,
+                    cutoff_call_ids=cutoff_call_ids,
                 )
             except ValueError as error:
                 return rejected(f"reward_processing:{error}", staging_keys)
@@ -675,6 +711,8 @@ class RolloutReassembler:
                 link_spans=row.link_spans,
                 decode=self._decode if self._tokenizer is not None else None,
                 thinking_tags=self._thinking_tags,
+                thinking_markers=self._thinking_markers,
+                cutoff_call_ids=cutoff_call_ids,
             )
         weight_versions = [record.weight_version for record in parsed.manifest]
         min_wv, max_wv = min(weight_versions), max(weight_versions)
@@ -969,6 +1007,7 @@ class RolloutReassembler:
         logical_selections: Optional[list[RolloutSelection]] = None,
         reward_checks: Optional[list[RewardChecks | None]] = None,
         reward_log_contexts: Optional[list[RewardLogContext | None]] = None,
+        reward_components: Optional[list[Optional[dict[str, float]]]] = None,
     ) -> FinalizedGroup:
         """Publish one prompt group, with optional physical rows per logical owner.
 
@@ -989,6 +1028,10 @@ class RolloutReassembler:
         truncation, including the dispatcher's selection length-stop flag.
         ``rollout_category`` carries the prompt's telemetry category onto every
         canonical row, including masked placeholders.
+        ``reward_components`` is each rollout's ``Completion.reward_components``;
+        every row, placeholders included, publishes them as ``reward/<name>``
+        columns the way ``record_to_train_batch`` does. A rollout that lacks a
+        component another rollout of the group has gets 0.0 for it.
         """
         assert len(rollout_ids) == len(receipts) == len(rewards) == len(mask_sample), (
             "rollout_ids, receipts, rewards, and mask_sample must be parallel"
@@ -1019,6 +1062,25 @@ class RolloutReassembler:
         )
         if logical_selections is not None and loss_multiplier != 1.0:
             raise ValueError("Forest currently requires unit dataset loss_multiplier")
+        components_by_rollout = (
+            tuple(reward_components)
+            if reward_components is not None
+            else (None,) * len(rollout_ids)
+        )
+        assert len(components_by_rollout) == len(rollout_ids), (
+            "reward_components must be one per rollout"
+        )
+        # Capture rollouts are sealed one at a time, so a rollout whose verifier
+        # omitted its components, or one restored from schema 11 or earlier, has none: fill 0.0.
+        names = sorted({name for c in components_by_rollout if c for name in c})
+        component_columns = reward_component_columns(
+            [
+                {name: (c or {}).get(name, 0.0) for name in names} or None
+                for c in components_by_rollout
+            ]
+        )
+        if component_columns and logical_selections is not None:
+            raise ValueError("Forest rows do not carry reward components")
         _group_t0 = time.perf_counter()
         logical = None
         if logical_selections is None:
@@ -1299,6 +1361,7 @@ class RolloutReassembler:
             logical=logical,
             canonical_sample_ids=canonical_sample_ids,
             loss_multiplier=loss_multiplier,
+            component_columns=component_columns,
         )
         # Length metrics are already pooled in finalize/length_penalty/*_sum.
         # Keep them separate from token metrics.
@@ -1384,6 +1447,7 @@ class RolloutReassembler:
         logical: Optional[_LogicalRows],
         canonical_sample_ids: list[str],
         loss_multiplier: float,
+        component_columns: dict[str, torch.Tensor],
     ) -> FinalizedGroup:
         """Shared ordinary/Forest tensorization, single publication, and cleanup."""
         valid_rows = [row for row in rows if row.valid]
@@ -1496,6 +1560,7 @@ class RolloutReassembler:
             TRUNCATED: torch.tensor(
                 self._truncated_flags(rows, logical), dtype=torch.bool
             ),
+            **component_columns,
         }
         if sampler_topk_token_ids is not None:
             train_batch[SAMPLER_TOPK_TOKEN_IDS_FIELD] = sampler_topk_token_ids

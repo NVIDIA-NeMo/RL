@@ -270,6 +270,17 @@ def test_teacher_worker_group_turns_off_the_student_manual_gc(monkeypatch):
     assert policy_config["megatron_cfg"]["manual_gc"] is True
 
 
+def test_teacher_worker_group_clears_student_freeze_params_regex(monkeypatch):
+    """Inference-only teachers clear student freeze_params_regex so setup never fails on 0 matches."""
+    policy_config = _student_policy_config_with_manual_gc()
+    policy_config["megatron_cfg"]["freeze_params_regex"] = r"^mtp\."
+
+    cfg = _build_teacher_cfg(monkeypatch, policy_config, megatron_cfg_overrides={})
+
+    assert cfg["megatron_cfg"]["freeze_params_regex"] is None
+    assert policy_config["megatron_cfg"]["freeze_params_regex"] == r"^mtp\."
+
+
 def test_teacher_worker_group_rejects_manual_gc_on_a_teacher(monkeypatch):
     with pytest.raises(ValueError, match="manual_gc is not supported on teachers"):
         _build_teacher_cfg(

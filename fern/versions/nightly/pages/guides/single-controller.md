@@ -13,17 +13,19 @@ The Single-Controller (SC) path is an alternative async GRPO and PPO runtime tha
 The SC path is launched via a dedicated entrypoint:
 
 ```bash
-uv run examples/run_grpo_single_controller.py --config <your-sc.yaml>
+uv run examples/run_single_controller.py --config <your-sc.yaml>
 ```
 
-`run_grpo_single_controller.py` mirrors `run_grpo.py` for config loading — the same YAML files apply — but requires a few settings the legacy path does not. The default exemplar lives at [examples/configs/grpo_math_1B_megatron_single_controller.yaml](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/grpo_math_1B_megatron_single_controller.yaml); the PPO one at [examples/configs/ppo_math_1B_megatron_single_controller.yaml](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/ppo_math_1B_megatron_single_controller.yaml).
+`run_single_controller.py` mirrors `run_grpo.py` for config loading — the same YAML files apply — but requires a few settings the legacy path does not. The default exemplar lives at [examples/configs/grpo_math_1B_megatron_single_controller.yaml](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/grpo_math_1B_megatron_single_controller.yaml); the PPO one at [examples/configs/ppo_math_1B_megatron_single_controller.yaml](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/ppo_math_1B_megatron_single_controller.yaml).
 
 ### AutoModel full-batch baseline
 
-AutoModel supports the initial text GRPO baseline: dense and MoE full-parameter FSDP2, TP=1, CP>=1, fixed microbatches, disaggregated async vLLM, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step` for full-batch execution.
+AutoModel supports the initial text GRPO baseline: dense and MoE full-parameter FSDP2, TP=1, CP>=1, fixed microbatches, disaggregated async vLLM or SGLang, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step` for full-batch execution.
 Packing, dynamic batching, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, dynamic sampling, and token capture are not enabled in this stage.
 Both prompt-drop budgets must be zero.
 Explicit unsupported settings fail at setup.
+
+With the current SGLang pin (`sglang-miles@3003d70f`), BF16 MoE models that auto-select `flashinfer_trtllm` on GB200 (for example, Qwen3/Qwen3.5, NemotronH, and GLM-4 MoE) require `policy.generation.sglang_cfg.moe_runner_backend: triton` for hot refit.
 
 Expert parallelism uses the existing AutoModel MoE path; SC does not impose EP=1.
 Configure `policy.automodel_cfg.expert_parallel_size` and a compatible dispatcher for the model and allocated training GPUs.
@@ -165,7 +167,7 @@ Qwen3.5 EP16 has not met the declared 1% gradient-difference limit; long-run rew
 
 ## Reward penalties and effort shaping with token capture
 
-With NeMo-Gym and `token_capture.enabled: true`, the following existing settings work the same way as in non-capture rollouts:
+With NeMo-Gym and `token_capture.enabled: true`, use the following settings to check rewards and shape them by effort level.
 
 ```yaml
 reward_penalties:
@@ -186,7 +188,13 @@ env:
 
 The manager checks the scored `response.output` and classifies the original prompt using the last user message. The finalizer shapes the raw reward using **the terminal call's generated length**, then sets it to `0.0` if any enabled penalty matches, including when the shaped reward is negative. Unwanted IDs are checked across all selected generated spans, including terminal tokens (under Forest training, the scored segment's spans up to the scored call, plus every other segment with `token_capture.forest.penalty_scope: all_segments`; see [context compaction](/guides/context-compaction)); prompt, tool, and abandoned-branch tokens do not count. The final-function-call exception for empty answers is preserved. Token IDs, logprobs, and training masks keep their existing behavior.
 
-The malformed think-tag check runs on each generated span. When think-tag IDs are configured or each tag is a single token, the tag counts must match the thinking mode set by the prompt; the decoded text must also contain no open tag and at most one close tag. Gym's message-level `has_malformed_thinking` flag is not used with capture. Non-finite generation logprobs are rejected at staging, and the rollout is masked as `capture_poisoned`.
+The malformed think-tag check runs on each generated span. When think-tag IDs are configured or each tag is a single token, a balanced prompt allows no generated tags. One unmatched opening tag requires exactly one closing tag. Other imbalances fail. The decoded text must also contain no opening tag and at most one closing tag. Gym's message-level `has_malformed_thinking` flag is not used with capture.
+
+**Length cutoffs with token capture.** If a call reaches its output limit inside a thinking block, the next verified prompt can supply the missing close. Its new tokens must begin with the adjacent pair `</think><|im_end|>`, the tokenizer's thinking markers must match the penalty IDs, and both calls must have generated tokens. The checker counts the close once for the preceding call. It remains a prompt token and receives no training loss.
+
+Prompt splicing accepts any configured turn-end token when both template renders place the closing tag immediately before the same turn end. Reward recovery requires the stricter ChatML pair above. When the malformed-tag penalty is enabled, the reassembler warns at initialization if it cannot verify the thinking tags, the turn end, or the configured token IDs. Templates such as `qwen3_history.jinja` insert separators between the markers and do not qualify. A missing close on the final call still incurs the penalty. Without token capture, a later prompt cannot repair a missing close for reward scoring.
+
+Non-finite generation logprobs are rejected at staging, and the rollout is masked as `capture_poisoned`.
 
 Both paths share the classification, text checks, token membership check, and shaping formula. For low-effort prompts:
 
@@ -615,7 +623,7 @@ The [legacy async GRPO](/guides/async-grpo) (`grpo.async_grpo.enabled: true` und
 
 |                  | Legacy async GRPO                        | Single-Controller                                                                    |
 | ---------------- | ---------------------------------------- | ------------------------------------------------------------------------------------ |
-| Entrypoint       | `run_grpo.py`                            | `run_grpo_single_controller.py`                                                      |
+| Entrypoint       | `run_grpo.py`                            | `run_single_controller.py`                                                      |
 | Data-plane       | Direct actor RPC                         | TransferQueue (`data_plane.enabled: true` required)                                  |
 | Rollout batching | Full-batch `AsyncTrajectoryCollector`    | Per-prompt `RolloutManager.generate_and_push` into a group-granular `TQReplayBuffer` |
 | Staleness policy | Single knob (`max_trajectory_age_steps`) | Pluggable `StalenessSampler` (`in_order` / `weight_fifo` / `ready_first` / `windowed` / `queue_recycle` / `custom`) |
@@ -623,7 +631,7 @@ The [legacy async GRPO](/guides/async-grpo) (`grpo.async_grpo.enabled: true` und
 
 ### Migrating a legacy async config
 
-SC reads its async knobs from `async_rl:` and **requires `grpo.async_grpo: null`** (or `ppo.async_ppo: null` on a PPO run) — `run_grpo_single_controller.py` raises if a legacy block is still present, so null it out when porting rather than leaving it in place.
+SC reads its async knobs from `async_rl:` and **requires `grpo.async_grpo: null`** (or `ppo.async_ppo: null` on a PPO run) — `run_single_controller.py` raises if a legacy block is still present, so null it out when porting rather than leaving it in place.
 
 Do not carry `max_num_epochs: -1` across either. [ppo.md](/guides/ppo#asynchronous-ppo) requires that value for legacy async PPO, but SC has no `-1` convention: the rollout pump gates on `_current_epoch < max_num_epochs`, so any non-positive value trains zero steps and exits successfully. Setup rejects it — set a positive `max_num_epochs` and bound the run with `max_num_steps`.
 
@@ -660,10 +668,10 @@ The SC path is still under active development. Feature gaps are tracked in [issu
   Compaction, mixed image/video conversations, native audio, video token pruning, static tiling (`image_num_patches`), other processor families, and `token_capture.defer_routed_experts_to_policy: true` are not supported.
 - Multi-Teacher On-Policy Distillation (MOPD) is supported for text-only NeMo Gym rollouts; multimodal/VLM MOPD is not yet supported. See [Multi-Teacher On-Policy Distillation](/about/algorithms/mopd#running-mopd).
 - Multi-reward native environments (for example `math_multi_reward`) are supported: the rollout payload carries one `reward/<name>` column per reward component, and `total_reward` is their sum.
-- GDPO (`grpo.adv_estimator.name: gdpo`) is supported for multi-reward native environments and for NeMo Gym rollouts. See [GDPO](/guides/grpo#gdpo-group-reward-decoupled-normalization-policy-optimization-for-multi-reward-rl-optimization).
-  - Payload and batching: the rollout payload carries one `reward/<name>` column per reward component (for NeMo Gym, per entry of the verifier's `reward_components`), and the advantage stage reads every such column. SC preserves the verifier's scalar `reward` independently of the named scores. GDPO needs the full batch (see [Sampler modes](#sampler-modes)).
+- GDPO (`grpo.adv_estimator.name: gdpo`) is supported for multi-reward native environments and for NeMo Gym rollouts, with or without token capture. See [GDPO](/guides/grpo#gdpo-group-reward-decoupled-normalization-policy-optimization-for-multi-reward-rl-optimization).
+  - Payload and batching: the rollout payload carries one `reward/<name>` column per reward component (for NeMo Gym, per entry of the verifier's `reward_components`), and the advantage stage reads every such column. SC preserves the verifier's scalar `reward` independently of the named scores. With token capture the components travel with each rollout's receipt through the recovery ledger, and the finalizer publishes them on every row, placeholders included. GDPO needs the full batch (see [Sampler modes](#sampler-modes)).
   - Setup rejections:
-    - `token_capture.enabled: true` — token capture does not preserve per-component rewards.
+    - `token_capture.forest.enabled: true` — forest training requires token-level GRPO or PPO with GAE.
     - Scalar-only reward adjustments (`grpo.reward_shaping.enabled: true`, `grpo.length_penalty`, any `reward_penalties.penalize_*` flag, and active `env.nemo_gym.effort_levels`) — these adjust only the scalar reward, which GDPO does not read.
     - `loss_fn.use_kl_in_reward: true` with positive `loss_fn.reference_policy_kl_penalty` — GDPO does not apply KL to reward.
 - Train backend: Megatron supports the configurations described in this guide.
@@ -671,7 +679,7 @@ The SC path is still under active development. Feature gaps are tracked in [issu
 - Generation backend: vLLM, Megatron and SGLang generation are supported.
   - vLLM: non-colocated only. It can also serve through Dynamo (`policy.generation.dynamo: true`); see [Dynamo serving](/guides/dynamo-generation).
   - Megatron: both non-colocated and colocated modes.
-  - SGLang: non-colocated, native rollout path only. Setup requires `sglang_fault_tolerance_config.use_fault_tolerance: false`, `async_rl.generation_fleet_health.enabled: false` and `async_rl.generation_fleet_health.refit_timeout_s: null`; see [grpo_math_1B_sglang_single_controller.yaml](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/grpo_math_1B_sglang_single_controller.yaml).
+  - SGLang: non-colocated, native rollout path only, with either Megatron or AutoModel policy workers. Setup requires `sglang_fault_tolerance_config.use_fault_tolerance: false`, `async_rl.generation_fleet_health.enabled: false` and `async_rl.generation_fleet_health.refit_timeout_s: null`; see the [Megatron example](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/grpo_math_1B_sglang_single_controller.yaml) and [AutoModel example](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/grpo_math_1B_automodel_sglang_single_controller.yaml).
   - TRT-LLM has not been tested on SC.
 - [Training-time validation](#training-time-validation) is supported for GRPO with native environments or NeMo Gym and direct, non-colocated vLLM generation.
 - (PPO without `token_capture.forest.enabled`) Rollout drop budgets — `async_rl.rollout_failure.max_skipped_prompts` and `max_consecutive_dropped_prompts` must both be `0`. A drop shortens the step, but each critic epoch must contain exactly `value.train_global_batch_size` samples in either value-training mode, so setup rejects a non-zero budget. A Forest PPO critic trains on the step's actual row count, so a non-zero budget is accepted there. The resiliency layer stays available on GRPO.
@@ -704,7 +712,9 @@ Validation logs its metrics under `validation/` and writes completion records to
 
 Set `async_rl.log_full_train_data: true` to write every consumed sample to the logger directory, as Parquet chunks by default (see `async_rl.debug_writer` below). This is independent of `env.should_log_nemo_gym_responses` and OPD diagnostics. Dumps retain masked samples and include full token IDs, token/sample loss masks, final clipped advantages, rewards, sample IDs and metadata, generation logprobs, and the student/teacher logprobs when computed. Only padding beyond `input_lengths` is removed; response content is not capped. The `json` writer uses the legacy singleton-batch JSONL shape. Chunks stream through `.jsonl.partial` files; the final name is published only after the optimizer step completes. A partial file is not proof of a completed training step.
 
-The default `async_rl.debug_writer.target: parquet` selects `ParquetDebugWriter`: it writes each chunk as a Parquet file under `train_data_parquet/step-<N>/` in the logger directory, adds reference logprobs and PPO values/returns when computed, and publishes `_manifest.json` in the step directory after the optimizer step. Read only the files the manifest lists; the chunks alone are not proof of a completed step. It needs `pyarrow` and a log directory shared by the workers and the controller. To store the dump elsewhere, set `target` to the dotted import path of a `DebugWriter` subclass, for example `my_pkg.my_module.MyWriter`; any other keys under `async_rl.debug_writer` are passed to its constructor after `log_dir` and `shard_id`. The class implements `_write_chunk`, which receives each validated chunk as tensors, and `_publish_step`, and may override `close`, which the controller calls once at shutdown. It is built on the controller and on every advantage shard, so it must be importable in each of those processes.
+Each row also gets the loss's training-forward outputs, read from the loss rather than from an extra pass: `curr_logprobs`, the per-token logprobs, and `seq_logprob_error`, the per-row train-vs-rollout error that the in-loss sequence filter compares with its threshold (`NaN` in Parquet, `null` in JSON for a row with no valid tokens). `curr_logprobs` is unmasked, so it is present for rows the loss masks; `seq_logprob_error` uses the incoming `sample_mask` (before the in-loss sequence filter), so rows rejected by the in-loss filter keep their error while rows already masked before the loss get `NaN`/`null`. The policy workers write them back to the data plane during the training microbatches. After the optimizer step, and before the rows are cleared, the dump adds them to the rows the advantage stage already wrote. These are late columns. The JSON writer adds them to each row before it publishes the file. The Parquet writer puts them in separate `late-step-*.parquet` files that the manifest lists under `late_files`; join them to the `files` rows on `sample_id`. A late file holds only `step`, `sample_id` and the late columns, so take `input_lengths` from the chunk file. For a row whose chunk had no valid training tokens, `curr_logprobs` is empty and `seq_logprob_error` is `NaN` in Parquet (`null` in JSON). A step without a policy update, such as a warmup step, has no late columns. They are not written with `on_policy_distillation.full`, or with PPO when `ppo.ppo_epochs` is greater than 1, because each later epoch would overwrite them with post-update values. Those runs keep `prev_logprobs`. To add another output, change only the loss: declare it in `row_output_kinds` as `"token"` (a `[S - 1]` float32 tensor per row) or `"sample"` (one float per row), and return its rows under `ROW_OUTPUTS_KEY` in the metrics. The TransferQueue registration, the worker write-back and both writers follow the declaration. A new per-token column is stored padded; `curr_logprobs` is listed in the codec's token-aligned fields, so it is stored jagged.
 
-The per-step `timing/train/train_data_dump` metric reports wall-clock seconds summed across chunk preparation/writes and final-file publication. Chunk dump time is also included in `advantage_calculation`; these timings overlap.
+The default `async_rl.debug_writer.target: parquet` selects `ParquetDebugWriter`: it writes each chunk as a Parquet file under `train_data_parquet/step-<N>/` in the logger directory, adds reference logprobs and PPO values/returns when computed, and publishes `_manifest.json` in the step directory after the optimizer step. Read only the files the manifest lists; the chunks alone are not proof of a completed step. It needs `pyarrow` and a log directory shared by the workers and the controller. To store the dump elsewhere, set `target` to the dotted import path of a `DebugWriter` subclass, for example `my_pkg.my_module.MyWriter`; any other keys under `async_rl.debug_writer` are passed to its constructor after `log_dir` and `shard_id`. The class implements `_write_chunk`, which receives each validated chunk as tensors; `_write_late_chunk`, which receives the late columns of rows already written, in the same order; and `_publish_step(step, receipts, late_receipts)`, which publishes both together. It may override `close`, which the controller calls once at shutdown. It is built on the controller and on every advantage shard, so it must be importable in each of those processes.
+
+The per-step `timing/train/train_data_dump` metric reports wall-clock seconds summed across chunk preparation/writes, the late-column reads after the optimizer step, and final-file publication. The late-column reads run after training and before the step's rows are cleared, so they add to the step time. Chunk dump time is also included in `advantage_calculation`; these timings overlap.
 
