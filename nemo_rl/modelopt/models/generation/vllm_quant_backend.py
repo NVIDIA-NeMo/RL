@@ -52,10 +52,10 @@ class VllmQuantInternalWorkerExtension(VllmInternalWorkerExtension):
         config = getattr(hf_config, "quantization_config", None)
         return modelopt_kv_cache_format(config) if config else None
 
-    def _supports_fp8_kv_cache_refit(self, transport: WeightUpdateTransport) -> bool:
+    def _refits_kv_scales_natively(self, transport: WeightUpdateTransport) -> bool:
         return (
             transport in ("ipc", "collective")
-            and self._modelopt_kv_cache_format() == "FP8"
+            and self._modelopt_kv_cache_format() is not None
         )
 
     @contextmanager

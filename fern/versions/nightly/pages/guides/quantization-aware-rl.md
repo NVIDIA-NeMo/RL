@@ -91,7 +91,7 @@ NVFP4 K/V quantization has shown training-quality degradation in current experim
 
 These recipes enable only the attention K/V quantizers, isolating K/V fake quantization from weight and other activation quantization. To combine K/V quantization with other formats, define all required quantizers in a single recipe.
 
-This fake-quant path does not enable vLLM's native KV-cache storage: leave `policy.generation.real_quant` unset and keep `kv_cache_dtype: auto`. To store K/V natively with the same recipes, see [Native FP8 and NVFP4 KV Caches](#native-fp8-and-nvfp4-kv-caches-draft).
+This fake-quant path does not enable vLLM's native KV-cache storage: leave `policy.generation.real_quant` unset and keep `kv_cache_dtype: auto`. To store K/V natively with the same recipes, see [Native FP8 and NVFP4 KV Caches](#native-fp8-and-nvfp4-kv-caches).
 
 ## ModelOpt Layer Spec Toggle
 
@@ -158,11 +158,9 @@ NVFP4 W4A4 and W4A16 are supported recipe examples of this general path; see the
 
 For NVFP4 MoE refit, the resolved vLLM backend must be `VLLM_CUTLASS`, `FLASHINFER_TRTLLM`, `FLASHINFER_CUTLASS`, `FLASHINFER_CUTEDSL_BATCHED`, or `MARLIN`. Other backends are rejected at model load because their CUDA-graph scale storage is not preserved by the refit integration. This restriction also applies when CUDA graphs are disabled.
 
-### Native FP8 and NVFP4 KV Caches (Draft)
+### Native FP8 and NVFP4 KV Caches
 
 ModelOpt KV quantizers can also select native FP8 or NVFP4 cache storage with `real_quant: true`, either alongside quantized weights or with BF16 weights. Keep `generation.quant_cfg: null`, `generation.vllm_cfg.precision: bfloat16`, and `generation.vllm_cfg.kv_cache_dtype: auto`; the policy-produced `quantization_config` selects the native cache format. The existing dynamic per-token/head FP8 and simulated KV paths above retain their own configuration.
-
-**Requires:** the pinned Megatron-Bridge (`7f89226`) includes [#6726](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/6726), [#7057](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/7057), [#7304](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/7304) (query-quantizer export) and [#7329](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/7329) (`fp8_upcast` NVFP4 KV export). The pinned ModelOpt (`a5a141483`) includes [ModelOpt #3121](https://github.com/NVIDIA/Model-Optimizer/pull/3121), [#3732](https://github.com/NVIDIA/Model-Optimizer/pull/3732) and [#3796](https://github.com/NVIDIA/Model-Optimizer/pull/3796).
 
 For KV-only quantization, use the recommended constant-amax policy recipes, `kv_cache_fp8.yaml` (FP8) or `kv_cache_nvfp4_constant.yaml` (NVFP4); `kv_cache_nvfp4.yaml` exports calibrated NVFP4 scales instead. For example:
 
@@ -185,7 +183,7 @@ To combine weight and KV quantization, enable the K/V quantizers in the same pol
 
 Each complete refit carries Q/K/V scale companions through the existing weight stream. Native vLLM reload updates the persistent attention buffers. Changed scales invalidate cached launch coefficients and recapture CUDA graphs after the KV cache wakes up. Unchanged scales reuse graphs, except with attention/output quantization fusion, whose weight-side scale caches require recapture after each refit.
 
-This draft targets standard attention; MLA is unsupported. Learner P (the softmax output) QDQ remains deferred, so this does not establish exact learner/inference attention parity. On Blackwell, vLLM's NVFP4 KV kernels also round the attention output to FP8, which these recipes do not simulate. Combined W4A16 plus native FP8 or NVFP4 KV GRPO has run on the current stack; resume at the current pins, multi-seed convergence and performance qualification remain pending.
+Native KV caches support standard attention; MLA is unsupported. Learner P (the softmax output) QDQ remains deferred, so this does not establish exact learner/inference attention parity. On Blackwell, vLLM's NVFP4 KV kernels also round the attention output to FP8, which these recipes do not simulate. Combined W4A16 plus native FP8 or NVFP4 KV GRPO has run on the current stack; resume at the current pins, multi-seed convergence and performance qualification remain pending.
 
 ### Minimal Configuration
 

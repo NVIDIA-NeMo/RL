@@ -101,7 +101,7 @@ The policy's canonical ModelOpt metadata selects symmetric FP8 or NVFP4 KV stora
 
 At refit setup, every rollout rank validates its mapped attention-scale coverage, so a bad plan fails before any transfer. After reload, ranks check stable native buffer addresses and that vLLM's processed scales are finite and positive, then agree on graph invalidation. Changed scales clear cached attention launch coefficients and recapture native graphs with weights and KV awake. Attention/output quantization fusion also caches a weight-side output scale, so it requires invalidation after every complete refit. Other unchanged-scale refits reuse graphs.
 
-This consumer requires Bridge [online KV export #6726](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/6726), [KV-cache scales in quantized HF checkpoints #7057](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/7057) and, for the `fp8_upcast` NVFP4 recipes, [#7329](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/7329); the current pin includes all three. ModelOpt's current pin contains the stateless constant-amax functional capture support. See the [usage and qualification limits](/guides/quantization-aware-rl#native-fp8-and-nvfp4-kv-caches-draft).
+See the [usage and qualification limits](/guides/quantization-aware-rl#native-fp8-and-nvfp4-kv-caches).
 
 ## Limitations
 
