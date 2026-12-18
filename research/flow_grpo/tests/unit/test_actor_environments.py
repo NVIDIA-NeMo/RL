@@ -38,6 +38,7 @@ def test_policy_worker_accepts_builder_topology():
 
 def test_actors_select_research_project(monkeypatch):
     monkeypatch.delenv("NEMO_RL_PY_EXECUTABLES_SYSTEM", raising=False)
+    monkeypatch.delenv("UV_FROZEN", raising=False)
     for worker in (POLICY_WORKER, REWARD_WORKER):
         monkeypatch.setitem(ACTOR_ENVIRONMENT_REGISTRY, worker, "previous")
     register_actor_environments()

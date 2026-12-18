@@ -50,8 +50,8 @@ print("[Megatron-Core/Megatron-Bridge imports successful]")
 EOF
 
 # Sync just to return the environment to the original base state
-uv sync --link-mode symlink --locked --no-install-project
-uv sync --link-mode symlink --locked --extra vllm --no-install-project
-uv sync --link-mode symlink --locked --extra mcore --no-install-project
-uv sync --link-mode symlink --locked --all-groups --no-install-project
+uv sync --link-mode symlink ${NRL_UV_LOCK_FLAG:---locked} --no-install-project
+uv sync --link-mode symlink ${NRL_UV_LOCK_FLAG:---locked} --extra vllm --no-install-project
+uv sync --link-mode symlink ${NRL_UV_LOCK_FLAG:---locked} --extra mcore --no-install-project
+uv sync --link-mode symlink ${NRL_UV_LOCK_FLAG:---locked} --all-groups --no-install-project
 echo Success
