@@ -8631,69 +8631,6 @@
       "name": "bad-argument-type",
       "concise_description": "Argument `GenerationConfig` is not assignable to parameter `config` with type `VllmConfig` in function `nemo_rl.models.generation.vllm.vllm_generation.VllmGeneration.__init__`",
       "severity": "error"
-    },
-    {
-      "column": 31,
-      "path": "tools/refit_verifier.py",
-      "name": "bad-index",
-      "concise_description": "Cannot index into `list[Any]`",
-      "severity": "error"
-    },
-    {
-      "column": 31,
-      "path": "tools/refit_verifier.py",
-      "name": "unsupported-operation",
-      "concise_description": "`None` is not subscriptable",
-      "severity": "error"
-    },
-    {
-      "column": 21,
-      "path": "tools/refit_verifier.py",
-      "name": "bad-index",
-      "concise_description": "Cannot index into `list[Any]`",
-      "severity": "error"
-    },
-    {
-      "column": 21,
-      "path": "tools/refit_verifier.py",
-      "name": "unsupported-operation",
-      "concise_description": "`None` is not subscriptable",
-      "severity": "error"
-    },
-    {
-      "column": 25,
-      "path": "tools/refit_verifier.py",
-      "name": "bad-index",
-      "concise_description": "Cannot index into `list[Any]`",
-      "severity": "error"
-    },
-    {
-      "column": 25,
-      "path": "tools/refit_verifier.py",
-      "name": "unsupported-operation",
-      "concise_description": "`None` is not subscriptable",
-      "severity": "error"
-    },
-    {
-      "column": 22,
-      "path": "tools/refit_verifier.py",
-      "name": "bad-index",
-      "concise_description": "Cannot index into `list[Any]`",
-      "severity": "error"
-    },
-    {
-      "column": 22,
-      "path": "tools/refit_verifier.py",
-      "name": "unsupported-operation",
-      "concise_description": "`None` is not subscriptable",
-      "severity": "error"
-    },
-    {
-      "column": 23,
-      "path": "tools/refit_verifier.py",
-      "name": "bad-typed-dict-key",
-      "concise_description": "TypedDict `GenerationConfig` does not have key `sglang_cfg`",
-      "severity": "error"
     }
   ]
 }

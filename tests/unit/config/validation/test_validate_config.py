@@ -61,6 +61,11 @@ def test_every_entrypoint_validates_config(entrypoint):
         ast.unparse(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)
     }
     assert "validate_config" in calls, f"{path} must call validate_config"
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+            assert ast.unparse(node.value.func).split(".")[-1] != "validate_config", (
+                f"{path} must use the model returned by validate_config"
+            )
     for name in calls:
         assert name not in {"MasterConfig", "MasterConfig.model_validate"}, (
             f"{path} must not call {name} directly"
