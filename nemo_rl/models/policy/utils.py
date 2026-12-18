@@ -1055,6 +1055,14 @@ def _check_weight_sync_results(results: list) -> None:
             )
 
 
+def materialize_refit_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    """Finish any pending DTensor redistribution before using or releasing a weight."""
+    # PyTorch exposes wait() only on async results; the wrapper type is private.
+    if hasattr(tensor, "wait"):
+        return tensor.wait()
+    return tensor
+
+
 def iter_named_tensor_buckets(
     params_generator: Iterable[tuple[str, torch.Tensor]],
     buffer_size_bytes: int,
@@ -1070,8 +1078,7 @@ def iter_named_tensor_buckets(
     bucket: list[tuple[str, torch.Tensor]] = []
     bucket_size = 0
     for name, tensor in params_generator:
-        if hasattr(tensor, "wait"):
-            tensor = tensor.wait()
+        tensor = materialize_refit_tensor(tensor)
         tensor_size = tensor.numel() * tensor.element_size()
         if bucket and bucket_size + tensor_size > buffer_size_bytes:
             yield bucket
@@ -1332,13 +1339,9 @@ def connect_rollout_engines_from_distributed(
     rollout_engines: list,
     engine_gpu_counts: list[int],
 ) -> "torch.distributed.ProcessGroup":
-    """Set up the SGLang NCCL weight-update group with trainer rank 0 as rank 0.
+    """Connect only trainer rank 0 to the SGLang NCCL weight-update group.
 
-    Only trainer rank 0 broadcasts because the AutoBridge path restores
-    full HF weights, not per-PP slices.
-
-    The caller (a trainer) must invoke this only on rank 0; other ranks must
-    not call it.
+    Both Automodel and Megatron export full HF weights on that rank.
     """
     import ray
 
@@ -1434,9 +1437,7 @@ def broadcast_hf_buckets_via_distributed_impl(
         if not bucket:
             continue
 
-        # No async-collective ``.wait()`` here — AutoBridge yields plain
-        # ``torch.Tensor`` for the Megatron path (no DTensor wrapping).
-
+        # Both Automodel and Megatron supply fully materialized HF tensors.
         names = [name for name, _ in bucket]
         dtypes = [tensor.dtype for _, tensor in bucket]
         shapes = [tensor.shape for _, tensor in bucket]
@@ -1461,8 +1462,8 @@ def broadcast_hf_buckets_via_distributed_impl(
                 )
                 for engine in rollout_engines
             ]
-            # broadcast needs contiguous buffers; AutoBridge yields views. Held
-            # in a list because with async_op=True they must outlive wait().
+            # Exported views may be noncontiguous. Keep contiguous buffers alive
+            # until every asynchronous NCCL broadcast completes.
             send_buffers = [
                 tensor.data if tensor.data.is_contiguous() else tensor.data.contiguous()
                 for _, tensor in bucket
