@@ -204,3 +204,15 @@ def test_generator_client_reuses_an_existing_client() -> None:
     assert generator_client(client) is client
     assert generator_client(client.api) is client
     assert generator_client(backend).local() is backend
+
+
+def test_a_host_reports_the_world_size_a_backend_leaves_unset() -> None:
+    class Unsized(_Generation):
+        def get_inference_world_size(self) -> None:
+            return None
+
+    assert describe_generation(Unsized()).world_size is None
+    assert describe_generation(Unsized(), world_size=4).world_size == 4
+    # A backend's own answer wins over the host's.
+    assert describe_generation(_Generation(), world_size=8).world_size == 4
+    assert local_generator(Unsized(), world_size=2).info.world_size == 2

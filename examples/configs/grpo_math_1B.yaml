@@ -552,6 +552,9 @@ policy:
     # Non-colocated vLLM, Megatron or TensorRT-LLM (routed MoE experts, pure EP)
     # generation supports nccl_reshard (M-to-N).
     refit_transport: null
+    # Train against generator(s) served by other jobs (examples/run_component.py).
+    # null: generation runs in this job.
+    remote: null
     # LoRA refit representation for vLLM. Native keeps A/B factorized and is
     # the correctness-first default; merged materializes full W + BA weights.
     lora_refit_mode: native

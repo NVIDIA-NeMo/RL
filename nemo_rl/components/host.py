@@ -25,15 +25,29 @@ local-only operations (see ``TrainerAPI``).
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
+import logging
 import os
 import signal
 import threading
 from contextlib import ExitStack
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 SERVABLE_ROLES = ("generator",)
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class BuiltComponent:
+    """A component's in-process client, and whether its backend already stopped."""
+
+    client: Any
+    # Set once the role API's shutdown() ran, so cleanup does not repeat it.
+    backend_stopped: threading.Event = field(default_factory=threading.Event)
 
 
 def build_component(
@@ -45,7 +59,7 @@ def build_component(
     num_nodes: int,
     gpus_per_node: int,
     resources: ExitStack,
-) -> Any:
+) -> BuiltComponent:
     """Build a backend for ``role`` and return its in-process client.
 
     Cleanup (backend, placement groups) is registered on ``resources``.
@@ -59,6 +73,10 @@ def build_component(
     from nemo_rl.algorithms.single_controller_utils.entrypoint_utils import (
         configure_generation,
         load_recipe,
+    )
+    from nemo_rl.algorithms.single_controller_utils.setup import (
+        finish_generation_config,
+        validate_generation_settings,
     )
     from nemo_rl.algorithms.utils import get_tokenizer
     from nemo_rl.components.local import local_generator
@@ -84,7 +102,15 @@ def build_component(
     if config.policy.get("is_vlm"):
         raise ValueError("Serving a VLM generator is not supported yet")
     tokenizer = get_tokenizer(config.policy["tokenizer"])
+    # The steps run_single_controller and setup_single_controller take, in their
+    # order, before either builds an engine.
     configure_generation(config, tokenizer, simulator=None)
+    if config.env.get("should_use_nemo_gym"):
+        from nemo_rl.environments.nemo_gym import setup_nemo_gym_config
+
+        setup_nemo_gym_config(config, tokenizer)
+    finish_generation_config(config)
+    validate_generation_settings(config)
     builder = load_backend(role, backend)
 
     init_ray()
@@ -105,8 +131,27 @@ def build_component(
     )
     resources.callback(cluster.shutdown)
     target = builder(config, cluster, tokenizer)
-    resources.callback(target.shutdown)
-    return local_generator(target)
+    built = BuiltComponent(local_generator(target, world_size=cluster.world_size()))
+    resources.callback(
+        lambda: None if built.backend_stopped.is_set() else target.shutdown()
+    )
+    return built
+
+
+def _warn_if_unauthenticated(http_host: str, api_key: str | None) -> None:
+    """Warn when the control API is reachable from the network without a key."""
+    if api_key or http_host == "localhost":
+        return
+    try:
+        if ipaddress.ip_address(http_host).is_loopback:
+            return
+    except ValueError:
+        pass  # a host name other than localhost
+    logger.warning(
+        "Component API is binding %s without an API key; shutdown, pause and "
+        "weight-group operations are reachable from the network.",
+        http_host,
+    )
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -133,44 +178,68 @@ def main(argv: list[str] | None = None) -> None:
     if args.http_host == "0.0.0.0" and not args.advertise_host:
         parser.error("--advertise-host is required when binding 0.0.0.0")
     api_key = os.environ[args.api_key_env] if args.api_key_env else None
+    _warn_if_unauthenticated(args.http_host, api_key)
 
     from nemo_rl.components.http import ComponentServer, ComponentService
 
     stopped = threading.Event()
+    phase = "building"
+
+    def _stop(*_: Any) -> None:
+        # The build takes minutes and never checks `stopped`: abort it, and let the
+        # ExitStack release what it started. Only the first signal aborts, so a second
+        # one cannot cut that cleanup short. Once serving, stop gracefully instead.
+        nonlocal phase
+        if phase == "building":
+            phase = "aborting"
+            raise KeyboardInterrupt
+        stopped.set()
+
     for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, lambda *_: stopped.set())
-    with ExitStack() as resources:
-        client = build_component(
-            args.role,
-            args.backend,
-            args.config,
-            overrides,
-            num_nodes=args.num_nodes,
-            gpus_per_node=args.gpus_per_node,
-            resources=resources,
-        )
-        service = ComponentService(
-            client,
-            role=args.role,
-            run_id=args.run_id,
-            api_key=api_key,
-            request_stop=stopped.set,
-        )
-        server = ComponentServer(service, host=args.http_host, port=args.http_port)
-        server.start()
-        # Registered last, so it runs first: stop serving before the backend goes.
-        resources.callback(server.close)
-        descriptor = {
-            **service.identity,
-            "endpoint": f"http://{args.advertise_host or args.http_host}:{server.port}",
-        }
-        if args.ready_file is not None:
-            temporary = args.ready_file.with_name(args.ready_file.name + ".tmp")
-            temporary.write_text(json.dumps(descriptor) + "\n")
-            temporary.replace(args.ready_file)
-            resources.callback(args.ready_file.unlink, missing_ok=True)
-        print(json.dumps({"event": "component_ready", **descriptor}), flush=True)
-        stopped.wait()
+        signal.signal(sig, _stop)
+    try:
+        with ExitStack() as resources:
+            built = build_component(
+                args.role,
+                args.backend,
+                args.config,
+                overrides,
+                num_nodes=args.num_nodes,
+                gpus_per_node=args.gpus_per_node,
+                resources=resources,
+            )
+            service = ComponentService(
+                built.client,
+                role=args.role,
+                run_id=args.run_id,
+                api_key=api_key,
+                request_stop=stopped.set,
+            )
+            # A shutdown() call stops the backend and, with it, this host.
+            service.on_backend_shutdown = built.backend_stopped.set
+            server = ComponentServer(service, host=args.http_host, port=args.http_port)
+            # Registered last, so it runs first: stop serving before the backend goes.
+            # Before start(), so a signal arriving during it still closes the server.
+            resources.callback(server.close)
+            server.start()
+            phase = "serving"
+            descriptor = {
+                **service.identity,
+                "endpoint": f"http://{args.advertise_host or args.http_host}:{server.port}",
+            }
+            if args.ready_file is not None:
+                temporary = args.ready_file.with_name(args.ready_file.name + ".tmp")
+                temporary.write_text(json.dumps(descriptor) + "\n")
+                temporary.replace(args.ready_file)
+                resources.callback(args.ready_file.unlink, missing_ok=True)
+            print(json.dumps({"event": "component_ready", **descriptor}), flush=True)
+            stopped.wait()
+    except KeyboardInterrupt:
+        if phase != "aborting":
+            raise
+        event = {"event": "component_stopped", "role": args.role, "served": False}
+        print(json.dumps(event), flush=True)
+        raise SystemExit(1) from None
     print(json.dumps({"event": "component_stopped", "role": args.role}), flush=True)
 
 

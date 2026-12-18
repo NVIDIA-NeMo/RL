@@ -24,7 +24,8 @@ topology (colocated vs. non-colocated) and the generation backend:
 - SGLang non-colocated -> NCCL broadcast over SGLang's own weight-update group
 """
 
-from typing import Any, Optional
+from collections.abc import Mapping
+from typing import Any, Optional, cast
 
 from nemo_rl.models.generation.constants import (
     MEGATRON_BACKEND,
@@ -32,6 +33,7 @@ from nemo_rl.models.generation.constants import (
     TRTLLM_BACKEND,
     VLLM_BACKEND,
 )
+from nemo_rl.models.generation.interfaces import GenerationConfig
 from nemo_rl.weight_sync.checkpoint_engine_config import (
     checkpoint_engine_refit_config,
 )
@@ -47,6 +49,7 @@ def create_weight_synchronizer(
     inference_cluster: Optional[Any] = None,
     refit_buffer_size_gb: Optional[float | int] = None,
     refit_timeout_s: Optional[float] = None,
+    generation_config: Optional[Mapping[str, Any]] = None,
 ) -> WeightSynchronizer:
     """Create the appropriate WeightSynchronizer for the given deployment.
 
@@ -64,6 +67,9 @@ def create_weight_synchronizer(
         refit_timeout_s: Deadline for one refit collective, after which each participating
             worker aborts its own communicator so the controller can rebuild over the
             survivors. None disarms it.
+        generation_config: The recipe's ``policy.generation``. Defaults to
+            ``generation.cfg``; required when ``generation`` is a role-API client
+            for a generator in another job, which exposes no configuration.
 
     Returns:
         A WeightSynchronizer instance appropriate for the deployment topology.
@@ -84,10 +90,15 @@ def create_weight_synchronizer(
             f"Supported backends: {sorted(_SUPPORTED_BACKENDS)}"
         )
 
-    offload_policy_before_refit = policy.cfg["offload_policy_before_refit"]
+    gen_cfg = cast(
+        GenerationConfig,
+        generation_config if generation_config is not None else generation.cfg,
+    )
+    policy_cfg = policy.cfg
+    offload_policy_before_refit = policy_cfg["offload_policy_before_refit"]
 
     checkpoint_engine_config = (
-        checkpoint_engine_refit_config(generation.cfg)
+        checkpoint_engine_refit_config(gen_cfg)
         if generation_backend == VLLM_BACKEND
         else None
     )
@@ -137,13 +148,18 @@ def create_weight_synchronizer(
         )
 
     if not colocated:
-        if train_cluster is None or inference_cluster is None:
+        # A generator in another job (a role-API client) has no cluster here; the
+        # collective synchronizer takes its world size from describe() instead.
+        from nemo_rl.components.client import ComponentClient
+
+        remote = isinstance(generation, ComponentClient)
+        if train_cluster is None or (inference_cluster is None and not remote):
             raise ValueError(
                 "train_cluster and inference_cluster are required "
                 "for non-colocated weight synchronization."
             )
 
-        if generation.cfg.get("refit_transport") == "nccl_reshard":
+        if gen_cfg.get("refit_transport") == "nccl_reshard":
             from nemo_rl.weight_sync.nccl_reshard_weight_synchronizer import (
                 NcclReshardWeightSynchronizer,
             )
