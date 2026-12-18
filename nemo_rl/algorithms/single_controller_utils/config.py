@@ -2219,7 +2219,9 @@ def _validate_automodel_dynamic_batching(master_config: MasterConfig) -> None:
     if sequence_round <= 0 or alignment <= 0 or sequence_round % alignment:
         raise ValueError(
             "AutoModel SC dynamic sequence_length_round must be positive and "
-            "divisible by make_sequence_length_divisible_by"
+            "divisible by make_sequence_length_divisible_by, got "
+            f"sequence_length_round={sequence_round} and "
+            f"make_sequence_length_divisible_by={alignment}"
         )
     padded_max = (
         math.ceil(policy["max_total_sequence_length"] / sequence_round) * sequence_round
@@ -2236,7 +2238,7 @@ def _validate_automodel_dynamic_batching(master_config: MasterConfig) -> None:
         ):
             raise ValueError(
                 f"AutoModel SC dynamic {budget_key} must fit the padded "
-                f"max_total_sequence_length ({padded_max})"
+                f"max_total_sequence_length ({padded_max}), got {dynamic.get(budget_key)}"
             )
 
 

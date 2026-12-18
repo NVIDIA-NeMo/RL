@@ -42,6 +42,7 @@ Set `train_mb_tokens` to fit the longest sequence after rounding. The same requi
 
 Dynamic batching requires MoE router bias updates to be disabled. Padding tokens can affect expert loads with both fixed and dynamic batching.
 For model implementations that support `moe_overrides`, set `policy.automodel_cfg.automodel_kwargs.moe_overrides.gate_bias_update_factor` to `0.0`. This sets the runtime attribute `Gate.bias_update_factor`. Qwen3.5 MoE already uses this value.
+If the checkpoint contains `e_score_correction_bias` (for example, DeepSeek-V3 or GLM-4 MoE), also set `force_e_score_correction_bias: true` under the same `moe_overrides` block. This keeps the buffer registered so AutoModel can load the pretrained bias even when updates are disabled.
 
 With the current SGLang pin (`sglang-miles@3003d70f`), BF16 MoE models that auto-select `flashinfer_trtllm` on GB200 (for example, Qwen3/Qwen3.5, NemotronH, and GLM-4 MoE) require `policy.generation.sglang_cfg.moe_runner_backend: triton` for hot refit.
 

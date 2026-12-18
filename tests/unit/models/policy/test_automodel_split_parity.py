@@ -144,7 +144,7 @@ def _make_policy(
     config["dynamic_batching"].update(
         enabled=dynamic_batching,
         train_mb_tokens=sequence_length,
-        logprob_mb_tokens=3 * sequence_length,
+        logprob_mb_tokens=2 * sequence_length,
         sequence_length_round=sequence_length_round,
     )
     config["train_global_batch_size"] = batch_size
@@ -777,6 +777,14 @@ def test_dynamic_tq_matches_fixed_updates(
         for shard in metas:
             assert shard.extra_info["micro_batch_indices"] == [expected_indices]
             assert shard.extra_info["micro_batch_lengths"] == [expected_lengths]
+        if not streaming and context_parallel_size == 1:
+            # Both logprob passes must concatenate microbatches of different widths.
+            _, logprob_args = policy._packing_args("logprob_mb_tokens")
+            logprob_shards, _ = shard_meta_for_dp(
+                meta, dp_world=policy_dp, dynamic_batching_args=logprob_args
+            )
+            for shard in logprob_shards:
+                assert shard.extra_info["micro_batch_lengths"] == [[24, 64]]
         dispatches = (meta.slice(0, 4), meta.slice(4, 6)) if streaming else (meta,)
         policy.prepare_for_lp_inference()
         for dispatch in dispatches:
@@ -809,6 +817,8 @@ def test_dynamic_tq_matches_fixed_updates(
                 for dispatch in dispatches:
                     policy.train_microbatches_from_meta(dispatch)
                 dynamic_results.append(policy.finish_train_step())
+        assert all(result["grad_norm"] > 0 for result in sync_results)
+        assert all(result["grad_norm"] > 0 for result in dynamic_results)
         for expected, actual in zip(sync_results, dynamic_results, strict=True):
             for key in ("loss", "grad_norm"):
                 torch.testing.assert_close(

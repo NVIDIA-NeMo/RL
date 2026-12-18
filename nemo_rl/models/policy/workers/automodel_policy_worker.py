@@ -215,13 +215,15 @@ def _validate_sc_moe_gates(gates: Iterable[Gate], *, dynamic: bool) -> None:
     for gate in gates:
         if gate.aux_loss_coeff != 0:
             raise ValueError(
-                "AutoModel streaming or dynamic batching requires MoE auxiliary loss coefficient=0. "
+                "AutoModel streaming or dynamic batching requires MoE auxiliary loss "
+                f"coefficient=0, got gate.aux_loss_coeff={gate.aux_loss_coeff}. "
                 "For Qwen3.5, set "
                 "policy.hf_config_overrides.text_config.router_aux_loss_coef: 0.0."
             )
         if dynamic and gate.bias_update_factor > 0:
             raise ValueError(
-                "AutoModel SC dynamic batching requires MoE gate bias_update_factor=0. "
+                "AutoModel SC dynamic batching requires MoE gate bias_update_factor=0, "
+                f"got gate.bias_update_factor={gate.bias_update_factor}. "
                 "Padding tokens can affect expert loads with both fixed and dynamic "
                 "batching. Use a model with router bias updates disabled."
             )
@@ -1202,9 +1204,10 @@ class AutomodelPolicyWorkerImpl(
         dynamic = self.cfg["dynamic_batching"]["enabled"]
         alignment = self.dp_size if dynamic else self.dp_size * micro_batch_size
         if batch_size <= 0 or micro_batch_size <= 0 or batch_size % alignment != 0:
+            divisor = "DP size for dynamic batching" if dynamic else "DP size × MBS"
             raise ValueError(
-                "GBS and MBS must be positive; GBS must be divisible by "
-                + ("DP size for dynamic batching" if dynamic else "DP size × MBS")
+                f"GBS and MBS must be positive and GBS must be divisible by {divisor}, "
+                f"got gbs={batch_size}, mbs={micro_batch_size}, dp_size={self.dp_size}"
             )
         state = _TrainStepState(
             loss_fn=loss_fn,
