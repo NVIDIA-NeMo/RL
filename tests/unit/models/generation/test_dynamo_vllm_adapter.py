@@ -227,6 +227,19 @@ def test_rollouts_are_served_like_generate_async() -> None:
     }
 
 
+def test_validation_sampling_is_scoped_to_one_rollout() -> None:
+    llm = _FakeLLM([_output([1, 2, 3], _completion([10], "stop"))])
+    engine = vllm_adapter.DynamoVllmAdapter(_host(llm), leader_worker_idx=0)
+    validation = {"temperature": 0.2, "top_p": 0.8, "top_k": 5}
+
+    _collect(engine, _rollout_request([1, 2, 3], sampling_params=validation))
+    _collect(engine, _rollout_request([1, 2, 3]))
+
+    (_, val, _, _), (_, train, _, _) = llm.calls
+    assert (val.temperature, val.top_p, val.top_k) == (0.2, 0.8, 5)
+    assert (train.temperature, train.top_p, train.top_k) == (0.7, 0.9, -1)
+
+
 def test_a_cancelled_rollout_aborts_the_vllm_request_it_runs() -> None:
     llm = _FakeLLM([_output([1, 2, 3], _completion([10], "stop"))])
     aborted = []

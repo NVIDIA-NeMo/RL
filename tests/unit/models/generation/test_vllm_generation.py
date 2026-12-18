@@ -57,6 +57,7 @@ from nemo_rl.distributed.virtual_cluster import (
 from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.models.generation.interfaces import (
     GenerationDatumSpec,
+    GenerationSamplingParams,
     SamplerReplayConfig,
     sampler_replay_enabled,
 )
@@ -4351,6 +4352,7 @@ def test_vllm_dynamo_rollouts_go_through_the_frontend(monkeypatch):
     result = RolloutResult([7, 8], [-0.5, -0.25], False, None, None)
     responses = [
         {"rollout": rollout_result_to_wire(result), "gen_leader_worker_idx": 3},
+        {"rollout": rollout_result_to_wire(result), "gen_leader_worker_idx": 3},
         RuntimeError("Dynamo rollout request to frontend failed: HTTP 503"),
     ]
     requests = []
@@ -4408,6 +4410,21 @@ def test_vllm_dynamo_rollouts_go_through_the_frontend(monkeypatch):
     assert output["gen_leader_worker_idx"] == [3]
     for key in native:
         assert torch.equal(output[key], native[key]), key
+    # Validation sampling belongs to the engine, not the frontend's stop rules.
+    validation = BatchedDataDict(
+        {
+            **data,
+            "sampling_params": [
+                GenerationSamplingParams(temperature=0.2, top_p=0.8, top_k=5)
+            ],
+        }
+    )
+    asyncio.run(anext(generation.generate_async(validation)))
+    _, payload, _ = requests[-1]
+    (annotation,) = payload["nvext"]["annotations"]
+    spec = json.loads(annotation.removeprefix(rollout_client.ROLLOUT_ANNOTATION))
+    assert spec["sampling_params"] == {"temperature": 0.2, "top_p": 0.8, "top_k": 5}
+    assert not {"temperature", "top_p", "top_k"}.intersection(payload)
     # An infrastructure failure is re-dispatched; an unmapped RuntimeError would
     # count as a DATA failure against the prompt.
     with pytest.raises(GenerationUnavailable, match="HTTP 503"):
