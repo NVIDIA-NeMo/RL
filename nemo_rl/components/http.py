@@ -247,6 +247,8 @@ class ComponentService:
         self._api_key = api_key
         self._request_stop = request_stop
         self._stopping = False
+        # Called once the role API's own shutdown() has run; the host then exits.
+        self.on_backend_shutdown: Callable[[], None] = lambda: None
         self.app = FastAPI()
 
         # FastAPI injects the request only into parameters annotated with Request.
@@ -314,8 +316,10 @@ class ComponentService:
         ready = not self._stopping
         return JSONResponse({"ready": ready}, status_code=200 if ready else 503)
 
-    async def _call(self, request: Any) -> dict[str, Any]:
+    async def _call(self, request: Any) -> Any:
         from fastapi import HTTPException
+        from fastapi.responses import JSONResponse
+        from starlette.background import BackgroundTask
         from starlette.concurrency import run_in_threadpool
 
         body = await self._body(request)
@@ -337,6 +341,12 @@ class ComponentService:
             reply["result"] = encode(result)
         except Exception as error:  # noqa: BLE001 - returned to the caller
             reply["error"] = encode_error(error)
+            return reply
+        if operation == "shutdown":
+            # The backend is gone, so this component is done: stop after replying.
+            self._stopping = True
+            self.on_backend_shutdown()
+            return JSONResponse(reply, background=BackgroundTask(self._request_stop))
         return reply
 
     async def _shutdown(self, request: Any) -> Any:

@@ -30,10 +30,20 @@ import os
 import signal
 import threading
 from contextlib import ExitStack
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 SERVABLE_ROLES = ("generator",)
+
+
+@dataclass
+class BuiltComponent:
+    """A component's in-process client, and whether its backend already stopped."""
+
+    client: Any
+    # Set once the role API's shutdown() ran, so cleanup does not repeat it.
+    backend_stopped: threading.Event = field(default_factory=threading.Event)
 
 
 def build_component(
@@ -45,7 +55,7 @@ def build_component(
     num_nodes: int,
     gpus_per_node: int,
     resources: ExitStack,
-) -> Any:
+) -> BuiltComponent:
     """Build a backend for ``role`` and return its in-process client.
 
     Cleanup (backend, placement groups) is registered on ``resources``.
@@ -105,8 +115,11 @@ def build_component(
     )
     resources.callback(cluster.shutdown)
     target = builder(config, cluster, tokenizer)
-    resources.callback(target.shutdown)
-    return local_generator(target)
+    built = BuiltComponent(local_generator(target, world_size=cluster.world_size()))
+    resources.callback(
+        lambda: None if built.backend_stopped.is_set() else target.shutdown()
+    )
+    return built
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -140,7 +153,7 @@ def main(argv: list[str] | None = None) -> None:
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stopped.set())
     with ExitStack() as resources:
-        client = build_component(
+        built = build_component(
             args.role,
             args.backend,
             args.config,
@@ -150,12 +163,14 @@ def main(argv: list[str] | None = None) -> None:
             resources=resources,
         )
         service = ComponentService(
-            client,
+            built.client,
             role=args.role,
             run_id=args.run_id,
             api_key=api_key,
             request_stop=stopped.set,
         )
+        # A shutdown() call stops the backend and, with it, this host.
+        service.on_backend_shutdown = built.backend_stopped.set
         server = ComponentServer(service, host=args.http_host, port=args.http_port)
         server.start()
         # Registered last, so it runs first: stop serving before the backend goes.

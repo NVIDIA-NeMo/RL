@@ -44,6 +44,7 @@ from nemo_rl.algorithms.single_controller_utils.watchdog import (
     run_with_controller_liveness_watch,
 )
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.components.local import generator_api
 from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.data_plane.factory import maybe_configure_data_plane_env
 from nemo_rl.distributed.virtual_cluster import init_ray
@@ -327,7 +328,8 @@ def run_single_controller(
                     print(f"Teacher {teacher_alias!r} shutdown failed: {e}")
 
             for resource_name, resource in (
-                ("Generation", actor_args.gen_handle),
+                # Through the generator API: a remote generator's host then exits too.
+                ("Generation", generator_api(actor_args.gen_handle)),
                 ("Trainer", actor_args.trainer_handle),
                 ("Value", actor_args.value_handle),
             ):

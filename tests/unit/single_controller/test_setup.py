@@ -6883,8 +6883,9 @@ def test_token_capture_megatron_registers_media_columns_only_for_multimodal(
     finalizer_config = mock_finalizers.call_args.args[1]
     assert finalizer_config.capture_media is multimodal
     actor_args.gen_handle.setup_token_capture.assert_called_once()
-    setup_args, setup_kwargs = actor_args.gen_handle.setup_token_capture.call_args
-    assert setup_args[1] == mc.token_capture.staging_partition
+    # Setup calls the generator through its role API, which passes named inputs.
+    _, setup_kwargs = actor_args.gen_handle.setup_token_capture.call_args
+    assert setup_kwargs["staging_partition"] == mc.token_capture.staging_partition
     assert setup_kwargs["capture_media"] is multimodal
     assert setup_kwargs["media_family"] == ("omni" if multimodal else None)
     assert setup_kwargs["top_logprobs"] == 0

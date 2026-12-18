@@ -960,6 +960,14 @@ class VllmGeneration(GenerationInterface):
             "token capture requires the async vLLM engine (the capture host "
             "is the worker's in-process HTTP server)"
         )
+        if "connection" in dp_cfg:
+            # A remote controller sends the JSON form of its config together with
+            # the TQ endpoints it owns; restore the typed config before use.
+            from pydantic import TypeAdapter
+
+            from nemo_rl.data_plane.interfaces import DataPlaneConfig
+
+            dp_cfg = TypeAdapter(DataPlaneConfig).validate_python(dp_cfg)
         setup = _TokenCaptureSetup(
             dp_cfg,
             staging_partition,
