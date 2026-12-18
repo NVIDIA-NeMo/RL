@@ -24,8 +24,9 @@ import pytest
 
 @pytest.mark.parametrize("kind", ["unit", "functional"])
 @pytest.mark.parametrize("fail_sync", [False, True])
+@pytest.mark.parametrize("lock_flag", ["--locked", "--frozen"])
 def test_research_runners_sync_before_tests(
-    tmp_path: Path, kind: str, fail_sync: bool
+    tmp_path: Path, kind: str, fail_sync: bool, lock_flag: str
 ) -> None:
     root = Path(__file__).resolve().parents[2]
     runner = (
@@ -65,6 +66,7 @@ def test_research_runners_sync_before_tests(
             "CALL_LOG": str(log),
             "FAIL_SYNC": str(int(fail_sync)),
             "FAST": "0",
+            "NRL_UV_LOCK_FLAG": lock_flag,
         },
         capture_output=True,
         text=True,
@@ -74,7 +76,7 @@ def test_research_runners_sync_before_tests(
     ]
     expected = []
     for project in projects:
-        expected.append(f"{project}|sync --locked --group test")
+        expected.append(f"{project}|sync {lock_flag} --group test")
         if fail_sync:
             break
         test_command = (

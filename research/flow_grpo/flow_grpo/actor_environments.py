@@ -22,6 +22,7 @@ from nemo_rl.distributed.ray_actor_environment_registry import (
     ACTOR_ENVIRONMENT_REGISTRY,
 )
 from nemo_rl.distributed.virtual_cluster import PY_EXECUTABLES
+from nemo_rl.utils.venvs import uv_lock_flag
 
 POLICY_WORKER = "flow_grpo.models.policy.workers.flow_grpo_worker.FlowGRPOPolicyWorker"
 REWARD_WORKER = "flow_grpo.environments.image_reward_environment._RewardWorker"
@@ -33,7 +34,7 @@ def register_actor_environments() -> None:
     executable = (
         PY_EXECUTABLES.SYSTEM
         if os.environ.get("NEMO_RL_PY_EXECUTABLES_SYSTEM", "0") == "1"
-        else f"uv run --locked --directory {shlex.quote(str(project_dir))}"
+        else f"uv run {uv_lock_flag()} --directory {shlex.quote(str(project_dir))}"
     )
     ACTOR_ENVIRONMENT_REGISTRY[POLICY_WORKER] = executable
     ACTOR_ENVIRONMENT_REGISTRY[REWARD_WORKER] = executable
