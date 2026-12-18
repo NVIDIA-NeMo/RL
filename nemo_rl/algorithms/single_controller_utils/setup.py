@@ -1560,6 +1560,25 @@ def _dump_loss_outputs(master_config: MasterConfig, *, opd_full: Any) -> bool:
     )
 
 
+def _build_loss_fn(master_config: MasterConfig) -> ClippedPGLossFn:
+    """Build the policy loss of a SingleController run from its config.
+
+    The SingleController check of tests/unit/test_config_validation.py calls it too, so the
+    check builds the loss as training does.
+    """
+    algo_cfg = algo_config(master_config)
+    opd_full = opd_module.get_opd_full_config(master_config)
+    dump_loss_outputs = _dump_loss_outputs(master_config, opd_full=opd_full)
+    return ClippedPGLossFn(
+        master_config.loss_fn,
+        use_fused_linear_logprobs=uses_fused_linear_logprobs(master_config.policy),
+        opd_full=opd_full,
+        seq_logprob_error_threshold=algo_cfg.seq_logprob_error_threshold,
+        return_curr_logprobs=dump_loss_outputs,
+        return_seq_logprob_error=dump_loss_outputs,
+    )
+
+
 def setup_single_controller(
     master_config: MasterConfig,
     tokenizer: PreTrainedTokenizerBase,
@@ -2618,16 +2637,7 @@ def setup_single_controller(
             build_tasks["trainer"] = trainer_factory
 
     dataset_agent_names = None
-    opd_full = opd_module.get_opd_full_config(master_config)
-    dump_loss_outputs = _dump_loss_outputs(master_config, opd_full=opd_full)
-    loss_fn = ClippedPGLossFn(
-        master_config.loss_fn,
-        use_fused_linear_logprobs=uses_fused_linear_logprobs(master_config.policy),
-        opd_full=opd_full,
-        seq_logprob_error_threshold=algo_cfg.seq_logprob_error_threshold,
-        return_curr_logprobs=dump_loss_outputs,
-        return_seq_logprob_error=dump_loss_outputs,
-    )
+    loss_fn = _build_loss_fn(master_config)
     _restore_adaptive_loss_state(loss_fn, save_state)
 
     # The communicator needs only the trainer and generation: start it when both return, beside Gym's last stretch.
