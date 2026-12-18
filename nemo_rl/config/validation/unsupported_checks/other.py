@@ -17,7 +17,11 @@ from typing import TYPE_CHECKING, cast
 from pydantic import BaseModel
 
 from nemo_rl.config.interfaces import EntryPoint
-from nemo_rl.config.utils import get_data_config, is_async_grpo_enabled
+from nemo_rl.config.utils import (
+    get_data_config,
+    get_env_config,
+    is_async_grpo_enabled,
+)
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
@@ -72,6 +76,8 @@ def _check_data(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # resolve config
     data_backend = data.get("backend")
     async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
+    env = get_env_config(config)
+    enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
 
     # use_multiple_dataloader
     if data.get("use_multiple_dataloader") and (
@@ -86,6 +92,27 @@ def _check_data(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             condition=condition,
             suggestion="set data.use_multiple_dataloader=false.",
         )
+
+    # custom_training_data_builder
+    if data.get("custom_training_data_builder"):
+        if entrypoint != EntryPoint.SINGLE_CONTROLLER:
+            raise_unsupported_feature(
+                feature="data.custom_training_data_builder",
+                condition=f"using the {entrypoint.value} entrypoint",
+                suggestion=(
+                    "run examples/run_single_controller.py or unset "
+                    "data.custom_training_data_builder."
+                ),
+            )
+        if enable_nemo_gym:
+            raise_unsupported_feature(
+                feature="data.custom_training_data_builder",
+                condition="using NeMo-Gym, which brings up its own environments",
+                suggestion=(
+                    "set env.should_use_nemo_gym=false or unset "
+                    "data.custom_training_data_builder."
+                ),
+            )
 
     # energon
     if entrypoint == EntryPoint.SFT and data_backend == "energon":

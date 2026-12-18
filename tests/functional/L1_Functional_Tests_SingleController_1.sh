@@ -42,6 +42,9 @@ run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_single_controller
 run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_single_controller_reload_refit.sh
 # Same smoke with refit over the NIXL checkpoint engine.
 run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_single_controller_nixl_refit.sh
+# Multi-turn sliding puzzle through the standard SC entrypoint using
+# data.custom_training_data_builder for its dataset and environment.
+run_test fast uv run --no-sync bash ./tests/functional/grpo_multiturn_single_controller.sh
 run_test fast uv run --no-sync bash ./tests/functional/ppo_async_single_controller.sh
 run_test fast uv run --no-sync bash ./tests/functional/ppo_async_single_controller_streaming.sh
 run_test fast uv run --no-sync bash ./tests/functional/grpo_async_gym_single_controller.sh \
