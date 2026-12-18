@@ -47,6 +47,7 @@ GENERATION = {
 }
 EOS = 2
 TOKEN_IN = {"mode": "token_in", "capture_key": "rollout-1", "model_call_id": "c2"}
+COORDS = {"partition": "staging", "row": 4}
 
 
 class _HttpError(Exception):
@@ -86,8 +87,11 @@ class _Stream:
 class _MegatronLLMEngine:
     """Megatron-LM's adapter: its final chunk carries policy_epoch in engine_data.
 
-    As in Megatron-LM, the final chunk's ``engine_data`` comes from the
-    ``_final_engine_data`` hook, which a subclass may extend.
+    As in Megatron-LM, a generating request is submitted with the
+    ``_offload_params`` hook's, and the final chunk's ``engine_data`` comes from
+    the ``_final_engine_data`` hook, which a subclass may extend. A request
+    submitted with offload params is staged by the engine, whose final record
+    then carries the stager's ``payload_stage_metadata``.
     """
 
     def __init__(self, config, registration_model=None):
@@ -97,6 +101,7 @@ class _MegatronLLMEngine:
         self.items: list[dict] = []
         self.error: Exception | None = None
         self.finish_reason = "stop"
+        self.offload_params: list = []
 
     async def start(self, worker_id):
         return _EngineConfig(
@@ -115,6 +120,8 @@ class _MegatronLLMEngine:
                 "disaggregated_params": {},
             }
             return
+        offload_params = self._offload_params(request)
+        self.offload_params.append(offload_params)
         async for item in _Stream(self.items):
             if "partial" in item:
                 yield {
@@ -122,7 +129,9 @@ class _MegatronLLMEngine:
                     "log_probs": item["partial"]["new_log_probs"],
                 }
             else:
-                final = item["final"]
+                final = dict(item["final"])
+                if offload_params:
+                    final["payload_stage_metadata"] = {"ng_commit_coords": COORDS}
                 chunk = {
                     "token_ids": [],
                     "log_probs": [],
@@ -136,17 +145,13 @@ class _MegatronLLMEngine:
                     chunk["engine_data"] = engine_data
                 yield chunk
 
+    def _offload_params(self, request):
+        return None
+
     def _final_engine_data(self, final):
         if final.get("policy_epoch") is None:
             return None
         return {"policy_epoch": [list(b) for b in final["policy_epoch"]]}
-
-
-def _final_routing(final):
-    """Megatron-LM's reader of a finished record's routes and their first position."""
-    if final.get("routing_indices") is None:
-        return None
-    return final.get("routing_token_offset", 0), final["routing_indices"]
 
 
 @pytest.fixture
@@ -193,7 +198,6 @@ def modules(monkeypatch):
     module(
         "megatron.inference.integrations.dynamo.llm_engine",
         MegatronLLMEngine=_MegatronLLMEngine,
-        final_routing=_final_routing,
     )
     names = (
         "nemo_rl.models.generation.dynamo.engine_adapter",
@@ -350,15 +354,10 @@ def test_the_chat_engine_routes_a_megatron_gym_call_with_its_plan(modules):
 
 class _Host:
     def __init__(self):
-        self.staged: list[tuple] = []
         self.discarded: list[str] = []
 
     def dynamo_chat_spec(self):
         return {"generation": {"model_name": "m"}}
-
-    def stage_dynamo_gym_call(self, admission, **kwargs):
-        self.staged.append((admission, kwargs))
-        return {"partition": "staging", "row": 4}
 
     def discard_dynamo_prefill_routes(self, request_uid):
         self.discarded.append(request_uid)
@@ -412,7 +411,7 @@ def _run(engine, request) -> list[dict[str, Any]]:
 _ITEMS = [
     {"partial": {"new_tokens": [9], "new_log_probs": [-0.5]}},
     {"partial": {"new_tokens": [EOS], "new_log_probs": [-0.1]}},
-    {"final": {"generated_tokens": [9, EOS], "policy_epoch": [[0, 3]]}},
+    {"final": {"uid": 11, "generated_tokens": [9, EOS], "policy_epoch": [[0, 3]]}},
 ]
 
 
@@ -494,7 +493,8 @@ def test_an_uncaptured_call_answers_with_its_tokens_in_one_chunk(modules, logpro
     }
 
 
-def test_a_captured_call_is_staged_with_the_final_chunks_policy_epoch(modules):
+def test_a_captured_call_is_staged_by_the_engine_it_is_submitted_to(modules):
+    pytest.importorskip("nemo_gym.token_id_capture")
     host = _Host()
     engine = _engine(modules, "decode", host)
     engine.items = _ITEMS
@@ -503,56 +503,34 @@ def test_a_captured_call_is_staged_with_the_final_chunks_policy_epoch(modules):
     (sent,) = engine.requests
     # A captured call stages its log probabilities, so it always asks for them.
     assert sent["output_options"] == {"logprobs": 0}
-    ((admission, staged),) = host.staged
-    # Gym verifies the engine's prompt against the model's own prefix.
-    assert admission == {**TOKEN_IN, "required_prefix_token_ids": [1, 5, 6, EOS]}
-    assert staged == {
-        "prompt_token_ids": [1, 5, 6, EOS, 3, 4],
-        "generated_token_ids": [9, EOS],
-        "generated_log_probs": [-0.5, -0.1],
-        "policy_epoch": [[0, 3]],
-        "decode_routes": None,
-    }
-    assert chunk["engine_data"]["result"] == {
-        "ng_commit_coords": {"partition": "staging", "row": 4}
-    }
+    # The engine's payload stager stages the call from its admission; Gym's
+    # prefix check travels as its length, not the prefix's tokens.
+    assert engine.offload_params == [
+        {"ng_capture": TOKEN_IN, "ng_capture_prefix_len": 4}
+    ]
+    assert chunk["engine_data"]["result"] == {"ng_commit_coords": COORDS}
     assert "log_probs" not in chunk["engine_data"]["output"]
-
-
-# Six prompt tokens and _ITEMS' two generated ones: the decode engine routes the
-# T - 1 - P = 1 row from the prompt's end ([G - 1, L, K] = [1, 2, 1]); the prefill
-# engine staged the prompt's six rows itself, under the request's uid.
-_DECODE_ROUTES = [[[6], [106]]]
-_ITEMS_WITH_ROUTES = [
-    *_ITEMS[:-1],
-    {
-        "final": {
-            "uid": 11,
-            "generated_tokens": [9, EOS],
-            "policy_epoch": [[0, 3]],
-            "routing_token_offset": 6,
-            "routing_indices": _DECODE_ROUTES,
-        }
-    },
-]
+    assert host.discarded == []
 
 
 @pytest.mark.parametrize(
-    ("call", "finish_reason", "discarded"),
+    ("call", "finish_reason", "offload", "discarded"),
     [
-        pytest.param("captured", "stop", [], id="captured"),
         # An uncaptured call returns no routes, as on the native Megatron endpoint,
         # and drops the prompt's, which the prefill engine staged without knowing.
-        pytest.param("uncaptured", "stop", ["11"], id="uncaptured"),
-        pytest.param("captured", "cancelled", ["11"], id="cancelled"),
-        pytest.param("frontend", "stop", [], id="frontend"),
+        pytest.param("uncaptured", "stop", None, ["11"], id="uncaptured"),
+        pytest.param("captured", "cancelled", True, ["11"], id="cancelled"),
+        pytest.param("frontend", "stop", None, [], id="frontend"),
     ],
 )
-def test_decode_routes_reach_only_the_stager(modules, call, finish_reason, discarded):
-    """Only a captured Gym call stages the decode engine's routes, with its uid."""
+def test_a_call_the_engine_does_not_stage_drops_its_prompt_routes(
+    modules, call, finish_reason, offload, discarded
+):
+    if offload:
+        pytest.importorskip("nemo_gym.token_id_capture")
     host = _Host()
     engine = _engine(modules, "decode", host)
-    engine.items = _ITEMS_WITH_ROUTES
+    engine.items = _ITEMS
     engine.finish_reason = finish_reason
     request = {
         "captured": lambda: _gym_request(modules, admission=TOKEN_IN, prefix_len=4),
@@ -562,42 +540,19 @@ def test_decode_routes_reach_only_the_stager(modules, call, finish_reason, disca
 
     chunks = _run(engine, request)
 
-    # The routes stay in this process: no chunk the frontend reads carries them.
-    assert "[106]" not in str(chunks)
+    assert bool(engine.offload_params[0]) is bool(offload)
     assert host.discarded == discarded
-    if call == "captured" and finish_reason == "stop":
-        ((_, staged),) = host.staged
-        routes = staged["decode_routes"]
-        assert (routes.request_uid, routes.token_offset) == ("11", 6)
-        assert routes.routes == _DECODE_ROUTES
-    else:
-        assert host.staged == []
+    # The uid stays in this process: no chunk the frontend reads carries it.
+    assert "nemo_rl_request_uid" not in str(chunks)
 
 
-def test_a_captured_call_without_policy_epoch_is_staged_without_one(modules):
-    host = _Host()
-    engine = _engine(modules, "decode", host)
-    engine.items = [*_ITEMS[:-1], {"final": {"generated_tokens": [9, EOS]}}]
-    _run(engine, _gym_request(modules, admission=TOKEN_IN, prefix_len=4))
-
-    ((_, staged),) = host.staged
-    assert staged["policy_epoch"] is None
-
-
-def test_a_captured_call_is_staged_once_and_sends_no_offload_params(modules):
-    # Behind Dynamo the engine has no prompt preparer or payload stager: the
-    # adapter stages the call itself, so nothing on the request may ask
-    # Megatron-LM to prepare or stage it again.
-    host = _Host()
-    engine = _engine(modules, "decode", host)
+def test_a_captured_call_the_engine_did_not_stage_fails(modules):
+    pytest.importorskip("nemo_gym.token_id_capture")
+    engine = _engine(modules, "decode")
     engine.items = _ITEMS
-    _run(engine, _gym_request(modules, admission=TOKEN_IN, prefix_len=4))
-
-    assert len(host.staged) == 1
-    (sent,) = engine.requests
-    assert "offload_params" not in sent
-    assert "offload_params" not in str(sent["extra_args"])
-    assert "offload_params" not in sent["sampling_options"]
+    engine._offload_params = lambda request: None  # An engine without a stager.
+    with pytest.raises(RuntimeError, match="without commit coordinates"):
+        _run(engine, _gym_request(modules, admission=TOKEN_IN, prefix_len=4))
 
 
 def test_a_refused_call_is_answered_with_its_status(modules):

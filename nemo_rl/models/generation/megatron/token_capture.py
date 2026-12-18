@@ -31,7 +31,6 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Optional
 
 import torch
@@ -64,6 +63,10 @@ if TYPE_CHECKING:
 
 # offload_params sub-dict the Megatron preparer writes and the stager reads.
 MINF_CAPTURE_PARAMS_FIELD = "ng_capture_minf"
+# offload_params field a Dynamo adapter sets instead of the admission's
+# ``required_prefix_token_ids``: the length of the prompt prefix Gym verifies,
+# which the stager slices from the prompt the engine ran (one int on the wire).
+CAPTURE_PREFIX_LEN_FIELD = "ng_capture_prefix_len"
 MEDIA_PREV_COUNT_KEY = "media_prev_count"
 # ``(height, width)`` rows per staged item (``StagedPrefix.media_sizes`` as
 # nested lists): the stager checks the engine's retained media against them.
@@ -480,12 +483,10 @@ class TQMegatronTokenStager:
         )
         self._require_routed_experts = require_routed_experts
         self._expected_route_dims = expected_route_dims
-        # Behind Dynamo with router replay: the prompt routes prefill engines
-        # staged, joined with each decode call's own (stage_completed).
         # Behind Dynamo with router replay, the prompt's routes come from the
-        # prefill engine: there this stager is the engine's payload_stager and
-        # writes them when it hands a request off (stage with handoff=True); on
-        # the decode engine stage_completed takes and joins them.
+        # prefill engine: its stager writes them when it hands a request off
+        # (stage with handoff=True), and the decode engine's stager takes and
+        # joins them when it stages the call.
         self._prefill_routes = (
             PrefillRouteRows(sink.store, expected_route_dims=expected_route_dims)
             if join_prefill_routes
@@ -557,6 +558,8 @@ class TQMegatronTokenStager:
         engine (``handoff=True``). That is not a completion: behind Dynamo with
         router replay, it writes the prompt's routes, which only the prefill engine
         records, for the decode engine's stager to join; otherwise it does nothing.
+        A decode engine calls it for a finished call as an aggregated engine does;
+        its routes start at the prompt's end and are joined after the prompt's.
         """
         if not isinstance(uid, str) or not uid:
             raise ValueError("MInf request UID must be a non-empty string")
@@ -569,7 +572,8 @@ class TQMegatronTokenStager:
         # Deferred: nemo_gym is an optional extra absent in non-gym runs.
         from nemo_gym.token_id_capture import NG_CAPTURE_FIELD
 
-        capture_payload = (offload_params or {}).get(NG_CAPTURE_FIELD)
+        offload_params = offload_params or {}
+        capture_payload = offload_params.get(NG_CAPTURE_FIELD)
         if capture_payload is None:
             return None
         call = None
@@ -577,6 +581,15 @@ class TQMegatronTokenStager:
             # Deferred: nemo_gym is an optional extra absent in non-gym runs.
             from nemo_gym.token_id_capture.staging.records import CaptureAdmission
 
+            prefix_len = offload_params.get(CAPTURE_PREFIX_LEN_FIELD)
+            if prefix_len is not None:
+                # Gym verifies the engine's prompt against the model's own prefix.
+                capture_payload = {
+                    **capture_payload,
+                    "required_prefix_token_ids": self._adapter.extract_prompt_ids(
+                        payload
+                    )[: int(prefix_len)],
+                }
             admission = CaptureAdmission.model_validate(capture_payload)
             call = self._capture.begin_call(
                 admission,
@@ -585,7 +598,8 @@ class TQMegatronTokenStager:
             return self._stage_admitted(
                 payload,
                 call=call,
-                minf_params=(offload_params or {}).get(MINF_CAPTURE_PARAMS_FIELD),
+                minf_params=offload_params.get(MINF_CAPTURE_PARAMS_FIELD),
+                request_uid=uid,
             )
         except Exception:  # noqa: BLE001 — capture failure must not fail generation
             logging.getLogger(__name__).exception(
@@ -627,99 +641,44 @@ class TQMegatronTokenStager:
         )
         return {"routed_experts": encode_routed_experts(routed_experts)}
 
-    def stage_completed(
-        self,
-        admission: dict[str, Any],
-        *,
-        prompt_token_ids: list[int],
-        generated_token_ids: list[int],
-        generated_log_probs: list[float],
-        policy_epoch: Any,
-        decode_routes: Optional[DecodeRoutes] = None,
-    ) -> dict[str, Any]:
-        """Stage a call the engine served outside its own stager; return its coords.
-
-        A Megatron engine behind Dynamo serves NeMo-Gym's calls as streams the
-        engine's stager skips, so its Dynamo adapter stages each finished call
-        here, from the engine's final record: the same ``begin_call`` with the
-        admission epoch and the same one TQ write as :meth:`stage`. Text calls
-        only; a failure fails the call's capture, as :meth:`stage` does.
-
-        Args:
-            admission: The call's capture admission, as JSON.
-            prompt_token_ids: The prompt the engine ran.
-            generated_token_ids: The tokens it generated.
-            generated_log_probs: Their log probabilities.
-            policy_epoch: The final record's ``(token_index, epoch)`` boundaries.
-            decode_routes: With router replay, the decode engine's routes from
-                the prompt's end. They are joined with the prompt's routes, which
-                the prefill engine staged under the same request uid
-                (``join_prefill_routes``), into the call's ``[T - 1, L, K]`` routes.
-                None with router replay off.
-        """
-        # Deferred: nemo_gym is an optional extra absent in non-gym runs.
-        from nemo_gym.token_id_capture.staging.records import CaptureAdmission
-
-        weight_version = self._weight_version(
-            SimpleNamespace(policy_epoch=policy_epoch)
-        )
-        call = self._capture.begin_call(
-            CaptureAdmission.model_validate(admission),
-            weight_version=weight_version,
-        )
-        total_tokens = len(prompt_token_ids) + len(generated_token_ids)
-        try:
-            extras = self._routed_experts_extras(
-                self._join_prefill_routes(
-                    decode_routes,
-                    prompt_len=len(prompt_token_ids),
-                    total_tokens=total_tokens,
-                ),
-                total_tokens=total_tokens,
-                prev_len=call.admission.prev_len,
-            )
-            coords = self._capture.complete_call(
-                call,
-                prompt_token_ids=prompt_token_ids,
-                generated_token_ids=generated_token_ids,
-                generated_logprobs=generated_log_probs,
-                extras=extras,
-                attachments=None,
-            )
-        except (TypeError, ValueError, RuntimeError, TimeoutError) as error:
-            coords = self._capture.fail_call(
-                call, reason=f"{type(error).__name__}: {error}"
-            )
-        return coords.model_dump(mode="json")
-
     def discard_prefill_routes(self, request_uid: str) -> None:
         """Drop the prompt routes staged for a call this stager will not stage."""
         if self._prefill_routes is not None:
             self._prefill_routes.discard(request_uid)
 
-    def _join_prefill_routes(
+    def _call_routes(
         self,
-        decode_routes: Optional[DecodeRoutes],
+        payload: Any,
         *,
+        request_uid: str,
         prompt_len: int,
         total_tokens: int,
     ) -> Optional[torch.Tensor]:
-        """The call's ``[T - 1, L, K]`` routes: the prefill engine's, then the decode engine's.
+        """The call's ``[T - 1, L, K]`` routes, or None with router replay off.
+
+        An aggregated engine routes every token from position 0. A decode engine
+        behind Dynamo routes from the prompt's end (``routing_token_offset``):
+        its routes are joined after the prompt's, which the prefill engine
+        staged under the same request uid.
 
         Raises:
-            ValueError: Decode routes arrived without a prefill route source, or
-                the two do not join (see :func:`join_routes`).
+            ValueError: Routes start past the prompt's beginning on a stager that
+                reads no prefill routes, or the two do not join (see
+                :func:`join_routes`).
             TimeoutError: The prefill engine's routes never arrived.
         """
-        if decode_routes is None:
-            return None
+        routes = getattr(payload, "routing_indices", None)
+        offset = int(getattr(payload, "routing_token_offset", 0) or 0)
+        if routes is None or offset == 0:
+            return routes
         if self._prefill_routes is None:
             raise ValueError(
-                "decode routes arrived, but this stager reads no prefill routes"
+                f"routes start at token {offset}, but this stager reads no "
+                "prefill routes"
             )
         return join_routes(
-            self._prefill_routes.take(decode_routes.request_uid),
-            decode_routes,
+            self._prefill_routes.take(request_uid),
+            DecodeRoutes(request_uid=request_uid, token_offset=offset, routes=routes),
             prompt_len=prompt_len,
             total_tokens=total_tokens,
         )
@@ -745,6 +704,7 @@ class TQMegatronTokenStager:
         *,
         call: Any,
         minf_params: Any = None,
+        request_uid: str = "",
     ) -> RequestPayloadStageResult:
         """Validate and stage traffic that carries a Gym capture admission."""
         # Gym's MegatronCaptureAdapter reads prompt/generated ids and log
@@ -761,9 +721,15 @@ class TQMegatronTokenStager:
         generated_token_ids, generated_logprobs = self._adapter.extract_generation(
             payload
         )
+        total_tokens = len(prompt_token_ids) + len(generated_token_ids)
         extras = self._routed_experts_extras(
-            getattr(payload, "routing_indices", None),
-            total_tokens=len(prompt_token_ids) + len(generated_token_ids),
+            self._call_routes(
+                payload,
+                request_uid=request_uid,
+                prompt_len=len(prompt_token_ids),
+                total_tokens=total_tokens,
+            ),
+            total_tokens=total_tokens,
             prev_len=call.admission.prev_len,
         )
         try:

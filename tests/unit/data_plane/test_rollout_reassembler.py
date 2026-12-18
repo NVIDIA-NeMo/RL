@@ -72,10 +72,8 @@ from nemo_rl.experience.reward_penalties import RewardLogContext  # noqa: E402
 from nemo_rl.experience.rollout_reassembler import RolloutReassembler  # noqa: E402
 from nemo_rl.experience.route_assembly import RouteLayout  # noqa: E402
 from nemo_rl.experience.route_plan import decode_route_plan  # noqa: E402
-from nemo_rl.models.generation.megatron.route_fragments import (  # noqa: E402
-    DecodeRoutes,
-)
 from nemo_rl.models.generation.megatron.token_capture import (  # noqa: E402
+    CAPTURE_PREFIX_LEN_FIELD,
     TQMegatronTokenStager,
 )
 from tests.unit.data_plane.token_capture_test_fixtures import (  # noqa: E402
@@ -908,12 +906,15 @@ def _stage_minf_call(
 
     With ``prefill_stager``, stages it as Megatron prefill/decode engines behind
     Dynamo do: the prefill engine writes the prompt's routes to the staging
-    partition under the request's uid, and the decode engine's adapter stages
-    the finished call with its own routes, from the prompt's end, through
-    ``stage_completed``, which takes the prompt's and joins them.
+    partition under the request's uid, and the decode engine stages the finished
+    call with its own routes, from the prompt's end, taking the prompt's and
+    joining them. Its Dynamo adapter sends Gym's required prefix as its length.
     """
+    capture = admission.model_dump(mode="json")
+    offload_params = {"ng_capture": capture}
+    uid = f"minf-{admission.model_call_id}"
+    routing_token_offset = 0
     if prefill_stager is not None:
-        uid = f"chatcmpl-{admission.model_call_id}"
         # Megatron-LM's prefill engine hands each handoff to its payload stager.
         prefill_stager.stage(
             uid,
@@ -924,29 +925,24 @@ def _stage_minf_call(
             offload_params=None,
             handoff=True,
         )
-        coords = stager.stage_completed(
-            admission.model_dump(mode="json"),
-            prompt_token_ids=prompt,
-            generated_token_ids=generated,
-            generated_log_probs=[-0.1] * len(generated),
-            policy_epoch=[[0, 4]],
-            decode_routes=DecodeRoutes(
-                request_uid=uid, token_offset=len(prompt), routes=routes[len(prompt) :]
-            ),
-        )
-        assert coords["disposition"] == "staged", coords
-        return coords
+        routing_token_offset = len(prompt)
+        routes = routes[len(prompt) :]
+        prefix = capture.pop("required_prefix_token_ids", None)
+        if prefix:
+            assert prompt[: len(prefix)] == prefix
+            offload_params[CAPTURE_PREFIX_LEN_FIELD] = len(prefix)
     result = stager.stage(
-        f"minf-{admission.model_call_id}",
+        uid,
         SimpleNamespace(
             prompt_token_ids=prompt,
             generated_token_ids=generated,
             generated_log_probs=[-0.1] * len(generated),
             # MInf hands routes over as a numpy int16 array, not a torch tensor.
+            routing_token_offset=routing_token_offset,
             routing_indices=routes,
         ),
         finished_metadata=SimpleNamespace(policy_epoch=[(0, 4)]),
-        offload_params={"ng_capture": admission.model_dump(mode="json")},
+        offload_params=offload_params,
     )
     assert result is not None
     coords = result.response_metadata["ng_commit_coords"]

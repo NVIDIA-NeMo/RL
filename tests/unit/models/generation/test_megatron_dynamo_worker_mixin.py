@@ -972,48 +972,11 @@ def test_dynamo_chat_spec_is_the_same_on_every_role():
     assert "tensor_model_parallel_size" not in str(specs[0])
 
 
-def test_stage_dynamo_gym_call_uses_the_capture_stager():
-    worker = _bare_worker(role="decode")
-    worker._dynamo_gym_stager = None
-    with pytest.raises(RuntimeError, match="before token capture was set up"):
-        worker.stage_dynamo_gym_call(
-            {},
-            prompt_token_ids=[1],
-            generated_token_ids=[2],
-            generated_log_probs=[-0.1],
-            policy_epoch=None,
-            decode_routes=None,
-        )
-
-    stager = MagicMock()
-    stager.stage_completed.return_value = {"row": 3}
-    worker._dynamo_gym_stager = stager
-    routes = object()
-    coords = worker.stage_dynamo_gym_call(
-        {"mode": "text"},
-        prompt_token_ids=[1],
-        generated_token_ids=[2],
-        generated_log_probs=[-0.1],
-        policy_epoch=[[0, 7]],
-        decode_routes=routes,
-    )
-
-    assert coords == {"row": 3}
-    stager.stage_completed.assert_called_once_with(
-        {"mode": "text"},
-        prompt_token_ids=[1],
-        generated_token_ids=[2],
-        generated_log_probs=[-0.1],
-        policy_epoch=[[0, 7]],
-        decode_routes=routes,
-    )
-
-
 @pytest.mark.parametrize("capture", [False, True])
-def test_discard_dynamo_prefill_routes_goes_to_the_capture_stager(capture):
+def test_discard_dynamo_prefill_routes_goes_to_the_engines_stager(capture):
     worker = _bare_worker(role="decode")
     stager = MagicMock() if capture else None
-    worker._dynamo_gym_stager = stager
+    worker.dynamic_inference_engine = types.SimpleNamespace(payload_stager=stager)
     worker.discard_dynamo_prefill_routes("uid-1")  # Capture off: nothing to drop.
     if capture:
         stager.discard_prefill_routes.assert_called_once_with("uid-1")
@@ -1055,20 +1018,17 @@ def capture_env(monkeypatch):
     return SimpleNamespace(make=make, clients=clients, stagers=stagers)
 
 
-def test_token_capture_attaches_no_engine_hooks_behind_dynamo(capture_env):
+def test_token_capture_stages_on_the_decode_engine_behind_dynamo(capture_env):
     worker, engine = capture_env.make("decode")
 
     assert worker.setup_token_capture({"dp": 1}, "staging") is None
 
-    # Megatron-LM's engine-side prompt preparer and payload stager stay off:
-    # the frontend splices and the adapter stages through stage_dynamo_gym_call.
+    # The frontend splices the capture prefix, so no prompt preparer; the
+    # engine stages each call its adapter submits with offload_params.
     assert not hasattr(engine, "prompt_preparer")
-    assert not hasattr(engine, "payload_stager")
     assert worker._request_prompt_preparer is None
-    assert worker._request_payload_stager is None
-    # The decode leader keeps one stager, for stage_dynamo_gym_call only.
-    assert len(capture_env.stagers) == 1
-    assert worker._dynamo_gym_stager is not None
+    ((_, _, stager),) = capture_env.stagers
+    assert engine.payload_stager is stager
     assert capture_env.clients == [({"dp": 1}, {"bootstrap": False, "segment_size": 0})]
     assert worker._token_capture_enabled
 
@@ -1095,7 +1055,7 @@ def route_dims(monkeypatch):
 def test_each_role_builds_one_stager_that_joins_routes_with_router_replay(
     capture_env, route_dims, role, router_replay
 ):
-    """Prefill hands the stager to its engine (handoffs); decode stages Gym calls."""
+    """Prefill's engine stages handoffs with it; decode's stages Gym calls."""
     worker, engine = capture_env.make(role, router_replay=router_replay)
 
     worker.setup_token_capture({"dp": 1}, "staging")
@@ -1108,12 +1068,7 @@ def test_each_role_builds_one_stager_that_joins_routes_with_router_replay(
         "expected_route_dims": (4, 2) if router_replay else None,
         "join_prefill_routes": router_replay,
     }
-    if role == "prefill":
-        assert engine.payload_stager is stager
-        assert worker._dynamo_gym_stager is None
-    else:
-        assert worker._dynamo_gym_stager is stager
-        assert not hasattr(engine, "payload_stager")
+    assert engine.payload_stager is stager
 
 
 @pytest.mark.parametrize(
@@ -1132,7 +1087,6 @@ def test_only_the_decode_leader_builds_a_stager(capture_env, role, coordinator):
     # Prefill never stages, so it opens no TQ client; capture is still on, so
     # set_rollout_weight_version stamps its requests.
     assert capture_env.clients == [] and capture_env.stagers == []
-    assert worker._dynamo_gym_stager is None
     assert not hasattr(engine, "prompt_preparer")
     assert not hasattr(engine, "payload_stager")
     assert worker._token_capture_enabled

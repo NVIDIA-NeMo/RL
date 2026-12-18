@@ -21,14 +21,13 @@ recorded, keyed by the request's uid, which the handoff keeps:
 - the prefill engine's rank zero writes the prompt's ``[P, L, K]`` routes to the
   token-capture staging partition, as one extra keyed row in its existing
   ``routed_experts`` column, while the KV handoff and decode go on;
-- the decode engine's final record carries its own ``[G - 1, L, K]`` routes from
-  position ``P`` (:class:`DecodeRoutes`), which the Dynamo adapter keeps in
-  its process;
-- when the decode engine's adapter stages the captured call, the stager takes
-  the prompt's routes and joins both
-  (:func:`join_routes`) into the ``[P + G - 1, L, K]`` routes an aggregated
-  engine reports, so the call's row, Gym's commitments and the reassembler see
-  the same routes as with aggregated inference.
+- the decode engine records its own ``[G - 1, L, K]`` routes from position
+  ``P`` (:class:`DecodeRoutes`), and its rank zero stages the captured call
+  when it finishes, as an aggregated engine does: the stager takes the
+  prompt's routes and joins both (:func:`join_routes`) into the
+  ``[P + G - 1, L, K]`` routes an aggregated engine reports, so the call's row,
+  Gym's commitments and the reassembler see the same routes as with aggregated
+  inference. No routes leave either engine's process except to TQ.
 
 Both engines run the same ``TQMegatronTokenStager`` as an aggregated engine, which
 moves these rows through :class:`PrefillRouteRows`. Everything on the staging
