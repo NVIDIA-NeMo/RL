@@ -696,18 +696,18 @@ class SGLangGeneration(GenerationInterface):
 
         The engine, router and lock actor handles, the placement group and
         the config pickle as they are. ``HttpClient`` drops its own
-        loop-bound ``httpx`` client. A running health monitor cannot cross
-        processes: its thread would keep restarting engines in this
-        process while the copy still holds the dead handles. The engine-start
-        lock stays behind, and the copy may start engines although the driver
-        stopped fault tolerance before pickling it.
+        loop-bound ``httpx`` client. A running monitor can remove a dead engine
+        from this handle while the copy still holds it. The process running
+        the refit starts its replacement. The engine-start lock stays behind,
+        and the copy may start engines although the driver stopped fault
+        tolerance before pickling it.
         """
         if self._health_monitor is not None:
             raise NotImplementedError(
                 "SGLangGeneration cannot be pickled while its fault tolerance monitor "
-                "runs: the thread and the engines it restarts would stay in this "
-                "process while the copy drives stale handles. Call "
-                "stop_fault_tolerance() first and start_fault_tolerance() on the copy."
+                "runs: the monitor could remove an engine while the copy still holds "
+                "its handle. Call stop_fault_tolerance() first and "
+                "start_fault_tolerance() on the copy."
             )
         state = self.__dict__.copy()
         del state["_engine_start_lock"]
