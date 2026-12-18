@@ -113,12 +113,7 @@ Clipping uses `scale_grads_and_clip_grad_norm(pp_enabled=True, num_label_tokens=
 
 ## Non-Colocated Refit Validation
 
-Matched 50-update runs on H100 8-GPU nodes compare `PP=1` against `PP=2` with non-colocated NCCL collective refit (`generation.colocated.enabled=false`, `generation.refit_transport=null`), including mid-run checkpoint save and resume:
-
-| Model (layout) | Algorithm | Step 50 val accuracy (`PP=1` / `PP=2`) | Mean `gen_kl_error` (`PP=1` / `PP=2`) | Median step time s (`PP=1` / `PP=2`) | Median weight sync s (`PP=1` / `PP=2`) |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Qwen3.5-35B-A3B Base (16t + 8g, vLLM TP=8; EP=16 vs EP=8) | V1 Non-coloc GRPO | 0.590 / 0.609 | 8.6e-4 / 8.5e-4 | 302.6 / 317.2 | 2.93 / 3.82 |
-| Nemotron-3.5-Lightning-30B-A3B (16t + 16g, vLLM TP=4; EP=8) | V1 Non-coloc DAPO | 0.613 / 0.637 | 1.58e-3 / 1.60e-3 | 360.7 / 362.0 | 2.75 / 3.17 |
+The GRPO and DAPO runs compare `PP=1` and `PP=2` with non-colocated NCCL refit. Each run resumes from a checkpoint midway through training.
 
 For full-batch SingleController `PP=1` versus `PP=2` results, see [AutoModel full-batch validation](/design-docs/automodel-single-controller-full-batch#full-batch-pipeline-parallel-validation).
 

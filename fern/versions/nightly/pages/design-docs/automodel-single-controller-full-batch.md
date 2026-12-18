@@ -362,13 +362,6 @@ The following comparisons pair `CP=1` and `CP=2` across full-batch (1 dispatch/s
 
 ## Full-batch pipeline-parallel validation
 
-Matched 50-update full-batch SC runs (`max_lookahead_versions=0`, disaggregated async vLLM TP=8 on 8 rollout H100 GPUs, 16 training H100 GPUs) compare `PP=1, EP=16` against `PP=2, EP=8` (`microbatches_per_step=2`, `defer_fsdp_grad_sync=false`) on Qwen3.5-35B-A3B Base:
-
-| Layout | Updates | Reward, last 10 | Mean `gen_kl_error` | Median step time (s) | Median weight sync (s) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `PP=1, EP=16` | 1–50 | 0.216 | 9.5e-4 | 133.3 | 2.33 |
-| `PP=2, EP=8` | 1–50 | 0.175 | 9.5e-4 | 134.9 | 3.68 |
-
-Both runs completed 50 updates with zero skipped steps and matching generation KL error (`9.5e-4`).
+The chart compares `PP=1` and `PP=2` for full-batch SingleController GRPO on Qwen3.5-35B-A3B Base.
 
 ![AutoModel Single-Controller Full-Batch GRPO: PP=1 vs PP=2 on Qwen3.5-35B-A3B](../assets/automodel-pp/pp1-vs-pp2-sc-full-batch-qwen35.png)
