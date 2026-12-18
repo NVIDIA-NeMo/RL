@@ -18,7 +18,7 @@ import os
 import pprint
 import random
 import time
-from typing import Any, Iterator, Mapping
+from typing import Any, Iterator, Mapping, cast
 
 from omegaconf import OmegaConf
 from torch.utils.data import IterableDataset
@@ -26,7 +26,7 @@ from transformers import AutoTokenizer
 
 from nemo_rl.algorithms.grpo import MasterConfig, grpo_train, setup
 from nemo_rl.algorithms.utils import get_tokenizer, set_seed
-from nemo_rl.config import EntryPoint, check_unsupported_feature
+from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.data.interfaces import DatumSpec, LLMMessageLogType
 from nemo_rl.distributed.virtual_cluster import init_ray
 from nemo_rl.environments.games.sliding_puzzle import (
@@ -42,7 +42,6 @@ from nemo_rl.utils.config import (
     register_omegaconf_resolvers,
 )
 from nemo_rl.utils.logger import get_next_experiment_dir, log_container_init_timing
-from nemo_rl.utils.outdated_config_checks import check_outdated_config
 from nemo_rl.utils.timer import Timer
 
 
@@ -217,10 +216,10 @@ def main():
             print(f"Overrides: {overrides}")
             config = parse_hydra_overrides(config, overrides)
 
-        config = OmegaConf.to_container(config, resolve=True)
-        check_outdated_config(config)
-        config = MasterConfig.model_validate(config)
-        check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
+        config = cast(dict[str, Any], OmegaConf.to_container(config, resolve=True))
+        config = validate_config(
+            config, entrypoint=EntryPoint.GRPO, config_type=MasterConfig
+        )
         print("Applied CLI overrides")
 
     # Print config

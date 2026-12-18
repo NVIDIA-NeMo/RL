@@ -696,6 +696,26 @@ def test_vllm_generation_leaves_shared_gpu_metrics_to_training_workers(
     assert worker_group.call_args.kwargs["nsys_gpu_metrics_on_shared_gpu"] is False
 
 
+def test_vllm_generation_accepts_null_env_vars():
+    config = deepcopy(basic_vllm_test_config)
+    config["vllm_cfg"]["env_vars"] = None
+    cluster = MagicMock()
+    cluster.world_size.return_value = 1
+    cluster.num_gpus_per_node = 1
+
+    with (
+        patch("nemo_rl.models.generation.vllm.vllm_generation.RayWorkerBuilder"),
+        patch(
+            "nemo_rl.models.generation.vllm.vllm_generation.RayWorkerGroup",
+            side_effect=_StopAtWorkerGroup,
+        ) as worker_group,
+        pytest.raises(_StopAtWorkerGroup),
+    ):
+        VllmGeneration(cluster, config)
+
+    assert worker_group.call_args.kwargs["env_vars"] == {}
+
+
 _VLLM_QUANT_WORKERS = {
     False: "nemo_rl.modelopt.models.generation.vllm_quant_worker.VllmQuantGenerationWorker",
     True: "nemo_rl.modelopt.models.generation.vllm_quant_worker.VllmQuantAsyncGenerationWorker",

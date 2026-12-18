@@ -1195,13 +1195,13 @@ def test_generation_top_logprobs_requires_capture():
     validate_single_controller_config(mc)
 
 
-def test_gdpo_requires_non_capture_rollouts():
+@pytest.mark.parametrize("token_capture", [False, True])
+def test_gdpo_accepts_rollouts_with_and_without_token_capture(token_capture):
     mc = _make_master_config(megatron_enabled=True)
     mc.grpo.adv_estimator = AdvEstimatorConfig(name="gdpo")
+    mc.token_capture.enabled = token_capture
     check_single_controller(mc)
-    mc.token_capture.enabled = True
-    with pytest.raises(ValueError, match="token_capture.enabled=false"):
-        check_single_controller(mc)
+    validate_single_controller_config(mc)
 
 
 @pytest.mark.parametrize(
