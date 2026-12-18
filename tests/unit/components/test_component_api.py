@@ -37,23 +37,33 @@ GENERATOR_CORE = {
     "describe",
     "prepare_for_generation",
     "finish_generation",
-    "invalidate_kv_cache",
+    "pause_for_weight_update",
+    "resume_after_weight_update",
+    "snapshot_metrics",
+    "get_metrics",
     "shutdown",
 }
 GENERATOR_CAPABILITIES = {
-    "token_capture": {"setup_token_capture", "set_rollout_weight_version"},
-    "capture_progress": {"captured_call_progress"},
-    "prefix_cuts": {"get_generation_prefix_counts"},
-    "refit_pause": {"pause_generation_for_refit", "resume_generation_after_refit"},
-    "step_metrics": {"snapshot_step_metrics", "get_step_metrics"},
-    "logger_metrics": {"drain_latest_logger_metrics"},
-    "fleet_health": {"shard_liveness_ref"},
+    "token_capture": {"start_token_capture"},
     "collective_weights": {
-        "get_collective_sender_spec",
         "prepare_refit_info",
         "join_weight_group",
         "receive_weights",
     },
+}
+TRAINER_CORE = {
+    "describe",
+    "shutdown",
+    "begin_train_step",
+    "train_microbatches_from_meta",
+    "finish_train_step",
+    "abort_train_step",
+    "warmup_first_pass",
+    "compute_logprobs",
+    "sync_params_before_refit",
+    "save_checkpoint",
+    "poll_async_save",
+    "finalize_async_save",
 }
 TRAINER_CAPABILITIES = {
     "collective_weights": {
@@ -71,19 +81,10 @@ TRAINER_CAPABILITIES = {
         "offload_after_refit",
         "pause_train_step_with_offloading",
     },
-    "fp8_kv_scales": {"calibrate_qkv_fp8_scales"},
 }
 # Shrinking this set is the remaining work before the trainer can run behind a
 # network transport; growing it needs a reason in TrainerAPI.
-TRAINER_LOCAL_ONLY = {
-    "begin_train_step",
-    "warmup_first_pass",
-    "add_data_plane_snapshot_fn",
-    "add_data_plane_snapshot_source",
-    "get_data_plane_step_metrics",
-    "read_from_dataplane",
-    "calibrate_qkv_fp8_scales",
-}
+TRAINER_LOCAL_ONLY = {"begin_train_step", "warmup_first_pass"}
 
 
 def _core(api: type) -> set[str]:
@@ -99,25 +100,22 @@ def _local_only(api: type) -> set[str]:
 def test_generator_contract() -> None:
     assert _core(GeneratorAPI) == GENERATOR_CORE
     assert dict(api_capabilities(GeneratorAPI)) == GENERATOR_CAPABILITIES
-    assert _local_only(GeneratorAPI) == {"shard_liveness_ref"}
+    # Every generator operation can cross a network transport.
+    assert _local_only(GeneratorAPI) == set()
 
 
 def test_trainer_contract() -> None:
+    assert _core(TrainerAPI) == TRAINER_CORE
     assert dict(api_capabilities(TrainerAPI)) == TRAINER_CAPABILITIES
-    assert {"describe", "shutdown"} <= _core(TrainerAPI)
     assert _local_only(TrainerAPI) == TRAINER_LOCAL_ONLY
 
 
 def test_fallbacks_preserve_existing_controller_behavior() -> None:
-    generator = api_operations(GeneratorAPI)
-    assert generator["pause_generation_for_refit"].fallback is False
-    assert generator["resume_generation_after_refit"].fallback is False
-    assert generator["captured_call_progress"].fallback == []
-    assert generator["get_step_metrics"].fallback == {}
     # Calls the controller makes only when a feature is configured must not
     # silently succeed on a backend without it.
-    assert generator["setup_token_capture"].fallback is RAISE
-    assert generator["get_generation_prefix_counts"].fallback is RAISE
+    generator = api_operations(GeneratorAPI)
+    assert generator["start_token_capture"].fallback is RAISE
+    assert generator["receive_weights"].fallback is RAISE
     trainer = api_operations(TrainerAPI)
     assert trainer["offload_to_cpu"].fallback is None
     assert trainer["pause_train_step_with_offloading"].fallback is RAISE
@@ -142,13 +140,18 @@ def test_generator_info_reports_capabilities() -> None:
 
 
 def test_bind_names_positional_arguments_and_keeps_defaults_remote() -> None:
-    op = api_operations(TrainerAPI)["get_logprobs_from_meta"]
+    op = api_operations(TrainerAPI)["compute_logprobs"]
     assert op.bind(("meta",), {}) == {"meta": "meta"}
-    assert op.bind(("meta", 4), {}) == {"meta": "meta", "micro_batch_size": 4}
+    assert op.bind(("meta",), {"reference": True}) == {
+        "meta": "meta",
+        "reference": True,
+    }
+    with pytest.raises(TypeError):
+        op.bind(("meta", True), {})  # reference is keyword-only
 
 
 def test_token_capture_options_are_declared() -> None:
-    op = api_operations(GeneratorAPI)["setup_token_capture"]
+    op = api_operations(GeneratorAPI)["start_token_capture"]
     required = {
         "prefix_write_max_rows": 1,
         "prefix_write_max_tokens": 2,
@@ -156,11 +159,13 @@ def test_token_capture_options_are_declared() -> None:
         "prefix_read_max_rows": 4,
     }
     inputs = op.bind(
-        ({"backend": "simple"}, "staging"), {"top_logprobs": 2, **required}
+        ({"backend": "simple"}, "staging"),
+        {"weight_version": 0, "top_logprobs": 2, **required},
     )
     assert inputs == {
         "dp_cfg": {"backend": "simple"},
         "staging_partition": "staging",
+        "weight_version": 0,
         "top_logprobs": 2,
         **required,
     }
@@ -169,7 +174,7 @@ def test_token_capture_options_are_declared() -> None:
 
 
 def test_bind_rejects_arguments_the_api_does_not_declare() -> None:
-    op = api_operations(GeneratorAPI)["pause_generation_for_refit"]
+    op = api_operations(GeneratorAPI)["pause_for_weight_update"]
     with pytest.raises(TypeError):
         op.bind((True,), {})  # clear_cache is keyword-only
     with pytest.raises(TypeError):

@@ -138,6 +138,8 @@ def _make_master_config(
             "enabled": True,
             "impl": "transfer_queue",
             "backend": "simple",
+            # Required: start_token_capture validates the config it is sent.
+            "claim_meta_poll_interval_s": 0.01,
         },
         data={
             "use_multiple_dataloader": False,

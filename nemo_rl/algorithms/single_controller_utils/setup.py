@@ -2827,22 +2827,28 @@ def setup_single_controller(
     # Mooncake memory owners when storage_unit_segment_size > 0.
     storage_units = start_storage_units(dp_config, storage_unit_node_ids)
     if token_capture_cfg.enabled:
-        capture_dp_config: Any = dp_config
-        if remote_generation:
-            # The generator attaches from another Ray cluster: send the JSON form of
-            # the config plus this deployment's TQ endpoints.
-            from pydantic import TypeAdapter
+        from pydantic import TypeAdapter
 
+        capture_dp_config: dict[str, Any] = dict(dp_config)
+        if remote_generation:
+            # The generator attaches from another Ray cluster, so it needs this
+            # deployment's TQ endpoints. In-process, TQ is found through Ray, and the
+            # TQ client refuses a connection.
             from nemo_rl.data_plane.adapters.transfer_queue import (
                 export_tq_connection,
             )
 
-            capture_dp_config = TypeAdapter(DataPlaneConfig).dump_python(
-                {**dp_config, "connection": export_tq_connection()}, mode="json"
-            )
-        media_columns = generator_api(generation).setup_token_capture(
+            capture_dp_config["connection"] = export_tq_connection()
+        # Its JSON form in both modes; start_token_capture turns it back into a
+        # DataPlaneConfig wherever the generator runs (nemo_rl.components.local).
+        capture_dp_config = TypeAdapter(DataPlaneConfig).dump_python(
+            capture_dp_config, mode="json"
+        )
+        # Capture starts stamping calls with weight version 0, the initial weights.
+        media_columns = generator_api(generation).start_token_capture(
             capture_dp_config,
             token_capture_cfg.staging_partition,
+            weight_version=0,
             capture_media=capture_media,
             media_family=media_family,
             top_logprobs=master_config.policy["generation"]["top_logprobs"],
@@ -2866,7 +2872,6 @@ def setup_single_controller(
                 "media capture is enabled but no serving worker reported the "
                 "media column spec it pinned the staging column to"
             )
-        generator_api(generation).set_rollout_weight_version(0)
 
     # ==========================
     # Setup Algorithm + Rollout Wiring

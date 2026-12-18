@@ -248,6 +248,8 @@ def _make_master_config(
             "enabled": dp_enabled,
             "impl": "transfer_queue",
             "backend": "simple",
+            # Required: start_token_capture validates the config it is sent.
+            "claim_meta_poll_interval_s": 0.01,
         },
         data={
             "use_multiple_dataloader": use_multiple_dataloader,
@@ -5659,6 +5661,112 @@ def _gym_vllm_config(**kwargs: Any) -> MasterConfig:
     mc = TestSetup._gym_vllm_config(**kwargs)
     mc.policy["model_name"] = "test-model"
     return mc
+
+
+class _RecordingTransport:
+    """Stands in for HttpTransport: records what would cross to the generator's job."""
+
+    in_process = False
+
+    def __init__(self, info: Any) -> None:
+        self.info = info
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def call(self, operation: str, inputs: dict[str, Any]) -> Any:
+        self.calls.append((operation, inputs))
+        return self.info if operation == "describe" else None
+
+    def submit(self, operation: str, inputs: dict[str, Any]) -> Future:
+        future: Future = Future()
+        future.set_result(self.call(operation, inputs))
+        return future
+
+    def close(self) -> None:
+        pass
+
+
+def test_setup_trains_against_a_remote_generator(patched_factories) -> None:
+    """policy.generation.remote: connect instead of building, and hand over endpoints."""
+    from nemo_rl.components.api import GeneratorAPI, GeneratorInfo, api_capabilities
+    from nemo_rl.components.client import ComponentClient
+    from nemo_rl.data_plane.interfaces import TQConnection, TQEndpoint
+
+    mc = _gym_vllm_config()
+    mc.env["should_use_nemo_gym"] = True
+    mc.policy["generation"]["vllm_cfg"].update(
+        {"async_engine": True, "expose_http_server": True}
+    )
+    mc.policy["generation"]["remote"] = {
+        "endpoint": "http://gen-a.example.org:9000",
+        "run_id": "run-1",
+    }
+    mc.token_capture.enabled = True
+    patched_factories["setup_response_data"].return_value = (list(range(8)), None)
+    transport = _RecordingTransport(
+        GeneratorInfo(
+            backend="vllm",
+            model_name="test-model",
+            world_size=2,
+            capabilities=tuple(api_capabilities(GeneratorAPI)),
+            openai_base_urls=("http://gen-a.example.org:8000/v1",),
+        )
+    )
+    remote = ComponentClient(GeneratorAPI, transport)
+    endpoint = TQEndpoint(
+        role="TransferQueueController",
+        server_id="controller",
+        host="trainer.example.org",
+        ports={"request": 5000},
+    )
+    connection = TQConnection(
+        controller=endpoint, storage_units={}, storage_config={"num_storage_units": 1}
+    )
+
+    with (
+        TestSetup._gym_patches(),
+        patch.object(
+            sc_setup_mod, "connect_remote_generator", return_value=remote
+        ) as connect,
+        patch(
+            "nemo_rl.data_plane.adapters.transfer_queue.export_tq_connection",
+            return_value=connection,
+        ),
+        patch.object(sc_setup_mod, "ray"),
+        patch(
+            "nemo_rl.experience.rollout_reassembler_actor.create_rollout_reassembler_actors",
+            return_value=[MagicMock(name="finalizer_0")],
+        ),
+    ):
+        actor_args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
+        # Read while the patch is active; leaving the block restores the real one.
+        gym_kwargs = sc_setup_mod.build_nemo_gym_actors.call_args.kwargs
+
+    # The generator is connected to, never built here, and the cluster holds no
+    # inference GPUs.
+    connect.assert_called_once_with(mc)
+    patched_factories["_build_generation"].assert_not_called()
+    assert patched_factories["_build_clusters"].call_args.kwargs == {
+        "remote_generation": True
+    }
+    assert actor_args.gen_handle is remote
+    # Gym reaches the generator's own OpenAI servers.
+    assert gym_kwargs["base_urls"] == ["http://gen-a.example.org:8000/v1"]
+    # Weights still go through a synchronizer, which is not attached to the client.
+    weight_sync = patched_factories["create_weight_synchronizer"].return_value
+    weight_sync.init_communicator.assert_called_once()
+    assert (
+        patched_factories["create_weight_synchronizer"].call_args.kwargs["generation"]
+        is remote
+    )
+    # Token capture is sent as JSON, with this deployment's TQ endpoints.
+    (capture,) = [
+        inputs for op, inputs in transport.calls if op == "start_token_capture"
+    ]
+    dp_cfg = capture["dp_cfg"]
+    assert json.loads(json.dumps(dp_cfg)) == dp_cfg
+    assert dp_cfg["connection"]["controller"]["host"] == "trainer.example.org"
+    assert dp_cfg["backend"] == mc.data_plane["backend"]
+    assert capture["staging_partition"] == mc.token_capture.staging_partition
 
 
 class TestStartupOverlap:

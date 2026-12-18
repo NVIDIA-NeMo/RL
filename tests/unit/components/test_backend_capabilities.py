@@ -21,10 +21,18 @@ it saw before clients existed.
 """
 
 import importlib
+import inspect
 
 import pytest
 
-from nemo_rl.components.api import GeneratorAPI, TrainerAPI, api_capabilities
+from nemo_rl.components.api import (
+    ApiOperation,
+    GeneratorAPI,
+    TrainerAPI,
+    api_capabilities,
+    api_operations,
+)
+from nemo_rl.components.local import generator_shims, trainer_shims
 
 GENERATION_BACKENDS = [
     ("nemo_rl.models.generation.vllm.vllm_generation", "VllmGeneration"),
@@ -37,12 +45,10 @@ GENERATION_BACKENDS = [
     ("nemo_rl.models.generation.trtllm.trtllm_generation", "TrtllmGeneration"),
 ]
 
-# Capabilities whose operations a backend may implement through other methods:
-# drain_latest_logger_metrics' default returns get_logger_metrics(), and the
-# collective weight operations are shims over init_collective and
-# update_weights_from_collective (nemo_rl.components.local).
+# Optional operations existing classes provide through shims over these methods
+# (nemo_rl.components.local).
 _ALSO_OVERRIDES = {
-    "logger_metrics": {"get_logger_metrics"},
+    "token_capture": {"setup_token_capture", "set_rollout_weight_version"},
     "collective_weights": {"init_collective", "update_weights_from_collective"},
 }
 
@@ -70,9 +76,68 @@ def test_generation_backend_declares_what_it_overrides(module: str, name: str) -
     assert set(backend.GENERATOR_CAPABILITIES) == overridden
 
 
+@pytest.mark.parametrize(("module", "name"), GENERATION_BACKENDS)
+def test_generation_backend_provides_every_core_operation(
+    module: str, name: str
+) -> None:
+    backend = _load(module, name)
+    shims = generator_shims()
+    for op, spec in api_operations(GeneratorAPI).items():
+        if spec.capability is None:
+            assert callable(getattr(backend, op, None)) or op in shims, op
+
+
+def _mismatched_operations(backend: type, api: type) -> list[str]:
+    """API operations the backend defines itself but cannot take by name.
+
+    A backend method named like an API operation is called directly, instead of
+    the shim, with the client's named inputs.
+    """
+    mismatched = []
+    for op, spec in api_operations(api).items():
+        method = getattr(backend, op, None)
+        if not callable(method):
+            continue
+        if not _accepts(inspect.signature(method), spec):
+            mismatched.append(op)
+    return mismatched
+
+
+def _accepts(signature: inspect.Signature, spec: ApiOperation) -> bool:
+    variadic = (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+    params = list(signature.parameters.values())[1:]  # drop self
+    named = [p for p in params if p.kind not in variadic]
+    names = {p.name for p in named}
+    required = {p.name for p in named if p.default is p.empty}
+    takes_any = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+    inputs = {
+        p.name
+        for p in spec.signature.parameters.values()
+        if p.kind is not inspect.Parameter.VAR_KEYWORD
+    }
+    return required <= inputs and (takes_any or inputs <= names)
+
+
+@pytest.mark.parametrize(("module", "name"), GENERATION_BACKENDS)
+def test_generation_backend_methods_match_the_api(module: str, name: str) -> None:
+    assert _mismatched_operations(_load(module, name), GeneratorAPI) == []
+
+
+def test_policy_methods_match_the_api() -> None:
+    policy = _load("nemo_rl.models.policy.tq_policy", "TQPolicy")
+    assert _mismatched_operations(policy, TrainerAPI) == []
+
+
+def test_policy_provides_every_core_operation() -> None:
+    policy = _load("nemo_rl.models.policy.tq_policy", "TQPolicy")
+    shims = trainer_shims()
+    for op, spec in api_operations(TrainerAPI).items():
+        if spec.capability is None:
+            assert callable(getattr(policy, op, None)) or op in shims, op
+
+
 def test_policy_declares_its_trainer_capabilities() -> None:
     policy = _load("nemo_rl.models.policy.tq_policy", "TQPolicy")
-    from nemo_rl.components.local import trainer_shims
 
     declared = set(policy.TRAINER_CAPABILITIES)
     assert declared <= set(api_capabilities(TrainerAPI))
