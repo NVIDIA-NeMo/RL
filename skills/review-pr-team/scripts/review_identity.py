@@ -165,20 +165,22 @@ def detect(env: dict[str, str] | None = None, home: Path | None = None) -> Ident
     if env.get("CHISEL_SESSION_DB"):
         db = Path(env["CHISEL_SESSION_DB"])
         sid = _devin_session_id(db.parent)
+        store = (env.get("DEVIN_SESSION_STORE") or "").strip().lower()
         session_dir = db.parent / "sessions" / sid if sid else None
-        meta_path = session_dir / "meta.json" if session_dir else None
+        log_path = session_dir / "log.jsonl" if session_dir else None
         transcript = None
         raw_model = "unknown"
-        if meta_path and meta_path.is_file():
-            try:
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                meta = None
-            if isinstance(meta, dict):
-                raw_model = meta.get("model") or "unknown"
-            if (meta_path.parent / "log.jsonl").is_file():
-                transcript = session_dir
-        elif sid and db.is_file():
+        if store != "sqlite" and log_path and log_path.is_file():
+            transcript = log_path.parent
+            meta_path = log_path.parent / "meta.json"
+            if meta_path.is_file():
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    meta = None
+                if isinstance(meta, dict):
+                    raw_model = meta.get("model") or "unknown"
+        elif store != "files" and sid and db.is_file():
             rows = _sqlite(db, "SELECT model FROM sessions WHERE id = ?", (sid,))
             transcript = db if rows else None
             raw_model = rows[0][0] if rows and rows[0][0] else "unknown"
@@ -350,33 +352,43 @@ def _js_strings(code: str) -> list[str]:
     return out
 
 
-def _record_devin_tool_calls(
+def _devin_tool_call_actions(
     tool_calls: list[dict],
     failed_ids: set[str],
     devin_cwd: str | None,
     repo_root: str,
-    record,
-) -> None:
+) -> tuple[list[str], bool]:
+    """Repo-relative files Devin tool calls write, and whether any runs git commit/push."""
+    writes: list[str] = []
+    committed = False
     for tc in tool_calls:
         if tc.get("id") in failed_ids:
             continue
         name, args = tc.get("name"), tc.get("arguments")
         if name in DEVIN_EDIT_TOOLS and isinstance(args, dict):
             path = args.get("file_path") or args.get("notebook_path") or ""
-            record([_repo_path(path, devin_cwd, repo_root) or ""], False)
+            rel = _repo_path(path, devin_cwd, repo_root)
+            if rel:
+                writes.append(rel)
         elif name == "apply_patch" and args:
             text = args if isinstance(args, str) else json.dumps(args)
-            record(
-                [
-                    _repo_path(p, devin_cwd, repo_root) or ""
-                    for p in _PATCH_FILE.findall(text)
-                ],
-                False,
+            writes.extend(
+                p
+                for p in (
+                    _repo_path(f, devin_cwd, repo_root)
+                    for f in _PATCH_FILE.findall(text)
+                )
+                if p
             )
         elif name in ("exec", "shell_command") and isinstance(args, dict):
             workdir = args.get("workdir")
             shell_dir = _resolve(devin_cwd, workdir) if workdir else devin_cwd
-            record(*_shell_actions(args.get("command", ""), shell_dir, repo_root))
+            shell_writes, shell_committed = _shell_actions(
+                args.get("command", ""), shell_dir, repo_root
+            )
+            writes.extend(shell_writes)
+            committed = committed or shell_committed
+    return writes, committed
 
 
 def same_session_evidence(
@@ -439,12 +451,13 @@ def same_session_evidence(
                 if row.get("kind") != "node":
                     continue
                 msg = (row.get("node") or {}).get("message") or {}
-                _record_devin_tool_calls(
-                    msg.get("tool_calls") or [],
-                    failed_devin,
-                    devin_cwd,
-                    repo_root,
-                    record,
+                record(
+                    *_devin_tool_call_actions(
+                        msg.get("tool_calls") or [],
+                        failed_devin,
+                        devin_cwd,
+                        repo_root,
+                    )
                 )
     elif transcript.suffix == ".db":  # sqlite
         if session_id is None:
@@ -474,12 +487,13 @@ def same_session_evidence(
             "SELECT chat_message FROM message_nodes WHERE session_id = ?",
             (session_id,),
         ):
-            _record_devin_tool_calls(
-                json.loads(raw).get("tool_calls") or [],
-                failed_devin,
-                devin_cwd,
-                repo_root,
-                record,
+            record(
+                *_devin_tool_call_actions(
+                    json.loads(raw).get("tool_calls") or [],
+                    failed_devin,
+                    devin_cwd,
+                    repo_root,
+                )
             )
     else:  # jsonl
         # Subagents (Agent tool, forks) log their tool calls in <sid>/subagents/, not in <sid>.jsonl.
