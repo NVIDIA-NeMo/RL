@@ -42,7 +42,7 @@ if TYPE_CHECKING:
 def check_unsupported_feature(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported features and configuration combinations at startup.
 
-    Call this after building MasterConfig. Common checks run before
+    validate_config runs this after building MasterConfig. Common checks run before
     algorithm-specific checks.
 
     Args:

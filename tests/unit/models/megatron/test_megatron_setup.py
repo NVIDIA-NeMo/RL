@@ -29,6 +29,7 @@ import os
 import pickle
 import warnings
 from dataclasses import dataclass, field, fields
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -4697,6 +4698,86 @@ class TestSetupModelConfig:
         mock_load_model_config.assert_called_once_with(str(iteration_dir))
 
 
+def _handle_import_with_one_rank_seeing_cache(rank: int, tmp_path: Path) -> None:
+    """Check that both ranks act the same after each probed the cache by itself.
+
+    - "lagging": rank 0 saw the cache, rank 1 did not yet but can read it: both skip.
+    - "fresh": no rank saw a cache: both import and nobody waits.
+    - "missing": rank 1 never sees rank 0's cache: both raise, naming rank 1.
+    - "all_seen": every rank saw a cache: both skip and nobody waits.
+    - "force_reconvert": force_reconvert_from_hf is set: both import and nobody waits.
+    """
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=(tmp_path / "rendezvous").as_uri(),
+        rank=rank,
+        world_size=2,
+        timeout=datetime.timedelta(seconds=30),
+    )
+    try:
+        from nemo_rl.models.megatron import community_import, setup
+
+        for case in ("lagging", "fresh", "missing", "all_seen", "force_reconvert"):
+            pretrained_path = tmp_path / case / "model"
+            # "all_seen" and "force_reconvert" write no files, so a wait would raise.
+            if rank == 0 and case in ("lagging", "missing"):
+                iter_dir = pretrained_path / "iter_0000000"
+                iter_dir.mkdir(parents=True)
+                (iter_dir / "run_config.yaml").write_text("{}\n")
+                (iter_dir / "__0_0.distcp").write_bytes(b"model shard")
+                metadata = SimpleNamespace(
+                    storage_data={
+                        "weight": SimpleNamespace(relative_path="__0_0.distcp")
+                    }
+                )
+                (iter_dir / ".metadata").write_bytes(pickle.dumps(metadata))
+            torch.distributed.barrier()
+            # In "missing", rank 1 reads a path that stays empty, like a node whose
+            # view of the shared filesystem never updates.
+            if case == "missing" and rank == 1:
+                pretrained_path = tmp_path / case / "stale-view"
+
+            imported = []
+            megatron_cfg = (
+                {"force_reconvert_from_hf": True} if case == "force_reconvert" else {}
+            )
+            pt_checkpoint_exists = case == "all_seen" or (rank == 0 and case != "fresh")
+
+            def run_import() -> None:
+                setup.handle_model_import(
+                    {"model_name": "test-model", "megatron_cfg": megatron_cfg},
+                    "test-model",
+                    str(pretrained_path),
+                    pt_checkpoint_exists=pt_checkpoint_exists,
+                )
+
+            with (
+                patch.object(
+                    setup,
+                    "import_model_from_hf_name",
+                    lambda *args, **kwargs: imported.append(rank),
+                ),
+                # Timeout 0: a rank that misses the cache on its first check fails at once.
+                patch.object(
+                    setup,
+                    "_wait_for_published_conversion",
+                    partial(
+                        community_import._wait_for_published_conversion,
+                        timeout_seconds=0,
+                    ),
+                ),
+            ):
+                if case == "missing":
+                    with pytest.raises(RuntimeError, match="rank 1 on "):
+                        run_import()
+                else:
+                    run_import()
+            should_import = case in ("fresh", "force_reconvert")
+            assert imported == ([rank] if should_import else []), case
+    finally:
+        torch.distributed.destroy_process_group()
+
+
 @pytest.mark.mcore
 class TestHandleModelImport:
     """Tests for handle_model_import function."""
@@ -4815,6 +4896,15 @@ class TestHandleModelImport:
             },
         )
         mock_ps.destroy_model_parallel.assert_not_called()
+
+    def test_ranks_agree_when_one_rank_sees_existing_checkpoint(self, tmp_path):
+        """A rank that does not see the cache yet waits for it instead of importing."""
+        torch.multiprocessing.spawn(
+            _handle_import_with_one_rank_seeing_cache,
+            args=(tmp_path,),
+            nprocs=2,
+            join=True,
+        )
 
 
 @pytest.mark.mcore

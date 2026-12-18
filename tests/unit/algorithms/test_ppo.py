@@ -34,7 +34,8 @@ from nemo_rl.algorithms.loss.loss_functions import (
 from nemo_rl.algorithms.metric_utils import TOTAL_FLOPS_KEY
 from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.reward_functions import RewardShapingConfig
-from nemo_rl.config import EntryPoint, check_unsupported_feature
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.data import DataConfig
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -2629,21 +2630,19 @@ def test_legacy_ppo_entrypoint_rejects_single_controller_options(
     )
     monkeypatch.setattr(run_ppo, "load_config", lambda _: {})
     monkeypatch.setattr(run_ppo.OmegaConf, "to_container", lambda *_args, **_kwargs: {})
-    monkeypatch.setattr(run_ppo, "check_outdated_config", MagicMock())
     config = SimpleNamespace(
         ppo=PPOConfig(value_training_mode=mode, masked_reward_policy=policy)
     )
-    monkeypatch.setattr(
-        run_ppo, "MasterConfig", SimpleNamespace(model_validate=lambda _: config)
-    )
-    check_features = MagicMock()
-    monkeypatch.setattr(run_ppo, "check_unsupported_feature", check_features)
+    validate = MagicMock(return_value=config)
+    monkeypatch.setattr(run_ppo, "validate_config", validate)
     monkeypatch.setattr(run_ppo, "init_ray", init_ray)
 
     with pytest.raises(ValueError, match=message):
         run_ppo.main()
 
-    check_features.assert_called_once_with(config, entrypoint=EntryPoint.PPO)
+    validate.assert_called_once_with(
+        {}, entrypoint=EntryPoint.PPO, config_type=run_ppo.MasterConfig
+    )
     init_ray.assert_not_called()
 
 
