@@ -43,6 +43,7 @@ DEFAULT_POLICY_FAILURE_KINDS = (
     "agent_limit",
     "agent_invalid_output",
     "model_context_limit",
+    "model_output_limit",
 )
 # Gym's SKIP_TOKEN_CAPTURE_KEY_NAME, copied because the driver runs without nemo_gym;
 # a test checks they still match. True on a rollout RL does not train on (a
