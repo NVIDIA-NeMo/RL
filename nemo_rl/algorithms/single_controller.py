@@ -649,12 +649,12 @@ class SingleControllerActor:
         self._generation_router = getattr(actor_args, "generation_router", None)
         self._finalizer_actors = list(actor_args.finalizer_actors)
         for actor in (*self._finalizer_actors, *self._advantage_actors):
-            self._trainer.add_data_plane_snapshot_source(actor)
+            local_backend(self._trainer).add_data_plane_snapshot_source(actor)
         gen_snapshots = getattr(
             local_backend(self._gen, required=False), "get_data_plane_snapshots", None
         )
         if gen_snapshots is not None:
-            self._trainer.add_data_plane_snapshot_fn(gen_snapshots)
+            local_backend(self._trainer).add_data_plane_snapshot_fn(gen_snapshots)
         self._storage_units = tuple(actor_args.storage_units)
         self._available_finalizers: asyncio.Queue[Any] = asyncio.Queue()
         for actor in self._finalizer_actors:
@@ -686,11 +686,11 @@ class SingleControllerActor:
         if self._privilege_store is not None:
             self._buffer.add_post_write_enricher(self._privilege_store.enrich)
         if self._value is not None:
-            self._trainer.add_data_plane_snapshot_fn(
+            local_backend(self._trainer).add_data_plane_snapshot_fn(
                 _worker_group_snapshots(self._value.worker_group)
             )
         for teacher in teacher_worker_groups.values():
-            self._trainer.add_data_plane_snapshot_fn(
+            local_backend(self._trainer).add_data_plane_snapshot_fn(
                 _worker_group_snapshots(teacher.worker_group)
             )
         # Only with fleet health: without a ledger nothing ever reaches DEAD, so there
@@ -1052,7 +1052,7 @@ class SingleControllerActor:
 
             # Capture the baseline before either pump can dispatch generation.
             try:
-                await asyncio.to_thread(self._gen.snapshot_step_metrics)
+                await asyncio.to_thread(self._generator.snapshot_metrics)
             except RayActorError as error:
                 log.warning("Skipping generation snapshot metrics: %s", error)
 
@@ -1198,7 +1198,7 @@ class SingleControllerActor:
     async def _read_generation_step_metrics(self) -> dict[str, Any]:
         try:
             return await asyncio.to_thread(
-                self._gen.get_step_metrics, keep_snapshot=True
+                self._generator.get_metrics, "step", keep_snapshot=True
             )
         except RayActorError as error:
             log.warning("Skipping generation step metrics: %s", error)
@@ -1330,6 +1330,16 @@ class SingleControllerActor:
     def _gen_info(self) -> GeneratorInfo:
         """What the generator reported about itself (backend, facts, capabilities)."""
         return generator_info(self._gen)
+
+    @property
+    def _generator(self) -> GeneratorAPI:
+        """The generator's role-API view, also when ``_gen`` holds a bare backend."""
+        return generator_api(self._gen)
+
+    @property
+    def _trainer_api(self) -> TrainerAPI:
+        """The trainer's role-API view, also when ``_trainer`` holds a bare backend."""
+        return trainer_api(self._trainer)
 
     def _maybe_start_trainer_warmup(self) -> None:
         """Run the warm-up beside the first rollouts if setup chose it and did not run it."""
@@ -2130,7 +2140,7 @@ class SingleControllerActor:
             prefix, metrics = health
             self._logger.log_metrics(metrics, self._train_steps, prefix=prefix)
         result = await asyncio.to_thread(
-            self._trainer.get_data_plane_step_metrics,
+            local_backend(self._trainer).get_data_plane_step_metrics,
             total_step_time,
             self._dp_client,
         )
@@ -3760,12 +3770,13 @@ class SingleControllerActor:
                         ):
                             if policy_logprobs_required:
                                 await asyncio.to_thread(
-                                    self._trainer.get_logprobs_from_meta, train_meta
+                                    self._trainer_api.compute_logprobs, train_meta
                                 )
                             if self._reference_logprobs_required:
                                 await asyncio.to_thread(
-                                    self._trainer.get_reference_policy_logprobs_from_meta,
+                                    self._trainer_api.compute_logprobs,
                                     train_meta,
+                                    reference=True,
                                 )
                     # Compute advantages
                     if no_op_trainer:
@@ -3916,7 +3927,7 @@ class SingleControllerActor:
                         ] + present_multimodal_fields(train_meta)
                         calibration_batches.append(
                             await asyncio.to_thread(
-                                self._trainer.read_from_dataplane,
+                                local_backend(self._trainer).read_from_dataplane,
                                 train_meta,
                                 select_fields=calibration_fields,
                             )
@@ -4302,7 +4313,7 @@ class SingleControllerActor:
                 if self._master_config.rollout_recovery.generation_prefix_cuts_enabled:
                     try:
                         prefix_counts = await asyncio.to_thread(
-                            self._gen.get_generation_prefix_counts
+                            self._generator.get_metrics, "prefix_counts"
                         )
                     except RayActorError as error:
                         log.warning("Skipping generation-prefix metrics: %s", error)
@@ -4514,7 +4525,7 @@ class SingleControllerActor:
                     val_metrics = await self._validate_current_step()
                     try:
                         await asyncio.to_thread(
-                            self._gen.get_step_metrics, keep_snapshot=True
+                            self._generator.get_metrics, "step", keep_snapshot=True
                         )
                     except RayActorError as error:
                         log.warning(
@@ -4854,7 +4865,9 @@ class SingleControllerActor:
             # lane. restart_shard already asks this way.
             try:
                 await asyncio.wait_for(
-                    self._ray_get(self._gen.shard_liveness_ref(shard_idx)),
+                    self._ray_get(
+                        local_backend(self._gen).shard_liveness_ref(shard_idx)
+                    ),
                     timeout=fleet_cfg.probe_timeout_s,
                 )
             except NotImplementedError as error:
@@ -5356,7 +5369,7 @@ class SingleControllerActor:
         generation_metrics: dict[str, Any] = {}
         try:
             generation_metrics = await asyncio.to_thread(
-                self._gen.drain_latest_logger_metrics
+                self._generator.get_metrics, "logger"
             )
         except Exception as error:
             warnings.warn(
@@ -5867,9 +5880,9 @@ class SingleControllerActor:
           1. _rollout_permitted.clear()  — no new dispatches
           2. Reconcile refit membership and optionally calibrate FP8 KV-cache scales.
           3. Materialize deferred policy parameter all-gathers.
-          4. generation.pause_generation_for_refit(clear_cache=...)
+          4. generator.pause_for_weight_update(clear_cache=...)
           5. weight_synchronizer.sync_weights(kv_scales=...)
-          6. generation.resume_generation_after_refit()
+          6. generator.resume_after_weight_update(...)
           7. _rollout_permitted.set()   — resume dispatch
 
         Args:
@@ -5907,7 +5920,7 @@ class SingleControllerActor:
         if self._gen_info.requires_kv_scale_sync and calibration_data is not None:
             print("▶ Computing KV cache scales...", flush=True)
             calibration_result = await asyncio.to_thread(
-                self._trainer.calibrate_qkv_fp8_scales,
+                local_backend(self._trainer).calibrate_qkv_fp8_scales,
                 calibration_data,
                 include_q=True,
             )
@@ -5941,7 +5954,7 @@ class SingleControllerActor:
         print("⏸️ Requesting generation pause before refit", flush=True)
         try:
             generation_paused_for_refit = await asyncio.to_thread(
-                self._gen.pause_generation_for_refit,
+                self._generator.pause_for_weight_update,
                 clear_cache=clear_cache,
                 timeout_s=timeout_s,
             )
@@ -5984,7 +5997,7 @@ class SingleControllerActor:
                 # A restarted engine may have joined the rebuilt membership without
                 # receiving the initial pause, even if it reuses the same shard index.
                 generation_paused_for_refit = await asyncio.to_thread(
-                    self._gen.pause_generation_for_refit,
+                    self._generator.pause_for_weight_update,
                     clear_cache=clear_cache,
                     timeout_s=timeout_s,
                 )
@@ -6002,54 +6015,54 @@ class SingleControllerActor:
             # both paths.
             self._record_refit_landed(participants)
 
-        paused_calls: list[dict[str, Any]] = []
-        if generation_paused_for_refit and self._master_config.token_capture.enabled:
-            # How far each running captured call got on the old weights. Read after
-            # the transfer, still paused, so calls that arrived during it report 0
-            # tokens and count all theirs on the new weights.
-            try:
-                paused_calls = await asyncio.to_thread(
-                    self._gen.captured_call_progress, timeout_s=timeout_s
-                )
-            except Exception as error:
-                # Batch age is not worth a failed refit: these calls count every
-                # token under the version they began on.
-                warnings.warn(
-                    "could not read running calls' token counts at a refit "
-                    f"({type(error).__name__}); batch age counts them under the "
-                    "version they began on",
-                    stacklevel=1,
-                )
+        token_capture = self._master_config.token_capture.enabled
         print("▶️ Requesting generation resume after refit", flush=True)
-        generation_resumed_after_refit = await asyncio.to_thread(
-            self._gen.resume_generation_after_refit, timeout_s=timeout_s
+        # In order, stopping at the first failure: read how far each running captured
+        # call got on the old weights (after the transfer, still paused, so calls that
+        # arrived during it count all their tokens on the new weights); resume; for a
+        # backend that did not pause natively, invalidate active KV state when asked;
+        # then rotate the version stamped on captured calls (per-call tagging; group
+        # staleness = min over the group's calls).
+        ended = await asyncio.to_thread(
+            self._generator.resume_after_weight_update,
+            paused=bool(generation_paused_for_refit),
+            clear_cache=clear_cache,
+            read_progress=token_capture,
+            version=self._trainer_version if token_capture else None,
+            timeout_s=timeout_s,
         )
-        if generation_paused_for_refit and not generation_resumed_after_refit:
+        if ended["progress_error"] is not None:
+            # Batch age is not worth a failed refit: these calls count every token
+            # under the version they began on.
+            warnings.warn(
+                "could not read running calls' token counts at a refit "
+                f"({ended['progress_error']}); batch age counts them under the "
+                "version they began on",
+                stacklevel=1,
+            )
+        paused_calls: list[dict[str, Any]] = ended["progress"] or []
+        if generation_paused_for_refit and not ended["resumed"]:
             raise RuntimeError(
                 "Failed to resume generation after a successful refit pause"
             )
-
-        if clear_cache and not generation_paused_for_refit:
+        if (
+            clear_cache
+            and not generation_paused_for_refit
+            and not ended["kv_cache_invalidated"]
+        ):
             # A backend that paused natively already received clear_cache=True at pause
             # time. Other backends must explicitly confirm equivalent engine-side cache
             # handling; merely clearing reusable prefix entries does not invalidate KV
             # blocks still owned by running requests.
-            invalidated = await asyncio.to_thread(self._gen.invalidate_kv_cache)
-            if not invalidated:
-                raise NotImplementedError(
-                    "recompute_kv_cache_after_weight_updates=True requires the "
-                    "generation backend to clear active-request KV state during a "
-                    "native refit pause or confirm equivalent engine-side handling"
-                )
+            raise NotImplementedError(
+                "recompute_kv_cache_after_weight_updates=True requires the "
+                "generation backend to clear active-request KV state during a "
+                "native refit pause or confirm equivalent engine-side handling"
+            )
         elapsed = time.monotonic() - t0
 
         print(f"  _sync_weights: sync done in {elapsed:.3f}s", flush=True)
-        if self._master_config.token_capture.enabled:
-            # Rotate the version vLLM workers stamp on captured model calls
-            # (per-call tagging; group staleness = min over the group's calls).
-            await asyncio.to_thread(
-                self._gen.set_rollout_weight_version, self._trainer_version
-            )
+        if token_capture:
             for progress in paused_calls:
                 self._refit_cuts.record(
                     progress["weight_version"], self._trainer_version, progress["calls"]

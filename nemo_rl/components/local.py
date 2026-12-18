@@ -14,11 +14,13 @@
 """In-process clients for the existing trainer and generation classes.
 
 ``TQPolicy`` and the ``GenerationInterface`` backends predate the role APIs.
-They implement most operations under the API's names; the rest are shims built
-on what those classes already expose:
+Operations they do not define are shims built on what they already expose, and
+call those methods in the order the controller used to:
 
 * ``describe()``, from their configuration and the ``GENERATOR_CAPABILITIES`` /
   ``TRAINER_CAPABILITIES`` tuple each declares;
+* the weight-update bracket, token-capture start and metrics of ``GeneratorAPI``;
+* ``compute_logprobs`` of ``TrainerAPI``;
 * the blocking collective weight operations (``join_weight_group``,
   ``send_weights``, ``receive_weights``), from their Ray-future methods.
 
@@ -31,6 +33,7 @@ before clients existed.
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable, Mapping
 from functools import partial
 from typing import Any
@@ -79,6 +82,8 @@ def describe_generation(
         urls = getattr(generation, "dp_openai_server_base_urls", None) or []
     reported = getattr(generation, "get_inference_world_size", None)
     reported = reported() if callable(reported) else None
+    sender = getattr(generation, "get_collective_sender_spec", None)
+    sender = sender() if callable(sender) else None
     return GeneratorInfo(
         backend=str(config.get("backend", type(generation).__name__)),
         model_name=str(config.get("model_name", "")),
@@ -88,6 +93,9 @@ def describe_generation(
         requires_kv_scale_sync=_fact(generation, "requires_kv_scale_sync"),
         blocks_training=_fact(generation, "blocks_training"),
         wake_carries_weight_updates=_fact(generation, "wake_carries_weight_updates"),
+        collective_sender=(
+            dataclasses.asdict(sender) if dataclasses.is_dataclass(sender) else None
+        ),
     )
 
 
@@ -107,6 +115,103 @@ def describe_trainer(trainer: Any) -> TrainerInfo:
     )
 
 
+def pause_for_weight_update(
+    generation: Any, *, clear_cache: bool, timeout_s: float | None = None
+) -> Any:
+    """GeneratorAPI.pause_for_weight_update over pause_generation_for_refit."""
+    return generation.pause_generation_for_refit(
+        clear_cache=clear_cache, timeout_s=timeout_s
+    )
+
+
+def resume_after_weight_update(
+    generation: Any,
+    *,
+    paused: bool,
+    clear_cache: bool,
+    read_progress: bool,
+    version: int | None,
+    timeout_s: float | None = None,
+) -> dict[str, Any]:
+    """GeneratorAPI.resume_after_weight_update over the refit lifecycle methods."""
+    result: dict[str, Any] = {
+        "progress": None,
+        "progress_error": None,
+        "resumed": False,
+        "kv_cache_invalidated": None,
+    }
+    if paused and read_progress:
+        try:
+            result["progress"] = generation.captured_call_progress(timeout_s=timeout_s)
+        except Exception as error:  # noqa: BLE001 - reported; batch age falls back
+            result["progress_error"] = type(error).__name__
+    result["resumed"] = bool(
+        generation.resume_generation_after_refit(timeout_s=timeout_s)
+    )
+    if paused and not result["resumed"]:
+        return result
+    if clear_cache and not paused:
+        result["kv_cache_invalidated"] = bool(generation.invalidate_kv_cache())
+        if not result["kv_cache_invalidated"]:
+            return result
+    if version is not None:
+        generation.set_rollout_weight_version(version)
+    return result
+
+
+def snapshot_metrics(generation: Any) -> None:
+    """GeneratorAPI.snapshot_metrics over snapshot_step_metrics."""
+    generation.snapshot_step_metrics()
+
+
+def get_metrics(
+    generation: Any, kind: str, *, keep_snapshot: bool = False
+) -> dict[str, Any]:
+    """GeneratorAPI.get_metrics over the per-family metric methods."""
+    if kind == "step":
+        return generation.get_step_metrics(keep_snapshot=keep_snapshot)
+    if kind == "logger":
+        return generation.drain_latest_logger_metrics()
+    if kind == "prefix_counts":
+        return generation.get_generation_prefix_counts()
+    raise ValueError(f"Unknown generation metrics kind {kind!r}")
+
+
+def start_token_capture(
+    generation: Any,
+    dp_cfg: Any,
+    staging_partition: str,
+    *,
+    weight_version: int = 0,
+    **options: Any,
+) -> Any:
+    """GeneratorAPI.start_token_capture over setup_token_capture."""
+    media_columns = generation.setup_token_capture(
+        dp_cfg=dp_cfg, staging_partition=staging_partition, **options
+    )
+    generation.set_rollout_weight_version(weight_version)
+    return media_columns
+
+
+def compute_logprobs(
+    trainer: Any,
+    meta: Any,
+    *,
+    reference: bool = False,
+    micro_batch_size: int | None = None,
+) -> None:
+    """TrainerAPI.compute_logprobs over the policy and reference logprob methods."""
+    method = (
+        trainer.get_reference_policy_logprobs_from_meta
+        if reference
+        else trainer.get_logprobs_from_meta
+    )
+    if micro_batch_size is None:
+        method(meta)
+    else:
+        method(meta, micro_batch_size=micro_batch_size)
+
+
 def generator_shims() -> dict[str, Callable[..., Any]]:
     """Operations derived for ``GenerationInterface`` backends, by name."""
     # Weight transport code is loaded only when a backend client is built.
@@ -114,6 +219,11 @@ def generator_shims() -> dict[str, Callable[..., Any]]:
 
     return {
         "describe": describe_generation,
+        "pause_for_weight_update": pause_for_weight_update,
+        "resume_after_weight_update": resume_after_weight_update,
+        "snapshot_metrics": snapshot_metrics,
+        "get_metrics": get_metrics,
+        "start_token_capture": start_token_capture,
         "join_weight_group": collective.join_generation_group,
         "receive_weights": collective.receive_collective_weights,
     }
@@ -125,6 +235,7 @@ def trainer_shims() -> dict[str, Callable[..., Any]]:
 
     return {
         "describe": describe_trainer,
+        "compute_logprobs": compute_logprobs,
         "join_weight_group": collective.join_trainer_group,
         "send_weights": collective.send_collective_weights,
     }

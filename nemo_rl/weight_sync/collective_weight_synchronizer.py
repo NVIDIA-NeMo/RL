@@ -248,7 +248,7 @@ class CollectiveWeightSynchronizer(WeightSynchronizer):
             else nullcontext()
         )
         with timer_context:
-            sender_spec = self._generator.api.get_collective_sender_spec()
+            sender_spec = self._sender_spec()
             # Both halves must run at once: each blocks until the broadcast completes.
             futures_train = [
                 self._trainer.submit(
@@ -291,6 +291,13 @@ class CollectiveWeightSynchronizer(WeightSynchronizer):
                 )
 
         self._stale = False
+
+    def _sender_spec(self) -> Any:
+        """The packing the generator asks the trainer to broadcast with."""
+        from nemo_rl.models.generation.interfaces import CollectiveSenderSpec
+
+        fields = self._generator.info.collective_sender
+        return CollectiveSenderSpec(**fields) if fields else CollectiveSenderSpec()
 
     @property
     def is_stale(self) -> bool:
@@ -357,7 +364,7 @@ class CollectiveWeightSynchronizer(WeightSynchronizer):
             inference_world_size = self._inference_cluster.world_size()
         world_size = train_world_size + inference_world_size
 
-        sender_spec = self._generator.api.get_collective_sender_spec()
+        sender_spec = self._sender_spec()
         # Both sides rendezvous on one communicator, so both must be joining at once.
         joins = [
             self._trainer.submit(
