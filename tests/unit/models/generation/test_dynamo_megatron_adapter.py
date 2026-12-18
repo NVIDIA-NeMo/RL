@@ -493,66 +493,61 @@ def test_an_uncaptured_call_answers_with_its_tokens_in_one_chunk(modules, logpro
     }
 
 
-def test_a_captured_call_is_staged_by_the_engine_it_is_submitted_to(modules):
-    pytest.importorskip("nemo_gym.token_id_capture")
-    host = _Host()
-    engine = _engine(modules, "decode", host)
-    engine.items = _ITEMS
-    (chunk,) = _run(engine, _gym_request(modules, admission=TOKEN_IN, prefix_len=4))
-
-    (sent,) = engine.requests
-    # A captured call stages its log probabilities, so it always asks for them.
-    assert sent["output_options"] == {"logprobs": 0}
-    # The engine's payload stager stages the call from its admission; Gym's
-    # prefix check travels as its length, not the prefix's tokens.
-    assert engine.offload_params == [
-        {"ng_capture": TOKEN_IN, "ng_capture_prefix_len": 4}
-    ]
-    assert chunk["engine_data"]["result"] == {"ng_commit_coords": COORDS}
-    assert "log_probs" not in chunk["engine_data"]["output"]
-    assert host.discarded == []
-
-
 @pytest.mark.parametrize(
-    ("call", "finish_reason", "offload", "discarded"),
+    ("call", "finish_reason", "discarded"),
     [
+        # The engine's payload stager stages the call from its admission and
+        # joins the prompt's routes itself, so nothing is left to drop.
+        pytest.param("captured", "stop", [], id="captured"),
         # An uncaptured call returns no routes, as on the native Megatron endpoint,
         # and drops the prompt's, which the prefill engine staged without knowing.
-        pytest.param("uncaptured", "stop", None, ["11"], id="uncaptured"),
-        pytest.param("captured", "cancelled", True, ["11"], id="cancelled"),
-        pytest.param("frontend", "stop", None, [], id="frontend"),
+        pytest.param("uncaptured", "stop", ["11"], id="uncaptured"),
+        pytest.param("captured", "cancelled", ["11"], id="cancelled"),
+        pytest.param("frontend", "stop", [], id="frontend"),
+        # An engine without a stager replies with no commit coordinates.
+        pytest.param("unstaged", "stop", [], id="unstaged"),
     ],
 )
-def test_a_call_the_engine_does_not_stage_drops_its_prompt_routes(
-    modules, call, finish_reason, offload, discarded
+def test_only_a_captured_call_is_staged_by_its_engine(
+    modules, call, finish_reason, discarded
 ):
-    if offload:
+    if call in ("captured", "unstaged"):
         pytest.importorskip("nemo_gym.token_id_capture")
     host = _Host()
     engine = _engine(modules, "decode", host)
     engine.items = _ITEMS
     engine.finish_reason = finish_reason
+    if call == "unstaged":
+        engine._offload_params = lambda request: None
+    captured = _gym_request(modules, admission=TOKEN_IN, prefix_len=4)
     request = {
-        "captured": lambda: _gym_request(modules, admission=TOKEN_IN, prefix_len=4),
-        "uncaptured": lambda: _gym_request(modules),
-        "frontend": lambda: {"token_ids": [1, 2], "annotations": []},
-    }[call]()
+        "captured": captured,
+        "unstaged": captured,
+        "uncaptured": _gym_request(modules),
+        "frontend": {"token_ids": [1, 2], "annotations": []},
+    }[call]
 
+    if call == "unstaged":
+        with pytest.raises(RuntimeError, match="without commit coordinates"):
+            _run(engine, request)
+        return
     chunks = _run(engine, request)
 
-    assert bool(engine.offload_params[0]) is bool(offload)
+    # Gym's prefix check travels as its length, not the prefix's tokens.
+    assert engine.offload_params == [
+        {"ng_capture": TOKEN_IN, "ng_capture_prefix_len": 4}
+        if call == "captured"
+        else None
+    ]
     assert host.discarded == discarded
     # The uid stays in this process: no chunk the frontend reads carries it.
     assert "nemo_rl_request_uid" not in str(chunks)
-
-
-def test_a_captured_call_the_engine_did_not_stage_fails(modules):
-    pytest.importorskip("nemo_gym.token_id_capture")
-    engine = _engine(modules, "decode")
-    engine.items = _ITEMS
-    engine._offload_params = lambda request: None  # An engine without a stager.
-    with pytest.raises(RuntimeError, match="without commit coordinates"):
-        _run(engine, _gym_request(modules, admission=TOKEN_IN, prefix_len=4))
+    if call == "captured" and finish_reason == "stop":
+        (chunk,) = chunks
+        # A captured call stages its log probabilities, so it always asks for them.
+        assert engine.requests[0]["output_options"] == {"logprobs": 0}
+        assert chunk["engine_data"]["result"] == {"ng_commit_coords": COORDS}
+        assert "log_probs" not in chunk["engine_data"]["output"]
 
 
 def test_a_refused_call_is_answered_with_its_status(modules):
