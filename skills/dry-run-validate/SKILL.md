@@ -34,26 +34,26 @@ OUT_DIR=$(mktemp -d /tmp/nrl-dry-run-XXXXXX)
   [--slurm-nodes <N> --slurm-gpus-per-node <G> [--dedicated-ray-head]]
 ```
 
-- Pass `--slurm-nodes`, `--slurm-gpus-per-node`, and `--dedicated-ray-head` whenever a target Slurm allocation or `DEDICATED_RAY_HEAD=1` is known.
+- Pass `--slurm-nodes` and `--slurm-gpus-per-node` when the allocation is known. Add `--dedicated-ray-head` only when the job reserves a separate head node. The validator also reads `DEDICATED_RAY_HEAD=1` from the environment.
 - Pass `--gpu-type` or `--gpu-vram-gb` on CPU-only login nodes if the target GPU is not an 80 GiB H100 (on GPU nodes, `nvidia-smi` auto-detects VRAM).
 - Pass `--model-config` if Hugging Face `config.json` is not discoverable via `policy.model_name`, `$NEMO_RL_MODEL_CACHE`, or `$HF_HOME`.
 
-Artifacts written to `$OUT_DIR`: `report.txt`, `report.json`, and `expanded_config.yaml`.
+Read the text and JSON reports first. If expansion failed, report NO-GO with the error and stop. Only successful expansion produces the YAML needed for Step 3.
 
 ## Step 2: Evaluate Deterministic Tier 1 & Tier 2 Results
 
 Read `$OUT_DIR/report.json` (or `$OUT_DIR/report.txt`):
 - **Tier 1 `FAIL`:** Config expansion, outdated keys, SingleController incompatibilities, Slurm/topology mismatches, parallelism non-divisibility, or batch/dynamic-batching misalignment. Forces **NO-GO**.
-- **Tier 2 `FAIL`:** Policy or rollout VRAM exceeds GPU budget after CUDA context and safety margin, or `< 1` full sequence fits in vLLM KV cache. Forces **NO-GO** unless targeting a larger GPU or changing parallelism/memory settings.
-- **CPU-only login nodes:** If `sc_validator` logs `INFO` (missing `ray`/`torch`), `validate_single_controller_config()` ran in lightweight fallback mode; check cross-section flag rules extra carefully in Step 3.
+- **Tier 2** — A policy estimate above physical VRAM or a rollout pool too small for one full sequence forces NO-GO. Treat a policy estimate inside the safety margin as a warning and report the remaining headroom.
+- **Validation coverage** — If the report says production checks were skipped after an import error, flag the reduced coverage and verify the missing rules in Step 3. Classic recipes skip SingleController checks by design.
 
 ## Step 3: LLM Semantic Audit of `expanded_config.yaml`
 
 Inspect `$OUT_DIR/expanded_config.yaml` and `defaults_chain` from `report.json`:
-1. **Inheritance & Overwrite Hazards:** Flag `checkpointing.checkpoint_dir`, `logger.log_dir`, or `logger.wandb.name`/`project` still inherited from a parent recipe in `defaults_chain`. Verify `data.train.data_path` and `data.default.dataset_name` match the task/env.
-2. **Sequence Length & Truncation:** Compare `data.max_input_seq_length + policy.generation.max_new_tokens` against `policy.max_total_sequence_length` and `policy.generation.vllm_cfg.max_model_len`. Confirm `train_mb_tokens`/`logprob_mb_tokens >= max_total_sequence_length` when dynamic batching is enabled.
+1. **Inheritance & Overwrite Hazards:** Flag `checkpointing.checkpoint_dir`, `logger.log_dir`, or `logger.wandb.name`/`project` still inherited from a parent recipe in `defaults_chain`. Check each training and validation dataset’s name, path and environment after filling omitted keys from the dataset defaults.
+2. **Sequence length and truncation** — Compare `data.max_input_seq_length + policy.generation.max_new_tokens` with `policy.max_total_sequence_length` and the active generation limit under `policy.generation`. Use `vllm_cfg.max_model_len` for vLLM, `sglang_cfg.context_length` for SGLang and `mcore_generation_config.max_model_len` for Megatron. For dynamic batching, check that training and log-probability token budgets cover the maximum sequence.
 3. **Model Family, Precision & Backend:** For MoE (`model_arch.num_experts > 0`), check `expert_model_parallel_size`, `expert_tensor_parallel_size`, `freeze_moe_router`, and vLLM `expert_parallel_size`. Verify precision/refit settings (`policy.precision`, `fp8_cfg`, `vllm_cfg.precision`, `refit_prequantize`, `kv_cache_dtype`) and NeMo-Gym flags (`expose_http_server`, `uses_reasoning_parser`, `config_paths`).
-4. **Async RL & KV-Cache Concurrency:** Compare `async_rl` (`sampler.name`, `max_staleness_versions`, `min_groups_for_streaming_train`, `max_inflight_prompts`, `max_buffered_rollouts`) against `num_prompts_per_step * num_generations_per_prompt` and Tier 2 `max_concurrent_full_seqs_per_engine * gen_num_engines`.
+4. **Async RL and cache capacity** — Check the sampler, allowed staleness and buffered rollouts. Compare the minimum streaming groups with prompts per step. Multiply in-flight prompts by generations per prompt before comparing with full-sequence capacity across engines. If estimates are missing, report memory and concurrency as unverified. If metadata is missing, supply it and rerun. For unsupported backends, verify capacity separately before giving an unqualified GO.
 5. **Spot-Check Live Constraints:** If a flag combination looks suspicious (especially on CPU-only fallback), check `validate_single_controller_config()` in `nemo_rl/algorithms/single_controller_utils/config.py` and `nemo_rl/config/validation/unsupported_checks/`.
 
 ## Step 4: Final Verdict
