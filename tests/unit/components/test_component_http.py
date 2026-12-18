@@ -13,6 +13,7 @@
 # limitations under the License.
 """Serve a generator over real HTTP on localhost and call it through a client."""
 
+import contextlib
 import math
 import pickle
 import threading
@@ -30,8 +31,8 @@ import httpx  # noqa: E402
 from nemo_rl.components.api import GeneratorAPI, GeneratorInfo  # noqa: E402
 from nemo_rl.components.client import (  # noqa: E402
     ComponentClient,
-    LocalOnlyOperationError,
     UnsupportedCapabilityError,
+    UnsupportedOperationError,
 )
 from nemo_rl.components.http import (  # noqa: E402
     CLIENT_KEEP_ALIVE_S,
@@ -59,7 +60,7 @@ class _Generator:
             backend="fake",
             model_name="m",
             world_size=2,
-            capabilities=("collective_weights", "step_metrics"),
+            capabilities=("collective_weights",),
         )
 
     def prepare_for_generation(self) -> bool:
@@ -69,27 +70,27 @@ class _Generator:
     def finish_generation(self) -> bool:
         return True
 
-    def invalidate_kv_cache(self) -> bool:
+    def pause_for_weight_update(self, *, clear_cache: bool, timeout_s=None) -> bool:
         raise ValueError("kv cache is gone")
 
     def shutdown(self) -> bool:
         return True
 
-    def get_step_metrics(self, *, keep_snapshot: bool = False) -> dict[str, float]:
+    def get_metrics(self, kind: str, *, keep_snapshot: bool = False) -> dict:
+        if kind == "logger":
+            # vLLM's shape: one series per worker, keyed by worker index.
+            return {"generation_tokens": {0: [10], 1: [20]}}
         return {"tokens": 3.0, "rate": math.nan, "kept": float(keep_snapshot)}
 
-    def snapshot_step_metrics(self) -> None:
+    def snapshot_metrics(self) -> None:
         raise NotImplementedError("no snapshots here")
-
-    def get_collective_sender_spec(self) -> Any:
-        return None
 
     def receive_weights(self, *, refit_timeout_s: float | None = None) -> bool:
         return self.release.wait(10)
 
 
-@pytest.fixture
-def served() -> Iterator[tuple[str, _Generator, threading.Event]]:
+@contextlib.contextmanager
+def _serve() -> Iterator[tuple[str, _Generator, threading.Event]]:
     backend = _Generator()
     stopped = threading.Event()
     service = ComponentService(
@@ -106,6 +107,12 @@ def served() -> Iterator[tuple[str, _Generator, threading.Event]]:
     finally:
         backend.release.set()
         server.close()
+
+
+@pytest.fixture
+def served() -> Iterator[tuple[str, _Generator, threading.Event]]:
+    with _serve() as running:
+        yield running
 
 
 def _client(url: str, **kwargs: Any) -> ComponentClient[GeneratorAPI]:
@@ -137,14 +144,28 @@ def test_calls_results_and_capability_fallbacks(served) -> None:
     client = _client(url)
     assert client.info == backend.describe()
     assert client.api.prepare_for_generation() is True
-    metrics = client.api.get_step_metrics(keep_snapshot=True)
+    metrics = client.api.get_metrics("step", keep_snapshot=True)
     assert metrics["tokens"] == 3.0 and metrics["kept"] == 1.0
     assert math.isnan(metrics["rate"])
-    # Undeclared capability: answered by the client, without a request.
-    assert client.api.captured_call_progress() == []
+    # Undeclared capability: refused by the client, without a request.
     with pytest.raises(UnsupportedCapabilityError):
-        client.api.get_generation_prefix_counts()
+        client.api.start_token_capture(
+            {},
+            "staging",
+            prefix_write_max_rows=1,
+            prefix_write_max_tokens=1,
+            prefix_writers=1,
+            prefix_read_max_rows=1,
+        )
     assert backend.calls == ["prepare_for_generation"]
+    client.close()
+
+
+def test_logger_metrics_keep_their_worker_indices(served) -> None:
+    """The controller's telemetry reads these series by integer worker index."""
+    url, _, _ = served
+    client = _client(url)
+    assert client.api.get_metrics("logger") == {"generation_tokens": {0: [10], 1: [20]}}
     client.close()
 
 
@@ -152,12 +173,12 @@ def test_remote_exceptions_reach_the_caller(served) -> None:
     url, _, _ = served
     client = _client(url)
     with pytest.raises(RemoteCallError, match="kv cache is gone") as raised:
-        client.api.invalidate_kv_cache()
+        client.api.pause_for_weight_update(clear_cache=True)
     assert raised.value.error_type == "ValueError"
     assert raised.value.execution == "completed"
     # Handlers that catch NotImplementedError keep working across the network.
     with pytest.raises(NotImplementedError, match="no snapshots"):
-        client.api.snapshot_step_metrics()
+        client.api.snapshot_metrics()
     # The server keeps serving after an operation fails.
     assert client.api.prepare_for_generation() is True
 
@@ -173,10 +194,11 @@ def test_calls_run_concurrently(served) -> None:
     assert receiving.result(timeout=10) is True
 
 
-def test_local_only_operations_never_cross(served) -> None:
+def test_only_api_operations_cross(served) -> None:
     url, _, _ = served
     client = _client(url)
-    with pytest.raises(LocalOnlyOperationError):
+    # Backend internals are not part of the role API, so no client can name them.
+    with pytest.raises(UnsupportedOperationError):
         client.api.shard_liveness_ref(0)
     # Refused by the server too, for a caller that bypasses the client.
     identity = client._transport.identity  # type: ignore[attr-defined]
@@ -192,7 +214,7 @@ def test_local_only_operations_never_cross(served) -> None:
             "inputs": {"shard_idx": 0},
         },
     )
-    assert response.status_code == 422
+    assert response.status_code == 404
 
 
 def test_deployment_identity_and_auth_are_enforced(served) -> None:

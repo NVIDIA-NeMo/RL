@@ -236,14 +236,14 @@ def test_complete_logical_batch_streams_all_segments_but_steps_once(
 
     asyncio.run(exercise())
     submitted = [
-        call.args[0]
+        call.kwargs["meta"]
         for call in ctrl._trainer.train_microbatches_from_meta.call_args_list
     ]
     assert [meta.size for meta in submitted] == ([10] if async_versions else [4, 6])
     assert [key for meta in submitted for key in meta.sample_ids] == [
         key for meta in metas for key in meta.sample_ids
     ]
-    ctrl._trainer.begin_train_step.assert_called_once_with(None)
+    ctrl._trainer.begin_train_step.assert_called_once_with(loss_fn=None)
     ctrl._trainer.finish_train_step.assert_called_once_with()
     assert ctrl._master_config.policy["train_global_batch_size"] == 4
     assert [tag["weight_version"] for meta in submitted for tag in meta.tags] == [
@@ -326,7 +326,7 @@ def test_forest_partial_step_matches_same_survivors_in_a_full_step(
 
         ctrl._trainer.train_microbatches_from_meta.side_effect = collect
         asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=3))
-        ctrl._trainer.begin_train_step.assert_called_once_with(None)
+        ctrl._trainer.begin_train_step.assert_called_once_with(loss_fn=None)
         ctrl._trainer.finish_train_step.assert_called_once_with()
         ctrl._sync_weights.assert_awaited_once()
         assert ctrl._trainer_version == ctrl._train_steps == ctrl._consumed_samples == 1
@@ -446,7 +446,7 @@ def test_full_batch_ppo_trains_every_forest_row_per_epoch(monkeypatch):
     assert len(all_ids) == 10  # Two padded groups, padding included.
     asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=3))
     submitted = [
-        call.args[0]
+        call.kwargs["meta"]
         for call in ctrl._trainer.train_microbatches_from_meta.call_args_list
     ]
     assert [meta.sample_ids for meta in submitted] == [all_ids, all_ids]
@@ -498,7 +498,7 @@ def test_forest_step_padding_trains_and_clears_copies(monkeypatch, streaming, mu
     ctrl._value.get_values_from_meta = get_values_from_meta
     asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=3))
     submitted = [
-        call.args[0]
+        call.kwargs["meta"]
         for call in ctrl._trainer.train_microbatches_from_meta.call_args_list
     ]
     a_ids, b_ids = metas[0].sample_ids, metas[1].sample_ids
@@ -525,7 +525,7 @@ def test_forest_step_padding_runs_on_grpo(monkeypatch):
     submitted = [
         meta.sample_ids
         for meta in (
-            call.args[0]
+            call.kwargs["meta"]
             for call in ctrl._trainer.train_microbatches_from_meta.call_args_list
         )
     ]
@@ -543,7 +543,7 @@ def test_streaming_ppo_steps_once_and_trains_critic_on_all_chunks(monkeypatch):
     ctrl, metas, calls = _ppo_setup(monkeypatch, streaming=True)
     asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=3))
     submitted = [
-        call.args[0]
+        call.kwargs["meta"]
         for call in ctrl._trainer.train_microbatches_from_meta.call_args_list
     ]
     assert [meta.sample_ids for meta in submitted] == [
@@ -658,7 +658,7 @@ def test_forest_ppo_partial_step_trains_critic_on_surviving_rows(
         # Forest skips the streaming group alignment a drop cannot satisfy.
         assert set(sampler.group_multiples) == {1}
     (trained,) = ctrl._trainer.train_microbatches_from_meta.call_args_list
-    assert trained.args[0].sample_ids == survivors
+    assert trained.kwargs["meta"].sample_ids == survivors
     assert calls.count("policy.finish_train_step") == 1
     critic = _critic_calls(ctrl)
     assert len(critic) == 2

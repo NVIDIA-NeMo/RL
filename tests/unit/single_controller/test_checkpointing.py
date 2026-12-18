@@ -1142,6 +1142,8 @@ def _actor_master_config(
             "enabled": True,
             "impl": "transfer_queue",
             "backend": "simple",
+            # Required: start_token_capture validates the config it is sent.
+            "claim_meta_poll_interval_s": 0.01,
         },
         async_rl=AsyncRLConfig(
             sampler=sampler_cfg,
@@ -5957,6 +5959,8 @@ def _setup_master_config(checkpoint_dir: str) -> MasterConfig:
             "enabled": True,
             "impl": "transfer_queue",
             "backend": "simple",
+            # Required: start_token_capture validates the config it is sent.
+            "claim_meta_poll_interval_s": 0.01,
         },
         data={
             "use_multiple_dataloader": False,

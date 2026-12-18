@@ -13,6 +13,7 @@
 # limitations under the License.
 """Check in-process clients for the existing trainer and generation classes."""
 
+import json
 from types import SimpleNamespace
 from typing import Any
 
@@ -42,14 +43,17 @@ from nemo_rl.components.local import (
 
 
 class _Generation:
-    """Shaped like a GenerationInterface backend that predates describe()."""
+    """Shaped like a GenerationInterface backend that predates the role API."""
 
-    GENERATOR_CAPABILITIES = ("refit_pause",)
+    GENERATOR_CAPABILITIES = ("collective_weights",)
 
-    def __init__(self, *, colocated: bool = False) -> None:
+    def __init__(
+        self, *, colocated: bool = False, resumed: bool = True, invalidated: bool = True
+    ) -> None:
         self.cfg = {"backend": "fake", "model_name": "m", "colocated": colocated}
         self.client_base_urls = ["http://a:1/v1", None]
         self.calls: list[str] = []
+        self.resumed, self.invalidated = resumed, invalidated
 
     @property
     def requires_kv_scale_sync(self) -> bool:
@@ -65,13 +69,31 @@ class _Generation:
         return 4
 
     def pause_generation_for_refit(self, *, clear_cache: bool, timeout_s=None) -> bool:
-        self.calls.append("pause")
+        self.calls.append(f"pause(clear_cache={clear_cache})")
         return True
 
     def captured_call_progress(self, *, timeout_s=None) -> list[dict[str, Any]]:
-        raise AssertionError("not a declared capability; the client must not call it")
+        self.calls.append("progress")
+        return [{"weight_version": 1, "calls": [["c", 3]]}]
+
+    def resume_generation_after_refit(self, *, timeout_s=None) -> bool:
+        self.calls.append("resume")
+        return self.resumed
+
+    def invalidate_kv_cache(self) -> bool:
+        self.calls.append("invalidate")
+        return self.invalidated
 
     def set_rollout_weight_version(self, version: int) -> None:
+        self.calls.append(f"version={version}")
+
+    def get_step_metrics(self, *, keep_snapshot: bool = False) -> dict[str, float]:
+        return {"kept": float(keep_snapshot)}
+
+    def drain_latest_logger_metrics(self) -> dict[str, Any]:
+        return {"logger": 1}
+
+    def setup_token_capture(self, *args: Any, **kwargs: Any) -> None:
         raise AssertionError("not a declared capability; the client must not call it")
 
 
@@ -80,7 +102,7 @@ def test_generation_facts_come_from_the_existing_backend() -> None:
     assert info == GeneratorInfo(
         backend="fake",
         model_name="m",
-        capabilities=("refit_pause",),
+        capabilities=("collective_weights",),
         openai_base_urls=("http://a:1/v1", None),
         world_size=4,
         requires_kv_scale_sync=True,
@@ -89,19 +111,136 @@ def test_generation_facts_come_from_the_existing_backend() -> None:
     )
 
 
-def test_declared_capabilities_route_calls_and_others_fall_back() -> None:
+def _end(gen: Any, **changes: Any) -> dict[str, Any]:
+    kwargs = {"paused": True, "clear_cache": False, "read_progress": True, "version": 7}
+    kwargs.update(changes)
+    return gen.resume_after_weight_update(**kwargs)
+
+
+def test_weight_update_bracket_runs_the_existing_steps_in_order() -> None:
     backend = _Generation()
     gen = generator_api(backend)
-    assert gen.pause_generation_for_refit(clear_cache=True) is True
-    assert gen.captured_call_progress() == []
+    assert gen.pause_for_weight_update(clear_cache=True) is True
+    ended = _end(gen)
+    assert ended == {
+        "progress": [{"weight_version": 1, "calls": [["c", 3]]}],
+        "progress_error": None,
+        "resumed": True,
+        "kv_cache_invalidated": None,
+    }
+    assert backend.calls == [
+        "pause(clear_cache=True)",
+        "progress",
+        "resume",
+        "version=7",
+    ]
+
+
+def test_resume_after_weight_update_stops_at_the_first_failure() -> None:
+    # A failed resume after a real pause: no version is stamped.
+    backend = _Generation(resumed=False)
+    assert _end(generator_api(backend))["resumed"] is False
+    assert backend.calls == ["progress", "resume"]
+    # Not paused but asked to drop KV state, and the backend could not: stop there.
+    backend = _Generation(invalidated=False)
+    ended = _end(generator_api(backend), paused=False, clear_cache=True)
+    assert ended["kv_cache_invalidated"] is False
+    assert backend.calls == ["resume", "invalidate"]
+    # No capture: no progress read and no version stamp.
+    backend = _Generation()
+    _end(generator_api(backend), read_progress=False, version=None)
+    assert backend.calls == ["resume"]
+
+
+def test_metrics_and_undeclared_capabilities() -> None:
+    backend = _Generation()
+    gen = generator_api(backend)
+    assert gen.get_metrics("step", keep_snapshot=True) == {"kept": 1.0}
+    assert gen.get_metrics("logger") == {"logger": 1}
+    with pytest.raises(ValueError, match="metrics kind"):
+        gen.get_metrics("unknown")
     with pytest.raises(UnsupportedCapabilityError):
-        gen.set_rollout_weight_version(3)
-    assert backend.calls == ["pause"]
+        gen.start_token_capture(
+            {},
+            "staging",
+            prefix_write_max_rows=1,
+            prefix_write_max_tokens=1,
+            prefix_writers=1,
+            prefix_read_max_rows=1,
+        )
+
+
+# The smallest data-plane config start_token_capture accepts, in its JSON form.
+_CAPTURE_DP_CFG = {
+    "enabled": True,
+    "impl": "transfer_queue",
+    "backend": "simple",
+    "claim_meta_poll_interval_s": 0.01,
+}
+
+
+def test_start_token_capture_hands_the_backend_a_typed_config() -> None:
+    """Setup sends the JSON form in both modes; no backend has to convert it."""
+    interfaces = pytest.importorskip("nemo_rl.data_plane.interfaces")
+    received: dict[str, Any] = {}
+    fake = SimpleNamespace(
+        setup_token_capture=lambda dp_cfg, staging_partition, **_: received.update(
+            dp_cfg=dp_cfg
+        ),
+        set_rollout_weight_version=lambda version: None,
+    )
+    generator_api(fake).start_token_capture(
+        {**_CAPTURE_DP_CFG, "simple": {"num_storage_units": 2}},
+        "staging",
+        prefix_write_max_rows=1,
+        prefix_write_max_tokens=1,
+        prefix_writers=1,
+        prefix_read_max_rows=1,
+    )
+    simple = received["dp_cfg"]["simple"]
+    assert isinstance(simple, interfaces.SimpleStorageConfig)
+    assert simple.num_storage_units == 2
+
+
+def test_every_data_plane_config_survives_its_json_form() -> None:
+    """Unified runs now take the same JSON round trip as a remote generator."""
+    interfaces = pytest.importorskip("nemo_rl.data_plane.interfaces")
+    from pydantic import TypeAdapter
+
+    adapter = TypeAdapter(interfaces.DataPlaneConfig)
+    endpoint = interfaces.TQEndpoint(
+        role="TransferQueueStorage", server_id="s0", host="10.0.0.5", ports={"put": 1}
+    )
+    configs = [
+        {
+            **_CAPTURE_DP_CFG,
+            "simple": interfaces.SimpleStorageConfig(num_storage_units=4),
+        },
+        {
+            **_CAPTURE_DP_CFG,
+            "backend": "mooncake_cpu",
+            "mooncake_cpu": interfaces.MooncakeCpuConfig(),
+        },
+        {**_CAPTURE_DP_CFG, "backend": "nixl", "nixl": interfaces.NixlStoreConfig()},
+        {
+            **_CAPTURE_DP_CFG,
+            "connection": interfaces.TQConnection(
+                controller=endpoint,
+                storage_units={"s0": endpoint},
+                storage_config={"num_storage_units": 1},
+            ),
+        },
+    ]
+    for config in configs:
+        typed = adapter.validate_python(config)
+        sent = json.loads(json.dumps(adapter.dump_python(typed, mode="json")))
+        assert adapter.validate_python(sent) == typed
 
 
 def test_undeclared_backends_receive_every_call_as_before() -> None:
     fake = SimpleNamespace(
-        captured_call_progress=lambda **_: [{"weight_version": 1, "calls": []}],
+        setup_token_capture=lambda *a, **k: "media",
+        set_rollout_weight_version=lambda version: None,
         blocks_training=lambda: True,
     )
     info = describe_generation(fake)
@@ -109,9 +248,31 @@ def test_undeclared_backends_receive_every_call_as_before() -> None:
     assert info.blocks_training is True
     assert info.backend == "SimpleNamespace"
     gen = generator_api(fake)
-    assert gen.captured_call_progress(timeout_s=1.0) == [
-        {"weight_version": 1, "calls": []}
-    ]
+    assert (
+        gen.start_token_capture(
+            _CAPTURE_DP_CFG,
+            "staging",
+            prefix_write_max_rows=1,
+            prefix_write_max_tokens=1,
+            prefix_writers=1,
+            prefix_read_max_rows=1,
+        )
+        == "media"
+    )
+
+
+def test_compute_logprobs_picks_policy_or_reference() -> None:
+    calls: list[tuple[str, Any]] = []
+    fake = SimpleNamespace(
+        get_logprobs_from_meta=lambda meta: calls.append(("policy", meta)),
+        get_reference_policy_logprobs_from_meta=lambda meta, micro_batch_size=None: (
+            calls.append(("reference", micro_batch_size))
+        ),
+    )
+    trainer = trainer_api(fake)
+    trainer.compute_logprobs("m")
+    trainer.compute_logprobs("m", reference=True, micro_batch_size=2)
+    assert calls == [("policy", "m"), ("reference", 2)]
 
 
 def test_a_backend_with_its_own_describe_is_used_as_is() -> None:
