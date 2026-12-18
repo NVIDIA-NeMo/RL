@@ -132,9 +132,8 @@ def _real_cp_sharder_worker(rank: int, world_size: int, init_file: str) -> None:
             original_seq_len=6,
         )
         live = torch.tensor([24, 25])
-        with microbatch_replay_context(
-            router_replay_gates(gate), microbatch, cp_sharder=sharder
-        ):
+        gates = router_replay_gates(gate)
+        with microbatch_replay_context(gates, microbatch, cp_sharder=sharder):
             replayed = gate.router_replay.apply(live.expand(8, 2)).reshape(2, 4, 2)
         if rank == 0:
             expected = torch.cat((routes[:, :2, 0], live.expand(2, 2, 2)), dim=1)
@@ -142,6 +141,12 @@ def _real_cp_sharder_worker(rank: int, world_size: int, init_file: str) -> None:
             expected = routes[:, 2:6, 0].clone()
             expected[1, 2:] = live
         torch.testing.assert_close(replayed, expected)
+
+        if rank == 1:
+            routes[1, 2] = 0
+            with pytest.raises(ValueError, match="token 2 of microbatch sample 1"):
+                with microbatch_replay_context(gates, microbatch, cp_sharder=sharder):
+                    pass
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()

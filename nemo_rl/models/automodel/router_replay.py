@@ -232,7 +232,11 @@ def microbatch_routed_experts(
 
 
 def _validated_targets(
-    gates: list[ReplayGate], routed_experts: torch.Tensor
+    gates: list[ReplayGate],
+    routed_experts: torch.Tensor,
+    *,
+    cp_sharder: ContextParallelSharder | None,
+    original_seq_len: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-gate replay targets ``[tokens, gates, topk]`` and keep-live mask ``[tokens, gates, 1]``.
 
@@ -261,9 +265,17 @@ def _validated_targets(
     if invalid.any():
         row, gate_idx = (int(i) for i in invalid.nonzero()[0])
         gate = gates[gate_idx]
+        sample, local_token = divmod(row, seq)
+        if cp_sharder is None:
+            token = local_token
+        else:
+            positions = cp_sharder.shard_token_tensor(
+                torch.arange(original_seq_len), seq_dim=0, fill=-1
+            )
+            token = int(positions[local_token])
         raise ValueError(
             f"Corrupt routed_experts for MoE gate {gate.name}: token "
-            f"{row % seq} of microbatch sample {row // seq} has route "
+            f"{token} of microbatch sample {sample} has route "
             f"{targets[row, gate_idx].tolist()}. Experts must be distinct ids in "
             f"[0, {gate.num_experts}); only an all-{ROUTED_EXPERTS_MISSING_ROUTE_SENTINEL} row "
             "marks a missing route."
@@ -273,7 +285,10 @@ def _validated_targets(
 
 @contextmanager
 def replay_routes(
-    gates: list[ReplayGate], routed_experts: torch.Tensor
+    gates: list[ReplayGate],
+    routed_experts: torch.Tensor,
+    *,
+    cp_sharder: ContextParallelSharder | None = None,
 ) -> Iterator[torch.Tensor]:
     """Replay ``routed_experts`` ([B, S, layer slots, topk], aligned with input_ids) on ``gates``.
 
@@ -289,7 +304,14 @@ def replay_routes(
         RuntimeError: If a gate never consulted its replay handle during the block,
             i.e. its routing was not replayed.
     """
-    targets, keep_live = _validated_targets(gates, routed_experts)
+    original_seq_len = routed_experts.shape[1]
+    if cp_sharder is not None:
+        routed_experts = cp_sharder.shard_token_tensor(
+            routed_experts, seq_dim=1, fill=ROUTED_EXPERTS_MISSING_ROUTE_SENTINEL
+        )
+    targets, keep_live = _validated_targets(
+        gates, routed_experts, cp_sharder=cp_sharder, original_seq_len=original_seq_len
+    )
     try:
         for i, gate in enumerate(gates):
             gate.handle._nrl_replay = (targets[:, i], keep_live[:, i])
@@ -321,8 +343,4 @@ def microbatch_replay_context(
     routed_experts = microbatch_routed_experts(
         processed_mb.data_dict, processed_mb.processed_inputs.input_ids
     )
-    if cp_sharder is not None:
-        routed_experts = cp_sharder.shard_token_tensor(
-            routed_experts, seq_dim=1, fill=ROUTED_EXPERTS_MISSING_ROUTE_SENTINEL
-        )
-    return replay_routes(gates, routed_experts)
+    return replay_routes(gates, routed_experts, cp_sharder=cp_sharder)
