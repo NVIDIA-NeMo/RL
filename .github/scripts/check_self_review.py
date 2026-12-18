@@ -13,7 +13,9 @@
 # limitations under the License.
 """Check the PR author's self-review and post it as the `Self-review` commit status.
 
-States (shown in the status description):
+Only NVIDIA-NeMo members need a self-review. Other authors get a passing status.
+
+Member results (shown in the status description):
   No self-review           the author has not published a review made by review-pr-team
   Self-review found without the review-pr-team footer
                            the author has a non-empty review but none with a kind=self footer
@@ -43,6 +45,7 @@ import os
 import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -222,41 +225,57 @@ class GitHub:
                 return out
             page += 1
 
-    def threads(self, number: int) -> list[Thread]:
+    def graphql_nodes(self, query: str, *, number: int | None = None) -> list[dict]:
         owner, name = self.repo.split("/")
-        query = """query($owner:String!,$name:String!,$number:Int!,$cursor:String){
-          repository(owner:$owner,name:$name){pullRequest(number:$number){
-          reviewThreads(first:100,after:$cursor){pageInfo{hasNextPage endCursor}
-          nodes{isResolved comments(first:1){totalCount nodes{pullRequestReview{databaseId}}}}}}}}"""
-        out, cursor = [], None
+        variables: dict[str, str | int] = {"owner": owner, "name": name}
+        if number is not None:
+            variables["number"] = number
+        nodes = []
         while True:
             data = self.call(
                 "POST",
                 "https://api.github.com/graphql",
-                {
-                    "query": query,
-                    "variables": {
-                        "owner": owner,
-                        "name": name,
-                        "number": number,
-                        "cursor": cursor,
-                    },
-                },
+                {"query": query, "variables": variables},
             )
-            conn = data["data"]["repository"]["pullRequest"]["reviewThreads"]
-            for n in conn["nodes"]:
-                first = n["comments"]["nodes"]
-                review = (first[0].get("pullRequestReview") or {}) if first else {}
-                out.append(
-                    Thread(
-                        n["isResolved"],
-                        n["comments"]["totalCount"],
-                        review.get("databaseId"),
-                    )
-                )
+            if data.get("errors"):
+                raise RuntimeError("GitHub could not return complete pull request data")
+            repo = data["data"]["repository"]
+            conn = (
+                repo["pullRequests"]
+                if number is None
+                else repo["pullRequest"]["reviewThreads"]
+            )
+            nodes.extend(conn["nodes"])
             if not conn["pageInfo"]["hasNextPage"]:
-                return out
-            cursor = conn["pageInfo"]["endCursor"]
+                return nodes
+            variables["cursor"] = conn["pageInfo"]["endCursor"]
+
+    def open_prs(self, head: str) -> list[int]:
+        # Both workflow_run.pull_requests and the commit's associated PRs can omit forks.
+        query = """query($owner:String!,$name:String!,$cursor:String){
+          repository(owner:$owner,name:$name){pullRequests(first:100,states:OPEN,after:$cursor){
+          pageInfo{hasNextPage endCursor} nodes{number headRefOid}}}}"""
+        return [
+            pr["number"] for pr in self.graphql_nodes(query) if pr["headRefOid"] == head
+        ]
+
+    def threads(self, number: int) -> list[Thread]:
+        query = """query($owner:String!,$name:String!,$number:Int!,$cursor:String){
+          repository(owner:$owner,name:$name){pullRequest(number:$number){
+          reviewThreads(first:100,after:$cursor){pageInfo{hasNextPage endCursor}
+          nodes{isResolved comments(first:1){totalCount nodes{pullRequestReview{databaseId}}}}}}}}"""
+        out = []
+        for n in self.graphql_nodes(query, number=number):
+            first = n["comments"]["nodes"]
+            review = (first[0].get("pullRequestReview") or {}) if first else {}
+            out.append(
+                Thread(
+                    n["isResolved"],
+                    n["comments"]["totalCount"],
+                    review.get("databaseId"),
+                )
+            )
+        return out
 
 
 def _read_rev(text: str | None) -> tuple[int, int, int] | None:
@@ -275,11 +294,43 @@ def _rev_at(gh: GitHub, ref: str) -> tuple[int, int, int] | None:
         return None
 
 
-def main() -> int:
-    gh = GitHub(os.environ["REPO"], os.environ["GITHUB_TOKEN"])
-    event = json.load(open(os.environ["GITHUB_EVENT_PATH"]))
-    pr = event["pull_request"]
-    number, head, author = pr["number"], pr["head"]["sha"], pr["user"]["login"]
+def check_revision(gh: GitHub, pr: dict) -> int:
+    number, head = pr["number"], pr["head"]["sha"]
+    changed = [f["filename"] for f in gh.pages(f"/pulls/{number}/files")]
+    base_rev = head_rev = None
+    if any(f.startswith(REVISION_DIRS) for f in changed):
+        base_rev = _rev_at(gh, pr["base"]["sha"])
+        head_rev = _rev_at(gh, head)
+    problem = revision_bump_problem(changed, base_rev, head_rev)
+    if problem:
+        print(f"::error title=review-pr-team REVISION::{problem}")
+        return 1
+    return 0
+
+
+def is_member(gh: GitHub, author: str) -> bool:
+    """Use the broker's members:read token so private memberships count too."""
+    if not gh.token:
+        raise RuntimeError("Missing organization membership token")
+    login = urllib.parse.quote(author, safe="")
+    try:
+        membership = gh.call(
+            "GET", f"https://api.github.com/orgs/NVIDIA-NeMo/memberships/{login}"
+        )
+    except urllib.error.HTTPError as err:
+        if err.code != 404:
+            raise
+        return False
+    if membership["state"] not in ("active", "pending"):
+        raise ValueError("Unknown organization membership state")
+    return membership["state"] == "active"
+
+
+def review_status(gh: GitHub, pr: dict) -> tuple[str, str]:
+    number, author = pr["number"], pr["user"]["login"]
+    if not is_member(GitHub(gh.repo, os.environ["MEMBERS_TOKEN"]), author):
+        return "success", "Self-review is optional for external contributors"
+
     policy = json.loads(Path(SKILL_DIR, "self-review-policy.json").read_text())
     main_rev_path = Path(SKILL_DIR, "REVISION")
     main_rev = _read_rev(
@@ -295,7 +346,7 @@ def main() -> int:
         )
         for r in gh.pages(f"/pulls/{number}/reviews")
     ]
-    state, description = evaluate(
+    return evaluate(
         pr_number=number,
         author=author,
         reviews=reviews,
@@ -303,6 +354,9 @@ def main() -> int:
         policy=policy,
         main_rev=main_rev,
     )
+
+
+def post_status(gh: GitHub, head: str, *, state: str, description: str) -> None:
     run_url = f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/{gh.repo}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}"
     gh.call(
         "POST",
@@ -316,16 +370,53 @@ def main() -> int:
     )
     print(f"{CONTEXT}: {state} — {description}")
 
-    changed = [f["filename"] for f in gh.pages(f"/pulls/{number}/files")]
-    base_rev = head_rev = None
-    if any(f.startswith(REVISION_DIRS) for f in changed):
-        base_rev = _rev_at(gh, pr["base"]["sha"])
-        head_rev = _rev_at(gh, head)
-    problem = revision_bump_problem(changed, base_rev, head_rev)
-    if problem:
-        print(f"::error title=review-pr-team REVISION::{problem}")
-        return 1
-    return 0
+
+def head_status(gh: GitHub, head: str) -> tuple[str, str] | None:
+    # An exempt PR must never clear another PR's failure on the same commit.
+    numbers = gh.open_prs(head)
+    result = None
+    for number in numbers:
+        pr = gh.call("GET", f"/pulls/{number}")
+        if pr["state"] != "open" or pr["head"]["sha"] != head:
+            continue
+        state, description = review_status(gh, pr)
+        if state == "failure":
+            if len(numbers) > 1:
+                description = f"PR #{number}: {description}"[:140]
+            return state, description
+        result = state, description
+    if result and len(numbers) > 1:
+        return "success", "All PRs sharing this commit meet the self-review policy"
+    return result
+
+
+def publish(gh: GitHub, head: str) -> None:
+    if not re.fullmatch(r"[0-9a-f]{40}", head):
+        raise ValueError("Expected a commit SHA")
+    try:
+        result = head_status(gh, head)
+    except (urllib.error.URLError, TimeoutError, RuntimeError, ValueError, KeyError):
+        post_status(
+            gh,
+            head,
+            state="error",
+            description="Could not verify self-review. See run logs.",
+        )
+        raise
+    if result is None:
+        print("No open PR still points to this commit")
+        return
+    state, description = result
+    post_status(gh, head, state=state, description=description)
+
+
+def main() -> int:
+    gh = GitHub(os.environ["REPO"], os.environ["GITHUB_TOKEN"])
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    if os.environ["GITHUB_EVENT_NAME"] == "workflow_run":
+        publish(gh, event["workflow_run"]["head_sha"])
+        return 0
+    return check_revision(gh, event["pull_request"])
 
 
 if __name__ == "__main__":
