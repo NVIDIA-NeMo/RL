@@ -16,6 +16,7 @@ from typing import Any, Optional
 import torch
 
 from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier
+from nemo_rl.algorithms.utils import get_gdpo_reward_component_keys
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.async_utils import call_data_plane
 from nemo_rl.data_plane.schema import ROUTER_EXCLUDED_ROWS, forest_step_padding_id
@@ -56,6 +57,8 @@ async def pad_forest_step_rows(
     fields["sample_mask"] = torch.zeros_like(fields["sample_mask"])
     # Copies are not data, so routers skip them even when the source is real.
     fields[ROUTER_EXCLUDED_ROWS] = torch.ones_like(fields[ROUTER_EXCLUDED_ROWS])
+    for name in get_gdpo_reward_component_keys(fields):
+        fields[name] = torch.zeros_like(fields[name])
     # Ownerless padding of the source's dispatch group.
     tag = (
         dict(meta.tags[source])

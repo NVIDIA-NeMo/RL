@@ -1454,14 +1454,18 @@ def test_receipt_completion_carries_gym_reward_components():
     }
 
 
-def test_forest_receipt_completion_skips_gym_reward_components():
+@pytest.mark.parametrize("reward", [1.5, 0.25, None])
+@pytest.mark.parametrize("missing_components", [False, True])
+def test_forest_receipt_completion_preserves_gym_reward_components(
+    reward, missing_components
+):
     from nemo_rl.experience.rollout_reassembler import (
         ActionOutputFlags,
         RolloutSelection,
     )
 
     result = _mask_gate_receipt_result()
-    result["full_result"]["reward"] = 1.5
+    result["full_result"]["reward"] = reward
     result["full_result"]["reward_components"] = {"correctness": 1.0, "format": 0.5}
     result["logical_selection"] = RolloutSelection(
         response_ids=("resp-0",),
@@ -1469,9 +1473,28 @@ def test_forest_receipt_completion_skips_gym_reward_components():
     )
     impl = _nemo_gym_impl(True)
     impl._forest_training = True
-    completion = impl._results_to_completions([result])[0][0]
-    assert completion.reward == 1.5
-    assert completion.reward_components is None
+    sibling = deepcopy(result)
+    sibling["rollout_id"] = sibling["receipt"]["capture_key"] = "r1"
+    sibling["full_result"].pop("reward_components")
+    if not missing_components:
+        sibling["full_result"]["reward_components"] = {
+            "correctness": 0.0,
+            "format": 1.0,
+        }
+    completions = impl._results_to_completions([result, sibling])[0]
+    assert [c.reward for c in completions] == [reward or 0.0] * 2
+    assert completions[0].reward_components == {
+        "reward/correctness": 1.0,
+        "reward/format": 0.5,
+    }
+    assert completions[1].reward_components == {
+        "reward/correctness": 0.0,
+        "reward/format": 0.0 if missing_components else 1.0,
+    }
+    assert all(
+        c.env_extras["ng_logical_selection"] == result["logical_selection"]
+        for c in completions
+    )
 
 
 @pytest.mark.parametrize(("reward", "expected"), [(0.25, 0.25), (None, 0.0)])
@@ -4059,7 +4082,7 @@ def test_capture_manager_forwards_reward_components_to_reassembly(
 
 
 @pytest.mark.parametrize("granularity", list(RecoveryGranularity))
-def test_forest_capture_manager_skips_reward_components_sealing_and_forwarding(
+def test_forest_capture_manager_preserves_reward_components_sealing_and_forwarding(
     monkeypatch, granularity
 ):
     from nemo_rl.experience.rollout_reassembler import (
@@ -4073,6 +4096,8 @@ def test_forest_capture_manager_skips_reward_components_sealing_and_forwarding(
     )
     components = {"reward/correctness": 0.5, "reward/format": 0.0}
     original = _receipt_record
+    impl = _nemo_gym_impl(True)
+    impl._forest_training = True
 
     def with_forest_and_components(*args, **kwargs):
         record = original(*args, **kwargs)
@@ -4080,7 +4105,19 @@ def test_forest_capture_manager_skips_reward_components_sealing_and_forwarding(
             for entry in completion.env_extras["ng_receipt"]["manifest"]:
                 entry["model_call_id"] = "call"
             completion.env_extras["ng_logical_selection"] = selection
-            completion.reward_components = dict(components)
+            result = {
+                "message_log": completion.message_log,
+                "receipt": completion.env_extras["ng_receipt"],
+                "rollout_id": completion.env_extras["ng_rollout_id"],
+                "logical_selection": selection,
+                "full_result": {
+                    "reward": completion.reward,
+                    "reward_components": {"correctness": 0.5, "format": 0.0},
+                },
+            }
+            completion.reward_components = impl._results_to_completions([result])[0][
+                0
+            ].reward_components
         return record
 
     monkeypatch.setattr(
@@ -4097,9 +4134,12 @@ def test_forest_capture_manager_skips_reward_components_sealing_and_forwarding(
     mgr._forest_training = True
     request, _ = _run(mgr.generate_for_finalization({"prompt": "p", "idx": 0}))
     assert request.logical_selections == (selection, selection)
-    assert request.reward_components is None
+    assert request.reward_components == (components, components)
     group = mgr.recovery_ledger.get_group(request.group_id)
-    assert [s.current_attempt.reward_components for s in group.siblings] == [None, None]
+    assert [s.current_attempt.reward_components for s in group.siblings] == [
+        components,
+        components,
+    ]
 
 
 def _components_by_generation(monkeypatch, by_generation):
