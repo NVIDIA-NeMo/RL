@@ -64,6 +64,20 @@ def test_modelopt_kv_format_rejects_unsupported_scheme(
         modelopt_kv_cache_format({"kv_cache_scheme": scheme})
 
 
+@pytest.mark.parametrize("algo", ["MIXED_PRECISION", "FP8_K_NVFP4_V"])
+def test_modelopt_kv_format_rejects_per_layer_metadata(algo: str) -> None:
+    # The per-layer form carries no kv_cache_scheme, so it must not read as no KV.
+    config = {
+        "quant_method": "modelopt",
+        "kv_cache_quant_algo": algo,
+        "kv_cache_quantized_layers": {
+            "model.layers.0.self_attn": {"quant_algo": "FP8"}
+        },
+    }
+    with pytest.raises(NotImplementedError, match="per-layer KV-cache formats"):
+        modelopt_kv_cache_format(config)
+
+
 def _native_module() -> ModuleType:
     pytest.importorskip("vllm")
     from nemo_rl.modelopt.models.generation import vllm_quant_kv

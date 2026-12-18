@@ -68,9 +68,8 @@ def _configure_quant_engine_kwargs(
                 "Real quantization requires a policy-produced "
                 "hf_overrides.quantization_config before vLLM initialization"
             )
-        if quantization_config.get("kv_cache_scheme") is not None:
-            # Reject unsupported KV schemes before vLLM starts.
-            modelopt_kv_cache_format(quantization_config)
+        # Reject unsupported KV metadata before vLLM starts.
+        if modelopt_kv_cache_format(quantization_config) is not None:
             # Register before vLLM builds ModelConfig, not after loading weights.
             from nemo_rl.modelopt.models.generation.vllm_quant_kv import (
                 register_modelopt_kv_configs,
