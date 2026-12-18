@@ -2134,11 +2134,6 @@ def _create_megatron_config(
     ddp_config = cast(MegatronConfig, config["megatron_cfg"])[
         "distributed_data_parallel_config"
     ]
-    optional_ddp_kwargs: dict[str, Any] = {}
-    if "reduce_scatter_with_fp32_accumulation" in ddp_config:
-        optional_ddp_kwargs["reduce_scatter_with_fp32_accumulation"] = ddp_config[
-            "reduce_scatter_with_fp32_accumulation"
-        ]
 
     return ConfigContainer(
         model=model_cfg,
@@ -2156,6 +2151,9 @@ def _create_megatron_config(
             grad_reduce_in_fp32=config["megatron_cfg"][
                 "distributed_data_parallel_config"
             ]["grad_reduce_in_fp32"],
+            reduce_scatter_with_fp32_accumulation=ddp_config[
+                "reduce_scatter_with_fp32_accumulation"
+            ],
             overlap_grad_reduce=config["megatron_cfg"][
                 "distributed_data_parallel_config"
             ]["overlap_grad_reduce"],
@@ -2172,7 +2170,6 @@ def _create_megatron_config(
             ]["data_parallel_sharding_strategy"],
             reuse_grad_buf_for_mxfp8_param_ag=reuse_grad_buf_for_mxfp8_param_ag,
             fp8_param_gather=fp8_param_enabled,
-            **optional_ddp_kwargs,
         ),
         scheduler=SchedulerConfig(**config["megatron_cfg"]["scheduler"]),
         dataset=None,
