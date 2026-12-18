@@ -350,6 +350,8 @@ Setup rejects turn-level recovery that would never save: `false`, no interval, a
 The bootstrap fingerprint is fail-closed: every configuration value affects compatibility unless NeMo-RL's built-in denylist identifies it as operational, such as logging, cluster placement, checkpoint location, runtime ports, or credentials. This means configuration added by an external algorithm is safe by default—a change prevents bootstrap recovery instead of silently mixing incompatible rollout state.
 The bootstrap manifest also stores this credential-redacted compatibility identity so a rejected restart can report the exact changed dotpaths instead of showing only two opaque digests.
 
+Bootstrap schema v8 ignores GRPO and PPO validation settings, including early stopping. If you have only a v7 bootstrap snapshot, start with a new checkpoint directory to rebuild it. Runs with a published `step_N` trainer checkpoint can resume without rebuilding the bootstrap snapshot.
+
 An integration may use `extra_fingerprint_excluded_paths` for additional runtime-only values that are not part of NeMo-RL's built-in configuration:
 
 ```yaml

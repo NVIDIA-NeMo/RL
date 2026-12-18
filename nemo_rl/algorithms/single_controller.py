@@ -4631,6 +4631,7 @@ class SingleControllerActor:
         if not self._master_config.checkpointing.enabled:
             return
         await self._finish_pending_save(blocking=True)
+        await asyncio.to_thread(self._checkpointer.finalize_pending)
         metadata = {"val_reward": val_metrics[VALIDATION_ACCURACY_KEY]}
         metric_name = self._master_config.checkpointing.metric_name
         if metric_name is not None and metric_name.startswith("val:"):

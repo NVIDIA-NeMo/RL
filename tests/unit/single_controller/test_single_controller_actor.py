@@ -5818,6 +5818,26 @@ def test_ppo_validates_once_after_critic_and_before_checkpoint(
     assert ctrl._save_checkpoint.await_args.kwargs["val_metrics"] == {"accuracy": 0.5}
 
 
+def test_ppo_late_eof_waits_for_checkpoint_publication_before_updating() -> None:
+    ctrl, _ = _ppo_train_pump_controller(sampler=_EmptySampler())
+    ctrl._master_config.checkpointing.enabled = True
+    ctrl._master_config.checkpointing.metric_name = "val:accuracy"
+    ctrl._train_steps = 3
+    ctrl._checkpointer = MagicMock()
+    ctrl._save_checkpoint = AsyncMock()
+
+    def update(step, metadata):
+        ctrl._checkpointer.finalize_pending.assert_called_once_with()
+        return True
+
+    ctrl._checkpointer.update_published_training_info.side_effect = update
+    asyncio.run(ctrl._validate_at_rollout_exhaustion({}, {"accuracy": 0.5}))
+    ctrl._checkpointer.update_published_training_info.assert_called_once_with(
+        3, {"val_reward": 0.5, "val:accuracy": 0.5}
+    )
+    ctrl._save_checkpoint.assert_not_awaited()
+
+
 @pytest.mark.parametrize("step", [2, 3])
 def test_ppo_final_validation_at_late_eof_respects_critic_warmup(step: int) -> None:
     ctrl, _ = _ppo_train_pump_controller(
@@ -5859,6 +5879,7 @@ def test_ppo_validation_sampling_and_schedule(generations: int) -> None:
         num_val_samples_to_print=0
     )
     ctrl._async_cfg.max_inflight_prompts = 2
+    ctrl._async_cfg.max_inflight_val_prompts = None
     ctrl._val_dataloader = [BatchedDataDict({"idx": [0, 1]})]
     ctrl._val_env_handles = {}
     ctrl._validation_completed_prompts = 0

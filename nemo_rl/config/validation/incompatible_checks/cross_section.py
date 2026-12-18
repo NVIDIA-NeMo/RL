@@ -63,10 +63,10 @@ def _check_validation_sampling(
         return
 
     # resolve config
-    validation_sampling_enabled = (
-        entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
-        and is_validation_enabled(get_algo_config(config))
-    )
+    validation_sampling_enabled = entrypoint in (
+        EntryPoint.GRPO,
+        EntryPoint.SINGLE_CONTROLLER,
+    ) and is_validation_enabled(get_algo_config(config))
 
     # unused validation sampling overrides
     if not validation_sampling_enabled and is_validation_sampling_overridden(

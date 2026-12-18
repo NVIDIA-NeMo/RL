@@ -225,6 +225,27 @@ def test_old_bootstrap_anchor_accepts_validation_limit(
     )
 
 
+@pytest.mark.parametrize("algo", ["grpo", "ppo"])
+def test_bootstrap_fingerprint_ignores_validation_settings(algo: str) -> None:
+    def fingerprint(**settings: Any) -> str:
+        return bootstrap_fingerprint(cast(Any, _DumpedConfig({algo: settings})))
+
+    original = fingerprint(num_prompts_per_step=32)
+    assert original == fingerprint(
+        num_prompts_per_step=32,
+        val_period=10,
+        val_at_start=True,
+        val_at_end=True,
+        val_start_at=5,
+        val_num_generations_per_prompt=2,
+        val_batch_size=16,
+        max_val_samples=64,
+        stop_at_validation_metric="accuracy",
+        stop_at_validation_threshold=0.8,
+    )
+    assert original != fingerprint(num_prompts_per_step=64)
+
+
 def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
     base = {
         "env": {},

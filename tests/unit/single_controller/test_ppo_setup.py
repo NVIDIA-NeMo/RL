@@ -71,6 +71,7 @@ from nemo_rl.config.validation.incompatible_checks.cross_section import (
 from nemo_rl.config.validation.incompatible_checks.generation import (
     check_generation as check_generation_compatibility,
 )
+from nemo_rl.config.validation.incompatible_checks.other import check_other
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.config.validation.unsupported_checks.algo import check_single_controller
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
@@ -387,28 +388,47 @@ class TestPPOValidation:
             val_top_k=17,
         )
         with pytest.raises(ValueError, match="set them equal to"):
-            check_unsupported_feature(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+            check_incompatible_config(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
         mc.ppo.val_period = 2
-        check_unsupported_feature(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        check_incompatible_config(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_ppo_validation_allows_only_reported_checkpoint_metrics(self) -> None:
         mc = _ppo_master_config(megatron_enabled=True)
         mc.ppo.val_period = 10
         mc.checkpointing.enabled = True
         mc.checkpointing.metric_name = "val:accuracy"
-        validate_single_controller_config(mc)
+        check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
         mc.checkpointing.metric_name = "val:pass_k"
         with pytest.raises(ValueError, match="pass_k"):
-            validate_single_controller_config(mc)
+            check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
         mc.ppo.val_num_generations_per_prompt = 2
         mc.ppo.stop_at_validation_metric = "pass_k"
         mc.ppo.stop_at_validation_threshold = 0.5
         check_single_controller(mc)
-        validate_single_controller_config(mc)
+        check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
-    @pytest.mark.parametrize("mode", ["megatron", "dynamo", "gym"])
+    @pytest.mark.parametrize(
+        ("val_period", "metric", "threshold", "match"),
+        [
+            (10, "accuracy", None, "Set both stop_at_validation_metric"),
+            (10, None, 0.5, "Set both stop_at_validation_metric"),
+            (0, "accuracy", 0.5, "require validation to be enabled"),
+            (10, "pass_k", 0.5, "pass_k"),
+        ],
+    )
+    def test_ppo_validation_rejects_invalid_early_stop_config(
+        self, val_period: int, metric: str | None, threshold: float | None, match: str
+    ) -> None:
+        mc = _ppo_master_config(megatron_enabled=True)
+        mc.ppo.val_period = val_period
+        mc.ppo.stop_at_validation_metric = metric
+        mc.ppo.stop_at_validation_threshold = threshold
+        with pytest.raises(ValueError, match=match):
+            check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+    @pytest.mark.parametrize("mode", ["megatron", "sglang", "dynamo", "gym"])
     def test_ppo_validation_requires_native_direct_vllm(self, mode: str) -> None:
         mc = _ppo_master_config(megatron_enabled=True)
         mc.ppo.val_at_end = True
@@ -417,8 +437,8 @@ class TestPPOValidation:
                 async_engine=True, expose_http_server=True
             )
             mc.env["should_use_nemo_gym"] = True
-        elif mode == "megatron":
-            mc.policy["generation"]["backend"] = "megatron"
+        elif mode in ("megatron", "sglang"):
+            mc.policy["generation"]["backend"] = mode
         else:
             mc.policy["generation"]["dynamo"] = True
 

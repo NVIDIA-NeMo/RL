@@ -303,13 +303,14 @@ def check_ppo(config: PPOMasterConfig) -> None:
             suggestion="use SingleController to train a privileged critic.",
         )
 
+    # SingleController validation settings
     for field in (
         "val_start_at",
         "val_num_generations_per_prompt",
         "stop_at_validation_metric",
         "stop_at_validation_threshold",
     ):
-        if getattr(config.ppo, field) != type(config.ppo).model_fields[field].default:
+        if getattr(ppo, field) != type(ppo).model_fields[field].default:
             raise_unsupported_feature(
                 feature=f"ppo.{field}",
                 condition="using legacy PPO",
