@@ -79,15 +79,22 @@ def test_gym_allows_async_engine_to_be_enabled_during_setup(config):
 
 
 @pytest.mark.parametrize(
-    "mode,use_dora,error",
-    [("native", False, "lora_refit_mode=merged"), ("merged", True, "use_dora")],
+    "mode,lora_overrides,error",
+    [
+        ("native", {}, "lora_refit_mode=merged"),
+        ("merged", {"use_dora": True}, "use_dora"),
+        (
+            "merged",
+            {"expert_weight_format": "mxfp4"},
+            "expert_weight_format=unquantized",
+        ),
+    ],
 )
 def test_rejects_unsupported_lora_refit(
-    config: dict[str, Any], mode: str, use_dora: bool, error: str
+    config: dict[str, Any], mode: str, lora_overrides: dict[str, bool | str], error: str
 ) -> None:
-    config["policy"]["automodel_cfg"]["lora_cfg"].update(
-        enabled=True, use_dora=use_dora
-    )
+    config["policy"]["quant_cfg"] = None
+    config["policy"]["automodel_cfg"]["lora_cfg"].update(lora_overrides, enabled=True)
     config["policy"]["generation"]["lora_refit_mode"] = mode
     with pytest.raises(ValueError, match=error):
         check_unsupported_feature(
