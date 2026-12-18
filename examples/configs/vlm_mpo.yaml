@@ -36,6 +36,7 @@ checkpointing:
 policy:
   model_name: nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16
   tokenizer:
+    use_gigatoken: false # Gigatoken supports text tokenizers only
     name: ${policy.model_name}
     chat_template_kwargs: null
     fix_mistral_regex: true
@@ -138,6 +139,7 @@ policy:
     num_layers_in_last_pipeline_stage: null
     sequence_parallel: true
     freeze_moe_router: false
+    freeze_params_regex: null
     moe_router_dtype: fp64
     moe_router_load_balancing_type: aux_loss
     moe_router_bias_update_rate: 1.0e-3
