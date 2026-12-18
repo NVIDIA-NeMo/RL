@@ -24,7 +24,7 @@ jobs:
     permissions:
       actions: read
       pull-requests: write
-    uses: ./.github/workflows/_pr_comment.yml
+    uses: $/.github/workflows/_pr_comment.yml
     with:
       pr_number: "${{ github.event.number }}"
       artifact_name: submodule-check
