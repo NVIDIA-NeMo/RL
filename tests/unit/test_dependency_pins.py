@@ -21,6 +21,7 @@ Megatron-Bridge submodule moves the Megatron-LM pointer underneath us, so these 
 fail the moment upstream's own pin changes and the floor needs a second look.
 """
 
+import re
 import tomllib
 from pathlib import Path
 
@@ -103,7 +104,17 @@ def test_mcore_energon_floor_is_within_megatron_lm_range(
     )
 
 
-@pytest.mark.parametrize("package", ["av", "opencv-python-headless"])
+def test_transformer_engine_metadata_matches_megatron_lm() -> None:
+    def te(path: Path) -> list[dict]:
+        metadata = tomllib.loads(path.read_text())["tool"]["uv"]["dependency-metadata"]
+        return [m for m in metadata if m["name"] == "transformer-engine"]
+
+    assert te(REPO_ROOT / "pyproject.toml") == te(MEGATRON_LM_PYPROJECT), (
+        "Re-copy Megatron-LM's transformer-engine dependency-metadata into pyproject.toml"
+    )
+
+
+@pytest.mark.parametrize("package", ["av", "opencv-python-headless", "pynvvideocodec"])
 def test_royalty_sensitive_codecs_are_excluded(package: str) -> None:
     lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text())
     canonical_name = canonicalize_name(package)
@@ -121,6 +132,40 @@ def test_royalty_sensitive_codecs_are_excluded(package: str) -> None:
         canonicalize_name(locked_package["name"]) != canonical_name
         for locked_package in lock["package"]
     ), f"{package} must not be resolved in uv.lock"
+
+
+@pytest.mark.parametrize(
+    "dockerfile", ["docker/Dockerfile", "docker/Dockerfile.ngc_pytorch"]
+)
+def test_required_uv_version_matches_dockerfile(dockerfile: str) -> None:
+    required = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["tool"]["uv"][
+        "required-version"
+    ]
+    specifiers = list(SpecifierSet(required))
+    assert len(specifiers) == 1 and specifiers[0].operator == "==", (
+        f"expected a single exact uv pin in pyproject.toml, got '{required}'"
+    )
+    installed = re.findall(
+        r"^ARG\s+UV_VERSION=([^\s#]+)",
+        (REPO_ROOT / dockerfile).read_text(),
+        re.MULTILINE,
+    )
+    assert installed == [specifiers[0].version], (
+        f"{dockerfile} installs uv {installed} but pyproject.toml requires '{required}'. "
+        f"Set both to the same version and run `uv lock` with it in the same commit."
+    )
+
+
+def test_install_docs_name_the_required_uv_version() -> None:
+    required = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["tool"]["uv"][
+        "required-version"
+    ]
+    version = required.removeprefix("==")
+    docs = (REPO_ROOT / "docs/about/installation.md").read_text()
+    assert f"astral.sh/uv/{version}/install.sh" in docs and f"uv=={version}" in docs, (
+        f"docs/about/installation.md must install uv {version}, the version "
+        f"pyproject.toml requires"
+    )
 
 
 def test_torch_split_shims_are_still_needed() -> None:
@@ -143,4 +188,20 @@ def test_torch_split_shims_are_still_needed() -> None:
         "2. _has_no_named_dims and its conjunct in _physical_keys "
         "(nemo_rl/data_plane/adapters/tq_mooncake_checkpoint.py) - drop the "
         "check outright; the pre-2.13 `names` comparison cannot be restored"
+    )
+
+
+def test_trtllm_rl_workarounds_are_still_needed() -> None:
+    """Trip-wire: these workarounds were written against TensorRT-LLM v1.4.0rc6."""
+    with open(REPO_ROOT / "3rdparty/TensorRT-LLM-workspace/pyproject.toml", "rb") as f:
+        ref = tomllib.load(f)["tool"]["trtllm"]["ref"]
+    expected_ref = (
+        "1921d69f852a4cae110b7414739a24e1d5f8d818"  # pragma: allowlist secret
+    )
+    assert ref == expected_ref, (
+        "TensorRT-LLM ref moved; re-check each workaround and update this ref:\n"
+        "1. requires_kv_cache_manager_v1 and validate_kv_cache_v2_compatibility "
+        "(nemo_rl/models/generation/trtllm/config.py): drop once "
+        "NVIDIA/TensorRT-LLM#20095 is in the new ref (#5662)\n"
+        "2. the glmMegakernel.cu CUDART_VERSION guard in tools/build-custom-trtllm.sh"
     )

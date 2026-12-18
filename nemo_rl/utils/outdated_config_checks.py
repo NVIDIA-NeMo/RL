@@ -13,63 +13,33 @@
 # limitations under the License.
 """Rejects config the code no longer accepts, pointing at the migration to apply."""
 
-from typing import Any, Iterator
+from typing import Any
 
-
-def _train_backend_configs(
-    config: dict[str, Any],
-) -> Iterator[tuple[str, dict[str, Any]]]:
-    """Yields (dotted path, config) for every block that selects a training backend.
-
-    The policy, the value model, the teachers and the reward-model environment. A check
-    for any backend key can iterate these rather than re-deriving the locations.
-
-    Distillation keeps its single teacher under "teacher", while the multi-teacher
-    algorithms use a "teachers" list, so both spellings are visited.
-    """
-    # policy, value model and single-teacher (distillation) blocks
-    blocks = [
-        (section, config.get(section)) for section in ("policy", "value", "teacher")
-    ]
-
-    # multi-teacher blocks
-    teachers = config.get("teachers")
-    if isinstance(teachers, (list, tuple)):
-        blocks += [(f"teachers.{i}", t) for i, t in enumerate(teachers)]
-
-    # reward-model environment block
-    env = config.get("env")
-    if isinstance(env, dict):
-        blocks.append(("env.reward_model", env.get("reward_model")))
-
-    for path, block in blocks:
-        if isinstance(block, dict):
-            yield path, block
+from nemo_rl.config.utils import get_policy_configs
 
 
 def reject_outdated_automodel_block(config: dict[str, Any]) -> None:
     """Fail when a config still uses the old name or the removed _v2 key for the Automodel block.
 
-    Blocks that select Megatron are skipped: the run reads neither. If such a config
-    relied on the old key to disable Automodel, Policy/Value.__init__ reports the rename
-    when both backends end up enabled.
+    Blocks that select Megatron are skipped because the run reads neither key.
+    The entrypoint checks that exactly one training backend is enabled.
 
     Args:
         config: The config as the user wrote it, resolved to plain dicts.
     """
-    for path, backend_config in _train_backend_configs(config):
-        megatron_cfg = backend_config.get("megatron_cfg")
+    for path, policy_config in get_policy_configs(config):
+        megatron_cfg = policy_config.get("megatron_cfg")
         if isinstance(megatron_cfg, dict) and megatron_cfg.get("enabled"):
             continue
 
-        if "dtensor_cfg" in backend_config:
+        if "dtensor_cfg" in policy_config:
             raise ValueError(
                 f"{path}.dtensor_cfg has been renamed to {path}.automodel_cfg. The "
                 f"contents are unchanged, only the key. Automodel is the old "
                 f"dtensor_cfg with _v2=true, which is the only mode left."
             )
 
-        automodel_cfg = backend_config.get("automodel_cfg")
+        automodel_cfg = policy_config.get("automodel_cfg")
         if isinstance(automodel_cfg, dict) and "_v2" in automodel_cfg:
             raise ValueError(
                 f"{path}.automodel_cfg._v2 has been removed. DTensor v1 (_v2=false) is "
@@ -83,7 +53,7 @@ def reject_outdated_teacher_projection_matrix_path(config: dict[str, Any]) -> No
     Args:
         config: The config as the user wrote it, resolved to plain dicts.
     """
-    for path, teacher_config in _train_backend_configs(config):
+    for path, teacher_config in get_policy_configs(config):
         if path.startswith("teachers.") and "projection_matrix_path" in teacher_config:
             raise ValueError(
                 f"{path}.projection_matrix_path is no longer supported; "
@@ -372,6 +342,27 @@ def reject_outdated_token_level_loss(loss_config: dict[str, Any]) -> None:
         )
 
 
+def reject_outdated_gdpo_reward_weights(config: dict[str, Any]) -> None:
+    """Fail when grpo.adv_estimator.reward_weights uses the removed list form.
+
+    Args:
+        config: The config as the user wrote it, resolved to plain dicts.
+    """
+    grpo = config.get("grpo")
+    if not isinstance(grpo, dict):
+        return
+    adv_estimator = grpo.get("adv_estimator")
+    if not isinstance(adv_estimator, dict):
+        return
+    if isinstance(adv_estimator.get("reward_weights"), list):
+        raise ValueError(
+            "grpo.adv_estimator.reward_weights no longer accepts a list. "
+            "Pass a {name: weight} mapping keyed by component name without the "
+            "'reward/' prefix (e.g. {correctness: 1.0, format: 0.5}), or omit it "
+            "for equal weights."
+        )
+
+
 def check_outdated_config(config: dict[str, Any]) -> None:
     """Fail fast on config the code no longer accepts, naming the migration to apply.
 
@@ -395,6 +386,7 @@ def check_outdated_config(config: dict[str, Any]) -> None:
     reject_outdated_dynamo_backend(config)
     reject_outdated_forest_keys(config)
     reject_outdated_rollout_recovery_granularity(config)
+    reject_outdated_gdpo_reward_weights(config)
     loss_config = config.get("loss_fn")
     if isinstance(loss_config, dict):
         reject_outdated_token_level_loss(loss_config)

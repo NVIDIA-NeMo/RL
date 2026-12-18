@@ -28,6 +28,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     validate_single_controller_config,
 )
 from nemo_rl.algorithms.single_controller_utils.setup import _trainer_warmup_kwargs
+from nemo_rl.config.validation.unsupported_checks.algo import check_single_controller
 from tests.unit.single_controller.test_advantage_stage import (
     GROUP_SIZE,
     _controller,
@@ -58,6 +59,7 @@ def _master_config(**loss_options):
 )
 def test_repair_uses_final_masks_for_the_whole_update(num_actors, normalization):
     config = _master_config(normalization=normalization)
+    check_single_controller(config)
     validate_single_controller_config(config)
     config.grpo.num_generations_per_prompt = GROUP_SIZE
     stage = AdvantageStageConfig.from_master_config(config)
@@ -88,9 +90,9 @@ def test_only_repair_requires_a_full_update():
     config = _master_config()
     config.async_rl.min_groups_for_streaming_train = 1
     with pytest.raises(ValueError, match="min_groups_for_streaming_train"):
-        validate_single_controller_config(config)
+        check_single_controller(config)
     config.loss_fn.triage.repair_coef = 0
-    validate_single_controller_config(config)
+    check_single_controller(config)
     stage = AdvantageStageConfig.from_master_config(config)
     assert stage.shardable and TRIAGE_REPAIR_WEIGHT not in stage.train_fields(config)
     assert _trainer_warmup_kwargs(config, current_step=0) is not None
@@ -98,6 +100,7 @@ def test_only_repair_requires_a_full_update():
 
 def test_forced_ratio_skips_previous_logprobs_with_repair():
     config = _master_config(force_on_policy_ratio=True)
+    check_single_controller(config)
     validate_single_controller_config(config)
     stage = AdvantageStageConfig.from_master_config(config)
     assert "prev_logprobs" not in stage.train_fields(config)
@@ -107,17 +110,17 @@ def test_forced_ratio_skips_previous_logprobs_with_repair():
     with pytest.raises(
         ValueError, match="TRIAGE Repair requires seq_logprob_error_in_loss"
     ):
-        validate_single_controller_config(config)
+        check_single_controller(config)
     config.loss_fn.triage.repair_coef = 0
-    validate_single_controller_config(config)
+    check_single_controller(config)
 
 
 def test_group_token_mean_supports_gate_only():
     config = _master_config(normalization="group_token_mean")
     with pytest.raises(ValueError, match="global_token_mean or sequence_mean"):
-        validate_single_controller_config(config)
+        check_single_controller(config)
     config.loss_fn.triage.repair_coef = 0
-    validate_single_controller_config(config)
+    check_single_controller(config)
 
 
 def test_reject_sequence_level_ratios():
@@ -125,11 +128,11 @@ def test_reject_sequence_level_ratios():
         normalization="sequence_mean", sequence_level_importance_ratios=True
     )
     with pytest.raises(ValueError, match="sequence_level_importance_ratios"):
-        validate_single_controller_config(config)
+        check_single_controller(config)
 
 
 def test_reject_forest():
     config = _make_forest_master_config()
     config.loss_fn.triage = TriageConfig(enabled=True)
     with pytest.raises(ValueError, match="token_capture.forest.enabled"):
-        validate_single_controller_config(config)
+        check_single_controller(config)

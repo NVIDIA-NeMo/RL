@@ -68,6 +68,7 @@ def check_training_config(
         MasterConfig,
         validate_single_controller_config,
     )
+    from nemo_rl.config import EntryPoint, check_unsupported_feature
     from nemo_rl.utils.config import (
         load_config,
         parse_hydra_overrides,
@@ -106,6 +107,7 @@ def check_training_config(
         )
     if not config.token_capture.enabled:
         raise ValueError("MM-coding acceptance requires token_capture.enabled=true")
+    check_unsupported_feature(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     validate_single_controller_config(config)
 
 
