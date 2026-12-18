@@ -74,7 +74,7 @@ from nemo_rl.models.generation.capture_context import (
 )
 from nemo_rl.models.generation.gym_call import GymCallResult, GymRequestFields
 from nemo_rl.models.generation.openai_server_utils import (
-    ThinkingMarkers,
+    ThinkTagIds,
     thinking_marker_ids,
     turn_end_token_ids,
 )
@@ -547,7 +547,7 @@ class NeMoRLOnlineRenderer(NeMoRLOpenAIServingMixin, OnlineRenderer):
         *args,
         host: Any,
         model_stop_token_ids: frozenset[int],
-        thinking_markers: ThinkingMarkers | None,
+        thinking_markers: ThinkTagIds | None,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)

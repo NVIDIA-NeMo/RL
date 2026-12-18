@@ -48,7 +48,7 @@ from nemo_rl.data.captured_media import MediaCaptureRejected
 from nemo_rl.models.generation.capture_context import SystemMessageReordered
 from nemo_rl.models.generation.openai_server_utils import (
     PrefixSplice,
-    ThinkingMarkers,
+    ThinkTagIds,
     splice_prefix_tokens,
 )
 from nemo_rl.models.generation.prefix_recovery.restore import (
@@ -369,7 +369,7 @@ async def prepare_prompt(
     max_model_len: int,
     measure_only: bool,
     tokenizer: Any = None,
-    thinking_markers: ThinkingMarkers | None = None,
+    thinking_markers: ThinkTagIds | None = None,
     run_blocking: Callable[..., Awaitable[Any]] = asyncio.to_thread,
 ) -> PreparedPrompt:
     """Prepare a rendered call's prompt: the ids the engine runs, and its output budget.

@@ -48,7 +48,7 @@ from nemo_rl.experience.route_assembly import (
     boundary_route_rows,
 )
 from nemo_rl.models.generation.openai_server_utils import (
-    ThinkingMarkers,
+    ThinkTagIds,
     replace_prefix_tokens,
 )
 from nemo_rl.utils.routed_experts_codec import encode_routed_experts
@@ -136,7 +136,7 @@ class TQMegatronPromptPreparer:
     """
 
     def __init__(
-        self, source: TQTokenSource, *, thinking_markers: ThinkingMarkers | None = None
+        self, source: TQTokenSource, *, thinking_markers: ThinkTagIds | None = None
     ) -> None:
         self._thinking_markers = thinking_markers
         # Same cached chain resolution as the vLLM worker (see ChainPrefixCache).

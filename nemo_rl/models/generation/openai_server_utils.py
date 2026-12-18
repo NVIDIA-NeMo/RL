@@ -22,7 +22,7 @@ token-in/token-out via ``generate(input_ids)`` and never re-templates messages,
 so it has no retokenization drift to correct.
 """
 
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -49,7 +49,13 @@ class PrefixSplice:
     template_cut_start: int
 
 
-ThinkingMarkers = tuple[int, int, int, int]
+@dataclass(frozen=True, kw_only=True)
+class ThinkTagIds:
+    """Single-token thinking tags and the optional ChatML end used for reward checks."""
+
+    open: int
+    close: int
+    turn_end: int | None
 
 
 def replace_prefix_tokens(
@@ -59,7 +65,7 @@ def replace_prefix_tokens(
     template_token_ids: list[int],
     *,
     eos_token_id: int | Collection[int],
-    thinking_markers: ThinkingMarkers | None = None,
+    thinking_markers: ThinkTagIds | None = None,
 ) -> list[int]:
     """Replace a rendered history with the exact previously generated tokens.
 
@@ -76,8 +82,10 @@ def replace_prefix_tokens(
     ).token_ids
 
 
-def thinking_marker_ids(tokenizer: Any) -> ThinkingMarkers | None:
-    """Resolve the ChatML turn and thinking delimiters for local or remote splicing."""
+def thinking_marker_ids(
+    tokenizer: Any, tags: Sequence[str] = ("<think>", "</think>")
+) -> ThinkTagIds | None:
+    """Resolve the configured opening and closing tags from the added vocabulary."""
     get_vocab = getattr(tokenizer, "get_added_vocab", None)
     if not callable(get_vocab):
         return None
@@ -87,15 +95,16 @@ def thinking_marker_ids(tokenizer: Any) -> ThinkingMarkers | None:
         return None
     if not isinstance(added, Mapping):
         return None
-    names = ("<|im_start|>", "<think>", "</think>", "<|im_end|>")
-    if not all(name in added for name in names):
+    if len(tags) != 2 or not all(tag in added for tag in tags):
         return None
-    return added[names[0]], added[names[1]], added[names[2]], added[names[3]]
+    return ThinkTagIds(
+        open=added[tags[0]], close=added[tags[1]], turn_end=added.get("<|im_end|>")
+    )
 
 
 def _needs_thinking_close(
     *,
-    markers: ThinkingMarkers | None,
+    markers: ThinkTagIds | None,
     sampled: list[int],
     history: list[int],
     rendered: list[int],
@@ -105,20 +114,22 @@ def _needs_thinking_close(
     """Keep a template-supplied closing tag only for an open thinking block in the last turn."""
     if not markers or boundary < 1:
         return False
-    start, opening, closing, end = markers
-    if rendered[boundary - 1 : boundary + 1] != [closing, end]:
+    if rendered[boundary - 1] != markers.close:
         return False
     # Compare at the last turn boundary, before any trailing template separators.
     history_end = next(
         (i for i in range(len(history) - 1, -1, -1) if history[i] in stops), -1
     )
-    if history_end < 1 or history[history_end - 1 : history_end + 1] != [closing, end]:
+    if history_end < 1 or history[history_end - 1 : history_end + 1] != [
+        markers.close,
+        rendered[boundary],
+    ]:
         return False
     # A prior turn's opening tag cannot authorize a close in this one.
     for token in reversed(sampled):
-        if token in stops or token == start or token == closing:
+        if token in stops or token == markers.close:
             return False
-        if token == opening:
+        if token == markers.open:
             return True
     return False
 
@@ -130,7 +141,7 @@ def splice_prefix_tokens(
     template_prefix_token_ids: list[int],
     template_token_ids: list[int],
     eos_token_id: int | Collection[int],
-    thinking_markers: ThinkingMarkers | None = None,
+    thinking_markers: ThinkTagIds | None = None,
 ) -> PrefixSplice:
     """This is a subroutine used inside the OpenAI-compatible Chat Completion server.
 
@@ -199,8 +210,8 @@ def splice_prefix_tokens(
     place of the template's, so the spliced prompt still starts with the
     model's tokens verbatim.
 
-    After a thinking cutoff, both renders must end the turn with adjacent
-    </think><|im_end|> tokens (as in Nemotron-3). With intervening separators
+    After a thinking cutoff, both renders must place the closing tag immediately
+    before the same turn-end token. With intervening separators
     (as in qwen3_history.jinja) or no explicit thinking_markers, restore only
     the turn boundary. The tokenizer is used solely for error diagnostics.
     """

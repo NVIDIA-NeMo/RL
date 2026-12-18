@@ -51,6 +51,7 @@ from nemo_rl.models.generation.gym_call import (  # noqa: E402
     GYM_EXTRAS_ANNOTATION_PREFIX,
     GymCallResult,
 )
+from nemo_rl.models.generation.openai_server_utils import ThinkTagIds  # noqa: E402
 
 EOS = 2
 MAX_MODEL_LEN = 16
@@ -119,7 +120,7 @@ class _Pool:
     async def info(self) -> dict:
         return {
             "turn_end_token_ids": [EOS],
-            "thinking_markers": (70, 71, 72, EOS),
+            "thinking_markers": ThinkTagIds(open=71, close=72, turn_end=EOS),
             "max_model_len": MAX_MODEL_LEN,
         }
 

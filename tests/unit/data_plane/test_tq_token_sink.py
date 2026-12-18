@@ -78,6 +78,7 @@ from nemo_rl.models.generation.megatron.token_capture import (  # noqa: E402
     _new_media_tensors,
     slice_media_tensors,
 )
+from nemo_rl.models.generation.openai_server_utils import ThinkTagIds  # noqa: E402
 from tests.unit.data_plane.token_capture_test_fixtures import (  # noqa: E402
     build_fixture_artifacts,
     fixture_names,
@@ -1632,7 +1633,8 @@ def test_megatron_prompt_preparer_preserves_template_close() -> None:
         parent_chain_hash=_digest("chain:c1"),
     )
     preparer = TQMegatronPromptPreparer(
-        MagicMock(spec=TQTokenSource), thinking_markers=(10, 1, 2, 11)
+        MagicMock(spec=TQTokenSource),
+        thinking_markers=ThinkTagIds(open=1, close=2, turn_end=11),
     )
     result = preparer.prepare_prompt(
         [10, 1, 99, 2, 11, 10, 1],

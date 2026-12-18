@@ -17,6 +17,7 @@ import pytest
 
 from nemo_rl.models.generation.openai_server_utils import (
     PrefixSplice,
+    ThinkTagIds,
     replace_prefix_tokens,
     splice_prefix_tokens,
     thinking_marker_ids,
@@ -295,6 +296,24 @@ def test_local_and_remote_splices_agree_at_last_history_stop(
     )
 
 
+def test_thinking_close_uses_backend_stop_without_chatml_tokens() -> None:
+    class Tokenizer:
+        def get_added_vocab(self) -> dict[str, int]:
+            return {"<think>": 71, "</think>": 72}
+
+    ids = thinking_marker_ids(Tokenizer())
+    assert ids == ThinkTagIds(open=71, close=72, turn_end=None)
+    splice = splice_prefix_tokens(
+        tokenizer=None,
+        thinking_markers=ids,
+        model_prefix_token_ids=[71, 80],
+        template_prefix_token_ids=[71, 88, 72, 100],
+        template_token_ids=[71, 88, 72, 100, 83],
+        eos_token_id={99, 100},
+    )
+    assert splice.token_ids == [71, 80, 72, 100, 83]
+
+
 def test_thinking_close_must_be_present_in_full_render() -> None:
     # Only the history render keeps </think>. Copying token 88 from the full
     # render would append ordinary content to the sampled prefix.
@@ -302,7 +321,7 @@ def test_thinking_close_must_be_present_in_full_render() -> None:
     suffix = [70, 83, 99, 70, 42, 71]
     splice = splice_prefix_tokens(
         tokenizer=None,
-        thinking_markers=(70, 71, 72, 99),
+        thinking_markers=ThinkTagIds(open=71, close=72, turn_end=99),
         model_prefix_token_ids=prefix,
         template_prefix_token_ids=[70, 42, 71, 88, 72, 99],
         template_token_ids=[70, 42, 88, 99, *suffix],

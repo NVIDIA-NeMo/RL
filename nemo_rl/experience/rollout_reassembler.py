@@ -34,6 +34,7 @@ pre-publication ``route_assembly:<reason>`` rejection.
 
 from __future__ import annotations
 
+import logging
 import math
 import time
 from collections import Counter, defaultdict
@@ -101,7 +102,6 @@ from nemo_rl.experience.route_plan import (
     encoded_route_plan_size_bytes,
     validate_route_plan,
 )
-from nemo_rl.models.generation.openai_server_utils import thinking_marker_ids
 from nemo_rl.utils.length_penalty import (
     LengthPenaltyConfig,
     apply_group_length_penalties_from_inputs,
@@ -493,12 +493,34 @@ class RolloutReassembler:
         # Decodes generations for the malformed-think-tag string check.
         self._tokenizer = tokenizer
         self._thinking_tags = thinking_tags
-        self._thinking_markers = (
-            thinking_marker_ids(tokenizer)
-            if reward_penalty_config is not None
+        self._thinking_markers = None
+        if (
+            reward_penalty_config is not None
             and reward_penalty_config.penalize_malformed_think_tag
-            else None
-        )
+        ):
+            # Importing the generation package also loads the vLLM workers.
+            from nemo_rl.models.generation.openai_server_utils import (
+                thinking_marker_ids,
+            )
+
+            ids = thinking_marker_ids(tokenizer, thinking_tags or ())
+            cfg = reward_penalty_config.token_ids
+            if ids is None:
+                reason = "the tokenizer lacks single-token thinking tags"
+            elif ids.turn_end is None:
+                reason = "the tokenizer lacks <|im_end|>"
+            elif cfg is None or (cfg.think_open, cfg.think_close) != (
+                ids.open,
+                ids.close,
+            ):
+                reason = f"reward_penalties.token_ids must match think_open={ids.open} and think_close={ids.close}"
+            else:
+                reason = None
+                self._thinking_markers = ids
+            if reason:
+                logging.getLogger(__name__).warning(
+                    "Thinking-cutoff close credit is off because %s.", reason
+                )
         self._effort_config = effort_config
         self._dp_client = dp_client
         self._partition_id = partition_id

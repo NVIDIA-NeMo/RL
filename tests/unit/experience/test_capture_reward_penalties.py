@@ -41,6 +41,7 @@ from nemo_rl.experience.rollouts import (
     apply_reward_penalties,
     resolve_reward_penalty_config,
 )
+from nemo_rl.models.generation.openai_server_utils import ThinkTagIds
 
 OUTPUTS = [
     ([], False, True),
@@ -249,14 +250,24 @@ def test_malformed_think_tag_string_check_catches_spelled_out_tags():
     "markers",
     [
         pytest.param(None, id="no-markers"),
-        pytest.param((10, 5, THINK_CLOSE, 11), id="open-marker-mismatch"),
-        pytest.param((10, THINK_OPEN, 6, 11), id="close-marker-mismatch"),
+        pytest.param(
+            ThinkTagIds(open=THINK_OPEN, close=THINK_CLOSE, turn_end=None),
+            id="no-turn-end",
+        ),
+        pytest.param(
+            ThinkTagIds(open=5, close=THINK_CLOSE, turn_end=11),
+            id="open-marker-mismatch",
+        ),
+        pytest.param(
+            ThinkTagIds(open=THINK_OPEN, close=6, turn_end=11),
+            id="close-marker-mismatch",
+        ),
     ],
 )
 def test_cutoff_credit_requires_matching_markers(
-    markers: tuple[int, int, int, int] | None,
+    markers: ThinkTagIds | None,
 ) -> None:
-    closing = markers[2] if markers else THINK_CLOSE
+    closing = markers.close if markers else THINK_CLOSE
     reward, counts, _ = finalize_capture_reward(
         0.75,
         checks=None,
@@ -293,6 +304,8 @@ def test_cutoff_credit_requires_matching_markers(
         ([30, 2], [2, 11, 10, 1], [31], 0.0),
         ([30, 33], [2, 11, 10, 1], [31, 2], 0.0),
         ([30], [2, 11, 10, 1], [], 0.0),
+        ([], [2, 11, 10, 1], [31, 2], 0.0),
+        ([30], [2, 11, 10, 1, 2], [], 0.0),
     ],
 )
 def test_cutoff_only_accepts_one_template_close(
@@ -314,7 +327,7 @@ def test_cutoff_only_accepts_one_template_close(
         token_ids=[10, THINK_OPEN] + first + retry_prompt + retry,
         link_spans=[("a", 2, len(first)), ("b", len(retry_prompt), len(retry))],
         cutoff_call_ids=frozenset({"a"}),
-        thinking_markers=(10, THINK_OPEN, THINK_CLOSE, 11),
+        thinking_markers=ThinkTagIds(open=THINK_OPEN, close=THINK_CLOSE, turn_end=11),
         decode=decode,
         thinking_tags=["<think>", "</think>"],
     )
@@ -337,7 +350,7 @@ def test_consecutive_cutoffs_keep_sampled_token_penalties(unwanted: int) -> None
         token_ids=[10, 1, 30, 2, 11, 10, 1, 31, 2, 11, 10, 1, 32, 2],
         link_spans=[("a", 2, 1), ("b", 4, 1), ("c", 4, 2)],
         cutoff_call_ids=frozenset({"a", "b"}),
-        thinking_markers=(10, THINK_OPEN, THINK_CLOSE, 11),
+        thinking_markers=ThinkTagIds(open=THINK_OPEN, close=THINK_CLOSE, turn_end=11),
         decode=_decode,
         thinking_tags=["<think>", "</think>"],
     )

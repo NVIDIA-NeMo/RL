@@ -27,6 +27,8 @@ rebuild semantics to Gym's staging package.
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from collections import Counter
 from dataclasses import replace
 from types import SimpleNamespace
@@ -1916,20 +1918,72 @@ class _TagTokenizer:
         return self.text
 
 
+def test_reassembler_import_skips_generation_workers() -> None:
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys\n"
+            "import nemo_rl.experience.rollout_reassembler\n"
+            "assert 'nemo_rl.models.generation.vllm' not in sys.modules",
+        ],
+        check=True,
+    )
+
+
 @pytest.mark.parametrize(
-    ("finish_reason", "reward_call_id", "expected"),
+    ("vocab", "enabled", "warning"),
     [
-        ("length", None, 0.75),
-        ("max_tokens", None, 0.75),
-        ("max_output_tokens", None, 0.75),
-        ("stop", None, 0.0),
-        ("content_filter", None, 0.0),
-        (None, None, 0.0),
-        ("length", "c1", 0.0),
+        ({}, True, "single-token thinking tags"),
+        ({"<t>": 12, "</t>": 13}, True, "<|im_end|>"),
+        ({"<t>": 14, "</t>": 13, "<|im_end|>": 11}, True, "think_open=14"),
+        ({"<t>": 12, "</t>": 13, "<|im_end|>": 11}, True, None),
+        ({}, False, None),
+    ],
+)
+def test_thinking_close_warning(
+    vocab: dict[str, int],
+    enabled: bool,
+    warning: str | None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from nemo_rl.algorithms.grpo import RewardPenaltyConfig, RewardPenaltyTokenIdsConfig
+
+    _finalizer(
+        None,
+        tokenizer=SimpleNamespace(get_added_vocab=lambda: vocab),
+        thinking_tags=("<t>", "</t>"),
+        reward_penalty_config=RewardPenaltyConfig(
+            penalize_malformed_think_tag=enabled,
+            token_ids=RewardPenaltyTokenIdsConfig(think_open=12, think_close=13),
+        ),
+    )
+    messages = [m for m in caplog.messages if "Thinking-cutoff close credit" in m]
+    if warning is None:
+        assert not messages
+    else:
+        assert len(messages) == 1
+        assert warning in messages[0]
+
+
+@pytest.mark.parametrize(
+    ("finish_reason", "reward_call_id", "expected", "forest_training"),
+    [
+        ("length", None, 0.75, False),
+        ("max_tokens", None, 0.75, False),
+        ("max_output_tokens", None, 0.75, False),
+        ("stop", None, 0.0, False),
+        ("content_filter", None, 0.0, False),
+        (None, None, 0.0, False),
+        ("length", "c1", 0.0, False),
+        ("length", None, 0.75, True),
     ],
 )
 def test_thinking_close_belongs_to_the_selected_cutoff(
-    finish_reason: str | None, reward_call_id: str | None, expected: float
+    finish_reason: str | None,
+    reward_call_id: str | None,
+    expected: float,
+    forest_training: bool,
 ) -> None:
     from nemo_rl.algorithms.grpo import RewardPenaltyConfig, RewardPenaltyTokenIdsConfig
     from tests.unit.data_plane.token_capture_test_fixtures import _manifest, _record
@@ -1976,6 +2030,7 @@ def test_thinking_close_belongs_to_the_selected_cutoff(
     )
     finalizer = _finalizer(
         client,
+        forest_penalty_scope="all_segments" if forest_training else None,
         tokenizer=Tokenizer("text"),
         thinking_tags=("<think>", "</think>"),
         reward_penalty_config=RewardPenaltyConfig(
@@ -1984,7 +2039,11 @@ def test_thinking_close_belongs_to_the_selected_cutoff(
         ),
     )
     row = finalizer.finalize_rollout(
-        "r", receipt.model_dump(), reward=0.75, reward_call_id=reward_call_id
+        "r",
+        receipt.model_dump(),
+        reward=0.75,
+        reward_call_id=reward_call_id,
+        forest_training=forest_training,
     )
     assert row.valid, row.rejection_reason
     assert row.token_ids == root.token_ids_delta + retry.token_ids_delta

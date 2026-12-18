@@ -34,7 +34,7 @@ from nemo_rl.utils.length_penalty import LengthPenaltyConfig, LengthPenaltyInput
 if TYPE_CHECKING:
     from nemo_rl.algorithms.grpo import RewardPenaltyConfig
     from nemo_rl.experience.rollouts import EffortLevelsConfig
-    from nemo_rl.models.generation.openai_server_utils import ThinkingMarkers
+    from nemo_rl.models.generation.openai_server_utils import ThinkTagIds
 
 
 def has_duplicated_reasoning(output_items: list[dict[str, Any]]) -> bool:
@@ -546,7 +546,7 @@ def finalize_capture_reward(
     token_ids: list[int],
     link_spans: list[tuple[str, int, int]],
     cutoff_call_ids: frozenset[str] = frozenset(),
-    thinking_markers: ThinkingMarkers | None = None,
+    thinking_markers: ThinkTagIds | None = None,
     decode: Callable[[Sequence[int]], str] | None = None,
     thinking_tags: Sequence[str] | None = None,
 ) -> tuple[float, dict[str, int], dict[str, float]]:
@@ -605,7 +605,7 @@ def capture_token_penalty_counts(
     token_ids: list[int],
     link_spans: list[tuple[str, int, int]],
     cutoff_call_ids: frozenset[str] = frozenset(),
-    thinking_markers: ThinkingMarkers | None = None,
+    thinking_markers: ThinkTagIds | None = None,
     decode: Callable[[Sequence[int]], str] | None = None,
     thinking_tags: Sequence[str] | None = None,
 ) -> dict[str, int]:
@@ -653,12 +653,14 @@ def capture_token_penalty_counts(
             template_closed = (
                 call_id in cutoff_call_ids
                 and thinking_markers is not None
-                and think_tag_ids == thinking_markers[1:3]
+                and thinking_markers.turn_end is not None
+                and think_tag_ids == (thinking_markers.open, thinking_markers.close)
                 and generated > 0
                 and i + 1 < len(link_spans)
                 and link_spans[i + 1][1] >= 2
                 and link_spans[i + 1][2] > 0
-                and token_ids[end : end + 2] == list(thinking_markers[2:])
+                and token_ids[end : end + 2]
+                == [thinking_markers.close, thinking_markers.turn_end]
             )
             counts["malformed_think_tag"] = int(
                 has_malformed_think_tag(

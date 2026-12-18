@@ -30,6 +30,7 @@ from nemo_rl.models.generation.interfaces import (
 )
 from nemo_rl.models.generation.openai_server_utils import (
     PrefixSplice,
+    ThinkTagIds,
     splice_prefix_tokens,
 )
 from nemo_rl.models.generation.vllm import utils as vllm_utils
@@ -1918,7 +1919,7 @@ def test_cutoff_close_keeps_image_after_template_separator():
     template = history + [70, 18, 18, 99]
     splice = splice_prefix_tokens(
         tokenizer=None,
-        thinking_markers=(70, 71, 72, 99),
+        thinking_markers=ThinkTagIds(open=71, close=72, turn_end=99),
         model_prefix_token_ids=[70, 42, 71, 80, 81],
         template_prefix_token_ids=history,
         template_token_ids=template,

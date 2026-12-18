@@ -22,6 +22,7 @@ from nemo_rl.models.generation.megatron.megatron_generation import (  # noqa: E4
 from nemo_rl.models.generation.megatron.megatron_worker import (  # noqa: E402
     MegatronGenerationMixin,
 )
+from nemo_rl.models.generation.openai_server_utils import ThinkTagIds  # noqa: E402
 
 pytestmark = pytest.mark.nemo_gym
 
@@ -263,7 +264,9 @@ def test_worker_installs_prompt_preparer_and_stager_only_on_mp_coordinator(
     worker._request_prompt_preparer = None
 
     assert worker.setup_token_capture({}, "rollout_staging") is None  # text-only
-    assert worker._request_prompt_preparer.thinking_markers == (10, 1, 2, 11)
+    assert worker._request_prompt_preparer.thinking_markers == ThinkTagIds(
+        open=1, close=2, turn_end=11
+    )
     assert (
         worker.dynamic_inference_engine.payload_stager is worker._request_payload_stager
     )

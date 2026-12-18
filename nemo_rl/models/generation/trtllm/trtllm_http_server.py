@@ -41,7 +41,7 @@ if TYPE_CHECKING:
     from fastapi import FastAPI, Request
 
 from nemo_rl.models.generation.openai_server_utils import (
-    ThinkingMarkers,
+    ThinkTagIds,
     replace_prefix_tokens,
     thinking_marker_ids,
 )
@@ -123,7 +123,7 @@ async def build_spliced_prompt_ids(
     eos_token_ids: Collection[int] | None = None,
     chat_template: str | None = None,
     *,
-    thinking_markers: ThinkingMarkers | None = None,
+    thinking_markers: ThinkTagIds | None = None,
 ) -> list[int]:
     """Render the chat template and splice in the on-policy prefix.
 
