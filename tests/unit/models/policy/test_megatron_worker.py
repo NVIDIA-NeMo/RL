@@ -233,6 +233,51 @@ def test_megatron_fp8_refit_tasks_preserve_backend_export(
     assert worker._build_bulk_refit_conversion_tasks() == logical_tasks[1:]
 
 
+def test_megatron_refit_tasks_skip_init_only_engram_and_unheld_mtp() -> None:
+    """_build_refit_conversion_tasks skips InitOnlyMapping, frozen Engram, and unheld MTP."""
+    from megatron.bridge.models.conversion.param_mapping import InitOnlyMapping
+
+    from nemo_rl.models.policy.workers.megatron_policy_worker import (
+        MegatronPolicyWorkerImpl,
+    )
+
+    init_only = SimpleNamespace(mapping=InitOnlyMapping(megatron_param="layers.0.buf"))
+    frozen_engram = SimpleNamespace(
+        mapping=SimpleNamespace(hf_param="layers.1.engram.embed.weight"),
+        param_weight=torch.nn.Parameter(torch.zeros(2, 2), requires_grad=False),
+    )
+    mtp_task = SimpleNamespace(
+        mapping=SimpleNamespace(hf_param="mtp.0.head.weight"),
+    )
+    keep_task = SimpleNamespace(
+        mapping=SimpleNamespace(hf_param="layers.0.attn.q.weight"),
+    )
+
+    worker = object.__new__(MegatronPolicyWorkerImpl)
+    worker.fp8_cfg = None
+    worker.model = object()
+    worker.cfg = {"generation": {"backend": "trtllm"}}
+    worker.megatron_bridge = SimpleNamespace(
+        get_conversion_tasks=MagicMock(
+            return_value=[init_only, frozen_engram, mtp_task, keep_task]
+        )
+    )
+    worker.mtp_enabled = False
+    assert worker._build_refit_conversion_tasks() == [keep_task]
+    worker.mtp_enabled = True
+    assert worker._build_refit_conversion_tasks() == [mtp_task, keep_task]
+
+    trainable_engram = SimpleNamespace(
+        mapping=SimpleNamespace(hf_param="layers.1.engram.embed.weight"),
+        param_weight=torch.nn.Parameter(torch.zeros(2, 2), requires_grad=True),
+    )
+    worker.megatron_bridge = SimpleNamespace(
+        get_conversion_tasks=MagicMock(return_value=[trainable_engram])
+    )
+    with pytest.raises(ValueError, match="trainable"):
+        worker._build_refit_conversion_tasks()
+
+
 def test_fp8_export_payload_survives_for_non_megatron_backends() -> None:
     """The misc/collective vLLM export retains Bridge's physical FP8 payload.
 
