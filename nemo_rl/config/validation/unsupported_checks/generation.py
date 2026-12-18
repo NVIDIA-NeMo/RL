@@ -214,12 +214,12 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     if (
         entrypoint == EntryPoint.SINGLE_CONTROLLER
         and enable_nemo_gym
-        and backend not in ("vllm", "megatron")
+        and backend not in ("vllm", "megatron", "trtllm")
     ):
         raise_unsupported_feature(
             feature=f"{backend} generation",
             condition="using SingleController with NeMo Gym",
-            suggestion="use vLLM or Megatron generation.",
+            suggestion="use vLLM, Megatron or TRT-LLM generation.",
         )
 
     # evaluation backend
