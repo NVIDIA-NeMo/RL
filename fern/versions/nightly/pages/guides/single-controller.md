@@ -20,12 +20,14 @@ uv run examples/run_single_controller.py --config <your-sc.yaml>
 
 ### AutoModel full-batch baseline
 
-AutoModel supports full-batch text and vision-language GRPO with dense and MoE full-parameter FSDP2, TP=1 (text supports CP>=1 and VLM requires CP=1), fixed microbatches, disaggregated async vLLM, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step` for full-batch execution.
+AutoModel supports full-batch text and vision-language GRPO with dense and MoE full-parameter FSDP2, TP=1, fixed microbatches and `in_order` sampling at any `max_lookahead_versions`. Set the streaming threshold to `grpo.num_prompts_per_step` for full-batch execution. Text supports CP>=1 with disaggregated async vLLM or SGLang. Vision-language training requires CP=1 and disaggregated async vLLM.
 The CLEVR recipes for [Nano Omni](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-clevr-2n8g-automodel-single-controller.yaml) and [Qwen2.5-VL](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/vlm/vlm_grpo-qwen2.5-vl-3b-clevr-1n8g-automodel-single-controller.yaml) use disaggregated async vLLM and zero lookahead. AutoModel streaming supports text GRPO only.
 
 Packing, dynamic batching, CPU offload, HSDP, LoRA, draft training, PPO, distillation, dynamic sampling, and token capture are not enabled in this stage.
 Both prompt-drop budgets must be zero.
 Explicit unsupported settings fail at setup.
+
+With the current SGLang pin (`sglang-miles@3003d70f`), BF16 MoE models that auto-select `flashinfer_trtllm` on GB200 (for example, Qwen3/Qwen3.5, NemotronH, and GLM-4 MoE) require `policy.generation.sglang_cfg.moe_runner_backend: triton` for hot refit.
 
 Expert parallelism uses the existing AutoModel MoE path; SC does not impose EP=1.
 Configure `policy.automodel_cfg.expert_parallel_size` and a compatible dispatcher for the model and allocated training GPUs.
@@ -673,7 +675,7 @@ The SC path is still under active development. Feature gaps are tracked in [issu
 - Generation backend: vLLM, Megatron and SGLang generation are supported.
   - vLLM: non-colocated only. It can also serve through Dynamo (`policy.generation.dynamo: true`); see [Dynamo serving](/guides/dynamo-generation).
   - Megatron: both non-colocated and colocated modes.
-  - SGLang: non-colocated, native rollout path only. Setup requires `sglang_fault_tolerance_config.use_fault_tolerance: false`, `async_rl.generation_fleet_health.enabled: false` and `async_rl.generation_fleet_health.refit_timeout_s: null`; see [grpo_math_1B_sglang_single_controller.yaml](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/grpo_math_1B_sglang_single_controller.yaml).
+  - SGLang: non-colocated, native rollout path only, with either Megatron or AutoModel policy workers. Setup requires `sglang_fault_tolerance_config.use_fault_tolerance: false`, `async_rl.generation_fleet_health.enabled: false` and `async_rl.generation_fleet_health.refit_timeout_s: null`; see the [Megatron example](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/grpo_math_1B_sglang_single_controller.yaml) and [AutoModel example](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/grpo_math_1B_automodel_sglang_single_controller.yaml).
   - TRT-LLM has not been tested on SC.
 - [Training-time validation](#training-time-validation) is supported for GRPO with native environments or NeMo Gym and direct, non-colocated vLLM generation.
 - (PPO without `token_capture.forest.enabled`) Rollout drop budgets — `async_rl.rollout_failure.max_skipped_prompts` and `max_consecutive_dropped_prompts` must both be `0`. A drop shortens the step, but each critic epoch must contain exactly `value.train_global_batch_size` samples in either value-training mode, so setup rejects a non-zero budget. A Forest PPO critic trains on the step's actual row count, so a non-zero budget is accepted there. The resiliency layer stays available on GRPO.

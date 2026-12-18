@@ -294,6 +294,7 @@ sudo apt-get install libibverbs-dev
 
 For faster setup and environment isolation, we use [uv](https://docs.astral.sh/uv/).
 Follow [these instructions](https://docs.astral.sh/uv/getting-started/installation/) to install uv.
+NeMo RL requires the exact uv version set by `required-version` in `pyproject.toml`; see the [installation guide](docs/about/installation.md#install-uv-package-manager) for the install command.
 
 Then, initialize the NeMo RL project virtual environment via:
 ```sh

@@ -8,7 +8,7 @@ This lets the shared controller own rollout admission, training dispatch, and we
 The [single-controller guide](/guides/single-controller) describes the controller, sampler, and rollout architecture shared with the Megatron backend.
 This document describes the AutoModel worker contract and its full-batch execution.
 
-Supported scope is full-batch text and vision-language GRPO, full-parameter FSDP2, TP=1 (text supports CP>=1 and VLM requires CP=1), fixed microbatches, disaggregated async vLLM, and `in_order` sampling at any lookahead.
+AutoModel supports full-batch text and vision-language GRPO with full-parameter FSDP2, TP=1, fixed microbatches and `in_order` sampling at any lookahead. Text supports CP>=1 with disaggregated async vLLM or SGLang. Vision-language training requires CP=1 and disaggregated async vLLM.
 Lookahead zero and one are covered by nightly recipes; lookahead four has been exercised in a 50-step functional run (see [Enabling lookahead](#enabling-lookahead)).
 Dense and MoE models use the same lifecycle.
 Expert parallelism uses AutoModel's existing MoE mesh, dispatcher, gradient synchronization, and distributed clipping.
