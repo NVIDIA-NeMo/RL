@@ -228,6 +228,7 @@ policy:
 
     distributed_data_parallel_config:
       grad_reduce_in_fp32: false
+      reduce_scatter_with_fp32_accumulation: false
       overlap_grad_reduce: true
       overlap_param_gather: true
       use_megatron_fsdp: false

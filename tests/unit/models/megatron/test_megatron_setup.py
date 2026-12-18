@@ -3782,6 +3782,7 @@ def _megatron_config(**megatron_overrides: Any) -> dict[str, Any]:
         "distributed_data_parallel_config": {
             "overlap_param_gather": False,
             "grad_reduce_in_fp32": False,
+            "reduce_scatter_with_fp32_accumulation": False,
             "overlap_grad_reduce": False,
             "use_megatron_fsdp": False,
             "data_parallel_sharding_strategy": "no_shard",
@@ -3916,7 +3917,7 @@ class TestCreateMegatronConfigGlooProcessGroups:
         assert optimizer_kwargs["exp_avg_sq_dtype"] is torch.bfloat16
 
     def test_fp32_accumulating_reduce_scatter_is_forwarded(self):
-        """The optional mixed-precision reduce-scatter reaches MCore DDP."""
+        """The mixed-precision reduce-scatter setting reaches MCore DDP."""
         from nemo_rl.models.megatron.setup import _create_megatron_config
 
         config = _megatron_config()
@@ -4122,6 +4123,7 @@ class TestCreateMegatronConfigOptimizerFp8Recipe:
             "distributed_data_parallel_config": {
                 "overlap_param_gather": False,
                 "grad_reduce_in_fp32": False,
+                "reduce_scatter_with_fp32_accumulation": False,
                 "overlap_grad_reduce": False,
                 "use_megatron_fsdp": False,
                 "data_parallel_sharding_strategy": "optim_grads_params",
@@ -4215,6 +4217,7 @@ class TestCreateMegatronConfigFP8Buffers:
                 "distributed_data_parallel_config": {
                     "overlap_param_gather": True,
                     "grad_reduce_in_fp32": False,
+                    "reduce_scatter_with_fp32_accumulation": False,
                     "overlap_grad_reduce": True,
                     "use_megatron_fsdp": False,
                     "data_parallel_sharding_strategy": "optim_grads_params",
@@ -4283,6 +4286,7 @@ class TestCreateMegatronConfigOptimizerOffload:
                 "distributed_data_parallel_config": {
                     "overlap_param_gather": False,
                     "grad_reduce_in_fp32": False,
+                    "reduce_scatter_with_fp32_accumulation": False,
                     "overlap_grad_reduce": False,
                     "use_megatron_fsdp": False,
                     "data_parallel_sharding_strategy": "optim_grads_params",

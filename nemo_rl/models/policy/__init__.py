@@ -350,7 +350,7 @@ class MegatronDDPConfig(TypedDict):
     grad_reduce_in_fp32: bool
     # Communicate low-precision gradients while accumulating each reduced shard
     # in FP32, then cast the result back to the gradient-buffer dtype.
-    reduce_scatter_with_fp32_accumulation: NotRequired[bool]
+    reduce_scatter_with_fp32_accumulation: bool
     overlap_grad_reduce: bool
     overlap_param_gather: bool
     use_megatron_fsdp: bool
