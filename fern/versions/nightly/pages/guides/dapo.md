@@ -54,7 +54,7 @@ For a detailed explanation of the overlong reward shaping mechanism, please refe
 
 ### Severe text looping
 
-Enable `env.nemo_gym.assess_looping` to measure severe repetition in assistant and reasoning text. For metrics alone, this is the only setting you need. To also zero the learning reward for confirmed loops, enable `looping_rewards` as shown below.
+Enable `env.nemo_gym.assess_looping` to measure severe repetition in assistant and reasoning text. For classic GRPO with Gym, use `examples/nemo_gym/run_grpo_nemo_gym.py`. To also zero the learning reward for confirmed loops, enable `looping_rewards` as shown below.
 
 ```yaml
 env:
@@ -78,13 +78,15 @@ grpo:
 
 For a Gym recipe without these keys, use `++env.nemo_gym.assess_looping=true` on the command line. In a sharded run, set `assess_looping` in `common_overrides` to cover every shard. For metrics-only runs that assess a subset of shards, coverage includes responses from all shards.
 
+At startup, each Gym replica needs one looping worker per 256 nominal in-flight responses, rounded up. For example, 2,048 responses on one replica require `looping_workers: 8`. On a sharded run, each replica's `actor_cpus` must cover its workers.
+
 Flat length settings under `reward_shaping` are deprecated but still supported. Move them, including `enabled`, under `reward_shaping.length_rewards`. Explicit nested values take precedence. For PPO with Gym, use SingleController and put the same settings under `ppo.reward_shaping`. The legacy asynchronous PPO launcher rejects Gym.
 
 `looping/coverage` reports the fraction of completed outputs assessed. `looping/rate` reports the fraction of assessed outputs flagged. Each ratio is omitted when its denominator is zero. Counts include masked responses and groups dropped by dynamic sampling. SingleController skips restored steps with incomplete counts.
 
-Classic GRPO saves `metadata.is_looping` and the original `verifier_rewards` alongside the learning `rewards` in JSONL. Only `true` triggers zeroing. A checked response with no loop (`false`) or an unavailable assessment (`null`) keeps its reward. Missing grades in older replay data are saved as `null`.
+Classic GRPO writes `train_data_step*.jsonl` when `env.should_log_nemo_gym_responses` is false or unset. These files include `metadata.is_looping`, the original `verifier_rewards`, and the learning `rewards`. Only `true` triggers zeroing. A checked response with no loop (`false`) or an unavailable assessment (`null`) keeps its reward. Missing grades in older replay data are saved as `null`.
 
-Dynamic sampling still uses the unshaped reward. For example, a group with four identical verifier grades is still dropped even if one response loops.
+Loop zeroing does not change which groups dynamic sampling retains. A group with four identical rewards at the sampling stage is still dropped even if one response loops.
 
 ## Configuration
 
