@@ -891,6 +891,12 @@ class TestEnvHealthThreshold:
                 f"(consecutive ticks with a failed check: {count}, "
                 "run ends at gym_unhealthy_threshold=3)"
             ) in out
+        # Both failed checks print a warning that names the actor and the reason.
+        named = out.count(
+            "WARNING: environment health -- environment 'nemo_gym' instance "
+            "'nemo_gym' reported unhealthy: subprocess died ("
+        )
+        assert named == 2, out
 
     def test_the_run_ends_at_the_threshold(self):
         handle, made = self._scripted([False])
