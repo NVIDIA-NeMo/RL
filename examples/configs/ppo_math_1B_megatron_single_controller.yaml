@@ -6,7 +6,7 @@ ppo:
   # async_rl instead, and the entrypoint raises if this block is set. It defaults
   # to a non-null AsyncPPOConfig, so omitting it is not the same as nulling it.
   async_ppo: null
-  # SC does not support validation yet.
+  # Enable validation on native tasks with direct non-colocated vLLM.
   val_period: 0
   val_at_start: false
   # Both are applied by the advantage stage, scaling first: the overlong

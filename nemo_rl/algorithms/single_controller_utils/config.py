@@ -2503,13 +2503,11 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         if rank_metric and rank_metric.startswith("val:")
         else None
     )
-    stop_metric = None
-    if isinstance(algo_cfg, GRPOConfig):
-        stop_metric = algo_cfg.stop_at_validation_metric
-        if (stop_metric is None) != (algo_cfg.stop_at_validation_threshold is None):
-            raise ValueError(
-                "Set both stop_at_validation_metric and stop_at_validation_threshold"
-            )
+    stop_metric = algo_cfg.stop_at_validation_metric
+    if (stop_metric is None) != (algo_cfg.stop_at_validation_threshold is None):
+        raise ValueError(
+            "Set both stop_at_validation_metric and stop_at_validation_threshold"
+        )
     if not validation_enabled and (
         val_rank_metric is not None or stop_metric is not None
     ):
@@ -2532,7 +2530,7 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "Validation batch size and generations per prompt must be positive"
             )
         if algo_cfg.max_val_samples is not None and algo_cfg.max_val_samples < 1:
-            raise ValueError("max_val_samples must be positive or null")
+            raise ValueError("max_val_samples must be positive when set")
         allowed_metrics = {
             VALIDATION_ACCURACY_KEY,
             VALIDATION_NUM_SAMPLES_KEY,

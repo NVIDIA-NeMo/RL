@@ -56,12 +56,14 @@ def _check_validation_sampling(
     # resolve config
     backend = generation["backend"]
     enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
-    grpo = getattr(config, "grpo", None)
+    algo = getattr(config, "grpo", None)
+    ppo = getattr(config, "ppo", None)
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER and ppo is not None:
+        algo = ppo
     validation_enabled = (
         entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
-        and grpo is not None
-        and getattr(config, "ppo", None) is None
-        and (grpo.val_period > 0 or grpo.val_at_start or grpo.val_at_end)
+        and algo is not None
+        and (algo.val_period > 0 or algo.val_at_start or algo.val_at_end)
     )
 
     # unused validation sampling overrides

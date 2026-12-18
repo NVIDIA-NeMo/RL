@@ -675,7 +675,7 @@ The SC path is still under active development. Feature gaps are tracked in [issu
   - Megatron: both non-colocated and colocated modes.
   - SGLang: non-colocated, native rollout path only, with either Megatron or AutoModel policy workers. Setup requires `sglang_fault_tolerance_config.use_fault_tolerance: false`, `async_rl.generation_fleet_health.enabled: false` and `async_rl.generation_fleet_health.refit_timeout_s: null`; see the [Megatron example](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/grpo_math_1B_sglang_single_controller.yaml) and [AutoModel example](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/grpo_math_1B_automodel_sglang_single_controller.yaml).
   - TRT-LLM has not been tested on SC.
-- [Training-time validation](#training-time-validation) is supported for GRPO with native environments or NeMo Gym and direct, non-colocated vLLM generation.
+- [Training-time validation](#training-time-validation) requires direct, non-colocated vLLM generation. GRPO supports native environments and NeMo Gym. PPO supports native environments.
 - (PPO without `token_capture.forest.enabled`) Rollout drop budgets — `async_rl.rollout_failure.max_skipped_prompts` and `max_consecutive_dropped_prompts` must both be `0`. A drop shortens the step, but each critic epoch must contain exactly `value.train_global_batch_size` samples in either value-training mode, so setup rejects a non-zero budget. A Forest PPO critic trains on the step's actual row count, so a non-zero budget is accepted there. The resiliency layer stays available on GRPO.
 - Reward shaping and sample filtering — setup rejects what is unimplemented rather than silently skipping it.
   - `reward_scaling` — supported. The advantage stage applies it ahead of the baseline and the logged `reward`, as v1 does. Under GDPO it rescales each `reward/<name>` component as well as `total_reward`. Configuration rejects non-finite bounds and requires `source_min < source_max`.
@@ -685,11 +685,15 @@ The SC path is still under active development. Feature gaps are tracked in [issu
   - Environment-flagged sample masking — supported. A step in which every completion is filtered is rejected rather than skipped.
   - `use_dynamic_sampling` — supported for GRPO under the constraints in [Dynamic sampling](#dynamic-sampling).
 - The `windowed` sampler has no `over_sampling_ratio` cap — over-produced groups aged past the window are evicted, wasting rollout compute.
-- On validation steps, SingleController drains admitted training rollouts before refit and resumes dispatch after validation.
+- On validation steps, GRPO drains admitted training rollouts before refit. PPO refits the policy before critic training and drains admitted rollouts after the critic update. Both resume dispatch after validation unless training ends.
 
 ### Training-time validation
 
 Enable validation with a separate `data.validation` dataset or a dataset-provided validation split. Validation runs on the refitted generator and uses its own rollouts. NeMo Gym validation rows use the environment reward and response text, skipping token capture and training postprocessing. Validation pauses training rollout dispatch and waits for in-flight rollouts, adding wall-clock time on validation steps. For Gym, `avg_length` uses the output token count reported by the environment response when available. Gym checkpoint ranking and early stopping can select `accuracy`, `num_samples`, or `pass_k` when multiple generations are enabled.
+
+Use the same validation settings under `grpo` or `ppo`. The table shows the GRPO spelling. During PPO critic warmup the policy stays frozen. To skip periodic validation during warmup, set `ppo.val_start_at` above `ppo.policy_training_start_step`. Startup and final validation remain independent.
+
+When migrating from legacy PPO, note that SingleController includes a partial final batch up to `ppo.max_val_samples` and averages response lengths across individual completions. Legacy PPO rounds the prompt cap down to full batches and averages batch means. These differences can change accuracy and checkpoint ranking. Legacy PPO requires the defaults for `val_start_at`, `val_num_generations_per_prompt`, `stop_at_validation_metric` and `stop_at_validation_threshold`.
 
 | Setting | Behavior |
 | --- | --- |
@@ -697,7 +701,7 @@ Enable validation with a separate `data.validation` dataset or a dataset-provide
 | `grpo.max_val_samples`, `grpo.val_batch_size`, `grpo.val_num_generations_per_prompt` | Set the prompt cap, evaluation batch size, and completions per prompt. |
 | `policy.generation.val_temperature`, `val_top_p`, `val_top_k` | Set validation sampling. With NeMo Gym, changing `val_top_k` also requires changing `val_temperature` or `val_top_p` from the training value. Use temperature zero and one completion for greedy evaluation. With multiple sampled completions, `validation/pass_k` reports the fraction of prompts with a positive reward among their completions. |
 | `grpo.stop_at_validation_metric`, `grpo.stop_at_validation_threshold` | Stop when the selected validation metric meets or exceeds the threshold. If checkpointing is enabled, a stop after a training update saves that step. |
-| `checkpointing.metric_name` | Set `val:accuracy` or `val:pass_k` to rank checkpoints by validation. A checkpoint records the score from its own step. Align the save and validation periods to rank periodic checkpoints. |
+| `checkpointing.metric_name` | Rank checkpoints by `val:accuracy`, `val:num_samples`, `val:avg_length` (native environments), or `val:pass_k` (multiple completions per prompt). A checkpoint records the score from its own step. Align the save and validation periods to rank periodic checkpoints. |
 
 Periodic and final validation require a sampler other than `queue_recycle`, whose completed queue may need trainer consumption before in-flight rollouts can finish.
 Validation logs its metrics under `validation/` and writes completion records to `val_data_step{N}.jsonl`.

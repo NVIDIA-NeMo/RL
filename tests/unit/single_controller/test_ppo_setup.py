@@ -341,6 +341,76 @@ class TestPPOValidation:
     def test_accepts_a_well_formed_ppo_config(self, make_config):
         validate_single_controller_config(make_config())
 
+    def test_ppo_validation_accepts_sampling_overrides_only_when_enabled(self) -> None:
+        mc = _ppo_master_config(megatron_enabled=True)
+        mc.policy["megatron_cfg"]["pipeline_model_parallel_size"] = 1
+        mc.value["megatron_cfg"]["pipeline_model_parallel_size"] = 1
+        mc.policy["generation"].update(
+            temperature=1.0,
+            val_temperature=0.7,
+            top_p=1.0,
+            val_top_p=0.9,
+            top_k=None,
+            val_top_k=17,
+        )
+        with pytest.raises(ValueError, match="set them equal to"):
+            check_unsupported_feature(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        mc.ppo.val_period = 2
+        check_unsupported_feature(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+    def test_ppo_validation_allows_only_reported_checkpoint_metrics(self) -> None:
+        mc = _ppo_master_config(megatron_enabled=True)
+        mc.ppo.val_period = 10
+        mc.checkpointing.enabled = True
+        mc.checkpointing.metric_name = "val:accuracy"
+        validate_single_controller_config(mc)
+
+        mc.checkpointing.metric_name = "val:pass_k"
+        with pytest.raises(ValueError, match="pass_k"):
+            validate_single_controller_config(mc)
+
+        mc.ppo.val_num_generations_per_prompt = 2
+        mc.ppo.stop_at_validation_metric = "pass_k"
+        mc.ppo.stop_at_validation_threshold = 0.5
+        check_single_controller(mc)
+        validate_single_controller_config(mc)
+
+    @pytest.mark.parametrize(
+        ("val_period", "metric", "threshold", "match"),
+        [
+            (10, "accuracy", None, "Set both stop_at_validation_metric"),
+            (10, None, 0.5, "Set both stop_at_validation_metric"),
+            (0, "accuracy", 0.5, "require validation to be enabled"),
+            (10, "pass_k", 0.5, "pass_k"),
+        ],
+    )
+    def test_ppo_validation_rejects_invalid_early_stop_config(
+        self, val_period: int, metric: str | None, threshold: float | None, match: str
+    ) -> None:
+        mc = _ppo_master_config(megatron_enabled=True)
+        mc.ppo.val_period = val_period
+        mc.ppo.stop_at_validation_metric = metric
+        mc.ppo.stop_at_validation_threshold = threshold
+        with pytest.raises(ValueError, match=match):
+            validate_single_controller_config(mc)
+
+    @pytest.mark.parametrize("mode", ["megatron", "dynamo", "gym"])
+    def test_ppo_validation_requires_native_direct_vllm(self, mode: str) -> None:
+        mc = _ppo_master_config(megatron_enabled=True)
+        mc.ppo.val_at_end = True
+        if mode == "gym":
+            mc.policy["generation"]["vllm_cfg"].update(
+                async_engine=True, expose_http_server=True
+            )
+            mc.env["should_use_nemo_gym"] = True
+        elif mode == "megatron":
+            mc.policy["generation"]["backend"] = "megatron"
+        else:
+            mc.policy["generation"]["dynamo"] = True
+
+        with pytest.raises(ValueError, match="SingleController validation"):
+            check_single_controller(mc)
+
     def test_rejects_message_penalties_without_nemo_gym(self):
         mc = _ppo_master_config()
         assert mc.ppo is not None
