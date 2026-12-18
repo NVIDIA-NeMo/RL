@@ -2369,13 +2369,16 @@ def setup_single_controller(
             grpo_group_multiple = resolve_grpo_chunk_alignment(master_config, policy_dp)
             validate_automodel_grpo_chunk_alignment(master_config, policy_dp)
             automodel = master_config.policy.get("automodel_cfg")
-            if (
-                automodel
-                and automodel["enabled"]
-                and master_config.async_rl.min_groups_for_streaming_train
-                < algo_cfg.num_prompts_per_step
-            ):
-                trainer.run_all_workers_single_data("validate_streaming_moe_aux_loss")
+            if automodel and automodel["enabled"]:
+                if master_config.policy["sequence_packing"]["enabled"]:
+                    trainer.run_all_workers_single_data("configure_sequence_packing")
+                elif (
+                    master_config.async_rl.min_groups_for_streaming_train
+                    < algo_cfg.num_prompts_per_step
+                ):
+                    trainer.run_all_workers_single_data(
+                        "validate_streaming_moe_aux_loss"
+                    )
             return trainer, None, time_metrics
 
         if not dedicated_value:

@@ -70,7 +70,8 @@ def _check_automodel(
     # single controller policy
     if entrypoint == EntryPoint.SINGLE_CONTROLLER and path == "policy":
         unsupported = {
-            "policy.sequence_packing.enabled": packing_enabled,
+            "policy.automodel_cfg.pipeline_parallel_size": packing_enabled
+            and pp_enabled,
             "policy.dynamic_batching.enabled": policy["dynamic_batching"]["enabled"],
             "policy.automodel_cfg.tensor_parallel_size": (
                 automodel["tensor_parallel_size"] != 1
@@ -94,15 +95,46 @@ def _check_automodel(
             "policy.tokenizer.use_processor": policy["tokenizer"].get("use_processor"),
             "policy.draft.enabled": draft is not None and draft.enabled,
             "policy.quant_cfg": policy.get("quant_cfg") is not None,
-            "policy.precision": policy["precision"] not in ("bfloat16", "float32"),
+            "policy.precision": (
+                policy["precision"] != "bfloat16"
+                if packing_enabled
+                else policy["precision"] not in ("bfloat16", "float32")
+            ),
         }
         enabled = [name for name, active in unsupported.items() if active]
         if enabled:
             raise_unsupported_feature(
                 feature=", ".join(enabled),
                 condition="using an Automodel policy with SingleController",
-                suggestion="use full-parameter text training in bf16 or fp32 with fixed microbatches and TP=1; disable router replay when CP>1 or the generation backend is not vLLM.",
+                suggestion=(
+                    "use full-parameter text training in bf16 or fp32 with TP=1. "
+                    "Disable router replay when CP>1 or the generation backend is not vLLM. "
+                    "For sequence packing, use bf16 and CP=PP=1."
+                ),
             )
+
+        backend = automodel.get("automodel_kwargs", {}).get("backend", {})
+        if (
+            packing is not None
+            and packing_enabled
+            and backend.get("dispatcher") == "hybridep"
+        ):
+            train_budget = packing["train_mb_tokens"]
+            logprob_budget = packing["logprob_mb_tokens"]
+            # HybridEP specializes its combine kernel in chunks of 64 tokens.
+            if train_budget % 64:
+                raise ValueError(
+                    "AutoModel SC HybridEP sequence packing requires "
+                    "policy.sequence_packing.train_mb_tokens to be a multiple of 64 "
+                    f"(the padded input width for both stages); got {train_budget}."
+                )
+            if logprob_budget > train_budget:
+                raise ValueError(
+                    "AutoModel SC HybridEP sequence packing requires "
+                    f"policy.sequence_packing.logprob_mb_tokens ({logprob_budget}) "
+                    "to be at most train_mb_tokens "
+                    f"({train_budget}), which sets the padded input width."
+                )
 
     # sft v2 policy backend
     if entrypoint == EntryPoint.SFT_V2 and path == "policy":

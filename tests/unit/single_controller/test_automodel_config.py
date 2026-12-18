@@ -89,7 +89,6 @@ def test_gym_allows_async_engine_to_be_enabled_during_setup(config):
         ("policy.generation.backend", "megatron"),
         ("policy.generation.colocated.enabled", True),
         ("policy.generation.vllm_cfg.async_engine", False),
-        ("policy.sequence_packing.enabled", True),
         ("policy.dynamic_batching.enabled", True),
         ("policy.automodel_cfg.tensor_parallel_size", 2),
         ("policy.automodel_cfg.dp_replicate_size", 2),
@@ -178,6 +177,66 @@ def test_megatron_unchanged(config):
     check_unsupported_feature(
         MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
     )
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
+def test_sequence_packing_supported(config, streaming):
+    config["policy"]["sequence_packing"]["enabled"] = True
+    if streaming:
+        config["async_rl"]["min_groups_for_streaming_train"] = 1
+    master = MasterConfig(**config)
+    check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    validate_single_controller_config(master)
+    assert resolve_grpo_chunk_alignment(master, policy_dp=2) == 1
+    validate_automodel_grpo_chunk_alignment(master, policy_dp=2)
+
+
+def test_sequence_packing_rejects_pipeline_parallelism(config):
+    config["policy"]["sequence_packing"]["enabled"] = True
+    config["policy"]["automodel_cfg"]["pipeline_parallel_size"] = 2
+    with pytest.raises(
+        ValueError, match=r"policy\.automodel_cfg\.pipeline_parallel_size"
+    ):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
+
+
+@pytest.mark.parametrize(
+    "train_budget,logprob_budget,dispatcher,error",
+    [
+        (9000, 9000, "hybridep", "train_mb_tokens to be a multiple of 64"),
+        (8960, 9024, "hybridep", "logprob_mb_tokens .* to be at most"),
+        (8960, 8960, "hybridep", None),
+        (8960, 8900, "hybridep", None),
+        (9000, 9000, "torch", None),
+    ],
+)
+def test_hybridep_sequence_packing_budget(
+    config: dict[str, Any],
+    train_budget: int,
+    logprob_budget: int,
+    dispatcher: str,
+    error: str | None,
+) -> None:
+    policy = config["policy"]
+    policy["sequence_packing"].update(
+        enabled=True,
+        train_mb_tokens=train_budget,
+        logprob_mb_tokens=logprob_budget,
+    )
+    policy["automodel_cfg"]["automodel_kwargs"] = {
+        "backend": {
+            "_target_": "nemo_automodel.components.models.common.BackendConfig",
+            "dispatcher": dispatcher,
+        }
+    }
+    master = MasterConfig(**config)
+    if error:
+        with pytest.raises(ValueError, match=error):
+            check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    else:
+        check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize(
