@@ -180,6 +180,29 @@ def test_sample_vision_tensors_preserves_patchified_shape(
 
 
 @pytest.mark.mcore
+def test_sample_vision_tensors_groups_omni_images_per_prompt():
+    image = torch.arange(3 * 16 * 32).reshape(1, 3, 16, 32)
+    rows = [
+        PackedTensor(
+            parts, 0, preprocess_mode="patchify", preprocess_kwargs={"patch_dim": 16}
+        )
+        for parts in ([image, image + 1], [image + 2])
+    ]
+    sizes = [[torch.tensor([[16, 32]])] * count for count in (2, 1)]
+    data = {
+        "pixel_values": PackedTensor.flattened_concat(rows),
+        "imgs_sizes": PackedTensor.flattened_concat(
+            [PackedTensor(parts, 0) for parts in sizes], preserve_segments=True
+        ),
+    }
+    for index, row in enumerate(rows):
+        pixels, geometry, frames = sample_vision_tensors(data, index)
+        assert torch.equal(pixels, row.as_tensor())
+        assert torch.equal(geometry, torch.cat(sizes[index]))
+        assert frames is None
+
+
+@pytest.mark.mcore
 def test_mxfp8_skip_weight_load_defers_http_server_until_refit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

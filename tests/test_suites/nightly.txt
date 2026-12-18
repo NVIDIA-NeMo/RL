@@ -76,6 +76,7 @@ tests/test_suites/vlm/vlm_grpo-qwen3-omni-30ba3b-audiomcq-4n8g-megatron.v1.sh
 
 # Functional Nemotron-Omni 30B-A3B VLM GRPO runs (AutoModel EP=8)
 tests/test_suites/vlm/vlm_grpo-nemotron-omni-30ba3b-clevr-1n8g-automodel-ep8.v2.sh
+tests/test_suites/vlm/vlm_grpo-nemotron-omni-30ba3b-clevr-2n8g-automodel-single-controller-quick.sh
 tests/test_suites/vlm/vlm_grpo-nemotron-omni-30ba3b-mmpr-4n8g-automodel-ep8.v1.sh
 
 # Functional Nemotron-Omni 30B-A3B VLM GRPO runs (Megatron)

@@ -90,8 +90,12 @@ def _check_automodel(
             ),
             "policy.automodel_cfg.sequence_parallel": sp_enabled,
             "policy.automodel_cfg.lora_cfg.enabled": lora_enabled,
-            "policy.is_vlm": policy.get("is_vlm"),
-            "policy.tokenizer.use_processor": policy["tokenizer"].get("use_processor"),
+            "policy.is_vlm with non-vLLM generation": policy.get("is_vlm")
+            and policy["generation"]["backend"] != "vllm",
+            "policy.is_vlm with context_parallel_size > 1": cp_enabled
+            and policy.get("is_vlm"),
+            "policy.tokenizer.use_processor": policy["tokenizer"].get("use_processor")
+            and not policy.get("is_vlm"),
             "policy.draft.enabled": draft is not None and draft.enabled,
             "policy.quant_cfg": policy.get("quant_cfg") is not None,
             "policy.precision": policy["precision"] not in ("bfloat16", "float32"),
@@ -101,7 +105,7 @@ def _check_automodel(
             raise_unsupported_feature(
                 feature=", ".join(enabled),
                 condition="using an Automodel policy with SingleController",
-                suggestion="use full-parameter text training in bf16 or fp32 with fixed microbatches and TP=1; disable router replay when CP>1 or the generation backend is not vLLM.",
+                suggestion="use full-parameter training in bf16 or fp32 with fixed microbatches and TP=1; use CP=1 and vLLM for VLM; disable router replay when CP>1 or generation is not vLLM.",
             )
 
     # sft v2 policy backend

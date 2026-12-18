@@ -20,8 +20,10 @@ uv run examples/run_single_controller.py --config <your-sc.yaml>
 
 ### AutoModel full-batch baseline
 
-AutoModel supports the initial text GRPO baseline: dense and MoE full-parameter FSDP2, TP=1, CP>=1, fixed microbatches, disaggregated async vLLM or SGLang, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step` for full-batch execution.
-Packing, dynamic batching, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, dynamic sampling, and token capture are not enabled in this stage.
+AutoModel supports full-batch text and vision-language GRPO with dense and MoE full-parameter FSDP2, TP=1, fixed microbatches and `in_order` sampling at any `max_lookahead_versions`. Set the streaming threshold to `grpo.num_prompts_per_step` for full-batch execution. Text supports CP>=1 with disaggregated async vLLM or SGLang. Vision-language training requires CP=1 and disaggregated async vLLM.
+The CLEVR recipes for [Nano Omni](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-clevr-2n8g-automodel-single-controller.yaml) and [Qwen2.5-VL](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/vlm/vlm_grpo-qwen2.5-vl-3b-clevr-1n8g-automodel-single-controller.yaml) use disaggregated async vLLM and zero lookahead. AutoModel streaming supports text GRPO only.
+
+Packing, dynamic batching, CPU offload, HSDP, LoRA, draft training, PPO, distillation, dynamic sampling, and token capture are not enabled in this stage.
 Both prompt-drop budgets must be zero.
 Explicit unsupported settings fail at setup.
 

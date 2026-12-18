@@ -295,6 +295,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     if automodel_enabled:
         unsupported = {
             "ppo": ppo is not None,
+            "policy.is_vlm with streaming": streaming and policy.get("is_vlm"),
             "loss_fn.positive_example_nll_weight": (
                 streaming and config.loss_fn.positive_example_nll_weight != 0
             ),
