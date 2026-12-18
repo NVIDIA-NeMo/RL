@@ -392,6 +392,16 @@ def bootstrap_compatibility_identity(
     dumped = master_config.model_dump(mode="json")
     # Preserve the fingerprint and exclusion list stored by earlier versions.
     dumped.get("async_rl", {}).pop("log_staleness_buckets", None)
+    ppo = dumped.get("ppo")
+    if isinstance(ppo, dict):
+        for field, default in (
+            ("val_start_at", -1),
+            ("val_num_generations_per_prompt", 1),
+            ("stop_at_validation_metric", None),
+            ("stop_at_validation_threshold", None),
+        ):
+            if ppo.get(field) == default:
+                ppo.pop(field, None)
     capture = dumped.get("token_capture")
     if capture is not None:
         forest = capture.get("forest")

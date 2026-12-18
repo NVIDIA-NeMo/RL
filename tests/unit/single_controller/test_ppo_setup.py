@@ -375,6 +375,25 @@ class TestPPOValidation:
         check_single_controller(mc)
         validate_single_controller_config(mc)
 
+    @pytest.mark.parametrize(
+        ("val_period", "metric", "threshold", "match"),
+        [
+            (10, "accuracy", None, "Set both stop_at_validation_metric"),
+            (10, None, 0.5, "Set both stop_at_validation_metric"),
+            (0, "accuracy", 0.5, "require validation to be enabled"),
+            (10, "pass_k", 0.5, "pass_k"),
+        ],
+    )
+    def test_ppo_validation_rejects_invalid_early_stop_config(
+        self, val_period: int, metric: str | None, threshold: float | None, match: str
+    ) -> None:
+        mc = _ppo_master_config(megatron_enabled=True)
+        mc.ppo.val_period = val_period
+        mc.ppo.stop_at_validation_metric = metric
+        mc.ppo.stop_at_validation_threshold = threshold
+        with pytest.raises(ValueError, match=match):
+            validate_single_controller_config(mc)
+
     @pytest.mark.parametrize("mode", ["megatron", "dynamo", "gym"])
     def test_ppo_validation_requires_native_direct_vllm(self, mode: str) -> None:
         mc = _ppo_master_config(megatron_enabled=True)

@@ -23,6 +23,7 @@ from unittest.mock import Mock, call
 
 import pytest
 
+from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.rollout_checkpointing import manifest as snapshot_manifest
 from nemo_rl.algorithms.rollout_checkpointing.manifest import (
     BOOTSTRAP_COMPATIBILITY_SCHEMA_VERSION,
@@ -204,6 +205,33 @@ def test_old_bootstrap_anchor_accepts_staleness_bucket_logging(
     validate_bootstrap_anchor(
         anchor, identity=bootstrap_compatibility_identity(cast(Any, resumed))
     )
+
+
+def test_old_ppo_anchor_accepts_default_validation_fields(tmp_path: Path) -> None:
+    ppo = PPOConfig(val_period=0, val_at_start=False)
+    legacy = ppo.model_dump(
+        mode="json",
+        exclude={
+            "val_start_at",
+            "val_num_generations_per_prompt",
+            "stop_at_validation_metric",
+            "stop_at_validation_threshold",
+        },
+    )
+
+    def identity(config: dict[str, Any]) -> BootstrapCompatibilityIdentity:
+        return bootstrap_compatibility_identity(
+            cast(Any, _DumpedConfig({"ppo": config}))
+        )
+
+    anchor = ensure_bootstrap_anchor(tmp_path, identity=identity(legacy))
+    validate_bootstrap_anchor(anchor, identity=identity(ppo.model_dump(mode="json")))
+
+    ppo.val_num_generations_per_prompt = 2
+    with pytest.raises(ValueError, match="ppo.val_num_generations_per_prompt"):
+        validate_bootstrap_anchor(
+            anchor, identity=identity(ppo.model_dump(mode="json"))
+        )
 
 
 def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
