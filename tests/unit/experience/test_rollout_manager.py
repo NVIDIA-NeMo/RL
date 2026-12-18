@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
+import runpy
 import tempfile
 import uuid
 import weakref
@@ -50,12 +51,13 @@ from nemo_rl.data.multimodal_utils import PackedTensor
 from nemo_rl.data.processors import nemo_gym_data_processor
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.environments.interfaces import EnvironmentReturn
-from nemo_rl.environments.nemo_gym import NemoGymShardSet
+from nemo_rl.environments.nemo_gym import NemoGymShardSet, _gym_failure_row_error
 from nemo_rl.environments.nemo_gym_multi_harness import MultiHarnessRoutes
 from nemo_rl.experience.failures import (
     GenerationUnavailable,
     GymRowFailure,
     GymTerminalEpisodeFailure,
+    GymTransportError,
     RestoredHarnessChanged,
 )
 from nemo_rl.experience.interfaces import (
@@ -3984,13 +3986,28 @@ class TestGenerateForFinalizationFlow:
         assert second_ids[1] != first_ids[1]
         assert request.rollout_ids == (second_ids[0], second_ids[1])
 
-    def test_prompt_group_recovery_stamps_full_fork_cohort_and_fresh_attempt(self):
-        """A failure after sibling completion retries every sibling with a fresh attempt.
+    @pytest.mark.nemo_gym
+    def test_late_fork_claim_retries_full_cohort_from_one_new_snapshot(self):
+        """An expired claim invalidates even the sibling that already finished."""
+        pytest.importorskip("nemo_gym.rollout_collection")
+        forks = runpy.run_path(
+            str(GYM_ROOT / "responses_api_agents/osworld_agent/fork_groups.py")
+        )
+        registry = forks["ForkGroupRegistry"](claim_timeout_s=0.05)
+        expired = asyncio.Event()
+        prepared = []
+        released = []
+        snapshots = []
 
-        Under PROMPT_GROUP recovery, Gym receives a new ``_ng_group_attempt`` and
-        the full ``_ng_group_rollout_indices`` cohort so all siblings fork from
-        one fresh snapshot instead of mixing a fresh guest with an earlier cohort.
-        """
+        async def prepare():
+            snapshot = f"snapshot-{len(prepared)}"
+            prepared.append(snapshot)
+            return snapshot
+
+        async def release(snapshot):
+            released.append(snapshot)
+            expired.set()
+
         buf = _FakeCaptureBuffer()
         mgr = _make_capture_manager(
             buf,
@@ -4006,38 +4023,52 @@ class TestGenerateForFinalizationFlow:
         gym_impl._num_generations_per_prompt = 2
         dispatched_rows: list[list[dict]] = []
 
-        async def _fake_run_rollouts(
-            inputs,
-            _timer,
-            _timer_prefix,
-            *,
-            on_completion=None,
-            recovery_granularity=RecoveryGranularity.SIBLING,
-            gym_instance_id=None,
-            dispatch_recorder=None,
-        ):
-            dispatched_rows.append([dict(row) for row in inputs])
-            if dispatch_recorder is not None:
-                async with dispatch_recorder.submitting(
-                    sorted(row["_rowidx"] for row in inputs)
-                ) as mark_dispatched:
-                    mark_dispatched()
-            completions = []
-            for row in inputs:
-                generation_index = row["_rowidx"]
-                rollout_id = row["_ng_rollout_id"]
-                receipt = {
+        async def run_row(row):
+            index = row["_rowidx"]
+            if row[NEMO_GYM_GROUP_ATTEMPT_KEY] == 0 and index == 1:
+                # Wait for actual registry cleanup, not a guessed sleep duration.
+                await asyncio.wait_for(expired.wait(), timeout=5)
+            claim = forks["fork_claim_from_request"](row, "task-7")
+            snapshot = await registry.claim(claim, prepare=prepare, release=release)
+            snapshots.append(snapshot)
+            if snapshot is None:
+                # The strict OSWorld /run reports a failed request, not a masked
+                # completion. Exercise the same sidecar translation as NemoGym.
+                error = _gym_failure_row_error(
+                    row,
+                    {
+                        "_ng_failure_class": "agent_run_error",
+                        "_ng_failure_http_status": 500,
+                        "_ng_failure_message": "OSWorldForkError: group closed",
+                    },
+                )
+                assert isinstance(error, GymTransportError)
+                return GymRowFailure(rowidx=index, error=error)
+            await registry.finish(claim)
+            rollout_id = row["_ng_rollout_id"]
+            result = {
+                "message_log": [],
+                "input_message_log": [],
+                "receipt": {
                     "capture_key": rollout_id,
                     "manifest": [{"staging_key": f"{rollout_id}/call"}],
-                }
-                completion = _receipt_record([rollout_id], [receipt]).completions[0]
-                completions.append(completion)
-                await on_completion(generation_index, completion)
-                if len(dispatched_rows) == 1:
-                    raise GenerationUnavailable("sibling failed after fork claim")
-            return completions, [], {}
+                },
+                "scored_text_checks": (False, True),
+                "rollout_id": rollout_id,
+                "full_result": {"reward": 1.0},
+            }
+            return index, row["agent_ref"], result, None
 
-        gym_impl._run_rollouts = _fake_run_rollouts
+        class Remote:
+            def options(self, **kwargs):
+                return self
+
+            async def remote(self, inputs, *args, **kwargs):
+                dispatched_rows.append(deepcopy(inputs))
+                for task in asyncio.as_completed([run_row(row) for row in inputs]):
+                    yield task
+
+        gym_impl._task_to_env = {"nemo_gym": SimpleNamespace(run_rollouts=Remote())}
         mgr._impl = gym_impl
 
         prompt = {
@@ -4053,6 +4084,11 @@ class TestGenerateForFinalizationFlow:
         assert request.prompt_idx == 11
         assert len(dispatched_rows) == 2
         first_dispatch, second_dispatch = dispatched_rows
+        assert snapshots == ["snapshot-0", None, "snapshot-1", "snapshot-1"]
+        assert prepared == released == ["snapshot-0", "snapshot-1"]
+        assert request.rollout_ids == tuple(
+            r["_ng_rollout_id"] for r in second_dispatch
+        )
         assert [r[NEMO_GYM_ROLLOUT_INDEX_KEY] for r in first_dispatch] == [0, 1]
         assert [r[NEMO_GYM_ROLLOUT_INDEX_KEY] for r in second_dispatch] == [0, 1]
         assert [r[NEMO_GYM_GROUP_ROLLOUT_INDICES_KEY] for r in first_dispatch] == [
