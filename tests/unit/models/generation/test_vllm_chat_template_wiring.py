@@ -763,7 +763,8 @@ def test_prefix_splice_remaps_image_once(monkeypatch, capture_media, empty_prefi
             "image": [
                 SimpleNamespace(
                     get_data=lambda: {
-                        "pixel_values_flat": torch.zeros(3, 1, 2),
+                        # One 1x2 image, patch-packed with patch size 1.
+                        "pixel_values_flat": torch.zeros(2, 3),
                         "imgs_sizes": torch.tensor([1, 2]),
                         "num_tokens_per_image": 2,
                     }

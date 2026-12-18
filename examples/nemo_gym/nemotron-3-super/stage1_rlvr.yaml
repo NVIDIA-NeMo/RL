@@ -263,7 +263,6 @@ policy:
 
     vllm_kwargs:
       mamba_ssm_cache_dtype: "float32"
-      mamba_cache_mode: align
       compilation_config:
         cudagraph_mode: PIECEWISE
         cudagraph_capture_sizes: [1,2,4,8,16,32,64]
@@ -384,6 +383,7 @@ env:
             VLLM_MOE_USE_DEEP_GEMM: "0"
           vllm_serve_kwargs:
             attention_backend: TRITON_ATTN
+            moe_backend: triton
             data_parallel_size: 2
             tensor_parallel_size: 8
             pipeline_parallel_size: 1

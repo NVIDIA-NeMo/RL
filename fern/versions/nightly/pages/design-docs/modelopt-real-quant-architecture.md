@@ -52,11 +52,13 @@ For each refit, Megatron-Bridge reconstructs one logical Hugging Face weight fro
 Real-quant parameters have already been transformed into inference layouts, so IPC and collective refits use vLLM's native layerwise reload lifecycle:
 
 1. `initialize_layerwise_reload()` restores loadable checkpoint-form state.
-2. The native vLLM model loader consumes the canonical tensors.
-3. `finalize_layerwise_reload()` rebuilds runtime layouts and kernels.
+2. The native vLLM model loader consumes the canonical tensors. vLLM rebuilds a layer's runtime layout and kernels as soon as all of the layer's tensors have arrived.
+3. `finalize_layerwise_reload()` rebuilds any layer still waiting for tensors.
 4. NeMo RL synchronizes before transport storage can be reused.
 
 Initialization invalidates the previous runtime layout. A failed native reload therefore makes that generation worker unusable. Native reload may retain loader inputs until a later batch completes a layer, so NeMo RL hands vLLM independently owned copies rather than views into reusable transport buffers.
+
+vLLM registers input scales on W4A16 layers (`input_scale` on linear layers, `w13_input_scale` and `w2_input_scale` on MoE layers) that weight-only exports never send. Counted, they would keep every W4A16 layer, and its retained inputs, waiting until finalization. After vLLM records its reload metadata, the generation worker excludes these scales from vLLM's per-layer count, so W4A16 layers are rebuilt as their weights arrive. Export and transport stay format-independent.
 
 ## Formats
 
@@ -67,7 +69,7 @@ The architecture is format-neutral. Runtime support is the intersection of:
 
 This permits mixed real-quant and unquantized leaves, and mixed real-quant formats when vLLM supports the complete fused-layer combination. NeMo RL does not translate unsupported schemas. vLLM may reject an unsupported combination or select an unquantized fallback, so native-method inspection is required before a schema is considered qualified.
 
-The following schema support was source-checked against the pinned [vLLM 0.33.0 ModelOpt loader](https://github.com/vllm-project/vllm/blob/v0.33.0/vllm/model_executor/layers/quantization/modelopt.py).
+The following schema support was source-checked against the pinned [vLLM 0.35.0 ModelOpt loader](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/model_executor/layers/quantization/modelopt.py).
 These entries describe loader support, not end-to-end refit validation. Recheck native methods when using another version:
 
 | ModelOpt format | Uniform schema | Inside `MIXED_PRECISION` |
@@ -79,7 +81,7 @@ These entries describe loader support, not end-to-end refit validation. Recheck 
 
 These limits apply to the ModelOpt schema used by this refit path, not to ModelOpt export or every vLLM quantization loader. ModelOpt's [generic exporter](https://github.com/NVIDIA/Model-Optimizer/blob/3c815f8db9717cb7f4cf44821e8e395edbb24c2b/modelopt/torch/export/quant_utils.py) supports MXFP4 beyond GPT-OSS, but the pinned vLLM ModelOpt loader does not consume that format. ModelOpt's separate [GPT-OSS MXFP4 weight-only conversion example](https://github.com/NVIDIA/Model-Optimizer/tree/3c815f8db9717cb7f4cf44821e8e395edbb24c2b/examples/gpt-oss#deployment) emits a different checkpoint schema (`quant_method: "mxfp4"`) for vLLM's GPT-OSS loader; it does not establish generic ModelOpt MXFP4 refit support.
 
-NVFP4 W4A4 and W4A16 are supported recipe examples, not downstream mode branches. See [Quantization-Aware RL](/guides/quantization-aware-rl) for their current validation status.
+NVFP4 W4A4 and W4A16 are supported recipe examples, not downstream mode branches; the only W4A16-specific step is the reload count adjustment described in [Refit](#refit). See [Quantization-Aware RL](/guides/quantization-aware-rl) for their current validation status.
 
 ## Configuration
 

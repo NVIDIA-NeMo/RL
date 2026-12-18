@@ -64,6 +64,8 @@ def test_native_lora_refit_materializes_vllm_adapter_config() -> None:
     assert vllm_kwargs["max_loras"] == 1
     assert vllm_kwargs["max_cpu_loras"] == 1
     assert vllm_kwargs["lora_dtype"] == "bfloat16"
+    # vLLM 0.35 drops lm_head/embedding LoRA unless this is on.
+    assert vllm_kwargs["enable_lora_embedding_modules"] is True
     assert vllm_kwargs["additional_config"]["preserved"] is True
     assert vllm_kwargs["additional_config"][NATIVE_LORA_CONFIG_KEY] == {
         "rank": 16,
@@ -75,6 +77,16 @@ def test_native_lora_refit_materializes_vllm_adapter_config() -> None:
     lora_config = policy_config["automodel_cfg"]["lora_cfg"]
     assert lora_config["match_all_linear"] is True
     assert lora_config["exclude_modules"] == []
+
+
+def test_native_lora_refit_keeps_explicit_embedding_module_setting() -> None:
+    policy_config = _native_policy_config()
+    policy_config["generation"]["vllm_kwargs"]["enable_lora_embedding_modules"] = False
+
+    configure_lora_refit(policy_config)
+
+    vllm_kwargs = policy_config["generation"]["vllm_kwargs"]
+    assert vllm_kwargs["enable_lora_embedding_modules"] is False
 
 
 def test_native_lora_refit_preserves_explicit_target_modules() -> None:

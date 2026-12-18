@@ -30,6 +30,7 @@ from nemo_automodel.components.moe.parallelizer import (
 )
 
 from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
+from nemo_rl.algorithms.loss.interfaces import CURR_LOGPROBS_KEY, ROW_OUTPUTS_KEY
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.policy.workers import automodel_policy_worker as implementation
 from nemo_rl.utils.timer import Timer
@@ -117,6 +118,58 @@ def dispatch(worker):
     data = Mock(size=2)
     data.to.return_value = data
     worker.train_microbatch(data)
+
+
+def test_pipeline_row_outputs_reach_replica_leader(worker, monkeypatch):
+    """The first stage writes back token rows computed on the last stage."""
+    worker.pipeline = SimpleNamespace(
+        pp_microbatch_size=1,
+        pp_batch_size=2,
+        info=SimpleNamespace(has_last_stage=True),
+        pp_mesh=Mock(),
+    )
+    monkeypatch.setattr(
+        worker,
+        "_plan_execution_batches",
+        Mock(return_value=[SimpleNamespace(num_real_microbatches=2)]),
+    )
+    rows = [torch.tensor([-1.0]), torch.tensor([-2.0])]
+    results = [
+        (
+            torch.tensor(1.0),
+            {
+                "num_valid_samples": 1,
+                "loss": 1.0,
+                ROW_OUTPUTS_KEY: {CURR_LOGPROBS_KEY: [row]},
+            },
+        )
+        for row in rows
+    ]
+    monkeypatch.setattr(
+        implementation, "pipeline_forward_backward", Mock(side_effect=[results, []])
+    )
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(torch.distributed, "get_global_rank", lambda group, rank: rank)
+    sent = []
+
+    def broadcast(payload, *, src, group):
+        if worker.pipeline.info.has_last_stage:
+            sent.extend(payload)
+        else:
+            payload[:] = sent
+
+    monkeypatch.setattr(torch.distributed, "broadcast_object_list", broadcast)
+    monkeypatch.setattr(implementation, "release_pipeline_runtime_state", Mock())
+    data = Mock(size=2)
+    data.to.return_value = data
+    worker.begin_train_step(Mock())
+    worker.train_microbatch(data)
+    worker.abort_train_step()
+    worker.pipeline.info.has_last_stage = False
+    worker.begin_train_step(Mock())
+    outputs = worker.train_microbatch(data)
+    torch.testing.assert_close(outputs[CURR_LOGPROBS_KEY], rows)
+    worker.abort_train_step()
 
 
 def test_pipeline_parallel_full_batch_commit_abort_and_guards(worker, monkeypatch):
@@ -233,6 +286,52 @@ def test_expert_parallel_commit_and_abort(worker, monkeypatch):
     assert worker.model.weight.grad is None
     assert worker.scheduler.last_epoch == 1
     assert cleanup.call_count == 2
+
+
+def test_train_microbatch_returns_curr_logprobs_of_real_microbatches_only(
+    worker, monkeypatch
+):
+    """Row outputs leave the metrics before aggregation; a padding microbatch adds none."""
+    monkeypatch.setattr(
+        implementation, "get_microbatch_iterator", lambda *a, **kw: (None, 1)
+    )
+    rows = [torch.tensor([-1.0, -2.0]), torch.tensor([-3.0])]
+
+    def backward(**kwargs):
+        for row in rows:
+            loss = worker.model(torch.ones(1, 2)).sum() / 2
+            loss.backward()
+            yield (
+                loss,
+                {
+                    "num_valid_samples": 1,
+                    "loss": loss.item(),
+                    ROW_OUTPUTS_KEY: {CURR_LOGPROBS_KEY: [row]},
+                },
+            )
+
+    aggregated: list[list[dict[str, Any]]] = []
+
+    def aggregate(**kw):
+        aggregated.append(kw["all_mb_metrics"])
+        return {"global_loss": torch.tensor(kw["losses"]), "grad_norm": None}
+
+    monkeypatch.setattr(implementation, "automodel_forward_backward", backward)
+    monkeypatch.setattr(implementation, "aggregate_training_statistics", aggregate)
+    worker.begin_train_step(Mock())
+    data = Mock(size=2)
+    data.to.return_value = data
+
+    row_outputs = worker.train_microbatch(data)
+
+    # The second microbatch pads the iterator; only the first one's rows are real.
+    assert list(row_outputs) == [CURR_LOGPROBS_KEY]
+    assert len(row_outputs[CURR_LOGPROBS_KEY]) == 1
+    torch.testing.assert_close(row_outputs[CURR_LOGPROBS_KEY][0], rows[0])
+    state = worker._train_step_state
+    metrics = aggregated[0] if aggregated else state.all_mb_metrics
+    assert metrics and all(ROW_OUTPUTS_KEY not in m for m in metrics)
+    worker.abort_train_step()
 
 
 @pytest.mark.parametrize("backward", [False, True])
