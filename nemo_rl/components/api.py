@@ -13,8 +13,9 @@
 # limitations under the License.
 """The operations the SingleController may invoke on each component role.
 
-``TrainerAPI`` and ``GeneratorAPI`` list every operation the controller calls,
-under the names ``TQPolicy`` and ``GenerationInterface`` already use.
+``TrainerAPI`` and ``GeneratorAPI`` list the operations the controller calls,
+named by intent. Existing backend classes get any operation they do not define
+from shims over their current methods (:mod:`nemo_rl.components.local`).
 
 * **Core** operations must be implemented by every backend of the role.
 * **Optional** operations belong to a named capability. A backend lists the
@@ -164,6 +165,9 @@ class GeneratorInfo(ComponentInfo):
     blocks_training: bool = False
     # Waking the generator for rollouts also applies pending weight updates.
     wake_carries_weight_updates: bool = False
+    # Packing the trainer must use for collective weight updates to this
+    # generator (CollectiveSenderSpec fields); None uses the defaults.
+    collective_sender: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -177,8 +181,11 @@ class TrainerInfo(ComponentInfo):
 class GeneratorAPI(Protocol):
     """Operations the SingleController invokes on a generation backend.
 
-    Core: ``describe``, ``prepare_for_generation``, ``finish_generation``,
-    ``invalidate_kv_cache`` and ``shutdown``. Everything else is optional.
+    Core: ``describe``, the generation phase (``prepare_for_generation`` /
+    ``finish_generation``), the weight-update bracket
+    (``pause_for_weight_update`` / ``resume_after_weight_update``), metrics and
+    ``shutdown``. Optional: ``token_capture`` and the receiver half of
+    ``collective_weights``.
     """
 
     def describe(self) -> GeneratorInfo: ...
@@ -191,18 +198,61 @@ class GeneratorAPI(Protocol):
         """End a generation phase, releasing shared resources if any."""
         ...
 
-    def invalidate_kv_cache(self) -> bool:
-        """Return True only if stale KV state can no longer be reused."""
+    def pause_for_weight_update(
+        self, *, clear_cache: bool, timeout_s: float | None = ...
+    ) -> bool:
+        """Hold in-flight requests for a weight update; False if not paused.
+
+        With ``clear_cache`` a paused backend also drops reusable KV state so held
+        requests recompute it on the new weights.
+        """
+        ...
+
+    def resume_after_weight_update(
+        self,
+        *,
+        paused: bool,
+        clear_cache: bool,
+        read_progress: bool,
+        version: int | None,
+        timeout_s: float | None = ...,
+    ) -> dict[str, Any]:
+        """Finish a weight update, in this order, stopping at the first failure.
+
+        1. If ``paused`` and ``read_progress``: read how far each running captured
+           call got on the old weights (an error is reported, not raised).
+        2. Resume generation.
+        3. If ``clear_cache`` and not ``paused``: invalidate active KV state.
+        4. If ``version`` is given: stamp later captured calls with it.
+
+        Returns:
+            ``{"progress": list | None, "progress_error": str | None,
+            "resumed": bool, "kv_cache_invalidated": bool | None}``.
+        """
+        ...
+
+    def snapshot_metrics(self) -> None:
+        """Start a step-metrics window."""
+        ...
+
+    def get_metrics(
+        self,
+        kind: Literal["step", "logger", "prefix_counts"],
+        *,
+        keep_snapshot: bool = ...,
+    ) -> dict[str, Any]:
+        """Read one metrics family; ``keep_snapshot`` applies to "step"."""
         ...
 
     def shutdown(self) -> bool: ...
 
     @optional("token_capture")
-    def setup_token_capture(
+    def start_token_capture(
         self,
         dp_cfg: dict[str, Any],
         staging_partition: str,
         *,
+        weight_version: int = ...,
         capture_media: bool = ...,
         media_family: str | None = ...,
         top_logprobs: int = ...,
@@ -215,59 +265,15 @@ class GeneratorAPI(Protocol):
         prefix_read_max_rows: int,
         invalidate_rewritten_history: bool = ...,
     ) -> Any:
-        """Write each served call's tokens and logprobs into the trainer's data plane."""
+        """Write each served call's tokens into the trainer's data plane.
+
+        Calls are stamped with ``weight_version`` until ``resume_after_weight_update``
+        changes it. Returns the media column spec, or None for text capture.
+        """
         ...
 
-    @optional("token_capture")
-    def set_rollout_weight_version(self, version: int) -> None:
-        """Stamp subsequently captured calls with the served weight version."""
-        ...
-
-    @optional("capture_progress", fallback=[])
-    def captured_call_progress(
-        self, *, timeout_s: float | None = ...
-    ) -> list[dict[str, Any]]:
-        """Report tokens each running captured call generated per weight version."""
-        ...
-
-    @optional("prefix_cuts")
-    def get_generation_prefix_counts(self) -> dict[str, int]: ...
-
-    @optional("refit_pause", fallback=False)
-    def pause_generation_for_refit(
-        self, *, clear_cache: bool, timeout_s: float | None = ...
-    ) -> bool:
-        """Hold in-flight requests during a weight update; False if not paused."""
-        ...
-
-    @optional("refit_pause", fallback=False)
-    def resume_generation_after_refit(
-        self, *, timeout_s: float | None = ...
-    ) -> bool: ...
-
-    @optional("step_metrics", fallback=None)
-    def snapshot_step_metrics(self) -> None: ...
-
-    @optional("step_metrics", fallback={})
-    def get_step_metrics(self, *, keep_snapshot: bool = ...) -> dict[str, float]: ...
-
-    @optional("logger_metrics", fallback={})
-    def drain_latest_logger_metrics(self) -> dict[str, Any]: ...
-
-    @optional("fleet_health")
-    @local_only("returns a Ray ObjectRef")
-    def shard_liveness_ref(self, shard_idx: int) -> Any:
-        """Probe whether one serving shard is alive."""
-        ...
-
-    # Receiver half of a collective (NCCL broadcast) weight update. The trainer's
-    # send_weights and this receive_weights run concurrently; neither side calls
-    # the other.
-    @optional("collective_weights")
-    def get_collective_sender_spec(self) -> Any:
-        """Packing the trainer must use when broadcasting to this generator."""
-        ...
-
+    # Receiver half of a collective (NCCL broadcast) weight update. The sender's
+    # packing requirements are in describe().collective_sender.
     @optional("collective_weights")
     def prepare_refit_info(
         self, state_dict_info: dict[str, Any] | None
@@ -291,9 +297,11 @@ class GeneratorAPI(Protocol):
 class TrainerAPI(Protocol):
     """Operations the SingleController invokes on a policy trainer.
 
-    Optional: ``collective_weights`` (sender half of an NCCL weight update),
+    Optional: ``collective_weights`` (sender half of an NCCL weight update) and
     ``memory_phases`` (moving state on and off the GPU when the trainer shares
-    devices) and ``fp8_kv_scales``. Everything else is core.
+    devices). Everything else is core. Data-plane hooks that pass live objects
+    are not part of the API; an in-process controller reaches them on the
+    backend object itself.
     """
 
     def describe(self) -> TrainerInfo: ...
@@ -320,17 +328,31 @@ class TrainerAPI(Protocol):
         seqlens: list[int] | None,
     ) -> dict[str, Any]: ...
 
-    # Log probabilities are written back to the data plane.
-    def get_logprobs_from_meta(
-        self, meta: KVBatchMeta, micro_batch_size: int | None = ...
-    ) -> None: ...
-    def get_reference_policy_logprobs_from_meta(
-        self, meta: KVBatchMeta, micro_batch_size: int | None = ...
-    ) -> None: ...
+    def compute_logprobs(
+        self,
+        meta: KVBatchMeta,
+        *,
+        reference: bool = ...,
+        micro_batch_size: int | None = ...,
+    ) -> None:
+        """Write the policy's (or the reference model's) logprobs to the data plane."""
+        ...
 
     def sync_params_before_refit(self) -> None:
         """Materialize the latest parameters on every rank before a weight update."""
         ...
+
+    # Checkpoints.
+    def save_checkpoint(
+        self,
+        weights_path: str,
+        optimizer_path: str | None = ...,
+        tokenizer_path: str | None = ...,
+        *,
+        is_final_checkpoint: bool,
+    ) -> None: ...
+    def poll_async_save(self) -> bool: ...
+    def finalize_async_save(self) -> None: ...
 
     # Sender half of a collective (NCCL broadcast) weight update.
     @optional("collective_weights")
@@ -369,34 +391,6 @@ class TrainerAPI(Protocol):
         """Broadcast the current weights once; True when every rank sent them."""
         ...
 
-    # Checkpoints.
-    def save_checkpoint(
-        self,
-        weights_path: str,
-        optimizer_path: str | None = ...,
-        tokenizer_path: str | None = ...,
-        *,
-        is_final_checkpoint: bool,
-    ) -> None: ...
-    def poll_async_save(self) -> bool: ...
-    def finalize_async_save(self) -> None: ...
-
-    # Data-plane hooks and reads.
-    @local_only("registers a controller-side callable")
-    def add_data_plane_snapshot_fn(
-        self, fn: Callable[[], list[dict[str, Any]]]
-    ) -> None: ...
-    @local_only("registers a Ray actor handle")
-    def add_data_plane_snapshot_source(self, actor: Any) -> None: ...
-    @local_only("takes the controller's live data-plane client")
-    def get_data_plane_step_metrics(
-        self, step_time_s: float, driver_client: Any = ...
-    ) -> tuple[dict[str, float], str] | None: ...
-    @local_only("returns materialized tensors")
-    def read_from_dataplane(
-        self, meta: KVBatchMeta, *, select_fields: list[str]
-    ) -> Any: ...
-
     # Moving state on and off the GPU; a no-op for a trainer with its own GPUs.
     @optional("memory_phases", fallback=None)
     def prepare_for_training(self) -> None: ...
@@ -413,17 +407,6 @@ class TrainerAPI(Protocol):
     # No fallback: skipping it would leave the GPU memory a critic expects to use.
     @optional("memory_phases")
     def pause_train_step_with_offloading(self) -> None: ...
-
-    @optional("fp8_kv_scales")
-    @local_only("takes and returns tensor batches")
-    def calibrate_qkv_fp8_scales(
-        self,
-        data: Any,
-        micro_batch_size: int | None = ...,
-        percentile: float = ...,
-        margin: float = ...,
-        include_q: bool = ...,
-    ) -> dict[str, Any]: ...
 
 
 ROLE_APIS: Mapping[Role, type] = MappingProxyType(

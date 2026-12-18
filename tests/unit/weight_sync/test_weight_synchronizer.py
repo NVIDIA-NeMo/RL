@@ -759,12 +759,12 @@ class TestCollectiveWeightSynchronizer:
         sync.sync_weights()
         sync.sync_weights()
 
+        # The sender spec is part of describe(), read once and cached.
         assert events == [
             "offload_before_refit",
             "get_collective_sender_spec",
             "broadcast_weights_for_collective",
             "offload_before_refit",
-            "get_collective_sender_spec",
             "broadcast_weights_for_collective",
         ]
 

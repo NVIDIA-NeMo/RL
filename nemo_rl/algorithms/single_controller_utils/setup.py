@@ -3049,9 +3049,11 @@ def setup_single_controller(
             capture_dp_config = TypeAdapter(DataPlaneConfig).dump_python(
                 {**dp_config, "connection": export_tq_connection()}, mode="json"
             )
-        media_columns = generator_api(generation).setup_token_capture(
+        # Capture starts stamping calls with weight version 0, the initial weights.
+        media_columns = generator_api(generation).start_token_capture(
             capture_dp_config,
             token_capture_cfg.staging_partition,
+            weight_version=0,
             capture_media=capture_media,
             media_family=media_family,
             top_logprobs=master_config.policy["generation"]["top_logprobs"],
@@ -3075,7 +3077,6 @@ def setup_single_controller(
                 "media capture is enabled but no serving worker reported the "
                 "media column spec it pinned the staging column to"
             )
-        generator_api(generation).set_rollout_weight_version(0)
 
     # ==========================
     # Setup Algorithm + Rollout Wiring

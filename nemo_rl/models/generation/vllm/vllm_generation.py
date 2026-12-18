@@ -226,16 +226,7 @@ class _TokenCaptureSetup:
 class VllmGeneration(GenerationInterface):
     # Optional GeneratorAPI capabilities (nemo_rl.components.api) this backend
     # implements; the client returns the declared fallback for the rest.
-    GENERATOR_CAPABILITIES: tuple[str, ...] = (
-        "token_capture",
-        "capture_progress",
-        "prefix_cuts",
-        "refit_pause",
-        "step_metrics",
-        "logger_metrics",
-        "fleet_health",
-        "collective_weights",
-    )
+    GENERATOR_CAPABILITIES: tuple[str, ...] = ("token_capture", "collective_weights")
 
     # Dynamo serving (policy.generation.dynamo): __init__ starts etcd, NATS and
     # the frontends; each engine registers itself once its AsyncLLM runs. Class

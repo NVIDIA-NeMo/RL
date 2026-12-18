@@ -27,7 +27,6 @@ import pytest
 
 from nemo_rl.components.api import GeneratorAPI, GeneratorInfo
 from nemo_rl.components.client import ComponentClient
-from nemo_rl.models.generation.interfaces import CollectiveSenderSpec
 from nemo_rl.weight_sync.collective_weight_synchronizer import (
     CollectiveWeightSynchronizer,
 )
@@ -54,9 +53,8 @@ class _RemoteGenerator:
                 model_name="m",
                 world_size=2,
                 capabilities=("collective_weights",),
+                collective_sender={"nccl_peer": "vllm", "buffer_size_bytes": 1024},
             )
-        if operation == "get_collective_sender_spec":
-            return CollectiveSenderSpec(nccl_peer="vllm", buffer_size_bytes=1024)
         if operation == "receive_weights":
             assert self.release.wait(5)
             return self.received
