@@ -635,7 +635,8 @@ class SingleControllerActor:
                 master_config,
                 env_handles=self._env_handles,
                 rollout_manager=self._rollout_manager,
-                generation=local_backend(self._gen),
+                # Only rollout recovery uses it, and that needs a local generator.
+                generation=local_backend(self._gen, required=False),
             )
         )
         # These two keep the getattr for a genuinely different reason: None is a

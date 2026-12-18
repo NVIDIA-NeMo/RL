@@ -32,6 +32,7 @@ before clients existed.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from functools import partial
 from typing import Any
 
 from nemo_rl.components.api import (
@@ -62,19 +63,28 @@ def _config(backend: Any) -> Mapping[str, Any]:
     return config if isinstance(config, Mapping) else {}
 
 
-def describe_generation(generation: Any) -> GeneratorInfo:
-    """Derive ``describe()`` for a ``GenerationInterface`` backend."""
+def describe_generation(
+    generation: Any, *, world_size: int | None = None
+) -> GeneratorInfo:
+    """Derive ``describe()`` for a ``GenerationInterface`` backend.
+
+    Args:
+        generation: The backend object.
+        world_size: Ranks in a weight update, for backends that do not report it
+            (vLLM leaves it to the size of the cluster it was built on).
+    """
     config = _config(generation)
     urls = getattr(generation, "client_base_urls", None)
     if urls is None:
         urls = getattr(generation, "dp_openai_server_base_urls", None) or []
-    world_size = getattr(generation, "get_inference_world_size", None)
+    reported = getattr(generation, "get_inference_world_size", None)
+    reported = reported() if callable(reported) else None
     return GeneratorInfo(
         backend=str(config.get("backend", type(generation).__name__)),
         model_name=str(config.get("model_name", "")),
         capabilities=_capabilities(generation, "GENERATOR_CAPABILITIES", GeneratorAPI),
         openai_base_urls=tuple(urls),
-        world_size=world_size() if callable(world_size) else None,
+        world_size=reported if reported is not None else world_size,
         requires_kv_scale_sync=_fact(generation, "requires_kv_scale_sync"),
         blocks_training=_fact(generation, "blocks_training"),
         wake_carries_weight_updates=_fact(generation, "wake_carries_weight_updates"),
@@ -129,9 +139,19 @@ def _missing(backend: Any, shims: dict[str, Callable[..., Any]]) -> dict[str, An
     }
 
 
-def local_generator(generation: Any) -> ComponentClient[GeneratorAPI]:
-    """Wrap an in-process generation backend in a ``GeneratorAPI`` client."""
-    shims = _missing(generation, generator_shims())
+def local_generator(
+    generation: Any, *, world_size: int | None = None
+) -> ComponentClient[GeneratorAPI]:
+    """Wrap an in-process generation backend in a ``GeneratorAPI`` client.
+
+    Args:
+        generation: The backend object.
+        world_size: Reported by ``describe()`` when the backend itself does not.
+    """
+    shims = generator_shims()
+    if world_size is not None:
+        shims["describe"] = partial(describe_generation, world_size=world_size)
+    shims = _missing(generation, shims)
     return ComponentClient(GeneratorAPI, LocalTransport(generation, shims=shims))
 
 

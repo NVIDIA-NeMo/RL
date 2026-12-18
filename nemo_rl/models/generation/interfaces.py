@@ -249,10 +249,29 @@ class SamplerReplayConfig(BaseModel, extra="allow"):
     enabled: bool = False
 
 
+class RemoteGenerationConfig(TypedDict):
+    """A generator served by another job (``examples/run_component.py``).
+
+    With this block the SingleController reserves no inference GPUs and reaches
+    the generator over HTTP; ``backend`` must name the backend it serves.
+    """
+
+    # Base URL the generator host advertised, e.g. "http://10.0.0.5:8000".
+    endpoint: str
+    # Logical run the host was started with (its --run-id).
+    run_id: str
+    # Per-call timeout; weight updates block for their full duration.
+    timeout_s: NotRequired[float]
+    # Environment variable holding the host's bearer token, if it requires one.
+    api_key_env: NotRequired[str | None]
+
+
 class GenerationConfig(TypedDict):
     """Configuration for generation."""
 
     backend: str
+    # Present when generation runs in another job; see RemoteGenerationConfig.
+    remote: NotRequired[RemoteGenerationConfig]
     max_new_tokens: int
     temperature: float
     top_p: float

@@ -349,6 +349,11 @@ class CollectiveWeightSynchronizer(WeightSynchronizer):
         train_world_size = self._train_cluster.world_size()
         inference_world_size = self._generator.info.world_size
         if inference_world_size is None:
+            if self._inference_cluster is None:
+                raise ValueError(
+                    "The generator reports no weight-update world size and has no "
+                    "inference cluster in this process"
+                )
             inference_world_size = self._inference_cluster.world_size()
         world_size = train_world_size + inference_world_size
 
