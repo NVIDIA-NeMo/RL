@@ -64,6 +64,7 @@ from nemo_rl.algorithms.loss.interfaces import (
     RowOutputKind,
     make_objective_reduction,
 )
+from nemo_rl.algorithms.loss.loss_functions import FullBatchWeightFn
 from nemo_rl.algorithms.reward_functions import apply_reward_shaping
 from nemo_rl.algorithms.single_controller_utils.config import (
     AdvantageConfig,
@@ -214,6 +215,7 @@ class AdvantageStageConfig:
     # token_capture.forest.mask_uncontinued_roots); otherwise any masked row voids
     # its owner.
     finalizer_masks_rows: bool = False
+    full_batch_weights: dict[str, FullBatchWeightFn] = field(default_factory=dict)
 
     @classmethod
     def from_master_config(cls, master_config: Any) -> AdvantageStageConfig:
@@ -240,6 +242,7 @@ class AdvantageStageConfig:
         )
         forest = master_config.token_capture.forest
         owner_failure_scope = forest.owner_failure_scope if forest.enabled else "owner"
+        full_batch_weights = loss_cfg.full_batch_weights
         return cls(
             filtering_on=need_top_k_or_top_p_filtering(
                 TrainingSamplingParams(
@@ -258,7 +261,8 @@ class AdvantageStageConfig:
                 algo_cfg.invalid_tool_call_advantage is not None
                 or algo_cfg.malformed_thinking_advantage is not None
             ),
-            shardable=not create_advantage_estimator(
+            shardable=not full_batch_weights
+            and not create_advantage_estimator(
                 algo_cfg.adv_estimator, loss_cfg
             ).requires_global_batch,
             objective_reduction=make_objective_reduction(
@@ -274,6 +278,7 @@ class AdvantageStageConfig:
             owner_failure_scope=owner_failure_scope,
             finalizer_masks_rows=forest.enabled
             and (owner_failure_scope == "row" or forest.mask_uncontinued_roots),
+            full_batch_weights=full_batch_weights,
         )
 
     def input_fields(self) -> list[str]:
@@ -321,13 +326,14 @@ class AdvantageStageConfig:
 
     def train_fields(self, master_config: Any) -> tuple[str, ...]:
         """Return the data-plane columns a train step reads."""
-        return _train_fields_for_step(
+        fields = _train_fields_for_step(
             policy_logprobs_required=self.policy_logprobs_required,
             reference_logprobs_required=self.reference_logprobs_required,
             # Score centering and sampler replay both read the captured head.
             sampler_head_required=master_config.loss_fn.score_centering
             or sampler_replay_enabled(master_config.policy["generation"]),
         )
+        return fields + tuple(self.full_batch_weights)
 
 
 @dataclass(frozen=True)
@@ -1044,6 +1050,10 @@ class AdvantageComputer:
             ),
             group_indices=prompt_ids.squeeze(-1),
         )
+        for name, compute_weight in cfg.full_batch_weights.items():
+            extra_fields[name] = compute_weight(
+                token_mask, final_sample_mask, cfg.objective_reduction
+            )
         fields_to_put.update(extra_fields)
         new_fields.extend(extra_fields)
         if returns is not None:

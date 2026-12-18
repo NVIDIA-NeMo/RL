@@ -100,6 +100,20 @@ loss_fn:
   enable_torch_compile: false
   # Score centering (https://arxiv.org/abs/2609.20807); needs policy.generation.top_logprobs > 0.
   score_centering: false
+  # TRIAGE mismatch stabilization (https://arxiv.org/abs/2610.07043); SingleController GRPO only.
+  triage:
+    enabled: false
+    gate_segment_size: 64
+    gate_mean_gap_threshold: -0.15
+    gate_mean_gap_weight: 0.3
+    gate_severe_gap_threshold: -0.45
+    gate_severe_weight: 0.1
+    gate_tail_gap_threshold: -1.5
+    gate_tail_count: 2
+    repair_segment_size: 128
+    repair_gap_threshold: -0.03
+    repair_huber_beta: 0.022360679775
+    repair_coef: 0.015
 
 value_loss_fn:
   scale: 0.4

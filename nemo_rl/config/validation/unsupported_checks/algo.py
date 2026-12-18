@@ -90,6 +90,14 @@ def check_grpo(config: GRPOMasterConfig) -> None:
             suggestion="use SingleController with NeMo-Gym, vLLM and policy.generation.top_logprobs > 0.",
         )
 
+    # triage
+    if loss_fn.triage.enabled:
+        raise_unsupported_feature(
+            feature="loss_fn.triage",
+            condition="using legacy GRPO",
+            suggestion="use SingleController GRPO (examples/run_single_controller.py).",
+        )
+
     # async grpo
     if grpo.async_grpo.enabled:
         # sampling and rewards
@@ -134,6 +142,14 @@ def check_ppo(config: PPOMasterConfig) -> None:
             feature="score centering",
             condition="using legacy PPO",
             suggestion="use SingleController with NeMo-Gym, vLLM and policy.generation.top_logprobs > 0.",
+        )
+
+    # triage
+    if loss_fn.triage.enabled:
+        raise_unsupported_feature(
+            feature="loss_fn.triage",
+            condition="using legacy PPO",
+            suggestion="use SingleController GRPO (examples/run_single_controller.py).",
         )
 
 
@@ -290,6 +306,26 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     validation_enabled = algo is not None and (
         algo.val_period > 0 or algo.val_at_start or algo.val_at_end
     )
+
+    # triage
+    if config.loss_fn.triage.enabled:
+        config.loss_fn.validate_triage()
+        if (
+            ppo is not None
+            or (on_policy_distillation is not None and on_policy_distillation.enabled)
+            or token_capture.forest.enabled
+        ):
+            raise_unsupported_feature(
+                feature="loss_fn.triage",
+                condition="using PPO, on-policy distillation or token_capture.forest.enabled",
+                suggestion="use GRPO without distillation or forest capture.",
+            )
+        if config.loss_fn.triage.repair_enabled and streaming:
+            raise_unsupported_feature(
+                feature="TRIAGE Repair",
+                condition="streaming a partial update",
+                suggestion="set async_rl.min_groups_for_streaming_train to grpo.num_prompts_per_step or set loss_fn.triage.repair_coef=0.",
+            )
 
     # automodel training
     if automodel_enabled:

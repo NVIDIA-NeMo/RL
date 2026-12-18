@@ -484,6 +484,7 @@ def _register_single_controller_partitions(
             master_config.loss_fn.resolved_normalization
         ).extra_fields
     )
+    partition_fields.extend(master_config.loss_fn.full_batch_weights)
     if include_multimodal_fields:
         partition_fields.extend(
             field
@@ -1518,6 +1519,8 @@ def _trainer_warmup_skip_reason(
         return "on-policy distillation is not covered"
     if master_config.loss_fn.score_centering:
         return "score centering is not covered"
+    if master_config.loss_fn.full_batch_weights:
+        return "the synthetic warm-up batch lacks full-batch loss weights"
     if sampler_replay_enabled(policy_config["generation"]):
         return "sampler replay is not covered"
     if not steps_left:
