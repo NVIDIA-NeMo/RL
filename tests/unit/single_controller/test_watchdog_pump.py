@@ -976,6 +976,31 @@ class TestEnvHealthThreshold:
 
         assert len(tools_made) >= 10 and len(search_made) >= 10
 
+    def test_each_count_follows_its_own_actors_problem(self):
+        """The error states each failing actor's own count after that actor's problem."""
+        search, search_made = self._scripted([True, True, False])
+        tools, tools_made = self._scripted([False])
+        ctrl = self._aborting(
+            NemoGymShardSet(handles={"search": [search], "tools": [tools]}),
+            gym_unhealthy_threshold=3,
+        )
+
+        with pytest.raises(RuntimeError) as raised:
+            asyncio.run(_run_full_ticks(ctrl, 5))
+
+        # tools reaches the threshold at the third tick, the first failed check of search.
+        assert tools_made == [False, False, False]
+        assert search_made == [True, True, False]
+        error = str(raised.value)
+        assert (
+            "instance 'search' reported unhealthy: subprocess died "
+            "(consecutive failed checks: 1, gym_unhealthy_threshold=3)"
+        ) in error
+        assert (
+            "instance 'tools' reported unhealthy: subprocess died "
+            "(consecutive failed checks: 3, gym_unhealthy_threshold=3)"
+        ) in error
+
     def test_a_threshold_of_one_ends_the_run_at_the_first_failed_check(self):
         handle, made = self._scripted([False])
         ctrl = self._aborting(handle, gym_unhealthy_threshold=1)
