@@ -14,9 +14,10 @@
 
 """Weight synchronizers for the SGLang generation backend.
 
-These run in the driver process, which is synced without a training-backend
-extra, so nothing here may import ``megatron.bridge`` or ``nemo_automodel``:
-the refit only drives the ``policy`` and ``policy_generation`` facades.
+These run where the training loop runs: in the driver, or in
+``SingleControllerActor``. Neither process gets a training-backend extra, so
+nothing here may import ``megatron.bridge`` or ``nemo_automodel``. The refit
+only drives the ``policy`` and ``policy_generation`` facades.
 
 The refit lifecycle — connect, pause, conditional KV invalidation, a
 begin/end weight-update session around the bucket transfer, then continue —
@@ -42,12 +43,20 @@ Disaggregated:
 The policy offload steps are skipped when disaggregated: the trainer keeps
 its GPUs to itself, so there is nothing to make room for.
 
-``prepare_for_generation`` runs on both paths. It is gated internally on
-``sglang_server_config.needs_offload``, which is an independent knob — with
-``needs_offload: true`` (what every shipped config sets) these calls issue
-real ``resume_memory_occupation`` RPCs even when disaggregated, and the
-engines need them because ``finish_generation`` released that memory. They
-are only a no-op when ``needs_offload`` is false.
+``prepare_for_generation`` runs on both paths and has two separate jobs:
+restoring engine memory and resuming health checks.
+
+It restores memory only when ``sglang_server_config.needs_offload`` is true,
+and that knob is independent of colocation. ``grpo_math_1B_sglang.yaml`` and
+the recipes built on it set it to true, so both calls issue real
+``resume_memory_occupation`` RPCs under those configs, even when
+disaggregated. The engines need them because ``finish_generation`` released
+that memory. ``grpo_math_1B_sglang_single_controller.yaml`` sets it to false,
+so neither call restores memory under that config.
+
+When fault tolerance is on, ``recover_updatable_engines`` pauses the health
+monitor and the ``kv_cache`` call resumes it, whatever ``needs_offload`` is.
+The ``weights`` call leaves it paused, so no probe races the weight transfer.
 """
 
 import os
