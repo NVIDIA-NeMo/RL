@@ -4,7 +4,7 @@
 # counters, dataloader cursor, sampler cursor, replay metadata, and the native
 # TransferQueue snapshot. Periodic mid-turn snapshots remain disabled for CC.
 
-defaults: grpo_nemotron_omni_30ba3b_osworld_v2_cc_molt_b8k8.yaml
+defaults: osworld_nano_omni_30ba3b_opensandbox.yaml
 
 grpo:
   # The canonical v1 300-step schedule wraps the 1805-row (361 x 5) dataset.

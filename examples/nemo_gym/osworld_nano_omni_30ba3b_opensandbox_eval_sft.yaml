@@ -5,7 +5,7 @@
 # SingleController: SC has no validation loop yet. Training remains on
 # SingleController + TransferQueue; this config is only the external evaluator.
 
-defaults: grpo_nemotron_omni_30ba3b_osworld_v2_cc.yaml
+defaults: osworld_nano_omni_30ba3b_opensandbox_smoke.yaml
 
 grpo:
   num_prompts_per_step: 2

@@ -1,7 +1,7 @@
 # Evaluate a restored NeMo RL v2 policy checkpoint using the same OpenSandbox
 # settings as the SFT evaluator.
 
-defaults: grpo_nemotron_omni_30ba3b_osworld_v2_inference_v1_parity.yaml
+defaults: osworld_nano_omni_30ba3b_opensandbox_eval_sft.yaml
 
 grpo:
   # Match the training scheduler horizon while loading optimizer-embedded
