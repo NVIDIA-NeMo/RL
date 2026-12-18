@@ -199,7 +199,7 @@ class VllmSpecificArgs(TypedDict):
     # Extra environment variables forwarded to every vLLM worker process. Useful
     # for per-recipe knobs (e.g. forcing a specific fused-MoE backend) without
     # affecting other test cases.
-    env_vars: NotRequired[dict[str, str]]
+    env_vars: NotRequired[dict[str, str] | None]
     # Opt into vLLM's native reload_weights API for generic refit. The default
     # stays False so existing IPC/NCCL refit behavior keeps using NeMo-RL's
     # legacy loader path. Per-token NVFP4 rollout (nvfp4_pertoken_rollout)
