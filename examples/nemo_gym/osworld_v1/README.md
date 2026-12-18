@@ -1,6 +1,8 @@
-# NeMo RL v2 + OSWorld
+# OSWorld v1 on NeMo RL v2
 
-This directory documents the OSWorld training and evaluation recipes on NeMo RL:
+OSWorld v1 here refers to the 361 tasks in the pinned OSWorld-Verified
+`test_nogdrive` manifest (369 tasks minus the 8 that require Google Drive).
+NeMo RL v2 refers to the training framework. The OpenSandbox recipe uses:
 
 - NeMo RL v2 `SingleController` + `TransferQueue` data plane
 - 4 nodes x 8 GPUs (`osworld_nano_omni_30ba3b_opensandbox_checkpoint.yaml`)
