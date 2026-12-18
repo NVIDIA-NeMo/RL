@@ -388,7 +388,9 @@ def test_build_generation_passes_sglang_config():
     master_config.policy["model_name"] = "Qwen/Qwen3-0.6B"
     inference_cluster = MagicMock(name="inference_cluster")
 
-    with patch.object(sc_setup_mod, "SGLangGeneration") as mock_sglang:
+    with patch(
+        "nemo_rl.models.generation.sglang.sglang_generation.SGLangGeneration"
+    ) as mock_sglang:
         generation, _ = sc_setup_mod._build_generation(
             inference_cluster,
             master_config,
@@ -413,7 +415,7 @@ def test_build_generation_merges_vllm_hf_overrides():
         "hf_overrides": {"generation_only": 1}
     }
 
-    with patch.object(sc_setup_mod, "VllmGeneration") as mock_vllm:
+    with patch("nemo_rl.models.generation.vllm.VllmGeneration") as mock_vllm:
         sc_setup_mod._build_generation(MagicMock(name="cluster"), master_config)
 
     vllm_kwargs = mock_vllm.call_args.kwargs["config"]["vllm_kwargs"]
@@ -1420,7 +1422,7 @@ def test_build_trainer_initializes_reference_model_only_for_nonzero_kl(
         )
     )
 
-    with patch.object(sc_setup_mod, "TQPolicy") as mock_policy:
+    with patch("nemo_rl.models.policy.tq_policy.TQPolicy") as mock_policy:
         sc_setup_mod._build_trainer(
             MagicMock(name="train_cluster"),
             master_config,
@@ -4472,9 +4474,11 @@ class TestSetup:
                 sc_setup_mod, "build_nemo_gym_actors", side_effect=_spinup_gym
             ) as mock_spinup,
             patch.object(sc_setup_mod, "router_replay_enabled", return_value=False),
-            patch.object(sc_setup_mod, "MegatronGeneration") as mock_megatron,
-            patch.object(
-                sc_setup_mod, "megatron_generation_cls"
+            patch(
+                "nemo_rl.models.generation.megatron.MegatronGeneration"
+            ) as mock_megatron,
+            patch(
+                "nemo_rl.models.generation.megatron.megatron_generation_cls"
             ) as mock_megatron_generation_cls,
             patch.object(sc_setup_mod, "ray") as mock_ray,
             router_patch,
@@ -4618,7 +4622,9 @@ class TestSetup:
                 sc_setup_mod, "build_nemo_gym_actors", return_value=fake_gym_actor
             ) as mock_spinup,
             patch.object(sc_setup_mod, "validate_dataset_agent_coverage"),
-            patch.object(sc_setup_mod, "MegatronGeneration") as mock_megatron,
+            patch(
+                "nemo_rl.models.generation.megatron.MegatronGeneration"
+            ) as mock_megatron,
             patch.object(sc_setup_mod, "ray"),
             patch(
                 "nemo_rl.experience.rollout_reassembler_actor.create_rollout_reassembler_actors",
@@ -4648,7 +4654,9 @@ class TestSetup:
             patch.object(sc_setup_mod, "should_use_nemo_gym", return_value=True),
             patch.object(sc_setup_mod, "build_nemo_gym_actors") as mock_spinup,
             patch.object(sc_setup_mod, "validate_dataset_agent_coverage"),
-            patch.object(sc_setup_mod, "MegatronGeneration") as mock_megatron,
+            patch(
+                "nemo_rl.models.generation.megatron.MegatronGeneration"
+            ) as mock_megatron,
             patch.object(sc_setup_mod, "ray"),
             patch(
                 "nemo_rl.experience.rollout_reassembler_actor.create_rollout_reassembler_actors",
@@ -4753,7 +4761,9 @@ class TestSetup:
                 sc_setup_mod, "build_nemo_gym_actors", return_value=MagicMock()
             ),
             patch.object(sc_setup_mod, "validate_dataset_agent_coverage"),
-            patch.object(sc_setup_mod, "MegatronGeneration") as mock_megatron,
+            patch(
+                "nemo_rl.models.generation.megatron.MegatronGeneration"
+            ) as mock_megatron,
             patch.object(sc_setup_mod, "ray"),
             patch(
                 "nemo_rl.experience.rollout_reassembler_actor.create_rollout_reassembler_actors",
@@ -5488,7 +5498,7 @@ class TestRealQuantSetup:
     ):
         mc = self._vllm_config_with_user_quantization_config(user_config)
 
-        with patch.object(sc_setup_mod, "VllmGeneration") as vllm_generation:
+        with patch("nemo_rl.models.generation.vllm.VllmGeneration") as vllm_generation:
             sc_setup_mod._build_generation(
                 MagicMock(), mc, quantization_config=dict(_REAL_QUANT_CONFIG)
             )
@@ -5505,7 +5515,7 @@ class TestRealQuantSetup:
         mc = self._vllm_config_with_user_quantization_config({"x": 1})
 
         with (
-            patch.object(sc_setup_mod, "VllmGeneration") as vllm_generation,
+            patch("nemo_rl.models.generation.vllm.VllmGeneration") as vllm_generation,
             pytest.raises(ValueError, match="conflicts"),
         ):
             sc_setup_mod._build_generation(
@@ -6837,7 +6847,7 @@ def test_token_capture_megatron_registers_media_columns_only_for_multimodal(
             sc_setup_mod, "build_nemo_gym_actors", return_value=fake_gym_actor
         ) as mock_spinup,
         patch.object(sc_setup_mod, "validate_dataset_agent_coverage"),
-        patch.object(sc_setup_mod, "MegatronGeneration") as mock_megatron,
+        patch("nemo_rl.models.generation.megatron.MegatronGeneration") as mock_megatron,
         patch.object(sc_setup_mod, "ray"),
         patch(
             "nemo_rl.experience.rollout_reassembler_actor.create_rollout_reassembler_actors",
@@ -6873,8 +6883,9 @@ def test_token_capture_megatron_registers_media_columns_only_for_multimodal(
     finalizer_config = mock_finalizers.call_args.args[1]
     assert finalizer_config.capture_media is multimodal
     actor_args.gen_handle.setup_token_capture.assert_called_once()
-    setup_args, setup_kwargs = actor_args.gen_handle.setup_token_capture.call_args
-    assert setup_args[1] == mc.token_capture.staging_partition
+    # Setup calls the generator through its role API, which passes named inputs.
+    _, setup_kwargs = actor_args.gen_handle.setup_token_capture.call_args
+    assert setup_kwargs["staging_partition"] == mc.token_capture.staging_partition
     assert setup_kwargs["capture_media"] is multimodal
     assert setup_kwargs["media_family"] == ("omni" if multimodal else None)
     assert setup_kwargs["top_logprobs"] == 0

@@ -51,6 +51,7 @@ import torch
 # Loading this loads mooncake, which snapshots MC_* on the way in. Configure the
 # engine before this import — see nemo_rl.data_plane.adapters.transfer_queue_env.
 import transfer_queue as tq
+from pydantic import TypeAdapter
 from tensordict import TensorDict
 
 from nemo_rl.data_plane.adapters import mooncake_ssd_offload
@@ -62,6 +63,8 @@ from nemo_rl.data_plane.interfaces import (
     DataPlaneClient,
     DataPlaneConfig,
     KVBatchMeta,
+    TQConnection,
+    TQEndpoint,
     backend_config,
     data_plane_supports_checkpointing,
     gdr_enabled,
@@ -803,6 +806,87 @@ def _patch_mooncake_master_metrics_port(
     )
 
 
+def export_tq_connection() -> TQConnection:
+    """Export the running SimpleStorage endpoints, without Ray actor handles.
+
+    Called in the deployment that owns TQ; a client in another Ray cluster attaches
+    with the result (see ``DataPlaneConfig["connection"]``).
+    """
+    from omegaconf import OmegaConf
+
+    controller = ray.get_actor("TransferQueueController", namespace="transfer_queue")
+    conf = ray.get(controller.get_config.remote())
+    if conf is None:
+        raise RuntimeError("TransferQueue has not published its connection settings")
+    if conf.backend.storage_backend != "SimpleStorage":
+        raise NotImplementedError(
+            "Cross-cluster TQ attachment currently supports simple storage"
+        )
+
+    def endpoint(info: Any) -> TQEndpoint:
+        return TQEndpoint(
+            role=info.role.value,
+            server_id=info.id,
+            host=info.ip,
+            ports=dict(info.ports),
+        )
+
+    storage = conf.backend.SimpleStorage
+    settings = OmegaConf.to_container(
+        OmegaConf.masked_copy(storage, [key for key in storage if key != "zmq_info"]),
+        resolve=True,
+    )
+    return TQConnection(
+        controller=endpoint(conf.controller.zmq_info),
+        storage_units={name: endpoint(info) for name, info in storage.zmq_info.items()},
+        storage_config=cast(dict[str, Any], settings),
+    )
+
+
+def _connect_remote(connection: TQConnection) -> None:
+    """Point TQ's ZeroMQ client at exported endpoints, without Ray actor lookup."""
+    from omegaconf import OmegaConf
+    from transfer_queue import interface as tq_interface
+    from transfer_queue.utils.enum_utils import Role
+    from transfer_queue.utils.zmq_utils import ZMQServerInfo
+
+    def server_info(endpoint: TQEndpoint) -> Any:
+        return ZMQServerInfo(
+            role=Role(endpoint.role),
+            id=endpoint.server_id,
+            ip=endpoint.host,
+            ports=endpoint.ports,
+        )
+
+    controller = server_info(connection.controller)
+    existing = tq_interface._TQ_CLIENT
+    if existing is not None:
+        if existing._controller.to_dict() != controller.to_dict():
+            raise RuntimeError(
+                "This process is already attached to another TQ deployment"
+            )
+        return
+    if not connection.storage_units:
+        raise ValueError("Cross-cluster TQ attachment requires storage-unit endpoints")
+    conf = OmegaConf.create(
+        {
+            "controller": {"zmq_info": controller},
+            "backend": {
+                "storage_backend": "SimpleStorage",
+                "SimpleStorage": {
+                    **connection.storage_config,
+                    "zmq_info": {
+                        name: server_info(info)
+                        for name, info in connection.storage_units.items()
+                    },
+                },
+            },
+        },
+        flags={"allow_objects": True},
+    )
+    tq_interface._maybe_create_tq_client(conf)
+
+
 def _connect_existing() -> None:
     """Worker-process path: connect this process's client to the Ray cluster.
 
@@ -1316,7 +1400,15 @@ class TQDataPlaneClient(DataPlaneClient):
         self._gdr_requested = gdr_enabled(cfg)
         self._gdr_put_confirmed = False
 
-        if bootstrap:
+        connection = cfg.get("connection")
+        if connection is not None:
+            if bootstrap or cfg["backend"] != "simple" or checkpointing:
+                raise ValueError(
+                    "A TQ connection handoff requires bootstrap=False, "
+                    "backend=simple and checkpointing disabled"
+                )
+            _connect_remote(TypeAdapter(TQConnection).validate_python(connection))
+        elif bootstrap:
             _init_tq(
                 cfg,
                 checkpointing=checkpointing,

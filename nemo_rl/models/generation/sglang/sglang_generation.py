@@ -78,6 +78,10 @@ class SGLangGeneration(GenerationInterface):
     router + [[p, ..., p] [d, ..., d]] or router + [[tp = 2, ... tp = 2], ..., [tp = 8, ..., tp = 8]]
     """
 
+    # Optional GeneratorAPI capabilities (nemo_rl.components.api) this backend
+    # implements; the client returns the declared fallback for the rest.
+    GENERATOR_CAPABILITIES: tuple[str, ...] = ("collective_weights",)
+
     # The instance built here owns the engines, router and lock; a copy unpickled in
     # another process does not (see ``__getstate__``). Class default for shutdown().
     _owns_engines: bool = True

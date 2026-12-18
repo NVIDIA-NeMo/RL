@@ -756,12 +756,12 @@ class TestCollectiveWeightSynchronizer:
         sync.sync_weights()
         sync.sync_weights()
 
+        # The sender spec is part of describe(), read once and cached.
         assert events == [
             "offload_before_refit",
             "get_collective_sender_spec",
             "broadcast_weights_for_collective",
             "offload_before_refit",
-            "get_collective_sender_spec",
             "broadcast_weights_for_collective",
         ]
 
@@ -822,12 +822,15 @@ class TestCollectiveWeightSynchronizer:
 
     @patch("nemo_rl.weight_sync.collective_weight_synchronizer.ray")
     def test_sync_weights_raises_on_failure(self, mock_ray):
-        mock_ray.get.side_effect = [
-            None,  # futures_train
-            [False],  # futures_inference -- update failed
-        ]
+        # Send and receive run concurrently, so answer by future, not call order.
         policy = _mock_policy()
         gen = _mock_generation()
+        train_futures, inference_futures = [MagicMock()], [MagicMock()]
+        policy.broadcast_weights_for_collective.return_value = train_futures
+        gen.update_weights_from_collective.return_value = inference_futures
+        mock_ray.get.side_effect = lambda futures: (
+            [False] if futures is inference_futures else None  # update failed
+        )
         sync = CollectiveWeightSynchronizer(
             policy, gen, _mock_cluster(), _mock_cluster()
         )
@@ -849,8 +852,9 @@ class TestCollectiveWeightSynchronizer:
         sync.init_communicator()
 
         policy.prepare_refit_info.assert_called_once_with()
+        # Role-API clients pass named inputs.
         gen.prepare_refit_info.assert_called_once_with(
-            policy.prepare_refit_info.return_value
+            state_dict_info=policy.prepare_refit_info.return_value
         )
         policy.init_collective.assert_called_once_with(
             "10.0.0.1", 29500, 6, train_world_size=4, nccl_peer="nemo"
@@ -883,10 +887,10 @@ class TestCollectiveWeightSynchronizer:
 
         sync.init_communicator()
 
-        policy.enable_refit_prequantize.assert_called_once_with(["layer_0"])
+        policy.enable_refit_prequantize.assert_called_once_with(param_names=["layer_0"])
         assert gen.prepare_refit_info.call_args_list == [
-            call(state_dict_info),
-            call(updated_info),
+            call(state_dict_info=state_dict_info),
+            call(state_dict_info=updated_info),
         ]
         policy.init_collective.assert_called_once()
 
