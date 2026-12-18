@@ -1,4 +1,4 @@
-# FlashREINFORCE for Nemotron Omni on AgentENV microVMs.
+# OSWorld same-state training for Nemotron Nano Omni on AgentENV microVMs.
 #
 # B=32 prompts x N=4 same-state forks = 128 trajectories per optimizer step.
 # Gym runs each prompt group's task setup once and forks one guest per rollout
@@ -7,7 +7,7 @@
 # evaluators. The objective is Dr.GRPO (group-mean baseline, no std
 # normalization) with token-level IS correction and a per-segment binary-KL gate.
 
-defaults: grpo_nemotron_omni_30ba3b_osworld_v2_cc_molt_b8k8_checkpoint.yaml
+defaults: osworld_nano_omni_30ba3b_opensandbox_checkpoint.yaml
 
 grpo:
   num_prompts_per_step: 32

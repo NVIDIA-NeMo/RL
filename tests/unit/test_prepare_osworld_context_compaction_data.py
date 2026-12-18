@@ -23,10 +23,6 @@ from pathlib import Path
 import pytest
 
 from examples.nemo_gym import prepare_osworld_context_compaction_data as prepare
-from examples.nemo_gym.prepare_osworld_stable_cc_split import (
-    is_stable_eval_task,
-    is_stable_train_task,
-)
 from nemo_rl.utils.config import load_config
 from tests.unit.osworld_gym_contract import load_legacy_identity_contract
 
@@ -47,8 +43,8 @@ def _row(task_id: str = "task-1", **metadata):
 @pytest.mark.parametrize(
     ("output_name", "recipe", "repeats"),
     [
-        ("train-5x.jsonl", "cc_molt_b8k8_checkpoint", 5),
-        ("eval-361.jsonl", "inference_v1_parity", 1),
+        ("train-5x.jsonl", "checkpoint", 5),
+        ("eval-361.jsonl", "eval_sft", 1),
     ],
 )
 def test_documented_preparation_preserves_recipe_output_budget(
@@ -75,7 +71,7 @@ def test_documented_preparation_preserves_recipe_output_budget(
     subprocess.run([sys.executable, *args], cwd=root, check=True, timeout=30)
 
     config = load_config(
-        examples / f"grpo_nemotron_omni_30ba3b_osworld_v2_{recipe}.yaml"
+        examples / f"osworld_nano_omni_30ba3b_opensandbox_{recipe}.yaml"
     )
     rows = [
         json.loads(line) for line in (tmp_path / output_name).read_text().splitlines()
@@ -233,30 +229,3 @@ def test_read_jsonl_rejects_duplicate_task_ids(tmp_path):
 
     with pytest.raises(ValueError, match="duplicate task ID same"):
         prepare.read_jsonl(input_path)
-
-
-@pytest.mark.parametrize(
-    ("metadata", "stable_train", "stable_eval"),
-    [
-        (
-            {"proxy": False, "possibility_of_env_change": "low"},
-            True,
-            True,
-        ),
-        (
-            {"proxy": True, "possibility_of_env_change": "low"},
-            False,
-            True,
-        ),
-        (
-            {"proxy": False, "possibility_of_env_change": "high"},
-            False,
-            False,
-        ),
-    ],
-)
-def test_stable_split_filters(metadata, stable_train, stable_eval):
-    row = _row(**metadata)
-
-    assert is_stable_train_task(row) is stable_train
-    assert is_stable_eval_task(row) is stable_eval
