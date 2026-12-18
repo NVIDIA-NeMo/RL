@@ -1073,7 +1073,8 @@ def test_opd_full_same_position_matches_padded_metadata(token_level):
     )
     with pytest.warns(UserWarning, match="second KL"):
         loss_fn = _loss_fn(
-            token_level_loss=token_level, reference_policy_kl_penalty=0.01
+            normalization="global_token_mean" if token_level else "sequence_mean",
+            reference_policy_kl_penalty=0.01,
         )
     divergence = torch.tensor([[0.1, 0.3, 0.2], [0.4, 0.1, 0.3]], requires_grad=True)
     scores = torch.full((2, 3), -1.0, requires_grad=True)

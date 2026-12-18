@@ -3865,16 +3865,19 @@ def test_clipped_pg_same_position_matches_padded_metadata(
     )
     loss_fn = ClippedPGLossFn(
         ClippedPGLossConfig(
-            token_level_loss=token_level,
+            normalization="global_token_mean" if token_level else "sequence_mean",
             reference_policy_kl_penalty=reference_penalty,
             force_on_policy_ratio=force_on_policy,
             use_importance_sampling_correction=True,
         )
     )
+    reduction = loss_fn.objective_reduction
+    counts = reduction.local_counts(data, loss_token_mask=data["token_mask"])
+    torch.testing.assert_close(counts, reduction.local_counts(padded))
     kwargs = dict(
         next_token_logprobs=scores,
-        global_valid_seqs=data["sample_mask"].sum(),
-        global_valid_toks=(data["token_mask"] * data["sample_mask"][:, None]).sum(),
+        global_valid_seqs=counts[0],
+        global_valid_toks=counts[1],
     )
     expected_loss, expected_metrics = loss_fn(data=padded, **kwargs)
     loss, metrics = loss_fn(data=data, shift_labels=False, **kwargs)

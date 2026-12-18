@@ -283,7 +283,7 @@ mcore = [
   # FlashAttention-4 (CuTe DSL). Required by megatron_cfg.flash_attention_version=4, which
   # zero_train_gen_mismatch / batch_invariant_mode pins on both train and generation.
   # Matches Megatron-LM's megatron-core[dev] pin.
-  "flash-attn-4==4.0.0b33 ; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+  "flash-attn-4==4.0.0b34 ; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
   # FA4 requires apache-tvm-ffi >=0.1.12; TileLang 0.1.13 requires apache-tvm-ffi <0.1.13.
   "apache-tvm-ffi==0.1.12",
   # Core's tool.uv constraint is not inherited by downstream projects. Older
@@ -816,12 +816,14 @@ requires-dist = [
   "psutil>=6",
   "pydantic>=2",
   "pydantic-settings>=2",
+  "pyjwt[crypto]>=2.14; extra == 'attribution'",
   "pyyaml",
   "setproctitle>=1.3; extra == 'attribution'",
   "slack-bolt>=1.23; extra == 'attribution'",
   "slack-sdk>=3.35; extra == 'attribution'",
   "slowapi>=0.1.9",
-  "torch>=2.3",
+  "torch>=2.9",
+  "typing-extensions>=4.5",
   "uvicorn[standard]>=0.20",
 ]
 provides-extras = ["attribution"]

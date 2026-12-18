@@ -1,10 +1,10 @@
 # Block JustGRPO
 
-Research implementation on upstream NeMo-RL `main` (`612d5274059c821dc09c2c90767b546b6f2d50b5`), based on the [diffusion design document](https://docs.google.com/document/d/1HHzRpLfsRalQkqLGFe0vljZjRO7dwKaKWH43jZPxCu4/edit) and the [Flow GRPO research structure](https://github.com/triple-mu/RL/pull/1). The algorithm, 6x6 Sudoku generator, and few-shot prompt come from the Block JustGRPO reference implementation.
+Research implementation for NeMo-RL, based on the [diffusion design document](https://docs.google.com/document/d/1HHzRpLfsRalQkqLGFe0vljZjRO7dwKaKWH43jZPxCu4/edit) and the [Flow GRPO research structure](https://github.com/triple-mu/RL/pull/1). The algorithm, 6x6 Sudoku generator, and few-shot prompt come from the Block JustGRPO reference implementation.
 
 **Training uses Megatron only.** Generation can use the reference diffusion vLLM runtime or the in-process Megatron diffusion decoder. Both use the same driver, denoising schedule, loss, and single validation mode inherited from training. All experiment defaults live in YAML, inheriting `examples/configs/grpo_math_1B.yaml`.
 
-Requires [Megatron-Bridge PR #6771](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/6771) (source revision `7bb664b85e36c741ac94025ecf658f2c31ebadac`). Point the NeMo-RL Bridge dependency to that checkout and use its pinned Megatron-Core revision `e0a4bfed7f1e233b857187ceff0104645858d7d1`. The Nemotron Labs Diffusion provider stores native Megatron fields; no retained `hf_config` is required.
+This branch pins [Megatron-Bridge PR #6801](https://github.com/NVIDIA-NeMo/Megatron-Bridge/pull/6801) at `9267391a37ef6a327eb96e4040be633a9eab1c60`. Use its Megatron-Core revision `935fd60fc6234ab98c92437e20f91296e3be5e6a`. The Nemotron Labs Diffusion provider uses native Megatron fields without retaining `hf_config`.
 
 ## Upstream controller
 

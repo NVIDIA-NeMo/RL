@@ -15,8 +15,8 @@
 
 import pytest
 import torch
-from test_fast_selection import confidence_batch, make_schedule
 from just_grpo.diffusion.denoising_schedule import aggregate_diffusion_logprobs
+from test_fast_selection import confidence_batch, make_schedule
 
 
 @pytest.mark.parametrize("microbatch_size", [1, 2])

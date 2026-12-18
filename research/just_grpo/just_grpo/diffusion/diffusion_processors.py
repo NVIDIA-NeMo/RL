@@ -139,7 +139,11 @@ class DiffusionLogprobsPostProcessor(LogprobsPostProcessor):
         original_seq_length: int,
         cu_seqlens: torch.Tensor | CpuIntTuple | None = None,
     ) -> Callable:
-        if self.use_fused_linear_logprobs or cu_seqlens_padded is not None or cu_seqlens is not None:
+        if (
+            self.use_fused_linear_logprobs
+            or cu_seqlens_padded is not None
+            or cu_seqlens is not None
+        ):
             raise ValueError("Diffusion scoring requires unpacked vocabulary logits")
 
         def process(
