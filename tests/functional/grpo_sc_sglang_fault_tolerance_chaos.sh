@@ -19,9 +19,10 @@
 # refit restarts the victim in the actor. Lookahead 1 keeps rollouts in flight across
 # a refit, which the synchronous legacy test never does.
 #
-# EXPECT=survival requires the replacement to serve training with newer trainer weights
-# and every step to complete. EXPECT=bounded_failure allows no restart and requires the
-# restart-budget error at the next refit.
+# EXPECT=survival requires the router to list the replacement at a new URL, the
+# replacement to serve training with newer trainer weights, and every step to complete.
+# EXPECT=bounded_failure allows no restart and requires the restart-budget error at the
+# next refit.
 #
 # While it polls, the harness also fails if, before a replacement's refit, the router
 # lists it at a URL neither engine had at the kill. The controller dispatches no new

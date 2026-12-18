@@ -142,7 +142,9 @@ def validate_outcome(
 
     assert expect == "survival", f"Unsupported expectation: {expect}"
     assert returncode == 0, f"Training failed with exit code {returncode}"
-    assert replacement is not None, "No replacement received weights and served"
+    assert replacement is not None, (
+        "No replacement was listed by the router with newer weights and served"
+    )
     assert replacement.engine != kill.engine, "Victim was mistaken for replacement"
     assert replacement.weight_version > kill.weight_version, "Stale replacement weights"
     assert replacement.running_requests >= 2, "Replacement never served training"
@@ -268,9 +270,9 @@ def run(args: argparse.Namespace) -> None:
     processes: dict[tuple[int, float], psutil.Process] = {}
     kill = None
     replacement = None
-    original_engines: set[Engine] = set()
     router = ""
-    checked_urls: set[str] = set()
+    startup_urls: set[str] = set()
+    admitted_urls: set[str] = set()
     listing_reads = 0
     log_offset = 0
     deadline = time.monotonic() + args.startup_timeout
@@ -303,7 +305,6 @@ def run(args: argparse.Namespace) -> None:
                     deadline = time.monotonic() + args.fault_timeout
                 engines = live_engines(log)
                 if kill is None and len(engines) == 2:
-                    original_engines = set(engines)
                     for engine in engines:
                         try:
                             version, running = serving_state(http, engine)
@@ -322,7 +323,7 @@ def run(args: argparse.Namespace) -> None:
                         router = router_url(log)
                         # The victim is included: while dying it can still
                         # answer /model_info with its old weight version.
-                        checked_urls = {e.url for e in engines}
+                        startup_urls = {e.url for e in engines}
                         kill = KillReceipt(
                             engine, version, running, steps[-1], time.time()
                         )
@@ -347,7 +348,7 @@ def run(args: argparse.Namespace) -> None:
                         listing_reads += 1
                     except requests.RequestException:
                         listed = set()
-                    for url in listed - checked_urls:
+                    for url in listed - startup_urls - admitted_urls:
                         try:
                             version = weight_version(http, url)
                         except requests.RequestException:
@@ -356,9 +357,10 @@ def run(args: argparse.Namespace) -> None:
                             f"Router listed {url} at weight version {version}, "
                             f"before its refit (the victim had {kill.weight_version})"
                         )
-                        checked_urls.add(url)
+                        admitted_urls.add(url)
                     for engine in engines:
-                        if engine in original_engines:
+                        # Wait until the router lists this new URL with newer weights.
+                        if engine.url not in admitted_urls:
                             continue
                         try:
                             version, running = serving_state(http, engine)
@@ -395,12 +397,6 @@ def run(args: argparse.Namespace) -> None:
                 kill=kill,
                 replacement=replacement,
             )
-            if args.expect == "survival":
-                # Without a successful read, the check that no replacement was
-                # listed before its refit never ran.
-                assert listing_reads > 0, (
-                    "The harness never read the router's worker list after the kill"
-                )
             summary: dict[str, Any] = {
                 "expect": args.expect,
                 "returncode": returncode,
