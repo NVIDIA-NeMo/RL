@@ -16,7 +16,8 @@ import contextlib
 import os
 import pprint
 import tempfile
-from collections.abc import Iterable
+import weakref
+from collections.abc import Iterable, Iterator
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
@@ -1236,6 +1237,148 @@ class TestAutomodelLoraParamsGenerator:
         )
 
         assert [name for name, _ in worker._refit_params_generator()] == [expected]
+
+
+@pytest.mark.automodel
+@pytest.mark.skipif(not NEMO_AUTOMODEL_AVAILABLE, reason="nemo_automodel not available")
+class TestAutomodelSglangDistributedRefit:
+    """Contract tests for AutomodelPolicyWorkerImpl.update_weights_to_sglang_distributed."""
+
+    @staticmethod
+    def _make_worker(*, rank: int, cpu_offload: bool = False):
+        worker = object.__new__(AutomodelPolicyWorkerImpl)
+        worker.rank = rank
+        worker.cpu_offload = cpu_offload
+        worker.model = nn.Linear(2, 2, bias=False)
+        worker.dtype = torch.bfloat16
+        worker.draft_model = None
+        worker._weight_exporter = None
+        return worker
+
+    def test_non_rank0_drains_collectives_without_retaining_weights(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pending = MagicMock()
+        pending.wait.return_value = torch.ones(2, dtype=torch.bfloat16)
+
+        def fake_iter_params(
+            *, include_draft: bool
+        ) -> Iterator[tuple[str, torch.Tensor]]:
+            assert include_draft is False
+            weight = torch.ones(2, dtype=torch.bfloat16)
+            previous_weight = weakref.ref(weight)
+            yield "first", weight
+            del weight
+            assert previous_weight() is None
+            yield "second", pending
+
+        follower = self._make_worker(rank=1)
+        follower._iter_refit_params = fake_iter_params
+        broadcast_mock = MagicMock()
+        monkeypatch.setattr(
+            worker_mod, "broadcast_hf_buckets_via_distributed_impl", broadcast_mock
+        )
+        follower.update_weights_to_sglang_distributed(
+            rollout_engines=[MagicMock()],
+            rollout_engine_lock=MagicMock(),
+            buffer_size_bytes=1024,
+            sglang_quantization_cfg={"scheme": "bf16"},
+        )
+        pending.wait.assert_called_once_with()
+        broadcast_mock.assert_not_called()
+
+    def test_rank0_broadcasts_versioned_buckets(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def fake_iter_params(
+            *, include_draft: bool
+        ) -> Iterator[tuple[str, torch.Tensor]]:
+            assert include_draft is False
+            yield "first", torch.ones(2, 2, dtype=torch.bfloat16)
+            yield "second", torch.ones(2, 2, dtype=torch.bfloat16)
+
+        leader = self._make_worker(rank=0)
+        leader._iter_refit_params = fake_iter_params
+        group = MagicMock(name="sglang_nccl_group")
+        leader._refit_transport_state("sglang_dist").update(
+            {"group_name": "nemo_rl_sglang", "group": group}
+        )
+        broadcast_mock = MagicMock()
+        monkeypatch.setattr(
+            worker_mod, "broadcast_hf_buckets_via_distributed_impl", broadcast_mock
+        )
+        engine = MagicMock()
+        lock = MagicMock()
+        for expected_version in (1, 2):
+            leader.update_weights_to_sglang_distributed(
+                rollout_engines=[engine],
+                rollout_engine_lock=lock,
+                buffer_size_bytes=8,
+                sglang_quantization_cfg={"scheme": "bf16"},
+            )
+            broadcast = broadcast_mock.call_args.kwargs
+            assert broadcast["weight_version"] == expected_version
+            assert broadcast["group_name"] == "nemo_rl_sglang"
+            assert broadcast["model_update_group"] is group
+            buckets = broadcast["bucket_iterator"]
+            assert [[name for name, _ in bucket] for bucket in buckets] == [
+                ["first"],
+                ["second"],
+            ]
+
+    def test_cpu_offload_restores_model_to_cpu_on_failure(self, monkeypatch):
+        worker = self._make_worker(rank=0, cpu_offload=True)
+        worker._refit_transport_state("sglang_dist").update(
+            {"group_name": "nemo_rl_sglang", "group": MagicMock()}
+        )
+        worker._iter_refit_params = lambda *, include_draft: iter(
+            [("w", torch.ones(2, dtype=torch.bfloat16))]
+        )
+        moves: list[str] = []
+        worker.move_to_cuda = lambda m: (moves.append("cuda"), m)[1]
+        worker.move_to_cpu = lambda m: (moves.append("cpu"), m)[1]
+        monkeypatch.setattr(
+            worker_mod,
+            "broadcast_hf_buckets_via_distributed_impl",
+            MagicMock(side_effect=RuntimeError("boom")),
+        )
+
+        with pytest.raises(RuntimeError, match="boom"):
+            worker.update_weights_to_sglang_distributed(
+                rollout_engines=[MagicMock()],
+                rollout_engine_lock=MagicMock(),
+                buffer_size_bytes=1024,
+                sglang_quantization_cfg={"scheme": "bf16"},
+            )
+        assert moves == ["cuda", "cpu"]
+
+    def test_validation_guards_fail_fast(self):
+        worker = self._make_worker(rank=0)
+        with pytest.raises(ValueError, match="does not match"):
+            worker.update_weights_to_sglang_distributed(
+                rollout_engines=[],
+                rollout_engine_lock=MagicMock(),
+                buffer_size_bytes=1024,
+                target_precision="bf16",
+                sglang_quantization_cfg={"scheme": "fp8"},
+            )
+        with pytest.raises(ValueError, match="only supports BF16"):
+            worker.update_weights_to_sglang_distributed(
+                rollout_engines=[],
+                rollout_engine_lock=MagicMock(),
+                buffer_size_bytes=1024,
+                target_precision="fp8",
+                sglang_quantization_cfg={"scheme": "fp8"},
+            )
+        with pytest.raises(
+            RuntimeError, match="connect_sglang_rollout_engines_distributed"
+        ):
+            worker.update_weights_to_sglang_distributed(
+                rollout_engines=[],
+                rollout_engine_lock=MagicMock(),
+                buffer_size_bytes=1024,
+                sglang_quantization_cfg={"scheme": "bf16"},
+            )
 
 
 @pytest.mark.automodel
