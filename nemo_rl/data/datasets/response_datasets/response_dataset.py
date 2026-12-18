@@ -15,7 +15,10 @@
 from typing import Any, Optional
 
 from nemo_rl.data.datasets.raw_dataset import RawDataset
-from nemo_rl.data.datasets.utils import load_dataset_from_path
+from nemo_rl.data.datasets.utils import (
+    load_dataset_from_path,
+    task_name_from_data_path,
+)
 
 
 class ResponseDataset(RawDataset):
@@ -53,9 +56,7 @@ class ResponseDataset(RawDataset):
         self.input_key = input_key
         self.output_key = output_key
 
-        self.task_name = "-".join(data_path.split("/")[-2:]).split(".")[0]
-        if self.task_name[0] == "-":
-            self.task_name = self.task_name[1:]
+        self.task_name = task_name_from_data_path(data_path)
 
         # load from local or huggingface
         self.dataset = load_dataset_from_path(data_path, subset, split)
