@@ -182,6 +182,14 @@ def my_data_processor(
 
 We have an example of this as `math_data_processor` in [processors.py](https://github.com/NVIDIA-NeMo/RL/blob/main/nemo_rl/data/processors.py).
 
+#### Gigatoken text tokenization
+
+Set `policy.tokenizer.use_gigatoken: true` to accelerate text encoding in the training driver and in the Megatron HTTP generation server used by NeMo Gym when `expose_http_server` is enabled. In-process Megatron generation receives token IDs from the driver. The setting defaults to `false`.
+
+Launch with `uv run --extra mcore examples/run_grpo.py ...` to install the `mcore` extra in the driver environment. Use a fast Hugging Face BPE text tokenizer and disable fastokens in the effective configuration, including any `NRL_USE_FASTOKENS` environment override.
+
+Tokenizers transferred to Ray actors retain their Hugging Face state and use the Hugging Face backend. Separately configured generation engines continue to use their own tokenizers.
+
 #### Multiple Dataloaders
 
 By default, NeMo RL uses a single dataloader that aggregates data from multiple datasets. For scenarios requiring fine-grained control over the number of prompts loaded from each dataset, NeMo RL provides support for multiple dataloaders.
@@ -757,7 +765,7 @@ grpo:
 | `normalize_rewards` | `grpo.adv_estimator.normalize_rewards` (needs `adv_estimator.name: grpo`) |
 
 - **Key.** Each key is the rows' attribution key, the same key as `grpo.length_penalty.agent_overrides`: the NeMo-Gym agent name for flat rows, and the `task_id.taskset` for materialized task rows (see [NeMo Gym integration](/design-docs/nemo-gym-integration)). Use the name that appears in the `<name>/reward/*` metrics. A key that matches no row is ignored. Keys that contain `:` must be set in YAML, not as a Hydra command-line override.
-- **Where it works.** SingleController with `token_capture.enabled: true` only, because the token-capture finalizer tags each row with its key. The SingleController config validation rejects it without token capture, and the legacy `setup()` rejects it.
+- **Where it works.** SingleController with `token_capture.enabled: true` only, because the token-capture finalizer tags each row with its key. SingleController rejects overrides without token capture. The legacy GRPO entrypoint rejects all agent overrides before setup.
 - **Dynamic sampling.** With `use_dynamic_sampling: true` and `masked_reward_policy: exclude`, an `overlong_filtering` override must equal the run-wide value, because dynamic sampling votes with the run-wide flag.
 - **Metrics.** `num_masked_seqs_by_overlong_filtering/<key>` counts each configured key's rows that overlong filtering removed, and `num_rows_without_agent_tag` counts rows that fell back to the run-wide values (expected 0). Forest runs (`token_capture.forest.enabled`) do not log these two metrics.
 
@@ -955,7 +963,7 @@ grpo:
 ```
 Note that this method only has an effect when training involves more than one reward function.
 
-GDPO also runs on the Single-Controller path, for multi-reward native environments and for NeMo Gym rollouts, with token capture disabled; see [Known Missing Features](/guides/single-controller#known-missing-features) for its limits there.
+GDPO also runs on the Single-Controller path, for multi-reward native environments and for NeMo Gym rollouts, with or without token capture; see [Known Missing Features](/guides/single-controller#known-missing-features) for its limits there.
 
 #### Per-reward weights
 

@@ -26,7 +26,7 @@ cd "$PROJECT_ROOT"
 
 # Cap each dispatch at one group so two ready groups still exercise streaming.
 uv run --group test coverage run -a --data-file="$PROJECT_ROOT/tests/.coverage" \
-    --source="$PROJECT_ROOT/nemo_rl" examples/run_grpo_single_controller.py \
+    --source="$PROJECT_ROOT/nemo_rl" examples/run_single_controller.py \
     --config examples/configs/grpo_math_1B_automodel_single_controller.yaml \
     grpo.max_num_steps=2 grpo.num_prompts_per_step=2 \
     grpo.num_generations_per_prompt=4 grpo.seq_logprob_error_threshold=1000 \

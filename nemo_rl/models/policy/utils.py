@@ -184,7 +184,6 @@ def validate_automodel_pipeline_config(
 ) -> None:
     """Reject unsupported PP settings on the driver before creating workers."""
     from nemo_rl.models.policy import AutomodelPipelineConfig
-    from nemo_rl.models.policy.draft_config import draft_refit_enabled
 
     automodel_cfg = cast("AutomodelConfig", config["automodel_cfg"])
     pp_size = automodel_cfg["pipeline_parallel_size"]
@@ -223,33 +222,8 @@ def validate_automodel_pipeline_config(
             f"policy.train_micro_batch_size ({config['train_micro_batch_size']})."
         )
 
-    generation_cfg = config.get("generation")
-    unsupported = {
-        "sequence_packing.enabled": "sequence_packing" in config
-        and config["sequence_packing"]["enabled"],
-        "dynamic_batching.enabled": config["dynamic_batching"]["enabled"],
-        "automodel_cfg.sequence_parallel": automodel_cfg["sequence_parallel"],
-        "automodel_cfg.cpu_offload": automodel_cfg["cpu_offload"],
-        "automodel_cfg.clear_cache_every_n_steps": automodel_cfg.get(
-            "clear_cache_every_n_steps"
-        ),
-        "automodel_cfg.lora_cfg.enabled": "lora_cfg" in automodel_cfg
-        and automodel_cfg["lora_cfg"]["enabled"],
-        "draft.enabled": draft_refit_enabled(config.get("draft")),
-        "router_replay.enabled": "router_replay" in config
-        and config["router_replay"]["enabled"],
-        "reward_model_cfg.enabled": "reward_model_cfg" in config
-        and config["reward_model_cfg"]["enabled"],
-        "quant_cfg": config.get("quant_cfg") is not None,
-        "multimodal (VLM) models": is_vlm,
-        "generation.colocated.enabled=false": generation_cfg is not None
-        and not generation_cfg["colocated"]["enabled"],
-        "generation.refit_transport": generation_cfg is not None
-        and generation_cfg.get("refit_transport") is not None,
-    }
-    enabled_unsupported = [name for name, enabled in unsupported.items() if enabled]
-    if enabled_unsupported:
-        raise ValueError(f"PP > 1 does not support: {', '.join(enabled_unsupported)}.")
+    if is_vlm:
+        raise ValueError("PP > 1 does not support multimodal (VLM) models.")
 
     text_config = getattr(model_config, "text_config", None) or model_config
     if getattr(text_config, "tie_word_embeddings", False):
@@ -1081,6 +1055,14 @@ def _check_weight_sync_results(results: list) -> None:
             )
 
 
+def materialize_refit_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    """Finish any pending DTensor redistribution before using or releasing a weight."""
+    # PyTorch exposes wait() only on async results; the wrapper type is private.
+    if hasattr(tensor, "wait"):
+        return tensor.wait()
+    return tensor
+
+
 def iter_named_tensor_buckets(
     params_generator: Iterable[tuple[str, torch.Tensor]],
     buffer_size_bytes: int,
@@ -1096,8 +1078,7 @@ def iter_named_tensor_buckets(
     bucket: list[tuple[str, torch.Tensor]] = []
     bucket_size = 0
     for name, tensor in params_generator:
-        if hasattr(tensor, "wait"):
-            tensor = tensor.wait()
+        tensor = materialize_refit_tensor(tensor)
         tensor_size = tensor.numel() * tensor.element_size()
         if bucket and bucket_size + tensor_size > buffer_size_bytes:
             yield bucket
@@ -1358,13 +1339,9 @@ def connect_rollout_engines_from_distributed(
     rollout_engines: list,
     engine_gpu_counts: list[int],
 ) -> "torch.distributed.ProcessGroup":
-    """Set up the SGLang NCCL weight-update group with trainer rank 0 as rank 0.
+    """Connect only trainer rank 0 to the SGLang NCCL weight-update group.
 
-    Only trainer rank 0 broadcasts because the AutoBridge path restores
-    full HF weights, not per-PP slices.
-
-    The caller (a trainer) must invoke this only on rank 0; other ranks must
-    not call it.
+    Both Automodel and Megatron export full HF weights on that rank.
     """
     import ray
 
@@ -1460,9 +1437,7 @@ def broadcast_hf_buckets_via_distributed_impl(
         if not bucket:
             continue
 
-        # No async-collective ``.wait()`` here — AutoBridge yields plain
-        # ``torch.Tensor`` for the Megatron path (no DTensor wrapping).
-
+        # Both Automodel and Megatron supply fully materialized HF tensors.
         names = [name for name, _ in bucket]
         dtypes = [tensor.dtype for _, tensor in bucket]
         shapes = [tensor.shape for _, tensor in bucket]
@@ -1487,8 +1462,8 @@ def broadcast_hf_buckets_via_distributed_impl(
                 )
                 for engine in rollout_engines
             ]
-            # broadcast needs contiguous buffers; AutoBridge yields views. Held
-            # in a list because with async_op=True they must outlive wait().
+            # Exported views may be noncontiguous. Keep contiguous buffers alive
+            # until every asynchronous NCCL broadcast completes.
             send_buffers = [
                 tensor.data if tensor.data.is_contiguous() else tensor.data.contiguous()
                 for _, tensor in bucket

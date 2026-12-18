@@ -94,7 +94,7 @@ For migration, an explicit `additional_ignore` is accepted only when it uses com
 The SingleController path uses the same training and rollout settings with non-colocated vLLM rollout:
 
 ```bash
-uv run examples/run_grpo_single_controller.py \
+uv run examples/run_single_controller.py \
   --config examples/configs/recipes/llm/grpo-qwen3-30ba3b-base-8n4g-megatron-te-nvfp4-pertoken-single-controller.yaml
 ```
 

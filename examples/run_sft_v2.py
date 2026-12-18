@@ -30,6 +30,7 @@ from nemo_rl.algorithms.sft_v2 import (
     setup_sft_v2,
 )
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config import EntryPoint, check_unsupported_feature
 from nemo_rl.distributed.virtual_cluster import init_ray
 from nemo_rl.telemetry.instrumentation import (
     current_trace_carrier,
@@ -76,6 +77,7 @@ def main() -> None:
     resolved = OmegaConf.to_container(config, resolve=True)
     check_outdated_config(resolved)
     master_config = MasterConfig.model_validate(resolved)
+    check_unsupported_feature(master_config, entrypoint=EntryPoint.SFT_V2)
     master_config.logger.log_dir = get_next_experiment_dir(master_config.logger.log_dir)
     pprint.pprint(master_config.model_dump())
 
