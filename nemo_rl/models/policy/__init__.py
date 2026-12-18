@@ -323,6 +323,10 @@ class MegatronOptimizerConfig(TypedDict):
     # pass-throughs; when omitted, MCore owns their defaults.
     main_grads_dtype: NotRequired[str]
     main_params_dtype: NotRequired[str]
+    # Precision-aware Adam moment / remainder dtypes (YAML strings resolved in setup).
+    exp_avg_dtype: NotRequired[str]
+    exp_avg_sq_dtype: NotRequired[str]
+    store_param_remainders: NotRequired[bool]
     clip_grad: float
     # knob to enable optimizer cpu offload
     optimizer_cpu_offload: bool
@@ -330,10 +334,6 @@ class MegatronOptimizerConfig(TypedDict):
     optimizer_offload_fraction: float
     # overlap optimizer state transfers with CPU optimizer updates
     overlap_cpu_optimizer_d2h_h2d: NotRequired[bool]
-    # Precision-aware Adam moment / remainder dtypes (YAML strings resolved in setup).
-    exp_avg_dtype: NotRequired[str]
-    exp_avg_sq_dtype: NotRequired[str]
-    store_param_remainders: NotRequired[bool]
 
 
 class MegatronSchedulerConfig(TypedDict):
