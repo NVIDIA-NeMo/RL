@@ -5259,6 +5259,12 @@ _ROUTING = {
 class TestFreezeMoeRouterWeights:
     """Tests for the freeze_moe_router pre-wrap hook."""
 
+    @pytest.fixture(autouse=True)
+    def _keep_global_rng(self):
+        # tiny_qwen2_model_path draws unseeded weights from the global RNG; do not consume it.
+        with torch.random.fork_rng(devices=[]):
+            yield
+
     @pytest.mark.parametrize("wrapper", ["plain", "language", "llava", "thinker"])
     @pytest.mark.parametrize("model_list", [False, True])
     def test_freezes_quantile_balancing_expert_bias_only(self, wrapper, model_list):
