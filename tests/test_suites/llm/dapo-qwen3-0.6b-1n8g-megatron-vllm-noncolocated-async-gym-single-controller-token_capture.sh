@@ -16,17 +16,15 @@ SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd)
 source $SCRIPT_DIR/common.env
 
 # ===== BEGIN CONFIG =====
-NUM_NODES=4
+NUM_NODES=1
 GPUS_PER_NODE=8
 STEPS_PER_RUN=10
 MAX_STEPS=5
 NUM_RUNS=$(( (MAX_STEPS + STEPS_PER_RUN - 1) / STEPS_PER_RUN ))  # Round up
-# ~25 min startup (30B-MoE load + CUDA-graph warmup + nemo_gym servers) plus
-# ~17 min/step on OpenMathReasoning, and dynamic sampling generates extra groups
-# to replace the filtered ones. Five steps cover a refit with requests in flight
-# and a checkpoint save through the finalizer. Calibrated against job 21912385
-# (six steps in ~115 min including startup).
-NUM_MINUTES=130  # Initial 4-node budget; calibrate against a completed run.
+# Five steps on Qwen3-0.6B (1n8g) cover a refit with requests in flight,
+# dynamic-sampling zero-variance filtering, and a checkpoint save through the
+# finalizer (save_period=3).
+NUM_MINUTES=60
 # ===== END CONFIG =====
 
 exit_if_max_steps_reached
@@ -35,8 +33,7 @@ cd $PROJECT_ROOT
 
 # Prepare the NeMo-Gym math_with_judge (OpenMathReasoning) taskset. math_with_judge
 # downloads from the HF repo nvidia/Nemotron-RL-math-OpenMathReasoning, so CI can
-# materialize it; the recipe reads the train rows written here. Mirrors the
-# workplace_assistant prep in grpo_async_gym.sh but needs no tool trimming.
+# materialize it; the recipe reads the train rows written here.
 cd 3rdparty/Gym-workspace/Gym
 if [[ ! -f env.yaml ]]; then
     if [[ -z "${HF_TOKEN:-}" ]]; then
@@ -68,43 +65,26 @@ uv run examples/run_single_controller.py \
     $@ \
     2>&1 | tee $RUN_LOG
 
+assert_not_grep 'finalize: rollout .* rejected ' "$RUN_LOG" "Token-capture finalizer rejected a rollout"
+
 uv run tests/json_dump_tb_logs.py $LOG_DIR --output_path $JSON_METRICS
 
-# Gates follow the non-capture DAPO single-controller dynamic-sampling nightly
-# (dapo-nanov3.5-30BA3B-4n8g-megatron-vllm-noncolocated-single-controller.sh, #4588),
-# plus the capture-only finalize/* health gates this recipe adds.
-#
-# The dynamic-sampling gates: the filter has to be doing something (zero-variance
-# groups accumulate across the run) and has to be paying for it without shrinking the
-# step (skipped_step and dropped_prompt_groups stay 0 -- the batch size the feature
-# exists to hold). unfiltered_reward, not reward, is the progress signal: reward here
-# is the mean over the trained (kept) rows, which excludes the all-same-reward groups,
-# so it is the wrong denominator to gate progress on (v1 reports the two under swapped
-# names; see docs/guides/single-controller.md#dynamic-sampling).
-#
-# The capture gates: a nonzero finalize/invalid_row_rate or capture_poisoned_rollouts
-# means capture or recovery lost a rollout's tokens.
-#
-# Thresholds are calibrated on job 21912385 (Lightning-30B, Gym OpenMathReasoning,
-# vLLM generation, 4n8g), reading its six completed steps: unfiltered_reward 0.21-0.29,
-# per-step zero-variance groups 10-27 (>=20 cumulative over five steps with margin),
-# token_mult_prob_error median 1.018 / max 1.029 (looser than #4588's built-in-math
-# bounds -- Gym rollouts through the OpenAI server drift slightly more), total_step_time
-# ~1040s. No max(total_step_time) gate because save_period=3 bundles a checkpoint write
-# into one step; median excludes it.
+# Dynamic-sampling, token-capture finalizer, and checkpointing health gates for
+# the in_order DAPO token-capture nightly. No max(total_step_time) gate because
+# save_period=3 bundles a checkpoint write into one step; median excludes it.
 uv run tests/check_metrics.py $JSON_METRICS \
     "len(data[\"train/loss\"]) == $MAX_STEPS" \
     'all_finite(data["train/loss"])' \
     'all_finite(data["train/token_mult_prob_error"])' \
     'median(data["train/token_mult_prob_error"]) < 1.03' \
     'max(data["train/token_mult_prob_error"]) < 1.05' \
-    'median(data["train/unfiltered_reward"]) > 0.1' \
+    'median(data["train/unfiltered_reward"]) > 0.03' \
     'max(data["train/finalize/invalid_row_rate"]) == 0' \
     'max(data["train/finalize/capture_poisoned_rollouts"]) == 0' \
     'max(data["rollout/zero_variance_groups_total"]) >= 20' \
     'min(data["train/skipped_step"]) == max(data["train/skipped_step"]) == 0' \
     'min(data["train/dropped_prompt_groups"]) == max(data["train/dropped_prompt_groups"]) == 0' \
-    'median(data["timing/train/total_step_time"]) < 1500'
+    'median(data["timing/train/total_step_time"]) < 300'
 
 # Clean up checkpoint directory after successful run to save space.
 rm -rf "$CKPT_DIR"
