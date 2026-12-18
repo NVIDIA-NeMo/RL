@@ -59,7 +59,7 @@ from nemo_rl.algorithms.cross_tokenizer_distillation import (
 )
 from nemo_rl.algorithms.loss.cross_tokenizer.loss_utils import LocalizedAlignment
 from nemo_rl.algorithms.loss.cross_tokenizer.projection_based import (
-    CrossTokenizerDistillationLossFn,
+    XTokenLossFn,
 )
 from nemo_rl.config import EntryPoint, check_unsupported_feature
 from nemo_rl.config.validation.unsupported_checks.policy import check_policy
@@ -270,7 +270,7 @@ def mock_xtoken_components():
     loss_fn.num_teachers = 1
     loss_fn.projection_matrix_paths = ["/tmp/dummy-projection.pt"]
     # The trainer also asks the loss fn how to reduce each metric it returns.
-    loss_fn.metric_reduction = CrossTokenizerDistillationLossFn.metric_reduction
+    loss_fn.metric_reduction = XTokenLossFn.metric_reduction
     logger = MagicMock()
 
     checkpointer = MagicMock()
@@ -319,7 +319,7 @@ def _patched_setup_call(master_config, *, student_vocab=32, teacher_vocab=24):
         patch.object(
             xt_mod, "CrossTokenizerCollator", wraps=CrossTokenizerCollator
         ) as mock_collator_cls,
-        patch.object(xt_mod, "CrossTokenizerDistillationLossFn") as mock_loss_cls,
+        patch.object(xt_mod, "XTokenLossFn") as mock_loss_cls,
         patch.object(xt_mod, "StatefulDataLoader") as mock_dl_cls,
         patch.object(xt_mod, "assert_teacher_student_batch_grid"),
         patch.object(xt_mod, "assert_xtoken_ipc_node_local"),
@@ -505,7 +505,7 @@ def test_setup_val_dataloader_gating(
         patch.object(xt_mod, "CheckpointManager") as mock_cp_cls,
         patch.object(xt_mod, "TokenAligner"),
         patch.object(xt_mod, "CrossTokenizerCollator"),
-        patch.object(xt_mod, "CrossTokenizerDistillationLossFn"),
+        patch.object(xt_mod, "XTokenLossFn"),
         patch.object(xt_mod, "StatefulDataLoader") as mock_dl_cls,
         patch.object(xt_mod, "assert_teacher_student_batch_grid"),
         patch.object(xt_mod, "assert_xtoken_ipc_node_local"),
@@ -805,6 +805,7 @@ def test_teacher_forwards_run_with_student_optimizer_offloaded(
         ("draft_lr", 0.5),
         ("kl_loss", 2.0),
         ("kl_loss_t0", 2.0),
+        ("teacher_0/weighted_kl", 2.0),
         ("total_loss", 2.0),
         ("draft_loss", 2.0),
         ("draft_accept_rate_num@1", 2.0),
@@ -814,18 +815,14 @@ def test_reduce_mb_metric_averages_rates_and_sums_loss_shares(key, expected):
     """Rates, per-chunk averages, teacher weights and learning rates are averaged
     over the per-(microbatch, DP rank) list; loss shares and counts, a draft
     model's included, are summed."""
-    reduced = reduce_mb_metric(
-        key, [0.25, 0.75, 0.25, 0.75], CrossTokenizerDistillationLossFn
-    )
+    reduced = reduce_mb_metric(key, [0.25, 0.75, 0.25, 0.75], XTokenLossFn)
     assert reduced == pytest.approx(expected)
 
 
 def test_reduce_mb_metric_rejects_undeclared_loss_metric():
     """A metric the loss fn does not declare raises instead of being summed."""
     with pytest.raises(KeyError):
-        reduce_mb_metric(
-            "undeclared_t0", [0.25, 0.75], CrossTokenizerDistillationLossFn
-        )
+        reduce_mb_metric("undeclared_t0", [0.25, 0.75], XTokenLossFn)
 
 
 # ---------------------------------------------------------------------------
@@ -1127,7 +1124,7 @@ def test_setup_preserves_aligner_config_across_interleaved_teacher_types():
         patch.object(xt_mod, "CheckpointManager") as mock_cp_cls,
         patch.object(xt_mod, "TokenAligner") as mock_aligner_cls,
         patch.object(xt_mod, "CrossTokenizerCollator") as mock_collator_cls,
-        patch.object(xt_mod, "CrossTokenizerDistillationLossFn") as mock_loss_cls,
+        patch.object(xt_mod, "XTokenLossFn") as mock_loss_cls,
         patch.object(xt_mod, "StatefulDataLoader") as mock_dl_cls,
         patch.object(xt_mod, "assert_teacher_student_batch_grid"),
         patch.object(xt_mod, "assert_xtoken_ipc_node_local"),
@@ -1292,10 +1289,10 @@ def test_setup_rejects_divisor_not_divisible_by_context_parallel_size(
 
 
 def _bare_averaged_logits_loss_fn(projection_matrix_paths):
-    """A ``CrossTokenizerDistillationLossFn`` carrying only the attrs the
+    """A ``XTokenLossFn`` carrying only the attrs the
     ``averaged_logits`` guard reads, built via ``__new__`` to skip the heavy
     config-driven ``__init__``."""
-    fn = CrossTokenizerDistillationLossFn.__new__(CrossTokenizerDistillationLossFn)
+    fn = XTokenLossFn.__new__(XTokenLossFn)
     fn.num_teachers = len(projection_matrix_paths)
     fn.projection_matrix_paths = list(projection_matrix_paths)
     fn.teacher_weights = [1.0] * fn.num_teachers
@@ -1325,7 +1322,7 @@ def test_averaged_logits_cross_tokenizer_skips_direct_kl_fast_path(monkeypatch):
 
     fn._compute_teacher_kd = _fallback
     monkeypatch.setattr(
-        "nemo_rl.algorithms.loss.cross_tokenizer.projection_based.same_tokenizer_full_vocab_kl",
+        "nemo_rl.algorithms.loss.cross_tokenizer.base.same_tokenizer_full_vocab_kl",
         _fast_path,
     )
 
@@ -1335,7 +1332,7 @@ def test_averaged_logits_cross_tokenizer_skips_direct_kl_fast_path(monkeypatch):
     teacher_full = {0: teacher_logits, 1: teacher_logits.clone()}
     student_logits = torch.zeros(2, 10, 32)
 
-    total_kd, _ = fn._averaged_logits_kd(
+    total_kd, metrics = fn._averaged_logits_kd(
         student_logits,
         {},
         teacher_full,
@@ -1347,12 +1344,16 @@ def test_averaged_logits_cross_tokenizer_skips_direct_kl_fast_path(monkeypatch):
     assert fallback_calls == [0, 1]  # per-teacher fallback path, one call each
     # total_kd = Σ_i weight_i * kd_i = 2*1 + 3*2 = 8.
     assert total_kd.item() == pytest.approx(2.0 * 1.0 + 3.0 * 2.0)
+    assert metrics["teacher_0/weighted_kl"] == pytest.approx(2.0)
+    assert metrics["teacher_1/weighted_kl"] == pytest.approx(6.0)
 
 
 def test_averaged_logits_same_tokenizer_takes_direct_kl_fast_path(monkeypatch):
     # All-null projection paths => genuine same-tokenizer teachers, so the
     # averaging + single direct-KL fast path is the correct branch.
     fn = _bare_averaged_logits_loss_fn([None, None])
+    # Distinct and not summing to 1, so w_i / sum(w) is checked.
+    fn.teacher_weights = [1.0, 3.0]
     fn.temperature = 2.0
     fn.reverse_kl = True
     fn.student_vocab_size = 30
@@ -1364,7 +1365,7 @@ def test_averaged_logits_same_tokenizer_takes_direct_kl_fast_path(monkeypatch):
         return torch.tensor(1.23)
 
     monkeypatch.setattr(
-        "nemo_rl.algorithms.loss.cross_tokenizer.projection_based.same_tokenizer_full_vocab_kl",
+        "nemo_rl.algorithms.loss.cross_tokenizer.base.same_tokenizer_full_vocab_kl",
         _fast_path,
     )
     fn._compute_teacher_kd = MagicMock(
@@ -1374,6 +1375,7 @@ def test_averaged_logits_same_tokenizer_takes_direct_kl_fast_path(monkeypatch):
     logits = torch.zeros(2, 10, 32)
     teacher_full = {0: logits.clone(), 1: logits.clone()}
     align, global_valid_toks = MagicMock(), torch.tensor(20.0)
+    align.student_kd_token_mask = None
 
     kd, metrics = fn._averaged_logits_kd(
         logits,
@@ -1392,6 +1394,8 @@ def test_averaged_logits_same_tokenizer_takes_direct_kl_fast_path(monkeypatch):
     assert (kwargs["temperature"], kwargs["reverse_kl"]) == (2.0, True)
     assert "kl_loss" in metrics
     assert kd.item() == pytest.approx(1.23)
+    assert metrics["teacher_0/weighted_kl"] == pytest.approx(1.23 * 1.0 / 4.0)
+    assert metrics["teacher_1/weighted_kl"] == pytest.approx(1.23 * 3.0 / 4.0)
 
 
 # ---------------------------------------------------------------------------
@@ -1400,7 +1404,7 @@ def test_averaged_logits_same_tokenizer_takes_direct_kl_fast_path(monkeypatch):
 
 
 def _weight_score(
-    fn: CrossTokenizerDistillationLossFn,
+    fn: XTokenLossFn,
     logits: torch.Tensor,
     *,
     ids: torch.Tensor,
@@ -1427,7 +1431,7 @@ def test_teacher_weight_score_uses_only_scored_positions(
 ) -> None:
     # Context and padding remain available to the model but must not affect
     # teacher weights or selection. Only assistant positions count in chat mode.
-    fn = CrossTokenizerDistillationLossFn.__new__(CrossTokenizerDistillationLossFn)
+    fn = XTokenLossFn.__new__(XTokenLossFn)
     fn.sum_weights_metric = metric
 
     batch, seqlen, vocab = 2, 5, 8
@@ -1473,7 +1477,7 @@ def test_teacher_weight_score_uses_only_scored_positions(
 
 def test_teacher_weight_score_masks_dropped_samples():
     # sample_mask=0 rows must not contribute either.
-    fn = CrossTokenizerDistillationLossFn.__new__(CrossTokenizerDistillationLossFn)
+    fn = XTokenLossFn.__new__(XTokenLossFn)
     fn.sum_weights_metric = "max_prob"
 
     torch.manual_seed(0)
@@ -1506,7 +1510,7 @@ def test_sum_weights_metric_rejected_outside_sum_mode(mode):
     # reference). Combining sum_weights_metric with another mode used to be
     # silently dropped; it must now fail loudly at construction.
     with pytest.raises(ValueError, match="sum_weights_metric"):
-        CrossTokenizerDistillationLossFn(
+        XTokenLossFn(
             {
                 "xtoken_loss": False,
                 "gold_loss": False,
@@ -1523,7 +1527,7 @@ def test_averaged_logits_rejects_zero_weight_sum(weights):
     # rejected at construction with a clear message instead of failing with a
     # deep ZeroDivisionError mid-step.
     with pytest.raises(ValueError, match="must not sum to zero"):
-        CrossTokenizerDistillationLossFn(
+        XTokenLossFn(
             {
                 "xtoken_loss": False,
                 "gold_loss": False,
@@ -1544,7 +1548,7 @@ def test_dp_global_masked_mean_single_process_is_local_masked_mean():
     # and the result is detached (it gates selection / weighting, never
     # back-propagated). Cross-rank agreement across DP ranks is verified by
     # ``test_dp_global_masked_mean_agrees_across_ranks`` below.
-    fn = CrossTokenizerDistillationLossFn.__new__(CrossTokenizerDistillationLossFn)
+    fn = XTokenLossFn.__new__(XTokenLossFn)
     values = torch.tensor([[1.0, 2.0, 100.0]], requires_grad=True)
     mask = torch.tensor([[1.0, 1.0, 0.0]])
 
@@ -1563,7 +1567,7 @@ def _dp_global_masked_mean_worker(rank, world_size, init_file, q):
         world_size=world_size,
     )
     try:
-        fn = CrossTokenizerDistillationLossFn.__new__(CrossTokenizerDistillationLossFn)
+        fn = XTokenLossFn.__new__(XTokenLossFn)
         # Deliberately uneven shards: rank 1's masked-out 1e9 must not leak,
         # and the mean must combine across ranks (not stay rank-local).
         if rank == 0:
@@ -1613,7 +1617,7 @@ def test_select_teacher_picks_lowest_ce_teacher(better):
     # own tokens. Two same-vocab teachers: the "better" one peaks on the true
     # next token (CE ~ 0); the other is uniform (CE = log V). Parametrized over
     # which index is better so it can't pass by always returning 0.
-    fn = CrossTokenizerDistillationLossFn.__new__(CrossTokenizerDistillationLossFn)
+    fn = XTokenLossFn.__new__(XTokenLossFn)
     fn.num_teachers = 2
     fn.projection_matrix_paths = [None, None]  # same-vocab: scored on student ids
 
@@ -1630,6 +1634,7 @@ def test_select_teacher_picks_lowest_ce_teacher(better):
     align = SimpleNamespace(
         student_input_ids=input_ids,
         student_token_mask=torch.ones(1, seqlen),
+        student_kd_token_mask=None,
     )
     aligns_by_idx = {0: align, 1: align}
 
@@ -1643,7 +1648,7 @@ def test_select_teacher_picks_lowest_ce_teacher(better):
 
     def _fake_kd(i, *args, **kwargs):
         selected.append(i)
-        return torch.tensor(0.0), {"kl_loss": 0.0}
+        return torch.tensor(2.5), {"kl_loss": 2.5}
 
     fn._compute_teacher_kd = _fake_kd
 
@@ -1661,6 +1666,8 @@ def test_select_teacher_picks_lowest_ce_teacher(better):
     assert metrics[f"selected_t{better}"] == 1.0
     assert metrics[f"selected_t{1 - better}"] == 0.0
     assert selected == [better]  # KD computed only for the selected teacher
+    assert metrics[f"teacher_{better}/weighted_kl"] == pytest.approx(2.5)
+    assert metrics[f"teacher_{1 - better}/weighted_kl"] == 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -1675,10 +1682,10 @@ def _bare_sum_kd_loss_fn(
     normalize_teacher_by_vocab=False,
     teacher_vocab_sizes=None,
 ):
-    """A ``CrossTokenizerDistillationLossFn`` carrying only the attrs ``_sum_kd``
+    """A ``XTokenLossFn`` carrying only the attrs ``_sum_kd``
     reads, built via ``__new__`` to skip the config-driven ``__init__``.
     Static weights only (``sum_weights_metric=None``)."""
-    fn = CrossTokenizerDistillationLossFn.__new__(CrossTokenizerDistillationLossFn)
+    fn = XTokenLossFn.__new__(XTokenLossFn)
     fn.num_teachers = num_teachers
     fn.teacher_weights = list(teacher_weights)
     fn.sum_weights_metric = None
@@ -1716,6 +1723,8 @@ def test_sum_kd_weighted_sum_of_per_teacher_kd():
     assert per_metrics["kl_loss_t1"] == 2.0
     assert per_metrics["weight_t0"] == 2.0
     assert per_metrics["weight_t1"] == 3.0
+    assert per_metrics["teacher_0/weighted_kl"] == pytest.approx(2.0)
+    assert per_metrics["teacher_1/weighted_kl"] == pytest.approx(6.0)
 
 
 def test_sum_kd_normalize_teacher_by_vocab_rescales_by_log_ratio():
@@ -1756,9 +1765,9 @@ def test_sum_kd_normalize_teacher_by_vocab_rescales_by_log_ratio():
 
 
 def _dynamic_weights_fn(alpha, scores):
-    """``CrossTokenizerDistillationLossFn`` stubbed to feed fixed per-teacher
+    """``XTokenLossFn`` stubbed to feed fixed per-teacher
     scores into ``_compute_dynamic_weights`` (isolates the aggregation)."""
-    fn = CrossTokenizerDistillationLossFn.__new__(CrossTokenizerDistillationLossFn)
+    fn = XTokenLossFn.__new__(XTokenLossFn)
     fn.num_teachers = len(scores)
     fn.alpha = alpha
     fn.normalize_teacher_by_vocab = False
@@ -1910,7 +1919,7 @@ def _run_teacher_scoring_cp(
     try:
         cp_group = dist.new_group(ranks=list(range(world_size)))
         fx = _scoring_fixture()
-        fn = CrossTokenizerDistillationLossFn.__new__(CrossTokenizerDistillationLossFn)
+        fn = XTokenLossFn.__new__(XTokenLossFn)
         fn.num_teachers = 2
         fn.alpha = 1.0
         fn.normalize_teacher_by_vocab = False
@@ -1977,11 +1986,9 @@ def test_teacher_scoring_on_cp2_matches_cp1(tmp_path, metric):
 # ---------------------------------------------------------------------------
 
 
-def _same_vocab_kd_loss_fn(
-    kd_loss_mode: str, num_teachers: int
-) -> CrossTokenizerDistillationLossFn:
+def _same_vocab_kd_loss_fn(kd_loss_mode: str, num_teachers: int) -> XTokenLossFn:
     """Same-vocab teachers only, with the KD term scaled to CE every step."""
-    return CrossTokenizerDistillationLossFn(
+    return XTokenLossFn(
         {
             "gold_loss": False,
             "xtoken_loss": False,
@@ -2109,7 +2116,7 @@ def test_same_vocab_kd_on_cp2_matches_cp1(tmp_path, kd_loss_mode, num_teachers):
 
 
 def test_resolve_gold_xtoken_per_teacher_overrides():
-    fn = CrossTokenizerDistillationLossFn.__new__(CrossTokenizerDistillationLossFn)
+    fn = XTokenLossFn.__new__(XTokenLossFn)
     fn.gold_loss = False  # global defaults
     fn.xtoken_loss = False
     fn.teacher_gold_loss = [True, None]  # t0 overrides gold; t1 falls back
@@ -2126,7 +2133,7 @@ def test_resolve_gold_xtoken_per_teacher_overrides():
 def test_compute_teacher_kd_rejects_xtoken_without_gold():
     # A cross-tokenizer teacher resolved to xtoken_loss=True but gold_loss=False
     # must fail loud per teacher (xtoken is a modifier inside the gold path).
-    fn = CrossTokenizerDistillationLossFn.__new__(CrossTokenizerDistillationLossFn)
+    fn = XTokenLossFn.__new__(XTokenLossFn)
     fn.gold_loss = False
     fn.xtoken_loss = False
     fn.projection_matrix_paths = ["t0_proj.pt"]  # non-null => cross-tokenizer
