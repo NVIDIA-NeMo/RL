@@ -170,7 +170,7 @@ The metrics above are averages and counts. To check a stop and restore rollout b
 
 Rows match across runs by `prompt_id` (the dataset index) and `generation_index`; group and attempt IDs are new in every run. A stop's thrown-away time is, for each attempt abandoned with `reason: restart`, the time from its last `attempt_dispatched` to the restored snapshot's `cut_time`; its lost progress is how much later the groups running at the stop reached `group_sealed` than the same prompts in runs that never stopped. A model call redone after a turn-level resume is not visible here: that needs the time the environment parked each rollout, which it does not report yet.
 
-Batch age, the token-weighted number of policy updates between generating a token and training on it, is logged every step as `batch_age` when token capture is on, and each `group_published` event carries the same per-version token counts, so the trace gives the same number per step:
+Batch age, the token-weighted number of policy updates between generating a token and training on it, is logged every step as `batch_age` when token capture is on. The finalizer records per-version token counts on `finalizer_handoff` when train data prep is enabled and on `group_published` otherwise. The trace reader matches handoffs to publications by `group_id` and counts only published groups. To compute the same number per step from the trace:
 
 ```bash
 python -m nemo_rl.algorithms.rollout_checkpointing.trace <log_dir>/rollout_trace.jsonl

@@ -42,7 +42,6 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
     CheckpointMutationKind,
     DataPlaneCheckpointBarrier,
     DataPlaneMutationCut,
-    PostWriteEnrichmentError,
     TQReplayBuffer,
 )
 from nemo_rl.data.interfaces import DatumSpec, LLMMessageLogType
@@ -169,17 +168,6 @@ if TYPE_CHECKING:
     from nemo_rl.algorithms.single_controller_utils.config import RolloutRecoveryConfig
     from nemo_rl.experience.rollout_reassembler import FinalizedGroup
     from nemo_rl.experience.rollout_reassembler_actor import ReassemblyRequest
-
-
-def _contains_post_write_enrichment_error(error: BaseException) -> bool:
-    """Whether an error, including a rollback ExceptionGroup, is post-write."""
-    if isinstance(error, PostWriteEnrichmentError):
-        return True
-    if isinstance(error, BaseExceptionGroup):
-        return any(
-            _contains_post_write_enrichment_error(child) for child in error.exceptions
-        )
-    return False
 
 
 class RolloutDispatchRecorder(Protocol):
@@ -3202,11 +3190,6 @@ class RolloutManager:
                     # those later with a less useful error. A lineage-tracked
                     # retry additionally must not reuse its stable ID while the
                     # previous slot may still exist. Re-raise the rollout error.
-                    raise
-                # The rollout itself succeeded. Re-running generation cannot repair
-                # a required downstream stage (for example MOPD teacher inference),
-                # and would spend the rollout retry budget on the wrong subsystem.
-                if _contains_post_write_enrichment_error(error):
                     raise
                 if isinstance(error, UnsupportedOutputCap):
                     raise
