@@ -23,10 +23,6 @@ policy_model:
       chat_template_kwargs:
         enable_thinking: false
         truncate_history_thinking: false
-      sampling_overrides:
-        max_tokens: 2048
-        temperature: 1.0
-        top_p: 1.0
 math_subagent:
   responses_api_agents:
     harness_agent:

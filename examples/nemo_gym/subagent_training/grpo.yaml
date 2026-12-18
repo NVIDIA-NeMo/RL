@@ -80,7 +80,7 @@ policy:
       gpu_memory_utilization: 0.5
       max_model_len: 65536
       enforce_eager: true
-      enable_prefix_caching: false
+      enable_prefix_caching: true
       skip_tokenizer_init: false
       load_format: dummy
       logprobs_mode: raw_logprobs
@@ -101,7 +101,7 @@ policy:
       mm_processor_cache_gb: 0
       max_num_batched_tokens: 65536
       mamba_ssm_cache_dtype: float32
-      enable_chunked_prefill: false
+      enable_chunked_prefill: true
     colocated:
       enabled: false
       resources:
