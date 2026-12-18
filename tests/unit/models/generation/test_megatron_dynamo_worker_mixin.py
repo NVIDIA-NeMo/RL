@@ -735,12 +735,14 @@ def _engine_ready_worker(monkeypatch, cls, role):
                 config=SimpleNamespace(
                     params_dtype=torch.bfloat16,
                     inference_flashinfer_mxfp8_token_capacity=None,
-                )
+                ),
+                lm_head_can_emit_fp32=False,
             ),
             None,
         ),
     )
     worker = _bare_worker(role, cls=cls)
+    worker.cfg["megatron_cfg"] = {}
     worker._inference_engine_initialized = False
     worker._router_replay_enabled = False
     return worker

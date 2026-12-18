@@ -461,9 +461,13 @@ def test_initialize_inference_engine_repoints_router_registry_before_engine_setu
     monkeypatch.setattr(
         MegatronGenerationMixin,
         "_inference_model_and_media_parts",
-        lambda self, _cls: (SimpleNamespace(config=SimpleNamespace()), None),
+        lambda self, _cls: (
+            SimpleNamespace(config=SimpleNamespace(), lm_head_can_emit_fp32=False),
+            None,
+        ),
     )
     worker = object.__new__(MegatronGenerationMixin)
+    worker.cfg = {"megatron_cfg": {}}
     worker._inference_engine_initialized = False
     worker._router_replay_enabled = router_replay_enabled
 

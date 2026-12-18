@@ -34,6 +34,7 @@ policy:
   max_total_sequence_length: 8192
 
   megatron_cfg:
+    fp32_lm_head: true
     tensor_model_parallel_size: 1
     expert_model_parallel_size: 1
     context_parallel_size: 1

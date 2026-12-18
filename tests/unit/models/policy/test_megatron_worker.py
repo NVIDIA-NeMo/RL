@@ -4428,6 +4428,9 @@ def generation_setup(request, tiny_llama_model_path):
             precision="bfloat16",  # FlashAttention requires fp16 or bf16
             generation_backend=generation_backend,
         )
+        if generation_backend == "megatron":
+            # Megatron generation emits fp32 logits, so training must match.
+            config["megatron_cfg"]["fp32_lm_head"] = True
 
         # Configure vLLM if using vLLM backend
         if generation_backend == "vllm":

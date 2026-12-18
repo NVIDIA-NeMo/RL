@@ -1,5 +1,7 @@
 defaults: grpo_math_1B_megatron_single_controller.yaml
 policy:
+  megatron_cfg:
+    fp32_lm_head: true
   generation:
     backend: megatron
     refit_transport: mcore

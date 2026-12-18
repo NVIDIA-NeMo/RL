@@ -29,6 +29,7 @@ uv run coverage run -a --data-file=$PROJECT_ROOT/tests/.coverage --source=$PROJE
     policy.automodel_cfg.enabled=false \
     policy.megatron_cfg.enabled=true \
     policy.generation.backend=megatron \
+    policy.megatron_cfg.fp32_lm_head=true \
     policy.generation.refit_transport=mcore \
     policy.generation.mcore_generation_config.refit_backend=nccl \
     policy.generation.mcore_generation_config.num_cuda_graphs=4 \
