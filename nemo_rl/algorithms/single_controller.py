@@ -50,6 +50,7 @@ import logging
 import math
 import os
 import statistics
+import sys
 import threading
 import time
 import uuid
@@ -282,6 +283,7 @@ log = logging.getLogger(__name__)
 # budget: at this point the run is over, so the only thing a completed restart buys is a
 # cleaner exit. Not configurable for the same reason.
 _SUPERVISOR_DRAIN_TIMEOUT_S = 30.0
+_PPO_DRAIN_TIMEOUT_S = 30.0
 
 
 def _latest_generation_values(
@@ -471,6 +473,7 @@ class SingleControllerActor:
             self._is_ppo
             and cast(PPOConfig, self._algo_cfg).value_training_mode == "streamed"
         )
+        self._ppo_worker_drain_failed = False
         # GRPO has no epoch knob: it makes one optimizer step per RL step.
         self._ppo_epochs: int = self._algo_cfg.ppo_epochs if self._is_ppo else 1
         self._critic_ppo_epochs: int = (
@@ -3033,15 +3036,19 @@ class SingleControllerActor:
             await self._train_pump_impl()
         except BaseException:
             if getattr(self, "_stream_value_training", False):
-                try:
-                    await self._ppo_worker_call(self._value.abort_train_step)
-                    await self._ppo_worker_call(self._value.finish_training)
-                except Exception:
-                    log.exception("Failed to clean up streamed value train step")
-                try:
-                    await self._ppo_worker_call(self._trainer.abort_train_step)
-                except Exception:
-                    log.exception("Failed to clean up streamed policy train step")
+                for cleanup in (
+                    self._value.abort_train_step,
+                    self._value.finish_training,
+                    self._trainer.abort_train_step,
+                ):
+                    if getattr(self, "_ppo_worker_drain_failed", False):
+                        break
+                    try:
+                        task = asyncio.create_task(self._ppo_worker_call(cleanup))
+                        await self._wait_for_ppo_drain(task)
+                        task.result()
+                    except Exception:
+                        log.exception("Failed to clean up streamed PPO train step")
             raise
 
     async def _train_pump_impl(self) -> None:
@@ -3578,7 +3585,10 @@ class SingleControllerActor:
                     if getattr(self, "_stream_value_training", False):
                         value_chunk_task = asyncio.create_task(
                             self._stream_value_chunk(
-                                train_meta, first_chunk=not value_step_open
+                                train_meta,
+                                first_chunk=not value_step_open,
+                                overlaps_policy=is_policy_training_step
+                                and not no_op_trainer,
                             )
                         )
                     try:
@@ -3646,7 +3656,9 @@ class SingleControllerActor:
                                             step_open = False
                     finally:
                         if value_chunk_task is not None:
-                            await self._drain_ppo_task(value_chunk_task)
+                            await self._drain_ppo_task(
+                                value_chunk_task, fatal=sys.exception() is not None
+                            )
                     if value_chunk_task is not None:
                         value_chunk_task.result()
                         value_step_open = True
@@ -3897,7 +3909,9 @@ class SingleControllerActor:
                             )
                     finally:
                         if value_finalize_task is not None:
-                            await self._drain_ppo_task(value_finalize_task)
+                            await self._drain_ppo_task(
+                                value_finalize_task, fatal=sys.exception() is not None
+                            )
 
                     if value_finalize_task is not None:
                         value_result = value_finalize_task.result()
@@ -5838,10 +5852,14 @@ class SingleControllerActor:
         )
         pending = asyncio.gather(value_task, logprob_task, return_exceptions=True)
         try:
-            value_result, logprob_result = await asyncio.shield(pending)
+            await asyncio.wait(
+                (value_task, logprob_task), return_when=asyncio.FIRST_EXCEPTION
+            )
+            await self._wait_for_ppo_drain(pending)
         except asyncio.CancelledError:
-            await pending
+            await self._wait_for_ppo_drain(pending)
             raise
+        value_result, logprob_result = pending.result()
         errors = [
             result
             for result in (value_result, logprob_result)
@@ -5897,12 +5915,23 @@ class SingleControllerActor:
         return meta.with_fields([self._advantage_cfg.values_field])
 
     async def _stream_value_chunk(
-        self, meta: KVBatchMeta, *, first_chunk: bool
+        self, meta: KVBatchMeta, *, first_chunk: bool, overlaps_policy: bool
     ) -> None:
         value_loss_fn = self._value_loss_fn
         if value_loss_fn is None:
             raise RuntimeError("PPO value training requires a value loss function")
-        with self._timer.time("value_training_streamed"):
+        span = (
+            umbrella_span(
+                RLSpanGroup.U_STEP, "rl.sc.value_training_streamed", tracer=self._tracer
+            )
+            if overlaps_policy
+            else managed_span(
+                RLSpanGroup.POLICY_UPDATE,
+                "rl.sc.value_training_streamed",
+                tracer=self._tracer,
+            )
+        )
+        with self._timer.time("value_training_streamed"), span:
             if first_chunk:
                 await self._ppo_worker_call(self._value.prepare_for_training)
                 await self._ppo_worker_call(self._value.begin_train_step, value_loss_fn)
@@ -5911,28 +5940,47 @@ class SingleControllerActor:
     async def _ppo_worker_call(
         self, function: Callable[..., Any], *args: Any, **kwargs: Any
     ) -> Any:
-        """Drain an in-flight worker call before cancellation can abort/offload it.
+        """Drain PPO worker calls on cancellation, escalating wedged RPCs.
 
         Cancelling to_thread does not stop its thread or the Ray RPC. Shield it
         so epoch cleanup cannot race with a backward pass or optimizer update.
         """
+        if not getattr(self, "_is_ppo", True):
+            return await asyncio.to_thread(function, *args, **kwargs)
+        if getattr(self, "_ppo_worker_drain_failed", False):
+            raise RuntimeError("PPO worker drain failed; worker teardown is required")
         task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
         try:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
             try:
-                await task
+                await self._wait_for_ppo_drain(task)
             finally:
                 raise
 
-    @staticmethod
-    async def _drain_ppo_task(task: asyncio.Task[Any]) -> None:
+    async def _wait_for_ppo_drain(self, task: asyncio.Future[Any]) -> None:
+        """Bound fatal teardown without sending RPCs to a still-running worker."""
+        pending = asyncio.gather(task, return_exceptions=True)
+        done, _ = await asyncio.wait((pending,), timeout=_PPO_DRAIN_TIMEOUT_S)
+        if not done:
+            self._ppo_worker_drain_failed = True
+            raise TimeoutError(
+                "PPO worker drain timed out; skipping abort/offload RPCs. "
+                "Worker teardown is required."
+            )
+
+    async def _drain_ppo_task(
+        self, task: asyncio.Task[Any], *, fatal: bool = False
+    ) -> None:
         """Join critic work before cleanup, leaving its result for the caller."""
         pending = asyncio.gather(task, return_exceptions=True)
         try:
-            await asyncio.shield(pending)
+            if fatal:
+                await self._wait_for_ppo_drain(pending)
+            else:
+                await asyncio.shield(pending)
         except asyncio.CancelledError:
-            await pending
+            await self._wait_for_ppo_drain(pending)
             raise
 
     async def _finish_ppo_value_training(

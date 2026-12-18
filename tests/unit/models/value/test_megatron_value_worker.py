@@ -576,6 +576,7 @@ def test_open_value_step_preserves_gradients_during_resident_inference():
 
     model = MagicMock()
     gradients = torch.tensor([1.0, 2.0])
+    expected_gradients = gradients.clone()
     model.gradients = gradients
     state = _ValueTrainStep(
         loss_fn=object(),
@@ -602,16 +603,18 @@ def test_open_value_step_preserves_gradients_during_resident_inference():
     ):
         MegatronValueWorkerImpl.finish_inference(worker, preserve_train_step=True)
     MegatronValueWorkerImpl.prepare_for_inference(worker, preserve_train_step=True)
+    model.eval.assert_called_once()
     assert state.inference_paused
     with pytest.raises(RuntimeError, match="already paused for inference"):
         MegatronValueWorkerImpl.prepare_for_inference(worker, preserve_train_step=True)
     with pytest.raises(RuntimeError, match="paused for inference"):
         MegatronValueWorkerImpl._assert_train_step_open(worker)
-    torch.testing.assert_close(model.gradients, gradients)
+    torch.testing.assert_close(model.gradients, expected_gradients)
     MegatronValueWorkerImpl.finish_inference(worker, preserve_train_step=True)
+    model.train.assert_called_once()
     assert not state.inference_paused
     assert MegatronValueWorkerImpl._assert_train_step_open(worker) is state
-    torch.testing.assert_close(model.gradients, gradients)
+    torch.testing.assert_close(model.gradients, expected_gradients)
     worker.move_model.assert_not_called()
     worker.move_optimizer.assert_not_called()
 

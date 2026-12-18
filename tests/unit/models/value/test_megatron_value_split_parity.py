@@ -42,6 +42,7 @@ pytestmark = [pytest.mark.mcore, pytest.mark.hf_gated]
     [
         pytest.param(1, 1, 1, 1, {}, False, id="single_gpu"),
         pytest.param(1, 1, 1, 1, {}, True, id="single_gpu_interleaved_inference"),
+        pytest.param(2, 1, 1, 1, {}, True, id="dp2_interleaved_inference"),
         (2, 1, 1, 1, {}, False),
         (2, 2, 1, 1, {"sequence_parallel": True}, False),
         (2, 1, 2, 1, {"sequence_packing": True}, False),
@@ -157,6 +158,11 @@ def test_value_split_parity(
         wg = model.worker_group
         replicas = ["tensor_parallel", "pipeline_parallel", "context_parallel"]
         for expected in reference:
+            if interleave_inference:
+                model.prepare_for_inference()
+                before_step_values = model.get_values(data)["values"].cpu().clone()
+                model.finish_inference()
+                model.prepare_for_training()
             ray.get(
                 wg.run_all_workers_single_data(
                     "begin_train_step_presharded", loss_fn=loss_fn, gbs=8, mbs=2
@@ -193,7 +199,12 @@ def test_value_split_parity(
                 )
                 if interleave_inference and offset == 0:
                     model.prepare_for_inference(preserve_train_step=True)
-                    assert torch.isfinite(model.get_values(data)["values"]).all()
+                    torch.testing.assert_close(
+                        model.get_values(data)["values"].cpu(),
+                        before_step_values,
+                        rtol=0,
+                        atol=0,
+                    )
                     model.finish_inference(preserve_train_step=True)
             results = ray.get(
                 wg.run_all_workers_single_data("finish_train_step_presharded")

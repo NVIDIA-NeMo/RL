@@ -113,6 +113,7 @@ from nemo_rl.data_plane.schema import (
 from nemo_rl.data_plane.tq_token_sink import MEDIA_STAGING_FIELDS, STAGING_FIELDS
 from nemo_rl.data_plane.worker_mixin import TQWorkerMixin
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+from nemo_rl.experience.failures import RolloutStall
 from nemo_rl.experience.rollout_reassembler_actor import RolloutReassemblerActor
 from nemo_rl.experience.rollout_recovery import RolloutRecoveryLedger
 from nemo_rl.experience.rollouts import infra_failure_flags
@@ -3977,18 +3978,59 @@ def test_run_pumps_snapshots_generation_before_dispatch(
     assert events == ["snapshot", "dispatch"]
 
 
-@pytest.mark.parametrize("train_fails", [False, True])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "none",
+        "train",
+        "watchdog_grpo",
+        "watchdog_ppo",
+        "watchdog_value",
+        "watchdog_inference",
+        "watchdog_cleanup",
+    ],
+)
 def test_run_pumps_releases_environment_state_after_checkpoint_shutdown(
-    monkeypatch, train_fails: bool
+    monkeypatch, failure: str
 ) -> None:
     """The last release must keep only the checkpoints left once pruning has finished."""
     controller_cls = SingleControllerActor.__ray_metadata__.modified_class
     ctrl = controller_cls.__new__(controller_cls)
     events: list[str] = []
+    worker_started = threading.Event()
+    release_worker = threading.Event()
+
+    def blocked_worker() -> None:
+        worker_started.set()
+        release_worker.wait()
 
     async def train_pump() -> None:
-        if train_fails:
+        if failure in {"train", "watchdog_cleanup"}:
             raise RuntimeError("train pump failed")
+        if failure == "watchdog_value":
+            await ctrl._drain_ppo_task(
+                asyncio.create_task(ctrl._ppo_worker_call(blocked_worker))
+            )
+        elif failure == "watchdog_inference":
+
+            async def value_inference(*args, **kwargs):
+                await ctrl._ppo_worker_call(blocked_worker)
+
+            ctrl._run_value_inference = value_inference
+            ctrl._run_policy_logprobs = AsyncMock()
+            await ctrl._run_parallel_ppo_inference(
+                object(),
+                already_prepared=False,
+                preserve_train_step=False,
+                step_open=False,
+                policy_logprobs_required=True,
+            )
+        elif failure.startswith("watchdog_"):
+            await ctrl._ppo_worker_call(blocked_worker)
+
+    async def watchdog() -> None:
+        assert await asyncio.to_thread(worker_started.wait, 1.0)
+        raise RolloutStall("blocked worker")
 
     async def forever() -> None:
         await asyncio.Event().wait()
@@ -4025,17 +4067,55 @@ def test_run_pumps_releases_environment_state_after_checkpoint_shutdown(
     ctrl._rollout_snapshots = SimpleNamespace(
         release_environment_state=release_environment_state
     )
-    ctrl._train_pump = train_pump
+    ctrl._is_ppo = failure != "watchdog_grpo"
+    ctrl._stream_value_training = failure.startswith("watchdog_") and ctrl._is_ppo
+    ctrl._ppo_worker_drain_failed = False
+    ctrl._value = SimpleNamespace(
+        abort_train_step=MagicMock(), finish_training=MagicMock()
+    )
+    ctrl._trainer = SimpleNamespace(abort_train_step=MagicMock())
+    if failure == "watchdog_cleanup":
+        ctrl._value.abort_train_step.side_effect = blocked_worker
+    ctrl._train_pump_impl = train_pump
     ctrl._rollout_pump = forever
-    ctrl._stall_watchdog_pump = forever
+    ctrl._stall_watchdog_pump = (
+        watchdog
+        if failure.startswith("watchdog_") and failure != "watchdog_cleanup"
+        else forever
+    )
+    monkeypatch.setattr(single_controller, "_PPO_DRAIN_TIMEOUT_S", 0.05)
     monkeypatch.setattr(single_controller, "rollout_snapshots_enabled", lambda _: False)
     monkeypatch.setattr(single_controller, "stop_storage_units", AsyncMock())
 
-    if train_fails:
-        with pytest.raises(RuntimeError, match="train pump failed"):
-            asyncio.run(asyncio.wait_for(ctrl._run_pumps(), timeout=5))
-    else:
-        asyncio.run(asyncio.wait_for(ctrl._run_pumps(), timeout=5))
+    async def run() -> None:
+        task = asyncio.create_task(ctrl._run_pumps())
+        try:
+            done, _ = await asyncio.wait((task,), timeout=2.0)
+            assert done, "watchdog teardown did not respect its independent deadline"
+            if failure.startswith("watchdog_") and failure != "watchdog_cleanup":
+                with pytest.raises(RolloutStall, match="blocked worker"):
+                    task.result()
+                ctrl._value.finish_training.assert_not_called()
+                ctrl._trainer.abort_train_step.assert_not_called()
+                assert ctrl._value.abort_train_step.call_count == int(
+                    failure == "watchdog_cleanup"
+                )
+            elif failure in {"train", "watchdog_cleanup"}:
+                with pytest.raises(RuntimeError, match="train pump failed"):
+                    task.result()
+                if failure == "watchdog_cleanup":
+                    assert ctrl._ppo_worker_drain_failed
+                    ctrl._value.abort_train_step.assert_called_once()
+                    ctrl._value.finish_training.assert_not_called()
+                    ctrl._trainer.abort_train_step.assert_not_called()
+            else:
+                task.result()
+        finally:
+            release_worker.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
 
     assert events == ["checkpointer shutdown", "release"]
 
@@ -5410,22 +5490,27 @@ def test_dedicated_streaming_ppo_keeps_models_resident_and_replays_split_critic(
     ]
 
 
+@pytest.mark.parametrize("critic_epochs", [1, 2])
 def test_streamed_critic_epochs_replay_the_same_step_data(
     monkeypatch: pytest.MonkeyPatch,
+    critic_epochs: int,
 ) -> None:
     ctrl, metas, calls = _streaming_ppo_controller(
-        monkeypatch, critic_epochs=2, value_training_mode="streamed"
+        monkeypatch, critic_epochs=critic_epochs, value_training_mode="streamed"
     )
 
     asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
 
-    assert calls.count("critic.begin_train_step") == 2
-    assert calls.count("critic.finish_train_step") == 2
+    assert calls.count("critic.begin_train_step") == critic_epochs
+    assert calls.count("critic.finish_train_step") == critic_epochs
     assert calls.index("critic.begin_train_step") < calls.index("refit")
     assert [meta.sample_ids for meta in ctrl._value.trained_metas] == [
         meta.sample_ids for meta in metas
-    ] * 2
-    assert ctrl._value.optimizer_updates == 2
+    ] * critic_epochs
+    assert ctrl._value.optimizer_updates == critic_epochs
+    metrics = ctrl._logger.log_metrics.call_args_list[0].args[0]
+    assert metrics["critic/loss"] == pytest.approx(0.25)
+    assert metrics["critic/grad_norm"] == pytest.approx(1.5)
     assert not ctrl._value.step_open
     assert ctrl._dp_client.cleared_ids == [
         sample_id for meta in metas for sample_id in meta.sample_ids
@@ -5474,7 +5559,11 @@ def test_dedicated_second_critic_epoch_completes_while_policy_commit_waits(
 
     asyncio.run(run())
 
-    critic_spans = {"rl.sc.value_inference", "rl.sc.value_training"}
+    critic_spans = {
+        "rl.sc.value_inference",
+        "rl.sc.value_training",
+        "rl.sc.value_training_streamed",
+    }
     assert critic_spans <= {call.args[1] for call in umbrella_span.call_args_list}
     assert critic_spans.isdisjoint(call.args[1] for call in managed_span.call_args_list)
     assert ctrl._value.optimizer_updates == 2
@@ -5618,9 +5707,26 @@ def test_streamed_critic_warmup_trains_each_chunk_without_policy_update(
     ctrl, metas, calls = _streaming_ppo_controller(
         monkeypatch, warmup=True, value_training_mode="streamed"
     )
+    managed_span = MagicMock(wraps=single_controller.managed_span)
+    umbrella_span = MagicMock(wraps=single_controller.umbrella_span)
+    monkeypatch.setattr(single_controller, "managed_span", managed_span)
+    monkeypatch.setattr(single_controller, "umbrella_span", umbrella_span)
 
     asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=3.0))
 
+    chunk_spans = [
+        call
+        for call in managed_span.call_args_list
+        if call.args[1] == "rl.sc.value_training_streamed"
+    ]
+    assert len(chunk_spans) == len(metas)
+    assert all(
+        call.args[0] == single_controller.RLSpanGroup.POLICY_UPDATE
+        for call in chunk_spans
+    )
+    assert "rl.sc.value_training_streamed" not in {
+        call.args[1] for call in umbrella_span.call_args_list
+    }
     assert "policy.train_microbatches_from_meta" not in calls
     assert "policy.finish_train_step" not in calls
     assert "refit" not in calls

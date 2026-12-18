@@ -1908,6 +1908,12 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
         )
 
     if algo_cfg.value_training_mode == "streamed":
+        if master_config.loss_fn.seq_logprob_error_in_loss:
+            raise ValueError(
+                "ppo.value_training_mode=streamed is incompatible with "
+                "loss_fn.seq_logprob_error_in_loss: critic backward can run "
+                "before the policy writes the filtered sample mask"
+            )
         if not dedicated_value_enabled(master_config):
             raise ValueError(
                 "ppo.value_training_mode=streamed requires dedicated value GPUs"

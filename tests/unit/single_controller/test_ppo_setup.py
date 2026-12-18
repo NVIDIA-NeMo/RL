@@ -614,7 +614,8 @@ class TestPPOValidation:
 
         validate_single_controller_config(mc)
 
-    def test_accepts_streamed_value_training_on_dedicated_layout(self):
+    @pytest.mark.parametrize("in_loss_filter", [False, True])
+    def test_streamed_value_training_requires_stable_sample_mask(self, in_loss_filter):
         mc = _ppo_master_config(min_groups_for_streaming_train=1, megatron_enabled=True)
         mc.cluster = ClusterConfig(num_nodes=5, gpus_per_node=8)
         mc.policy["generation"]["colocated"]["resources"] = {
@@ -626,8 +627,13 @@ class TestPPOValidation:
         mc.ppo.value_training_mode = "streamed"
         mc.ppo.ppo_epochs = 1
         mc.ppo.adv_estimator.normalize_advantages = False
+        mc.loss_fn.seq_logprob_error_in_loss = in_loss_filter
 
-        validate_single_controller_config(mc)
+        if in_loss_filter:
+            with pytest.raises(ValueError, match="seq_logprob_error_in_loss"):
+                validate_single_controller_config(mc)
+        else:
+            validate_single_controller_config(mc)
 
     @pytest.mark.parametrize("fsdp_key", ["use_custom_fsdp", "use_megatron_fsdp"])
     def test_rejects_streamed_value_training_with_megatron_fsdp(self, fsdp_key):
