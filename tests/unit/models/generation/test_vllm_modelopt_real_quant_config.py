@@ -381,16 +381,18 @@ def test_real_quant_worker_prepares_unwrapped_model_after_load(monkeypatch):
         self.model_runner.model = types.SimpleNamespace(unwrap=lambda: model)
 
     monkeypatch.setattr(NixlVllmWorker, "load_model", fake_load_model)
-    monkeypatch.setattr(
-        patch_mod,
-        "preserve_moe_reload_scales",
-        lambda target: calls.append(("preserve_moe_reload_scales", target)),
-    )
+    for name in ("skip_unsent_w4a16_input_scales", "preserve_moe_reload_scales"):
+        monkeypatch.setattr(
+            patch_mod,
+            name,
+            lambda target, name=name: calls.append((name, target)),
+        )
 
     worker.load_model(load_dummy_weights=True)
 
     assert calls == [
         ("load", True),
+        ("skip_unsent_w4a16_input_scales", model),
         ("preserve_moe_reload_scales", model),
     ]
 

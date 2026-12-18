@@ -25,6 +25,9 @@ import yaml
 from omegaconf import DictConfig, OmegaConf
 from pydantic import BaseModel, ValidationError
 
+from nemo_rl.algorithms.cross_tokenizer_distillation import (
+    MasterConfig as XTokenOffPolicyDistillationMasterConfig,
+)
 from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
 from nemo_rl.algorithms.dpo import MasterConfig as DPOMasterConfig
 from nemo_rl.algorithms.grpo import (
@@ -47,9 +50,6 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     validate_single_controller_config,
 )
 from nemo_rl.algorithms.single_controller_utils.simulator import SimulatorConfig
-from nemo_rl.algorithms.xtoken_off_policy_distillation import (
-    MasterConfig as XTokenOffPolicyDistillationMasterConfig,
-)
 from nemo_rl.config import EntryPoint, check_unsupported_feature
 from nemo_rl.evals.eval import MasterConfig as EvalMasterConfig
 from nemo_rl.experience.interfaces import DEFAULT_POLICY_FAILURE_KINDS
