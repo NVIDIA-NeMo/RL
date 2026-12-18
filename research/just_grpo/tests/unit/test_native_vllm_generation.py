@@ -19,11 +19,11 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-
 from just_grpo.generation.reference_vllm import (
-    ReferenceVllmWorkerImpl,
     ReferenceVllmAsyncWorkerImpl,
+    ReferenceVllmWorkerImpl,
 )
+
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.generation.vllm.vllm_worker import VllmGenerationWorkerImpl
 
@@ -106,6 +106,7 @@ def test_context_reserves_diffusion_canvas_and_delegates_output_packing(
 @pytest.mark.parametrize("max_model_len", [47, 48])
 def test_async_context_check_and_native_stream_delegation(monkeypatch, max_model_len):
     import asyncio
+
     from nemo_rl.models.generation.vllm.vllm_worker_async import (
         VllmAsyncGenerationWorkerImpl,
     )

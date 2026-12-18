@@ -4,11 +4,12 @@ This comparison variant uses Bridge PR #6801 and the standard equal-half block
 mask, with padding excluded from attention. It preserves original clean tokens
 and logical positions and scores all response blocks in parallel.
 
-The RL base is `95095b7124f9b2526c12be772b04fac918ba0a47`. Bridge is
+## Original verification before the December 18 rebase
+
+The RL base was `95095b7124f9b2526c12be772b04fac918ba0a47`. Bridge was
 `b9cef7c50612809089d50e7ee3270a005c3343a7`, based on
 `e7a6dbfec036e2877a2bf785df94475b1b6c5eb7`, with Core
-`e0a4bfed7f1e233b857187ceff0104645858d7d1`. These are the same upstream
-baselines used by the original PRs; rebasing onto newer main is separate.
+`e0a4bfed7f1e233b857187ceff0104645858d7d1`. The following results apply to those revisions.
 
 ## Checks
 

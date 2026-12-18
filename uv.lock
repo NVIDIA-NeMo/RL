@@ -136,8 +136,8 @@ requires-dist = ["torch", "packaging", "ninja", "causal-conv1d"]
 
 [[manifest.dependency-metadata]]
 name = "nvidia-resiliency-ext"
-version = "0.7.0"
-requires-dist = ["defusedxml", "fastapi>=0.100", "grpcio>=1.76,<2", "grpcio-tools>=1.76,<2", "httpx>=0.24", "mcp>=1.28.1,<2 ; extra == 'attribution'", "numpy>=1.26", "nvidia-ml-py>=12.570.86", "packaging", "protobuf>=4.22", "psutil>=6", "pydantic>=2", "pydantic-settings>=2", "pyyaml", "setproctitle>=1.3 ; extra == 'attribution'", "slack-bolt>=1.23 ; extra == 'attribution'", "slack-sdk>=3.35 ; extra == 'attribution'", "slowapi>=0.1.9", "torch>=2.3", "uvicorn[standard]>=0.20"]
+version = "0.7.1"
+requires-dist = ["defusedxml", "fastapi>=0.100", "grpcio>=1.76,<2", "grpcio-tools>=1.76,<2", "httpx>=0.24", "mcp>=1.28.1,<2 ; extra == 'attribution'", "numpy>=1.26", "nvidia-ml-py>=12.570.86", "packaging", "protobuf>=4.22", "psutil>=6", "pydantic>=2", "pydantic-settings>=2", "pyjwt[crypto]>=2.14 ; extra == 'attribution'", "pyyaml", "setproctitle>=1.3 ; extra == 'attribution'", "slack-bolt>=1.23 ; extra == 'attribution'", "slack-sdk>=3.35 ; extra == 'attribution'", "slowapi>=0.1.9", "torch>=2.9", "typing-extensions>=4.5", "uvicorn[standard]>=0.20"]
 provides-extras = ["attribution"]
 
 [[manifest.dependency-metadata]]
@@ -1918,7 +1918,7 @@ wheels = [
 
 [[package]]
 name = "flash-attn-4"
-version = "4.0.0b33"
+version = "4.0.0b34"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
     "platform_machine == 'x86_64' and sys_platform == 'linux'",
@@ -1933,9 +1933,9 @@ dependencies = [
     { name = "torch-c-dlpack-ext" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/0c/d8/f5f957549afcb25890519e7423df697b17e4f8f90df41fc721552558f6fe/flash_attn_4-4.0.0b33.tar.gz", hash = "sha256:fcd43af2f4bde45b19f4f601002d9250cc93f1908a74345a056479f1f0e1c9ac", size = 493675, upload-time = "2026-09-30T08:22:22.672Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/77/4b/846fc5e941f4116185e268c6eb77c3d430736558239dd23bd941a6a293c1/flash_attn_4-4.0.0b34.tar.gz", hash = "sha256:93118237c0d2e80b76bedd4e3c8b21a780d3119a42868ea26b974ae88d36b277", size = 481444, upload-time = "2026-10-07T08:23:16.882Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f0/07/0dffc2de0357396f077b909f10d2f25a25e177c3f881ba345b95d5fd183c/flash_attn_4-4.0.0b33-py3-none-any.whl", hash = "sha256:7ffbb0c2e2a03ee0ba7f00997d5dbcfcd0ab22cbcbccbe2c9195527583ce14e4", size = 522100, upload-time = "2026-09-30T08:22:20.844Z" },
+    { url = "https://files.pythonhosted.org/packages/ea/8d/013d95d7dfa0231e0bb9d1515a8c9634245270244dc3d0b5bd64b3b942ca/flash_attn_4-4.0.0b34-py3-none-any.whl", hash = "sha256:776bd6f187f9b116811e450caaa59ae331c6a3d50970c1f226e41438cdec9f95", size = 509530, upload-time = "2026-10-07T08:23:15.462Z" },
 ]
 
 [package.optional-dependencies]
@@ -3723,7 +3723,7 @@ dev = [
     { name = "emerging-optimizers" },
     { name = "fast-hadamard-transform" },
     { name = "fastapi", extra = ["standard"], marker = "extra == 'extra-7-nemo-rl-mcore' or (extra == 'extra-7-nemo-rl-automodel' and extra == 'extra-7-nemo-rl-sglang') or (extra == 'extra-7-nemo-rl-automodel' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-automodel' and extra == 'extra-7-nemo-rl-vllm') or (extra == 'extra-7-nemo-rl-modelopt' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-nemo-gym' and extra == 'extra-7-nemo-rl-sglang') or (extra == 'extra-7-nemo-rl-nemo-gym' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-nvrx' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-sglang' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-sglang' and extra == 'extra-7-nemo-rl-vllm') or (extra == 'extra-7-nemo-rl-trtllm' and extra == 'extra-7-nemo-rl-vllm')" },
-    { name = "flash-attn-4", version = "4.0.0b33", source = { registry = "https://pypi.org/simple" }, extra = ["cu13"], marker = "extra == 'extra-7-nemo-rl-mcore' or (extra == 'extra-7-nemo-rl-automodel' and extra == 'extra-7-nemo-rl-sglang') or (extra == 'extra-7-nemo-rl-automodel' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-automodel' and extra == 'extra-7-nemo-rl-vllm') or (extra == 'extra-7-nemo-rl-modelopt' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-nemo-gym' and extra == 'extra-7-nemo-rl-sglang') or (extra == 'extra-7-nemo-rl-nemo-gym' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-nvrx' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-sglang' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-sglang' and extra == 'extra-7-nemo-rl-vllm') or (extra == 'extra-7-nemo-rl-trtllm' and extra == 'extra-7-nemo-rl-vllm')" },
+    { name = "flash-attn-4", version = "4.0.0b34", source = { registry = "https://pypi.org/simple" }, extra = ["cu13"], marker = "extra == 'extra-7-nemo-rl-mcore' or (extra == 'extra-7-nemo-rl-automodel' and extra == 'extra-7-nemo-rl-sglang') or (extra == 'extra-7-nemo-rl-automodel' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-automodel' and extra == 'extra-7-nemo-rl-vllm') or (extra == 'extra-7-nemo-rl-modelopt' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-nemo-gym' and extra == 'extra-7-nemo-rl-sglang') or (extra == 'extra-7-nemo-rl-nemo-gym' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-nvrx' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-sglang' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-sglang' and extra == 'extra-7-nemo-rl-vllm') or (extra == 'extra-7-nemo-rl-trtllm' and extra == 'extra-7-nemo-rl-vllm')" },
     { name = "flashinfer-python", version = "0.7.6", source = { registry = "https://flashinfer.ai/whl/" } },
     { name = "hypercorn" },
     { name = "liger-kernel" },
@@ -4457,7 +4457,7 @@ mcore = [
     { name = "cupy-cuda13x" },
     { name = "deep-ep" },
     { name = "flash-attn" },
-    { name = "flash-attn-4", version = "4.0.0b33", source = { registry = "https://pypi.org/simple" } },
+    { name = "flash-attn-4", version = "4.0.0b34", source = { registry = "https://pypi.org/simple" } },
     { name = "flash-mla" },
     { name = "flashinfer-cubin", version = "0.7.6", source = { registry = "https://flashinfer.ai/whl/" } },
     { name = "flashinfer-jit-cache", version = "0.7.6+cu130", source = { registry = "https://flashinfer.ai/whl/cu130" } },
@@ -5760,8 +5760,8 @@ wheels = [
 
 [[package]]
 name = "nvidia-resiliency-ext"
-version = "0.7.0"
-source = { git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git?rev=ebf0352a82ca5699148ea10bec2b8eedd121e382#ebf0352a82ca5699148ea10bec2b8eedd121e382" }
+version = "0.7.1"
+source = { git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git?rev=19a1c8028ffc3686e9fc962c87a1cbf3ce75ad8c#19a1c8028ffc3686e9fc962c87a1cbf3ce75ad8c" }
 dependencies = [
     { name = "defusedxml", marker = "extra == 'extra-7-nemo-rl-automodel' or extra == 'extra-7-nemo-rl-mcore' or extra == 'extra-7-nemo-rl-modelopt' or extra == 'extra-7-nemo-rl-nemo-gym' or extra == 'extra-7-nemo-rl-nvrx' or extra == 'extra-7-nemo-rl-sglang' or extra != 'extra-7-nemo-rl-trtllm' or extra == 'extra-7-nemo-rl-vllm'" },
     { name = "fastapi", extra = ["standard"], marker = "extra == 'extra-7-nemo-rl-automodel' or extra == 'extra-7-nemo-rl-mcore' or extra == 'extra-7-nemo-rl-modelopt' or extra == 'extra-7-nemo-rl-nemo-gym' or extra == 'extra-7-nemo-rl-nvrx' or extra == 'extra-7-nemo-rl-sglang' or extra != 'extra-7-nemo-rl-trtllm' or extra == 'extra-7-nemo-rl-vllm'" },
@@ -5780,6 +5780,7 @@ dependencies = [
     { name = "torch", version = "2.11.0+cu130", source = { registry = "https://download.pytorch.org/whl/cu130" }, marker = "extra == 'extra-7-nemo-rl-sglang' or (extra == 'extra-7-nemo-rl-automodel' and extra == 'extra-7-nemo-rl-mcore') or (extra == 'extra-7-nemo-rl-automodel' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-automodel' and extra == 'extra-7-nemo-rl-vllm') or (extra == 'extra-7-nemo-rl-mcore' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-mcore' and extra == 'extra-7-nemo-rl-vllm') or (extra == 'extra-7-nemo-rl-modelopt' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-nemo-gym' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-nvrx' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-trtllm' and extra == 'extra-7-nemo-rl-vllm')" },
     { name = "torch", version = "2.13.0+cu130", source = { registry = "https://download.pytorch.org/whl/cu130" }, marker = "extra == 'extra-7-nemo-rl-automodel' or extra == 'extra-7-nemo-rl-mcore' or (extra == 'extra-7-nemo-rl-modelopt' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-nemo-gym' and extra == 'extra-7-nemo-rl-sglang') or (extra == 'extra-7-nemo-rl-nemo-gym' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-nvrx' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-sglang' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-sglang' and extra == 'extra-7-nemo-rl-vllm') or (extra == 'extra-7-nemo-rl-trtllm' and extra == 'extra-7-nemo-rl-vllm')" },
     { name = "torch", version = "2.14.0+cu130", source = { registry = "https://download.pytorch.org/whl/cu130" }, marker = "extra == 'extra-7-nemo-rl-vllm' or (extra == 'extra-7-nemo-rl-automodel' and extra == 'extra-7-nemo-rl-mcore') or (extra == 'extra-7-nemo-rl-automodel' and extra == 'extra-7-nemo-rl-sglang') or (extra == 'extra-7-nemo-rl-automodel' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-mcore' and extra == 'extra-7-nemo-rl-sglang') or (extra == 'extra-7-nemo-rl-mcore' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-modelopt' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-nemo-gym' and extra == 'extra-7-nemo-rl-sglang') or (extra == 'extra-7-nemo-rl-nemo-gym' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-nvrx' and extra == 'extra-7-nemo-rl-trtllm') or (extra == 'extra-7-nemo-rl-sglang' and extra == 'extra-7-nemo-rl-trtllm') or (extra != 'extra-7-nemo-rl-automodel' and extra != 'extra-7-nemo-rl-mcore' and extra != 'extra-7-nemo-rl-sglang' and extra != 'extra-7-nemo-rl-trtllm')" },
+    { name = "typing-extensions", marker = "extra == 'extra-7-nemo-rl-automodel' or extra == 'extra-7-nemo-rl-mcore' or extra == 'extra-7-nemo-rl-modelopt' or extra == 'extra-7-nemo-rl-nemo-gym' or extra == 'extra-7-nemo-rl-nvrx' or extra == 'extra-7-nemo-rl-sglang' or extra != 'extra-7-nemo-rl-trtllm' or extra == 'extra-7-nemo-rl-vllm'" },
     { name = "uvicorn", extra = ["standard"], marker = "extra == 'extra-7-nemo-rl-automodel' or extra == 'extra-7-nemo-rl-mcore' or extra == 'extra-7-nemo-rl-modelopt' or extra == 'extra-7-nemo-rl-nemo-gym' or extra == 'extra-7-nemo-rl-nvrx' or extra == 'extra-7-nemo-rl-sglang' or extra != 'extra-7-nemo-rl-trtllm' or extra == 'extra-7-nemo-rl-vllm'" },
 ]
 
@@ -5798,12 +5799,14 @@ requires-dist = [
     { name = "psutil", specifier = ">=6" },
     { name = "pydantic", specifier = ">=2" },
     { name = "pydantic-settings", specifier = ">=2" },
+    { name = "pyjwt", extras = ["crypto"], marker = "extra == 'attribution'", specifier = ">=2.14" },
     { name = "pyyaml" },
     { name = "setproctitle", marker = "extra == 'attribution'", specifier = ">=1.3" },
     { name = "slack-bolt", marker = "extra == 'attribution'", specifier = ">=1.23" },
     { name = "slack-sdk", marker = "extra == 'attribution'", specifier = ">=3.35" },
     { name = "slowapi", specifier = ">=0.1.9" },
-    { name = "torch", specifier = ">=2.3" },
+    { name = "torch", specifier = ">=2.9" },
+    { name = "typing-extensions", specifier = ">=4.5" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.20" },
 ]
 provides-extras = ["attribution"]

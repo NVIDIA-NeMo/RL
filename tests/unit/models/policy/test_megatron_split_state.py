@@ -125,6 +125,8 @@ def _make_worker(loss_type):
     # Lazy import so the module-level mcore imports happen inside the
     # mcore-marked test process.
     from nemo_rl.models.policy.workers.megatron_policy_worker import (
+        LogprobsPostProcessor,
+        LossPostProcessor,
         MegatronPolicyWorkerImpl,
     )
 
@@ -167,11 +169,7 @@ def _make_worker(loss_type):
     w.cp_size = 1
     w.sampling_params = None
     w.prepare_microbatch_fn = None
-    from nemo_rl.models.policy.workers.megatron_policy_worker import LossPostProcessor
-
     w.loss_postprocessor_factory = LossPostProcessor
-    from nemo_rl.models.megatron.train import LogprobsPostProcessor
-
     w.logprobs_postprocessor_factory = LogprobsPostProcessor
     w.draft_model = None
     w.defer_fp32_logits = False
@@ -2337,7 +2335,7 @@ class TestReplicatedLogprobResult:
                 f"{WORKER_MOD}.get_microbatch_iterator",
                 return_value=(iter(()), 1, 1, 4, 4),
             ),
-            patch(f"{WORKER_MOD}.LogprobsPostProcessor"),
+            patch.object(w, "logprobs_postprocessor_factory"),
             patch(f"{WORKER_MOD}._should_use_router_replay", return_value=False),
             patch(
                 f"{WORKER_MOD}.megatron_forward_backward",

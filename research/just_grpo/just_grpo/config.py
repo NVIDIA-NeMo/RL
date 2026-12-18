@@ -238,7 +238,7 @@ def validate_config(config: "DictConfig") -> JustGRPOConfig:
         )
     if (
         loss.use_kl_in_reward
-        or not loss.token_level_loss
+        or loss.normalization not in (None, "global_token_mean")
         or loss.sequence_level_importance_ratios
         or loss.positive_example_nll_weight != 0
     ):

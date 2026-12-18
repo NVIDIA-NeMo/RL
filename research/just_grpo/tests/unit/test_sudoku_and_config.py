@@ -127,6 +127,8 @@ def test_validation_inherits_training_decoder(tmp_path):
         ),
         ({"policy": {"automodel_cfg": {"enabled": True}}}, "Automodel"),
         ({"policy": {"megatron_cfg": {"enabled": False}}}, "Megatron training backend"),
+        ({"loss_fn": {"normalization": "sequence_mean"}}, "token-level loss"),
+        ({"loss_fn": {"normalization": "group_token_mean"}}, "token-level loss"),
         ({"loss_fn": {"use_kl_in_reward": True}}, "reward-side KL"),
         ({"loss_fn": {"force_on_policy_ratio": True}}, "recomputed prev_logprobs"),
         ({"just_grpo": {"old_logprobs": "generation"}}, "Extra inputs"),
