@@ -35,6 +35,8 @@ def _no_host_ucx_env(monkeypatch):
     # Every disagg engine runs configure_kv_transfer_ucx_env; keep the runner's
     # UCX env and sysfs out of it, and undo what it writes.
     monkeypatch.setattr(ucx_env, "rdma_rails", lambda: [])
+    for backend in ("NIXL", "UCX", "MOONCAKE", "MPI"):
+        monkeypatch.delenv(f"TRTLLM_USE_{backend}_KVCACHE", raising=False)
     for var in ("UCX_TLS", "UCX_IB_GID_INDEX", "UCX_NET_DEVICES"):
         monkeypatch.setenv(var, "")
         monkeypatch.delenv(var)
@@ -317,11 +319,13 @@ def recorded_async_llm(monkeypatch):
     """Stub tensorrt_llm so the worker's constructor can run without a GPU.
 
     Returns the ``AsyncLLM`` mock; its call kwargs are what the engine would
-    have been built with. The llm_args config classes just record their kwargs.
+    have been built with. Keep the real transceiver config for backend resolution.
     """
     import importlib
     import sys
     import types
+
+    from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
 
     # ray.util re-exports the placement_group *function* under the module's
     # name, so attribute access would patch the wrong object.
@@ -334,8 +338,8 @@ def recorded_async_llm(monkeypatch):
     trt.AsyncLLM = async_llm
     trt.SamplingParams = object
     llm_args = types.ModuleType("tensorrt_llm.llmapi.llm_args")
+    llm_args.CacheTransceiverConfig = CacheTransceiverConfig
     for name in (
-        "CacheTransceiverConfig",
         "CudaGraphConfig",
         "KvCacheConfig",
         "SchedulerConfig",
@@ -385,7 +389,9 @@ def test_a_disaggregated_engine_gets_the_default_cache_transceiver(
     # every context leg comes back without disaggregated_params.
     kwargs = _engine_kwargs(recorded_async_llm, _disagg_worker_config())
 
-    assert kwargs["cache_transceiver_config"].kwargs == {"backend": "DEFAULT"}
+    assert kwargs["cache_transceiver_config"].model_dump(exclude_unset=True) == {
+        "backend": "DEFAULT"
+    }
 
 
 def test_an_explicit_cache_transceiver_config_is_not_overridden(recorded_async_llm):
@@ -429,7 +435,7 @@ def test_disagg_in_flight_default_cache_transceiver_uses_cpp_runtime(
     kwargs = _engine_kwargs(recorded_async_llm, cfg)
 
     assert kwargs["kv_cache_config"].kwargs["use_kv_cache_manager_v2"] is False
-    assert kwargs["cache_transceiver_config"].kwargs == {
+    assert kwargs["cache_transceiver_config"].model_dump(exclude_unset=True) == {
         "backend": "DEFAULT",
         "transceiver_runtime": "CPP",
     }
@@ -596,6 +602,16 @@ def test_a_disaggregated_engine_fixes_ucx_tls_before_the_engine_starts(
     _engine_kwargs(recorded_async_llm, _disagg_worker_config(trtllm_kwargs))
 
     assert seen["UCX_TLS"] == NIXL_UCX_TLS
+
+
+def test_default_cpp_transceiver_respects_legacy_ucx(recorded_async_llm, monkeypatch):
+    monkeypatch.setenv("TRTLLM_USE_UCX_KVCACHE", "1")
+    monkeypatch.setenv("UCX_TLS", "tcp")
+    cfg = _disagg_worker_config({"kv_cache_config": {"use_kv_cache_manager_v2": False}})
+
+    _engine_kwargs(recorded_async_llm, cfg)
+
+    assert os.environ["UCX_TLS"] == "tcp"
 
 
 def test_an_aggregated_engine_leaves_ucx_tls_alone(recorded_async_llm, monkeypatch):

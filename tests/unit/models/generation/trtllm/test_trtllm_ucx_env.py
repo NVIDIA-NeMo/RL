@@ -32,6 +32,8 @@ pytestmark = pytest.mark.trtllm
 def _no_host_rails(monkeypatch):
     # Keep the host's real sysfs out of every test; RoCE tests fake their own.
     monkeypatch.setattr(ucx_env, "rdma_rails", lambda: [])
+    for backend in ("NIXL", "UCX", "MOONCAKE", "MPI"):
+        monkeypatch.delenv(f"TRTLLM_USE_{backend}_KVCACHE", raising=False)
     # setenv-then-delenv makes monkeypatch restore these after the test, even
     # when the code under test sets them on an env that did not have them.
     for var in ("UCX_TLS", "UCX_IB_GID_INDEX", "UCX_NET_DEVICES"):
@@ -73,6 +75,18 @@ def test_a_tcp_only_ucx_tls_is_replaced_for_nixl(monkeypatch, transceiver_cfg):
     monkeypatch.setenv("UCX_TLS", "tcp")
 
     configure_kv_transfer_ucx_env(transceiver_cfg)
+
+    assert os.environ["UCX_TLS"] == NIXL_UCX_TLS
+
+
+@pytest.mark.parametrize("backend", ["DEFAULT", "NIXL"])
+def test_nixl_takes_priority_over_legacy_ucx(monkeypatch, backend):
+    monkeypatch.setenv("TRTLLM_USE_UCX_KVCACHE", "1")
+    if backend == "DEFAULT":
+        monkeypatch.setenv("TRTLLM_USE_NIXL_KVCACHE", "1")
+    monkeypatch.setenv("UCX_TLS", "tcp")
+
+    configure_kv_transfer_ucx_env({"backend": backend})
 
     assert os.environ["UCX_TLS"] == NIXL_UCX_TLS
 
@@ -172,13 +186,46 @@ def _fake_roce_host(monkeypatch, tmp_path, rails, tables):
     monkeypatch.setenv("UCX_NET_DEVICES", "eth0")
 
 
-def test_roce_rails_get_their_routable_gid_and_device_list(monkeypatch, tmp_path):
+@pytest.mark.parametrize("tls", [None, "tcp", "all", "rc,cuda_copy", "^tcp"])
+def test_roce_rails_get_their_routable_gid_and_device_list(monkeypatch, tmp_path, tls):
     _fake_roce_host(monkeypatch, tmp_path, ["mlx5_0", "mlx5_1"], [_OCI_RAIL_GIDS] * 2)
+    if tls is not None:
+        monkeypatch.setenv("UCX_TLS", tls)
 
     configure_kv_transfer_ucx_env({"backend": "NIXL"})
 
     assert os.environ["UCX_IB_GID_INDEX"] == "3"
     assert os.environ["UCX_NET_DEVICES"] == "mlx5_0:1,mlx5_1:1"
+
+
+@pytest.mark.parametrize(
+    "tls", ["tcp,cuda_copy", r"\tcp,cuda", "^ib,gdr_copy", "rc,tcp,cuda_copy"]
+)
+def test_roce_keeps_tcp_devices_but_sets_the_gid_when_tcp_is_allowed(
+    monkeypatch, tmp_path, tls
+):
+    _fake_roce_host(monkeypatch, tmp_path, ["mlx5_0"], [_OCI_RAIL_GIDS])
+    monkeypatch.setenv("UCX_TLS", tls)
+
+    configure_kv_transfer_ucx_env({"backend": "NIXL"})
+
+    assert os.environ["UCX_TLS"] == tls
+    assert os.environ["UCX_NET_DEVICES"] == "eth0"
+    # rc listed beside tcp still needs the routable GID to cross nodes.
+    assert os.environ["UCX_IB_GID_INDEX"] == "3"
+
+
+@pytest.mark.parametrize("backend", ["UCX", "MOONCAKE", "MPI"])
+def test_default_respects_legacy_backend_selection(monkeypatch, tmp_path, backend):
+    _fake_roce_host(monkeypatch, tmp_path, ["mlx5_0"], [_OCI_RAIL_GIDS])
+    monkeypatch.setenv(f"TRTLLM_USE_{backend}_KVCACHE", "1")
+    monkeypatch.setenv("UCX_TLS", "tcp")
+
+    configure_kv_transfer_ucx_env({"backend": "DEFAULT", "transceiver_runtime": "CPP"})
+
+    assert os.environ["UCX_TLS"] == "tcp"
+    assert os.environ["UCX_NET_DEVICES"] == "eth0"
+    assert "UCX_IB_GID_INDEX" not in os.environ
 
 
 @pytest.mark.parametrize(
@@ -190,11 +237,13 @@ def test_roce_rails_get_their_routable_gid_and_device_list(monkeypatch, tmp_path
         [_OCI_RAIL_GIDS, _OCI_RAIL_GIDS[:2] + [("RoCE v2", _OCI_RAIL_GIDS[3][1])]],
         # No rail has a routable GID.
         [_OCI_RAIL_GIDS[:2], _OCI_RAIL_GIDS[:2]],
+        # Both rails have index 5, but only the first also has index 3.
+        [_OCI_RAIL_GIDS + _OCI_RAIL_GIDS[2:], _OCI_RAIL_GIDS[:2] + _OCI_RAIL_GIDS],
     ],
-    ids=["one-unroutable", "different-indices", "no-routable-gid"],
+    ids=["one-unroutable", "different-indices", "no-routable-gid", "later-match"],
 )
-def test_rails_without_one_common_routable_gid_are_left_alone(
-    monkeypatch, tmp_path, tables
+def test_rails_without_matching_first_routable_indices_are_left_alone(
+    monkeypatch, tmp_path, tables, caplog
 ):
     _fake_roce_host(monkeypatch, tmp_path, ["mlx5_0", "mlx5_1"], tables)
 
@@ -202,6 +251,7 @@ def test_rails_without_one_common_routable_gid_are_left_alone(
 
     assert "UCX_IB_GID_INDEX" not in os.environ
     assert os.environ["UCX_NET_DEVICES"] == "eth0"
+    assert "first routable RoCE v2 GID" in caplog.text
 
 
 def test_a_user_gid_index_is_kept(monkeypatch, tmp_path):
