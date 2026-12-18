@@ -775,6 +775,36 @@ def test_configure_real_quant_requires_valid_policy_config(
         )
 
 
+@pytest.mark.parametrize("kv_cache_dtype", [None, "auto", "fp8_per_token_head"])
+def test_configure_real_quant_kv_rejects_explicit_cache_dtype(
+    monkeypatch, kv_cache_dtype
+):
+    worker_mod = pytest.importorskip(
+        "nemo_rl.modelopt.models.generation.vllm_quant_worker"
+    )
+    kv_module = types.ModuleType("nemo_rl.modelopt.models.generation.vllm_quant_kv")
+    kv_module.register_modelopt_kv_configs = lambda: None
+    monkeypatch.setitem(sys.modules, kv_module.__name__, kv_module)
+    llm_kwargs = {
+        "hf_overrides": {
+            "quantization_config": {
+                "quant_method": "modelopt",
+                "kv_cache_scheme": {"type": "float", "num_bits": 8, "dynamic": False},
+            }
+        }
+    }
+    if kv_cache_dtype is not None:
+        llm_kwargs["kv_cache_dtype"] = kv_cache_dtype
+    configure = lambda: worker_mod._configure_quant_engine_kwargs(  # noqa: E731
+        {"quant_cfg": None, "real_quant": True}, llm_kwargs
+    )
+    if kv_cache_dtype == "fp8_per_token_head":
+        with pytest.raises(ValueError, match="auto or omitted"):
+            configure()
+    else:
+        configure()
+
+
 def _real_quant_policy_cfg(**overrides):
     """Minimal policy config that passes the static real-quant checks."""
     cfg = {
@@ -1369,16 +1399,25 @@ def test_real_quant_kv_refit_wraps_transport_and_marks_failure(
     def refit_kv_scales(
         model_runner: object, *, on_scales_changed: Callable[[], None]
     ) -> Iterator[None]:
+        assert model_runner is extension.model_runner
+        assert on_scales_changed is extension._on_kv_scales_changed
         entered.append(True)
+        assert not transfers
         yield
+        assert transfers == [args]
         raise failure
+
+    transfers: list[tuple[bool, ...]] = []
+
+    def transfer(worker: object, *values: bool) -> bool:
+        assert worker is extension
+        transfers.append(values)
+        return True
 
     kv_module = types.ModuleType("nemo_rl.modelopt.models.generation.vllm_quant_kv")
     kv_module.refit_kv_scales = refit_kv_scales
     monkeypatch.setitem(sys.modules, kv_module.__name__, kv_module)
-    monkeypatch.setattr(
-        backend.VllmInternalWorkerExtension, method, lambda self, *a: True
-    )
+    monkeypatch.setattr(backend.VllmInternalWorkerExtension, method, transfer)
     monkeypatch.setattr(
         backend.VllmQuantInternalWorkerExtension,
         "_modelopt_kv_cache_format",

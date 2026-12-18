@@ -27,7 +27,11 @@ MODELOPT_REAL_QUANT_REFIT_TIMEOUT_MS = 600_000
 
 
 def modelopt_kv_cache_format(config: dict[str, Any]) -> str | None:
-    """Read the symmetric KV format from canonical ModelOpt metadata."""
+    """Read the symmetric KV format from canonical ModelOpt metadata.
+
+    The input is what ModelOpt's ``build_hf_quantization_config`` exports;
+    ``test_policy_export_selects_native_kv_dtype`` checks that contract.
+    """
     # ModelOpt writes kv_cache_quant_algo instead of kv_cache_scheme for per-layer
     # formats; reading only the scheme would silently fall back to a BF16 cache.
     if (algo := config.get("kv_cache_quant_algo")) is not None:

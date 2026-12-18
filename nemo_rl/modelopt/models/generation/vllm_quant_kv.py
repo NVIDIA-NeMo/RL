@@ -145,19 +145,20 @@ def validate_kv_refit_plan(
 ) -> None:
     """Reject a KV refit plan at setup, before any transfer can wait on it.
 
-    Every standard attention layer needs Q/K/V scales: vLLM's KV-cache dtype
-    is global, so a layer without them would read vLLM's default scales.
+    The pinned ModelOpt export and loader use one KV format across standard
+    attention layers, so each layer needs Q/K/V scales; a layer without them
+    would read vLLM's default scales.
     """
     model, layers = _attention_layers(model_runner)
     if any(isinstance(layer, MLAAttention) for layer in model.modules()):
         raise NotImplementedError("ModelOpt KV refit does not support MLA attention")
     dtype_prefix = "fp8" if kv_format == "FP8" else "nvfp4"
-    if any(
-        not layer.kv_cache_dtype.startswith(dtype_prefix) for layer in layers.values()
-    ):
-        raise ValueError(
-            "Native KV-cache dtype does not match the policy's ModelOpt metadata"
-        )
+    for name, layer in layers.items():
+        if not layer.kv_cache_dtype.startswith(dtype_prefix):
+            raise ValueError(
+                f"Native KV-cache dtype {layer.kv_cache_dtype!r} on {name} "
+                f"does not match the policy's {kv_format} format"
+            )
     mapper = model_runner.vllm_config.quant_config.get_cache_scale_mapper()
     if (hf_mapper := getattr(model, "hf_to_vllm_mapper", None)) is not None:
         mapper = hf_mapper | mapper
@@ -222,8 +223,15 @@ def refit_kv_scales(
             if buffers
             else torch.empty(0)
         )
-        if not bool(torch.all(torch.isfinite(after) & (after > 0))):
-            raise ValueError("Refitted attention scales must be finite and positive")
+        valid = torch.isfinite(after) & (after > 0)
+        if not bool(valid.all()):
+            # The snapshot stores Q, K and V in order for each layer.
+            layer_index, axis = divmod(int((~valid).nonzero()[0, 0]), 3)
+            raise ValueError(
+                "Refitted attention scales must be finite and positive; got "
+                f"{after[3 * layer_index + axis].item()} for "
+                f"{list(layers)[layer_index]}.{'qkv'[axis]}_scale"
+            )
         # Fused attention also caches the output projection's input scale.
         # That weight-side scale can change even with constant KV scales.
         changed = not torch.equal(before, after) or bool(

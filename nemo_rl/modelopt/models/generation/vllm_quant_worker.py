@@ -70,6 +70,13 @@ def _configure_quant_engine_kwargs(
             )
         # Reject unsupported KV metadata before vLLM starts.
         if modelopt_kv_cache_format(quantization_config) is not None:
+            # An explicit dtype, such as fp8_per_token_head, would replace the
+            # policy's static scales with vLLM's dynamic ones.
+            if (dtype := llm_kwargs.get("kv_cache_dtype", "auto")) != "auto":
+                raise ValueError(
+                    "ModelOpt KV refit requires generation.vllm_kwargs.kv_cache_dtype "
+                    f"to be auto or omitted, got {dtype!r}"
+                )
             # Register before vLLM builds ModelConfig, not after loading weights.
             from nemo_rl.modelopt.models.generation.vllm_quant_kv import (
                 register_modelopt_kv_configs,

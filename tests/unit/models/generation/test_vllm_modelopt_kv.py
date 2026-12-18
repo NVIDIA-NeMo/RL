@@ -54,6 +54,22 @@ def test_modelopt_fp8_metadata_does_not_require_an_unexported_strategy() -> None
     )
 
 
+@pytest.mark.vllm
+@pytest.mark.parametrize(
+    ("kv_format", "dtype"), [("FP8", "fp8_e4m3"), ("NVFP4", "nvfp4")]
+)
+def test_policy_export_selects_native_kv_dtype(kv_format: str, dtype: str) -> None:
+    # The metadata the policy exports, not a handwritten fixture.
+    export = pytest.importorskip("modelopt.torch.export.quantized_weight_export")
+    from vllm.utils.torch_utils import get_kv_cache_quant_algo_string
+
+    config = export.build_hf_quantization_config(
+        {"self_attn.q_proj.weight": None}, kv_cache_formats=[kv_format]
+    )
+    assert modelopt_kv_cache_format(config) == kv_format
+    assert get_kv_cache_quant_algo_string(config) == dtype
+
+
 @pytest.mark.parametrize(
     "scheme", ["FP8_K_NVFP4_V", {"num_bits": 4}, {"num_bits": 8, "dynamic": True}]
 )
@@ -297,6 +313,19 @@ def test_kv_refit_plan_is_rejected_at_setup(case: str, error: str) -> None:
         torch.nn.Module.__init__(runner.model.mla)
     with pytest.raises((ValueError, NotImplementedError), match=error):
         module.validate_kv_refit_plan(runner, info, "FP8")
+
+
+@pytest.mark.vllm
+@pytest.mark.parametrize("scale", [0.0, float("inf"), float("nan")])
+def test_refit_rejects_invalid_scale_before_recapture(scale: float) -> None:
+    module = _native_module()
+    runner, layer = _runner(module, "FP8")
+    with pytest.raises(ValueError, match=r"self_attn\.attn\.k_scale"):
+        with module.refit_kv_scales(
+            runner, on_scales_changed=lambda: pytest.fail("invalid scale accepted")
+        ):
+            # In place, so the storage check passes and the value check runs.
+            layer._k_scale.fill_(scale)
 
 
 def _distributed_refit_worker(
