@@ -20,10 +20,12 @@ uv run examples/run_single_controller.py --config <your-sc.yaml>
 
 ### AutoModel full-batch baseline
 
-AutoModel supports the initial text GRPO baseline: dense and MoE full-parameter FSDP2, TP=1, CP>=1, fixed microbatches, disaggregated async vLLM, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step` for full-batch execution.
+AutoModel supports the initial text GRPO baseline: dense and MoE full-parameter FSDP2, TP=1, CP>=1, fixed microbatches, disaggregated async vLLM or SGLang, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step` for full-batch execution.
 Packing, dynamic batching, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, dynamic sampling, and token capture are not enabled in this stage.
 Both prompt-drop budgets must be zero.
 Explicit unsupported settings fail at setup.
+
+With the current SGLang pin (`sglang-miles@3003d70f`), BF16 MoE models that auto-select `flashinfer_trtllm` on GB200 (for example, Qwen3/Qwen3.5, NemotronH, and GLM-4 MoE) require `policy.generation.sglang_cfg.moe_runner_backend: triton` for hot refit.
 
 Expert parallelism uses the existing AutoModel MoE path; SC does not impose EP=1.
 Configure `policy.automodel_cfg.expert_parallel_size` and a compatible dispatcher for the model and allocated training GPUs.
@@ -660,10 +662,10 @@ The SC path is still under active development. Feature gaps are tracked in [issu
   Compaction, mixed image/video conversations, native audio, video token pruning, static tiling (`image_num_patches`), other processor families, and `token_capture.defer_routed_experts_to_policy: true` are not supported.
 - Multi-Teacher On-Policy Distillation (MOPD) is supported for text-only NeMo Gym rollouts; multimodal/VLM MOPD is not yet supported. See [Multi-Teacher On-Policy Distillation](/about/algorithms/mopd#running-mopd).
 - Multi-reward native environments (for example `math_multi_reward`) are supported: the rollout payload carries one `reward/<name>` column per reward component, and `total_reward` is their sum.
-- GDPO (`grpo.adv_estimator.name: gdpo`) is supported for multi-reward native environments and for NeMo Gym rollouts. See [GDPO](/guides/grpo#gdpo-group-reward-decoupled-normalization-policy-optimization-for-multi-reward-rl-optimization).
-  - Payload and batching: the rollout payload carries one `reward/<name>` column per reward component (for NeMo Gym, per entry of the verifier's `reward_components`), and the advantage stage reads every such column. SC preserves the verifier's scalar `reward` independently of the named scores. GDPO needs the full batch (see [Sampler modes](#sampler-modes)).
+- GDPO (`grpo.adv_estimator.name: gdpo`) is supported for multi-reward native environments and for NeMo Gym rollouts, with or without token capture. See [GDPO](/guides/grpo#gdpo-group-reward-decoupled-normalization-policy-optimization-for-multi-reward-rl-optimization).
+  - Payload and batching: the rollout payload carries one `reward/<name>` column per reward component (for NeMo Gym, per entry of the verifier's `reward_components`), and the advantage stage reads every such column. SC preserves the verifier's scalar `reward` independently of the named scores. With token capture the components travel with each rollout's receipt through the recovery ledger, and the finalizer publishes them on every row, placeholders included. GDPO needs the full batch (see [Sampler modes](#sampler-modes)).
   - Setup rejections:
-    - `token_capture.enabled: true` — token capture does not preserve per-component rewards.
+    - `token_capture.forest.enabled: true` — forest training requires token-level GRPO or PPO with GAE.
     - Scalar-only reward adjustments (`grpo.reward_shaping.enabled: true`, `grpo.length_penalty`, any `reward_penalties.penalize_*` flag, and active `env.nemo_gym.effort_levels`) — these adjust only the scalar reward, which GDPO does not read.
     - `loss_fn.use_kl_in_reward: true` with positive `loss_fn.reference_policy_kl_penalty` — GDPO does not apply KL to reward.
 - Train backend: Megatron supports the configurations described in this guide.
@@ -671,7 +673,7 @@ The SC path is still under active development. Feature gaps are tracked in [issu
 - Generation backend: vLLM, Megatron and SGLang generation are supported.
   - vLLM: non-colocated only. It can also serve through Dynamo (`policy.generation.dynamo: true`); see [Dynamo serving](/guides/dynamo-generation).
   - Megatron: both non-colocated and colocated modes.
-  - SGLang: non-colocated, native rollout path only. Setup requires `sglang_fault_tolerance_config.use_fault_tolerance: false`, `async_rl.generation_fleet_health.enabled: false` and `async_rl.generation_fleet_health.refit_timeout_s: null`; see [grpo_math_1B_sglang_single_controller.yaml](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/grpo_math_1B_sglang_single_controller.yaml).
+  - SGLang: non-colocated, native rollout path only, with either Megatron or AutoModel policy workers. Setup requires `sglang_fault_tolerance_config.use_fault_tolerance: false`, `async_rl.generation_fleet_health.enabled: false` and `async_rl.generation_fleet_health.refit_timeout_s: null`; see the [Megatron example](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/grpo_math_1B_sglang_single_controller.yaml) and [AutoModel example](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/grpo_math_1B_automodel_sglang_single_controller.yaml).
   - TRT-LLM has not been tested on SC.
 - [Training-time validation](#training-time-validation) is supported for GRPO with native environments or NeMo Gym and direct, non-colocated vLLM generation.
 - (PPO without `token_capture.forest.enabled`) Rollout drop budgets — `async_rl.rollout_failure.max_skipped_prompts` and `max_consecutive_dropped_prompts` must both be `0`. A drop shortens the step, but each critic epoch must contain exactly `value.train_global_batch_size` samples in either value-training mode, so setup rejects a non-zero budget. A Forest PPO critic trains on the step's actual row count, so a non-zero budget is accepted there. The resiliency layer stays available on GRPO.

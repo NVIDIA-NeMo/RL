@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Unit tests for ``nemo_rl/algorithms/xtoken_off_policy_distillation.py``.
+"""Unit tests for ``nemo_rl/algorithms/cross_tokenizer_distillation.py``.
 
 Mirrors the style of ``tests/unit/algorithms/test_distillation.py``:
 a single ``mock_xtoken_components`` fixture builds all the Ray/policy/
@@ -43,17 +43,21 @@ from omegaconf import OmegaConf
 from pydantic import ValidationError
 from torchdata.stateful_dataloader import StatefulDataLoader
 
-import nemo_rl.algorithms.xtoken_off_policy_distillation as xt_mod
-from nemo_rl.algorithms.loss.loss_functions import CrossTokenizerDistillationLossFn
-from nemo_rl.algorithms.xtoken_off_policy_distillation import (
+import nemo_rl.algorithms.cross_tokenizer_distillation as xt_mod
+from nemo_rl.algorithms.cross_tokenizer_distillation import (
     MasterConfig,
     TeacherConfig,
     _default_off_policy_distillation_save_state,
+    assert_teacher_student_batch_grid,
+    assert_xtoken_ipc_node_local,
     export_teacher_logits_and_pack,
     setup,
     validate,
     xtoken_non_student_seq_keys,
     xtoken_off_policy_distillation_train,
+)
+from nemo_rl.algorithms.loss.cross_tokenizer.projection_based import (
+    CrossTokenizerDistillationLossFn,
 )
 from nemo_rl.config import EntryPoint, check_unsupported_feature
 from nemo_rl.config.validation.unsupported_checks.policy import check_policy
@@ -347,7 +351,7 @@ def _patched_setup_call(master_config, *, student_vocab=32, teacher_vocab=24):
 def test_collator_cli_overrides_reach_setup(config_name: str) -> None:
     """Both documented recipes accept ordinary overrides before schema loading."""
     register_omegaconf_resolvers()
-    config_path = Path(__file__).resolve().parents[4] / "examples/configs" / config_name
+    config_path = Path(__file__).resolve().parents[3] / "examples/configs" / config_name
     loaded = load_config(config_path)
     overridden = parse_hydra_overrides(
         loaded,
@@ -527,6 +531,84 @@ def test_setup_val_dataloader_gating(
 
 
 # ---------------------------------------------------------------------------
+# Setup checks: batch grid and IPC node locality
+# ---------------------------------------------------------------------------
+
+
+class TestAssertTeacherStudentBatchGrid:
+    def _check(self, **kw):
+        args = dict(
+            global_batch_size=8,
+            student_gbs=8,
+            teacher_gbs=8,
+            student_dp=4,
+            teacher_dp=2,
+            student_mbs=1,
+            teacher_mbs=1,
+        )
+        args.update(kw)
+        assert_teacher_student_batch_grid(**args)
+
+    def test_valid_passes(self):
+        self._check()
+
+    def test_gbs_disagreement_raises(self):
+        with pytest.raises(AssertionError):
+            self._check(student_gbs=4)
+
+    def test_not_divisible_by_dp_raises(self):
+        with pytest.raises(AssertionError):
+            self._check(global_batch_size=6, student_gbs=6, teacher_gbs=6)
+
+    def test_not_divisible_by_mbs_raises(self):
+        with pytest.raises(AssertionError):
+            self._check(student_mbs=3)
+
+
+class TestAssertXtokenIpcNodeLocal:
+    def _check(self, **kw):
+        args = dict(
+            num_nodes=2,
+            gpus_per_node=4,
+            student_tp=2,
+            student_cp=2,
+            teacher_tp=2,
+            teacher_cp=2,
+            student_dp=1,
+            teacher_dp=1,
+        )
+        args.update(kw)
+        assert_xtoken_ipc_node_local(**args)
+
+    def test_single_node_always_ok(self):
+        # Even an otherwise-disallowed multi-node grid passes on one node.
+        self._check(num_nodes=1, student_dp=1, teacher_dp=2, teacher_tp=4, teacher_cp=2)
+
+    def test_multinode_matched_grid_ok(self):
+        self._check()
+
+    def test_multinode_mismatched_dp_raises(self):
+        with pytest.raises(AssertionError):
+            self._check(student_dp=1, teacher_dp=2)
+
+    def test_multinode_mismatched_group_raises(self):
+        with pytest.raises(AssertionError):
+            self._check(student_tp=1, teacher_tp=2)  # groups 2 vs 4
+
+    def test_multinode_group_exceeds_node_raises(self):
+        with pytest.raises(AssertionError):
+            self._check(
+                gpus_per_node=2, student_tp=2, student_cp=2, teacher_tp=2, teacher_cp=2
+            )  # group 4 > 2
+
+    def test_multinode_group_not_node_aligned_raises(self):
+        with pytest.raises(AssertionError):
+            self._check(
+                gpus_per_node=6, student_tp=2, student_cp=2, teacher_tp=2, teacher_cp=2
+            )  # 6 % 4 != 0
+
+
+# ---------------------------------------------------------------------------
 # Training loop: exit conditions
 # ---------------------------------------------------------------------------
 
@@ -565,9 +647,7 @@ def test_ft_save_period_triggers_periodic_saves(mock_xtoken_components):
     c.master_config.checkpointing.metric_name = None
     c.checkpointer.init_tmp_checkpoint.return_value = "/tmp/ft_ckpt_test/tmp_step"
 
-    with patch(
-        "nemo_rl.algorithms.xtoken_off_policy_distillation.save_dataloader_state"
-    ):
+    with patch("nemo_rl.algorithms.cross_tokenizer_distillation.save_dataloader_state"):
         _run_train(c)
 
     # ft_save_period=2 -> steps 2, 4; save_period=100 contributes only the last step (5).
@@ -598,9 +678,7 @@ def test_exit_on_timeout(mock_xtoken_components, capsys, tmp_path):
     )
 
     with (
-        patch(
-            "nemo_rl.algorithms.xtoken_off_policy_distillation.save_dataloader_state"
-        ),
+        patch("nemo_rl.algorithms.cross_tokenizer_distillation.save_dataloader_state"),
         patch.object(xt_mod, "TimeoutChecker") as mock_timeout_class,
     ):
         mock_timeout_instance = MagicMock()
@@ -682,6 +760,42 @@ def test_validate_collects_only_aggregate_metrics(mock_xtoken_components):
     assert "kl_common" not in metrics
     assert "l1_uncommon" not in metrics
     assert "kl_loss" not in metrics
+
+
+def test_validate_pads_ragged_batch_to_both_grids(mock_xtoken_components):
+    # Student grid 4 (DP 2 x MBS 2) and teacher grid 9 (DP 3 x MBS 3) tile together
+    # first at 36; one grid alone, or one dropped DP or MBS, pads to another size.
+    c = mock_xtoken_components
+    c.student_policy.data_parallel_size = 2
+    c.master_config.policy["train_micro_batch_size"] = 2
+    c.teacher_policy.data_parallel_size = 3
+    c.master_config.teachers[0].train_micro_batch_size = 3
+    batch = _make_batch(batch_size=5)
+    batch["input_ids"] = torch.arange(5).unsqueeze(1).repeat(1, 4)
+    val_dataloader = MagicMock(spec=StatefulDataLoader)
+    val_dataloader.__iter__ = lambda self: iter([batch])
+    exported = []
+
+    def _export(teacher_policies, loss_fn, padded, teacher_mbs, *, timer):
+        exported.append(padded)
+        return padded
+
+    with patch.object(xt_mod, "export_teacher_logits_and_pack", side_effect=_export):
+        validate(
+            c.student_policy,
+            [c.teacher_policy],
+            val_dataloader,
+            c.loss_fn,
+            c.master_config,
+            skip_keys=xtoken_non_student_seq_keys(c.loss_fn),
+        )
+
+    (padded,) = exported
+    assert padded.size == 36
+    assert padded["sample_mask"].tolist() == [1] * 5 + [0] * 31
+    assert torch.equal(padded["input_ids"][35], padded["input_ids"][4])
+    assert all(v.shape[0] == 36 for v in padded.values() if torch.is_tensor(v))
+    assert c.student_policy.train.call_args.kwargs["gbs"] == 36
 
 
 # ---------------------------------------------------------------------------
@@ -1084,7 +1198,7 @@ def test_averaged_logits_cross_tokenizer_skips_direct_kl_fast_path(monkeypatch):
 
     fn._compute_teacher_kd = _fallback
     monkeypatch.setattr(
-        "nemo_rl.algorithms.loss.loss_functions.same_tokenizer_full_vocab_kl",
+        "nemo_rl.algorithms.loss.cross_tokenizer.projection_based.same_tokenizer_full_vocab_kl",
         _fast_path,
     )
 
@@ -1123,7 +1237,7 @@ def test_averaged_logits_same_tokenizer_takes_direct_kl_fast_path(monkeypatch):
         return torch.tensor(1.23)
 
     monkeypatch.setattr(
-        "nemo_rl.algorithms.loss.loss_functions.same_tokenizer_full_vocab_kl",
+        "nemo_rl.algorithms.loss.cross_tokenizer.projection_based.same_tokenizer_full_vocab_kl",
         _fast_path,
     )
     fn._compute_teacher_kd = MagicMock(
