@@ -274,11 +274,14 @@ def _validated_targets(
 @contextmanager
 def replay_routes(
     gates: list[ReplayGate], routed_experts: torch.Tensor
-) -> Iterator[None]:
+) -> Iterator[torch.Tensor]:
     """Replay ``routed_experts`` ([B, S, layer slots, topk], aligned with input_ids) on ``gates``.
 
     Wrap both the forward and the backward of a microbatch so activation-checkpoint
     recomputation replays the same selection.
+
+    Yields:
+        A mask of token-layer pairs that keep the live routing decision.
 
     Raises:
         ValueError: If the routes do not match the gates' layer slots or contain a
@@ -291,7 +294,7 @@ def replay_routes(
         for i, gate in enumerate(gates):
             gate.handle._nrl_replay = (targets[:, i], keep_live[:, i])
             gate.handle._nrl_consulted = False
-        yield
+        yield keep_live
         # A gate class that builds a RouterReplay handle but never calls
         # replay_selection would otherwise route live without any error.
         skipped = [g.name for g in gates if not g.handle._nrl_consulted]
@@ -311,7 +314,7 @@ def microbatch_replay_context(
     processed_mb: ProcessedMicrobatch,
     *,
     cp_sharder: ContextParallelSharder | None,
-) -> AbstractContextManager[None]:
+) -> AbstractContextManager[torch.Tensor | None]:
     """Replay the microbatch's rollout routes on ``gates``; a no-op when ``gates`` is None."""
     if gates is None:
         return nullcontext()

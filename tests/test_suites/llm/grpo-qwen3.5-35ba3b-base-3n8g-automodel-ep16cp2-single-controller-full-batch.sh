@@ -25,6 +25,12 @@ NUM_MINUTES=100
 # ===== END CONFIG =====
 
 exit_if_max_steps_reached
+# Keep per-rank coverage for this attempt without hashing rollout or TQ tensors.
+export NRL_R3_TRACE=1
+export NRL_R3_TRACE_STEPS=0
+NRL_R3_TRACE_DIR=$(mktemp -d "$LOG_DIR/r3_trace.XXXXXXXX")
+export NRL_R3_TRACE_DIR
+
 cd "$PROJECT_ROOT"
 uv run examples/run_single_controller.py \
     --config "$CONFIG_PATH" \
@@ -37,6 +43,12 @@ uv run examples/run_single_controller.py \
     logger.wandb.name="$EXP_NAME" \
     checkpointing.checkpoint_dir="$CKPT_DIR" \
     "$@" 2>&1 | tee "$RUN_LOG"
+
+jq -es 'any(.[]; .event == "router_replay_coverage" and .stage == "train" and .replayed_token_layers > 0)' \
+    "$NRL_R3_TRACE_DIR"/*.jsonl || {
+    echo "R3: no non-padding route was replayed during training" >&2
+    exit 1
+}
 
 uv run tests/json_dump_tb_logs.py "$LOG_DIR" --output_path "$JSON_METRICS"
 # Unlike a throughput benchmark, an incomplete regression run must fail.

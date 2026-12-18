@@ -12,8 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 from contextlib import nullcontext
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -1459,6 +1461,7 @@ class TestAutomodelForwardBackward:
         ]
         assert len(results) == 1
 
+    @pytest.mark.parametrize("replayed_token_layers", [0, 3], ids=["all_live", "mixed"])
     @patch("nemo_rl.models.automodel.train.microbatch_replay_context")
     @patch("nemo_rl.models.automodel.train.forward_with_post_processing_fn")
     @patch("nemo_rl.models.automodel.train.prepare_model_forward")
@@ -1472,8 +1475,14 @@ class TestAutomodelForwardBackward:
         base_cfg,
         mock_device_mesh,
         mock_cp_mesh,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        replayed_token_layers: int,
     ):
         """R3: activation-checkpoint recompute in backward must still see the routes."""
+        monkeypatch.setenv("NRL_R3_TRACE", "1")
+        monkeypatch.setenv("NRL_R3_TRACE_STEPS", "0")
+        monkeypatch.setenv("NRL_R3_TRACE_DIR", str(tmp_path))
         batch_size, seq_len = 2, 8
         input_ids = torch.randint(0, 100, (batch_size, seq_len))
         processed_mb = ProcessedMicrobatch(
@@ -1493,6 +1502,7 @@ class TestAutomodelForwardBackward:
         class ReplayContext:
             def __enter__(self):
                 events.append("replay_enter")
+                return torch.arange(seq_len).view(-1, 1, 1) >= replayed_token_layers
 
             def __exit__(self, *args):
                 events.append("replay_exit")
@@ -1539,6 +1549,11 @@ class TestAutomodelForwardBackward:
             gates, processed_mb, cp_sharder=cp_sharder
         )
         assert events == ["replay_enter", "forward", "backward", "replay_exit"]
+        (trace,) = tmp_path.glob("*.jsonl")
+        record = json.loads(trace.read_text())
+        assert record["event"] == "router_replay_coverage"
+        assert record["stage"] == "train"
+        assert record["replayed_token_layers"] == replayed_token_layers
 
     def test_forward_backward_with_on_microbatch_start(
         self,

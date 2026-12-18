@@ -81,14 +81,15 @@ Router Replay validation covers two end-to-end questions:
 ### Validation and Trace Debugging
 
 Router Replay on the Megatron policy can emit JSONL traces for a small number of training steps. This is intended for correctness debugging, not long training runs.
-The variables below apply to the Megatron policy only; the automodel policy always excludes MTP routers, always validates routes, and emits no traces.
+The automodel policy always excludes MTP routers and validates routes. With `NRL_R3_TRACE=1`, each rank records `replayed_token_layers` in `NRL_R3_TRACE_DIR` for each training dispatch, excluding padding and missing routes.
+Set `NRL_R3_TRACE_STEPS=0` for coverage only, without sampled tensor traces. Forward verification is Megatron-only.
 
 | Environment variable | Default | Meaning |
 | --- | --- | --- |
 | `NRL_ROUTER_REPLAY_EXCLUDE_MTP` | `1` | Skip routers under MCore MTP layers. Set to `0` to include MTP routers in replay. |
 | `NRL_ROUTER_REPLAY_VALIDATE` | `0` | Validate replay tensors before Megatron installs them, rejecting partially missing routes, duplicate top-k expert IDs, and out-of-range expert IDs. |
 | `NRL_R3_TRACE` | `0` | Master switch for R3 JSONL trace emission. |
-| `NRL_R3_TRACE_STEPS` | `1` | Number of training steps to trace. |
+| `NRL_R3_TRACE_STEPS` | `1` | Number of steps to sample for detailed traces. |
 | `NRL_R3_TRACE_SAMPLES` | `2` | Number of samples with full tensor previews. |
 | `NRL_R3_TRACE_DIR` | `logs/r3_trace` | Trace output directory. |
 | `NRL_R3_TRACE_MICROBATCHES` | `2` | Number of microbatches to trace per stage. |
