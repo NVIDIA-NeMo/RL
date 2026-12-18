@@ -294,6 +294,9 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     # automodel training
     if automodel_enabled:
         unsupported = {
+            "async_rl.min_groups_for_streaming_train": (
+                streaming and automodel["pipeline_parallel_size"] > 1
+            ),
             "ppo": ppo is not None,
             "loss_fn.positive_example_nll_weight": (
                 streaming and config.loss_fn.positive_example_nll_weight != 0

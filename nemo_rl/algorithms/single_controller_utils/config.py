@@ -105,6 +105,7 @@ from nemo_rl.models.generation.vllm.config import (
     resolve_vllm_logprobs_mode,
 )
 from nemo_rl.models.policy import MegatronConfig, PolicyConfig
+from nemo_rl.models.policy.utils import validate_automodel_pipeline_policy_config
 from nemo_rl.models.value import ValueConfig
 from nemo_rl.models.value.config import PrivilegedValueConfig
 from nemo_rl.telemetry.config import TelemetryConfig
@@ -2436,6 +2437,10 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             )
 
     automodel = master_config.policy.get("automodel_cfg")
+    if automodel and automodel["enabled"]:
+        validate_automodel_pipeline_policy_config(
+            master_config.policy, is_vlm=bool(master_config.policy.get("is_vlm"))
+        )
     if (
         automodel
         and automodel["enabled"]
