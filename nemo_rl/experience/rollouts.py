@@ -84,6 +84,7 @@ from nemo_rl.experience.interfaces import (
     FAILURE_KIND,
     NEMO_GYM_GROUP_ATTEMPT_KEY,
     NEMO_GYM_GROUP_ID_KEY,
+    NEMO_GYM_GROUP_ROLLOUT_INDICES_KEY,
     NEMO_GYM_MODEL_SAMPLING_KEY,
     NEMO_GYM_ROLLOUT_INDEX_KEY,
     NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY,
@@ -2585,6 +2586,7 @@ def _prepare_nemo_gym_rows(
                 f"{group_ids[group_index]}-g{rollout_index}-t{group_attempts[group_index]}",
             )
         row[NEMO_GYM_ROLLOUT_INDEX_KEY] = rollout_index
+        row.setdefault(NEMO_GYM_GROUP_ROLLOUT_INDICES_KEY, list(range(num_generations)))
         if skip_token_capture:
             row[NEMO_GYM_SKIP_TOKEN_CAPTURE_KEY] = True
         else:

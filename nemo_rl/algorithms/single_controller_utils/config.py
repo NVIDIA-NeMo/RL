@@ -1124,19 +1124,23 @@ def validate_forest_objective(
     """Keep the initial Forest objective identical at startup and before fanout.
 
     GRPO and Reinforce++ (``minus_baseline=True`` with token-level IS correction
-    and ``seq-mask-tis``) compute one advantage per logical rollout; PPO runs
-    GAE per physical row.
+    and ``seq-mask-tis``), as well as either estimator with a divergence-gated
+    ``seq-mask-tis`` (``is_correction_gating`` ``binary_kl`` or ``tv``), compute
+    one advantage per logical rollout; PPO runs GAE per physical row.
     """
     is_ppo = isinstance(algo_cfg, PPOConfig)
     section = "ppo" if is_ppo else "grpo"
     reinforce_pp = not is_ppo and algo_cfg.adv_estimator.name == "reinforce_plus_plus"
     seq_mask_tis = loss.truncated_importance_sampling_type == "seq-mask-tis"
+    divergence_gate = not is_ppo and loss.is_correction_gating in ("binary_kl", "tv")
+    gated = reinforce_pp or divergence_gate
     unsupported = {
         f"{section}.adv_estimator.name": algo_cfg.adv_estimator.name
         not in (("gae",) if is_ppo else ("grpo", "reinforce_plus_plus")),
         "loss_fn.normalization": loss.resolved_normalization != "global_token_mean",
         "loss_fn.sequence_level_importance_ratios": loss.sequence_level_importance_ratios,
-        "loss_fn.truncated_importance_sampling_type": seq_mask_tis != reinforce_pp,
+        "loss_fn.truncated_importance_sampling_type": seq_mask_tis != gated,
+        "loss_fn.is_correction_gating": is_ppo and loss.is_correction_gating != "ratio",
         "loss_fn.use_kl_in_reward": loss.use_kl_in_reward,
         "loss_fn.positive_example_nll_weight": loss.positive_example_nll_weight != 0,
         # The loss filters physical rows; forest training masks whole owners.
@@ -1154,15 +1158,26 @@ def validate_forest_objective(
             algo_cfg.calculate_advantages_on_gpu
         )
     if reinforce_pp:
+        unsupported[
+            "grpo.adv_estimator.minus_baseline"
+        ] = not algo_cfg.adv_estimator.minus_baseline
+    if gated:
         ratio_min = loss.truncated_importance_sampling_ratio_min
         ratio_max = loss.truncated_importance_sampling_ratio
+        if divergence_gate:
+            bad_gate_bounds = (
+                ratio_max is None
+                or ratio_max <= 0
+                or (ratio_min is not None and ratio_min > 0)
+            )
+        else:
+            bad_gate_bounds = (
+                ratio_min is None or ratio_max is None or not 0 < ratio_min <= ratio_max
+            )
         unsupported |= {
-            "grpo.adv_estimator.minus_baseline": not algo_cfg.adv_estimator.minus_baseline,
             "grpo.masked_reward_policy": algo_cfg.masked_reward_policy != "include",
             "loss_fn.use_importance_sampling_correction": not loss.use_importance_sampling_correction,
-            "loss_fn.truncated_importance_sampling_ratio_min/ratio": ratio_min is None
-            or ratio_max is None
-            or not 0 < ratio_min <= ratio_max,
+            "loss_fn.truncated_importance_sampling_ratio_min/ratio": bad_gate_bounds,
             "loss_fn.force_on_policy_ratio": not loss.force_on_policy_ratio,
             "loss_fn.disable_ppo_ratio": loss.disable_ppo_ratio,
             "loss_fn.use_cispo": loss.use_cispo,
@@ -1173,7 +1188,8 @@ def validate_forest_objective(
         raise ValueError(
             "Forest training (token_capture.forest.enabled) requires token-level "
             "GRPO, reinforce_plus_plus (minus_baseline=True) with token-level IS "
-            "correction and seq-mask-tis, or PPO with GAE; "
+            "correction and seq-mask-tis, GRPO/reinforce_plus_plus with "
+            "divergence-gated seq-mask-tis, or PPO with GAE; "
             f"unsupported settings: {', '.join(bad)}"
         )
 
