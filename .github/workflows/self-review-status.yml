@@ -22,20 +22,41 @@ on:
 
 permissions:
   contents: read
-  pull-requests: read
-  statuses: write
-  id-token: write
-
-concurrency:
-  group: self-review-status-${{ github.event.workflow_run.head_sha }}
-  cancel-in-progress: false
 
 jobs:
-  publish:
+  prepare:
     # A failed revision check is independent of the author's self-review.
     if: >-
       github.event.workflow_run.path == '.github/workflows/self-review-check.yml' &&
       github.event.workflow_run.conclusion != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      heads: ${{ steps.heads.outputs.heads }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Select commits to refresh
+        id: heads
+        run: python3 .github/scripts/check_self_review.py --heads
+
+  publish:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        head: ${{ fromJSON(needs.prepare.outputs.heads) }}
+    concurrency:
+      group: self-review-status-${{ matrix.head }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+      id-token: write
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -61,6 +82,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           MEMBERS_TOKEN: ${{ steps.membership.outputs.token }}
           REPO: ${{ github.repository }}
+          HEAD: ${{ matrix.head }}
         run: python3 .github/scripts/check_self_review.py
 
       - name: Revoke membership token

@@ -134,22 +134,37 @@ class SelfReviewTests(unittest.TestCase):
         self.lookup.assert_not_called()
         self.assertEqual(self.gh.call.call_args.args[2]["state"], "error")
 
-    def test_fork_workflow_run_uses_triggering_head(self) -> None:
-        event = {"workflow_run": {"head_sha": HEAD, "pull_requests": []}}
-        with (
-            patch.dict(
-                os.environ,
-                REPO=REPO,
-                GITHUB_TOKEN="repo",
-                GITHUB_EVENT_NAME="workflow_run",
-                GITHUB_EVENT_PATH="event.json",
-                GITHUB_SHA="b" * 40,
-            ),
-            patch.object(Path, "read_text", return_value=json.dumps(event)),
-            patch.object(check, "publish") as publish,
-        ):
-            self.assertEqual(check.main(), 0)
-        self.assertEqual(publish.call_args.args[1], HEAD)
+    def test_fork_review_cannot_supply_a_previous_head(self) -> None:
+        run = {
+            "event": "pull_request_review",
+            "head_sha": HEAD,
+            "pull_requests": [],
+            "display_title": "Self-review PR 42 from " + "b" * 40,
+        }
+        self.assertEqual(check.event_heads(run), [HEAD])
+
+    def test_member_leaves_shared_commit(self) -> None:
+        new_head = "b" * 40
+        run = {
+            "event": "pull_request_target",
+            "head_sha": new_head,
+            "display_title": f"Self-review PR 42 from {HEAD}",
+        }
+        member = self.pr | {"head": {"sha": new_head}}
+        external = self.pr | {"number": 41, "user": {"login": "external"}}
+        self.gh.open_prs.side_effect = lambda head: [42] if head == new_head else [41]
+        self.gh.call.side_effect = [member, None, external, None]
+        self.lookup.side_effect = [{"state": "active"}, http_error(404)]
+        for head in check.event_heads(run):
+            check.publish(self.gh, head)
+        self.assertEqual(
+            [
+                (c.args[1], c.args[2]["state"])
+                for c in self.gh.call.call_args_list
+                if c.args[0] == "POST"
+            ],
+            [(f"/statuses/{new_head}", "failure"), (f"/statuses/{HEAD}", "success")],
+        )
 
     def test_stale_run_cannot_write(self) -> None:
         self.pr["head"]["sha"] = "b" * 40
@@ -173,6 +188,37 @@ class SelfReviewTests(unittest.TestCase):
         ]
         self.assertEqual(check.GitHub(REPO, "repo").open_prs(HEAD), [42])
         self.assertEqual(self.lookup.call_args.args[3]["variables"]["cursor"], "next")
+
+    def test_thread_pages_keep_the_pr_and_decode_the_first_review(self) -> None:
+        requests = []
+
+        def page(client: check.GitHub, method: str, url: str, body: dict) -> dict:
+            variables = body["variables"]
+            cursor = variables.get("cursor")
+            requests.append((variables["number"], cursor))
+            self.assertLessEqual(len(requests), 2)
+            first = len(requests) == 1
+            thread = {
+                "isResolved": not first,
+                "comments": {
+                    "totalCount": 1 if first else 3,
+                    "nodes": [{"pullRequestReview": {"databaseId": 7 if first else 9}}],
+                },
+            }
+            connection = {
+                "pageInfo": {"hasNextPage": first, "endCursor": "next"},
+                "nodes": [thread],
+            }
+            return {
+                "data": {"repository": {"pullRequest": {"reviewThreads": connection}}}
+            }
+
+        self.lookup.side_effect = page
+        self.assertEqual(
+            check.GitHub(REPO, "repo").threads(42),
+            [check.Thread(False, 1, 7), check.Thread(True, 3, 9)],
+        )
+        self.assertEqual(requests, [(42, None), (42, "next")])
 
     def test_revision_still_required_without_write_access(self) -> None:
         self.pr["base"] = {"sha": "b" * 40}

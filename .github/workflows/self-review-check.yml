@@ -14,6 +14,8 @@
 
 # The publisher runs on the default branch because fork reviews get a read-only token.
 name: Check self-review
+# workflow_run omits the previous head. Carry GitHub's synchronize payload in the run name.
+run-name: Self-review PR ${{ github.event.pull_request.number }}${{ github.event.before && format(' from {0}', github.event.before) || '' }}
 
 on:
   pull_request_target:
@@ -28,8 +30,8 @@ permissions:
   pull-requests: read
 
 concurrency:
-  # Keep a review from cancelling a different check on the PR.
-  group: self-review-${{ github.event.pull_request.number }}-${{ github.event_name }}
+  # A later push must not cancel the only refresh for a previous head.
+  group: self-review-${{ github.event.pull_request.number }}-${{ github.event_name }}-${{ github.event.before }}
   cancel-in-progress: true
 
 jobs:

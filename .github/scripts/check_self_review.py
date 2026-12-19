@@ -410,11 +410,34 @@ def publish(gh: GitHub, head: str) -> None:
     post_status(gh, head, state=state, description=description)
 
 
+def event_heads(run: dict) -> list[str]:
+    """Refresh both commits when a push moves a PR off a shared head."""
+    head = run["head_sha"]
+    if not re.fullmatch(r"[0-9a-f]{40}", head):
+        raise ValueError("Expected a commit SHA")
+    if run["event"] == "pull_request_target":
+        previous = re.fullmatch(
+            r"Self-review PR [0-9]+ from ([0-9a-f]{40})", run["display_title"]
+        )
+        if previous and previous[1] != head:
+            return [head, previous[1]]
+    return [head]
+
+
 def main() -> int:
-    gh = GitHub(os.environ["REPO"], os.environ["GITHUB_TOKEN"])
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    if sys.argv[1:] == ["--heads"]:
+        heads = event_heads(event["workflow_run"])
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print(f"heads={json.dumps(heads)}", file=output)
+        return 0
+
+    gh = GitHub(os.environ["REPO"], os.environ["GITHUB_TOKEN"])
     if os.environ["GITHUB_EVENT_NAME"] == "workflow_run":
-        publish(gh, event["workflow_run"]["head_sha"])
+        head = os.environ["HEAD"]
+        if head not in event_heads(event["workflow_run"]):
+            raise ValueError("Commit does not belong to this workflow run")
+        publish(gh, head)
         return 0
     return check_revision(gh, event["pull_request"])
 
