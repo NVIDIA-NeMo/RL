@@ -167,7 +167,7 @@ Qwen3.5 EP16 has not met the declared 1% gradient-difference limit; long-run rew
 
 ## Reward penalties and effort shaping with token capture
 
-With NeMo-Gym and `token_capture.enabled: true`, the following existing settings work the same way as in non-capture rollouts:
+With NeMo-Gym and `token_capture.enabled: true`, use the following settings to check rewards and shape them by effort level.
 
 ```yaml
 reward_penalties:
@@ -188,7 +188,13 @@ env:
 
 The manager checks the scored `response.output` and classifies the original prompt using the last user message. The finalizer shapes the raw reward using **the terminal call's generated length**, then sets it to `0.0` if any enabled penalty matches, including when the shaped reward is negative. Unwanted IDs are checked across all selected generated spans, including terminal tokens (under Forest training, the scored segment's spans up to the scored call, plus every other segment with `token_capture.forest.penalty_scope: all_segments`; see [context compaction](/guides/context-compaction)); prompt, tool, and abandoned-branch tokens do not count. The final-function-call exception for empty answers is preserved. Token IDs, logprobs, and training masks keep their existing behavior.
 
-The malformed think-tag check runs on each generated span. When think-tag IDs are configured or each tag is a single token, the tag counts must match the thinking mode set by the prompt; the decoded text must also contain no open tag and at most one close tag. Gym's message-level `has_malformed_thinking` flag is not used with capture. Non-finite generation logprobs are rejected at staging, and the rollout is masked as `capture_poisoned`.
+The malformed think-tag check runs on each generated span. When think-tag IDs are configured or each tag is a single token, a balanced prompt allows no generated tags. One unmatched opening tag requires exactly one closing tag. Other imbalances fail. The decoded text must also contain no opening tag and at most one closing tag. Gym's message-level `has_malformed_thinking` flag is not used with capture.
+
+**Length cutoffs with token capture.** If a call reaches its output limit inside a thinking block, the next verified prompt can supply the missing close. Its new tokens must begin with the adjacent pair `</think><|im_end|>`, the tokenizer's thinking markers must match the penalty IDs, and both calls must have generated tokens. The checker counts the close once for the preceding call. It remains a prompt token and receives no training loss.
+
+Prompt splicing accepts any configured turn-end token when both template renders place the closing tag immediately before the same turn end. Reward recovery requires the stricter ChatML pair above. When the malformed-tag penalty is enabled, the reassembler warns at initialization if it cannot verify the thinking tags, the turn end, or the configured token IDs. Templates such as `qwen3_history.jinja` insert separators between the markers and do not qualify. A missing close on the final call still incurs the penalty. Without token capture, a later prompt cannot repair a missing close for reward scoring.
+
+Non-finite generation logprobs are rejected at staging, and the rollout is masked as `capture_poisoned`.
 
 Both paths share the classification, text checks, token membership check, and shaping formula. For low-effort prompts:
 

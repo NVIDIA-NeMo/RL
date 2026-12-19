@@ -72,13 +72,6 @@
       "severity": "error"
     },
     {
-      "column": 27,
-      "path": "examples/nemo_gym/run_distillation_nemo_gym.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[DictKeyType, Any] | list[Any] | str | Any | None` is not assignable to parameter `config` with type `dict[str, Any]` in function `nemo_rl.utils.outdated_config_checks.check_outdated_config`",
-      "severity": "error"
-    },
-    {
       "column": 5,
       "path": "examples/nemo_gym/run_distillation_nemo_gym.py",
       "name": "bad-unpacking",
@@ -97,13 +90,6 @@
       "path": "examples/nemo_gym/run_grpo_nemo_gym.py",
       "name": "bad-assignment",
       "concise_description": "`Literal[10000000]` is not assignable to attribute `VALUE_BYTES_LIMIT` with type `Literal[100000]`",
-      "severity": "error"
-    },
-    {
-      "column": 31,
-      "path": "examples/nemo_gym/run_grpo_nemo_gym.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[DictKeyType, Any] | list[Any] | str | Any | None` is not assignable to parameter `config` with type `dict[str, Any]` in function `nemo_rl.utils.outdated_config_checks.check_outdated_config`",
       "severity": "error"
     },
     {
@@ -198,13 +184,6 @@
       "severity": "error"
     },
     {
-      "column": 27,
-      "path": "examples/run_cross_tokenizer_distillation.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[DictKeyType, Any] | list[Any] | str | Any | None` is not assignable to parameter `config` with type `dict[str, Any]` in function `nemo_rl.utils.outdated_config_checks.check_outdated_config`",
-      "severity": "error"
-    },
-    {
       "column": 5,
       "path": "examples/run_cross_tokenizer_distillation.py",
       "name": "bad-unpacking",
@@ -219,13 +198,6 @@
       "severity": "error"
     },
     {
-      "column": 27,
-      "path": "examples/run_distillation.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[DictKeyType, Any] | list[Any] | str | Any | None` is not assignable to parameter `config` with type `dict[str, Any]` in function `nemo_rl.utils.outdated_config_checks.check_outdated_config`",
-      "severity": "error"
-    },
-    {
       "column": 9,
       "path": "examples/run_distillation.py",
       "name": "bad-unpacking",
@@ -237,20 +209,6 @@
       "path": "examples/run_distillation.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `AllTaskProcessedDataset | dict[str, AllTaskProcessedDataset]` is not assignable to parameter `train_dataset` with type `AllTaskProcessedDataset` in function `nemo_rl.algorithms.distillation.setup`",
-      "severity": "error"
-    },
-    {
-      "column": 27,
-      "path": "examples/run_dpo.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[DictKeyType, Any] | list[Any] | str | Any | None` is not assignable to parameter `config` with type `dict[str, Any]` in function `nemo_rl.utils.outdated_config_checks.check_outdated_config`",
-      "severity": "error"
-    },
-    {
-      "column": 31,
-      "path": "examples/run_grpo.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[DictKeyType, Any] | list[Any] | str | Any | None` is not assignable to parameter `config` with type `dict[str, Any]` in function `nemo_rl.utils.outdated_config_checks.check_outdated_config`",
       "severity": "error"
     },
     {
@@ -282,13 +240,6 @@
       "severity": "error"
     },
     {
-      "column": 31,
-      "path": "examples/run_grpo_sliding_puzzle.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[DictKeyType, Any] | list[Any] | str | Any | None` is not assignable to parameter `config` with type `dict[str, Any]` in function `nemo_rl.utils.outdated_config_checks.check_outdated_config`",
-      "severity": "error"
-    },
-    {
       "column": 24,
       "path": "examples/run_grpo_sliding_puzzle.py",
       "name": "bad-argument-type",
@@ -310,13 +261,6 @@
       "severity": "error"
     },
     {
-      "column": 27,
-      "path": "examples/run_ppo.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[DictKeyType, Any] | list[Any] | str | Any | None` is not assignable to parameter `config` with type `dict[str, Any]` in function `nemo_rl.utils.outdated_config_checks.check_outdated_config`",
-      "severity": "error"
-    },
-    {
       "column": 9,
       "path": "examples/run_ppo.py",
       "name": "bad-unpacking",
@@ -328,13 +272,6 @@
       "path": "examples/run_ppo.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `AllTaskProcessedDataset | dict[str, AllTaskProcessedDataset]` is not assignable to parameter `dataset` with type `AllTaskProcessedDataset` in function `nemo_rl.algorithms.ppo.setup`",
-      "severity": "error"
-    },
-    {
-      "column": 27,
-      "path": "examples/run_rm.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[DictKeyType, Any] | list[Any] | str | Any | None` is not assignable to parameter `config` with type `dict[str, Any]` in function `nemo_rl.utils.outdated_config_checks.check_outdated_config`",
       "severity": "error"
     },
     {
@@ -415,27 +352,6 @@
       "severity": "error"
     },
     {
-      "column": 27,
-      "path": "examples/run_sft.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[DictKeyType, Any] | list[Any] | str | Any | None` is not assignable to parameter `config` with type `dict[str, Any]` in function `nemo_rl.utils.outdated_config_checks.check_outdated_config`",
-      "severity": "error"
-    },
-    {
-      "column": 27,
-      "path": "examples/run_sft_v2.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[DictKeyType, Any] | list[Any] | str | Any | None` is not assignable to parameter `config` with type `dict[str, Any]` in function `nemo_rl.utils.outdated_config_checks.check_outdated_config`",
-      "severity": "error"
-    },
-    {
-      "column": 31,
-      "path": "examples/run_vlm_grpo.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[DictKeyType, Any] | list[Any] | str | Any | None` is not assignable to parameter `config` with type `dict[str, Any]` in function `nemo_rl.utils.outdated_config_checks.check_outdated_config`",
-      "severity": "error"
-    },
-    {
       "column": 39,
       "path": "examples/run_vlm_grpo.py",
       "name": "bad-argument-type",
@@ -461,13 +377,6 @@
       "path": "examples/run_vlm_grpo.py",
       "name": "bad-unpacking",
       "concise_description": "Cannot unpack tuple[AllTaskProcessedDataset | dict[str, AllTaskProcessedDataset], AllTaskProcessedDataset | None] | tuple[AllTaskProcessedDataset | dict[str, AllTaskProcessedDataset], AllTaskProcessedDataset | None, dict[str, EnvironmentInterface[Unknown]], dict[str, EnvironmentInterface[Unknown]]] (of size 2) into 4 values",
-      "severity": "error"
-    },
-    {
-      "column": 27,
-      "path": "examples/run_vlm_mpo.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[DictKeyType, Any] | list[Any] | str | Any | None` is not assignable to parameter `config` with type `dict[str, Any]` in function `nemo_rl.utils.outdated_config_checks.check_outdated_config`",
       "severity": "error"
     },
     {
@@ -8721,76 +8630,6 @@
       "path": "tools/refit_verifier.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `GenerationConfig` is not assignable to parameter `config` with type `VllmConfig` in function `nemo_rl.models.generation.vllm.vllm_generation.VllmGeneration.__init__`",
-      "severity": "error"
-    },
-    {
-      "column": 27,
-      "path": "tools/refit_verifier.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[DictKeyType, Any] | list[Any] | str | Any | None` is not assignable to parameter `config` with type `dict[str, Any]` in function `nemo_rl.utils.outdated_config_checks.check_outdated_config`",
-      "severity": "error"
-    },
-    {
-      "column": 31,
-      "path": "tools/refit_verifier.py",
-      "name": "bad-index",
-      "concise_description": "Cannot index into `list[Any]`",
-      "severity": "error"
-    },
-    {
-      "column": 31,
-      "path": "tools/refit_verifier.py",
-      "name": "unsupported-operation",
-      "concise_description": "`None` is not subscriptable",
-      "severity": "error"
-    },
-    {
-      "column": 21,
-      "path": "tools/refit_verifier.py",
-      "name": "bad-index",
-      "concise_description": "Cannot index into `list[Any]`",
-      "severity": "error"
-    },
-    {
-      "column": 21,
-      "path": "tools/refit_verifier.py",
-      "name": "unsupported-operation",
-      "concise_description": "`None` is not subscriptable",
-      "severity": "error"
-    },
-    {
-      "column": 25,
-      "path": "tools/refit_verifier.py",
-      "name": "bad-index",
-      "concise_description": "Cannot index into `list[Any]`",
-      "severity": "error"
-    },
-    {
-      "column": 25,
-      "path": "tools/refit_verifier.py",
-      "name": "unsupported-operation",
-      "concise_description": "`None` is not subscriptable",
-      "severity": "error"
-    },
-    {
-      "column": 22,
-      "path": "tools/refit_verifier.py",
-      "name": "bad-index",
-      "concise_description": "Cannot index into `list[Any]`",
-      "severity": "error"
-    },
-    {
-      "column": 22,
-      "path": "tools/refit_verifier.py",
-      "name": "unsupported-operation",
-      "concise_description": "`None` is not subscriptable",
-      "severity": "error"
-    },
-    {
-      "column": 23,
-      "path": "tools/refit_verifier.py",
-      "name": "bad-typed-dict-key",
-      "concise_description": "TypedDict `GenerationConfig` does not have key `sglang_cfg`",
       "severity": "error"
     }
   ]

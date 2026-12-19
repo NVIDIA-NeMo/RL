@@ -332,9 +332,10 @@ def reject_outdated_rollout_recovery_granularity(config: dict[str, Any]) -> None
     raise ValueError(message)
 
 
-def reject_outdated_token_level_loss(loss_config: dict[str, Any]) -> None:
+def reject_outdated_token_level_loss(config: dict[str, Any]) -> None:
     """Reject the removed loss selector and explain how to preserve its reduction."""
-    if "token_level_loss" in loss_config:
+    loss_config = config.get("loss_fn")
+    if isinstance(loss_config, dict) and "token_level_loss" in loss_config:
         raise ValueError(
             "loss_fn.token_level_loss was removed. Set loss_fn.normalization="
             "global_token_mean for true or sequence_mean for false, and remove "
@@ -366,11 +367,11 @@ def reject_outdated_gdpo_reward_weights(config: dict[str, Any]) -> None:
 def check_outdated_config(config: dict[str, Any]) -> None:
     """Fail fast on config the code no longer accepts, naming the migration to apply.
 
-    Call this from every entrypoint on the resolved config, before the MasterConfig is
-    built. Validation rejects a missing required key on its own terms, so a check that
-    runs after it can never explain a removal that changed such a key's shape. Add a
-    check here when a previously supported key is removed or its accepted shape changes.
-    Spellings or shapes introduced and replaced within the same unmerged PR need no check.
+    validate_config runs this before building the model. Schema validation rejects
+    a missing required key on its own terms, so a check that runs after it can
+    never explain a removal that changed such a key's shape. Add a check here when
+    a previously supported key is removed or its accepted shape changes. Spellings
+    or shapes introduced and replaced within the same unmerged PR need no check.
 
     Args:
         config: The config as the user wrote it, resolved by OmegaConf.to_container.
@@ -387,6 +388,4 @@ def check_outdated_config(config: dict[str, Any]) -> None:
     reject_outdated_forest_keys(config)
     reject_outdated_rollout_recovery_granularity(config)
     reject_outdated_gdpo_reward_weights(config)
-    loss_config = config.get("loss_fn")
-    if isinstance(loss_config, dict):
-        reject_outdated_token_level_loss(loss_config)
+    reject_outdated_token_level_loss(config)
