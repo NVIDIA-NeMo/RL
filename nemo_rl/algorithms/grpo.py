@@ -17,6 +17,7 @@ import math
 import os
 import time
 import warnings
+from collections import Counter
 from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
@@ -102,12 +103,15 @@ from nemo_rl.distributed.virtual_cluster import (
 )
 from nemo_rl.environments.interfaces import EnvironmentInterface
 from nemo_rl.environments.nemo_gym import (
+    GymLoopingWorkload,
     NemoGymShardSet,
     build_nemo_gym_actors,
+    looping_assessment_by_shard,
     reject_turn_priority_without_nemo_gym,
     set_nemo_gym_log_dir,
     should_use_nemo_gym,
     validate_dataset_agent_coverage,
+    validate_looping_reward_safeguard,
     validate_policy_failure_kinds,
 )
 from nemo_rl.environments.utils import shutdown_environments
@@ -124,11 +128,15 @@ from nemo_rl.experience.interfaces import (
 from nemo_rl.experience.mask_sample_rules import ENV_MASK_SAMPLE_RULES_KEY
 from nemo_rl.experience.metric_utils import is_histogram_metric
 from nemo_rl.experience.rollouts import (
+    LOOPING_COUNT_KEYS,
     EffortLevelsConfig,
     attach_initial_nemo_gym_image_payloads,
     backfill_missing_routed_experts,
+    finalize_looping_metrics,
     get_effort_config,
     get_nemo_gym_thinking_tags,
+    nemo_gym_logging_metadata,
+    pop_looping_counts,
     run_async_multi_turn_rollout,
     run_multi_turn_rollout,
     run_nemo_gym_rollout_sync,
@@ -891,6 +899,9 @@ def setup(
 
     _validate_seq_logprob_error_in_loss(master_config)
     enable_nemo_gym = should_use_nemo_gym(master_config)
+    validate_looping_reward_safeguard(
+        master_config.env, enabled=grpo_config.reward_shaping.looping_rewards.enabled
+    )
 
     assert grpo_config.val_num_generations_per_prompt >= 1, (
         "grpo.val_num_generations_per_prompt must be >= 1"
@@ -1108,6 +1119,12 @@ def setup(
         the generation server requires on its OpenAI routes (the vLLM backend's
         ``http_server_api_key``), or None when the server checks none.
         """
+        inflight_prompt_groups = num_prompts_per_step
+        async_config = grpo_config.async_grpo
+        if async_config is not None and async_config.enabled:
+            # At startup the async collector can generate for the current
+            # version and every target version in its lookahead window.
+            inflight_prompt_groups *= 1 + async_config.max_trajectory_age_steps
         t0 = time.perf_counter()
         shard_set = build_nemo_gym_actors(
             env_configs,
@@ -1118,6 +1135,10 @@ def setup(
             use_fastokens=bool(policy_config["tokenizer"].get("use_fastokens")),
             policy_api_key=policy_api_key,
             turn_checkpointing_enabled=False,
+            looping_workload=GymLoopingWorkload(
+                inflight_prompt_groups=inflight_prompt_groups,
+                generations_per_prompt=grpo_config.num_generations_per_prompt,
+            ),
         )
         train_splits = (
             {f"train[{name}]": split for name, split in dataset.items()}
@@ -3799,6 +3820,7 @@ def _grpo_train_impl(
         batch_cache: BatchedDataDict[DatumSpec] = None
         # This is the number of batches we processed so far at each step to generate responses whose std is non-zero. Maximum threshold is set by dynamic_sampling_max_gen_batches. Used in the case of dynamic sampling.
         dynamic_sampling_num_gen_batches = 0
+        looping_totals: Counter[str] = Counter()
         next_prompt_group_id = 0
 
         # Run grpo/dapo training loop (single-turn)
@@ -4055,16 +4077,16 @@ def _grpo_train_impl(
                     metrics_logging_data[MEAN_GEN_TOKENS_PER_SAMPLE_KEY] = (
                         rollout_metrics[MEAN_GEN_TOKENS_PER_SAMPLE_KEY]
                     )
+                    looping_totals.update(pop_looping_counts(rollout_metrics))
                     logger.log_metrics(rollout_metrics, total_steps + 1, prefix="train")
 
                 repeated_batch = scale_rewards(
                     repeated_batch, master_config.grpo.reward_scaling
                 )
                 # Process rewards with custom reward function
-                if master_config.grpo.reward_shaping.enabled:
-                    repeated_batch = apply_reward_shaping(
-                        repeated_batch, master_config.grpo.reward_shaping
-                    )
+                repeated_batch = apply_reward_shaping(
+                    repeated_batch, master_config.grpo.reward_shaping
+                )
 
                 # Calculate rewards & advantages
                 memory_tracker.snapshot_start_of_stage("Processing rewards", dir())
@@ -4643,6 +4665,8 @@ def _grpo_train_impl(
 
                 _update_adaptive_loss_state(loss_fn, metrics)
                 metrics.update(rollout_metrics)
+                metrics.update(looping_totals)
+                finalize_looping_metrics(metrics)
                 metrics["generation_logger_metrics"] = generation_logger_metrics
                 total_valid_tokens += metrics["global_valid_toks"]
 
@@ -4785,6 +4809,7 @@ def _grpo_train_impl(
                     log_data["attribution_key"] = repeated_batch["attribution_key"]
                 log_data["content"] = flat_messages["content"]
                 log_data["rewards"] = rewards.tolist()
+                log_data.update(nemo_gym_logging_metadata(repeated_batch))
                 log_data["input_lengths"] = input_lengths.tolist()
                 log_data["token_ids"] = train_data["input_ids"].tolist()
                 log_data["token_loss_mask"] = train_data["token_mask"].tolist()
@@ -4918,6 +4943,7 @@ def _grpo_train_impl(
             # Reset the batch and set dynamic_sampling_num_gen_batches to 0
             batch_cache = None
             dynamic_sampling_num_gen_batches = 0
+            looping_totals.clear()
 
             # Clear mem
             memory_tracker.snapshot_start_of_stage("After CPU memory clear", dir())
@@ -5060,6 +5086,7 @@ def validate(
         total_length_tokens = 0.0
         all_message_logs = []  # Collect all message logs
         additional_metrics_to_report: dict[str, Any] = {}
+        looping_totals: Counter[str] = Counter()
 
         max_val_samples = master_config.grpo.max_val_samples
         val_batch_size = master_config.grpo.val_batch_size
@@ -5130,6 +5157,7 @@ def validate(
                 )
                 val_batch = nemo_gym_rollout_result.final_batch
                 gen_metrics = nemo_gym_rollout_result.rollout_metrics
+                looping_totals.update(pop_looping_counts(gen_metrics))
                 additional_metrics_to_report = gen_metrics
             elif should_use_async_rollouts(master_config.policy["generation"]):
                 val_batch, gen_metrics = run_async_multi_turn_rollout(
@@ -5181,6 +5209,8 @@ def validate(
         avg_length = val_metrics[VALIDATION_AVG_LENGTH_KEY]
         pass_k = val_metrics.get(VALIDATION_PASS_K_KEY)
         val_metrics.update(additional_metrics_to_report)
+        val_metrics.update(looping_totals)
+        finalize_looping_metrics(val_metrics)
         if pass_k is not None:
             val_metrics[VALIDATION_PASS_K_KEY] = pass_k
 
@@ -5244,6 +5274,7 @@ def aggregate_rollout_metrics(
     - Metrics ending with "/max" or starting with "max_" (excluding "_rate" suffix): take the maximum
     - "total_turns" and metrics ending with "/num_groups": summed
     - Non-numeric values: passed through as-is
+    - Looping metrics: sum counts and recompute coverage/rate from the pooled counts
     - All other numeric metrics: averaged
 
     Args:
@@ -5254,7 +5285,12 @@ def aggregate_rollout_metrics(
     """
     aggregated = {}
     for k, v in per_group_metrics.items():
-        if is_histogram_metric(k):
+        if k in LOOPING_COUNT_KEYS:
+            aggregated[k] = sum(v)
+        elif k in ("looping/coverage", "looping/rate"):
+            # Restored groups may carry per-group ratios alongside the counts.
+            continue
+        elif is_histogram_metric(k):
             aggregated[k] = [observation for group in v for observation in group]
         elif not isinstance(v[0], (int, float)):
             aggregated[k] = v
@@ -5279,6 +5315,7 @@ def aggregate_rollout_metrics(
             )
         else:
             aggregated[k] = sum(v) / len(v)
+    finalize_looping_metrics(aggregated)
     return aggregated
 
 
@@ -5505,6 +5542,7 @@ def async_grpo_train(
     replay_buffer = ReplayBuffer.options(runtime_env=_replay_runtime_env).remote(
         max_size=optimal_buffer_size,
         drop_incomplete_targets_on_restore=False,
+        report_looping=any(looping_assessment_by_shard(master_config.env)),
     )
 
     last_checkpoint_path = checkpointer.get_latest_checkpoint_path()
@@ -6064,6 +6102,9 @@ def async_grpo_train(
                             f"groups account for {prompt_ids_for_adv.shape[0]}"
                         )
 
+                    repeated_batch = apply_reward_shaping(
+                        repeated_batch, master_config.grpo.reward_shaping
+                    )
                     rewards = repeated_batch["total_reward"]
 
                     print(
@@ -6745,6 +6786,7 @@ def async_grpo_train(
                     log_data["attribution_key"] = repeated_batch["attribution_key"]
                 log_data["content"] = flat_messages_content
                 log_data["rewards"] = rewards.tolist()
+                log_data.update(nemo_gym_logging_metadata(repeated_batch))
                 log_data["input_lengths"] = input_lengths.tolist()
                 log_data["token_ids"] = train_data["input_ids"].tolist()
                 log_data["token_loss_mask"] = train_data["token_mask"].tolist()

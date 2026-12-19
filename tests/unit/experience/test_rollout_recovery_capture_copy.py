@@ -177,7 +177,8 @@ def test_projection_detaches_mutable_string_subclass_attributes() -> None:
     for value in (
         state["sample_id"],
         state["rollout_id"],
-        *state["log_context"].values(),
+        state["log_context"]["agent_name"],
+        state["log_context"]["full_result_json"],
     ):
         assert type(value) is MutableString
         value.notes.append(2)

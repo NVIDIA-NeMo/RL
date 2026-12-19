@@ -43,6 +43,7 @@ from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from nemo_rl.data.interfaces import DatumSpec
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
+from nemo_rl.experience.rollouts import LOOPING_COUNT_KEYS, looping_counts_from_flags
 from nemo_rl.utils.checkpoint import CheckpointingConfig
 from nemo_rl.utils.logger import LoggerConfig
 from nemo_rl.utils.timer import Timer
@@ -388,7 +389,10 @@ def test_distillation_train_uses_nemo_gym_rollout_when_enabled(mock_components):
 
     mock_rollout_result = SimpleNamespace(
         final_batch=next(iter(mock_components["train_dataloader"])),
-        rollout_metrics={"mean_gen_tokens_per_sample": 3.0},
+        rollout_metrics={
+            "mean_gen_tokens_per_sample": 3.0,
+            **looping_counts_from_flags([True, None]),
+        },
     )
 
     with (
@@ -426,7 +430,11 @@ def test_distillation_train_uses_nemo_gym_rollout_when_enabled(mock_components):
         if call.kwargs.get("prefix") == "train"
     ]
     assert train_metric_calls
-    assert train_metric_calls[-1].args[0]["mean_gen_tokens_per_sample"] == 3.0
+    metrics = train_metric_calls[-1].args[0]
+    assert metrics["mean_gen_tokens_per_sample"] == 3.0
+    assert metrics.keys().isdisjoint(LOOPING_COUNT_KEYS)
+    assert metrics["looping/coverage"] == 0.5
+    assert metrics["looping/rate"] == 1.0
 
 
 @pytest.mark.parametrize("rollout_mode", ["sync", "async", "nemo_gym"])
@@ -1705,6 +1713,9 @@ def test_distillation_setup_nemo_gym_uses_deferred_vllm(monkeypatch, vllm_start_
         use_fastokens=False,
         policy_api_key="k",
         turn_checkpointing_enabled=False,
+        looping_workload=distil_mod.GymLoopingWorkload(
+            inflight_prompt_groups=1, generations_per_prompt=1
+        ),
     )
     # Building the actor leaves the configured keys alone. setup() adds only the
     # Gym log dir, under this run's log dir.

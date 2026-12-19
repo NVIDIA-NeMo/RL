@@ -134,12 +134,14 @@ from nemo_rl.distributed.virtual_cluster import (
 )
 from nemo_rl.environments.interfaces import EnvironmentInterface
 from nemo_rl.environments.nemo_gym import (
+    GymLoopingWorkload,
     NemoGymShardSet,
     build_nemo_gym_actors,
     collect_dataset_agent_names,
     set_nemo_gym_log_dir,
     should_use_nemo_gym,
     validate_dataset_agent_coverage,
+    validate_looping_reward_safeguard,
     validate_policy_failure_kinds,
 )
 from nemo_rl.experience.mask_sample_rules import parse_mask_sample_rules
@@ -1162,6 +1164,12 @@ def _spinup_gym(
         enable_router_replay=enable_router_replay,
         use_fastokens=bool(policy_config["tokenizer"].get("use_fastokens")),
         policy_api_key=policy_api_key,
+        looping_workload=GymLoopingWorkload(
+            inflight_prompt_groups=master_config.async_rl.max_inflight_prompts,
+            generations_per_prompt=algo_config(
+                master_config
+            ).num_generations_per_prompt,
+        ),
         turn_checkpointing_enabled=turn_checkpointing,
         generation_prefix_cuts_enabled=(
             master_config.rollout_recovery.generation_prefix_cuts_enabled
@@ -2100,6 +2108,9 @@ def setup_single_controller(
             "env.mask_sample_rules requires the NeMo-Gym rollout path "
             "(env.should_use_nemo_gym=true)."
         )
+    validate_looping_reward_safeguard(
+        master_config.env, enabled=algo_cfg.reward_shaping.looping_rewards.enabled
+    )
     data_tokenizer = processor if processor is not None else tokenizer
     is_vlm = processor is not None
     # Backend settings checks are pure config: run them before anything builds.

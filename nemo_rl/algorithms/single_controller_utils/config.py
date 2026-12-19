@@ -1147,7 +1147,7 @@ def validate_forest_objective(
         # The loss filters physical rows; forest training masks whole owners.
         "loss_fn.seq_logprob_error_in_loss": loss.seq_logprob_error_in_loss,
         f"{section}.use_dynamic_sampling": algo_cfg.use_dynamic_sampling,
-        f"{section}.reward_shaping.enabled": algo_cfg.reward_shaping.enabled,
+        f"{section}.reward_shaping.length_rewards.enabled": algo_cfg.reward_shaping.length_rewards.enabled,
         f"{section}.invalid_tool_call_advantage": algo_cfg.invalid_tool_call_advantage
         is not None,
         f"{section}.malformed_thinking_advantage": algo_cfg.malformed_thinking_advantage
@@ -1730,11 +1730,14 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
             "GDPO does not apply KL to reward. Set loss_fn.use_kl_in_reward=false "
             "to apply the reference-policy KL penalty in the loss."
         )
-    if algo_cfg.adv_estimator.name == "gdpo" and algo_cfg.reward_shaping.enabled:
+
+    if (
+        algo_cfg.adv_estimator.name == "gdpo"
+        and algo_cfg.reward_shaping.length_rewards.enabled
+    ):
         raise NotImplementedError(
-            "grpo.reward_shaping adjusts only the scalar reward, which GDPO does "
-            "not read -- the run would silently skip the shaping. Set "
-            "grpo.reward_shaping.enabled=false to use GDPO."
+            "Length shaping adjusts only the scalar reward, which GDPO does not read. "
+            "Set grpo.reward_shaping.length_rewards.enabled=false to use GDPO."
         )
 
     if (

@@ -98,7 +98,10 @@ def check_grpo(config: GRPOMasterConfig) -> None:
             for name, enabled in (
                 ("grpo.use_dynamic_sampling", grpo.use_dynamic_sampling),
                 ("grpo.reward_scaling", grpo.reward_scaling.enabled),
-                ("grpo.reward_shaping", grpo.reward_shaping.enabled),
+                (
+                    "grpo.reward_shaping.length_rewards",
+                    grpo.reward_shaping.length_rewards.enabled,
+                ),
             )
             if enabled
         ]

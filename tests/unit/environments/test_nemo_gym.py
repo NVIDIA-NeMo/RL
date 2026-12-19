@@ -45,6 +45,7 @@ from nemo_rl.distributed.ray_actor_environment_registry import (
 from nemo_rl.environments.gym_checkpoint_adapter import GymCheckpointInstance
 from nemo_rl.environments.nemo_gym import (
     ExternalServiceReadinessConfig,
+    GymLoopingWorkload,
     NemoGym,
     NemoGymConfig,
     _count_structured_response_tokens,
@@ -54,6 +55,7 @@ from nemo_rl.environments.nemo_gym import (
     extract_reward_components,
     setup_nemo_gym_config,
     spinup_nemo_gym_actor,
+    validate_looping_reward_safeguard,
     validate_policy_failure_kinds,
     validate_reward_components_match_scalar,
 )
@@ -100,6 +102,83 @@ class _WhitespaceTokenizer:
         assert add_special_tokens is False
         self.encoded.append(text)
         return text.split()
+
+
+@pytest.mark.parametrize(
+    ("common", "override", "accepted"),
+    [
+        ({"assess_looping": True}, {}, True),
+        ({"assess_looping": True}, {"assess_looping": False}, False),
+        ({"assess_looping": True}, {"assess_looping": None}, False),
+        ({"assess_looping": False}, {"assess_looping": True}, True),
+        ({}, {}, False),
+    ],
+)
+def test_loop_zeroing_requires_assessment_on_every_effective_shard(
+    common: dict, override: dict, accepted: bool
+) -> None:
+    env = {
+        "should_use_nemo_gym": True,
+        "nemo_gym": {
+            "common_overrides": common,
+            "shards": [
+                {
+                    "name": "assessed",
+                    "config_paths": ["first.yaml"],
+                    "overrides": {"assess_looping": True},
+                },
+                {
+                    "name": "other",
+                    "config_paths": ["second.yaml"],
+                    "overrides": override,
+                },
+            ],
+        },
+    }
+    if accepted:
+        validate_looping_reward_safeguard(env, enabled=True)
+    else:
+        with pytest.raises(ValueError, match="assess_looping=true on every shard"):
+            validate_looping_reward_safeguard(env, enabled=True)
+    validate_looping_reward_safeguard(env, enabled=False)
+
+
+@pytest.mark.nemo_gym
+@pytest.mark.parametrize(
+    ("workers", "groups", "cpus", "error"),
+    [
+        (2, 576, 8, "576 nominal in-flight responses"),
+        (None, 1025, 8, "1040 nominal in-flight responses"),
+        (None, 1, 3, "looping_workers=4 exceeds.*CPU budget"),
+    ],
+)
+def test_looping_actor_rejects_an_undersized_pool_before_startup(
+    workers: int | None, groups: int, cpus: int, error: str
+) -> None:
+    actor = object.__new__(NemoGym.__ray_metadata__.modified_class)
+    actor._looping_assessor = None
+    actor.cfg = {
+        "assess_looping": True,
+        "looping_workers": workers,
+        "looping_workload": GymLoopingWorkload(
+            inflight_prompt_groups=groups,
+            generations_per_prompt=16,
+            replicas=16,
+            assessment_cpus=cpus,
+        ),
+    }
+    with pytest.raises(ValueError, match=error):
+        actor._spinup()
+    assert actor._looping_assessor is None
+
+
+def test_loop_zeroing_requires_gym() -> None:
+    env = {"should_use_nemo_gym": False}
+    with pytest.raises(
+        ValueError, match=r"reward_shaping\.looping_rewards\.enabled requires NeMo Gym"
+    ):
+        validate_looping_reward_safeguard(env, enabled=True)
+    validate_looping_reward_safeguard(env, enabled=False)
 
 
 def test_count_structured_response_tokens_strips_text():
@@ -153,6 +232,7 @@ def test_rollout_progress_counter_is_built_after_gym_resolves_task_source(
 
         class _MockSelf:
             cfg = {}
+            _looping_assessor = None
             rch = _RolloutCollectionHelper()
             head_server_config = object()
             _token_capture_enabled = False
@@ -2155,7 +2235,10 @@ def test_nemo_gym_dedup_keeps_authoritative_changed_seed_media(
 
 
 @pytest.mark.parametrize("capture", [False, True])
-def test_validation_skips_training_postprocess_without_trainable_tokens(capture):
+@pytest.mark.parametrize("report_looping", [False, True])
+def test_validation_skips_training_postprocess_without_trainable_tokens(
+    capture, report_looping
+):
     async def check():
         row = {
             "_rowidx": 0,
@@ -2174,8 +2257,9 @@ def test_validation_skips_training_postprocess_without_trainable_tokens(capture)
 
         gym_class = NemoGym.__ray_metadata__.modified_class
         env = SimpleNamespace(
-            cfg={},
+            cfg={"report_looping": report_looping},
             _require_spinup=lambda: None,
+            _looping_assessor=None,
             _tokenizer=object(),
             _forest_training=False,
             _token_capture_enabled=capture,
@@ -2192,6 +2276,8 @@ def test_validation_skips_training_postprocess_without_trainable_tokens(capture)
         _, _, result, _ = results[0]
         assert result["message_log"] == []
         assert result["receipt"] is None
+        assert ("is_looping" in result["full_result"]) is report_looping
+        assert result["full_result"].get("is_looping") is None
         assert result["full_result"] == scored
 
     asyncio.run(check())
@@ -2245,6 +2331,7 @@ def test_nemo_gym_run_rollouts_normalizes_mixed_media_before_dispatch(tmp_path):
 
         class _MockSelf:
             cfg = {}
+            _looping_assessor = None
             rch = _RolloutCollectionHelper()
             head_server_config = object()
             _token_capture_enabled = False
@@ -2380,6 +2467,7 @@ def test_nemo_gym_megatron_multimodal_response_round_trip(tmp_path, modality):
 
         class _MockSelf:
             cfg = {}
+            _looping_assessor = None
             rch = _RolloutCollectionHelper()
             head_server_config = SimpleNamespace(backend="megatron")
             _tokenizer = _Tokenizer()

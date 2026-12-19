@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest.mock as mock
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -47,6 +48,7 @@ from nemo_rl.algorithms.grpo import (
     MasterConfig,
     _startup_pipeline_ready,
     add_grpo_token_loss_masks_and_generation_logprobs,
+    aggregate_rollout_metrics,
     extract_initial_prompt_messages,
 )
 from nemo_rl.data.interfaces import DatumSpec, LLMMessageLogType
@@ -62,7 +64,7 @@ from nemo_rl.experience.interfaces import (
     PENDING_PROMPTS_KEY,
     RETAINED_TASK_INDICES_KEY,
 )
-from nemo_rl.experience.rollouts import EffortLevelsConfig
+from nemo_rl.experience.rollouts import EffortLevelsConfig, looping_counts_from_flags
 from nemo_rl.models.generation.interfaces import (
     GenerationInterface,
     _warn_unsupported_in_flight_refit_pause_once,
@@ -531,25 +533,44 @@ class TestReplayBufferImplCheckpointing:
             torch.tensor([[1.0, 2.0], [1.0, 2.0]]),
         )
 
-    def test_local_restore_merges_pre_taskset_batches_with_new_batches(self, tmp_path):
+    @pytest.mark.parametrize("checkpoint", ["legacy", "disabled", "same"])
+    @pytest.mark.parametrize("assessment", ["disabled", "unassessed", "assessed"])
+    def test_local_restore_merges_pre_taskset_batches_with_new_batches(
+        self, tmp_path: Path, checkpoint: str, assessment: str
+    ) -> None:
+        flags = [True, False] if assessment == "assessed" else [None, None]
+
         def flat_group(agent_name: str, *, with_attribution_key: bool) -> dict:
             batch = BatchedDataDict(
                 {
                     "agent_ref": [{"name": agent_name}] * 2,
                     "total_reward": torch.tensor([1.0, 0.0]),
+                    "is_looping": flags,
+                    "verifier_reward": torch.tensor([2.0, 0.0], dtype=torch.float64),
                 }
             )
             if with_attribution_key:
                 batch["attribution_key"] = [agent_name] * 2
-            return {"batch": batch, "rollout_metrics": {}}
+            return {
+                "batch": batch,
+                "rollout_metrics": (
+                    {} if assessment == "disabled" else looping_counts_from_flags(flags)
+                ),
+            }
 
-        # A checkpoint written before taskset attribution has no
-        # attribution_key column in its buffered batches.
+        saved_group = flat_group("math_agent", with_attribution_key=False)
+        if checkpoint == "legacy":
+            for key in ("is_looping", "verifier_reward"):
+                saved_group["batch"].pop(key)
+            saved_group.pop("rollout_metrics")
+        elif checkpoint == "disabled":
+            saved_group["batch"]["is_looping"] = [None, None]
+            saved_group["rollout_metrics"] = {}
         checkpoint_path = tmp_path / "replay_buffer.pt"
         source = ReplayBufferImpl(max_size=10, drop_incomplete_targets_on_restore=False)
         assert (
             source.add(
-                flat_group("math_agent", with_attribution_key=False),
+                saved_group,
                 weight_version=1,
                 target_weight_version=2,
             )
@@ -558,11 +579,24 @@ class TestReplayBufferImplCheckpointing:
         source.save_to_path(str(checkpoint_path))
 
         restored = ReplayBufferImpl(
-            max_size=10, drop_incomplete_targets_on_restore=False
+            max_size=10,
+            drop_incomplete_targets_on_restore=False,
+            report_looping=assessment != "disabled",
         )
         restored.load_from_path(
             str(checkpoint_path), num_prompts_per_step=2, current_training_step=2
         )
+        if checkpoint != "same":
+            restored_metrics = restored.state_dict()["trajectories"][0][
+                "rollout_metrics"
+            ]
+            # A fully restored step has no fresh metrics to signal assessment.
+            metrics = aggregate_rollout_metrics(
+                {key: [value] for key, value in restored_metrics.items()}
+            )
+            assert metrics == (
+                {} if assessment == "disabled" else {"looping/coverage": 0.0}
+            )
         # The collector fills the rest of the resumed step with a new group.
         assert (
             restored.add(
@@ -583,6 +617,28 @@ class TestReplayBufferImplCheckpointing:
             train_batch["agent_ref"]
             == [{"name": "math_agent"}] * 2 + [{"name": "code_agent"}] * 2
         )
+        assert train_batch["total_reward"].tolist() == [1, 0, 1, 0]
+        saved_flags = [None, None] if checkpoint != "same" else flags
+        assert train_batch["is_looping"] == saved_flags + flags
+        assert train_batch["verifier_reward"][2:].tolist() == [2, 0]
+        if checkpoint == "legacy":
+            assert torch.isnan(train_batch["verifier_reward"][:2]).all()
+        else:
+            assert train_batch["verifier_reward"][:2].tolist() == [2, 0]
+        per_group_metrics = {}
+        for trajectory in sampled["trajectories"]:
+            for key, value in trajectory["rollout_metrics"].items():
+                per_group_metrics.setdefault(key, []).append(value)
+        metrics = aggregate_rollout_metrics(per_group_metrics)
+        if assessment == "disabled":
+            assert metrics == {}
+        elif assessment == "assessed":
+            assert metrics == {
+                "looping/coverage": 0.5 if checkpoint != "same" else 1.0,
+                "looping/rate": 0.5,
+            }
+        else:
+            assert metrics == {"looping/coverage": 0.0}
 
 
 class TestReplayBuffer:
