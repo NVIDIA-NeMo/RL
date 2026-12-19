@@ -185,6 +185,10 @@ class ClippedPGLossConfig(BaseModel, extra="allow"):
     # If True, add KL penalty to reward instead of loss (used by Reinforce++)
     use_kl_in_reward: bool = False
 
+    # KL(q_sampler || p_current) on recorded rollout tokens, independent of advantages.
+    sampler_kl_coeff: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    sampler_kl_estimator: Literal["k1", "k3"] = "k1"
+
     # --- Importance sampling correction ---
     # Async GRPO requires importance sampling correction enabled
     # Set to true when async_grpo.enabled is true
@@ -280,9 +284,12 @@ class ClippedPGLossFn(LossFunction):
     - PPO (Clipped) - https://arxiv.org/abs/1707.06347
     - GRPO - https://arxiv.org/abs/2402.03300
     - REINFORCE/RLOO (set disable_ppo_ratio = True and ignores ratio_clip_min/ratio_clip_max) - https://arxiv.org/abs/2402.14740
+    - StableReinforce-style (set disable_ppo_ratio = True,force_on_policy_ratio = False, score_centering = True, and sampler_kl_coeff > 0) 
+        -https://tinker-docs.thinkingmachines.ai/tinker/losses/stable-reinforce/
     - GSPO (set sequence_level_importance_ratios = True and normalization = "sequence_mean") - https://arxiv.org/abs/2507.18071
     - CISPO (set use_cispo = True) - https://arxiv.org/abs/2506.13585
     - Truly on-policy (set force_on_policy_ratio = True to force ratio = 1.0, requires one update per rollout)
+
 
     Formula:
     L(θ) = E_t [ min(r_t(θ) * A_t, clip(r_t(θ), 1-ε, 1+ε) * A_t) ] - β * KL(π_θ || π_ref)
@@ -300,6 +307,18 @@ class ClippedPGLossFn(LossFunction):
 
     For REINFORCE/RLOO (when disable_ppo_ratio=True), the formula simplifies to:
     L(θ) = E_t [ log π_θ(a_t|s_t) * A_t ] - β * KL(π_θ || π_ref)
+
+    For Stable-reinforce style formulation using NeMo RL's existing score-centering estimator.
+    The minimized per-token loss is: L(θ) = -A_t * [log p_θ(a_t|s_t) - C_t] + β_s * KL(q_sampler || p_θ)
+    where:
+    - C_t estimates E_{v ~ q_sampler}[log p_θ(v|s_t)] using captured sampler top-k probabilities and a tail approximation.
+    - q_sampler is the rollout generation policy.
+    - β_s is the sampler KL coefficient (sampler_kl_coeff).
+    - sampler_kl_estimator selects k1 or k3.
+
+    Score centering removes the sampler-expected score from the policy gradient, while sampler KL regularizes the learner
+    toward the rollout generation policy. The sampler KL term is independent of advantages, actor importance weights,
+    and reference-policy KL regularization.
 
     Formula (CISPO):
     L(θ) = E_t [ sg(clip(r_t(θ), 1-ε_low, 1+ε_high)) * A_t * log π_θ(a_t|s_t) ]
@@ -402,6 +421,8 @@ class ClippedPGLossFn(LossFunction):
             cfg.reference_policy_kl_penalty if not cfg.use_kl_in_reward else 0
         )
         self.reference_policy_kl_type = cfg.reference_policy_kl_type
+        self.sampler_kl_coeff = cfg.sampler_kl_coeff
+        self.sampler_kl_estimator = cfg.sampler_kl_estimator
         self.kl_input_clamp_value = cfg.kl_input_clamp_value
         self.kl_output_clamp_value = cfg.kl_output_clamp_value
         self.use_importance_sampling_correction = cfg.use_importance_sampling_correction
@@ -637,6 +658,8 @@ class ClippedPGLossFn(LossFunction):
             self.metric_normalizations["score_centering_head_mass"] = (
                 MetricNormalizer.TOKENS
             )
+        if self.sampler_kl_coeff != 0:
+            self.metric_normalizations["sampler_kl"] = MetricNormalizer.LOSS_DIVISOR
         if self.opd_full is not None:
             # opd_full returns its own metric set from _opd_full_call; the
             # policy-gradient diagnostics above are never produced there.
@@ -898,6 +921,25 @@ class ClippedPGLossFn(LossFunction):
             global_valid_seqs=global_valid_seqs,
             global_objective_denominator=global_objective_denominator,
         )
+
+        # Sampler KL uses fixed rollout probabilities, without actor IS or advantage weights.
+        sampler_kl = curr_logprobs.new_zeros(())
+        if self.sampler_kl_coeff != 0:
+            sampler_kl = calculate_kl(
+                logprobs=generation_logprobs.detach().float(),
+                logprobs_reference=curr_logprobs.float(),
+                kl_type=self.sampler_kl_estimator,
+                input_clamp_value=None,
+                output_clamp_value=None,
+            )
+            sampler_kl = self.objective_reduction.reduce(
+                sampler_kl,
+                token_mask=token_mask,
+                sample_mask=sample_mask,
+                mask=mask,
+                denominator=objective_denominator,
+                per_response_weights=per_response_weights,
+            )
 
         # Calculate KL regularization.
         if self.reference_policy_kl_penalty != 0:
@@ -1187,6 +1229,8 @@ class ClippedPGLossFn(LossFunction):
             )
 
         loss = actor_loss + kl + self.positive_example_nll_weight * nll_loss
+        if self.sampler_kl_coeff != 0:
+            loss = loss + self.sampler_kl_coeff * sampler_kl
         # Keep all reductions on device and perform one scalar materialization
         # for the Python-facing metric dictionary. This avoids a synchronization
         # for every individual metric while preserving the historical values.
@@ -1195,6 +1239,8 @@ class ClippedPGLossFn(LossFunction):
         # by either sequence or token count, depending on particular metric.
         # To get the true metric, you'll need to sum over the microbatch.
         metric_tensors = {"loss": loss.detach()}
+        if self.sampler_kl_coeff != 0:
+            metric_tensors["sampler_kl"] = sampler_kl.detach()
         with torch.no_grad():
             lp_error = torch.abs(generation_logprobs - prev_logprobs)
             metric_tensors["gen_prev_logprob_mismatch_tokens"] = (
@@ -1425,6 +1471,9 @@ def _validate_opd_full_loss_config(
             "forward returns precomputed logprobs, but the full-vocabulary "
             "reverse KL needs the raw vocabulary-parallel logits."
         )
+
+    if cfg.sampler_kl_coeff != 0:
+        raise ValueError("opd_full is incompatible with sampler_kl_coeff != 0.")
 
     # Policy-gradient ratio machinery: no ratio exists under opd_full.
     if not cfg.disable_ppo_ratio:
