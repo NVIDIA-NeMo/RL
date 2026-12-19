@@ -523,7 +523,7 @@ class SingleControllerActor:
                     )
                 for teacher in (actor_args.teacher_worker_groups or {}).values():
                     checkpoint_workers.extend(teacher.worker_group.workers)
-                if master_config.token_capture.enabled:
+                if master_config.rollout_staging_partition is not None:
                     generation_workers = actor_args.gen_handle.worker_group
                     checkpoint_workers.extend(
                         generation_workers.workers[index]

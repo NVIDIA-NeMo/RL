@@ -180,6 +180,7 @@ def _make_manager(buffer, impl, retry_policy=None) -> RolloutManager:
     """Build a RolloutManager without firing the real __init__."""
     manager = object.__new__(RolloutManager)
     manager._impl = impl
+    manager._stage_sampler_candidates = False
     manager._tokenizer = None
     manager._num_generations_per_prompt = 1
     manager._tq_buffer = buffer

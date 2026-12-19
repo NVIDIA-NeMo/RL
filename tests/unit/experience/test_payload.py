@@ -14,16 +14,26 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
+from unittest.mock import create_autospec
 
 import pytest
 import torch
 
+from nemo_rl.algorithms.async_utils.replay_buffer import (
+    DataPlaneCheckpointBarrier,
+    TQReplayBuffer,
+)
 from nemo_rl.data.multimodal_utils import PackedTensor
+from nemo_rl.data_plane import DataPlaneClient
 from nemo_rl.data_plane.codec import materialize
 from nemo_rl.data_plane.schema import (
     INVALID_TOOL_CALL_MASK,
     MALFORMED_THINKING_MASK,
+    SAMPLER_TOPK_FIELDS,
+    SAMPLER_TOPK_LOGPROBS_FIELD,
+    SAMPLER_TOPK_TOKEN_IDS_FIELD,
 )
 from nemo_rl.experience.interfaces import Completion, PromptGroupRecord
 from nemo_rl.experience.payload import pack_payload, record_to_train_batch
@@ -638,3 +648,56 @@ def test_pack_payload_stamps_violation_counts_on_tags() -> None:
             "num_routed_experts_backfilled": 1,
         },
     ]
+
+
+def test_commit_staged_candidates_with_multiturn_payload() -> None:
+    multi = _completion(route_start=0, reward=1.0, with_routes=False)
+    multi.message_log[1]["sampler_staging_key"] = "first"
+    multi.message_log.append(
+        {
+            "role": "assistant",
+            "content": "second",
+            "token_ids": torch.tensor([42]),
+            "generation_logprobs": torch.tensor([-0.3]),
+            "sampler_staging_key": "second",
+        }
+    )
+    client = create_autospec(DataPlaneClient, instance=True)
+    buffer = TQReplayBuffer(
+        client,
+        partition_id="rollout_data",
+        staging_partition_id="staging",
+        pad_value_dict={"token_ids": 0, "input_ids": 0},
+        include_message_violation_fields=False,
+    )
+    buffer.set_data_plane_checkpoint_barrier(DataPlaneCheckpointBarrier())
+    staged = {
+        SAMPLER_TOPK_TOKEN_IDS_FIELD: torch.tensor(
+            [[20, 22], [21, 23], [42, 43]], dtype=torch.int32
+        ),
+        SAMPLER_TOPK_LOGPROBS_FIELD: torch.tensor(
+            [[-0.1, -3.0], [-0.2, -2.0], [-0.3, -2.0]]
+        ),
+    }
+    client.get_samples.return_value = {
+        k: torch.nested.as_nested_tensor([t[:2], t[2:]], layout=torch.jagged)
+        for k, t in staged.items()
+    }
+    group_id = buffer.reserve(weight_version=1)
+    record = _record([_failed_completion(), multi])
+    asyncio.run(buffer.commit(group_id, record, 1, 1))
+
+    client.get_samples.assert_called_once_with(
+        sample_ids=["first", "second"],
+        partition_id="staging",
+        select_fields=list(SAMPLER_TOPK_FIELDS),
+    )
+    client.put_samples.assert_called_once()
+    fields = client.put_samples.call_args.kwargs["fields"]
+    assert fields["prompt_ids_for_adv"].tolist() == [[10, 11], [10, 11]]
+    assert fields["token_mask"].unbind()[1].tolist() == [0, 0, 1, 1, 0, 1]
+    for name, expected in staged.items():
+        failed, full = fields[name].unbind()
+        assert failed.shape == (2, 2) and not failed.any()
+        assert full.shape == (6, 2) and not full[[0, 1, 4]].any()
+        torch.testing.assert_close(full[[2, 3, 5]], expected)

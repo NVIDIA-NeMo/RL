@@ -473,8 +473,9 @@ def _register_single_controller_partitions(
             else DP_TRAIN_FIELDS,
             enabled=r3_enabled and not token_capture_cfg.defer_routed_experts_to_policy,
         )
-        if master_config.policy["generation"]["top_logprobs"] > 0:
-            partition_fields.extend(SAMPLER_TOPK_FIELDS)
+    collect_candidates = policy_config["generation"]["top_logprobs"] > 0
+    if collect_candidates:
+        partition_fields.extend(SAMPLER_TOPK_FIELDS)
     partition_fields.extend(
         field for field in sorted(row_output_fields) if field not in partition_fields
     )
@@ -498,7 +499,8 @@ def _register_single_controller_partitions(
         grpo_group_size=group_size,
     )
 
-    if token_capture_cfg.enabled:
+    staging_partition = master_config.rollout_staging_partition
+    if staging_partition is not None:
         from nemo_rl.data_plane.schema import (
             ROUTED_EXPERTS_FIELD as STAGING_ROUTED_EXPERTS_FIELD,
         )
@@ -507,16 +509,16 @@ def _register_single_controller_partitions(
             STAGING_FIELDS,
         )
 
+        staging_fields = list(STAGING_FIELDS) if token_capture_cfg.enabled else []
+        if token_capture_cfg.enabled and r3_enabled:
+            staging_fields.append(STAGING_ROUTED_EXPERTS_FIELD)
+        if capture_media:
+            staging_fields.extend(MEDIA_STAGING_FIELDS)
+        if collect_candidates:
+            staging_fields.extend(SAMPLER_TOPK_FIELDS)
         dp_client.register_partition(
-            partition_id=token_capture_cfg.staging_partition,
-            fields=list(STAGING_FIELDS)
-            + ([STAGING_ROUTED_EXPERTS_FIELD] if r3_enabled else [])
-            + (list(MEDIA_STAGING_FIELDS) if capture_media else [])
-            + (
-                list(SAMPLER_TOPK_FIELDS)
-                if master_config.policy["generation"]["top_logprobs"] > 0
-                else []
-            ),
+            partition_id=staging_partition,
+            fields=staging_fields,
             num_samples=num_rollout_samples,
             consumer_tasks=["finalize", "prev_lp", "train"],
         )
@@ -2947,7 +2949,7 @@ def setup_single_controller(
     # Connect-only DP client; TQPolicy already bootstrapped the controller.
     dp_client = build_data_plane_client(dp_config, bootstrap=False)
 
-    # Token-capture mode: pre-register both rollout partitions from this
+    # Pre-register the rollout and optional staging partitions from this
     # single driver thread before any producer is live. TQ's controller
     # registers unseen field names lazily inside update_production_status
     # without a lock, so the first concurrent puts into an unregistered
@@ -2993,6 +2995,10 @@ def setup_single_controller(
                 "media column spec it pinned the staging column to"
             )
         generation.set_rollout_weight_version(0)
+    elif top_logprobs > 0:
+        generation.setup_native_sampler_staging(
+            dp_config, token_capture_cfg.staging_partition
+        )
 
     # ==========================
     # Setup Algorithm + Rollout Wiring
@@ -3023,9 +3029,7 @@ def setup_single_controller(
         ),
         policy_failure_kinds=policy_failure_kinds,
         require_routed_experts=router_replay_enabled(policy_config),
-        staging_partition_id=(
-            token_capture_cfg.staging_partition if token_capture_cfg.enabled else None
-        ),
+        staging_partition_id=master_config.rollout_staging_partition,
     )
 
     def _create_finalizers() -> list[Any]:

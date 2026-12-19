@@ -335,3 +335,24 @@ def test_context_parallel_rejects_router_replay(
         check_unsupported_feature(
             MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
         )
+
+
+@pytest.mark.parametrize(
+    "replay", [False, True], ids=["score_centering", "sampler_replay"]
+)
+def test_sampler_candidates_require_cp1(config: dict[str, Any], replay: bool) -> None:
+    config["loss_fn"]["score_centering"] = not replay
+    generation = config["policy"]["generation"]
+    generation["top_logprobs"] = 4
+    generation["sampler_replay"]["enabled"] = replay
+    if replay:
+        generation.update(top_k=4, val_top_k=4)
+    master = MasterConfig(**config)
+    check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    validate_single_controller_config(master)
+
+    config["policy"]["automodel_cfg"]["context_parallel_size"] = 2
+    with pytest.raises(ValueError, match="context_parallel_size > 1"):
+        check_unsupported_feature(
+            MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )

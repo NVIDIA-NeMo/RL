@@ -71,6 +71,7 @@ from nemo_rl.models.generation.vllm.config import (
     NVFP4_PERTOKEN_VALIDATED_ENTRY_POINTS,
     normalize_nvfp4_pertoken_policy_config,
     normalize_vllm_refit_config,
+    validate_vllm_async_actor_settings,
 )
 from nemo_rl.models.generation.vllm.generation_cut_route import (
     CUT_REPLY_MARGIN_S,
@@ -999,7 +1000,7 @@ class _ScriptedAsyncLLM:
     def __init__(self, generated: list[int], finish_reason: str = "stop") -> None:
         self.generated = generated
         self.finish_reason = finish_reason
-        self.calls: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        self.calls: list[tuple[dict[str, Any], Any]] = []
 
     async def generate(self, prompt, sampling_params, request_id):
         self.calls.append((prompt, sampling_params))
@@ -1012,7 +1013,9 @@ class _ScriptedAsyncLLM:
                     token_ids=self.generated,
                     # The second token has no reported logprob.
                     logprobs=[
-                        {} if i == 1 else {t: types.SimpleNamespace(logprob=-0.5)}
+                        {}
+                        if i == 1
+                        else {t: types.SimpleNamespace(logprob=-0.5, rank=1)}
                         for i, t in enumerate(self.generated)
                     ],
                     finish_reason=self.finish_reason,
@@ -1046,6 +1049,7 @@ async def _generate_one(
     worker: VllmAsyncGenerationWorkerImpl,
     prompt: list[int],
     stop_strings: list[str] | None = None,
+    sampler_key: str | None = None,
 ) -> BatchedDataDict:
     data = BatchedDataDict(
         {
@@ -1054,6 +1058,8 @@ async def _generate_one(
             "stop_strings": [stop_strings],
         }
     )
+    if sampler_key:
+        data["sampler_staging_key"] = [sampler_key]
     ((sample_idx, output),) = [item async for item in worker.generate_async(data)]
     assert sample_idx == 0
     return output
@@ -1086,6 +1092,49 @@ async def test_async_vllm_generate_async_samples_and_returns_the_rollout() -> No
         "unpadded_sequence_lengths",
         "truncated",
     }
+
+
+@pytest.mark.asyncio
+async def test_async_vllm_generate_async_stages_sampler_topk() -> None:
+    llm = _ScriptedAsyncLLM([10])
+    worker = _rollout_worker(llm, top_logprobs=1)
+    worker.SamplingParams = types.SimpleNamespace
+
+    worker._sampler_store = MagicMock()
+    output = await _generate_one(worker, [1, 2, 3], sampler_key="turn")
+
+    assert llm.calls[0][1].logprobs == 1
+    key, columns = worker._sampler_store.put.call_args.args
+    assert key == "turn"
+    assert columns["sampler_topk_token_ids"].tolist() == [[[10]]]
+    assert columns["sampler_topk_logprobs"].tolist() == [[[-0.5]]]
+    assert not columns.keys() & output.keys()
+    assert output["logprobs"][0, -1] == -0.5
+
+
+@pytest.mark.vllm
+@pytest.mark.asyncio
+async def test_native_packed_logprobs_without_gym() -> None:
+    # Only the vLLM shard installs the engine.
+    from vllm import SamplingParams
+    from vllm.sampling_params import RequestOutputKind
+
+    llm = _ScriptedAsyncLLM([10])
+    llm.output_processor = MagicMock()
+    worker = _rollout_worker(llm, top_logprobs=1)
+    worker._init_token_capture_state()
+    worker.SamplingParams = SamplingParams
+    worker.cfg["vllm_cfg"].update(flat_logprobs=True, packed_capture_logprobs=True)
+    validate_vllm_async_actor_settings(worker.cfg)
+
+    worker.is_model_owner = True
+    with patch("nemo_rl.data_plane.build_data_plane_client"):
+        await worker.setup_native_sampler_staging(MagicMock(), "staging")
+    worker._sampler_store = MagicMock()
+    await _generate_one(worker, [1, 2, 3], sampler_key="turn")
+    params = llm.calls[0][1]
+    assert params.flat_logprobs and params.output_kind == RequestOutputKind.FINAL_ONLY
+    assert worker._packed_capture_hook is not None
 
 
 @pytest.mark.asyncio

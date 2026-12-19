@@ -99,6 +99,7 @@ from nemo_rl.experience.rollout_recovery import (
 )
 from nemo_rl.experience.rollouts import get_effort_config
 from nemo_rl.modelopt.utils import validate_real_quant_policy_config
+from nemo_rl.models.generation.dynamo.config import dynamo_enabled
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
@@ -783,16 +784,10 @@ class ForestConfig(BaseModel, extra="allow"):
 
 
 class TokenCaptureConfig(BaseModel, extra="allow"):
-    """Ledger-authoritative token capture (token-in/token-out via NeMo-Gym).
-
-    Dormant by default: with ``enabled=False`` every legacy codepath behaves
-    exactly as before — no staging partition is registered, no ledger is
-    installed, and rollouts ride the token-echo path.
-    """
+    """Ledger-authoritative token capture for NeMo Gym rollouts."""
 
     enabled: bool = False
-    # TQ partition holding per-call staged token deltas (cleared by the
-    # finalizer; distinct from the canonical rollout partition).
+    # Native rollouts also use this TQ partition for temporary sampler candidates.
     staging_partition: str = "rollout_staging"
     # Drop the whole group when fewer than this fraction of its rollouts
     # produced valid rows (None keeps every group).
@@ -1107,6 +1102,13 @@ class MasterConfig(BaseModel, extra="allow"):
     on_policy_distillation: Optional[OnPolicyDistillationConfig] = None
     telemetry: Optional[TelemetryConfig] = None
     token_capture: TokenCaptureConfig = Field(default_factory=TokenCaptureConfig)
+
+    @property
+    def rollout_staging_partition(self) -> str | None:
+        """TQ partition for Gym token capture or native sampler candidates."""
+        if self.token_capture.enabled or self.policy["generation"].get("top_logprobs"):
+            return self.token_capture.staging_partition
+        return None
 
     @model_validator(mode="after")
     def validate_algorithm_block(self) -> "MasterConfig":
@@ -2389,10 +2391,14 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "next optimizer step, and a deferred finalize publishes it later."
             )
 
+    # Production configs require ``env``, but model_construct-based tests can omit it.
+    env_config = getattr(master_config, "env", None)
+    use_nemo_gym = bool(env_config and env_config.get("should_use_nemo_gym"))
+
     reward_penalties_enabled = any(
         getattr(master_config.reward_penalties, flag) for flag in _REWARD_PENALTY_FLAGS
     )
-    if reward_penalties_enabled and not master_config.env.get("should_use_nemo_gym"):
+    if reward_penalties_enabled and not use_nemo_gym:
         raise ValueError(
             "reward_penalties require the NeMo-Gym rollout path "
             "(env.should_use_nemo_gym=true) on SingleController"
@@ -2425,14 +2431,26 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "and policy.generation.sampler_replay.enabled; set it to 0 or enable one"
         )
     if top_logprobs > 0:
-        if master_config.policy["generation"]["backend"] != "vllm":
+        if generation_cfg["backend"] != "vllm":
             raise ValueError(
                 "policy.generation.top_logprobs requires the vllm generation backend"
             )
         if not master_config.token_capture.enabled:
-            raise ValueError(
-                "policy.generation.top_logprobs requires token_capture.enabled=true"
-            )
+            if use_nemo_gym:
+                raise ValueError(
+                    "policy.generation.top_logprobs with NeMo Gym requires "
+                    "token_capture.enabled=true"
+                )
+            if dynamo_enabled(generation_cfg):
+                raise ValueError(
+                    "Native rollouts with policy.generation.top_logprobs > 0 "
+                    "do not support Dynamo. Set policy.generation.dynamo=false."
+                )
+            if not cast(VllmConfig, generation_cfg)["vllm_cfg"].get("async_engine"):
+                raise ValueError(
+                    "Native policy.generation.top_logprobs requires "
+                    "policy.generation.vllm_cfg.async_engine=true"
+                )
     if score_centering:
         if top_logprobs == 0:
             raise ValueError(
@@ -2448,10 +2466,12 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             raise ValueError(
                 "loss_fn.score_centering requires log probabilities, not raw/processed logits"
             )
-        if logprobs_mode != "processed_logprobs" and temperature != 1.0:
+        if logprobs_mode != "processed_logprobs" and (
+            temperature != 1.0 or (not use_nemo_gym and generation_cfg.get("bad_words"))
+        ):
             raise ValueError(
                 "loss_fn.score_centering requires policy.generation.vllm_cfg.logprobs_mode="
-                "processed_logprobs when policy.generation.temperature != 1.0"
+                "processed_logprobs for non-unit temperature or native bad_words"
             )
         if (
             need_top_k_or_top_p_filtering(
@@ -2725,10 +2745,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "seq_logprob_error_threshold."
         )
 
-    # ``env`` is required in production configs, but model_construct-based unit
-    # configs can omit it. Only apply rollout-path validation when it is present.
-    env_config = getattr(master_config, "env", None)
-
     penalties_enabled = (
         algo_cfg.invalid_tool_call_advantage is not None
         or algo_cfg.malformed_thinking_advantage is not None
@@ -2764,7 +2780,7 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "SingleController MOPD currently requires "
                 "on_policy_distillation.non_colocated_teachers.enabled=true."
             )
-        if env_config is not None and not bool(env_config.get("should_use_nemo_gym")):
+        if env_config is not None and not use_nemo_gym:
             raise ValueError(
                 "on_policy_distillation requires env.should_use_nemo_gym=true: "
                 "teacher routing keys off the gym rollout path's per-agent "
@@ -2797,7 +2813,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
     # restructure exists to remove. Only a check at setup actually closes it.
     #
     if env_config is not None:
-        use_nemo_gym = bool(env_config.get("should_use_nemo_gym"))
         unused_name = "native" if use_nemo_gym else "nemo_gym"
         unused_block = getattr(async_config.rollout_failure, unused_name)
         unused_defaults = type(unused_block)()

@@ -87,7 +87,7 @@ def check_grpo(config: GRPOMasterConfig) -> None:
         raise_unsupported_feature(
             feature="score centering",
             condition="using legacy GRPO",
-            suggestion="use SingleController with NeMo-Gym, vLLM and policy.generation.top_logprobs > 0.",
+            suggestion="use SingleController with async vLLM and policy.generation.top_logprobs > 0.",
         )
 
     # async grpo
@@ -133,7 +133,7 @@ def check_ppo(config: PPOMasterConfig) -> None:
         raise_unsupported_feature(
             feature="score centering",
             condition="using legacy PPO",
-            suggestion="use SingleController with NeMo-Gym, vLLM and policy.generation.top_logprobs > 0.",
+            suggestion="use SingleController with async vLLM and policy.generation.top_logprobs > 0.",
         )
 
 
@@ -275,7 +275,6 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     ppo_length_penalty = getattr(ppo, "length_penalty", None)
     policy = config.policy
     automodel = policy.get("automodel_cfg")
-    automodel_enabled = is_automodel_enabled(automodel)
     megatron = policy.get("megatron_cfg")
     megatron_enabled = is_megatron_enabled(megatron)
     generation = policy["generation"]
@@ -292,7 +291,8 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     )
 
     # automodel training
-    if automodel_enabled:
+    if is_automodel_enabled(automodel):
+        replay = generation.get("sampler_replay")
         unsupported = {
             "ppo": ppo is not None,
             "loss_fn.positive_example_nll_weight": (
@@ -303,6 +303,13 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             ),
             "grpo.use_dynamic_sampling": grpo is not None and grpo.use_dynamic_sampling,
             "token_capture.enabled": token_capture.enabled,
+            "score centering or sampler replay with context_parallel_size > 1": (
+                automodel["context_parallel_size"] > 1
+                and (
+                    config.loss_fn.score_centering
+                    or (replay is not None and replay.enabled)
+                )
+            ),
             "async_rl.sampler.name": async_rl.sampler.name != "in_order",
             "async_rl.rollout_failure.max_skipped_prompts": failure.max_skipped_prompts,
             "async_rl.rollout_failure.max_consecutive_dropped_prompts": (

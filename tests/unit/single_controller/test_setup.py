@@ -113,6 +113,7 @@ from nemo_rl.data_plane import DATA_PLANE_CHECKPOINT_SCHEMA_VERSION
 from nemo_rl.data_plane.schema import (
     GROUP_TOKEN_MEAN_WEIGHT,
     OPD_FULL_TEACHER_INDEX_FIELD,
+    SAMPLER_TOPK_FIELDS,
     SC_ROLLOUT_SCHEMA_FIELDS,
 )
 from nemo_rl.data_plane.tq_token_sink import MEDIA_STAGING_FIELDS
@@ -1179,14 +1180,30 @@ def test_loss_returns_row_outputs_only_for_a_dump_it_can_trust(
     assert sc_setup_mod._dump_loss_outputs(mc, opd_full=opd_full) is expected
 
 
-def test_generation_top_logprobs_requires_capture():
-    mc = _make_master_config(loss_cfg=ClippedPGLossConfig(score_centering=True))
+def test_gym_top_logprobs_requires_capture():
+    mc = _make_master_config(
+        env={"should_use_nemo_gym": True},
+        loss_cfg=ClippedPGLossConfig(score_centering=True),
+    )
     mc.policy["generation"].update(
         top_logprobs=4, temperature=1.0, top_p=1.0, top_k=None
     )
     with pytest.raises(ValueError, match="token_capture.enabled"):
         validate_single_controller_config(mc)
     mc.token_capture.enabled = True
+    validate_single_controller_config(mc)
+
+
+def test_native_score_centering_needs_processed_logprobs_for_bad_words():
+    mc = _make_master_config(loss_cfg=ClippedPGLossConfig(score_centering=True))
+    generation = mc.policy["generation"]
+    generation.update(
+        top_logprobs=4, temperature=1.0, top_p=1.0, top_k=None, bad_words=["banned"]
+    )
+    generation["vllm_cfg"].update(async_engine=True, logprobs_mode="raw_logprobs")
+    with pytest.raises(ValueError, match="processed_logprobs.*bad_words"):
+        validate_single_controller_config(mc)
+    generation["vllm_cfg"]["logprobs_mode"] = "processed_logprobs"
     validate_single_controller_config(mc)
 
 
@@ -7016,8 +7033,6 @@ def test_fused_linear_logprobs_guards_skip_non_megatron_policy():
 def test_token_capture_top_logprobs_reaches_partitions_workers_and_finalizers(
     patched_factories, top_logprobs, cap
 ):
-    from nemo_rl.data_plane.schema import SAMPLER_TOPK_FIELDS
-
     mc = _make_master_config(
         backend="vllm",
         loss_cfg=ClippedPGLossConfig(score_centering=top_logprobs > 0),
@@ -7071,6 +7086,38 @@ def test_token_capture_top_logprobs_reaches_partitions_workers_and_finalizers(
     _, setup_kwargs = generation.setup_token_capture.call_args
     assert setup_kwargs.get("top_logprobs", 0) == top_logprobs
     assert mock_finalizers.call_args.args[1].top_logprobs == top_logprobs
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_native_top_logprobs_only_stages_sampler_fields(
+    patched_factories, replay: bool
+) -> None:
+    mc = _make_master_config(loss_cfg=ClippedPGLossConfig(score_centering=not replay))
+    generation = mc.policy["generation"]
+    generation.update(
+        top_logprobs=4,
+        temperature=1.0,
+        top_p=1.0,
+        top_k=4 if replay else None,
+        sampler_replay=SamplerReplayConfig(enabled=replay),
+    )
+    generation["vllm_cfg"]["async_engine"] = True
+
+    with patch.object(sc_setup_mod.ray, "remote"):
+        actor_args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+    assert generation["vllm_kwargs"]["max_logprobs"] == 4
+    partitions = {
+        call.kwargs["partition_id"]: set(call.kwargs["fields"])
+        for call in actor_args.dp_client.register_partition.call_args_list
+    }
+    assert set(SAMPLER_TOPK_FIELDS) <= partitions["rollout_data"]
+    assert partitions[mc.token_capture.staging_partition] == set(SAMPLER_TOPK_FIELDS)
+    patched_factories["fake_gen"].setup_native_sampler_staging.assert_called_once_with(
+        mc.data_plane, mc.token_capture.staging_partition
+    )
+    patched_factories["fake_gen"].setup_token_capture.assert_not_called()
+    assert not actor_args.finalizer_actors
 
 
 @pytest.mark.parametrize("count", [-1, 1.5, True])

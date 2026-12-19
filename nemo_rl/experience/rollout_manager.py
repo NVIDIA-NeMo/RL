@@ -680,6 +680,7 @@ class AsyncRolloutImpl:
         self,
         input_sample: DatumSpec,
         *,
+        sampler_keys: list[str] | None = None,
         rollout_ids: Optional[list[str]] = None,
         generation_indices: Optional[list[int]] = None,
         on_completion: Optional[RolloutCompletionCallback] = None,
@@ -692,13 +693,14 @@ class AsyncRolloutImpl:
 
         Args:
             input_sample: A single prompt (one DatumSpec entry).
-            rollout_ids: Unsupported here — token capture is NeMo-Gym only.
+            sampler_keys: Per-attempt staging keys, including in-flight calls.
+            rollout_ids: Ledger IDs are only used by NeMo Gym.
 
         Returns:
             PromptGroupRecord with num_generations_per_prompt completions.
         """
         assert rollout_ids is None, (
-            "token capture (rollout_ids) is only supported on the NeMo-Gym path"
+            "ledger capture (rollout_ids) is only supported on the NeMo-Gym path"
         )
         assert generation_indices is None, (
             "partial sibling dispatch is only supported on the NeMo-Gym path"
@@ -722,12 +724,11 @@ class AsyncRolloutImpl:
         with timer.time(f"{timer_prefix}/run_rollouts"):
             results = await _gather_cancelling_siblings(
                 [
-                    (
-                        self._run_single_rollout(input_sample, traj_idx)
-                        if validation is None
-                        else self._run_single_rollout(
-                            input_sample, traj_idx, validation=validation
-                        )
+                    self._run_single_rollout(
+                        input_sample,
+                        traj_idx,
+                        sampler_keys=sampler_keys,
+                        validation=validation,
                     )
                     for traj_idx in range(
                         self._num_generations_per_prompt
@@ -763,6 +764,7 @@ class AsyncRolloutImpl:
         traj_idx: int,
         *,
         validation: ValidationRollout | None = None,
+        sampler_keys: list[str] | None = None,
     ) -> tuple[Completion, dict]:
         """Run one multi-turn rollout for a single generation index."""
         current_message_log = copy.deepcopy(input_sample["message_log"])
@@ -806,6 +808,13 @@ class AsyncRolloutImpl:
             if turn_count > 1 and VLLM_CONTENT_KEY in turn_native_generation_data:
                 turn_native_generation_data[VLLM_CONTENT_KEY] = None
 
+            staging_key = None
+            if sampler_keys is not None:
+                # Own the key before dispatch: a timeout may lose the reply after a put.
+                staging_key = uuid.uuid4().hex
+                sampler_keys.append(staging_key)
+                turn_native_generation_data["sampler_staging_key"] = staging_key
+
             output_caps = _output_caps(
                 [current_extra_env_info], self._policy_generation
             )
@@ -836,6 +845,8 @@ class AsyncRolloutImpl:
                     e, prompt_idx=input_sample["idx"], traj_idx=traj_idx
                 ) from e
 
+            if staging_key is not None:
+                assistant_message["sampler_staging_key"] = staging_key
             current_message_log.append(assistant_message)
 
             # Check if response was truncated (hit max_tokens without stop token)
@@ -2711,6 +2722,9 @@ class RolloutManager:
         # check (see rollouts.infra_failure_flags).
         self._policy_failure_kinds = policy_failure_kinds
         self._tq_buffer = tq_buffer
+        self._stage_sampler_candidates = not use_nemo_gym and bool(
+            generation_config and generation_config.get("top_logprobs")
+        )
         self._recovery_ledger = RolloutRecoveryLedger()
         self._data_plane_checkpoint_barrier: Optional[DataPlaneCheckpointBarrier] = None
         self._env_handles = task_to_env
@@ -3119,6 +3133,7 @@ class RolloutManager:
                 target_step=target_step,
                 group_id=lineage_group_id,
             )
+            sampler_keys: list[str] = []
             try:
                 # Registered per active attempt so cancellation follows the slot that
                 # currently owns the stable recovery group ID.
@@ -3136,7 +3151,13 @@ class RolloutManager:
                         attempt_extra_env_info[NEMO_GYM_GROUP_ATTEMPT_KEY] = (
                             group_attempt
                         )
-                    record = await self.run_rollout(attempt_input_sample)
+                    if self._stage_sampler_candidates:
+                        assert isinstance(self._impl, AsyncRolloutImpl)
+                        record = await self._impl.run_rollout(
+                            attempt_input_sample, sampler_keys=sampler_keys
+                        )
+                    else:
+                        record = await self.run_rollout(attempt_input_sample)
                 finally:
                     if inflight_registry is not None:
                         inflight_registry.pop(tq_group_id, None)
@@ -3274,6 +3295,14 @@ class RolloutManager:
                         flush=True,
                     )
                 raise
+
+            finally:
+                # Staging is private to this attempt, even on filtering or retry.
+                if sampler_keys:
+                    async with self._tq_buffer.data_plane_checkpoint_barrier.mutation(
+                        "group_removals"
+                    ) as cut:
+                        await self._tq_buffer.clear_staging_keys(cut, sampler_keys)
 
             self._stats.committed += 1
             rollout_metrics = record.rollout_metrics

@@ -522,9 +522,8 @@ class VllmGeneration(GenerationInterface):
         # any run that never loses one -- so absence is a real value, not a missing one,
         # and it should not be discovered with getattr at the read site.
         self._refit_membership: Optional["RefitMembership"] = None
-        # What setup_token_capture installed and the weight version last stamped, kept so
-        # restart_shard can give a replacement leader the same capture as the fleet. None
-        # means token capture was never set up.
+        # restart_shard must restore the fleet's staging mode on each new leader.
+        self._sampler_staging_setup: tuple["DataPlaneConfig", str] | None = None
         self._token_capture_setup: Optional[_TokenCaptureSetup] = None
         self._token_capture_media: Optional["MediaColumnSpec"] = None
         self._rollout_weight_version: Optional[int] = None
@@ -917,6 +916,20 @@ class VllmGeneration(GenerationInterface):
         results = ray.get(futures)
         return results
 
+    def setup_native_sampler_staging(
+        self, dp_cfg: "DataPlaneConfig", staging_partition: str
+    ) -> None:
+        """Attach native sampler staging to each generation leader and its replacements."""
+        ray.get(
+            self.worker_group.run_all_workers_single_data(
+                "setup_native_sampler_staging",
+                dp_cfg=dp_cfg,
+                staging_partition=staging_partition,
+                run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
+            )
+        )
+        self._sampler_staging_setup = (dp_cfg, staging_partition)
+
     def setup_token_capture(
         self,
         dp_cfg: "DataPlaneConfig",
@@ -1179,18 +1192,9 @@ class VllmGeneration(GenerationInterface):
             print(f"  [GPU_DIAG] {label}: {type(e).__name__}: {e}", flush=True)
 
     def restart_shard(self, shard_idx: int) -> Optional[str]:
-        """Rebuild one data-parallel shard's workers and bring its engine back up.
+        """Rebuild one shard and restore its staging mode before publishing its URL.
 
-        Blocking and slow -- it reloads the model -- so callers run it off the control
-        loop. Only this shard's workers are touched; the rest of the fleet keeps serving
-        throughout.
-
-        Mirrors the startup sequence (`create workers -> load_model -> post_init ->
-        report URL`) rather than inventing a shorter one, because anything the deferred-
-        load path does at startup is equally required for a replacement. It also
-        installs the token capture that setup adds after startup (setup_token_capture
-        and the current weight version), before the URL is returned, so a replacement
-        is never published without it.
+        Callers run this off the control loop because reloading the model blocks.
 
         Returns:
             The replacement's OpenAI base URL, or None for a sync engine that exposes no
@@ -1236,11 +1240,11 @@ class VllmGeneration(GenerationInterface):
         )
         ray.get(getattr(leader, method_name).remote())
 
-        # setup_token_capture runs once, at setup, so a recreated leader starts with
-        # capture dormant: it would serve calls without staging them. Install the same
-        # capture the fleet has, and its current weight version, before the URL is
-        # published.
-        if self._token_capture_setup is not None:
+        if self._sampler_staging_setup is not None:
+            ray.get(
+                leader.setup_native_sampler_staging.remote(*self._sampler_staging_setup)
+            )
+        elif self._token_capture_setup is not None:
             media = ray.get(
                 leader.setup_token_capture.remote(**asdict(self._token_capture_setup))
             )
