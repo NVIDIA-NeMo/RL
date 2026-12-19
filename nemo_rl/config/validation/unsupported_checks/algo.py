@@ -293,7 +293,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
 
     # automodel training
     if automodel_enabled:
-        if streaming and automodel["pipeline_parallel_size"] > 1:
+        if grpo is not None and streaming and automodel["pipeline_parallel_size"] > 1:
             raise_unsupported_feature(
                 feature="streaming training with Automodel pipeline parallelism",
                 condition="using SingleController",

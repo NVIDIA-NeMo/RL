@@ -1504,7 +1504,7 @@ class AutomodelPolicyWorkerImpl(
         logprob_batch_size = (
             micro_batch_size
             if micro_batch_size is not None
-            else self.cfg["logprob_batch_size"]
+            else self.cfg.get("logprob_batch_size", self.cfg["train_micro_batch_size"])
         )
 
         # Validate sequence dimension
