@@ -21,6 +21,10 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional, Union
 
 import ray
+from nemo_rl_vllm_plugin.nsight import (
+    set_worker_gpu_metrics_device,
+    worker_gpu_metrics_flag,
+)
 from ray.util.placement_group import PlacementGroup
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 from tqdm import tqdm
@@ -36,7 +40,6 @@ from nemo_rl.telemetry.host_memory import (
     register_worker_group_placement,
 )
 from nemo_rl.telemetry.vocabulary import WORKER_GROUP_ENV
-from nemo_rl.utils.nsys import set_worker_gpu_metrics_device, worker_gpu_metrics_flag
 from nemo_rl.utils.venvs import (
     add_hf_modules_cache_to_pythonpath,
     create_local_venv_on_each_node,
