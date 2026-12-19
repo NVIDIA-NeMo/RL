@@ -5,4 +5,7 @@ on:
 
 jobs:
   close-issues:
+    permissions:
+      issues: write
+      pull-requests: write
     uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_close_inactive_issue_pr.yml@9e07489b8a6bc533c8792099b012c588f4430298 # v0.44.0

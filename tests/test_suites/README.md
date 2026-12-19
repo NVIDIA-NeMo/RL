@@ -108,6 +108,10 @@ EXTERNAL_VLLM_SEGMENT_SIZE=2     # optional --segment for hetgroup 1
 
 `tools/launch` sources `tools/external_gym_vllm/pool_config.sh` and then the `.pools` file, and submits the job through `tools/external_gym_vllm/run_in_allocation.sh`. The `.pools` file calls `register_external_vllm_pool` once per pool (see `tools/external_gym_vllm/README.md`) and puts the Hydra overrides that carry each pool's URL placeholder in `EXTERNAL_VLLM_SCRIPT_ARGS`. The wrapper replaces the placeholders with the load balancers' addresses. Model paths must be under `EXTERNAL_VLLM_SHARED_ROOT` (default `/lustre`). Example: `llm/grpo-nemotron3.5-super-120BA12B-56n4g-megatron-rlvr-single-controller-gym-quick.pools`.
 
+## Setup command
+
+A test can set `SETUP_COMMAND="<command>"` in its CONFIG section. `tools/launch` passes it to `ray.sub`, which runs it in the container on every node before Ray starts, for example to install a package the image does not ship. It replaces a `SETUP_COMMAND` exported by the caller; tests that do not set it keep the caller's value.
+
 ## Launching with code snapshots
 
 We provide a convenience script that will create a code snapshot and launch `NUM_RUNS` number of slurm jobs (`NUM_RUNS` is defined in the script itself). We create a code snapshot to ensure that even as the master repo changes its code, you can always run your experiment with the snapshot of the code at the time the experiment was initially launched.
