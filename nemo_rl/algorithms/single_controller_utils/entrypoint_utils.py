@@ -53,8 +53,8 @@ from nemo_rl.models.generation import (
     configure_generation_config,
     draft_full_refit_enabled,
     maybe_configure_engine_reaping_env,
+    maybe_configure_generation_env,
 )
-from nemo_rl.models.generation.trtllm.config import maybe_configure_trtllm_nixl_env
 from nemo_rl.models.generation.vllm.config import materialize_vllm_video_config
 from nemo_rl.models.policy.draft_config import draft_refit_enabled
 from nemo_rl.telemetry.instrumentation import setup_span, startup_span
@@ -268,7 +268,7 @@ def run_single_controller(
         with startup_span():
             # Must precede init_ray() — see maybe_configure_data_plane_env's docstring.
             maybe_configure_data_plane_env(config.data_plane)
-            maybe_configure_trtllm_nixl_env(config.policy.get("generation"))
+            maybe_configure_generation_env(config.policy.get("generation"))
             maybe_configure_engine_reaping_env(
                 config.async_rl.generation_fleet_health.enabled
             )

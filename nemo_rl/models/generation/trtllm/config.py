@@ -369,11 +369,7 @@ def maybe_configure_trtllm_nixl_env(
 ) -> None:
     """Ensure UCX env vars are RDMA/CUDA-safe for TRT-LLM NIXL KV transfer.
 
-    Must run on the driver before ``init_ray()``, matching
-    :func:`nemo_rl.data_plane.factory.maybe_configure_data_plane_env`, so Ray
-    snapshots the updated variables into the job ``runtime_env`` inherited by
-    TRT-LLM's internal ``RayWorkerWrapper`` actors. No-op unless TRT-LLM PD
-    disaggregation is enabled with a NIXL (or default) cache transceiver.
+    Must run before ``init_ray()`` so Ray snapshots them for TRT-LLM workers.
     """
     if not generation_cfg or generation_cfg.get("backend") != "trtllm":
         return
@@ -399,7 +395,7 @@ def maybe_configure_trtllm_nixl_env(
     if not uses_nixl:
         return
 
-    from nemo_rl.data_plane.adapters.transfer_queue_env import configure_nixl_ucx_env
+    from nemo_rl.utils.nixl import configure_nixl_ucx_env
 
     configure_nixl_ucx_env(reason="TRT-LLM NIXL KV cache transceiver")
 

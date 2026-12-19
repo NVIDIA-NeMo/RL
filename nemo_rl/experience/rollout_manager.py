@@ -1410,11 +1410,12 @@ class AsyncNemoGymRolloutImpl:
                 f"{key} is not supported in the generation config in NeMo-Gym path!"
             )
         # NeMo-Gym requests leave top_k unset (it is not OpenAI-compatible); only
-        # NeMo-RL's vLLM server pins it to the configured profile.
-        assert (
-            not self._generation_config["top_k"]
-            or self._generation_config["backend"] == "vllm"
-        ), "top_k in the NeMo-Gym path needs the vLLM generation backend!"
+        # NeMo-RL's vLLM and TRT-LLM servers pin it to the configured profile.
+        assert not self._generation_config["top_k"] or self._generation_config[
+            "backend"
+        ] in ("vllm", "trtllm"), (
+            "top_k in the NeMo-Gym path needs the vLLM or TRT-LLM generation backend!"
+        )
 
         # Validate max_rollout_turns.
         assert self._max_rollout_turns == 1, (

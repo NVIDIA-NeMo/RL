@@ -7486,33 +7486,23 @@ def test_spinup_gym_after_generation_propagates_build_failure():
 
 
 @pytest.mark.parametrize(
-    ("option", "expected_exc", "expected_match"),
+    ("option", "expected_match"),
     [
-        ("fleet", NotImplementedError, "fixed fleet"),
-        ("restart", NotImplementedError, "fixed fleet"),
-        ("deadline", NotImplementedError, "refit_timeout_s"),
-        (
-            "capture_without_frontend_tokenize",
-            NotImplementedError,
-            "PD disagg frontends",
-        ),
-        ("capture_top_logprobs", ValueError, "top_logprobs"),
-        ("capture_router_replay", NotImplementedError, "router_replay"),
-        ("router", NotImplementedError, "generation_router"),
-        ("sync_engine", AssertionError, "async_engine"),
-        ("http", AssertionError, "expose_http_server"),
-        ("native_pd", ValueError, "should_use_nemo_gym"),
-        ("colocated", ValueError, "non-colocated"),
-        (
-            "in_flight_kv_recompute_mismatch",
-            ValueError,
-            "recompute_kv_cache_after_weight_updates",
-        ),
+        ("fleet", "generation_fleet_health"),
+        ("restart", "generation_fleet_health"),
+        ("deadline", "refit_timeout_s"),
+        ("capture_without_frontend_tokenize", "PD disagg frontends"),
+        ("capture_top_logprobs", "top_logprobs"),
+        ("router_replay", "router_replay"),
+        ("capture_router_replay", "router_replay"),
+        ("router", "generation_router"),
+        ("sync_engine", "async_engine"),
+        ("http", "expose_http_server"),
+        ("native_pd", "should_use_nemo_gym"),
+        ("colocated", "colocated"),
     ],
 )
-def test_trtllm_unsupported_options_fail_before_resources(
-    patched_factories, option, expected_exc, expected_match
-):
+def test_trtllm_unsupported_options_fail_before_resources(option, expected_match):
     mc = _trtllm_sc_config()
     if option == "fleet":
         mc.async_rl.generation_fleet_health.enabled = True
@@ -7527,6 +7517,9 @@ def test_trtllm_unsupported_options_fail_before_resources(
         mc.policy["generation"]["disaggregation"]["frontend_tokenize"] = True
         mc.policy["generation"]["top_logprobs"] = 4
         mc.loss_fn.score_centering = True
+    elif option == "router_replay":
+        mc.token_capture.enabled = False
+        mc.policy["router_replay"] = {"enabled": True}
     elif option == "capture_router_replay":
         mc.token_capture.enabled = True
         mc.policy["generation"]["disaggregation"]["frontend_tokenize"] = True
@@ -7541,13 +7534,20 @@ def test_trtllm_unsupported_options_fail_before_resources(
         mc.env["should_use_nemo_gym"] = False
     elif option == "colocated":
         mc.policy["generation"]["colocated"]["enabled"] = True
-    elif option == "in_flight_kv_recompute_mismatch":
-        mc.policy["generation"]["trtllm_cfg"]["in_flight_weight_updates"] = True
-        mc.policy["generation"]["trtllm_cfg"][
-            "recompute_kv_cache_after_weight_updates"
-        ] = False
-        mc.async_rl.recompute_kv_cache_after_weight_updates = True
-    with pytest.raises(expected_exc, match=expected_match):
+    with pytest.raises(ValueError, match=expected_match):
+        check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+def test_trtllm_in_flight_kv_recompute_mismatch_fails_before_resources(
+    patched_factories,
+):
+    mc = _trtllm_sc_config()
+    mc.policy["generation"]["trtllm_cfg"]["in_flight_weight_updates"] = True
+    mc.policy["generation"]["trtllm_cfg"]["recompute_kv_cache_after_weight_updates"] = (
+        False
+    )
+    mc.async_rl.recompute_kv_cache_after_weight_updates = True
+    with pytest.raises(ValueError, match="recompute_kv_cache_after_weight_updates"):
         setup_single_controller(mc, MagicMock(pad_token_id=0))
     for name in [
         "_build_clusters",
@@ -7562,6 +7562,7 @@ def test_trtllm_token_capture_is_hosted_by_the_pd_frontends():
     mc.token_capture.enabled = True
     mc.policy["generation"]["disaggregation"]["frontend_tokenize"] = True
 
+    check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     trtllm_generation_cls = sc_setup_mod.TrtllmGeneration
     trtllm_generation_cls.validate_settings(mc)
 
@@ -7572,3 +7573,27 @@ def test_trtllm_token_capture_is_hosted_by_the_pd_frontends():
     generation._disagg_actors = [MagicMock()]
     with pytest.raises(NotImplementedError, match="text-only"):
         generation.setup_token_capture({}, "staging", capture_media=True)
+
+
+def test_trtllm_token_capture_rejects_media_before_resources(patched_factories):
+    mc = _trtllm_sc_config()
+    mc.policy["megatron_cfg"]["enabled"] = True
+    mc.grpo.deduplicate_multimodal_data = False
+    mc.token_capture.enabled = True
+    mc.policy["generation"]["disaggregation"]["frontend_tokenize"] = True
+
+    with (
+        patch.object(sc_setup_mod, "media_capture_family", return_value="omni"),
+        pytest.raises(NotImplementedError, match="TRT-LLM token capture is text-only"),
+    ):
+        setup_single_controller(
+            mc, MagicMock(pad_token_id=0), processor=MagicMock(name="processor")
+        )
+
+    for name in [
+        "setup_response_data",
+        "_build_clusters",
+        "_build_generation",
+        "_build_trainer",
+    ]:
+        patched_factories[name].assert_not_called()

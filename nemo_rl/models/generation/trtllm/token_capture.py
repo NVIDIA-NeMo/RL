@@ -11,16 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Ledger-authoritative token capture hosted by the TRT-LLM PD disagg frontend.
-
-Gym's policy-model server forwards every admitted model call with an
-``ng_capture`` admission over the vLLM-worker capture wire. Under PD
-disaggregation the replica's frontend is the one hop that sees both that
-request and the finished response, so it hosts capture: it resolves the
-admission's staged prefix, renders the exact engine prompt with it, and once
-the decode leg returns, stages the call's token delta to TransferQueue and
-answers with ``ng_commit_coords`` in place of the token arrays.
-"""
+"""Token capture host and ASGI middleware for the TRT-LLM PD disagg frontend."""
 
 import asyncio
 import json
@@ -42,13 +33,7 @@ TokenizeFn = Callable[..., Awaitable[str]]
 
 
 def _ensure_nemo_gym_importable() -> None:
-    """Make Gym's capture modules importable from the TRT-LLM venv.
-
-    The ``trtllm`` and ``nemo_gym`` extras conflict, so this venv cannot
-    install Gym, but ``nemo_gym.token_id_capture`` needs nothing the venv
-    lacks. Append the in-tree checkout, as ``nemo_rl/__init__.py`` does for
-    Megatron-LM.
-    """
+    """Add the in-tree NeMo-Gym checkout to ``sys.path`` if ``nemo_gym`` is not installed."""
     try:
         import nemo_gym  # noqa: F401
     except ImportError:
@@ -280,12 +265,7 @@ async def _send(
 class TokenCaptureMiddleware:
     """ASGI middleware hosting token capture around the frontend's chat route.
 
-    Installed outermost, so the prompt ids it pins (``prompt_token_ids_b64``)
-    make the frontend-tokenize middleware below skip its own render. Until
-    :meth:`TrtllmCaptureHost.setup` runs -- including on a frontend Ray
-    restarted, which comes back without capture -- requests pass through
-    untouched, so an ``ng_capture`` request fails TRT-LLM's strict request
-    validation instead of being served uncaptured.
+    Installed outermost so pinned ``prompt_token_ids_b64`` bypasses downstream tokenization.
     """
 
     def __init__(

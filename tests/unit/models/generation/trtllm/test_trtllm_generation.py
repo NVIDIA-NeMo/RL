@@ -907,6 +907,31 @@ def test_maybe_configure_trtllm_nixl_env_honors_role_override(monkeypatch) -> No
     assert os.environ["UCX_TLS"] == "rc,cuda_copy,cuda_ipc,self,sm"
 
 
+@pytest.mark.parametrize(
+    ("cfg", "expected_tls"),
+    [
+        (_disagg_config(), "rc,cuda_copy,cuda_ipc,self,sm"),
+        ({"backend": "vllm", "disaggregation": {"enabled": True}}, "tcp"),
+        (None, "tcp"),
+    ],
+    ids=["trtllm", "non-trtllm", "none"],
+)
+def test_maybe_configure_generation_env_dispatches_by_backend(
+    monkeypatch, cfg, expected_tls
+) -> None:
+    import os
+
+    from nemo_rl.models.generation import maybe_configure_generation_env
+
+    monkeypatch.delenv("UCX_MODULES", raising=False)
+    monkeypatch.setenv("UCX_TLS", "tcp")
+    monkeypatch.setenv("UCX_NET_DEVICES", "all")
+
+    maybe_configure_generation_env(cfg)
+
+    assert os.environ["UCX_TLS"] == expected_tls
+
+
 def test_configure_generation_config_forces_dummy_for_fp8() -> None:
     """An FP8 engine has no loadable checkpoint: the BF16 refit builds its weights."""
     from nemo_rl.models.generation import configure_generation_config

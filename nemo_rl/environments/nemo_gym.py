@@ -1557,7 +1557,7 @@ Depending on your data shape, you may want to change these values."""
             }
             if (
                 self._forest_training
-                and _external_staging_backend(token_capture) == "vllm_worker"
+                and token_capture.get("generation_backend") == "vllm"
             ):
                 initial_global_config_dict["token_id_capture"][
                     "allow_system_suffix"

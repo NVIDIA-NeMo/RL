@@ -29,17 +29,31 @@ the ordering violation into an error rather than a silent misconfiguration.
 
 from __future__ import annotations
 
-import glob
-import logging
 import os
 import sys
-from pathlib import Path
 from typing import TYPE_CHECKING
+
+from nemo_rl.utils.nixl import (
+    _default_route_netdev as _default_route_netdev,
+)
+from nemo_rl.utils.nixl import (
+    _netdevs_of as _netdevs_of,
+)
+from nemo_rl.utils.nixl import (
+    configure_nixl_ucx_env as configure_nixl_ucx_env,
+)
+from nemo_rl.utils.nixl import (
+    fabric_is_roce_only as fabric_is_roce_only,
+)
+from nemo_rl.utils.nixl import (
+    rail_link_layers as rail_link_layers,
+)
+from nemo_rl.utils.nixl import (
+    rdma_rails as rdma_rails,
+)
 
 if TYPE_CHECKING:
     from nemo_rl.data_plane.interfaces import DataPlaneConfig
-
-log = logging.getLogger(__name__)
 
 # Importing either loads mooncake's extension (transfer_queue's storage.clients
 # package eagerly imports mooncake_client, which does `from mooncake.store
@@ -52,77 +66,6 @@ _ENGINE_MODULES = ("transfer_queue", "mooncake")
 def _engine_already_imported() -> str | None:
     """Return the first engine module already in ``sys.modules``, else None."""
     return next((m for m in _ENGINE_MODULES if m in sys.modules), None)
-
-
-def rail_link_layers() -> dict[str, str]:
-    """Map each usable RDMA device to its port-1 link layer, read from sysfs.
-
-    Any device name, not just ``mlx5_*``: vendors name rails differently. Port 1
-    must be ACTIVE: it is the port mooncake's RDMA transport uses by default
-    (``MC_IB_PORT`` overrides it). Mooncake's own discovery also accepts a
-    device active only on a higher port, which this skips.
-    """
-    layers: dict[str, str] = {}
-    for state_path in sorted(glob.glob("/sys/class/infiniband/*/ports/1/state")):
-        state = Path(state_path)
-        port_dir = state.parent
-        try:
-            if "ACTIVE" not in state.read_text():
-                continue
-            layers[port_dir.parents[1].name] = (
-                (port_dir / "link_layer").read_text().strip()
-            )
-        except OSError:
-            continue
-    return layers
-
-
-def _netdevs_of(device: str) -> set[str]:
-    """Network interfaces that share an RDMA device (sysfs ``device/net``)."""
-    try:
-        return set(os.listdir(f"/sys/class/infiniband/{device}/device/net"))
-    except OSError:
-        return set()
-
-
-def _default_route_netdev() -> str:
-    """The interface that carries the IPv4 default route, or ``""``."""
-    try:
-        for line in Path("/proc/net/route").read_text().splitlines()[1:]:
-            fields = line.split()
-            if len(fields) > 1 and fields[1] == "00000000":
-                return fields[0]
-    except OSError:
-        pass
-    return ""
-
-
-def rdma_rails() -> list[str]:
-    """This host's RDMA rails for the data plane, in sysfs order.
-
-    The one device finder for every backend. InfiniBand is preferred and never
-    mixed with RoCE. The RDMA function of the management interface (the one
-    with the default route; ``eth0`` on GB300, where it is ``mlx5_8``) is left
-    out: it is the cluster's TCP network, not a fabric rail. If it is the only
-    RDMA device it is kept, since RDMA over it still beats no RDMA.
-    """
-    layers = rail_link_layers()
-    ib = [n for n, layer in layers.items() if layer == "InfiniBand"]
-    roce = [n for n, layer in layers.items() if layer == "Ethernet"]
-    rails = ib or roce
-    mgmt = _default_route_netdev()
-    fabric = [n for n in rails if mgmt not in _netdevs_of(n)]
-    return fabric or rails
-
-
-def fabric_is_roce_only() -> bool:
-    """True when the host has RoCE rails and no InfiniBand.
-
-    Deliberately requires *seeing* InfiniBand to answer False, so an empty or
-    unreadable sysfs cannot silently opt a RoCE host out of the pairing hint.
-    """
-    layers = set(rail_link_layers().values())
-    return "Ethernet" in layers and "InfiniBand" not in layers
 
 
 def _wanted_engine_env() -> dict[str, str]:
@@ -141,46 +84,6 @@ def _wanted_engine_env() -> dict[str, str]:
         # `=0` enables it too — unsetting it is the only way to disable it.
         wanted["MC_ENABLE_DEST_DEVICE_AFFINITY"] = "1"
     return wanted
-
-
-def configure_nixl_ucx_env(*, reason: str = "NIXL data plane") -> None:
-    """Ensure ``UCX_MODULES``, ``UCX_TLS``, and ``UCX_NET_DEVICES`` are RDMA-safe for NIXL.
-
-    Shared by the NIXL data plane and TRT-LLM's NIXL KV cache transceiver so
-    both handle clusters that inject ``UCX_TLS=tcp`` or netdevs like ``eth0``
-    identically before ``init_ray()`` snapshots the driver environment.
-    """
-    from nemo_rl.data_plane.nixl.errors import TransportPolicyError
-    from nemo_rl.data_plane.nixl.nixl_io import check_rdma_only
-
-    # Before any UCX loads: HPC-X's libucs_fuse is dlopen'ed RTLD_GLOBAL
-    # and would capture NIXL's bundled UCX (design doc, "Images with HPC-X").
-    os.environ.setdefault("UCX_MODULES", "^fuse")
-    tls = os.environ.get("UCX_TLS", "")
-    try:
-        check_rdma_only({"UCX_TLS": tls})
-    except TransportPolicyError:
-        if tls:
-            log.warning("Replacing UCX_TLS=%s: %s requires RDMA/CUDA", tls, reason)
-        os.environ["UCX_TLS"] = "rc,cuda_copy,cuda_ipc,self,sm"
-    devs = os.environ.get("UCX_NET_DEVICES", "all").split(",")
-    if devs != ["all"] and any(d and ":" not in d for d in devs):
-        log.warning(
-            "Dropping network interfaces from UCX_NET_DEVICES=%s", ",".join(devs)
-        )
-        # Not ``all``: UCX could then pick the management port rdma_rails() skips.
-        rdma_devs = [d for d in devs if ":" in d] or [
-            f"{dev}:1" for dev in rdma_rails()
-        ]
-        if not rdma_devs:
-            raise TransportPolicyError(
-                f"UCX_NET_DEVICES={','.join(devs)} names no RDMA device and "
-                f"this host has no active RDMA rail; {reason} is RDMA-only."
-            )
-        # Set, never delete: init_ray() ships os.environ, so a deleted key
-        # never reaches the workers.
-        os.environ["UCX_NET_DEVICES"] = ",".join(rdma_devs)
-    check_rdma_only()  # asserts the swap above left UCX RDMA-only
 
 
 def configure_engine_env(cfg: DataPlaneConfig) -> None:

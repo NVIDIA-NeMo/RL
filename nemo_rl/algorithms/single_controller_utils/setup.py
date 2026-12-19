@@ -1976,7 +1976,8 @@ def setup_single_controller(
                     "mcore_generation_config.expose_http_server=true"
                 )
         elif generation_backend == "trtllm":
-            pass
+            if capture_media:
+                raise NotImplementedError("TRT-LLM token capture is text-only")
         else:
             raise AssertionError(
                 f"Unexpected token capture backend: {generation_backend}"
@@ -2611,7 +2612,7 @@ def setup_single_controller(
             )
             gym_base_urls: list[Optional[str]] = list(megatron_reserved_urls)
         elif generation_config["backend"] == "trtllm":
-            # Gym waits on the generation future for TRT-LLM's post-startup URLs (router rejected in validate_settings).
+            # Gym waits on the generation future for TRT-LLM's post-startup URLs (router rejected in unsupported_checks).
             gym_waits_for_generation = True
             gym_base_urls = []
         else:
