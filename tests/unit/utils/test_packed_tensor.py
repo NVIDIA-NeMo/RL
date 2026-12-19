@@ -12,6 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import weakref
+from contextlib import nullcontext
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -164,6 +167,80 @@ def test_packed_broadcast_consumer_closes_abandoned_lazy_batches(monkeypatch):
     result.close()
 
     assert batches.closed is True
+
+
+class _HostStream:
+    """Stand-in for ``torch.cuda.Stream`` so the consumer runs on the host."""
+
+    def synchronize(self):
+        pass
+
+
+@pytest.mark.parametrize("num_buffers", [1, 2])
+@pytest.mark.parametrize("return_iterator", [False, True])
+def test_consumer_frees_previous_receive_buffers_before_allocating(
+    monkeypatch, num_buffers, return_iterator
+):
+    """Only the buffers the double buffering needs are live at each allocation.
+
+    Two oversized tensors in a row (such as an MTP layer's full up and down
+    expert stacks) used to be live together: the caller's loop variable kept the
+    first batch's views while the second buffer was allocated. A slot's previous
+    buffer was also live while its replacement was allocated.
+    """
+    target = 64
+    sizes = [16] * 5 + [100, 100] + [16] * 10
+    metadata = [(f"w{i}", ((n,), torch.uint8)) for i, n in enumerate(sizes)]
+    live: list = []
+    live_at_allocation: list[list[int]] = []
+    real_empty = torch.empty
+
+    def host_empty(*args, **kwargs):
+        kwargs.pop("device", None)
+        tensor = real_empty(*args, **kwargs)
+        if tensor.numel():
+            live_at_allocation.append(
+                [ref().nbytes() for ref in live if ref() is not None]
+            )
+            # Unpacked views keep the storage alive, not the tensor object.
+            live.append(weakref.ref(tensor.untyped_storage()))
+        return tensor
+
+    monkeypatch.setattr(torch, "empty", host_empty)
+    monkeypatch.setattr(torch.cuda, "Stream", _HostStream)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _stream: nullcontext())
+    monkeypatch.setattr(
+        "nemo_rl.utils.packed_tensor.get_target_packed_tensor_size", lambda: target
+    )
+    group = SimpleNamespace(broadcast=lambda tensor, src: tensor.fill_(1))
+    received = []
+
+    def load(batch):
+        received.extend(name for name, _ in batch)
+
+    result = packed_broadcast_consumer(
+        iterator=iter(metadata),
+        group=group,
+        src=0,
+        post_unpack_func=None if return_iterator else load,
+        return_iterator=return_iterator,
+        num_buffers=num_buffers,
+    )
+    if return_iterator:
+        assert result is not None
+        for name, tensor in result:
+            received.append(name)
+            # A lazy consumer has to drop each weight as well.
+            del tensor
+
+    assert received == [name for name, _ in metadata]
+    # Buffers: 80 (five 16s), 100, 100, 80, 80.
+    assert live_at_allocation == (
+        [[], [], [], [], []]
+        if num_buffers == 1
+        # The second 100 follows an oversized buffer, which is drained first.
+        else [[], [80], [], [], [80]]
+    )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
