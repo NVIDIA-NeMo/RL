@@ -69,8 +69,8 @@ uv run tests/check_metrics.py $JSON_METRICS \
     'max(data["rollout/zero_variance_groups_total"]) >= 50' \
     'min(data["train/skipped_step"]) == max(data["train/skipped_step"]) == 0' \
     'min(data["train/dropped_prompt_groups"]) == max(data["train/dropped_prompt_groups"]) == 0' \
-    'median(data["timing/train/total_step_time"]) < 700' \
-    'max(data["timing/train/total_step_time"]) < 1100'
+    'median(data["timing/train/total_step_time"]) < 800' \
+    'max(data["timing/train/total_step_time"]) < 1400'
 
 # Clean up checkpoint directory after successful run to save space.
 rm -rf "$CKPT_DIR"

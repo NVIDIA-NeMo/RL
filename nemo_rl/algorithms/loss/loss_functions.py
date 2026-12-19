@@ -24,7 +24,7 @@ from typing import (
 )
 
 import torch
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 
 from nemo_rl.algorithms.loss.clipped_pg import (
     adaptive_ppo_clip_kept_mask,
@@ -56,7 +56,6 @@ from nemo_rl.algorithms.utils import (
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.telemetry.vocabulary import TeedMetric, register_teed_metrics
-from nemo_rl.utils.outdated_config_checks import reject_outdated_token_level_loss
 from nemo_rl.utils.tensor_ops import masked_mean
 
 if TYPE_CHECKING:
@@ -250,11 +249,6 @@ class ClippedPGLossConfig(BaseModel, extra="allow"):
     # weighted score. Needs policy.generation.top_logprobs > 0; supports IS off,
     # token-level untruncated IS, TIS, ICEPOP and adaptive-ppo-clip.
     score_centering: bool = False
-
-    @model_validator(mode="after")
-    def reject_removed_loss_selector(self) -> "ClippedPGLossConfig":
-        reject_outdated_token_level_loss(self.model_extra or {})
-        return self
 
     @property
     def resolved_normalization(self) -> LossNormalization:

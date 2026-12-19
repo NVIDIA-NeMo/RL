@@ -73,7 +73,11 @@ from nemo_rl.models.generation.capture_context import (
     resolve_capture_input,
 )
 from nemo_rl.models.generation.gym_call import GymCallResult, GymRequestFields
-from nemo_rl.models.generation.openai_server_utils import turn_end_token_ids
+from nemo_rl.models.generation.openai_server_utils import (
+    ThinkTagIds,
+    thinking_marker_ids,
+    turn_end_token_ids,
+)
 from nemo_rl.models.generation.prefix_recovery.restore import (
     _full_generator_signature,
     _RestoredPrefixTerminal,
@@ -502,6 +506,7 @@ class NeMoRLOpenAIServingMixin:
             # /tokenize counts a prompt of any length, so only chat calls clamp.
             measure_only=not isinstance(request, NeMoRLChatCompletionRequest),
             tokenizer=self.renderer.tokenizer,
+            thinking_markers=self._thinking_markers,
         )
         await start_capture(
             host,
@@ -542,13 +547,19 @@ class RenderedChat:
 
 class NeMoRLOnlineRenderer(NeMoRLOpenAIServingMixin, OnlineRenderer):
     def __init__(
-        self, *args, host: Any, model_stop_token_ids: frozenset[int], **kwargs
+        self,
+        *args,
+        host: Any,
+        model_stop_token_ids: frozenset[int],
+        thinking_markers: ThinkTagIds | None,
+        **kwargs,
     ):
         super().__init__(*args, **kwargs)
         self._host = host
         # vLLM adds the generation config's EOS to every request's stop set
         # regardless of the configured stops, so a turn can end on either.
         self._model_stop_token_ids = model_stop_token_ids
+        self._thinking_markers = thinking_markers
 
 
 class FrontendRenderer(NeMoRLOpenAIServingMixin, OnlineRenderer):
@@ -928,6 +939,7 @@ def build_chat_server(
         **renderer_kwargs,
         host=host,
         model_stop_token_ids=model_stop_token_ids(model_config, cfg),
+        thinking_markers=thinking_marker_ids(engine_client.renderer.tokenizer),
     )
     serving_chat_kwargs.update(
         dict(
