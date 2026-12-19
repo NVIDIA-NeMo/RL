@@ -110,7 +110,6 @@ from nemo_rl.models.value.config import PrivilegedValueConfig
 from nemo_rl.telemetry.config import TelemetryConfig
 from nemo_rl.utils.checkpoint import CheckpointingConfig
 from nemo_rl.utils.logger import LoggerConfig
-from nemo_rl.utils.path_utils import is_msc_path
 from nemo_rl.weight_sync.factory import validate_refit_actor_transport
 
 # ── User-facing SingleController configs ────────────────────────────────────
@@ -2306,30 +2305,9 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
 
     if master_config.data.get("use_multiple_dataloader"):
         data_config = master_config.data
-        if (
-            is_ppo_run(master_config)
-            or master_config.env.get("should_use_nemo_gym", False)
-            or opd_module.is_opd_enabled(master_config)
-            or algo_cfg.use_dynamic_sampling
-        ):
+        if algo_cfg.max_num_steps <= 0:
             raise ValueError(
-                "SingleController multiple dataloaders require standard GRPO. "
-                "PPO, NeMo-Gym, OPD, and dynamic sampling are not supported "
-                "in this mode."
-            )
-        sampler = async_config.sampler
-        if (
-            not isinstance(sampler, InOrderSamplerConfig)
-            or sampler.max_lookahead_versions != 0
-        ):
-            raise ValueError(
-                "SingleController multiple dataloaders require the in_order "
-                "sampler with max_lookahead_versions=0."
-            )
-        if algo_cfg.max_num_epochs is not None or algo_cfg.max_num_steps <= 0:
-            raise ValueError(
-                "SingleController multiple dataloaders require max_num_epochs=null "
-                "and a positive max_num_steps."
+                "SingleController multiple dataloaders require a positive max_num_steps."
             )
         prompts_per_source = data_config.get("num_prompts_per_dataloader")
         if (
@@ -2347,7 +2325,7 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "SingleController multiple dataloaders require data.custom_dataloader."
             )
         train_configs = data_config["train"]
-        if not isinstance(train_configs, list) or len(train_configs) != 2:
+        if not isinstance(train_configs, list) or len(train_configs) < 2:
             raise ValueError(
                 "SingleController multiple dataloaders require data.train to list "
                 "exactly two task sources."
@@ -2360,20 +2338,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             raise ValueError(
                 "example_custom_dataloader takes one batch from each task; set "
                 "grpo.num_prompts_per_step to twice data.num_prompts_per_dataloader."
-            )
-        checkpointing = master_config.checkpointing
-        if checkpointing.enabled and is_msc_path(checkpointing.checkpoint_dir):
-            raise ValueError(
-                "SingleController multiple dataloader checkpoints require a POSIX "
-                "checkpoint_dir; msc:// does not support native replay snapshots."
-            )
-        if checkpointing.enabled and (
-            not checkpointing.load_replay_buffer or not checkpointing.save_data_plane
-        ):
-            raise ValueError(
-                "SingleController multiple dataloader checkpoints require "
-                "save_data_plane=true and load_replay_buffer=true to restore "
-                "prompt ownership along with the dataloader cursors."
             )
 
     uses_queue_recycling = sampler_uses_queue_recycling(async_config.sampler)

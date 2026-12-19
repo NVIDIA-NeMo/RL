@@ -12,9 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Iterator
+import sys
+from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import Any
 
+from hydra.utils import get_method
 from torchdata.stateful_dataloader import StatefulDataLoader
 
 from nemo_rl.data import DataConfig
@@ -79,14 +82,23 @@ class MultipleDataloaderWrapper:
         # records to pass additional information to the custom dataloader function
         self.records = {}
 
-    def _load_custom_dataloader_func(self):
-        import sys
-        from pathlib import Path
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        # A worker may not have the driver's callback module on its import path.
+        del state["custom_dataloader_func"]
+        return state
 
-        from hydra.utils import get_method
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self.custom_dataloader_func = self._load_custom_dataloader_func()
 
-        project_root_path = Path(__file__).absolute().parents[2]
-        sys.path = [str(project_root_path)] + sys.path
+    def _load_custom_dataloader_func(self) -> Callable[..., Any]:
+        project_root = str(Path(__file__).absolute().parents[2])
+        if not sys.path or sys.path[0] != project_root:
+            sys.path[:] = [
+                project_root,
+                *(path for path in sys.path if path != project_root),
+            ]
 
         return get_method(self.data_config["custom_dataloader"])
 
