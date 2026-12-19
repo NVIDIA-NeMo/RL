@@ -252,3 +252,9 @@ Comment `/review` on a pull request for the formal review service. Use `/review 
 Repository review guidance remains in AGENTS.md and [the existing team-review skill](skills/review-pr-team/SKILL.md). The local `/review-pr-team` workflow is unchanged.
 Before relying on repository-specific formal reviews, verify the service's profile registration and a Ready snapshot of the protected-main guidance.
 This migration does not register or activate that integration.
+
+### Self-review status
+
+If you belong to the NVIDIA-NeMo GitHub organization, run `/review-pr-team <PR number>` on your own PR, publish the review, and reply to and resolve each thread it opens. This applies to forks too. External contributors get a passing `Self-review` status automatically.
+
+The status is advisory. It refreshes on a push, PR edit, reopening, review, or review comment. Resolving a thread alone does not trigger a refresh, so edit the PR description if the status is stale. If several open PRs share a commit, each member's PR must pass for that commit to turn green.

@@ -1,0 +1,92 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Only default-branch code runs with write access. Never download PR artifacts.
+name: Publish self-review status
+
+on:
+  workflow_run:
+    workflows: [Check self-review]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    # A failed revision check is independent of the author's self-review.
+    if: >-
+      github.event.workflow_run.path == '.github/workflows/self-review-check.yml' &&
+      github.event.workflow_run.conclusion != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      heads: ${{ steps.heads.outputs.heads }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Select commits to refresh
+        id: heads
+        run: python3 .github/scripts/check_self_review.py --heads
+
+  publish:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        head: ${{ fromJSON(needs.prepare.outputs.heads) }}
+    concurrency:
+      group: self-review-status-${{ matrix.head }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+      id-token: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read the check and policy from the default branch
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: |
+            .github/scripts
+            skills/review-pr-team
+          persist-credentials: false
+
+      - name: Request read access to NVIDIA-NeMo membership
+        id: membership
+        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/oidc-exchange@6c566beb85bf6597c6f8653f5136e9eae3eade3f
+        with:
+          url: ${{ secrets.OIDC_EXCHANGE_URL }}
+          permissions: '{"members":"read"}'
+
+      - name: Publish Self-review
+        if: ${{ !cancelled() }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          MEMBERS_TOKEN: ${{ steps.membership.outputs.token }}
+          REPO: ${{ github.repository }}
+          HEAD: ${{ matrix.head }}
+        run: python3 .github/scripts/check_self_review.py
+
+      - name: Revoke membership token
+        if: always() && steps.membership.outputs.token != ''
+        uses: NVIDIA-NeMo/FW-CI-templates/.github/actions/oidc-exchange/revoke@6c566beb85bf6597c6f8653f5136e9eae3eade3f
+        with:
+          token: ${{ steps.membership.outputs.token }}
