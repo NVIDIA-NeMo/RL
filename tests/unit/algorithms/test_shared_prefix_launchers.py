@@ -21,7 +21,8 @@ import pytest
 from omegaconf import OmegaConf
 
 from nemo_rl.algorithms import grpo, ppo
-from nemo_rl.config import EntryPoint, check_unsupported_feature
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
 
 pytestmark = pytest.mark.parametrize(
