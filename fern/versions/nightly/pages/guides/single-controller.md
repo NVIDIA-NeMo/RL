@@ -192,7 +192,9 @@ The malformed think-tag check runs on each generated span. When think-tag IDs ar
 
 **Length cutoffs with token capture.** If a call reaches its output limit inside a thinking block, the next verified prompt can supply the missing close. Its new tokens must begin with the adjacent pair `</think><|im_end|>`, the tokenizer's thinking markers must match the penalty IDs, and both calls must have generated tokens. The checker counts the close once for the preceding call. It remains a prompt token and receives no training loss.
 
-Prompt splicing accepts any configured turn-end token when both template renders place the closing tag immediately before the same turn end. Reward recovery requires the stricter ChatML pair above. When the malformed-tag penalty is enabled, the reassembler warns at initialization if it cannot verify the thinking tags, the turn end, or the configured token IDs. Templates such as `qwen3_history.jinja` insert separators between the markers and do not qualify. A missing close on the final call still incurs the penalty. Without token capture, a later prompt cannot repair a missing close for reward scoring.
+Prompt splicing accepts any configured turn-end token when both template renders place the closing tag immediately before the same turn end. Reward recovery requires the stricter ChatML pair above. When the malformed-tag penalty is enabled, the reassembler warns at initialization if it cannot verify the thinking tags, the turn end, or the configured token IDs. Templates such as `qwen3_history.jinja` insert separators between the markers and do not qualify. Without token capture, a later prompt cannot repair a missing close for reward scoring.
+
+The final call still needs a closing tag, with one exception: in Forest training the scored call may end inside a thinking block if it reached the output limit. A generated opening tag or a duplicate closing tag still incurs the penalty.
 
 Non-finite generation logprobs are rejected at staging, and the rollout is masked as `capture_poisoned`.
 
