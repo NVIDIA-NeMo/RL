@@ -882,6 +882,7 @@ def test_worker_joins_the_router_at_boot_only_when_asked(
     post.assert_called_once_with(
         "http://127.0.0.1:3000/workers",
         json={"url": "http://10.0.0.2:3001", "worker_type": "regular"},
+        timeout=sglang_worker.ROUTER_LISTING_TIMEOUT_S,
     )
     get.assert_called_once_with("http://127.0.0.1:3000/workers", timeout=5)
 

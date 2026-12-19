@@ -37,7 +37,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# How long a worker waits, after its POST, for the router to list it.
+# How long a worker waits for the router to answer its POST, and as long again
+# for the router to list it.
 ROUTER_LISTING_TIMEOUT_S = 30.0
 
 
@@ -136,6 +137,7 @@ class SGLangGenerationWorker:
             response = requests.post(
                 f"http://{self.router_ip}:{self.router_port}/workers",
                 json=payload,
+                timeout=ROUTER_LISTING_TIMEOUT_S,
             )
             response.raise_for_status()
             self._wait_for_router_registration()
