@@ -34,6 +34,7 @@ def make_policy_factory(
         config["logra"] = logra_config.model_dump()
         if cua_config is not None:
             config["cua"] = cua_config.model_dump()
-        return Policy(config=config, worker_extension_cls_fqn=WORKER, **kwargs)
+        config["worker_extension_cls_fqn"] = WORKER
+        return Policy(config=config, **kwargs)
 
     return factory

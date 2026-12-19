@@ -19,7 +19,7 @@ import copy
 import torch
 import torch.distributed as dist
 from logra.config import LoGRAConfig
-from logra.optimizer import LoGRAOptimizer
+from logra.upstream import build_upstream_optimizer
 from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard
@@ -36,7 +36,7 @@ def main():
     mesh = init_device_mesh("cuda", (world,), mesh_dim_names=("dp",))
     fully_shard(sharded, mesh=mesh)
     config = LoGRAConfig(rank=3, target_modules=["0"], optimizer="sgd")
-    optimizer = LoGRAOptimizer(
+    optimizer = build_upstream_optimizer(
         sharded,
         torch.optim.AdamW(sharded.parameters(), lr=0.01, weight_decay=0),
         config,

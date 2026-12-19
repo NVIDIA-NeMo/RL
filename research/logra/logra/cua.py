@@ -394,7 +394,7 @@ def make_cua_loss(
     if (
         not loss_config.disable_ppo_ratio
         or loss_config.force_on_policy_ratio
-        or not loss_config.token_level_loss
+        or loss_config.resolved_normalization != "global_token_mean"
         or loss_config.reference_policy_kl_penalty != 0
         or loss_config.ratio_clip_c is not None
         or loss_config.use_cispo

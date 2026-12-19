@@ -17,9 +17,8 @@
 import argparse
 from typing import Any, Literal, cast
 
-from logra.actor_environments import register_actor_environments
+from logra.actor_environments import WORKER, register_actor_environments
 from logra.config import LoGRAConfig
-from logra.policy import make_policy_factory
 from omegaconf import OmegaConf
 from pydantic import Field
 
@@ -35,7 +34,7 @@ from nemo_rl.utils.config import (
     register_omegaconf_resolvers,
 )
 from nemo_rl.utils.logger import get_next_experiment_dir
-from nemo_rl.utils.outdated_config_checks import check_outdated_config
+from nemo_rl.config import EntryPoint, validate_config
 
 
 class MasterConfig(GRPOMasterConfig):
@@ -50,9 +49,12 @@ def main():
     register_omegaconf_resolvers()
     raw = parse_hydra_overrides(load_config(args.config), overrides)
     resolved = cast(dict[str, Any], OmegaConf.to_container(raw, resolve=True))
-    check_outdated_config(resolved)
-    config = MasterConfig.model_validate(resolved)
-    if config.grpo.async_grpo.enabled or (
+    config = validate_config(
+        resolved, entrypoint=EntryPoint.GRPO, config_type=MasterConfig
+    )
+    config.policy["worker_extension_cls_fqn"] = WORKER
+    cast(dict[str, Any], config.policy)["logra"] = config.logra.model_dump()
+    if (config.grpo.async_grpo is not None and config.grpo.async_grpo.enabled) or (
         config.data_plane is not None and config.data_plane["enabled"]
     ):
         raise ValueError(
@@ -110,7 +112,6 @@ def main():
         # Native setup accepts IterableDataset in its own sliding-puzzle example.
         dataset,  # pyrefly: ignore [bad-argument-type]
         val_dataset,  # pyrefly: ignore [bad-argument-type]
-        policy_factory=make_policy_factory(config.logra),
     )
     try:
         with checkpointer:

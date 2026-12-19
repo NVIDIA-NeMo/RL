@@ -64,7 +64,7 @@ from nemo_rl.utils.config import (
     register_omegaconf_resolvers,
 )
 from nemo_rl.utils.logger import Logger, LoggerConfig
-from nemo_rl.utils.outdated_config_checks import check_outdated_config
+from nemo_rl.config.validation.outdated_checks import check_outdated_config
 
 
 class TrainingConfig(BaseModel, extra="forbid"):
@@ -111,7 +111,7 @@ def evaluate(
     if config.training.external_evaluation_dir is not None:
         request = enqueue_checkpoint(
             config.training.external_evaluation_dir,
-            Path(config.checkpointing["checkpoint_dir"]) / f"step_{step}",
+            Path(config.checkpointing.checkpoint_dir) / f"step_{step}",
             step=step,
             requesting_run=Path(config.logger.log_dir),
             resume=config.training.resume,
@@ -145,11 +145,11 @@ def main(config: ResearchConfig) -> None:
     run, policy_config = config.training, config.policy
     if run.external_evaluation_dir is not None:
         protocol_digest(run.external_evaluation_dir)
-        period = config.checkpointing["save_period"]
+        period = config.checkpointing.save_period
         if (
             run.eval_only
             or (run.eval_at_start and run.resume is None)
-            or not config.checkpointing["enabled"]
+            or not config.checkpointing.enabled
             or period is None
             or period <= 0
             or run.eval_period % period != 0
@@ -192,7 +192,7 @@ def main(config: ResearchConfig) -> None:
         raise ValueError("CUA requires the AutoModel backend")
     if cast(AutomodelConfig, dtensor)["expert_parallel_size"] != train_nodes * gpus:
         raise ValueError("Expert parallelism must span the training allocation")
-    if not config.checkpointing["save_optimizer"]:
+    if not config.checkpointing.save_optimizer:
         raise ValueError(
             "CUA resume requires LoGRA master weights and projection state"
         )
@@ -456,8 +456,8 @@ def main(config: ResearchConfig) -> None:
                 del collected, episodes, batch, result
                 # As in the original trainer, the next interval includes this checkpoint.
                 step_started = time.perf_counter()
-                if config.checkpointing["enabled"] and (
-                    (step + 1) % config.checkpointing["save_period"] == 0
+                if config.checkpointing.enabled and (
+                    (step + 1) % config.checkpointing.save_period == 0
                     or step + 1 == run.max_steps
                 ):
                     checkpoint_started = time.perf_counter()

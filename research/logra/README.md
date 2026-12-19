@@ -1,8 +1,7 @@
 # LoGRA: low-rank gradient sketches for NeMo RL
 
 LoGRA accumulates low-rank gradient sketches for selected weights and merges
-updates into the model, without persistent adapters. All implementation lives
-in `research/logra`; NeMo RL and AutoModel core code are unchanged.
+updates into the model, without persistent adapters. Math and puzzle GRPO use AutoModel’s upstream gradient-sketch optimizer with native NeMo RL training and checkpointing. OSWorld keeps the research optimizer for expert-parallel sketches and finite-difference trial steps.
 
 | Example | Training | Optimizer | Generation |
 |---|---|---|---|
@@ -33,8 +32,7 @@ in `research/logra`; NeMo RL and AutoModel core code are unchanged.
 ## 1. Environment
 
 Follow the repository's [Docker](../../docs/docker.md) and
-[cluster](../../docs/cluster.md) setup. This project targets NeMo RL main
-`cfd9de99` and the AutoModel backend (`policy.automodel_cfg`).
+[cluster](../../docs/cluster.md) setup. This project uses the AutoModel backend (`policy.automodel_cfg`), pinned to `ebbf9514d28c31abf19885ca145984cc532caf93` on `r0.8.0`, with Transformers 5.22.2.
 
 ```bash
 # From the repository root.
@@ -165,17 +163,20 @@ task IDs and one identical instruction; excluding that instruction gives
 
 - `run_grpo.py`: native GRPO with math or puzzle data.
 - `run_cua.py`: desktop collection, REINFORCE updates, refit and checkpoints.
-- `logra/worker.py`, `compression.py`, `optimizer.py`, `row_adam.py`: sketch training.
+- `logra/worker.py`, `upstream.py`: native GRPO integration with AutoModel’s gradient-sketch optimizer.
+- `logra/compression.py`, `optimizer.py`, `row_adam.py`: OSWorld expert sketches and trial updates.
 - `logra/osworld.py`, `rollout_pool.py`, `token_capture.py`: desktop and token capture.
 - `logra/cua.py`: REINFORCE, baseline, route replay and FD-KL scaling.
 
-GRPO supports dense HF linear layers with FSDP2, TP=CP=1 and synchronous
+GRPO supports dense HF linear layers with FSDP2, TP=CP=PP=1 and synchronous
 execution. PEFT, draft co-training, quantization and CPU parameter offload are
 unsupported. CUA also supports the validated attention/Mamba/MoE model with EP:
 linear layers accumulate sketches directly; fused experts briefly create dense
 gradients before projection. Fused Mamba `out_proj` weights remain frozen.
 FD-KL control is an estimate, not a hard bound on realized KL. Pending desktops
 are rerun on resume, not restored bit for bit.
+
+Dense GRPO checkpoints use AutoModel’s DCP optimizer state, including sketch moments and FP32 master weights. Resume from a checkpoint written by this version; the earlier research `logra-rank*.pt` optimizer files are not compatible. Model-only loading starts fresh optimizer state. OSWorld retains its research checkpoint format.
 
 ## 6. Tests
 

@@ -23,13 +23,14 @@ from typing import Any, Iterable, Iterator, Optional, cast
 
 import ray
 import torch
-from nemo_automodel.components.training.utils import scale_grads_and_clip_grad_norm
+from nemo_automodel.components.optim.gradient_sketch import GradientSketchOptimizer
 
 from logra.compression import local_weight_rows
 from logra.config import LoGRAConfig
 from logra.cua import CuaConfig, CuaUpdate
 from logra.optimizer import LoGRAOptimizer
 from logra.setup import build_scheduler
+from logra.upstream import build_upstream_optimizer
 from nemo_rl.algorithms.logits_sampling_utils import need_top_k_or_top_p_filtering
 from nemo_rl.algorithms.loss.interfaces import LossFunction
 from nemo_rl.algorithms.metric_utils import LEARNING_RATE_KEY
@@ -144,8 +145,9 @@ class LoGRAWorkerImpl(AutomodelPolicyWorkerImpl):
         if (
             automodel["tensor_parallel_size"] != 1
             or automodel["context_parallel_size"] != 1
+            or automodel["pipeline_parallel_size"] != 1
         ):
-            raise ValueError("LoGRA initially supports TP=CP=1")
+            raise ValueError("LoGRA supports TP=CP=PP=1")
         if config.get("cpu_offload") or automodel.get("cpu_offload"):
             raise ValueError("CPU offload is not validated for this research worker")
         # Delay all restore until the project optimizer exists. Reference capture
@@ -177,9 +179,10 @@ class LoGRAWorkerImpl(AutomodelPolicyWorkerImpl):
             for group in self.optimizer.param_groups:
                 group["lr"] = config["optimizer"]["kwargs"]["lr"]
                 group.pop("initial_lr", None)
-            self.optimizer = LoGRAOptimizer(
-                self.model, self.optimizer, self.logra_config
+            builder = (
+                build_upstream_optimizer if self.cua_config is None else LoGRAOptimizer
             )
+            self.optimizer = builder(self.model, self.optimizer, self.logra_config)
             self.scheduler = build_scheduler(self.optimizer, config.get("scheduler"))
         if weights_path:
             self.load_checkpoint(weights_path, optimizer_path)
@@ -195,7 +198,7 @@ class LoGRAWorkerImpl(AutomodelPolicyWorkerImpl):
 
     def logra_manifest(self, sample_weights=False):
         """Record targets; optional tiny expert samples support checkpoint audits."""
-        if not isinstance(self.optimizer, LoGRAOptimizer):
+        if not isinstance(self.optimizer, (LoGRAOptimizer, GradientSketchOptimizer)):
             raise ValueError("No LoGRA optimizer is installed")
         entries = []
         for layer in self.optimizer.layers:
@@ -236,6 +239,9 @@ class LoGRAWorkerImpl(AutomodelPolicyWorkerImpl):
         ]
 
     def move_optimizer_to_device(self, device):
+        if isinstance(self.optimizer, GradientSketchOptimizer):
+            self.optimizer.to(device)
+            return
         super().move_optimizer_to_device(device)
         if isinstance(self.optimizer, LoGRAOptimizer):
             self.optimizer.move_row_moments(device)
@@ -274,7 +280,13 @@ class LoGRAWorkerImpl(AutomodelPolicyWorkerImpl):
 
     def load_checkpoint(self, weights_path, optimizer_path=None):
         if not isinstance(self.optimizer, LoGRAOptimizer):
-            return super().load_checkpoint(weights_path, optimizer_path)
+            super().load_checkpoint(weights_path, optimizer_path)
+            if (
+                isinstance(self.optimizer, GradientSketchOptimizer)
+                and optimizer_path is None
+            ):
+                self.optimizer.reset_master_weights()
+            return
         super().load_checkpoint(weights_path, None)
         if optimizer_path:
             state = torch.load(
@@ -291,6 +303,19 @@ class LoGRAWorkerImpl(AutomodelPolicyWorkerImpl):
         else:
             self.optimizer.reset_master_weights()
 
+    def _clip_policy_grad_norm(self) -> torch.Tensor:
+        if not isinstance(self.optimizer, GradientSketchOptimizer):
+            return super()._clip_policy_grad_norm()
+        norm = (
+            self.optimizer.synchronize_and_clip(
+                self.dp_mesh.get_group(), self.max_grad_norm
+            )
+            .detach()
+            .to(device="cpu", dtype=torch.float32)
+        )
+        warn_if_inf_grad_norm(norm)
+        return norm
+
     # The native NVTX decorator erases the parent signature for static checkers.
     def train(  # pyrefly: ignore [bad-override]
         self,
@@ -302,7 +327,7 @@ class LoGRAWorkerImpl(AutomodelPolicyWorkerImpl):
         check_dim_skip_keys: Optional[Iterable[str]] = None,
     ) -> dict[str, Any]:
         """Train the policy on a batch of data with a given loss function."""
-        if not self.logra_config.enabled:
+        if self.cua_update is None:
             torch.cuda.reset_peak_memory_stats()
             metrics = super().train(
                 data, loss_fn, eval_mode, gbs, mbs, check_dim_skip_keys
@@ -370,6 +395,7 @@ class LoGRAWorkerImpl(AutomodelPolicyWorkerImpl):
 
             losses = []
             all_mb_metrics = []
+            grad_norm: torch.Tensor | None = None
             for gb_idx in range(num_global_batches):
                 # Process global batch and compute normalization factors
                 gb_result = process_global_batch(
@@ -443,27 +469,11 @@ class LoGRAWorkerImpl(AutomodelPolicyWorkerImpl):
                             mb_losses.append(loss_metrics["loss"] * num_global_batches)
                             all_mb_metrics.append(loss_metrics)
 
-                grad_norm: torch.Tensor | None = None
                 if not eval_mode:
-                    if isinstance(self.optimizer, LoGRAOptimizer):
-                        raw_grad_norm = self.optimizer.synchronize_and_clip(
-                            self.dp_mesh.get_group(),
-                            None if self.cua_update is not None else self.max_grad_norm,
-                        )
-                    else:
-                        raw_grad_norm = scale_grads_and_clip_grad_norm(
-                            self.max_grad_norm,
-                            [self.model],
-                            norm_type=2.0,
-                            pp_enabled=False,
-                            device_mesh=self.device_mesh,
-                            moe_mesh=None,
-                            ep_axis_name=None,
-                            pp_axis_name=None,
-                            foreach=True,
-                            num_label_tokens=1,
-                            dp_group_size=self.dp_size,
-                        )
+                    assert isinstance(self.optimizer, LoGRAOptimizer)
+                    raw_grad_norm = self.optimizer.synchronize_and_clip(
+                        self.dp_mesh.get_group(), None
+                    )
                     grad_norm = torch.as_tensor(raw_grad_norm, device="cpu")
                     warn_if_inf_grad_norm(grad_norm)
                     if self.cua_update is not None:
