@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Iterator
+
 import pytest
 from torchdata.stateful_dataloader import StatefulDataLoader
 
@@ -65,6 +67,29 @@ def test_multiple_dataloader(dataloaders):
         iter_count += 1
         if iter_count == 2:
             break
+
+
+def test_custom_callback_must_handle_source_exhaustion(
+    dataloaders: dict[str, StatefulDataLoader], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def take_from_first_source(
+        data_iterators: dict[str, Iterator],
+        _dataloaders: dict[str, StatefulDataLoader],
+    ) -> tuple[dict, dict[str, Iterator]]:
+        return next(data_iterators["dataloader1"]), data_iterators
+
+    wrapped = MultipleDataloaderWrapper(
+        expected_num_prompts=2,
+        data_config={
+            "custom_dataloader": "examples.custom_dataloader.custom_dataloader.example_custom_dataloader"
+        },
+        dataloaders=dataloaders,
+        defer_iterator_creation=True,
+    )
+    monkeypatch.setattr(wrapped, "custom_dataloader_func", take_from_first_source)
+    assert len(next(wrapped)["message_log"]) == 2
+    with pytest.raises(RuntimeError, match="custom_dataloader raised StopIteration"):
+        next(wrapped)
 
 
 def test_multiple_dataloader_with_records(dataloaders):
