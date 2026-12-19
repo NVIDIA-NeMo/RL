@@ -356,8 +356,8 @@ class SlidingPuzzleEnv(EnvironmentInterface[SlidingPuzzleMetadata]):
     """Sliding Puzzle environment (Ray Actor)."""
 
     def __init__(self, cfg: Optional[dict[str, Any]] = None):
-        # create_env passes the env's cfg block; puzzles are generated on the
-        # data side, so the env reads none of it.
+        # Kept for caller compatibility (setup_puzzle_data passes env_config["cfg"]);
+        # puzzles are generated on the data side, so the env reads none of it.
         self.runner = SlidingPuzzleRunner()
 
     def step(

@@ -203,7 +203,7 @@ The SlidingPuzzleGameLogic class defines the core game mechanics through static 
 ```python
 class SlidingPuzzleGameLogic:
     @staticmethod
-    def generate(config: dict[str, Any]) -> dict[str, Any]:
+    def generate(config: SlidingPuzzleConfig) -> dict[str, Any]:
         """Generate new puzzle with specified configuration."""
         
     @staticmethod

@@ -1630,7 +1630,6 @@ def sliding_puzzle_environment(rollout_cluster):
     env_actor = None
     print("Creating SlidingPuzzleEnv actor...")
     try:
-        # Pass game config if needed, e.g., {"game_config": {"size": 3}}
         env_actor = SlidingPuzzleEnv.remote()
         task_to_env = {"sliding_puzzle_game": env_actor}
         yield task_to_env, env_actor
