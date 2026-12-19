@@ -153,6 +153,11 @@ def reject_outdated_mcore_generation_keys(config: dict[str, Any]) -> None:
     mcore_generation = generation.get("mcore_generation_config")
     if not isinstance(mcore_generation, dict):
         return
+    if mcore_generation.get("async_engine") is not None:
+        raise ValueError(
+            "policy.generation.mcore_generation_config.async_engine was removed. "
+            "Megatron Inference always uses the async engine. Delete the key."
+        )
     removed = (
         (
             "offload_policy_before_refit",
@@ -395,6 +400,23 @@ def reject_outdated_gdpo_reward_weights(config: dict[str, Any]) -> None:
         )
 
 
+def reject_outdated_checkpoint_engine(config: dict[str, Any]) -> None:
+    """Reject the former checkpoint-engine block before schema validation."""
+    policy = config.get("policy")
+    generation = (
+        policy.get("generation")
+        if isinstance(policy, dict)
+        else config.get("generation")
+    )
+    if not isinstance(generation, dict):
+        return
+    if generation.get("checkpoint_engine") is not None:
+        raise ValueError(
+            "policy.generation.checkpoint_engine was replaced by "
+            "policy.generation.refit_transport='nixl' and policy.generation.refit_cfg.nixl."
+        )
+
+
 def check_outdated_config(config: dict[str, Any]) -> None:
     """Fail fast on config the code no longer accepts, naming the migration to apply.
 
@@ -421,3 +443,4 @@ def check_outdated_config(config: dict[str, Any]) -> None:
     reject_outdated_rollout_recovery_granularity(config)
     reject_outdated_gdpo_reward_weights(config)
     reject_outdated_token_level_loss(config)
+    reject_outdated_checkpoint_engine(config)

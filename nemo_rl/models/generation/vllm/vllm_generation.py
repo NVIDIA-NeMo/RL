@@ -63,8 +63,6 @@ from nemo_rl.models.generation.interfaces import (
 from nemo_rl.models.generation.rollout_result import rollout_result_from_wire
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
-    validate_vllm_async_actor_settings,
-    validate_vllm_quantization_config,
 )
 from nemo_rl.models.generation.vllm.draft_utils import (
     DRAFT_DISABLE_MODULE_SHARING_ENV,
@@ -128,35 +126,20 @@ def http_server_api_key_and_worker_config(
 ) -> tuple[Optional[str], VllmConfig]:
     """Generate the exposed HTTP server's bearer token and the worker config carrying it.
 
-    Reads ``vllm_cfg.http_server_api_key_required`` and ``vllm_cfg.expose_http_server``
+    Reads ``vllm_cfg.http_server_api_key_required``
     from ``config``. When the flag is off, no key exists and ``config`` is returned as
     the worker config. When it is on, a random URL-safe key is generated and placed as
     ``vllm_cfg.http_server_api_key`` in a shallow copy of ``config``; the workers
     receive that copy and refuse OpenAI-route requests without the key. ``config``
     itself is never modified, so the job's saved and logged configuration does not
-    carry the key. The flag without an exposed server is a configuration error:
-    there would be no server to protect and no key to hand to Gym.
+    carry the key.
 
     Returns:
         ``(api_key, worker_config)``; ``api_key`` is None when no key is required.
     """
     vllm_cfg = config["vllm_cfg"]
-    if "http_server_api_key" in vllm_cfg:
-        # A key set in the YAML would be enforced by the workers but never
-        # handed to Gym (every call a 401), and would land in the saved and
-        # logged configuration.
-        raise ValueError(
-            "policy.generation.vllm_cfg.http_server_api_key is filled by "
-            "VllmGeneration and must not be set in the configuration; set "
-            "vllm_cfg.http_server_api_key_required: true instead."
-        )
     if not vllm_cfg.get("http_server_api_key_required"):
         return None, config
-    if not vllm_cfg.get("expose_http_server"):
-        raise ValueError(
-            "policy.generation.vllm_cfg.http_server_api_key_required requires "
-            "vllm_cfg.expose_http_server: true"
-        )
     api_key = secrets.token_urlsafe(32)
     worker_config = {**config, "vllm_cfg": {**vllm_cfg, "http_server_api_key": api_key}}
     return api_key, worker_config
@@ -310,9 +293,6 @@ class VllmGeneration(GenerationInterface):
             workers_per_node: Workers per node override
             defer_model_load: If True, defer model loading for overlapped init
         """
-        validate_vllm_quantization_config(config)
-        validate_vllm_async_actor_settings(config)
-
         # Store config
         self.cfg = config
         self._defer_model_load = defer_model_load
@@ -328,40 +308,10 @@ class VllmGeneration(GenerationInterface):
         )
         self.dp_size = cluster.world_size() // self.model_parallel_size
 
-        if self.pp_size > 1:
-            assert self.cfg["vllm_cfg"]["async_engine"], (
-                "When pipeline_parallel_size > 1, async_engine must be set to True in the vLLM configuration. "
-                "You can enable it by adding `policy.generation.vllm_cfg.async_engine=true` to your command."
-            )
-
-        if self.ep_size > 1:
-            assert self.ep_size % self.tp_size == 0, (
-                "When EP > 1, EP must be a multiple of TP since vLLM's EP = DP * TP. "
-                "Please update your configuration to set expert_parallel_size to a multiple of tensor_parallel_size."
-            )
         self.vllm_dp_size = resolve_vllm_dp_size(self.tp_size, self.ep_size)
         assert self.dp_size % self.vllm_dp_size == 0, (
             f"Data parallel size ({self.dp_size}) must be a multiple of vLLM data parallel size ({self.vllm_dp_size})."
         )
-
-        if dynamo_enabled(self.cfg) and not self.cfg["vllm_cfg"]["async_engine"]:
-            raise ValueError(
-                "policy.generation.dynamo=true serves the async vLLM engine; set "
-                "vllm_cfg.async_engine=true (configure_generation_config does)."
-            )
-
-        # Validate sampling parameters early to avoid resource allocation with unsupported configs.
-        top_k: int | None = self.cfg["top_k"]
-        if top_k is not None and top_k != -1 and top_k < 1:
-            raise ValueError(
-                f"top_k valid values: i) None or -1: no filtering. ii) >= 1: top-k filtering. Got top_k={top_k}."
-            )
-
-        top_p: float = self.cfg["top_p"]
-        if top_p <= 0 or top_p > 1.0:
-            raise ValueError(
-                f"top_p valid values: i) 1.0: no filtering. ii) (0, 1]: top-p filtering. Got top_p={top_p}."
-            )
 
         # Ensure all required VllmConfig fields are present
         missing_keys = [
@@ -380,11 +330,6 @@ class VllmGeneration(GenerationInterface):
 
         discard_weights_on_sleep = self.cfg["vllm_cfg"].get("discard_weights_on_sleep")
         if discard_weights_on_sleep is True:
-            if not self.cfg["colocated"]["enabled"]:
-                raise ValueError(
-                    "generation.vllm_cfg.discard_weights_on_sleep has no effect "
-                    "when generation.colocated.enabled is false."
-                )
             if self._speculation_blocks_weight_discard():
                 raise ValueError(
                     "generation.vllm_cfg.discard_weights_on_sleep is not supported "

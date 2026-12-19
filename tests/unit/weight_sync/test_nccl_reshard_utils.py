@@ -22,12 +22,15 @@ torch.distributed, no model object — so this module runs on CPU with no extras
 """
 
 import pickle
-from types import SimpleNamespace
 
 import pytest
 import torch
 from torch.distributed.tensor.placement_types import Replicate, Shard
 
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.cross_section import (
+    check_cross_section,
+)
 from nemo_rl.weight_sync.nccl_reshard_utils import (
     LocalParamSpec,
     MeshInfo,
@@ -35,7 +38,6 @@ from nemo_rl.weight_sync.nccl_reshard_utils import (
     _extract_layer_name,
     build_mesh_info,
     build_nccl_reshard_refit_info,
-    check_nccl_reshard_refit_support,
     get_placements,
     get_tp_shard_dim,
     group_expert_params_in_metadata,
@@ -44,6 +46,7 @@ from nemo_rl.weight_sync.nccl_reshard_utils import (
     make_nccl_reshard_refit_info_wire_safe,
     restore_refit_info_placements,
 )
+from tests.unit.models.generation.config_validation import GenerationTestConfig
 
 
 def test_local_param_spec_defaults_to_bf16():
@@ -100,12 +103,13 @@ def test_local_param_spec_runs_pre_fresh_and_leaves_commit_to_caller():
 # --------------------------------------------------------------------------
 # check_nccl_reshard_refit_support
 # --------------------------------------------------------------------------
-def _valid_nccl_reshard_config() -> SimpleNamespace:
-    return SimpleNamespace(
+def _valid_nccl_reshard_config() -> GenerationTestConfig:
+    return GenerationTestConfig(
         policy={
             "precision": "bfloat16",
             "generation": {
                 "backend": "vllm",
+                "refit_transport": "nccl_reshard",
                 "colocated": {"enabled": False},
                 "vllm_cfg": {},
             },
@@ -116,7 +120,22 @@ def _valid_nccl_reshard_config() -> SimpleNamespace:
 
 
 def test_check_nccl_reshard_refit_support_accepts_valid_config() -> None:
-    check_nccl_reshard_refit_support(_valid_nccl_reshard_config())
+    check_cross_section(
+        _valid_nccl_reshard_config(), entrypoint=EntryPoint.SINGLE_CONTROLLER
+    )
+
+
+@pytest.mark.parametrize(
+    ("entrypoint", "transport"),
+    [(EntryPoint.NONE, "nccl_reshard"), (EntryPoint.SINGLE_CONTROLLER, None)],
+)
+def test_skip_nccl_reshard_for_other_entrypoints_or_transports(entrypoint, transport):
+    config = _valid_nccl_reshard_config()
+    generation = config.policy["generation"]
+    generation["refit_transport"] = transport
+    generation["colocated"]["enabled"] = True
+
+    check_cross_section(config, entrypoint=entrypoint)
 
 
 @pytest.mark.parametrize("tensor_parallel_size,expert_parallel_size", [(1, 4), (2, 16)])
@@ -131,7 +150,7 @@ def test_check_nccl_reshard_refit_support_accepts_vllm_native_dp(
         }
     )
 
-    check_nccl_reshard_refit_support(config)
+    check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize("tensor_parallel_size,expert_parallel_size", [(2, 3), (4, 2)])
@@ -147,7 +166,7 @@ def test_check_nccl_reshard_refit_support_rejects_invalid_vllm_native_dp(
     )
 
     with pytest.raises(ValueError, match="expert_parallel_size must be a multiple"):
-        check_nccl_reshard_refit_support(config)
+        check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_check_nccl_reshard_refit_support_rejects_megatron_etp_with_vllm() -> None:
@@ -155,7 +174,7 @@ def test_check_nccl_reshard_refit_support_rejects_megatron_etp_with_vllm() -> No
     config.policy["megatron_cfg"]["expert_tensor_parallel_size"] = 2
 
     with pytest.raises(ValueError, match="expert_tensor_parallel_size must be 1"):
-        check_nccl_reshard_refit_support(config)
+        check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_check_nccl_reshard_refit_support_rejects_reload_api() -> None:
@@ -163,7 +182,7 @@ def test_check_nccl_reshard_refit_support_rejects_reload_api() -> None:
     config.policy["generation"]["vllm_cfg"]["refit_with_reload_api"] = True
 
     with pytest.raises(ValueError, match="explicitly unsupported"):
-        check_nccl_reshard_refit_support(config)
+        check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize(
@@ -187,7 +206,7 @@ def test_check_nccl_reshard_refit_support_rejects_draft_speculators(
     }
 
     with pytest.raises(ValueError, match="speculative_config.method"):
-        check_nccl_reshard_refit_support(config)
+        check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize(
@@ -208,7 +227,7 @@ def test_check_nccl_reshard_refit_support_accepts_non_draft_speculators(
         "speculative_config": speculative_config
     }
 
-    check_nccl_reshard_refit_support(config)
+    check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_check_nccl_reshard_refit_support_collects_without_vllm_cfg() -> None:
@@ -217,7 +236,7 @@ def test_check_nccl_reshard_refit_support_collects_without_vllm_cfg() -> None:
     config.policy["generation"].pop("vllm_cfg")
 
     with pytest.raises(ValueError) as exc_info:
-        check_nccl_reshard_refit_support(config)
+        check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     assert "policy.generation.backend must be 'vllm'" in str(exc_info.value)
 
@@ -246,9 +265,9 @@ def test_check_nccl_reshard_checks_independent_storage_precisions(
         and source_recipe is None
     ):
         with pytest.raises(ValueError, match="rejects FP32 wire buffers"):
-            check_nccl_reshard_refit_support(config)
+            check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
         return
-    check_nccl_reshard_refit_support(config)
+    check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize(
@@ -267,10 +286,10 @@ def test_blockwise_physical_misc_requires_matching_vllm_storage(gen_precision, i
         {"precision": gen_precision, "is_mx": is_mx}
     )
     if gen_precision == "fp8" and not is_mx:
-        check_nccl_reshard_refit_support(config)
+        check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     else:
         with pytest.raises(ValueError, match="unchanged misc refit stream"):
-            check_nccl_reshard_refit_support(config)
+            check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize("gen_precision", ["bfloat16", "float16", "float32", "fp8"])
@@ -285,7 +304,7 @@ def test_blockwise_compute_without_fp8_storage_keeps_logical_misc(gen_precision,
     config.policy["generation"]["vllm_cfg"].update(
         {"precision": gen_precision, "is_mx": is_mx}
     )
-    check_nccl_reshard_refit_support(config)
+    check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize(
@@ -308,7 +327,7 @@ def test_check_nccl_reshard_refit_support_rejects_invalid_config(
     config.policy["generation"].update(generation_update)
 
     with pytest.raises(ValueError) as exc_info:
-        check_nccl_reshard_refit_support(config)
+        check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     assert expected_violation in str(exc_info.value)
 
@@ -334,7 +353,7 @@ def test_check_nccl_reshard_refit_support_rejects_modelopt_fake_quant(
     config.policy["generation"].update(generation_update)
 
     with pytest.raises(ValueError) as exc_info:
-        check_nccl_reshard_refit_support(config)
+        check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     assert expected_violation in str(exc_info.value)
 
@@ -374,7 +393,7 @@ def test_check_nccl_reshard_refit_support_accepts_megatron_bf16_and_mxfp8(
         },
     }
 
-    check_nccl_reshard_refit_support(config)
+    check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_check_nccl_reshard_accepts_blockwise_megatron_source() -> None:
@@ -396,7 +415,7 @@ def test_check_nccl_reshard_accepts_blockwise_megatron_source() -> None:
         },
     }
 
-    check_nccl_reshard_refit_support(config)
+    check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_check_nccl_reshard_refit_support_accepts_megatron_transport() -> None:
@@ -412,7 +431,7 @@ def test_check_nccl_reshard_refit_support_accepts_megatron_transport() -> None:
         },
     }
 
-    check_nccl_reshard_refit_support(config)
+    check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize("gemm_backend", ["torch", "flashinfer", "vllm", None])
@@ -441,7 +460,7 @@ def test_check_nccl_reshard_accepts_every_grouped_gemm_backend_for_mxfp8(
         "mcore_generation_config": mcore_generation_config,
     }
 
-    check_nccl_reshard_refit_support(config)
+    check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def _megatron_gen_config(*, policy_updates=None, **mcore_generation_config):
@@ -499,7 +518,7 @@ def test_check_nccl_reshard_rejects_unsupported_megatron_generation(
     )
 
     with pytest.raises(ValueError) as exc_info:
-        check_nccl_reshard_refit_support(config)
+        check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     assert expected_violation in str(exc_info.value)
 
@@ -523,7 +542,7 @@ def test_check_nccl_reshard_rejects_cached_te_fp8_compute(
     )
 
     with pytest.raises(ValueError, match="reuse stale cached FP8 weights"):
-        check_nccl_reshard_refit_support(config)
+        check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize("recipe", ["blockwise", "mxfp8"])
@@ -533,7 +552,7 @@ def test_check_nccl_reshard_accepts_te_quantized_megatron_destination(recipe):
         fp8_cfg={"enabled": True, "fp8_recipe": recipe, "fp8_param": True},
     )
 
-    check_nccl_reshard_refit_support(config)
+    check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize("recipe", ["blockwise", "mxfp8"])
@@ -552,7 +571,7 @@ def test_check_nccl_reshard_accepts_te_fp8_with_cache_disabled(
         **({} if inherited else {"model_overrides": model_overrides}),
     )
 
-    check_nccl_reshard_refit_support(config)
+    check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 # --------------------------------------------------------------------------

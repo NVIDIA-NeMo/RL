@@ -319,22 +319,7 @@ def should_use_async_rollouts(
     if backend == "vllm":
         return bool(generation_config.get("vllm_cfg", {}).get("async_engine", False))
 
-    if backend == "trtllm":
-        assert generation_config.get("trtllm_cfg", {}).get("async_engine", False), (
-            "TRT-LLM backend requires trtllm_cfg.async_engine=true; the "
-            "synchronous engine path (async_engine=false) is no longer supported."
-        )
-        return True
-
-    if backend == "megatron":
-        mcore_cfg = generation_config.get("mcore_generation_config", {})
-        assert mcore_cfg.get("async_engine") is None, (
-            "Megatron Inference always uses the async engine. The parameter "
-            "policy.generation.mcore_generation_config.async_engine was removed."
-        )
-        return True
-
-    return False
+    return backend in ("trtllm", "megatron")
 
 
 @dataclass

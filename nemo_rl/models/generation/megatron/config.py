@@ -37,11 +37,6 @@ def resolve_refit_execution_batch_bytes(configured_bytes: int | None) -> int:
     """Resolve native MCore staging bytes using NeMo-RL's collective default."""
     if configured_bytes is None:
         return get_target_packed_tensor_size()
-    if configured_bytes <= 0:
-        raise ValueError(
-            "policy.generation.mcore_generation_config."
-            "refit_execution_batch_bytes must be positive or null."
-        )
     return configured_bytes
 
 

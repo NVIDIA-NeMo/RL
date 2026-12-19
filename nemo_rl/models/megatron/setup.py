@@ -340,7 +340,7 @@ from nemo_rl.models.megatron.memory_saver import inference_model_alloc_region
 from nemo_rl.models.megatron.router_replay import (
     clear_global_router_replay_instances,
     router_replay_enabled,
-    validate_router_replay_config,
+    setup_router_replay,
 )
 from nemo_rl.models.megatron.zero_train_gen_mismatch import (
     enable_batch_invariant_kernels,
@@ -991,7 +991,7 @@ def setup_model_config(
     """
     pretrained_ckpt = config.get("pretrained_checkpoint")
     fmt = pretrained_ckpt["format"] if pretrained_ckpt is not None else None
-    validate_router_replay_config(config)
+    setup_router_replay(config)
 
     derive_provider_from_hf = fmt == "megatron_lm" or (
         skip_weight_load and fmt != "megatron_bridge"
@@ -1725,56 +1725,11 @@ def _apply_precision_config(
     fp4_on = fp4_cfg is not None and fp4_cfg.enabled
 
     generation_cfg = config.get("generation")
-    if (
-        fp4_cfg is not None
-        and fp4_on
-        and fp4_cfg.fp4_param
-        and generation_cfg is not None
-    ):
-        raise ValueError(
-            "policy.megatron_cfg.fp4_cfg.fp4_param=true is not supported when "
-            "policy.generation is configured because NeMo-RL refit has no FP4 "
-            "parameter-and-scale export path; set fp4_param=false."
-        )
     per_token_rollout = (
         parse_nvfp4_pertoken_rollout(cast(VllmConfig, generation_cfg))
         if generation_cfg is not None and generation_cfg.get("backend") == "vllm"
         else None
     )
-    if per_token_rollout is not None:
-        required_env = {
-            "NVTE_NVFP4_ROW_SCALED_ACTIVATION": "1",
-            "NVTE_NVFP4_DISABLE_RHT": "1",
-            "NVTE_NVFP4_DISABLE_2D_QUANTIZATION": "1",
-            "NVTE_BACKWARD_OVERRIDE": "dequantized",
-        }
-        env_vars = megatron_cfg.get("env_vars") or {}
-        invalid_env = {
-            key: env_vars.get(key)
-            for key, expected in required_env.items()
-            if str(env_vars.get(key)) != expected
-        }
-        if (
-            fp4_cfg is None
-            or not fp4_cfg.enabled
-            or fp4_cfg.fp4 != "e2m1"
-            or fp4_cfg.fp4_recipe != "nvfp4"
-            or fp4_cfg.fp4_param is not False
-            or config.get("precision") != "bfloat16"
-            or config.get("quant_cfg") is not None
-            or invalid_env
-            or not te_precision_config_file
-        ):
-            raise ValueError(
-                "generation.nvfp4_pertoken_rollout requires policy.precision="
-                "bfloat16, policy.quant_cfg=null (TE-only training), "
-                "megatron_cfg.fp4_cfg={enabled: true, fp4: e2m1, "
-                "fp4_recipe: nvfp4, fp4_param: false}, a routed-expert TE "
-                "precision recipe, and env_vars "
-                f"{', '.join(f'{key}={value}' for key, value in required_env.items())}; "
-                f"invalid env values: {invalid_env}"
-            )
-
     if fp8_cfg is not None and fp8_on:
         try:
             model_cfg.fp8 = fp8_cfg["fp8"]

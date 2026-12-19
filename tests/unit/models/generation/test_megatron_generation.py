@@ -47,6 +47,7 @@ from nemo_rl.weight_sync.megatron_weight_synchronizer import (
     MegatronWeightSynchronizer,
 )
 from nemo_rl.weight_sync.membership import RefitMembership
+from tests.unit.models.generation.config_validation import check_generation
 from tests.unit.test_utils import SimpleLossFn
 
 model_name = "Qwen/Qwen3-0.6B"
@@ -218,11 +219,7 @@ def test_nccl_m2n_refit_backend_requires_non_colocated_generation() -> None:
     config["generation"]["mcore_generation_config"]["refit_backend"] = "nccl_m2n"
 
     with pytest.raises(ValueError, match="only supported with non-colocated"):
-        MegatronGeneration(
-            config=config,
-            tokenizer=MagicMock(),
-            policy=MagicMock(),
-        )
+        check_generation(config["generation"])
 
 
 @pytest.mark.mcore
@@ -246,11 +243,7 @@ def test_native_refit_requires_explicit_backend() -> None:
     config["generation"]["mcore_generation_config"]["refit_backend"] = None
 
     with pytest.raises(ValueError, match="got None"):
-        MegatronGeneration(
-            config=config,
-            tokenizer=MagicMock(),
-            policy=MagicMock(),
-        )
+        check_generation(config["generation"])
 
 
 @pytest.mark.mcore
@@ -261,11 +254,7 @@ def test_non_native_refit_rejects_mcore_backend(refit_transport) -> None:
     config["generation"]["mcore_generation_config"]["refit_backend"] = "nccl"
 
     with pytest.raises(ValueError, match="only read by the native MCore refit"):
-        MegatronGeneration(
-            config=config,
-            tokenizer=MagicMock(),
-            policy=MagicMock(),
-        )
+        check_generation(config["generation"])
 
 
 @pytest.mark.mcore
@@ -503,7 +492,12 @@ def test_native_refit_batch_bytes_use_collective_default(monkeypatch) -> None:
     assert resolve_refit_execution_batch_bytes(None) == 456
     assert resolve_refit_execution_batch_bytes(123) == 123
     with pytest.raises(ValueError, match="must be positive or null"):
-        resolve_refit_execution_batch_bytes(0)
+        check_generation(
+            {
+                "backend": "megatron",
+                "mcore_generation_config": {"refit_execution_batch_bytes": 0},
+            }
+        )
 
 
 @pytest.mark.mcore

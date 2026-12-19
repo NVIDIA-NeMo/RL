@@ -24,6 +24,10 @@ import pytest
 import torch
 from torch.distributed._tensor import Replicate, Shard
 
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.cross_section import (
+    check_cross_section,
+)
 from nemo_rl.models.generation.trtllm.quantization.fp8 import (
     cast_tensor_to_mxfp8_blockwise,
     convert_expert_projection_stack,
@@ -32,6 +36,7 @@ from nemo_rl.models.generation.trtllm.quantization.fp8 import (
 from nemo_rl.models.generation.trtllm.trtllm_generation import TrtllmGeneration
 from nemo_rl.weight_sync.nccl_reshard_utils import MeshInfo
 from nemo_rl.weight_sync.xferdtensor_python import local_shard_slices
+from tests.unit.models.generation.config_validation import GenerationTestConfig
 
 pytestmark = pytest.mark.trtllm
 
@@ -506,18 +511,17 @@ def test_synchronizer_layouts_for_trtllm():
 
 
 def test_support_check_accepts_pure_ep_trtllm():
-    from nemo_rl.weight_sync.nccl_reshard_utils import check_nccl_reshard_refit_support
-
     def config(ep, disagg=None):
         generation = {
             "backend": "trtllm",
+            "refit_transport": "nccl_reshard",
             "colocated": {"enabled": False},
             "trtllm_cfg": {"tensor_parallel_size": 8, "moe_expert_parallel_size": ep},
         }
         if disagg is not None:
             generation["disaggregation"] = {"enabled": True}
             generation["trtllm_cfg"].update(disagg)
-        return SimpleNamespace(
+        return GenerationTestConfig(
             policy={
                 "precision": "bfloat16",
                 "megatron_cfg": {"enabled": True, "expert_tensor_parallel_size": 1},
@@ -526,24 +530,27 @@ def test_support_check_accepts_pure_ep_trtllm():
             }
         )
 
-    check_nccl_reshard_refit_support(config(8))
+    check_cross_section(config(8), entrypoint=EntryPoint.SINGLE_CONTROLLER)
     with pytest.raises(ValueError, match="pure expert parallelism"):
-        check_nccl_reshard_refit_support(config(4))
+        check_cross_section(config(4), entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     # Trainer ETP>1 into TRT-LLM is untested, so setup rejects it.
     etp2 = config(8)
     etp2.policy["megatron_cfg"]["expert_tensor_parallel_size"] = 2
     with pytest.raises(ValueError, match="expert_tensor_parallel_size must be 1"):
-        check_nccl_reshard_refit_support(etp2)
+        check_cross_section(etp2, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     # Disaggregated: each role is checked over the shared trtllm_cfg.
     pure_ep_decode = {
         "decode_engine": {"tensor_parallel_size": 16, "moe_expert_parallel_size": 16}
     }
-    check_nccl_reshard_refit_support(config(8, pure_ep_decode))
+    check_cross_section(
+        config(8, pure_ep_decode), entrypoint=EntryPoint.SINGLE_CONTROLLER
+    )
     with pytest.raises(ValueError, match=r"trtllm_cfg\.decode_engine.*pure expert"):
-        check_nccl_reshard_refit_support(
-            config(8, {"decode_engine": {"tensor_parallel_size": 16}})
+        check_cross_section(
+            config(8, {"decode_engine": {"tensor_parallel_size": 16}}),
+            entrypoint=EntryPoint.SINGLE_CONTROLLER,
         )
 
 

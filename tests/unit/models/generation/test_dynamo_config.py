@@ -29,6 +29,7 @@ from nemo_rl.models.generation.dynamo.managed_runtime import (
     ChatProcessorOptions,
     frontend_argv,
 )
+from tests.unit.models.generation.config_validation import check_generation
 
 
 class _Tokenizer:
@@ -57,7 +58,9 @@ def _vllm_config(**overrides) -> dict:
 
 @pytest.mark.parametrize("dynamo", [False, True])
 def test_dynamo_true_alone_is_a_complete_config(dynamo: bool) -> None:
-    config = configure_generation_config(_vllm_config(dynamo=dynamo), _Tokenizer())
+    generation = _vllm_config(dynamo=dynamo)
+    check_generation(generation)
+    config = configure_generation_config(generation, _Tokenizer())
 
     # Dynamo serves the AsyncLLM, so the switch selects the async engine.
     # Rollouts read token IDs only, so the engine skips its tokenizer as natively;
@@ -76,7 +79,14 @@ def test_dynamo_true_alone_is_a_complete_config(dynamo: bool) -> None:
             _vllm_config(dynamo=True, colocated={"enabled": True}),
             "requires non-colocated generation",
         ),
-        (_vllm_config(dynamo=True, backend="sglang"), "backend=vllm"),
+        (
+            _vllm_config(
+                dynamo=True,
+                backend="sglang",
+                sglang_cfg={"quantization": {"scheme": "bf16"}},
+            ),
+            "backend=vllm",
+        ),
         # dynamo_cfg alone would be ignored.
         (_vllm_config(dynamo_cfg={}), "dynamo is not true"),
         # The frontend serves the same engines and checks no bearer token.
@@ -143,7 +153,7 @@ def test_configs_dynamo_would_not_serve_as_written_fail_at_startup(
     config, error
 ) -> None:
     with pytest.raises(ValueError, match=error):
-        configure_generation_config(config, _Tokenizer())
+        check_generation(config)
 
 
 def _frontend_argv(cfg: DynamoCfg) -> list[str]:

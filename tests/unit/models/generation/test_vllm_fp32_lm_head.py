@@ -19,8 +19,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from nemo_rl.config.constants import LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR
 from nemo_rl.models.generation.vllm.config import (
-    LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR,
     vllm_fp32_lm_head_enabled,
 )
 from nemo_rl.models.generation.vllm.vllm_worker import _apply_fp32_lm_head

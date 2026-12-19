@@ -241,3 +241,12 @@ def is_async_ppo_enabled(config: BaseModel, *, entrypoint: EntryPoint) -> bool:
     ppo = getattr(config, "ppo", None)
     async_ppo = getattr(ppo, "async_ppo", None)
     return async_ppo is not None and async_ppo.enabled
+
+
+def is_lora_enabled(policy: PolicyConfig) -> bool:
+    """Return whether the training backend has LoRA enabled."""
+    automodel = policy.get("automodel_cfg")
+    megatron = policy.get("megatron_cfg")
+    lora = automodel.get("lora_cfg") if is_automodel_enabled(automodel) else None
+    peft = megatron.get("peft") if is_megatron_enabled(megatron) else None
+    return bool((lora and lora["enabled"]) or (peft and peft["enabled"]))

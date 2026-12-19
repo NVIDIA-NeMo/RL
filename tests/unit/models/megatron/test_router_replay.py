@@ -17,12 +17,15 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from nemo_rl.config.interfaces import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.policy import check_policy
+from tests.unit.models.generation.config_validation import GenerationTestConfig
+
 
 @pytest.mark.mcore
 def test_configure_vllm_for_router_replay_preserves_prefix_cache():
     from nemo_rl.models.megatron.router_replay import (
         configure_vllm_for_router_replay,
-        validate_router_replay_config,
     )
 
     config = {
@@ -39,26 +42,22 @@ def test_configure_vllm_for_router_replay_preserves_prefix_cache():
 
     assert config["generation"]["vllm_kwargs"]["enable_return_routed_experts"] is True
     assert config["generation"]["vllm_cfg"]["enable_prefix_caching"] is True
-    validate_router_replay_config(config)
+    check_policy(GenerationTestConfig(policy=config), entrypoint=EntryPoint.NONE)
 
 
 @pytest.mark.mcore
-def test_validate_router_replay_config_allows_prefix_cache_default():
-    from nemo_rl.models.megatron.router_replay import validate_router_replay_config
-
+def test_router_replay_allows_prefix_cache_default():
     config = {
         "router_replay": {"enabled": True},
         "generation": {"backend": "vllm", "vllm_cfg": {}, "vllm_kwargs": {}},
         "megatron_cfg": {"enabled": True},
     }
 
-    validate_router_replay_config(config)
+    check_policy(GenerationTestConfig(policy=config), entrypoint=EntryPoint.NONE)
 
 
 @pytest.mark.mcore
-def test_validate_router_replay_config_allows_megatron_generation():
-    from nemo_rl.models.megatron.router_replay import validate_router_replay_config
-
+def test_router_replay_allows_megatron_generation():
     config = {
         "router_replay": {"enabled": True},
         "generation": {
@@ -68,13 +67,12 @@ def test_validate_router_replay_config_allows_megatron_generation():
         "megatron_cfg": {"enabled": True},
     }
 
-    validate_router_replay_config(config)
+    check_policy(GenerationTestConfig(policy=config), entrypoint=EntryPoint.NONE)
 
 
 @pytest.mark.mcore
-def test_validate_router_replay_config_rejects_inherited_inference_pp():
+def test_router_replay_rejects_inherited_inference_pp():
     """Inference PP defaults to training PP: no generation key set at all."""
-    from nemo_rl.models.megatron.router_replay import validate_router_replay_config
 
     config = {
         "router_replay": {"enabled": True},
@@ -83,13 +81,11 @@ def test_validate_router_replay_config_rejects_inherited_inference_pp():
     }
 
     with pytest.raises(ValueError, match="pipeline_model_parallel_size=1"):
-        validate_router_replay_config(config)
+        check_policy(GenerationTestConfig(policy=config), entrypoint=EntryPoint.NONE)
 
 
 @pytest.mark.mcore
-def test_validate_router_replay_config_allows_generation_pp_override_to_one():
-    from nemo_rl.models.megatron.router_replay import validate_router_replay_config
-
+def test_router_replay_allows_generation_pp_override_to_one():
     config = {
         "router_replay": {"enabled": True},
         "generation": {
@@ -99,7 +95,7 @@ def test_validate_router_replay_config_allows_generation_pp_override_to_one():
         "megatron_cfg": {"enabled": True, "pipeline_model_parallel_size": 4},
     }
 
-    validate_router_replay_config(config)
+    check_policy(GenerationTestConfig(policy=config), entrypoint=EntryPoint.NONE)
 
 
 @pytest.mark.parametrize(
@@ -108,9 +104,8 @@ def test_validate_router_replay_config_allows_generation_pp_override_to_one():
     ids=["explicit_async", "unset_defaults_to_async"],
 )
 @pytest.mark.mcore
-def test_validate_router_replay_config_allows_async_sched_mode(mcore_generation_config):
+def test_router_replay_allows_async_sched_mode(mcore_generation_config):
     """MCore records routes under its async scheduler, the default mode."""
-    from nemo_rl.models.megatron.router_replay import validate_router_replay_config
 
     config = {
         "router_replay": {"enabled": True},
@@ -121,13 +116,12 @@ def test_validate_router_replay_config_allows_async_sched_mode(mcore_generation_
         "megatron_cfg": {"enabled": True},
     }
 
-    validate_router_replay_config(config)
+    check_policy(GenerationTestConfig(policy=config), entrypoint=EntryPoint.NONE)
 
 
 @pytest.mark.mcore
-def test_validate_router_replay_config_vllm_ignores_megatron_generation_gates():
+def test_router_replay_vllm_ignores_megatron_generation_gates():
     """vLLM configs never go through merged_inference_megatron_cfg."""
-    from nemo_rl.models.megatron.router_replay import validate_router_replay_config
 
     config = {
         "router_replay": {"enabled": True},
@@ -140,13 +134,11 @@ def test_validate_router_replay_config_vllm_ignores_megatron_generation_gates():
         "megatron_cfg": {"enabled": True, "pipeline_model_parallel_size": 4},
     }
 
-    validate_router_replay_config(config)
+    check_policy(GenerationTestConfig(policy=config), entrypoint=EntryPoint.NONE)
 
 
 @pytest.mark.mcore
-def test_validate_router_replay_config_rejects_unsupported_generation_backend():
-    from nemo_rl.models.megatron.router_replay import validate_router_replay_config
-
+def test_router_replay_rejects_unsupported_generation_backend():
     config = {
         "router_replay": {"enabled": True},
         "generation": {"backend": "sglang"},
@@ -154,7 +146,7 @@ def test_validate_router_replay_config_rejects_unsupported_generation_backend():
     }
 
     with pytest.raises(ValueError, match="requires vLLM or Megatron generation"):
-        validate_router_replay_config(config)
+        check_policy(GenerationTestConfig(policy=config), entrypoint=EntryPoint.NONE)
 
 
 @pytest.mark.mcore

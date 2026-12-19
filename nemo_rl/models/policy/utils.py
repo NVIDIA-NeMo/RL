@@ -29,12 +29,8 @@ import torch.distributed as dist
 import zmq
 from torch.multiprocessing.reductions import rebuild_cuda_tensor
 
+from nemo_rl.config.utils import is_lora_enabled
 from nemo_rl.distributed.worker_group_utils import get_nsight_config_if_pattern_matches
-from nemo_rl.models.generation.vllm.config import (
-    LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR,
-    VllmSpecificArgs,
-    vllm_fp32_lm_head_enabled,
-)
 from nemo_rl.utils.config import resolve_worker_cls
 from nemo_rl.utils.cuda_ipc import normalize_cuda_ipc_handle
 
@@ -82,18 +78,6 @@ POLICY_WORKER_OVERRIDES = {
 LoraRefitMode = Literal["native", "merged"]
 
 
-def is_lora_enabled(policy_config: "PolicyConfig") -> bool:
-    """Return whether either supported training backend has LoRA enabled."""
-    automodel_config = policy_config.get("automodel_cfg") or {}
-    automodel_lora = automodel_config.get("lora_cfg") or {}
-    megatron_config = policy_config.get("megatron_cfg") or {}
-    megatron_lora = megatron_config.get("peft") or {}
-    return bool(
-        (automodel_config.get("enabled") and automodel_lora.get("enabled"))
-        or (megatron_config.get("enabled") and megatron_lora.get("enabled"))
-    )
-
-
 def is_shared_frozen_lora_param(item: object, lora_enabled: bool) -> bool:
     """Return whether LoRA shares a frozen base parameter between policy and reference."""
     return (
@@ -101,78 +85,18 @@ def is_shared_frozen_lora_param(item: object, lora_enabled: bool) -> bool:
     )
 
 
-def validate_lora_refit_policy_config(
-    policy_config: "PolicyConfig",
-) -> LoraRefitMode | None:
-    """Validate backend-independent policy requirements for LoRA refit."""
-    if not is_lora_enabled(policy_config):
-        return None
-
-    raw_generation_config = policy_config.get("generation")
-    if raw_generation_config is None:
-        return None
-    generation_config = cast(dict[str, Any], raw_generation_config)
-
-    if "lora_refit_mode" not in generation_config:
-        raise KeyError(
-            "LoRA training with rollout requires policy.generation.lora_refit_mode."
-        )
-    mode = generation_config["lora_refit_mode"]
-    if mode not in ("native", "merged"):
-        raise ValueError(
-            "policy.generation.lora_refit_mode must be 'native' or 'merged'."
-        )
-    if mode == "merged":
-        return cast(LoraRefitMode, mode)
-
-    if generation_config["backend"] != "vllm":
-        raise ValueError(
-            "Native LoRA refit requires policy.generation.backend=vllm. "
-            "Use lora_refit_mode=merged with other rollout backends."
-        )
-
-    automodel_config = policy_config.get("automodel_cfg") or {}
-    automodel_lora = automodel_config.get("lora_cfg") or {}
-    if not automodel_lora.get("enabled"):
-        raise ValueError(
-            "Native LoRA refit currently requires the Automodel LoRA policy. "
-            "Set policy.generation.lora_refit_mode=merged for Megatron LoRA."
-        )
-    if automodel_lora.get("use_dora"):
-        raise ValueError(
-            "Native LoRA refit does not support use_dora=true because vLLM "
-            "cannot apply the additional trainable magnitude vector."
-        )
-    if automodel_lora.get("moe_rank_scaling"):
-        raise ValueError(
-            "Native LoRA refit does not support moe_rank_scaling=true because "
-            "vLLM currently accepts one adapter rank and scaling factor."
-        )
-    if policy_config["precision"] not in (
-        "bfloat16",
-        "bf16",
-        "float16",
-        "fp16",
-    ):
-        raise ValueError(
-            "Native LoRA refit currently supports bfloat16 or float16 policy "
-            f"precision, got {policy_config['precision']!r}."
-        )
-    return cast(LoraRefitMode, mode)
-
-
 def configure_lora_refit(policy_config: "PolicyConfig") -> None:
-    """Validate LoRA refit for every backend and configure native vLLM."""
-    mode = validate_lora_refit_policy_config(policy_config)
-    if mode != "native":
+    """Materialize adapter settings for native vLLM refit."""
+    generation = policy_config.get("generation")
+    if (
+        generation is None
+        or not is_lora_enabled(policy_config)
+        or generation.get("lora_refit_mode") != "native"
+    ):
         return
 
-    from nemo_rl.models.generation.vllm.lora_utils import (
-        configure_vllm_lora_refit,
-        validate_vllm_lora_refit,
-    )
+    from nemo_rl.models.generation.vllm.lora_utils import configure_vllm_lora_refit
 
-    validate_vllm_lora_refit(policy_config)
     configure_vllm_lora_refit(policy_config)
 
 
@@ -233,77 +157,6 @@ def resolve_policy_worker_cls(default_cls: str, config: "PolicyConfig") -> str:
             else None
         ),
     )
-
-
-def validate_fp32_lm_head_config(
-    config: "PolicyConfig",
-    *,
-    megatron_enabled: bool,
-    automodel_enabled: bool,
-) -> None:
-    """Reject fp32 LM-head settings that the selected backends cannot match."""
-    megatron_cfg = config.get("megatron_cfg")
-    megatron_fp32_value = (
-        megatron_cfg.get("fp32_lm_head")
-        if megatron_enabled and megatron_cfg is not None
-        else None
-    )
-    if megatron_fp32_value not in (None, True, False):
-        raise ValueError("policy.megatron_cfg.fp32_lm_head must be true or false.")
-    megatron_fp32 = bool(megatron_fp32_value)
-
-    generation_config = config.get("generation")
-    if generation_config is None:
-        return
-
-    generation_backend = generation_config["backend"]
-    if generation_backend != "vllm":
-        return
-
-    vllm_cfg = generation_config.get("vllm_cfg")
-    if vllm_cfg is None:
-        return
-    vllm_cfg = cast(VllmSpecificArgs | dict[str, Any], vllm_cfg)
-
-    env_vars = vllm_cfg.get("env_vars") or {}
-    if LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR in env_vars:
-        raise ValueError(
-            f"{LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR} is no longer read; configure "
-            "the fp32 LM head with policy.generation.vllm_cfg.fp32_lm_head "
-            "instead."
-        )
-    # vLLM's head_dtype is set only through vllm_cfg.fp32_lm_head, so the
-    # trainer-match check below covers it.
-    for name, overrides in (
-        ("policy.hf_config_overrides", config.get("hf_config_overrides")),
-        (
-            "policy.generation.vllm_kwargs.hf_overrides",
-            (generation_config.get("vllm_kwargs") or {}).get("hf_overrides"),
-        ),
-    ):
-        if isinstance(overrides, dict) and "head_dtype" in overrides:
-            raise ValueError(
-                f"{name}.head_dtype is not supported; set "
-                "policy.generation.vllm_cfg.fp32_lm_head instead."
-            )
-
-    vllm_fp32 = vllm_fp32_lm_head_enabled(vllm_cfg)
-    if automodel_enabled and vllm_fp32:
-        raise ValueError(
-            "policy.generation.vllm_cfg.fp32_lm_head=true is only supported "
-            "with the Megatron trainer because Automodel has no matching "
-            "policy.automodel_cfg fp32 LM-head implementation."
-        )
-    if megatron_enabled and megatron_fp32 != vllm_fp32:
-        raise ValueError(
-            "fp32 LM head must be enabled on both Megatron training and vLLM "
-            "generation or neither: "
-            f"policy.megatron_cfg.fp32_lm_head={megatron_fp32_value!r} but "
-            f"policy.generation.vllm_cfg.fp32_lm_head="
-            f"{vllm_cfg.get('fp32_lm_head')!r}. "
-            "A one-sided fp32 head increases the generation/training logprob "
-            "mismatch instead of reducing it."
-        )
 
 
 def is_vllm_v1_engine_enabled() -> bool:

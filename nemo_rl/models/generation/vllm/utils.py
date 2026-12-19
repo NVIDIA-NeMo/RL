@@ -199,49 +199,11 @@ def model_stop_token_ids(model_config: Any, cfg: dict[str, Any]) -> frozenset[in
 
 
 def assert_reload_refit_config_supported(config: VllmConfig) -> None:
-    """Reject pure-config combinations unsupported by vLLM reload refit."""
+    """Check which draft weights the trainer actually sends during reload refit."""
     vllm_cfg = config.get("vllm_cfg")
     if not vllm_cfg or not vllm_cfg.get("refit_with_reload_api"):
         return
 
-    assert not config["colocated"]["enabled"], (
-        "policy.generation.vllm_cfg.refit_with_reload_api=true is not "
-        "supported yet with colocated vLLM refit. Support for the "
-        "colocated IPC/ZMQ reload-refit path will be added later. Set "
-        "refit_with_reload_api=false for now."
-    )
-    refit_transport = config.get("refit_transport")
-    if refit_transport == "nccl_reshard":
-        raise AssertionError(
-            "policy.generation.vllm_cfg.refit_with_reload_api=true is "
-            "explicitly unsupported with "
-            "policy.generation.refit_transport='nccl_reshard'. "
-            "nccl_reshard_refit is its own refit path and does not use "
-            "vLLM's reload_weights API."
-        )
-    if refit_transport == "nixl" or (
-        isinstance(refit_transport, str) and ":" in refit_transport
-    ):
-        raise AssertionError(
-            "policy.generation.vllm_cfg.refit_with_reload_api=true is not "
-            "supported yet with checkpoint-engine refit "
-            "(update_weights_from_checkpoint_engine). Support for using "
-            "vLLM's reload_weights API with checkpoint-engine transports is "
-            "future work. Set refit_transport=null or set "
-            "refit_with_reload_api=false for now."
-        )
-    assert refit_transport is None, (
-        "policy.generation.vllm_cfg.refit_with_reload_api=true is only "
-        "supported with the default non-colocated collective refit path. "
-        f"Got policy.generation.refit_transport={refit_transport!r}. Set "
-        "refit_transport=null or set refit_with_reload_api=false."
-    )
-    assert config.get("quant_cfg") is None, (
-        "policy.generation.vllm_cfg.refit_with_reload_api=true is "
-        "explicitly unsupported with policy.generation.quant_cfg set. "
-        "ModelOpt quantized refit requires the ModelOpt weight-loading path. "
-        "Set quant_cfg=null or set refit_with_reload_api=false."
-    )
     assert not config.get("_draft_weights_from_refit"), (
         "policy.generation.vllm_cfg.refit_with_reload_api=true is not "
         "supported yet when policy.draft.enabled=true. Support for Eagle "

@@ -47,7 +47,6 @@ from nemo_rl.models.generation.trtllm.config import (
     resolve_disagg_server_config,
     role_engine_config,
     role_tensor_parallel_size,
-    validate_trtllm_kv_cache_config,
 )
 
 if TYPE_CHECKING:
@@ -106,20 +105,6 @@ class TrtllmGeneration(GenerationInterface):
         widest_engine_gpus = engine_tp * pp
         colocated = bool(config.get("colocated", {}).get("enabled", False))
 
-        # Colocated time-multiplexes the GPUs: engines sleep (dropping the whole
-        # KV pool) while the policy trains. Disaggregation cannot survive that --
-        # a replica's prefill and decode engines must be resident *at the
-        # same time* for the transceiver to hand a prefilled cache over, and the
-        # disagg servers hold HTTP connections to engines that would be asleep.
-        # Reject the combination instead of hanging on the first request after a
-        # sleep.
-        assert not (disagg.enabled and colocated), (
-            "PD disaggregation requires non-colocated generation: colocated mode "
-            "sleeps the engines between rollouts, which drops the KV cache the "
-            "transceiver needs. Set colocated.enabled=false or "
-            "generation.disaggregation.enabled=false."
-        )
-
         needs_cross_node = widest_engine_gpus > cluster.num_gpus_per_node
         assert not (needs_cross_node and colocated), (
             "TRT-LLM cross-node tensor parallelism is only supported for "
@@ -172,34 +157,6 @@ class TrtllmGeneration(GenerationInterface):
             f"({self._engine_tps}) but the cluster has {cluster.world_size()}."
         )
 
-        validate_trtllm_kv_cache_config(self.cfg)
-
-        # MoE: TRT-LLM partitions TP on MoE layers into moe_tp x moe_ep, so the
-        # product must equal that engine's TP width. Validate here to fail fast
-        # -- the LLM constructor would otherwise raise a less actionable error
-        # deep inside the engine. Under disaggregation this is per role, since
-        # both TP and the MoE split can differ between prefill and decode.
-        if self._disagg_cfg.enabled:
-            engine_configs = [
-                (f"trtllm_cfg.{role}_engine", role_engine_config(self.cfg, role))
-                for role in ("prefill", "decode")
-            ]
-        else:
-            engine_configs = [("trtllm_cfg", self.cfg["trtllm_cfg"])]
-
-        for label, kwargs in engine_configs:
-            m_tp = kwargs.get("moe_tensor_parallel_size")
-            m_ep = kwargs.get("moe_expert_parallel_size")
-            if m_tp is None and m_ep is None:
-                continue
-            product = (m_tp or 1) * (m_ep or 1)
-            engine_tp = int(kwargs["tensor_parallel_size"])
-            assert product == engine_tp, (
-                f"{label}: moe_tensor_parallel_size ({m_tp}) * "
-                f"moe_expert_parallel_size ({m_ep}) = {product} must equal "
-                f"tensor_parallel_size ({engine_tp})."
-            )
-
         missing_keys = [k for k in TrtllmConfig.__required_keys__ if k not in self.cfg]
         if "model_name" not in self.cfg:
             missing_keys.append("model_name")
@@ -231,15 +188,6 @@ class TrtllmGeneration(GenerationInterface):
         self._disagg_actors: list[ray.actor.ActorHandle] = []
         self._disagg_capture_state: Optional[ray.actor.ActorHandle] = None
         self._disagg_server_urls: list[Optional[str]] = []
-        # The synchronous TRT-LLM engine path is no longer supported: only the
-        # async worker wires up colocated sleep/wakeup, IPC-ZMQ refit, and
-        # per-sample streaming. Fail loudly at setup rather than silently
-        # running a half-supported path.
-        assert self.cfg["trtllm_cfg"].get("async_engine", False), (
-            "TRT-LLM backend requires trtllm_cfg.async_engine=true; the "
-            "synchronous engine path (async_engine=false) is no longer supported."
-        )
-
         self.init_cluster_placement_groups(cluster, config)
 
         # Engines differ from one another only under disaggregation, so the

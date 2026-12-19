@@ -46,7 +46,6 @@ from nemo_rl.models.generation.trtllm.config import (
     resolve_trtllm_logprobs_mode,
     role_engine_config,
     to_trtllm_sampling_logprobs_mode,
-    validate_kv_cache_v2_compatibility,
 )
 from nemo_rl.models.generation.trtllm.ucx_env import configure_kv_transfer_ucx_env
 
@@ -265,11 +264,6 @@ class TrtllmAsyncGenerationWorkerImpl:
                 else self.cfg.get("trtllm_kwargs")
             )
             or {}
-        )
-        validate_kv_cache_v2_compatibility(
-            engine_cfg,
-            extra_trtllm_kwargs,
-            disagg_enabled=self._disagg_role is not None,
         )
         needs_kvcm1 = requires_kv_cache_manager_v1(engine_cfg)
         kv_cache_kwargs = dict(extra_trtllm_kwargs.pop("kv_cache_config", None) or {})

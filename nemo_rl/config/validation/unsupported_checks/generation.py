@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, cast
 from pydantic import BaseModel
 
 from nemo_rl.config.constants import (
+    NATIVE_MXFP8_LINEAR_KERNELS,
     REFITTABLE_FP8_KV_CACHE_DTYPES,
     VLLM_SPARSE_REFIT_TRANSPORTS,
 )
@@ -37,6 +38,7 @@ from nemo_rl.config.utils import (
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
+from nemo_rl.models.generation.vllm.config import _requested_linear_backend
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.single_controller_utils.config import (
@@ -62,6 +64,12 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     automodel_enabled = is_automodel_enabled(automodel)
     kv_cache_dtype = vllm.get("kv_cache_dtype", "auto")
     refit_transport = generation.get("refit_transport")
+    colocated = generation.get("colocated")
+    colocated_enabled = bool(colocated and colocated["enabled"])
+    checkpoint_engine = refit_transport == "nixl" or (
+        refit_transport is not None and ":" in refit_transport
+    )
+    linear_backend = _requested_linear_backend(generation)
     if entrypoint == EntryPoint.EVAL:
         path = "generation"
     else:
@@ -118,6 +126,58 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 condition="using FP8 KV cache",
                 suggestion="set policy.megatron_cfg.pipeline_model_parallel_size=1.",
             )
+
+    # reload refit
+    if vllm.get("refit_with_reload_api"):
+        if (
+            colocated_enabled
+            or refit_transport is not None
+            or generation.get("quant_cfg") is not None
+        ):
+            if colocated_enabled:
+                condition = "using colocated vLLM refit"
+            elif checkpoint_engine:
+                condition = "using checkpoint-engine refit"
+            elif refit_transport is not None:
+                condition = f"using refit_transport={refit_transport!r}"
+            else:
+                condition = "using quant_cfg"
+            raise_unsupported_feature(
+                feature=f"{path}.vllm_cfg.refit_with_reload_api=true",
+                condition=condition,
+                suggestion="use default non-colocated collective refit without quant_cfg or set refit_with_reload_api=false.",
+            )
+
+    # native mxfp8 linear kernels
+    if (
+        refit_transport is not None
+        and vllm.get("precision") == "fp8"
+        and vllm.get("is_mx") is True
+        and linear_backend in NATIVE_MXFP8_LINEAR_KERNELS
+    ):
+        raise_unsupported_feature(
+            feature=f"native MXFP8 linear kernels (linear_backend={linear_backend!r})",
+            condition=f"using refit_transport={refit_transport!r}",
+            suggestion="set refit_transport=null or use a non-native linear backend.",
+        )
+
+    # encoder cache reset
+    if refit_transport not in (None, "nccl_reshard") and vllm.get(
+        "reset_encoder_cache_after_weight_update"
+    ):
+        raise_unsupported_feature(
+            feature=f"{path}.vllm_cfg.reset_encoder_cache_after_weight_update",
+            condition=f"using refit_transport={refit_transport!r}",
+            suggestion="set refit_transport=null or use nccl_reshard to avoid stale multimodal embeddings.",
+        )
+
+    # checkpoint-engine refit
+    if checkpoint_engine and colocated_enabled:
+        raise_unsupported_feature(
+            feature="checkpoint-engine refit",
+            condition="using colocated generation",
+            suggestion=f"set {path}.colocated.enabled=false or {path}.refit_transport=null.",
+        )
 
     # remote sparse refit
     if refit_transport in VLLM_SPARSE_REFIT_TRANSPORTS:

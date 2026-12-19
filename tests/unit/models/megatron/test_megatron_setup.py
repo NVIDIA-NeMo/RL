@@ -41,11 +41,15 @@ import yaml
 
 from nemo_rl.algorithms.grpo import MasterConfig
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.cross_section import (
+    check_cross_section,
+)
 from nemo_rl.config.validation.incompatible_checks.policy import check_policy
 from nemo_rl.config.validation.unsupported_checks.policy import (
     check_policy as check_policy_support,
 )
 from nemo_rl.models.policy import Fp4Config
+from tests.unit.models.generation.config_validation import GenerationTestConfig
 
 
 def _check_megatron_policy(config):
@@ -2017,11 +2021,11 @@ class TestApplyPrecisionConfig:
 
     def test_fp4_param_rejects_generation_refit(self):
         """Reject FP4 parameter storage when generation requires weight refit."""
-        from nemo_rl.models.megatron.setup import _apply_precision_config
 
         config = {
             "generation": {"backend": "vllm"},
             "megatron_cfg": {
+                "enabled": True,
                 "pipeline_dtype": "bfloat16",
                 "fp4_cfg": {
                     "enabled": True,
@@ -2032,7 +2036,9 @@ class TestApplyPrecisionConfig:
         }
 
         with pytest.raises(ValueError, match="no FP4 parameter-and-scale export path"):
-            _apply_precision_config(SimpleNamespace(), config, torch.bfloat16)
+            check_policy(
+                GenerationTestConfig(policy=config), entrypoint=EntryPoint.NONE
+            )
 
     def test_fp4_param_allows_training_without_refit(self):
         """Allow FP4 parameter storage when no generation refit is configured."""
@@ -2117,8 +2123,6 @@ class TestApplyPrecisionConfig:
     def test_nvfp4_pertoken_requires_validated_training_contract(self, policy_update):
         from pathlib import Path
 
-        from nemo_rl.models.megatron.setup import _apply_precision_config
-
         config = {
             "precision": "bfloat16",
             "generation": {
@@ -2126,6 +2130,7 @@ class TestApplyPrecisionConfig:
                 "nvfp4_pertoken_rollout": {"enabled": True},
             },
             "megatron_cfg": {
+                "enabled": True,
                 "pipeline_dtype": "bfloat16",
                 "fp4_cfg": {
                     "enabled": True,
@@ -2155,7 +2160,9 @@ class TestApplyPrecisionConfig:
                     config["megatron_cfg"][key] = value
 
         with pytest.raises(ValueError, match="requires policy.precision"):
-            _apply_precision_config(_nvfp4_model_config(), config, torch.bfloat16)
+            check_cross_section(
+                GenerationTestConfig(policy=config), entrypoint=EntryPoint.NONE
+            )
 
     @patch("nemo_rl.models.megatron.setup.load_quantization_recipe")
     def test_nvfp4_pertoken_accepts_complete_training_contract(self, mock_load_recipe):
@@ -2224,6 +2231,7 @@ class TestApplyPrecisionConfig:
                 "nvfp4_pertoken_rollout": {"enabled": True},
             },
             "megatron_cfg": {
+                "enabled": True,
                 "pipeline_dtype": "bfloat16",
                 "fp4_cfg": {"enabled": True, "fp4": "e2m1"},
                 "te_precision_config_file": str(recipe_path),
@@ -2249,14 +2257,14 @@ class TestApplyPrecisionConfig:
     def test_nvfp4_pertoken_requires_each_env_variable(
         self, nvfp4_policy: dict[str, Any], variable: str, value: str | None
     ) -> None:
-        from nemo_rl.models.megatron.setup import _apply_precision_config
-
         env_vars = nvfp4_policy["megatron_cfg"]["env_vars"]
         expected = env_vars.pop(variable)
         if value is not None:
             env_vars[variable] = value
         with pytest.raises(ValueError, match="invalid env values") as exc_info:
-            _apply_precision_config(_nvfp4_model_config(), nvfp4_policy, torch.bfloat16)
+            check_cross_section(
+                GenerationTestConfig(policy=nvfp4_policy), entrypoint=EntryPoint.NONE
+            )
         message = str(exc_info.value)
         assert f"{variable}={expected}" in message
         assert f"invalid env values: {{{variable!r}: {value!r}}}" in message
@@ -2267,13 +2275,13 @@ class TestApplyPrecisionConfig:
     def test_nvfp4_pertoken_stochastic_rounding_flag_is_optional(
         self, nvfp4_policy: dict[str, Any]
     ) -> None:
-        from nemo_rl.models.megatron.setup import _apply_precision_config
-
         assert (
             "NVTE_NVFP4_DISABLE_STOCHASTIC_ROUNDING"
             not in nvfp4_policy["megatron_cfg"]["env_vars"]
         )
-        _apply_precision_config(_nvfp4_model_config(), nvfp4_policy, torch.bfloat16)
+        check_cross_section(
+            GenerationTestConfig(policy=nvfp4_policy), entrypoint=EntryPoint.NONE
+        )
 
     @pytest.mark.parametrize("evaluation", [False, True])
     def test_nvfp4_pertoken_accepts_arbitrary_recipe_keys(

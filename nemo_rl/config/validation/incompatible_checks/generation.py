@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast, get_args
 
 from pydantic import BaseModel
 
@@ -33,6 +33,8 @@ from nemo_rl.modelopt.utils import validate_real_quant_policy_config
 if TYPE_CHECKING:
     from nemo_rl.models.generation.interfaces import GenerationConfig
     from nemo_rl.models.generation.megatron.config import MCoreGenerationConfig
+    from nemo_rl.models.generation.sglang.config import SGLangConfig
+    from nemo_rl.models.generation.trtllm.config import TrtllmConfig
     from nemo_rl.models.generation.vllm.config import VllmConfig
 
 
@@ -48,30 +50,79 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     policy = get_policy_config(config)
     env = get_env_config(config)
     transport = generation.get("refit_transport")
+    vllm_kwargs = generation.get("vllm_kwargs") or {}
+    enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
+    async_engine = uses_async_rollouts(config, generation)
     async_ppo_enabled = is_async_ppo_enabled(config, entrypoint=entrypoint)
+    expose_http_server = enable_nemo_gym or vllm.get("expose_http_server")
+    api_server_count = vllm.get("http_api_server_count", 1)
+    scheduling_policy = vllm_kwargs.get("scheduling_policy")
+    aging_s = vllm.get("turn_priority_aging_s")
+    budget_ms = vllm.get("output_loop_yield_budget_ms")
+    interval_ms = vllm.get("actor_gil_switch_interval_ms")
+    threshold = vllm.get("actor_gc_threshold")
+    refit_prequantize = vllm.get("refit_prequantize")
+    colocated = generation.get("colocated")
+    tp_size = vllm.get("tensor_parallel_size")
+    ep_size = vllm.get("expert_parallel_size")
+    pp_size = vllm.get("pipeline_parallel_size", 1)
+    top_k = generation.get("top_k")
+    top_p = generation.get("top_p")
 
     # async ppo generation
-    if async_ppo_enabled and not uses_async_rollouts(config, generation):
+    if async_ppo_enabled and not async_engine:
         raise ValueError(
             "Async PPO with vLLM requires policy.generation.vllm_cfg.async_engine=true."
         )
 
-    # grpo and ppo (legacy only)
-    if entrypoint in (EntryPoint.GRPO, EntryPoint.PPO):
-        # fp8 importance sampling
-        if (
-            vllm.get("precision") == "fp8"
-            and not config.loss_fn.use_importance_sampling_correction
-        ):
+    # dynamo
+    if generation.get("dynamo"):
+        # the generation package imports its workers
+        from nemo_rl.models.generation.dynamo.config import dynamo_cfg
+
+        dynamo_cfg(generation)
+        if vllm.get("http_server_api_key_required"):
             raise ValueError(
-                "vLLM FP8 generation requires loss_fn.use_importance_sampling_correction=true."
+                "policy.generation.vllm_cfg.http_server_api_key_required is not "
+                "supported with policy.generation.dynamo=true: the Dynamo "
+                "frontend serves the same engines on 0.0.0.0 and checks no "
+                "bearer token."
+            )
+        if api_server_count > 1:
+            raise ValueError(
+                "policy.generation.vllm_cfg.http_api_server_count > 1 is not "
+                "supported with policy.generation.dynamo=true: NeMo-Gym's calls "
+                "go through the Dynamo frontend, so the extra vLLM HTTP "
+                "frontends would serve none of them. Size "
+                "dynamo_cfg.frontend_args.render_workers instead."
+            )
+        if colocated is not None and colocated["enabled"]:
+            raise ValueError(
+                "policy.generation.dynamo=true requires non-colocated generation "
+                "(policy.generation.colocated.enabled=false): a colocated engine "
+                "sleeps while the policy trains, and the Dynamo frontend would "
+                "keep routing requests to it."
             )
 
-        # fp8 kv cache
-        if kv_cache_dtype.startswith("fp8") and vllm.get("precision") != "fp8":
-            raise ValueError(
-                f"kv_cache_dtype='{kv_cache_dtype}' requires precision='fp8'."
-            )
+    # fp8 importance sampling
+    if (
+        entrypoint in (EntryPoint.GRPO, EntryPoint.PPO)
+        and vllm.get("precision") == "fp8"
+        and not config.loss_fn.use_importance_sampling_correction
+    ):
+        raise ValueError(
+            "vLLM FP8 generation requires loss_fn.use_importance_sampling_correction=true."
+        )
+
+    # fp8 kv cache
+    if (
+        kv_cache_dtype == "fp8_per_token_head"
+        or (
+            entrypoint in (EntryPoint.GRPO, EntryPoint.PPO)
+            and kv_cache_dtype.startswith("fp8")
+        )
+    ) and vllm.get("precision") != "fp8":
+        raise ValueError(f"kv_cache_dtype='{kv_cache_dtype}' requires precision='fp8'.")
 
     # real quantization
     if (
@@ -81,24 +132,300 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     ):
         validate_real_quant_policy_config(policy)
 
-    # turn priority
-    if entrypoint in (
-        EntryPoint.GRPO,
-        EntryPoint.DISTILLATION,
-        EntryPoint.SINGLE_CONTROLLER,
-    ) and vllm.get("prioritize_later_turns"):
-        if not env or not env.get("should_use_nemo_gym"):
+    # per-token fp8 kv cache
+    if kv_cache_dtype == "fp8_per_token_head":
+        if generation.get("real_quant"):
+            raise ValueError("fp8_per_token_head does not support real_quant")
+        attention_config = vllm_kwargs.get("attention_config") or {}
+        for backend in (
+            vllm_kwargs.get("attention_backend"),
+            attention_config.get("backend"),
+        ):
+            if backend is not None and backend != "TRITON_ATTN":
+                raise ValueError(
+                    "kv_cache_dtype='fp8_per_token_head' requires TRITON_ATTN; "
+                    "set vllm_kwargs.attention_backend or "
+                    "vllm_kwargs.attention_config.backend to 'TRITON_ATTN'. "
+                    f"Got {backend!r}."
+                )
+
+    # prequantized refit
+    if refit_prequantize is not None and not isinstance(refit_prequantize, bool):
+        raise ValueError(
+            "policy.generation.vllm_cfg.refit_prequantize must be a boolean."
+        )
+    if refit_prequantize and not (
+        vllm.get("precision") == "fp8" and vllm.get("is_mx") is True
+    ):
+        raise ValueError(
+            "policy.generation.vllm_cfg.refit_prequantize requires "
+            "precision='fp8' and is_mx=true."
+        )
+    if refit_prequantize and transport == "nccl_reshard":
+        raise ValueError(
+            "policy.generation.vllm_cfg.refit_prequantize is not supported with "
+            "nccl_reshard; that transport owns its weight-format conversion."
+        )
+    if refit_prequantize and vllm.get("refit_with_reload_api"):
+        raise ValueError(
+            "policy.generation.vllm_cfg.refit_prequantize is not supported with "
+            "refit_with_reload_api; prequantized refit uses receiver scale names "
+            "that are not accepted by vLLM's native reload path."
+        )
+
+    # export offload
+    if generation.get("real_quant"):
+        export_cpu_offload = generation.get("real_quant_export_cpu_offload")
+        if not isinstance(export_cpu_offload, bool):
             raise ValueError(
-                "policy.generation.vllm_cfg.prioritize_later_turns requires NeMo-Gym rollouts (env.should_use_nemo_gym=true)."
+                "generation.real_quant_export_cpu_offload must be a boolean"
+            )
+        if not export_cpu_offload and (colocated is None or transport is not None):
+            raise ValueError(
+                "generation.real_quant_export_cpu_offload=false requires "
+                "colocated CUDA-IPC or non-colocated collective refit "
+                "with no explicit refit_transport"
             )
 
-    # sparse storage
-    if entrypoint == EntryPoint.GRPO and transport in VLLM_SPARSE_REFIT_TRANSPORTS:
-        # vllm.config imports config.constants before defining the refit helper
-        from nemo_rl.models.generation.vllm.config import normalize_vllm_refit_config
+    # per-token nvfp4 rollout
+    if generation.get("nvfp4_pertoken_rollout") is not None:
+        # the vLLM package imports its workers
+        from nemo_rl.models.generation.vllm.config import parse_nvfp4_pertoken_rollout
 
-        refit = normalize_vllm_refit_config(generation.copy())
-        if transport == "vllm_s3_sparse" and refit is not None:
+        if parse_nvfp4_pertoken_rollout(generation) is not None:
+            if entrypoint == EntryPoint.EVAL:
+                raise ValueError(
+                    "generation.nvfp4_pertoken_rollout does not support standalone evaluation"
+                )
+            if generation.get("quant_cfg") is not None or generation.get("real_quant"):
+                raise ValueError(
+                    "generation.nvfp4_pertoken_rollout is mutually exclusive with "
+                    "generation.quant_cfg and generation.real_quant"
+                )
+            if transport is not None:
+                raise ValueError(
+                    "generation.nvfp4_pertoken_rollout requires refit_transport=null"
+                )
+            if pp_size > 1:
+                raise ValueError(
+                    "generation.nvfp4_pertoken_rollout does not support vLLM PP>1 yet: "
+                    "a stage that owns quantized layers rejects another stage's expert "
+                    "weights during refit. Set generation.vllm_cfg.pipeline_parallel_size=1."
+                )
+            if vllm.get("expert_parallel_size") != 1:
+                raise ValueError("generation.nvfp4_pertoken_rollout requires vLLM EP=1")
+            if vllm.get("kv_cache_dtype") != "auto":
+                raise ValueError(
+                    "generation.nvfp4_pertoken_rollout requires kv_cache_dtype=auto"
+                )
+            if vllm.get("precision") != "bfloat16":
+                raise ValueError(
+                    "generation.nvfp4_pertoken_rollout requires vLLM precision=bfloat16"
+                )
+            speculative_config = vllm_kwargs.get("speculative_config")
+            if speculative_config and not (
+                isinstance(speculative_config, dict)
+                and speculative_config.get("num_speculative_tokens") == 0
+            ):
+                raise ValueError(
+                    "generation.nvfp4_pertoken_rollout does not support speculative decoding"
+                )
+
+    # pipeline parallelism
+    if pp_size > 1 and not async_engine:
+        raise ValueError(
+            "When pipeline_parallel_size > 1, async_engine must be set to True in the vLLM configuration."
+        )
+
+    # expert parallelism
+    if (
+        ep_size is not None
+        and ep_size > 1
+        and tp_size is not None
+        and (tp_size <= 0 or ep_size % tp_size)
+    ):
+        raise ValueError(
+            "When EP > 1, EP must be a multiple of TP since vLLM's EP = DP * TP."
+        )
+
+    # sampling parameters
+    if top_k is not None and top_k != -1 and top_k < 1:
+        raise ValueError(
+            f"top_k valid values: i) None or -1: no filtering. ii) >= 1: top-k filtering. Got top_k={top_k}."
+        )
+    if top_p is not None and (top_p <= 0 or top_p > 1.0):
+        raise ValueError(
+            f"top_p valid values: i) 1.0: no filtering. ii) (0, 1]: top-p filtering. Got top_p={top_p}."
+        )
+
+    # discard weights on sleep
+    if (
+        vllm.get("discard_weights_on_sleep") is True
+        and colocated is not None
+        and not colocated["enabled"]
+    ):
+        raise ValueError(
+            "generation.vllm_cfg.discard_weights_on_sleep has no effect when generation.colocated.enabled is false."
+        )
+
+    # http server authentication
+    if "http_server_api_key" in vllm:
+        raise ValueError(
+            "policy.generation.vllm_cfg.http_server_api_key is filled by "
+            "VllmGeneration and must not be set in the configuration; set "
+            "vllm_cfg.http_server_api_key_required: true instead."
+        )
+    if vllm.get("http_server_api_key_required") and not expose_http_server:
+        raise ValueError(
+            "policy.generation.vllm_cfg.http_server_api_key_required requires "
+            "vllm_cfg.expose_http_server: true"
+        )
+
+    # http servers
+    if api_server_count < 1:
+        raise ValueError("http_api_server_count must be a positive integer")
+    if api_server_count > 1:
+        if not (async_engine and expose_http_server):
+            raise ValueError(
+                "Multiple API servers require async_engine=true and expose_http_server=true"
+            )
+        if transport in VLLM_SPARSE_REFIT_TRANSPORTS:
+            raise ValueError("Multiple HTTP API servers do not support sparse refit")
+        data_parallel_size = vllm_kwargs.get("data_parallel_size")
+        if (
+            (data_parallel_size is not None and data_parallel_size != 1)
+            or vllm_kwargs.get("data_parallel_backend") == "ray"
+            or (tp_size is not None and ep_size is not None and ep_size > tp_size)
+        ):
+            raise ValueError(
+                "Multiple HTTP API servers require local vLLM DP=1 and "
+                "data_parallel_backend other than 'ray'"
+            )
+
+    # flat_logprobs
+    if vllm.get("flat_logprobs") and not (async_engine and expose_http_server):
+        raise ValueError(
+            "policy.generation.vllm_cfg.flat_logprobs only applies to requests "
+            "through the async engine's HTTP server; it requires async_engine: true "
+            "and expose_http_server: true."
+        )
+
+    # turn priority
+    if (
+        entrypoint
+        in (
+            EntryPoint.GRPO,
+            EntryPoint.DISTILLATION,
+            EntryPoint.SINGLE_CONTROLLER,
+        )
+        and vllm.get("prioritize_later_turns")
+        and not enable_nemo_gym
+    ):
+        raise ValueError(
+            "policy.generation.vllm_cfg.prioritize_later_turns requires NeMo-Gym rollouts (env.should_use_nemo_gym=true)."
+        )
+
+    # scheduling policy
+    if (
+        vllm.get("prioritize_later_turns")
+        and scheduling_policy != "priority"
+        and not (enable_nemo_gym and scheduling_policy is None)
+    ):
+        raise ValueError(
+            "policy.generation.vllm_cfg.prioritize_later_turns requires "
+            "policy.generation.vllm_kwargs.scheduling_policy='priority', which "
+            f"NeMo-Gym setup sets; got {scheduling_policy!r}."
+        )
+
+    # turn priority aging
+    if aging_s is not None:
+        if not vllm.get("prioritize_later_turns"):
+            raise ValueError(
+                "policy.generation.vllm_cfg.turn_priority_aging_s ages the turn "
+                "priorities of prioritize_later_turns, which is not set. Set "
+                "prioritize_later_turns: true or unset turn_priority_aging_s."
+            )
+        if aging_s <= 0:
+            raise ValueError(
+                "policy.generation.vllm_cfg.turn_priority_aging_s must be positive, "
+                f"got {aging_s}."
+            )
+
+    # packed_capture_logprobs
+    if vllm.get("packed_capture_logprobs") and not vllm.get("flat_logprobs"):
+        raise ValueError(
+            "policy.generation.vllm_cfg.packed_capture_logprobs requires "
+            f"flat_logprobs: true, got {vllm.get('flat_logprobs')!r}"
+        )
+
+    # output loop yield budget
+    if budget_ms is not None:
+        if not async_engine:
+            raise ValueError(
+                "policy.generation.vllm_cfg.output_loop_yield_budget_ms requires "
+                "async_engine: true."
+            )
+        if budget_ms <= 0:
+            raise ValueError(
+                "policy.generation.vllm_cfg.output_loop_yield_budget_ms must be "
+                f"positive (or null to disable), got {budget_ms}."
+            )
+
+    # actor runtime settings
+    for key, set_ in (
+        ("actor_gil_switch_interval_ms", interval_ms is not None),
+        ("actor_gc_freeze", bool(vllm.get("actor_gc_freeze"))),
+        ("actor_gc_threshold", threshold is not None),
+    ):
+        if set_ and not async_engine:
+            raise ValueError(
+                f"policy.generation.vllm_cfg.{key} requires async_engine: true."
+            )
+    if interval_ms is not None and interval_ms <= 0:
+        raise ValueError(
+            "policy.generation.vllm_cfg.actor_gil_switch_interval_ms must be "
+            f"positive (or null for Python's default), got {interval_ms}."
+        )
+    if threshold is not None and (
+        len(threshold) != 3
+        or any(
+            not isinstance(x, int) or isinstance(x, bool) or x < 0 for x in threshold
+        )
+    ):
+        raise ValueError(
+            "policy.generation.vllm_cfg.actor_gc_threshold must be three "
+            f"non-negative integers [gen0, gen1, gen2] (or null), got {threshold}."
+        )
+
+    # refit transport
+    if transport not in (None, "nccl_reshard"):
+        # importing the vLLM package also loads its workers
+        from nemo_rl.models.generation.vllm.config import (
+            VllmCheckpointEnginePluginConfig,
+            VllmRefitConfig,
+            VllmRefitSelector,
+        )
+
+        if transport not in get_args(VllmRefitSelector) and ":" not in transport:
+            raise ValueError(
+                f"Unknown vLLM refit transport {transport!r}: expected null, "
+                "'nccl_reshard', 'vllm_s3_sparse', 'vllm_zmq_sparse', 'nixl', or a "
+                "'module:ClassName' checkpoint-engine path."
+            )
+        refit = VllmRefitConfig.model_validate(generation.get("refit_cfg") or {})
+
+        # custom checkpoint engines
+        if ":" in transport:
+            plugin = (refit.model_extra or {}).get(transport)
+            if plugin is None:
+                raise ValueError(
+                    f"Custom checkpoint-engine transport {transport!r} requires "
+                    f"policy.generation.refit_cfg[{transport!r}]."
+                )
+            VllmCheckpointEnginePluginConfig.model_validate(plugin)
+
+        # sparse storage
+        if entrypoint == EntryPoint.GRPO and transport == "vllm_s3_sparse":
             bucket = refit.sparse.storage.s3_bucket
             if not bucket or not bucket.strip():
                 raise ValueError(
@@ -116,6 +443,10 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
 
     # resolve config
     mcore = generation["mcore_generation_config"]
+    refit_transport = generation.get("refit_transport")
+    refit_backend = mcore.get("refit_backend")
+    batch_bytes = mcore.get("refit_execution_batch_bytes")
+    colocated = generation.get("colocated")
     async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
 
     # kv cache recomputation
@@ -134,11 +465,45 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
                 "'recompute', or leave the flag false with 'persist'/'offload'."
             )
 
+    # native mcore refit
+    if refit_transport == "mcore":
+        if refit_backend not in ("gloo", "nccl", "nccl_m2n", "nvshmem"):
+            raise ValueError(
+                "policy.generation.mcore_generation_config.refit_backend "
+                "must be 'gloo', 'nccl', 'nccl_m2n', or 'nvshmem' when "
+                f"refit_transport='mcore', got {refit_backend!r}."
+            )
+        if colocated and colocated["enabled"] and refit_backend == "nccl_m2n":
+            raise ValueError(
+                "policy.generation.mcore_generation_config.refit_backend="
+                "'nccl_m2n' is only supported with non-colocated generation."
+            )
+    elif refit_backend is not None:
+        raise ValueError(
+            "policy.generation.mcore_generation_config.refit_backend="
+            f"{refit_backend!r} is "
+            f"invalid when refit_transport={refit_transport!r}; it is only "
+            "read by the native MCore refit (refit_transport='mcore')."
+        )
+
+    # colocated wake-reshard
+    if colocated and colocated["enabled"] and refit_transport != "mcore":
+        raise ValueError(
+            "policy.generation.refit_transport must be 'mcore' with colocated Megatron generation. "
+            "Set colocated.enabled=false to use the packed collective or nccl_reshard transport."
+        )
+
+    # refit staging
+    if batch_bytes is not None and batch_bytes <= 0:
+        raise ValueError(
+            "policy.generation.mcore_generation_config.refit_execution_batch_bytes must be positive or null."
+        )
+
     # megatron engine layouts
     if entrypoint in (EntryPoint.GRPO, EntryPoint.DISTILLATION) and not generation.get(
         "dynamo"
     ):
-        # megatron generation imports PolicyConfig while policy imports config
+        # importing the Megatron generation package also loads the engine
         from nemo_rl.models.generation.megatron.dynamo_config import (
             reject_role_layouts_without_dynamo,
         )
@@ -151,11 +516,109 @@ def _check_sglang(generation: GenerationConfig) -> None:
     if generation.get("sglang_cfg") is None:
         raise ValueError("SGLang generation requires generation.sglang_cfg.")
 
+    # resolve config
+    sglang = cast("SGLangConfig", generation)["sglang_cfg"]
+    router = sglang.get("sglang_router_config") or {}
+    quantization = sglang.get("quantization")
 
-def _check_trtllm(generation: GenerationConfig) -> None:
+    # weight synchronization
+    if not quantization or quantization.get("scheme") != "bf16":
+        raise ValueError("generation.sglang_cfg.quantization.scheme must be 'bf16'.")
+
+    # managed router retry budgets
+    if not router.get("use_external_router"):
+        for key in ("retry_max_retries", "cb_failure_threshold"):
+            if key in router:
+                value = router[key]
+                if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                    raise ValueError(f"{key} must be a positive integer, got {value!r}")
+
+
+def _check_trtllm(config: BaseModel) -> None:
     """Check TRT-LLM generation prerequisites."""
+    generation = cast("TrtllmConfig", get_generation_config(config))
     if generation.get("trtllm_cfg") is None:
         raise ValueError("TRT-LLM generation requires generation.trtllm_cfg.")
+
+    # generation packages import their workers
+    from nemo_rl.models.generation.disagg_layout import resolve_disagg_layout
+    from nemo_rl.models.generation.trtllm.config import (
+        requires_kv_cache_manager_v1,
+        resolve_role_overrides,
+        role_engine_config,
+    )
+
+    # resolve config
+    resolved = resolve_role_overrides(generation)
+    async_engine = uses_async_rollouts(config, generation)
+    colocated = generation.get("colocated")
+    disagg_enabled = resolve_disagg_layout(resolved).enabled
+    if disagg_enabled:
+        engines = [
+            (f"trtllm_cfg.{role}_engine", role_engine_config(resolved, role))
+            for role in ("prefill", "decode")
+        ]
+    else:
+        engines = [("trtllm_cfg", cast(dict[str, Any], resolved["trtllm_cfg"]))]
+
+    # async engine
+    if not async_engine:
+        raise ValueError("TRT-LLM backend requires trtllm_cfg.async_engine=true.")
+
+    # disaggregated engines must stay resident during training
+    if disagg_enabled and colocated and colocated["enabled"]:
+        raise ValueError(
+            "PD disaggregation requires non-colocated generation. Set colocated.enabled=false "
+            "or generation.disaggregation.enabled=false."
+        )
+
+    # each role can override parallelism and cache settings
+    for label, engine in engines:
+        moe_tp = engine.get("moe_tensor_parallel_size")
+        moe_ep = engine.get("moe_expert_parallel_size")
+        kwargs = (
+            engine.get("trtllm_kwargs")
+            if disagg_enabled
+            else resolved.get("trtllm_kwargs")
+        ) or {}
+
+        # moe parallelism
+        if moe_tp is not None or moe_ep is not None:
+            product = (moe_tp or 1) * (moe_ep or 1)
+            engine_tp = int(engine["tensor_parallel_size"])
+            if product != engine_tp:
+                raise ValueError(
+                    f"{label}: moe_tensor_parallel_size ({moe_tp}) * "
+                    f"moe_expert_parallel_size ({moe_ep}) = {product} must equal "
+                    f"tensor_parallel_size ({engine_tp})."
+                )
+
+        # in-flight weight updates
+        if requires_kv_cache_manager_v1(engine):
+            kv_cache = kwargs.get("kv_cache_config")
+            if isinstance(kv_cache, dict):
+                use_v2 = kv_cache.get("use_kv_cache_manager_v2")
+                if use_v2 is not None and use_v2 is not False:
+                    raise ValueError(
+                        f"TRT-LLM in-flight weight updates do not support "
+                        f"kv_cache_config.use_kv_cache_manager_v2={use_v2!r} "
+                        f"({label}). KV cache manager V2 asserts zero open KV caches "
+                        f"in clear_reusable_blocks() during weight refit; omit "
+                        f"use_kv_cache_manager_v2 or set it to False."
+                    )
+            if disagg_enabled:
+                transceiver = kwargs.get("cache_transceiver_config")
+                if isinstance(transceiver, dict):
+                    runtime = transceiver.get("transceiver_runtime")
+                    if runtime is not None and runtime != "CPP":
+                        raise ValueError(
+                            f"TRT-LLM PD disaggregation with in-flight weight updates "
+                            f"does not support "
+                            f"cache_transceiver_config.transceiver_runtime={runtime!r} "
+                            f"({label}). Disaggregated engines use KV cache manager V1, "
+                            f"which requires transceiver_runtime='CPP'; omit "
+                            f"transceiver_runtime or set it to 'CPP'."
+                        )
 
 
 def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
@@ -179,6 +642,18 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     env = get_env_config(config)
     enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
     disaggregation = generation.get("disaggregation")
+    dynamo = generation.get("dynamo")
+    replay = generation.get("sampler_replay")
+    top_k = generation.get("top_k")
+    top_p = generation.get("top_p")
+    top_k_enabled = top_k is not None and top_k > 0
+    top_p_enabled = top_p is not None and top_p != 1.0
+    filtered = top_k_enabled or top_p_enabled
+    transport = generation.get("refit_transport")
+    checkpoint_engine = transport == "nixl" or (
+        isinstance(transport, str) and ":" in transport
+    )
+    buffer_size = policy.get("refit_buffer_size_gb") if policy else None
     async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
 
     # dispatch checks
@@ -187,7 +662,7 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     elif backend == "sglang":
         _check_sglang(generation)
     elif backend == "trtllm":
-        _check_trtllm(generation)
+        _check_trtllm(config)
     elif backend == "vllm":
         _check_vllm(config, entrypoint=entrypoint)
 
@@ -201,6 +676,78 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             "Async GRPO requires Megatron, or an async vLLM or TRT-LLM generation engine. Set async_engine=true."
         )
 
+    # worker extensions
+    if backend != "vllm" and generation.get("worker_extension_cls_fqn") is not None:
+        raise ValueError(
+            "generation.worker_extension_cls_fqn is only supported by the vLLM backend, "
+            f"got backend={backend!r}. Use policy.worker_extension_cls_fqn to "
+            "extend the training worker instead."
+        )
+
+    # dynamo
+    if dynamo and backend not in ("vllm", "megatron"):
+        raise ValueError(
+            "policy.generation.dynamo=true serves NeMo RL's vLLM workers or "
+            "Megatron prefill/decode engines through Dynamo and does not apply to "
+            f"backend={backend!r}. Set policy.generation.backend=vllm or "
+            "policy.generation.backend=megatron, or remove policy.generation.dynamo."
+        )
+    if generation.get("dynamo_cfg") is not None and not dynamo:
+        raise ValueError(
+            "policy.generation.dynamo_cfg is set but policy.generation.dynamo is not "
+            "true, so it would be ignored. Set policy.generation.dynamo=true to "
+            "serve generation through Dynamo, or remove dynamo_cfg."
+        )
+
+    # sampler replay
+    if entrypoint != EntryPoint.EVAL and replay is not None and replay.enabled:
+        if backend != "vllm":
+            raise ValueError(
+                "policy.generation.sampler_replay.enabled requires the vllm "
+                f"generation backend (got backend={backend!r})"
+            )
+        if top_p_enabled and not top_k_enabled:
+            raise ValueError(
+                "top-p replay requires top_k: top_p < 1 requires a positive top_k "
+                f"(got top_p={top_p}, top_k={top_k}), since top-p alone does not bound "
+                "the set of tokens the trainer replays. See "
+                "docs/guides/sampler-replay.md#head-size-and-top-p"
+            )
+        if not filtered:
+            raise ValueError(
+                "policy.generation.sampler_replay.enabled needs top-k/top-p "
+                "sampling (policy.generation.top_k/top_p)"
+            )
+        if not generation.get("top_logprobs"):
+            raise ValueError(
+                "policy.generation.sampler_replay.enabled reads the sampler's "
+                "support from the captured sampler head: set "
+                "policy.generation.top_logprobs >= top_k"
+            )
+
+    # training replays filtering on the policy logits
+    if backend == "trtllm" or (
+        backend == "vllm" and filtered and entrypoint != EntryPoint.EVAL
+    ):
+        # generation packages import their workers
+        if backend == "vllm":
+            from nemo_rl.models.generation.vllm.config import resolve_vllm_logprobs_mode
+
+            mode = resolve_vllm_logprobs_mode(cast("VllmConfig", generation))
+        else:
+            from nemo_rl.models.generation.trtllm.config import (
+                resolve_trtllm_logprobs_mode,
+            )
+
+            mode = resolve_trtllm_logprobs_mode(cast("TrtllmConfig", generation))
+        if entrypoint != EntryPoint.EVAL and filtered and mode != "processed_logprobs":
+            raise ValueError(
+                "generation.top_k/top_p filtering requires "
+                f"generation.{backend}_cfg.logprobs_mode=processed_logprobs, since the "
+                "trainer replays the filters on the policy logits "
+                f"(got {mode!r}; unset means raw_logprobs)."
+            )
+
     # only NeMo-Gym reaches disaggregated frontends over HTTP
     if (
         entrypoint == EntryPoint.GRPO
@@ -211,6 +758,10 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         raise ValueError(
             "policy.generation.disaggregation.enabled requires NeMo-Gym rollouts (env.should_use_nemo_gym=true)."
         )
+
+    # refit buffer
+    if not checkpoint_engine and buffer_size is not None and buffer_size <= 0:
+        raise ValueError("policy.refit_buffer_size_gb must be > 0")
 
     # offload before refit
     if (

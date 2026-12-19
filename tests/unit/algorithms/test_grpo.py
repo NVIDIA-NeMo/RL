@@ -97,6 +97,7 @@ from nemo_rl.config.validation.incompatible_checks import (
     generation as generation_checks,
 )
 from nemo_rl.config.validation.incompatible_checks.algo import check_common
+from nemo_rl.config.validation.outdated_checks import check_outdated_config
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.config.validation.unsupported_checks.algo import (
     check_common as check_common_support,
@@ -2578,14 +2579,13 @@ def test_should_use_async_rollouts_selects_backend_specific_config(
     assert should_use_async_rollouts(generation_config) is expected
 
 
-def test_should_use_async_rollouts_rejects_removed_megatron_async_engine():
-    with pytest.raises(AssertionError, match="async_engine was removed"):
-        should_use_async_rollouts(
-            {
-                "backend": "megatron",
-                "mcore_generation_config": {"async_engine": False},
-            }
-        )
+def test_outdated_config_rejects_removed_megatron_async_engine():
+    generation = {
+        "backend": "megatron",
+        "mcore_generation_config": {"async_engine": False},
+    }
+    with pytest.raises(ValueError, match="async_engine was removed"):
+        check_outdated_config({"policy": {"generation": generation}})
 
 
 def test_should_use_nemo_gym_accepts_megatron_always_async():

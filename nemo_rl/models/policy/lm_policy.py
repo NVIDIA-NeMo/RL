@@ -58,8 +58,6 @@ from nemo_rl.models.policy.utils import (
     aggregate_per_sample_handles,
     resolve_policy_worker_cls,
     validate_automodel_pipeline_config,
-    validate_fp32_lm_head_config,
-    validate_lora_refit_policy_config,
 )
 from nemo_rl.utils.flops_tracker import (
     FLOPTracker,
@@ -150,26 +148,12 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
 
         megatron_enabled = bool(config.get("megatron_cfg", {}).get("enabled", False))
         automodel_enabled = bool(config.get("automodel_cfg", {}).get("enabled", False))
-        validate_lora_refit_policy_config(config)
         # Normalize in place: every downstream reader (workers, setup, train)
         # accesses draft config by attribute, so a hand-built PolicyConfig has
         # to be validated here rather than only inside MasterConfig.
         draft_config = coerce_draft_config(config.get("draft"))
         if draft_config is not None:
             config["draft"] = draft_config
-        generation_config = config.get("generation") or {}
-        nvfp4_pertoken_rollout = generation_config.get("nvfp4_pertoken_rollout") or {}
-        if nvfp4_pertoken_rollout.get("enabled", False) and not megatron_enabled:
-            raise ValueError(
-                "generation.nvfp4_pertoken_rollout requires the Megatron "
-                "training backend (policy.megatron_cfg.enabled=true); Automodel "
-                "does not implement TE NVFP4 training."
-            )
-        validate_fp32_lm_head_config(
-            config,
-            megatron_enabled=megatron_enabled,
-            automodel_enabled=automodel_enabled,
-        )
         if reserved_http_server_ports is not None and not megatron_enabled:
             raise ValueError(
                 "reserved_http_server_ports is only supported by the Megatron "

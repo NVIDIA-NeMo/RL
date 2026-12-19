@@ -28,8 +28,11 @@ import pytest
 
 from nemo_rl.algorithms.grpo import MasterConfig
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.constants import LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR
+from nemo_rl.config.validation.incompatible_checks.cross_section import (
+    check_cross_section,
+)
 from nemo_rl.config.validation.incompatible_checks.policy import check_policy
-from nemo_rl.models.generation.vllm.config import LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR
 from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.models.policy.lm_policy import Policy
 
@@ -274,6 +277,9 @@ def test_policy_accepts_matched_vllm_and_megatron_fp32_lm_head():
     config["megatron_cfg"]["fp32_lm_head"] = True
     set_vllm_generation(config, {"fp32_lm_head": True})
 
+    check_cross_section(
+        MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.NONE
+    )
     policy = construct_policy_with_mocks(config)
 
     assert policy.worker_group is not None
@@ -293,40 +299,29 @@ def test_policy_rejects_mismatched_vllm_and_megatron_fp32_lm_head(
     config["megatron_cfg"]["fp32_lm_head"] = trainer_fp32
     set_vllm_generation(config, {"fp32_lm_head": vllm_fp32})
 
-    with (
-        patch("nemo_rl.models.policy.lm_policy.RayWorkerGroup") as worker_group,
-        pytest.raises(ValueError, match="both Megatron training and vLLM generation"),
-    ):
-        Policy(
-            cluster=create_mock_cluster(world_size=1),
-            config=config,
-            tokenizer=create_mock_tokenizer(),
+    with pytest.raises(ValueError, match="both Megatron training and vLLM generation"):
+        check_cross_section(
+            MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.NONE
         )
-
-    worker_group.assert_not_called()
 
 
 def test_policy_rejects_vllm_fp32_lm_head_with_automodel_trainer():
     config = create_automodel_config("test-model", tp=1)
     set_vllm_generation(config, {"fp32_lm_head": True})
 
-    with (
-        patch("nemo_rl.models.policy.lm_policy.RayWorkerGroup") as worker_group,
-        pytest.raises(ValueError, match="Automodel has no matching"),
-    ):
-        Policy(
-            cluster=create_mock_cluster(world_size=1),
-            config=config,
-            tokenizer=create_mock_tokenizer(),
+    with pytest.raises(ValueError, match="Automodel has no matching"):
+        check_cross_section(
+            MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.NONE
         )
-
-    worker_group.assert_not_called()
 
 
 def test_policy_accepts_vllm_fp32_lm_head_disabled_with_automodel_trainer():
     config = create_automodel_config("test-model", tp=1)
     set_vllm_generation(config, {})
 
+    check_cross_section(
+        MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.NONE
+    )
     policy = construct_policy_with_mocks(config)
 
     assert policy.worker_group is not None
@@ -336,17 +331,10 @@ def test_policy_rejects_legacy_fp32_lm_head_env_var():
     config = create_automodel_config("test-model", tp=1)
     set_vllm_generation(config, {"env_vars": {LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR: "1"}})
 
-    with (
-        patch("nemo_rl.models.policy.lm_policy.RayWorkerGroup") as worker_group,
-        pytest.raises(ValueError, match="no longer read"),
-    ):
-        Policy(
-            cluster=create_mock_cluster(world_size=1),
-            config=config,
-            tokenizer=create_mock_tokenizer(),
+    with pytest.raises(ValueError, match="no longer read"):
+        check_cross_section(
+            MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.NONE
         )
-
-    worker_group.assert_not_called()
 
 
 @pytest.mark.parametrize("where", ["hf_config_overrides", "vllm_kwargs"])
@@ -360,17 +348,10 @@ def test_policy_rejects_head_dtype_hf_override(where):
             "hf_overrides": {"head_dtype": "float32"}
         }
 
-    with (
-        patch("nemo_rl.models.policy.lm_policy.RayWorkerGroup") as worker_group,
-        pytest.raises(ValueError, match="head_dtype is not supported"),
-    ):
-        Policy(
-            cluster=create_mock_cluster(world_size=1),
-            config=config,
-            tokenizer=create_mock_tokenizer(),
+    with pytest.raises(ValueError, match="head_dtype is not supported"):
+        check_cross_section(
+            MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.NONE
         )
-
-    worker_group.assert_not_called()
 
 
 @pytest.mark.parametrize("with_generation", [True, False])
@@ -394,17 +375,10 @@ def test_policy_rejects_non_bool_megatron_fp32_lm_head():
     config["megatron_cfg"]["fp32_lm_head"] = "tf32"
     set_vllm_generation(config, {"fp32_lm_head": True})
 
-    with (
-        patch("nemo_rl.models.policy.lm_policy.RayWorkerGroup") as worker_group,
-        pytest.raises(ValueError, match="true or false"),
-    ):
-        Policy(
-            cluster=create_mock_cluster(world_size=1),
-            config=config,
-            tokenizer=create_mock_tokenizer(),
+    with pytest.raises(ValueError, match="true or false"):
+        check_policy(
+            MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.GRPO
         )
-
-    worker_group.assert_not_called()
 
 
 def test_policy_accepts_megatron_fp32_lm_head_with_megatron_generation():
@@ -441,23 +415,15 @@ def test_policy_flops_tracker_uses_hf_config_overrides() -> None:
     mock_from_config.assert_called_once_with("test/model", model_config)
 
 
-@patch("nemo_rl.models.policy.lm_policy.RayWorkerGroup")
-def test_nvfp4_pertoken_rejects_automodel_training_backend(
-    mock_ray_worker_group,
-    tiny_llama_model_path,
-):
-    config = create_automodel_config(tiny_llama_model_path, tp=1)
+def test_nvfp4_pertoken_rejects_automodel_training_backend():
+    config = create_automodel_config("test-model", tp=1)
     config["generation"]["backend"] = "vllm"
     config["generation"]["nvfp4_pertoken_rollout"] = {"enabled": True}
 
     with pytest.raises(ValueError, match="requires the Megatron training backend"):
-        Policy(
-            cluster=create_mock_cluster(world_size=1),
-            config=config,
-            tokenizer=create_mock_tokenizer(),
+        check_cross_section(
+            MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.NONE
         )
-
-    mock_ray_worker_group.assert_not_called()
 
 
 @pytest.mark.parametrize(

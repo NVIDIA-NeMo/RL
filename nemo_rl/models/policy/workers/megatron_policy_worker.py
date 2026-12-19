@@ -4217,7 +4217,7 @@ class MegatronPolicyWorkerImpl(
           - ``virtual_pipeline_model_parallel_size`` (interleaved PP)
           - ``account_for_embedding_in_pipeline_split``
           - ``account_for_loss_in_pipeline_split``
-        These cases are checked in check_nccl_reshard_refit_support function.
+        Configuration validation rejects these layouts before worker setup.
         """
         # Read from the runtime model's config rather than the bridge's
         # default — the user's per-stage layout overrides

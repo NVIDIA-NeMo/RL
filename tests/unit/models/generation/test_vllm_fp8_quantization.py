@@ -2241,7 +2241,6 @@ def test_dsv4_routed_experts_refit_uses_immediate_raw_storage(fp8_module, monkey
     import torch
     from vllm.model_executor.model_loader.reload import meta
 
-    fp8 = fp8_module
     from nemo_rl.models.generation.vllm.quantization import deepseek_v4_fp8
 
     process_calls = []
@@ -3583,7 +3582,7 @@ def test_mxfp8_linear_kernel_names_resolve_on_installed_vllm(fp8_module):
         ModelOptLinearMethod,
     )
 
-    from nemo_rl.models.generation.vllm.config import NATIVE_MXFP8_LINEAR_KERNELS
+    from nemo_rl.config.constants import NATIVE_MXFP8_LINEAR_KERNELS
 
     for kernel_name in (
         *NATIVE_MXFP8_LINEAR_KERNELS.values(),
