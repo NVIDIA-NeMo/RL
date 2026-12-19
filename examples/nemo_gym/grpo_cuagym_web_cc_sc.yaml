@@ -3,6 +3,11 @@
 # (docs/guides/context-compaction.md) + router replay, with the Gym web agent
 # (resources_servers/cuagym, responses_api_agents/webarena_agent).
 #
+# Slurm: after setting COMMAND and SETUP_COMMAND, submit from the repo root:
+#   RAY_STRICT_SETUP=1 sbatch --export=ALL ray.sub
+# Set CC_RAY_BIN to the Ray executable inside the container if not on PATH.
+# Setup must succeed on every node before starting Ray for this recipe.
+#
 # Node layout: SC rejects colocated generation, so training and generation nodes
 # are separate. cluster.num_nodes counts BOTH; the generation node count is
 # policy.generation.colocated.resources.num_nodes. The launcher overrides these.
