@@ -162,7 +162,10 @@ class _Worker:
         from vllm.renderers.registry import renderer_from_config
         from vllm.v1.engine.input_processor import InputProcessor
 
-        from nemo_rl.models.generation.openai_server_utils import turn_end_token_ids
+        from nemo_rl.models.generation.openai_server_utils import (
+            thinking_marker_ids,
+            turn_end_token_ids,
+        )
         from nemo_rl.models.generation.vllm import chat_server
         from nemo_rl.models.generation.vllm.utils import model_stop_token_ids
         from nemo_rl.models.generation.vllm.video_utils import (
@@ -228,6 +231,7 @@ class _Worker:
         )
         self.loop = asyncio.new_event_loop()
         # Every id a turn can end on: the splice in the frontend cuts by them.
+        self.thinking_markers = thinking_marker_ids(self.tokenizer)
         self.turn_end_token_ids = sorted(
             turn_end_token_ids(
                 model_stop_token_ids(self.model_config, cfg), self.tokenizer
@@ -442,6 +446,7 @@ def _info() -> dict[str, Any]:
     assert _WORKER is not None
     return {
         "turn_end_token_ids": _WORKER.turn_end_token_ids,
+        "thinking_markers": _WORKER.thinking_markers,
         "max_model_len": _WORKER.model_config.max_model_len,
         "build_seconds": _WORKER.build_seconds,
     }
