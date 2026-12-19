@@ -178,9 +178,7 @@ class LengthPenaltyConfig(BaseModel, extra="forbid"):
         return self
 
 
-# Length adjustments are defined for binary (0/1) single-reward env rewards
-# only. Agents already warned about non-binary or multi-component rewards
-# (warn once per agent, then skip their prompt groups).
+# Warn once per agent when a prompt group cannot use any length adjustments.
 _NON_BINARY_WARNED_AGENTS: set[str] = set()
 _BINARY_REWARD_TOL = 1e-6
 
@@ -316,7 +314,7 @@ def _validate_resolved_params(name: str, params: dict[str, Any]) -> None:
     - ``zero_over_max`` sets over-cap rewards to 0, so a nonzero
       ``profiled_length_penalty`` next to it would do nothing.
     - ``profiled_length_allow_non_binary_rewards`` only applies to
-      ``zero_over_max``; every other length penalty needs binary rewards.
+      ``zero_over_max``. Profile-band multipliers support graded rewards directly.
     - ``all_generated_tokens`` has no reasoning/answer split, so a setting
       that reads either alone would see length 0.
 
@@ -339,9 +337,8 @@ def _validate_resolved_params(name: str, params: dict[str, Any]) -> None:
     if params["profiled_length_allow_non_binary_rewards"] and not zero_over_max:
         raise ValueError(
             f"{name}: profiled_length_allow_non_binary_rewards only applies to "
-            "profiled_length_penalty_type: zero_over_max; every other length "
-            "penalty requires binary (0/1) rewards. Set it to false, or use "
-            "zero_over_max."
+            "profiled_length_penalty_type: zero_over_max. Set it to false, "
+            "or use zero_over_max."
         )
     if params["length_type"] == "all_generated_tokens":
         in_use = _split_length_settings_in_use(params)
@@ -569,12 +566,13 @@ def apply_group_length_penalties(
     all_zmad_total_adj = [0.0] * n
     all_profiled_length_adj = [0.0] * n
     all_pass_rate_len_adj = [0.0] * n
+    profile_band_multipliers = [1.0] * n
     reasoning_lengths = [0] * n
     answer_lengths = [0] * n
     total_lengths = [0] * n
     groups_adjusted = 0
     group_gate_infos: dict[int, dict[str, Any]] = {}
-    # Rows whose group passed the binary-rewards check; phase 3 leaves every other row untouched except capped ones.
+    # Binary groups can use the full set of additive adjustments.
     binary_ok = [False] * n
     skipped_non_binary_rows = 0
 
@@ -601,24 +599,32 @@ def apply_group_length_penalties(
                 "sum(reward_components). Turn it off for this agent under "
                 "grpo.length_penalty.agent_overrides."
             )
-        # Adjustments assume binary single-reward rows; see docs/guides/length-penalty.md for the zero_over_max exception.
         is_binary = not has_reward_components and all(
             _is_binary_reward(original_rewards[g + k]) for k in range(group_size)
         )
-        cap_only = (
+        cap_non_binary = (
             not is_binary
             and zero_over_max
             and params["profiled_length_allow_non_binary_rewards"]
         )
-        if not is_binary and not cap_only:
+        band = _merged_profile_band(results[g].get("profile_band"), global_band)
+        active_bands = (
+            {
+                channel: band[channel]
+                for channel in _PROFILE_BAND_CHANNELS
+                if params[f"profile_band_{channel}"] and band.get(channel)
+            }
+            if band and not has_reward_components
+            else {}
+        )
+        if not (is_binary or cap_non_binary or active_bands):
             skipped_non_binary_rows += group_size
             if agent_name not in _NON_BINARY_WARNED_AGENTS:
                 _NON_BINARY_WARNED_AGENTS.add(agent_name)
                 logger.warning(
-                    f"length penalties require binary (0/1) single-reward env "
-                    f"rewards; agent {agent_name} produced non-binary or "
-                    f"multi-component rewards — skipping length penalties for "
-                    f"its prompt groups"
+                    f"Skipping length penalties for agent {agent_name}: its prompt "
+                    "group has non-binary or multi-component rewards and no "
+                    "applicable length adjustment."
                 )
             continue
         if is_binary:
@@ -626,7 +632,9 @@ def apply_group_length_penalties(
                 binary_ok[g + k] = True
         if any(results[g + k].get("low_effort_applied") for k in range(group_size)):
             continue
-        if cap_only and any(original_rewards[g + k] < 0 for k in range(group_size)):
+        if cap_non_binary and any(
+            original_rewards[g + k] < 0 for k in range(group_size)
+        ):
             raise ValueError(
                 f"agent {agent_name!r} produced a negative reward "
                 f"({min(original_rewards[g : g + group_size])}), which "
@@ -654,21 +662,33 @@ def apply_group_length_penalties(
             )
             total_lengths[idx] = reasoning_lengths[idx] + answer_lengths[idx]
 
-        if cap_only:
-            # Only the cap is defined for non-binary rewards.
+        if active_bands:
+            total_band = active_bands.get("total")
+            reasoning_band = active_bands.get("reasoning")
+            answer_band = active_bands.get("answer")
+            for idx in range(g, g + group_size):
+                if 0 < original_rewards[idx] < math.inf:
+                    profile_band_multipliers[idx] = (
+                        _band_multiplier(total_lengths[idx], total_band)
+                        * _band_multiplier(reasoning_lengths[idx], reasoning_band)
+                        * _band_multiplier(answer_lengths[idx], answer_band)
+                    )
+
+        if cap_non_binary:
             all_profiled_length_adj[g : g + group_size] = _profiled_length_adjustments(
                 row=results[g],
                 params=params,
                 agent_name=agent_name,
                 total_lengths=total_lengths[g : g + group_size],
             )
+        if not is_binary:
             continue
         group_reasoning = reasoning_lengths[g : g + num_gens]
         group_answer = answer_lengths[g : g + num_gens]
         group_total = total_lengths[g : g + num_gens]
         group_rewards = original_rewards[g : g + num_gens]
         gate_info = _group_length_profile_gate_info(
-            band=_merged_profile_band(results[g].get("profile_band"), global_band),
+            band=band,
             params=params,
             rewards=group_rewards[:group_size],
             reasoning_lengths=group_reasoning[:group_size],
@@ -755,7 +775,26 @@ def apply_group_length_penalties(
                             -prlp_w * pass_rate * total_lengths[idx] / l_max
                         )
 
-    # Phase 2: debug print (only when verbose flag is set)
+    # Phase 2: apply additive adjustments before scaling by profile band.
+    for i, r in enumerate(results):
+        reward = original_rewards[i]
+        multiplier = profile_band_multipliers[i]
+        if all_profiled_length_adj[i] == -math.inf:
+            reward = 0.0
+        elif binary_ok[i]:
+            profiled_adj = _stacked_profiled_adj(
+                profiled_adj=all_profiled_length_adj[i], group_adj=all_adjustments[i]
+            )
+            additive_delta = (
+                all_adjustments[i] + profiled_adj + all_pass_rate_len_adj[i]
+            )
+            # Keep all-wrong groups variance-free when penalties exceed the reward.
+            reward = max(reward + additive_delta, 0.0)
+        elif multiplier == 1.0:
+            continue
+        r["full_result"]["reward"] = reward * multiplier if reward > 0 else reward
+
+    # Phase 3: debug print (only when verbose flag is set)
     if verbose:
         num_groups = n // num_gens if num_gens > 0 else 0
         print(f"\n{'=' * 70}", flush=True)
@@ -839,17 +878,7 @@ def apply_group_length_penalties(
             for k in range(group_size):
                 idx = g + k
                 orig = original_rewards[idx]
-                profiled_adj = _stacked_profiled_adj(
-                    profiled_adj=all_profiled_length_adj[idx],
-                    group_adj=all_adjustments[idx],
-                )
-                final = max(
-                    0.0,
-                    orig
-                    + all_adjustments[idx]
-                    + profiled_adj
-                    + all_pass_rate_len_adj[idx],
-                )
+                final = results[idx]["full_result"]["reward"]
                 print(
                     f"    [{k}] reward={orig:.4f}"
                     f" reasoning_len={reasoning_lengths[idx]}"
@@ -875,37 +904,6 @@ def apply_group_length_penalties(
 
         print(f"{'=' * 70}\n", flush=True)
 
-    # Phase 3: apply additive adjustments (binary-verified rows and zero_over_max-capped rows)
-    additive_base_rewards = [0.0] * n
-    for i, r in enumerate(results):
-        if not binary_ok[i] and all_profiled_length_adj[i] != -math.inf:
-            continue
-        profiled_adj = _stacked_profiled_adj(
-            profiled_adj=all_profiled_length_adj[i], group_adj=all_adjustments[i]
-        )
-        additive_delta = all_adjustments[i] + profiled_adj + all_pass_rate_len_adj[i]
-        additive_base_rewards[i] = original_rewards[i] + additive_delta
-        # Never flip a reward's sign (all-wrong groups stay variance-free); a capped (-inf) rollout lands at exactly 0.
-        if additive_base_rewards[i] < 0:
-            additive_base_rewards[i] = 0.0
-        r["full_result"]["reward"] = additive_base_rewards[i]
-
-    # Phase 4: apply per-prompt profile_band multipliers (correct rollouts only).
-    _apply_profile_band_multipliers(
-        results=results,
-        original_rewards=original_rewards,
-        base_rewards=additive_base_rewards,
-        total_lengths=total_lengths,
-        reasoning_lengths=reasoning_lengths,
-        answer_lengths=answer_lengths,
-        agent_names=agent_names,
-        agents_cfg=agents_cfg,
-        defaults=defaults,
-        num_gens=num_gens,
-        global_band=global_band,
-        binary_ok=binary_ok,
-    )
-
     # Rollout metrics: the env reward is overwritten above, so these are the
     # only record of the pass rate and of how far the rewards moved.
     final_rewards = [r["full_result"]["reward"] for r in results]
@@ -916,10 +914,7 @@ def apply_group_length_penalties(
         )
         / n,
         "length_penalty/wiped_correct_frac": sum(
-            1
-            for i in range(n)
-            # No binary_ok guard: this must also count capped non-binary rollouts.
-            if original_rewards[i] > 0 and final_rewards[i] <= 0.0
+            1 for i in range(n) if original_rewards[i] > 0 and final_rewards[i] <= 0.0
         )
         / n,
         "length_penalty/adjusted_frac": sum(
@@ -1052,80 +1047,6 @@ def _merged_profile_band(
     merged: dict[str, Any] = dict(global_band)
     merged.update(row_band)
     return merged
-
-
-def _apply_profile_band_multipliers(
-    results: list[dict[str, Any]],
-    original_rewards: list[float],
-    base_rewards: list[float],
-    total_lengths: list[int],
-    reasoning_lengths: list[int],
-    answer_lengths: list[int],
-    agent_names: list[str],
-    agents_cfg: dict[str, LengthPenaltyParams | None] | None,
-    defaults: dict[str, Any],
-    num_gens: int,
-    global_band: dict[str, dict[str, Any]] | None = None,
-    binary_ok: list[bool] | None = None,
-) -> None:
-    """Apply per-channel profile_band multipliers to correct rollouts.
-
-    Each enabled channel contributes a multiplier in [0.0, 1.0] derived from the
-    per-row {a, b, f} block, falling back to ``length_penalty.profile_band.defaults``
-    for channels the row does not provide. Mutates scalar rewards in place.
-
-    Skips any group where the low-effort bypass already replaced the reward
-    (parity with Phase 1 of ``apply_group_length_penalties``).
-    """
-    n = len(results)
-    global_band = global_band or {}
-    for g in range(0, n, num_gens):
-        agent_name = agent_names[g]
-        group_size = min(num_gens, n - g)
-        if any(results[g + k].get("low_effort_applied") for k in range(group_size)):
-            continue
-        params = _resolve_agent_params(agent_name, agents_cfg, defaults)
-        if params is None:
-            continue
-        use_total = bool(params.get("profile_band_total", False))
-        use_rsn = bool(params.get("profile_band_reasoning", False))
-        use_ans = bool(params.get("profile_band_answer", False))
-        if not (use_total or use_rsn or use_ans):
-            continue
-        band = _merged_profile_band(results[g].get("profile_band"), global_band)
-        if not band:
-            continue
-        ch_total = band.get("total") if use_total else None
-        ch_rsn = band.get("reasoning") if use_rsn else None
-        ch_ans = band.get("answer") if use_ans else None
-        for k in range(group_size):
-            idx = g + k
-            # Only rows whose group passed the binary-rewards check.
-            if binary_ok is not None and not binary_ok[idx]:
-                continue
-            # Gate on the env reward (correct rollouts only).
-            if original_rewards[idx] <= 0:
-                continue
-            # The phase-3 clamp floors the base at 0; multiplying a negative
-            # base by m < 1 would RAISE the reward for longer rollouts, so
-            # scale only strictly-positive bases.
-            if base_rewards[idx] <= 0:
-                continue
-            current_reward = base_rewards[idx]
-
-            total_m = _band_multiplier(total_lengths[idx], ch_total)
-            total_delta = current_reward * total_m - current_reward
-            current_reward += total_delta
-
-            reasoning_m = _band_multiplier(reasoning_lengths[idx], ch_rsn)
-            reasoning_delta = current_reward * reasoning_m - current_reward
-            current_reward += reasoning_delta
-
-            answer_m = _band_multiplier(answer_lengths[idx], ch_ans)
-            answer_delta = current_reward * answer_m - current_reward
-            current_reward += answer_delta
-
-            results[idx]["full_result"]["reward"] = current_reward
 
 
 def _band_multiplier(rl: int, ch: dict[str, Any] | None) -> float:
