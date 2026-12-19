@@ -36,9 +36,7 @@ from nemo_rl.algorithms.grpo import (
 from nemo_rl.algorithms.grpo import (
     RewardPenaltyConfig,
 )
-from nemo_rl.algorithms.loss import ClippedPGLossFn
 from nemo_rl.algorithms.mpo import MasterConfig as MPOMasterConfig
-from nemo_rl.algorithms.opd import get_opd_full_config
 from nemo_rl.algorithms.ppo import MasterConfig as PPOMasterConfig
 from nemo_rl.algorithms.rm import MasterConfig as RMMasterConfig
 from nemo_rl.algorithms.sft import MasterConfig as SFTMasterConfig
@@ -49,6 +47,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 from nemo_rl.algorithms.single_controller_utils.config import (
     validate_single_controller_config,
 )
+from nemo_rl.algorithms.single_controller_utils.setup import _build_loss_fn
 from nemo_rl.algorithms.single_controller_utils.simulator import SimulatorConfig
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.outdated_checks import check_outdated_config
@@ -329,8 +328,8 @@ def _check_single_controller_config(config: DictConfig) -> None:
     master_config = SingleControllerMasterConfig.model_validate(config_dict)
     validate_single_controller_config(master_config)
 
-    # Validate the ClippedPGLossFn against the OPD full config
-    ClippedPGLossFn(master_config.loss_fn, opd_full=get_opd_full_config(master_config))
+    # Build the loss as setup_single_controller does
+    _build_loss_fn(master_config)
 
 
 def _check_nccl_reshard_refit_support(config: DictConfig) -> None:
@@ -407,6 +406,26 @@ def test_shipped_config(config_file: str, subtests: pytest.Subtests) -> None:
             _check_zero_train_gen_kl(deepcopy(config))
         with subtests.test(check="policy_failure_kinds"):
             _check_policy_failure_kinds(deepcopy(config))
+
+
+def test_single_controller_check_accepts_in_loss_filter():
+    """The check passes the threshold to the loss, as training does.
+
+    No shipped SingleController config filters in the loss, so derive one.
+    """
+    config = load_config_with_inheritance(
+        configs_dir / "grpo_math_1B_megatron_single_controller.yaml"
+    )
+    config.merge_with_dotlist(
+        [
+            "grpo.seq_logprob_error_threshold=2.0",
+            "loss_fn.seq_logprob_error_in_loss=true",
+            "loss_fn.force_on_policy_ratio=true",
+        ]
+    )
+    # Without async_rl the check skips the config instead of testing it.
+    assert "async_rl" in config
+    _check_single_controller_config(config)
 
 
 @pytest.mark.parametrize(
