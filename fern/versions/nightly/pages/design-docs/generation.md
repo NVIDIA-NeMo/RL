@@ -67,7 +67,7 @@ NeMo RL supports multiple generation backends that implement the [`GenerationInt
 
 ## SGLang Fault Tolerance
 
-SGLang fault tolerance is opt-in. Its serving-health monitor checks engines during generation; a separate bounded actor/process liveness probe covers the training and offloaded windows. The latter does not detect a live-but-wedged server, so both detectors are necessary. Replacements wait until the next refit to receive current policy weights before rollout resumes. Failure after a weight transfer starts is outside this recovery boundary.
+SGLang fault tolerance is opt-in. Its serving-health monitor checks engines during generation; a separate bounded actor/process liveness probe covers the training and offloaded windows. The latter does not detect a live-but-wedged server, so both detectors are necessary. A replacement starts at the next refit, on a serving host and port not issued earlier in the run, and joins the router only after that refit has transferred the current policy weights and restored its KV cache, so neither a new request nor a router retry reaches it with checkpoint weights. If it cannot join the router, the refit fails and the run stops. On the SingleController, the controller actor runs the refits, so its copy of the generation handle runs the monitor and starts the replacements; setup stops the driver's monitor before the handle is pickled into the actor, and the actor shuts its replacements down when its run ends. Failure after a weight transfer starts is outside this recovery boundary.
 
 The SGLang exemplar documents the defaults below. Fault-tolerance and client defaults are centralized in `SGLangFaultToleranceConfig` and `SGLangHttpClientConfig`, respectively:
 
@@ -91,7 +91,7 @@ policy:
 
 Health intervals and timeouts are positive, finite seconds; the first-wait grace can be zero. The restart limit is a nonnegative integer per logical engine over the run's lifetime. Exhaustion aborts refit; zero disables restarts. The `sglang_fault_tolerance_config` block is required and inherited from the SGLang exemplar. An empty block uses the defaults above, including disabled recovery.
 
-The two router knobs require positive integers and configure only a router launched by NeMo-RL. Omitting them retains the pinned router's defaults. An external router owns its own retry/circuit configuration. The independent client budget still applies with `use_external_router: true`.
+The two router knobs require positive integers and configure only a router launched by NeMo-RL. Omitting them retains the pinned router's defaults. An external router owns its own retry/circuit configuration. Holding a replacement out of the router until its refit covers only a router NeMo-RL launches; an external router can also learn about workers from its own discovery or from other clients. The independent client budget still applies with `use_external_router: true`.
 
 Despite their names, `retry_max_retries` and client `max_retries` count **total attempts including the first**, not additional retries. A client attempt can therefore contain several router attempts. Distributed HTTP dispatch uses the client budget, and its existing local fallback gets that budget again if the actor call fails. These settings permit tuning bounded nonstreaming recovery; they do not guarantee survival after fleet loss or retry exhaustion. A streaming response that has already started cannot be replayed.
 
