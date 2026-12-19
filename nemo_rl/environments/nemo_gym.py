@@ -160,6 +160,7 @@ from nemo_rl.telemetry.instrumentation import (
     accepts_trace_context,
     is_span_group_enabled,
     streaming_umbrella_span,
+    umbrella_trace_fn,
 )
 from nemo_rl.telemetry.setup import (
     get_telemetry_handle,
@@ -1677,6 +1678,10 @@ Depending on your data shape, you may want to change these values."""
             raise RuntimeError("Gym checkpoint adapter has not been initialized")
         return self._checkpoint_adapter
 
+    @accepts_trace_context
+    @umbrella_trace_fn(
+        RLSpanGroup.U_CHECKPOINT_DETAIL, "rl.checkpoint.detail.gym.prepare"
+    )
     async def checkpoint_prepare(
         self,
         checkpoint_id: str,
@@ -1694,6 +1699,10 @@ Depending on your data shape, you may want to change these values."""
         """Return this actor's Gym participants whose rollouts start over after a crash."""
         return await self._require_checkpoint_adapter().restart_only_servers()
 
+    @accepts_trace_context
+    @umbrella_trace_fn(
+        RLSpanGroup.U_CHECKPOINT_DETAIL, "rl.checkpoint.detail.gym.renew"
+    )
     async def checkpoint_renew(
         self,
         checkpoint_id: str,
@@ -1706,6 +1715,10 @@ Depending on your data shape, you may want to change these values."""
             deadline_ts=deadline_ts,
         )
 
+    @accepts_trace_context
+    @umbrella_trace_fn(
+        RLSpanGroup.U_CHECKPOINT_DETAIL, "rl.checkpoint.detail.gym.retire"
+    )
     async def checkpoint_retire(
         self,
         checkpoint_id: str,
@@ -1720,6 +1733,10 @@ Depending on your data shape, you may want to change these values."""
             deadline_ts=deadline_ts,
         )
 
+    @accepts_trace_context
+    @umbrella_trace_fn(
+        RLSpanGroup.U_CHECKPOINT_DETAIL, "rl.checkpoint.detail.gym.forget"
+    )
     async def checkpoint_forget(
         self,
         checkpoint_id: str,
@@ -1748,6 +1765,10 @@ Depending on your data shape, you may want to change these values."""
             deadline_ts=deadline_ts,
         )
 
+    @accepts_trace_context
+    @umbrella_trace_fn(
+        RLSpanGroup.U_CHECKPOINT_DETAIL, "rl.checkpoint.detail.gym.commit"
+    )
     async def checkpoint_commit(
         self,
         checkpoint_id: str,
@@ -1764,6 +1785,10 @@ Depending on your data shape, you may want to change these values."""
             deadline_ts=deadline_ts,
         )
 
+    @accepts_trace_context
+    @umbrella_trace_fn(
+        RLSpanGroup.U_CHECKPOINT_DETAIL, "rl.checkpoint.detail.gym.restore"
+    )
     async def checkpoint_restore(
         self,
         checkpoint_id: str,
@@ -1784,6 +1809,10 @@ Depending on your data shape, you may want to change these values."""
             deadline_ts=deadline_ts,
         )
 
+    @accepts_trace_context
+    @umbrella_trace_fn(
+        RLSpanGroup.U_CHECKPOINT_DETAIL, "rl.checkpoint.detail.gym.resume"
+    )
     async def checkpoint_resume(
         self,
         checkpoint_id: str,
