@@ -73,6 +73,35 @@ def validate_offload_policy_before_refit(
         )
 
 
+def validate_refit_actor_transport(
+    *,
+    generation_backend: str,
+    colocated: bool,
+    refit_transport: Optional[str],
+) -> None:
+    """Validate the topology supported by async_rl.refit_actor.
+
+    The RefitActor runs the NCCL transports that ``create_weight_synchronizer`` builds
+    for non-colocated vLLM or TensorRT-LLM generation: collective (``refit_transport``
+    null) and nccl_reshard.
+    """
+    if colocated:
+        raise ValueError(
+            "async_rl.refit_actor.enabled requires non-colocated generation: a colocated "
+            "refit is the engine's own wake-up and has to run where the engines are. "
+            "Set policy.generation.colocated.enabled=false or disable the refit actor."
+        )
+    if generation_backend not in (VLLM_BACKEND, TRTLLM_BACKEND) or (
+        refit_transport not in (None, "nccl_reshard")
+    ):
+        raise ValueError(
+            "async_rl.refit_actor.enabled supports the NCCL refit transports of "
+            "non-colocated vLLM or TensorRT-LLM generation (policy.generation."
+            "refit_transport null for collective, or nccl_reshard), got backend "
+            f"{generation_backend!r} with refit_transport {refit_transport!r}."
+        )
+
+
 def create_weight_synchronizer(
     policy: Any,
     generation: Any,
@@ -188,13 +217,6 @@ def create_weight_synchronizer(
         #
         # SGLang owns its own weight-update process group, established
         # lazily on the first refit, so it needs neither cluster handle.
-        if not colocated and not policy.cfg["megatron_cfg"]["enabled"]:
-            raise NotImplementedError(
-                "Disaggregated SGLang weight synchronization is currently "
-                "supported only for the Megatron policy backend. See "
-                "https://github.com/NVIDIA-NeMo/RL/issues/3745."
-            )
-
         from nemo_rl.weight_sync.sglang_weight_synchronizer import (
             SGLangColocatedWeightSynchronizer,
             SGLangDisaggregatedWeightSynchronizer,

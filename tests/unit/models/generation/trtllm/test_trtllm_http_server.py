@@ -23,6 +23,7 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
+from nemo_rl.models.generation.openai_server_utils import ThinkTagIds
 from nemo_rl.models.generation.trtllm.trtllm_http_server import (
     _build_prompt_token_ids,
     _build_sampling_params,
@@ -34,6 +35,7 @@ from nemo_rl.models.generation.trtllm.trtllm_http_server import (
     _prompt_opens_reasoning,
     _resolve_tool_parser_name,
     _tokens_for_response_text,
+    build_spliced_prompt_ids,
 )
 
 pytestmark = pytest.mark.trtllm
@@ -72,6 +74,7 @@ def test_http_sampling_params_match_the_direct_path():
         sampling_config={"temperature": 0.8, "top_p": 0.9, "top_k": 20},
         stop_token_ids=[9],
         max_tokens=4,
+        logprobs_mode="processed_logprobs",
     )
 
     sampling_params_cls.assert_called_once_with(
@@ -82,6 +85,7 @@ def test_http_sampling_params_match_the_direct_path():
         stop_token_ids=[9],
         include_stop_str_in_output=True,
         logprobs=True,
+        logprobs_mode="processed",
         logprobs_simple_format=True,
     )
 
@@ -105,8 +109,48 @@ def test_http_sampling_params_map_null_top_k_and_empty_stop_tokens():
         stop_token_ids=None,
         include_stop_str_in_output=True,
         logprobs=True,
+        logprobs_mode="raw",
         logprobs_simple_format=True,
     )
+
+
+@pytest.mark.parametrize(
+    ("sampling_config", "logprobs_mode", "expected_mode"),
+    [
+        ({"temperature": 0.8, "top_p": 0.9, "top_k": 20}, None, "raw"),
+        ({"temperature": 0.8, "top_p": 0.9, "top_k": 20}, "raw_logprobs", "raw"),
+        (
+            {"temperature": 0.8, "top_p": 0.9, "top_k": 20},
+            "processed_logprobs",
+            "processed",
+        ),
+        (
+            {"temperature": 0.0, "top_p": 1.0, "top_k": None},
+            "processed_logprobs",
+            "raw",
+        ),
+        (
+            {"temperature": 1.0, "top_p": 1.0, "top_k": 1},
+            "processed_logprobs",
+            "raw",
+        ),
+    ],
+)
+def test_http_sampling_params_selects_logprobs_mode(
+    sampling_config, logprobs_mode, expected_mode
+):
+    """Map trtllm_cfg.logprobs_mode to TRT-LLM LogprobMode, keeping raw for greedy."""
+    sampling_params_cls = MagicMock()
+
+    _build_sampling_params(
+        sampling_params_cls,
+        sampling_config=sampling_config,
+        stop_token_ids=None,
+        max_tokens=8,
+        logprobs_mode=logprobs_mode,
+    )
+
+    assert sampling_params_cls.call_args.kwargs["logprobs_mode"] == expected_mode
 
 
 def test_response_text_excludes_stops_without_mutating_training_tokens():
@@ -249,6 +293,44 @@ def test_trtllm_parser_normalizes_openai_tool_arguments_without_mutation():
     assert "prompt_token_ids" not in conversation[1]
     assert "generation_token_ids" not in conversation[1]
     assert "generation_log_probs" not in conversation[1]
+
+
+def test_trtllm_splice_keeps_explicit_thinking_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def no_media() -> tuple[None, None]:
+        return None, None
+
+    chat = types.ModuleType("tensorrt_llm.serve.chat_utils")
+    chat.parse_chat_messages_coroutines = lambda messages, config: (
+        messages,
+        no_media(),
+    )
+    monkeypatch.setitem(sys.modules, chat.__name__, chat)
+    tokenizer = MagicMock(eos_token_id=11)
+    tokenizer.apply_chat_template.side_effect = [
+        [10, 1, 99, 2, 11, 10, 1],
+        [10, 1, 99, 2, 11],
+    ]
+    messages = [
+        {
+            "role": "assistant",
+            "prompt_token_ids": [10, 1],
+            "generation_token_ids": [30],
+        },
+        {"role": "user", "content": "continue"},
+    ]
+    prompt = asyncio.run(
+        build_spliced_prompt_ids(
+            messages,
+            None,
+            tokenizer,
+            object(),
+            {},
+            thinking_markers=ThinkTagIds(open=1, close=2, turn_end=11),
+        )
+    )
+    assert prompt == [10, 1, 30, 2, 11, 10, 1]
 
 
 def test_prompt_and_prefix_render_use_normalized_tool_arguments():
@@ -448,6 +530,15 @@ def test_the_chat_route_renders_gym_tools_in_normalized_order(monkeypatch):
     from nemo_rl.models.generation.trtllm import trtllm_http_server
 
     rendered = {}
+    tokenizer = SimpleNamespace(
+        eos_token_id=11,
+        get_added_vocab=lambda: {
+            "<|im_start|>": 10,
+            "<think>": 12,
+            "</think>": 13,
+            "<|im_end|>": 11,
+        },
+    )
 
     async def fake_build(
         messages,
@@ -457,7 +548,10 @@ def test_the_chat_route_renders_gym_tools_in_normalized_order(monkeypatch):
         template_kwargs,
         eos_token_ids,
         chat_template=None,
+        *,
+        thinking_markers,
     ):
+        rendered["thinking_markers"] = thinking_markers
         rendered["tools"] = tools
         # Stop before generation; the route answers a ValueError with a 400.
         raise ValueError("rendered")
@@ -465,7 +559,7 @@ def test_the_chat_route_renders_gym_tools_in_normalized_order(monkeypatch):
     monkeypatch.setattr(trtllm_http_server, "build_spliced_prompt_ids", fake_build)
     app = trtllm_http_server.create_app(
         llm=SimpleNamespace(_hf_model_config=object(), _generation_config=None),
-        tokenizer=SimpleNamespace(eos_token_id=0),
+        tokenizer=tokenizer,
         model_name="m",
         max_seq_len=16,
         sampling_config={"temperature": 1.0, "top_p": 1.0, "top_k": None},
@@ -483,6 +577,7 @@ def test_the_chat_route_renders_gym_tools_in_normalized_order(monkeypatch):
     )
 
     assert response.status_code == 400
+    assert rendered["thinking_markers"] == ThinkTagIds(open=12, close=13, turn_end=11)
     assert [list(tool) for tool in rendered["tools"]] == [["type", "function"]]
 
 

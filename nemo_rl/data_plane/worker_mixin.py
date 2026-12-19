@@ -37,19 +37,26 @@ from typing import TYPE_CHECKING, Any, Literal, Optional, cast
 import numpy as np
 import torch
 
-from nemo_rl.data.llm_message_utils import attach_message_log_view
-from nemo_rl.data.multimodal_utils import PackedTensor
+from nemo_rl.algorithms.loss.interfaces import SEQ_LOGPROB_KEEP_MASK_KEY
+from nemo_rl.data.multimodal_utils import PER_TOKEN_MULTIMODAL_FIELDS, PackedTensor
 from nemo_rl.data_plane.adapters.tq_mooncake_checkpoint import run_checkpoint_command
 from nemo_rl.data_plane.codec import pad_batch
 from nemo_rl.data_plane.column_io import fetch_columns
 from nemo_rl.data_plane.interfaces import LocalDataPlaneConfig, gdr_enabled
 from nemo_rl.data_plane.observability import is_metrics_client
+from nemo_rl.data_plane.privilege_prefix import (
+    policy_view_meta,
+    prepend_privilege_prefix,
+    values_to_policy_layout,
+)
 from nemo_rl.data_plane.schema import (
     ELEM_COUNTS_PER_GB,
     GLOBAL_FORWARD_PAD_SEQLEN,
+    INPUT_IDS,
     MICRO_BATCH_INDICES,
     MICRO_BATCH_LENGTHS,
     MICROBATCH_PADDED_FIELDS,
+    PPO_VALUE_FIELDS,
     ROUTE_PASSTHROUGH_FLAG,
     ROUTE_PLAN_TAG,
     ROUTED_EXPERTS_ENCODING_FIELD,
@@ -79,6 +86,9 @@ FetchPolicy = Literal["auto", "independent", "leader_broadcast"]
 
 _ROUTE_BLOB = "_route_fragment_blob"
 _ROUTE_INDEX = "_route_fragment_index"
+
+# Per-token columns a privileged-value prefix shifts along with input_ids.
+_PRIVILEGE_SHIFT_FIELDS = tuple(sorted(PER_TOKEN_MULTIMODAL_FIELDS))
 
 
 def _pack_route_fragments(
@@ -380,6 +390,32 @@ def _materialize_fetched(
     )
 
 
+def _scatter_token_rows(
+    rows: list[torch.Tensor],
+    row_index: torch.Tensor,
+    *,
+    seq_shape: tuple[int, int],
+    name: str,
+) -> torch.Tensor:
+    """Place per-row next-token values back in batch order.
+
+    Each row holds next-token values ``[L - 1]`` for a row the worker saw with
+    width ``L``, and ``rows[i]`` belongs to batch row ``row_index[i]``. The result
+    uses the ``get_logprobs`` layout: ``[B, S]`` with a zero at position 0 and
+    zeros past each row's width.
+    """
+    indices = row_index.tolist()
+    if len(rows) != len(indices) or len(indices) != seq_shape[0]:
+        raise RuntimeError(
+            f"train returned {len(rows)} {name} rows for "
+            f"{len(indices)} sharded rows of a {seq_shape[0]}-row batch"
+        )
+    values = torch.zeros(seq_shape, dtype=torch.float32)
+    for index, row in zip(indices, rows):
+        values[index, 1 : 1 + row.numel()] = row
+    return values
+
+
 class TQWorkerMixin:
     """Adds TransferQueue per-rank fetch/write-back to a policy worker.
 
@@ -600,9 +636,6 @@ class TQWorkerMixin:
                 data = self._assemble_routed_experts(
                     meta, data, plans, fragments_by_row, record_fallbacks=is_leader
                 )
-            # Reconstruct message_log after broadcast so the views alias
-            # the per-rank local ``input_ids`` rather than the leader's.
-            attach_message_log_view(data)
             trace_tq_fetch_payload(
                 stage=meta.task_name or "unknown",
                 keys=meta.sample_ids,
@@ -629,7 +662,6 @@ class TQWorkerMixin:
             tags=meta.tags,
         )
         data = self._maybe_assemble_routed_experts(meta, data)
-        attach_message_log_view(data)
         trace_tq_fetch_payload(
             stage=meta.task_name or "unknown",
             keys=meta.sample_ids,
@@ -1025,6 +1057,8 @@ class TQWorkerMixin:
             keep_on_gpu: Write the tensor from its own device instead of
                 copying it to CPU first.
         """
+        if not self._is_replica_leader():
+            return
         if self._dp_client is None:
             return
         from collections.abc import Mapping
@@ -1058,17 +1092,40 @@ class TQWorkerMixin:
         eval_mode: bool = False,
         gbs: Optional[int] = None,
         mbs: Optional[int] = None,
+        privilege_prefixes: Optional[dict[str, torch.Tensor]] = None,
     ) -> dict[str, Any]:
-        """Per-rank training entrypoint. Fetch → packing prep → delegate."""
+        """Per-rank training entrypoint. Fetch → packing prep → delegate.
+
+        ``privilege_prefixes`` (privileged value only) switches the fetched
+        rows to the critic layout: ``meta`` carries critic lengths, and the
+        per-token targets and multimodal columns are shifted past each row's
+        reference-block prefix. The result then reports the prefix tokens this
+        rank spliced in as ``privilege_prefix_tokens``.
+        """
         data = self._fetch(meta)
+        prefix_tokens: Optional[int] = None
+        if privilege_prefixes is not None:
+            policy_tokens = int(data["input_lengths"].sum())
+            data = prepend_privilege_prefix(
+                data,
+                meta,
+                privilege_prefixes,
+                shift_fields=tuple(
+                    f for f in _PRIVILEGE_SHIFT_FIELDS + PPO_VALUE_FIELDS if f in data
+                ),
+            )
+            prefix_tokens = int(data["input_lengths"].sum()) - policy_tokens
         data = self._attach_or_repack_pack_metadata(data, meta)
-        return self.train(  # type: ignore[attr-defined]
+        result = self.train(  # type: ignore[attr-defined]
             data,
             loss_fn=loss_fn,
             eval_mode=eval_mode,
             gbs=gbs,
             mbs=mbs,
         )
+        if prefix_tokens is not None:
+            result["all_mb_metrics"]["privilege_prefix_tokens"] = [prefix_tokens]
+        return result
 
     @accepts_trace_context
     @wrap_with_nvtx_name("policy_worker/get_logprobs_presharded")
@@ -1255,20 +1312,41 @@ class TQWorkerMixin:
         self,
         meta: "KVBatchMeta",
         micro_batch_size: Optional[int] = None,
+        privilege_prefixes: Optional[dict[str, torch.Tensor]] = None,
     ) -> None:
         """Per-rank value-forward entrypoint. Fetch → packing prep → run → write back.
 
         Same contract as get_logprobs_presharded, and only the value workers
         mix it in: only the PPO critic implements get_values.
+
+        With ``privilege_prefixes`` (privileged value), ``meta`` carries
+        critic lengths: each row is prefixed with its reference block before the
+        forward, and the values are sliced back onto the policy's token positions
+        so ``values`` stays in the policy layout for GAE.
         """
         data = self._fetch(meta)
+        write_meta = meta
+        policy_lengths: Optional[torch.Tensor] = None
+        if privilege_prefixes is not None:
+            policy_lengths = data["input_lengths"].clone()
+            data = prepend_privilege_prefix(
+                data,
+                meta,
+                privilege_prefixes,
+                shift_fields=tuple(f for f in _PRIVILEGE_SHIFT_FIELDS if f in data),
+            )
+            write_meta = policy_view_meta(meta)
         data = self._attach_or_repack_pack_metadata(data, meta)
         result: BatchedDataDict[Any] = self.get_values(  # type: ignore[attr-defined]
             data=data,
             micro_batch_size=micro_batch_size,
         )
+        if policy_lengths is not None:
+            result["values"] = values_to_policy_layout(
+                result["values"], meta, policy_lengths
+            )
         self._write_back_result_field(
-            meta,
+            write_meta,
             result,
             result_key="values",
             tq_field="values",
@@ -1322,24 +1400,71 @@ class TQWorkerMixin:
         """
         data = self._fetch(meta)
         data, row_order = self._attach_or_repack_with_order(data, meta)
-        keep_mask = self.train_microbatch(  # type: ignore[attr-defined]
+        row_outputs = self.train_microbatch(  # type: ignore[attr-defined]
             data=data,
         )
-        if keep_mask is not None:
-            self._write_back_in_loss_keep_mask(meta, data, keep_mask, row_order)
+        if row_outputs:
+            self._write_back_row_outputs(meta, data, row_outputs, row_order)
 
-    def _write_back_in_loss_keep_mask(
+    def _write_back_row_outputs(
         self,
+        meta: "KVBatchMeta",
+        data: BatchedDataDict[Any],
+        row_outputs: dict[str, Any],
+        row_order: Optional[list[int]],
+    ) -> None:
+        """Write the loss's per-row outputs back to their columns in one call.
+
+        The keep mask updates ``sample_mask``; every other output goes to the
+        column of the same name: per-token rows (tensors) as ``[B, S]`` in the
+        ``get_logprobs`` layout, per-sample rows (floats) as ``[B]``.
+        ``row_outputs`` follow ``data`` rows; ``row_order`` maps them back to
+        ``meta.sample_ids``.
+        """
+        fields: dict[str, torch.Tensor] = {}
+        keep_mask = row_outputs.get(SEQ_LOGPROB_KEEP_MASK_KEY)
+        if keep_mask is not None:
+            fields[SAMPLE_MASK] = self._in_loss_sample_mask(
+                meta, data, keep_mask, row_order
+            )
+        for name in sorted(row_outputs.keys() - {SEQ_LOGPROB_KEEP_MASK_KEY}):
+            rows = row_outputs[name]
+            row_index = torch.tensor(
+                row_order if row_order is not None else range(len(rows)),
+                dtype=torch.long,
+            )
+            if len(rows) != len(row_index) or len(row_index) != len(meta.sample_ids):
+                raise RuntimeError(
+                    f"train returned {len(rows)} {name} rows for "
+                    f"{len(row_index)} sharded rows of {len(meta.sample_ids)} sample ids"
+                )
+            if rows and isinstance(rows[0], torch.Tensor):
+                width = data[INPUT_IDS].shape[1]
+                # A microbatch may be padded wider than the batch; those tail
+                # positions are padding, not tokens of the row.
+                fields[name] = _scatter_token_rows(
+                    [row[: width - 1] for row in rows],
+                    row_index,
+                    seq_shape=(len(meta.sample_ids), width),
+                    name=name,
+                )
+            else:
+                values = torch.empty(len(meta.sample_ids), dtype=torch.float32)
+                values[row_index] = torch.tensor(rows, dtype=torch.float32)
+                fields[name] = values
+        self._write_back(meta, fields)
+
+    @staticmethod
+    def _in_loss_sample_mask(
         meta: "KVBatchMeta",
         data: BatchedDataDict[Any],
         keep_mask: list[float],
         row_order: Optional[list[int]],
-    ) -> None:
-        """Write the in-loss filter's rejections into ``sample_mask``.
+    ) -> torch.Tensor:
+        """Return ``sample_mask`` with the in-loss filter's rejections, in ``meta`` order.
 
         Later consumers of the batch, such as the PPO critic, then see the rows the
-        separate policy-logprob pass would have kept. ``keep_mask`` follows ``data``
-        rows; ``row_order`` maps them back to ``meta.sample_ids``.
+        separate policy-logprob pass would have kept.
         """
         sample_mask = data[SAMPLE_MASK].detach().cpu()
         if len(keep_mask) != sample_mask.shape[0] or sample_mask.shape[0] != len(
@@ -1354,7 +1479,7 @@ class TQWorkerMixin:
             in_meta_order = torch.empty_like(kept)
             in_meta_order[torch.tensor(row_order, dtype=torch.long)] = kept
             kept = in_meta_order
-        self._write_back(meta, {SAMPLE_MASK: kept})
+        return kept
 
     @accepts_trace_context
     @wrap_with_nvtx_name("policy_worker/finish_train_step_presharded")

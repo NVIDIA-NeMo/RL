@@ -22,10 +22,13 @@ import numpy as np
 import pytest
 import torch
 import yaml
-from omegaconf import OmegaConf
 
 import nemo_rl.utils.checkpoint as checkpoint_module
-from nemo_rl.utils.checkpoint import CheckpointManager
+from nemo_rl.utils.checkpoint import (
+    CheckpointingConfig,
+    CheckpointManager,
+    PublishedCheckpoint,
+)
 
 
 @pytest.fixture
@@ -35,15 +38,15 @@ def checkpoint_dir(tmp_path):
 
 @pytest.fixture
 def checkpoint_config(checkpoint_dir):
-    return {
-        "enabled": True,
-        "checkpoint_dir": checkpoint_dir,
-        "metric_name": "loss",
-        "higher_is_better": False,
-        "save_period": 1,
-        "keep_top_k": 3,
-        "save_optimizer": True,
-    }
+    return CheckpointingConfig(
+        enabled=True,
+        checkpoint_dir=checkpoint_dir,
+        metric_name="loss",
+        higher_is_better=False,
+        save_period=1,
+        keep_top_k=3,
+        save_optimizer=True,
+    )
 
 
 @pytest.fixture
@@ -63,10 +66,11 @@ def test_checkpoint_manager_rejects_top_level_automodel_fields(checkpoint_config
         "peft_config": None,
         "is_async": True,
     }
-    checkpoint_config.update(legacy_fields)
-
     with pytest.raises(ValueError) as error:
-        CheckpointManager(OmegaConf.create(checkpoint_config))
+        # Legacy keys arrive through extra="allow" on the validated model.
+        CheckpointManager(
+            CheckpointingConfig(**checkpoint_config.model_dump(), **legacy_fields)
+        )
 
     for field in legacy_fields:
         assert field in str(error.value)
@@ -354,15 +358,15 @@ def test_load_training_metadata(checkpoint_manager, checkpoint_dir):
 
 def test_checkpoint_without_keep_top_k(tmp_path):
     # Test checkpoint manager without keep_top_k
-    config = {
-        "enabled": True,
-        "checkpoint_dir": str((tmp_path.resolve() / "checkpoints")),
-        "metric_name": "loss",
-        "higher_is_better": False,
-        "save_period": 1,
-        "keep_top_k": None,
-        "save_optimizer": True,
-    }
+    config = CheckpointingConfig(
+        enabled=True,
+        checkpoint_dir=str((tmp_path.resolve() / "checkpoints")),
+        metric_name="loss",
+        higher_is_better=False,
+        save_period=1,
+        keep_top_k=None,
+        save_optimizer=True,
+    )
     manager = CheckpointManager(config)
 
     # Create multiple checkpoints
@@ -422,7 +426,7 @@ def test_save_optimizer_flag_initialization(checkpoint_config):
     assert manager.save_optimizer is True
 
     # Test that save_optimizer respects explicit False
-    checkpoint_config["save_optimizer"] = False
+    checkpoint_config.save_optimizer = False
     manager = CheckpointManager(checkpoint_config)
     assert manager.save_optimizer is False
 
@@ -665,15 +669,15 @@ def test_get_best_checkpoint_path_no_checkpoints(checkpoint_manager, checkpoint_
 def test_get_best_checkpoint_path_some_missing_metric(tmp_path):
     """Test that get_best_checkpoint_path filters out checkpoints missing the metric and warns."""
     # Use keep_top_k=None to keep all checkpoints for this test
-    config = {
-        "enabled": True,
-        "checkpoint_dir": str((tmp_path.resolve() / "checkpoints")),
-        "metric_name": "loss",
-        "higher_is_better": False,
-        "save_period": 1,
-        "keep_top_k": None,  # Keep all checkpoints
-        "save_optimizer": True,
-    }
+    config = CheckpointingConfig(
+        enabled=True,
+        checkpoint_dir=str((tmp_path.resolve() / "checkpoints")),
+        metric_name="loss",
+        higher_is_better=False,
+        save_period=1,
+        keep_top_k=None,
+        save_optimizer=True,
+    )
     manager = CheckpointManager(config)
 
     # Create checkpoints where some have the metric and others don't
@@ -710,15 +714,15 @@ def test_get_best_checkpoint_path_some_missing_metric(tmp_path):
 def test_get_best_checkpoint_path_all_missing_metric(tmp_path):
     """Test that get_best_checkpoint_path returns latest checkpoint when all are missing the metric."""
     # Use keep_top_k=None to keep all checkpoints for this test
-    config = {
-        "enabled": True,
-        "checkpoint_dir": str((tmp_path.resolve() / "checkpoints")),
-        "metric_name": "loss",
-        "higher_is_better": False,
-        "save_period": 1,
-        "keep_top_k": None,  # Keep all checkpoints
-        "save_optimizer": True,
-    }
+    config = CheckpointingConfig(
+        enabled=True,
+        checkpoint_dir=str((tmp_path.resolve() / "checkpoints")),
+        metric_name="loss",
+        higher_is_better=False,
+        save_period=1,
+        keep_top_k=None,
+        save_optimizer=True,
+    )
     manager = CheckpointManager(config)
 
     # Create checkpoints where none have the required metric
@@ -753,15 +757,15 @@ def test_get_best_checkpoint_path_all_missing_metric(tmp_path):
 
 def test_get_best_checkpoint_path_higher_is_better(tmp_path):
     """Test get_best_checkpoint_path with higher_is_better=True."""
-    config = {
-        "enabled": True,
-        "checkpoint_dir": str((tmp_path.resolve() / "checkpoints")),
-        "metric_name": "accuracy",
-        "higher_is_better": True,
-        "save_period": 1,
-        "keep_top_k": None,  # Keep all
-        "save_optimizer": True,
-    }
+    config = CheckpointingConfig(
+        enabled=True,
+        checkpoint_dir=str((tmp_path.resolve() / "checkpoints")),
+        metric_name="accuracy",
+        higher_is_better=True,
+        save_period=1,
+        keep_top_k=None,
+        save_optimizer=True,
+    )
     manager = CheckpointManager(config)
 
     # Create checkpoints with different accuracy values
@@ -784,15 +788,15 @@ def test_get_best_checkpoint_path_higher_is_better(tmp_path):
 
 @pytest.fixture
 def async_checkpoint_config(checkpoint_dir):
-    return {
-        "enabled": True,
-        "checkpoint_dir": checkpoint_dir,
-        "metric_name": None,
-        "higher_is_better": False,
-        "save_period": 1,
-        "keep_top_k": None,
-        "save_optimizer": True,
-    }
+    return CheckpointingConfig(
+        enabled=True,
+        checkpoint_dir=checkpoint_dir,
+        metric_name=None,
+        higher_is_better=False,
+        save_period=1,
+        keep_top_k=None,
+        save_optimizer=True,
+    )
 
 
 @pytest.fixture
@@ -909,15 +913,15 @@ class TestShutdown:
 
     def test_waits_for_rename_and_deletion(self, checkpoint_dir):
         """shutdown() blocks until both rename and deletion complete."""
-        config = {
-            "enabled": True,
-            "checkpoint_dir": checkpoint_dir,
-            "metric_name": None,
-            "higher_is_better": False,
-            "save_period": 1,
-            "keep_top_k": 1,
-            "save_optimizer": True,
-        }
+        config = CheckpointingConfig(
+            enabled=True,
+            checkpoint_dir=checkpoint_dir,
+            metric_name=None,
+            higher_is_better=False,
+            save_period=1,
+            keep_top_k=1,
+            save_optimizer=True,
+        )
         manager = CheckpointManager(config)
 
         for step in [1, 2, 3]:
@@ -1001,15 +1005,15 @@ class TestDeletionSerialization:
 
     def test_keep_top_k_with_async_finalization(self, checkpoint_dir):
         """Old checkpoints are deleted without blocking the main thread."""
-        config = {
-            "enabled": True,
-            "checkpoint_dir": checkpoint_dir,
-            "metric_name": None,
-            "higher_is_better": False,
-            "save_period": 1,
-            "keep_top_k": 2,
-            "save_optimizer": True,
-        }
+        config = CheckpointingConfig(
+            enabled=True,
+            checkpoint_dir=checkpoint_dir,
+            metric_name=None,
+            higher_is_better=False,
+            save_period=1,
+            keep_top_k=2,
+            save_optimizer=True,
+        )
         manager = CheckpointManager(config)
 
         for step in range(1, 6):
@@ -1027,15 +1031,15 @@ class TestDeletionSerialization:
 
     def test_deletion_does_not_block_next_save(self, checkpoint_dir):
         """Deletion runs asynchronously, so the next begin_finalization returns quickly."""
-        config = {
-            "enabled": True,
-            "checkpoint_dir": checkpoint_dir,
-            "metric_name": None,
-            "higher_is_better": False,
-            "save_period": 1,
-            "keep_top_k": 1,
-            "save_optimizer": True,
-        }
+        config = CheckpointingConfig(
+            enabled=True,
+            checkpoint_dir=checkpoint_dir,
+            metric_name=None,
+            higher_is_better=False,
+            save_period=1,
+            keep_top_k=1,
+            save_optimizer=True,
+        )
         manager = CheckpointManager(config)
 
         tmp1 = manager.init_tmp_checkpoint(1, {"loss": 0.1})
@@ -1226,16 +1230,16 @@ class TestFTKeepLatestK:
         higher_is_better=False,
         save_period=1,
     ):
-        config = {
-            "enabled": True,
-            "checkpoint_dir": checkpoint_dir,
-            "metric_name": metric_name,
-            "higher_is_better": higher_is_better,
-            "save_period": save_period,
-            "keep_top_k": keep_top_k,
-            "ft_keep_latest_k": ft_keep_latest_k,
-            "save_optimizer": True,
-        }
+        config = CheckpointingConfig(
+            enabled=True,
+            checkpoint_dir=checkpoint_dir,
+            metric_name=metric_name,
+            higher_is_better=higher_is_better,
+            save_period=save_period,
+            keep_top_k=keep_top_k,
+            ft_keep_latest_k=ft_keep_latest_k,
+            save_optimizer=True,
+        )
         return CheckpointManager(config)
 
     @staticmethod
@@ -1448,3 +1452,79 @@ def test_a_non_numeric_staging_name_costs_only_the_span_label(
 
     assert (checkpoint_dir / "step_final").exists()
     assert not staged.exists()
+
+
+published_by_hook: list[PublishedCheckpoint] = []
+
+
+def _record_publish(checkpoint: PublishedCheckpoint) -> None:
+    # Hooks must only see a step that is already renamed to step_N.
+    assert Path(checkpoint.path).is_dir()
+    published_by_hook.append(checkpoint)
+
+
+def _failing_publish(checkpoint: PublishedCheckpoint) -> None:
+    raise RuntimeError("event API down")
+
+
+@pytest.fixture
+def hooked_manager(checkpoint_config):
+    published_by_hook.clear()
+    checkpoint_config.publish_hooks = [f"{__name__}._record_publish"]
+    return CheckpointManager(checkpoint_config)
+
+
+def test_publish_hooks_see_published_step(checkpoint_config, checkpoint_dir):
+    published_by_hook.clear()
+    checkpoint_config.publish_hooks = [
+        f"{__name__}._failing_publish",
+        f"{__name__}._record_publish",
+    ]
+    checkpoint_config.save_period = 2
+    manager = CheckpointManager(checkpoint_config)
+
+    with pytest.warns(UserWarning, match="failed for step 1: .*event API down"):
+        manager.finalize_checkpoint(manager.init_tmp_checkpoint(1, {}))
+    with pytest.warns(UserWarning, match="failed for step 2: .*event API down"):
+        manager.begin_finalization(manager.init_tmp_checkpoint(2, {}))
+        manager.shutdown()
+
+    assert published_by_hook == [
+        PublishedCheckpoint(1, str(checkpoint_dir / "step_1"), False),
+        PublishedCheckpoint(2, str(checkpoint_dir / "step_2"), True),
+    ]
+
+
+def test_unresolvable_publish_hook_fails_at_startup(checkpoint_config):
+    checkpoint_config.publish_hooks = [f"{__name__}._no_such_hook"]
+
+    with pytest.raises(ImportError, match="_no_such_hook"):
+        CheckpointManager(checkpoint_config)
+
+
+def test_publish_hooks_wait_for_async_write(hooked_manager):
+    written = threading.Event()
+    hooked_manager.begin_finalization(
+        hooked_manager.init_tmp_checkpoint(1, {}), wait_fn=written.wait
+    )
+    time.sleep(0.05)
+    assert published_by_hook == []
+
+    written.set()
+    hooked_manager.finalize_pending()
+    assert [checkpoint.step for checkpoint in published_by_hook] == [1]
+
+
+@pytest.mark.parametrize("failing", ["write", "publish"])
+def test_publish_hooks_skip_failed_checkpoint(hooked_manager, failing):
+    wait_fn = MagicMock(side_effect=OSError("shard write failed"))
+    if failing == "publish":
+        wait_fn = None
+        hooked_manager._storage.publish = MagicMock(side_effect=OSError("no rename"))
+    hooked_manager.begin_finalization(
+        hooked_manager.init_tmp_checkpoint(1, {}), wait_fn=wait_fn
+    )
+
+    with pytest.raises(RuntimeError, match="finalization failed"):
+        hooked_manager.finalize_pending()
+    assert published_by_hook == []

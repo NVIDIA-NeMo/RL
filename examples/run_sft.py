@@ -23,6 +23,7 @@ from transformers import AutoTokenizer
 
 from nemo_rl.algorithms.sft import MasterConfig, setup, sft_train
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.data import DataConfig
 from nemo_rl.data.datasets import (
     AllTaskProcessedDataset,
@@ -39,7 +40,6 @@ from nemo_rl.utils.config import (
     register_omegaconf_resolvers,
 )
 from nemo_rl.utils.logger import get_next_experiment_dir
-from nemo_rl.utils.outdated_config_checks import check_outdated_config
 
 
 def parse_args():
@@ -207,9 +207,10 @@ def main(is_vlm: bool = False):
         print(f"Overrides: {overrides}")
         config = parse_hydra_overrides(config, overrides)
 
-    config = OmegaConf.to_container(config, resolve=True)
-    check_outdated_config(config)
-    config = MasterConfig(**config)
+    config = cast(dict[str, Any], OmegaConf.to_container(config, resolve=True))
+    config = validate_config(
+        config, entrypoint=EntryPoint.SFT, config_type=MasterConfig
+    )
     print("Applied CLI overrides")
 
     # Print config
@@ -218,10 +219,8 @@ def main(is_vlm: bool = False):
 
     config.logger.log_dir = get_next_experiment_dir(config.logger.log_dir)
     print(f"📊 Using log directory: {config.logger.log_dir}")
-    if config.checkpointing["enabled"]:
-        print(
-            f"📊 Using checkpoint directory: {config.checkpointing['checkpoint_dir']}"
-        )
+    if config.checkpointing.enabled:
+        print(f"📊 Using checkpoint directory: {config.checkpointing.checkpoint_dir}")
 
     # Initialise telemetry on the driver BEFORE init_ray() so the resolved
     # NEMO_RL_OTEL_* env is snapshotted into the Ray runtime_env and inherited
@@ -235,12 +234,7 @@ def main(is_vlm: bool = False):
         tokenizer = get_tokenizer(config.policy["tokenizer"], get_processor=is_vlm)
 
         # setup data
-        if config.data.get("backend") == "energon":
-            raise ValueError(
-                "Energon backend is not supported for V1, use `run_sft_v2.py` instead."
-            )
-        else:
-            dataset, val_dataset = setup_data(tokenizer, config.data, config.policy)
+        dataset, val_dataset = setup_data(tokenizer, config.data, config.policy)
 
         (
             policy,

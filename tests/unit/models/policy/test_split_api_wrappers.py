@@ -34,11 +34,15 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from nemo_rl.algorithms.loss.interfaces import (
+    CURR_LOGPROBS_KEY,
+    SEQ_LOGPROB_KEEP_MASK_KEY,
+)
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.schema import (
     DP_TRAIN_FIELDS,
+    MICRO_BATCH_LENGTHS,
     OPD_FULL_HIDDEN_STATES_FIELD,
-    OPD_FULL_LOGITS_FIELD,
     OPD_FULL_TEACHER_INDEX_FIELD,
     ROUTED_EXPERTS_FIELD,
 )
@@ -56,12 +60,20 @@ class _SplitStubWorker(TQWorkerMixin):
         fetched=None,
         row_order=None,
         keep_mask=None,
+        curr_logprob_rows=None,
+        sample_rows=None,
     ):
         self.calls: list[tuple] = []
         self._leader = is_leader
         self._fetched = fetched
         self._row_order = row_order
-        self._keep_mask = keep_mask
+        self._row_outputs = {}
+        if keep_mask is not None:
+            self._row_outputs[SEQ_LOGPROB_KEEP_MASK_KEY] = keep_mask
+        if curr_logprob_rows is not None:
+            self._row_outputs[CURR_LOGPROBS_KEY] = curr_logprob_rows
+        if sample_rows is not None:
+            self._row_outputs["seq_logprob_error"] = sample_rows
 
     def _fetch(self, meta):
         self.calls.append(("fetch", meta))
@@ -83,7 +95,7 @@ class _SplitStubWorker(TQWorkerMixin):
 
     def train_microbatch(self, data):
         self.calls.append(("train_microbatch", data))
-        return self._keep_mask
+        return self._row_outputs
 
     def finish_train_step(self):
         self.calls.append(("finish",))
@@ -137,6 +149,84 @@ class TestPreshardedWrappers:
         # s2 kept (1.0); s0 rejected; s1 kept with its own weight.
         assert fields["sample_mask"].tolist() == [0.0, 0.5, 1.0]
 
+    def test_curr_logprobs_land_in_meta_order_in_the_logprob_layout(self):
+        """Packing reordered the rows; each row's logprobs follow its sample id."""
+        meta = KVBatchMeta(
+            partition_id="train", task_name="train", sample_ids=["s0", "s1", "s2"]
+        )
+        w = _SplitStubWorker(
+            fetched={"input_ids": torch.zeros(3, 4, dtype=torch.long)},
+            row_order=[2, 0, 1],
+            # A row padded wider than the batch keeps only the batch's width.
+            curr_logprob_rows=[
+                torch.tensor([-2.0, -2.5, -2.75, -9.0]),
+                torch.tensor([-1.0]),
+                torch.tensor([-3.0, -3.5]),
+            ],
+        )
+        w.train_microbatch_presharded(meta=meta)
+        name, written_meta, fields = w.calls[-1]
+        assert name == "write_back" and written_meta is meta
+        assert fields["curr_logprobs"].tolist() == [
+            [0.0, -1.0, 0.0, 0.0],
+            [0.0, -3.0, -3.5, 0.0],
+            [0.0, -2.0, -2.5, -2.75],
+        ]
+
+    def test_missing_curr_logprobs_rows_fail_loudly(self):
+        w = _SplitStubWorker(
+            fetched={"input_ids": torch.zeros(2, 3, dtype=torch.long)},
+            curr_logprob_rows=[torch.tensor([-1.0])],
+        )
+        with pytest.raises(RuntimeError, match="1 curr_logprobs rows"):
+            w.train_microbatch_presharded(meta=_meta())
+
+    def test_keep_mask_and_curr_logprobs_share_one_write_back(self):
+        w = _SplitStubWorker(
+            fetched={
+                "sample_mask": torch.tensor([1.0, 1.0]),
+                "input_ids": torch.zeros(2, 3, dtype=torch.long),
+            },
+            keep_mask=[0.0, 1.0],
+            curr_logprob_rows=[torch.tensor([-1.0, -2.0]), torch.tensor([-3.0])],
+        )
+        w.train_microbatch_presharded(meta=_meta())
+        write_backs = [c for c in w.calls if c[0] == "write_back"]
+        assert len(write_backs) == 1
+        fields = write_backs[0][2]
+        assert fields["sample_mask"].tolist() == [0.0, 1.0]
+        assert fields["curr_logprobs"].tolist() == [[0.0, -1.0, -2.0], [0.0, -3.0, 0.0]]
+
+    def test_per_sample_output_is_written_back_in_meta_order(self):
+        w = _SplitStubWorker(
+            fetched={"input_ids": torch.zeros(2, 3, dtype=torch.long)},
+            row_order=[1, 0],
+            sample_rows=[0.5, float("nan")],
+        )
+        w.train_microbatch_presharded(meta=_meta())
+        (write_back,) = [c for c in w.calls if c[0] == "write_back"]
+        values = write_back[2]["seq_logprob_error"]
+        assert values.dtype == torch.float32 and values.shape == (2,)
+        assert values[0].isnan() and values[1].item() == 0.5
+
+    @pytest.mark.parametrize(
+        ("row_kwargs", "row_order", "name"),
+        [
+            ({"sample_rows": [0.5]}, None, "seq_logprob_error"),
+            ({"sample_rows": [0.5]}, [1, 0], "seq_logprob_error"),
+            ({"sample_rows": []}, None, "seq_logprob_error"),
+            ({"curr_logprob_rows": []}, None, "curr_logprobs"),
+        ],
+    )
+    def test_row_count_mismatch_fails_loudly(self, row_kwargs, row_order, name):
+        w = _SplitStubWorker(
+            fetched={"input_ids": torch.zeros(2, 3, dtype=torch.long)},
+            row_order=row_order,
+            **row_kwargs,
+        )
+        with pytest.raises(RuntimeError, match=f"{name} rows"):
+            w.train_microbatch_presharded(meta=_meta())
+
     def test_mismatched_keep_mask_fails_loudly(self):
         w = _SplitStubWorker(
             fetched={"sample_mask": torch.tensor([1.0, 1.0])}, keep_mask=[1.0]
@@ -162,7 +252,11 @@ class TestPreshardedWrappers:
 def _make_tq_policy() -> tuple[TQPolicy, MagicMock]:
     """Bare TQPolicy with the attributes the split fan-out touches."""
     p = object.__new__(TQPolicy)
-    p.cfg = {"train_global_batch_size": 8, "train_micro_batch_size": 2}
+    p.cfg = {
+        "train_global_batch_size": 8,
+        "train_micro_batch_size": 2,
+        "make_sequence_length_divisible_by": 1,
+    }
     p._router_replay_enabled = False
     # opd_full off, as __init__ leaves it when the config block is absent.
     p._opd_full_field = None
@@ -177,6 +271,67 @@ def _make_tq_policy() -> tuple[TQPolicy, MagicMock]:
 
 
 class TestTQPolicySplitFanout:
+    @pytest.mark.parametrize(
+        "start,stop,train_widths,logprob_widths",
+        [
+            (0, 6, [24, 64], [64]),
+            (0, 4, [12, 64], [64]),
+            (4, 6, [24], [24]),
+        ],
+        ids=["full_batch", "streaming_first", "streaming_last"],
+    )
+    def test_dynamic_budgets_reach_workers(
+        self, start: int, stop: int, train_widths: list[int], logprob_widths: list[int]
+    ) -> None:
+        policy, workers = _make_tq_policy()
+        policy.dp_client = MagicMock()
+        policy.use_dynamic_batches = True
+        # Only the logprob budget fits three padded rows per rank.
+        policy.cfg["dynamic_batching"] = {
+            "enabled": True,
+            "train_mb_tokens": 64,
+            "logprob_mb_tokens": 192,
+            "sequence_length_round": 4,
+        }
+        policy.dynamic_batching_args = {
+            "input_key": "input_ids",
+            "input_lengths_key": "input_lengths",
+            "sequence_length_round": 4,
+            "max_tokens_per_microbatch": 0,
+        }
+        meta = KVBatchMeta(
+            partition_id="train",
+            task_name="train",
+            sample_ids=[f"s{i}" for i in range(6)],
+            sequence_lengths=[64, 8, 48, 12, 24, 16],
+        ).slice(start, stop)
+        policy.get_logprobs_from_meta(meta)
+        policy.get_reference_policy_logprobs_from_meta(meta)
+        policy.train_microbatches_from_meta(meta)
+
+        calls = workers.run_all_workers_sharded_data.call_args_list
+        expected = (logprob_widths, logprob_widths, train_widths)
+        for call, widths in zip(calls, expected, strict=True):
+            shards = call.kwargs["meta"]
+            assert len(shards) == 2
+            for shard in shards:
+                assert shard.extra_info[MICRO_BATCH_LENGTHS] == [widths]
+
+    def test_dynamic_invalid_metadata_rejected_before_fanout(self):
+        policy, worker_group = _make_tq_policy()
+        policy.use_dynamic_batches = True
+        policy.cfg["dynamic_batching"] = {"train_mb_tokens": 16}
+        policy.dynamic_batching_args = {
+            "input_key": "input_ids",
+            "input_lengths_key": "input_lengths",
+            "sequence_length_round": 4,
+        }
+        meta = _meta()
+        meta.sequence_lengths = [8, 17]
+        with pytest.raises(ValueError, match="exceeds dynamic token budget"):
+            policy.train_microbatches_from_meta(meta)
+        worker_group.run_all_workers_sharded_data.assert_not_called()
+
     def test_pause_with_offloading_waits_for_all_workers(self):
         p, wg = _make_tq_policy()
         with (
@@ -369,90 +524,3 @@ class TestTQPolicyOPDFullColumn:
             OPD_FULL_HIDDEN_STATES_FIELD,
             OPD_FULL_TEACHER_INDEX_FIELD,
         ]
-
-    def test_prepare_step_registers_the_teacher_index_column(self):
-        p, _ = _make_tq_policy()
-        p._opd_full_field = OPD_FULL_HIDDEN_STATES_FIELD
-        p._opd_full_teacher_index_field = OPD_FULL_TEACHER_INDEX_FIELD
-        p.tq_partition_id = "train"
-        p.dp_client = MagicMock()
-
-        p.prepare_step(num_samples=4, group_size=2)
-
-        fields = p.dp_client.register_partition.call_args.kwargs["fields"]
-        assert fields == [
-            *DP_TRAIN_FIELDS,
-            OPD_FULL_HIDDEN_STATES_FIELD,
-            OPD_FULL_TEACHER_INDEX_FIELD,
-        ]
-
-    def test_prepare_val_partition_registers_the_teacher_index_column(self):
-        p, _ = _make_tq_policy()
-        p._opd_full_field = OPD_FULL_HIDDEN_STATES_FIELD
-        p._opd_full_teacher_index_field = OPD_FULL_TEACHER_INDEX_FIELD
-        p.dp_client = MagicMock()
-
-        p.prepare_val_partition(num_samples=4, partition_id="val")
-
-        fields = p.dp_client.register_partition.call_args.kwargs["fields"]
-        assert fields == [
-            *DP_TRAIN_FIELDS,
-            OPD_FULL_HIDDEN_STATES_FIELD,
-            OPD_FULL_TEACHER_INDEX_FIELD,
-        ]
-
-    def test_train_from_meta_requests_the_teacher_index_column(self):
-        p, _ = _make_tq_policy()
-        p._opd_full_field = OPD_FULL_HIDDEN_STATES_FIELD
-        p._opd_full_teacher_index_field = OPD_FULL_TEACHER_INDEX_FIELD
-        meta = _meta()
-        captured = []
-
-        class _Stop(Exception):
-            pass
-
-        def _capture(train_meta, **kwargs):
-            captured.append(train_meta)
-            raise _Stop
-
-        with (
-            patch.object(TQPolicy, "_packing_args", return_value=(None, None)),
-            patch(
-                "nemo_rl.models.policy.tq_policy.shard_meta_for_dp",
-                side_effect=_capture,
-            ),
-            pytest.raises(_Stop),
-        ):
-            p.train_from_meta(meta, loss_fn=MagicMock(), gbs=2, mbs=1)
-
-        assert captured[0].fields == [
-            *DP_TRAIN_FIELDS,
-            OPD_FULL_HIDDEN_STATES_FIELD,
-            OPD_FULL_TEACHER_INDEX_FIELD,
-        ]
-
-    def test_prepare_step_registers_the_teacher_payload_column(self):
-        """The TQ schema is fixed at registration.
-
-        A column missing there is rejected on the teacher's write rather than
-        silently created.
-        """
-        p, _ = _make_tq_policy()
-        p._opd_full_field = OPD_FULL_LOGITS_FIELD
-        p.tq_partition_id = "train"
-        p.dp_client = MagicMock()
-
-        p.prepare_step(num_samples=4, group_size=2)
-
-        fields = p.dp_client.register_partition.call_args.kwargs["fields"]
-        assert fields == [*DP_TRAIN_FIELDS, OPD_FULL_LOGITS_FIELD]
-
-    def test_prepare_step_leaves_the_schema_alone_when_opd_full_is_off(self):
-        p, _ = _make_tq_policy()
-        p.tq_partition_id = "train"
-        p.dp_client = MagicMock()
-
-        p.prepare_step(num_samples=4)
-
-        fields = p.dp_client.register_partition.call_args.kwargs["fields"]
-        assert fields == list(DP_TRAIN_FIELDS)

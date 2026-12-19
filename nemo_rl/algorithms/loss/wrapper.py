@@ -19,7 +19,11 @@ import torch
 import torch.distributed
 
 from nemo_rl.algorithms.loss.draft import DEFAULT_DRAFT_TOKEN_CHUNK_SIZE
-from nemo_rl.algorithms.loss.interfaces import SEQ_LOGPROB_KEEP_MASK_KEY, LossFunction
+from nemo_rl.algorithms.loss.interfaces import (
+    ROW_OUTPUT_KEYS,
+    ROW_OUTPUTS_KEY,
+    LossFunction,
+)
 from nemo_rl.algorithms.loss.loss_functions import DraftCrossEntropyLossFn
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.utils.sequence_lengths import CpuIntTuple
@@ -28,9 +32,9 @@ Tensor = TypeVar("Tensor", bound=torch.Tensor)
 
 # Metrics combined across the sequences of one packed bin by extremum, not sum.
 # Keep in sync with _MB_METRIC_MIN / _MB_METRIC_MAX in
-# single_controller_utils/utils.py, grpo.py, grpo_sync.py and ppo.py.
+# single_controller_utils/utils.py, grpo.py and ppo.py.
 #
-# TODO: duplicated across seven sites. Omitting one silently sums extrema instead
+# TODO: duplicated across six sites. Omitting one silently sums extrema instead
 # of reducing them, reporting a "min" larger than any individual value. Hoist
 # into a single shared definition in loss/interfaces.py.
 _SEQ_METRIC_MIN: frozenset[str] = frozenset(
@@ -44,6 +48,38 @@ _SEQ_METRIC_MAX: frozenset[str] = frozenset(
         "opd_full_decomposition_error",
     }
 )
+
+
+class StreamingObjectiveLoss:
+    """Hand the split worker's placeholder count to the loss as its explicit denominator.
+
+    The forward callbacks pass ``global_valid_toks = global_valid_seqs = 1``;
+    the worker divides the raw sums by the all-reduced objective count at finish.
+    """
+
+    def __init__(self, loss_fn: LossFunction) -> None:
+        self.loss_fn = loss_fn
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "loss_fn":  # deepcopy/unpickle probe before __init__ ran
+            raise AttributeError(name)
+        return getattr(self.loss_fn, name)
+
+    def __call__(
+        self,
+        *args: Any,
+        global_valid_seqs: torch.Tensor,
+        global_valid_toks: torch.Tensor,
+        **kwargs: Any,
+    ) -> tuple[torch.Tensor, dict[str, Any]]:
+        # Keyword-only, so a positional caller fails loudly here.
+        return self.loss_fn(
+            *args,
+            global_valid_seqs=global_valid_seqs,
+            global_valid_toks=global_valid_toks,
+            global_objective_denominator=global_valid_toks,
+            **kwargs,
+        )
 
 
 class SequencePackingLossWrapper:
@@ -102,7 +138,7 @@ class SequencePackingLossWrapper:
         seq_ends = padded_cu_seqlens[1:]
 
         loss_accum = 0
-        metrics_accum = {}
+        metrics_accum: dict[str, Any] = {}
         for seq_idx in range(len(seq_starts)):
             seq_start = seq_starts[seq_idx]
             seq_end = seq_ends[seq_idx]
@@ -163,7 +199,12 @@ class SequencePackingLossWrapper:
             # aggregate loss and metrics
             loss_accum += loss
             for k, v in metrics.items():
-                if k == SEQ_LOGPROB_KEEP_MASK_KEY:
+                if k == ROW_OUTPUTS_KEY:
+                    joined = metrics_accum.setdefault(k, {})
+                    for name, rows in v.items():
+                        joined.setdefault(name, []).extend(rows)
+                    continue
+                if k in ROW_OUTPUT_KEYS:
                     metrics_accum.setdefault(k, []).extend(v)
                     continue
                 if k not in metrics_accum:

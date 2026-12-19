@@ -1133,14 +1133,14 @@ class TestMegatronWeightSynchronizer:
 
         transport.init_communicator.assert_called_once()
         transport.sync_weights.assert_called_once_with(kv_scales={"scale": 1.0})
-        gen.suspend_for_refit.assert_called_once()
+        gen.suspend_for_refit.assert_called_once_with(timeout_s=17.0)
         policy.sync_params_before_refit.assert_not_called()
         policy.offload_before_refit.assert_not_called()
         assert [
             call.kwargs.get("tags")
             for call in gen.prepare_for_generation.call_args_list
         ] == [["weights"], ["kv_cache"]]
-        gen.resume_after_refit.assert_called_once()
+        gen.resume_after_refit.assert_called_once_with(timeout_s=17.0)
 
     @pytest.mark.parametrize("refit_backend", ["nccl", "nccl_m2n"])
     @patch("nemo_rl.weight_sync.megatron_weight_synchronizer.ray")
@@ -1172,12 +1172,12 @@ class TestMegatronWeightSynchronizer:
         assert "refit_backend" not in gen.init_collective.call_args.kwargs
 
         assert sync.sync_weights() == {}
-        gen.suspend_for_refit.assert_called_once()
+        gen.suspend_for_refit.assert_called_once_with(timeout_s=None)
         policy.sync_params_before_refit.assert_not_called()
         policy.offload_before_refit.assert_not_called()
         policy.swap_weights_via_reshard.assert_called_once_with(is_source=True)
         gen.update_weights_from_collective.assert_called_once_with(refit_timeout_s=None)
-        gen.resume_after_refit.assert_called_once()
+        gen.resume_after_refit.assert_called_once_with(timeout_s=None)
         # prepare called for the weights phase and then the kv_cache phase
         tags = [c.kwargs.get("tags") for c in gen.prepare_for_generation.call_args_list]
         assert tags == [["weights"], ["kv_cache"]]
@@ -1574,16 +1574,14 @@ class TestFactory:
         )
         assert isinstance(sync, SGLangDisaggregatedWeightSynchronizer)
 
-    def test_non_colocated_sglang_rejects_automodel_at_setup(self):
-        with pytest.raises(
-            NotImplementedError, match="Megatron policy backend.*issues/3745"
-        ):
-            create_weight_synchronizer(
-                policy=_mock_policy(),
-                generation=_mock_generation(),
-                generation_backend=SGLANG_BACKEND,
-                colocated=False,
-            )
+    def test_non_colocated_sglang_returns_sglang_disaggregated_for_automodel(self):
+        sync = create_weight_synchronizer(
+            policy=_mock_policy(),
+            generation=_mock_generation(),
+            generation_backend=SGLANG_BACKEND,
+            colocated=False,
+        )
+        assert isinstance(sync, SGLangDisaggregatedWeightSynchronizer)
 
     def test_non_colocated_missing_clusters_raises(self):
         policy = _mock_policy()

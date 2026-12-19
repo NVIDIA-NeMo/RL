@@ -18,6 +18,8 @@ import asyncio
 import json
 import math
 import threading
+from collections import deque
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -40,19 +42,27 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
     REPLAY_BUFFER_METADATA_FILENAME,
     REPLAY_BUFFER_METADATA_SCHEMA_VERSION,
     DataPlaneCheckpointBarrier,
+    TQReplayBuffer,
 )
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
     BaseSampler,
+    CustomSamplerConfig,
     InOrderSampler,
+    QueueRecycleSampler,
+    ReadyFirstSampler,
     ReadyFirstSamplerConfig,
+    WeightFifoSamplerConfig,
+    WindowedSampler,
 )
 from nemo_rl.algorithms.grpo import (
     GRPOConfig,
     RewardScalingConfig,
     _create_advantage_estimator,
     _initial_grpo_save_state,
+    exclude_infra_policy_kinds,
 )
 from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
+from nemo_rl.algorithms.loss.interfaces import make_objective_reduction
 from nemo_rl.algorithms.metric_utils import SetupTimingMetrics
 from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.single_controller import (
@@ -63,27 +73,44 @@ from nemo_rl.algorithms.single_controller import (
 from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
     AdvantageComputer,
     AdvantageStageConfig,
+    _train_fields_for_step,
 )
 from nemo_rl.algorithms.single_controller_utils.config import (
     AdvantageConfig,
     AsyncRLConfig,
+    ForestConfig,
+    ForestConfigDisabled,
     MasterConfig,
     TokenCaptureConfig,
     logprob_passes_required,
+    resolve_grpo_chunk_alignment,
+    resolve_grpo_group_multiple,
     resolve_ppo_chunk_alignment,
     validate_single_controller_config,
 )
 from nemo_rl.algorithms.single_controller_utils.debug_writer import (
+    ChunkReceipt,
+    DebugWriterConfig,
     JsonDebugWriter,
     TrainChunk,
 )
+from nemo_rl.algorithms.single_controller_utils.masking_stats import (
+    new_masking_stats_accumulator,
+)
+from nemo_rl.algorithms.single_controller_utils.rollout_stats import (
+    new_rollout_stats_accumulator,
+)
+from nemo_rl.algorithms.single_controller_utils.step_assembly import ShortfallCredit
 from nemo_rl.algorithms.single_controller_utils.utils import tensor_field
 from nemo_rl.data.multimodal_utils import WIRE_MULTIMODAL_FIELDS
 from nemo_rl.data_plane import DATA_PLANE_CHECKPOINT_SCHEMA_VERSION, KVBatchMeta
 from nemo_rl.data_plane.schema import (
     DP_TRAIN_FIELDS,
+    DP_VALUE_TRAIN_FIELDS,
     GROUP_ID_TAG,
+    GROUP_TOKEN_MEAN_WEIGHT,
     ROLLOUT_METRICS,
+    ROUTER_EXCLUDED_ROWS,
     SAMPLER_TOPK_FIELDS,
 )
 from nemo_rl.data_plane.tq_token_sink import MEDIA_STAGING_FIELDS, STAGING_FIELDS
@@ -91,28 +118,31 @@ from nemo_rl.data_plane.worker_mixin import TQWorkerMixin
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.experience.rollout_reassembler_actor import RolloutReassemblerActor
 from nemo_rl.experience.rollout_recovery import RolloutRecoveryLedger
+from nemo_rl.experience.rollouts import infra_failure_flags
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
 from nemo_rl.models.generation.vllm.vllm_worker_async import (
     VllmAsyncGenerationWorkerImpl,
 )
+from nemo_rl.utils.checkpoint import CheckpointingConfig
 from nemo_rl.utils.logger import LoggerConfig
 from nemo_rl.utils.timer import TimeoutChecker, Timer
 from nemo_rl.weight_sync.sglang_weight_synchronizer import (
     SGLangColocatedWeightSynchronizer,
     SGLangDisaggregatedWeightSynchronizer,
 )
+from tests.unit.single_controller._dp_fakes import _ReadyGroupBuffer
 from tests.unit.single_controller._rollout_checkpoints import (
     attach_rollout_checkpointing,
 )
 
 
 def test_train_fields_add_the_sampler_topk_for_score_centering():
-    without = single_controller._train_fields_for_step(
+    without = _train_fields_for_step(
         policy_logprobs_required=True,
         reference_logprobs_required=False,
         sampler_head_required=False,
     )
-    with_topk = single_controller._train_fields_for_step(
+    with_topk = _train_fields_for_step(
         policy_logprobs_required=True,
         reference_logprobs_required=False,
         sampler_head_required=True,
@@ -139,6 +169,10 @@ class _InitBuffer:
 
     def __init__(self) -> None:
         self.checkpoint_barrier: DataPlaneCheckpointBarrier | None = None
+        self.trainer_version_fn: Callable[[], int] | None = None
+
+    def set_trainer_version_provider(self, provider: Callable[[], int]) -> None:
+        self.trainer_version_fn = provider
 
     def set_data_plane_checkpoint_barrier(
         self, barrier: DataPlaneCheckpointBarrier
@@ -164,18 +198,18 @@ class _InitRolloutManager:
         self.checkpoint_barrier = barrier
 
 
-def _checkpointing_config(tmp_path) -> dict:
+def _checkpointing_config(tmp_path) -> CheckpointingConfig:
     """Minimal checkpointing block for actors built through __init__."""
-    return {
-        "enabled": False,
-        "checkpoint_dir": str(tmp_path / "checkpoints"),
-        "metric_name": None,
-        "higher_is_better": True,
-        "keep_top_k": None,
-        "save_period": 10,
-        "save_optimizer": True,
-        "checkpoint_must_save_by": None,
-    }
+    return CheckpointingConfig.model_construct(
+        enabled=False,
+        checkpoint_dir=str(tmp_path / "checkpoints"),
+        metric_name=None,
+        higher_is_better=True,
+        keep_top_k=None,
+        save_period=10,
+        save_optimizer=True,
+        checkpoint_must_save_by=None,
+    )
 
 
 def _grpo_master_config(tmp_path) -> MasterConfig:
@@ -229,6 +263,8 @@ def _actor_args_for_init(**overrides) -> SimpleNamespace:
         tq_buffer=tq_buffer,
         rollout_manager=_InitRolloutManager(tq_buffer),
         env_handles={},
+        val_dataloader=None,
+        val_env_handles=None,
         fleet_monitor=None,
         generation_router=None,
         train_cluster=None,
@@ -245,6 +281,9 @@ def _actor_args_for_init(**overrides) -> SimpleNamespace:
         restored_from_rollout_snapshot=False,
         ppo_group_multiple=1,
         ppo_min_remaining_groups=0,
+        forest_step_row_multiple=1,
+        trainer_warmup_kwargs=None,
+        grpo_group_multiple=1,
     )
     args.update(overrides)
     return SimpleNamespace(**args)
@@ -257,6 +296,55 @@ def _init_controller(master_config, actor_args):
         actor_args=actor_args,
         setup_timing_metrics=SetupTimingMetrics(),
     )
+
+
+class _TwoVersionQueueSampler(QueueRecycleSampler):
+    def __init__(self, buffer: TQReplayBuffer) -> None:
+        super().__init__(buffer, max_staleness_versions=2)
+
+
+@pytest.mark.parametrize(
+    "sampler",
+    [
+        CustomSamplerConfig(
+            target="nemo_rl.algorithms.async_utils.staleness_sampler:QueueRecycleSampler",
+            max_staleness_versions=2,
+        ),
+        CustomSamplerConfig(target=f"{__name__}:_TwoVersionQueueSampler"),
+    ],
+    ids=["explicit-bound", "constructor-bound"],
+)
+def test_custom_queue_concurrency_uses_effective_bound(
+    sampler: CustomSamplerConfig, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(single_controller, "Logger", lambda _: MagicMock())
+    config = _grpo_master_config(tmp_path)
+    config.grpo.max_num_epochs = None
+    config.async_rl.sampler = sampler
+    config.async_rl.min_groups_for_streaming_train = config.grpo.num_prompts_per_step
+    args = _actor_args_for_init(tq_buffer=MagicMock(spec=TQReplayBuffer))
+    config.async_rl.max_inflight_prompts = 6
+    with pytest.warns(UserWarning, match="max_inflight_prompts"):
+        _init_controller(config, args)
+
+    config.async_rl.max_inflight_prompts = 9
+    with pytest.raises(ValueError, match="max_inflight_prompts"):
+        _init_controller(config, args)
+
+
+def test_ready_version_provider_uses_live_restored_trainer_clock(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setattr(single_controller, "Logger", lambda _: MagicMock())
+    args = _actor_args_for_init()
+    args.save_state.trainer_version = 7
+    args.save_state.current_step = 5
+    ctrl = _init_controller(_grpo_master_config(tmp_path), args)
+    provider = args.tq_buffer.trainer_version_fn
+    assert provider is not None
+    assert provider() == 7
+    ctrl._trainer_version = 8
+    assert provider() == 8
 
 
 @pytest.mark.parametrize(
@@ -284,11 +372,20 @@ def test_ppo_group_multiple_requires_complete_microbatches(
 
 
 @pytest.mark.parametrize(
-    ("num_prompts_per_step", "min_groups", "error"),
-    [(32, 1, "min_groups_for_streaming_train"), (3, 2, "num_prompts_per_step")],
+    ("num_prompts_per_step", "min_groups", "chunk_cap", "error"),
+    [
+        (32, 1, None, "min_groups_for_streaming_train"),
+        (3, 2, None, "num_prompts_per_step"),
+        # The cap becomes the sampler's max_prompt_groups, and tail-aware
+        # selection refuses an unaligned max. The uncapped max is
+        # target - dispatched, which stays aligned because the target is and
+        # every chunk is, so only a cap can break the invariant -- and it would
+        # break it on the first select, with the allocation already up.
+        (32, 2, 3, "max_groups_for_streaming_train"),
+    ],
 )
 def test_ppo_chunk_validation_rejects_incomplete_chunks(
-    num_prompts_per_step: int, min_groups: int, error: str
+    num_prompts_per_step: int, min_groups: int, chunk_cap: int | None, error: str
 ) -> None:
     config = MasterConfig.model_construct(
         ppo=PPOConfig(
@@ -303,10 +400,35 @@ def test_ppo_chunk_validation_rejects_incomplete_chunks(
             "train_micro_batch_size": 1,
             "dynamic_batching": {"enabled": True},
         },
-        async_rl=AsyncRLConfig(min_groups_for_streaming_train=min_groups),
+        async_rl=AsyncRLConfig(
+            min_groups_for_streaming_train=min_groups,
+            max_groups_for_streaming_train=chunk_cap,
+        ),
     )
     with pytest.raises(ValueError, match=error):
         resolve_ppo_chunk_alignment(config, 8, 8)
+
+
+def test_ppo_accepts_a_chunk_cap_aligned_to_the_dp_layout() -> None:
+    config = MasterConfig.model_construct(
+        ppo=PPOConfig(num_prompts_per_step=32, num_generations_per_prompt=16),
+        policy={
+            "train_micro_batch_size": 4,
+            "dynamic_batching": {"enabled": False},
+        },
+        value={
+            "train_micro_batch_size": 1,
+            "dynamic_batching": {"enabled": True},
+        },
+        async_rl=AsyncRLConfig(
+            min_groups_for_streaming_train=2,
+            max_groups_for_streaming_train=4,
+        ),
+    )
+
+    # An aligned cap is accepted and leaves the alignment it would have had
+    # uncapped: group multiple 2, tail floor (2 + 1) // 2.
+    assert resolve_ppo_chunk_alignment(config, 8, 8) == (2, 1)
 
 
 def test_ppo_chunk_validation_accepts_complete_chunks() -> None:
@@ -323,6 +445,265 @@ def test_ppo_chunk_validation_accepts_complete_chunks() -> None:
         async_rl=AsyncRLConfig(min_groups_for_streaming_train=2),
     )
     assert resolve_ppo_chunk_alignment(config, 8, 8) == (2, 1)
+
+
+@pytest.mark.parametrize("forest", [False, True])
+def test_ppo_chunk_alignment_skips_group_counts_under_forest(forest: bool) -> None:
+    """Forest chunks are aligned by execution padding, not by group count."""
+    packed = {
+        "dynamic_batching": {"enabled": False},
+        "sequence_packing": {"enabled": True},
+    }
+    config = MasterConfig.model_construct(
+        # Six one-row groups do not split into DP=4 shards by group count.
+        ppo=PPOConfig(num_prompts_per_step=6, num_generations_per_prompt=1),
+        policy=packed,
+        value=packed,
+        async_rl=AsyncRLConfig(min_groups_for_streaming_train=4),
+        token_capture=TokenCaptureConfig.model_construct(
+            forest=ForestConfig(enabled=True) if forest else ForestConfigDisabled()
+        ),
+    )
+    if forest:
+        assert resolve_ppo_chunk_alignment(config, 4, 4) == (1, 2)
+    else:
+        with pytest.raises(ValueError, match="num_prompts_per_step"):
+            resolve_ppo_chunk_alignment(config, 4, 4)
+
+
+@pytest.mark.parametrize(("min_groups", "expected"), [(32, (2, 0)), (2, (2, 1))])
+def test_ppo_accepts_a_chunk_cap_that_cannot_bind(
+    min_groups: int, expected: tuple[int, int]
+) -> None:
+    """A cap at or above num_prompts_per_step never reaches the sampler.
+
+    The pump's maximum is ``target - dispatched`` and the target is
+    ``num_prompts_per_step`` less any dropped groups, so ``min(target, 33)`` is
+    always the target. Requiring alignment of a cap that cannot limit a
+    selection rejects a config that would have run.
+    """
+    config = MasterConfig.model_construct(
+        ppo=PPOConfig(num_prompts_per_step=32, num_generations_per_prompt=16),
+        policy={
+            "train_micro_batch_size": 4,
+            "dynamic_batching": {"enabled": False},
+        },
+        value={
+            "train_micro_batch_size": 1,
+            "dynamic_batching": {"enabled": True},
+        },
+        async_rl=AsyncRLConfig(
+            min_groups_for_streaming_train=min_groups,
+            max_groups_for_streaming_train=33,
+        ),
+    )
+
+    assert resolve_ppo_chunk_alignment(config, 8, 8) == expected
+
+
+def _grpo_chunk_cap_config(
+    chunk_cap: int | None,
+    *,
+    num_generations_per_prompt: int = 2,
+    forest_training: bool = False,
+    train_micro_batch_size: int = 1,
+    dynamic_batching: bool = True,
+    sequence_packing: bool = False,
+) -> MasterConfig:
+    return MasterConfig.model_construct(
+        loss_fn=ClippedPGLossConfig(),
+        grpo=GRPOConfig.model_construct(
+            num_prompts_per_step=8,
+            num_generations_per_prompt=num_generations_per_prompt,
+        ),
+        policy={
+            "train_micro_batch_size": train_micro_batch_size,
+            "dynamic_batching": {"enabled": dynamic_batching},
+            "sequence_packing": {"enabled": sequence_packing},
+        },
+        token_capture=TokenCaptureConfig.model_construct(
+            forest=ForestConfig(enabled=True)
+            if forest_training
+            else ForestConfigDisabled()
+        ),
+        async_rl=AsyncRLConfig(
+            min_groups_for_streaming_train=2,
+            max_groups_for_streaming_train=chunk_cap,
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("policy_dp", "generations", "dynamic_batching", "forest", "expected_groups"),
+    [
+        # Static batching also needs whole microbatches of 4 on each rank.
+        (2, 4, False, False, 2),
+        # Forest pads each group, so its group count needs no alignment.
+        (32, 16, True, True, 1),
+    ],
+)
+def test_grpo_group_multiple_aligns_chunks_to_policy_shards(
+    policy_dp: int,
+    generations: int,
+    dynamic_batching: bool,
+    forest: bool,
+    expected_groups: int,
+) -> None:
+    config = _grpo_chunk_cap_config(
+        None,
+        num_generations_per_prompt=generations,
+        forest_training=forest,
+        train_micro_batch_size=4,
+        dynamic_batching=dynamic_batching,
+    )
+    assert resolve_grpo_group_multiple(config, policy_dp) == expected_groups
+
+
+def test_grpo_rejects_a_step_size_that_cannot_shard_across_policy_dp() -> None:
+    """A step size that is not a group multiple strands the last chunk.
+
+    Eight groups at two generations each is sixteen samples. DP 6 needs a
+    multiple of three groups, so no selection can fill the last chunk.
+    """
+    with pytest.raises(ValueError, match="num_prompts_per_step"):
+        resolve_grpo_chunk_alignment(_grpo_chunk_cap_config(None), 6)
+
+
+def test_grpo_warns_when_a_drop_budget_can_break_chunk_alignment() -> None:
+    config = _grpo_chunk_cap_config(None)
+    config.async_rl.rollout_failure.max_skipped_prompts = 1
+    with pytest.warns(UserWarning, match="permits dropped prompts"):
+        resolve_grpo_chunk_alignment(config, 4)
+
+
+def test_grpo_group_multiple_ignores_logprob_batch_size_without_a_logprob_pass() -> (
+    None
+):
+    """On-policy ratio and no KL skip every logprob forward.
+
+    The dispatch then splits only on the train microbatch size, so a logprob
+    batch size of 6 must not widen the multiple to lcm(4, 6) = 12.
+    """
+    config = _grpo_chunk_cap_config(
+        None,
+        num_generations_per_prompt=16,
+        train_micro_batch_size=4,
+        dynamic_batching=False,
+    )
+    config.policy["logprob_batch_size"] = 6
+    config.loss_fn = ClippedPGLossConfig(
+        force_on_policy_ratio=True, reference_policy_kl_penalty=0
+    )
+    assert not any(logprob_passes_required(config, config.grpo))
+    # 32 x 4 = 128 samples is 8 groups of 16; lcm(4, 6) would give 384 -> 24.
+    assert resolve_grpo_group_multiple(config, 32) == 8
+
+
+def test_grpo_rejects_a_chunk_cap_that_cannot_shard_across_policy_dp() -> None:
+    """A cap that is not a group multiple would be shortened, so it is rejected.
+
+    Three groups at two generations each is six samples, and the training
+    dispatch shards without allow_uneven_shards, so six cannot split four ways.
+    """
+    with pytest.raises(ValueError, match="max_groups_for_streaming_train"):
+        resolve_grpo_chunk_alignment(_grpo_chunk_cap_config(3), 4)
+
+
+def test_grpo_rejects_a_cap_that_leaves_each_rank_a_partial_microbatch() -> None:
+    """Static batching splits a chunk twice, so the DP split alone is not enough.
+
+    Three groups at four generations is twelve samples, six per rank on DP 2,
+    and the Megatron worker then splits those six by a microbatch size of four.
+    Checking only the DP size accepts this config and it fails mid-step.
+    """
+    config = _grpo_chunk_cap_config(
+        3,
+        num_generations_per_prompt=4,
+        train_micro_batch_size=4,
+        dynamic_batching=False,
+    )
+
+    with pytest.raises(ValueError, match="max_groups_for_streaming_train"):
+        resolve_grpo_chunk_alignment(config, 2)
+
+
+@pytest.mark.parametrize("chunk_cap", [None, 2, 4, 8, 9])
+def test_grpo_accepts_shardable_and_nonbinding_chunk_caps(
+    chunk_cap: int | None,
+) -> None:
+    # 2 and 4 shard evenly across DP 4; 8 and 9 are at or above
+    # num_prompts_per_step and so never bind; None is the unbounded default.
+    assert resolve_grpo_chunk_alignment(_grpo_chunk_cap_config(chunk_cap), 4) == 2
+
+
+@pytest.mark.parametrize(
+    ("min_groups", "rejected"),
+    [
+        (2, True),
+        # A full batch takes the whole aligned step, so no group is left behind.
+        (8, False),
+    ],
+)
+def test_grpo_streaming_rejects_a_single_weight_sampler(
+    min_groups: int, rejected: bool
+) -> None:
+    config = _grpo_chunk_cap_config(None)
+    config.async_rl.sampler = WeightFifoSamplerConfig()
+    config.async_rl.min_groups_for_streaming_train = min_groups
+    if rejected:
+        with pytest.raises(ValueError, match="oldest weight version"):
+            resolve_grpo_chunk_alignment(config, 4)
+    else:
+        assert resolve_grpo_chunk_alignment(config, 4) == 2
+
+
+@pytest.mark.parametrize(
+    ("dynamic_batching", "sequence_packing"), [(True, False), (False, True)]
+)
+def test_grpo_ignores_microbatch_sizes_when_the_consumer_bins_its_own(
+    dynamic_batching: bool, sequence_packing: bool
+) -> None:
+    """Packed and dynamically batched consumers only need complete DP shards.
+
+    The same twelve samples over DP 2 that the static-batching case rejects are
+    accepted here, so the microbatch term cannot reject a config that ran before.
+    """
+    config = _grpo_chunk_cap_config(
+        3,
+        num_generations_per_prompt=4,
+        train_micro_batch_size=4,
+        dynamic_batching=dynamic_batching,
+        sequence_packing=sequence_packing,
+    )
+
+    resolve_grpo_chunk_alignment(config, 2)
+
+
+def test_forest_is_exempt_because_its_batches_are_padded_to_execution_rows() -> None:
+    """Forest pads each training batch to the policy execution row multiple.
+
+    Its logical group count is therefore not its physical row count, so the
+    sample arithmetic this guard does would be measuring the wrong thing.
+    """
+    resolve_grpo_chunk_alignment(_grpo_chunk_cap_config(3, forest_training=True), 4)
+
+
+def test_the_grpo_chunk_cap_guard_leaves_ppo_to_its_own_alignment() -> None:
+    # 3 groups x 2 generations is 6 samples, which DP 4 cannot shard, so the
+    # GRPO guard would reject this config if it did not skip PPO runs.
+    config = MasterConfig.model_construct(
+        ppo=PPOConfig(num_prompts_per_step=32, num_generations_per_prompt=2),
+        policy={
+            "train_micro_batch_size": 1,
+            "dynamic_batching": {"enabled": True},
+        },
+        async_rl=AsyncRLConfig(
+            min_groups_for_streaming_train=2,
+            max_groups_for_streaming_train=3,
+        ),
+    )
+
+    resolve_grpo_chunk_alignment(config, 4)
 
 
 def _one_group_tags(count: int, *, weight_version: int = 0) -> list[dict[str, object]]:
@@ -368,7 +749,10 @@ def _stamp_advantage_stage_config(
         opd_full_enabled=opd_full_enabled,
         message_level_advantage_penalties_enabled=penalties_enabled,
         shardable=shardable,
+        objective_reduction=make_objective_reduction("global_token_mean"),
         train_data_dump_dir=str(dump.log_dir) if dump is not None else None,
+        # The dumps installed here are JsonDebugWriters, so the stage writes JSONL.
+        debug_writer=DebugWriterConfig(target="json"),
     )
     ctrl._advantage_computer = AdvantageComputer(
         ctrl._dp_client,
@@ -384,9 +768,11 @@ def _stamp_advantage_stage_config(
     ctrl._opd_stat_sumsq = 0.0
     ctrl._opd_stat_count = 0
     ctrl._opd_gap_sum = 0.0
+    ctrl._masking_stats_acc = new_masking_stats_accumulator()
+    ctrl._rollout_stats_acc = new_rollout_stats_accumulator()
 
 
-def test_resumed_mooncake_init_restores_without_partition_registration(
+def test_resumed_mooncake_init_restores_then_registers_partition(
     monkeypatch, tmp_path
 ) -> None:
     monkeypatch.setattr(single_controller, "Logger", lambda _: MagicMock())
@@ -414,21 +800,35 @@ def test_resumed_mooncake_init_restores_without_partition_registration(
         clock.return_value = 15.0
         return metadata
 
+    calls: list[str] = []
     dp_client = MagicMock(name="dp_client")
-    dp_client.load_checkpoint.side_effect = load_checkpoint
+
+    def load_and_record(path: object) -> dict[str, Any]:
+        calls.append("load_checkpoint")
+        return load_checkpoint(path)
+
+    dp_client.load_checkpoint.side_effect = load_and_record
+    dp_client.register_partition.side_effect = lambda **_: calls.append(
+        "register_partition"
+    )
     master_config = _grpo_master_config(tmp_path)
     master_config.data_plane = _data_plane_config("mooncake_cpu")
     actor_args = _actor_args_for_init(
         dp_client=dp_client,
         last_checkpoint_path=str(checkpoint_path),
         rollout_checkpoint_load_metrics={"snapshot_resolution_seconds": 1.0},
+        loss_fn=SimpleNamespace(
+            row_output_kinds={"curr_logprobs": "token", "seq_logprob_error": "sample"}
+        ),
     )
 
     controller = _init_controller(master_config, actor_args)
 
     dp_client.load_checkpoint.assert_called_once_with(data_plane_path)
     single_controller.configure_checkpoint_workers.assert_called_once_with([])
-    dp_client.register_partition.assert_not_called()
+    assert calls == ["load_checkpoint", "register_partition"]
+    fields = dp_client.register_partition.call_args.kwargs["fields"]
+    assert {"curr_logprobs", "seq_logprob_error"} <= set(fields)
     assert controller._rollout_restorer._resume.data_plane_metadata == metadata
     assert controller._rollout_restorer._resume.rollout_checkpoint_load_metrics == {
         "snapshot_resolution_seconds": 1.0,
@@ -449,8 +849,8 @@ def test_fresh_mooncake_init_registers_partition(
     dp_client = MagicMock(name="dp_client")
     master_config = _grpo_master_config(tmp_path)
     master_config.data_plane = _data_plane_config("mooncake_cpu")
-    master_config.checkpointing["enabled"] = checkpoint_enabled
-    master_config.checkpointing["save_data_plane"] = save_data_plane
+    master_config.checkpointing.enabled = checkpoint_enabled
+    master_config.checkpointing.save_data_plane = save_data_plane
     actor_args = _actor_args_for_init(dp_client=dp_client)
     if not checkpoint_enabled:
         actor_args.trainer_handle = None
@@ -502,6 +902,34 @@ def test_fresh_mooncake_init_preserves_token_capture_and_multimodal_partitions(
 
 
 @pytest.mark.parametrize("token_capture", [False, True])
+@pytest.mark.parametrize(
+    "row_output_fields",
+    [{}, {"curr_logprobs": "token", "seq_logprob_error": "sample"}],
+)
+def test_rollout_partition_preregisters_row_output_fields_for_the_dump(
+    tmp_path, token_capture, row_output_fields
+) -> None:
+    """Workers write the loss's declared outputs back; TQ must know them up front."""
+    dp_client = MagicMock(name="dp_client")
+    master_config = _grpo_master_config(tmp_path)
+    master_config.token_capture.enabled = token_capture
+
+    single_controller._register_single_controller_partitions(
+        dp_client,
+        master_config=master_config,
+        partition_id="rollout_data",
+        include_multimodal_fields=False,
+        row_output_fields=row_output_fields,
+    )
+
+    fields = dp_client.register_partition.call_args_list[0].kwargs["fields"]
+    assert ({"curr_logprobs", "seq_logprob_error"} & set(fields)) == set(
+        row_output_fields
+    )
+    assert len(fields) == len(set(fields))
+
+
+@pytest.mark.parametrize("token_capture", [False, True])
 def test_mooncake_checkpoint_workers_configured_before_restore(
     monkeypatch, tmp_path, token_capture
 ) -> None:
@@ -510,7 +938,8 @@ def test_mooncake_checkpoint_workers_configured_before_restore(
     master_config = _grpo_master_config(tmp_path)
     master_config.data_plane = _data_plane_config("mooncake_cpu")
     master_config.token_capture.enabled = token_capture
-    master_config.checkpointing.update(enabled=True, save_data_plane=True)
+    master_config.checkpointing.enabled = True
+    master_config.checkpointing.save_data_plane = True
     workers = [object() for _ in range(10)]
 
     def group(members: list[object], leaders: tuple[int, ...] = ()) -> SimpleNamespace:
@@ -708,6 +1137,75 @@ def test_reference_logprobs_required_only_when_kl_enabled(
     assert (
         "reference_policy_logprobs" in controller._train_fields
     ) is expected_reference_required
+
+
+@pytest.mark.parametrize("normalization", ["global_token_mean", "group_token_mean"])
+def test_train_fields_carry_the_reducer_columns(
+    monkeypatch, tmp_path, normalization
+) -> None:
+    monkeypatch.setattr(single_controller, "Logger", lambda _: MagicMock())
+    master_config = MasterConfig.model_construct(
+        data_plane=_data_plane_config(),
+        policy={
+            "train_global_batch_size": 8,
+            "generation": {
+                "top_k": None,
+                "top_p": 1.0,
+                "colocated": {"enabled": False},
+            },
+        },
+        grpo=GRPOConfig.model_construct(
+            num_prompts_per_step=2,
+            num_generations_per_prompt=4,
+            skip_reference_policy_logprobs_calculation=False,
+        ),
+        loss_fn=ClippedPGLossConfig(normalization=normalization),
+        async_rl=AsyncRLConfig(
+            min_groups_for_streaming_train=1,
+            max_buffered_rollouts=4,
+        ),
+        logger=LoggerConfig.model_construct(),
+        env={},
+        checkpointing=_checkpointing_config(tmp_path),
+    )
+    controller = _init_controller(master_config, _actor_args_for_init())
+    assert (GROUP_TOKEN_MEAN_WEIGHT in controller._train_fields) is (
+        normalization == "group_token_mean"
+    )
+
+
+@pytest.mark.parametrize("forest", [False, True])
+def test_forest_policy_fetches_router_excluded_rows(monkeypatch, tmp_path, forest):
+    monkeypatch.setattr(single_controller, "Logger", lambda _: MagicMock())
+    master_config = MasterConfig.model_construct(
+        data_plane=_data_plane_config(),
+        policy={
+            "train_global_batch_size": 8,
+            "generation": {
+                "top_k": None,
+                "top_p": 1.0,
+                "colocated": {"enabled": False},
+            },
+        },
+        grpo=GRPOConfig.model_construct(
+            num_prompts_per_step=2,
+            num_generations_per_prompt=4,
+            skip_reference_policy_logprobs_calculation=False,
+        ),
+        loss_fn=ClippedPGLossConfig(),
+        async_rl=AsyncRLConfig(
+            min_groups_for_streaming_train=1,
+            max_buffered_rollouts=4,
+        ),
+        logger=LoggerConfig.model_construct(),
+        env={},
+        checkpointing=_checkpointing_config(tmp_path),
+        token_capture=TokenCaptureConfig.model_construct(
+            forest=ForestConfig(enabled=True) if forest else ForestConfigDisabled()
+        ),
+    )
+    controller = _init_controller(master_config, _actor_args_for_init())
+    assert (ROUTER_EXCLUDED_ROWS in controller._train_fields) is forest
 
 
 @pytest.mark.parametrize("with_critic", [True, False], ids=["ppo", "grpo"])
@@ -1289,7 +1787,7 @@ class _MaskRecordingAdvantageEstimator:
         return rewards.unsqueeze(-1).expand_as(mask).clone()
 
 
-@pytest.mark.parametrize("policy", ["exclude", "include"])
+@pytest.mark.parametrize("policy", ["exclude", "include", "exclude_infra"])
 def test_advantage_stage_composes_all_filters_before_computing_advantages(
     capsys: pytest.CaptureFixture[str],
     policy: str,
@@ -1309,6 +1807,7 @@ def test_advantage_stage_composes_all_filters_before_computing_advantages(
             "sample_mask": torch.ones(batch_size),
             "mask_sample": torch.tensor([False, True, False, False]),
             "truncated": torch.tensor([False, False, False, True]),
+            "input_lengths": torch.ones(4, dtype=torch.long),
             "prev_logprobs": torch.zeros(batch_size, sequence_length),
             "generation_logprobs": generation_logprobs,
             # The sequence-error- and overlong-filtered rows are also flagged.
@@ -1385,10 +1884,12 @@ def test_advantage_stage_composes_all_filters_before_computing_advantages(
     assert estimator.mask is not None
     assert estimator.mask[0].all()
     assert estimator.mask[1:].count_nonzero() == 0
+    # This env-masked row kept its weight (a policy-caused mask), so
+    # exclude_infra votes like include.
     expected_valid_mask = (
-        torch.ones(batch_size)
-        if policy == "include"
-        else torch.tensor([1.0, 0.0, 0.0, 0.0])
+        torch.tensor([1.0, 0.0, 0.0, 0.0])
+        if policy == "exclude"
+        else torch.ones(batch_size)
     )
     assert torch.equal(estimator.valid_mask, expected_valid_mask)
     torch.testing.assert_close(
@@ -1438,6 +1939,7 @@ def test_advantage_stage_writes_each_sample_filter_without_seq_threshold(
             "sample_mask": torch.ones(batch_size),
             "mask_sample": torch.tensor(mask_sample),
             "truncated": torch.tensor(truncated),
+            "input_lengths": torch.ones(len(truncated), dtype=torch.long),
         },
         batch_size=[batch_size],
     )
@@ -1508,6 +2010,7 @@ def test_advantage_stage_reports_seq_logprob_metrics_without_masking(
             "generation_logprobs": generation_logprobs,
             "mask_sample": torch.zeros(batch_size, dtype=torch.bool),
             "truncated": torch.tensor([False, True]),
+            "input_lengths": torch.ones(2, dtype=torch.long),
         },
         batch_size=[batch_size],
     )
@@ -1612,6 +2115,7 @@ def test_advantage_stage_clips_training_values_and_metrics() -> None:
             "sample_mask": torch.ones(batch_size),
             "mask_sample": torch.zeros(batch_size, dtype=torch.bool),
             "truncated": torch.zeros(batch_size, dtype=torch.bool),
+            "input_lengths": torch.ones(batch_size, dtype=torch.long),
         },
         batch_size=[batch_size],
     )
@@ -1684,6 +2188,7 @@ def test_advantage_stage_skips_estimator_when_seq_mask_removes_whole_chunk(
             "generation_logprobs": torch.ones(batch_size, sequence_length),
             "mask_sample": torch.zeros(batch_size, dtype=torch.bool),
             "truncated": torch.zeros(batch_size, dtype=torch.bool),
+            "input_lengths": torch.ones(batch_size, dtype=torch.long),
         },
         batch_size=[batch_size],
     )
@@ -1748,6 +2253,7 @@ def test_advantage_stage_skips_preexisting_empty_mask_without_seq_threshold() ->
             "sample_mask": torch.zeros(batch_size),
             "mask_sample": torch.zeros(batch_size, dtype=torch.bool),
             "truncated": torch.zeros(batch_size, dtype=torch.bool),
+            "input_lengths": torch.ones(batch_size, dtype=torch.long),
         },
         batch_size=[batch_size],
     )
@@ -2010,6 +2516,7 @@ def test_opd_advantage_stage_pools_raw_gap_separately_under_tropd() -> None:
                     "sample_mask": torch.ones(2),
                     "mask_sample": torch.zeros(2, dtype=torch.bool),
                     "truncated": torch.zeros(2, dtype=torch.bool),
+                    "input_lengths": torch.ones(2, dtype=torch.long),
                     "generation_logprobs": prev_logprobs,
                     "prev_logprobs": prev_logprobs,
                     "teacher_reference_logprobs": teacher_logprobs,
@@ -2113,6 +2620,13 @@ def test_pooled_opd_metrics_weight_unequal_chunks_by_valid_token_count() -> None
 
 
 class _EmptySampler:
+    # Matches BaseSampler's gated defaults: the controller reads these directly off
+    # the sampler, so every pump-driving stub must declare them. Specialized stubs
+    # override individual flags to stand in for a different policy.
+    uses_pooled_replacements = True
+    closes_short_at_exhaustion = False
+    requires_shortfall_reconciliation = True
+
     async def evict(self, *, current_train_weight: int) -> int:
         del current_train_weight
         return 0
@@ -2194,6 +2708,8 @@ class _SequenceSampler(_EmptySampler):
 
 
 class _EmptyBuffer:
+    queue_recycle_enabled = False
+
     def __len__(self) -> int:
         return 0
 
@@ -2204,7 +2720,9 @@ class _EmptyBuffer:
     def training_owned_group_ids(self) -> set[str]:
         return set()
 
-    def release_training_claims(self, group_ids: list[str]) -> None:
+    def release_training_claims(
+        self, group_ids: list[str], *, completed_version: int
+    ) -> None:
         assert not group_ids
 
 
@@ -2396,13 +2914,19 @@ def _train_pump_controller(*, sampler) -> object:
         ),
         # The pump's step epilogue reads the save triggers even when saving
         # is disabled.
-        checkpointing={"enabled": False, "save_period": 10},
+        checkpointing=CheckpointingConfig.model_construct(
+            enabled=False, save_period=10
+        ),
         rollout_recovery=SimpleNamespace(generation_prefix_cuts_enabled=False),
     )
     ctrl._algo_cfg = ctrl._master_config.grpo
+    # Only __init__ sets this; 1 means no step padding.
+    ctrl._forest_step_row_multiple = 1
     ctrl._message_level_advantage_penalties_enabled = False
     ctrl._async_cfg = SimpleNamespace(
         min_groups_for_streaming_train=1,
+        max_groups_for_streaming_train=None,
+        log_staleness_buckets=False,
         rollout_failure=SimpleNamespace(min_step_batch_fraction=0.9),
         sampler=SimpleNamespace(
             max_lookahead_versions=1,
@@ -2419,11 +2943,12 @@ def _train_pump_controller(*, sampler) -> object:
     ctrl._reference_logprobs_required = False
     ctrl._teacher_logprobs_required = False
     ctrl._train_data_dump = None
-    ctrl._train_fields = single_controller._train_fields_for_step(
+    ctrl._train_fields = _train_fields_for_step(
         policy_logprobs_required=False,
         reference_logprobs_required=False,
         sampler_head_required=False,
     )
+    ctrl._forest_train_fields = ()
     ctrl._advantage_estimator = None
     ctrl._partition_id = "rollout_data"
     ctrl._sampler = sampler
@@ -2433,8 +2958,11 @@ def _train_pump_controller(*, sampler) -> object:
     attach_rollout_checkpointing(ctrl)
     ctrl._rollout_exhausted.set()
     ctrl._trainer = _NoOpTrainer()
+    ctrl._trainer_warmup_task = None
     ctrl._is_ppo = False
     ctrl._streaming_ppo = False
+    ctrl._value_dedicated = False
+    ctrl._grpo_group_multiple = 1
     ctrl._ppo_epochs = 1
     ctrl._critic_ppo_epochs = 1
     ctrl._value = None
@@ -2452,17 +2980,25 @@ def _train_pump_controller(*, sampler) -> object:
         resume_request_deadlines=MagicMock(),
         drain_step_reward_metrics=MagicMock(return_value={}),
         filter_zero_variance_groups=False,
+        pop_mask_rule_metrics=lambda: {},
     )
     ctrl._loss_fn = None
+    ctrl._train_data_dump_late_receipts = []
     ctrl._dp_client = _NoOpDataPlane()
     ctrl._timer = Timer()
     ctrl._trainer_version = 0
+    # _step_assembler is a cached_property: left unbuilt here so it seeds from the
+    # trainer version and prompts-per-step each test sets before first using it.
     ctrl._train_steps = 0
     attach_rollout_checkpointing(ctrl)
     ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
     ctrl._batch_replacements = {}
     ctrl._batch_promotions = {}
     ctrl._dynamic_sampling_enabled = False
+    # A loose generation-batch budget so dynamic-sampling pump tests do not trip it by
+    # default; tests that exercise the budget set these two fields explicitly.
+    ctrl._filtered_prompt_budget = 10 * ctrl._algo_cfg.num_prompts_per_step
+    ctrl._filtered_prompts_by_step = {}
     ctrl._rollout_runtime.steps_allowed_short = set()
     ctrl._rollout_runtime.finalizer_metrics_by_group = {}
     ctrl._rollout_runtime.finalizer_rewards_by_group = {}
@@ -2475,6 +3011,9 @@ def _train_pump_controller(*, sampler) -> object:
         "seq_logprob_error_metrics": [],
     }
     ctrl._opd_gap_sum = 0.0
+    ctrl._masking_stats_acc = new_masking_stats_accumulator()
+    ctrl._rollout_stats_acc = new_rollout_stats_accumulator()
+    ctrl._max_total_sequence_length = 32
     ctrl._opd_stat_sum = 0.0
     ctrl._opd_stat_sumsq = 0.0
     ctrl._opd_stat_count = 0
@@ -2570,6 +3109,545 @@ def _dropping_controller(*, credit_in_evict: bool):
     ctrl._sync_weights = AsyncMock(return_value=0)
     ctrl._logger = MagicMock()
     return ctrl
+
+
+class _ClosesShortSampler(_OneThenEmptySampler):
+    """Yields one group, then nothing: a windowed-style sampler at the end of the data."""
+
+    uses_pooled_replacements = False
+    closes_short_at_exhaustion = True
+
+    def __init__(self, meta: KVBatchMeta) -> None:
+        super().__init__(meta)
+        self.min_prompt_groups_asked: list[int] = []
+
+    def charge_step_for_lost_group(
+        self, *, target_step: int | None, assembling_version: int
+    ) -> int | None:
+        del target_step, assembling_version
+        return None
+
+    async def select(self, **kwargs):
+        self.min_prompt_groups_asked.append(kwargs["min_prompt_groups"])
+        return await super().select(**kwargs)
+
+
+def _closes_short_controller(*, min_step_batch_fraction: float):
+    meta = KVBatchMeta(
+        partition_id="rollout_data",
+        task_name="train",
+        sample_ids=["sample-0"],
+        fields=[],
+        sequence_lengths=[1],
+        tags=_one_group_tags(1),
+    )
+    sampler = _ClosesShortSampler(meta)
+    ctrl = _train_pump_controller(sampler=sampler)
+    ctrl._async_cfg.rollout_failure.min_step_batch_fraction = min_step_batch_fraction
+    # A full chunk is the whole step, so the first request would ask for 2 groups.
+    ctrl._async_cfg.min_groups_for_streaming_train = 2
+    ctrl._sync_weights = AsyncMock(return_value=0)
+    ctrl._logger = MagicMock()
+    return ctrl, sampler
+
+
+def test_train_pump_closes_the_last_step_short_when_a_windowed_sampler_runs_out(
+    monkeypatch,
+) -> None:
+    """Nothing is charged to a step mid-run, so only the tail can leave one short."""
+    # ceil(0.5 * 2) is 1, so closing on the one group it got is legal.
+    ctrl, sampler = _closes_short_controller(min_step_batch_fraction=0.5)
+    monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
+
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
+
+    assert ctrl._train_steps == 1
+    assert ctrl._consumed_samples == 1, "the step is what shrank, not the run"
+    assert ctrl._rollout_runtime.batch_shortfall == {}, "pruned once the step closed"
+    assert ctrl._step_assembler._assembling_version == 1, (
+        "a later loss counts toward the next step"
+    )
+    assert set(sampler.min_prompt_groups_asked) == {1}, (
+        "with no more data coming, it takes whatever is left instead of waiting for "
+        "a full chunk"
+    )
+
+
+def test_train_pump_still_fails_a_windowed_tail_below_the_floor() -> None:
+    """The shortfall at the end of the data is held to min_step_batch_fraction too."""
+    # ceil(0.9 * 2) is 2, so a step with only one group is below the floor.
+    ctrl, _ = _closes_short_controller(min_step_batch_fraction=0.9)
+
+    with pytest.raises(RuntimeError, match="below the floor"):
+        asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
+
+
+@pytest.mark.parametrize(
+    "min_step_batch_fraction, skipped",
+    [(0.5, False), (1.0, True)],
+    ids=["trainable_tail", "below_floor_tail"],
+)
+def test_windowed_tail_under_dynamic_sampling_trains_or_skips_by_the_floor(
+    monkeypatch, min_step_batch_fraction: float, skipped: bool
+) -> None:
+    """A windowed EOF tail is allowed to close short, so the floor decides, not a raise.
+
+    With dynamic sampling on, the exhausted windowed step is marked allowed-short, so
+    the final floor check trains it or skips it instead of failing. One group of two:
+    a 50% floor (ceil is 1) trains it; a 100% floor (ceil is 2) skips it without an
+    optimizer update. The dynamic-sampling-off counterparts above instead raise, since
+    a short step is an error when nothing is being filtered.
+    """
+    ctrl, _ = _closes_short_controller(min_step_batch_fraction=min_step_batch_fraction)
+    ctrl._dynamic_sampling_enabled = True
+    ctrl._trainer.abort_train_step = MagicMock()
+    ctrl._trainer.finish_train_step = MagicMock(return_value={})
+    monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
+
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
+
+    assert 0 in ctrl._rollout_runtime.steps_allowed_short, (
+        "the exhausted windowed step must reach the train-or-skip check, not raise"
+    )
+    assert ctrl._trainer.abort_train_step.call_count == int(skipped)
+    assert ctrl._trainer.finish_train_step.call_count == int(not skipped)
+    assert ctrl._consumed_samples == int(not skipped)
+    metrics = ctrl._logger.log_metrics.call_args_list[0].args[0]
+    assert metrics["skipped_step"] == int(skipped)
+
+
+@pytest.mark.parametrize(
+    ("step_size", "trained", "skipped"),
+    [
+        (4, 2, False),
+        # Nothing is left after rounding, so the step is skipped.
+        (2, 0, True),
+    ],
+)
+def test_allowed_short_step_closes_on_whole_group_multiples(
+    monkeypatch, step_size: int, trained: int, skipped: bool
+) -> None:
+    """A step short by one group trains whole multiples of 2 and leaves 1 buffered."""
+    buffer = _ReadyGroupBuffer(generations=2)
+    buffer.add_groups(step_size - 1)
+    ctrl = _train_pump_controller(
+        sampler=InOrderSampler(buffer, max_lookahead_versions=1)
+    )
+    ctrl._grpo_group_multiple = 2
+    ctrl._master_config.grpo.num_prompts_per_step = step_size
+    ctrl._async_cfg.min_groups_for_streaming_train = 1
+    ctrl._async_cfg.rollout_failure.min_step_batch_fraction = 0.5
+    ctrl._rollout_runtime.batch_shortfall[0] = 1
+    # Dynamic sampling found no spare for a filtered prompt.
+    ctrl._rollout_runtime.steps_allowed_short.add(0)
+    ctrl._sync_weights = AsyncMock(return_value=0)
+    ctrl._logger = MagicMock()
+    monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=2.0))
+    assert ctrl._train_steps == 1
+    assert ctrl._consumed_samples == trained
+    assert len(buffer.meta_list) == 1
+    metrics = ctrl._logger.log_metrics.call_args_list[0].args[0]
+    assert metrics["skipped_step"] == int(skipped)
+
+
+@pytest.mark.parametrize(
+    ("pooled", "selected", "drawn", "raises"),
+    [
+        (True, 0, 100, False),
+        (False, 2, 8, False),
+        (False, 2, 9, True),
+        (False, 1, 9, False),
+        (False, 1, 10, True),
+        (False, 0, 10, False),
+        (False, 0, 11, True),
+    ],
+)
+def test_windowed_filtered_budget_counts_selected_plus_drawn(
+    pooled: bool, selected: int, drawn: int, raises: bool
+) -> None:
+    """The after-selection budget is selected-plus-drawn against the whole allowance.
+
+    Budget 10, PPS 2. A pooled sampler is exempt (it charges as it draws). A full step
+    (selected == PPS) matches the old budget-minus-PPS behaviour; an EOF tail that
+    selected fewer than PPS keeps the larger budget-minus-selected allowance instead of
+    being overcounted against a full PPS; a step that selected nothing still accumulates
+    draws, so an all-filtered wrapping loader eventually trips the budget.
+    """
+    ctrl = _train_pump_controller(
+        sampler=SimpleNamespace(uses_pooled_replacements=pooled)
+    )
+    ctrl._filtered_prompt_budget = 10
+    ctrl._algo_cfg.dynamic_sampling_max_gen_batches = 5
+    ctrl._filtered_prompts_by_step = {3: drawn} if drawn else {}
+
+    if raises:
+        with pytest.raises(
+            RuntimeError, match="generation batches that step is allowed"
+        ):
+            ctrl._enforce_windowed_filtered_budget(3, selected)
+    else:
+        ctrl._enforce_windowed_filtered_budget(3, selected)
+
+
+def test_the_closes_short_stub_declares_what_the_windowed_sampler_does() -> None:
+    """The stub drives the pump tests above, so it must not drift from the real one."""
+    windowed = WindowedSampler(MagicMock(), max_staleness_versions=1)
+    stub = _ClosesShortSampler(MagicMock())
+
+    assert stub.uses_pooled_replacements == windowed.uses_pooled_replacements
+    assert stub.closes_short_at_exhaustion == windowed.closes_short_at_exhaustion
+    assert (
+        stub.requires_shortfall_reconciliation
+        == windowed.requires_shortfall_reconciliation
+    )
+    for target_step in (None, 3):
+        assert stub.charge_step_for_lost_group(
+            target_step=target_step, assembling_version=7
+        ) == windowed.charge_step_for_lost_group(
+            target_step=target_step, assembling_version=7
+        )
+
+
+class _ReadyFirstFilteringSampler(_OneThenEmptySampler):
+    """One group, then a filtered group reported through the real ready_first policy.
+
+    Stands in for a dynamic-sampling drop under ready_first: the group is filtered
+    after it finishes generating, so it carries no target_step and the pump is already
+    waiting on it. The credit goes through StepAssembler.credit_shortfall rather than
+    writing the dict, so the real ReadyFirstSampler.charge_step_for_lost_group decides the step.
+    """
+
+    def __init__(self, meta: KVBatchMeta) -> None:
+        super().__init__(meta)
+        self._real = ReadyFirstSampler(MagicMock(), max_staleness_versions=1)
+        self.ctrl = None
+
+    uses_pooled_replacements = True
+    closes_short_at_exhaustion = False
+
+    def charge_step_for_lost_group(self, *, target_step, assembling_version):
+        return self._real.charge_step_for_lost_group(
+            target_step=target_step, assembling_version=assembling_version
+        )
+
+    async def select(self, **kwargs):
+        BaseSampler._validate_group_bounds(
+            kwargs["min_prompt_groups"], kwargs["max_prompt_groups"]
+        )
+        meta, num_groups = await super().select(**kwargs)
+        if meta is None:
+            # The pool is empty, so the filtered group is lost for good.
+            self.ctrl._step_assembler.credit_shortfall(None)
+        return meta, num_groups
+
+
+def test_train_pump_closes_a_ready_first_step_short_on_a_filtered_group(
+    monkeypatch,
+) -> None:
+    """End to end: an unstamped loss shrinks the step being assembled, not a later one."""
+    meta = KVBatchMeta(
+        partition_id="rollout_data",
+        task_name="train",
+        sample_ids=["sample-0"],
+        fields=[],
+        sequence_lengths=[1],
+        tags=_one_group_tags(1),
+    )
+    sampler = _ReadyFirstFilteringSampler(meta)
+    ctrl = _train_pump_controller(sampler=sampler)
+    sampler.ctrl = ctrl
+    # ceil(0.5 * 2) is 1, so closing on the one group it got is legal.
+    ctrl._async_cfg.rollout_failure.min_step_batch_fraction = 0.5
+    # Rollouts are still running, so the pump cannot fall back to the exhausted path:
+    # it has to act on the credit or wait on a group nobody is generating.
+    ctrl._rollout_exhausted.clear()
+    ctrl._sync_weights = AsyncMock(return_value=0)
+    ctrl._logger = MagicMock()
+    monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
+
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
+
+    assert ctrl._train_steps == 1
+    assert ctrl._consumed_samples == 1, "the step is what shrank, not the run"
+    train_metrics = ctrl._logger.log_metrics.call_args_list[0].args[0]
+    assert train_metrics["dropped_prompt_groups"] == 1
+    assert ctrl._rollout_runtime.batch_shortfall == {}, (
+        "pruned once the step it was charged to closed"
+    )
+
+
+def test_ready_first_replaces_a_filtered_group_then_shrinks_the_assembling_step() -> (
+    None
+):
+    """Dynamic sampling under ready_first: spare first, then the step being assembled."""
+    ctrl = _train_pump_controller(
+        sampler=ReadyFirstSampler(MagicMock(), max_staleness_versions=1)
+    )
+    ctrl._async_cfg.rollout_failure = SimpleNamespace(
+        min_step_batch_fraction=0.5,
+        on_dropped_prompt="replace",
+        max_replacement_attempts=1,
+    )
+    ctrl._rollout_runtime.replacement_reserve = deque(["spare0"])
+    ctrl._rollout_runtime.batch_shortfall = {}
+    ctrl._step_assembler._assembling_version = 4
+
+    assert ctrl._take_replacement(0) == "spare0"
+    assert ctrl._take_replacement(0) is None, "the pool is now empty"
+    ctrl._step_assembler.credit_shortfall(None)
+
+    assert ctrl._rollout_runtime.batch_shortfall == {4: 1}
+    assert ctrl._target_groups_for_step(4) == 1, "2 prompts per step, one lost"
+    assert ctrl._target_groups_for_step(5) == 2, "the next step is untouched"
+
+
+class _GatedUnstampedSampler(_FullStepSampler):
+    """A whole step in one chunk, from a gated sampler that stamps no step."""
+
+    uses_pooled_replacements = True
+    closes_short_at_exhaustion = False
+
+    def charge_step_for_lost_group(
+        self, *, target_step: int | None, assembling_version: int
+    ) -> int | None:
+        return assembling_version if target_step is None else target_step
+
+
+class _LosingTrainer(_NoOpTrainer):
+    """Loses a group of some later step while the chunk trains."""
+
+    def __init__(self) -> None:
+        self.ctrl = None
+
+    def train_microbatches_from_meta(
+        self, meta: KVBatchMeta, *, train_fields: tuple[str, ...]
+    ) -> None:
+        del meta, train_fields
+        self.ctrl._step_assembler.credit_shortfall(None)
+
+
+@pytest.mark.parametrize("when", ["training", "selection"])
+@pytest.mark.parametrize(
+    ("drops", "exhausted"),
+    [(1, False), (2, False), (3, False), (1, True), (2, True), (5, True)],
+)
+def test_unstamped_losses_preserve_selected_groups(
+    monkeypatch, when: str, drops: int, exhausted: bool
+) -> None:
+    """Concurrent losses fill unselected slots, including across an awaited claim."""
+
+    async def exercise() -> None:
+        loop = asyncio.get_running_loop()
+        first_optimizer_shortfalls = []
+        provisional_shortfalls = []
+
+        def lose() -> None:
+            for _ in range(drops):
+                ctrl._step_assembler.credit_shortfall(None, allow_short=exhausted)
+            provisional_shortfalls.append(dict(ctrl._rollout_runtime.batch_shortfall))
+
+        class Sampler(_EmptySampler):
+            uses_pooled_replacements = True
+            closes_short_at_exhaustion = False
+
+            def __init__(self) -> None:
+                self.policy = ReadyFirstSampler(MagicMock(), max_staleness_versions=1)
+                self.sizes = [3] + ([5 - drops] if drops < 5 else [])
+                self.index = 0
+
+            def charge_step_for_lost_group(self, *, target_step, assembling_version):
+                return self.policy.charge_step_for_lost_group(
+                    target_step=target_step, assembling_version=assembling_version
+                )
+
+            async def select(self, *, min_prompt_groups, max_prompt_groups, **kwargs):
+                if self.index == len(self.sizes):
+                    return None, 0
+                index = self.index
+                size = self.sizes[index]
+                assert min_prompt_groups <= size <= max_prompt_groups
+                self.index += 1
+                if index == 0 and when == "selection":
+                    await asyncio.sleep(0)
+                    lose()
+                    await asyncio.sleep(0)
+                return KVBatchMeta(
+                    partition_id="rollout_data",
+                    task_name="train",
+                    sample_ids=[f"{index}-{i}" for i in range(size)],
+                    fields=[],
+                    sequence_lengths=[1] * size,
+                    tags=[
+                        {GROUP_ID_TAG: f"{index}-{i}", "weight_version": 0}
+                        for i in range(size)
+                    ],
+                ), size
+
+        class Trainer(_NoOpTrainer):
+            def __init__(self) -> None:
+                self.chunks = 0
+
+            def train_microbatches_from_meta(self, meta, *, train_fields) -> None:
+                self.chunks += 1
+                if self.chunks == 1 and when == "training":
+                    credited = threading.Event()
+
+                    def apply() -> None:
+                        lose()
+                        credited.set()
+
+                    loop.call_soon_threadsafe(apply)
+                    assert credited.wait(timeout=3)
+
+            def finish_train_step(self) -> dict:
+                first_optimizer_shortfalls.append(
+                    dict(ctrl._rollout_runtime.batch_shortfall)
+                )
+                return {}
+
+        ctrl = _train_pump_controller(sampler=Sampler())
+        ctrl._trainer = Trainer()
+        ctrl._algo_cfg.num_prompts_per_step = 4
+        ctrl._algo_cfg.max_num_steps = 2
+        ctrl._async_cfg.min_groups_for_streaming_train = 3
+        ctrl._async_cfg.rollout_failure.min_step_batch_fraction = 0.5
+        ctrl._sync_weights = AsyncMock(return_value=0)
+        ctrl._logger = MagicMock()
+
+        await asyncio.wait_for(ctrl._train_pump(), timeout=3)
+
+        expected = {0: 1}
+        if drops > 1:
+            expected[1] = drops - 1
+        assert first_optimizer_shortfalls[0] == expected
+        assert sum(provisional_shortfalls[0].values()) == drops
+        assert ctrl._train_steps == 2
+        assert ctrl._consumed_samples == 8 - drops
+        assert len(first_optimizer_shortfalls) == (1 if drops == 5 else 2)
+        assert ctrl._rollout_runtime.batch_shortfall == {}
+        assert not ctrl._rollout_runtime.shortfall_reconciliation_pending
+        if exhausted and drops > 1:
+            assert {0, 1} <= ctrl._rollout_runtime.steps_allowed_short
+
+    monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("policy", ["stamped", "windowed", "custom"])
+def test_selection_reconciliation_preserves_sampler_charge_policy(
+    monkeypatch, policy: str
+) -> None:
+    """Only the sampler's accounting cursor changes; explicit destinations remain."""
+    meta = KVBatchMeta(
+        partition_id="rollout_data",
+        task_name="train",
+        sample_ids=["sample-0"],
+        fields=[],
+        sequence_lengths=[1],
+        tags=_one_group_tags(1),
+    )
+
+    class Sampler(_ChunkedSampler):
+        uses_pooled_replacements = True
+        closes_short_at_exhaustion = False
+
+        def charge_step_for_lost_group(self, *, target_step, assembling_version):
+            if policy == "windowed":
+                return None
+            if policy == "stamped":
+                return target_step
+            return 7
+
+        async def select(self, **kwargs):
+            if self._remaining == 2:
+                await asyncio.sleep(0)
+                for _ in range(2):
+                    ctrl._step_assembler.credit_shortfall(
+                        7 if policy == "stamped" else None
+                    )
+            return await super().select(**kwargs)
+
+    ctrl = _train_pump_controller(sampler=Sampler(meta, chunks=2))
+    ctrl._sync_weights = AsyncMock(return_value=0)
+    ctrl._logger = MagicMock()
+    monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
+
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=3))
+
+    assert ctrl._train_steps == 1
+    assert ctrl._consumed_samples == 2
+    assert ctrl._rollout_runtime.batch_shortfall == (
+        {} if policy == "windowed" else {7: 2}
+    )
+
+
+@pytest.mark.parametrize("reconciles", [True, False])
+@pytest.mark.parametrize("allow_short", [True, False])
+def test_a_loss_racing_selection_defers_only_under_reconciliation(
+    reconciles: bool, allow_short: bool
+) -> None:
+    """A loss that races an awaited selection charges its step immediately; only a
+    reconciling sampler also collects the credit and defers the snapshot."""
+
+    class Sampler(_EmptySampler):
+        uses_pooled_replacements = True
+        closes_short_at_exhaustion = False
+        requires_shortfall_reconciliation = reconciles
+
+        def charge_step_for_lost_group(self, *, target_step, assembling_version):
+            return assembling_version if target_step is None else target_step
+
+    ctrl = _train_pump_controller(sampler=Sampler())
+    asm = ctrl._step_assembler
+    asm.begin_step(0)
+    # The controller arms a credit sink before awaiting select(), so a racing
+    # loss is collected rather than lost (single_controller.py).
+    asm.step_assembly.selection_credits = []
+
+    asm.credit_shortfall(None, allow_short=allow_short)
+
+    # Immediate in both cases: the step is charged, and permitted short when exhausted.
+    assert ctrl._rollout_runtime.batch_shortfall == {0: 1}
+    assert (0 in ctrl._rollout_runtime.steps_allowed_short) == allow_short
+
+    # Credit collection, pending state and snapshot deferral only for a reconciler.
+    if reconciles:
+        assert asm.step_assembly.selection_credits == [
+            ShortfallCredit(None, 0, allow_short)
+        ]
+        assert ctrl._rollout_runtime.shortfall_reconciliation_pending
+    else:
+        assert asm.step_assembly.selection_credits == []
+        assert not ctrl._rollout_runtime.shortfall_reconciliation_pending
+
+
+def test_a_group_lost_while_the_last_chunk_trains_counts_toward_the_next_step(
+    monkeypatch,
+) -> None:
+    """Charged to this step it would be pruned with it, and the next would stall."""
+    meta = KVBatchMeta(
+        partition_id="rollout_data",
+        task_name="train",
+        sample_ids=["sample-0", "sample-1"],
+        fields=[],
+        sequence_lengths=[1, 1],
+        tags=_one_group_tags(2),
+    )
+    ctrl = _train_pump_controller(sampler=_GatedUnstampedSampler(meta))
+    trainer = _LosingTrainer()
+    trainer.ctrl = ctrl
+    ctrl._trainer = trainer
+    ctrl._sync_weights = AsyncMock(return_value=1)
+    ctrl._logger = MagicMock()
+    monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
+
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
+
+    assert ctrl._train_steps == 1
+    assert ctrl._rollout_runtime.batch_shortfall == {1: 1}, (
+        "step 1 is the one now short a group"
+    )
 
 
 @pytest.mark.parametrize("credit_in_evict", [False, True])
@@ -2758,6 +3836,7 @@ def test_train_pump_requests_and_fetches_only_required_logprobs(
     if single_forward_cispo:
         cfg = _grpo_master_config(tmp_path)
         cfg.policy["generation"]["backend"] = "vllm"
+        cfg.policy["generation"]["vllm_cfg"] = {"http_api_server_count": 1}
         cfg.async_rl.sampler = ReadyFirstSamplerConfig()
         cfg.loss_fn = ClippedPGLossConfig(
             use_cispo=True,
@@ -2776,7 +3855,7 @@ def test_train_pump_requests_and_fetches_only_required_logprobs(
         reference_logprobs_required = stage_cfg.reference_logprobs_required
     ctrl._policy_logprobs_required = policy_logprobs_required
     ctrl._reference_logprobs_required = reference_logprobs_required
-    ctrl._train_fields = single_controller._train_fields_for_step(
+    ctrl._train_fields = _train_fields_for_step(
         policy_logprobs_required=policy_logprobs_required,
         reference_logprobs_required=reference_logprobs_required,
         sampler_head_required=False,
@@ -2885,10 +3964,97 @@ def test_train_pump_logs_nonzero_stale_group_metrics(monkeypatch) -> None:
 
     asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
 
-    ctrl._sync_weights.assert_awaited_once_with(calibration_data=None)
+    ctrl._sync_weights.assert_awaited_once_with(
+        calibration_data=None, reopen_rollouts=True
+    )
     train_metrics = ctrl._logger.log_metrics.call_args_list[0].args[0]
     assert train_metrics["evicted_stale_prompt_groups"] == 2
     assert train_metrics["aborted_stale_inflight_groups"] == 1
+
+
+@pytest.mark.parametrize("valid_ready_version", [True, False])
+def test_train_pump_logs_group_staleness_before_the_weight_update(
+    monkeypatch, caplog, valid_ready_version: bool
+) -> None:
+    metas = [
+        KVBatchMeta(
+            partition_id="rollout_data",
+            task_name="train",
+            sample_ids=["fresh_g0", "fresh_g1", "fresh_g2"],
+            fields=[],
+            sequence_lengths=[1, 1, 1],
+            tags=[
+                {
+                    "weight_version": 5,
+                    GROUP_ID_TAG: "fresh",
+                    "rollout_category": "ifbench",
+                    "ready_weight_version": 5,
+                }
+            ]
+            * 3,
+        ),
+        KVBatchMeta(
+            partition_id="rollout_data",
+            task_name="train",
+            sample_ids=["old_g0"],
+            fields=[],
+            sequence_lengths=[1],
+            tags=[
+                {
+                    "weight_version": 3,
+                    GROUP_ID_TAG: "old",
+                    "rollout_category": "code",
+                    "ready_weight_version": 4 if valid_ready_version else 7,
+                }
+            ],
+        ),
+    ]
+    ctrl = _train_pump_controller(sampler=_SequenceSampler(metas))
+    ctrl._async_cfg.log_staleness_buckets = True
+    ctrl._trainer_version = 5
+    ctrl._sync_weights = AsyncMock(return_value=0)
+    ctrl._logger = MagicMock()
+    monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
+
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
+
+    calls = ctrl._logger.log_metrics.call_args_list
+    staleness_calls = [
+        (index, call)
+        for index, call in enumerate(calls)
+        if "staleness/skipped" in call.args[0]
+    ]
+    assert ctrl._trainer_version == 6
+    assert len(staleness_calls) == 1
+    index, call = staleness_calls[0]
+    metrics = call.args[0]
+    assert call.kwargs == {"step": 1}
+    if not valid_ready_version:
+        assert "Skipping staleness metrics" in caplog.text
+        assert metrics == {"staleness/skipped": 1.0}
+        ctrl._sync_weights.assert_awaited_once()
+        return
+    assert metrics["staleness/skipped"] == 0.0
+    assert metrics["staleness/total/mean"] == 1
+    assert metrics["staleness/total/variance"] == 1
+    assert metrics["staleness/total/num_groups"] == 2
+    assert metrics["staleness/total/count_0"] == 1
+    assert metrics["staleness/total/count_2"] == 1
+    assert metrics["staleness/category/ifbench/total/count_0"] == 1
+    assert metrics["staleness/category/ifbench/total/num_groups"] == 1
+    assert metrics["staleness/category/code/total/num_groups"] == 1
+    assert metrics["staleness/pre_queue/count_0"] == 1
+    assert metrics["staleness/pre_queue/count_1"] == 1
+    assert metrics["staleness/in_queue/count_0"] == 1
+    assert metrics["staleness/in_queue/count_1"] == 1
+    assert metrics["staleness/category/code/total/count_2"] == 1
+    assert metrics["staleness/category/code/pre_queue/count_1"] == 1
+    assert metrics["staleness/category/code/in_queue/count_1"] == 1
+    assert metrics["staleness/decomposition/frac_known"] == 1
+    assert not any(key.endswith("/distribution") for key in metrics)
+    assert index < next(
+        i for i, log_call in enumerate(calls) if log_call.kwargs.get("step_finished")
+    )
 
 
 def test_train_pump_aggregates_selected_rollout_metrics_across_chunks(
@@ -2955,10 +4121,25 @@ def test_run_pumps_snapshots_generation_before_dispatch(
     controller_cls = SingleControllerActor.__ray_metadata__.modified_class
     ctrl = controller_cls.__new__(controller_cls)
     ctrl._environment_checkpoint = SimpleNamespace(check_startup=AsyncMock())
+    ctrl._sampler = _EmptySampler()
     ctrl._weight_synchronizer = SimpleNamespace(is_stale=False)
-    ctrl._rollout_manager = SimpleNamespace(set_weight_version=MagicMock())
+    ctrl._rollout_manager = SimpleNamespace(
+        set_weight_version=MagicMock(), set_tally_step_provider=MagicMock()
+    )
     ctrl._trainer_version = 0
     ctrl._rollout_restorer = SimpleNamespace(restore=AsyncMock(return_value=False))
+    ctrl._trainer_warmup_kwargs = None
+    ctrl._algo_cfg = GRPOConfig(val_period=0)
+    ctrl._train_steps = 0
+    ctrl._trainer_warmup_task = None
+    ctrl._engine_supervisor = None
+    ctrl._finalizer_actors = []
+    ctrl._storage_units = ()
+    ctrl._rollout_trace = MagicMock()
+    ctrl._train_data_dump = None
+    ctrl._finish_pending_save = AsyncMock()
+    ctrl._logger = MagicMock()
+    ctrl._checkpointer = MagicMock()
     events = []
 
     def snapshot() -> None:
@@ -2978,6 +4159,204 @@ def test_run_pumps_snapshots_generation_before_dispatch(
         asyncio.run(ctrl._run_pumps())
 
     assert events == ["snapshot", "dispatch"]
+
+
+@pytest.mark.parametrize(
+    ("train_fails", "resume_step", "stop_at_start"),
+    [(False, 0, False), (True, 0, False), (False, 0, True), (False, 1, False)],
+)
+def test_run_pumps_releases_environment_state_after_checkpoint_shutdown(
+    monkeypatch, train_fails: bool, resume_step: int, stop_at_start: bool
+) -> None:
+    """The last release must keep only the checkpoints left once pruning has finished."""
+    controller_cls = SingleControllerActor.__ray_metadata__.modified_class
+    ctrl = controller_cls.__new__(controller_cls)
+    events: list[str] = []
+
+    async def train_pump() -> None:
+        if train_fails:
+            raise RuntimeError("train pump failed")
+
+    async def forever() -> None:
+        await asyncio.Event().wait()
+
+    async def release_environment_state() -> None:
+        events.append("release")
+
+    ctrl._environment_checkpoint = SimpleNamespace(check_startup=AsyncMock())
+    ctrl._sampler = _EmptySampler()
+    ctrl._weight_synchronizer = SimpleNamespace(is_stale=False, shutdown=MagicMock())
+    ctrl._rollout_manager = SimpleNamespace(
+        set_weight_version=MagicMock(), set_tally_step_provider=MagicMock()
+    )
+    ctrl._trainer_version = 0
+    ctrl._train_steps = resume_step
+    ctrl._algo_cfg = SimpleNamespace(val_at_start=stop_at_start or bool(resume_step))
+    ctrl._run_validation = AsyncMock(return_value={"accuracy": 1.0})
+    ctrl._should_early_stop = MagicMock(return_value=stop_at_start)
+    ctrl._rollout_restorer = SimpleNamespace(restore=AsyncMock(return_value=False))
+    ctrl._trainer_warmup_kwargs = None
+    ctrl._trainer_warmup_task = None
+    ctrl._gen = SimpleNamespace(snapshot_step_metrics=MagicMock())
+    ctrl._master_config = SimpleNamespace(
+        rollout_checkpointing=SimpleNamespace(telemetry_interval_s=None)
+    )
+    ctrl._gen_fleet = None
+    ctrl._engine_supervisor = None
+    ctrl._finalizer_actors = []
+    ctrl._storage_units = []
+    ctrl._rollout_trace = SimpleNamespace(close=MagicMock())
+    ctrl._train_data_dump = None
+    ctrl._logger = SimpleNamespace(finish=MagicMock())
+    ctrl._finish_pending_save = AsyncMock()
+    ctrl._checkpointer = SimpleNamespace(
+        shutdown=lambda: events.append("checkpointer shutdown")
+    )
+    ctrl._rollout_snapshots = SimpleNamespace(
+        release_environment_state=release_environment_state
+    )
+    ctrl._train_pump = train_pump
+    ctrl._rollout_pump = forever
+    ctrl._stall_watchdog_pump = forever
+    monkeypatch.setattr(single_controller, "rollout_snapshots_enabled", lambda _: False)
+    monkeypatch.setattr(single_controller, "stop_storage_units", AsyncMock())
+
+    if train_fails:
+        with pytest.raises(RuntimeError, match="train pump failed"):
+            asyncio.run(asyncio.wait_for(ctrl._run_pumps(), timeout=5))
+    else:
+        asyncio.run(asyncio.wait_for(ctrl._run_pumps(), timeout=5))
+
+    assert ctrl._run_validation.await_count == int(stop_at_start)
+    if stop_at_start:
+        ctrl._should_early_stop.assert_called_once_with({"accuracy": 1.0}, initial=True)
+    assert events == ["checkpointer shutdown", "release"]
+
+
+class _RowDataPlane(_NoOpDataPlane):
+    """Rows keyed by sample id, so each chunk's advantage stage reads its own."""
+
+    def __init__(self, rows: dict[str, dict[str, torch.Tensor]]) -> None:
+        self.rows = rows
+
+    def get_samples(self, *, sample_ids, select_fields, **kwargs) -> TensorDict:
+        del kwargs
+        return TensorDict(
+            {
+                name: torch.stack([self.rows[sid][name] for sid in sample_ids])
+                for name in select_fields
+            },
+            batch_size=[len(sample_ids)],
+        )
+
+    def put_samples(self, *, sample_ids, fields, **kwargs) -> None:
+        del kwargs
+        for row, sid in enumerate(sample_ids):
+            for name in fields.keys():
+                self.rows[sid][name] = fields[name][row].clone()
+
+
+def test_train_pump_logs_row_stats_once_per_step_and_resets_them(
+    monkeypatch,
+) -> None:
+    """Two steps of two one-group chunks: each step logs only its own rows."""
+    # (reward, mask_sample flag, sequence length) per row, one list per group.
+    groups = [
+        [(1.0, False, 30), (0.0, True, 8)],  # step 1: mixed only via the masked row
+        [(1.0, False, 20), (1.0, False, 8)],  # step 1: all pass
+        [(0.0, False, 8), (0.0, False, 8)],  # step 2: all fail
+        [(1.0, False, 8), (0.0, False, 8)],  # step 2: mixed
+    ]
+    rows: dict[str, dict[str, torch.Tensor]] = {}
+    metas = []
+    for group, members in enumerate(groups):
+        sample_ids = [f"g{group}-{member}" for member in range(len(members))]
+        for sid, (reward, flagged, length) in zip(sample_ids, members):
+            rows[sid] = {
+                "total_reward": torch.tensor(reward),
+                "token_mask": torch.tensor([0.0, 1.0, 1.0]),
+                "sample_mask": torch.tensor(1.0),
+                "mask_sample": torch.tensor(flagged),
+                "truncated": torch.tensor(False),
+                "input_lengths": torch.tensor(length),
+            }
+        metas.append(
+            KVBatchMeta(
+                partition_id="rollout_data",
+                task_name="train",
+                sample_ids=sample_ids,
+                fields=[],
+                sequence_lengths=[3] * len(members),
+                extra_info={
+                    ROLLOUT_METRICS: [{"mask_rules/eval_incomplete_rate": 0.5}]
+                },
+                tags=[
+                    {"weight_version": 0, GROUP_ID_TAG: f"group-{group}"}
+                    for _ in members
+                ],
+            )
+        )
+
+    ctrl = _train_pump_controller(sampler=_SequenceSampler(metas))
+    algo = GRPOConfig(
+        num_prompts_per_step=2,
+        num_generations_per_prompt=2,
+        max_num_steps=2,
+        seq_logprob_error_threshold=None,
+    )
+    ctrl._master_config.grpo = ctrl._algo_cfg = algo
+    ctrl._advantage_estimator = _MaskRecordingAdvantageEstimator()
+    ctrl._dp_client = _RowDataPlane(rows)
+    _stamp_advantage_stage_config(ctrl)
+    ctrl._max_total_sequence_length = 32
+    ctrl._rollout_manager.pop_mask_rule_metrics = MagicMock(
+        side_effect=[
+            {
+                "mask_rules/rollouts_seen": 4.0,
+                "mask_rules/eval_incomplete_reward_mean": 0.0,
+            },
+            {},
+        ]
+    )
+    ctrl._sync_weights = AsyncMock(return_value=0)
+    ctrl._logger = MagicMock()
+    monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
+
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=5.0))
+
+    assert ctrl._train_steps == 2
+    step_1, step_2 = (
+        call.args[0]
+        for call in ctrl._logger.log_metrics.call_args_list
+        if call.kwargs.get("prefix") == "train"
+    )
+    # Step 1: the flagged row does not train but still votes (include).
+    assert step_1["masking/rows"] == 4.0
+    assert step_1["masking/env_flag_rows"] == 1.0
+    assert step_1["masking/trained_rows"] == 3.0
+    assert step_1["masking/reinstated_rows"] == 1.0
+    assert step_1["masking/groups"] == 2.0
+    assert step_1["groups/count"] == 2.0
+    assert step_1["groups/mixed_count"] == 1.0
+    # Two of the three trained rows sit in the all-pass group.
+    assert step_1["groups/zero_advantage_sample_frac"] == pytest.approx(2 / 3)
+    assert step_1["gen_tokens/mean"] == 2.0
+    # Only the 30-token row is above 90 % of max_total_sequence_length (32).
+    assert step_1["seq_len/frac_above_90pct_ctx"] == pytest.approx(1 / 3)
+    # Both rule-metric families reach the step: per-group rates and step totals.
+    assert step_1["mask_rules/eval_incomplete_rate"] == 0.5
+    assert step_1["mask_rules/rollouts_seen"] == 4.0
+    assert step_1["mask_rules/eval_incomplete_reward_mean"] == 0.0
+    # Step 2 starts from empty accumulators: nothing is carried over from step 1.
+    assert step_2["masking/rows"] == 4.0
+    assert step_2["masking/env_flag_rows"] == 0.0
+    assert step_2["masking/trained_rows"] == 4.0
+    assert step_2["masking/groups"] == 2.0
+    assert step_2["groups/count"] == 2.0
+    assert step_2["groups/mixed_count"] == 1.0
+    assert step_2["seq_len/frac_above_90pct_ctx"] == 0.0
+    assert "mask_rules/rollouts_seen" not in step_2
+    assert ctrl._rollout_manager.pop_mask_rule_metrics.call_count == 2
 
 
 @pytest.mark.parametrize("dies_in", [None, "get_step_metrics"])
@@ -3132,7 +4511,9 @@ def test_train_pump_chunked_step_by_engine_regime(
         assert ctrl._rollout_permitted.is_set()
         assert sampler.select_bounds[0] == (1, 2)
         ctrl._rollout_manager.suspend_request_deadlines.assert_not_called()
-    ctrl._sync_weights.assert_awaited_once_with(calibration_data=None)
+    ctrl._sync_weights.assert_awaited_once_with(
+        calibration_data=None, reopen_rollouts=True
+    )
 
 
 def test_train_pump_does_not_offload_the_policy_on_a_grpo_run(monkeypatch) -> None:
@@ -3160,6 +4541,124 @@ def test_train_pump_does_not_offload_the_policy_on_a_grpo_run(monkeypatch) -> No
     assert "policy.offload_to_cpu" not in calls
 
 
+class _OverfilledSampler(_EmptySampler):
+    """A buffer generation has already raced far ahead of the trainer.
+
+    Grants whatever the pump asks for, up to what is ready. That is the part of
+    the sampler contract the cap depends on: the only thing standing between a
+    full buffer and a single step-sized dispatch is the bound the pump passes
+    in, so a fake that returns a fixed size cannot show the cap working.
+    """
+
+    def __init__(self, meta: KVBatchMeta, ready: int) -> None:
+        self._meta = meta
+        self.ready = ready
+        self.select_bounds: list[tuple[int, int]] = []
+        self.chunks: list[int] = []
+
+    async def select(self, **kwargs):
+        min_prompt_groups = kwargs["min_prompt_groups"]
+        max_prompt_groups = kwargs["max_prompt_groups"]
+        self.select_bounds.append((min_prompt_groups, max_prompt_groups))
+        if self.ready < min_prompt_groups:
+            return None, 0
+        granted = min(self.ready, max_prompt_groups)
+        self.ready -= granted
+        self.chunks.append(granted)
+        return self._meta, granted
+
+
+def _chunk_cap_controller(
+    monkeypatch, *, cap: int | None, num_prompts: int, floor: int, ready: int = 8
+):
+    """A pump over a buffer holding ``ready`` groups the trainer has not taken."""
+    meta = KVBatchMeta(
+        partition_id="rollout_data",
+        task_name="train",
+        sample_ids=["sample-0"],
+        fields=[],
+        sequence_lengths=[1],
+        tags=_one_group_tags(1),
+    )
+    sampler = _OverfilledSampler(meta, ready=ready)
+    ctrl = _train_pump_controller(sampler=sampler)
+    ctrl._algo_cfg.num_prompts_per_step = num_prompts
+    ctrl._async_cfg.min_groups_for_streaming_train = floor
+    ctrl._async_cfg.max_groups_for_streaming_train = cap
+    ctrl._policy_logprobs_required = False
+    ctrl._reference_logprobs_required = False
+    ctrl._trainer = _OrderRecordingTrainer([])
+    ctrl._sync_weights = AsyncMock(return_value=1)
+    ctrl._logger = MagicMock()
+    monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
+    return ctrl, sampler
+
+
+def test_an_uncapped_pump_swallows_a_generation_lead_in_one_chunk(
+    monkeypatch,
+) -> None:
+    """The behaviour the cap exists to bound, stated as the baseline.
+
+    Training is slow, so generation has run 64 groups ahead of an 8-group step.
+    Uncapped, the first select asks for the whole outstanding step and the
+    buffer can satisfy it, so the step is one chunk and the trainers and
+    advantage stage materialize all 8 groups' rows together.
+    """
+    ctrl, sampler = _chunk_cap_controller(
+        monkeypatch, cap=None, num_prompts=8, floor=2, ready=64
+    )
+
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
+
+    assert sampler.chunks == [8]
+    assert ctrl._train_steps == 1
+
+
+def test_a_capped_pump_takes_only_the_cap_from_an_overfilled_buffer(
+    monkeypatch,
+) -> None:
+    """Same lead, capped: the chunk size is the cap, not what is available.
+
+    The buffer can hand over the whole step on the first select and is asked for
+    the cap instead, so no single dispatch carries more than the cap's rows. The
+    lead itself is untouched -- the step still consumes exactly
+    ``num_prompts_per_step`` groups, so capping changes how much is materialized
+    at once, not how much the step trains on.
+    """
+    ctrl, sampler = _chunk_cap_controller(
+        monkeypatch, cap=2, num_prompts=8, floor=2, ready=64
+    )
+
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
+
+    assert sampler.chunks == [2, 2, 2, 2]
+    assert max(upper for _, upper in sampler.select_bounds) == 2
+    assert sampler.ready == 64 - 8
+    assert ctrl._train_steps == 1
+
+
+def test_a_capped_chunk_keeps_its_floor_and_still_closes_an_uneven_step(
+    monkeypatch,
+) -> None:
+    """A cap bounds the chunk without costing the floor or stranding the tail.
+
+    The floor rides along on every full chunk, so a capped run still waits for a
+    worthwhile batch rather than streaming single groups. The last chunk of an
+    uneven step is smaller than the floor, and only there does the clamp fire,
+    so the step still closes instead of waiting for groups that will not come.
+    """
+    ctrl, sampler = _chunk_cap_controller(
+        monkeypatch, cap=2, num_prompts=3, floor=2, ready=64
+    )
+
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
+
+    # Full chunk carries the configured floor; the 1-group tail clamps it down.
+    assert sampler.select_bounds == [(2, 2), (1, 1)]
+    assert sampler.chunks == [2, 1]
+    assert ctrl._train_steps == 1
+
+
 # ── PPO ────────────────────────────────────────────────────────────────────
 
 
@@ -3172,31 +4671,36 @@ class _NoOpValue:
     def __init__(self, calls: list[str] | None = None, prefix: str = "") -> None:
         self.calls: list[str] = [] if calls is None else calls
         self._prefix = prefix
+        self.resident_calls: list[tuple[str, bool]] = []
+        self._keep_resident = False
         self.trained_sample_ids: list[list[str]] = []
 
     def _record(self, name: str) -> None:
         self.calls.append(f"{self._prefix}{name}")
 
     def prepare_for_inference(self) -> None:
+        self.resident_calls.append(("prepare_for_inference", self._keep_resident))
         self._record("prepare_for_inference")
 
-    def get_values_from_meta(self, meta: KVBatchMeta) -> None:
+    def get_values_from_meta(self, meta: KVBatchMeta, **kwargs) -> None:
         del meta
         self._record("get_values_from_meta")
 
     def finish_inference(self) -> None:
+        self.resident_calls.append(("finish_inference", self._keep_resident))
         self._record("finish_inference")
 
     def prepare_for_training(self) -> None:
+        self.resident_calls.append(("prepare_for_training", self._keep_resident))
         self._record("prepare_for_training")
 
-    def begin_train_step(self, loss_fn) -> None:
+    def begin_train_step(self, loss_fn, **kwargs) -> None:
         self._record("begin_train_step")
 
     def train_microbatches_from_meta(self, meta: KVBatchMeta) -> None:
         self._record("train_microbatches_from_meta")
 
-    def train_from_meta(self, meta: KVBatchMeta, loss_fn) -> dict:
+    def train_from_meta(self, meta: KVBatchMeta, loss_fn, **kwargs) -> dict:
         self.trained_sample_ids.append(meta.sample_ids)
         self._record("train_from_meta")
         return {
@@ -3217,6 +4721,7 @@ class _NoOpValue:
         }
 
     def finish_training(self) -> None:
+        self.resident_calls.append(("finish_training", self._keep_resident))
         self._record("finish_training")
 
 
@@ -3240,6 +4745,7 @@ def _ppo_train_pump_controller(
     ctrl._value_loss_fn = MagicMock(name="value_loss_fn")
     ctrl._master_config.grpo = None
     ctrl._master_config.ppo = PPOConfig.model_construct(
+        val_period=0,
         num_prompts_per_step=1,
         max_num_steps=1,
         policy_training_start_step=policy_training_start_step,
@@ -3273,6 +4779,53 @@ def test_whole_batch_value_mode_replays_all_chunks_per_critic_epoch() -> None:
     assert value.trained_sample_ids == [
         ["sample-0", "sample-1"],
         ["sample-0", "sample-1"],
+    ]
+
+
+class _PrivilegedValue(_NoOpValue):
+    """Records the privilege kwargs each critic call receives."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.privilege_kwargs: list[tuple[str, dict]] = []
+
+    def get_values_from_meta(self, meta: KVBatchMeta, **kwargs) -> None:
+        self.privilege_kwargs.append(("forward", kwargs))
+        super().get_values_from_meta(meta)
+
+    def train_from_meta(self, meta: KVBatchMeta, loss_fn, **kwargs) -> dict:
+        self.privilege_kwargs.append(("train", kwargs))
+        return super().train_from_meta(meta, loss_fn)
+
+
+def test_privileged_value_calls_carry_the_batch_prefixes() -> None:
+    # Without these kwargs the critic would train and predict blind, silently.
+    first_meta = _single_group_meta()
+    second_meta = _single_group_meta()
+    second_meta.sample_ids = ["sample-1"]
+    controller, value = _ppo_train_pump_controller(
+        sampler=_OneThenEmptySampler(first_meta),
+        value=_PrivilegedValue(),
+        value_training_mode="whole_batch",
+    )
+    controller._privilege_store = MagicMock()
+    controller._privilege_store.prefixes_for.side_effect = lambda meta: {
+        "instance": tuple(meta.sample_ids)
+    }
+
+    asyncio.run(controller._value_stage(first_meta))
+    asyncio.run(controller._value_train_epochs([first_meta, second_meta], num_epochs=1))
+
+    assert value.privilege_kwargs == [
+        ("forward", {"privilege_prefixes": {"instance": ("sample-0",)}}),
+        (
+            "train",
+            {
+                "gbs": None,
+                "train_fields": DP_VALUE_TRAIN_FIELDS,
+                "privilege_prefixes": {"instance": ("sample-0", "sample-1")},
+            },
+        ),
     ]
 
 
@@ -3342,6 +4895,45 @@ def test_train_pump_parks_the_policy_on_cpu_across_the_critic_stages(
         "critic.train_microbatches_from_meta",
         "critic.finish_train_step",
         "critic.finish_training",
+    ]
+
+
+@pytest.mark.parametrize("policy_logprobs_required", [False, True])
+def test_dedicated_value_keeps_both_models_resident_during_ppo_step(
+    monkeypatch, policy_logprobs_required
+) -> None:
+    meta = _single_group_meta()
+    calls: list[str] = []
+    value = _NoOpValue(calls=calls, prefix="critic.")
+    ctrl, _ = _ppo_train_pump_controller(
+        sampler=_OneThenEmptySampler(meta), value=value
+    )
+    ctrl._value_dedicated = True
+    value._keep_resident = True
+    ctrl._policy_logprobs_required = policy_logprobs_required
+    trainer = _OrderRecordingTrainer(calls)
+    trainer.prepare_for_lp_inference = MagicMock(wraps=trainer.prepare_for_lp_inference)
+    trainer.offload_to_cpu = MagicMock(wraps=trainer.offload_to_cpu)
+    trainer.finish_inference = MagicMock(wraps=trainer.finish_inference)
+    ctrl._trainer = trainer
+    ctrl._advantage_stage = AsyncMock(return_value=(meta, True))
+    monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
+
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=1.0))
+
+    trainer.offload_to_cpu.assert_not_called()
+    trainer.finish_inference.assert_not_called()
+    if policy_logprobs_required:
+        trainer.prepare_for_lp_inference.assert_called_once_with(
+            keep_train_buffers=True
+        )
+    else:
+        trainer.prepare_for_lp_inference.assert_not_called()
+    assert value.resident_calls == [
+        ("prepare_for_inference", True),
+        ("finish_inference", True),
+        ("prepare_for_training", True),
+        ("finish_training", True),
     ]
 
 
@@ -3475,7 +5067,9 @@ def test_train_pump_freezes_the_policy_during_critic_warmup(
         # closed; the sync (mocked -- the real one reopens the gate) is the wake.
         assert stand_downs == [False]
         ctrl._rollout_manager.suspend_request_deadlines.assert_called_once()
-        ctrl._sync_weights.assert_awaited_once_with(calibration_data=None)
+        ctrl._sync_weights.assert_awaited_once_with(
+            calibration_data=None, reopen_rollouts=True
+        )
     else:
         ctrl._sync_weights.assert_not_awaited()
         ctrl._rollout_manager.suspend_request_deadlines.assert_not_called()
@@ -3692,7 +5286,7 @@ class _StreamingPPOValue(_NoOpValue):
         self.inference_prepared = True
         super().prepare_for_inference()
 
-    def get_values_from_meta(self, meta: KVBatchMeta) -> None:
+    def get_values_from_meta(self, meta: KVBatchMeta, **kwargs) -> None:
         assert self.inference_prepared
         super().get_values_from_meta(meta)
 
@@ -3705,9 +5299,9 @@ class _StreamingPPOValue(_NoOpValue):
         assert not self.inference_prepared
         super().prepare_for_training()
 
-    def train_from_meta(self, meta: KVBatchMeta, loss_fn) -> dict:
+    def train_from_meta(self, meta: KVBatchMeta, loss_fn, **kwargs) -> dict:
         self.trained_metas.append(meta)
-        return super().train_from_meta(meta, loss_fn)
+        return super().train_from_meta(meta, loss_fn, **kwargs)
 
 
 class _StreamingPPODataPlane(_NoOpDataPlane):
@@ -3807,6 +5401,25 @@ def test_streaming_ppo_split_value_replays_each_chunk_per_epoch(
     assert "critic.train_from_meta" not in calls
     assert calls.index("refit") < calls.index("critic.begin_train_step")
     assert controller._trainer_version == controller._train_steps == 1
+
+
+def test_streaming_ppo_dedicated_value_keeps_policy_resident(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    controller, metas, calls = _streaming_ppo_controller(monkeypatch)
+    controller._value_dedicated = True
+    controller._value._keep_resident = True
+
+    asyncio.run(asyncio.wait_for(controller._train_pump(), timeout=1.0))
+
+    assert calls.count("critic.get_values_from_meta") == len(metas)
+    assert calls.count("policy.train_microbatches_from_meta") == len(metas)
+    assert "policy.pause_train_step_with_offloading" not in calls
+    assert "policy.offload_to_cpu" not in calls
+    assert controller._value.resident_calls == [
+        ("prepare_for_inference", True),
+        ("finish_inference", True),
+    ] * len(metas) + [("prepare_for_training", True), ("finish_training", True)]
 
 
 @pytest.mark.parametrize("warmup", [False, True])
@@ -3940,6 +5553,8 @@ def test_streaming_ppo_tail_aware_wait_preserves_prep_and_full_batch_update(
     ]
 
     class ClaimBuffer:
+        queue_recycle_enabled = False
+
         def __init__(self) -> None:
             self.meta_list: list[KVBatchMeta] = []
             self.target_step_list: list[int] = []
@@ -3964,7 +5579,9 @@ def test_streaming_ppo_tail_aware_wait_preserves_prep_and_full_batch_update(
         def training_owned_group_ids(self) -> set[str]:
             return set(self.owned)
 
-        def release_training_claims(self, group_ids: list[str]) -> None:
+        def release_training_claims(
+            self, group_ids: list[str], *, completed_version: int
+        ) -> None:
             assert set(group_ids) == self.owned
             assert "critic.finish_training" in calls
             self.owned.clear()
@@ -4138,7 +5755,7 @@ def test_full_batch_ppo_keeps_shared_generation_asleep_until_critic_finishes(
     ctrl._rollout_permitted = asyncio.Event()
     ctrl._rollout_permitted.set()
 
-    async def wake_generation(*, calibration_data) -> int:
+    async def wake_generation(*, calibration_data, reopen_rollouts) -> int:
         assert calibration_data is None
         assert "critic.finish_training" in calls
         calls.append("generation_wake")
@@ -4179,13 +5796,14 @@ def test_ppo_checkpoint_saves_both_updates_without_repeating_early_refit(
         ctrl, metas, calls = _streaming_ppo_controller(monkeypatch)
     else:
         ctrl, metas, calls = _full_batch_ppo_controller(monkeypatch, policy_epochs=3)
-    ctrl._master_config.checkpointing["enabled"] = True
+    ctrl._master_config.checkpointing.enabled = True
 
     async def save_checkpoint(metrics: dict, **kwargs: bool) -> None:
         assert kwargs == {
             "is_policy_training_step": True,
             "is_final_checkpoint": True,
             "publish_now": False,
+            "val_metrics": None,
         }
         assert "critic.finish_training" in calls
         assert len(ctrl._dp_client.cleared_ids) == len(metas)
@@ -4320,6 +5938,7 @@ def test_streaming_ppo_aligns_complete_groups_to_both_model_dp_sizes(
                 policy=ctrl._master_config.policy,
                 value=ctrl._master_config.value,
                 async_rl=ctrl._async_cfg,
+                token_capture=SimpleNamespace(forest=SimpleNamespace(enabled=False)),
             ),
             policy_dp,
             value_dp,
@@ -4374,6 +5993,7 @@ def test_streaming_ppo_rejects_unshardable_full_batch_during_setup(
                 policy=ctrl._master_config.policy,
                 value=ctrl._master_config.value,
                 async_rl=ctrl._async_cfg,
+                token_capture=SimpleNamespace(forest=SimpleNamespace(enabled=False)),
             ),
             8,
             4,
@@ -4473,6 +6093,7 @@ def test_streaming_ppo_advantage_stage_normalizes_each_chunk_independently(
                 "token_mask": torch.tensor([[0.0, 1.0], [0.0, 1.0]]),
                 "sample_mask": torch.ones(2),
                 "values": torch.zeros(2, 2),
+                "input_lengths": torch.full((2,), 2),
                 "mask_sample": torch.zeros(2, dtype=torch.bool),
                 "truncated": torch.zeros(2, dtype=torch.bool),
             },
@@ -4524,6 +6145,7 @@ def test_streaming_ppo_filtered_single_token_has_finite_loss_and_gradients() -> 
         {
             "total_reward": torch.tensor([2.0, 7.0]),
             "token_mask": torch.tensor([[0.0, 1.0, 0.0, 0.0], [0.0, 1.0, 1.0, 1.0]]),
+            "input_lengths": torch.tensor([2, 4]),
             "sample_mask": torch.ones(2),
             "values": torch.zeros(2, 4),
             "mask_sample": torch.tensor([False, True]),
@@ -4583,6 +6205,7 @@ def test_advantage_stage_writes_gae_returns_alongside_advantages() -> None:
             "values": torch.zeros(batch_size, sequence_length),
             "mask_sample": torch.zeros(batch_size, dtype=torch.bool),
             "truncated": torch.zeros(batch_size, dtype=torch.bool),
+            "input_lengths": torch.ones(batch_size, dtype=torch.long),
         },
         batch_size=[batch_size],
     )
@@ -4734,6 +6357,7 @@ def test_train_pump_logs_dump_timing_after_optimizer_step(
     monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
     final = tmp_path / "train_data_step1.jsonl"
     if dump_enabled:
+        ctrl._loss_fn = SimpleNamespace(row_output_kinds={})
         ctrl._train_data_dump = JsonDebugWriter(str(tmp_path))
         receipt = ctrl._train_data_dump.add_chunk(
             TrainChunk(
@@ -4802,6 +6426,7 @@ def test_train_pump_flushes_every_writer_before_publishing(
             raise RuntimeError("flush failed")
         events.append(name)
 
+    ctrl._loss_fn = SimpleNamespace(row_output_kinds={})
     ctrl._train_data_dump = MagicMock()
     ctrl._train_data_dump_receipts = []
     ctrl._train_data_dump.finish_step.side_effect = lambda *_: events.append("publish")
@@ -4837,6 +6462,64 @@ def test_train_pump_flushes_every_writer_before_publishing(
         assert {"flush-last"} <= set(events)
         if pooled:
             assert {"flush-first", "flush-last"} <= set(events[:-1])
+
+
+@pytest.mark.parametrize("pooled", [False, True])
+def test_train_pump_adds_curr_logprobs_before_clearing_the_trained_rows(
+    monkeypatch: pytest.MonkeyPatch, pooled: bool
+) -> None:
+    meta = KVBatchMeta(
+        partition_id="rollout_data",
+        task_name="train",
+        sample_ids=["sample-0", "sample-1"],
+        fields=[],
+        sequence_lengths=[1, 1],
+        tags=_one_group_tags(2),
+    )
+    ctrl = _train_pump_controller(sampler=_FullStepSampler(meta))
+    ctrl._logger = MagicMock()
+    ctrl._sync_weights = AsyncMock(return_value=1)
+    monkeypatch.setattr(single_controller.ray, "cluster_resources", lambda: {})
+    events: list[str] = []
+    late = [ChunkReceipt(shard_id="0", rows=2, ref="late-0")]
+
+    async def dump_row_outputs(
+        step: int, kinds: dict[str, str], untrained_sample_ids: set[str]
+    ) -> list[ChunkReceipt]:
+        assert step == 0 and untrained_sample_ids == set()
+        assert kinds == {"curr_logprobs": "token"}
+        events.append("curr_logprobs")
+        return late
+
+    cleanup = ctrl._cleanup_consumed_metas_unlocked
+
+    async def record_cleanup(*args, **kwargs):
+        events.append("cleanup")
+        return await cleanup(*args, **kwargs)
+
+    ctrl._cleanup_consumed_metas_unlocked = record_cleanup
+    ctrl._loss_fn = SimpleNamespace(row_output_kinds={"curr_logprobs": "token"})
+    ctrl._train_data_dump = MagicMock()
+    ctrl._train_data_dump_receipts = []
+    if pooled:
+        ctrl._advantage_actors = [
+            SimpleNamespace(
+                flush_train_data_dump=SimpleNamespace(remote=AsyncMock()),
+                dump_row_outputs=SimpleNamespace(remote=dump_row_outputs),
+            )
+        ]
+    else:
+        ctrl._advantage_actors = []
+        ctrl._advantage_computer = SimpleNamespace(
+            flush_train_data_dump=lambda: None,
+            dump_row_outputs=dump_row_outputs,
+        )
+    ctrl._trainer.finish_train_step = MagicMock(return_value={})
+
+    asyncio.run(asyncio.wait_for(ctrl._train_pump(), timeout=5.0))
+    assert events[:2] == ["curr_logprobs", "cleanup"]
+    ctrl._train_data_dump.finish_step.assert_called_once_with(0, [], late)
+    assert ctrl._train_data_dump_late_receipts == []
 
 
 @pytest.mark.parametrize("log_full_result_tables", [False, True])
@@ -4953,6 +6636,7 @@ def test_advantage_stage_statistics_participation_is_binary(policy: str) -> None
             "prompt_ids_for_adv": torch.zeros(batch_size, 1, dtype=torch.long),
             "total_reward": torch.tensor([1.0, 0.0, 5.0]),
             "token_mask": torch.ones(batch_size, sequence_length),
+            "input_lengths": torch.full((batch_size,), sequence_length),
             # Row 0 trains at half weight; row 2 is a token-capture placeholder.
             "sample_mask": torch.tensor([0.5, 1.0, 0.0]),
             "mask_sample": torch.zeros(batch_size, dtype=torch.bool),
@@ -5100,7 +6784,7 @@ def test_advantage_stage_over_length_prompts_never_vote(policy: str) -> None:
     An over-length prompt reaches the data plane with ``sample_mask`` 0 (the
     dataset's ``loss_multiplier``). It never votes under either policy, so
     Reinforce++ normalizes over the trainable rows only and gives them
-    ``[1, -1]``, as the legacy and TransferQueue trainers do.
+    ``[1, -1]``, as the legacy trainers do.
     """
     cfg = GRPOConfig(
         masked_reward_policy=policy,
@@ -5121,6 +6805,7 @@ def test_advantage_stage_over_length_prompts_never_vote(policy: str) -> None:
             "prompt_ids_for_adv": torch.tensor([[0], [0], [1], [1]]),
             "total_reward": torch.tensor([1.0, 0.0, 0.0, 0.0]),
             "token_mask": token_mask,
+            "input_lengths": torch.full((4,), token_mask.shape[1]),
             "sample_mask": torch.tensor([1.0, 1.0, 0.0, 0.0]),
             "mask_sample": torch.zeros(4, dtype=torch.bool),
             "truncated": torch.zeros(4, dtype=torch.bool),
@@ -5227,6 +6912,7 @@ def test_advantage_stage_placeholders_never_vote(
                 "reward/a": rewards.clone(),
                 "reward/b": 2 * rewards,
                 "token_mask": tokens,
+                "input_lengths": torch.full((n,), tokens.shape[1]),
                 "sample_mask": torch.tensor([1.0] * 3 + [0.0] * (n - 3)),
                 "mask_sample": torch.tensor([False, False, True] + [False] * (n - 3)),
                 "truncated": torch.zeros(n, dtype=torch.bool),
@@ -5236,9 +6922,7 @@ def test_advantage_stage_placeholders_never_vote(
         plane = _AdvantageDataPlane(data)
         ctrl = object.__new__(SingleControllerActor.__ray_metadata__.modified_class)
         ctrl._dp_client = plane
-        ctrl._advantage_cfg = AdvantageConfig(
-            repeated_batch_fields=["reward/a", "reward/b"]
-        )
+        ctrl._advantage_cfg = AdvantageConfig()
         ctrl._advantage_estimator = _create_advantage_estimator(master)
         ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
         ctrl._policy_logprobs_required = False
@@ -5282,6 +6966,94 @@ def test_advantage_stage_placeholders_never_vote(
         return torch.stack(written.unbind()[:2])
 
     torch.testing.assert_close(compute(placeholders=True), compute(placeholders=False))
+
+
+@pytest.mark.parametrize("policy", ["exclude_infra", "exclude", "include"])
+@pytest.mark.parametrize("estimator_name", ["grpo", "gdpo", "reinforce_plus_plus"])
+def test_advantage_stage_infra_masked_reward_never_moves_valid_siblings(
+    policy: str, estimator_name: str
+) -> None:
+    """#4160 follow-up regression on SingleController (see the trainer test in
+    ``test_grpo.py``): an OSWorld evaluator error, masked with no
+    ``failure_kind``, cannot move its valid siblings under ``exclude_infra`` or
+    ``exclude``; ``include`` keeps letting it vote."""
+    cfg = GRPOConfig(
+        masked_reward_policy=policy,
+        seq_logprob_error_threshold=None,
+        adv_estimator=AdvEstimatorConfig(name=estimator_name, minus_baseline=True),
+    )
+    master = SimpleNamespace(
+        grpo=cfg, loss_fn=ClippedPGLossConfig(use_kl_in_reward=False)
+    )
+    env_extras = [{}, {}, {"mask_sample": True}]
+    # sample_mask as the payload builders publish it (0 for infra failures).
+    sample_mask = torch.ones(3)
+    policy_failure_kinds = exclude_infra_policy_kinds(cfg)
+    if policy_failure_kinds is not None:
+        sample_mask[infra_failure_flags(env_extras, policy_failure_kinds)] = 0.0
+
+    def compute(evaluator_reward: float) -> tuple[torch.Tensor, torch.Tensor]:
+        rewards = torch.tensor([1.0, 0.0, evaluator_reward])
+        data = TensorDict(
+            {
+                "prompt_ids_for_adv": torch.tensor([[1]] * 3),
+                "total_reward": rewards,
+                "reward/a": rewards.clone(),
+                "reward/b": 2 * rewards,
+                "token_mask": torch.tensor([[0.0, 1.0, 1.0]] * 3),
+                "sample_mask": sample_mask.clone(),
+                "mask_sample": torch.tensor([False, False, True]),
+                "truncated": torch.zeros(3, dtype=torch.bool),
+            },
+            batch_size=[3],
+        )
+        plane = _AdvantageDataPlane(data)
+        estimator = MagicMock(wraps=_create_advantage_estimator(master))
+        ctrl = object.__new__(SingleControllerActor.__ray_metadata__.modified_class)
+        ctrl._dp_client = plane
+        ctrl._advantage_cfg = AdvantageConfig()
+        ctrl._advantage_estimator = estimator
+        ctrl._data_plane_checkpoint_barrier = DataPlaneCheckpointBarrier()
+        ctrl._policy_logprobs_required = False
+        ctrl._reference_logprobs_required = False
+        ctrl._teacher_logprobs_required = False
+        ctrl._is_ppo = False
+        ctrl._master_config = master
+        ctrl._algo_cfg = cfg
+        ctrl._message_level_advantage_penalties_enabled = False
+        ctrl._step_log_dict = {
+            key: []
+            for key in (
+                "reward_partials",
+                "advantage_partials",
+                "sequence_lengths",
+                "num_mask_sample_filtered",
+                "seq_logprob_error_metrics",
+            )
+        }
+        _stamp_advantage_stage_config(ctrl, shardable=False)
+        meta = KVBatchMeta(
+            partition_id="rollout_data",
+            task_name="train",
+            sample_ids=[f"sample-{i}" for i in range(3)],
+            fields=list(data.keys()),
+            sequence_lengths=[3] * 3,
+            tags=[{GROUP_ID_TAG: "group"} for _ in range(3)],
+        )
+        _, trainable = asyncio.run(ctrl._advantage_stage(meta))
+        assert trainable
+        assert plane.written_fields is not None
+        advantages = plane.written_fields["advantages"]
+        valid_mask = estimator.compute_advantage.call_args.kwargs["valid_mask"]
+        return valid_mask, torch.stack(advantages.unbind()[:2])
+
+    mask_at_0, advantages_at_0 = compute(0.0)
+    mask_at_1, advantages_at_1 = compute(1.0)
+
+    votes = [1.0, 1.0, 1.0] if policy == "include" else [1.0, 1.0, 0.0]
+    for valid_mask in (mask_at_0, mask_at_1):
+        torch.testing.assert_close(valid_mask, torch.tensor(votes))
+    assert torch.allclose(advantages_at_0, advantages_at_1) is (policy != "include")
 
 
 def test_worker_group_snapshots_fan_out_and_drop_silent_ranks(monkeypatch) -> None:

@@ -1,6 +1,7 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import json
+import math
 import threading
 from concurrent.futures import Future
 from dataclasses import replace
@@ -14,6 +15,7 @@ from nemo_rl.algorithms.single_controller_utils.debug_writer import (
     DebugWriter,
     DebugWriterConfig,
     JsonDebugWriter,
+    ParquetDebugWriter,
     TrainChunk,
     make_debug_writer,
 )
@@ -435,7 +437,17 @@ class _RecordingWriter(DebugWriter):
             shard_id=self.shard_id, rows=len(chunk.sample_ids), ref=None
         )
 
-    def _publish_step(self, step: int, receipts: list[ChunkReceipt]) -> None:
+    def _write_late_chunk(self, chunk: TrainChunk, *, replace: bool) -> ChunkReceipt:
+        return ChunkReceipt(
+            shard_id=self.shard_id, rows=len(chunk.sample_ids), ref=None
+        )
+
+    def _publish_step(
+        self,
+        step: int,
+        receipts: list[ChunkReceipt],
+        late_receipts: list[ChunkReceipt],
+    ) -> None:
         pass
 
 
@@ -451,12 +463,18 @@ class _Unrelated:
 _NOT_A_CLASS = 5
 
 
-@pytest.mark.parametrize("cfg", [DebugWriterConfig(), DebugWriterConfig(target="json")])
-def test_make_debug_writer_selects_json_writer_by_default_and_by_name(
-    tmp_path: Path, cfg: DebugWriterConfig
+@pytest.mark.parametrize(
+    ("cfg", "writer_cls"),
+    [
+        (DebugWriterConfig(), ParquetDebugWriter),
+        (DebugWriterConfig(target="json"), JsonDebugWriter),
+    ],
+)
+def test_make_debug_writer_selects_parquet_by_default_and_json_by_name(
+    tmp_path: Path, cfg: DebugWriterConfig, writer_cls: type[DebugWriter]
 ) -> None:
     writer = make_debug_writer(cfg, str(tmp_path), shard_id="3")
-    assert type(writer) is JsonDebugWriter
+    assert type(writer) is writer_cls
     assert writer.log_dir == tmp_path
     assert writer.shard_id == "3"
 
@@ -500,7 +518,9 @@ def test_background_dump_writes_what_the_sync_dump_writes(
 ) -> None:
     sync, background = tmp_path / "sync", tmp_path / "background"
     sync_receipt = JsonDebugWriter(str(sync)).add_chunk(chunk)
-    writer = make_debug_writer(DebugWriterConfig(), str(background), background=True)
+    writer = make_debug_writer(
+        DebugWriterConfig(target="json"), str(background), background=True
+    )
     # Three chunks: the third waits for the first (at most two pending), and
     # a retried step still truncates the previous attempt's part.
     stale = replace(chunk, sample_ids=["stale", "stale2"])
@@ -639,3 +659,192 @@ def test_custom_writer_gets_shared_storage_from_the_base_class(
     _, submitted = executor.submitted[0]
     assert advantages.is_shared()
     assert submitted.sequences["advantages"].is_shared()
+
+
+def test_parquet_writer_trims_rows_and_publishes_a_manifest(
+    tmp_path: Path, chunk: TrainChunk
+) -> None:
+    pq = pytest.importorskip("pyarrow.parquet")
+    writer = make_debug_writer(DebugWriterConfig(target="parquet"), str(tmp_path))
+    receipt = writer.add_chunk(chunk)
+    directory = tmp_path / "train_data_parquet" / "step-00000001"
+    assert not (directory / "_manifest.json").exists()
+
+    writer.finish_step(0, [receipt])
+    manifest = json.loads((directory / "_manifest.json").read_text())
+    assert manifest == {"step": 1, "files": [receipt.ref]}
+    table = pq.read_table(directory / receipt.ref).to_pydict()
+    assert table["sample_id"] == ["a", "b"]
+    assert table["token_ids"] == [[10, 11], [20]]
+    assert table["rewards"] == [0.5, -1.0]
+    assert table["values"] == [None, None]
+
+
+def test_parquet_writer_rejects_a_short_dump_and_a_missing_chunk(
+    tmp_path: Path, chunk: TrainChunk
+) -> None:
+    pytest.importorskip("pyarrow.parquet")
+    writer = make_debug_writer(DebugWriterConfig(target="parquet"), str(tmp_path))
+    receipt = writer.add_chunk(chunk)
+    with pytest.raises(RuntimeError, match="receipts report"):
+        writer.finish_step(0, [replace(receipt, rows=3)])
+    with pytest.raises(RuntimeError, match="not found"):
+        writer.finish_step(0, [replace(receipt, ref="missing.parquet")])
+
+
+def test_parquet_writer_republishes_a_retried_step_without_losing_the_old_dump(
+    tmp_path: Path, chunk: TrainChunk
+) -> None:
+    pytest.importorskip("pyarrow.parquet")
+    cfg = DebugWriterConfig(target="parquet")
+    first = make_debug_writer(cfg, str(tmp_path))
+    old = first.add_chunk(chunk)
+    first.finish_step(0, [old])
+    directory = tmp_path / "train_data_parquet" / "step-00000001"
+
+    retry = make_debug_writer(cfg, str(tmp_path))
+    new = retry.add_chunk(chunk)
+    # The published dump stays readable until the retry publishes.
+    assert json.loads((directory / "_manifest.json").read_text())["files"] == [old.ref]
+    assert (directory / old.ref).is_file()
+
+    # A write that died after creating its `.partial` file leaves it behind.
+    orphan = directory / ".step-00000001-shard-0-dead.parquet.partial"
+    orphan.write_bytes(b"torn")
+
+    retry.finish_step(0, [new])
+    assert json.loads((directory / "_manifest.json").read_text())["files"] == [new.ref]
+    assert not (directory / old.ref).exists()
+    assert not orphan.exists()
+    assert sorted(p.name for p in directory.iterdir()) == sorted(
+        ["_manifest.json", new.ref]
+    )
+
+
+def _rows(sample_ids: list[str], lengths: list[int], step: int = 0) -> TrainChunk:
+    width = max(lengths)
+    return TrainChunk(
+        step=step,
+        sample_ids=sample_ids,
+        tags=None,
+        input_lengths=torch.tensor(lengths),
+        sequences={"token_ids": torch.ones(len(sample_ids), width, dtype=torch.long)},
+        scalars={},
+    )
+
+
+def _curr(sample_ids: list[str], lengths: list[int], step: int = 0) -> TrainChunk:
+    width = max(lengths) + 2
+    values = torch.arange(len(sample_ids) * width, dtype=torch.float32)
+    return TrainChunk(
+        step=step,
+        sample_ids=sample_ids,
+        tags=None,
+        input_lengths=torch.tensor(lengths),
+        sequences={"curr_logprobs": -values.reshape(len(sample_ids), width)},
+        scalars={"seq_logprob_error": torch.arange(len(sample_ids)) + 0.5},
+    )
+
+
+def test_late_columns_join_each_shards_rows_in_order(tmp_path: Path) -> None:
+    shards = [JsonDebugWriter(str(tmp_path), shard_id=str(i)) for i in range(2)]
+    receipts = [
+        shards[0].add_chunk(_rows(["a", "b"], [2, 1])),
+        shards[1].add_chunk(_rows(["c"], [3])),
+        shards[0].add_chunk(_rows(["d"], [1])),
+    ]
+    late = [
+        shards[1].add_late_chunk(_curr(["c"], [3])),
+        shards[0].add_late_chunk(_curr(["a", "b"], [2, 1])),
+        shards[0].add_late_chunk(_curr(["d"], [1])),
+    ]
+    JsonDebugWriter(str(tmp_path)).finish_step(0, receipts, late)
+
+    rows = [
+        json.loads(line)
+        for line in (tmp_path / "train_data_step1.jsonl").read_text().splitlines()
+    ]
+    assert [(r["idx"], r["sample_id"]) for r in rows] == [
+        (0, ["a"]),
+        (1, ["b"]),
+        (2, ["d"]),
+        (3, ["c"]),
+    ]
+    # Trimmed to each row's input length, in the rows' singleton-batch shape.
+    assert [r["curr_logprobs"] for r in rows] == [
+        [[-0.0, -1.0]],
+        [[-4.0]],
+        [[-0.0]],
+        [[-0.0, -1.0, -2.0]],
+    ]
+    assert [r["seq_logprob_error"] for r in rows] == [[0.5], [1.5], [0.5], [0.5]]
+    assert not list(tmp_path.glob("*.part-*"))
+    assert not list(tmp_path.glob("*.late-*"))
+
+
+def test_late_columns_out_of_order_or_missing_do_not_publish(tmp_path: Path) -> None:
+    writer = JsonDebugWriter(str(tmp_path))
+    receipt = writer.add_chunk(_rows(["a", "b"], [1, 1]))
+    swapped = writer.add_late_chunk(_curr(["b", "a"], [1, 1]))
+    with pytest.raises(RuntimeError, match="does not match"):
+        writer.finish_step(0, [receipt], [swapped])
+    assert not list(tmp_path.glob("*.jsonl"))
+    assert not list(tmp_path.glob("*.partial"))
+
+    short = writer.add_late_chunk(_curr(["a"], [1]))
+    with pytest.raises(RuntimeError, match="fewer rows"):
+        writer.finish_step(0, [receipt], [short])
+
+    other = JsonDebugWriter(str(tmp_path), shard_id="1")
+    elsewhere = other.add_chunk(_rows(["c"], [1]))
+    with pytest.raises(RuntimeError, match="late columns cover shards"):
+        writer.finish_step(0, [receipt, elsewhere], [short])
+
+
+def test_parquet_late_files_join_the_chunk_files_on_sample_id(
+    tmp_path: Path,
+) -> None:
+    pq = pytest.importorskip("pyarrow.parquet")
+    writer = make_debug_writer(DebugWriterConfig(target="parquet"), str(tmp_path))
+    receipt = writer.add_chunk(_rows(["a", "b"], [2, 1]))
+    late = writer.add_late_chunk(_curr(["a", "b"], [2, 1]))
+    directory = tmp_path / "train_data_parquet" / "step-00000001"
+
+    with pytest.raises(RuntimeError, match="late row"):
+        writer.finish_step(0, [receipt], [replace(late, rows=1)])
+    writer.finish_step(0, [receipt], [late])
+    manifest = json.loads((directory / "_manifest.json").read_text())
+    assert manifest == {"step": 1, "files": [receipt.ref], "late_files": [late.ref]}
+    table = pq.read_table(directory / late.ref).to_pydict()
+    # The chunk files own input_lengths; a late file only adds its columns.
+    assert set(table) == {"step", "sample_id", "curr_logprobs", "seq_logprob_error"}
+    assert table["sample_id"] == ["a", "b"]
+    assert table["curr_logprobs"] == [[-0.0, -1.0], [-4.0]]
+    assert table["seq_logprob_error"] == [0.5, 1.5]
+
+
+def test_parquet_late_file_of_an_untrained_chunk_has_empty_columns(
+    tmp_path: Path,
+) -> None:
+    """An untrained chunk's late rows are empty, and its lengths stay in the chunk file."""
+    pq = pytest.importorskip("pyarrow.parquet")
+    writer = make_debug_writer(DebugWriterConfig(target="parquet"), str(tmp_path))
+    receipt = writer.add_chunk(_rows(["a", "b"], [2, 1]))
+    untrained = TrainChunk(
+        step=0,
+        sample_ids=["a", "b"],
+        tags=None,
+        input_lengths=torch.zeros(2, dtype=torch.long),
+        sequences={"curr_logprobs": torch.zeros(2, 0)},
+        scalars={"seq_logprob_error": torch.full((2,), float("nan"))},
+    )
+    late = writer.add_late_chunk(untrained)
+    writer.finish_step(0, [receipt], [late])
+
+    directory = tmp_path / "train_data_parquet" / "step-00000001"
+    late_table = pq.read_table(directory / late.ref).to_pydict()
+    assert "input_lengths" not in late_table
+    assert late_table["curr_logprobs"] == [[], []]
+    assert all(math.isnan(v) for v in late_table["seq_logprob_error"])
+    rows = pq.read_table(directory / receipt.ref).to_pydict()
+    assert rows["input_lengths"] == [2, 1]

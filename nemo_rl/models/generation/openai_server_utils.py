@@ -22,9 +22,22 @@ token-in/token-out via ``generate(input_ids)`` and never re-templates messages,
 so it has no retokenization drift to correct.
 """
 
-from collections.abc import Collection
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
+
+
+def turn_end_token_ids(
+    stop_token_ids: Collection[int], tokenizer: Any
+) -> frozenset[int]:
+    """Every id a turn can end on, for :func:`splice_prefix_tokens`.
+
+    vLLM stops on the generation config's EOS as well as the configured stops,
+    and the chat template closes turns with the tokenizer's EOS, so a turn can
+    end on any of them. ``stop_token_ids`` is vLLM's
+    :func:`nemo_rl.models.generation.vllm.utils.model_stop_token_ids`.
+    """
+    return frozenset(stop_token_ids) | {tokenizer.eos_token_id}
 
 
 @dataclass(frozen=True)
@@ -36,13 +49,23 @@ class PrefixSplice:
     template_cut_start: int
 
 
+@dataclass(frozen=True, kw_only=True)
+class ThinkTagIds:
+    """Single-token thinking tags and the optional ChatML end used for reward checks."""
+
+    open: int
+    close: int
+    turn_end: int | None
+
+
 def replace_prefix_tokens(
     tokenizer: Any,
     model_prefix_token_ids: list[int],
     template_prefix_token_ids: list[int],
     template_token_ids: list[int],
     *,
-    eos_token_id: int | Collection[int] | None = None,
+    eos_token_id: int | Collection[int],
+    thinking_markers: ThinkTagIds | None = None,
 ) -> list[int]:
     """Replace a rendered history with the exact previously generated tokens.
 
@@ -55,7 +78,60 @@ def replace_prefix_tokens(
         template_prefix_token_ids=template_prefix_token_ids,
         template_token_ids=template_token_ids,
         eos_token_id=eos_token_id,
+        thinking_markers=thinking_markers,
     ).token_ids
+
+
+def thinking_marker_ids(
+    tokenizer: Any, tags: Sequence[str] = ("<think>", "</think>")
+) -> ThinkTagIds | None:
+    """Resolve the configured opening and closing tags from the added vocabulary."""
+    get_vocab = getattr(tokenizer, "get_added_vocab", None)
+    if not callable(get_vocab):
+        return None
+    try:
+        added = get_vocab()
+    except NotImplementedError:
+        return None
+    if not isinstance(added, Mapping):
+        return None
+    if len(tags) != 2 or not all(tag in added for tag in tags):
+        return None
+    return ThinkTagIds(
+        open=added[tags[0]], close=added[tags[1]], turn_end=added.get("<|im_end|>")
+    )
+
+
+def _needs_thinking_close(
+    *,
+    markers: ThinkTagIds | None,
+    sampled: list[int],
+    history: list[int],
+    rendered: list[int],
+    boundary: int,
+    stops: Collection[int],
+) -> bool:
+    """Keep a template-supplied closing tag only for an open thinking block in the last turn."""
+    if not markers or boundary < 1:
+        return False
+    if rendered[boundary - 1] != markers.close:
+        return False
+    # Compare at the last turn boundary, before any trailing template separators.
+    history_end = next(
+        (i for i in range(len(history) - 1, -1, -1) if history[i] in stops), -1
+    )
+    if history_end < 1 or history[history_end - 1 : history_end + 1] != [
+        markers.close,
+        rendered[boundary],
+    ]:
+        return False
+    # A prior turn's opening tag cannot authorize a close in this one.
+    for token in reversed(sampled):
+        if token in stops or token == markers.close:
+            return False
+        if token == markers.open:
+            return True
+    return False
 
 
 def splice_prefix_tokens(
@@ -64,7 +140,8 @@ def splice_prefix_tokens(
     model_prefix_token_ids: list[int],
     template_prefix_token_ids: list[int],
     template_token_ids: list[int],
-    eos_token_id: int | Collection[int] | None = None,
+    eos_token_id: int | Collection[int],
+    thinking_markers: ThinkTagIds | None = None,
 ) -> PrefixSplice:
     """This is a subroutine used inside the OpenAI-compatible Chat Completion server.
 
@@ -124,21 +201,23 @@ def splice_prefix_tokens(
         resumes from the template after that EOS:
             output => [11,12,13,40,41,220,17,2,21,22,40,41]
 
-    ``eos_token_id`` overrides ``tokenizer.eos_token_id``; with it, ``tokenizer``
-    may be ``None`` (callers that only hold token ids, e.g. the Megatron prompt
-    preparer) and the failure message skips the detokenized reprs. It may also
-    be a collection of ids for models that declare several EOS tokens (the
-    Megatron chat endpoint ships the model's full EOS set): any of them counts
-    toward the boundary, and when the model's prefix ends on one of them that
-    exact id is kept in place of the template's, so the spliced prompt still
-    starts with the model's tokens verbatim.
+    ``eos_token_id`` is every id a turn can end on (:func:`turn_end_token_ids`
+    for vLLM); the tokenizer's own EOS alone misses a turn that ended on another
+    stop (gpt-oss ``<|call|>``). ``tokenizer`` may be ``None`` (callers that only
+    hold token ids, e.g. the Megatron prompt preparer); the failure message then
+    skips the detokenized reprs. Any id in the set counts toward the boundary,
+    and when the model's prefix ends on one of them that exact id is kept in
+    place of the template's, so the spliced prompt still starts with the
+    model's tokens verbatim.
+
+    After a thinking cutoff, both renders must place the closing tag immediately
+    before the same turn-end token. With intervening separators
+    (as in qwen3_history.jinja) or no explicit thinking_markers, restore only
+    the turn boundary. The tokenizer is used solely for error diagnostics.
     """
     if not model_prefix_token_ids:
         return PrefixSplice(template_token_ids, 0, 0)
 
-    if eos_token_id is None:
-        eos_token_id = tokenizer.eos_token_id
-    assert eos_token_id is not None, "Tokenizer must have an EOS token ID"
     eos_token_ids = (
         frozenset([eos_token_id])
         if isinstance(eos_token_id, int)
@@ -180,6 +259,17 @@ def splice_prefix_tokens(
                 f"Template repr (detokenized): {repr(tokenizer.decode(template_token_ids))}"
             )
         raise AssertionError(message)
+
+    if not model_ended_on_eos and _needs_thinking_close(
+        markers=thinking_markers,
+        sampled=model_prefix_token_ids,
+        history=template_prefix_token_ids,
+        rendered=template_token_ids,
+        boundary=template_cut_start,
+        stops=eos_token_ids,
+    ):
+        # Shift the source coordinate too, so later multimodal offsets stay aligned.
+        template_cut_start -= 1
 
     boundary = (
         [model_prefix_token_ids[model_cut_end]]

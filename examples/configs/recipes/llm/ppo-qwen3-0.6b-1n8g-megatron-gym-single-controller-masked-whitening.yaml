@@ -1,0 +1,66 @@
+defaults: ./ppo-qwen3-0.6b-1n8g-megatron-gym-single-controller-forest.yaml
+ppo:
+  num_prompts_per_step: 32
+  max_num_steps: 8
+  policy_training_start_step: 0
+  ppo_epochs: 1
+  critic_ppo_epochs: 1
+  masked_reward_policy: include
+checkpointing:
+  enabled: false
+policy:
+  train_global_batch_size: ${mul:${ppo.num_prompts_per_step}, ${ppo.num_generations_per_prompt}}
+  max_total_sequence_length: 8192
+  generation:
+    max_new_tokens: 256
+    vllm_cfg:
+      gpu_memory_utilization: 0.35
+      http_server_serving_chat_kwargs:
+        reasoning_parser: null
+    vllm_kwargs:
+      max_num_seqs: 128
+token_capture:
+  forest:
+    enabled: false
+env:
+  _override_: true
+  math: null
+  should_use_nemo_gym: true
+  should_log_nemo_gym_responses: true
+  should_mask_flagged_samples: true
+  mask_sample_rules:
+    - name: output_limit
+      field: response.incomplete_details.reason
+      equals: max_output_tokens
+  nemo_gym:
+    port_range_low: 5000
+    port_range_high: 5999
+    is_trajectory_collection: false
+    config_paths:
+    - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
+    - resources_servers/workplace_assistant/configs/workplace_assistant.yaml
+    workplace_assistant_environment_server:
+      environment_servers:
+        legacy_agent:
+          entrypoint: app.py
+          agent_server:
+            type: responses_api_agents
+            name: workplace_assistant_simple_agent
+    policy_model:
+      responses_api_models:
+        vllm_model:
+          uses_reasoning_parser: false
+          extra_body:
+            chat_template_kwargs:
+              enable_thinking: false
+async_rl:
+  min_groups_for_streaming_train: ${ppo.num_prompts_per_step}
+  max_inflight_prompts: ${ppo.num_prompts_per_step}
+  max_buffered_rollouts: ${ppo.num_prompts_per_step}
+  log_full_train_data: true
+  debug_writer:
+    target: json
+logger:
+  log_dir: logs/ppo-qwen3-0.6b-1n8g-megatron-gym-single-controller-masked-whitening
+  wandb:
+    name: ppo-qwen3-0.6b-1n8g-megatron-gym-single-controller-masked-whitening

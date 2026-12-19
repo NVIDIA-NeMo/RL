@@ -18,13 +18,16 @@ import os
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, Type
+from typing import Any
 
 import pytest
 import yaml
 from omegaconf import DictConfig, OmegaConf
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, ValidationError
 
+from nemo_rl.algorithms.cross_tokenizer_distillation import (
+    MasterConfig as XTokenOffPolicyDistillationMasterConfig,
+)
 from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
 from nemo_rl.algorithms.dpo import MasterConfig as DPOMasterConfig
 from nemo_rl.algorithms.grpo import (
@@ -39,16 +42,19 @@ from nemo_rl.algorithms.opd import get_opd_full_config
 from nemo_rl.algorithms.ppo import MasterConfig as PPOMasterConfig
 from nemo_rl.algorithms.rm import MasterConfig as RMMasterConfig
 from nemo_rl.algorithms.sft import MasterConfig as SFTMasterConfig
+from nemo_rl.algorithms.sft_v2 import MasterConfig as SFTV2MasterConfig
 from nemo_rl.algorithms.single_controller_utils.config import (
     MasterConfig as SingleControllerMasterConfig,
 )
 from nemo_rl.algorithms.single_controller_utils.config import (
     validate_single_controller_config,
 )
-from nemo_rl.algorithms.xtoken_off_policy_distillation import (
-    MasterConfig as XTokenOffPolicyDistillationMasterConfig,
-)
+from nemo_rl.algorithms.single_controller_utils.simulator import SimulatorConfig
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.outdated_checks import check_outdated_config
+from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.evals.eval import MasterConfig as EvalMasterConfig
+from nemo_rl.experience.interfaces import DEFAULT_POLICY_FAILURE_KINDS
 from nemo_rl.models.megatron.zero_train_gen_mismatch import (
     validate_zero_train_gen_kl,
 )
@@ -56,7 +62,6 @@ from nemo_rl.utils.config import (
     load_config_with_inheritance,
     register_omegaconf_resolvers,
 )
-from nemo_rl.utils.outdated_config_checks import check_outdated_config
 from nemo_rl.weight_sync.nccl_reshard_utils import check_nccl_reshard_refit_support
 
 # All tests in this module should run first
@@ -72,9 +77,8 @@ configs_dir = Path(
 config_files = glob.glob(str(configs_dir / "**/*.yaml"), recursive=True)
 assert len(config_files) > 0, "No config files found"
 
-# Every shipped config tree. Configs outside examples/configs receive only the
-# outdated-config and local-path checks; their manifests and templates
-# may lack the training schema or contain unset environment interpolations.
+# Every shipped config tree. Training configs and MM-coding recipes get full
+# schema checks. Other manifests and templates get local-path and outdated checks.
 repo_root = Path(os.path.join(os.path.dirname(absolute_path), "../..")).resolve()
 full_config_files = config_files + [
     path
@@ -84,21 +88,19 @@ full_config_files = config_files + [
 
 
 def _validate_config_section(
-    section_config: Dict[str, Any],
-    config_class: Type,
+    section_config: dict[str, Any],
+    config_class: type[BaseModel],
     config_file: str,
-) -> None:
-    """Validate a config section against its TypedDict class using Pydantic.
+) -> BaseModel:
+    """Validate a config section and return its Pydantic model.
 
     Raises AssertionError with formatted error messages if validation fails.
     """
     if not isinstance(section_config, dict):
         raise TypeError("Config must be a dictionary")
 
-    # Use Pydantic's TypeAdapter to validate the TypedDict
-    adapter = TypeAdapter(config_class)
     try:
-        adapter.validate_python(section_config)
+        return config_class.model_validate(section_config)
     except ValidationError as e:
         # Format errors nicely with actual values
         error_messages = []
@@ -129,28 +131,6 @@ def _validate_config_section(
         ) from e
 
 
-def _sync_trainer_names(tree: ast.Module) -> set[str]:
-    """Names this launcher may call its synchronous trainer by.
-
-    Two shapes ship: ``run_grpo_nemo_gym.py`` calls ``grpo_train`` directly,
-    while ``run_vlm_grpo.py`` binds whatever ``select_sync_trainer`` returned
-    and calls that. Return one or the other, never their union -- a launcher
-    that calls the factory and then ignores it in favour of ``grpo_train`` is
-    the silent-legacy-trainer bug, and a union would pass it.
-    """
-    bound = {
-        target.id
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Assign)
-        and isinstance(node.value, ast.Call)
-        and isinstance(node.value.func, ast.Name)
-        and node.value.func.id == "select_sync_trainer"
-        for target in node.targets
-        if isinstance(target, ast.Name)
-    }
-    return bound or {"grpo_train"}
-
-
 def _check_no_local_paths(path: str) -> None:
     text = Path(path).read_text().lower()
     for local_prefix in ("/lustre/", "/scratch/", "/home/"):
@@ -166,15 +146,20 @@ def _check_outdated_config(config_file: str, config: DictConfig) -> None:
     enforced on the shipped configs without a second implementation here.
     """
     # Eval configs have a different structure from training configs, so the entrypoint
-    # checks do not apply to them. run_eval.py skips them for the same reason.
+    # checks do not apply to them. validate_config skips them for the same reason.
     if "/evals/" in config_file:
         pytest.skip("eval configs have a different structure from training configs")
+    # Loaded next to a recipe by run_single_controller_simulator.py; the entrypoint
+    # checks run on the recipe, not on the simulator config.
+    if "/simulator/" in config_file:
+        pytest.skip("simulator configs are not training configs")
 
     print(f"\nValidating config file: {config_file}")
 
     # resolve=False: the checked keys are never interpolations, and resolving would fail
     # on the configs that interpolate an env var CI does not set.
     config_dict = OmegaConf.to_container(config, resolve=False)
+    assert isinstance(config_dict, dict)
 
     try:
         check_outdated_config(config_dict)
@@ -182,8 +167,10 @@ def _check_outdated_config(config_file: str, config: DictConfig) -> None:
         raise AssertionError(f"Config file {config_file} is outdated: {e}") from e
 
 
-def _check_required_keys(config_file: str, config: DictConfig) -> None:
-    """Check that a config file in examples/configs has all required keys for its sections."""
+def _check_required_keys(
+    config_file: str, config: DictConfig
+) -> tuple[BaseModel, EntryPoint | None]:
+    """Return the validated model and its entrypoint, if the config has one."""
 
     print(f"\nValidating config file: {config_file}")
 
@@ -193,50 +180,56 @@ def _check_required_keys(config_file: str, config: DictConfig) -> None:
         raise AssertionError(f"Config file {config_file} is empty or invalid")
 
     # Determine which MasterConfig to use based on the config contents
-    master_config_class = None
-    config_type = None
-
     if "/evals/" in config_file:
         master_config_class = EvalMasterConfig
-        config_type = "eval"
+        entrypoint = EntryPoint.EVAL
+    elif "/simulator/" in config_file:
+        master_config_class = SimulatorConfig
+        entrypoint = None
     elif "async_rl" in config_dict:
         # SingleController configs also carry a grpo or ppo block, so match them first.
         master_config_class = SingleControllerMasterConfig
-        config_type = "single_controller"
+        entrypoint = EntryPoint.SINGLE_CONTROLLER
     elif "teachers" in config_dict or (
         "loss_fn" in config_dict and "projection_matrix_path" in config_dict["loss_fn"]
     ):
         # Match xtoken first because its configs also have a distillation block.
         master_config_class = XTokenOffPolicyDistillationMasterConfig
-        config_type = "xtoken_off_policy_distillation"
+        entrypoint = EntryPoint.XTOKEN_OFF_POLICY_DISTILLATION
     elif "distillation" in config_dict:
         master_config_class = DistillationMasterConfig
-        config_type = "distillation"
+        entrypoint = EntryPoint.DISTILLATION
     elif "dpo" in config_dict:
         master_config_class = DPOMasterConfig
-        config_type = "dpo"
+        entrypoint = EntryPoint.DPO
     elif "mpo" in config_dict:
         master_config_class = MPOMasterConfig
-        config_type = "mpo"
+        entrypoint = EntryPoint.MPO
+    elif "sft" in config_dict and OmegaConf.select(config, "data.backend") == "energon":
+        master_config_class = SFTV2MasterConfig
+        entrypoint = EntryPoint.SFT_V2
     elif "sft" in config_dict:
         master_config_class = SFTMasterConfig
-        config_type = "sft"
+        entrypoint = EntryPoint.SFT
     elif "grpo" in config_dict:
         master_config_class = GRPOMasterConfig
-        config_type = "grpo"
+        entrypoint = EntryPoint.GRPO
     elif "ppo" in config_dict:
         master_config_class = PPOMasterConfig
-        config_type = "ppo"
+        entrypoint = EntryPoint.PPO
     elif "rm" in config_dict:
         master_config_class = RMMasterConfig
-        config_type = "rm"
+        entrypoint = EntryPoint.RM
     else:
         raise AssertionError(
             f"Could not determine algorithm type for config {config_file}."
         )
 
     # Validate the entire config using the appropriate MasterConfig
-    _validate_config_section(config_dict, master_config_class, config_file)
+    master_config = _validate_config_section(
+        config_dict, master_config_class, config_file
+    )
+    return master_config, entrypoint
 
 
 def _check_tp_size_accuracy(config_file: str, config: DictConfig) -> None:
@@ -362,6 +355,17 @@ def _check_zero_train_gen_kl(config: DictConfig) -> None:
     validate_zero_train_gen_kl(policy, check_environment=False)
 
 
+def _check_policy_failure_kinds(config: DictConfig) -> None:
+    kinds = OmegaConf.select(config, "grpo.policy_failure_kinds")
+    if kinds is None:
+        pytest.skip("No grpo.policy_failure_kinds")
+    missing = set(DEFAULT_POLICY_FAILURE_KINDS) - set(kinds)
+    assert not missing, (
+        f"grpo.policy_failure_kinds is missing default kinds {sorted(missing)}; "
+        "a config that sets this list must also list the defaults"
+    )
+
+
 @pytest.mark.parametrize("config_file", full_config_files)
 def test_shipped_config(config_file: str, subtests: pytest.Subtests) -> None:
     """Load each shipped config once and report each applicable check separately."""
@@ -369,6 +373,11 @@ def test_shipped_config(config_file: str, subtests: pytest.Subtests) -> None:
     with subtests.test(check="local_paths"):
         _check_no_local_paths(config_file)
 
+    coding_recipe = Path(
+        config_file
+    ).parent == repo_root / "examples/nemo_gym/mm_coding" and Path(
+        config_file
+    ).name.startswith("mm_coding_")
     # Load the config
     config = load_config_with_inheritance(config_file)
 
@@ -376,10 +385,16 @@ def test_shipped_config(config_file: str, subtests: pytest.Subtests) -> None:
     with subtests.test(check="outdated_config"):
         _check_outdated_config(config_file, deepcopy(config))
 
-    # Check each applicable check separately if the config is in examples/configs.
-    if config_file in config_files:
+    # Training configs and MM-coding overlays share the full schema checks.
+    if config_file in config_files or coding_recipe:
+        entrypoint = None
         with subtests.test(check="required_keys"):
-            _check_required_keys(config_file, deepcopy(config))
+            master_config, entrypoint = _check_required_keys(
+                config_file, deepcopy(config)
+            )
+        if entrypoint is not None:
+            with subtests.test(check="unsupported_feature"):
+                check_unsupported_feature(master_config, entrypoint=entrypoint)
         with subtests.test(check="tp_size_accuracy"):
             _check_tp_size_accuracy(config_file, deepcopy(config))
         with subtests.test(check="automodel_moe_dispatcher"):
@@ -390,6 +405,8 @@ def test_shipped_config(config_file: str, subtests: pytest.Subtests) -> None:
             _check_nccl_reshard_refit_support(deepcopy(config))
         with subtests.test(check="zero_train_gen_kl"):
             _check_zero_train_gen_kl(deepcopy(config))
+        with subtests.test(check="policy_failure_kinds"):
+            _check_policy_failure_kinds(deepcopy(config))
 
 
 @pytest.mark.parametrize(
@@ -405,9 +422,7 @@ def test_multimodal_launchers_forward_processor_to_both_trainers(
     """Keep sync and async multimodal processing wired to the processor."""
     launcher = Path(__file__).parents[2] / launcher_relpath
     tree = ast.parse(launcher.read_text())
-    dispatch_names = {"async_grpo_train": "async"} | dict.fromkeys(
-        _sync_trainer_names(tree), "sync"
-    )
+    dispatch_names = {"async_grpo_train": "async", "grpo_train": "sync"}
     trainer_calls = {
         dispatch_names[node.func.id]: node
         for node in ast.walk(tree)
@@ -458,10 +473,7 @@ def test_vlm_launcher_dispatches_on_async_grpo_enabled():
     }
 
     assert "async_grpo_train" in async_calls
-    # Which trainer the else-branch ends up in is data_plane.enabled's decision,
-    # made inside select_sync_trainer at runtime; all this can see is that the
-    # branch calls whatever the factory handed back.
-    assert sync_calls & _sync_trainer_names(tree)
+    assert "grpo_train" in sync_calls
 
 
 def test_reward_penalty_config_requires_explicit_unwanted_token_ids():

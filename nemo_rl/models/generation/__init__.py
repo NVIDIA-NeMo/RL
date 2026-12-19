@@ -31,6 +31,8 @@ from nemo_rl.models.generation.interfaces import (
 from nemo_rl.models.generation.trtllm.config import (
     TrtllmConfig,
     resolve_role_overrides,
+    resolve_trtllm_logprobs_mode,
+    validate_trtllm_kv_cache_config,
 )
 from nemo_rl.models.generation.vllm import VllmConfig
 from nemo_rl.models.generation.vllm.config import (
@@ -108,11 +110,9 @@ def resolve_generation_class(
 
         return SGLangGeneration
     if backend == "megatron":
-        from nemo_rl.models.generation.megatron.megatron_generation import (
-            MegatronGeneration,
-        )
+        from nemo_rl.models.generation.megatron import megatron_generation_cls
 
-        return MegatronGeneration
+        return megatron_generation_cls(generation_config)
     if backend == "trtllm":
         from nemo_rl.models.generation.trtllm import TrtllmGeneration
 
@@ -160,11 +160,12 @@ def configure_generation_config(
             "extend the training worker instead."
         )
 
-    if dynamo_enabled(config) and config["backend"] != "vllm":
+    if dynamo_enabled(config) and config["backend"] not in ("vllm", "megatron"):
         raise ValueError(
-            "policy.generation.dynamo=true serves NeMo RL's vLLM workers through "
-            f"Dynamo and does not apply to backend={config['backend']!r}. Set "
-            "policy.generation.backend=vllm, or remove policy.generation.dynamo."
+            "policy.generation.dynamo=true serves NeMo RL's vLLM workers or "
+            "Megatron prefill/decode engines through Dynamo and does not apply to "
+            f"backend={config['backend']!r}. Set policy.generation.backend=vllm or "
+            "policy.generation.backend=megatron, or remove policy.generation.dynamo."
         )
     if config.get("dynamo_cfg") is not None and not dynamo_enabled(config):
         raise ValueError(
@@ -223,6 +224,14 @@ def configure_generation_config(
                     "frontend serves the same engines on 0.0.0.0 and checks no "
                     "bearer token."
                 )
+            if config["vllm_cfg"].get("http_api_server_count", 1) > 1:
+                raise ValueError(
+                    "policy.generation.vllm_cfg.http_api_server_count > 1 is not "
+                    "supported with policy.generation.dynamo=true: NeMo-Gym's calls "
+                    "go through the Dynamo frontend, so the extra vLLM HTTP "
+                    "frontends would serve none of them. Size "
+                    "dynamo_cfg.frontend_args.render_workers instead."
+                )
             colocated = config.get("colocated")
             if colocated is not None and colocated["enabled"]:
                 raise ValueError(
@@ -230,16 +239,6 @@ def configure_generation_config(
                     "(policy.generation.colocated.enabled=false): a colocated engine "
                     "sleeps while the policy trains, and the Dynamo frontend would "
                     "keep routing requests to it."
-                )
-            vllm_cfg = config["vllm_cfg"]
-            if vllm_cfg["expert_parallel_size"] > vllm_cfg["tensor_parallel_size"]:
-                # Data parallelism inside vLLM: above DP rank 0, vLLM rejects the
-                # per-engine ipc:// KV-event endpoint (dynamo_kv_events_config).
-                raise ValueError(
-                    "policy.generation.dynamo=true does not serve data parallelism "
-                    "inside vLLM yet (vllm_cfg.expert_parallel_size > "
-                    "tensor_parallel_size). Set expert_parallel_size <= "
-                    "tensor_parallel_size, or remove policy.generation.dynamo."
                 )
             if not config["vllm_cfg"]["async_engine"]:
                 # Dynamo serves the engine's AsyncLLM, so turning the async engine
@@ -276,13 +275,12 @@ def configure_generation_config(
                 )
             colocated = config.get("colocated")
             if not export_cpu_offload and (
-                colocated is None
-                or not colocated["enabled"]
-                or config.get("refit_transport") is not None
+                colocated is None or config.get("refit_transport") is not None
             ):
                 raise ValueError(
                     "generation.real_quant_export_cpu_offload=false requires "
-                    "colocated CUDA-IPC refit with no explicit refit_transport"
+                    "colocated CUDA-IPC or non-colocated collective refit "
+                    "with no explicit refit_transport"
                 )
 
         # set load_format
@@ -327,6 +325,22 @@ def configure_generation_config(
                 config["vllm_cfg"]["skip_tokenizer_init"] = True
 
     elif config["backend"] == "trtllm":
+        # Training replays the sampler's top-k/top-p on the policy logits,
+        # which only matches logprobs TRT-LLM reports after filtering.
+        logprobs_mode = resolve_trtllm_logprobs_mode(cast(TrtllmConfig, config))
+        if (
+            not is_eval
+            and logprobs_mode != "processed_logprobs"
+            and need_top_k_or_top_p_filtering(
+                TrainingSamplingParams(top_k=config["top_k"], top_p=config["top_p"])
+            )
+        ):
+            raise ValueError(
+                "generation.top_k/top_p filtering requires "
+                "generation.trtllm_cfg.logprobs_mode=processed_logprobs, since the "
+                "trainer replays the filters on the policy logits "
+                f"(got {logprobs_mode!r}; unset means TRT-LLM's raw_logprobs)."
+            )
         # Resolve loading before the role engines copy the shared config.
         trtllm_cfg = cast(TrtllmConfig, config)["trtllm_cfg"]
         trtllm_cfg.setdefault(
@@ -334,5 +348,6 @@ def configure_generation_config(
             "dummy" if trtllm_cfg.get("precision") == "fp8" or not is_eval else "auto",
         )
         config = resolve_role_overrides(cast(TrtllmConfig, config))
+        validate_trtllm_kv_cache_config(cast(TrtllmConfig, config))
 
     return config

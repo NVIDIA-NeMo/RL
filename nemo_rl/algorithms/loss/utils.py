@@ -16,7 +16,12 @@ from typing import Any, Optional
 
 import torch
 
-from nemo_rl.algorithms.loss.interfaces import MetricNormalizer
+from nemo_rl.algorithms.loss.interfaces import (
+    ROW_OUTPUT_KEYS,
+    ROW_OUTPUTS_KEY,
+    MetricNormalizer,
+    ObjectiveReduction,
+)
 from nemo_rl.distributed.model_utils import _get_tokens_on_this_cp_rank
 from nemo_rl.utils.sequence_lengths import CpuIntTuple, to_cpu_int_tuple
 
@@ -35,21 +40,41 @@ def skips_policy_logprob_pass(
     )
 
 
+def pop_row_outputs(metrics: list[dict[str, Any]]) -> dict[str, list[Any]]:
+    """Remove every ``ROW_OUTPUT_KEYS`` entry and join each output's rows in row order.
+
+    The declared outputs under ``ROW_OUTPUTS_KEY`` come back under their own
+    names, beside the keep mask. A name is in the result only when some
+    microbatch returned it.
+    """
+    row_outputs: dict[str, list[Any]] = {}
+    for m in metrics:
+        for key in ROW_OUTPUT_KEYS & m.keys():
+            value = m.pop(key)
+            per_name = value if key == ROW_OUTPUTS_KEY else {key: value}
+            for name, rows in per_name.items():
+                row_outputs.setdefault(name, []).extend(rows)
+    return row_outputs
+
+
 def rescale_loss_metrics(
     metrics: dict[str, Any],
     normalizers: dict[str, MetricNormalizer],
     *,
     token_factor: float,
     sequence_factor: float,
+    loss_divisor_factor: float,
 ) -> dict[str, Any]:
     """Change global loss denominators while preserving raw counts and extrema.
 
     Every metric must be listed in ``normalizers``; an unlisted metric raises
-    instead of being rescaled by a guessed denominator.
+    instead of being rescaled by a guessed denominator. ``loss_divisor_factor``
+    is the factor applied to the gradient, so ``LOSS_DIVISOR`` metrics follow it.
     """
     factors = {
         MetricNormalizer.TOKENS: token_factor,
         MetricNormalizer.SEQUENCES: sequence_factor,
+        MetricNormalizer.LOSS_DIVISOR: loss_divisor_factor,
         MetricNormalizer.NONE: 1.0,
     }
     rescaled = {}
@@ -62,6 +87,34 @@ def rescale_loss_metrics(
             )
         rescaled[key] = value * factors[normalizers[key]]
     return rescaled
+
+
+def metric_normalizer_scales(
+    objective_reduction: ObjectiveReduction,
+    *,
+    global_valid_toks: torch.Tensor,
+    global_valid_seqs: torch.Tensor,
+    global_objective_denominator: torch.Tensor,
+) -> dict[MetricNormalizer, float]:
+    """Return the finish-time multiplier of each ``MetricNormalizer`` kind.
+
+    Split-API trainers sum metrics computed with placeholder
+    ``global_valid_*=1`` and multiply each sum by the reciprocal of its
+    advertised global denominator. ``LOSS_DIVISOR`` uses
+    ``objective_reduction.loss_divisor``, the divisor the gradient used.
+    Callers pass nonzero (all-reduced) counts.
+    """
+    loss_divisor = objective_reduction.loss_divisor(
+        global_valid_toks=global_valid_toks,
+        global_valid_seqs=global_valid_seqs,
+        global_objective_denominator=global_objective_denominator,
+    )
+    return {
+        MetricNormalizer.TOKENS: float((1.0 / global_valid_toks).item()),
+        MetricNormalizer.SEQUENCES: float((1.0 / global_valid_seqs).item()),
+        MetricNormalizer.LOSS_DIVISOR: float((1.0 / loss_divisor).item()),
+        MetricNormalizer.NONE: 1.0,
+    }
 
 
 def map_teacher_logits_to_draft_vocab(

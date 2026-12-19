@@ -80,7 +80,7 @@ loss_fn:
   truncated_importance_sampling_ratio_min: null
   truncated_importance_sampling_type: tis
   sequence_level_importance_ratios: false
-  token_level_loss: true
+  normalization: global_token_mean
   force_on_policy_ratio: true
   use_kl_in_reward: false
 
@@ -263,7 +263,6 @@ policy:
 
     vllm_kwargs:
       mamba_ssm_cache_dtype: "float32"
-      mamba_cache_mode: align
       compilation_config:
         cudagraph_mode: PIECEWISE
         cudagraph_capture_sizes: [1,2,4,8,16,32,64]
@@ -313,6 +312,8 @@ env:
     - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
     - resources_servers/math_with_judge/configs/math_with_judge.yaml
     - resources_servers/code_gen/configs/code_gen.yaml
+    # code_gen grades in OpenSandbox. Set CODE_GEN_SANDBOX_IMAGE, OPENSANDBOX_DOMAIN and OPENSANDBOX_API_KEY.
+    - nemo_gym/sandbox/providers/opensandbox/configs/opensandbox.yaml
     - resources_servers/workplace_assistant/configs/workplace_assistant.yaml
     - resources_servers/mcqa/configs/mcqa.yaml
     - resources_servers/instruction_following/configs/instruction_following.yaml
@@ -324,8 +325,6 @@ env:
     - resources_servers/equivalence_llm_judge/configs/equivalence_llm_judge.yaml
     - resources_servers/single_step_tool_use_with_argument_comparison/configs/single_step_tool_use_with_argument_comparison.yaml
     - resources_servers/reasoning_gym/configs/reasoning_gym.yaml
-    - resources_servers/ns_tools/configs/ns_tools.yaml
-    - resources_servers/math_formal_lean/configs/math_formal_lean_multi_turn.yaml
     - resources_servers/swerl_gen/configs/swerl_gen.yaml
     - resources_servers/jailbreak_detection/configs/jailbreak_detection_nemotron_combined_reward_tp8.yaml
     - resources_servers/over_refusal_detection/configs/over_refusal_detection_nemotron_tp8.yaml
@@ -384,6 +383,7 @@ env:
             VLLM_MOE_USE_DEEP_GEMM: "0"
           vllm_serve_kwargs:
             attention_backend: TRITON_ATTN
+            moe_backend: triton
             data_parallel_size: 2
             tensor_parallel_size: 8
             pipeline_parallel_size: 1

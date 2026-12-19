@@ -16,6 +16,7 @@ import argparse
 import os
 import pprint
 import time
+from typing import Any, cast
 
 from omegaconf import OmegaConf
 
@@ -25,12 +26,8 @@ from nemo_rl.algorithms.grpo import (
     setup,
 )
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.data.utils import setup_response_data
-from nemo_rl.data_plane.factory import (
-    make_policy_factory,
-    maybe_configure_data_plane_env,
-    select_sync_trainer,
-)
 from nemo_rl.distributed.virtual_cluster import init_ray
 from nemo_rl.environments.utils import shutdown_environments
 from nemo_rl.models.generation import (
@@ -46,7 +43,6 @@ from nemo_rl.utils.config import (
     register_omegaconf_resolvers,
 )
 from nemo_rl.utils.logger import get_next_experiment_dir, log_container_init_timing
-from nemo_rl.utils.outdated_config_checks import check_outdated_config
 from nemo_rl.utils.timer import Timer
 
 
@@ -87,9 +83,10 @@ def main() -> None:
             print(f"Overrides: {overrides}")
             config = parse_hydra_overrides(config, overrides)
 
-        config = OmegaConf.to_container(config, resolve=True)
-        check_outdated_config(config)
-        config = MasterConfig(**config)
+        config = cast(dict[str, Any], OmegaConf.to_container(config, resolve=True))
+        config = validate_config(
+            config, entrypoint=EntryPoint.GRPO, config_type=MasterConfig
+        )
         if config.env.get("should_use_nemo_gym"):
             raise ValueError(
                 "env.should_use_nemo_gym=true: run this config with "
@@ -105,10 +102,8 @@ def main() -> None:
     # Get the next experiment directory with incremented ID
     config.logger.log_dir = get_next_experiment_dir(config.logger.log_dir)
     print(f"📊 Using log directory: {config.logger.log_dir}")
-    if config.checkpointing["enabled"]:
-        print(
-            f"📊 Using checkpoint directory: {config.checkpointing['checkpoint_dir']}"
-        )
+    if config.checkpointing.enabled:
+        print(f"📊 Using checkpoint directory: {config.checkpointing.checkpoint_dir}")
 
     # Initialise telemetry on the driver BEFORE init_ray() so the resolved
     # NEMO_RL_OTEL_* env is snapshotted into the Ray runtime_env and inherited
@@ -121,8 +116,6 @@ def main() -> None:
         # and the waterfall name a phase the same way.
         with startup_span():
             with rl_init_timer.time("ray_init"):
-                # Must precede init_ray() — see maybe_configure_data_plane_env's docstring.
-                maybe_configure_data_plane_env(config.data_plane)
                 # Opens rl.setup.ray_init itself, so no span here.
                 init_ray()
 
@@ -174,7 +167,6 @@ def main() -> None:
                     tokenizer,
                     dataset,
                     val_dataset,
-                    policy_factory=make_policy_factory(config.data_plane),
                 )
 
             rl_init_timer.record("total", time.perf_counter() - main_start)
@@ -191,26 +183,6 @@ def main() -> None:
         try:
             # Check if async mode is enabled
             if config.grpo.async_grpo.enabled:
-                # Async GRPO does not support dynamic sampling, reward scaling, or reward shaping (DAPO features)
-                if config.grpo.use_dynamic_sampling:
-                    raise NotImplementedError(
-                        "use_dynamic_sampling is not supported with async GRPO"
-                    )
-                if config.grpo.reward_scaling.enabled:
-                    raise NotImplementedError(
-                        "reward_scaling is not supported with async GRPO"
-                    )
-                if config.grpo.reward_shaping.enabled:
-                    raise NotImplementedError(
-                        "reward_shaping is not supported with async GRPO"
-                    )
-
-                # Async GRPO does not support multiple dataloaders
-                if config.data["use_multiple_dataloader"]:
-                    raise NotImplementedError(
-                        "use_multiple_dataloader is not supported with async GRPO"
-                    )
-
                 from nemo_rl.algorithms.grpo import async_grpo_train
 
                 print("🚀 Running async GRPO training")
@@ -234,15 +206,12 @@ def main() -> None:
                     alias_to_group_alias=alias_to_group_alias,
                 )
             else:
-                # Two parallel synchronous trainers (verl-style — main_ppo.py vs
-                # main_ppo_sync.py). data_plane.enabled selects which one runs.
-                trainer = select_sync_trainer(master_config)
-                trainer_owns_environment_shutdown = trainer is grpo_train
-                # grpo_train_sync defers checkpoint finalization to the checkpointer's
-                # background threads; the context manager guarantees they are flushed on
-                # exit. (grpo_train also flushes internally; shutdown() is idempotent.)
+                print("🚀 Running synchronous GRPO training")
+                trainer_owns_environment_shutdown = True
+                # Flush the checkpointer's background finalization threads on exit;
+                # shutdown() is idempotent.
                 with checkpointer:
-                    trainer(
+                    grpo_train(
                         policy,
                         policy_generation,
                         dataloader,

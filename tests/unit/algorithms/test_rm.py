@@ -25,10 +25,19 @@ from nemo_rl.algorithms.rm import (
     _get_rm_save_state,
     _initial_rm_save_state,
     rm_train,
-    setup,
 )
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
-from nemo_rl.utils.logger import LoggerConfig
+from nemo_rl.utils.checkpoint import CheckpointingConfig
+
+
+def test_rm_rejects_automodel_context_parallelism():
+    config = MasterConfig.model_construct(
+        policy={"automodel_cfg": {"enabled": True, "context_parallel_size": 2}}
+    )
+    with pytest.raises(ValueError, match="context parallelism.*Automodel RM"):
+        check_unsupported_feature(config, entrypoint=EntryPoint.RM)
 
 
 def test_get_rm_save_state_handles_legacy_checkpoint_and_filters_metrics():
@@ -133,11 +142,9 @@ def mock_components():
                 },
                 "train_micro_batch_size": 1,
             },
-            "checkpointing": {
-                "enabled": False,
-                "checkpoint_must_save_by": None,
-                "save_period": 10,
-            },
+            "checkpointing": CheckpointingConfig.model_construct(
+                enabled=False, checkpoint_must_save_by=None, save_period=10
+            ),
             "cluster": ClusterConfig(num_nodes=1, gpus_per_node=2),
         }
     )
@@ -152,69 +159,6 @@ def mock_components():
         "checkpointer": checkpointer,
         "master_config": master_config,
     }
-
-
-def test_context_parallel_rejected_for_automodel_rm():
-    """Test that context_parallel_size > 1 raises ValueError for Automodel RM training.
-
-    TODO(https://github.com/NVIDIA-NeMo/RL/issues/2482): remove when CP is supported for RM.
-    """
-    config = MasterConfig.model_construct(
-        **{
-            "policy": {
-                "automodel_cfg": {
-                    "enabled": True,
-                    "context_parallel_size": 2,
-                    "tensor_parallel_size": 1,
-                    "sequence_parallel": False,
-                    "activation_checkpointing": False,
-                    "cpu_offload": False,
-                },
-            },
-            "rm": RMConfig.model_construct(seed=42),
-            "data": {},
-            "logger": LoggerConfig.model_construct(),
-            "cluster": {},
-            "checkpointing": {},
-        }
-    )
-    with pytest.raises(
-        ValueError,
-        match="Context parallelism.*is not supported for reward model training",
-    ):
-        setup(config, MagicMock(), MagicMock(), {})
-
-
-def test_context_parallel_allowed_when_one():
-    """Test that context_parallel_size=1 does not raise for Automodel RM training.
-
-    We verify the CP check passes by confirming the error comes from a later
-    setup stage, not from our validation.
-
-    TODO(https://github.com/NVIDIA-NeMo/RL/issues/2482): remove when CP is supported for RM.
-    """
-    config = MasterConfig.model_construct(
-        **{
-            "policy": {
-                "automodel_cfg": {
-                    "enabled": True,
-                    "context_parallel_size": 1,
-                    "tensor_parallel_size": 1,
-                    "sequence_parallel": False,
-                    "activation_checkpointing": False,
-                    "cpu_offload": False,
-                },
-            },
-            "rm": RMConfig.model_construct(seed=42),
-            "data": {},
-            "logger": LoggerConfig.model_construct(),
-            "cluster": {},
-            "checkpointing": {},
-        }
-    )
-    with pytest.raises(Exception) as excinfo:
-        setup(config, MagicMock(), MagicMock(), {})
-    assert "Context parallelism" not in str(excinfo.value)
 
 
 def test_exit_on_max_steps(mock_components):
@@ -277,8 +221,8 @@ def test_exit_on_timeout(mock_components, capsys, tmp_path):
     # Set max steps and epochs to large numbers
     mock_components["master_config"].rm.max_num_steps = 100
     mock_components["master_config"].rm.max_num_epochs = 10
-    mock_components["master_config"].checkpointing["enabled"] = True
-    mock_components["master_config"].checkpointing["metric_name"] = None
+    mock_components["master_config"].checkpointing.enabled = True
+    mock_components["master_config"].checkpointing.metric_name = None
     mock_components["checkpointer"].init_tmp_checkpoint.return_value = str(
         tmp_path / "tmp_step"
     )
@@ -345,10 +289,10 @@ def test_ft_save_period_triggers_periodic_saves(mock_components):
     cfg.rm.val_period = 0
     cfg.rm.max_num_steps = 5
     cfg.rm.max_num_epochs = 1
-    cfg.checkpointing["enabled"] = True
-    cfg.checkpointing["save_period"] = 100  # only the final step would save
-    cfg.checkpointing["ft_save_period"] = 2
-    cfg.checkpointing["metric_name"] = None
+    cfg.checkpointing.enabled = True
+    cfg.checkpointing.save_period = 100  # only the final step would save
+    cfg.checkpointing.ft_save_period = 2
+    cfg.checkpointing.metric_name = None
 
     checkpointer = mock_components["checkpointer"]
     checkpointer.init_tmp_checkpoint.return_value = "/tmp/ft_ckpt_test/tmp_step"
