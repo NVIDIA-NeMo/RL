@@ -405,16 +405,11 @@ class BaseVllmGenerationWorker:
                 # on a different node, so every such engine can use node-local
                 # slot 0 without colliding.
                 #
-                # These engines are also the ones exposed to the vLLM 0.25
-                # TCPStore/MessageQueue collision within a single engine's window
-                # (see _patch_vllm_ray_executor_v2_tcpstore_port in patches.py).
-                # That is fixed by offsetting the TCPStore search, deliberately
-                # *not* by dropping VLLM_PORT: an unset VLLM_PORT sends vLLM to
+                # Keep VLLM_PORT set even here: an unset VLLM_PORT sends vLLM to
                 # kernel-ephemeral ports, which is the TOCTOU contention this port
-                # layout exists to avoid (#2380, #3103). vLLM >= 0.29 binds and
-                # holds the TCPStore before publishing its port (vllm#50969), so
-                # that patch is a no-op there; this layout still governs the
-                # MessageQueue and API-server ports.
+                # layout exists to avoid (#2380, #3103). This layout governs the
+                # MessageQueue and API-server ports (see
+                # nemo_rl_vllm_plugin/distributed.py).
                 engine_index_on_node = 0
             elif mp_size == 1:
                 engine_index_on_node = local_bundle_indices[0] % num_gpus_per_node
@@ -695,6 +690,10 @@ class BaseVllmGenerationWorker:
             and not mtp_weights_from_refit
         )
 
+        # NeMo RL's vLLM fixes (and nsight profiling of the inner TP workers) run only
+        # from the plugin, and vLLM would run without it silently.
+        self._check_vllm_plugin_loaded()
+
         if (
             len(get_nsight_config_if_pattern_matches("vllm_generation_worker")) > 0
             and vllm_kwargs["distributed_executor_backend"] == "ray"
@@ -706,7 +705,6 @@ class BaseVllmGenerationWorker:
                 "is called."
             )
             vllm_kwargs["ray_workers_use_nsight"] = True
-            self._check_vllm_nsight_plugin()
 
         # Call init_fp8 when precision is fp8
         # (kv_cache_dtype can be fp8/fp8_e4m3 or auto, validated in init_fp8)
@@ -997,18 +995,16 @@ class BaseVllmGenerationWorker:
         return max_new_tokens
 
     @staticmethod
-    def _check_vllm_nsight_plugin() -> None:
+    def _check_vllm_plugin_loaded() -> None:
         """Fail at engine startup unless vLLM loads NeMo RL's vLLM plugin (``nemo_rl``).
 
-        vLLM's RayExecutorV2._build_runtime_env applies an always-on nsight config
-        (no capture-range, cuda-graph-trace=node). The ``vllm.general_plugins`` entry
-        point ``nemo_rl`` (``nemo_rl_vllm_plugin.register``) installs NeMo RL's
-        config, which uses capture-range=cudaProfilerApi so tracing waits until
-        start_gpu_profiling() triggers cudaProfilerStart() on each internal worker via
-        collective_rpc. vLLM loads the plugin in every process it starts, including a
-        spawned EngineCore, which runs in this worker's venv: this checks the same entry
-        points and ``VLLM_PLUGINS`` that vLLM's plugin loader reads, then imports the
-        plugin, since vLLM only logs a plugin that fails to import.
+        NeMo RL's vLLM fixes (RADIO, Nano VL, GLM, Eagle3, ...) are changes the plugin
+        (``nemo_rl_vllm_plugin.register``) applies, and so is the deferred-capture
+        nsight config for the inner TP workers. vLLM loads the plugin in every process
+        it starts, including a spawned EngineCore, which runs in this worker's venv, but
+        only logs a plugin that fails to import and then runs without it. So this checks
+        the same entry points and ``VLLM_PLUGINS`` that vLLM's plugin loader reads, then
+        imports the plugin.
         """
         from importlib.metadata import entry_points
 
@@ -1018,23 +1014,24 @@ class BaseVllmGenerationWorker:
         ]
         if not plugins:
             raise RuntimeError(
-                f"NRL_NSYS_WORKER_PATTERNS is set but the vLLM plugin {name!r} is not "
-                "installed in this venv; rebuild it with NRL_FORCE_REBUILD_VENVS=true."
+                f"NeMo RL's vLLM plugin {name!r} is not installed in this venv, so vLLM "
+                "would run without NeMo RL's fixes; rebuild it with "
+                "NRL_FORCE_REBUILD_VENVS=true."
             )
         # Parsed as vllm.envs.VLLM_PLUGINS: unset loads every plugin.
         allowed_plugins = os.environ.get("VLLM_PLUGINS")
         if allowed_plugins is not None and name not in allowed_plugins.split(","):
             raise RuntimeError(
-                f"VLLM_PLUGINS={allowed_plugins} excludes {name!r}; add it to profile "
-                "the inner TP workers."
+                f"VLLM_PLUGINS={allowed_plugins} excludes {name!r}; NeMo RL's vLLM fixes "
+                "need it. Add it, or unset VLLM_PLUGINS."
             )
         try:
             plugins[-1].load()  # vLLM keeps the last entry point of a name
         except Exception as e:
             raise RuntimeError(
-                f"The vLLM plugin {name!r} ({plugins[-1].value}) fails to import in this "
-                "venv, so vLLM would run without it; rebuild the venv with "
-                "NRL_FORCE_REBUILD_VENVS=true."
+                f"NeMo RL's vLLM plugin {name!r} ({plugins[-1].value}) fails to import in "
+                "this venv, so vLLM would run without NeMo RL's fixes; rebuild the venv "
+                "with NRL_FORCE_REBUILD_VENVS=true."
             ) from e
 
     def _get_raw_spec_counters(self) -> dict[str, float | list[float]]:
