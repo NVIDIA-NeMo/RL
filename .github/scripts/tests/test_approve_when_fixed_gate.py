@@ -594,7 +594,7 @@ class SweepTests(unittest.TestCase):
         response.__enter__ = Mock(return_value=response)
         response.__exit__ = Mock(return_value=False)
         response.read.return_value = json.dumps(
-            {"data": None, "errors": [{"type": "FORBIDDEN"}]}
+            {"data": {"repository": None}, "errors": [{"type": "FORBIDDEN"}]}
         ).encode()
         with patch.object(GATE.urllib.request, "urlopen", return_value=response):
             with self.assertRaises(RuntimeError):
@@ -673,6 +673,19 @@ class RoutingTests(unittest.TestCase):
         heads = GATE.event_heads("schedule", {}, gh)
         self.assertEqual(len(heads), GATE.SWEEP_LIMIT)
         self.assertLessEqual(GATE.SWEEP_LIMIT, 256)
+
+    def test_default_schedule_draw_takes_a_fresh_seed_per_run(self) -> None:
+        gh = Mock()
+        gh.open_pr_gates.return_value = [
+            sweep_pr(head=f"{index:040x}", held=True) for index in range(17)
+        ]
+        with patch.object(
+            GATE.os, "urandom", side_effect=[bytes(16), bytes([1]) * 16]
+        ) as urandom:
+            first = GATE.event_heads("schedule", {}, gh)
+            second = GATE.event_heads("schedule", {}, gh)
+        self.assertEqual(urandom.call_count, 2)
+        self.assertNotEqual(first, second)
 
     def test_invalid_event_head_fails(self) -> None:
         with self.assertRaises(ValueError):
