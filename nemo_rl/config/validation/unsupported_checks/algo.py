@@ -293,6 +293,11 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
 
     # automodel training
     if automodel_enabled:
+        supported_samplers = (
+            ("in_order",)
+            if streaming
+            else ("in_order", "ready_first", "weight_fifo", "windowed")
+        )
         unsupported = {
             "ppo": ppo is not None,
             "loss_fn.positive_example_nll_weight": (
@@ -303,7 +308,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             ),
             "grpo.use_dynamic_sampling": grpo is not None and grpo.use_dynamic_sampling,
             "token_capture.enabled": token_capture.enabled,
-            "async_rl.sampler.name": async_rl.sampler.name != "in_order",
+            "async_rl.sampler.name": async_rl.sampler.name not in supported_samplers,
             "async_rl.rollout_failure.max_skipped_prompts": failure.max_skipped_prompts,
             "async_rl.rollout_failure.max_consecutive_dropped_prompts": (
                 failure.max_consecutive_dropped_prompts
@@ -314,7 +319,11 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             raise_unsupported_feature(
                 feature=", ".join(enabled),
                 condition="using SingleController with Automodel",
-                suggestion="use GRPO with in_order sampling and no prompt drops, or switch to Megatron.",
+                suggestion=(
+                    "use GRPO without prompt drops and choose a supported "
+                    f"async_rl.sampler.name ({', '.join(supported_samplers)})."
+                ),
+                tracking_url="https://github.com/NVIDIA-NeMo/RL/issues/5090",
             )
 
     # streaming ppo
