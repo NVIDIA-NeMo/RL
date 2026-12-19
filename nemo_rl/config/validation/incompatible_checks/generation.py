@@ -75,35 +75,6 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             "Async PPO with vLLM requires policy.generation.vllm_cfg.async_engine=true."
         )
 
-    # dynamo
-    if generation.get("dynamo"):
-        # the generation package imports its workers
-        from nemo_rl.models.generation.dynamo.config import dynamo_cfg
-
-        dynamo_cfg(generation)
-        if vllm.get("http_server_api_key_required"):
-            raise ValueError(
-                "policy.generation.vllm_cfg.http_server_api_key_required is not "
-                "supported with policy.generation.dynamo=true: the Dynamo "
-                "frontend serves the same engines on 0.0.0.0 and checks no "
-                "bearer token."
-            )
-        if api_server_count > 1:
-            raise ValueError(
-                "policy.generation.vllm_cfg.http_api_server_count > 1 is not "
-                "supported with policy.generation.dynamo=true: NeMo-Gym's calls "
-                "go through the Dynamo frontend, so the extra vLLM HTTP "
-                "frontends would serve none of them. Size "
-                "dynamo_cfg.frontend_args.render_workers instead."
-            )
-        if colocated is not None and colocated["enabled"]:
-            raise ValueError(
-                "policy.generation.dynamo=true requires non-colocated generation "
-                "(policy.generation.colocated.enabled=false): a colocated engine "
-                "sleeps while the policy trains, and the Dynamo frontend would "
-                "keep routing requests to it."
-            )
-
     # fp8 importance sampling
     if (
         entrypoint in (EntryPoint.GRPO, EntryPoint.PPO)
@@ -621,6 +592,45 @@ def _check_trtllm(config: BaseModel) -> None:
                         )
 
 
+def _check_dynamo(generation: GenerationConfig, *, entrypoint: EntryPoint) -> None:
+    """Check Dynamo settings for each generation backend."""
+    # resolve config
+    backend = generation["backend"]
+
+    if backend == "vllm":
+        # dynamo frontend
+        vllm = cast("VllmConfig", generation).get("vllm_cfg")
+        if vllm is not None:
+            # the generation package imports its workers
+            from nemo_rl.models.generation.dynamo.config import dynamo_cfg
+
+            dynamo_cfg(generation)
+            api_server_count = vllm.get("http_api_server_count", 1)
+            colocated = generation.get("colocated")
+            if vllm.get("http_server_api_key_required"):
+                raise ValueError(
+                    "policy.generation.vllm_cfg.http_server_api_key_required is not "
+                    "supported with policy.generation.dynamo=true: the Dynamo "
+                    "frontend serves the same engines on 0.0.0.0 and checks no "
+                    "bearer token."
+                )
+            if api_server_count > 1:
+                raise ValueError(
+                    "policy.generation.vllm_cfg.http_api_server_count > 1 is not "
+                    "supported with policy.generation.dynamo=true: NeMo-Gym's calls "
+                    "go through the Dynamo frontend, so the extra vLLM HTTP "
+                    "frontends would serve none of them. Size "
+                    "dynamo_cfg.frontend_args.render_workers instead."
+                )
+            if colocated is not None and colocated["enabled"]:
+                raise ValueError(
+                    "policy.generation.dynamo=true requires non-colocated generation "
+                    "(policy.generation.colocated.enabled=false): a colocated engine "
+                    "sleeps while the policy trains, and the Dynamo frontend would "
+                    "keep routing requests to it."
+                )
+
+
 def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Check generation settings and backend prerequisites."""
     generation = get_generation_config(config)
@@ -638,11 +648,11 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # resolve config
     backend = generation["backend"]
+    dynamo = generation.get("dynamo")
     policy = get_policy_config(config)
     env = get_env_config(config)
     enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
     disaggregation = generation.get("disaggregation")
-    dynamo = generation.get("dynamo")
     replay = generation.get("sampler_replay")
     top_k = generation.get("top_k")
     top_p = generation.get("top_p")
@@ -657,6 +667,8 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
 
     # dispatch checks
+    if dynamo:
+        _check_dynamo(generation, entrypoint=entrypoint)
     if backend == "megatron":
         _check_megatron_generation(config, entrypoint=entrypoint)
     elif backend == "sglang":
@@ -684,14 +696,7 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             "extend the training worker instead."
         )
 
-    # dynamo
-    if dynamo and backend not in ("vllm", "megatron"):
-        raise ValueError(
-            "policy.generation.dynamo=true serves NeMo RL's vLLM workers or "
-            "Megatron prefill/decode engines through Dynamo and does not apply to "
-            f"backend={backend!r}. Set policy.generation.backend=vllm or "
-            "policy.generation.backend=megatron, or remove policy.generation.dynamo."
-        )
+    # unused dynamo config
     if generation.get("dynamo_cfg") is not None and not dynamo:
         raise ValueError(
             "policy.generation.dynamo_cfg is set but policy.generation.dynamo is not "

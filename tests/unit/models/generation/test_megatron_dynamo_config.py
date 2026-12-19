@@ -145,7 +145,9 @@ def test_role_layouts_never_reach_megatron_cfg() -> None:
 
 @pytest.mark.parametrize("backend", ["sglang", "trtllm", "dynamo"])
 def test_dynamo_switch_is_refused_for_backends_without_a_dynamo_path(backend) -> None:
-    with pytest.raises(ValueError, match=f"does not apply to backend='{backend}'"):
+    with pytest.raises(
+        ValueError, match=f"Dynamo is not supported when using backend={backend}"
+    ):
         check_generation_settings(
             {
                 "backend": backend,

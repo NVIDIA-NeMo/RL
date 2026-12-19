@@ -366,6 +366,14 @@ def _check_dynamo(generation: GenerationConfig, *, entrypoint: EntryPoint) -> No
     # resolve config
     backend = generation["backend"]
 
+    # generation backend
+    if backend not in ("vllm", "megatron"):
+        raise_unsupported_feature(
+            feature="Dynamo",
+            condition=f"using backend={backend}",
+            suggestion="use vLLM or Megatron, or disable Dynamo.",
+        )
+
     # megatron generation
     if backend == "megatron" and entrypoint in (
         EntryPoint.GRPO,
