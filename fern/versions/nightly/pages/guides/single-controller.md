@@ -21,9 +21,10 @@ uv run examples/run_single_controller.py --config <your-sc.yaml>
 ### AutoModel full-batch baseline
 
 AutoModel supports text GRPO with dense and MoE full-parameter FSDP2, TP=1, CP>=1, fixed or dynamic microbatches, disaggregated async vLLM or SGLang, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step` for full-batch execution.
-AutoModel SC dynamic batching is supported for both full-batch and streaming execution. Packing, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, dynamic sampling, and token capture remain gated.
+AutoModel SC supports dynamic batching with or without [dynamic sampling (DAPO)](#dynamic-sampling) in both full-batch and streaming execution.
+Packing, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, and token capture remain gated.
 Set both prompt-drop budgets and `loss_fn.positive_example_nll_weight` to zero for all AutoModel SC runs.
-Streaming and dynamic batching both require zero MoE auxiliary-loss coefficients.
+Streaming, DAPO and dynamic batching require zero MoE auxiliary-loss coefficients.
 Explicit unsupported settings fail at setup.
 
 The base AutoModel SC configuration uses fixed microbatches. The [Qwen3.5-35B-A3B EP16CP2 recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16cp2-single-controller-full-batch.yaml) enables dynamic batching with the following settings.
@@ -52,7 +53,7 @@ The same full-batch lifecycle and gradient clipping operate on AutoModel's exper
 
 One full-batch dispatch still runs multiple backend forward/backward passes.
 The optimizer and scheduler advance once, in `finish_train_step`.
-A failed dispatch or commit ends the run, which is then restarted from a checkpoint; in this stage `abort_train_step` is exercised only by unit tests.
+A failed dispatch or commit ends the run, which is then restarted from a checkpoint. An exhausted DAPO step below the train/skip floor aborts without an optimizer update.
 The existing synchronous AutoModel training path retains its broader configuration support.
 
 Run the checkpoint/resume integration smoke on two GPUs:
@@ -519,6 +520,12 @@ When sizing replay storage, allow for up to `max_buffered_rollouts + 2 × num_pr
 With data-plane checkpointing, completed groups retain their queue order, selected groups retain their batch assignments, and pending prompts retain their source dataset identity. Unfinished rollouts run again after resume and may finish in a different order.
 
 ## Dynamic sampling
+
+AutoModel DAPO requires `in_order`, disaggregated async vLLM and TP=PP=1. Context parallelism is supported with router replay disabled.
+The [DAPO recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/dapo-qwen2.5-1.5b-instruct-1n8g-automodel-single-controller.yaml) uses fixed microbatches by default. Set `policy.dynamic_batching.enabled=true` to use token budgets with either full-batch or streaming dispatch.
+Set `loss_fn.positive_example_nll_weight` and MoE auxiliary-loss coefficients to zero.
+Each dispatch must split evenly across policy data-parallel ranks. Fixed batching also requires complete train and active logprob microbatches on each rank. Several prompt groups can satisfy these requirements together.
+At data exhaustion, a short step that meets the training threshold uses the actual valid counts for normalization.
 
 Set `grpo.use_dynamic_sampling: true` to drop prompt groups whose participating rewards carry no group-relative advantage signal, as in [DAPO](/guides/dapo). The filter reads the environment's reward as the environment returned it, before `env.nemo_gym.effort_levels` shaping and `reward_penalties`, on both rollout paths. A group whose rewards differ only because of that shaping or a penalty is therefore dropped, even though the trained rewards differ. `in_order` and `ready_first` draw substitutes from a filtering pool. `in_order` can fill a stamped step immediately by borrowing a later step's finished group; `ready_first` does not stamp steps. `windowed` uses later ordinary dispatches instead of a pool. Setup requires:
 

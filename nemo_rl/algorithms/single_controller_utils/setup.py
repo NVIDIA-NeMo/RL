@@ -2376,6 +2376,7 @@ def setup_single_controller(
                     master_config.async_rl.min_groups_for_streaming_train
                     < algo_cfg.num_prompts_per_step
                     or master_config.policy["dynamic_batching"]["enabled"]
+                    or algo_cfg.use_dynamic_sampling
                 )
             ):
                 trainer.run_all_workers_single_data("validate_sc_moe_gates")

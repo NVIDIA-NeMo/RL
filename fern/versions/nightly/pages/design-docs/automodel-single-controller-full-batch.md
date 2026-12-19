@@ -15,7 +15,8 @@ Expert parallelism uses AutoModel's existing MoE mesh, dispatcher, gradient sync
 Configure expert parallelism and the dispatcher through the existing AutoModel settings.
 Supported expert layouts, model architectures, and weight-refit formats remain subject to the AutoModel and generation backends.
 
-AutoModel SC dynamic batching uses synchronized token-budget microbatches in both full-batch and streaming execution. Packing, HSDP, CPU offload, LoRA, draft training, VLM, quantization, PPO, distillation, dynamic sampling, token capture, and colocation are outside the supported scope.
+AutoModel SC dynamic batching uses synchronized token-budget microbatches in both full-batch and streaming execution, including with [dynamic sampling (DAPO)](/guides/single-controller#dynamic-sampling).
+Packing, HSDP, CPU offload, LoRA, draft training, VLM, quantization, PPO, distillation, token capture, and colocation are outside the supported scope.
 Configuration validation rejects unsupported combinations before allocation.
 
 ## Configuration entrypoint
@@ -40,7 +41,7 @@ Model-specific examples inherit the same exemplar:
 | [Gemma4 E2B IT, lookahead one](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-gemma4-e2b-it-1n8g-automodel-single-controller-full-batch-lag1.yaml) | 4 GPUs, EP=1 | 4 GPUs |
 | [Qwen3.5-35B-A3B Base](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/grpo-qwen3.5-35ba3b-base-3n8g-automodel-ep16-single-controller-full-batch.yaml) | 16 GPUs, EP=16 with HybridEP | 8 GPUs, TP=8 |
 
-One rollout batch must supply exactly one global training batch:
+The nominal global training batch follows the configured rollout batch size.
 
 ```text
 GBS = num_prompts_per_step × num_generations_per_prompt
@@ -48,7 +49,7 @@ GBS % DP size = 0
 ```
 
 Fixed microbatches additionally require `GBS % (DP size × MBS) = 0`.
-Full-batch admission waits for all prompt groups before dispatch.
+Full-batch admission waits for all prompt groups before dispatch unless DAPO exhausts the available data.
 The worker then accumulates gradients over its local microbatches.
 For example, GBS=32, DP=16, and MBS=1 gives two forward/backward microbatches per rank and one optimizer update.
 The full-batch restriction describes the dispatch boundary, not the number of model forward/backward calls.
@@ -120,8 +121,8 @@ The Qwen3 and Qwen3.5 MoE validation runs set `gate_bias_update_factor=0.0`, so 
 
 Mark dispatch attempted before execution.
 A failure requires abort before opening a new step. Each successful streaming dispatch adds gradients for its own rows.
-In this stage the controller never aborts an open step, because no supported configuration closes a step short: abort is exercised only by unit tests, and a failed dispatch ends the run.
-DP row validation uses a collective minimum/maximum before forward collectives. It requires equal positive rows on every DP rank without exceeding the remaining local step batch. Static batching also requires MBS alignment. Full-batch admission supplies the entire batch. Streaming can supply partial batches.
+When DAPO exhausts the data, the controller aborts an open step below the training threshold. Otherwise the worker normalizes the short step by its actual valid counts.
+DP row validation uses a collective minimum/maximum before forward collectives. It requires equal positive rows on every DP rank without exceeding the remaining local step batch. Static batching also requires MBS alignment.
 Full-batch admission requires the streaming threshold to equal prompts per step and zero prompt-drop budgets.
 
 Commit failures are not transactional: optimizer updates cannot be rolled back.
