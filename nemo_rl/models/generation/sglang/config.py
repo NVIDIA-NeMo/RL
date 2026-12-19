@@ -83,8 +83,10 @@ class SGLangRouterConfig(TypedDict):
     # External router endpoint; required iff ``use_external_router`` is True.
     sglang_router_ip: NotRequired[str]
     sglang_router_port: NotRequired[int]
-    # Router load-balancing policy (e.g. "round_robin", "cache_aware").
+    # Router load-balancing policy (e.g. "round_robin", "cache_aware", "manual").
     router_policy: NotRequired[str]
+    # Assignment mode used when ``router_policy="manual"`` (e.g. "min_load", "random").
+    router_assignment_mode: NotRequired[str]
     # When True, fan generate requests out across Ray workers instead of a single httpx client.
     use_distributed_post: NotRequired[bool]
     # Per-request timeout (seconds) the router applies before giving up on a backend.
