@@ -20,7 +20,7 @@ from typing import Any, Callable, Optional
 
 import numpy as np
 import torch
-from pydantic import BaseModel
+from pydantic import BaseModel, PositiveInt
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers import AutoTokenizer
 
@@ -100,7 +100,7 @@ class DPOConfig(BaseModel, extra="allow"):
     max_num_steps: int = 150
     # Optional boundary for time-sliced jobs. Unlike max_num_steps, this does
     # not change the final scheduler horizon.
-    stop_after_step: int | None = None
+    stop_after_step: PositiveInt | None = None
     val_period: int = 25
     val_batches: int = 8
     val_global_batch_size: int = 8
@@ -145,17 +145,6 @@ class DPOValMetrics:
     global_valid_toks: float
 
 
-def _validate_stop_after_step(config: DPOConfig, config_name: str = "dpo") -> None:
-    if config.stop_after_step is None:
-        return
-    if not 0 < config.stop_after_step <= config.max_num_steps:
-        raise ValueError(
-            f"{config_name}.stop_after_step must be between 1 and "
-            f"{config_name}.max_num_steps; got {config.stop_after_step} "
-            f"and {config.max_num_steps}."
-        )
-
-
 # =======================================================
 # Setup & Initialization
 # =======================================================
@@ -169,7 +158,6 @@ def setup(
     save_state_cls: type = DPOSaveState,
     initial_save_state_fn: Callable[[], Any] = _initial_dpo_save_state,
     cluster_name: str = "dpo_cluster",
-    algorithm_config_name: str = "dpo",
 ) -> tuple[
     Policy,
     RayVirtualCluster,
@@ -195,7 +183,6 @@ def setup(
     logger_config = master_config.logger
     cluster_config = master_config.cluster
     checkpointing_config = master_config.checkpointing
-    _validate_stop_after_step(dpo_config, algorithm_config_name)
 
     checkpointing_pretrained = checkpointing_config.pretrained_checkpoint
     if checkpointing_pretrained is not None:

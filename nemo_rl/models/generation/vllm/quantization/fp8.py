@@ -31,9 +31,9 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.engine.core import EngineCoreProc
 from vllm.v1.engine.utils import CoreEngineProcManager
 
+from nemo_rl.config.constants import REFITTABLE_FP8_KV_CACHE_DTYPES
 from nemo_rl.models.generation.vllm.config import (
     NATIVE_MXFP8_LINEAR_KERNELS,
-    REFITTABLE_FP8_KV_CACHE_DTYPES,
     resolve_vllm_kv_cache_dtype,
 )
 from nemo_rl.models.generation.vllm.quantization.fp8_train_utils import (

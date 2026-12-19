@@ -30,6 +30,7 @@ import ray
 from transformers import PreTrainedTokenizerBase
 
 from nemo_rl.algorithms.opd import TeacherResourceConfig
+from nemo_rl.config.utils import iter_teacher_models
 from nemo_rl.data.multimodal_utils import teacher_multimodal_fields
 from nemo_rl.data_plane import DataPlaneConfig, KVBatchMeta
 from nemo_rl.data_plane.column_io import round_up
@@ -88,13 +89,9 @@ def create_teacher_configs_from_opd_config(
     deduplicate = bool(opd_cfg.get("deduplicate_shared_teacher_checkpoints", True))
 
     configs: list[TeacherConfig] = []
-    seen_models: set[str] = set()
-
-    for alias, model_name in teacher_model_by_agent_name.items():
-        if deduplicate and model_name in seen_models:
-            continue
-        seen_models.add(model_name)
-
+    for alias, model_name in iter_teacher_models(
+        teacher_model_by_agent_name, deduplicate=deduplicate
+    ):
         # defaults <- per-alias override, then validated/typed by the schema.
         merged = {**default_cfg, **dict(overrides.get(alias, {}))}
         res = TeacherResourceConfig(**merged)
