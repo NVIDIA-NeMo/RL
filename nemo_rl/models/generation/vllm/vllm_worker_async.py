@@ -18,6 +18,7 @@ import copy
 import functools
 import gc
 import logging
+import os
 import secrets
 import socket
 import sys
@@ -28,7 +29,7 @@ import warnings
 from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from typing import Any, AsyncGenerator, Optional, cast
+from typing import Any, AsyncGenerator, Literal, Optional, cast
 
 import ray
 import torch
@@ -67,6 +68,11 @@ from nemo_rl.distributed.virtual_cluster import (
 from nemo_rl.distributed.worker_group_utils import get_nsight_config_if_pattern_matches
 from nemo_rl.experience.route_assembly import boundary_route_rows
 from nemo_rl.models.generation.dynamo.config import dynamo_cfg, dynamo_enabled
+from nemo_rl.models.generation.dynamo.disaggregation import (
+    ENGINE_SLOT_ENV,
+    NIXL_SIDE_CHANNEL_BASE_PORT,
+    dynamo_worker_role,
+)
 from nemo_rl.models.generation.interfaces import (
     GenerationDatumSpec,
     GenerationOutputSpec,
@@ -657,6 +663,20 @@ class VllmAsyncGenerationWorkerImpl(
         )
 
         if dynamo_enabled(self.cfg):
+            if dynamo_worker_role(self.cfg) != "aggregated":
+                # Optional vLLM types are loaded only while creating an engine.
+                from ray.util import get_node_ip_address
+                from vllm.config import KVTransferConfig
+
+                os.environ["VLLM_NIXL_SIDE_CHANNEL_PORT"] = str(
+                    NIXL_SIDE_CHANNEL_BASE_PORT + int(os.environ[ENGINE_SLOT_ENV])
+                )
+                os.environ["VLLM_NIXL_SIDE_CHANNEL_HOST"] = get_node_ip_address()
+                llm_kwargs["kv_transfer_config"] = KVTransferConfig(
+                    kv_connector="NixlConnector",
+                    kv_role="kv_both",
+                    kv_load_failure_policy="fail",
+                )
             from nemo_rl.models.generation.dynamo.vllm.adapter import (
                 SnapshotStatLogger,
                 dynamo_kv_events_config,
@@ -907,6 +927,7 @@ class VllmAsyncGenerationWorkerImpl(
             model_name=self.model_name,
             namespace=namespace,
             engine_env=engine_env,
+            role=dynamo_worker_role(self.cfg),
         )
 
     async def dynamo_endpoint_error(self) -> Optional[str]:
@@ -1993,6 +2014,7 @@ class VllmAsyncGenerationWorkerImpl(
         device: torch.device,
         max_new_tokens_for_sample: Optional[int] = None,
         sampling_params: GenerationSamplingParams | None = None,
+        kv_transfer_params: Optional[dict[str, Any]] = None,
     ) -> tuple[RolloutResult, Optional[Any]]:
         """Serve one rollout from this engine: its budget, sampling, generation and result.
 
@@ -2007,6 +2029,7 @@ class VllmAsyncGenerationWorkerImpl(
             max_new_tokens_for_sample: The rollout's own response-token cap; None keeps
                 the configured limit.
             sampling_params: Per-request override for temperature, top-p, and top-k.
+            kv_transfer_params: Prefill handoff forwarded by a Dynamo decode worker.
 
         Returns:
             The result, and vLLM's final RequestOutput (None when no new token fits).
@@ -2026,6 +2049,11 @@ class VllmAsyncGenerationWorkerImpl(
             max_new_tokens=max_new_tokens,
             sampling_params=sampling_params,
         )
+        if kv_transfer_params is not None:
+            sampling_params.extra_args = {
+                **(sampling_params.extra_args or {}),
+                "kv_transfer_params": kv_transfer_params,
+            }
         final_output = None
         async for output in self.llm.generate(
             prompt=prompt, sampling_params=sampling_params, request_id=request_id
@@ -2425,7 +2453,9 @@ class VllmAsyncGenerationWorkerImpl(
         gc.collect()
         torch.cuda.empty_cache()
 
-    async def pause_generation_async(self, *, clear_cache: bool) -> bool:
+    async def pause_generation_async(
+        self, *, clear_cache: bool, mode: Literal["keep", "wait"] = "keep"
+    ) -> bool:
         """Pause vLLM generation for an in-flight weight update."""
         assert self.llm is not None, (
             "Attempting to pause generation with either an uninitialized vLLM or non-model-owner"
@@ -2436,7 +2466,7 @@ class VllmAsyncGenerationWorkerImpl(
                 "pause_generation_async can only be used with async_engine=True"
             )
 
-        await self.llm.pause_generation(mode="keep", clear_cache=clear_cache)
+        await self.llm.pause_generation(mode=mode, clear_cache=clear_cache)
         return True
 
     async def flush_obsolete_generation_cut_rows_async(self, epoch: int) -> bool:
@@ -2466,6 +2496,10 @@ class VllmAsyncGenerationWorkerImpl(
         if self._api_server_pool is not None:
             counts.extend(await self._api_server_pool.command("counts"))
         return counts
+
+    async def unfinished_dynamo_requests_async(self) -> int:
+        """Count requests including decode requests awaiting remote prompt KV."""
+        return self.llm.get_num_unfinished_requests()
 
     async def resume_generation_async(self) -> bool:
         """Resume vLLM generation after an in-flight weight update."""
