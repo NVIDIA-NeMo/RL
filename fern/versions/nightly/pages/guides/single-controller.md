@@ -20,8 +20,8 @@ uv run examples/run_single_controller.py --config <your-sc.yaml>
 
 ### AutoModel full-batch baseline
 
-AutoModel supports text GRPO with dense and MoE full-parameter FSDP2, TP=1, CP>=1, fixed or dynamic microbatches, disaggregated async vLLM or SGLang, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step` for full-batch execution.
-AutoModel SC dynamic batching is supported for both full-batch and streaming execution. Packing, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, dynamic sampling, and token capture remain gated.
+AutoModel supports full-parameter training and LoRA for dense and MoE text GRPO models using FSDP2, TP=1, CP>=1, fixed or dynamic microbatches, disaggregated async vLLM or SGLang, `in_order` at any `max_lookahead_versions`, and a streaming threshold equal to `grpo.num_prompts_per_step` for full-batch execution.
+AutoModel SC dynamic batching is supported for both full-batch and streaming execution. Packing, CPU offload, HSDP, draft training, VLM, PPO, distillation, dynamic sampling, and token capture remain gated.
 Set both prompt-drop budgets and `loss_fn.positive_example_nll_weight` to zero for all AutoModel SC runs.
 Streaming and dynamic batching both require zero MoE auxiliary-loss coefficients.
 Explicit unsupported settings fail at setup.
@@ -75,6 +75,23 @@ uv run --extra automodel pytest unit/models/policy/test_automodel_split_parity.p
 ```
 
 See the [AutoModel full-batch design](/design-docs/automodel-single-controller-full-batch) for the lifecycle, numerical primitives, forward-padding contract, and training comparison curves.
+
+### AutoModel LoRA
+
+For full-batch or streaming GRPO, use the [LoRA exemplar](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/grpo_math_1B_automodel_lora_single_controller.yaml) on one training GPU and one rollout GPU:
+
+```bash
+uv run examples/run_single_controller.py \
+  --config examples/configs/grpo_math_1B_automodel_lora_single_controller.yaml
+```
+
+The FSDP2 trainer (TP=PP=1) updates only the adapters. For models that support context parallelism, set `policy.automodel_cfg.context_parallel_size` to the desired CP degree and disable router replay when CP > 1. Set `policy.generation.lora_refit_mode: merged` so the rollout engine receives full weights at startup and after each update. [Merged refit](/guides/lora#grpo) can round small adapter updates away in reduced precision. Native adapter refit and DoRA are unsupported.
+
+- The exemplar targets `["*_proj"]` with `match_all_linear: false`. Do not adapt `lm_head` when the model ties it to the input embeddings.
+- To include grouped MoE experts, use `["*_proj", "*experts"]` with a compatible AutoModel expert backend. Set `gate_bias_update_factor` to zero: adapter checkpoints do not save dynamic router bias.
+- To start from an existing adapter, set `policy.automodel_cfg.lora_cfg.restore_from` to its PEFT directory or `step_N/policy/weights`. Use a fresh checkpoint directory. On resume, keep the same `restore_from`: the live policy and optimizer resume from the run checkpoint, while the KL reference stays at the initial adapter (or the base model for a fresh start).
+
+Run `bash tests/functional/automodel_sc_full_batch_smoke.sh --lora` to test checkpoint/resume and then warm-start a streaming run from the saved adapter with lookahead one.
 
 ### AutoModel streaming
 
