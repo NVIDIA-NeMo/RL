@@ -1743,6 +1743,7 @@ def test_nemo_gym_distillation_runner_uses_setup_actor():
     checkpointer = MagicMock()
     distillation_state = MagicMock()
 
+    raw_config = master_config.model_dump()
     with (
         patch.object(runner, "register_omegaconf_resolvers"),
         patch.object(
@@ -1750,11 +1751,10 @@ def test_nemo_gym_distillation_runner_uses_setup_actor():
             "parse_args",
             return_value=(SimpleNamespace(config="config.yaml"), []),
         ),
-        patch.object(runner, "load_config", return_value=master_config.model_dump()),
+        patch.object(runner, "load_config", return_value=raw_config),
         patch.object(runner, "parse_hydra_overrides", side_effect=lambda cfg, _: cfg),
         patch.object(runner, "OmegaConf") as mock_omegaconf,
-        patch.object(runner.MasterConfig, "model_validate", return_value=master_config),
-        patch.object(runner, "check_unsupported_feature") as check_features,
+        patch.object(runner, "validate_config", return_value=master_config) as validate,
         patch.object(runner, "get_next_experiment_dir", return_value="/tmp/logs/exp"),
         patch.object(runner, "get_tokenizer", return_value=tokenizer),
         patch.object(
@@ -1786,8 +1786,8 @@ def test_nemo_gym_distillation_runner_uses_setup_actor():
 
         runner.main()
 
-    check_features.assert_called_once_with(
-        master_config, entrypoint=EntryPoint.DISTILLATION
+    validate.assert_called_once_with(
+        raw_config, entrypoint=EntryPoint.DISTILLATION, config_type=runner.MasterConfig
     )
     mock_setup.assert_called_once()
     train_args = mock_train.call_args.args
