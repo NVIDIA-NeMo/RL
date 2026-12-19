@@ -273,6 +273,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     token_capture = config.token_capture
     on_policy_distillation = config.on_policy_distillation
     ppo_length_penalty = getattr(ppo, "length_penalty", None)
+    grpo_length_penalty = getattr(grpo, "length_penalty", None)
     policy = config.policy
     automodel = policy.get("automodel_cfg")
     automodel_enabled = is_automodel_enabled(automodel)
@@ -407,12 +408,20 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 suggestion="use vLLM generation.",
             )
 
-        # length_penalty
-        if grpo is not None and grpo.length_penalty is not None:
+        # length_penalty all_generated_tokens with a row cap
+        if (
+            grpo_length_penalty is not None
+            and token_capture.forest.max_rows_per_rollout is not None
+            and any(
+                params["enabled"] and params["length_type"] == "all_generated_tokens"
+                for _, params in grpo_length_penalty.resolved_agent_params()
+            )
+        ):
+            # The length penalty counts published rows only, and the cap does not publish the rows it drops.
             raise_unsupported_feature(
-                feature="grpo.length_penalty",
-                condition="using Forest training",
-                suggestion="set grpo.length_penalty=null.",
+                feature="grpo.length_penalty length_type=all_generated_tokens",
+                condition="token_capture.forest.max_rows_per_rollout drops rows that the length penalty cannot count",
+                suggestion="set token_capture.forest.max_rows_per_rollout=null or set length_type to tokens or chars.",
             )
 
         # on_policy_distillation

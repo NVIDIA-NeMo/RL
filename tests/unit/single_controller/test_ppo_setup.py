@@ -70,12 +70,13 @@ from nemo_rl.models.value.config import (
     ValueResourcesConfig,
 )
 from nemo_rl.utils.checkpoint import CheckpointingConfig
-from nemo_rl.utils.length_penalty import LengthPenaltyConfig
+from nemo_rl.utils.length_penalty import LengthPenaltyConfig, LengthPenaltyParams
 from nemo_rl.utils.logger import LoggerConfig
 
 _NUM_PROMPTS_PER_STEP = 4
 _NUM_GENERATIONS_PER_PROMPT = 2
 _GLOBAL_BATCH_SIZE = _NUM_PROMPTS_PER_STEP * _NUM_GENERATIONS_PER_PROMPT
+_ALL_GENERATED_TOKENS = LengthPenaltyParams(length_type="all_generated_tokens")
 
 
 def _value_config(
@@ -880,13 +881,65 @@ class TestPPOValidation:
         with pytest.raises(ValueError, match="Automodel critic.*SingleController PPO"):
             check_unsupported_feature(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
-    def test_forest_rejects_length_penalty(self):
-        # Forest discards the scored response before length is measured.
+    @staticmethod
+    def _forest_grpo_config(
+        length_penalty: LengthPenaltyConfig | None, max_rows_per_rollout: int | None
+    ) -> MasterConfig:
         mc = _make_master_config()
-        mc.grpo.length_penalty = LengthPenaltyConfig()
+        mc.env = {"should_use_nemo_gym": True}
+        mc.policy["generation"]["vllm_cfg"] = {
+            "async_engine": True,
+            "expose_http_server": True,
+        }
+        mc.policy["megatron_cfg"]["enabled"] = True
+        mc.policy["sequence_packing"] = {"enabled": False}
+        mc.policy["logprob_batch_size"] = 1
+        mc.grpo.length_penalty = length_penalty
         mc.token_capture.enabled = True
-        mc.token_capture.forest = ForestConfig(enabled=True)
-        with pytest.raises(ValueError, match="grpo.length_penalty.*Forest training"):
+        mc.token_capture.forest = ForestConfig(
+            enabled=True, max_rows_per_rollout=max_rows_per_rollout
+        )
+        return mc
+
+    def test_forest_accepts_length_penalty(self):
+        mc = self._forest_grpo_config(LengthPenaltyConfig(), None)
+
+        validate_single_controller_config(mc)
+        check_single_controller(mc)
+
+    @pytest.mark.parametrize(
+        "length_penalty,max_rows_per_rollout,rejected",
+        [
+            (LengthPenaltyConfig(default=_ALL_GENERATED_TOKENS), 2, True),
+            (LengthPenaltyConfig(default=_ALL_GENERATED_TOKENS), None, False),
+            (LengthPenaltyConfig(), 2, False),
+            (
+                LengthPenaltyConfig(agent_overrides={"agent": _ALL_GENERATED_TOKENS}),
+                2,
+                True,
+            ),
+            (
+                LengthPenaltyConfig(
+                    default=LengthPenaltyParams(
+                        length_type="all_generated_tokens", enabled=False
+                    )
+                ),
+                2,
+                False,
+            ),
+            (None, 2, False),
+        ],
+    )
+    def test_forest_row_cap_rejects_all_generated_tokens(
+        self, length_penalty, max_rows_per_rollout, rejected
+    ):
+        # all_generated_tokens cannot count the rows the cap drops.
+        mc = self._forest_grpo_config(length_penalty, max_rows_per_rollout)
+        validate_single_controller_config(mc)
+        if rejected:
+            with pytest.raises(ValueError, match="max_rows_per_rollout drops rows"):
+                check_single_controller(mc)
+        else:
             check_single_controller(mc)
 
     @pytest.mark.parametrize("algorithm", ["grpo", "ppo"])

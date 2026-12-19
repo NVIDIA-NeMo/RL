@@ -1699,3 +1699,21 @@ def test_capture_metadata_reads_materialized_task_profiles(
     )
     assert sample.agent_name == "dataset"
     assert adjusted == [expected_reward]
+
+
+def test_scored_length_text_reads_transition_snapshots():
+    from nemo_rl.utils.length_penalty import scored_length_text
+
+    # Each output entry of a transition response is a snapshot of items; an item
+    # repeated in later snapshots counts once.
+    reasoning = {"id": "r1", "type": "reasoning", "summary": [{"text": "think"}]}
+    step = {"id": "m1", "type": "message", "content": [{"text": "step "}]}
+    done = {"id": "m2", "type": "message", "content": [{"text": "done"}]}
+    transitions = {
+        "response": {
+            "contains_transitions": True,
+            "output": [[reasoning, step], [reasoning, step, done]],
+        }
+    }
+
+    assert scored_length_text(transitions) == ("think", "step done")

@@ -39,6 +39,7 @@ from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field, model_validator
 
+from nemo_rl.environments.call_selection import flatten_transition_snapshots
 from nemo_rl.environments.nemo_gym_task import (
     get_nemo_gym_attribution_key,
     get_nemo_gym_task_input,
@@ -161,18 +162,21 @@ class LengthPenaltyConfig(BaseModel, extra="forbid"):
                 defaults[f"profile_band_{channel}"] = True
         return defaults
 
-    @model_validator(mode="after")
-    def validate_resolved_agent_params(self) -> "LengthPenaltyConfig":
-        # Agents run on default merged with their override, so a block that is valid alone can still break.
+    def resolved_agent_params(self) -> list[tuple[str, dict[str, Any]]]:
+        """Return ``default`` and each agent's merged settings, each with a label."""
         defaults = self.resolved_defaults()
-        resolved = [("default", defaults)] + [
+        return [("default", defaults)] + [
             (
                 f"agent {agent!r} (default merged with its override)",
                 _resolve_agent_params(agent, self.agent_overrides, defaults),
             )
             for agent in self.agent_overrides or {}
         ]
-        for name, params in resolved:
+
+    @model_validator(mode="after")
+    def validate_resolved_agent_params(self) -> "LengthPenaltyConfig":
+        # Agents run on default merged with their override, so a block that is valid alone can still break.
+        for name, params in self.resolved_agent_params():
             if params["enabled"]:
                 _validate_resolved_params(name, params)
         return self
@@ -199,6 +203,8 @@ def _extract_reasoning_and_answer_text(result: dict[str, Any]) -> tuple[str, str
         if isinstance(response_obj, dict)
         else getattr(response_obj, "output", [])
     )
+    if isinstance(response_obj, dict) and response_obj.get("contains_transitions"):
+        output_items = flatten_transition_snapshots(output_items)
 
     reasoning_text = ""
     answer_text = ""
@@ -388,11 +394,25 @@ def length_profile_fields(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def scored_length_text(gym_result: dict[str, Any]) -> tuple[str, str]:
+    """Return the reasoning and answer text that length penalties measure.
+
+    Args:
+        gym_result: Gym rollout result holding the scored ``response``.
+
+    Returns:
+        The scored response's reasoning text and assistant answer text.
+    """
+    return _extract_reasoning_and_answer_text({"full_result": gym_result})
+
+
 def prepare_length_penalty_input(
     result: dict[str, Any],
     row: dict[str, Any],
     config: LengthPenaltyConfig,
     tokenizer: Any,
+    *,
+    scored_text: tuple[str, str] | None = None,
 ) -> LengthPenaltyInput:
     """Measure scored text before discarding the response envelope.
 
@@ -401,6 +421,9 @@ def prepare_length_penalty_input(
         row: Original task row carrying attribution and profile metadata.
         config: Length settings used to resolve the agent's measurement unit.
         tokenizer: Policy tokenizer for text token counts; None uses character counts.
+        scored_text: :func:`scored_length_text` of a result whose ``full_result``
+            no longer holds the response (Forest training); None reads the
+            response in ``result``.
 
     Returns:
         Token-free text lengths and profile data. All-generated-token totals are
@@ -417,7 +440,9 @@ def prepare_length_penalty_input(
         reasoning_length, answer_length = 0, 0
     else:
         reasoning_length, answer_length = _scored_text_lengths(
-            _extract_reasoning_and_answer_text(result),
+            _extract_reasoning_and_answer_text(result)
+            if scored_text is None
+            else scored_text,
             length_type=length_type,
             tokenizer=tokenizer,
         )
