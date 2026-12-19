@@ -91,7 +91,6 @@ def test_gym_allows_async_engine_to_be_enabled_during_setup(config):
         ("policy.generation.colocated.enabled", True),
         ("policy.generation.vllm_cfg.async_engine", False),
         ("policy.sequence_packing.enabled", True),
-        ("policy.dynamic_batching.enabled", True),
         ("policy.automodel_cfg.tensor_parallel_size", 2),
         ("policy.automodel_cfg.dp_replicate_size", 2),
         ("policy.automodel_cfg.cpu_offload", True),
@@ -181,6 +180,92 @@ def test_megatron_unchanged(config):
     )
 
 
+@pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
+@pytest.mark.parametrize("context_parallel_size", [1, 2], ids=["cp1", "cp2"])
+def test_dynamic_batching_supported(config, streaming, context_parallel_size):
+    alignment = 64 * context_parallel_size
+    config["policy"]["automodel_cfg"]["context_parallel_size"] = context_parallel_size
+    config["policy"]["make_sequence_length_divisible_by"] = alignment
+    config["policy"]["dynamic_batching"].update(
+        enabled=True,
+        train_mb_tokens=1024,
+        logprob_mb_tokens=2048,
+        sequence_length_round=alignment,
+    )
+    if streaming:
+        config["async_rl"].update(
+            min_groups_for_streaming_train=1, max_groups_for_streaming_train=1
+        )
+    master = MasterConfig(**config)
+    check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    validate_single_controller_config(master)
+
+
+@pytest.mark.parametrize(
+    "path,value,error",
+    [
+        ("policy.dynamic_batching.sequence_length_round", 0, "sequence_length_round"),
+        ("policy.make_sequence_length_divisible_by", 3, "divisible"),
+        ("policy.make_sequence_length_divisible_by", 128, "divisible"),
+        ("policy.dynamic_batching.train_mb_tokens", 1, "train_mb_tokens"),
+        ("policy.dynamic_batching.logprob_mb_tokens", 1, "logprob_mb_tokens"),
+        ("policy.max_total_sequence_length", 1025, "padded"),
+        ("policy.sequence_packing.enabled", True, "sequence_packing"),
+        ("grpo.use_dynamic_sampling", True, "use_dynamic_sampling"),
+    ],
+)
+def test_dynamic_unsupported_combinations(config, path, value, error):
+    config["policy"]["dynamic_batching"].update(
+        enabled=True,
+        train_mb_tokens=1024,
+        logprob_mb_tokens=2048,
+        sequence_length_round=64,
+    )
+    raw = OmegaConf.create(config)
+    OmegaConf.update(raw, path, value, merge=False)
+    master = MasterConfig(**OmegaConf.to_container(raw, resolve=True))
+    with pytest.raises(ValueError, match=error):
+        check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        validate_single_controller_config(master)
+
+
+@pytest.mark.parametrize("logprob_budget", [None, 1])
+def test_dynamic_skips_unused_logprob_budget(
+    config: dict[str, Any], logprob_budget: int | None
+) -> None:
+    config["loss_fn"].update(force_on_policy_ratio=True, reference_policy_kl_penalty=0)
+    config["grpo"]["seq_logprob_error_threshold"] = None
+    dynamic = config["policy"]["dynamic_batching"]
+    dynamic.update(enabled=True, train_mb_tokens=1024, sequence_length_round=64)
+    if logprob_budget is None:
+        dynamic.pop("logprob_mb_tokens", None)
+    else:
+        dynamic["logprob_mb_tokens"] = logprob_budget
+    validate_single_controller_config(MasterConfig(**config))
+    dynamic["train_mb_tokens"] = 1
+    with pytest.raises(ValueError, match="train_mb_tokens"):
+        validate_single_controller_config(MasterConfig(**config))
+
+
+@pytest.mark.parametrize("reference_only", [False, True], ids=["policy", "reference"])
+def test_dynamic_requires_logprob_budget_for_either_pass(
+    config: dict[str, Any], reference_only: bool
+) -> None:
+    config["loss_fn"].update(
+        force_on_policy_ratio=reference_only,
+        reference_policy_kl_penalty=0.01 if reference_only else 0,
+    )
+    config["grpo"].update(
+        seq_logprob_error_threshold=None,
+        skip_reference_policy_logprobs_calculation=False,
+    )
+    dynamic = config["policy"]["dynamic_batching"]
+    dynamic.update(enabled=True, train_mb_tokens=1024, sequence_length_round=64)
+    dynamic.pop("logprob_mb_tokens", None)
+    with pytest.raises(ValueError, match="logprob_mb_tokens"):
+        validate_single_controller_config(MasterConfig(**config))
+
+
 @pytest.mark.parametrize(
     "prompts,generations,min_groups,error",
     [
@@ -213,10 +298,15 @@ def test_streaming_aligns_whole_prompt_groups(
         validate_automodel_grpo_chunk_alignment(master, policy_dp=16)
 
 
-@pytest.mark.parametrize("option,value", [("positive_example_nll_weight", 0.1)])
-def test_streaming_rejects_independent_loss_normalization(config, option, value):
-    config["async_rl"]["min_groups_for_streaming_train"] = 1
-    config["loss_fn"][option] = value
+@pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_automodel_sc_rejects_positive_example_nll(
+    config: dict[str, Any], streaming: bool, dynamic: bool
+) -> None:
+    config["policy"]["dynamic_batching"]["enabled"] = dynamic
+    if streaming:
+        config["async_rl"]["min_groups_for_streaming_train"] = 1
+    config["loss_fn"]["positive_example_nll_weight"] = 0.1
     with pytest.raises(ValueError, match=r"loss_fn\.positive_example_nll_weight"):
         check_unsupported_feature(
             MasterConfig(**config), entrypoint=EntryPoint.SINGLE_CONTROLLER
