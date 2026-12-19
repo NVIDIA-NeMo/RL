@@ -25,10 +25,8 @@ agent_venv="$NEMO_GYM_VENV_DIR/responses_api_agents/osworld_agent/.venv"
 agent_python="$agent_venv/bin/python"
 model_dir="$OSWORLD_GYM_ROOT/responses_api_models/vllm_model"
 model_venv="$NEMO_GYM_VENV_DIR/responses_api_models/vllm_model/.venv"
-model_python="$model_venv/bin/python"
 environment_dir="$OSWORLD_GYM_ROOT/environment_servers/legacy_agent"
 environment_venv="$NEMO_GYM_VENV_DIR/environment_servers/legacy_agent/.venv"
-environment_python="$environment_venv/bin/python"
 driver_ray_version="$("$OSWORLD_DRIVER_PYTHON" -c 'import ray; print(ray.__version__)')"
 setup_helper="$OSWORLD_GYM_ROOT/nemo_gym/utils/venv_setup.py"
 locked_env="$OSWORLD_GYM_ROOT/nemo_gym/server_runtime/supervisor/_locked_env.py"
@@ -51,25 +49,25 @@ sync_component() {
   local component_dir="$1"
   local venv="$2"
   local ready_check="$3"
-  local command
-  command="$(cat <<EOF
-set -euo pipefail
-# A healthy import does not establish that the cached environment matches the lock.
-$(printf '%q' "$OSWORLD_DRIVER_PYTHON") $(printf '%q' "$locked_env") \
-  --project $(printf '%q' "$component_dir") \
-  --venv $(printf '%q' "$venv") \
-  --python $(printf '%q' "$OSWORLD_COMPONENT_PYTHON") \
-  --constraint $(printf '%q' "ray==$driver_ray_version")
-$(printf '%q' "$venv/bin/python") -c $(printf '%q' "$ready_check")
-EOF
-)"
-  "$OSWORLD_COMPONENT_PYTHON" "$setup_helper" --venv "$venv" --command "$command"
+  local sync install="" probe runtime_check=""
+  printf -v sync '%q ' "$OSWORLD_DRIVER_PYTHON" "$locked_env" \
+    --project "$component_dir" --venv "$venv" --python "$OSWORLD_COMPONENT_PYTHON" \
+    --constraint "ray==$driver_ray_version"
+  if [[ "$component_dir" == "$agent_dir" ]]; then
+    # The optional installer can sync the same venv. Keep it and both final
+    # probes under Gym's lock, before the setup-complete marker is published.
+    printf -v install '%q ' bash "$runtime_installer" "$agent_venv"
+    printf -v runtime_check '%q ' "$agent_python" "$runtime_checker" check
+  fi
+  printf -v probe '%q ' "$venv/bin/python" -c "$ready_check" "$driver_ray_version"
+  "$OSWORLD_COMPONENT_PYTHON" "$setup_helper" --venv "$venv" --command "set -euo pipefail
+$sync
+$install
+$probe
+$runtime_check"
 }
 
-sync_component "$agent_dir" "$agent_venv" "import ray, sys; assert ray.__version__ == '$driver_ray_version'"
-bash "$runtime_installer" "$agent_venv"
-
-"$agent_python" - "$driver_ray_version" <<'PY'
+sync_component "$agent_dir" "$agent_venv" '
 import ray
 import sys
 
@@ -78,11 +76,8 @@ if ray.__version__ != sys.argv[1]:
         f"OSWorld agent Ray {ray.__version__} does not match cluster Ray {sys.argv[1]}"
     )
 print("osworld-agent-ray-ready", ray.__version__)
-PY
-"$agent_python" "$runtime_checker" check
-
-sync_component "$model_dir" "$model_venv" "import aiohttp, fastapi, nemo_gym"
-"$model_python" -c 'import aiohttp, fastapi, nemo_gym; print("osworld-policy-model-venv-ready")'
-
-sync_component "$environment_dir" "$environment_venv" "import fastapi, nemo_gym"
-"$environment_python" -c 'import fastapi, nemo_gym; print("osworld-environment-server-venv-ready")'
+'
+sync_component "$model_dir" "$model_venv" \
+  'import aiohttp, fastapi, nemo_gym; print("osworld-policy-model-venv-ready")'
+sync_component "$environment_dir" "$environment_venv" \
+  'import fastapi, nemo_gym; print("osworld-environment-server-venv-ready")'

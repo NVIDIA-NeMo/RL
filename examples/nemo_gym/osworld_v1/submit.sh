@@ -175,6 +175,11 @@ case "$OSWORLD_CHAIN_DEPENDENCY" in
     exit 2
     ;;
 esac
+previous_job="${OSWORLD_CHAIN_AFTER_JOB:-}"
+if [[ -n "$previous_job" && ! "$previous_job" =~ ^[1-9][0-9]*$ ]]; then
+  echo "OSWORLD_CHAIN_AFTER_JOB must be a Slurm job ID" >&2
+  exit 2
+fi
 
 mkdir -p "$OSWORLD_RESULTS_ROOT"
 OSWORLD_RESULTS_ROOT="$(readlink -f "$OSWORLD_RESULTS_ROOT")"
@@ -187,6 +192,10 @@ if [[ "$run_name" == */* ]]; then
   exit 2
 fi
 series_root="${OSWORLD_SERIES_ROOT:-$OSWORLD_RESULTS_ROOT/$run_name}"
+if [[ "$OSWORLD_DRIVER_SCRIPT" == eval_driver.sh && -z "${OSWORLD_SERIES_ROOT:-}" && -z "${OSWORLD_RUN_NAME:-}" ]]; then
+  # Independent eval shards can start in the same second.
+  series_root="$(mktemp -d "$series_root.XXXXXXXX")"
+fi
 mkdir -p "$series_root/segments"
 series_root="$(readlink -f "$series_root")"
 export OSWORLD_SERIES_ROOT="$series_root"
@@ -315,7 +324,8 @@ export GPUS_PER_NODE=8
 export NUM_NODES="$OSWORLD_NUM_NODES"
 export OSWORLD_EXECUTION_ROOT=/opt/nemo-rl/examples/nemo_gym/osworld_v1
 export OSWORLD_DRIVER_VENV="${OSWORLD_DRIVER_VENV:-/opt/ray_venvs/nemo_rl.models.generation.vllm.vllm_worker_async.VllmAsyncGenerationWorker}"
-export RAY_CLI="$OSWORLD_DRIVER_VENV/bin/ray"
+export CC_RAY_BIN="$OSWORLD_DRIVER_VENV/bin/ray"
+export RAY_STRICT_SETUP=1
 export CONTAINER_WORKDIR="${OSWORLD_CONTAINER_WORKDIR:-/opt/nemo-rl}"
 export SETUP_COMMAND="bash '$OSWORLD_EXECUTION_ROOT/node_setup.sh'"
 export COMMAND="bash '$OSWORLD_EXECUTION_ROOT/$OSWORLD_DRIVER_SCRIPT'"
@@ -344,22 +354,82 @@ if [[ "${OSWORLD_SUBMIT_DRY_RUN:-0}" == "1" ]]; then
   exit 0
 fi
 
-next_segment=1
-while [[ -e "$series_root/segments/segment-$(printf '%03d' "$next_segment")" ]]; do
-  next_segment=$((next_segment + 1))
-done
-
-previous_job="${OSWORLD_CHAIN_AFTER_JOB:-}"
+# Keep the locks through sbatch and recording its job ID. Two different series
+# can also point at the same checkpoint directory; eval jobs are read-only.
 submission_manifest="$series_root/submissions.tsv"
-if [[ ! -e "$submission_manifest" ]]; then
-  printf 'segment\tjob_id\tdependency\tlog_dir\n' > "$submission_manifest"
+exec {manifest_fd}>>"$submission_manifest"
+flock "$manifest_fd"
+if [[ ! -s "$submission_manifest" ]]; then
+  printf 'segment\tjob_id\tdependency\tlog_dir\n' >&"$manifest_fd"
 fi
 
+if [[ "$OSWORLD_DRIVER_SCRIPT" == driver.sh ]]; then
+  writers="$OSWORLD_CHECKPOINT_DIR/.osworld-writers"
+  exec {writer_fd}>>"$writers"
+  flock "$writer_fd"
+  if [[ ! -s "$writers" ]]; then
+    # Include jobs submitted before this wrapper recorded checkpoint writers.
+    awk -F '\t' 'NR > 1 {print $2}' "$submission_manifest" >&"$writer_fd"
+  fi
+  mapfile -t jobs < "$writers"
+  if (( ${#jobs[@]} )); then
+    job_ids="$(IFS=,; echo "${jobs[*]}")"
+    if ! [[ "$job_ids" =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]]; then
+      echo "Invalid Slurm job IDs in $writers" >&2
+      exit 2
+    fi
+    if ! states="$(squeue -h -j "$job_ids" -t all -o '%i %T' 2>&1)"; then
+      # Slurm reports a purged single job as invalid rather than an empty list.
+      if [[ "$job_ids" != *,* && "$states" == *"Invalid job id specified"* ]]; then
+        states=""
+      else
+        echo "Cannot determine checkpoint writer status: $states" >&2
+        exit 2
+      fi
+    fi
+    declare -A active=()
+    while read -r job state; do
+      [[ -n "$job" ]] || continue
+      if [[ ! "$job" =~ ^[0-9]+$ || -z "$state" ]]; then
+        echo "Unexpected squeue response: $job $state" >&2
+        exit 2
+      fi
+      case "$state" in
+        BOOT_FAIL|CANCELLED|COMPLETED|DEADLINE|FAILED|NODE_FAIL|OUT_OF_MEMORY|PREEMPTED|TIMEOUT) ;;
+        *) active[$job]="$state" ;;
+      esac
+    done <<< "$states"
+    # A cancelled chain tail does not mean all its predecessors have stopped.
+    for ((i = ${#jobs[@]} - 1; i >= 0; i--)); do
+      job="${jobs[i]}"
+      [[ -n "${active[$job]:-}" ]] || continue
+      if [[ "$previous_job" != "$job" ]]; then
+        echo "Checkpoint writer $job is ${active[$job]}; wait or set OSWORLD_CHAIN_AFTER_JOB=$job" >&2
+        exit 2
+      fi
+      unset 'active[$job]'
+      for other in "${!active[@]}"; do
+        previous_job+=":$other"
+      done
+      break
+    done
+  fi
+fi
+
+next_segment=1
 for ((offset = 0; offset < OSWORLD_CHAIN_LENGTH; offset++)); do
-  segment_number=$((next_segment + offset))
-  segment_name="segment-$(printf '%03d' "$segment_number")"
-  segment_root="$series_root/segments/$segment_name"
-  mkdir -p "$segment_root"
+  while true; do
+    printf -v segment_name 'segment-%03d' "$next_segment"
+    segment_root="$series_root/segments/$segment_name"
+    next_segment=$((next_segment + 1))
+    if mkdir "$segment_root" 2>/dev/null; then
+      break
+    fi
+    if [[ ! -d "$segment_root" ]]; then
+      echo "Cannot reserve segment: $segment_root" >&2
+      exit 2
+    fi
+  done
   export OSWORLD_RUN_ROOT="$segment_root"
   export OSWORLD_RESULTS_DIR="$segment_root/exp_001"
   export BASE_LOG_DIR="$segment_root"
@@ -389,6 +459,13 @@ for ((offset = 0; offset < OSWORLD_CHAIN_LENGTH; offset++)); do
       "$RAY_SUB"
   )"
   job_id="${submission%%;*}"
+  if ! [[ "$job_id" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Unexpected sbatch --parsable output: $submission" >&2
+    exit 2
+  fi
+  if [[ "$OSWORLD_DRIVER_SCRIPT" == driver.sh ]]; then
+    printf '%s\n' "$job_id" >&"$writer_fd"
+  fi
   printf '%s\t%s\t%s\t%s\n' \
     "$segment_name" "$job_id" "$dependency_label" "$segment_root" \
     | tee -a "$submission_manifest"

@@ -17,16 +17,29 @@ and dataset preparation).
 
 ## 1. Obtain the qualified container
 
-Verify the SHA-256 digest of the immutable `.sqsh` container image (or use
-`download_container.sh` if pulling split release assets):
+The original GitHub release is **private**. A 404 can mean the signed-in
+account lacks access. Obtain the qualified `.sqsh` from your cluster
+administrator, or use a release mirror authorized for your team. A mirror
+must contain the original `.parts.sha256` manifest and all split parts.
+Do not substitute a nightly image.
+
+To check access to a mirror, run the following as a non-owner, using a fresh
+directory so the downloader cannot return an already cached image:
 
 ```bash
-bash examples/nemo_gym/osworld_v1/download_container.sh /shared/containers
-sha256sum /shared/containers/rl-osworld-v2-qualified-69764640.sqsh
+export CONTAINER_RELEASE_REPO=OWNER/REPOSITORY  # replace with your approved mirror
+export CONTAINER_RELEASE_TAG=osworld-v2-qualified-69764640
+gh release view "$CONTAINER_RELEASE_TAG" --repo "$CONTAINER_RELEASE_REPO"
+dest="$(mktemp -d /shared/containers/osworld.XXXXXXXX)"
+bash examples/nemo_gym/osworld_v1/download_container.sh "$dest"
+sha256sum "$dest/rl-osworld-v2-qualified-69764640.sqsh"
 ```
 
-The `v2` in the published image name and release tag identifies the NeMo RL
-build, not the task set. `submit.sh` verifies the digest again by default.
+The reconstructed file must have SHA-256
+`1b4edcdeac017210e6abe25885372e025ac111c45aeb038bda334659436eb74e`.
+Set `CONTAINER` to its absolute path. `submit.sh` verifies the digest again
+by default. The `v2` in the image name and release tag identifies the NeMo RL
+build, not the task set.
 
 ## 2. Configure the cluster environment file
 
@@ -53,10 +66,22 @@ OSWORLD_SUBMIT_DRY_RUN=1 \
 bash examples/nemo_gym/osworld_v1/submit.sh /shared/private/osworld-v1.env
 ```
 
-To continue an existing run series, set `OSWORLD_SERIES_ROOT` in the env file
-and resubmit; `submit.sh` allocates the next segment directory and restores the
-latest complete `step_N` checkpoint. Set `OSWORLD_CHAIN_LENGTH` to queue
-chained segments (`afterok` by default).
+OSWorld opts into `RAY_STRICT_SETUP=1` so a failed preflight stops Ray startup.
+Other `ray.sub` callers retain best-effort setup. Use a shared filesystem with
+cross-node `flock` support for the run directories and Gym venv cache.
+
+To continue an existing series, set `OSWORLD_SERIES_ROOT` and resubmit.
+`submit.sh` reserves a new segment and records the Slurm job in `submissions.tsv`.
+It checks `squeue` for outstanding writers to the checkpoint directory. If a
+writer is still active, wait or set `OSWORLD_CHAIN_AFTER_JOB` to the indicated
+job ID. Set `OSWORLD_CHAIN_LENGTH` to queue chained segments (`afterok` by
+default). Keep the `.osworld-writers` file with the checkpoint directory.
+
+To regenerate buffered prompts on resume, set `OSWORLD_DISCARD_REPLAY_ON_RESUME=1`.
+This passes `checkpointing.load_replay_buffer=false` to SingleController and
+leaves the original replay files intact. Training and evaluation inherit the
+recipe's W&B setting. To log online, set both `OSWORLD_WANDB_ENABLED=true` and
+`WANDB_MODE=online` and configure credentials in the job environment.
 
 ## 4. Submit evaluation
 
@@ -69,4 +94,6 @@ bash examples/nemo_gym/osworld_v1/submit_eval.sh checkpoint /shared/private/oswo
 ```
 
 For parallel evaluation, pass a disjoint shard path as the optional third
-argument to `submit_eval.sh`.
+argument to `submit_eval.sh`. Each shard gets a unique series by default, even
+when launched in the same second. Explicitly sharing `OSWORLD_SERIES_ROOT` or
+`OSWORLD_RUN_NAME` gives each submission a distinct segment in that series.

@@ -18,43 +18,25 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 source "$SCRIPT_DIR/runtime_env.sh"
 
-# Forest checkpoints support context-compacted physical-row replay.
-# This opt-in quarantine preserves sidecars for diagnosis and drops buffered
-# groups. For validated regeneration, set checkpointing.load_replay_buffer=false
-# in the training configuration instead.
-if [[ "${OSWORLD_DISCARD_REPLAY_ON_RESUME:-0}" == "1" ]]; then
-  latest_status="$OSWORLD_CHECKPOINT_DIR/latest_checkpoint_status.json"
-  if [[ -s "$latest_status" ]]; then
-    latest_step="$(
-      "$OSWORLD_COMPONENT_PYTHON" - "$latest_status" <<'PY'
-import json
-import sys
-
-with open(sys.argv[1], encoding="utf-8") as status_file:
-    print(int(json.load(status_file)["last_checkpoint_step"]))
-PY
-    )"
-    latest_checkpoint="$OSWORLD_CHECKPOINT_DIR/step_$latest_step"
-    quarantine_suffix="discarded-cc-replay-${SLURM_JOB_ID:-manual}"
-    for sidecar in replay_buffer_metadata.pt rollout_recovery.pt; do
-      sidecar_path="$latest_checkpoint/$sidecar"
-      if [[ -f "$sidecar_path" ]]; then
-        mv -- "$sidecar_path" "$sidecar_path.$quarantine_suffix"
-        echo "Quarantined CC replay sidecar: $sidecar_path"
-      fi
-    done
-  fi
-fi
+OVERRIDES=(
+  "grpo.max_num_steps=${OSWORLD_GRPO_MAX_STEPS:-300}"
+  "${OSWORLD_LOGGER_OVERRIDES[@]}"
+  "checkpointing.checkpoint_must_save_by=${OSWORLD_CHECKPOINT_MUST_SAVE_BY:-00:03:40:00}"
+)
+case "${OSWORLD_DISCARD_REPLAY_ON_RESUME:-0}" in
+  0) ;;
+  # Let SingleController validate the snapshot before regenerating prompts.
+  # The recipe can inherit this field from the schema rather than the YAML.
+  1) OVERRIDES+=("++checkpointing.load_replay_buffer=false") ;;
+  *)
+    echo "OSWORLD_DISCARD_REPLAY_ON_RESUME must be 0 or 1" >&2
+    exit 2
+    ;;
+esac
 
 "$SCRIPT_DIR/prepare_gym_agent.sh"
 cd "$OSWORLD_RL_ROOT"
 
-OVERRIDES=(
-  "grpo.max_num_steps=${OSWORLD_GRPO_MAX_STEPS:-300}"
-  "logger.log_dir=$OSWORLD_RUN_ROOT/exp_001"
-  "logger.wandb_enabled=false"
-  "checkpointing.checkpoint_must_save_by=${OSWORLD_CHECKPOINT_MUST_SAVE_BY:-00:03:40:00}"
-)
 if [[ -n "${OSWORLD_SEED:-}" ]]; then
   OVERRIDES+=("grpo.seed=$OSWORLD_SEED")
 fi

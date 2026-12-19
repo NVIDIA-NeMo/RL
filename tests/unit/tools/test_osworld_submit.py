@@ -17,31 +17,28 @@ import shlex
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+SCRIPTS = Path("examples/nemo_gym/osworld_v1")
 
 
-@pytest.mark.parametrize("external_series", [False, True], ids=["default", "external"])
-def test_osworld_submit_mount_covers_segment_logs(
-    tmp_path: Path, external_series: bool
-) -> None:
+def _executable(path: Path, script: str) -> None:
+    path.write_text("#!/bin/bash\nset -eu\n" + script)
+    path.chmod(0o755)
+
+
+@pytest.fixture
+def checkout(tmp_path: Path) -> Path:
     checkout = tmp_path / "checkout"
-    scripts_path = Path("examples/nemo_gym/osworld_v1")
-    scripts = checkout / scripts_path
+    scripts = checkout / SCRIPTS
     scripts.mkdir(parents=True)
-    for name in (
-        "submit.sh",
-        "runtime_env.sh",
-        "node_setup.sh",
-        "prepare_gym_agent.sh",
-        "driver.sh",
-    ):
-        shutil.copyfile(REPO_ROOT / scripts_path / name, scripts / name)
+    for script in (REPO_ROOT / SCRIPTS).glob("*.sh"):
+        shutil.copy(script, scripts)
     shutil.copyfile(REPO_ROOT / "ray.sub", checkout / "ray.sub")
-    # The dry run checks submodule files exist but never imports either package.
     bridge = checkout / "3rdparty/Megatron-Bridge-workspace/Megatron-Bridge"
     for entry in (
         "src/megatron/bridge/__init__.py",
@@ -78,33 +75,61 @@ def test_osworld_submit_mount_covers_segment_logs(
         "SLURM_ACCOUNT": "test",
         "SLURM_PARTITION": "test",
         "OSWORLD_RESULTS_ROOT": str(results_root),
-        "OSWORLD_RUN_NAME": "test-series",
         "OSWORLD_VERIFY_CONTAINER_SHA256": "0",
-        "OSWORLD_SUBMIT_DRY_RUN": "1",
     }
-    series_root = results_root / "test-series"
-    if external_series:
-        series_root = tmp_path / "external-series"
-        values["OSWORLD_SERIES_ROOT"] = str(series_root)
     env_file = tmp_path / "osworld.env"
     env_file.write_text(
         "".join(f"{key}={shlex.quote(value)}\n" for key, value in values.items())
     )
+    _executable(tmp_path / "date", "echo 20261219T000000Z\n")
+    _executable(
+        tmp_path / "sbatch",
+        """\
+test "$RAY_STRICT_SETUP" = 1
+test "$CC_RAY_BIN" = "$OSWORLD_DRIVER_VENV/bin/ray"
+test "$OSWORLD_RESULTS_DIR" = "$OSWORLD_RUN_ROOT/exp_001"
+test -d "$OSWORLD_RUN_ROOT"
+echo "$OSWORLD_RESULTS_DIR $*" >> submissions
+echo "${JOB_ID:-41};test"
+""",
+    )
+    _executable(
+        tmp_path / "squeue",
+        'echo "${JOB_STATES:-41 RUNNING}"\nexit "${QUEUE_EXIT:-0}"\n',
+    )
+    return checkout
 
-    # Prevent accidental Slurm submission even if dry-run handling regresses.
-    sbatch = tmp_path / "sbatch"
-    sbatch.write_text("#!/bin/bash\nexit 99\n")
-    sbatch.chmod(0o755)
-    completed = subprocess.run(
-        ["bash", str(scripts / "submit.sh"), str(env_file)],
+
+def _submit(
+    checkout: Path, shard: str | None = None, **env: str
+) -> subprocess.CompletedProcess[str]:
+    root = checkout.parent
+    args = ["submit.sh", str(root / "osworld.env")]
+    if shard:
+        args = ["submit_eval.sh", "sft", args[1], str(root / shard)]
+    return subprocess.run(
+        ["bash", str(checkout / SCRIPTS / args[0]), *args[1:]],
         cwd=checkout,
-        env={"PATH": f"{tmp_path}:{os.defpath}"},
+        env={"PATH": f"{root}:{os.defpath}", **env},
         capture_output=True,
         text=True,
         timeout=30,
     )
 
+
+@pytest.mark.parametrize("external_series", [False, True], ids=["default", "external"])
+def test_osworld_submit_mount_covers_segment_logs(
+    tmp_path: Path, checkout: Path, external_series: bool
+) -> None:
+    results_root = tmp_path / "results"
+    series_root = results_root / "test-series"
+    env = {"OSWORLD_RUN_NAME": "test-series", "OSWORLD_SUBMIT_DRY_RUN": "1"}
+    if external_series:
+        series_root = tmp_path / "external-series"
+        env["OSWORLD_SERIES_ROOT"] = str(series_root)
+    completed = _submit(checkout, **env)
     assert completed.returncode == 0, completed.stderr
+    assert not (checkout / "submissions").exists()
     output = dict(line.split("=", 1) for line in completed.stdout.splitlines())
     assert output["dry_run"] == "ok"
     assert Path(output["series_root"]) == series_root
@@ -121,7 +146,67 @@ def test_osworld_submit_mount_covers_segment_logs(
     assert Path(output["checkpoint_dir"]) not in identity_mounts
 
 
-@pytest.mark.parametrize("failure", [None, "sync", "probe"])
+@pytest.mark.parametrize("shared_series", [False, True])
+def test_parallel_eval_shards_have_distinct_outputs(
+    tmp_path: Path, checkout: Path, shared_series: bool
+) -> None:
+    shards = ["a.jsonl", "b.jsonl"]
+    for shard in shards:
+        (tmp_path / shard).write_text("{}\n")
+    env = {"OSWORLD_RUN_NAME": "shared"} if shared_series else {}
+    with ThreadPoolExecutor(2) as pool:
+        runs = [pool.submit(_submit, checkout, shard, **env) for shard in shards]
+        for run in runs:
+            result = run.result()
+            assert result.returncode == 0, result.stderr
+    logs = [
+        Path(line.split()[0])
+        for line in (checkout / "submissions").read_text().splitlines()
+    ]
+    assert len(set(logs)) == 2
+    if shared_series:
+        assert {log.parent.name for log in logs} == {"segment-001", "segment-002"}
+        manifest = tmp_path / "results/shared/submissions.tsv"
+        assert len(manifest.read_text().splitlines()) == 3
+    else:
+        assert len({log.parents[2] for log in logs}) == 2
+
+
+def test_training_requires_dependency_on_active_checkpoint_writer(
+    checkout: Path, tmp_path: Path
+) -> None:
+    env = {"OSWORLD_SERIES_ROOT": str(tmp_path / "series")}
+    with ThreadPoolExecutor(2) as pool:
+        runs = list(pool.map(lambda _: _submit(checkout, **env), range(2)))
+    assert sorted(run.returncode for run in runs) == [0, 2]
+    assert "Checkpoint writer 41 is RUNNING" in "".join(r.stderr for r in runs)
+    wrong = _submit(
+        checkout,
+        OSWORLD_CHECKPOINT_DIR=str(tmp_path / "series/checkpoints"),
+        OSWORLD_CHAIN_AFTER_JOB="17",
+    )
+    assert wrong.returncode == 2
+    assert "OSWORLD_CHAIN_AFTER_JOB=41" in wrong.stderr
+    unavailable = _submit(checkout, QUEUE_EXIT="1", **env)
+    assert unavailable.returncode == 2
+    assert "Cannot determine checkpoint writer status" in unavailable.stderr
+    chained = _submit(checkout, JOB_ID="42", OSWORLD_CHAIN_AFTER_JOB="41", **env)
+    assert chained.returncode == 0, chained.stderr
+    assert "segment-002\t42\tafterok:41" in chained.stdout
+    cancelled = _submit(checkout, JOB_STATES="42 CANCELLED\n41 RUNNING", **env)
+    assert cancelled.returncode == 2
+    assert "Checkpoint writer 41" in cancelled.stderr
+    resumed = _submit(checkout, JOB_ID="43", JOB_STATES="41 COMPLETED", **env)
+    assert resumed.returncode == 0, resumed.stderr
+    submissions = (checkout / "submissions").read_text().splitlines()
+    assert len(submissions) == 3
+    assert "--dependency=afterok:41" in submissions[1]
+    assert "--dependency" not in submissions[2]
+
+
+@pytest.mark.parametrize(
+    "failure", [None, "sync", "probe", "install", "runtime", "parallel"]
+)
 def test_osworld_prepare_reconciles_cached_components_before_marking_ready(
     tmp_path: Path, failure: str | None
 ) -> None:
@@ -135,13 +220,9 @@ def test_osworld_prepare_reconciles_cached_components_before_marking_ready(
     (gym / setup_helper).parent.mkdir(parents=True)
     shutil.copyfile(gym_source / setup_helper, gym / setup_helper)
 
-    def executable(path: Path, script: str) -> None:
-        path.write_text("#!/bin/bash\nset -eu\n" + script)
-        path.chmod(0o755)
-
-    executable(bin_dir / "uv", 'test "$1" = --version\n')
+    _executable(bin_dir / "uv", 'test "$1" = --version\n')
     driver = bin_dir / "driver-python"
-    executable(
+    _executable(
         driver,
         f'if [[ "$1" == -c ]]; then echo 2.58.0; else exec {shlex.quote(sys.executable)} "$@"; fi\n',
     )
@@ -183,18 +264,34 @@ if project.name == "vllm_model" and os.environ["TEST_FAILURE"] == "sync":
         marker = venv / ".nemo-gym-setup-complete"
         marker.touch()
         markers[relative.name] = marker
-        executable(
+        _executable(
             venv / "bin/python",
             f"""\
-if [[ "$1" == -c && "$2" != *print* ]]; then
+venv="$(dirname "$(dirname "$0")")"
+test ! -e "$venv/.nemo-gym-setup-complete"
+if flock -n "$venv.setup.lock" true; then exit 90; fi
+if [[ "$1" == -c ]]; then
   echo "probe {relative.name}" >> "$TEST_LOG"
   if [[ {relative.name} == vllm_model && "$TEST_FAILURE" == probe ]]; then exit 8; fi
+else
+  test "$1" = "$OSWORLD_GYM_ROOT/responses_api_agents/osworld_agent/runtime_dependencies.py"
+  test "$2" = check
+  echo "runtime osworld_agent" >> "$TEST_LOG"
+  if [[ "$TEST_FAILURE" == runtime ]]; then exit 10; fi
 fi
 """,
         )
     agent = gym / "responses_api_agents/osworld_agent"
     (agent / "runtime_dependencies.py").touch()
-    executable(agent / "install_optional_runtime_deps.sh", "exit 0\n")
+    _executable(
+        agent / "install_optional_runtime_deps.sh",
+        """\
+test ! -e "$1/.nemo-gym-setup-complete"
+if flock -n "$1.setup.lock" true; then exit 91; fi
+echo "install osworld_agent" >> "$TEST_LOG"
+if [[ "$TEST_FAILURE" == install ]]; then exit 9; fi
+""",
+    )
 
     def run_setup(fail: str | None) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -217,19 +314,37 @@ fi
         )
 
     expected_events = [
-        event
-        for name in markers
-        for event in (f"sync {name} current-lock", f"probe {name}")
+        "sync osworld_agent current-lock",
+        "install osworld_agent",
+        "probe osworld_agent",
+        "runtime osworld_agent",
+        "sync vllm_model current-lock",
+        "probe vllm_model",
+        "sync legacy_agent current-lock",
+        "probe legacy_agent",
     ]
+    if failure == "parallel":
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(run_setup, [None, None]))
+        for result in results:
+            assert result.returncode == 0, result.stderr
+        events = log.read_text().splitlines()
+        assert [e for e in events if "osworld_agent" in e] == expected_events[:4] * 2
+        assert all(marker.is_file() for marker in markers.values())
+        return
     first = run_setup(failure)
     if failure:
-        assert first.returncode == {"sync": 7, "probe": 8}[failure], first.stderr
-        assert (
-            log.read_text().splitlines()
-            == expected_events[: 3 if failure == "sync" else 4]
-        )
-        assert not markers["vllm_model"].exists()
-        assert markers["osworld_agent"].exists()
+        code, count, component = {
+            "install": (9, 2, "osworld_agent"),
+            "runtime": (10, 4, "osworld_agent"),
+            "sync": (7, 5, "vllm_model"),
+            "probe": (8, 6, "vllm_model"),
+        }[failure]
+        assert first.returncode == code, first.stderr
+        assert log.read_text().splitlines() == expected_events[:count]
+        assert not markers[component].exists()
+        if component == "vllm_model":
+            assert markers["osworld_agent"].exists()
         log.unlink()
         first = run_setup(None)
 
@@ -238,109 +353,74 @@ fi
     assert all(marker.is_file() for marker in markers.values())
 
 
-def _extract_ray_sub_setup_and_start_block(role: str) -> str:
-    """Extract the production setup-and-start snippet from ray.sub."""
-    source = (REPO_ROOT / "ray.sub").read_text()
-    section_marker = (
-        "head_cmd=$(cat <<EOF" if role == "head" else "worker_cmd=$(cat <<EOF"
-    )
-    section_start = source.index(section_marker)
-    setup_marker = (
-        '  if [[ -n "$SETUP_COMMAND_FILE" ]] && [[ -f "$SETUP_COMMAND_FILE" ]]; then'
-    )
-    block_start = source.index(setup_marker, section_start)
-    if role == "head":
-        end_marker = "\n    break\n  fi"
-    else:
-        end_marker = "\nEOFINNER"
-    block_end = source.index(end_marker, block_start) + len(end_marker)
-    block = source[block_start:block_end]
-    if role == "head":
-        # Replace loop-only `break` with `exit 0` so the snippet runs outside the retry loop
-        # while preserving `if cat <<EOFINNER | bash; then ... fi` and non-`set -e` semantics.
-        block = block.replace("\n    break\n  fi", "\n    exit 0\n  fi")
-    return block
-
-
-@pytest.mark.parametrize("role", ["head", "worker"])
-@pytest.mark.parametrize("setup_fails", [True, False], ids=["setup_fails", "setup_ok"])
-def test_ray_sub_setup_command_failure_exits_before_ray_start(
-    tmp_path: Path, role: str, setup_fails: bool
+@pytest.mark.parametrize(
+    "driver,discard,wandb,setup_exit",
+    [
+        ("driver.sh", "1", "", 42),
+        ("driver.sh", "1", "true", 0),
+        ("driver.sh", "0", "", 0),
+        ("eval_driver.sh", "0", "false", 0),
+    ],
+)
+def test_driver_preserves_checkpoint_and_respects_logger_settings(
+    checkout: Path,
+    tmp_path: Path,
+    driver: str,
+    discard: str,
+    wandb: str,
+    setup_exit: int,
 ) -> None:
-    events = tmp_path / "events.log"
-    setup_script = tmp_path / "setup.sh"
-    setup_script.write_text(
-        f'#!/bin/bash\necho "setup" >> {shlex.quote(str(events))}\n'
-        f"exit {7 if setup_fails else 0}\n"
+    scripts = checkout / SCRIPTS
+    runtime = scripts / "runtime_env.sh"
+    runtime.write_text(runtime.read_text().replace("/opt/nemo-rl", str(checkout)))
+    _executable(scripts / "prepare_gym_agent.sh", f"exit {setup_exit}\n")
+    (tmp_path / "bin").mkdir()
+    _executable(tmp_path / "bin/python", 'printf "%s\\n" "$@"\n')
+    step = tmp_path / "checkpoints/step_7"
+    step.mkdir(parents=True)
+    (step.parent / "latest_checkpoint_status.json").write_text(
+        '{"last_checkpoint_step": 7}'
     )
-    setup_script.chmod(0o755)
-
-    fake_ray = tmp_path / "fake-ray"
-    fake_ray.write_text(
-        f'#!/bin/bash\necho "ray $*" >> {shlex.quote(str(events))}\nexit 0\n'
-    )
-    fake_ray.chmod(0o755)
-
-    snippet = _extract_ray_sub_setup_and_start_block(role)
-    # Render the extracted snippet through bash's heredoc expansion just as ray.sub builds
-    # head_cmd / worker_cmd, then execute the rendered script with ray.sub's error mode
-    # (set -o pipefail on head, no set -e on either role).
-    render_env = {
-        "PATH": os.defpath,
-        "SETUP_COMMAND_FILE": str(setup_script),
-        "RAY_CLI": str(fake_ray),
-        "head_node_ip": "127.0.0.1",
-        "ip_head": "127.0.0.1:6379",
-        "PORT": "6379",
-        "RAY_CLIENT_SERVER_PORT": "10001",
-        "DASHBOARD_PORT": "8265",
-        "MIN_WORKER_PORT": "20000",
-        "MAX_WORKER_PORT": "20100",
-        "NODE_MANAGER_PORT": "1301",
-        "OBJECT_MANAGER_PORT": "1401",
-        "RUNTIME_ENV_AGENT_PORT": "1501",
-        "DASHBOARD_AGENT_GRPC_PORT": "1601",
-        "DASHBOARD_AGENT_LISTEN_PORT": "1701",
-        "METRICS_EXPORT_PORT": "1801",
-        "RAY_DEBUGGER_ARGS": "",
-        "num_retries": "1",
-        "WORKER_NUM_RETRIES": "1",
+    sidecars = {
+        "replay_buffer_metadata.pt": b"replay",
+        "rollout_recovery.pt": b"recovery",
     }
-    rendered = subprocess.run(
-        ["bash", "-c", f"cat <<EOF\n{snippet}\nEOF"],
-        env=render_env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=True,
-    ).stdout
-
-    error_mode = "set -o pipefail\n" if role == "head" else ""
-    runtime_script = f"{error_mode}count=0\nSLURM_PROCID=0\nRAY_RESOURCES='{{}}'\nHEAD_RAY_RESOURCE_ARGS=''\n{rendered}\n"
-    completed = subprocess.run(
-        ["bash", "-c", runtime_script],
-        env={"PATH": os.defpath},
+    for name, content in sidecars.items():
+        (step / name).write_bytes(content)
+    cache = tmp_path / "results/.cache"
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'set -a; source osworld.env; set +a; exec bash "$1"',
+            "test",
+            str(scripts / driver),
+        ],
+        cwd=tmp_path,
+        env={
+            "PATH": os.defpath,
+            "OSWORLD_RUN_ROOT": str(tmp_path / "run"),
+            "OSWORLD_CACHE_ROOT": str(cache),
+            "OSWORLD_RUNTIME_LIB_DIR": str(cache / "runtime-libs"),
+            "OSWORLD_CHECKPOINT_DIR": str(step.parent),
+            "OSWORLD_DRIVER_VENV": str(tmp_path),
+            "OSWORLD_COMPONENT_PYTHON": sys.executable,
+            "OSWORLD_DISCARD_REPLAY_ON_RESUME": discard,
+            "OSWORLD_WANDB_ENABLED": wandb,
+            "OSWORLD_EVAL_MODE": "sft" if driver == "eval_driver.sh" else "",
+            "OSWORLD_GRPO_VAL_DATA": str(tmp_path / "inputs/train.jsonl"),
+        },
         capture_output=True,
         text=True,
         timeout=30,
     )
-
-    recorded = events.read_text().splitlines()
-    assert recorded[0] == "setup"
-    if setup_fails:
-        assert completed.returncode != 0
-        assert not any(line.startswith("ray ") for line in recorded), recorded
-    else:
-        assert completed.returncode == 0, completed.stderr
-        expected_flag = "--head" if role == "head" else "--address 127.0.0.1:6379"
-        assert any(
-            line.startswith("ray start ") and expected_flag in line for line in recorded
-        ), recorded
-
-
-def test_ray_sub_attach_helper_uses_container_workdir() -> None:
-    source = (REPO_ROOT / "ray.sub").read_text()
-    assert 'CONTAINER_CWD="$CONTAINER_WORKDIR"' in source
-    assert "scontrol show job" not in source
-    assert "--container-name=ray-head --container-workdir=$CONTAINER_CWD" in source
-    assert "--container-name=ray-worker --container-workdir=$CONTAINER_CWD" in source
+    assert result.returncode == setup_exit, result.stderr
+    assert {p.name: p.read_bytes() for p in step.iterdir()} == sidecars
+    if setup_exit:
+        assert not result.stdout
+        return
+    args = result.stdout.splitlines()
+    assert ("++checkpointing.load_replay_buffer=false" in args) == (discard == "1")
+    assert [arg for arg in args if arg.startswith("logger.wandb_enabled=")] == (
+        [f"logger.wandb_enabled={wandb}"] if wandb else []
+    )

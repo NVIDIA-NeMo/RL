@@ -37,5 +37,5 @@ esac
 exec "$OSWORLD_DRIVER_PYTHON" \
   examples/nemo_gym/run_grpo_nemo_gym.py \
   --config "$CONFIG" \
-  "logger.log_dir=$OSWORLD_RUN_ROOT/exp_001" \
+  "${OSWORLD_LOGGER_OVERRIDES[@]}" \
   "policy.generation.vllm_cfg.reasoning_parser_plugin=$OSWORLD_RL_ROOT/nemo_rl/models/generation/vllm/reasoning_parsers/nano_v3_reasoning_parser.py"

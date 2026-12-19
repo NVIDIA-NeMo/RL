@@ -103,6 +103,15 @@ export OSWORLD_MAX_PARALLEL_ROLLOUTS="${OSWORLD_MAX_PARALLEL_ROLLOUTS:-8}"
 export OPENSANDBOX_API_KEY="${OPENSANDBOX_API_KEY:-}"
 
 export WANDB_MODE="${WANDB_MODE:-offline}"
+OSWORLD_LOGGER_OVERRIDES=("logger.log_dir=$OSWORLD_RUN_ROOT/exp_001")
+case "${OSWORLD_WANDB_ENABLED:-}" in
+  "") ;;
+  true|false) OSWORLD_LOGGER_OVERRIDES+=("logger.wandb_enabled=$OSWORLD_WANDB_ENABLED") ;;
+  *)
+    echo "OSWORLD_WANDB_ENABLED must be true or false" >&2
+    exit 2
+    ;;
+esac
 export SWANLAB_MODE="${SWANLAB_MODE:-disabled}"
 export PYTHONDONTWRITEBYTECODE=1
 export HF_HOME="${OSWORLD_HF_HOME:-$OSWORLD_CACHE_ROOT/huggingface}"
