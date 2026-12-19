@@ -25,6 +25,9 @@ import yaml
 from omegaconf import DictConfig, OmegaConf
 from pydantic import BaseModel, ValidationError
 
+from nemo_rl.algorithms.cross_tokenizer_distillation import (
+    MasterConfig as XTokenOffPolicyDistillationMasterConfig,
+)
 from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
 from nemo_rl.algorithms.dpo import MasterConfig as DPOMasterConfig
 from nemo_rl.algorithms.grpo import (
@@ -47,10 +50,9 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     validate_single_controller_config,
 )
 from nemo_rl.algorithms.single_controller_utils.simulator import SimulatorConfig
-from nemo_rl.algorithms.xtoken_off_policy_distillation import (
-    MasterConfig as XTokenOffPolicyDistillationMasterConfig,
-)
-from nemo_rl.config import EntryPoint, check_unsupported_feature
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.outdated_checks import check_outdated_config
+from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.evals.eval import MasterConfig as EvalMasterConfig
 from nemo_rl.experience.interfaces import DEFAULT_POLICY_FAILURE_KINDS
 from nemo_rl.models.megatron.zero_train_gen_mismatch import (
@@ -60,7 +62,6 @@ from nemo_rl.utils.config import (
     load_config_with_inheritance,
     register_omegaconf_resolvers,
 )
-from nemo_rl.utils.outdated_config_checks import check_outdated_config
 from nemo_rl.weight_sync.nccl_reshard_utils import check_nccl_reshard_refit_support
 
 # All tests in this module should run first
@@ -145,7 +146,7 @@ def _check_outdated_config(config_file: str, config: DictConfig) -> None:
     enforced on the shipped configs without a second implementation here.
     """
     # Eval configs have a different structure from training configs, so the entrypoint
-    # checks do not apply to them. run_eval.py skips them for the same reason.
+    # checks do not apply to them. validate_config skips them for the same reason.
     if "/evals/" in config_file:
         pytest.skip("eval configs have a different structure from training configs")
     # Loaded next to a recipe by run_single_controller_simulator.py; the entrypoint
@@ -158,6 +159,7 @@ def _check_outdated_config(config_file: str, config: DictConfig) -> None:
     # resolve=False: the checked keys are never interpolations, and resolving would fail
     # on the configs that interpolate an env var CI does not set.
     config_dict = OmegaConf.to_container(config, resolve=False)
+    assert isinstance(config_dict, dict)
 
     try:
         check_outdated_config(config_dict)

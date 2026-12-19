@@ -23,6 +23,7 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
+from nemo_rl.models.generation.openai_server_utils import ThinkTagIds
 from nemo_rl.models.generation.trtllm.trtllm_http_server import (
     _build_prompt_token_ids,
     _build_sampling_params,
@@ -34,6 +35,7 @@ from nemo_rl.models.generation.trtllm.trtllm_http_server import (
     _prompt_opens_reasoning,
     _resolve_tool_parser_name,
     _tokens_for_response_text,
+    build_spliced_prompt_ids,
 )
 
 pytestmark = pytest.mark.trtllm
@@ -293,6 +295,44 @@ def test_trtllm_parser_normalizes_openai_tool_arguments_without_mutation():
     assert "generation_log_probs" not in conversation[1]
 
 
+def test_trtllm_splice_keeps_explicit_thinking_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def no_media() -> tuple[None, None]:
+        return None, None
+
+    chat = types.ModuleType("tensorrt_llm.serve.chat_utils")
+    chat.parse_chat_messages_coroutines = lambda messages, config: (
+        messages,
+        no_media(),
+    )
+    monkeypatch.setitem(sys.modules, chat.__name__, chat)
+    tokenizer = MagicMock(eos_token_id=11)
+    tokenizer.apply_chat_template.side_effect = [
+        [10, 1, 99, 2, 11, 10, 1],
+        [10, 1, 99, 2, 11],
+    ]
+    messages = [
+        {
+            "role": "assistant",
+            "prompt_token_ids": [10, 1],
+            "generation_token_ids": [30],
+        },
+        {"role": "user", "content": "continue"},
+    ]
+    prompt = asyncio.run(
+        build_spliced_prompt_ids(
+            messages,
+            None,
+            tokenizer,
+            object(),
+            {},
+            thinking_markers=ThinkTagIds(open=1, close=2, turn_end=11),
+        )
+    )
+    assert prompt == [10, 1, 30, 2, 11, 10, 1]
+
+
 def test_prompt_and_prefix_render_use_normalized_tool_arguments():
     messages = _tool_call_messages()
     conversation = _parse_with_trtllm(messages)
@@ -490,6 +530,15 @@ def test_the_chat_route_renders_gym_tools_in_normalized_order(monkeypatch):
     from nemo_rl.models.generation.trtllm import trtllm_http_server
 
     rendered = {}
+    tokenizer = SimpleNamespace(
+        eos_token_id=11,
+        get_added_vocab=lambda: {
+            "<|im_start|>": 10,
+            "<think>": 12,
+            "</think>": 13,
+            "<|im_end|>": 11,
+        },
+    )
 
     async def fake_build(
         messages,
@@ -499,7 +548,10 @@ def test_the_chat_route_renders_gym_tools_in_normalized_order(monkeypatch):
         template_kwargs,
         eos_token_ids,
         chat_template=None,
+        *,
+        thinking_markers,
     ):
+        rendered["thinking_markers"] = thinking_markers
         rendered["tools"] = tools
         # Stop before generation; the route answers a ValueError with a 400.
         raise ValueError("rendered")
@@ -507,7 +559,7 @@ def test_the_chat_route_renders_gym_tools_in_normalized_order(monkeypatch):
     monkeypatch.setattr(trtllm_http_server, "build_spliced_prompt_ids", fake_build)
     app = trtllm_http_server.create_app(
         llm=SimpleNamespace(_hf_model_config=object(), _generation_config=None),
-        tokenizer=SimpleNamespace(eos_token_id=0),
+        tokenizer=tokenizer,
         model_name="m",
         max_seq_len=16,
         sampling_config={"temperature": 1.0, "top_p": 1.0, "top_k": None},
@@ -525,6 +577,7 @@ def test_the_chat_route_renders_gym_tools_in_normalized_order(monkeypatch):
     )
 
     assert response.status_code == 400
+    assert rendered["thinking_markers"] == ThinkTagIds(open=12, close=13, turn_end=11)
     assert [list(tool) for tool in rendered["tools"]] == [["type", "function"]]
 
 

@@ -296,7 +296,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
         unsupported = {
             "ppo": ppo is not None,
             "loss_fn.positive_example_nll_weight": (
-                streaming and config.loss_fn.positive_example_nll_weight != 0
+                config.loss_fn.positive_example_nll_weight != 0
             ),
             "on_policy_distillation.enabled": (
                 on_policy_distillation is not None and on_policy_distillation.enabled
@@ -385,14 +385,6 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                     condition="using Megatron generation with router replay",
                     suggestion="set token_capture.defer_routed_experts_to_policy=false.",
                 )
-
-        # gdpo
-        if algo.adv_estimator.name == "gdpo":
-            raise_unsupported_feature(
-                feature="GDPO",
-                condition="using token capture, which does not preserve per-component rewards",
-                suggestion="set token_capture.enabled=false.",
-            )
 
         # message-level advantage overrides
         if (

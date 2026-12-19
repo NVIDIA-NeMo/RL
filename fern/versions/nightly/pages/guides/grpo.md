@@ -392,6 +392,7 @@ The policy and reference logprob passes receive the statistics participation mas
 Under `exclude` both masks select the same rows. Training always receives the loss weights.
 
 Reinforce++ normalizes over the response tokens of participating rows, never over prompt or padding tokens; this also applies when `minus_baseline=false`.
+In [Forest training](/guides/context-compaction), each usable rollout votes once in the baseline under the required `include` policy, but only response tokens in rows that survive advantage-stage masking count toward whitening.
 GDPO normalizes over participating rows with an unbiased standard deviation and returns zeros when at most one row participates; Reinforce++ returns zeros when no token participates. Groups with at most one participating reward keep a zero group-relative reward difference. SingleController skips advantage computation when a whole chunk has no trainable tokens, under any policy.
 
 The default is a policy decision made with the post-training team, not a finding that `exclude` is numerically wrong, and no controlled convergence comparison between the settings has been established. To run one, use the paired [exclude experiment config](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/experiments/grpo-qwen2.5-1.5b-1n1g-dtensor2tp1-masked-reward-exclude.yaml) and [include experiment config](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/experiments/grpo-qwen2.5-1.5b-1n1g-dtensor2tp1-masked-reward-include.yaml), which differ only in `grpo.masked_reward_policy`, or override that key on your existing config. Keep the revisions and all other settings identical.
@@ -963,7 +964,7 @@ grpo:
 ```
 Note that this method only has an effect when training involves more than one reward function.
 
-GDPO also runs on the Single-Controller path, for multi-reward native environments and for NeMo Gym rollouts, with token capture disabled; see [Known Missing Features](/guides/single-controller#known-missing-features) for its limits there.
+GDPO also runs on the Single-Controller path, for multi-reward native environments and for NeMo Gym rollouts, with or without token capture; see [Known Missing Features](/guides/single-controller#known-missing-features) for its limits there.
 
 #### Per-reward weights
 
