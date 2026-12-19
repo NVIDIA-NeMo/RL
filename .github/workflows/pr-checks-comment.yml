@@ -12,10 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# An organization automation dispatches this workflow on the default branch when a pull request
+# is opened, reopened or pushed to. It never checks out the PR's code; the called workflow reads
+# the PR from the API.
 name: "Automodel Integration and Submodule Checks"
+run-name: "Submodule check comment #${{ inputs.pr_number }}"
 
 on:
-  pull_request_target:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number
+        required: true
+        type: string
+      head_sha:
+        description: Head commit SHA of the pull request event
+        required: true
+        type: string
 
 jobs:
 
@@ -26,8 +39,8 @@ jobs:
       pull-requests: write
     uses: $/.github/workflows/_pr_comment.yml
     with:
-      pr_number: "${{ github.event.number }}"
+      pr_number: "${{ inputs.pr_number }}"
       artifact_name: submodule-check
-      head_sha: "${{ github.event.pull_request.head.sha }}"
+      head_sha: "${{ inputs.head_sha }}"
       max_retries: 30
       sleep_duration: 10
