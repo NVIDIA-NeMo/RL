@@ -356,13 +356,9 @@ MOE_RELOAD_SCALES = Change(
     by_vllm={">=0.33,<0.34": _preserve_moe_reload_scales},
     at_startup=False,
 )
-# vLLM 0.33 and 0.35 both count unsent W4A16 input scales, through the same reload API.
 W4A16_INPUT_SCALES = Change(
     "ModelOpt W4A16 reload skips unsent input scales",
-    by_vllm={
-        ">=0.33,<0.34": _skip_unsent_w4a16_input_scales,
-        ">=0.35,<0.36": _skip_unsent_w4a16_input_scales,
-    },
+    by_vllm={">=0.33,<0.34": _skip_unsent_w4a16_input_scales},
     at_startup=False,
 )
 CHANGES = (MOE_FAKEQUANT, MOE_RELOAD_SCALES, W4A16_INPUT_SCALES)
