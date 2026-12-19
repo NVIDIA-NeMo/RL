@@ -89,11 +89,14 @@ def completed_steps(log: str) -> list[int]:
     return completed
 
 
-def engine_endpoints(log: str) -> dict[int, str]:
-    """Read endpoints advertised by the actual actors, not guessed port ranges."""
+def engine_endpoints(log: str) -> dict[tuple[int, str], str]:
+    """Read endpoints advertised by the actual actors, not guessed port ranges.
+
+    Keys are (PID, host): a PID names a process only on its own node.
+    """
     clean = re.sub(r"\x1b\[[0-9;]*m", "", log)
     return {
-        int(pid): f"http://{address}"
+        (int(pid), address.rsplit(":", 1)[0].strip("[]")): f"http://{address}"
         for pid, address in re.findall(
             r"SGLangGenerationWorker pid=(\d+)[^\n]*"
             r"Launch HttpServerEngineAdapter at: (\S+)",
@@ -161,18 +164,22 @@ def live_engines(log: str) -> list[Engine]:
     import ray._private.state as ray_state
 
     endpoints = engine_endpoints(log)
+    node_id = ray.get_runtime_context().get_node_id()
     engines = []
     for actor in ray_state.actors().values():
         pid = actor.get("Pid", 0)
+        url = endpoints.get((pid, actor["Address"]["IPAddress"]))
         if (
             actor.get("ActorClassName") == "SGLangGenerationWorker"
             and actor.get("State") == "ALIVE"
-            and pid in endpoints
+            and url is not None
         ):
+            assert actor["Address"]["NodeID"] == node_id, (
+                f"Engine {url} runs on another Ray node: the harness finds and "
+                "kills engines by local PID, so they must run on this node"
+            )
             try:
-                engines.append(
-                    Engine(pid, psutil.Process(pid).create_time(), endpoints[pid])
-                )
+                engines.append(Engine(pid, psutil.Process(pid).create_time(), url))
             except psutil.NoSuchProcess:
                 continue
     return engines
