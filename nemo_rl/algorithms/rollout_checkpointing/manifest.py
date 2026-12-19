@@ -395,8 +395,11 @@ def bootstrap_compatibility_identity(
     capture = dumped.get("token_capture")
     if capture is not None:
         forest = capture.get("forest")
-        if forest is not None and forest.get("invalidate_rewritten_history") is False:
-            forest.pop("invalidate_rewritten_history")
+        if forest is not None:
+            if forest.get("invalidate_rewritten_history") is False:
+                forest.pop("invalidate_rewritten_history")
+            if forest.get("unserved_call_failure") == "poison":
+                forest.pop("unserved_call_failure")
     _normalize_capture_reward_config(dumped)
     rollout_checkpointing = dumped.get("rollout_checkpointing", {})
     if not isinstance(rollout_checkpointing, Mapping):

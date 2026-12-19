@@ -1215,6 +1215,37 @@ def test_old_forest_bootstrap_anchor_checks_rewritten_history(
     assert manifest_path.read_bytes() == saved
 
 
+@pytest.mark.parametrize("mode", ["poison", "ignore"])
+def test_old_forest_bootstrap_anchor_checks_unserved_call_failure(
+    tmp_path: Path, mode: str
+) -> None:
+    original = {
+        "token_capture": {
+            "enabled": True,
+            "forest": {"enabled": True, "penalty_scope": "scored_segment"},
+        },
+        "reward_penalties": {},
+        "env": {},
+    }
+    anchor = ensure_bootstrap_anchor(
+        tmp_path,
+        identity=bootstrap_compatibility_identity(
+            cast(Any, _DumpedConfig(deepcopy(original)))
+        ),
+    )
+    manifest_path = anchor / BOOTSTRAP_MANIFEST_FILENAME
+    saved = manifest_path.read_bytes()
+    resumed = deepcopy(original)
+    resumed["token_capture"]["forest"]["unserved_call_failure"] = mode
+    identity = bootstrap_compatibility_identity(cast(Any, _DumpedConfig(resumed)))
+    if mode == "ignore":
+        with pytest.raises(ValueError, match="unserved_call_failure"):
+            validate_bootstrap_anchor(anchor, identity=identity)
+    else:
+        validate_bootstrap_anchor(anchor, identity=identity)
+    assert manifest_path.read_bytes() == saved
+
+
 @pytest.mark.parametrize("counter", [None, 0, 123])
 def test_manifest_round_trips_optional_gym_counter(counter: int | None) -> None:
     manifest = RolloutSnapshotManifest(
