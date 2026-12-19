@@ -9,6 +9,7 @@ import asyncio
 from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -22,6 +23,7 @@ from responses_api_models.vllm_model.tests import test_framework_context as gym
 from nemo_rl.algorithms.async_utils.replay_buffer import DataPlaneCheckpointBarrier
 from nemo_rl.algorithms.forest_utils.utils import pad_forest_step_rows
 from nemo_rl.algorithms.grpo import RewardPenaltyConfig
+from nemo_rl.algorithms.single_controller import SingleControllerActor
 from nemo_rl.data_plane.privilege_prefix import (
     prepend_privilege_prefix,
     values_to_policy_layout,
@@ -646,6 +648,91 @@ def test_unsuccessful_selected_completion_masks_the_owner(
     )
     assert result.valid_row_count == 0
     assert_loss_once(forest, [], records)
+
+
+def test_rollout_without_accepted_generations_masks_only_its_owner(
+    forest: ForestCapture,
+) -> None:
+    # Exercise Gym's served-call export without starting an OSWorld desktop.
+    from nemo_gym.core import NeMoGymResponseCreateParamsNonStreaming
+    from responses_api_agents.osworld_agent.app import (
+        OSWorldRunRequest,
+        _build_response,
+    )
+
+    records, (reply,) = forest.capture([None])
+    healthy_records, replies = forest.capture([None, 0], owner="healthy")
+    rejected = {
+        "parse_attempt": 1,
+        "accepted": False,
+        "response": {
+            "response_id": reply["id"],
+            "raw_content": reply["output"][0]["content"][0]["text"],
+        },
+    }
+    output = _build_response(
+        OSWorldRunRequest(
+            responses_create_params=NeMoGymResponseCreateParamsNonStreaming(input=[]),
+            verifier_metadata={"task_id": "task-7"},
+        ),
+        {
+            "reward": 0.0,
+            "mask_sample": False,
+            "steps": [{"step": 0, "info": {"agent": {"model_calls": [rejected]}}}],
+        },
+        "policy",
+        1.0,
+        0.9,
+        served_call_output=True,
+    ).model_dump(mode="json")
+    assert output["response"]["output"] == []
+    assert output["terminal_response_id"] == records[0].response_id
+
+    env = _env(forest.harness)
+    processed = asyncio.run(
+        env._postprocess_receipt_mode({"_ng_rollout_id": "attempt"}, output)
+    )
+    healthy = asyncio.run(
+        env._postprocess_receipt_mode(
+            {"_ng_rollout_id": "healthy"}, ordinary(replies) | {"reward": 1.0}
+        )
+    )
+    assert processed["receipt"]["capture_poisoned"] is True
+    assert processed["receipt"]["failure_reason"] == "capture_no_accepted_generations"
+    assert processed["logical_selection"].response_ids == ()
+    assert not healthy["receipt"]["capture_poisoned"]
+    result = forest.finalizer.finalize_group(
+        "group",
+        ["attempt", "healthy"],
+        [processed["receipt"], healthy["receipt"]],
+        [0.0, 1.0],
+        mask_sample=[False, False],
+        fallback_weight_version=7,
+        prompt_idx=99,
+        canonical_sample_ids=["group_g0", "group_g1"],
+        logical_selections=[
+            processed["logical_selection"],
+            healthy["logical_selection"],
+        ],
+    )
+    assert not result.dropped and result.meta is not None
+    assert result.valid_row_count == 1
+    ctrl = object.__new__(SingleControllerActor.__ray_metadata__.modified_class)
+    ctrl._master_config = SimpleNamespace(
+        token_capture=SimpleNamespace(
+            min_valid_fraction_per_group=0.5, forest=SimpleNamespace(enabled=True)
+        )
+    )
+    assert ctrl._valid_fraction_counts(result) is None
+    assert [tag["logical_slot"] for tag in result.meta.tags] == [0, 1]
+    empty_row, healthy_row = (
+        forest.plane.rows["canonical", key] for key in result.meta.sample_ids
+    )
+    assert empty_row["sample_mask"].item() == 0
+    assert empty_row["token_mask"].count_nonzero().item() == 0
+    assert healthy_row["sample_mask"].item() == 1
+    assert healthy_row["token_mask"].count_nonzero().item() == len(healthy_records)
+    assert_loss_once(forest, healthy_records, records + healthy_records)
 
 
 @pytest.mark.parametrize(
@@ -1847,6 +1934,7 @@ def test_owner_reward_penalty_reaches_reinforce_pp_after_step_padding(
         select_fields=padded.fields,
     )
     grpo, loss = _forest_reinforce_pp_settings()
+    grpo["num_generations_per_prompt"] = len(owners)
     ctrl = _controller(padded, data, grpo=grpo, loss=loss)
     _, valid = asyncio.run(ctrl._advantage_stage(padded))
     assert valid

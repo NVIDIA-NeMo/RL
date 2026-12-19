@@ -36,9 +36,10 @@ from contextlib import nullcontext
 from dataclasses import replace
 from math import lcm
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import ray
+from pydantic import TypeAdapter
 
 from nemo_rl.algorithms.loss.interfaces import LossFunction
 from nemo_rl.algorithms.metric_utils import TOTAL_FLOPS_KEY
@@ -65,9 +66,15 @@ from nemo_rl.data_plane.schema import (
     fields_with_optional_routed_experts,
 )
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
+from nemo_rl.models.policy import PolicyConfig, PolicyDispatchLimits
 from nemo_rl.models.policy.lm_policy import Policy
 from nemo_rl.telemetry.instrumentation import trace_context_kwargs
 from nemo_rl.utils.timer import Timer
+
+if TYPE_CHECKING:
+    from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
+
+_DISPATCH_LIMITS_ADAPTER = TypeAdapter(PolicyDispatchLimits)
 
 # ──────────────────────────────────────────────────────────────────────────
 # Per-stage aggregators that assemble per-rank worker results into the
@@ -111,6 +118,57 @@ def _aggregate_train_results(results: list[dict[str, Any]]) -> dict[str, Any]:
 # dispatcher only waits for completion — no aggregation needed.
 
 
+def _dispatch_row_alignment(
+    dp_world: int,
+    *,
+    micro_batch_size: Optional[int],
+    sequence_packing_args: Optional[dict[str, Any]],
+    dynamic_batching_args: Optional[dict[str, Any]],
+) -> int:
+    """Minimum row multiple required so every partition remains shard-aligned.
+
+    With sequence packing or dynamic batching, each partition only needs to be
+    divisible by ``dp_world``. Under static batching, each DP rank also needs a
+    whole number of microbatches, so the alignment is ``dp_world * mbs``.
+    """
+    if dp_world <= 0:
+        raise ValueError(f"dp_world must be a positive integer, got {dp_world}")
+    if sequence_packing_args is not None or dynamic_batching_args is not None:
+        return dp_world
+    mbs = 1 if micro_batch_size is None else micro_batch_size
+    if isinstance(mbs, bool) or not isinstance(mbs, int) or mbs <= 0:
+        raise ValueError(f"micro_batch_size must be a positive integer, got {mbs!r}")
+    return dp_world * mbs
+
+
+def _bounded_meta_partitions(
+    meta: KVBatchMeta,
+    row_limit: int | None,
+    *,
+    config_name: str,
+    alignment: int = 1,
+) -> list[KVBatchMeta]:
+    """Split physical rows without changing their keys, order, or ownership.
+
+    When ``row_limit`` is set, it must be a positive multiple of ``alignment``
+    so that splitting an aligned ``meta`` keeps every partition — including a
+    smaller final partition — aligned for DP sharding and static microbatching.
+    """
+    if isinstance(alignment, bool) or not isinstance(alignment, int) or alignment <= 0:
+        raise ValueError(f"alignment must be a positive integer, got {alignment!r}")
+    if row_limit is not None and row_limit % alignment != 0:
+        raise ValueError(
+            f"{config_name}={row_limit} must be divisible by the dispatch "
+            f"alignment {alignment}"
+        )
+    if row_limit is None or meta.size <= row_limit:
+        return [meta]
+    return [
+        meta.slice(start, min(start + row_limit, meta.size))
+        for start in range(0, meta.size, row_limit)
+    ]
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -136,13 +194,19 @@ class TQPolicy(TQDriverMixin, Policy):
 
     def __init__(
         self,
+        cluster: RayVirtualCluster,
+        config: PolicyConfig,
         *args: Any,
         dp_cfg: DataPlaneRuntimeConfig,
         checkpointing: bool = False,
         storage_unit_node_ids: Optional[list[str]] = None,
         **kwargs: Any,
     ) -> None:
-        super().__init__(*args, **kwargs)
+        # A direct Python caller can pass a raw dict instead of a validated
+        # YAML config. Check just these caps with the same schema before
+        # starting workers, without writing defaults back into the config.
+        _DISPATCH_LIMITS_ADAPTER.validate_python(config)
+        super().__init__(cluster, config, *args, **kwargs)
         # Validate the topology the data plane fan-out (`shard_meta_for_dp`)
         # depends on. Failing here surfaces a clear error at policy
         # construction; the same condition is re-checked inside
@@ -174,6 +238,7 @@ class TQPolicy(TQDriverMixin, Policy):
         self._opd_full_teacher_index_field: Optional[str] = (
             _opd_full_cfg["teacher_index_field"] if _opd_full_cfg else None
         )
+        self._train_step_dispatches = 0
         # The baseline the cluster step metrics are differenced against. Kept
         # per policy rather than in module state so two trainers in one
         # process cannot interleave one baseline; the driver's own baseline
@@ -202,10 +267,11 @@ class TQPolicy(TQDriverMixin, Policy):
 
     def shutdown(self) -> bool:  # type: ignore[override]
         """Close the TQ client before shutting down the worker group."""
-        try:
-            self.dp_client.close()
-        except Exception as e:
-            warnings.warn(f"Error closing data-plane client: {e}")
+        if hasattr(self, "dp_client"):
+            try:
+                self.dp_client.close()
+            except Exception as e:
+                warnings.warn(f"Error closing data-plane client: {e}")
         return super().shutdown()
 
     def collect_data_plane_snapshots(
@@ -377,41 +443,61 @@ class TQPolicy(TQDriverMixin, Policy):
         completion.
         """
         spa, dba = self._packing_args("logprob_mb_tokens")
-        # Narrow the fetch to LP_SEED_FIELDS + optional routed_experts under
-        # R3 replay. ``_isolated_meta`` unions in the multimodal columns the
-        # rollout wrote, for this dispatch and the training one alike, so the
-        # prev/ref logprobs and the training forward see identical model inputs.
-        lp_meta = self._with_route_fields(
-            meta,
-            LP_SEED_FIELDS + extra_fields,
-            task_name=task_name,
-            want_routes=include_router_replay,
-        )
-        metas, _ = shard_meta_for_dp(
-            lp_meta,
-            dp_world=self.sharding_annotations.get_axis_size("data_parallel"),
-            batch_size=None,
+        dp_world = self.sharding_annotations.get_axis_size("data_parallel")
+        logprob_mbs = common_kwargs.get("micro_batch_size")
+        if logprob_mbs is None:
+            logprob_mbs = self.cfg.get("logprob_batch_size")
+        alignment = _dispatch_row_alignment(
+            dp_world,
+            micro_batch_size=logprob_mbs,
             sequence_packing_args=spa,
             dynamic_batching_args=dba,
         )
-        futures = self.worker_group.run_all_workers_sharded_data(
-            worker_method,
-            meta=metas,
-            in_sharded_axes=["data_parallel"],
-            replicate_on_axes=[
-                "context_parallel",
-                "tensor_parallel",
-                "pipeline_parallel",
-            ],
-            output_is_replicated=[
-                "context_parallel",
-                "tensor_parallel",
-                "pipeline_parallel",
-            ],
-            common_kwargs={**common_kwargs, **trace_context_kwargs()},
+        if "logprob_max_physical_rows_per_dispatch" in self.cfg:
+            row_limit = self.cfg["logprob_max_physical_rows_per_dispatch"]
+            config_name = "logprob_max_physical_rows_per_dispatch"
+        else:
+            row_limit = self.cfg.get("train_max_physical_rows_per_dispatch")
+            config_name = "train_max_physical_rows_per_dispatch"
+        partitions = _bounded_meta_partitions(
+            meta,
+            row_limit,
+            config_name=config_name,
+            alignment=alignment,
         )
-        # Wait for completion; per-rank returns are None.
-        self.worker_group.get_all_worker_results(futures)
+        for partition in partitions:
+            lp_meta = self._with_route_fields(
+                partition,
+                LP_SEED_FIELDS + extra_fields,
+                task_name=task_name,
+                want_routes=include_router_replay,
+            )
+            metas, _ = shard_meta_for_dp(
+                lp_meta,
+                dp_world=dp_world,
+                batch_size=None,
+                sequence_packing_args=spa,
+                dynamic_batching_args=dba,
+            )
+            futures = self.worker_group.run_all_workers_sharded_data(
+                worker_method,
+                meta=metas,
+                in_sharded_axes=["data_parallel"],
+                replicate_on_axes=[
+                    "context_parallel",
+                    "tensor_parallel",
+                    "pipeline_parallel",
+                ],
+                output_is_replicated=[
+                    "context_parallel",
+                    "tensor_parallel",
+                    "pipeline_parallel",
+                ],
+                common_kwargs={**common_kwargs, **trace_context_kwargs()},
+            )
+            # Finish each partition before materializing the next; per-rank
+            # returns are None.
+            self.worker_group.get_all_worker_results(futures)
 
     def get_logprobs_from_meta(
         self,
@@ -463,6 +549,7 @@ class TQPolicy(TQDriverMixin, Policy):
         mbs: Optional[int] = None,
     ) -> None:
         """Open a logical train step on every worker."""
+        self._train_step_dispatches = 0
         batch_size = gbs or self.cfg["train_global_batch_size"]
         micro_batch_size = mbs or self.cfg["train_micro_batch_size"]
         if self.flops_tracker is not None:
@@ -478,6 +565,7 @@ class TQPolicy(TQDriverMixin, Policy):
             **trace_context_kwargs(),
         )
         ray.get(futures)
+        self._open_train_mbs = micro_batch_size
 
     def pause_train_step_with_offloading(self) -> None:
         """Pause the step, offloading parameters and optimizer state to CPU.
@@ -498,10 +586,9 @@ class TQPolicy(TQDriverMixin, Policy):
     ) -> None:
         """Dispatch one meta slice (DP-sharded) into an open train step.
 
-        Named plural because one call fans out to every DP rank and the
-        backend then iterates its own internal (pipeline/packed)
-        microbatches — with a 2x packing ratio a group of G generations is
-        G/2 backend microbatches inside this single call, not G/2 calls.
+        Each partition defined by the row cap fans out to every DP rank.
+        The backend iterates its internal (pipeline/packed) microbatches
+        within each fanout.
 
         Routes ``meta`` to DP ranks without a logical-batch sizing
         constraint and runs forward+backward; gradients accumulate in
@@ -515,32 +602,51 @@ class TQPolicy(TQDriverMixin, Policy):
             train_fields: Columns produced for this step and fetched by workers.
         """
         spa, dba = self._packing_args("train_mb_tokens")
-        train_meta = self._with_route_fields(
-            meta,
-            # Raw fields, not pre-wrapped in fields_with_optional_routed_experts:
-            # _with_route_fields applies that wrapper itself, gated on both
-            # router replay and route-plan passthrough. The opd_full payload
-            # column has no such gate, so it is appended here.
-            tuple(
-                fields_with_optional_opd_full(
-                    train_fields,
-                    field=self._opd_full_field,
-                    teacher_index_field=self._opd_full_teacher_index_field,
-                )
-            ),
-            task_name="train",
-            want_routes=True,
+        dp_world = self.sharding_annotations.get_axis_size("data_parallel")
+        train_mbs = getattr(self, "_open_train_mbs", None) or self.cfg.get(
+            "train_micro_batch_size"
         )
-        with timer.time("policy_training/shard_meta") if timer else nullcontext():
-            dp_metas, _ = shard_meta_for_dp(
-                train_meta,
-                dp_world=self.sharding_annotations.get_axis_size("data_parallel"),
-                batch_size=None,
-                sequence_packing_args=spa,
-                dynamic_batching_args=dba,
+        alignment = _dispatch_row_alignment(
+            dp_world,
+            micro_batch_size=train_mbs,
+            sequence_packing_args=spa,
+            dynamic_batching_args=dba,
+        )
+        partitions = _bounded_meta_partitions(
+            meta,
+            self.cfg.get("train_max_physical_rows_per_dispatch"),
+            config_name="train_max_physical_rows_per_dispatch",
+            alignment=alignment,
+        )
+        for partition in partitions:
+            # Each partition is isolated on its own, so packing and the forward
+            # padding target come only from the rows this dispatch materializes.
+            train_meta = self._with_route_fields(
+                partition,
+                # Raw fields, not pre-wrapped in fields_with_optional_routed_experts:
+                # _with_route_fields applies that wrapper itself, gated on both
+                # router replay and route-plan passthrough. The opd_full payload
+                # column has no such gate, so it is appended here.
+                tuple(
+                    fields_with_optional_opd_full(
+                        train_fields,
+                        field=self._opd_full_field,
+                        teacher_index_field=self._opd_full_teacher_index_field,
+                    )
+                ),
+                task_name="train",
+                want_routes=True,
             )
+            with timer.time("policy_training/shard_meta") if timer else nullcontext():
+                dp_metas, _ = shard_meta_for_dp(
+                    train_meta,
+                    dp_world=dp_world,
+                    batch_size=None,
+                    sequence_packing_args=spa,
+                    dynamic_batching_args=dba,
+                )
 
-        self._dispatch_train_microbatches(dp_metas, timer=timer)
+            self._dispatch_train_microbatches(dp_metas, timer=timer)
 
     def train_placed_microbatches(
         self,
@@ -551,7 +657,8 @@ class TQPolicy(TQDriverMixin, Policy):
 
         The input order is the logical DP-rank order. Producer field lists
         remain unchanged because an SFT loader can provide a narrower schema
-        than the rollout training path.
+        than the rollout training path. Placed batches are not split, because
+        their sharding and packing plan belongs to the producer.
         """
         dp_world = self.sharding_annotations.get_axis_size("data_parallel")
         if len(dp_metas) != dp_world:
@@ -559,6 +666,16 @@ class TQPolicy(TQDriverMixin, Policy):
                 "Placed metadata must contain exactly one batch per DP rank: "
                 f"got {len(dp_metas)} batches for dp_world={dp_world}."
             )
+        config_name = "train_max_physical_rows_per_dispatch"
+        row_limit = self.cfg.get(config_name)
+        if row_limit is not None:
+            rows = sum(meta.size for meta in dp_metas)
+            if rows > row_limit:
+                raise ValueError(
+                    f"Placed metadata contains {rows} physical rows, exceeding "
+                    f"{config_name}={row_limit}. Reduce the producer batch size "
+                    "or raise the dispatch limit."
+                )
         spa, dba = self._packing_args("train_mb_tokens")
         if dba is not None:
             raise ValueError("Placed metadata does not support dynamic batching.")
@@ -646,17 +763,24 @@ class TQPolicy(TQDriverMixin, Policy):
         # Wait for completion only — workers return None (metrics
         # accumulate in their open-step state until finish_train_step).
         self.worker_group.get_all_worker_results(futures)
+        self._train_step_dispatches += 1
 
     def finish_train_step(self) -> dict[str, Any]:
         """Close an open train step: all_reduce, rescale, optimizer.step.
 
-        Aggregates per-rank step results into one training-step output dict.
+        Returns aggregated per-rank results and the completed policy dispatch count.
         """
-        futures = self.worker_group.run_all_workers_single_data(
-            "finish_train_step_presharded",
-            **trace_context_kwargs(),
-        )
-        results = ray.get(futures)
+        dispatches = self._train_step_dispatches
+        try:
+            results = ray.get(
+                self.worker_group.run_all_workers_single_data(
+                    "finish_train_step_presharded",
+                    **trace_context_kwargs(),
+                )
+            )
+        finally:
+            self._open_train_mbs = None
+            self._train_step_dispatches = 0
         # Filter to DP-replica leaders only. ``run_all_workers_single_data``
         # returns one result per GPU (TP×CP×PP×DP), but TP/CP/non-last-PP
         # twins hold identical copies of their DP shard's metric list.
@@ -666,6 +790,7 @@ class TQPolicy(TQDriverMixin, Policy):
         # data to shard, so we dedupe here.
         leader_results = [r for r in results if r.get("is_replica_leader", True)]
         aggregated_results = _aggregate_train_results(leader_results)
+        aggregated_results["policy_train_dispatches"] = dispatches
 
         if self.flops_tracker is not None:
             aggregated_results[TOTAL_FLOPS_KEY] = self.flops_tracker.total_flops
@@ -675,11 +800,16 @@ class TQPolicy(TQDriverMixin, Policy):
 
     def abort_train_step(self) -> None:
         """Drop partial step state on every worker. No optimizer.step."""
-        futures = self.worker_group.run_all_workers_single_data(
-            "abort_train_step_presharded",
-            **trace_context_kwargs(),
-        )
-        ray.get(futures)
+        try:
+            ray.get(
+                self.worker_group.run_all_workers_single_data(
+                    "abort_train_step_presharded",
+                    **trace_context_kwargs(),
+                )
+            )
+        finally:
+            self._open_train_mbs = None
+            self._train_step_dispatches = 0
 
         if self.flops_tracker is not None:
             self.flops_tracker.reset()
