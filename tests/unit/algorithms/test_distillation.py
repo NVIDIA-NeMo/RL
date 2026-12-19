@@ -38,11 +38,11 @@ from nemo_rl.algorithms.metric_utils import (
     TRAIN_FP_UTILIZATION_KEY,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import (
+    generation as generation_checks,
+)
 from nemo_rl.config.validation.incompatible_checks.cross_section import (
     check_cross_section,
-)
-from nemo_rl.config.validation.incompatible_checks.generation import (
-    check_generation as check_generation_compatibility,
 )
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.config.validation.unsupported_checks.other import check_other
@@ -1334,7 +1334,6 @@ def test_distillation_setup_non_colocated_smoke(
 
 def test_real_quant_distillation_setup_builds_vllm_from_student_config(monkeypatch):
     import nemo_rl.algorithms.distillation as distil_mod
-    from nemo_rl.modelopt import utils as modelopt_utils
 
     events = []
     descriptor = {"quant_method": "modelopt", "quant_algo": "FP8"}
@@ -1451,14 +1450,16 @@ def test_real_quant_distillation_setup_builds_vllm_from_student_config(monkeypat
     monkeypatch.setattr(distil_mod, "Policy", DummyPolicy)
     monkeypatch.setattr(distil_mod, "VllmGeneration", DummyVllmGeneration)
     monkeypatch.setattr(
-        modelopt_utils,
+        generation_checks,
         "validate_real_quant_policy_config",
         lambda _config: events.append("validate"),
     )
 
     dataset = MagicMock()
     dataset.__len__.return_value = 1
-    check_generation_compatibility(master_config, entrypoint=EntryPoint.DISTILLATION)
+    generation_checks.check_generation(
+        master_config, entrypoint=EntryPoint.DISTILLATION
+    )
     distil_mod.setup(master_config, MagicMock(), dataset, None)
 
     assert events[0] == "validate"

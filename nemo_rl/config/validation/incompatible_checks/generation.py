@@ -116,6 +116,12 @@ def _check_megatron_generation(
         reject_role_layouts_without_dynamo(generation)
 
 
+def _check_sglang_generation(generation: GenerationConfig) -> None:
+    """Check SGLang generation prerequisites."""
+    if generation.get("sglang_cfg") is None:
+        raise ValueError("SGLang generation requires generation.sglang_cfg.")
+
+
 def _check_trtllm_generation(generation: GenerationConfig) -> None:
     """Check TRT-LLM generation prerequisites."""
     if generation.get("trtllm_cfg") is None:
@@ -147,6 +153,8 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # dispatch checks
     if backend == "megatron":
         _check_megatron_generation(generation, entrypoint=entrypoint)
+    elif backend == "sglang":
+        _check_sglang_generation(generation)
     elif backend == "trtllm":
         _check_trtllm_generation(generation)
     elif backend == "vllm":

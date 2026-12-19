@@ -383,6 +383,20 @@ def patched_factories():
         }
 
 
+def test_nccl_reshard_requires_non_colocated_generation() -> None:
+    config = _make_master_config(megatron_enabled=True, colocated=True)
+    generation = config.policy["generation"]
+    generation["refit_transport"] = "nccl_reshard"
+
+    with pytest.raises(
+        ValueError, match=r"policy\.generation\.colocated\.enabled must be False"
+    ):
+        check_incompatible_config(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+    generation["colocated"]["enabled"] = False
+    check_incompatible_config(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
 def test_build_generation_passes_sglang_config():
     """SGLangGeneration receives the complete generation config by keyword."""
     master_config = _make_master_config(backend="sglang")
