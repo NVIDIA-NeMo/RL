@@ -27,6 +27,8 @@ from typing import Any, Optional
 
 import ray
 
+from nemo_rl.models.generation.openai_server_utils import thinking_marker_ids
+
 logger = logging.getLogger(__name__)
 
 __all__ = [
@@ -434,6 +436,7 @@ def _build_frontend_tokenizer(
     except OSError:
         generation_eos = None
     eos_token_ids = resolve_eos_token_ids(tokenizer, None, generation_eos)
+    thinking_markers = thinking_marker_ids(tokenizer)
 
     async def _tokenize(payload: dict[str, Any]) -> str:
         # The ctx adapter renders these ids verbatim, so normalize exactly as
@@ -452,6 +455,7 @@ def _build_frontend_tokenizer(
             effective,
             eos_token_ids,
             chat_template=chat_template,
+            thinking_markers=thinking_markers,
         )
         return base64.b64encode(np.asarray(ids, dtype=np.int32).tobytes()).decode()
 
