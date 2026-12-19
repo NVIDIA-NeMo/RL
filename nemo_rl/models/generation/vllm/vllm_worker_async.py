@@ -35,6 +35,7 @@ import torch
 import uvicorn
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
+from nemo_rl_vllm_plugin.actor import PackedCaptureLogprobs, install_packed_capture
 from ray.util.queue import Queue as RayQueue
 
 from nemo_rl.data.captured_media import (
@@ -104,7 +105,6 @@ from nemo_rl.models.generation.vllm.config import (
 from nemo_rl.models.generation.vllm.multi_api import MultiAPIServerPool
 from nemo_rl.models.generation.vllm.output_limits import per_request_output_limits
 from nemo_rl.models.generation.vllm.packed_logprobs import PackedSelectedLogprobs
-from nemo_rl.models.generation.vllm.patches import PackedCaptureLogprobs
 from nemo_rl.models.generation.vllm.progress_reader import VllmProgressReader
 from nemo_rl.models.generation.vllm.request_pipeline import (
     rollout_output,
@@ -152,7 +152,7 @@ def _apply_engine_start_settings(engine: Any, vllm_cfg: VllmSpecificArgs) -> Non
     if budget_ms is not None:
         # Keep vLLM's output loops from monopolizing this process's event loop
         # under a generation backlog (see install_output_loop_yield).
-        from nemo_rl.models.generation.vllm.patches import install_output_loop_yield
+        from nemo_rl_vllm_plugin.actor import install_output_loop_yield
 
         install_output_loop_yield(engine, reader_budget_s=budget_ms / 1000)
     # After engine startup, so a GC freeze covers the engine's long-lived objects.
@@ -1122,16 +1122,18 @@ class VllmAsyncGenerationWorkerImpl(
             self._prefix_writer = writer
         if packed_logprobs:
 
-            async def install_packed_capture() -> None:
+            async def install_packed_capture_hook() -> None:
                 if self._packed_capture_hook is not None:
                     self._packed_capture_hook.close()
-                self._packed_capture_hook = PackedCaptureLogprobs(
+                self._packed_capture_hook = install_packed_capture(
                     self._http_engine_client.output_processor,
                     lambda: _CAPTURED_MODEL_CALL.get() is not None,
                     history_factory=PackedSelectedLogprobs,
                 )
 
-            await self._http_engine_client._run_on_engine_loop(install_packed_capture)
+            await self._http_engine_client._run_on_engine_loop(
+                install_packed_capture_hook
+            )
         if self._api_server_pool is not None:
             await self._api_server_pool.command(
                 "capture",

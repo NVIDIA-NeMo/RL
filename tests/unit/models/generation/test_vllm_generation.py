@@ -440,8 +440,7 @@ def test_apply_engine_start_settings_installs_yield_and_tunes_interpreter(
     install_yield = MagicMock()
     tune_interpreter = MagicMock()
     monkeypatch.setattr(
-        "nemo_rl.models.generation.vllm.patches.install_output_loop_yield",
-        install_yield,
+        "nemo_rl_vllm_plugin.actor.install_output_loop_yield", install_yield
     )
     monkeypatch.setattr(
         "nemo_rl.models.generation.vllm.vllm_worker_async._tune_actor_interpreter",

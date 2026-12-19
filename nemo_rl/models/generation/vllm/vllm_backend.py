@@ -23,6 +23,13 @@ from typing import Any, Literal, Optional, Protocol
 
 import torch
 import zmq
+from nemo_rl_vllm_plugin.refit import (
+    finalize_radio_layerscale_loading,
+    load_draft_weights_with_stable_kv_buffers,
+    prefetch_radio_checkpoint_index,
+    radio_layerscale_full_reload,
+    uses_identity_radio,
+)
 from torch.distributed._tensor import Shard
 
 from nemo_rl.models.generation.vllm.checkpoint_engine import (
@@ -32,24 +39,16 @@ from nemo_rl.models.generation.vllm.checkpoint_engine import (
 )
 from nemo_rl.models.generation.vllm.config import REFITTABLE_FP8_KV_CACHE_DTYPES
 from nemo_rl.models.generation.vllm.draft_utils import (
-    DRAFT_DISABLE_MODULE_SHARING_ENV,
     _assert_drafter_owns_modules,
     _draft_owns_speculator,
     _is_full_draft_stream,
     _validate_draft_refit_info,
-    disable_draft_module_sharing,
 )
 from nemo_rl.models.generation.vllm.lora_utils import (
     NATIVE_LORA_ADAPTER_ID,
     NativeLoraRefitSettings,
     collect_native_lora,
     native_lora_refit_settings,
-)
-from nemo_rl.models.generation.vllm.patches import (
-    finalize_radio_layerscale_loading,
-    prefetch_radio_checkpoint_index,
-    radio_layerscale_full_reload,
-    uses_identity_radio,
 )
 from nemo_rl.models.generation.vllm.speculator_runtime import (
     DRAFTER_OWNER_ATTRS,
@@ -95,10 +94,6 @@ except ImportError:
 WeightUpdateTransport = Literal["ipc", "collective", "nccl_reshard"]
 UnsupportedNativeRefitTransport = Literal["checkpoint_engine", "sparse_delta"]
 WeightUpdateFinalizer = Callable[[], None]
-
-
-if os.environ.get(DRAFT_DISABLE_MODULE_SHARING_ENV) == "1":
-    disable_draft_module_sharing()
 
 
 class IPCWeightManifestError(RuntimeError):
@@ -1293,7 +1288,10 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         if strict_cotraining:
             _assert_drafter_owns_modules(self.model_runner, draft_model, draft_weights)
         draft_weights = self._trim_vocab_padding(draft_model, draft_weights)
-        draft_model.load_weights(weights=draft_weights)
+        if self._speculative_method() in ("dspark", "dflash"):
+            load_draft_weights_with_stable_kv_buffers(draft_model, draft_weights)
+        else:
+            draft_model.load_weights(weights=draft_weights)
         return True
 
     def _mtp_drafter_refit_enabled(self) -> bool:
