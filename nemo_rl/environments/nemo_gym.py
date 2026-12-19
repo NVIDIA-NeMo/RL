@@ -655,18 +655,23 @@ _WEBARENA_SEED_5XX_RE = re.compile(r"\bstatus=5\d\d\b")
 
 
 def _is_transient_webarena_seed_failure(status: int, body: object) -> bool:
-    """Recognize transport or inner-5xx seed failures wrapped in WebArena HTTP 422.
-
-    Pinned Gym's ``webarena_agent`` wraps ``/seed_session`` exceptions in HTTP 422 via
-    ``f"WebArena seed failed: {exc!r}"``. When ``/seed_session`` returns HTTP 5xx,
-    ``aiohttp.ClientResponseError.__repr__`` retains ``status=5xx`` while omitting the
-    inner response body, so inner 5xx follows ``http_status_is_infra`` and uses the
-    bounded ``max_infra_attempts_per_prompt`` retry budget unless ``initial_setup failed`` is
-    explicitly surfaced; 4xx responses and schema errors stay data failures.
-    """
+    """Route WebArena seed outages, but not task setup failures, to infra retries."""
     if status != 422 or not isinstance(body, str):
         return False
-    text = body.lower()
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError:
+        payload = body
+    detail = payload.get("detail") if isinstance(payload, Mapping) else payload
+    if isinstance(detail, Mapping):
+        # The code is authoritative even if task output mentions an outage.
+        # webarena_initial_setup_failed and other 422s stay data failures.
+        return detail.get("code") == "webarena_seed_unavailable"
+    if not isinstance(detail, str):
+        return False
+    # Older Gym versions return repr(exc) and lose the inner HTTP body.
+    # Only these unstructured replies need the best-effort text fallback.
+    text = detail.lower()
     if "webarena seed failed" not in text or "initial_setup failed" in text:
         return False
     if _WEBARENA_SEED_5XX_RE.search(text) is not None:
