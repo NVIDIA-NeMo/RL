@@ -158,15 +158,65 @@ def test_configure_fp8_moe_backend_preserves_other_fields():
 
 
 @pytest.mark.parametrize(
-    "moe_config",
+    ("is_mx", "moe_config", "expected"),
     [
-        {"backend": "DEEPGEMM"},
-        _MoeConfig(backend="CUTLASS"),
+        (False, {"backend": "DEEPGEMM"}, "backend='TRTLLM'"),
+        (False, _MoeConfig(backend="CUTLASS"), "backend='TRTLLM'"),
+        (True, {"backend": "TRTLLM"}, "backend='CUTLASS' or .*backend='CUTEDSL'"),
+        (
+            True,
+            _MoeConfig(backend="DEEPGEMM"),
+            "backend='CUTLASS' or .*backend='CUTEDSL'",
+        ),
     ],
 )
-def test_configure_fp8_moe_backend_rejects_non_trtllm(moe_config):
-    with pytest.raises(ValueError, match="backend='TRTLLM'"):
-        configure_fp8_moe_backend({"moe_config": moe_config}, _MoeConfig)
+def test_fp8_rejects_incompatible_moe_backend(is_mx, moe_config, expected):
+    with pytest.raises(ValueError, match=expected):
+        check_generation(
+            {
+                "backend": "trtllm",
+                "trtllm_cfg": {
+                    "precision": "fp8",
+                    "async_engine": True,
+                    "is_mx": is_mx,
+                },
+                "trtllm_kwargs": {"moe_config": moe_config},
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    ("is_mx", "moe_config"),
+    [
+        (False, {}),
+        (False, {"backend": "trtllm"}),
+        (True, {"backend": "cutlass"}),
+        (True, _MoeConfig(backend="CuteDSL")),
+    ],
+)
+def test_fp8_accepts_compatible_moe_backend(is_mx, moe_config):
+    check_generation(
+        {
+            "backend": "trtllm",
+            "trtllm_cfg": {"precision": "fp8", "async_engine": True, "is_mx": is_mx},
+            "trtllm_kwargs": {"moe_config": moe_config},
+        }
+    )
+
+
+def test_fp8_checks_moe_backend_after_role_overrides():
+    generation = {
+        "backend": "trtllm",
+        "disaggregation": {"enabled": True},
+        "trtllm_cfg": {
+            "precision": "fp8",
+            "async_engine": True,
+            "decode_engine": {"trtllm_kwargs": {"moe_config": {"backend": "CUTLASS"}}},
+        },
+        "trtllm_kwargs": {"moe_config": {"backend": "trtllm"}},
+    }
+    with pytest.raises(ValueError, match="decode_engine.*backend='TRTLLM'"):
+        check_generation(generation)
 
 
 def test_mxfp8_scale_is_ue8m0_exponent_and_round_trips():
@@ -209,18 +259,6 @@ def test_configure_fp8_moe_backend_mxfp8_defaults_to_cutlass():
     llm_kwargs = {}
     configure_fp8_moe_backend(llm_kwargs, _MoeConfig, is_mx=True)
     assert llm_kwargs["moe_config"].backend == "CUTLASS"
-
-
-@pytest.mark.parametrize(
-    "moe_config",
-    [
-        {"backend": "TRTLLM"},
-        _MoeConfig(backend="DEEPGEMM"),
-    ],
-)
-def test_configure_fp8_moe_backend_mxfp8_rejects_other_backends(moe_config):
-    with pytest.raises(ValueError, match="backend='CUTLASS' or .*backend='CUTEDSL'"):
-        configure_fp8_moe_backend({"moe_config": moe_config}, _MoeConfig, is_mx=True)
 
 
 def test_mxfp8_llm_kwargs_use_the_mx_quant_contract():

@@ -477,7 +477,7 @@ def test_the_layout_and_the_server_block_carry_disjoint_keys():
 
 def test_a_layout_key_under_disagg_server_is_rejected():
     with pytest.raises(ValueError, match="generation.disaggregation"):
-        resolve_disagg_server_config(_config(disagg_server={"num_prefill_engines": 2}))
+        check_generation(_config(disagg_server={"num_prefill_engines": 2}))
 
 
 def test_an_unforwarded_disagg_server_key_is_rejected():

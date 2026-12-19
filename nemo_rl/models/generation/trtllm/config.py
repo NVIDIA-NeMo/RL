@@ -21,7 +21,7 @@ from nemo_rl.models.generation.disagg_layout import (
     replica_width_from,
     resolve_disagg_layout,
 )
-from nemo_rl.models.generation.interfaces import DisaggConfig, GenerationConfig
+from nemo_rl.models.generation.interfaces import GenerationConfig
 
 
 class TrtllmDisaggServerConfig(BaseModel, extra="forbid"):
@@ -268,14 +268,6 @@ def resolve_disagg_server_config(config: TrtllmConfig) -> TrtllmDisaggServerConf
     ``DisaggServerConfig``.
     """
     raw = as_dict(config["trtllm_cfg"].get("disagg_server"))
-    # Caught ahead of extra="forbid" only to point at where the key belongs.
-    misplaced = sorted(set(raw) & set(DisaggConfig.model_fields))
-    if misplaced:
-        raise ValueError(
-            f"{misplaced} set in trtllm_cfg.disagg_server, which only carries "
-            f"this backend's OpenAIDisaggServer settings. The disaggregation "
-            f"layout belongs in generation.disaggregation."
-        )
     return TrtllmDisaggServerConfig.model_validate(raw)
 
 

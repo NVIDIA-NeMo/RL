@@ -30,8 +30,13 @@ from nemo_rl.config.utils import (
     uses_async_rollouts,
 )
 from nemo_rl.modelopt.utils import validate_real_quant_policy_config
-from nemo_rl.models.generation.disagg_layout import ROLES, resolve_disagg_layout
+from nemo_rl.models.generation.disagg_layout import (
+    ROLES,
+    as_dict,
+    resolve_disagg_layout,
+)
 from nemo_rl.models.generation.dynamo.config import dynamo_cfg
+from nemo_rl.models.generation.interfaces import DisaggConfig
 from nemo_rl.models.generation.trtllm.config import (
     requires_kv_cache_manager_v1,
     resolve_role_overrides,
@@ -583,7 +588,9 @@ def _check_trtllm(config: BaseModel) -> None:
         raise ValueError("TRT-LLM generation requires generation.trtllm_cfg.")
 
     # resolve config
-    logprobs_mode = generation["trtllm_cfg"].get("logprobs_mode")
+    trtllm = generation["trtllm_cfg"]
+    logprobs_mode = trtllm.get("logprobs_mode")
+    disagg_server = as_dict(trtllm.get("disagg_server"))
     resolved = resolve_role_overrides(generation)
     async_engine = uses_async_rollouts(config, generation)
     colocated = generation.get("colocated")
@@ -606,6 +613,15 @@ def _check_trtllm(config: BaseModel) -> None:
     # async engine
     if not async_engine:
         raise ValueError("TRT-LLM backend requires trtllm_cfg.async_engine=true.")
+
+    # disaggregation layout
+    misplaced = sorted(disagg_server.keys() & DisaggConfig.model_fields.keys())
+    if misplaced:
+        raise ValueError(
+            f"{misplaced} set in trtllm_cfg.disagg_server, which only carries "
+            "this backend's OpenAIDisaggServer settings. The disaggregation "
+            "layout belongs in generation.disaggregation."
+        )
 
     # disaggregated engines must stay resident during training
     if disagg_enabled and colocated and colocated["enabled"]:
@@ -643,6 +659,23 @@ def _check_trtllm(config: BaseModel) -> None:
                     raise ValueError(
                         f"{label}.precision='fp8' requires NeMo RL's quantization_config. "
                         "Remove the model_kwargs.quantization_config override."
+                    )
+
+            # fp8 moe backend
+            moe_config = kwargs.get("moe_config")
+            if moe_config is not None:
+                allowed = ("CUTLASS", "CUTEDSL") if is_mx else ("TRTLLM",)
+                if isinstance(moe_config, dict):
+                    backend = moe_config.get("backend", allowed[0])
+                else:
+                    backend = getattr(moe_config, "backend", allowed[0])
+                if str(backend).upper() not in allowed:
+                    expected = " or ".join(
+                        f"trtllm_kwargs.moe_config.backend={name!r}" for name in allowed
+                    )
+                    raise ValueError(
+                        f"{label}.precision='fp8' with is_mx={is_mx} requires "
+                        f"{expected}, got {backend!r}."
                     )
 
         # moe parallelism
