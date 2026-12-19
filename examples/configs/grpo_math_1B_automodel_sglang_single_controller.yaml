@@ -4,7 +4,6 @@
 #
 # Default layout: 1 trainer GPU + 1 SGLang engine GPU on a 2-GPU allocation,
 # so the engine owns its GPU memory and no offload runs around the refit.
-# SGLang fault tolerance is not supported on the SingleController (setup rejects it).
 defaults: grpo_math_1B_automodel_single_controller.yaml
 
 async_rl:
