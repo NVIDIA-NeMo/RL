@@ -530,6 +530,13 @@ class PromptGroupRecoveryRecord:
             and sibling.current_attempt.environment_attempt > 0
         ]
 
+    @property
+    def carries_on_after_restart(self) -> bool:
+        """Whether no sibling starts over from its prompt: each is sealed or continued."""
+        return len(self.sealed_generation_indices) + len(
+            self.continued_generation_indices
+        ) == len(self.siblings)
+
 
 @dataclass(frozen=True)
 class ParsedRolloutRecoveryState:

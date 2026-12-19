@@ -1580,6 +1580,10 @@ def test_turn_recovery_counts_continued_and_restarted_siblings(
         await controller._rollout_restorer._restore_recovery_ledger(
             restored_replay_groups=0
         )
+        # A group restarted from its prompt is not exempt from the warm-up discard.
+        assert controller._rollout_restorer.continued_group_ids == (
+            {"batch-7-prompt-0"} if continued else set()
+        )
 
         async def _recover(
             _prompt: dict[str, Any], _target_step: int | None, group_id: str

@@ -398,6 +398,8 @@ def bootstrap_compatibility_identity(
         if forest is not None and forest.get("invalidate_rewritten_history") is False:
             forest.pop("invalidate_rewritten_history")
     _normalize_capture_reward_config(dumped)
+    # Operational: it changes which groups train, not what a snapshot holds.
+    dumped.get("async_rl", {}).pop("rollout_warmup_discard_groups", None)
     rollout_checkpointing = dumped.get("rollout_checkpointing", {})
     if not isinstance(rollout_checkpointing, Mapping):
         raise TypeError("rollout_checkpointing config must be a mapping")

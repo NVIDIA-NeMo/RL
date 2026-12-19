@@ -1479,6 +1479,8 @@ def test_restart_preserves_sealed_sibling_and_retries_only_interrupted_one() -> 
         recovered_group.siblings[1].current_attempt.status
         is RolloutAttemptStatus.ABANDONED
     )
+    # The abandoned sibling reruns from its prompt and sets the finish time.
+    assert not recovered_group.carries_on_after_restart
     assert restored.expected_staging_keys() == {"g7/sibling-0/call-0"}
 
     retry = _mutate(lambda cut: restored.prepare_incomplete_retry(cut, "g7"))
@@ -1554,6 +1556,7 @@ def test_gym_state_restart_preserves_sealed_sibling_and_restores_other_from_gym(
     assert resumed.status is RolloutAttemptStatus.RESERVED
     assert resumed.environment_instance_id == "tools/replica-0"
     assert resumed.environment_attempt == 1
+    assert recovered.carries_on_after_restart
     assert restored.expected_staging_keys() == {"g7/sibling-0/call-0"}
 
     retry = _mutate(lambda cut: restored.prepare_incomplete_retry(cut, "g7"))
@@ -2118,6 +2121,7 @@ def test_prompt_group_restart_keeps_a_fully_sealed_group() -> None:
     _mutate(lambda cut: restored.prepare_for_restart(cut))
 
     assert restored.get_group("g7").sealed_generation_indices == [0, 1]
+    assert restored.get_group("g7").carries_on_after_restart
     assert restored.expected_staging_keys() == {
         "g7/sibling-0/call-0",
         "g7/sibling-1/call-0",
