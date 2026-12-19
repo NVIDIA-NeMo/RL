@@ -510,7 +510,13 @@ class SweepTests(unittest.TestCase):
         self.assertEqual(self.sweep([sweep_pr(held=True)]), [HEAD])
 
     def test_shared_head_is_selected_once(self) -> None:
-        self.assertEqual(self.sweep([sweep_pr(), sweep_pr(held=True)]), [HEAD])
+        for prs in (
+            [sweep_pr(), sweep_pr(held=True)],
+            [sweep_pr(held=True), sweep_pr(held=True)],
+            [sweep_pr(held=True, gate=None), sweep_pr(gate=None)],
+        ):
+            with self.subTest(prs=prs):
+                self.assertEqual(self.sweep(prs), [HEAD])
 
     def test_small_eligible_set_is_returned_whole(self) -> None:
         heads = [f"{index:040x}" for index in range(5)]
@@ -685,7 +691,7 @@ class RoutingTests(unittest.TestCase):
             first = GATE.event_heads("schedule", {}, gh)
             second = GATE.event_heads("schedule", {}, gh)
         self.assertEqual(urandom.call_count, 2)
-        self.assertNotEqual(first, second)
+        self.assertNotEqual(set(first), set(second))
 
     def test_invalid_event_head_fails(self) -> None:
         with self.assertRaises(ValueError):
