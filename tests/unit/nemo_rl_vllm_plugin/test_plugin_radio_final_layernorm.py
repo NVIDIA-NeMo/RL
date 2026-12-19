@@ -23,9 +23,6 @@ import pytest
 import torch
 from nemo_rl_vllm_plugin import models
 from nemo_rl_vllm_plugin.patching import rewrite, rewritten_source
-from nemo_rl_vllm_plugin.versions import installed_vllm
-from packaging.specifiers import SpecifierSet
-from packaging.version import Version
 from torch import nn
 
 pytestmark = pytest.mark.vllm
@@ -34,19 +31,8 @@ _RADIO = f"{models.MODELS}.radio"
 _NANO_VL = f"{models.MODELS}.nano_nemotron_vl"
 
 
-def _on_vllm_0_33() -> bool:
-    return SpecifierSet(">=0.33,<0.34").contains(
-        Version(installed_vllm()), prereleases=True
-    )
-
-
 def _apply_nano_vl_fixes(model_cls) -> None:
-    """Apply the plugin's NemotronH_Nano_VL_V2 fixes for this vLLM, in the plugin's order.
-
-    vLLM 0.35 routes native RADIO names itself, so only 0.33 gets that fix.
-    """
-    if _on_vllm_0_33():
-        rewrite(model_cls, "load_weights", models.NANO_VL_NATIVE_NAME_EDITS)
+    """Apply the plugin's NemotronH_Nano_VL_V2 fixes, in the plugin's order."""
     model_cls._apply_vision_final_layernorm = models._apply_vision_final_layernorm
     for method, edits in models.NANO_VL_FINAL_LAYERNORM_EDITS.items():
         rewrite(model_cls, method, edits)
@@ -232,16 +218,10 @@ def test_final_norm_constructor_keeps_startup_disabled(patched_model, mtp_layers
 
 
 @pytest.fixture
-def composed_radio_modules(vllm_module_copy, require_vllm):
-    """Fresh copies of vLLM's RADIO and Nemotron VL modules with every plugin fix.
-
-    The refit test below builds vLLM 0.35's RADIO layout (``layer_scale{1,2}.lambda1``).
-    """
-    require_vllm(">=0.35,<0.36")
+def composed_radio_modules(vllm_module_copy):
+    """Fresh copies of vLLM's RADIO and Nemotron VL modules with every plugin fix."""
     radio_module = vllm_module_copy(_RADIO)
-    rewrite(
-        radio_module.RadioModel, "load_weights", models.RADIO_LAYERSCALE_EDITS_V0_35
-    )
+    rewrite(radio_module.RadioModel, "load_weights", models.RADIO_LAYERSCALE_EDITS)
     nano_module = vllm_module_copy(_NANO_VL)
     _apply_nano_vl_fixes(nano_module.NemotronH_Nano_VL_V2)
     return radio_module, nano_module

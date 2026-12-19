@@ -179,19 +179,9 @@ def keep_fp8_parameters() -> None:
     _keep_fp8_parameters("process_weights_after_loading_moe")
 
 
-def keep_fp8_parameters_v0_35() -> None:
-    """The same for vLLM 0.35, whose MoE kernel conversion and setup changed."""
-    _keep_fp8_parameters("process_weights_after_loading_moe_v0_35")
-
-
 def keep_mxfp8_parameters() -> None:
     """MXFP8 linear post-load, and MXFP8 MoE weights, post-load and forward."""
     _keep_mxfp8_parameters("process_weights_after_loading_mxfp8_moe")
-
-
-def keep_mxfp8_parameters_v0_35() -> None:
-    """The same for vLLM 0.35, which runs the MoE experts' own load hooks."""
-    _keep_mxfp8_parameters("process_weights_after_loading_mxfp8_moe_v0_35")
 
 
 def _keep_mxfp8_parameters(moe_post_load: str) -> None:
@@ -224,28 +214,19 @@ def keep_kv_cache_scales() -> None:
 CHANGES = (
     Change(
         "fp8 refit keeps linear and MoE parameters",
-        by_vllm={
-            ">=0.33,<0.34": on_import(FP8, keep_fp8_parameters),
-            ">=0.35,<0.36": on_import(FP8, keep_fp8_parameters_v0_35),
-        },
+        by_vllm={">=0.35,<0.36": on_import(FP8, keep_fp8_parameters)},
         env=envs.FP8_CONFIG,
         when=_weight_refit,
     ),
     Change(
         "MXFP8 refit keeps linear and MoE parameters",
-        by_vllm={
-            ">=0.33,<0.34": on_import(MODELOPT, keep_mxfp8_parameters),
-            ">=0.35,<0.36": on_import(MODELOPT, keep_mxfp8_parameters_v0_35),
-        },
+        by_vllm={">=0.35,<0.36": on_import(MODELOPT, keep_mxfp8_parameters)},
         env=envs.FP8_CONFIG,
         when=_mxfp8_refit,
     ),
     Change(
         "fp8 KV cache keeps k/v scales for refit",
-        by_vllm={
-            ">=0.33,<0.34": on_import(KV_CACHE, keep_kv_cache_scales),
-            ">=0.35,<0.36": on_import(KV_CACHE, keep_kv_cache_scales),
-        },
+        by_vllm={">=0.35,<0.36": on_import(KV_CACHE, keep_kv_cache_scales)},
         env=envs.FP8_CONFIG,
         when=_kv_scale_refit,
     ),

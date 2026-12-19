@@ -302,7 +302,8 @@ COPY --from=nemo-rl --link research/ ./research/
 # NeMo RL's vLLM plugin is a workspace member, so the syncs below install it (editable).
 # Only its metadata comes in here, so editing the plugin does not rebuild this hour-long
 # layer; its source arrives with the rest of the tree in the release stage.
-COPY --from=nemo-rl workspaces/nemo_rl_vllm_plugin/pyproject.toml ./workspaces/nemo_rl_vllm_plugin/
+# Only the plugin for the pinned vLLM (the [tool.uv.sources] path in pyproject.toml).
+COPY --from=nemo-rl workspaces/vllm_plugins/vllm_0_35/pyproject.toml ./workspaces/vllm_plugins/vllm_0_35/
 # Megatron-LM also ships a megatron.bridge package; leave it out so Megatron-Bridge is the only provider.
 COPY --from=nemo-rl --link \
     --exclude=TensorRT-LLM-workspace \
@@ -363,8 +364,8 @@ fi
 # Do everything in one layer to prevent large layers.
 
 # An empty package for the plugin's editable install; the release stage copies the real one.
-mkdir -p workspaces/nemo_rl_vllm_plugin/nemo_rl_vllm_plugin
-touch workspaces/nemo_rl_vllm_plugin/nemo_rl_vllm_plugin/__init__.py
+mkdir -p workspaces/vllm_plugins/vllm_0_35/nemo_rl_vllm_plugin
+touch workspaces/vllm_plugins/vllm_0_35/nemo_rl_vllm_plugin/__init__.py
 apt-get update
 # DeepEP's multinode link needs the exact filename libnvidia-ml.so.1; the CUDA base
 # only ships stubs/libnvidia-ml.so. Purged again after the syncs below.
@@ -880,6 +881,9 @@ getent passwd "${RUNTIME_UID}" >/dev/null || useradd --no-log-init --uid "${RUNT
 install -d -o "${RUNTIME_UID}" -g "${RUNTIME_GID}" /home/nemo-runtime /nemo_run \
     "${NEMO_GYM_VENV_DIR}" /opt/nemo-rl-source /opt/nemo_rl_cache/uv /opt/nemo_rl_python
 chown "${RUNTIME_UID}:${RUNTIME_GID}" /opt/nemo-rl "${UV_PROJECT_ENVIRONMENT}" "${NEMO_RL_VENV_DIR}"
+# The vLLM plugin is an editable path dependency, not a workspace member, so a re-sync
+# rebuilds it in its folder and setuptools writes its .egg-info there. The folder is small.
+chown -R "${RUNTIME_UID}:${RUNTIME_GID}" /opt/nemo-rl/workspaces/vllm_plugins
 # Sweep up anything still root-owned in the cache and venvs (the arm64 build left
 # nvidia/cusparselt root-owned). The runtime UID must be able to remove and replace files there
 # when it re-syncs offline. Only root-owned entries are touched, so files that already belong to

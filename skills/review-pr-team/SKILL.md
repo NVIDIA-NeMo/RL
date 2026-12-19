@@ -372,7 +372,7 @@ Instructions:
   string-replacement patch critical to the VLM path **silently failed to apply** when its anchor stopped
   matching, and two separate places patching vLLM **conflicted, with the second silently overwriting the
   first**. Both were invisible until a downstream symptom appeared. Check all five:
-    1. **One home.** It lives in NeMo RL's vLLM plugin package, `workspaces/nemo_rl_vllm_plugin/`, following
+    1. **One home.** It lives in NeMo RL's vLLM plugin package, `workspaces/vllm_plugins/vllm_<minor>/`, following
        `fern/versions/nightly/pages/vllm-patches-and-plugins.md`. A new patch in `nemo_rl/`, or a runtime workaround tucked into a
        quantization backend or a worker, is the same hazard with less visibility — flag it and name the file.
     2. **One executor.** The plugin's `register()` applies changes that run in vLLM's processes; NeMo RL calls

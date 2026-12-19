@@ -181,24 +181,6 @@ def forward_env_vars_to_ray_workers(extra_env_vars: list[str] | None) -> None:
     os.environ["VLLM_RAY_EXTRA_ENV_VARS_TO_COPY"] = ",".join(sorted(merged))
 
 
-def register_flint_config() -> None:
-    """Register vLLM's Flint config with Transformers' ``AutoConfig``, before the engine.
-
-    NeMo RL reads the model's config with ``AutoConfig`` before vLLM registers Flint.
-    Does nothing once Transformers knows Flint, or when this vLLM has no Flint config
-    (external Gym pools can run older vLLM images). Remove when the vLLM environment
-    uses Transformers >= 5.21.0 (huggingface/transformers#49824).
-    """
-    from transformers import CONFIG_MAPPING, AutoConfig
-
-    if "flint" in CONFIG_MAPPING:
-        return
-    from vllm.transformers_utils import configs
-
-    if hasattr(configs, "FlintConfig"):
-        AutoConfig.register("flint", configs.FlintConfig)
-
-
 class PackedCaptureLogprobs:
     """Install packed histories for captured FINAL_ONLY requests, with or without top-k.
 
@@ -238,70 +220,34 @@ class PackedCaptureLogprobs:
                 return result
             if len(lp.logprobs):
                 raise RuntimeError("Install packed capture before the first token")
-            lp.logprobs = history_factory(Logprob, width=lp.num_logprobs + 1)
-            self._pack_sample_updates(lp)
+            width = lp.num_logprobs + 1
+            history = history_factory(Logprob, width=width)
+            lp.logprobs = history
+            reference = weakref.ref(lp)
+
+            def update(lists: Any) -> None:
+                current = reference()
+                if current is None:
+                    raise RuntimeError("Captured logprob processor was released")
+                token_ids, values, ranks, _ = lists
+                before = len(history)
+                # vLLM pads every row to the step's widest top-k; native vLLM keeps
+                # the sampled token and this request's own top-k, the first columns.
+                history.append_arrays(token_ids[:, :width], values[:, :width], ranks)
+                current.cumulative_logprob = history.cumulative_after(
+                    current.cumulative_logprob, start=before
+                )
+
+            lp._update_sample_logprobs = update
             return result
 
         self._wrapper = add_request
         processor.add_request = add_request
 
-    @staticmethod
-    def _pack_sample_updates(lp: Any) -> None:
-        """Make ``lp`` append each step's sampled logprobs to its packed history."""
-        history = lp.logprobs
-        reference = weakref.ref(lp)
-
-        def update(lists: Any) -> None:
-            current = reference()
-            if current is None:
-                raise RuntimeError("Captured logprob processor was released")
-            _append_sample_logprobs(current, history, lists)
-
-        lp._update_sample_logprobs = update
-
     def close(self) -> None:
         if not self._closed and self._processor.add_request is self._wrapper:
             self._processor.add_request = self._original
         self._closed = True
-
-
-def _append_sample_logprobs(lp: Any, history: Any, lists: Any) -> None:
-    token_ids, values, ranks, _ = lists
-    width = history.width
-    before = len(history)
-    # vLLM pads every row to the step's widest top-k; native vLLM keeps the sampled
-    # token and this request's own top-k, the first columns.
-    history.append_arrays(token_ids[:, :width], values[:, :width], ranks)
-    lp.cumulative_logprob = history.cumulative_after(
-        lp.cumulative_logprob, start=before
-    )
-
-
-class PackedCaptureLogprobsV0_35(PackedCaptureLogprobs):
-    """``PackedCaptureLogprobs`` for vLLM 0.35, whose LogprobsProcessor has slots.
-
-    A method cannot be set on one slotted instance, so the processor's class is swapped
-    in place for a subclass that overrides ``_update_sample_logprobs``. The subclass adds
-    no slots, so the object keeps its layout and identity.
-    """
-
-    @staticmethod
-    def _pack_sample_updates(lp: Any) -> None:
-        lp.__class__ = _packed_logprobs_processor(type(lp))
-
-
-@functools.cache
-def _packed_logprobs_processor(base: type) -> type:
-    """A subclass of ``base`` whose sample update appends to its packed history."""
-
-    def _update_sample_logprobs(self: Any, logprobs_lists: Any) -> None:
-        _append_sample_logprobs(self, self.logprobs, logprobs_lists)
-
-    return type(
-        f"Packed{base.__name__}",
-        (base,),
-        {"__slots__": (), "_update_sample_logprobs": _update_sample_logprobs},
-    )
 
 
 @dataclass(frozen=True)
@@ -326,7 +272,7 @@ class ProgressReads:
     keeps a finished request's state until its consumer has the final output,
     so a request vLLM just finished is still read whole.
 
-    Reads private OutputProcessor and RequestState fields, checked on vLLM 0.33 and 0.35.
+    Reads private OutputProcessor and RequestState fields, checked on vLLM 0.33.
 
     Raises:
         RuntimeError: The interpreter is not GIL-enabled CPython, the processor
@@ -463,25 +409,17 @@ class ProgressReads:
 
 OUTPUT_LOOP_YIELD = Change(
     "yield in AsyncLLM's output loops",
-    # vLLM 0.35's output loops make the same calls.
-    by_vllm={
-        ">=0.33,<0.34": _install_output_loop_yield_v0_33,
-        ">=0.35,<0.36": _install_output_loop_yield_v0_33,
-    },
+    by_vllm={">=0.33,<0.34": _install_output_loop_yield_v0_33},
     at_startup=False,
 )
 PACKED_CAPTURE = Change(
     "packed captured logprob histories",
-    by_vllm={
-        ">=0.33,<0.34": PackedCaptureLogprobs,
-        ">=0.35,<0.36": PackedCaptureLogprobsV0_35,
-    },
+    by_vllm={">=0.33,<0.34": PackedCaptureLogprobs},
     at_startup=False,
 )
 PROGRESS_READS = Change(
     "progress reads under the OutputProcessor lock",
-    # vLLM 0.35's OutputProcessor and RequestState keep the fields these reads use.
-    by_vllm={">=0.33,<0.34": ProgressReads, ">=0.35,<0.36": ProgressReads},
+    by_vllm={">=0.33,<0.34": ProgressReads},
     at_startup=False,
 )
 CHANGES = (OUTPUT_LOOP_YIELD, PACKED_CAPTURE, PROGRESS_READS)

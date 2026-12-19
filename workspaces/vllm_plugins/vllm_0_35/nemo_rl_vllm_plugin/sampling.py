@@ -54,11 +54,9 @@ CHANGES = (
     Change(
         "generation_config EOS ids join the stop set",
         by_vllm={
-            # vLLM 0.33 checks stop_token_ids itself, so the added ids already stop.
-            ">=0.33,<0.34": None,
             ">=0.35,<0.36": on_import(
                 SAMPLING_PARAMS, refresh_stop_set_from_generation_config
-            ),
+            )
         },
     ),
 )

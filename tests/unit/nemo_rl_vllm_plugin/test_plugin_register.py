@@ -43,9 +43,47 @@ def test_entry_point_resolves_to_register():
     eps = [e for e in entry_points(group="vllm.general_plugins") if e.name == "nemo_rl"]
     assert len(eps) == 1, (
         f"expected exactly one 'nemo_rl' vllm.general_plugins entry point, found {eps}. "
-        "Reinstall the workspace (`uv sync`) so nemo-rl-vllm-plugin's metadata is current."
+        "Install exactly one of workspaces/vllm_plugins/*, or run `uv sync` so the "
+        "plugin's metadata is current."
     )
     assert eps[0].load() is nemo_rl_vllm_plugin.register
+
+
+def test_nemo_rl_installs_the_plugin_for_its_pinned_vllm():
+    """The vllm extra's pin, the root pyproject's plugin dependency, its uv source path,
+    that folder's package name, the Dockerfile's copy of it and the installed package all
+    name one vLLM minor version, so a vLLM bump cannot switch only some of them."""
+    import tomllib
+    from pathlib import Path
+
+    from packaging.requirements import Requirement
+
+    root = Path(__file__).parents[3]
+    pyproject = tomllib.loads((root / "pyproject.toml").read_text())
+    names = [
+        dep
+        for dep in pyproject["project"]["dependencies"]
+        if dep.startswith("nemo-rl-vllm-plugin")
+    ]
+    assert len(names) == 1, names
+    [name] = names
+    path = pyproject["tool"]["uv"]["sources"][name]["path"]
+    [vllm_pin] = [
+        Requirement(dep).specifier
+        for dep in pyproject["project"]["optional-dependencies"]["vllm"]
+        if Requirement(dep).name == "vllm"
+    ]
+    [pinned] = [spec.version for spec in vllm_pin if spec.operator == "=="]
+    major, minor = pinned.split(".")[:2]
+    assert path == f"workspaces/vllm_plugins/vllm_{major}_{minor}", (path, pinned)
+    assert name == f"nemo-rl-vllm-plugin-{major}-{minor}", (name, pinned)
+    plugin = tomllib.loads((root / path / "pyproject.toml").read_text())
+    assert plugin["project"]["name"] == name
+    dockerfile = (root / "docker" / "Dockerfile").read_text()
+    assert f"COPY --from=nemo-rl {path}/pyproject.toml ./{path}/" in dockerfile
+    assert f"touch {path}/nemo_rl_vllm_plugin/__init__.py" in dockerfile
+    installed = Path(nemo_rl_vllm_plugin.__file__).resolve()
+    assert installed.is_relative_to((root / path).resolve()), installed
 
 
 def test_package_imports_nothing_from_nemo_rl_or_heavy_deps():
@@ -173,18 +211,13 @@ def test_vllm_loader_applies_every_change():
         from vllm.plugins import load_general_plugins
         from nemo_rl_vllm_plugin import compile_cache, distributed, models
         from nemo_rl_vllm_plugin.patching import _EDITS_ATTR, ORIGINAL_ATTR
-        from nemo_rl_vllm_plugin.versions import installed_vllm
-        from packaging.specifiers import SpecifierSet
-        from packaging.version import Version
 
         load_general_plugins()
-        on_0_33 = SpecifierSet(">=0.33,<0.34").contains(
-            Version(installed_vllm()), prereleases=True
-        )
         # Most changes apply when vLLM imports their module, so import each one now.
         wrapped = [
             ("vllm.v1.executor.ray_executor_v2", "RayExecutorV2", "_build_runtime_env"),
             ("vllm.model_executor.models.llama_eagle3", "Eagle3LlamaForCausalLM", "__init__"),
+            ("vllm.sampling_params", "SamplingParams", "update_from_generation_config"),
             ("vllm.v1.worker.gpu.spec_decode.eagle.utils", "", "_should_share"),
             ("vllm.v1.worker.gpu.spec_decode.dflash.utils", "", "_should_share"),
             ("vllm.model_executor.layers.quantization.fp8", "Fp8LinearMethod", "process_weights_after_loading"),
@@ -195,24 +228,6 @@ def test_vllm_loader_applies_every_change():
             ("vllm.model_executor.layers.quantization.modelopt", "ModelOptMxFp8FusedMoE", "apply_monolithic"),
             ("vllm.model_executor.layers.quantization.kv_cache", "BaseKVCacheMethod", "process_weights_after_loading"),
         ]
-        if on_0_33:
-            # vLLM 0.35 has no base proposer.
-            wrapped.append(
-                ("vllm.v1.spec_decode.llm_base_proposer", "SpecDecodeBaseProposer", "_maybe_share_embeddings")
-            )
-        else:
-            wrapped.append(
-                ("vllm.sampling_params", "SamplingParams", "update_from_generation_config")
-            )
-        # vLLM 0.35 loads and routes native RADIO names itself.
-        if on_0_33:
-            radio = models.RADIO_LAYERSCALE_EDITS + models.RADIO_NATIVE_NAME_EDITS
-            native = models.NANO_VL_NATIVE_NAME_EDITS
-            glm = models.GLM_SEQUENCE_PARALLEL_MOE_EDITS
-        else:
-            radio = models.RADIO_LAYERSCALE_EDITS_V0_35
-            native = ()
-            glm = models.GLM_SEQUENCE_PARALLEL_MOE_EDITS_V0_35
         nano = "vllm.model_executor.models.nano_nemotron_vl"
         layernorm = models.NANO_VL_FINAL_LAYERNORM_EDITS
         rewritten = {  # (module, owner, name) -> every edit the plugin makes to it
@@ -220,10 +235,10 @@ def test_vllm_loader_applies_every_change():
                 compile_cache.PER_DEVICE_FOLDER_EDITS,
             ("vllm.compilation.decorators", "", "_support_torch_compile"):
                 compile_cache.PER_DEVICE_FOLDER_EDITS,
-            ("vllm.model_executor.models.radio", "RadioModel", "load_weights"): radio,
+            ("vllm.model_executor.models.radio", "RadioModel", "load_weights"):
+                models.RADIO_LAYERSCALE_EDITS,
             (nano, "NemotronH_Nano_VL_V2", "load_weights"):
-                native
-                + layernorm["load_weights"]
+                layernorm["load_weights"]
                 + models.NANO_VL_PROJECTOR_EDITS,
             (nano, "NemotronH_Nano_VL_V2", "__init__"): layernorm["__init__"],
             (nano, "NemotronH_Nano_VL_V2", "extract_feature"):
@@ -231,7 +246,7 @@ def test_vllm_loader_applies_every_change():
             (nano, "NemotronH_Nano_VL_V2", "extract_feature_dynamic"):
                 layernorm["extract_feature_dynamic"],
             ("vllm.model_executor.models.deepseek_v2", "DeepseekV2DecoderLayer", "__init__"):
-                glm,
+                models.GLM_SEQUENCE_PARALLEL_MOE_EDITS,
             ("vllm.distributed.device_communicators.shm_broadcast", "MessageQueue", "__init__"):
                 distributed.MESSAGE_QUEUE_BIND_EDITS,
         }

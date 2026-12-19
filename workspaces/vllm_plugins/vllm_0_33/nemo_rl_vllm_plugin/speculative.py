@@ -68,10 +68,7 @@ def _never_share_embeddings(original: Callable[..., None]) -> Callable[..., None
 
 
 def keep_eagle_utils_modules() -> None:
-    """``_should_share`` in the eagle utils module.
-
-    The dspark loader also reads it, and on vLLM 0.35 so does the eagle3 proposer.
-    """
+    """``_should_share`` in the eagle utils module, which the dspark loader also reads."""
     from vllm.v1.worker.gpu.spec_decode.eagle import utils
 
     wrap(utils, "_should_share", _never_share)
@@ -94,27 +91,18 @@ def keep_base_proposer_embeddings() -> None:
 CHANGES = (
     Change(
         "drafter keeps its modules (eagle utils, dspark)",
-        by_vllm={
-            ">=0.33,<0.34": on_import(EAGLE_UTILS, keep_eagle_utils_modules),
-            ">=0.35,<0.36": on_import(EAGLE_UTILS, keep_eagle_utils_modules),
-        },
+        by_vllm={">=0.33,<0.34": on_import(EAGLE_UTILS, keep_eagle_utils_modules)},
         env=envs.DRAFT_DISABLE_MODULE_SHARING,
     ),
     Change(
         "drafter keeps its modules (dflash utils)",
-        by_vllm={
-            ">=0.33,<0.34": on_import(DFLASH_UTILS, keep_dflash_utils_modules),
-            ">=0.35,<0.36": on_import(DFLASH_UTILS, keep_dflash_utils_modules),
-        },
+        by_vllm={">=0.33,<0.34": on_import(DFLASH_UTILS, keep_dflash_utils_modules)},
         env=envs.DRAFT_DISABLE_MODULE_SHARING,
     ),
     Change(
         "drafter keeps its embed_tokens (base proposer)",
         by_vllm={
-            ">=0.33,<0.34": on_import(BASE_PROPOSER, keep_base_proposer_embeddings),
-            # vLLM 0.35 has no base proposer; the eagle3 proposer reads eagle's
-            # _should_share, which the first change covers.
-            ">=0.35,<0.36": None,
+            ">=0.33,<0.34": on_import(BASE_PROPOSER, keep_base_proposer_embeddings)
         },
         env=envs.DRAFT_DISABLE_MODULE_SHARING,
     ),

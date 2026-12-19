@@ -17,8 +17,8 @@
 Run it against the vLLM you want to check, on Linux (vLLM has no macOS wheels), from
 the repository root, e.g.::
 
-    uv run --no-project --with vllm==0.34.0 --with ./workspaces/nemo_rl_vllm_plugin
-        python -m nemo_rl_vllm_plugin.check --as 0.33.0
+    uv run --no-project --with vllm==0.36.0 --with ./workspaces/vllm_plugins/vllm_0_35
+        python -m nemo_rl_vllm_plugin.check --as 0.35.0
 
 ``--as`` picks each change's code for another vLLM version: the usual first step of a
 vLLM bump is to try the current code on the new vLLM. Every change is applied,

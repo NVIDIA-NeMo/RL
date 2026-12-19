@@ -49,7 +49,6 @@ CHANGE_MODULES = (
     "actor",
     "fp8",
     "modelopt_quant",
-    "refit",
 )
 
 

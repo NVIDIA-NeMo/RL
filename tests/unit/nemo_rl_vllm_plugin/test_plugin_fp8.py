@@ -174,8 +174,6 @@ def test_applying_the_hooks_does_not_import_fp8_refit():
         fp8.keep_fp8_parameters()
         fp8.keep_mxfp8_parameters()
         fp8.keep_kv_cache_scales()
-        fp8.keep_fp8_parameters_v0_35()  # already wrapped: nothing changes
-        fp8.keep_mxfp8_parameters_v0_35()
         assert "nemo_rl_vllm_plugin.fp8_refit" not in sys.modules
         print("ok")
         """

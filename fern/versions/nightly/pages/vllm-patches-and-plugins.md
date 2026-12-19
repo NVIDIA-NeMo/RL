@@ -1,7 +1,7 @@
 ---
 title: "vLLM Patches and Plugins"
 ---
-Sometimes NeMo RL needs vLLM to behave differently at one spot. Every such change lives in one package, NeMo RL's vLLM plugin [`workspaces/nemo_rl_vllm_plugin`](https://github.com/NVIDIA-NeMo/RL/tree/main/workspaces/nemo_rl_vllm_plugin) (`nemo-rl-vllm-plugin`). This page covers the three ways to make a change, how to pick one, which vLLM versions each change supports, how each is tested, what to do when vLLM is bumped, and the rules every change follows. Reviews and the `contributing` agent skill check changes against it (`skills/contributing/references/vllm-patches-and-plugins.md`).
+Sometimes NeMo RL needs vLLM to behave differently at one spot. Every such change lives in NeMo RL's vLLM plugin. There is one plugin package per vLLM minor version, each in its own folder under [`workspaces/vllm_plugins/`](https://github.com/NVIDIA-NeMo/RL/tree/main/workspaces/vllm_plugins): [`vllm_0_35`](https://github.com/NVIDIA-NeMo/RL/tree/main/workspaces/vllm_plugins/vllm_0_35) (`nemo-rl-vllm-plugin-0-35`) is the one for the vLLM NeMo RL pins today, and [`vllm_0_33`](https://github.com/NVIDIA-NeMo/RL/tree/main/workspaces/vllm_plugins/vllm_0_33) (`nemo-rl-vllm-plugin-0-33`) stays for vLLM 0.33. Each package is complete on its own, has the same import package (`nemo_rl_vllm_plugin`) and entry point, and supports only its own vLLM minor version, so a new vLLM never makes an old package more complex. Install exactly one. This page covers the three ways to make a change, how to pick one, which vLLM versions each change supports, how each is tested, what to do when vLLM is bumped, and the rules every change follows. Reviews and the `contributing` agent skill check changes against it (`skills/contributing/references/vllm-patches-and-plugins.md`).
 
 ## The Plugin
 
@@ -11,7 +11,7 @@ A vLLM plugin is a package with a `vllm.general_plugins` entry point. Once it is
 - `register()` picks each change's code for the installed vLLM, then applies it. If a change has no code for that vLLM, it raises before applying anything (see [vLLM Versions](#vllm-versions)).
 - **Fixes** (vLLM bugs NeMo RL works around) are always applied. **Features** are applied only when their env var is set. `register()` runs before any engine config exists, so env vars are the only switch it can read; their names live in `nemo_rl_vllm_plugin/envs.py`. A feature that needs settings while it runs can read them from `additional_config`, or, when the settings decide which of its changes apply, from its env var's value (`NRL_VLLM_FP8_CONFIG` holds the fp8 config as JSON).
 - Changes that only matter in NeMo RL's own actor are package functions NeMo RL calls, not applied by `register()`.
-- The package never imports `nemo_rl`. The modules `register()` imports (`CHANGE_MODULES`) import only the standard library at the top; vLLM, torch and ray are imported inside functions. Replacement code too large for a function body lives in its own module that imports vLLM at the top (`fp8_refit`), imported only by a change's code and by NeMo RL's vLLM workers. ModelOpt is imported only inside the functions NeMo RL's ModelOpt workers call (`modelopt_quant`). It installs into NeMo RL's image as a workspace member, and into a stock vLLM image with `pip install --no-deps workspaces/nemo_rl_vllm_plugin` at image build time. `--no-deps` keeps pip away from the image's vLLM.
+- The package never imports `nemo_rl`. The modules `register()` imports (`CHANGE_MODULES`) import only the standard library at the top; vLLM, torch and ray are imported inside functions. Replacement code too large for a function body lives in its own module that imports vLLM at the top (`fp8_refit`), imported only by a change's code and by NeMo RL's vLLM workers. ModelOpt is imported only inside the functions NeMo RL's ModelOpt workers call (`modelopt_quant`). NeMo RL installs the package for its pinned vLLM: the root `pyproject.toml` depends on it through a `[tool.uv.sources]` path, so only that one is in `uv.lock`, and the Dockerfile copies that folder. A stock vLLM image installs the package for its own vLLM with `pip install --no-deps workspaces/vllm_plugins/vllm_<minor>` at image build time. `--no-deps` keeps pip away from the image's vLLM.
 - vLLM only logs a plugin that fails to import, then runs without it. A NeMo RL feature that needs the plugin checks at engine startup that the entry point is installed, allowed by `VLLM_PLUGINS`, and imports.
 
 ## The Three Ways
@@ -76,23 +76,21 @@ Answer in order:
 
 ## vLLM Versions
 
-People run NeMo RL with different vLLM versions, including forks built between releases, so each change says which vLLM versions it was tested on. A change is a `Change` (`nemo_rl_vllm_plugin.versions`) in its module's `CHANGES`; each module is listed in `CHANGE_MODULES`. It maps vLLM version ranges to the code for that range:
+People run NeMo RL with different vLLM versions, including forks built between releases, so each change says which vLLM versions it was tested on. Each package covers one vLLM minor version, so its ranges stay inside that minor version; patch releases and dev builds are what they tell apart. A change is a `Change` (`nemo_rl_vllm_plugin.versions`) in its module's `CHANGES`; each module is listed in `CHANGE_MODULES`. It maps vLLM version ranges to the code for that range:
 
 ```python
 EAGLE3 = "vllm.model_executor.models.llama_eagle3"
 Change(
     "keep the eagle3 drafter's lm_head",
-    by_vllm={
-        ">=0.33,<0.34": on_import(EAGLE3, keep_eagle3_draft_lm_head),
-        ">=0.34,<0.35": on_import(EAGLE3, keep_eagle3_draft_lm_head_v034),  # vLLM moved the code
-        ">=0.35": None,  # vLLM fixed it (vllm-project/vllm#NNNNN): nothing to apply
-    },
+    by_vllm={">=0.35,<0.36": on_import(EAGLE3, keep_eagle3_draft_lm_head)},
 )
 ```
 
+A change checked on only some patch releases says so: the DSpark/DFlash draft refit change in `vllm_0_33` maps `"==0.33.0"`.
+
 `on_import(module, fix)` (`nemo_rl_vllm_plugin.patching`) runs the fix when vLLM imports that module, so the plugin does not import every model in every process. The check imports the module right away instead, so each change runs and fails where it is listed.
 
-- A range is a PEP 440 specifier. A dev build from a vLLM release branch uses the range its version is in (`0.33.1.dev5+gabc` is in `>=0.33,<0.34`). A build from vLLM `main` reports a release candidate (`0.33.0rc1.dev5+gabc`) and is in no range; see [Use a custom vLLM](/development/use-custom-vllm).
+- A range is a PEP 440 specifier. A dev build from a vLLM release branch uses the range its version is in (`0.35.1.dev5+gabc` is in `>=0.35,<0.36`). A build from vLLM `main` reports a release candidate (`0.35.0rc1.dev5+gabc`) and is in no range; see [Use a custom vLLM](/development/use-custom-vllm).
 - A range with code has an upper bound, because later vLLM is untested. `None` (nothing to apply) may be open-ended. Ranges do not overlap.
 - If any enabled change has no range for the installed vLLM, `register()` raises before it applies anything, naming every such change. There is no switch to skip this: an untested vLLM gets a clear error instead of a half-applied plugin.
 - One feature env var can turn on several changes, each only for some of its values: fp8 refit's `NRL_VLLM_FP8_CONFIG` turns on the MXFP8 change only for an MXFP8 config. Give each such change a `when` test of the value.
@@ -100,16 +98,18 @@ Change(
 
 ## When vLLM Is Bumped
 
-Each step says what to check, not which test file, so it stays true as tests move:
+Each step says what to check, not which test file, so it stays true as tests move. A bump to a new patch release (0.35.0 to 0.35.1) stays in the same package: run steps 2 to 5 in it. A bump to a new minor version (0.35 to 0.36) gets a new package:
 
-1. **See what breaks.** On Linux, run the check against the new vLLM with the current code: `uv run --no-project --with vllm==<new> --with ./workspaces/nemo_rl_vllm_plugin python -m nemo_rl_vllm_plugin.check --as <current>`. It applies every change, features too, and lists each one as OK, NOT NEEDED, FAILED (with where), or NOT APPLIED HERE (a change on an object NeMo RL builds; its tests decide).
-2. **Decide each change.** For each one, read the vLLM code it touches in the new version:
-   - vLLM now does it (NeMo RL's vLLM PR landed, or vLLM fixed the bug): add a range for the new vLLM that maps to `None`. Keep the old ranges for people still on the old vLLM.
-   - It still applies and the vLLM code it touches did not change in a way that matters: widen its range.
-   - It no longer applies: add a new range with new code for the new vLLM, and leave the old code for the old range.
-3. **Update each change's tests,** including any hash or text the test records for the new version, then run the check again until every change is OK or NOT NEEDED.
-4. **Run each change's tests.** Find the tests that exercise each change, and the nightly or GPU test that uses it, and run them on the new vLLM. If you cannot run them where you are (no GPU, no cluster access), stop and ask the person you are working for how they want them run; do not skip them.
-5. **Drop ranges no one needs.** When NeMo RL stops supporting an old vLLM, delete its ranges and any code only they use.
+1. **Copy the previous package.** Copy `workspaces/vllm_plugins/vllm_<old>` to `vllm_<new>` and rename its distribution to `nemo-rl-vllm-plugin-<new>`. Leave the old folder as it is, and copy `tests/unit/nemo_rl_vllm_plugin/` into it as `vllm_<old>/tests/`: those tests stay with the package they test.
+2. **See what breaks.** On Linux, run the check against the new vLLM with the copied code: `uv run --no-project --with vllm==<new> --with ./workspaces/vllm_plugins/vllm_<new> python -m nemo_rl_vllm_plugin.check --as <old>`. It applies every change, features too, and lists each one as OK, NOT NEEDED, FAILED (with where), or NOT APPLIED HERE (a change on an object NeMo RL builds; its tests decide).
+3. **Decide each change in the new package.** For each one, read the vLLM code it touches in the new version:
+   - vLLM now does it (NeMo RL's vLLM PR landed, or vLLM fixed the bug): delete the change and its code from the new package. Keep any function NeMo RL calls, doing what the new vLLM needs.
+   - It still applies and the vLLM code it touches did not change in a way that matters: change its range to the new version.
+   - It no longer applies: write new code for the new version, in place of the old code.
+4. **Update each change's tests,** including any hash or text the test records for the new version, then run the check again until every change is OK or NOT NEEDED.
+5. **Run each change's tests.** Find the tests that exercise each change, and the nightly or GPU test that uses it, and run them on the new vLLM. If you cannot run them where you are (no GPU, no cluster access), stop and ask the person you are working for how they want them run; do not skip them.
+6. **Switch NeMo RL to the new package.** In the root `pyproject.toml`, point the plugin dependency and its `[tool.uv.sources]` path at the new folder, change the Dockerfile's `COPY` of its `pyproject.toml` to match, and run `uv lock`.
+7. **Delete packages no one needs.** When NeMo RL stops supporting an old vLLM, delete its folder.
 
 ## Rules for Every Change
 
@@ -117,11 +117,11 @@ Each step says what to check, not which test file, so it stays true as tests mov
 - **Safe to run twice.** vLLM may call `register()` more than once in a process.
 - **Call the original.** Other packages' plugins may wrap the same function, and vLLM does not fix the order it loads plugins in. The exception is a change whose point is to skip vLLM's step, such as fp8 refit's post-load replacements; its module docstring says why.
 - **Register only names NeMo RL owns.** A second registration of a model architecture, quantization method or attention backend raises or silently replaces the first, depending on the registry. If NeMo RL replaces a vLLM built-in on purpose, say so in a comment at the registration.
-- **Map a rewrite to `None` when its vLLM PR lands.** When a vLLM bump breaks a rewrite's test, first check whether the PR landed. If it did, the new vLLM's range maps to `None`; the rewrite stays for older ranges until NeMo RL drops them.
+- **Drop a rewrite when its vLLM PR lands.** When a vLLM bump breaks a rewrite's test, first check whether the PR landed. If it did, the new package drops the rewrite (or, for a patch release inside one package, that release's range maps to `None`); older packages keep it.
 
 ## How Each Change Is Tested
 
-Tests live in `tests/unit/nemo_rl_vllm_plugin/`. They run on CPU; the ones that need vLLM are `vllm`-marked and run against the installed vLLM, so the vLLM bump PR fails, not a later GPU job. A test of the code for one range only starts with the `require_vllm` fixture (`require_vllm(">=0.33,<0.34")`), which skips it on any other vLLM.
+Tests for the package NeMo RL installs live in `tests/unit/nemo_rl_vllm_plugin/`; an older package's tests are in its own folder (`vllm_<minor>/tests/`) and run only with that package and its vLLM installed. They run on CPU; the ones that need vLLM are `vllm`-marked and run against the installed vLLM, so the vLLM bump PR fails, not a later GPU job. A test of the code for one range only starts with the `require_vllm` fixture (`require_vllm("==0.35.0")`), which skips it on any other vLLM.
 
 | Kind | One test per change checks | Fails on the bump when |
 |---|---|---|
@@ -131,7 +131,7 @@ Tests live in `tests/unit/nemo_rl_vllm_plugin/`. They run on CPU; the ones that 
 
 Every change's ranges are checked too: each parses, each range with code has an upper bound, no version is in two ranges, and (with vLLM installed) every change has a range for the installed vLLM. `test_plugin_register.py` loads the plugin the way vLLM does, through `vllm.plugins.load_general_plugins()` in a fresh process with every feature's env var on, and checks every change is in place. Add each new change to it. The existing GPU and nightly tests for each feature show that the change does what it should.
 
-When a rewrite's hash test fails on a bump, either NeMo RL's vLLM PR landed (map the new range to `None`) or someone re-reads the new function, confirms the rewrite still does the right thing, and records the hash for the new range. [When vLLM Is Bumped](#when-vllm-is-bumped) has the whole procedure.
+When a rewrite's hash test fails on a bump, either NeMo RL's vLLM PR landed (drop the rewrite from the new package) or someone re-reads the new function, confirms the rewrite still does the right thing, and records the hash for the new range. [When vLLM Is Bumped](#when-vllm-is-bumped) has the whole procedure.
 
 ## Next to Other Packages' Plugins
 

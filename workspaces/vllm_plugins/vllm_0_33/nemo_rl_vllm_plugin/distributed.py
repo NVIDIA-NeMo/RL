@@ -88,8 +88,7 @@ CHANGES = (
     Change(
         "bind MessageQueue in the VLLM_PORT band",
         by_vllm={
-            ">=0.33,<0.34": on_import(SHM_BROADCAST, bind_message_queue_in_port_band),
-            ">=0.35,<0.36": on_import(SHM_BROADCAST, bind_message_queue_in_port_band),
+            ">=0.33,<0.34": on_import(SHM_BROADCAST, bind_message_queue_in_port_band)
         },
     ),
 )
