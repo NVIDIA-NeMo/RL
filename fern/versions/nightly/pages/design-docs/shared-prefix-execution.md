@@ -69,7 +69,7 @@ token_capture:
 Run the recipe with the single-controller launcher:
 
 ```sh
-uv run examples/run_grpo_single_controller.py --config <recipe>.yaml
+uv run examples/run_single_controller.py --config <recipe>.yaml
 ```
 
 `examples/configs/recipes/llm/grpo-nano-v2-12b-1n8g-megatron-single-controller-token_capture-shared-prefix.yaml` is a complete recipe.
@@ -203,7 +203,7 @@ Context parallel size above 1:
 
 The launcher:
 
-- The single-controller launcher, `examples/run_grpo_single_controller.py`. It requires `data_plane.enabled: true` for every run.
+- The single-controller launcher, `examples/run_single_controller.py`. It requires `data_plane.enabled: true` for every run.
 - The startup check of the legacy GRPO launchers (`check_grpo`, which `check_unsupported_feature` runs) rejects the key, because these launchers shard rows without the two tags. They are `examples/run_grpo.py`, `examples/run_vlm_grpo.py`, `examples/run_grpo_sliding_puzzle.py` and `examples/nemo_gym/run_grpo_nemo_gym.py`.
 - The startup check of the legacy PPO launcher (`check_ppo`) rejects the key for the same reason. The launcher is `examples/run_ppo.py`.
 - Launchers of other algorithms run no check of the key, and their rows carry no tags. On the Megatron backend, each policy worker of such a run still runs `validate_shared_prefix_model` at setup when the key is `true`. That check raises for a model that fails one of its rules. A run whose model passes packs without sharing, and it prints no message.
