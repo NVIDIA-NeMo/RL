@@ -51,6 +51,7 @@ from nemo_rl.models.generation.gym_call import (  # noqa: E402
     GYM_EXTRAS_ANNOTATION_PREFIX,
     GymCallResult,
 )
+from nemo_rl.models.generation.openai_server_utils import ThinkTagIds  # noqa: E402
 
 EOS = 2
 MAX_MODEL_LEN = 16
@@ -117,7 +118,11 @@ class _Pool:
         self.error: Exception | None = None
 
     async def info(self) -> dict:
-        return {"turn_end_token_ids": [EOS], "max_model_len": MAX_MODEL_LEN}
+        return {
+            "turn_end_token_ids": [EOS],
+            "thinking_markers": ThinkTagIds(open=71, close=72, turn_end=EOS),
+            "max_model_len": MAX_MODEL_LEN,
+        }
 
     async def render(self, body: dict, *, measure: bool = False) -> RenderedCall:
         self.bodies.append(body)
@@ -500,6 +505,29 @@ def test_a_spliced_media_call_tells_the_router_its_image_in_the_final_prompt(
     assert (routed.get("mm_routing_info") or {}).get("block_mm_infos") == (
         block_mm_infos
     )
+
+
+def test_remote_renderer_preserves_thinking_close_and_budget() -> None:
+    prefix = [70, 42, 71, 80]
+    history = [70, 42, 71, 88, 72, EOS, 198]
+    pool = _Pool(
+        _rendered(
+            template_token_ids=history + [70, 83],
+            history_token_ids=history,
+            required_prefix_token_ids=prefix,
+            request={"model": "model", "max_tokens": 20, "max_completion_tokens": None},
+            request_max_tokens=20,
+        )
+    )
+    router = _Router()
+    _serve(pool, router, _call({"required_prefix_token_ids": prefix}))
+    (routed,) = router.requests
+    assert routed["token_ids"] == prefix + [72, EOS, 198, 70, 83]
+    assert routed["stop_conditions"] == {"max_tokens": MAX_MODEL_LEN - 9}
+    assert routed["extra_args"][chat_engine.CALL_KEY]["prepared_prompt"]["splice"] == [
+        4,
+        4,
+    ]
 
 
 def test_a_token_in_call_splices_the_prefix_staged_in_tq() -> None:
