@@ -2787,16 +2787,29 @@ def setup_model_and_optimizer(
     if should_load_checkpoint:
         if pre_load_checkpoint_hook is not None:
             pre_load_checkpoint_hook(state, model)
-        with _sync_consumed_samples_on_scheduler_load(state, scheduler):
-            load_checkpoint(
-                state,
-                model,
-                optimizer,
-                scheduler,
-                checkpointing_context=checkpointing_context,
-                skip_load_to_model_and_opt=HAVE_FSDP2
-                and megatron_cfg.dist.use_torch_fsdp2,
-            )
+        pretrained_dir = megatron_cfg.checkpoint.pretrained_checkpoint
+        if (
+            megatron_cfg.ddp.use_megatron_fsdp
+            and not resume_checkpoint_exists
+            and is_hf_checkpoint_dir(pretrained_dir)
+        ):
+            # Bridge's load_checkpoint unwraps the Megatron-FSDP adapter, after which
+            # its HF import fails; import into the wrapped model instead.
+            megatron_cfg.checkpoint.finetune = True  # as Bridge's pretrained load does
+            AutoBridge.from_hf_pretrained(
+                pretrained_dir, trust_remote_code=True
+            ).load_hf_weights(model, hf_path=pretrained_dir)
+        else:
+            with _sync_consumed_samples_on_scheduler_load(state, scheduler):
+                load_checkpoint(
+                    state,
+                    model,
+                    optimizer,
+                    scheduler,
+                    checkpointing_context=checkpointing_context,
+                    skip_load_to_model_and_opt=HAVE_FSDP2
+                    and megatron_cfg.dist.use_torch_fsdp2,
+                )
         print("Checkpoint loaded")
 
         # See _force_sync_optimizer_fp32_from_model: required when

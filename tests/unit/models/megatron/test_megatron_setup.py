@@ -5339,6 +5339,81 @@ class TestSetupModelAndOptimizer:
 
         assert result.param_sync_func == mock_model_chunk.start_param_sync
 
+    @pytest.mark.parametrize(
+        ("use_megatron_fsdp", "resume", "imports_hf_into_wrapped_model"),
+        [(True, False, True), (True, True, False), (False, False, False)],
+    )
+    def test_megatron_fsdp_hf_start_bypasses_bridge_load_checkpoint(
+        self, use_megatron_fsdp, resume, imports_hf_into_wrapped_model
+    ):
+        """A fresh Megatron-FSDP start imports HF weights into the wrapped model."""
+        import nemo_rl.models.megatron.setup as setup_mod
+
+        mock_state = MagicMock()
+        mock_state.start_time = 0.0
+
+        megatron_cfg = MagicMock()
+        megatron_cfg.ft = None
+        megatron_cfg.model.vocab_size = 32000
+        megatron_cfg.model.make_vocab_size_divisible_by = 128
+        megatron_cfg.model.tensor_model_parallel_size = 1
+        megatron_cfg.ddp.use_megatron_fsdp = use_megatron_fsdp
+        megatron_cfg.checkpoint.load = "/run/weights" if resume else None
+        megatron_cfg.checkpoint.pretrained_checkpoint = "/hf/model"
+        megatron_cfg.checkpoint.finetune = False
+        wrapped_model = [MagicMock()]
+
+        with (
+            patch.object(setup_mod, "GlobalState", return_value=mock_state),
+            patch.object(setup_mod, "_patch_bridge_signal_handler_for_worker_threads"),
+            patch.object(setup_mod, "initialize_megatron"),
+            patch.object(setup_mod, "set_jit_fusion_options"),
+            patch.object(setup_mod, "init_checkpointing_context"),
+            patch.object(setup_mod, "build_tokenizer"),
+            patch.object(setup_mod, "ProcessGroupCollection"),
+            patch.object(setup_mod, "get_model", return_value=wrapped_model),
+            patch.object(
+                setup_mod, "setup_optimizer", return_value=(MagicMock(), MagicMock())
+            ),
+            patch.object(
+                setup_mod,
+                "checkpoint_exists",
+                side_effect=lambda path: path == "/run/weights",
+            ),
+            patch.object(
+                setup_mod,
+                "is_hf_checkpoint_dir",
+                side_effect=lambda path: path == "/hf/model",
+            ),
+            patch.object(setup_mod, "load_checkpoint") as mock_load_checkpoint,
+            patch.object(setup_mod, "AutoBridge") as mock_auto_bridge,
+            patch.object(setup_mod, "_force_sync_optimizer_fp32_from_model"),
+            patch.object(setup_mod, "_force_sync_model_from_optimizer_fp32"),
+            patch("torch.distributed.barrier"),
+            patch("torch.distributed.all_reduce"),
+            patch("torch.tensor") as mock_tensor,
+        ):
+            mock_tensor.return_value.item.return_value = 0.0
+            setup_mod.setup_model_and_optimizer(
+                policy_cfg={"megatron_cfg": {"freeze_moe_router": False}},
+                megatron_cfg=megatron_cfg,
+            )
+
+        if imports_hf_into_wrapped_model:
+            mock_load_checkpoint.assert_not_called()
+            mock_auto_bridge.from_hf_pretrained.assert_called_once_with(
+                "/hf/model", trust_remote_code=True
+            )
+            bridge = mock_auto_bridge.from_hf_pretrained.return_value
+            bridge.load_hf_weights.assert_called_once_with(
+                wrapped_model, hf_path="/hf/model"
+            )
+            assert megatron_cfg.checkpoint.finetune is True
+        else:
+            mock_auto_bridge.from_hf_pretrained.assert_not_called()
+            mock_load_checkpoint.assert_called_once()
+            assert mock_load_checkpoint.call_args.args[1] is wrapped_model
+
     def test_moe_float16_module_re_enables_float32_bias_through_inner_layer(self):
         """MoEFloat16Module.re_enable_float32_expert_bias reaches direct, wrapped, VLM, and MTP routers."""
         from nemo_rl.models.megatron.setup import MoEFloat16Module
