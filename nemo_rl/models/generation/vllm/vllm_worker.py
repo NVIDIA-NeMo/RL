@@ -260,18 +260,6 @@ def _use_vllm_sampling_defaults(llm_kwargs: dict[str, Any]) -> None:
     llm_kwargs.setdefault("generation_config", "vllm")
 
 
-def _validate_worker_extension_cls(
-    vllm_kwargs: dict[str, Any], required_worker_extension_cls: str
-) -> None:
-    """Reserve ``worker_extension_cls`` for NeMo-RL's refit protocol."""
-    if "worker_extension_cls" in vllm_kwargs:
-        raise ValueError(
-            "generation.vllm_kwargs.worker_extension_cls is not supported: "
-            "NeMo-RL's refit protocol requires "
-            f"{required_worker_extension_cls}."
-        )
-
-
 def _log_effective_quantization_ignore_patterns(
     vllm_cfg: dict[str, Any], vllm_kwargs: dict[str, Any]
 ) -> None:
@@ -565,13 +553,6 @@ class BaseVllmGenerationWorker:
         Split out from __init__ so it can be deferred (defer_model_load=True)
         and run after ports are reserved, overlapping with NeMo Gym init.
         """
-        if "ray_workers_use_nsight" in (self.cfg.get("vllm_kwargs") or {}):
-            raise ValueError(
-                "generation.vllm_kwargs.ray_workers_use_nsight is not supported: NeMo RL "
-                "sets it from NRL_NSYS_WORKER_PATTERNS. To profile the vLLM workers, set "
-                "NRL_NSYS_WORKER_PATTERNS and NRL_NSYS_PROFILE_STEP_RANGE instead."
-            )
-
         from vllm.logger import init_logger
 
         logger = init_logger("vllm_load_model")
@@ -708,8 +689,6 @@ class BaseVllmGenerationWorker:
             vllm_kwargs["ray_workers_use_nsight"] = True
             self._check_vllm_nsight_plugin()
 
-        # Call init_fp8 when precision is fp8
-        # (kv_cache_dtype can be fp8/fp8_e4m3 or auto, validated in init_fp8)
         if self.cfg["vllm_cfg"]["precision"] == "fp8":
             from nemo_rl.models.generation.vllm.quantization.fp8 import init_fp8
 
@@ -791,7 +770,6 @@ class BaseVllmGenerationWorker:
             else "nemo_rl.models.generation.vllm.vllm_backend."
             "VllmInternalWorkerExtension"
         )
-        _validate_worker_extension_cls(vllm_kwargs, default_worker_extension_cls)
         _log_effective_quantization_ignore_patterns(self.cfg["vllm_cfg"], vllm_kwargs)
         if vllm_kwargs.get(
             "enable_return_routed_experts", False

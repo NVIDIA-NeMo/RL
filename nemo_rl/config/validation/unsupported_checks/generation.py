@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import BaseModel
 
@@ -38,6 +38,7 @@ from nemo_rl.config.utils import (
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
+from nemo_rl.models.generation.disagg_layout import ROLES
 from nemo_rl.models.generation.vllm.config import _requested_linear_backend
 
 if TYPE_CHECKING:
@@ -45,6 +46,7 @@ if TYPE_CHECKING:
         MasterConfig as SingleControllerMasterConfig,
     )
     from nemo_rl.models.generation.interfaces import GenerationConfig
+    from nemo_rl.models.generation.megatron.config import MCoreGenerationConfig
     from nemo_rl.models.generation.trtllm.config import TrtllmConfig
     from nemo_rl.models.generation.vllm.config import VllmConfig
 
@@ -56,6 +58,7 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     vllm = generation["vllm_cfg"]
     policy = get_policy_config(config)
     router_replay = policy.get("router_replay") if policy is not None else None
+    vllm_kwargs = generation.get("vllm_kwargs") or {}
     async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
     async_ppo_enabled = is_async_ppo_enabled(config, entrypoint=entrypoint)
     megatron = policy.get("megatron_cfg") if policy else None
@@ -69,7 +72,6 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     checkpoint_engine = refit_transport == "nixl" or (
         refit_transport is not None and ":" in refit_transport
     )
-    linear_backend = _requested_linear_backend(generation)
     if entrypoint == EntryPoint.EVAL:
         path = "generation"
     else:
@@ -86,6 +88,30 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             condition="using router replay with vLLM generation",
             suggestion=f"set {path}.vllm_cfg.enable_prefix_caching=true.",
         )
+
+    # worker profiling
+    if "ray_workers_use_nsight" in vllm_kwargs:
+        raise_unsupported_feature(
+            feature=f"{path}.vllm_kwargs.ray_workers_use_nsight",
+            suggestion="set NRL_NSYS_WORKER_PATTERNS and NRL_NSYS_PROFILE_STEP_RANGE instead.",
+        )
+
+    # worker extension
+    if "worker_extension_cls" in vllm_kwargs:
+        raise_unsupported_feature(
+            feature=f"{path}.vllm_kwargs.worker_extension_cls",
+            suggestion="remove the override so NeMo RL can select the refit worker extension.",
+        )
+
+    # mxfp8 scaling
+    if vllm.get("is_mx"):
+        for key in ("pow2_weight_scaling_factors", "pow2_activation_scaling_factors"):
+            if vllm.get(key) is False:
+                raise_unsupported_feature(
+                    feature=f"{path}.vllm_cfg.{key}=false",
+                    condition="using MXFP8",
+                    suggestion=f"set {path}.vllm_cfg.{key}=true or omit it.",
+                )
 
     # fp8 kv-scale synchronization
     if (
@@ -153,13 +179,14 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         refit_transport is not None
         and vllm.get("precision") == "fp8"
         and vllm.get("is_mx") is True
-        and linear_backend in NATIVE_MXFP8_LINEAR_KERNELS
     ):
-        raise_unsupported_feature(
-            feature=f"native MXFP8 linear kernels (linear_backend={linear_backend!r})",
-            condition=f"using refit_transport={refit_transport!r}",
-            suggestion="set refit_transport=null or use a non-native linear backend.",
-        )
+        linear_backend = _requested_linear_backend(generation)
+        if linear_backend in NATIVE_MXFP8_LINEAR_KERNELS:
+            raise_unsupported_feature(
+                feature=f"native MXFP8 linear kernels (linear_backend={linear_backend!r})",
+                condition=f"using refit_transport={refit_transport!r}",
+                suggestion="set refit_transport=null or use a non-native linear backend.",
+            )
 
     # encoder cache reset
     if refit_transport not in (None, "nccl_reshard") and vllm.get(
@@ -246,9 +273,46 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
 def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported Megatron generation configurations."""
+    # megatron generation imports PolicyConfig while policy imports config
+    from nemo_rl.models.generation.megatron.dynamo_config import role_overrides
+
     # resolve config
+    generation = cast("MCoreGenerationConfig", get_generation_config(config))
     policy = get_policy_config(config)
     router_replay = policy.get("router_replay") if policy is not None else None
+    megatron = policy.get("megatron_cfg") if policy else None
+    mcore: dict[str, Any] = dict(generation.get("mcore_generation_config") or {})
+    transformer_impl = mcore.get(
+        "transformer_impl", (megatron or {}).get("transformer_impl")
+    )
+
+    # context parallelism
+    if mcore.get("context_parallel_size") not in (None, 1):
+        raise_unsupported_feature(
+            feature="context parallelism",
+            condition="using Megatron generation",
+            suggestion="set policy.generation.mcore_generation_config.context_parallel_size=1.",
+        )
+
+    # inference-optimized layers
+    if transformer_impl == "inference_optimized":
+        path = "policy.generation.mcore_generation_config"
+        etp_size = mcore.get("expert_tensor_parallel_size") or 1
+        layouts = {path: etp_size}
+        if generation.get("dynamo"):
+            layouts = {
+                f"{path}.{role}_engine": role_overrides(generation, role).get(
+                    "expert_tensor_parallel_size", etp_size
+                )
+                for role in ROLES
+            }
+        for engine, size in layouts.items():
+            if size > 1:
+                raise_unsupported_feature(
+                    feature="expert tensor parallelism",
+                    condition="using transformer_impl=inference_optimized for Megatron generation",
+                    suggestion=f"set {engine}.expert_tensor_parallel_size=1.",
+                )
 
     # router_replay
     if (

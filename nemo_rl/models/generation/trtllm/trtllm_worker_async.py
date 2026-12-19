@@ -341,9 +341,6 @@ class TrtllmAsyncGenerationWorkerImpl:
         # they can override anything above for advanced tuning.
         llm_kwargs.update(extra_trtllm_kwargs)
 
-        if engine_cfg.get("is_mx") and engine_cfg["precision"] != "fp8":
-            raise ValueError("engine_cfg.is_mx=True requires precision='fp8'")
-
         if engine_cfg["precision"] == "fp8":
             # Imported here: TRT-LLM is an optional dependency.
             from tensorrt_llm.llmapi.llm_args import MoeConfig

@@ -31,6 +31,7 @@ from nemo_rl.models.generation.trtllm.quantization.fp8 import (
     validate_model_type,
     validate_routed_experts,
 )
+from tests.unit.models.generation.config_validation import check_generation
 
 pytestmark = pytest.mark.trtllm
 
@@ -92,9 +93,45 @@ def test_fp8_config_preserves_overrides():
         {"model_kwargs": {"quantization_config": {"quant_method": "modelopt"}}},
     ],
 )
-def test_configure_fp8_llm_kwargs_rejects_unsupported_contract(llm_kwargs):
+def test_fp8_rejects_conflicting_engine_overrides(llm_kwargs):
     with pytest.raises(ValueError, match="precision='fp8'"):
-        configure_fp8_llm_kwargs(llm_kwargs)
+        check_generation(
+            {
+                "backend": "trtllm",
+                "trtllm_cfg": {"precision": "fp8", "async_engine": True},
+                "trtllm_kwargs": llm_kwargs,
+            }
+        )
+
+
+def test_trtllm_fp8_checks_resolved_role_overrides():
+    generation = {
+        "backend": "trtllm",
+        "disaggregation": {"enabled": True},
+        "trtllm_cfg": {
+            "precision": "fp8",
+            "async_engine": True,
+            "load_format": "auto",
+            "decode_engine": {"trtllm_kwargs": {"load_format": "auto"}},
+        },
+        "trtllm_kwargs": {"load_format": "dummy"},
+    }
+    with pytest.raises(ValueError, match="decode_engine.*load_format='dummy'"):
+        check_generation(generation)
+
+
+def test_trtllm_mxfp8_requires_fp8_precision():
+    with pytest.raises(ValueError, match="is_mx=True requires precision='fp8'"):
+        check_generation(
+            {
+                "backend": "trtllm",
+                "trtllm_cfg": {
+                    "precision": "bfloat16",
+                    "is_mx": True,
+                    "async_engine": True,
+                },
+            }
+        )
 
 
 class _MoeConfig:

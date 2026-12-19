@@ -29,10 +29,14 @@ import pytest
 from nemo_rl.algorithms.grpo import MasterConfig
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.constants import LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR
+from nemo_rl.config.utils import is_megatron_enabled
 from nemo_rl.config.validation.incompatible_checks.cross_section import (
     check_cross_section,
 )
 from nemo_rl.config.validation.incompatible_checks.policy import check_policy
+from nemo_rl.config.validation.unsupported_checks.policy import (
+    check_policy as check_policy_support,
+)
 from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.models.policy.lm_policy import Policy
 
@@ -218,6 +222,31 @@ def test_dynamic_batching_conflicts_with_sequence_packing(make_policy):
         check_policy(
             MasterConfig.model_construct(policy=policy), entrypoint=EntryPoint.GRPO
         )
+
+
+@pytest.mark.parametrize(
+    ("dispatcher", "packing", "pp", "mtp", "error"),
+    [
+        ("alltoall", True, 1, 0, "moe_token_dispatcher_type=flex"),
+        ("flex", False, 1, 0, "sequence_packing.enabled=true"),
+        ("flex", True, 2, 0, "pipeline_model_parallel_size=1"),
+        ("flex", True, 1, 1, "mtp_num_layers=0"),
+    ],
+)
+def test_hybridep_prepadding_requirements(dispatcher, packing, pp, mtp, error):
+    policy = create_megatron_config("test-model", tp=1, pp=pp)
+    policy["dynamic_batching"] = {"enabled": False}
+    policy["sequence_packing"]["enabled"] = packing
+    megatron = policy["megatron_cfg"]
+    assert is_megatron_enabled(megatron)
+    megatron["moe_flex_dispatcher_backend"] = "hybridep"
+    megatron["moe_hybridep_prepad_packed_inputs"] = True
+    megatron["moe_token_dispatcher_type"] = dispatcher
+    megatron["mtp_num_layers"] = mtp
+    config = MasterConfig.model_construct(policy=policy)
+    with pytest.raises(ValueError, match=error):
+        check_policy(config, entrypoint=EntryPoint.GRPO)
+        check_policy_support(config, entrypoint=EntryPoint.GRPO)
 
 
 def set_vllm_generation(

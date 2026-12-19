@@ -306,7 +306,27 @@ def test_inference_optimized_rejects_explicit_generation_etp_above_one() -> None
     config["generation"]["mcore_generation_config"]["expert_tensor_parallel_size"] = 2
 
     with pytest.raises(ValueError, match="expert_tensor_parallel_size=1"):
-        merged_inference_megatron_cfg(config)
+        check_generation(config["generation"], megatron_cfg=config["megatron_cfg"])
+
+
+def test_megatron_generation_inherits_tp_but_not_cp_or_etp():
+    training = {
+        "transformer_impl": "inference_optimized",
+        "tensor_model_parallel_size": 2,
+        "context_parallel_size": 2,
+        "expert_tensor_parallel_size": 2,
+        "sequence_parallel": False,
+    }
+    mcore = {}
+    generation = {"backend": "megatron", "mcore_generation_config": mcore}
+    with pytest.raises(ValueError, match="sequence_parallel=true"):
+        check_generation(generation, megatron_cfg=training)
+
+    mcore["sequence_parallel"] = True
+    check_generation(generation, megatron_cfg=training)
+    mcore["context_parallel_size"] = 2
+    with pytest.raises(ValueError, match="context_parallel_size=1"):
+        check_generation(generation, megatron_cfg=training)
 
 
 @pytest.mark.mcore

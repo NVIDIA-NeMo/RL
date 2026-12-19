@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, cast, get_args
 
 from pydantic import BaseModel
@@ -29,6 +30,22 @@ from nemo_rl.config.utils import (
     uses_async_rollouts,
 )
 from nemo_rl.modelopt.utils import validate_real_quant_policy_config
+from nemo_rl.models.generation.disagg_layout import ROLES, resolve_disagg_layout
+from nemo_rl.models.generation.dynamo.config import dynamo_cfg
+from nemo_rl.models.generation.trtllm.config import (
+    requires_kv_cache_manager_v1,
+    resolve_role_overrides,
+    resolve_trtllm_logprobs_mode,
+    role_engine_config,
+)
+from nemo_rl.models.generation.trtllm.quantization.fp8 import build_quant_config
+from nemo_rl.models.generation.vllm.config import (
+    VllmCheckpointEnginePluginConfig,
+    VllmRefitConfig,
+    VllmRefitSelector,
+    parse_nvfp4_pertoken_rollout,
+    resolve_vllm_logprobs_mode,
+)
 
 if TYPE_CHECKING:
     from nemo_rl.models.generation.interfaces import GenerationConfig
@@ -47,6 +64,8 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # resolve config
     vllm = generation["vllm_cfg"]
     kv_cache_dtype = vllm.get("kv_cache_dtype", "auto")
+    is_mx = vllm.get("is_mx")
+    patterns = vllm.get("quantization_ignore_patterns")
     policy = get_policy_config(config)
     env = get_env_config(config)
     transport = generation.get("refit_transport")
@@ -86,6 +105,18 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         )
 
     # fp8 kv cache
+    if vllm.get("precision") == "fp8":
+        kv_cache_dtypes = [
+            "auto",
+            "fp8",
+            "fp8_e4m3",
+            "fp8_ds_mla",
+            "fp8_per_token_head",
+        ]
+        if kv_cache_dtype not in kv_cache_dtypes:
+            raise ValueError(
+                f"kv_cache_dtype must be one of {kv_cache_dtypes}, but got {kv_cache_dtype}"
+            )
     if (
         kv_cache_dtype == "fp8_per_token_head"
         or (
@@ -125,9 +156,7 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         raise ValueError(
             "policy.generation.vllm_cfg.refit_prequantize must be a boolean."
         )
-    if refit_prequantize and not (
-        vllm.get("precision") == "fp8" and vllm.get("is_mx") is True
-    ):
+    if refit_prequantize and not (vllm.get("precision") == "fp8" and is_mx is True):
         raise ValueError(
             "policy.generation.vllm_cfg.refit_prequantize requires "
             "precision='fp8' and is_mx=true."
@@ -143,6 +172,23 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             "refit_with_reload_api; prequantized refit uses receiver scale names "
             "that are not accepted by vLLM's native reload path."
         )
+
+    # mxfp8 precision
+    if is_mx and vllm.get("precision") != "fp8":
+        raise ValueError("vllm_cfg.is_mx=True requires precision='fp8'")
+
+    # quantization exclusions
+    if patterns is not None:
+        if not is_mx:
+            raise ValueError("quantization_ignore_patterns requires is_mx=True")
+        if isinstance(patterns, (str, bytes)) or not isinstance(patterns, Sequence):
+            raise ValueError("quantization_ignore_patterns must be a list of strings")
+        if any(
+            not isinstance(pattern, str) or not pattern.strip() for pattern in patterns
+        ):
+            raise ValueError(
+                "quantization_ignore_patterns must contain non-empty strings"
+            )
 
     # export offload
     if generation.get("real_quant"):
@@ -160,9 +206,6 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # per-token nvfp4 rollout
     if generation.get("nvfp4_pertoken_rollout") is not None:
-        # the vLLM package imports its workers
-        from nemo_rl.models.generation.vllm.config import parse_nvfp4_pertoken_rollout
-
         if parse_nvfp4_pertoken_rollout(generation) is not None:
             if entrypoint == EntryPoint.EVAL:
                 raise ValueError(
@@ -370,13 +413,6 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # refit transport
     if transport not in (None, "nccl_reshard"):
-        # importing the vLLM package also loads its workers
-        from nemo_rl.models.generation.vllm.config import (
-            VllmCheckpointEnginePluginConfig,
-            VllmRefitConfig,
-            VllmRefitSelector,
-        )
-
         if transport not in get_args(VllmRefitSelector) and ":" not in transport:
             raise ValueError(
                 f"Unknown vLLM refit transport {transport!r}: expected null, "
@@ -412,8 +448,17 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
             "Megatron generation requires generation.mcore_generation_config."
         )
 
+    # megatron generation imports PolicyConfig while policy imports config
+    from nemo_rl.models.generation.megatron.dynamo_config import (
+        reject_role_layouts_without_dynamo,
+        role_overrides,
+    )
+
     # resolve config
+    policy = get_policy_config(config)
     mcore = generation["mcore_generation_config"]
+    megatron = policy.get("megatron_cfg") if policy else None
+    layout: dict[str, Any] = {**(megatron or {}), **mcore}
     refit_transport = generation.get("refit_transport")
     refit_backend = mcore.get("refit_backend")
     batch_bytes = mcore.get("refit_execution_batch_bytes")
@@ -434,6 +479,25 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
                 "with policy.generation.backend='megatron' the two must agree. "
                 "Either set the flag to true with kv_cache_management_mode="
                 "'recompute', or leave the flag false with 'persist'/'offload'."
+            )
+
+    # inference-optimized layers
+    if layout.get("transformer_impl") == "inference_optimized" and not layout.get(
+        "sequence_parallel"
+    ):
+        tp_size = layout.get("tensor_model_parallel_size", 1)
+        if generation.get("dynamo"):
+            tp_size = max(
+                role_overrides(generation, role).get(
+                    "tensor_model_parallel_size", tp_size
+                )
+                for role in ROLES
+            )
+        if tp_size > 1:
+            raise ValueError(
+                "transformer_impl=inference_optimized requires sequence parallelism "
+                "with TP>1 on the generation model: set "
+                "policy.generation.mcore_generation_config.sequence_parallel=true."
             )
 
     # native mcore refit
@@ -474,11 +538,6 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
     if entrypoint in (EntryPoint.GRPO, EntryPoint.DISTILLATION) and not generation.get(
         "dynamo"
     ):
-        # importing the Megatron generation package also loads the engine
-        from nemo_rl.models.generation.megatron.dynamo_config import (
-            reject_role_layouts_without_dynamo,
-        )
-
         reject_role_layouts_without_dynamo(generation)
 
 
@@ -510,14 +569,6 @@ def _check_trtllm(config: BaseModel) -> None:
     generation = cast("TrtllmConfig", get_generation_config(config))
     if generation.get("trtllm_cfg") is None:
         raise ValueError("TRT-LLM generation requires generation.trtllm_cfg.")
-
-    # generation packages import their workers
-    from nemo_rl.models.generation.disagg_layout import resolve_disagg_layout
-    from nemo_rl.models.generation.trtllm.config import (
-        requires_kv_cache_manager_v1,
-        resolve_role_overrides,
-        role_engine_config,
-    )
 
     # resolve config
     resolved = resolve_role_overrides(generation)
@@ -552,6 +603,27 @@ def _check_trtllm(config: BaseModel) -> None:
             if disagg_enabled
             else resolved.get("trtllm_kwargs")
         ) or {}
+
+        # mxfp8 precision
+        is_mx = bool(engine.get("is_mx"))
+        if is_mx and engine.get("precision") != "fp8":
+            raise ValueError(f"{label}.is_mx=True requires precision='fp8'")
+
+        # fp8 overrides
+        if engine.get("precision") == "fp8":
+            load_format = kwargs.get("load_format", engine.get("load_format"))
+            if load_format not in (None, "dummy"):
+                raise ValueError(
+                    f"{label}.precision='fp8' requires load_format='dummy'; the initial "
+                    "BF16 trainer refit populates the FP8 weights and scales."
+                )
+            quantization = (kwargs.get("model_kwargs") or {}).get("quantization_config")
+            if quantization is not None:
+                if quantization != build_quant_config(is_mx):
+                    raise ValueError(
+                        f"{label}.precision='fp8' requires NeMo RL's quantization_config. "
+                        "Remove the model_kwargs.quantization_config override."
+                    )
 
         # moe parallelism
         if moe_tp is not None or moe_ep is not None:
@@ -601,9 +673,6 @@ def _check_dynamo(generation: GenerationConfig, *, entrypoint: EntryPoint) -> No
         # dynamo frontend
         vllm = cast("VllmConfig", generation).get("vllm_cfg")
         if vllm is not None:
-            # the generation package imports its workers
-            from nemo_rl.models.generation.dynamo.config import dynamo_cfg
-
             dynamo_cfg(generation)
             api_server_count = vllm.get("http_api_server_count", 1)
             colocated = generation.get("colocated")
@@ -734,16 +803,9 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     if backend == "trtllm" or (
         backend == "vllm" and filtered and entrypoint != EntryPoint.EVAL
     ):
-        # generation packages import their workers
         if backend == "vllm":
-            from nemo_rl.models.generation.vllm.config import resolve_vllm_logprobs_mode
-
             mode = resolve_vllm_logprobs_mode(cast("VllmConfig", generation))
         else:
-            from nemo_rl.models.generation.trtllm.config import (
-                resolve_trtllm_logprobs_mode,
-            )
-
             mode = resolve_trtllm_logprobs_mode(cast("TrtllmConfig", generation))
         if entrypoint != EntryPoint.EVAL and filtered and mode != "processed_logprobs":
             raise ValueError(

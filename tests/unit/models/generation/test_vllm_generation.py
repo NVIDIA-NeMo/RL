@@ -1266,16 +1266,16 @@ def test_vllm_nsight_plugin_check_loads_the_last_entry_point_of_the_name(monkeyp
     assert loaded == ["last:register"]
 
 
-@pytest.mark.parametrize(
-    "worker_cls", [VllmGenerationWorkerImpl, VllmAsyncGenerationWorkerImpl]
-)
 @pytest.mark.parametrize("value", [True, False])
-def test_vllm_kwargs_ray_workers_use_nsight_is_rejected(worker_cls, value):
-    """NeMo RL sets ray_workers_use_nsight from NRL_NSYS_WORKER_PATTERNS; config may not."""
-    worker = worker_cls.__new__(worker_cls)
-    worker.cfg = {"vllm_kwargs": {"ray_workers_use_nsight": value}}
+def test_vllm_kwargs_ray_workers_use_nsight_is_rejected(value):
     with pytest.raises(ValueError, match="ray_workers_use_nsight is not supported"):
-        worker_cls._load_model.__wrapped__(worker, None, 0)
+        check_generation(
+            {
+                "backend": "vllm",
+                "vllm_cfg": {},
+                "vllm_kwargs": {"ray_workers_use_nsight": value},
+            }
+        )
 
 
 @pytest.mark.asyncio
@@ -3793,13 +3793,14 @@ def test_engine_ignores_model_sampling_defaults_unless_vllm_kwargs_sets_them(
     assert llm_kwargs["generation_config"] == expected
 
 
-def test_main_worker_rejects_custom_worker_extension():
-    from nemo_rl.models.generation.vllm import vllm_worker
-
+def test_vllm_rejects_custom_worker_extension():
     with pytest.raises(ValueError, match="worker_extension_cls is not supported"):
-        vllm_worker._validate_worker_extension_cls(
-            {"worker_extension_cls": "pkg.CustomExtension"},
-            "pkg.NemoInternalExtension",
+        check_generation(
+            {
+                "backend": "vllm",
+                "vllm_cfg": {},
+                "vllm_kwargs": {"worker_extension_cls": "pkg.CustomExtension"},
+            }
         )
 
 

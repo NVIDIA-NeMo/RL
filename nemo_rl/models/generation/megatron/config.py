@@ -270,52 +270,15 @@ def merged_inference_megatron_cfg(
     }
     for role_key in ENGINE_ROLE_KEYS:
         gen_overrides.pop(role_key, None)
-    overrides = dict(gen_overrides)
-    explicit_cp = overrides.pop("context_parallel_size", None)
-    if explicit_cp is not None and explicit_cp != 1:
-        raise ValueError(
-            "Megatron generation does not support context parallelism: remove "
-            "policy.generation.mcore_generation_config.context_parallel_size or set it to 1."
-        )
     merged: dict[str, Any] = {
         **cast(dict[str, Any], policy_config["megatron_cfg"]),
-        **overrides,
+        **gen_overrides,
         "activation_checkpointing": False,
         "context_parallel_size": 1,
         "freeze_params_regex": None,
     }
-    # inference_optimized layers hard-require SP with TP>1. Raise with the
-    # config key: the colocated build bypasses validate_and_set_config, so this
-    # merge is the only spot the inference cfg gets a named error instead of a
-    # raw MCore assert at model build.
-    if (
-        merged.get("transformer_impl") == "inference_optimized"
-        and merged["tensor_model_parallel_size"] > 1
-        and not merged["sequence_parallel"]
-    ):
-        raise ValueError(
-            "transformer_impl=inference_optimized requires sequence parallelism "
-            "with TP>1 on the generation model: set "
-            "policy.generation.mcore_generation_config.sequence_parallel=true."
-        )
-
-    # inference_optimized MoE layers do not implement expert tensor parallelism:
-    # MCore raises whenever the *resolved* ETP exceeds 1, and an omitted ETP
-    # resolves to TP. Pin the generation-side ETP to 1 so that TP>1 generation
-    # keeps working without the caller having to know that rule (ETP is inert
-    # for dense models). An explicitly requested gen-side ETP>1 is unsatisfiable,
-    # so name the config key rather than letting MCore assert at model build.
+    # MCore defaults ETP to TP, but inference-optimized MoE layers require ETP=1.
     if merged.get("transformer_impl") == "inference_optimized":
-        explicit_etp = cast(
-            Optional[int], gen_overrides.get("expert_tensor_parallel_size")
-        )
-        if explicit_etp is not None and explicit_etp > 1:
-            raise ValueError(
-                "transformer_impl=inference_optimized does not support expert "
-                "tensor parallelism on the generation model: set "
-                "policy.generation.mcore_generation_config."
-                f"expert_tensor_parallel_size=1 (got {explicit_etp})."
-            )
         merged["expert_tensor_parallel_size"] = 1
     return merged
 

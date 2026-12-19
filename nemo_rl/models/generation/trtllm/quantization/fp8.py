@@ -242,32 +242,9 @@ def configure_fp8_llm_kwargs(
     *,
     is_mx: bool = False,
 ) -> None:
-    """Apply the block-FP8 / MXFP8 contract to TRT-LLM args.
-
-    Conflicting quantization or load-format overrides raise at setup.
-    """
-    base_kwargs = build_quant_config(is_mx)
-    label = "MXFP8" if is_mx else "block-FP8"
-
+    """Apply the validated block-FP8 or MXFP8 settings to TRT-LLM arguments."""
     model_kwargs = dict(llm_kwargs.get("model_kwargs") or {})
-    existing_quant_config = model_kwargs.get("quantization_config")
-    if existing_quant_config is not None and dict(existing_quant_config) != base_kwargs:
-        raise ValueError(
-            f"precision='fp8' requires NeMo-RL's {label} quantization_config; "
-            "do not override it"
-        )
-
-    load_format = llm_kwargs.get("load_format")
-    if load_format is not None and load_format != "dummy":
-        raise ValueError(
-            "precision='fp8' requires load_format='dummy'; the initial BF16 "
-            "trainer refit populates the FP8 weights and scales"
-        )
-
-    quantization_config = dict(base_kwargs)
-    quantization_config["modules_to_not_convert"] = list(
-        base_kwargs["modules_to_not_convert"]
-    )
+    quantization_config = build_quant_config(is_mx)
     model_kwargs["quantization_config"] = quantization_config
     llm_kwargs["model_kwargs"] = model_kwargs
     llm_kwargs["load_format"] = "dummy"

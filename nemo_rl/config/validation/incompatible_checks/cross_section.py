@@ -33,6 +33,12 @@ from nemo_rl.config.utils import (
     uses_async_rollouts,
 )
 from nemo_rl.models import policy as policy_schema
+from nemo_rl.models.generation.disagg_layout import resolve_disagg_layout
+from nemo_rl.models.generation.trtllm.config import (
+    resolve_role_overrides,
+    role_engine_config,
+)
+from nemo_rl.models.generation.vllm.config import parse_nvfp4_pertoken_rollout
 from nemo_rl.weight_sync.nccl_reshard_utils import (
     _speculative_config_carries_draft_weights,
     is_blockwise_fp8_param_storage,
@@ -44,6 +50,7 @@ if TYPE_CHECKING:
     from nemo_rl.algorithms.ppo import MasterConfig as PPOMasterConfig
     from nemo_rl.models.generation.interfaces import GenerationConfig
     from nemo_rl.models.generation.megatron.config import MCoreGenerationConfig
+    from nemo_rl.models.generation.trtllm.config import TrtllmConfig
     from nemo_rl.models.generation.vllm.config import VllmConfig
     from nemo_rl.models.policy import PolicyConfig
 
@@ -428,9 +435,6 @@ def _check_nvfp4_rollout(
     ):
         return
 
-    # importing the vLLM package also loads its workers
-    from nemo_rl.models.generation.vllm.config import parse_nvfp4_pertoken_rollout
-
     # resolve config
     rollout = parse_nvfp4_pertoken_rollout(cast("VllmConfig", generation))
     megatron = policy.get("megatron_cfg")
@@ -721,14 +725,7 @@ def _check_nccl_reshard_refit_support(
 
     # each trtllm role needs full ep-local experts
     if backend == "trtllm":
-        from nemo_rl.models.generation.disagg_layout import resolve_disagg_layout
-        from nemo_rl.models.generation.trtllm.config import (
-            TrtllmConfig,
-            resolve_role_overrides,
-            role_engine_config,
-        )
-
-        trtllm_generation = cast(TrtllmConfig, generation)
+        trtllm_generation = cast("TrtllmConfig", generation)
         if resolve_disagg_layout(trtllm_generation).enabled:
             # Idempotent, so an already-resolved config passes through as is.
             resolved = resolve_role_overrides(trtllm_generation)

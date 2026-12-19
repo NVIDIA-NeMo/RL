@@ -21,6 +21,7 @@ from nemo_rl.config.utils import (
     get_draft_config,
     get_policy_configs,
     is_automodel_enabled,
+    is_hybridep_prepadding_enabled,
     is_megatron_enabled,
 )
 from nemo_rl.models import policy as policy_schema
@@ -174,6 +175,18 @@ def _check_megatron(
     if isinstance(fp4, dict):
         fp4 = policy_schema.Fp4Config.model_validate(fp4)
     offload_modules = megatron.get("offload_modules")
+    hybridep_prepadding_enabled = is_hybridep_prepadding_enabled(megatron)
+
+    # hybridep input prepadding
+    if hybridep_prepadding_enabled:
+        if megatron["moe_token_dispatcher_type"] != "flex":
+            raise ValueError(
+                f"HybridEP input prepadding requires {path}.megatron_cfg.moe_token_dispatcher_type=flex."
+            )
+        if not packing_enabled:
+            raise ValueError(
+                f"HybridEP input prepadding requires {path}.sequence_packing.enabled=true."
+            )
 
     # context parallelism
     if cp_enabled and not packing_enabled:

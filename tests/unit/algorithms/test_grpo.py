@@ -4583,6 +4583,44 @@ def test_setup_hands_the_vllm_http_server_api_key_to_nemo_gym(monkeypatch) -> No
     assert gym_kwargs["policy_api_key"] == "per-job-key"
 
 
+def test_noncolocated_opd_teacher_support(grpo_validation_config):
+    from nemo_rl.algorithms.opd import (
+        OnPolicyDistillationConfig,
+        TeacherResourceOverrides,
+    )
+
+    config = grpo_validation_config
+    opd = OnPolicyDistillationConfig.model_validate(
+        {
+            "enabled": True,
+            "teacher_model_by_agent_name": {"a": "shared", "b": "shared"},
+            "non_colocated_teachers": {
+                "enabled": True,
+                "default_teacher_cfg": {"manual_gc": True},
+            },
+        }
+    )
+    config.on_policy_distillation = opd
+    with pytest.raises(ValueError, match="manual_gc is not supported.*teacher 'a'"):
+        check_common_support(config, entrypoint=EntryPoint.GRPO)
+
+    teachers = opd.non_colocated_teachers
+    assert teachers is not None
+    teachers.teacher_overrides["a"] = TeacherResourceOverrides(
+        megatron_cfg_overrides={"manual_gc": False}
+    )
+    check_common_support(config, entrypoint=EntryPoint.GRPO)
+
+    opd.deduplicate_shared_teacher_checkpoints = False
+    with pytest.raises(ValueError, match="manual_gc is not supported.*teacher 'b'"):
+        check_common_support(config, entrypoint=EntryPoint.GRPO)
+
+    config.policy["megatron_cfg"] = {"enabled": False}
+    config.policy["automodel_cfg"] = {"enabled": True}
+    with pytest.raises(ValueError, match="non-colocated OPD teachers.*Automodel"):
+        check_common_support(config, entrypoint=EntryPoint.GRPO)
+
+
 def test_noncolocated_opd_teacher_must_fit_on_one_cluster_node(
     mock_grpo_components,
 ):

@@ -315,7 +315,7 @@ def test_a_role_expert_tp_override_still_refuses_inference_optimized_etp() -> No
 
     assert engine_width(policy, "prefill") == 2
     with pytest.raises(ValueError, match="expert_tensor_parallel_size=1"):
-        engine_width(policy, "decode")
+        check_generation_settings(generation, megatron_cfg=policy["megatron_cfg"])
 
 
 @pytest.mark.parametrize(

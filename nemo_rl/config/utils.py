@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, Any, Iterator, TypeIs, cast
 from pydantic import BaseModel
 
 from nemo_rl.config.interfaces import EntryPoint
-from nemo_rl.models.policy.draft_config import coerce_draft_config
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.grpo import GRPOConfig
@@ -67,6 +66,9 @@ def get_draft_config(policy: PolicyConfig) -> DraftConfig | None:
     draft = policy.get("draft")
     if draft is None:
         return None
+
+    # importing policy loads the vllm worker, which imports is_lora_enabled from here
+    from nemo_rl.models.policy.draft_config import coerce_draft_config
 
     return coerce_draft_config(draft)
 
@@ -173,6 +175,13 @@ def is_automodel_enabled(
 ) -> TypeIs[AutomodelConfig]:
     """Return whether the Automodel training backend is enabled."""
     return automodel is not None and automodel["enabled"] is True
+
+
+def is_hybridep_prepadding_enabled(megatron: MegatronConfig) -> bool:
+    """Whether HybridEP pads packed inputs before the forward pass."""
+    return megatron.get("moe_flex_dispatcher_backend") == "hybridep" and bool(
+        megatron.get("moe_hybridep_prepad_packed_inputs")
+    )
 
 
 def skips_policy_logprob_pass(

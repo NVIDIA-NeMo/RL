@@ -24,6 +24,7 @@ from nemo_rl.config.utils import (
     get_draft_config,
     get_policy_configs,
     is_automodel_enabled,
+    is_hybridep_prepadding_enabled,
     is_megatron_enabled,
 )
 from nemo_rl.config.validation.unsupported_checks.utils import (
@@ -311,6 +312,22 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
     use_fused_linear_logprobs = megatron.get("use_fused_linear_logprobs", False)
     reward_model = policy.get("reward_model_cfg")
     router_replay = policy.get("router_replay")
+    hybridep_prepadding_enabled = is_hybridep_prepadding_enabled(megatron)
+
+    # hybridep input prepadding
+    if hybridep_prepadding_enabled:
+        if pp_enabled:
+            raise_unsupported_feature(
+                feature="HybridEP input prepadding",
+                condition="using pipeline parallelism",
+                suggestion=f"set {path}.megatron_cfg.pipeline_model_parallel_size=1.",
+            )
+        if megatron.get("mtp_num_layers"):
+            raise_unsupported_feature(
+                feature="HybridEP input prepadding",
+                condition="using MTP",
+                suggestion=f"set {path}.megatron_cfg.mtp_num_layers=0.",
+            )
 
     # the Megatron critic builds its own regression head
     if path != "value" and reward_model and reward_model["enabled"]:
