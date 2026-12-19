@@ -35,10 +35,14 @@ uv run tests/json_dump_tb_logs.py $LOG_DIR --output_path $JSON_METRICS
 
 # Only run metrics if the target step is reached
 if [[ $(jq 'to_entries | .[] | select(.key == "train/loss") | .value | keys | map(tonumber) | max' $JSON_METRICS) -ge $MAX_STEPS ]]; then
+    # Scale the memory ceiling with total GPU memory because vLLM allocates KV cache
+    # as a fraction of device memory (gpu_memory_utilization=0.6).
+    GPU_MEM_TOTAL_MIB=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits -i 0)
+    MAX_MEM_GB=$(awk -v mib="$GPU_MEM_TOTAL_MIB" 'BEGIN { printf "%.0f", (mib / 1024.0) * 0.8 }')
     uv run tests/check_metrics.py $JSON_METRICS \
         'data["train/loss"]["1"] < 1.5' \
         'data["train/loss"]["10"] < 0.5' \
-        'max(data["ray/node.0.gpu.0.mem_gb"]) < 150' \
+        "max(data[\"ray/node.0.gpu.0.mem_gb\"]) < ${MAX_MEM_GB}" \
         'mean(data["timing/train/total_step_time"], -6, -1) < 45'
 
     # Clean up checkpoint directory after successful run to save space.
