@@ -99,6 +99,105 @@ class PreparedModelForward:
     model_context_factory: Callable[[], AbstractContextManager[Any]]
 
 
+def _get_automodel_attn_backend(model: nn.Module) -> Optional[str]:
+    """Return the native AutoModel attention backend string (e.g. ``'te'``), or None.
+
+    Returns ``None`` for plain Hugging Face models and for native dense
+    AutoModel wrappers whose BSHD forward dispatches through Hugging Face
+    attention (``_uses_hf_attention=True``), since those consume HF's
+    ``flash_attn_kwargs`` directly.
+    """
+    unwrapped = getattr(model, "module", model)
+    if getattr(unwrapped, "_uses_hf_attention", False) is True:
+        return None
+    backend = getattr(unwrapped, "backend", None)
+    if backend is None:
+        inner = getattr(unwrapped, "model", None)
+        backend = getattr(inner, "backend", None)
+    attn = getattr(backend, "attn", None)
+    return attn if isinstance(attn, str) else None
+
+
+def _translate_flash_attn_kwargs_to_thd(
+    processed_inputs: ProcessedInputs,
+) -> dict[str, Any]:
+    """Translate HF-style ``flash_attn_kwargs`` to native AutoModel THD kwargs.
+
+    Native AutoModel models with TE attention (e.g. NemotronH, Qwen3-MoE,
+    DeepSeek-V3) ignore nested ``flash_attn_kwargs`` and instead read top-level
+    ``qkv_format="thd"``, ``cu_seqlens``, ``cu_seqlens_padded``, ``max_seqlen``,
+    and ``padding_mask``.
+    """
+    flash_kwargs = processed_inputs.flash_attn_kwargs
+    if isinstance(flash_kwargs, dict):
+        cu_seqlens_q = flash_kwargs.get("cu_seqlens_q")
+        max_seqlen_q = flash_kwargs.get("max_seqlen_q")
+    else:
+        cu_seqlens_q = getattr(flash_kwargs, "cu_seqlens_q", None)
+        max_seqlen_q = getattr(flash_kwargs, "max_seqlen_q", None)
+
+    if cu_seqlens_q is None:
+        raise ValueError(
+            "Packed sequence metadata is missing cu_seqlens_q required for native "
+            "AutoModel THD boundary isolation."
+        )
+
+    input_ids = processed_inputs.input_ids
+    if input_ids.ndim != 2 or input_ids.shape[0] != 1:
+        raise ValueError(
+            "Native AutoModel THD packing expects packed input_ids of shape "
+            f"[1, total_tokens], got {tuple(input_ids.shape)}."
+        )
+
+    total_tokens = int(input_ids.shape[1])
+    cu_seqlens = (
+        cu_seqlens_q.to(device=input_ids.device, dtype=torch.int32)
+        .reshape(-1)
+        .contiguous()
+    )
+    if cu_seqlens.numel() < 2:
+        raise ValueError(
+            f"cu_seqlens_q must contain at least 2 entries, got shape {tuple(cu_seqlens.shape)}."
+        )
+
+    real_tokens = int(cu_seqlens[-1].item())
+    if real_tokens > total_tokens:
+        raise ValueError(
+            f"cu_seqlens_q end ({real_tokens}) exceeds packed input_ids length ({total_tokens})."
+        )
+
+    if max_seqlen_q is None:
+        max_seqlen = int((cu_seqlens[1:] - cu_seqlens[:-1]).max().item())
+    elif isinstance(max_seqlen_q, torch.Tensor):
+        max_seqlen = int(max_seqlen_q.item())
+    else:
+        max_seqlen = int(max_seqlen_q)
+
+    # pack_sequences may append trailing padding tokens to satisfy min_seq_len.
+    # Append a dedicated trailing segment so cu_seqlens covers total_tokens
+    # without merging padding into the last trajectory, and mark pad tokens in
+    # padding_mask for MoE / Mamba masking.
+    if total_tokens > real_tokens:
+        cu_seqlens = torch.cat([cu_seqlens, cu_seqlens.new_tensor([total_tokens])])
+        max_seqlen = max(max_seqlen, total_tokens - real_tokens)
+        padding_mask = (
+            torch.arange(total_tokens, device=input_ids.device).unsqueeze(0)
+            >= real_tokens
+        )
+    else:
+        padding_mask = torch.zeros(
+            (1, total_tokens), dtype=torch.bool, device=input_ids.device
+        )
+
+    return {
+        "qkv_format": "thd",
+        "cu_seqlens": cu_seqlens,
+        "cu_seqlens_padded": cu_seqlens,
+        "max_seqlen": max_seqlen,
+        "padding_mask": padding_mask,
+    }
+
+
 def _build_model_batch(
     model: nn.Module,
     processed_inputs: ProcessedInputs,
@@ -130,7 +229,8 @@ def _build_model_batch(
     if is_gemma3 and "token_type_ids" not in model_batch:
         model_batch["token_type_ids"] = torch.zeros_like(processed_inputs.input_ids)
 
-    if getattr(getattr(model, "config", None), "model_type", None) == "gemma4":
+    model_type = getattr(getattr(model, "config", None), "model_type", None)
+    if model_type == "gemma4":
         if "mm_token_type_ids" not in model_batch:
             model_batch["mm_token_type_ids"] = torch.zeros_like(
                 processed_inputs.input_ids
@@ -138,6 +238,38 @@ def _build_model_batch(
 
     if not allow_flash_attn_args:
         model_batch.pop("flash_attn_kwargs", None)
+    elif "flash_attn_kwargs" in model_batch:
+        automodel_attn = _get_automodel_attn_backend(model)
+        if automodel_attn is not None and model_type != "step5":
+            unwrapped = getattr(model, "module", model)
+            if getattr(unwrapped, "supports_sequence_packing", None) is False:
+                raise ValueError(
+                    f"Sequence packing is not supported for native AutoModel "
+                    f"model {type(unwrapped).__name__} "
+                    "(supports_sequence_packing=False). "
+                    "Disable policy.sequence_packing.enabled."
+                )
+            if model_type in {"qwen3_next", "qwen3_5", "qwen3_5_moe"}:
+                raise ValueError(
+                    "Sequence packing with native AutoModel THD layout is not "
+                    f"supported for {model_type} because its recurrent/linear "
+                    "attention layers require 3D BSHD hidden states. Disable "
+                    "policy.sequence_packing.enabled."
+                )
+            if automodel_attn == "te":
+                model_batch.pop("flash_attn_kwargs")
+                model_batch.update(
+                    _translate_flash_attn_kwargs_to_thd(processed_inputs)
+                )
+            else:
+                raise ValueError(
+                    "Sequence packing with native AutoModel attention backend "
+                    f"{automodel_attn!r} is not supported because it ignores "
+                    "flash_attn_kwargs and would attend across trajectory "
+                    "boundaries. Set "
+                    "policy.automodel_cfg.automodel_kwargs.backend.attn='te' "
+                    "or disable policy.sequence_packing.enabled."
+                )
 
     drop_explicit_only_kwargs_not_in_forward(model, model_batch)
 
@@ -148,6 +280,7 @@ def _build_model_batch(
             "input_ids",
             "position_ids",
             "attention_mask",
+            "padding_mask",
             "token_type_ids",
             "mm_token_type_ids",
         ):
