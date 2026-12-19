@@ -81,6 +81,37 @@ def reject_outdated_dataset_config(config: dict[str, Any]) -> None:
         )
 
 
+_AUTOMODEL_ONLY_CHECKPOINT_FIELDS = frozenset(
+    {
+        "model_save_format",
+        "save_consolidated",
+        "single_rank_consolidation",
+        "consolidation_timeout_minutes",
+        "model_cache_dir",
+        "model_repo_id",
+        "is_peft",
+        "peft_config",
+        "is_async",
+    }
+)
+
+
+def reject_outdated_checkpoint_fields(config: dict[str, Any]) -> None:
+    """Reject Automodel options removed from top-level checkpointing."""
+    checkpointing = config.get("checkpointing")
+    if not isinstance(checkpointing, dict):
+        return
+    fields = sorted(_AUTOMODEL_ONLY_CHECKPOINT_FIELDS.intersection(checkpointing))
+    if fields:
+        raise ValueError(
+            f"Remove Automodel-only fields from checkpointing: {', '.join(fields)}. "
+            "Configure model_save_format, save_consolidated, single_rank_consolidation "
+            "and consolidation_timeout_minutes under policy.automodel_cfg "
+            "(and value.automodel_cfg for value models). The remaining fields "
+            "are managed internally."
+        )
+
+
 def reject_outdated_metric_name_format(config: dict[str, Any]) -> None:
     """Fail when checkpointing.metric_name still uses the bare-name format.
 
@@ -379,6 +410,7 @@ def check_outdated_config(config: dict[str, Any]) -> None:
     reject_outdated_automodel_block(config)
     reject_outdated_teacher_projection_matrix_path(config)
     reject_outdated_dataset_config(config)
+    reject_outdated_checkpoint_fields(config)
     reject_outdated_metric_name_format(config)
     reject_outdated_mcore_generation_keys(config)
     reject_outdated_real_quant_ignore(config)

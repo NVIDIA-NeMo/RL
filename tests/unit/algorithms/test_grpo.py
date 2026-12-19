@@ -8077,6 +8077,10 @@ class TestValidateFunction:
         generation["val_temperature"] = 0.6
         if entrypoint == EntryPoint.EVAL:
             config = config_class.model_construct(generation=generation)
+        elif entrypoint == EntryPoint.PPO:
+            config = config_class.model_construct(
+                policy=sampling_config.policy, loss_fn=sampling_config.loss_fn
+            )
         else:
             config = config_class.model_construct(policy=sampling_config.policy)
 
@@ -8096,7 +8100,10 @@ class TestValidateFunction:
         generation["colocated"]["enabled"] = False
         if entrypoint == EntryPoint.SINGLE_CONTROLLER:
             config = SingleControllerMasterConfig.model_construct(
-                policy=config.policy, grpo=config.grpo, env=config.env
+                policy=config.policy,
+                grpo=config.grpo,
+                loss_fn=config.loss_fn,
+                env=config.env,
             )
 
         with pytest.raises(ValueError, match="set them equal to"):
@@ -8131,6 +8138,7 @@ class TestValidateFunction:
         sc = SingleControllerMasterConfig.model_construct(
             policy=config.policy,
             grpo=config.grpo,
+            loss_fn=config.loss_fn,
             env=config.env,
             async_rl=AsyncRLConfig(),
         )

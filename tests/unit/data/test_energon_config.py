@@ -18,6 +18,9 @@ from unittest.mock import Mock
 import pytest
 from pydantic import ValidationError
 
+from nemo_rl.algorithms.sft_v2 import MasterConfig
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.other import check_other
 from nemo_rl.data.energon.config import (
     EnergonCookerConfig,
     EnergonLoaderConfig,
@@ -194,7 +197,44 @@ def test_component_selection_preserves_error_messages(
             selection["python_file"] = "/workspace/plugins.py"
         expected = f"File-backed {label.lower()}s require python_file and object_name."
 
-    with pytest.raises(ValidationError) as error:
-        config_type.model_validate(selection)
+    options = (
+        {"cookers": [selection]}
+        if config_type is EnergonCookerConfig
+        else {"task_encoder": selection}
+    )
+    with pytest.raises(ValueError) as error:
+        _check_loader(options)
+    assert str(error.value) == expected
 
-    assert error.value.errors()[0]["msg"] == f"Value error, {expected}"
+
+def _check_loader(options: dict) -> None:
+    loader = EnergonLoaderConfig.model_validate({"model_family": "qwen", **options})
+    config = MasterConfig.model_construct(
+        data={"backend": "energon", "shuffle": True, "energon": loader}
+    )
+    check_other(config, entrypoint=EntryPoint.SFT_V2)
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        (
+            {"task_encoder": {"name": "generic_sft", "options": {"patch_dim": 14}}},
+            "has no configurable options",
+        ),
+        (
+            {"task_encoder": {"python_file": "/workspace/custom_encoder.py"}},
+            "require python_file and object_name",
+        ),
+        (
+            {"cookers": [{"python_file": "/workspace/custom_encoder.py"}]},
+            "require python_file and object_name",
+        ),
+        ({"cookers": [{}, {}]}, "At most one"),
+        ({"cookers": [{}, {"has_subflavors": {"a": 1}}]}, "final cooker"),
+        ({"cookers": [{"has_subflavors": {"a": 1}}] * 2}, "must be unique"),
+    ],
+)
+def test_invalid_energon_loader_options(options, message):
+    with pytest.raises(ValueError, match=message):
+        _check_loader(options)

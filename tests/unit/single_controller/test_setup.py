@@ -6561,7 +6561,7 @@ class TestOPDFullValidation:
         config = _load_fullvocab_master_config()
         config.policy["megatron_cfg"]["use_fused_linear_logprobs"] = True
         with pytest.raises(ValueError, match="use_fused_linear_logprobs"):
-            _validate_opd_full_config(config, config.on_policy_distillation)
+            check_incompatible_config(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_rejects_fused_packing_loss(self):
         """prepare_packed_loss_input only supports LossInputType.LOGPROB.

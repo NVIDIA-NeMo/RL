@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from pydantic import BaseModel
 
@@ -35,6 +35,7 @@ from nemo_rl.config.validation.unsupported_checks.utils import (
 if TYPE_CHECKING:
     from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
     from nemo_rl.algorithms.dpo import MasterConfig as DPOMasterConfig
+    from nemo_rl.algorithms.grpo import GRPOConfig
     from nemo_rl.algorithms.grpo import MasterConfig as GRPOMasterConfig
     from nemo_rl.algorithms.mpo import MasterConfig as MPOMasterConfig
     from nemo_rl.algorithms.ppo import MasterConfig as PPOMasterConfig
@@ -49,7 +50,6 @@ if TYPE_CHECKING:
 def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Check feature support across algorithms."""
     # resolve config
-    loss_fn = getattr(config, "loss_fn", None)
     ppo = getattr(config, "ppo", None)
     opd = getattr(config, "on_policy_distillation", None)
     opd_enabled = opd is not None and opd.enabled
@@ -59,8 +59,11 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # grpo and ppo (legacy and single controller)
     if entrypoint in (EntryPoint.GRPO, EntryPoint.PPO, EntryPoint.SINGLE_CONTROLLER):
+        # resolve config
+        loss_fn = config.loss_fn
+
         # group token mean
-        if loss_fn is not None and loss_fn.resolved_normalization == "group_token_mean":
+        if loss_fn.resolved_normalization == "group_token_mean":
             if (
                 entrypoint != EntryPoint.SINGLE_CONTROLLER
                 or ppo is not None
@@ -75,6 +78,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # grpo and ppo (legacy only)
     if entrypoint in (EntryPoint.GRPO, EntryPoint.PPO):
         # resolve config
+        loss_fn = config.loss_fn
         path = entrypoint.value
         algo = getattr(config, path)
         async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
@@ -82,7 +86,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         async_rl_enabled = async_grpo_enabled or async_ppo_enabled
 
         # score_centering
-        if loss_fn is not None and loss_fn.score_centering:
+        if loss_fn.score_centering:
             raise_unsupported_feature(
                 feature="score centering",
                 condition=f"using legacy {path.upper()}",
@@ -109,8 +113,11 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # grpo (legacy and single controller) and ppo (single controller only)
     if entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER):
+        # resolve config
+        loss_fn = config.loss_fn
+
         # in-loss filtering
-        if loss_fn is not None and loss_fn.seq_logprob_error_in_loss:
+        if loss_fn.seq_logprob_error_in_loss:
             # resolve config
             draft = get_draft_config(policy) if policy else None
 
@@ -378,7 +385,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     # resolve config
     grpo = config.grpo
     ppo = config.ppo
-    algo = ppo if ppo is not None else grpo
+    algo = ppo if ppo is not None else cast("GRPOConfig", grpo)
     token_capture = config.token_capture
     on_policy_distillation = config.on_policy_distillation
     ppo_length_penalty = getattr(ppo, "length_penalty", None)
@@ -392,10 +399,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     router_replay = policy.get("router_replay")
     async_rl = config.async_rl
     failure = async_rl.rollout_failure
-    streaming = (
-        algo is not None
-        and async_rl.min_groups_for_streaming_train < algo.num_prompts_per_step
-    )
+    streaming = async_rl.min_groups_for_streaming_train < algo.num_prompts_per_step
     validation_enabled = is_validation_enabled(algo)
 
     # automodel training
@@ -480,7 +484,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
         )
 
     # token capture
-    if token_capture.enabled and algo is not None:
+    if token_capture.enabled:
         # generation backend
         if backend not in ("vllm", "megatron", "trtllm"):
             raise_unsupported_feature(

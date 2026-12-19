@@ -184,11 +184,9 @@ def skips_policy_logprob_pass(
     )
 
 
-def is_validation_enabled(algo: GRPOConfig | PPOConfig | None) -> bool:
+def is_validation_enabled(algo: GRPOConfig | PPOConfig) -> bool:
     """Return whether validation runs at the start, periodically or at the end."""
-    return algo is not None and (
-        algo.val_period > 0 or algo.val_at_start or algo.val_at_end
-    )
+    return algo.val_period > 0 or algo.val_at_start or algo.val_at_end
 
 
 def is_validation_sampling_overridden(generation: GenerationConfig) -> bool:
