@@ -37,7 +37,7 @@ from nemo_rl.environments.interfaces import (
 from nemo_rl.environments.metrics import (
     calculate_pass_rate_per_prompt,
 )
-from nemo_rl.environments.utils import chunk_list_to_workers
+from nemo_rl.environments.utils import ENV_ACTOR_MAX_RESTARTS, chunk_list_to_workers
 from nemo_rl.evals import answer_parsing
 
 
@@ -440,7 +440,9 @@ class BaseMathEnvironment(EnvironmentInterface[MathEnvironmentMetadata]):
 
 
 @ray.remote(
-    max_restarts=-1, max_task_retries=-1, max_concurrency=1000
+    max_restarts=ENV_ACTOR_MAX_RESTARTS,
+    max_task_retries=ENV_ACTOR_MAX_RESTARTS,
+    max_concurrency=1000,
 )  # pragma: no cover
 class MathEnvironment(BaseMathEnvironment):
     # TODO: split out this environment since it's doing more than just math
@@ -547,7 +549,9 @@ class MathEnvironment(BaseMathEnvironment):
 
 
 @ray.remote(
-    max_restarts=-1, max_task_retries=-1, max_concurrency=1000
+    max_restarts=ENV_ACTOR_MAX_RESTARTS,
+    max_task_retries=ENV_ACTOR_MAX_RESTARTS,
+    max_concurrency=1000,
 )  # pragma: no cover
 class MathMultiRewardEnvironment(BaseMathEnvironment):
     WORKER_CLASS_DICT = {
