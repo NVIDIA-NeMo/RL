@@ -91,7 +91,7 @@ The rollout reassembler tags every row. The driver packs the rows of every data-
 | `nemo_rl/data_plane/preshard.py` | `shard_meta_for_dp` copies the tags into the batch it packs, and ships the held counts to each rank. It logs how many rows of a dispatch reuse the prompt of another row and how many tokens they skip. |
 | `nemo_rl/distributed/batched_data_dict.py` | `shard_by_batch_size` calls the packer mode. `SequencePackingArgs` has the key `shared_prefix_halo`. |
 | `nemo_rl/data/packing/algorithms.py` | `SequencePacker.pack_shared_prefixes`, the packer mode. |
-| `nemo_rl/data_plane/worker_mixin.py` | Turns the held counts into a batch column. |
+| `nemo_rl/data_plane/worker_mixin.py` | Turns the held counts into a batch column. Puts the per-token outputs that the loss returns in training (`curr_logprobs`) back at the row's own columns. |
 | `nemo_rl/models/megatron/data.py` | The microbatch iterator checks and shifts the rows and sets the fields. `shift_rows` shifts a tensor row by row. |
 | `nemo_rl/models/megatron/train.py` | `LogprobsPostProcessor` shifts the log probabilities back. |
 | `nemo_rl/config/validation/unsupported_checks/algo.py` | The startup rules of the option: the blocks `# share prefixes` and `# share prefixes on the value model` of `check_single_controller`, and one refusal each in `check_grpo` and `check_ppo`. |

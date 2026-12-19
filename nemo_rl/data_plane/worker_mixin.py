@@ -1443,6 +1443,15 @@ class TQWorkerMixin:
                 )
             if rows and isinstance(rows[0], torch.Tensor):
                 width = data[INPUT_IDS].shape[1]
+                if SHARED_PREFIX in data:
+                    # A row returns values for the tokens it stores. The tokens that
+                    # another row holds for it get 0, as in the logprob pass.
+                    rows = [
+                        torch.nn.functional.pad(row, (held, 0))
+                        for row, held in zip(
+                            rows, data[SHARED_PREFIX].tolist(), strict=True
+                        )
+                    ]
                 # A microbatch may be padded wider than the batch; those tail
                 # positions are padding, not tokens of the row.
                 fields[name] = _scatter_token_rows(
