@@ -282,7 +282,7 @@ navigation:
     - page: Persistent JIT Compile Caches
       path: ./nightly/pages/guides/persistent-jit-caches.md
       slug: persistent-jit-caches
-    - page: Dynamo serving for vLLM generation
+    - page: Dynamo serving for vLLM and Megatron generation
       path: ./nightly/pages/guides/dynamo-generation.md
       slug: dynamo-generation
     - page: Router Replay

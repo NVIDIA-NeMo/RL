@@ -55,6 +55,7 @@ from nemo_rl.config.validation.outdated_checks import check_outdated_config
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.evals.eval import MasterConfig as EvalMasterConfig
 from nemo_rl.experience.interfaces import DEFAULT_POLICY_FAILURE_KINDS
+from nemo_rl.models.generation.dynamo.config import dynamo_cfg, dynamo_enabled
 from nemo_rl.models.megatron.zero_train_gen_mismatch import (
     validate_zero_train_gen_kl,
 )
@@ -341,6 +342,16 @@ def _check_nccl_reshard_refit_support(config: DictConfig) -> None:
     check_nccl_reshard_refit_support(SimpleNamespace(policy=config_dict["policy"]))
 
 
+def _check_dynamo_cfg(config: DictConfig) -> None:
+    config_dict = OmegaConf.to_container(config, resolve=True)
+    generation = (config_dict.get("policy") or {}).get("generation") or {}
+    if not dynamo_enabled(generation):
+        pytest.skip("Not a Dynamo recipe")
+    # Generation reads dynamo_cfg only at startup; validate it here so a stale
+    # key fails CI instead of the run.
+    dynamo_cfg(generation)
+
+
 def _check_zero_train_gen_kl(config: DictConfig) -> None:
     config_dict = OmegaConf.to_container(config, resolve=True)
     policy = config_dict.get("policy") or {}
@@ -403,6 +414,8 @@ def test_shipped_config(config_file: str, subtests: pytest.Subtests) -> None:
             _check_single_controller_config(deepcopy(config))
         with subtests.test(check="nccl_reshard_refit_support"):
             _check_nccl_reshard_refit_support(deepcopy(config))
+        with subtests.test(check="dynamo_cfg"):
+            _check_dynamo_cfg(deepcopy(config))
         with subtests.test(check="zero_train_gen_kl"):
             _check_zero_train_gen_kl(deepcopy(config))
         with subtests.test(check="policy_failure_kinds"):
