@@ -366,7 +366,7 @@ def test_mixed_failed_owner_replay_and_controller(
 @pytest.mark.parametrize("failure", ["engine", "cancel", "lost_ack", "late_write"])
 @pytest.mark.parametrize("prior_calls", [False, True])
 @pytest.mark.parametrize("healthy_sibling", [False, True])
-def test_failed_capture_masks_owner_and_preserves_unknown_writes(
+def test_failed_capture_preserves_unknown_writes(
     pipeline: tuple,
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
@@ -374,6 +374,8 @@ def test_failed_capture_masks_owner_and_preserves_unknown_writes(
     healthy_sibling: bool,
 ) -> None:
     harness, plane, finalizer = pipeline
+    # A call that failed before staging served nothing; earlier calls still train.
+    trained = failure in ("engine", "cancel") and prior_calls
     env = _env(harness)
     results = []
     owners = ["attempt0", "attempt1"] if healthy_sibling else ["attempt0"]
@@ -431,10 +433,12 @@ def test_failed_capture_masks_owner_and_preserves_unknown_writes(
         for owner, result in zip(owners, results, strict=True)
     ]
     receipts = tuple(item["receipt"] for item in processed)
-    assert receipts[-1]["capture_poisoned"]
-    assert receipts[-1]["pending_call_ids"] == manifest.pending_call_ids
+    assert receipts[-1]["capture_poisoned"] is not trained
+    assert receipts[-1]["pending_call_ids"] == (
+        [] if trained else manifest.pending_call_ids
+    )
     assert pending_key not in _receipt_staging_keys(receipts[-1])
-    assert not processed[-1]["logical_selection"].response_ids
+    assert bool(processed[-1]["logical_selection"].response_ids) is trained
     request = ReassemblyRequest(
         group_id="group",
         rollout_ids=tuple(owners),
@@ -460,18 +464,21 @@ def test_failed_capture_masks_owner_and_preserves_unknown_writes(
         logical_selections=list(request.logical_selections),
     )
     if healthy_sibling:
-        assert finalized.valid_row_count == 1 and finalized.total_row_count == 2
+        assert finalized.valid_row_count == 1 + trained
+        assert finalized.total_row_count == 2
         assert tuple(finalized.meta.sample_ids) == planned
         data = plane.get_samples(
             finalized.meta.sample_ids, "train", finalized.meta.fields
         )
-        assert data["sample_mask"].tolist() == [1, 0]
+        assert data["sample_mask"].tolist() == [1, int(trained)]
         assert data["token_mask"][0].sum() == 2
-        assert data["token_mask"][1].sum() == 0
+        assert data["token_mask"][1].sum() == (2 if trained else 0)
         assert [tag["logical_rollout_id"] for tag in finalized.meta.tags] == [
             "group_g0",
             "group_g1",
         ]
+    elif trained:
+        assert finalized.valid_row_count == finalized.total_row_count == 1
     else:
         assert finalized.dropped and finalized.meta is None
         assert plane.list_sample_ids("train") == []
