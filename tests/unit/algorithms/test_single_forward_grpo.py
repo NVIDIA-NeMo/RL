@@ -85,8 +85,17 @@ def test_in_loss_filter_rejects_incompatible_loss_configuration(
         force_on_policy_ratio=True, seq_logprob_error_in_loss=True
     )
     cfg = cfg.model_copy(update=overrides)
+    config = MasterConfig.model_construct(
+        grpo=GRPOConfig(seq_logprob_error_threshold=2.0),
+        loss_fn=cfg,
+        policy={"megatron_cfg": {"enabled": True}},
+    )
+    config.policy["train_global_batch_size"] = (
+        config.grpo.num_prompts_per_step * config.grpo.num_generations_per_prompt
+    )
     with pytest.raises(ValueError, match=message):
-        ClippedPGLossFn(cfg, seq_logprob_error_threshold=2.0)
+        check_common(config, entrypoint=EntryPoint.GRPO)
+        check_common_support(config, entrypoint=EntryPoint.GRPO)
 
 
 def _batch() -> tuple[BatchedDataDict, torch.Tensor]:
@@ -433,8 +442,11 @@ def test_in_loss_filter_requires_threshold() -> None:
     cfg = ClippedPGLossConfig(
         force_on_policy_ratio=True, seq_logprob_error_in_loss=True
     )
+    config = MasterConfig.model_construct(
+        grpo=GRPOConfig(seq_logprob_error_threshold=None), loss_fn=cfg
+    )
     with pytest.raises(ValueError, match="requires seq_logprob_error_threshold"):
-        ClippedPGLossFn(cfg)
+        check_common(config, entrypoint=EntryPoint.GRPO)
 
 
 @pytest.mark.parametrize("threshold", [None, 2.0])

@@ -37,9 +37,8 @@ from nemo_rl.algorithms.grpo import (
 from nemo_rl.algorithms.grpo import (
     MasterConfig as GRPOMasterConfig,
 )
-from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
+from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.mpo import MasterConfig as MPOMasterConfig
-from nemo_rl.algorithms.opd import get_opd_full_config
 from nemo_rl.algorithms.ppo import MasterConfig as PPOMasterConfig
 from nemo_rl.algorithms.rm import MasterConfig as RMMasterConfig
 from nemo_rl.algorithms.sft import MasterConfig as SFTMasterConfig
@@ -331,9 +330,6 @@ def _check_single_controller_config(config: DictConfig) -> None:
     # Validate the SingleController config
     master_config = SingleControllerMasterConfig.model_validate(config_dict)
     validate_single_controller_config(master_config)
-
-    # Validate the ClippedPGLossFn against the OPD full config
-    ClippedPGLossFn(master_config.loss_fn, opd_full=get_opd_full_config(master_config))
 
 
 def _check_nccl_reshard_refit_support(config: DictConfig) -> None:

@@ -34,10 +34,13 @@ from nemo_rl.algorithms.loss.interfaces import LossInputType, MetricNormalizer
 from nemo_rl.algorithms.loss.utils import reconstruct_opd_full_teacher_logits
 from nemo_rl.algorithms.loss.wrapper import _SEQ_METRIC_MAX, _SEQ_METRIC_MIN
 from nemo_rl.algorithms.opd import (
+    OnPolicyDistillationConfig,
     OnPolicyDistillationFullConfig,
     get_opd_full_config,
     opd_full_teacher_index_field,
 )
+from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
+from nemo_rl.config.validation.incompatible_checks.algo import check_single_controller
 from nemo_rl.data_plane.column_io import TOKEN_ALIGNED_FIELDS
 from nemo_rl.data_plane.schema import (
     OPD_FULL_FIELDS,
@@ -213,43 +216,42 @@ def test_enabled_opd_full_switches_to_the_opd_full_input():
     [
         ({"disable_ppo_ratio": False}, "disable_ppo_ratio"),
         ({"ratio_clip_c": 3.0}, "dual PPO clipping"),
-        ({"use_cispo": True}, "CISPO"),
+        ({"use_cispo": True}, "use_cispo"),
         ({"force_on_policy_ratio": True}, "force_on_policy_ratio"),
         ({"use_on_policy_kl_approximation": True}, "use_on_policy_kl_approximation"),
         (
             {"sequence_level_importance_ratios": True},
             "sequence_level_importance_ratios",
         ),
-        ({"use_importance_sampling_correction": True}, "exact expectation"),
+        (
+            {"use_importance_sampling_correction": True},
+            "use_importance_sampling_correction",
+        ),
         (
             {"truncated_importance_sampling_type": "tis"},
             "truncated_importance_sampling_type",
         ),
         ({"positive_example_nll_weight": 0.1}, "positive_example_nll_weight"),
         ({"use_kl_in_reward": True}, "use_kl_in_reward"),
+        ({"score_centering": True}, "score_centering"),
     ],
 )
 def test_opd_full_rejects_knobs_with_no_code_path(overrides, match):
-    """Every dead knob fails at construction rather than being ignored.
+    """Reject unused loss options during config validation.
 
     ``use_on_policy_kl_approximation`` is the one the shipped recipe inherits
     as ``true`` from its grandparent, so without this rejection it would have
     been silently dropped on a real run.
     """
+    config = MasterConfig.model_construct(
+        policy={},
+        loss_fn=ClippedPGLossConfig.model_validate(
+            {"disable_ppo_ratio": True, "reference_policy_kl_penalty": 0.0, **overrides}
+        ),
+        on_policy_distillation=OnPolicyDistillationConfig(enabled=True, full=_full()),
+    )
     with pytest.raises(ValueError, match=match):
-        _loss_fn(**overrides)
-
-
-def test_opd_full_rejects_fused_linear_logprobs():
-    """The fused forward returns logprobs, but the reverse KL needs raw logits."""
-    with pytest.raises(ValueError, match="use_fused_linear_logprobs"):
-        ClippedPGLossFn(
-            ClippedPGLossConfig(
-                disable_ppo_ratio=True, reference_policy_kl_penalty=0.0
-            ),
-            use_fused_linear_logprobs=True,
-            opd_full=_full(),
-        )
+        check_single_controller(config)
 
 
 def test_opd_full_warns_but_allows_a_second_reference_kl():

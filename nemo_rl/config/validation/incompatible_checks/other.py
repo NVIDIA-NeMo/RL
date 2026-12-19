@@ -15,6 +15,60 @@
 from pydantic import BaseModel
 
 from nemo_rl.config.interfaces import EntryPoint
+from nemo_rl.config.utils import get_data_config
+
+
+def _check_data(config: BaseModel) -> None:
+    data = get_data_config(config)
+    if data is None:
+        return
+
+    # resolve config
+    backend = data.get("backend")
+    energon = data.get("energon")
+
+    # energon
+    if backend == "energon":
+        # energon loader
+        if energon is None:
+            raise ValueError("data.backend=energon requires a data.energon block.")
+
+        # training shuffle
+        if not data["shuffle"]:
+            raise ValueError("Energon training requires shuffle=true.")
+
+        # component selection
+        encoder = energon.task_encoder
+        cookers = energon.cookers
+        for label, component in [
+            ("Task encoder", encoder),
+            *(("Cooker", cooker) for cooker in cookers),
+        ]:
+            if component.name is not None:
+                if (
+                    component.python_file is not None
+                    or component.object_name is not None
+                ):
+                    raise ValueError(
+                        f"{label} must use either name or python_file and object_name."
+                    )
+            elif not component.python_file or not component.object_name:
+                raise ValueError(
+                    f"File-backed {label.lower()}s require python_file and object_name."
+                )
+
+        # task encoder options
+        if encoder.name == "generic_sft" and encoder.options:
+            raise ValueError("Task encoder 'generic_sft' has no configurable options.")
+
+        # cooker selection
+        filters = [cooker.has_subflavors for cooker in cookers]
+        if filters.count(None) > 1:
+            raise ValueError("At most one Energon cooker can omit has_subflavors.")
+        if None in filters[:-1]:
+            raise ValueError("An Energon fallback cooker must be the final cooker.")
+        if any(current in filters[:index] for index, current in enumerate(filters)):
+            raise ValueError("Energon cooker has_subflavors filters must be unique.")
 
 
 def check_other(config: BaseModel, *, entrypoint: EntryPoint) -> None:
@@ -22,4 +76,5 @@ def check_other(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     If the checks for a section grow too large, move them into a separate module.
     """
-    pass
+    # dispatch checks
+    _check_data(config)
