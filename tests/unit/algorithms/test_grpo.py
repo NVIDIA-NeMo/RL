@@ -93,6 +93,9 @@ from nemo_rl.algorithms.utils import (
 )
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
+from nemo_rl.config.validation.incompatible_checks import (
+    generation as generation_checks,
+)
 from nemo_rl.config.validation.incompatible_checks.algo import check_common
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.config.validation.unsupported_checks.algo import (
@@ -1549,6 +1552,7 @@ def test_generation_optional_for_common_checks(mock_grpo_components):
     [
         ("vllm", "vllm_cfg"),
         ("megatron", "mcore_generation_config"),
+        ("sglang", "sglang_cfg"),
         ("trtllm", "trtllm_cfg"),
     ],
 )
@@ -4770,7 +4774,6 @@ def test_real_quant_setup_builds_vllm_from_policy_config(
     monkeypatch, mock_grpo_components
 ):
     from nemo_rl.algorithms import grpo as grpo_mod
-    from nemo_rl.modelopt import utils as modelopt_utils
 
     events = []
     descriptor = {"quant_method": "modelopt", "quant_algo": "FP8"}
@@ -4886,7 +4889,7 @@ def test_real_quant_setup_builds_vllm_from_policy_config(
     monkeypatch.setattr(grpo_mod, "Policy", DummyPolicy)
     monkeypatch.setattr(grpo_mod, "VllmGeneration", DummyVllmGeneration)
     monkeypatch.setattr(
-        modelopt_utils,
+        generation_checks,
         "validate_real_quant_policy_config",
         lambda _config: events.append("validate"),
     )
