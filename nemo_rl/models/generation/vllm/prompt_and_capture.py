@@ -48,6 +48,7 @@ from nemo_rl.data.captured_media import MediaCaptureRejected
 from nemo_rl.models.generation.capture_context import SystemMessageReordered
 from nemo_rl.models.generation.openai_server_utils import (
     PrefixSplice,
+    ThinkTagIds,
     splice_prefix_tokens,
 )
 from nemo_rl.models.generation.prefix_recovery.restore import (
@@ -368,6 +369,7 @@ async def prepare_prompt(
     max_model_len: int,
     measure_only: bool,
     tokenizer: Any = None,
+    thinking_markers: ThinkTagIds | None = None,
     run_blocking: Callable[..., Awaitable[Any]] = asyncio.to_thread,
 ) -> PreparedPrompt:
     """Prepare a rendered call's prompt: the ids the engine runs, and its output budget.
@@ -383,7 +385,8 @@ async def prepare_prompt(
         measure_only: Whether Gym only measures the prompt. Such a call counts
             a prompt of any length; a generating call's budget is clamped to
             the context.
-        tokenizer: Only for the splice's error message; may be None.
+        thinking_markers: Marker IDs resolved once by the local or remote renderer.
+        tokenizer: Optional tokenizer for error diagnostics.
 
     Raises:
         VLLMValidationError: A generating call's prompt leaves no room for
@@ -405,6 +408,7 @@ async def prepare_prompt(
             template_prefix_token_ids=rendered.history_token_ids,
             template_token_ids=rendered.template_token_ids,
             eos_token_id=turn_end_token_ids,
+            thinking_markers=thinking_markers,
         )
         prompt_token_ids = splice.token_ids
     max_tokens = None
