@@ -1546,6 +1546,8 @@ class TestSetup:
         mc.policy.update(
             {
                 "precision": "bfloat16",
+                "dynamic_batching": {"enabled": False},
+                "train_micro_batch_size": 1,
                 "automodel_cfg": {
                     "enabled": True,
                     "lora_cfg": {"enabled": True, "dim": 16, "alpha": 64},

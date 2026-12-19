@@ -317,7 +317,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
         unsupported = {
             "ppo": ppo is not None,
             "loss_fn.positive_example_nll_weight": (
-                streaming and config.loss_fn.positive_example_nll_weight != 0
+                config.loss_fn.positive_example_nll_weight != 0
             ),
             "on_policy_distillation.enabled": (
                 on_policy_distillation is not None and on_policy_distillation.enabled

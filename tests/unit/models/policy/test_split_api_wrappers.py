@@ -41,6 +41,7 @@ from nemo_rl.algorithms.loss.interfaces import (
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.schema import (
     DP_TRAIN_FIELDS,
+    MICRO_BATCH_LENGTHS,
     OPD_FULL_HIDDEN_STATES_FIELD,
     OPD_FULL_TEACHER_INDEX_FIELD,
     ROUTED_EXPERTS_FIELD,
@@ -270,6 +271,67 @@ def _make_tq_policy() -> tuple[TQPolicy, MagicMock]:
 
 
 class TestTQPolicySplitFanout:
+    @pytest.mark.parametrize(
+        "start,stop,train_widths,logprob_widths",
+        [
+            (0, 6, [24, 64], [64]),
+            (0, 4, [12, 64], [64]),
+            (4, 6, [24], [24]),
+        ],
+        ids=["full_batch", "streaming_first", "streaming_last"],
+    )
+    def test_dynamic_budgets_reach_workers(
+        self, start: int, stop: int, train_widths: list[int], logprob_widths: list[int]
+    ) -> None:
+        policy, workers = _make_tq_policy()
+        policy.dp_client = MagicMock()
+        policy.use_dynamic_batches = True
+        # Only the logprob budget fits three padded rows per rank.
+        policy.cfg["dynamic_batching"] = {
+            "enabled": True,
+            "train_mb_tokens": 64,
+            "logprob_mb_tokens": 192,
+            "sequence_length_round": 4,
+        }
+        policy.dynamic_batching_args = {
+            "input_key": "input_ids",
+            "input_lengths_key": "input_lengths",
+            "sequence_length_round": 4,
+            "max_tokens_per_microbatch": 0,
+        }
+        meta = KVBatchMeta(
+            partition_id="train",
+            task_name="train",
+            sample_ids=[f"s{i}" for i in range(6)],
+            sequence_lengths=[64, 8, 48, 12, 24, 16],
+        ).slice(start, stop)
+        policy.get_logprobs_from_meta(meta)
+        policy.get_reference_policy_logprobs_from_meta(meta)
+        policy.train_microbatches_from_meta(meta)
+
+        calls = workers.run_all_workers_sharded_data.call_args_list
+        expected = (logprob_widths, logprob_widths, train_widths)
+        for call, widths in zip(calls, expected, strict=True):
+            shards = call.kwargs["meta"]
+            assert len(shards) == 2
+            for shard in shards:
+                assert shard.extra_info[MICRO_BATCH_LENGTHS] == [widths]
+
+    def test_dynamic_invalid_metadata_rejected_before_fanout(self):
+        policy, worker_group = _make_tq_policy()
+        policy.use_dynamic_batches = True
+        policy.cfg["dynamic_batching"] = {"train_mb_tokens": 16}
+        policy.dynamic_batching_args = {
+            "input_key": "input_ids",
+            "input_lengths_key": "input_lengths",
+            "sequence_length_round": 4,
+        }
+        meta = _meta()
+        meta.sequence_lengths = [8, 17]
+        with pytest.raises(ValueError, match="exceeds dynamic token budget"):
+            policy.train_microbatches_from_meta(meta)
+        worker_group.run_all_workers_sharded_data.assert_not_called()
+
     def test_pause_with_offloading_waits_for_all_workers(self):
         p, wg = _make_tq_policy()
         with (

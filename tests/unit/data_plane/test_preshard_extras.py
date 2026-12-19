@@ -27,6 +27,7 @@ identity preserved across shards).
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 from nemo_rl.data_plane import KVBatchMeta
@@ -170,6 +171,23 @@ def test_shard_meta_for_dp_leaves_tags_none_when_absent():
     """Text-only runs write no tags; sharding must not invent an empty list."""
     metas = shard_meta_for_dp(_meta(4), dp_world=2, batch_size=4)
     assert all(m.tags is None for m in metas)
+
+
+@pytest.mark.parametrize("length,budget", [(17, 16), (17, 18), (18, 18)])
+def test_dynamic_plan_rejects_oversized_sample(length, budget):
+    meta = _meta(2)
+    meta.sequence_lengths = [1, length]
+    with pytest.raises(ValueError, match="Padded sequence length 20 exceeds"):
+        shard_meta_for_dp(
+            meta,
+            dp_world=2,
+            dynamic_batching_args={
+                "input_key": "input_ids",
+                "input_lengths_key": "input_lengths",
+                "sequence_length_round": 4,
+                "max_tokens_per_microbatch": budget,
+            },
+        )
 
 
 # ── meta utility helpers ──────────────────────────────────────────────
