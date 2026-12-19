@@ -25,6 +25,7 @@ from modelopt.torch.quantization.plugins.vllm import disable_compilation
 from nemo_rl_vllm_plugin.modelopt_quant import (
     preserve_moe_reload_scales,
     register_moe_fakequant,
+    skip_unsent_w4a16_input_scales,
 )
 
 from nemo_rl.modelopt.utils import resolve_quant_cfg
@@ -114,6 +115,7 @@ class RealQuantWorker(NixlVllmWorker):
         model = self.model_runner.model
         if hasattr(model, "unwrap"):
             model = model.unwrap()
+        skip_unsent_w4a16_input_scales(model)
         preserve_moe_reload_scales(model)
 
 

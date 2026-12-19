@@ -25,6 +25,9 @@ they load, so neither runs in ``register()``:
 - MoE reload scales: the real-quant worker keeps the derived MoE input scales in
   persistent buffers, so vLLM's native layerwise reload copies them back into the
   storage CUDA graphs captured.
+- W4A16 input scales: vLLM registers input scales for W4A16 layers, but weight-only
+  exports never send them. The real-quant worker leaves them out of native reload's
+  per-layer count, so each layer is processed as soon as its weights arrive.
 
 These are the only changes that import ModelOpt (``nvidia-modelopt``), and only
 inside their functions, which only NeMo RL's ModelOpt workers call.
@@ -68,6 +71,19 @@ def preserve_moe_reload_scales(model: torch.nn.Module) -> None:
     preserve = implementation(MOE_RELOAD_SCALES)
     if preserve is not None:
         preserve(model)
+
+
+def skip_unsent_w4a16_input_scales(model: torch.nn.Module) -> None:
+    """Leave W4A16 input scales out of native reload's per-layer element count.
+
+    Call on the loaded vLLM model, before the first native layerwise reload.
+
+    Raises:
+        UnsupportedVllmError: The change has no range for the installed vLLM.
+    """
+    skip = implementation(W4A16_INPUT_SCALES)
+    if skip is not None:
+        skip(model)
 
 
 def _drop_nonclass_quant_registry_keys() -> None:
@@ -255,6 +271,35 @@ def _register_moe_reload_scales(layer: torch.nn.Module, config: Any) -> None:
             layer.register_buffer(f"_nrl_{name}", scale)
 
 
+def _skip_unsent_w4a16_input_scales(model: torch.nn.Module) -> None:
+    """Exclude W4A16 input scales from native reload's per-layer element count.
+
+    vLLM registers these scales for W4A16 layers, but weight-only exports never
+    send them. Counted, they keep every layer, and its buffered refit inputs,
+    waiting until finalize.
+    """
+    # These vLLM types and reload internals are optional outside the real-quant worker.
+    from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptLinearMethod,
+        ModelOptNvFp4FusedMoE,
+    )
+    from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
+
+    for layer in model.modules():
+        method = getattr(layer, "quant_method", None)
+        # Weight-only linear specs; only W4A16 registers an input_scale.
+        if isinstance(method, ModelOptLinearMethod) and method.spec.activation is None:
+            names = ("input_scale",)
+        elif isinstance(method, ModelOptNvFp4FusedMoE) and method.use_a16:
+            names = ("w13_input_scale", "w2_input_scale")
+        else:
+            continue
+        restore_params = get_layerwise_info(layer).restore_metadata[0]
+        for name in names:
+            if name in restore_params:
+                restore_params[name].weight_loader_numel = 0
+
+
 def _preserve_moe_reload_scales(model: torch.nn.Module) -> None:
     """Keep CUDA-graph scale storage stable across native ModelOpt MoE reloads."""
     # These backend types are optional outside vLLM's real-quant worker.
@@ -311,4 +356,13 @@ MOE_RELOAD_SCALES = Change(
     by_vllm={">=0.33,<0.34": _preserve_moe_reload_scales},
     at_startup=False,
 )
-CHANGES = (MOE_FAKEQUANT, MOE_RELOAD_SCALES)
+# vLLM 0.33 and 0.35 both count unsent W4A16 input scales, through the same reload API.
+W4A16_INPUT_SCALES = Change(
+    "ModelOpt W4A16 reload skips unsent input scales",
+    by_vllm={
+        ">=0.33,<0.34": _skip_unsent_w4a16_input_scales,
+        ">=0.35,<0.36": _skip_unsent_w4a16_input_scales,
+    },
+    at_startup=False,
+)
+CHANGES = (MOE_FAKEQUANT, MOE_RELOAD_SCALES, W4A16_INPUT_SCALES)

@@ -88,3 +88,13 @@ policy:
 
 The two configs are not interchangeable: copying the AutoModel keys (`freeze_vision_tower` / `freeze_audio_tower`) here raises a `TypeError` from the model's `freeze()`.
 
+For models without a `.freeze()` method, or to freeze specific submodules inside the language model (such as sparse-attention indexers), set `policy.megatron_cfg.freeze_params_regex`:
+
+```yaml
+policy:
+  megatron_cfg:
+    freeze_params_regex: '\.indexer\.'
+```
+
+`freeze_params_regex` uses `re.search` against each chunk's Megatron parameter names (with the `Float16Module` wrapper stripped, while keeping nested model prefixes such as `language_model.` or `vision_model.`). Omitted, `null`, or empty-string values disable it; a non-empty pattern that matches zero parameters across all ranks raises `ValueError`. Under `PP > 1`, when freezing shared embeddings with `share_embeddings_and_output_weights=True`, `freeze_params_regex` must match both `embedding.word_embeddings` and `output_layer` (freezing only one side raises `ValueError` at setup to prevent an NCCL deadlock during embedding gradient all-reduce); with `mtp_num_layers > 0` and untied output weights (`share_embeddings_and_output_weights=False`), both stage 0 and the MTP stage share `embedding.word_embeddings` under the same parameter name, so matching `embedding.word_embeddings` freezes both sides without needing to match `output_layer`. The regex hook runs last among pre-wrap hooks — after `freeze_config`, PEFT/draft setup, and `additional_pre_wrap_hooks` — and before DDP wrapping and optimizer creation, so frozen parameters are excluded from gradient buffers and optimizer state.
+

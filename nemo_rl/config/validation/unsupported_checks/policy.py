@@ -52,6 +52,7 @@ def _check_automodel(
     lora = automodel.get("lora_cfg")
     lora_enabled = bool(lora and lora["enabled"])
     router_replay = policy.get("router_replay")
+    is_router_replay_enabled = router_replay is not None and router_replay["enabled"]
     reward_model = policy.get("reward_model_cfg")
     hf_config_overrides = policy.get("hf_config_overrides")
     rope_scaling = (
@@ -74,8 +75,11 @@ def _check_automodel(
             "policy.automodel_cfg.tensor_parallel_size": (
                 automodel["tensor_parallel_size"] != 1
             ),
+            "policy.router_replay.enabled with non-vLLM generation": (
+                is_router_replay_enabled and policy["generation"]["backend"] != "vllm"
+            ),
             "policy.router_replay.enabled with context_parallel_size > 1": (
-                router_replay is not None and router_replay["enabled"] and cp_enabled
+                is_router_replay_enabled and cp_enabled
             ),
             "policy.automodel_cfg.dp_replicate_size": (
                 automodel.get("dp_replicate_size") not in (None, 1)
@@ -97,7 +101,7 @@ def _check_automodel(
             raise_unsupported_feature(
                 feature=", ".join(enabled),
                 condition="using an Automodel policy with SingleController",
-                suggestion="use full-parameter text training in bf16 or fp32 with fixed microbatches and TP=1; disable router replay when CP>1.",
+                suggestion="use full-parameter text training in bf16 or fp32 with fixed microbatches and TP=1; disable router replay when CP>1 or the generation backend is not vLLM.",
             )
 
     # sft v2 policy backend
@@ -206,7 +210,7 @@ def _check_automodel(
             ),
             "automodel_cfg.lora_cfg.enabled": lora_enabled,
             "draft.enabled": draft is not None and draft.enabled,
-            "router_replay.enabled": router_replay and router_replay["enabled"],
+            "router_replay.enabled": is_router_replay_enabled,
             "reward_model_cfg.enabled": reward_model and reward_model["enabled"],
             "quant_cfg": policy.get("quant_cfg") is not None,
             "generation.colocated.enabled=false": generation is not None
