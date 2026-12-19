@@ -26,7 +26,8 @@ from nemo_rl.algorithms.rm import (
     _initial_rm_save_state,
     rm_train,
 )
-from nemo_rl.config import EntryPoint, check_unsupported_feature
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
 from nemo_rl.utils.checkpoint import CheckpointingConfig
 

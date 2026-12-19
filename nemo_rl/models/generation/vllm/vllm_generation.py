@@ -447,7 +447,7 @@ class VllmGeneration(GenerationInterface):
         env_vars = {}
         # User-supplied per-recipe env vars (e.g. vllm_cfg.env_vars in the yaml).
         # Scoped to this generation config so it does not impact other test cases.
-        for k, v in self.cfg["vllm_cfg"].get("env_vars", {}).items():
+        for k, v in (self.cfg["vllm_cfg"].get("env_vars") or {}).items():
             env_vars[str(k)] = str(v)
         # Explicitly set NCCL_CUMEM_ENABLE to 1 to avoid the P2P initialization error for PyNCCLCommunicator.
         # See https://github.com/NVIDIA-NeMo/RL/issues/564 for more details.
