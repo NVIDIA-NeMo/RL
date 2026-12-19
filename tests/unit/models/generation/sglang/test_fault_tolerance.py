@@ -1160,6 +1160,56 @@ def test_stopping_fault_tolerance_during_a_refit_probe_starts_no_engine(
     assert [type(exc) for exc in errors] == [RuntimeError]
 
 
+def test_stopping_fault_tolerance_during_engine_creation_shuts_that_engine_down(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_ray: _FakeRay,
+    monitor_factory: Callable[..., RolloutHealthMonitor],
+) -> None:
+    """Teardown lands while a refit thread is still creating a replacement actor."""
+    gen = _make_generation(None)
+    del gen._recover
+    gen.needs_offload = False
+    _stub_engine_boot(monkeypatch, fake_ray, gen)
+    boot = sglang_generation.SGLangGenerationWorker.options().remote
+    creating, release = threading.Event(), threading.Event()
+    created: list[_FakeEngine] = []
+
+    def slow_boot(*args: object, **kwargs: object) -> _FakeEngine:
+        creating.set()
+        release.wait(WAIT_TIMEOUT)
+        created.append(boot(*args, **kwargs))
+        return created[-1]
+
+    monkeypatch.setattr(
+        sglang_generation,
+        "SGLangGenerationWorker",
+        SimpleNamespace(options=lambda **options: SimpleNamespace(remote=slow_boot)),
+    )
+    monkeypatch.setattr(
+        fault_tolerance.requests,
+        "get",
+        MagicMock(side_effect=requests.ConnectionError("no router in this test")),
+    )
+    survivor = _FakeEngine()
+    gen.all_engines = [None, survivor]
+    gen._health_monitor = monitor_factory(gen)
+
+    thread = threading.Thread(target=gen.recover_updatable_engines)
+    thread.start()
+    assert creating.wait(WAIT_TIMEOUT)
+    stopper = threading.Thread(target=gen.stop_fault_tolerance)
+    stopper.start()
+    # Without the start lock, stop returns here, before the new engine is stored.
+    stopper.join(0.5)
+    release.set()
+    stopper.join(WAIT_TIMEOUT)
+    thread.join(WAIT_TIMEOUT)
+
+    assert not stopper.is_alive() and not thread.is_alive()
+    assert gen.all_engines == [None, survivor]
+    assert len(created) == 1 and fake_ray.killed == created
+
+
 def test_a_copy_pickled_after_fault_tolerance_stops_can_restart_engines(
     monkeypatch: pytest.MonkeyPatch, fake_ray: _FakeRay
 ) -> None:
