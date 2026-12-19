@@ -210,7 +210,6 @@ def test_dynamic_batching_supported(config, streaming, context_parallel_size):
         ("policy.dynamic_batching.logprob_mb_tokens", 1, "logprob_mb_tokens"),
         ("policy.max_total_sequence_length", 1025, "padded"),
         ("policy.sequence_packing.enabled", True, "sequence_packing"),
-        ("grpo.use_dynamic_sampling", True, "use_dynamic_sampling"),
     ],
 )
 def test_dynamic_unsupported_combinations(config, path, value, error):
@@ -422,8 +421,10 @@ def test_pipeline_parallel_preallocation_checks(config, mutate, match):
 
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
-def test_dapo_supported(config: dict[str, Any], streaming: bool) -> None:
+@pytest.mark.parametrize("dynamic", [False, True], ids=["fixed", "dynamic"])
+def test_dapo_supported(config: dict[str, Any], streaming: bool, dynamic: bool) -> None:
     config["grpo"]["use_dynamic_sampling"] = True
+    config["policy"]["dynamic_batching"]["enabled"] = dynamic
     config["policy"].update(train_micro_batch_size=1, logprob_batch_size=1)
     if streaming:
         config["async_rl"]["min_groups_for_streaming_train"] = 1
