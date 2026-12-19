@@ -97,7 +97,8 @@ from nemo_rl.algorithms.utils import (
     calculate_trivial_reward_distributions,
     mask_filtered_logprobs_outside_tokens,
 )
-from nemo_rl.config import EntryPoint, check_unsupported_feature
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.config.validation.unsupported_checks.algo import check_grpo
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.config.validation.unsupported_checks.other import check_other
