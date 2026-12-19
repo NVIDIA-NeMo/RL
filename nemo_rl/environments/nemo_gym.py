@@ -3879,7 +3879,7 @@ class NemoGymShardSet:
                 print(f"Failed to release the NeMo-Gym placement group: {error}")
             self.placement_group = None
 
-    async def check_health(self, timeout_s: float) -> list[str]:
+    async def check_health(self, timeout_s: float) -> dict[str, str]:
         """Ask every actor of the set whether its Gym servers are alive.
 
         The actors are asked concurrently and each call has its own timeout. The check
@@ -3890,9 +3890,10 @@ class NemoGymShardSet:
             timeout_s: Seconds each actor has to answer.
 
         Returns:
-            One message per actor that raised or did not answer in time, in the order of
-            ``all_handles``. Each message names the actor by its instance label. The
-            list is empty when every actor answered without raising.
+            The message of each actor that raised or did not answer in time, keyed by
+            its instance label, in the order of ``all_handles``. Each message also names
+            the actor by that label. The mapping is empty when every actor answered
+            without raising.
         """
 
         async def check_actor(actor: Any) -> str | None:
@@ -3919,10 +3920,13 @@ class NemoGymShardSet:
                 )
             return None
 
-        results = await asyncio.gather(
-            *(check_actor(actor) for actor in self.all_handles)
-        )
-        return [problem for problem in results if problem is not None]
+        actors = self.all_handles
+        results = await asyncio.gather(*(check_actor(actor) for actor in actors))
+        return {
+            self.instance_label(actor): problem
+            for actor, problem in zip(actors, results)
+            if problem is not None
+        }
 
 
 def _shard_instances(plan: ShardPlan) -> List[tuple[ShardSpec, int]]:
