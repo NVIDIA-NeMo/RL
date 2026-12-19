@@ -211,8 +211,10 @@ def test_replay_moe_layer_layout_with_missing_route_fallback():
         original_batch_size=1,
         original_seq_len=3,
     )
-    with microbatch_replay_context(gates, microbatch, cp_sharder=None):
+    with microbatch_replay_context(gates, microbatch, cp_sharder=None) as keep_live:
         first, second = _apply_all(model)
+    assert keep_live.shape == (3, 2, 1)
+    assert (~keep_live).sum().item() == 5
     assert torch.equal(first, torch.tensor([[7, 8], [2, 3], [13, 14]]))
     assert torch.equal(second, torch.tensor([[9, 10], [11, 12], [15, 16]]))
     # Outside the context the gates select live again.

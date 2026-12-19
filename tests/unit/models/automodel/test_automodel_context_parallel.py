@@ -133,8 +133,11 @@ def _real_cp_sharder_worker(rank: int, world_size: int, init_file: str) -> None:
         )
         live = torch.tensor([24, 25])
         gates = router_replay_gates(gate)
-        with microbatch_replay_context(gates, microbatch, cp_sharder=sharder):
+        with microbatch_replay_context(
+            gates, microbatch, cp_sharder=sharder
+        ) as keep_live:
             replayed = gate.router_replay.apply(live.expand(8, 2)).reshape(2, 4, 2)
+        assert (~keep_live).sum().item() == (4 if rank == 0 else 6)
         if rank == 0:
             expected = torch.cat((routes[:, :2, 0], live.expand(2, 2, 2)), dim=1)
         else:
