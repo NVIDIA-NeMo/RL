@@ -139,7 +139,7 @@ loss_fn:
   # Opt-in single-forward Megatron GRPO: apply the threshold during training
   # and normalize gradients over survivors before the optimizer step.
   seq_logprob_error_in_loss: false
-  use_kl_in_reward: false  # Reinforce++: add KL penalty to reward instead of loss
+  use_kl_in_reward: false  # Apply the KL penalty to the advantage (GRPO/GDPO/Reinforce++) instead of the loss
   # Disable PPO ratio (curr_logprobs - prev_logprobs).exp(); falls back to REINFORCE-style
   # surrogate loss. Used by REINFORCE/RLOO. See https://arxiv.org/abs/2402.14740
   disable_ppo_ratio: false
