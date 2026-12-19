@@ -68,16 +68,15 @@ class EnvironmentInterface(abc.ABC, Generic[MetadataT]):
                     {"role": "user", "content": "problem"},
                     {"role": "assistant", "content": "response"},
                   ]
-                  but if this were a code environment
-                  with feedback, it would be:
+                  A multi-turn log can include feedback between responses.
                   [
                     {"role": "user", "content": "problem"},
                     {"role": "assistant", "content": "response"},
-                    {"role": "user", "content": "code result"},
+                    {"role": "user", "content": "feedback"},
                     {"role": "assistant", "content": "model response"},
                   ]
-        metadata:     batch of whatever the environment needs to keep track of. I.e.
-                      math solutions, code unit tests, or agent states. Can be None if episode terminated.
+        metadata:     Per-sample state, such as math solutions or agent states.
+                      Can be None after the episode ends.
 
         Returns:
         - EnvironmentReturn NamedTuple containing observations, metadata, next_stop_strings, rewards, and terminateds flags.

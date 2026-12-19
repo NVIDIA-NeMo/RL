@@ -31,7 +31,7 @@ def mock_registry():
         "nemo_rl.models.policy.workers.automodel_policy_worker.AutomodelPolicyWorker": "uv run --group vllm",
         "nemo_rl.models.policy.workers.megatron_policy_worker.MegatronPolicyWorker": "uv run --group mcore",
         "nemo_rl.environments.math_environment.MathEnvironment": "python",
-        "nemo_rl.environments.code_environment.CodeEnvironment": "python",
+        "nemo_rl.environments.vlm_environment.VLMEnvironment": "python",
     }
 
 
@@ -228,7 +228,7 @@ class TestPrefetchVenvs:
             assert "MegatronPolicyWorker" in captured.out
             # Verify skipped env names are listed
             assert "MathEnvironment" in captured.out
-            assert "CodeEnvironment" in captured.out
+            assert "VLMEnvironment" in captured.out
             # "Skipped (filtered out)" should not appear when no filters
             assert "Skipped (filtered out)" not in captured.out
 
