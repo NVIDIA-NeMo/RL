@@ -64,11 +64,6 @@ def validate_router_replay_config(config: PolicyConfig) -> None:
     if not megatron_cfg.get("enabled", False):
         raise ValueError("router_replay.enabled requires the Megatron policy backend.")
 
-    vpp_size = megatron_cfg.get("virtual_pipeline_model_parallel_size")
-    if vpp_size not in (None, 1):
-        raise ValueError(
-            "router_replay.enabled does not support virtual pipeline parallelism yet."
-        )
     if generation.get("backend") == "megatron":
         _validate_megatron_generation_router_replay_config(config)
     _install_missing_route_fallback_patch()

@@ -12,14 +12,317 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
 from pydantic import BaseModel
 
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
+    get_draft_config,
     get_policy_configs,
     is_automodel_enabled,
     is_megatron_enabled,
 )
+from nemo_rl.models import policy as policy_schema
+
+
+def _check_automodel(
+    config: BaseModel,
+    policy: policy_schema.PolicyConfig,
+    *,
+    path: str,
+    entrypoint: EntryPoint,
+) -> None:
+    """Check Automodel pipeline, packing and adapter requirements."""
+    automodel = policy["automodel_cfg"]
+    assert is_automodel_enabled(automodel)
+
+    # resolve config
+    pp_size = automodel.get("pipeline_parallel_size", 1)
+    pipeline = automodel.get("pipeline")
+    if isinstance(pipeline, dict):
+        pipeline = policy_schema.AutomodelPipelineConfig.model_validate(pipeline)
+    packing = policy.get("sequence_packing")
+    packing_enabled = bool(packing and packing["enabled"])
+    automodel_kwargs = automodel.get("automodel_kwargs") or {}
+    attn_implementation = automodel_kwargs.get(
+        "attn_implementation", "flash_attention_2"
+    )
+    precision = policy.get("precision")
+    lora = automodel.get("lora_cfg")
+    draft = get_draft_config(policy)
+    reward_model = policy.get("reward_model_cfg")
+
+    # value head
+    if path == "value" and (
+        not reward_model
+        or not reward_model["enabled"]
+        or reward_model["reward_model_type"] != "regression"
+    ):
+        raise ValueError(
+            "Automodel value models require value.reward_model_cfg.enabled=true "
+            "and value.reward_model_cfg.reward_model_type='regression'."
+        )
+
+    # precision
+    if precision is not None and precision not in (
+        "float32",
+        "float16",
+        "bfloat16",
+    ):
+        raise ValueError(f"Unknown precision for {path}: {precision}")
+
+    # pipeline parallelism
+    if pp_size < 1:
+        raise ValueError(
+            f"{path}.automodel_cfg.pipeline_parallel_size must be >= 1, got {pp_size}."
+        )
+    if pp_size > 1 and path != "value":
+        if pipeline is None:
+            raise ValueError(
+                f"PP > 1 requires {path}.automodel_cfg.pipeline.microbatches_per_step."
+            )
+        if pipeline.microbatches_per_step < pp_size:
+            raise ValueError(
+                f"{path}.automodel_cfg.pipeline.microbatches_per_step="
+                f"{pipeline.microbatches_per_step} must be >= pipeline_parallel_size={pp_size}."
+            )
+        if "defer_fsdp_grad_sync" not in automodel:
+            raise ValueError(
+                f"PP > 1 requires {path}.automodel_cfg.defer_fsdp_grad_sync to be set "
+                "explicitly (false is recommended)."
+            )
+        if (
+            "logprob_batch_size" in policy
+            and policy["logprob_batch_size"] != policy["train_micro_batch_size"]
+        ):
+            raise ValueError(
+                f"PP > 1 requires {path}.logprob_batch_size ({policy['logprob_batch_size']}) "
+                f"to equal {path}.train_micro_batch_size ({policy['train_micro_batch_size']})."
+            )
+
+    # automodel pipeline buffers use the training microbatch size
+    if entrypoint == EntryPoint.SFT and path == "policy" and pp_size > 1:
+        if config.sft.val_micro_batch_size != policy["train_micro_batch_size"]:
+            raise ValueError(
+                "policy.automodel_cfg.pipeline_parallel_size > 1 requires "
+                "sft.val_micro_batch_size to equal policy.train_micro_batch_size, got "
+                f"{config.sft.val_micro_batch_size} and {policy['train_micro_batch_size']}."
+            )
+
+    # sequence packing
+    if packing_enabled:
+        if precision is not None and precision not in ("float16", "bfloat16"):
+            raise ValueError(
+                f"{path}.sequence_packing requires precision='float16' or 'bfloat16' "
+                "because FlashAttention does not support float32 inputs."
+            )
+        if attn_implementation != "flash_attention_2":
+            raise ValueError(
+                f"{path}.sequence_packing requires attn_implementation='flash_attention_2', "
+                f"but the recipe set automodel_kwargs.attn_implementation={attn_implementation}."
+            )
+
+    # lora warm start
+    if lora and lora.get("restore_from") and not lora["enabled"]:
+        raise ValueError(
+            f"{path}.automodel_cfg.lora_cfg.restore_from is set but "
+            f"{path}.automodel_cfg.lora_cfg.enabled is false. Enable LoRA to warm start from an adapter checkpoint."
+        )
+
+    # dflash has no confidence head
+    if (
+        draft
+        and draft.enabled
+        and draft.speculator_type == "dflash"
+        and draft.confidence_loss_alpha != 0
+    ):
+        raise ValueError(
+            f"{path}.draft.speculator_type=dflash requires {path}.draft.confidence_loss_alpha=0."
+        )
+
+    # draft initialization
+    if draft and draft.enabled and draft.model_name is None:
+        raise ValueError(
+            f"{path}.draft.speculator_type={draft.speculator_type} requires a "
+            f"pretrained draft checkpoint. Set {path}.draft.model_name."
+        )
+
+
+def _check_megatron(
+    policy: policy_schema.PolicyConfig, *, path: str, entrypoint: EntryPoint
+) -> None:
+    """Check Megatron training settings before building the model."""
+    megatron = policy["megatron_cfg"]
+    assert is_megatron_enabled(megatron)
+
+    # resolve config
+    tp_enabled = megatron.get("tensor_model_parallel_size", 1) > 1
+    cp_enabled = megatron.get("context_parallel_size", 1) > 1
+    packing = policy.get("sequence_packing")
+    packing_enabled = bool(packing and packing["enabled"])
+    overrides = megatron.get("model_overrides")
+    rope_scaling = (policy.get("hf_config_overrides") or {}).get("rope_scaling") or {}
+    optimizer = megatron.get("optimizer")
+    chunk_size = policy.get("logprob_chunk_size")
+    chunking_enabled = chunk_size is not None and chunk_size > 0
+    generation = policy.get("generation")
+    peft = megatron.get("peft")
+    fp8 = megatron.get("fp8_cfg")
+    fp4 = megatron.get("fp4_cfg")
+    if isinstance(fp4, dict):
+        fp4 = policy_schema.Fp4Config.model_validate(fp4)
+    offload_modules = megatron.get("offload_modules")
+
+    # context parallelism
+    if cp_enabled and not packing_enabled:
+        raise ValueError(
+            f"Megatron context parallelism requires {path}.sequence_packing.enabled=true."
+        )
+
+    # inference-optimized layers
+    if (
+        megatron.get("transformer_impl") == "inference_optimized"
+        and tp_enabled
+        and not megatron["sequence_parallel"]
+    ):
+        raise ValueError(
+            "transformer_impl=inference_optimized requires sequence parallelism "
+            f"with TP>1. Set {path}.megatron_cfg.sequence_parallel=true."
+        )
+
+    # model overrides
+    if overrides:
+        first_class_fields = (
+            set(policy_schema.MegatronConfig.__annotations__) | set(megatron)
+        ) - {"model_overrides"}
+        conflicts = sorted(set(overrides) & first_class_fields)
+        if conflicts:
+            conflict_paths = ", ".join(
+                f"{path}.megatron_cfg.model_overrides.{name} conflicts with "
+                f"{path}.megatron_cfg.{name}"
+                for name in conflicts
+            )
+            raise ValueError(
+                f"{conflict_paths}. Set the first-class field directly instead."
+            )
+
+    # yarn
+    if rope_scaling.get("rope_type") == "yarn":
+        required_fields = (
+            "factor",
+            "rope_theta",
+            "original_max_position_embeddings",
+            "truncate",
+            "beta_fast",
+            "beta_slow",
+            "mscale",
+            "mscale_all_dim",
+        )
+        missing = [field for field in required_fields if field not in rope_scaling]
+        if missing:
+            raise ValueError(
+                f"YaRN requires the following fields in {path}.hf_config_overrides.rope_scaling: {missing}."
+            )
+
+    # peft warm start
+    if peft and peft.get("restore_from") and not peft["enabled"]:
+        raise ValueError(
+            f"{path}.megatron_cfg.peft.restore_from is set but {path}.megatron_cfg.peft.enabled "
+            "is false. Enable PEFT to warm start from an adapter checkpoint."
+        )
+
+    # fp32 lm head
+    if megatron.get("fp32_lm_head") and megatron.get("use_fused_linear_logprobs"):
+        raise ValueError(
+            f"{path}.megatron_cfg.fp32_lm_head has no effect with "
+            "use_fused_linear_logprobs=true because the fused kernel bypasses "
+            "the output layer. Disable one of them."
+        )
+
+    # low precision training
+    if fp4 and fp4.enabled:
+        if fp8 and fp8["enabled"]:
+            raise ValueError(
+                f"{path}.megatron_cfg.fp8_cfg and fp4_cfg cannot both be enabled."
+            )
+        if fp4.fp4 is None:
+            raise ValueError(
+                f"Set {path}.megatron_cfg.fp4_cfg.fp4 when FP4 is enabled."
+            )
+
+    # activation offloading
+    if megatron.get("fine_grained_activation_offloading") and (
+        not isinstance(offload_modules, list) or not offload_modules
+    ):
+        raise ValueError(
+            f"{path}.megatron_cfg.offload_modules must be a non-empty list when "
+            "fine_grained_activation_offloading is true."
+        )
+
+    # optimizer cpu offloading
+    if optimizer and optimizer.get("optimizer_cpu_offload"):
+        if not 0 < optimizer["optimizer_offload_fraction"] <= 1:
+            raise ValueError(
+                f"{path}.megatron_cfg.optimizer.optimizer_cpu_offload=True requires 0 < optimizer_offload_fraction <= 1"
+            )
+        if not optimizer["use_distributed_optimizer"]:
+            raise ValueError(
+                f"{path}.megatron_cfg.optimizer.optimizer_cpu_offload=True requires use_distributed_optimizer=True"
+            )
+        if optimizer["optimizer"] not in {"adam", "sgd"}:
+            raise ValueError(
+                f"{path}.megatron_cfg.optimizer.optimizer_cpu_offload=True requires optimizer to be adam or sgd"
+            )
+    elif optimizer and optimizer.get("overlap_cpu_optimizer_d2h_h2d"):
+        raise ValueError(
+            f"{path}.megatron_cfg.optimizer.overlap_cpu_optimizer_d2h_h2d=True requires optimizer_cpu_offload=True"
+        )
+
+    # logprob chunking
+    if chunking_enabled and not megatron.get("defer_fp32_logits"):
+        raise ValueError(
+            f"{path}.megatron_cfg.defer_fp32_logits must be True if logprob_chunk_size is set"
+        )
+
+    # logits storage reuse
+    if megatron.get("reuse_logits_storage"):
+        if not (
+            packing
+            and packing["enabled"]
+            and packing.get("fuse_loss")
+            and chunking_enabled
+        ):
+            raise ValueError(
+                f"{path}.megatron_cfg.reuse_logits_storage=true requires "
+                "sequence_packing.enabled=true, sequence_packing.fuse_loss=true and "
+                f"a positive {path}.logprob_chunk_size"
+            )
+        if generation and (
+            (generation["top_k"] is not None and generation["top_k"] > 0)
+            or (generation["top_p"] is not None and generation["top_p"] != 1.0)
+        ):
+            raise ValueError(
+                f"{path}.megatron_cfg.reuse_logits_storage=true does not apply with "
+                f"training top-k/top-p filtering. Set {path}.generation.top_k=null "
+                f"and {path}.generation.top_p=1.0, or disable the reuse."
+            )
+
+    # zero train-gen mismatch
+    if (
+        entrypoint == EntryPoint.GRPO
+        and path == "policy"
+        and (
+            megatron.get("zero_train_gen_mismatch")
+            or megatron.get("batch_invariant_mode")
+        )
+    ):
+        # zero_train_gen_mismatch imports config through generation
+        from nemo_rl.models.megatron.zero_train_gen_mismatch import (
+            validate_zero_train_gen_kl,
+        )
+
+        validate_zero_train_gen_kl(policy, check_environment=False)
 
 
 def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
@@ -37,6 +340,9 @@ def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         # resolve config
         megatron_enabled = is_megatron_enabled(megatron)
         automodel_enabled = is_automodel_enabled(automodel)
+        dynamic_batching = policy.get("dynamic_batching")
+        packing = policy.get("sequence_packing")
+        draft = get_draft_config(policy)
 
         # training backend selection
         if megatron_enabled == automodel_enabled:
@@ -45,33 +351,25 @@ def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 f"{path}.automodel_cfg.enabled must be true."
             )
 
-        # zero train-gen mismatch
+        # dispatch checks
+        if megatron_enabled:
+            _check_megatron(policy, path=path, entrypoint=entrypoint)
+        else:
+            _check_automodel(config, policy, path=path, entrypoint=entrypoint)
+
+        # dynamic batching and sequence packing
         if (
-            entrypoint == EntryPoint.GRPO
-            and path == "policy"
-            and megatron_enabled
-            and (
-                megatron.get("zero_train_gen_mismatch")
-                or megatron.get("batch_invariant_mode")
-            )
+            dynamic_batching
+            and dynamic_batching["enabled"]
+            and packing
+            and packing["enabled"]
         ):
-            # zero_train_gen_mismatch imports config through generation
-            from nemo_rl.models.megatron.zero_train_gen_mismatch import (
-                validate_zero_train_gen_kl,
+            raise ValueError(
+                f"{path}.dynamic_batching and {path}.sequence_packing cannot both be enabled."
             )
 
-            validate_zero_train_gen_kl(policy, check_environment=False)
-
-        # automodel pipeline buffers use the training microbatch size
-        if (
-            entrypoint == EntryPoint.SFT
-            and path == "policy"
-            and automodel_enabled
-            and automodel.get("pipeline_parallel_size", 1) > 1
-        ):
-            if config.sft.val_micro_batch_size != policy["train_micro_batch_size"]:
-                raise ValueError(
-                    "policy.automodel_cfg.pipeline_parallel_size > 1 requires "
-                    "sft.val_micro_batch_size to equal policy.train_micro_batch_size, got "
-                    f"{config.sft.val_micro_batch_size} and {policy['train_micro_batch_size']}."
-                )
+        # draft optimizer
+        if draft and draft.speculator_type == "eagle3" and draft.optimizer:
+            optimizer = draft.optimizer
+            if optimizer.min_lr is not None and optimizer.min_lr > optimizer.lr:
+                raise ValueError(f"{path}.draft.optimizer.min_lr must not exceed lr.")

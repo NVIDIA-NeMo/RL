@@ -436,21 +436,6 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         estimator = ppo.adv_estimator
         megatron = policy.get("megatron_cfg") if policy else None
         megatron_enabled = is_megatron_enabled(megatron)
-        value = getattr(config, "value", None)
-        value_megatron = value.get("megatron_cfg") if value else None
-        value_megatron_enabled = is_megatron_enabled(value_megatron)
-        value_packing = value.get("sequence_packing") if value else None
-
-        # the Megatron critic splits and reassembles CP shards per packed sequence
-        if (
-            value_megatron_enabled
-            and value_megatron.get("context_parallel_size", 1) > 1
-            and not (value_packing and value_packing["enabled"])
-        ):
-            raise ValueError(
-                "Context parallelism (CP>1) for the Megatron PPO value model requires "
-                "value.sequence_packing.enabled=true."
-            )
 
         # forcing the ratio to one removes the trust region on later epochs
         if loss_fn.force_on_policy_ratio and ppo.ppo_epochs != 1:

@@ -175,17 +175,6 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                 "reserved_http_server_ports is only supported by the Megatron "
                 "worker (policy.megatron_cfg.enabled=true)."
             )
-        if (
-            automodel_enabled
-            and draft_config is not None
-            and draft_config.enabled
-            and draft_config.model_name is None
-        ):
-            raise ValueError(
-                f"policy.draft.speculator_type={draft_config.speculator_type} requires a "
-                "pretrained draft checkpoint; set policy.draft.model_name "
-                "(from-scratch draft init is not supported)."
-            )
         if megatron_enabled:
             worker_builder_cls_fqn = resolve_policy_worker_cls(
                 "nemo_rl.models.policy.workers.megatron_policy_worker.MegatronPolicyWorker",
@@ -362,9 +351,6 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                 ],
                 "max_tokens_per_microbatch": 0,  # Override this in each different call (presumably different sizes)
             }
-            assert not config["sequence_packing"]["enabled"], (
-                "Dynamic Batching is exclusive of Sequence Packing. Please disable Sequence Packing to use Dynamic Batching"
-            )
         else:
             self.use_dynamic_batches = False
 
@@ -403,9 +389,6 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                 self.sequence_packing_args["max_sequences_per_bin"] = (
                     max_sequences_per_bin
                 )
-            assert not config["dynamic_batching"]["enabled"], (
-                "Sequence Packing is exclusive of Dynamic Batching. Please disable Dynamic Batching"
-            )
         else:
             self.use_sequence_packing = False
 

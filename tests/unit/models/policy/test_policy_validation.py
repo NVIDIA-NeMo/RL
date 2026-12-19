@@ -26,6 +26,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from nemo_rl.algorithms.grpo import MasterConfig
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.policy import check_policy
 from nemo_rl.models.generation.vllm.config import LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR
 from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.models.policy.lm_policy import Policy
@@ -199,6 +202,21 @@ def create_megatron_config(
     }
 
 
+@pytest.mark.parametrize(
+    "make_policy", [create_automodel_config, create_megatron_config]
+)
+def test_dynamic_batching_conflicts_with_sequence_packing(make_policy):
+    policy = make_policy("test-model", tp=1)
+    policy["precision"] = "bfloat16"
+    policy["sequence_packing"]["enabled"] = True
+    with pytest.raises(
+        ValueError, match="policy.dynamic_batching and policy.sequence_packing"
+    ):
+        check_policy(
+            MasterConfig.model_construct(policy=policy), entrypoint=EntryPoint.GRPO
+        )
+
+
 def set_vllm_generation(
     config: PolicyConfig, vllm_cfg_overrides: dict[str, object]
 ) -> PolicyConfig:
@@ -355,36 +373,19 @@ def test_policy_rejects_head_dtype_hf_override(where):
     worker_group.assert_not_called()
 
 
-def test_policy_rejects_megatron_fp32_lm_head_with_fused_logprobs():
+@pytest.mark.parametrize("with_generation", [True, False])
+def test_policy_rejects_megatron_fp32_lm_head_with_fused_logprobs(with_generation):
     config = create_megatron_config("test-model", tp=1)
     config["megatron_cfg"]["fp32_lm_head"] = True
     config["megatron_cfg"]["use_fused_linear_logprobs"] = True
-    set_vllm_generation(config, {"fp32_lm_head": True})
-
-    with (
-        patch("nemo_rl.models.policy.lm_policy.RayWorkerGroup") as worker_group,
-        pytest.raises(ValueError, match="use_fused_linear_logprobs"),
-    ):
-        Policy(
-            cluster=create_mock_cluster(world_size=1),
-            config=config,
-            tokenizer=create_mock_tokenizer(),
-        )
-
-    worker_group.assert_not_called()
-
-
-def test_validate_fp32_lm_head_rejects_fused_logprobs_without_generation():
-    from nemo_rl.models.policy.utils import validate_fp32_lm_head_config
-
-    config = create_megatron_config("test-model", tp=1)
-    del config["generation"]
-    config["megatron_cfg"]["fp32_lm_head"] = True
-    config["megatron_cfg"]["use_fused_linear_logprobs"] = True
+    if with_generation:
+        set_vllm_generation(config, {"fp32_lm_head": True})
+    else:
+        del config["generation"]
 
     with pytest.raises(ValueError, match="use_fused_linear_logprobs"):
-        validate_fp32_lm_head_config(
-            config, megatron_enabled=True, automodel_enabled=False
+        check_policy(
+            MasterConfig.model_construct(policy=config), entrypoint=EntryPoint.GRPO
         )
 
 

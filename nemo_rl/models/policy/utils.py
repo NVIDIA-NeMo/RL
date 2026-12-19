@@ -181,53 +181,10 @@ def validate_automodel_pipeline_policy_config(
     *,
     is_vlm: bool,
 ) -> None:
-    """Reject unsupported PP policy settings before allocating workers.
-
-    Args:
-        config: Policy configuration dictionary.
-        is_vlm: Whether multimodal/VLM processing is enabled.
-
-    Raises:
-        ValueError: If ``pipeline_parallel_size`` or an associated PP setting is invalid.
-    """
-    from nemo_rl.models.policy import AutomodelPipelineConfig
-
-    automodel_cfg = cast("AutomodelConfig", config["automodel_cfg"])
-    pp_size = automodel_cfg["pipeline_parallel_size"]
-    if pp_size < 1:
-        raise ValueError(
-            f"policy.automodel_cfg.pipeline_parallel_size must be >= 1, got {pp_size}."
-        )
-    if pp_size == 1:
+    """Reject unsupported PP settings on the driver before creating workers."""
+    automodel = cast("AutomodelConfig", config["automodel_cfg"])
+    if automodel["pipeline_parallel_size"] == 1:
         return
-
-    if "pipeline" not in automodel_cfg:
-        raise ValueError(
-            "PP > 1 requires policy.automodel_cfg.pipeline.microbatches_per_step."
-        )
-    pipeline_cfg = AutomodelPipelineConfig.model_validate(automodel_cfg["pipeline"])
-    if pipeline_cfg.microbatches_per_step < pp_size:
-        raise ValueError(
-            "policy.automodel_cfg.pipeline.microbatches_per_step="
-            f"{pipeline_cfg.microbatches_per_step} must be >= "
-            f"pipeline_parallel_size={pp_size}."
-        )
-
-    if "defer_fsdp_grad_sync" not in automodel_cfg:
-        raise ValueError(
-            "PP > 1 requires policy.automodel_cfg.defer_fsdp_grad_sync to be set "
-            "explicitly (false is recommended)."
-        )
-
-    if (
-        "logprob_batch_size" in config
-        and config["logprob_batch_size"] != config["train_micro_batch_size"]
-    ):
-        raise ValueError(
-            "PP > 1 requires policy.logprob_batch_size "
-            f"({config['logprob_batch_size']}) to equal "
-            f"policy.train_micro_batch_size ({config['train_micro_batch_size']})."
-        )
 
     if is_vlm:
         raise ValueError("PP > 1 does not support multimodal (VLM) models.")
@@ -294,17 +251,6 @@ def validate_fp32_lm_head_config(
     if megatron_fp32_value not in (None, True, False):
         raise ValueError("policy.megatron_cfg.fp32_lm_head must be true or false.")
     megatron_fp32 = bool(megatron_fp32_value)
-
-    if (
-        megatron_fp32
-        and megatron_cfg is not None
-        and megatron_cfg.get("use_fused_linear_logprobs")
-    ):
-        raise ValueError(
-            "policy.megatron_cfg.fp32_lm_head has no effect with "
-            "use_fused_linear_logprobs=true (the fused linear+CE kernel bypasses "
-            "output_layer). Disable one of them."
-        )
 
     generation_config = config.get("generation")
     if generation_config is None:
