@@ -146,13 +146,19 @@ class ObjectiveReduction:
         return None
 
     def local_counts(
-        self, data: Mapping[str, torch.Tensor]
+        self,
+        data: Mapping[str, torch.Tensor],
+        *,
+        loss_token_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Count sequence, token and objective mass before packing/CP splitting."""
         sample_mask = data["sample_mask"].float()
-        if "token_mask" in data:
+        # Same-position losses can supply an aligned mask that includes column zero.
+        if loss_token_mask is None and "token_mask" in data:
+            loss_token_mask = data["token_mask"][:, 1:]
+        if loss_token_mask is not None:
             valid_tokens_per_response = (
-                data["token_mask"][:, 1:].sum(-1, dtype=torch.float32) * sample_mask
+                loss_token_mask.sum(-1, dtype=torch.float32) * sample_mask
             )
         else:
             # Preserve legacy losses that count every input position without a mask.
