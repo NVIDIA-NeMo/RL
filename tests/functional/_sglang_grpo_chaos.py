@@ -14,9 +14,11 @@
 
 """Real GRPO fault injection; no replacement of the trainer or production methods.
 
-Two colocated GPUs host two TP=1 SGLang engines and the Automodel trainer. The
-observer attaches to whichever Ray cluster the training joined or started.
-The six engine-only fault-tolerance pytest cases remain in L0.
+In grpo_sglang_fault_tolerance_chaos.sh two colocated GPUs host two TP=1 SGLang
+engines and the Automodel trainer. In grpo_sc_sglang_fault_tolerance_chaos.sh the
+SingleController runs the Megatron trainer on one GPU and two TP=1 engines on two
+others. The observer attaches to whichever Ray cluster the training joined or started.
+The engine-only fault-tolerance pytest cases remain in L0.
 """
 
 import argparse
@@ -67,7 +69,12 @@ class ReplacementReceipt:
 
 
 def completed_steps(log: str) -> list[int]:
-    """Count actual training results, not the step banner before generation."""
+    """Count actual training results, not the step banner before generation.
+
+    The SingleController prints neither the banner nor the results block: its
+    actor prints ``train step N/M`` once step N has trained, and Ray forwards
+    that line to the driver's log.
+    """
     current = 0
     completed = []
     for line in log.splitlines():
@@ -76,20 +83,33 @@ def completed_steps(log: str) -> list[int]:
             current = int(banner[1])
         if "📊 Training Results:" in line and current:
             completed.append(current)
+        trained = re.search(r"\btrain step (\d+)/\d+\s+trainer_v=", line)
+        if trained:
+            completed.append(int(trained[1]))
     return completed
 
 
-def engine_endpoints(log: str) -> dict[int, str]:
-    """Read endpoints advertised by the actual actors, not guessed port ranges."""
+def engine_endpoints(log: str) -> dict[tuple[int, str], str]:
+    """Read endpoints advertised by the actual actors, not guessed port ranges.
+
+    Keys are (PID, host): a PID names a process only on its own node.
+    """
     clean = re.sub(r"\x1b\[[0-9;]*m", "", log)
     return {
-        int(pid): f"http://{address}"
+        (int(pid), address.rsplit(":", 1)[0].strip("[]")): f"http://{address}"
         for pid, address in re.findall(
             r"SGLangGenerationWorker pid=(\d+)[^\n]*"
             r"Launch HttpServerEngineAdapter at: (\S+)",
             clean,
         )
     }
+
+
+def router_url(log: str) -> str:
+    """Read the managed router's address from the driver's INFO log line."""
+    match = re.search(r"Router launched at (\S+)", log)
+    assert match, "The training log does not say where the router was launched"
+    return f"http://{match[1]}"
 
 
 def needs_actor_observation(
@@ -125,7 +145,9 @@ def validate_outcome(
 
     assert expect == "survival", f"Unsupported expectation: {expect}"
     assert returncode == 0, f"Training failed with exit code {returncode}"
-    assert replacement is not None, "No replacement received weights and served"
+    assert replacement is not None, (
+        "No replacement was listed by the router with newer weights and served"
+    )
     assert replacement.engine != kill.engine, "Victim was mistaken for replacement"
     assert replacement.weight_version > kill.weight_version, "Stale replacement weights"
     assert replacement.running_requests >= 2, "Replacement never served training"
@@ -142,30 +164,45 @@ def live_engines(log: str) -> list[Engine]:
     import ray._private.state as ray_state
 
     endpoints = engine_endpoints(log)
+    node_id = ray.get_runtime_context().get_node_id()
     engines = []
     for actor in ray_state.actors().values():
         pid = actor.get("Pid", 0)
+        url = endpoints.get((pid, actor["Address"]["IPAddress"]))
         if (
             actor.get("ActorClassName") == "SGLangGenerationWorker"
             and actor.get("State") == "ALIVE"
-            and pid in endpoints
+            and url is not None
         ):
+            assert actor["Address"]["NodeID"] == node_id, (
+                f"Engine {url} runs on another Ray node: the harness finds and "
+                "kills engines by local PID, so they must run on this node"
+            )
             try:
-                engines.append(
-                    Engine(pid, psutil.Process(pid).create_time(), endpoints[pid])
-                )
+                engines.append(Engine(pid, psutil.Process(pid).create_time(), url))
             except psutil.NoSuchProcess:
                 continue
     return engines
 
 
-def serving_state(http: requests.Session, engine: Engine) -> tuple[int, int]:
-    # Pinned SGLang 3003d70f: /model_info exposes the trainer-supplied
-    # weight_version; /get_load reports running + waiting requests per DP rank.
-    info = http.get(f"{engine.url}/model_info", timeout=2)
+def listed_urls(http: requests.Session, router: str) -> set[str]:
+    """Workers the router can route to; data-parallel entries end in ``@rank``."""
+    response = http.get(f"{router}/workers", timeout=2)
+    response.raise_for_status()
+    return {worker["url"].split("@")[0] for worker in response.json()["workers"]}
+
+
+def weight_version(http: requests.Session, url: str) -> int:
+    # Pinned SGLang 3003d70f: /model_info exposes the trainer-supplied weight_version.
+    info = http.get(f"{url}/model_info", timeout=2)
     info.raise_for_status()
     raw_version = info.json()["weight_version"]
-    version = int(raw_version) if str(raw_version).isdigit() else 0
+    return int(raw_version) if str(raw_version).isdigit() else 0
+
+
+def serving_state(http: requests.Session, engine: Engine) -> tuple[int, int]:
+    # Pinned SGLang 3003d70f: /get_load reports running + waiting requests per DP rank.
+    version = weight_version(http, engine.url)
     load = http.get(f"{engine.url}/get_load", timeout=2)
     load.raise_for_status()
     running = sum(row["num_reqs"] - row["num_waiting_reqs"] for row in load.json())
@@ -240,7 +277,10 @@ def run(args: argparse.Namespace) -> None:
     processes: dict[tuple[int, float], psutil.Process] = {}
     kill = None
     replacement = None
-    original_engines: set[Engine] = set()
+    router = ""
+    startup_urls: set[str] = set()
+    admitted_urls: set[str] = set()
+    listing_reads = 0
     log_offset = 0
     deadline = time.monotonic() + args.startup_timeout
     http = requests.Session()
@@ -272,7 +312,6 @@ def run(args: argparse.Namespace) -> None:
                     deadline = time.monotonic() + args.fault_timeout
                 engines = live_engines(log)
                 if kill is None and len(engines) == 2:
-                    original_engines = set(engines)
                     for engine in engines:
                         try:
                             version, running = serving_state(http, engine)
@@ -288,6 +327,10 @@ def run(args: argparse.Namespace) -> None:
                         )
                         capture_children(processes, engine.actor_pid)
                         log_offset = len(log)
+                        router = router_url(log)
+                        # The victim is included: while dying it can still
+                        # answer /model_info with its old weight version.
+                        startup_urls = {e.url for e in engines}
                         kill = KillReceipt(
                             engine, version, running, steps[-1], time.time()
                         )
@@ -306,8 +349,25 @@ def run(args: argparse.Namespace) -> None:
                     and args.expect == "survival"
                     and replacement is None
                 ):
+                    # A replacement may join the router only after its refit.
+                    try:
+                        listed = listed_urls(http, router)
+                        listing_reads += 1
+                    except requests.RequestException:
+                        listed = set()
+                    for url in listed - startup_urls - admitted_urls:
+                        try:
+                            version = weight_version(http, url)
+                        except requests.RequestException:
+                            continue
+                        assert version > kill.weight_version, (
+                            f"Router listed {url} at weight version {version}, "
+                            f"before its refit (the victim had {kill.weight_version})"
+                        )
+                        admitted_urls.add(url)
                     for engine in engines:
-                        if engine in original_engines:
+                        # Wait until the router lists this new URL with newer weights.
+                        if engine.url not in admitted_urls:
                             continue
                         try:
                             version, running = serving_state(http, engine)
@@ -350,6 +410,7 @@ def run(args: argparse.Namespace) -> None:
                 "completed_steps": completed_steps(log),
                 "kill": asdict(kill),
                 "replacement": asdict(replacement) if replacement else None,
+                "listing_reads": listing_reads,
             }
             (exp_dir / "result.json").write_text(json.dumps(summary, indent=2) + "\n")
             print(f"[chaos] PASS: real GRPO {args.expect}", flush=True)

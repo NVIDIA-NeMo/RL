@@ -15,6 +15,7 @@
 import asyncio
 import logging
 import os
+import threading
 from typing import TYPE_CHECKING, Any, AsyncGenerator, Optional, cast
 
 import ray
@@ -42,7 +43,11 @@ from nemo_rl.models.generation.sglang.config import (
 )
 from nemo_rl.models.generation.sglang.fault_tolerance import RolloutHealthMonitor
 from nemo_rl.models.generation.sglang.sglang_router import _start_router
-from nemo_rl.models.generation.sglang.sglang_worker import SGLangGenerationWorker
+from nemo_rl.models.generation.sglang.sglang_worker import (
+    ROUTER_LISTING_GET_TIMEOUT_S,
+    ROUTER_LISTING_TIMEOUT_S,
+    SGLangGenerationWorker,
+)
 from nemo_rl.models.generation.sglang.utils.async_utils import AsyncLoopThread
 from nemo_rl.models.generation.sglang.utils.http_utils import HttpClient
 from nemo_rl.models.generation.sglang.utils.ip_port_utils import (
@@ -65,6 +70,54 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 logger = logging.getLogger(__name__)
 
+# Outlasts ``register_with_router``: requests limits a request's connect and read
+# separately, and the listing loop's last GET can start at its deadline.
+_ROUTER_REGISTRATION_TIMEOUT_S = (
+    2 * ROUTER_LISTING_TIMEOUT_S  # the POST
+    + ROUTER_LISTING_TIMEOUT_S  # the listing deadline
+    + 3 * ROUTER_LISTING_GET_TIMEOUT_S  # its last GET, with slack for the poll sleep
+)
+
+
+def _build_engine_runtime_env() -> dict[str, Any]:
+    """Build the Ray runtime env for the SGLang engine actors from this process.
+
+    It copies this process's environment, so the constructor calls it once, in the
+    driver, and every engine start reuses it; built in the controller actor it would
+    carry that actor's RAY_RAYLET_PID.
+    """
+    # Resolve the SGLang venv ONCE (mirrors the once-per-node RayWorkerBuilder path).
+    runtime_env = make_actor_runtime_env(
+        "nemo_rl.models.generation.sglang.sglang_worker.SGLangGenerationWorker"
+    )
+    runtime_env.update(get_nsight_config_if_pattern_matches("sglang_generation_worker"))
+
+    env_vars = {name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST} | {
+        key: os.environ.get(key, default_val)
+        for key, default_val in {
+            "SGLANG_JIT_DEEPGEMM_PRECOMPILE": "false",
+            "SGL_DISABLE_TP_MEMORY_INBALANCE_CHECK": "true",
+            "SGLANG_DISABLE_TP_MEMORY_INBALANCE_CHECK": "true",
+            "SGLANG_MEMORY_SAVER_CUDA_GRAPH": "true",
+            "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT": "true",
+            "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "false",
+            "SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE": "false",
+        }.items()
+    }
+
+    # Trainer and engine must agree on the NCCL transport; sglang's
+    # scheduler subprocess defaults to NCCL_CUMEM_ENABLE=0.
+    env_vars["NCCL_CUMEM_ENABLE"] = "0"
+
+    # Pass the driver's CUDA device list to every engine. The NOSET flags
+    # keep Ray from replacing it with the devices assigned to the actor.
+    global_cvd = os.environ.get("CUDA_VISIBLE_DEVICES", None)
+    if global_cvd:
+        env_vars["CUDA_VISIBLE_DEVICES"] = global_cvd
+
+    runtime_env["env_vars"] = {**runtime_env["env_vars"], **env_vars}
+    return runtime_env
+
 
 class SGLangGeneration(GenerationInterface):
     """The class to run rollout and convert rollout data to training data.
@@ -78,30 +131,29 @@ class SGLangGeneration(GenerationInterface):
     router + [[p, ..., p] [d, ..., d]] or router + [[tp = 2, ... tp = 2], ..., [tp = 8, ..., tp = 8]]
     """
 
-    # The instance built here owns the engines, router and lock; a copy unpickled in
-    # another process does not (see ``__getstate__``). Class default for shutdown().
+    # The instance built here owns the startup engines, router and lock; a copy
+    # unpickled in another process does not (see ``__getstate__``) and ends the
+    # engines it restarted in ``stop_fault_tolerance``. Class default for shutdown().
     _owns_engines: bool = True
+    # Logical engines ``_recover`` restarted that are not in the router yet.
+    # ``__init__`` does not set it: every instance starts from this class default.
+    _unregistered_engine_ids: frozenset[int] = frozenset()
+    # Set by ``stop_fault_tolerance``; once set, this instance starts no engine,
+    # not even from a refit thread that is still running.
+    _closing: bool = False
 
     @classmethod
     def validate_settings(cls, master_config: "MasterConfig") -> None:
         """Reject SingleController settings SGLang cannot honor.
 
-        The SingleController pickles this handle into its actor, and the
-        RolloutHealthMonitor thread cannot follow it (see ``__getstate__``).
         Fleet health tracks a worker group's shards, which SGLang does not have.
         SGLang workers cannot abort a refit, so a refit deadline is refused too.
         """
         generation_config = cast(SGLangConfig, master_config.policy["generation"])
-        fault_tolerance = SGLangFaultToleranceConfig.model_validate(
+        # Validate the block here so a bad value fails before anything builds.
+        SGLangFaultToleranceConfig.model_validate(
             generation_config["sglang_cfg"]["sglang_fault_tolerance_config"]
         )
-        if fault_tolerance.use_fault_tolerance:
-            raise NotImplementedError(
-                "SGLang fault tolerance is not supported on the SingleController: "
-                "set policy.generation.sglang_cfg.sglang_fault_tolerance_config."
-                "use_fault_tolerance to false. Support is tracked in "
-                "https://github.com/NVIDIA-NeMo/RL/issues/5354."
-            )
         if master_config.async_rl.generation_fleet_health.enabled:
             raise NotImplementedError(
                 "async_rl.generation_fleet_health.enabled=true is not supported with "
@@ -122,6 +174,7 @@ class SGLangGeneration(GenerationInterface):
         # __del__ also runs when validation or resource allocation fails.
         # Establish inert cleanup state before either can raise.
         self._health_monitor: RolloutHealthMonitor | None = None
+        self._engine_start_lock = threading.Lock()
         # Set by ``grpo.setup``; ``refit_policy_generation`` dispatches on it.
         self.weight_synchronizer: WeightSynchronizer | None = None
         self._async_loop: AsyncLoopThread | None = None
@@ -130,7 +183,8 @@ class SGLangGeneration(GenerationInterface):
         self._router_actor: ray.actor.ActorHandle | None = None
         self.rollout_engine_lock: ray.actor.ActorHandle | None = None
 
-        fault_tolerance_config = SGLangFaultToleranceConfig.model_validate(
+        # Validate before any resources are allocated; start_fault_tolerance reads it.
+        SGLangFaultToleranceConfig.model_validate(
             sglang_cfg["sglang_cfg"]["sglang_fault_tolerance_config"]
         )
         self.cluster = cluster
@@ -163,6 +217,9 @@ class SGLangGeneration(GenerationInterface):
         # Keep endpoints outside actors so a dead or wedged actor can still be
         # removed from the router. Entries follow all_engines, including peers.
         self._engine_urls: list[str | None] = [None] * num_engines
+        # Every serving (host, port) issued in this run. A replacement never reuses
+        # one, so a router retry aimed at a dead engine cannot reach it.
+        self._issued_serving_ports: set[tuple[str, int]] = set()
         # It will be useful for future features which involve pd disaggregation, mixture sglang config setup
         self.rank_offset: int = 0
         self.gpu_offset: int = 0
@@ -189,8 +246,11 @@ class SGLangGeneration(GenerationInterface):
         # can terminate it cleanly.
         self._router_actor = router_actor
 
+        # Built once, here in the driver; every engine start reuses it.
+        self._engine_runtime_env = _build_engine_runtime_env()
+
         # --- Start engines -----------------------------------------------
-        init_handles, _ = self._start_engines({})
+        init_handles, _ = self._start_engines({}, register_at_boot=True)
         if init_handles:
             ray.get(init_handles)
 
@@ -198,10 +258,7 @@ class SGLangGeneration(GenerationInterface):
         # rank 0 in policy/utils.py; nothing on the generation side takes it.
         self.rollout_engine_lock = Lock.options(num_cpus=0, num_gpus=0).remote()
 
-        if fault_tolerance_config.use_fault_tolerance:
-            monitor = RolloutHealthMonitor(self, fault_tolerance_config)
-            monitor.start()
-            self._health_monitor = monitor
+        self.start_fault_tolerance()
 
     # ------------------------------------------------------------------
     # Engine topology properties (formerly ``ServerGroup``)
@@ -233,12 +290,13 @@ class SGLangGeneration(GenerationInterface):
         ]
 
     def _start_engines(
-        self, port_cursors: dict[int, int] | None = None
+        self, port_cursors: dict[int, int] | None = None, *, register_at_boot: bool
     ) -> tuple[list, dict[int, int]]:
         """Create Ray actors, allocate ports, and fire ``engine.init()`` without waiting.
 
         Returns ``(init_handles, port_cursors)`` where *init_handles* is a list
         of Ray ObjectRefs and *port_cursors* maps node index -> next free port.
+        Engines join the router in ``init`` only if *register_at_boot*.
         """
         if port_cursors is None:
             port_cursors = {}
@@ -246,14 +304,6 @@ class SGLangGeneration(GenerationInterface):
         pg = self.pg
         reordered_bundle_indices = self.pg_reordered_bundle_indices
         reordered_gpu_ids = self.pg_reordered_gpu_ids
-
-        # Resolve the SGLang venv ONCE (mirrors the once-per-node RayWorkerBuilder path).
-        sglang_runtime_env_base = make_actor_runtime_env(
-            "nemo_rl.models.generation.sglang.sglang_worker.SGLangGenerationWorker"
-        )
-        sglang_runtime_env_base.update(
-            get_nsight_config_if_pattern_matches("sglang_generation_worker")
-        )
 
         local_all_engines = []
         for i in range(len(self.all_engines)):
@@ -273,37 +323,13 @@ class SGLangGeneration(GenerationInterface):
                 placement_group_bundle_index=reordered_bundle_indices[gpu_index],
             )
 
-            env_vars = {name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST} | {
-                key: os.environ.get(key, default_val)
-                for key, default_val in {
-                    "SGLANG_JIT_DEEPGEMM_PRECOMPILE": "false",
-                    "SGL_DISABLE_TP_MEMORY_INBALANCE_CHECK": "true",
-                    "SGLANG_DISABLE_TP_MEMORY_INBALANCE_CHECK": "true",
-                    "SGLANG_MEMORY_SAVER_CUDA_GRAPH": "true",
-                    "SGLANG_BATCH_INVARIANT_OPS_ENABLE_MM_FALLBACK_VARIANT": "true",
-                    "SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION": "false",
-                    "SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE": "false",
-                }.items()
-            }
-
-            # Trainer and engine must agree on the NCCL transport; sglang's
-            # scheduler subprocess defaults to NCCL_CUMEM_ENABLE=0.
-            env_vars["NCCL_CUMEM_ENABLE"] = "0"
-
-            # Explicitly pass CUDA_VISIBLE_DEVICES through to the engine actor so
-            # all engines see the same global value (Ray would otherwise remap it
-            # because we set the NOSET_* flags above).
-            global_cvd = os.environ.get("CUDA_VISIBLE_DEVICES", None)
-            if global_cvd:
-                env_vars["CUDA_VISIBLE_DEVICES"] = global_cvd
-
             # Resolve the SGLang venv on every node and pin VIRTUAL_ENV /
             # UV_PROJECT_ENVIRONMENT so the actor (and its spawned children)
             # actually run inside the sglang venv instead of inheriting the
             # raylet's base venv (e.g. /opt/nemo_rl_venv inside the container).
             sglang_runtime_env = {
-                **sglang_runtime_env_base,
-                "env_vars": {**sglang_runtime_env_base["env_vars"], **env_vars},
+                **self._engine_runtime_env,
+                "env_vars": dict(self._engine_runtime_env["env_vars"]),
             }
 
             actor_options = {
@@ -321,12 +347,18 @@ class SGLangGeneration(GenerationInterface):
 
             # Create worker actor directly — sglang_worker.py uses lazy imports
             # so it's importable in SYSTEM env; the actor runs in sglang env.
-            engine = SGLangGenerationWorker.options(**actor_options).remote(
-                *init_args, **init_kwargs
-            )
+            with self._engine_start_lock:
+                if self._closing:
+                    raise RuntimeError(
+                        "Fault tolerance was stopped for this SGLangGeneration, so it "
+                        "starts no engine."
+                    )
+                engine = SGLangGenerationWorker.options(**actor_options).remote(
+                    *init_args, **init_kwargs
+                )
+                self.all_engines[i] = engine
 
             local_all_engines.append((global_rank, engine))
-            self.all_engines[i] = engine
 
         self.num_new_engines = len(local_all_engines)
 
@@ -350,10 +382,12 @@ class SGLangGeneration(GenerationInterface):
             port_range_low=gen_port_low,
             port_range_high=gen_port_high,
             node_port_cursor=port_cursors,
+            issued_serving_ports=self._issued_serving_ports,
         )
 
         for rank, _engine in local_all_engines:
             address = addr_and_ports[rank]
+            self._issued_serving_ports.add((address["host"], address["port"]))
             self._engine_urls[rank - self.rank_offset] = (
                 f"http://{_format_v6_uri(address['host'])}:{address['port']}"
             )
@@ -363,6 +397,7 @@ class SGLangGeneration(GenerationInterface):
                 **(addr_and_ports[rank]),
                 router_ip=self.router_ip,
                 router_port=self.router_port,
+                register_at_boot=register_at_boot,
             )
             for rank, engine in local_all_engines
         ]
@@ -402,8 +437,12 @@ class SGLangGeneration(GenerationInterface):
         if self._health_monitor is not None:
             self._health_monitor.record_restart_attempts(dead_indices)
 
+        # Pending until the refit that includes them succeeds.
+        self._unregistered_engine_ids |= {
+            i // self.nodes_per_engine for i in dead_indices
+        }
         port_cursors: dict[int, int] = {}
-        handles, _ = self._start_engines(port_cursors)
+        handles, _ = self._start_engines(port_cursors, register_at_boot=False)
         if handles:
             ray.get(handles)
 
@@ -448,6 +487,28 @@ class SGLangGeneration(GenerationInterface):
         self._health_monitor.pause()
 
         self._recover()
+
+    def register_recovered_engines(self) -> None:
+        """Add the engines ``_recover`` restarted to the router.
+
+        The weight synchronizers call this once a refit has transferred the
+        current weights and restored the KV cache, so no request or retry reaches
+        a replacement that still holds checkpoint weights. The monitor is paused
+        meanwhile so a probe queued behind the registration cannot kill a healthy
+        replacement. On failure the error propagates and the engines stay pending.
+        """
+        if not self._unregistered_engine_ids:
+            return
+        # None only after stop_fault_tolerance: fail before registering an engine
+        # that teardown is shutting down.
+        self._health_monitor.pause()
+        engines = [self.engines[i] for i in sorted(self._unregistered_engine_ids)]
+        ray.get(
+            [e.register_with_router.remote() for e in engines if e is not None],
+            timeout=_ROUTER_REGISTRATION_TIMEOUT_S,
+        )
+        self._health_monitor.resume()
+        self._unregistered_engine_ids = frozenset()
 
     def clear_updatable_num_new_engines(self):
         # Called by the refit dispatch once it has connected the new engines, so
@@ -510,6 +571,35 @@ class SGLangGeneration(GenerationInterface):
         if not engines:
             return
         ray.get([e.end_weight_update.remote() for e in engines])
+
+    def start_fault_tolerance(self) -> None:
+        """Start the health monitor in this process if fault tolerance is on.
+
+        The constructor calls this. On the SingleController, setup stops the
+        driver's monitor and the controller actor starts one on its copy, since
+        that copy runs the refits that restart engines.
+        """
+        fault_tolerance_config = SGLangFaultToleranceConfig.model_validate(
+            self.sglang_cfg["sglang_cfg"]["sglang_fault_tolerance_config"]
+        )
+        if fault_tolerance_config.use_fault_tolerance:
+            monitor = RolloutHealthMonitor(self, fault_tolerance_config)
+            monitor.start()
+            self._health_monitor = monitor
+
+    def stop_fault_tolerance(self) -> None:
+        """Stop the health monitor and shut down the engines this process restarted.
+
+        A copy's replacements are out of reach of the driver's ``shutdown``, which
+        only holds the startup handles. A refit still running in another thread
+        cannot start an engine afterwards. A second call is a no-op.
+        """
+        with self._engine_start_lock:
+            self._closing = True
+            monitor, self._health_monitor = self._health_monitor, None
+        if monitor is not None:
+            monitor.stop()
+            monitor.shutdown_restarted_engines()
 
     def shutdown(self) -> bool:
         if not self._owns_engines:
@@ -577,10 +667,11 @@ class SGLangGeneration(GenerationInterface):
         self.shutdown()
 
     def _shutdown_client_copy(self) -> bool:
-        """Release only what this process created: the loop and HTTP client.
+        """Release the loop and HTTP client this process created.
 
-        The engines, router, lock and distributed POST actors belong to the
-        driver's instance, whose ``shutdown`` terminates them.
+        The startup engines, router, lock and distributed POST actors belong to
+        the driver's instance, whose ``shutdown`` terminates them. Engines this
+        copy restarted end in ``stop_fault_tolerance``.
         """
         ok = True
         if self._http_client is not None:
@@ -609,26 +700,31 @@ class SGLangGeneration(GenerationInterface):
 
         The engine, router and lock actor handles, the placement group and
         the config pickle as they are. ``HttpClient`` drops its own
-        loop-bound ``httpx`` client. The health monitor cannot cross
-        processes: its thread would keep restarting engines in this
-        process while the copy still holds the dead handles.
+        loop-bound ``httpx`` client. A running monitor can remove a dead engine
+        from this handle while the copy still holds it. The process running
+        the refit starts its replacement. The engine-start lock stays behind,
+        and the copy may start engines although the driver stopped fault
+        tolerance before pickling it.
         """
         if self._health_monitor is not None:
             raise NotImplementedError(
-                "SGLangGeneration cannot be pickled with fault tolerance enabled: "
-                "the RolloutHealthMonitor thread and the engines it restarts would "
-                "stay in the driver process while the copy drives stale handles. "
-                "Set sglang_fault_tolerance_config.use_fault_tolerance to false."
+                "SGLangGeneration cannot be pickled while its fault tolerance monitor "
+                "runs: the monitor could remove an engine while the copy still holds "
+                "its handle. Call stop_fault_tolerance() first and "
+                "start_fault_tolerance() on the copy."
             )
         state = self.__dict__.copy()
+        del state["_engine_start_lock"]
         state["_async_loop"] = None
         state["_owns_engines"] = False
+        state["_closing"] = False
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        """Restore a client copy with its own event-loop thread."""
+        """Restore a client copy with its own event-loop thread and lock."""
         self.__dict__.update(state)
         self._async_loop = AsyncLoopThread()
+        self._engine_start_lock = threading.Lock()
 
     def _merge_stop_strings(self, batch_stop_strings) -> list[list[str]]:
         """Merge stop strings from config and batch.

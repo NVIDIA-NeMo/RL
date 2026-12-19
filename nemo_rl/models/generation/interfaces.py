@@ -702,6 +702,21 @@ class GenerationInterface(ABC):
             f"{type(self).__name__} generation backend"
         )
 
+    def start_fault_tolerance(self) -> None:
+        """Start the backend's engine fault tolerance in the calling process.
+
+        The SingleController calls this in its actor, which runs the refits, so the
+        process that restarts engines is the one serving rollouts. A no-op by
+        default: a backend without its own engine fault tolerance has nothing to start.
+        """
+
+    def stop_fault_tolerance(self) -> None:
+        """Stop what ``start_fault_tolerance`` started and shut down its replacements.
+
+        The SingleController calls this when its run ends, however it ends. A no-op
+        by default.
+        """
+
     def setup_token_capture(
         self,
         dp_cfg: "DataPlaneConfig",

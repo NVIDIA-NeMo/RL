@@ -209,6 +209,59 @@ def test_liveness_preserves_healthy_offloaded_engines(ft_gen, tokenizer) -> None
     ft_gen.finish_generation()
 
 
+def test_replacements_are_unroutable_until_registered(ft_gen, tokenizer) -> None:
+    """Replacements get fresh URLs and stay out of the router until registered."""
+    ft_gen.prepare_for_generation()
+    ft_gen.finish_generation()
+    old_urls = list(ft_gen._engine_urls)
+    strategy = _engine_node_strategy(ft_gen)
+    trees = ray.get(
+        [
+            snapshot_server_process_tree.options(scheduling_strategy=strategy).remote(
+                url
+            )
+            for url in old_urls
+        ],
+        timeout=CHECK_TIMEOUT,
+    )
+    # Kill the actors so recovery replaces both engines; detecting a dead server
+    # under a live actor is test_offloaded_death_is_detected_at_recovery's job.
+    for engine in list(ft_gen.all_engines):
+        ray.kill(engine)
+    ray.get(
+        [
+            wait_for_server_process_tree_exit.options(
+                scheduling_strategy=strategy
+            ).remote(tree, timeout=60)
+            for tree in trees
+        ],
+        timeout=90,
+    )
+
+    ft_gen.recover_updatable_engines()
+    new_urls = list(ft_gen._engine_urls)
+    assert not set(new_urls) & set(old_urls)
+    # The monitor's router DELETEs run as queued jobs.
+    deadline = time.monotonic() + CHECK_TIMEOUT
+    while _router_worker_urls(ft_gen) and time.monotonic() < deadline:
+        time.sleep(1)
+    assert _router_worker_urls(ft_gen) == set()
+    response = requests.post(
+        f"http://{ft_gen.router_ip}:{ft_gen.router_port}/generate",
+        json={"text": "The capital of France is"},
+        timeout=CHECK_TIMEOUT,
+    )
+    assert response.status_code == 503
+
+    ft_gen.prepare_for_generation(tags=["weights"])
+    ft_gen.prepare_for_generation(tags=["kv_cache"])
+    ft_gen.register_recovered_engines()
+    assert set(new_urls) <= _router_worker_urls(ft_gen)
+    result = ft_gen.generate(_make_input(tokenizer, "The capital of France is"))
+    assert result["generation_lengths"][0].item() > 0
+    ft_gen.finish_generation()
+
+
 @pytest.mark.parametrize("kill_actor", [False, True], ids=["server", "actor"])
 def test_offloaded_death_is_detected_at_recovery(
     ft_gen, tokenizer, kill_actor: bool
@@ -258,6 +311,7 @@ def test_offloaded_death_is_detected_at_recovery(
     assert ft_gen._health_monitor._pause_event.is_set()
 
     ft_gen.prepare_for_generation()
+    ft_gen.register_recovered_engines()
     result = ft_gen.generate(_make_input(tokenizer, "The capital of France is"))
     assert result["generation_lengths"][0].item() > 0
     ft_gen.finish_generation()
@@ -336,10 +390,11 @@ def test_inflight_server_sigkill_survives_and_recovers(
     assert ft_gen.all_engines[victim_index] != original_engines[victim_index]
     assert ft_gen.num_new_engines == 1
     assert monitor._pause_event.is_set()
-    assert set(ft_gen._engine_urls) <= _router_worker_urls(ft_gen)
 
     ft_gen.prepare_for_generation(tags=["weights"])
     ft_gen.prepare_for_generation(tags=["kv_cache"])
+    ft_gen.register_recovered_engines()
+    assert set(ft_gen._engine_urls) <= _router_worker_urls(ft_gen)
     assert not monitor._pause_event.is_set()
     result = ft_gen.generate(_make_input(tokenizer, "The capital of France is"))
     assert result["generation_lengths"][0].item() > 0
@@ -364,6 +419,7 @@ def test_serving_server_shutdown_is_detected_and_recovered(ft_gen, tokenizer) ->
 
     ft_gen.prepare_for_generation(tags=["weights"])
     ft_gen.prepare_for_generation(tags=["kv_cache"])
+    ft_gen.register_recovered_engines()
     assert not ft_gen._health_monitor._pause_event.is_set()
 
     result = ft_gen.generate(_make_input(tokenizer, "The capital of France is"))

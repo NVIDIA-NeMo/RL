@@ -19,6 +19,8 @@ fakes and the ``ray`` module used by ``fault_tolerance`` is monkeypatched,
 so these run in the base (unmarked) unit-test shard.
 """
 
+import os
+import pickle
 import sys
 import threading
 import time
@@ -38,6 +40,7 @@ from nemo_rl.models.generation.sglang import (
 from nemo_rl.models.generation.sglang.config import SGLangFaultToleranceConfig
 from nemo_rl.models.generation.sglang.fault_tolerance import RolloutHealthMonitor
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
+from nemo_rl.models.generation.sglang.utils import ip_port_utils
 
 CHECK_INTERVAL = 0.01
 CHECK_TIMEOUT = 0.5
@@ -111,6 +114,10 @@ class _RecordingMonitor:
     def arm_first_wait(self):
         self.events.append("arm_first_wait")
 
+    def start(self) -> bool:
+        self.events.append("start")
+        return True
+
     def pause(self):
         self.events.append("pause")
 
@@ -119,6 +126,9 @@ class _RecordingMonitor:
 
     def stop(self):
         self.events.append("stop")
+
+    def shutdown_restarted_engines(self) -> None:
+        self.events.append("shutdown_restarted_engines")
 
     def check_liveness(self):
         self.events.append("check_liveness")
@@ -447,6 +457,21 @@ def test_none_engine_is_skipped(monitor_factory, fake_ray):
     assert fake_ray.killed == []
 
 
+def test_monitor_shuts_down_only_the_engines_its_process_restarted(
+    monitor_factory: Callable[..., RolloutHealthMonitor], fake_ray: _FakeRay
+) -> None:
+    startup, replacement = _FakeEngine(), _FakeEngine()
+    generation = _FakeGeneration([startup, replacement])
+    monitor = monitor_factory(generation)
+    monitor.record_restart_attempts([1])
+
+    monitor.shutdown_restarted_engines()
+
+    assert (startup.shutdown_count, replacement.shutdown_count) == (0, 1)
+    assert fake_ray.killed == [replacement]
+    assert generation.all_engines == [startup, None]
+
+
 # ---------------------------------------------------------------------------
 # SGLangGeneration monitor wiring
 # ---------------------------------------------------------------------------
@@ -461,6 +486,7 @@ def _make_generation(monitor):
     gen.num_new_engines = 0
     gen.rollout_engine_lock = None
     gen._health_monitor = monitor
+    gen._engine_start_lock = threading.Lock()
     gen._router_actor = None
     gen._http_client = None
     gen._async_loop = None
@@ -527,7 +553,7 @@ def test_recover_leaves_num_new_engines_alone_when_nothing_died():
     gen.all_engines = [_FakeEngine(), _FakeEngine()]
     gen.num_new_engines = 4
 
-    def _explode(port_cursors):
+    def _explode(port_cursors, *, register_at_boot: bool):
         raise AssertionError("_start_engines must not run when nothing died")
 
     gen._start_engines = _explode
@@ -543,7 +569,7 @@ def test_recover_rearms_the_grace_period_for_restarted_engines():
     gen.all_engines = [None]
     gen.num_new_engines = 1
     gen.needs_offload = False
-    gen._start_engines = lambda port_cursors: ([], {})
+    gen._start_engines = lambda port_cursors, *, register_at_boot: ([], {})
 
     SGLangGeneration._recover(gen)
 
@@ -560,6 +586,38 @@ def test_generation_lifecycle_is_a_noop_without_fault_tolerance():
     gen.prepare_for_generation()
     gen.finish_generation()
     assert gen.shutdown() is True
+
+
+def test_fault_tolerance_hooks_start_and_stop_the_monitor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bound_to: list[SGLangGeneration] = []
+
+    def build_monitor(
+        generation: SGLangGeneration, ft_cfg: SGLangFaultToleranceConfig
+    ) -> _RecordingMonitor:
+        bound_to.append(generation)
+        return _RecordingMonitor()
+
+    monkeypatch.setattr(sglang_generation, "RolloutHealthMonitor", build_monitor)
+    gen = _make_generation(None)
+    ft_block = {"use_fault_tolerance": False}
+    gen.sglang_cfg = {"sglang_cfg": {"sglang_fault_tolerance_config": ft_block}}
+
+    gen.start_fault_tolerance()
+    gen.stop_fault_tolerance()
+    assert bound_to == []
+    assert gen._health_monitor is None
+
+    ft_block["use_fault_tolerance"] = True
+    gen.start_fault_tolerance()
+    monitor = gen._health_monitor
+    assert bound_to == [gen]
+    gen.stop_fault_tolerance()
+    gen.stop_fault_tolerance()
+
+    assert monitor.events == ["start", "stop", "shutdown_restarted_engines"]
+    assert gen._health_monitor is None
 
 
 def test_monitor_uses_config_model_defaults() -> None:
@@ -635,7 +693,7 @@ def test_recover_probes_before_collecting_dead_slots(monitor_factory):
     gen._health_monitor.start()
     gen.needs_offload = False
 
-    def restart(port_cursors):
+    def restart(port_cursors, *, register_at_boot: bool):
         assert gen.all_engines == [None, survivor]
         gen.all_engines[0] = replacement
         gen.num_new_engines = 1
@@ -662,7 +720,7 @@ def test_replacement_weights_are_onloaded_once_after_recovery(monkeypatch, fake_
         lambda tags: events.append(("resume", tags))
     )
 
-    def restart(port_cursors):
+    def restart(port_cursors, *, register_at_boot: bool):
         gen.all_engines[0] = replacement
         return [], port_cursors
 
@@ -784,3 +842,435 @@ def test_server_parent_guard_is_armed_before_launch(monkeypatch, parent_alive):
     sglang_worker._launch_server_with_parent_guard(server_args, parent_pid=123)
 
     assert events == (["guard", ("launch", server_args)] if parent_alive else ["guard"])
+
+
+# ---------------------------------------------------------------------------
+# Router registration of restarted engines
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("register_at_boot", [True, False])
+def test_worker_joins_the_router_at_boot_only_when_asked(
+    monkeypatch: pytest.MonkeyPatch, register_at_boot: bool
+) -> None:
+    worker_class = sglang_worker.SGLangGenerationWorker.__ray_metadata__.modified_class
+    worker = object.__new__(worker_class)
+    worker._compute_server_args = lambda dist_init_addr, nccl_port, host, port: {
+        "node_rank": 0,
+        "host": host,
+        "port": port,
+    }
+    worker._launch_server_process = lambda server_args_dict: None
+    post = MagicMock()
+    listing = MagicMock()
+    listing.json.return_value = {"workers": [{"url": "http://10.0.0.2:3001"}]}
+    get = MagicMock(return_value=listing)
+    monkeypatch.setattr(sglang_worker, "requests", SimpleNamespace(post=post, get=get))
+
+    worker.init(
+        dist_init_addr="10.0.0.2:3100",
+        port=3001,
+        nccl_port=3002,
+        host="10.0.0.2",
+        router_ip="127.0.0.1",
+        router_port=3000,
+        register_at_boot=register_at_boot,
+    )
+    assert post.call_count == get.call_count == int(register_at_boot)
+
+    post.reset_mock()
+    get.reset_mock()
+    worker.register_with_router()
+    post.assert_called_once_with(
+        "http://127.0.0.1:3000/workers",
+        json={"url": "http://10.0.0.2:3001", "worker_type": "regular"},
+        timeout=sglang_worker.ROUTER_LISTING_TIMEOUT_S,
+    )
+    get.assert_called_once_with(
+        "http://127.0.0.1:3000/workers",
+        timeout=sglang_worker.ROUTER_LISTING_GET_TIMEOUT_S,
+    )
+
+
+def test_registration_wait_outlasts_the_workers_slowest_registration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A router that is slow but within the worker's limits must not fail the refit."""
+    worker_class = sglang_worker.SGLangGenerationWorker.__ray_metadata__.modified_class
+    worker = object.__new__(worker_class)
+    worker.node_rank, worker.router_ip, worker.router_port = 0, "127.0.0.1", 3000
+    worker.server_base_url = "http://10.0.0.2:3001"
+    now = [0.0]
+    listed_at = []
+
+    def answer_at_the_limit(timeout: float) -> MagicMock:
+        # requests limits the connect and the read separately.
+        now[0] += 2 * timeout - 0.01
+        return MagicMock()
+
+    def post(url: str, json: dict, timeout: float) -> MagicMock:
+        response = answer_at_the_limit(timeout)
+        # The router lists the worker just before the listing deadline.
+        listed_at.append(now[0] + sglang_worker.ROUTER_LISTING_TIMEOUT_S - 0.6)
+        return response
+
+    def get(url: str, timeout: float) -> MagicMock:
+        if now[0] < listed_at[0]:
+            return MagicMock(**{"json.return_value": {"workers": []}})
+        response = answer_at_the_limit(timeout)
+        response.json.return_value = {"workers": [{"url": worker.server_base_url}]}
+        return response
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    monkeypatch.setattr(sglang_worker, "requests", SimpleNamespace(post=post, get=get))
+    monkeypatch.setattr(
+        sglang_worker, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=sleep)
+    )
+
+    worker.register_with_router()
+
+    # Every limit was nearly used up, and the worker still got listed.
+    assert now[0] > 3 * sglang_worker.ROUTER_LISTING_TIMEOUT_S
+    assert now[0] < sglang_generation._ROUTER_REGISTRATION_TIMEOUT_S
+
+
+def test_replacements_join_the_router_only_when_registered(
+    monkeypatch: pytest.MonkeyPatch, fake_ray: _FakeRay
+) -> None:
+    monkeypatch.setattr(sglang_generation, "ray", fake_ray)
+    monitor = _RecordingMonitor()
+    gen = _make_generation(monitor)
+    gen.needs_offload = False
+    registered = []
+    survivor = _FakeEngine()
+    survivor.register_with_router = _RemoteMethod(lambda: registered.append("survivor"))
+    replacement = _FakeEngine()
+    replacement.register_with_router = _RemoteMethod(
+        lambda: registered.append("replacement")
+    )
+    gen.all_engines = [None, survivor]
+    boots = []
+
+    # Patched on the class: a closure over ``gen`` stored on ``gen`` would be a
+    # reference cycle that keeps this instance alive after the test.
+    def restart(
+        self: SGLangGeneration, port_cursors: dict[int, int], *, register_at_boot: bool
+    ) -> tuple[list, dict[int, int]]:
+        boots.append((set(self._unregistered_engine_ids), register_at_boot))
+        self.all_engines[0] = replacement
+        self.num_new_engines = 1
+        return [], port_cursors
+
+    monkeypatch.setattr(SGLangGeneration, "_start_engines", restart)
+    SGLangGeneration._recover(gen)
+    assert boots == [({0}, False)]
+    assert registered == []
+
+    monitor.events.clear()
+    gen.register_recovered_engines()
+    gen.register_recovered_engines()
+
+    assert registered == ["replacement"]
+    assert monitor.events == ["pause", "resume"]
+    assert fake_ray.get_timeouts == [sglang_generation._ROUTER_REGISTRATION_TIMEOUT_S]
+    assert gen._unregistered_engine_ids == frozenset()
+
+
+def test_failed_registration_keeps_replacements_pending(
+    monkeypatch: pytest.MonkeyPatch, fake_ray: _FakeRay
+) -> None:
+    monkeypatch.setattr(sglang_generation, "ray", fake_ray)
+    monitor = _RecordingMonitor()
+    gen = _make_generation(monitor)
+    posts = []
+
+    def register_with_router() -> None:
+        posts.append("post")
+        if len(posts) == 1:
+            raise requests.HTTPError("router unavailable")
+
+    gen.all_engines = [_FakeEngine(), _FakeEngine()]
+    for engine in gen.all_engines:
+        engine.register_with_router = _RemoteMethod(register_with_router)
+    gen._unregistered_engine_ids = frozenset({0, 1})
+
+    with pytest.raises(requests.HTTPError, match="router unavailable"):
+        gen.register_recovered_engines()
+    assert gen._unregistered_engine_ids == {0, 1}
+    assert monitor.events == ["pause"]
+
+    gen.register_recovered_engines()
+    assert gen._unregistered_engine_ids == frozenset()
+    assert monitor.events == ["pause", "pause", "resume"]
+
+
+def test_registration_skips_a_slot_the_monitor_emptied(
+    monkeypatch: pytest.MonkeyPatch, fake_ray: _FakeRay
+) -> None:
+    monkeypatch.setattr(sglang_generation, "ray", fake_ray)
+    monitor = _RecordingMonitor()
+    gen = _make_generation(monitor)
+    registered = []
+    replacement = _FakeEngine()
+    replacement.register_with_router = _RemoteMethod(
+        lambda: registered.append("replacement")
+    )
+    # A probe after the KV restore killed replacement 0 before the pause.
+    gen.all_engines = [None, replacement]
+    gen._unregistered_engine_ids = frozenset({0, 1})
+
+    gen.register_recovered_engines()
+
+    assert registered == ["replacement"]
+    assert monitor.events == ["pause", "resume"]
+    # Slot 0 is empty again, so the next ``_recover`` restarts and records it.
+    assert gen._unregistered_engine_ids == frozenset()
+
+
+def test_pending_registrations_name_logical_engines(
+    monkeypatch: pytest.MonkeyPatch, fake_ray: _FakeRay
+) -> None:
+    monkeypatch.setattr(sglang_generation, "ray", fake_ray)
+    gen = _make_generation(_RecordingMonitor())
+    gen.num_gpus_per_engine = 2  # two 1-GPU nodes per engine
+    gen.needs_offload = False
+    registered = []
+    survivor = _FakeEngine()
+    survivor.register_with_router = _RemoteMethod(lambda: registered.append("survivor"))
+    replacement = _FakeEngine()
+    replacement.register_with_router = _RemoteMethod(
+        lambda: registered.append("replacement")
+    )
+    gen.all_engines = [survivor, _FakeEngine(), None, None]
+
+    def restart(
+        self: SGLangGeneration, port_cursors: dict[int, int], *, register_at_boot: bool
+    ) -> tuple[list, dict[int, int]]:
+        self.all_engines[2:] = [replacement, _FakeEngine()]
+        self.num_new_engines = 2
+        return [], port_cursors
+
+    monkeypatch.setattr(SGLangGeneration, "_start_engines", restart)
+    SGLangGeneration._recover(gen)
+    assert gen._unregistered_engine_ids == {1}
+
+    gen.register_recovered_engines()
+    assert registered == ["replacement"]
+
+
+def _stub_engine_boot(
+    monkeypatch: pytest.MonkeyPatch, fake_ray: _FakeRay, gen: SGLangGeneration
+) -> list[bool]:
+    """Run the real ``_start_engines`` and port allocator on fake engine actors.
+
+    Every port probe returns its cursor, as if all ports were free: the worst
+    case for reuse. Returns the ``register_at_boot`` of each ``init``, in order.
+    """
+    flags = []
+
+    def boot(*args: object, **kwargs: object) -> _FakeEngine:
+        engine = _FakeEngine()
+        engine._get_current_node_ip = _RemoteMethod(lambda: "10.0.0.2")
+        engine._get_current_free_port = _RemoteMethod(
+            lambda **kwargs: kwargs["start_port"]
+        )
+        engine.init = _RemoteMethod(
+            lambda **kwargs: flags.append(kwargs["register_at_boot"])
+        )
+        return engine
+
+    for module in (sglang_generation, ip_port_utils):
+        monkeypatch.setattr(module, "ray", fake_ray)
+    monkeypatch.setattr(
+        sglang_generation,
+        "make_actor_runtime_env",
+        MagicMock(
+            side_effect=AssertionError("the runtime env is built once, at construction")
+        ),
+    )
+    monkeypatch.setattr(
+        sglang_generation, "PlacementGroupSchedulingStrategy", lambda **kwargs: kwargs
+    )
+    monkeypatch.setattr(
+        sglang_generation,
+        "SGLangGenerationWorker",
+        SimpleNamespace(options=lambda **options: SimpleNamespace(remote=boot)),
+    )
+    gen.cluster = SimpleNamespace(max_colocated_worker_groups=1)
+    gen.num_gpus_per_node = 2
+    gen.pg = None
+    gen.pg_reordered_bundle_indices = [0, 1]
+    gen.pg_reordered_gpu_ids = [0, 1]
+    gen.rank_offset = 0
+    gen.sglang_cfg = {
+        "sglang_cfg": {"dp_size": 1, "sglang_server_config": {"num_gpus_per_engine": 1}}
+    }
+    gen.router_ip = "127.0.0.1"
+    gen.router_port = 3000
+    gen.all_engines = [None, None]
+    gen._engine_urls = [None, None]
+    gen._issued_serving_ports = set()
+    gen._engine_runtime_env = {"py_executable": "python", "env_vars": {}}
+    return flags
+
+
+def test_replacements_never_reuse_a_serving_url(
+    monkeypatch: pytest.MonkeyPatch, fake_ray: _FakeRay
+) -> None:
+    gen = _make_generation(None)
+    gen.needs_offload = False
+    flags = _stub_engine_boot(monkeypatch, fake_ray, gen)
+
+    handles, _ = gen._start_engines({}, register_at_boot=True)
+    fake_ray.get(handles)
+    issued_urls = list(gen._engine_urls)
+    for _ in range(2):
+        gen.all_engines[0] = None
+        SGLangGeneration._recover(gen)
+        assert gen._engine_urls[0] not in issued_urls
+        issued_urls.append(gen._engine_urls[0])
+
+    assert flags == [True, True, False, False]
+    assert len(gen._issued_serving_ports) == 4
+
+
+def test_replacements_reuse_the_runtime_env_built_at_construction(
+    monkeypatch: pytest.MonkeyPatch, fake_ray: _FakeRay
+) -> None:
+    gen = _make_generation(None)
+    gen.needs_offload = False
+    _stub_engine_boot(monkeypatch, fake_ray, gen)
+    with monkeypatch.context() as driver:
+        # The venv lookup copies this process's environment, raylet included.
+        driver.setattr(
+            sglang_generation,
+            "make_actor_runtime_env",
+            lambda _cls: {"env_vars": {"RAY_RAYLET_PID": os.environ["RAY_RAYLET_PID"]}},
+        )
+        driver.setenv("RAY_RAYLET_PID", "driver")
+        driver.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+        gen._engine_runtime_env = sglang_generation._build_engine_runtime_env()
+    # Recovery runs in the controller actor, whose environment differs.
+    monkeypatch.setenv("RAY_RAYLET_PID", "actor")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2")
+    worker = MagicMock(wraps=sglang_generation.SGLangGenerationWorker)
+    monkeypatch.setattr(sglang_generation, "SGLangGenerationWorker", worker)
+
+    SGLangGeneration._recover(gen)
+
+    env_vars = [
+        options.kwargs["runtime_env"]["env_vars"]
+        for options in worker.options.call_args_list
+    ]
+    assert env_vars == [gen._engine_runtime_env["env_vars"]] * 2
+    assert env_vars[0]["RAY_RAYLET_PID"] == "driver"
+    assert env_vars[0]["CUDA_VISIBLE_DEVICES"] == "0,1"
+
+
+def test_stopping_fault_tolerance_during_a_refit_probe_starts_no_engine(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_ray: _FakeRay,
+    monitor_factory: Callable[..., RolloutHealthMonitor],
+) -> None:
+    """Teardown lands while a cancelled refit's thread is still in the liveness probe."""
+    gen = _make_generation(None)
+    del gen._recover
+    gen.needs_offload = False
+    _stub_engine_boot(monkeypatch, fake_ray, gen)
+    probing, release = threading.Event(), threading.Event()
+
+    def probe() -> bool:
+        probing.set()
+        release.wait(WAIT_TIMEOUT)
+        return False
+
+    survivor = _FakeEngine()
+    gen.all_engines = [_FakeEngine(alive_fn=probe), survivor]
+    gen._health_monitor = monitor_factory(gen)
+    errors: list[Exception] = []
+
+    def refit() -> None:
+        try:
+            gen.recover_updatable_engines()
+        except Exception as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=refit)
+    thread.start()
+    assert probing.wait(WAIT_TIMEOUT)
+    gen.stop_fault_tolerance()
+    release.set()
+    thread.join(WAIT_TIMEOUT)
+
+    assert not thread.is_alive()
+    assert gen.all_engines == [None, survivor]
+    assert [type(exc) for exc in errors] == [RuntimeError]
+
+
+def test_stopping_fault_tolerance_during_engine_creation_shuts_that_engine_down(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_ray: _FakeRay,
+    monitor_factory: Callable[..., RolloutHealthMonitor],
+) -> None:
+    """Teardown lands while a refit thread is still creating a replacement actor."""
+    gen = _make_generation(None)
+    del gen._recover
+    gen.needs_offload = False
+    _stub_engine_boot(monkeypatch, fake_ray, gen)
+    boot = sglang_generation.SGLangGenerationWorker.options().remote
+    creating, release = threading.Event(), threading.Event()
+    created: list[_FakeEngine] = []
+
+    def slow_boot(*args: object, **kwargs: object) -> _FakeEngine:
+        creating.set()
+        release.wait(WAIT_TIMEOUT)
+        created.append(boot(*args, **kwargs))
+        return created[-1]
+
+    monkeypatch.setattr(
+        sglang_generation,
+        "SGLangGenerationWorker",
+        SimpleNamespace(options=lambda **options: SimpleNamespace(remote=slow_boot)),
+    )
+    monkeypatch.setattr(
+        fault_tolerance.requests,
+        "get",
+        MagicMock(side_effect=requests.ConnectionError("no router in this test")),
+    )
+    survivor = _FakeEngine()
+    gen.all_engines = [None, survivor]
+    gen._health_monitor = monitor_factory(gen)
+
+    thread = threading.Thread(target=gen.recover_updatable_engines)
+    thread.start()
+    assert creating.wait(WAIT_TIMEOUT)
+    stopper = threading.Thread(target=gen.stop_fault_tolerance)
+    stopper.start()
+    # Without the start lock, stop returns here, before the new engine is stored.
+    stopper.join(0.5)
+    release.set()
+    stopper.join(WAIT_TIMEOUT)
+    thread.join(WAIT_TIMEOUT)
+
+    assert not stopper.is_alive() and not thread.is_alive()
+    assert gen.all_engines == [None, survivor]
+    assert len(created) == 1 and fake_ray.killed == created
+
+
+def test_a_copy_pickled_after_fault_tolerance_stops_can_restart_engines(
+    monkeypatch: pytest.MonkeyPatch, fake_ray: _FakeRay
+) -> None:
+    """The driver stops fault tolerance before shipping the handle to the controller."""
+    gen = _make_generation(None)
+    del gen._recover
+    gen.needs_offload = False
+    _stub_engine_boot(monkeypatch, fake_ray, gen)
+    gen.stop_fault_tolerance()
+
+    copy = pickle.loads(pickle.dumps(gen))
+    try:
+        copy._health_monitor = _RecordingMonitor()
+        SGLangGeneration._recover(copy)
+        assert all(isinstance(engine, _FakeEngine) for engine in copy.all_engines)
+    finally:
+        assert copy.shutdown() is True

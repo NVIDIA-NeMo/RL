@@ -247,7 +247,8 @@ def _actor_args_for_init(**overrides) -> SimpleNamespace:
         partition_id="rollout_data",
         dp_client=None,
         gen_handle=SimpleNamespace(
-            worker_group=SimpleNamespace(workers=[], dp_leader_worker_indices=[])
+            worker_group=SimpleNamespace(workers=[], dp_leader_worker_indices=[]),
+            start_fault_tolerance=lambda: None,
         ),
         trainer_handle=SimpleNamespace(
             worker_group=SimpleNamespace(workers=[]),
@@ -1275,6 +1276,65 @@ def test_logs_setup_timing_metrics(monkeypatch, tmp_path) -> None:
 
     logger.log_metrics.assert_called_once_with(
         setup_metrics.to_metrics_dict(), step=0, prefix="timing/setup"
+    )
+
+
+def test_controller_starts_generation_fault_tolerance(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Refits run in the actor, so its copy of the handle starts the monitor."""
+    monkeypatch.setattr(single_controller, "Logger", lambda _: MagicMock())
+    actor_args = _actor_args_for_init()
+    actor_args.gen_handle.start_fault_tolerance = MagicMock()
+
+    _init_controller(_grpo_master_config(tmp_path), actor_args)
+
+    actor_args.gen_handle.start_fault_tolerance.assert_called_once_with()
+
+
+@pytest.mark.parametrize("outcome", ["return", "raise", "cancel"])
+def test_run_stops_generation_fault_tolerance_however_it_ends(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], outcome: str
+) -> None:
+    """A failing stop is reported without replacing how the run ended."""
+    monkeypatch.setattr(single_controller, "shutdown_telemetry", lambda: None)
+    ctrl = object.__new__(SingleControllerActor.__ray_metadata__.modified_class)
+    ctrl._tracer = None
+    ctrl._is_ppo = False
+    on_main_thread: list[bool] = []
+
+    def stop() -> None:
+        on_main_thread.append(threading.current_thread() is threading.main_thread())
+        raise RuntimeError("stop failed")
+
+    ctrl._gen = SimpleNamespace(stop_fault_tolerance=stop)
+
+    async def run_pumps() -> dict[str, Any]:
+        if outcome == "raise":
+            raise ValueError("pump failed")
+        if outcome == "cancel":
+            await asyncio.Event().wait()
+        return {"steps": 1}
+
+    ctrl._run_pumps = run_pumps
+
+    async def run() -> dict[str, Any]:
+        task = asyncio.create_task(ctrl.run())
+        if outcome == "cancel":
+            await asyncio.sleep(0)
+            task.cancel()
+        return await task
+
+    if outcome == "return":
+        assert asyncio.run(run()) == {"steps": 1}
+    else:
+        expected = ValueError if outcome == "raise" else asyncio.CancelledError
+        with pytest.raises(expected):
+            asyncio.run(run())
+    # Once, and off the event loop (the main thread here): a stop can block.
+    assert on_main_thread == [False]
+    assert "Error stopping generation fault tolerance: stop failed" in (
+        capsys.readouterr().out
     )
 
 
