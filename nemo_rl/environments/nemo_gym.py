@@ -391,7 +391,7 @@ def _normalize_nemo_gym_episode_result(
         and ("result" in reply or "failure" in reply)
     ):
         # single_agent_turn_legacy reports episode failures in a flat HTTP 200 body.
-        # Other failure classes, such as judge_failed, mark a scored result.
+        # Any other class arrives here only beside a reward and marks a scored result.
         if (
             isinstance(reply, Mapping)
             and reply.get("_ng_failure_class") == "environment_server_failed"
@@ -667,9 +667,10 @@ def _gym_failure_row_error(
     error status, including a reply whose body broke off, is transport-shaped unless
     the reply arrived but was not JSON.
 
-    Only Gym's no-rollout classes are failures. A row that ran can carry a class
-    too, such as the ``judge_failed`` row Gym's judge failsafe scores zero and masks;
-    it is post-processed like any other.
+    Gym's no-result classes are failures, and so is any other class on a reply that
+    holds no reward. A row that ran can carry a class too, such as the ``judge_failed``
+    row Gym's judge failsafe scores zero and masks; it holds a reward and is
+    post-processed like any other.
 
     Returns None for a row that ran.
     """
@@ -688,17 +689,23 @@ def _gym_failure_row_error(
         NG_TERMINAL_KEY,
     )
 
-    if result[NG_FAILURE_CLASS_KEY] not in _NO_RESULT_FAILURE_CLASSES:
-        return None
+    failure_class = result[NG_FAILURE_CLASS_KEY]
+    message = result.get("_ng_failure_message")
+    if failure_class not in _NO_RESULT_FAILURE_CLASSES:
+        if result.get("reward") is not None:
+            return None
+        # An environment server states a failed flat episode's kind as its class,
+        # which the message keeps.
+        message = f"{failure_class}: {message}"
+        failure_class = ENVIRONMENT_SERVER_FAILURE_CLASS
     status = result.get("_ng_failure_http_status")
     body = result.get("_ng_failure_response_body")
-    message = result.get("_ng_failure_message")
     if status == 409 and _gym_error_code(body) == AdmissionClosedError.code:
         return GymAdmissionClosed(
             f"NeMo-Gym refused /run while a checkpoint has admission closed: {body}",
             row["_rowidx"],
         )
-    if result[NG_FAILURE_CLASS_KEY] == ENVIRONMENT_SERVER_FAILURE_CLASS:
+    if failure_class == ENVIRONMENT_SERVER_FAILURE_CLASS:
         detail = f"NeMo-Gym environment server failed the episode: {message}"
         if result.get(NG_TERMINAL_KEY):
             if is_nemo_gym_task(row):

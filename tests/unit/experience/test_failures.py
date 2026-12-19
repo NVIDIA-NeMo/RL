@@ -369,7 +369,11 @@ class TestGymFailureRowsKeepTheirRow:
         """A class Gym adds to its no-result set is not mistaken for a row that ran."""
         from nemo_gym import rollout_collection
 
-        row = {**_gym_failure_row(status=503), "_ng_failure_class": "new_gym_class"}
+        row = {
+            **_gym_failure_row(status=503),
+            "_ng_failure_class": "new_gym_class",
+            "reward": 0.0,
+        }
         assert _gym_failure_row_error({"_rowidx": 0}, row) is None
 
         monkeypatch.setattr(
@@ -468,6 +472,28 @@ class TestGymFailureRowsKeepTheirRow:
         )
         assert type(failure) is expected
         assert "environment server failed the episode" in str(failure)
+
+    @pytest.mark.parametrize(
+        ("terminal", "expected"),
+        [(True, RolloutDataFailure), (False, GymTransportError)],
+    )
+    def test_another_class_without_a_reward_is_a_failed_episode(
+        self, terminal, expected
+    ):
+        """An environment server states a failed flat episode's kind as its class."""
+        failure = _gym_failure_row_error(
+            {"_rowidx": 0},
+            {
+                "_ng_failure_class": "provider_credentials_rejected",
+                "_ng_failure_terminal": terminal,
+                "_ng_failure_message": "model request refused with HTTP 401",
+            },
+        )
+        assert type(failure) is expected
+        assert (
+            "environment server failed the episode: provider_credentials_rejected: "
+            "model request refused with HTTP 401"
+        ) in str(failure)
 
     def test_a_refusal_as_the_run_s_last_row_still_closes_the_run(self):
         """The run's timing rides on the refusal when no completed row is left."""
