@@ -206,6 +206,28 @@ def test_old_bootstrap_anchor_accepts_staleness_bucket_logging(
     )
 
 
+def test_old_bootstrap_anchor_checks_share_prefixes(tmp_path: Path) -> None:
+    packing = {"enabled": True, "algorithm": "modified_first_fit_decreasing"}
+    original = _DumpedConfig({"policy": {"sequence_packing": dict(packing)}})
+    anchor = ensure_bootstrap_anchor(
+        tmp_path, identity=bootstrap_compatibility_identity(cast(Any, original))
+    )
+    resumed = _DumpedConfig(
+        {"policy": {"sequence_packing": {**packing, "share_prefixes": False}}}
+    )
+    validate_bootstrap_anchor(
+        anchor, identity=bootstrap_compatibility_identity(cast(Any, resumed))
+    )
+    # On is not what an absent key means, so it stays in the fail-closed identity.
+    shared = _DumpedConfig(
+        {"policy": {"sequence_packing": {**packing, "share_prefixes": True}}}
+    )
+    with pytest.raises(ValueError, match="policy.sequence_packing.share_prefixes"):
+        validate_bootstrap_anchor(
+            anchor, identity=bootstrap_compatibility_identity(cast(Any, shared))
+        )
+
+
 def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
     base = {
         "env": {},
