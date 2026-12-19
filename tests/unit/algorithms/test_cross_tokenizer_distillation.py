@@ -1345,9 +1345,8 @@ def test_teacher_weight_score_masks_dropped_samples():
 
 @pytest.mark.parametrize("mode", ["averaged_logits", "select_teacher"])
 def test_sum_weights_metric_rejected_outside_sum_mode(mode):
-    # Dynamic weighting is only applied in kd_loss_mode="sum" (matching the
-    # reference). Combining sum_weights_metric with another mode used to be
-    # silently dropped; it must now fail loudly at config load.
+    # Dynamic weighting only applies in kd_loss_mode="sum" (matching the
+    # reference); reject other modes at config load.
     with pytest.raises(ValueError, match="sum_weights_metric"):
         CrossTokenizerDistillationLossConfig(kd_loss_mode=mode, sum_weights_metric="ce")
 

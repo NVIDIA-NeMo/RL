@@ -121,9 +121,8 @@ class CrossTokenizerDistillationLossConfig(BaseModel, extra="allow"):
                 "threshold and adds collision resolution) and is undefined "
                 "in the P-KL path."
             )
-        # Dynamic teacher weighting (sum_weights_metric) and normalize_teacher_by_vocab
-        # are only applied in kd_loss_mode="sum"; reject the combo instead of
-        # silently ignoring them under the other modes.
+        # Reject sum-mode-only knobs under other kd_loss_mode values instead of
+        # silently ignoring them.
         if self.sum_weights_metric is not None and self.kd_loss_mode != "sum":
             raise ValueError(
                 f"sum_weights_metric={self.sum_weights_metric!r} is only applied "
@@ -291,9 +290,8 @@ class CrossTokenizerDistillationLossFn(LossFunction):
         self.alpha = cfg.alpha
         # None means static teacher_weights.
         self.sum_weights_metric = cfg.sum_weights_metric
-        # Every teacher ships full-vocab logits (the loss derives the top-k
-        # subset student-side), so there is no per-teacher ``send_full_logits``
-        # flag.
+        # Every teacher ships full-vocab logits (top-k is derived student-side),
+        # so there is no per-teacher send_full_logits flag.
         self.projection_matrix_paths = list(projection_matrix_paths)
         self.teacher_vocab_sizes = list(teacher_vocab_sizes)
         self.teacher_weights = list(teacher_weights)

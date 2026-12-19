@@ -595,10 +595,8 @@ def setup(
     # ==========================
     #         Loss
     # ==========================
-    # `len(tokenizer)` is what HF treats as the embedding / lm_head dim, so
-    # passing both tokenizer vocab sizes makes the projection matrix's V_s and
-    # V_t axes match `logits.shape[-1]` exactly, instead of being recovered
-    # from the highest ids that happen to appear in the sparse projection file.
+    # Size V_s/V_t from len(tokenizer) (HF's lm_head dim) so they match
+    # logits.shape[-1] even when high ids are absent from the sparse projection.
     loss_fn = CrossTokenizerDistillationLossFn(
         loss_config,
         student_vocab_size=len(student_tokenizer),
