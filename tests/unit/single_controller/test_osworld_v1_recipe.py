@@ -24,10 +24,10 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     validate_single_controller_config,
 )
 from nemo_rl.algorithms.single_controller_utils.entrypoint_utils import _load_config
+from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.environments.nemo_gym import build_nemo_gym_config
 from nemo_rl.models.megatron.router_replay import router_replay_enabled
 from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
-from nemo_rl.utils.outdated_config_checks import check_outdated_config
 
 pytestmark = pytest.mark.nemo_gym
 
@@ -162,8 +162,9 @@ def test_osworld_eval_recipe_uses_current_grpo_config(monkeypatch, checkpoint):
     path = RECIPES / f"osworld_nano_omni_30ba3b_opensandbox_eval_{suffix}.yaml"
     register_omegaconf_resolvers()
     raw = OmegaConf.to_container(load_config(path), resolve=True)
-    check_outdated_config(raw)
-    config = LegacyGRPOConfig.model_validate(raw)
+    config = validate_config(
+        raw, entrypoint=EntryPoint.GRPO, config_type=LegacyGRPOConfig
+    )
     assert config.grpo.val_at_start
     assert config.grpo.val_at_resume is checkpoint
     if checkpoint:
@@ -198,7 +199,9 @@ def test_osworld_eval_recipe_resolves_agent_profile(monkeypatch, checkpoint):
     path = RECIPES / f"osworld_nano_omni_30ba3b_opensandbox_eval_{suffix}.yaml"
     register_omegaconf_resolvers()
     raw = OmegaConf.to_container(load_config(path), resolve=True)
-    config = LegacyGRPOConfig.model_validate(raw)
+    config = validate_config(
+        raw, entrypoint=EntryPoint.GRPO, config_type=LegacyGRPOConfig
+    )
 
     gym = _resolve_gym_config(config)
     agent = gym.osworld_nano_omni_agent.responses_api_agents.osworld_agent
