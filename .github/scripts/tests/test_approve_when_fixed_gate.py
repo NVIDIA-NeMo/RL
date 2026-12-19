@@ -18,6 +18,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import random
 import tempfile
 import unittest
 from pathlib import Path
@@ -31,6 +32,7 @@ GATE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(GATE)
 HEAD = "a" * 40
 OLD_HEAD = "b" * 40
+SEEDS = tuple(range(8))
 
 
 def session_row(**changes: Any) -> dict[str, Any]:
@@ -56,6 +58,115 @@ def pull_request(
         "head": {"sha": head},
         "labels": [{"name": "approve-when-fixed"}] if held else [],
     }
+
+
+def gate_node(
+    *,
+    head: str = HEAD,
+    commit: str | None = None,
+    gate: str | None = "SUCCESS",
+    labels: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    context = {"state": gate} if gate is not None else None
+    return {
+        "headRefOid": head,
+        "labels": {"nodes": [{"name": name} for name in labels]},
+        "commits": {
+            "nodes": [
+                {"commit": {"oid": commit or head, "status": {"context": context}}}
+            ]
+        },
+    }
+
+
+def sweep_pr(
+    *, head: str = HEAD, gate: str | None = "success", held: bool = False
+) -> dict[str, Any]:
+    return {
+        "head": head,
+        "labels": {"approve-when-fixed"} if held else set(),
+        "gate": gate,
+    }
+
+
+class FakeRepo:
+    """Serve one status store to every job and count each status write."""
+
+    def __init__(
+        self,
+        prs: list[dict[str, Any]],
+        rows: dict[str, list[dict[str, Any]]],
+        gates: dict[str, str],
+    ) -> None:
+        self.prs = prs
+        self.check_rows = rows
+        self.gates = dict(gates)
+        self.posts = 0
+
+    def open_prs(self) -> list[dict[str, Any]]:
+        return self.prs
+
+    def open_pr_gates(self) -> list[dict[str, Any]]:
+        return [
+            sweep_pr(
+                head=pr["head"]["sha"],
+                gate=self.gates.get(pr["head"]["sha"]),
+                held=bool(pr["labels"]),
+            )
+            for pr in self.prs
+        ]
+
+    def rows(self, head: str) -> list[dict[str, Any]]:
+        return self.check_rows.get(head, [])
+
+    def state(self, head: str) -> str | None:
+        return self.gates.get(head)
+
+    def post(self, *, head: str, state: str, description: str, run_url: str) -> None:
+        self.gates[head] = state
+        self.posts += 1
+
+    def scheduled_run(self, rng: random.Random) -> list[str]:
+        """Replay one scheduled run: prepare, then each change-only matrix job."""
+        heads = GATE.event_heads("schedule", {}, self, rng=rng)
+        for head in heads:
+            GATE.refresh(
+                self, head=head, run_url="https://example.com/run", if_changed=True
+            )
+        return heads
+
+
+def held_repo(count: int) -> tuple[FakeRepo, list[str]]:
+    """Hold ``count`` PRs whose sessions succeeded, gates posted in head order."""
+    heads = [f"{index:040x}" for index in range(count)]
+    repo = FakeRepo(
+        [pull_request(head=head, number=100 + i) for i, head in enumerate(heads)],
+        {
+            head: [
+                session_row(
+                    head_sha=head,
+                    name=f"Autobot approve-when-fixed approval #{100 + i}",
+                )
+            ]
+            for i, head in enumerate(heads)
+        },
+        dict.fromkeys(heads, "success"),
+    )
+    return repo, heads
+
+
+def start_session(repo: FakeRepo, heads: list[str], index: int) -> str:
+    """Start a newer session generation, which makes the posted success stale."""
+    repo.check_rows[heads[index]].append(
+        session_row(
+            id=11,
+            head_sha=heads[index],
+            name=f"Autobot approve-when-fixed approval #{100 + index}",
+            status="in_progress",
+            conclusion=None,
+        )
+    )
+    return heads[index]
 
 
 class EvaluationTests(unittest.TestCase):
@@ -363,6 +474,139 @@ class ApiTests(unittest.TestCase):
             self.assertIsNone(gh.state(HEAD))
 
 
+class SweepTests(unittest.TestCase):
+    def test_gate_facts_flatten_the_head_gate(self) -> None:
+        self.assertEqual(
+            GATE.gate_facts(gate_node(gate="PENDING", labels=("approve-when-fixed",))),
+            {"head": HEAD, "labels": {"approve-when-fixed"}, "gate": "pending"},
+        )
+
+    def test_missing_or_foreign_gate_is_absent(self) -> None:
+        no_statuses = gate_node()
+        no_statuses["commits"]["nodes"][0]["commit"]["status"] = None
+        no_commits = gate_node()
+        no_commits["commits"]["nodes"] = []
+        for node in (
+            no_statuses,
+            no_commits,
+            gate_node(gate=None),
+            gate_node(commit=OLD_HEAD),
+        ):
+            with self.subTest(node=node):
+                self.assertIsNone(GATE.gate_facts(node)["gate"])
+
+    def sweep(self, prs: list[dict[str, Any]], seed: int = 0) -> list[str]:
+        return GATE.sweep_heads(prs, limit=16, rng=random.Random(seed))
+
+    def test_unheld_successful_head_is_skipped(self) -> None:
+        self.assertEqual(self.sweep([sweep_pr()]), [])
+
+    def test_unheld_head_without_success_is_selected(self) -> None:
+        for gate in (None, "pending", "failure", "error"):
+            with self.subTest(gate=gate):
+                self.assertEqual(self.sweep([sweep_pr(gate=gate)]), [HEAD])
+
+    def test_held_head_is_selected_even_when_successful(self) -> None:
+        self.assertEqual(self.sweep([sweep_pr(held=True)]), [HEAD])
+
+    def test_shared_head_is_selected_once(self) -> None:
+        for prs in (
+            [sweep_pr(), sweep_pr(held=True)],
+            [sweep_pr(held=True), sweep_pr(held=True)],
+            [sweep_pr(held=True, gate=None), sweep_pr(gate=None)],
+        ):
+            with self.subTest(prs=prs):
+                self.assertEqual(self.sweep(prs), [HEAD])
+
+    def test_small_eligible_set_is_returned_whole(self) -> None:
+        heads = [f"{index:040x}" for index in range(5)]
+        prs = [sweep_pr(head=head, gate=None) for head in heads]
+        for seed in SEEDS:
+            with self.subTest(seed=seed):
+                self.assertEqual(sorted(self.sweep(prs, seed)), heads)
+
+    def test_held_heads_fill_the_window_first(self) -> None:
+        held = [f"{index:040x}" for index in range(3)]
+        rest = [f"{index:040x}" for index in range(100, 130)]
+        prs = [sweep_pr(head=head, held=True) for head in held]
+        prs += [sweep_pr(head=head, gate=None) for head in rest]
+        for seed in SEEDS:
+            with self.subTest(seed=seed):
+                window = self.sweep(prs, seed)
+                self.assertEqual(len(set(window)), 16)
+                self.assertEqual(set(window[:3]), set(held))
+                self.assertTrue(set(window[3:]) <= set(rest))
+
+    def test_holds_leave_a_reserve_for_unheld_heads(self) -> None:
+        held = [f"{index:040x}" for index in range(20)]
+        rest = [f"{index:040x}" for index in range(100, 110)]
+        for unheld, expected in ((1, 1), (2, 2), (10, 4)):
+            prs = [sweep_pr(head=head, held=True) for head in held]
+            prs += [sweep_pr(head=head, gate=None) for head in rest[:unheld]]
+            for seed in SEEDS:
+                with self.subTest(unheld=unheld, seed=seed):
+                    window = self.sweep(prs, seed)
+                    self.assertEqual(len(set(window)), 16)
+                    self.assertEqual(len(set(window) & set(rest)), expected)
+
+    def test_unused_reserve_goes_back_to_holds(self) -> None:
+        held = [f"{index:040x}" for index in range(17)]
+        prs = [sweep_pr(head=head, held=True) for head in held]
+        for seed in SEEDS:
+            with self.subTest(seed=seed):
+                window = self.sweep(prs, seed)
+                self.assertEqual(len(set(window)), 16)
+                self.assertTrue(set(window) <= set(held))
+
+    def test_draws_repeat_per_seed_and_vary_across_seeds(self) -> None:
+        prs = [sweep_pr(head=f"{index:040x}", gate=None) for index in range(40)]
+        self.assertEqual(self.sweep(prs, 3), self.sweep(prs, 3))
+        self.assertGreater(len({tuple(self.sweep(prs, seed)) for seed in SEEDS}), 1)
+
+    def test_open_pr_gates_paginate_with_cursor(self) -> None:
+        gh = GATE.GitHub(repo="owner/repo", credential="unused")
+        pages = [
+            {"hasNextPage": True, "endCursor": "next"},
+            {"hasNextPage": False, "endCursor": None},
+        ]
+        with patch.object(
+            gh,
+            "graphql",
+            side_effect=[
+                {
+                    "repository": {
+                        "pullRequests": {"pageInfo": page, "nodes": [gate_node()]}
+                    }
+                }
+                for page in pages
+            ],
+        ) as graphql:
+            self.assertEqual(len(gh.open_pr_gates()), 2)
+        first, second = (call.args[1] for call in graphql.call_args_list)
+        self.assertEqual(
+            first,
+            {
+                "owner": "owner",
+                "name": "repo",
+                "context": "approve-when-fixed approval gate",
+                "cursor": None,
+            },
+        )
+        self.assertEqual(second["cursor"], "next")
+
+    def test_graphql_errors_fail_the_selection(self) -> None:
+        gh = GATE.GitHub(repo="owner/repo", credential="unused")
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        response.read.return_value = json.dumps(
+            {"data": {"repository": None}, "errors": [{"type": "FORBIDDEN"}]}
+        ).encode()
+        with patch.object(GATE.urllib.request, "urlopen", return_value=response):
+            with self.assertRaises(RuntimeError):
+                gh.graphql("query", {})
+
+
 class RoutingTests(unittest.TestCase):
     def test_fork_check_without_pr_list_uses_immutable_head(self) -> None:
         gh = Mock()
@@ -397,15 +641,57 @@ class RoutingTests(unittest.TestCase):
         )
         gh.open_prs.assert_not_called()
 
-    def test_schedule_and_manual_refresh_cover_distinct_open_heads(self) -> None:
+    def test_manual_refresh_covers_distinct_open_heads(self) -> None:
         gh = Mock()
         gh.open_prs.return_value = [
             pull_request(),
             pull_request(number=43),
             pull_request(number=44, head=OLD_HEAD),
         ]
-        for event in ("schedule", "workflow_dispatch"):
-            self.assertEqual(GATE.event_heads(event, {}, gh), [HEAD, OLD_HEAD])
+        self.assertEqual(
+            GATE.event_heads("workflow_dispatch", {}, gh), [HEAD, OLD_HEAD]
+        )
+        gh.open_pr_gates.assert_not_called()
+
+    def test_manual_refresh_still_rejects_more_than_256_heads(self) -> None:
+        gh = Mock()
+        gh.open_prs.return_value = [
+            pull_request(head=f"{index:040x}", number=index) for index in range(257)
+        ]
+        with self.assertRaises(ValueError):
+            GATE.event_heads("workflow_dispatch", {}, gh)
+
+    def test_schedule_selects_only_heads_needing_reconciliation(self) -> None:
+        gh = Mock()
+        gh.open_pr_gates.return_value = [
+            GATE.gate_facts(gate_node()),
+            GATE.gate_facts(gate_node(head=OLD_HEAD, gate=None)),
+        ]
+        self.assertEqual(GATE.event_heads("schedule", {}, gh), [OLD_HEAD])
+        gh.open_prs.assert_not_called()
+
+    def test_schedule_drains_a_large_backlog_instead_of_failing(self) -> None:
+        gh = Mock()
+        gh.open_pr_gates.return_value = [
+            GATE.gate_facts(gate_node(head=f"{index:040x}", gate=None))
+            for index in range(934)
+        ]
+        heads = GATE.event_heads("schedule", {}, gh)
+        self.assertEqual(len(heads), GATE.SWEEP_LIMIT)
+        self.assertLessEqual(GATE.SWEEP_LIMIT, 256)
+
+    def test_default_schedule_draw_takes_a_fresh_seed_per_run(self) -> None:
+        gh = Mock()
+        gh.open_pr_gates.return_value = [
+            sweep_pr(head=f"{index:040x}", held=True) for index in range(17)
+        ]
+        with patch.object(
+            GATE.os, "urandom", side_effect=[bytes(16), bytes([1]) * 16]
+        ) as urandom:
+            first = GATE.event_heads("schedule", {}, gh)
+            second = GATE.event_heads("schedule", {}, gh)
+        self.assertEqual(urandom.call_count, 2)
+        self.assertNotEqual(set(first), set(second))
 
     def test_invalid_event_head_fails(self) -> None:
         with self.assertRaises(ValueError):
@@ -414,6 +700,102 @@ class RoutingTests(unittest.TestCase):
                 {"pull_request": pull_request(head="invalid")},
                 Mock(),
             )
+
+    def test_event_paths_never_draw_from_the_sweep_rng(self) -> None:
+        rng = Mock()
+        gh = Mock()
+        gh.open_prs.return_value = [pull_request()]
+        for event_name, event in (
+            ("pull_request_target", {"pull_request": pull_request()}),
+            ("check_run", {"check_run": session_row()}),
+            ("workflow_dispatch", {}),
+        ):
+            with self.subTest(event_name=event_name):
+                self.assertEqual(
+                    GATE.event_heads(event_name, event, gh, rng=rng), [HEAD]
+                )
+        self.assertEqual(rng.mock_calls, [])
+        gh.open_pr_gates.assert_not_called()
+
+    def test_stale_hold_is_repaired_within_10_runs(self) -> None:
+        for seed in SEEDS:
+            for index in range(17):
+                with self.subTest(seed=seed, index=index):
+                    repo, heads = held_repo(17)
+                    stale = start_session(repo, heads, index)
+                    rng = random.Random(seed)
+                    for _ in range(10):
+                        repo.scheduled_run(rng)
+                        if repo.state(stale) == "pending":
+                            break
+                    self.assertEqual(repo.state(stale), "pending")
+                    self.assertEqual(
+                        [head for head in heads if repo.state(head) != "success"],
+                        [stale],
+                    )
+
+    def test_unheld_stale_head_is_repaired_among_20_holds(self) -> None:
+        unheld = "f" * 40
+        for seed in SEEDS:
+            with self.subTest(seed=seed):
+                repo, heads = held_repo(20)
+                repo.prs.append(pull_request(head=unheld, number=300, held=False))
+                repo.gates[unheld] = "pending"
+                rng = random.Random(seed)
+                for _ in range(10):
+                    repo.scheduled_run(rng)
+                    if repo.state(unheld) == "success":
+                        break
+                self.assertEqual(repo.state(unheld), "success")
+                self.assertEqual(
+                    {head: repo.state(head) for head in heads},
+                    dict.fromkeys(heads, "success"),
+                )
+
+    def test_32_held_heads_are_all_visited_within_20_runs(self) -> None:
+        for seed in SEEDS:
+            with self.subTest(seed=seed):
+                repo, heads = held_repo(32)
+                rng = random.Random(seed)
+                visited: set[str] = set()
+                for _ in range(20):
+                    visited.update(repo.scheduled_run(rng))
+                self.assertEqual(visited, set(heads))
+
+    def test_500_runs_post_no_unchanged_gate(self) -> None:
+        repo, heads = held_repo(17)
+        repo.prs.append(pull_request(head="f" * 40, number=300, held=False))
+        repo.gates["f" * 40] = "success"
+        rng = random.Random(0)
+        for _ in range(500):
+            repo.scheduled_run(rng)
+        self.assertEqual(repo.posts, 0)
+        stale = start_session(repo, heads, 0)
+        for _ in range(10):
+            repo.scheduled_run(rng)
+        self.assertEqual(repo.state(stale), "pending")
+        self.assertEqual(repo.posts, 2)
+
+    def test_backlog_drains_while_holds_go_first(self) -> None:
+        for seed in SEEDS:
+            with self.subTest(seed=seed):
+                repo, held = held_repo(3)
+                stale = start_session(repo, held, 2)
+                backlog = [f"{index:040x}" for index in range(100, 140)]
+                repo.prs += [
+                    pull_request(head=head, number=200 + i, held=False)
+                    for i, head in enumerate(backlog)
+                ]
+                rng = random.Random(seed)
+                self.assertEqual(set(repo.scheduled_run(rng)[:3]), set(held))
+                self.assertEqual(repo.state(stale), "pending")
+                for _ in range(3):
+                    repo.scheduled_run(rng)
+                self.assertEqual(
+                    {head: repo.state(head) for head in backlog},
+                    dict.fromkeys(backlog, "success"),
+                )
+                self.assertEqual(set(repo.scheduled_run(rng)), set(held))
 
     def test_prepare_writes_only_validated_json_heads(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -446,6 +828,7 @@ class RoutingTests(unittest.TestCase):
         self.assertIn("cancel-in-progress: false", workflow)
         self.assertIn("schedule:", workflow)
         self.assertIn("workflow_dispatch:", workflow)
+        self.assertIn("pull-requests: read\n  statuses: read\n", workflow)
         self.assertIn(
             "RECONCILE: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}",
             workflow,
