@@ -33,7 +33,8 @@ skills/testing/ without bumping skills/review-pr-team/REVISION (MAJOR.MINOR.PATC
 
 The pure functions (parse_marker, not_accepted_reason, evaluate, revision_bump_problem) have no
 GitHub dependency so other CI systems can reuse them; `main` is the GitHub Actions entry point.
-Standard library only.
+A workflow_dispatch run reads the PR named by PR_NUMBER from the API; a review event reads it
+from the event payload. Standard library only.
 """
 
 from __future__ import annotations
@@ -44,10 +45,12 @@ import re
 import sys
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 CONTEXT = "Self-review"
+PR_NUMBER = re.compile(r"[1-9][0-9]{0,17}")
 SKILL_DIR = "skills/review-pr-team/"
 # Folders the review reads; a change to any of them bumps SKILL_DIR/REVISION.
 REVISION_DIRS = (SKILL_DIR, "skills/contributing/", "skills/testing/")
@@ -275,10 +278,23 @@ def _rev_at(gh: GitHub, ref: str) -> tuple[int, int, int] | None:
         return None
 
 
+def load_pr(gh: GitHub, env: Mapping[str, str]) -> dict:
+    """The PR to check: from the API for a dispatch, else from the review event's payload."""
+    if env.get("GITHUB_EVENT_NAME") != "workflow_dispatch":
+        return json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text())["pull_request"]
+    number = env.get("PR_NUMBER", "")
+    if not PR_NUMBER.fullmatch(number):
+        raise ValueError("Input pr_number must be a pull request number.")
+    return gh.call("GET", f"/pulls/{number}")
+
+
 def main() -> int:
     gh = GitHub(os.environ["REPO"], os.environ["GITHUB_TOKEN"])
-    event = json.load(open(os.environ["GITHUB_EVENT_PATH"]))
-    pr = event["pull_request"]
+    try:
+        pr = load_pr(gh, os.environ)
+    except ValueError as err:
+        print(f"::error::{err}")
+        return 1
     number, head, author = pr["number"], pr["head"]["sha"], pr["user"]["login"]
     policy = json.loads(Path(SKILL_DIR, "self-review-policy.json").read_text())
     main_rev_path = Path(SKILL_DIR, "REVISION")

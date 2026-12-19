@@ -27,17 +27,23 @@ own pick; if a maintainer set several CI:* labels, the newest one stays. One set
 by anyone else is replaced, with one PR comment that is edited in place.
 
 The rules and `decide` are pure, so other CI systems can reuse them; `main`
-is the GitHub Actions entry point and uses only the standard library.
+is the GitHub Actions entry point and uses only the standard library. It takes
+the pull request event from the PR_NUMBER, ACTION, BEFORE_SHA and PUSHED_AT
+environment variables (the workflow_dispatch inputs) and reads the PR itself
+from the API.
 """
 
 import fnmatch
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime
 
 L1_GLOBS = (
     "pyproject.toml",
@@ -74,6 +80,8 @@ MAIN_CI_FILES = (
 )
 SKIP_LABEL = "Skip CICD"
 COMMENT_MARKER = "<!-- ci-label-bot -->"
+PR_NUMBER = re.compile(r"[1-9][0-9]{0,17}")
+SHA = re.compile(r"[0-9a-f]{40}")
 
 
 def _matches(path: str, globs: tuple[str, ...]) -> bool:
@@ -159,6 +167,42 @@ def comment_body(
     return "\n".join(lines)
 
 
+def parse_time(text: str) -> datetime:
+    """Parse an ISO 8601 time that names its time zone, such as `2026-12-18T00:00:00Z`."""
+    when = datetime.fromisoformat(text)
+    if when.tzinfo is None:
+        raise ValueError("time has no time zone")
+    return when
+
+
+@dataclass(frozen=True)
+class Dispatch:
+    """The pull request event this run handles."""
+
+    number: int
+    action: str
+    before: str = ""  # Previous head SHA of a synchronize event.
+    pushed_at: datetime | None = None  # Push time of a synchronize event.
+
+
+def read_dispatch(env: Mapping[str, str]) -> Dispatch:
+    """Validate the dispatch inputs; an error names the input, never its value."""
+    number = env.get("PR_NUMBER", "")
+    if not PR_NUMBER.fullmatch(number):
+        raise ValueError("Input pr_number must be a pull request number.")
+    before = env.get("BEFORE_SHA", "")
+    if before and not SHA.fullmatch(before):
+        raise ValueError("Input before_sha must be a full 40-character commit SHA.")
+    pushed_at = env.get("PUSHED_AT", "")
+    try:
+        when = parse_time(pushed_at) if pushed_at else None
+    except ValueError:
+        raise ValueError(
+            "Input pushed_at must be an ISO 8601 time with a time zone."
+        ) from None
+    return Dispatch(int(number), env.get("ACTION", ""), before, when)
+
+
 class GitHub:
     def __init__(self, repo: str, token: str):
         self.base = f"https://api.github.com/repos/{repo}"
@@ -201,18 +245,23 @@ class GitHub:
 
 
 def main() -> int:
+    try:
+        dispatch = read_dispatch(os.environ)
+    except ValueError as err:
+        print(f"::error::{err}")
+        return 1
     gh = GitHub(os.environ["REPO"], os.environ["GITHUB_TOKEN"])
-    event = json.load(open(os.environ["GITHUB_EVENT_PATH"]))
-    pr = event["pull_request"]
-    number = pr["number"]
+    number = dispatch.number
+    # The inputs are only hints: read the PR itself from the API.
+    pr = gh.call("GET", f"/pulls/{number}")
 
     pick, reason = pick_label(
         [f["filename"] for f in gh.pages(f"/pulls/{number}/files")]
     )
     pick_changed = False
-    if event["action"] == "synchronize" and event.get("before"):
+    if dispatch.action == "synchronize" and dispatch.before:
         try:
-            before = gh.call("GET", f"/compare/{pr['base']['sha']}...{event['before']}")
+            before = gh.call("GET", f"/compare/{pr['base']['sha']}...{dispatch.before}")
             pick_changed = (
                 pick_label([f["filename"] for f in before.get("files", [])])[0] != pick
             )
@@ -241,10 +290,13 @@ def main() -> int:
             "bot" if who == "github-actions[bot]" else who,
             gh.is_maintainer(who),
         )
-    # A synchronize event's updated_at is the push time; a label set later was chosen after this push.
-    pushed_at = pr["updated_at"]
+    # A label set after the push was chosen after it. Without the push time (a dispatch
+    # by hand), the PR's last update stands in for it.
+    pushed_at = dispatch.pushed_at or parse_time(pr["updated_at"])
     set_after_push = frozenset(
-        name for name, (_, at) in setters.items() if pick_changed and at > pushed_at
+        name
+        for name, (_, at) in setters.items()
+        if pick_changed and parse_time(at) > pushed_at
     )
 
     plan = decide(
