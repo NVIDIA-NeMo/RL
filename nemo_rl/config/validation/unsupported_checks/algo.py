@@ -418,9 +418,6 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             "policy.automodel_cfg.pipeline_parallel_size": (
                 dapo and automodel["pipeline_parallel_size"] != 1
             ),
-            "policy.automodel_cfg.context_parallel_size": (
-                dapo and automodel["context_parallel_size"] != 1
-            ),
             "policy.generation.backend": dapo and backend != "vllm",
             "token_capture.enabled": token_capture.enabled,
             "async_rl.sampler.name": async_rl.sampler.name != "in_order",
@@ -436,7 +433,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 condition="using SingleController with Automodel",
                 suggestion=(
                     "use GRPO with in_order sampling and no prompt drops, or switch to Megatron. "
-                    "AutoModel DAPO requires CP=PP=1 and vLLM."
+                    "AutoModel DAPO requires PP=1 and vLLM."
                 ),
             )
 

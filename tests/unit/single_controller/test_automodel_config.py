@@ -422,9 +422,16 @@ def test_pipeline_parallel_preallocation_checks(config, mutate, match):
 
 @pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
 @pytest.mark.parametrize("dynamic", [False, True], ids=["fixed", "dynamic"])
-def test_dapo_supported(config: dict[str, Any], streaming: bool, dynamic: bool) -> None:
+@pytest.mark.parametrize("cp", [1, 2], ids=["cp1", "cp2"])
+def test_dapo_supported(
+    config: dict[str, Any], streaming: bool, dynamic: bool, cp: int
+) -> None:
     config["grpo"]["use_dynamic_sampling"] = True
-    config["policy"]["dynamic_batching"]["enabled"] = dynamic
+    config["policy"]["automodel_cfg"]["context_parallel_size"] = cp
+    config["policy"]["make_sequence_length_divisible_by"] = 64 * cp
+    config["policy"]["dynamic_batching"].update(
+        enabled=dynamic, sequence_length_round=64 * cp
+    )
     config["policy"].update(train_micro_batch_size=1, logprob_batch_size=1)
     if streaming:
         config["async_rl"]["min_groups_for_streaming_train"] = 1
@@ -449,7 +456,6 @@ def test_dapo_rejects_independent_loss_normalization(
     "path,value",
     [
         ("policy.automodel_cfg.pipeline_parallel_size", 2),
-        ("policy.automodel_cfg.context_parallel_size", 2),
         ("policy.generation.backend", "sglang"),
     ],
 )
