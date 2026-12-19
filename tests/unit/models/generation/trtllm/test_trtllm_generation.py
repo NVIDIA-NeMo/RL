@@ -933,6 +933,8 @@ def test_trtllm_requires_processed_logprobs_for_filtering(
     cfg_processed.update(filters)
     check_generation(cfg_processed)
 
+
+def test_trtllm_rejects_invalid_logprobs_mode_without_filtering():
     with pytest.raises(
         ValueError, match="Unsupported generation.trtllm_cfg.logprobs_mode"
     ):

@@ -43,7 +43,6 @@ from nemo_rl.models.generation.interfaces import (
 from nemo_rl.models.generation.trtllm.config import (
     TrtllmConfig,
     requires_kv_cache_manager_v1,
-    resolve_trtllm_logprobs_mode,
     role_engine_config,
     to_trtllm_sampling_logprobs_mode,
 )
@@ -477,7 +476,7 @@ class TrtllmAsyncGenerationWorkerImpl:
                 "top_k": self.cfg["val_top_k"],
             },
             stop_token_ids=list(self.cfg.get("stop_token_ids") or []),
-            logprobs_mode=resolve_trtllm_logprobs_mode(self.cfg),
+            logprobs_mode=self.cfg["trtllm_cfg"].get("logprobs_mode"),
             default_chat_template_kwargs=self.engine_cfg.get(
                 "default_chat_template_kwargs"
             ),
@@ -877,7 +876,7 @@ class TrtllmAsyncGenerationWorkerImpl:
             include_stop_str_in_output=True,
             logprobs=True,
             logprobs_mode=to_trtllm_sampling_logprobs_mode(
-                resolve_trtllm_logprobs_mode(self.cfg),
+                self.cfg["trtllm_cfg"].get("logprobs_mode"),
                 greedy=greedy or float(temperature) <= 0.0 or int(top_k_val) == 1,
             ),
             logprobs_simple_format=True,

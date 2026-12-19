@@ -901,7 +901,10 @@ def test_generation_config_rejects_worker_extension_for_other_backends(
     )
     config["worker_extension_cls_fqn"] = "tests.extensions.CustomGenerationWorker"
 
-    with pytest.raises(ValueError, match="only supported by the vLLM backend"):
+    with pytest.raises(
+        ValueError,
+        match=rf"generation\.worker_extension_cls_fqn is not supported when using the {backend} backend",
+    ):
         check_generation(config)
 
 

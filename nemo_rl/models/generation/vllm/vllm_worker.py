@@ -238,13 +238,7 @@ def _apply_fp32_lm_head(vllm_cfg: dict[str, Any], vllm_kwargs: dict[str, Any]) -
     """
     if not vllm_fp32_lm_head_enabled(vllm_cfg):
         return
-    hf_overrides = vllm_kwargs["hf_overrides"]
-    if hf_overrides.get("head_dtype", "float32") != "float32":
-        raise ValueError(
-            "vllm_cfg.fp32_lm_head=true conflicts with hf_overrides.head_dtype="
-            f"{hf_overrides['head_dtype']!r}; remove the override."
-        )
-    hf_overrides["head_dtype"] = "float32"
+    vllm_kwargs["hf_overrides"]["head_dtype"] = "float32"
 
 
 def _use_vllm_sampling_defaults(llm_kwargs: dict[str, Any]) -> None:

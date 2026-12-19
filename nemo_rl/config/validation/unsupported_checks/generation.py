@@ -486,6 +486,15 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     elif backend == "vllm":
         _check_vllm(config, entrypoint=entrypoint)
 
+    # worker extensions
+    if backend != "vllm" and generation.get("worker_extension_cls_fqn") is not None:
+        raise_unsupported_feature(
+            feature="generation.worker_extension_cls_fqn",
+            condition=f"using the {backend} backend",
+            suggestion="use vLLM or remove generation.worker_extension_cls_fqn. "
+            "Use policy.worker_extension_cls_fqn to extend the training worker.",
+        )
+
     # single controller with automodel
     if entrypoint == EntryPoint.SINGLE_CONTROLLER and automodel_enabled:
         # generation backend
