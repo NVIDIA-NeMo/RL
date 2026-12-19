@@ -12,24 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import importlib.util
-from pathlib import Path
-
 import pytest
 import torch
-
-
-def _load_mxfp8_utils():
-    module_path = (
-        Path(__file__).parents[4]
-        / "nemo_rl/models/generation/vllm/quantization/mxfp8_utils.py"
-    )
-    spec = importlib.util.spec_from_file_location("mxfp8_utils", module_path)
-    assert spec is not None
-    assert spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+from nemo_rl_vllm_plugin import mxfp8_utils
 
 
 @pytest.mark.parametrize(
@@ -45,12 +30,12 @@ def _load_mxfp8_utils():
 def test_flashinfer_scale_k_pad_width_aligns_to_multiple_of_four(
     k: int, expected_pad_width: int
 ) -> None:
-    flashinfer_scale_k_pad_width = _load_mxfp8_utils().flashinfer_scale_k_pad_width
+    flashinfer_scale_k_pad_width = mxfp8_utils.flashinfer_scale_k_pad_width
     assert flashinfer_scale_k_pad_width(k) == expected_pad_width
 
 
 def test_flashinfer_scale_k_pad_width_rejects_negative_k() -> None:
-    flashinfer_scale_k_pad_width = _load_mxfp8_utils().flashinfer_scale_k_pad_width
+    flashinfer_scale_k_pad_width = mxfp8_utils.flashinfer_scale_k_pad_width
     with pytest.raises(ValueError, match="non-negative"):
         flashinfer_scale_k_pad_width(-1)
 
@@ -69,7 +54,7 @@ def test_flashinfer_mxfp8_moe_padding_plan(
     intermediate_size: int,
     expected: tuple[int, int],
 ) -> None:
-    padding_plan = _load_mxfp8_utils().flashinfer_mxfp8_moe_padding_plan
+    padding_plan = mxfp8_utils.flashinfer_mxfp8_moe_padding_plan
 
     padded_hidden_size, padded_intermediate_size = padding_plan(
         hidden_size, intermediate_size
@@ -89,14 +74,14 @@ def test_flashinfer_mxfp8_moe_padding_plan(
 def test_flashinfer_mxfp8_moe_padding_plan_rejects_invalid_sizes(
     hidden_size: int, intermediate_size: int
 ) -> None:
-    padding_plan = _load_mxfp8_utils().flashinfer_mxfp8_moe_padding_plan
+    padding_plan = mxfp8_utils.flashinfer_mxfp8_moe_padding_plan
 
     with pytest.raises(ValueError):
         padding_plan(hidden_size, intermediate_size)
 
 
 def test_pad_tensor_dim_preserves_values_and_fills_padding() -> None:
-    pad_tensor_dim = _load_mxfp8_utils().pad_tensor_dim
+    pad_tensor_dim = mxfp8_utils.pad_tensor_dim
     tensor = torch.tensor([[1, 2], [3, 4]], dtype=torch.uint8)
 
     padded = pad_tensor_dim(tensor, dim=1, padded_size=4, pad_value=127)
@@ -107,14 +92,14 @@ def test_pad_tensor_dim_preserves_values_and_fills_padding() -> None:
 
 
 def test_pad_tensor_dim_rejects_smaller_target() -> None:
-    pad_tensor_dim = _load_mxfp8_utils().pad_tensor_dim
+    pad_tensor_dim = mxfp8_utils.pad_tensor_dim
 
     with pytest.raises(ValueError, match="Cannot pad MXFP8 tensor dim"):
         pad_tensor_dim(torch.ones(2, 3), dim=1, padded_size=2)
 
 
 def test_assign_or_replace_parameter_copies_when_storage_is_compatible() -> None:
-    assign_or_replace_parameter = _load_mxfp8_utils().assign_or_replace_parameter
+    assign_or_replace_parameter = mxfp8_utils.assign_or_replace_parameter
     layer = torch.nn.Module()
     parameter = torch.nn.Parameter(torch.zeros(2, 3), requires_grad=False)
     parameter.weight_loader = object()
@@ -128,7 +113,7 @@ def test_assign_or_replace_parameter_copies_when_storage_is_compatible() -> None
 
 
 def test_assign_or_replace_parameter_can_force_new_runtime_storage() -> None:
-    assign_or_replace_parameter = _load_mxfp8_utils().assign_or_replace_parameter
+    assign_or_replace_parameter = mxfp8_utils.assign_or_replace_parameter
     layer = torch.nn.Module()
     checkpoint_parameter = torch.nn.Parameter(torch.zeros(2, 3), requires_grad=False)
     layer.register_parameter("weight", checkpoint_parameter)
@@ -150,7 +135,7 @@ def test_assign_or_replace_parameter_can_force_new_runtime_storage() -> None:
 def test_runtime_parameter_owns_shared_scratch_storage(device: str, mode: str) -> None:
     if device == "cuda" and not torch.cuda.is_available():
         pytest.skip("CUDA is required")
-    assign = _load_mxfp8_utils().assign_or_replace_parameter
+    assign = mxfp8_utils.assign_or_replace_parameter
     layers = [torch.nn.Module(), torch.nn.Module()]
     scratch = torch.ones(2, 4, 8, dtype=torch.uint8, device=device)
     for index, layer in enumerate(layers):
@@ -177,7 +162,7 @@ def test_runtime_parameter_owns_shared_scratch_storage(device: str, mode: str) -
 
 @pytest.mark.parametrize("is_gated", [False, True])
 def test_pad_w13_intermediate_preserves_gate_halves(is_gated: bool) -> None:
-    pad_w13_intermediate = _load_mxfp8_utils().pad_w13_intermediate
+    pad_w13_intermediate = mxfp8_utils.pad_w13_intermediate
     rows = 4 if is_gated else 2
     tensor = torch.arange(rows * 3).reshape(1, rows, 3)
 
@@ -201,14 +186,14 @@ def test_pad_w13_intermediate_preserves_gate_halves(is_gated: bool) -> None:
 
 
 def test_pad_w13_intermediate_reuses_matching_storage() -> None:
-    pad_w13_intermediate = _load_mxfp8_utils().pad_w13_intermediate
+    pad_w13_intermediate = mxfp8_utils.pad_w13_intermediate
     tensor = torch.arange(12).reshape(1, 4, 3)
 
     assert pad_w13_intermediate(tensor, 2, is_gated=True) is tensor
 
 
 def test_pad_w13_intermediate_rejects_smaller_target() -> None:
-    pad_w13_intermediate = _load_mxfp8_utils().pad_w13_intermediate
+    pad_w13_intermediate = mxfp8_utils.pad_w13_intermediate
 
     with pytest.raises(ValueError, match="Cannot pad gated MXFP8 W13"):
         pad_w13_intermediate(torch.ones(1, 4, 3), 1, is_gated=True)

@@ -29,6 +29,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from nemo_rl_vllm_plugin import fp8 as fp8_plugin
 from torch.distributed._tensor import Shard
 
 pytest.importorskip("vllm")  # module-top `import vllm` in vllm_backend
@@ -1339,7 +1340,7 @@ def test_receiver_quantizes_blockwise_fused_weights(
     from nemo_rl.models.generation.vllm.quantization import fp8
 
     monkeypatch.setattr(
-        fp8, "global_fp8_config", fp8.FP8Config(use_weight_pow2_scale=pow2_scale)
+        fp8_plugin, "current", fp8.FP8Config(use_weight_pow2_scale=pow2_scale)
     )
     local_shape = (2, 128, 256) if grouped else (128, 256)
     full_shape = (2, 256, 256) if grouped else (256, 256)
@@ -1384,7 +1385,7 @@ def test_receiver_quantizes_experts_with_refined_blockwise_scale_grid(
 ) -> None:
     from nemo_rl.models.generation.vllm.quantization import fp8
 
-    monkeypatch.setattr(fp8, "global_fp8_config", fp8.FP8Config())
+    monkeypatch.setattr(fp8_plugin, "current", fp8.FP8Config())
     quantize = fp8.cast_tensor_to_fp8_blockwise
     quantize_spy = MagicMock(wraps=quantize)
     monkeypatch.setattr(fp8, "cast_tensor_to_fp8_blockwise", quantize_spy)

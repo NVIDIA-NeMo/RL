@@ -83,6 +83,22 @@ def test_feature_is_on_only_when_its_env_var_is_set(monkeypatch):
     assert Change("fix", by_vllm={}).enabled()
 
 
+def test_a_when_test_narrows_a_feature(monkeypatch):
+    applies = []
+    feature = Change(
+        "part of a feature",
+        by_vllm={">=0.33,<0.34": _v033},
+        env="NRL_TEST_FEATURE",
+        when=lambda: bool(applies),
+    )
+    monkeypatch.setenv("NRL_TEST_FEATURE", "1")
+    assert not feature.enabled()
+    applies.append(True)
+    assert feature.enabled()
+    monkeypatch.delenv("NRL_TEST_FEATURE")
+    assert not feature.enabled()  # the env var still has to be set
+
+
 def _probes(change: Change) -> list[Version]:
     """Every version a range of ``change`` starts or ends at, and the builds next to it."""
     bounds = {Version(s.version) for spec in change.by_vllm for s in SpecifierSet(spec)}

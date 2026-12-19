@@ -33,6 +33,7 @@ from typing import (
 import numpy as np
 import ray
 from nemo_rl_vllm_plugin.envs import DRAFT_DISABLE_MODULE_SHARING
+from nemo_rl_vllm_plugin.fp8 import REFITTABLE_FP8_KV_CACHE_DTYPES
 from ray.util.placement_group import PlacementGroup
 from ray.util.queue import Empty
 from ray.util.queue import Queue as RayQueue
@@ -62,7 +63,6 @@ from nemo_rl.models.generation.interfaces import (
 )
 from nemo_rl.models.generation.rollout_result import rollout_result_from_wire
 from nemo_rl.models.generation.vllm.config import (
-    REFITTABLE_FP8_KV_CACHE_DTYPES,
     VllmConfig,
     validate_vllm_async_actor_settings,
     validate_vllm_quantization_config,
