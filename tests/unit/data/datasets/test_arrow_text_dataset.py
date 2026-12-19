@@ -141,7 +141,7 @@ def test_D1_packed_unpacked_emit_same_valid_row_set(mixed_arrow_file):
 # ---------------------------------------------------------------------------
 
 
-from datasets import Dataset  # noqa: E402
+from datasets import Dataset, load_from_disk  # noqa: E402
 
 
 def _packs_from(rows: list[dict], chars: int, task_name: str = "kd") -> list[dict]:
@@ -173,6 +173,7 @@ class TestPackGenerator:
         assert packs[0]["messages"] == [
             {"role": "assistant", "content": "aaaa\nbbbb\ncccc"}
         ]
+        assert packs[0]["sample_id"] == "legacy-pack:0|1|2"
 
     def test_pack_may_exceed_threshold(self):
         # Two rows of 100 chars each, threshold 10 → first row alone
@@ -254,3 +255,126 @@ class TestPackGenerator:
         rows = [{"text": "hello world"}]
         packs = _packs_from(rows, chars=5, task_name="my-task")
         assert packs[0]["task_name"] == "my-task"
+
+
+def test_sample_id_is_created_before_filtering(mixed_arrow_file):
+    from nemo_rl.data.datasets.response_datasets.arrow_text_dataset import (
+        ArrowTextDataset,
+    )
+    from nemo_rl.data.datasets.response_datasets.response_dataset import (
+        resolve_source_sample_id,
+    )
+
+    ds = ArrowTextDataset(
+        data_files=mixed_arrow_file,
+        text_key="text",
+        characters_per_sample=None,
+    )
+    sample_ids = [row["sample_id"] for row in ds.dataset]
+    # Source ordinals 2 and 4 were invalid and filtered.  The surviving IDs
+    # retain their original ordinals rather than being renumbered 0,1,2.
+    assert sample_ids == [
+        resolve_source_sample_id(
+            {},
+            ordinal,
+            data_path=mixed_arrow_file,
+            subset=None,
+            split="train",
+        )
+        for ordinal in (0, 1, 3)
+    ]
+
+
+def test_arrow_dataset_preserves_upstream_uuid(tmp_path: Path):
+    from nemo_rl.data.datasets.response_datasets.arrow_text_dataset import (
+        ArrowTextDataset,
+    )
+
+    data_path = tmp_path / "uuid.arrow"
+    _write_arrow_file(
+        data_path,
+        [
+            {
+                "text": "hello",
+                "uuid": "550e8400-e29b-41d4-a716-446655440000",
+            }
+        ],
+    )
+
+    dataset = ArrowTextDataset(str(data_path))
+
+    assert dataset.dataset[0]["sample_id"] == ("550e8400-e29b-41d4-a716-446655440000")
+
+
+def test_arrow_integer_upstream_sample_id_is_kept_as_string(tmp_path: Path):
+    from nemo_rl.data.datasets.response_datasets.arrow_text_dataset import (
+        ArrowTextDataset,
+    )
+
+    data_path = tmp_path / "int_ids.arrow"
+    _write_arrow_file(
+        data_path,
+        [{"text": "first", "sample_id": 7}, {"text": "second", "sample_id": 8}],
+    )
+
+    dataset = ArrowTextDataset(str(data_path))
+
+    assert [row["sample_id"] for row in dataset.dataset] == ["7", "8"]
+
+
+def test_sample_id_pass_saves_only_the_id_column(tmp_path: Path):
+    from nemo_rl.data.datasets.response_datasets.response_dataset import (
+        attach_source_sample_id_column,
+        resolve_source_sample_id,
+    )
+
+    Dataset.from_list(
+        [{"text": "first", "sample_id": 7}, {"text": "second", "sample_id": None}]
+    ).save_to_disk(str(tmp_path / "source"))
+    source = load_from_disk(str(tmp_path / "source"))
+
+    dataset = attach_source_sample_id_column(
+        source, data_path="corpus", subset=None, split=None
+    )
+
+    assert dataset.column_names == ["text", "sample_id"]
+    assert [row["sample_id"] for row in dataset] == [
+        "7",
+        resolve_source_sample_id({}, 1, data_path="corpus", subset=None, split=None),
+    ]
+    source_files = {f["filename"] for f in source.cache_files}
+    id_files = [
+        f["filename"] for f in dataset.cache_files if f["filename"] not in source_files
+    ]
+    assert id_files
+    assert all(
+        Dataset.from_file(path).column_names == ["sample_id"] for path in id_files
+    )
+
+
+def test_arrow_namespace_distinguishes_path_subset_and_split(monkeypatch):
+    from nemo_rl.data.datasets.response_datasets import arrow_text_dataset as module
+
+    source = Dataset.from_list([{"text": "hello"}])
+    monkeypatch.setattr(
+        module,
+        "load_dataset_from_path",
+        lambda data_path, subset, split: source,
+    )
+    namespaces = [
+        ("org/corpus", "subset-a", "train"),
+        ("org/corpus", "subset-b", "train"),
+        ("org/corpus", "subset-a", "validation"),
+        ("org/other-corpus", "subset-a", "train"),
+    ]
+
+    sample_ids = {
+        module.ArrowTextDataset(
+            data_files=data_path,
+            subset=subset,
+            split=split,
+        ).dataset[0]["sample_id"]
+        for data_path, subset, split in namespaces
+    }
+
+    assert len(sample_ids) == len(namespaces)
