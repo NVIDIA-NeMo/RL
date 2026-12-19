@@ -25,7 +25,6 @@ from nemo_rl.models.generation.vllm.config import (
     aged_turn_priority,
     enable_vllm_turn_priority,
     merge_vllm_hf_overrides,
-    resolve_vllm_kv_cache_dtype,
 )
 from tests.unit.models.generation.config_validation import (
     GenerationTestConfig,
@@ -36,10 +35,8 @@ from tests.unit.models.generation.config_validation import (
 @pytest.mark.parametrize(
     "cache_dtype", ["auto", "fp8", "fp8_e4m3", "fp8_ds_mla", "fp8_per_token_head"]
 )
-def test_kv_cache_dtype_is_preserved(cache_dtype: str) -> None:
-    cfg = {"precision": "fp8", "kv_cache_dtype": cache_dtype}
-    assert resolve_vllm_kv_cache_dtype(cfg) == cache_dtype
-    check_vllm({"vllm_cfg": cfg})
+def test_supported_kv_cache_dtype_is_accepted(cache_dtype: str) -> None:
+    check_vllm({"vllm_cfg": {"precision": "fp8", "kv_cache_dtype": cache_dtype}})
 
 
 def test_fp8_per_token_head_requires_fp8_precision() -> None:

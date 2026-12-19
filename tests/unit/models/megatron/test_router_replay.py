@@ -24,9 +24,7 @@ from tests.unit.models.generation.config_validation import GenerationTestConfig
 
 @pytest.mark.mcore
 def test_configure_vllm_for_router_replay_preserves_prefix_cache():
-    from nemo_rl.models.megatron.router_replay import (
-        configure_vllm_for_router_replay,
-    )
+    from nemo_rl.models.megatron.router_replay import configure_vllm_for_router_replay
 
     config = {
         "router_replay": {"enabled": True},

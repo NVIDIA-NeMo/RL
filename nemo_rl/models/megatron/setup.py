@@ -310,9 +310,7 @@ def _force_sync_model_from_optimizer_fp32(optimizer):
         )
 
 
-from nemo_rl.algorithms.logits_sampling_utils import (
-    TrainingSamplingParams,
-)
+from nemo_rl.algorithms.logits_sampling_utils import TrainingSamplingParams
 from nemo_rl.distributed.named_sharding import NamedSharding
 from nemo_rl.models.generation.megatron.config import (
     dedicated_inference_megatron_cfg,

@@ -35,9 +35,6 @@ from nemo_rl.config.constants import (
     NATIVE_MXFP8_LINEAR_KERNELS,
     REFITTABLE_FP8_KV_CACHE_DTYPES,
 )
-from nemo_rl.models.generation.vllm.config import (
-    resolve_vllm_kv_cache_dtype,
-)
 from nemo_rl.models.generation.vllm.quantization.fp8_train_utils import (
     MXFP8_SCALE_SUFFIX,
     canonicalize_mxfp8_refit_output,
@@ -287,7 +284,7 @@ def init_fp8(vllm_cfg, model_name, model_parallel_size):
     if vllm_cfg.get("is_mx") and not use_fp8_weights:
         raise ValueError("is_mx=True requires precision='fp8'")
     config = AutoConfig.from_pretrained(model_name, trust_remote_code=True)
-    kv_cache_dtype = resolve_vllm_kv_cache_dtype(vllm_cfg)
+    kv_cache_dtype = vllm_cfg["kv_cache_dtype"]
     if kv_cache_dtype == "fp8_per_token_head":
         # vLLM is an optional dependency outside generation workers.
         from vllm.config.cache import CacheDType

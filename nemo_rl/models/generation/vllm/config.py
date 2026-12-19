@@ -389,11 +389,6 @@ def resolve_vllm_logprobs_mode(config: VllmConfig) -> str | None:
     return logprobs_mode
 
 
-def resolve_vllm_kv_cache_dtype(vllm_cfg: VllmSpecificArgs) -> str:
-    """Return the selected cache format."""
-    return vllm_cfg["kv_cache_dtype"]
-
-
 def enable_vllm_turn_priority(config: VllmConfig) -> None:
     """Serve vLLM with the priority scheduling policy for ``prioritize_later_turns``.
 

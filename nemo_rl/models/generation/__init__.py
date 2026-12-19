@@ -19,14 +19,8 @@ from transformers import PreTrainedTokenizerBase
 
 from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
 from nemo_rl.models.generation.dynamo.config import dynamo_enabled
-from nemo_rl.models.generation.interfaces import (
-    GenerationConfig,
-    GenerationInterface,
-)
-from nemo_rl.models.generation.trtllm.config import (
-    TrtllmConfig,
-    resolve_role_overrides,
-)
+from nemo_rl.models.generation.interfaces import GenerationConfig, GenerationInterface
+from nemo_rl.models.generation.trtllm.config import TrtllmConfig, resolve_role_overrides
 from nemo_rl.models.generation.vllm import VllmConfig
 
 TokenizerType = PreTrainedTokenizerBase
