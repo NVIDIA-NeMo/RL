@@ -239,7 +239,11 @@ class _RefitProbeController(SingleControllerActor.__ray_metadata__.modified_clas
         )
         assert signal > 8 * self._noise, "Optimizer change not resolved above noise"
         assert withheld_change <= 3 * self._noise, "Withheld control did not stay old"
-        assert updated_error < signal / 2, "Refit did not track the updated actor"
+        assert updated_error < signal / 2, (
+            "Refit did not track the updated actor: "
+            f"actor_delta={signal:.6g}, refit_delta_error={updated_error:.6g}, "
+            f"withheld_delta_error={withheld_error:.6g}, repeat_noise={self._noise:.6g}"
+        )
 
 
 def run_probe() -> None:

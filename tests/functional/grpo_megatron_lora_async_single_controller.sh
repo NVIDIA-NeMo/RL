@@ -70,9 +70,14 @@ run_sc() {
 # The convergence recipe's warmup updates are too small to separate backend BF16
 # rounding from refit error. Use one larger update with zero lookahead so the
 # withheld and post-refit checks score on an idle rollout engine.
+# Uniform-reward groups also give zero GRPO advantage. For the probe only,
+# replace them with real rollouts, failing if 32 batches cannot fill the step.
+# The three-step reward and KL checks below still use unfiltered sampling.
 SC_LORA_REFIT_PROBE_RESULT_PATH="$PROBE_RESULT_JSON" \
     run_sc tests/functional/_sc_lora_refit_probe.py "$PROBE_RUN_LOG" \
     grpo.max_num_steps=1 \
+    grpo.use_dynamic_sampling=true \
+    grpo.dynamic_sampling_max_gen_batches=32 \
     async_rl.sampler.max_lookahead_versions=0 \
     policy.megatron_cfg.optimizer.lr=0.0005 \
     policy.megatron_cfg.scheduler.lr_warmup_iters=0 \

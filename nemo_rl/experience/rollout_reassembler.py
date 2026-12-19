@@ -694,6 +694,9 @@ class RolloutReassembler:
                     thinking_tags=self._thinking_tags,
                     thinking_markers=self._thinking_markers,
                     cutoff_call_ids=cutoff_call_ids,
+                    final_span_may_be_unclosed=(
+                        forest_training and reward_call_id in cutoff_call_ids
+                    ),
                 )
             except ValueError as error:
                 return rejected(f"reward_processing:{error}", staging_keys)
