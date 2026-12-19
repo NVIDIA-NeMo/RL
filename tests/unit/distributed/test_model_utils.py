@@ -51,6 +51,7 @@ from nemo_rl.distributed.model_utils import (
     from_parallel_logits_to_logprobs,
     from_parallel_logits_to_logprobs_packed_sequences,
     gather_logits_at_global_indices,
+    get_distillation_topk_logprobs_from_logits,
     get_policy_logprobs_at_sampler_topk,
     sampler_support_ids,
 )
@@ -1836,6 +1837,112 @@ def test_distributed_vocab_topk_ops(
         worker_group.shutdown(force=True)
     finally:
         cluster.shutdown()
+
+
+def _distinct_topk_indices(batch, seq, vocab, k):
+    """Top-k indices with no repeats within a position, as torch.topk returns."""
+    return torch.stack(
+        [
+            torch.stack([torch.randperm(vocab)[:k] for _ in range(seq)])
+            for _ in range(batch)
+        ]
+    )
+
+
+def _topk_grad(indices, upstream, logits, *, upcast_first):
+    """Gradient w.r.t. ``logits``: the helper, or the full-vocab-upcast reference."""
+    student = logits.clone().requires_grad_(True)
+    if upcast_first:
+        topk_logprobs = torch.nn.functional.log_softmax(
+            student.to(torch.float32).gather(dim=-1, index=indices), dim=-1
+        )[:, :-1, :]
+    else:
+        topk_logprobs, _, _ = get_distillation_topk_logprobs_from_logits(
+            student_logits=student,
+            teacher_topk_logits=torch.zeros_like(upstream),
+            teacher_topk_indices=indices,
+            zero_outside_topk=False,
+            calculate_entropy=False,
+        )
+    (topk_logprobs * upstream[:, :-1, :]).sum().backward()
+    return topk_logprobs, student.grad
+
+
+def test_distillation_topk_non_tp_matches_full_vocab_upcast():
+    """Gathering before the fp32 cast gives bitwise-equal fp32 log-probs and grads."""
+    torch.manual_seed(0)
+    batch, seq, vocab, k = 1, 8, 512, 4
+    logits = torch.randn(batch, seq, vocab, dtype=torch.bfloat16)
+    indices = _distinct_topk_indices(batch, seq, vocab, k)
+    upstream = torch.randn(batch, seq, k)
+
+    values, grad = _topk_grad(indices, upstream, logits, upcast_first=False)
+    expected_values, expected_grad = _topk_grad(
+        indices, upstream, logits, upcast_first=True
+    )
+
+    assert values.dtype == torch.float32
+    assert torch.equal(values, expected_values)
+    assert torch.equal(grad, expected_grad)
+
+
+def test_distillation_topk_equivalence_needs_masked_padding():
+    """Padded positions repeat index 0, so the gather backward accumulates there.
+
+    The bf16 and fp32 accumulations agree only when those positions get zero
+    gradient, which is why DistillationLossFn requires its masks. The upstream
+    gradient must be non-uniform: a uniform one gives zero gradient through a
+    log_softmax over K equal logits and would hide the difference.
+    """
+    torch.manual_seed(0)
+    batch, seq, vocab, k = 2, 8, 512, 4
+    pad_from = 6
+    logits = torch.randn(batch, seq, vocab, dtype=torch.bfloat16)
+    indices = _distinct_topk_indices(batch, seq, vocab, k)
+    indices[:, pad_from:, :] = 0  # the padded tail, as the policy worker writes it
+    upstream = torch.randn(batch, seq, k)
+    mask = torch.ones(batch, seq, 1)
+    mask[:, pad_from:, :] = 0.0
+
+    _, masked = _topk_grad(indices, upstream * mask, logits, upcast_first=False)
+    _, masked_ref = _topk_grad(indices, upstream * mask, logits, upcast_first=True)
+    assert torch.equal(masked, masked_ref)
+
+    _, unmasked = _topk_grad(indices, upstream, logits, upcast_first=False)
+    _, unmasked_ref = _topk_grad(indices, upstream, logits, upcast_first=True)
+    assert not torch.equal(unmasked, unmasked_ref), (
+        "unmasked grads should differ; if not, this test no longer reproduces the "
+        "duplicate-index accumulation"
+    )
+
+
+def test_distillation_topk_gathers_before_upcasting(monkeypatch):
+    """The full-vocab tensor is still bf16 when the gather runs.
+
+    The spy is bound to ``Tensor.gather``: an equivalent rewrite to
+    ``torch.gather`` or ``index_select`` needs the spy updated, not a revert.
+    """
+    torch.manual_seed(0)
+    batch, seq, vocab, k = 1, 8, 512, 4
+    logits = torch.randn(batch, seq, vocab, dtype=torch.bfloat16)
+    seen_dtypes = []
+    real_gather = torch.Tensor.gather
+
+    def spy(self, dim, index):
+        if self.shape[-1] == vocab:
+            seen_dtypes.append(self.dtype)
+        return real_gather(self, dim, index)
+
+    monkeypatch.setattr(torch.Tensor, "gather", spy, raising=True)
+    get_distillation_topk_logprobs_from_logits(
+        student_logits=logits,
+        teacher_topk_logits=torch.randn(batch, seq, k),
+        teacher_topk_indices=_distinct_topk_indices(batch, seq, vocab, k),
+        zero_outside_topk=False,
+        calculate_entropy=False,
+    )
+
+    assert seen_dtypes == [torch.bfloat16]
 
 
 # ── Full-vocabulary MOPD divergence kernels ─────────────────────────────────
