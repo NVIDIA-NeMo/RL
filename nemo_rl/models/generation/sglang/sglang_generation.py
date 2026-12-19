@@ -44,6 +44,7 @@ from nemo_rl.models.generation.sglang.config import (
 from nemo_rl.models.generation.sglang.fault_tolerance import RolloutHealthMonitor
 from nemo_rl.models.generation.sglang.sglang_router import _start_router
 from nemo_rl.models.generation.sglang.sglang_worker import (
+    ROUTER_LISTING_GET_TIMEOUT_S,
     ROUTER_LISTING_TIMEOUT_S,
     SGLangGenerationWorker,
 )
@@ -69,9 +70,13 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 logger = logging.getLogger(__name__)
 
-# Bounds ``register_with_router``: the worker's listing wait, and as long again
-# for the POST before it.
-_ROUTER_REGISTRATION_TIMEOUT_S = 2 * ROUTER_LISTING_TIMEOUT_S
+# Outlasts ``register_with_router``: requests limits a request's connect and read
+# separately, and the listing loop's last GET can start at its deadline.
+_ROUTER_REGISTRATION_TIMEOUT_S = (
+    2 * ROUTER_LISTING_TIMEOUT_S  # the POST
+    + ROUTER_LISTING_TIMEOUT_S  # the listing deadline
+    + 3 * ROUTER_LISTING_GET_TIMEOUT_S  # its last GET, with slack for the poll sleep
+)
 
 
 def _build_engine_runtime_env() -> dict[str, Any]:

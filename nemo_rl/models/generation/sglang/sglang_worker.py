@@ -40,6 +40,8 @@ logger = logging.getLogger(__name__)
 # How long a worker waits for the router to answer its POST, and as long again
 # for the router to list it.
 ROUTER_LISTING_TIMEOUT_S = 30.0
+# Limit of each GET while the worker waits for the router to list it.
+ROUTER_LISTING_GET_TIMEOUT_S = 5.0
 
 
 def _launch_server_with_parent_guard(
@@ -177,7 +179,9 @@ class SGLangGenerationWorker:
 
         while time.monotonic() < deadline:
             try:
-                response = requests.get(workers_url, timeout=5)
+                response = requests.get(
+                    workers_url, timeout=ROUTER_LISTING_GET_TIMEOUT_S
+                )
                 response.raise_for_status()
                 workers = response.json().get("workers", [])
                 if any(worker.get("url") == self.server_base_url for worker in workers):

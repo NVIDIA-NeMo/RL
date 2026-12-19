@@ -884,7 +884,54 @@ def test_worker_joins_the_router_at_boot_only_when_asked(
         json={"url": "http://10.0.0.2:3001", "worker_type": "regular"},
         timeout=sglang_worker.ROUTER_LISTING_TIMEOUT_S,
     )
-    get.assert_called_once_with("http://127.0.0.1:3000/workers", timeout=5)
+    get.assert_called_once_with(
+        "http://127.0.0.1:3000/workers",
+        timeout=sglang_worker.ROUTER_LISTING_GET_TIMEOUT_S,
+    )
+
+
+def test_registration_wait_outlasts_the_workers_slowest_registration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A router that is slow but within the worker's limits must not fail the refit."""
+    worker_class = sglang_worker.SGLangGenerationWorker.__ray_metadata__.modified_class
+    worker = object.__new__(worker_class)
+    worker.node_rank, worker.router_ip, worker.router_port = 0, "127.0.0.1", 3000
+    worker.server_base_url = "http://10.0.0.2:3001"
+    now = [0.0]
+    listed_at = []
+
+    def answer_at_the_limit(timeout: float) -> MagicMock:
+        # requests limits the connect and the read separately.
+        now[0] += 2 * timeout - 0.01
+        return MagicMock()
+
+    def post(url: str, json: dict, timeout: float) -> MagicMock:
+        response = answer_at_the_limit(timeout)
+        # The router lists the worker just before the listing deadline.
+        listed_at.append(now[0] + sglang_worker.ROUTER_LISTING_TIMEOUT_S - 0.6)
+        return response
+
+    def get(url: str, timeout: float) -> MagicMock:
+        if now[0] < listed_at[0]:
+            return MagicMock(**{"json.return_value": {"workers": []}})
+        response = answer_at_the_limit(timeout)
+        response.json.return_value = {"workers": [{"url": worker.server_base_url}]}
+        return response
+
+    def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    monkeypatch.setattr(sglang_worker, "requests", SimpleNamespace(post=post, get=get))
+    monkeypatch.setattr(
+        sglang_worker, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=sleep)
+    )
+
+    worker.register_with_router()
+
+    # Every limit was nearly used up, and the worker still got listed.
+    assert now[0] > 3 * sglang_worker.ROUTER_LISTING_TIMEOUT_S
+    assert now[0] < sglang_generation._ROUTER_REGISTRATION_TIMEOUT_S
 
 
 def test_replacements_join_the_router_only_when_registered(
