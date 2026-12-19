@@ -40,7 +40,7 @@ For PP > 1, `check_policy` (`nemo_rl/config/validation/unsupported_checks/policy
 
 - DPO and MPO policies run microbatches of `2 * train_micro_batch_size` for chosen and rejected pairs. Automodel PP does not support these policies or PPO value models.
 - Distillation and XToken distillation teachers need top-k or full logits, which the pipeline worker cannot return. This restriction applies only to the teacher.
-- Automodel PP does not support sequence packing, dynamic batching, sequence parallelism, CPU offload, `clear_cache_every_n_steps`, LoRA, draft co-training, router replay, reward models, ModelOpt quantization, non-colocated generation, or `refit_transport`.
+- Automodel PP does not support sequence packing, dynamic batching, sequence parallelism, CPU offload, `clear_cache_every_n_steps`, LoRA, draft co-training, router replay, reward models, ModelOpt quantization, or non-default `refit_transport`. For non-colocated generation, leave `generation.refit_transport=null`.
 
 SFT also requires `sft.val_micro_batch_size == policy.train_micro_batch_size`. Before starting workers, `Policy.__init__` calls `validate_automodel_pipeline_config` (`nemo_rl/models/policy/utils.py`) to check the following requirements.
 
@@ -107,13 +107,21 @@ Clipping uses `scale_grads_and_clip_grad_norm(pp_enabled=True, num_label_tokens=
 
 - **Logprobs** run `schedule.eval()`. The last stage broadcasts the result, so every PP rank returns the same tensor.
 - **Checkpoints** pass the PP rank, PP group and stage indices (`optimizer_part_ids`) to Automodel's checkpointer, as its pipeline recipe does.
-- **Refit.** `PipelineWeightExporter` gathers each stage's tensor list once, then broadcasts each tensor from its owning stage, so every PP rank yields the full model's `(name, tensor)` stream with Hugging Face names. It backs `prepare_refit_info` and the colocated CUDA IPC and SGLang refit paths. Every PP rank must consume the whole stream.
+- **Refit.** `PipelineWeightExporter` gathers each stage's tensor list once, then broadcasts each tensor from its owning stage, so every PP rank yields the full model's `(name, tensor)` stream with Hugging Face names. It backs `prepare_refit_info`, colocated CUDA IPC and SGLang refit, and non-colocated NCCL collective refit (`CollectiveWeightSynchronizer` with `packed_broadcast_producer`). Every PP rank must consume the whole stream.
 - **Offload.** `offload_before_refit` releases the stage's forward cache and receive buffers before rollout; the next schedule call reallocates them.
 - **TransferQueue.** The replica group is the flattened `(pp, cp, tp)` sub-mesh, so one rank per DP replica writes back.
+
+## Non-Colocated Refit Validation
+
+The GRPO and DAPO runs compare `PP=1` and `PP=2` with non-colocated NCCL refit. Each run resumes from a checkpoint midway through training.
+
+For full-batch SingleController `PP=1` versus `PP=2` results, see [AutoModel full-batch validation](/design-docs/automodel-single-controller-full-batch#full-batch-pipeline-parallel-validation).
+
+![AutoModel Non-Colocated Collective Refit: PP=1 vs PP=2 on Qwen3.5-35B-A3B GRPO and Nemotron-3.5-Lightning-30B-A3B DAPO](../assets/automodel-pp/pp1-vs-pp2-noncoloc-qwen35-nemotron35.png)
 
 ## Limitations
 
 - Only 1F1B. Interleaved and V-shaped schedules place several stages on one rank and would need per-rank lists of stages, optimizers, and schedulers.
 - Inputs that a model's `get_pipeline_kwargs_chunk_dims` hook splits along a non-batch dimension, such as multimodal M-RoPE `position_ids`, are rejected when a batch is planned.
-- SingleController streaming updates need an upstream fix that preserves gradients across stage re-initialization.
+- SingleController full-batch PP training (`min_groups_for_streaming_train == num_prompts_per_step`) is supported through the split lifecycle (`begin_train_step` / `train_microbatch` / `finish_train_step` / `abort_train_step`). SingleController streaming PP updates remain rejected because they need an upstream fix that preserves gradients across stage re-initialization.
 

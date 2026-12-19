@@ -421,7 +421,8 @@ def _last_stage_global_rank(pipeline: AutoPipeline) -> int:
 def _materialize_for_object_broadcast(value: Any) -> Any:
     """Move tensors in a metrics payload to host values before pickling."""
     if isinstance(value, torch.Tensor):
-        return value.item() if value.numel() == 1 else value.detach().cpu()
+        # A one-token row must stay a vector for TransferQueue write-back.
+        return value.item() if value.ndim == 0 else value.detach().cpu()
     if isinstance(value, dict):
         return {k: _materialize_for_object_broadcast(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
