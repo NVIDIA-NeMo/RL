@@ -3251,6 +3251,31 @@ def test_megatron_move_model_does_not_serialize_extra_state():
     assert model.scale.device.type == "cpu"
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_megatron_move_model_leaves_megatron_fsdp_buffers_alone(device):
+    """Megatron-FSDP has no CPU offload, so move_model must not touch its buffers."""
+    from megatron.core.distributed.fsdp.mcore_fsdp_adapter import (
+        FullyShardedDataParallelV1,
+        FullyShardedDataParallelV2,
+    )
+
+    from nemo_rl.models.policy.workers.megatron_policy_worker import (
+        MegatronPolicyWorkerImpl,
+    )
+
+    worker = object.__new__(MegatronPolicyWorkerImpl)
+    _disable_opd_full(worker)
+    for fsdp_class in (FullyShardedDataParallelV1, FullyShardedDataParallelV2):
+        # Built without __init__, so reading any buffer raises AttributeError.
+        model = object.__new__(fsdp_class)
+        with (
+            pytest.warns(UserWarning, match="Megatron-FSDP has no CPU offload")
+            if device == "cpu"
+            else nullcontext()
+        ):
+            assert MegatronPolicyWorkerImpl.move_model(worker, model, device) is model
+
+
 def test_checkpoint_engine_prequant_handshake_exports_mxfp8_weights():
     from nemo_rl.models.policy.workers.megatron_policy_worker import (
         MegatronPolicyWorkerImpl,
