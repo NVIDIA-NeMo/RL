@@ -104,9 +104,8 @@ def _build_engine_runtime_env() -> dict[str, Any]:
     # scheduler subprocess defaults to NCCL_CUMEM_ENABLE=0.
     env_vars["NCCL_CUMEM_ENABLE"] = "0"
 
-    # Explicitly pass CUDA_VISIBLE_DEVICES through to the engine actor so
-    # all engines see the same global value (Ray would otherwise remap it
-    # because we set the NOSET_* flags above).
+    # Pass the driver's CUDA device list to every engine. The NOSET flags
+    # keep Ray from replacing it with the devices assigned to the actor.
     global_cvd = os.environ.get("CUDA_VISIBLE_DEVICES", None)
     if global_cvd:
         env_vars["CUDA_VISIBLE_DEVICES"] = global_cvd
