@@ -2336,10 +2336,13 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "next optimizer step, and a deferred finalize publishes it later."
             )
 
+    # Production configs require ``env``, but model_construct-based tests can omit it.
+    env_config = getattr(master_config, "env", None)
+    use_nemo_gym = bool(env_config and env_config.get("should_use_nemo_gym"))
+
     reward_penalties_enabled = any(
         getattr(master_config.reward_penalties, flag) for flag in _REWARD_PENALTY_FLAGS
     )
-    use_nemo_gym = bool(master_config.env.get("should_use_nemo_gym"))
     if reward_penalties_enabled and not use_nemo_gym:
         raise ValueError(
             "reward_penalties require the NeMo-Gym rollout path "
@@ -2689,10 +2692,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "seq_logprob_error_threshold."
         )
 
-    # ``env`` is required in production configs, but model_construct-based unit
-    # configs can omit it. Only apply rollout-path validation when it is present.
-    env_config = getattr(master_config, "env", None)
-
     penalties_enabled = (
         algo_cfg.invalid_tool_call_advantage is not None
         or algo_cfg.malformed_thinking_advantage is not None
@@ -2728,7 +2727,7 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "SingleController MOPD currently requires "
                 "on_policy_distillation.non_colocated_teachers.enabled=true."
             )
-        if env_config is not None and not bool(env_config.get("should_use_nemo_gym")):
+        if env_config is not None and not use_nemo_gym:
             raise ValueError(
                 "on_policy_distillation requires env.should_use_nemo_gym=true: "
                 "teacher routing keys off the gym rollout path's per-agent "
@@ -2761,7 +2760,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
     # restructure exists to remove. Only a check at setup actually closes it.
     #
     if env_config is not None:
-        use_nemo_gym = bool(env_config.get("should_use_nemo_gym"))
         unused_name = "native" if use_nemo_gym else "nemo_gym"
         unused_block = getattr(async_config.rollout_failure, unused_name)
         unused_defaults = type(unused_block)()
