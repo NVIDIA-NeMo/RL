@@ -396,8 +396,9 @@ def test_dynamic_rejects_invalid_sizes(worker, gbs, mbs):
 @pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
 @pytest.mark.parametrize("normalization", ["global_token_mean", "sequence_mean"])
 @pytest.mark.parametrize("masked_prefix", [False, True])
+@pytest.mark.parametrize("dynamic_gbs", [3, 4], ids=["complete", "dapo_tail"])
 def test_dynamic_partitions_preserve_gradients_and_optimizer_state(
-    worker, monkeypatch, streaming, normalization, masked_prefix
+    worker, monkeypatch, streaming, normalization, masked_prefix, dynamic_gbs: int
 ):
     worker.dp_size = 1
     worker.cfg.update(
@@ -488,7 +489,10 @@ def test_dynamic_partitions_preserve_gradients_and_optimizer_state(
             else:
                 batch.micro_batch_indices = [[[0, 2], [2, 3]]]
                 batch.micro_batch_lengths = [[8, 12]]
-        worker.begin_train_step(loss_fn, gbs=3, mbs=2 if dynamic else 1)
+        # Compare an exhausted DAPO step against a fixed batch of only the accepted rows.
+        worker.begin_train_step(
+            loss_fn, gbs=dynamic_gbs if dynamic else batch.size, mbs=2 if dynamic else 1
+        )
         if dynamic:
             executed_shapes.clear()
             fail_later = True
@@ -504,7 +508,7 @@ def test_dynamic_partitions_preserve_gradients_and_optimizer_state(
             worker.abort_train_step()
             assert worker.model.weight.grad is None
             fail_later = False
-            worker.begin_train_step(loss_fn, gbs=3, mbs=2)
+            worker.begin_train_step(loss_fn, gbs=dynamic_gbs, mbs=2)
         executed_shapes.clear()
         for dispatch in dispatches:
             worker.train_microbatch(dispatch)

@@ -302,9 +302,6 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             "on_policy_distillation.enabled": (
                 on_policy_distillation is not None and on_policy_distillation.enabled
             ),
-            "grpo.use_dynamic_sampling with policy.dynamic_batching.enabled": (
-                dapo and policy["dynamic_batching"]["enabled"]
-            ),
             "policy.automodel_cfg.pipeline_parallel_size": (
                 dapo and automodel["pipeline_parallel_size"] != 1
             ),
@@ -326,7 +323,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 condition="using SingleController with Automodel",
                 suggestion=(
                     "use GRPO with in_order sampling and no prompt drops, or switch to Megatron. "
-                    "AutoModel DAPO requires fixed microbatches, CP=PP=1 and vLLM."
+                    "AutoModel DAPO requires CP=PP=1 and vLLM."
                 ),
             )
 
