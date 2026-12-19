@@ -521,7 +521,7 @@ With data-plane checkpointing, completed groups retain their queue order, select
 
 ## Dynamic sampling
 
-AutoModel DAPO requires `in_order`, disaggregated async vLLM and TP=CP=PP=1.
+AutoModel DAPO requires `in_order`, disaggregated async vLLM and TP=PP=1. Context parallelism is supported with router replay disabled.
 The [DAPO recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/dapo-qwen2.5-1.5b-instruct-1n8g-automodel-single-controller.yaml) uses fixed microbatches by default. Set `policy.dynamic_batching.enabled=true` to use token budgets with either full-batch or streaming dispatch.
 Set `loss_fn.positive_example_nll_weight` and MoE auxiliary-loss coefficients to zero.
 Each dispatch must split evenly across policy data-parallel ranks. Fixed batching also requires complete train and active logprob microbatches on each rank. Several prompt groups can satisfy these requirements together.
