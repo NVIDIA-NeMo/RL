@@ -46,11 +46,10 @@ def _check_validation_sampling(
         return
 
     # resolve config
-    grpo = getattr(config, "grpo", None)
     validation_sampling_enabled = (
         entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
         and getattr(config, "ppo", None) is None
-        and is_validation_enabled(grpo)
+        and is_validation_enabled(config.grpo)
     )
 
     # unused validation sampling overrides

@@ -55,7 +55,6 @@ from nemo_rl.algorithms.logits_sampling_utils import (
     need_top_k_or_top_p_filtering,
 )
 from nemo_rl.algorithms.loss import ClippedPGLossConfig
-from nemo_rl.algorithms.loss.interfaces import make_objective_reduction
 from nemo_rl.algorithms.loss.loss_functions import MseValueLossConfig
 from nemo_rl.algorithms.metric_utils import (
     VALIDATION_ACCURACY_KEY,
@@ -101,7 +100,7 @@ from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
     resolve_vllm_logprobs_mode,
 )
-from nemo_rl.models.policy import MegatronConfig, PolicyConfig
+from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.models.value import ValueConfig
 from nemo_rl.models.value.config import PrivilegedValueConfig
 from nemo_rl.telemetry.config import TelemetryConfig
@@ -1373,17 +1372,6 @@ def _validate_opd_full_config(
             "teacher payload and the distributed reverse-KL kernels both run on "
             "the vocabulary-parallel logit path."
         )
-    # Narrowed by the check above: megatron_cfg.enabled true means this is a
-    # MegatronConfig, so its parallelism fields can be read directly.
-    megatron_cfg = cast(MegatronConfig, policy_config["megatron_cfg"])
-    if megatron_cfg.get("use_fused_linear_logprobs", False):
-        raise ValueError(
-            "on_policy_distillation.full is incompatible with "
-            "megatron_cfg.use_fused_linear_logprobs: the fused forward bypasses "
-            "output_layer, so the teacher hidden-state hook never fires and the "
-            "student never exposes full-vocabulary logits."
-        )
-
     sequence_packing_config = policy_config.get("sequence_packing", {})
     if sequence_packing_config.get("enabled", False) and sequence_packing_config.get(
         "fuse_loss", False
@@ -2200,15 +2188,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
     forest = master_config.token_capture.forest
     if forest.enabled and forest.invalidate_rewritten_history:
         _validate_rewritten_history_compaction(master_config)
-    loss_config = master_config.loss_fn
-    reduction = make_objective_reduction(loss_config.resolved_normalization)
-    # Also checked in ClippedPGLossFn.__init__; here it fails before the cluster starts.
-    reduction.validate_loss_options(
-        sequence_level_importance_ratios=loss_config.sequence_level_importance_ratios,
-        opd_full=opd_module.get_opd_full_config(master_config) is not None,
-        positive_example_nll_weight=loss_config.positive_example_nll_weight,
-        seq_logprob_error_in_loss=loss_config.seq_logprob_error_in_loss,
-    )
     async_config = master_config.async_rl
     algo_cfg = algo_config(master_config)
 

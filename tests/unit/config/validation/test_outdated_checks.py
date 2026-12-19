@@ -532,3 +532,36 @@ def test_list_gdpo_reward_weights_is_rejected():
 )
 def test_dict_or_absent_gdpo_reward_weights_passes(adv_estimator):
     check_outdated_config({"grpo": {"adv_estimator": adv_estimator}})
+
+
+def test_rejects_automodel_fields_in_checkpointing():
+    legacy_fields = {
+        "model_save_format": "torch_save",
+        "save_consolidated": True,
+        "single_rank_consolidation": False,
+        "consolidation_timeout_minutes": 30,
+        "model_cache_dir": "/tmp/model-cache",
+        "model_repo_id": "org/model",
+        "is_peft": False,
+        "peft_config": None,
+        "is_async": True,
+    }
+    with pytest.raises(ValueError) as error:
+        check_outdated_config({"checkpointing": legacy_fields})
+
+    for field in legacy_fields:
+        assert field in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {},
+        {
+            "checkpointing": {"save_period": 10},
+            "policy": {"automodel_cfg": {"save_consolidated": True}},
+        },
+    ],
+)
+def test_accepts_current_checkpoint_fields(config):
+    check_outdated_config(config)
