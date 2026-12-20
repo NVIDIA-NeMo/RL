@@ -36,6 +36,7 @@ from nemo_rl.algorithms.grpo import (
 from nemo_rl.algorithms.grpo import (
     RewardPenaltyConfig,
 )
+from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossFn
 from nemo_rl.algorithms.mpo import MasterConfig as MPOMasterConfig
 from nemo_rl.algorithms.ppo import MasterConfig as PPOMasterConfig
 from nemo_rl.algorithms.rm import MasterConfig as RMMasterConfig
@@ -319,7 +320,8 @@ def _check_automodel_moe_dispatcher(config_file: str, config: DictConfig) -> Non
         )
 
 
-def _check_single_controller_config(config: DictConfig) -> None:
+def _check_single_controller_config(config: DictConfig) -> ClippedPGLossFn:
+    """Validate a SingleController config and return its loss, built as setup builds it."""
     config_dict = OmegaConf.to_container(config, resolve=True)
     if "async_rl" not in config_dict:
         pytest.skip("Not a SingleController config")
@@ -329,7 +331,7 @@ def _check_single_controller_config(config: DictConfig) -> None:
     validate_single_controller_config(master_config)
 
     # Build the loss as setup_single_controller does
-    _build_loss_fn(master_config)
+    return _build_loss_fn(master_config)
 
 
 def _check_nccl_reshard_refit_support(config: DictConfig) -> None:
@@ -425,7 +427,10 @@ def test_single_controller_check_accepts_in_loss_filter():
     )
     # Without async_rl the check skips the config instead of testing it.
     assert "async_rl" in config
-    _check_single_controller_config(config)
+    loss_fn = _check_single_controller_config(config)
+    # The check built the loss, and both overrides reached it.
+    assert loss_fn.seq_logprob_error_in_loss is True
+    assert loss_fn.seq_logprob_error_threshold == 2.0
 
 
 @pytest.mark.parametrize(
