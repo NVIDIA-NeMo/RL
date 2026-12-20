@@ -211,6 +211,30 @@ def test_destination_role_alias_leaves_both_source_roles_unmapped():
     assert lengths[source.eos_token_id].item() == 0
 
 
+def test_shared_spelling_cannot_claim_a_role_mapped_destination(tmp_path: Path):
+    # Like SmolLM3 to Granite: a lower-ID hard special has the destination EOS
+    # spelling, and the higher-ID source EOS is spelled differently.
+    source = _byte_tokenizer([], [])
+    source.add_tokens(["<|end_of_text|>"], special_tokens=True)
+    source.add_special_tokens({"eos_token": "<|im_end|>"})
+    destination = _byte_tokenizer([], [])
+    destination.add_special_tokens({"eos_token": "<|end_of_text|>"})
+    look_alike = source.convert_tokens_to_ids("<|end_of_text|>")
+    assert look_alike < source.eos_token_id
+    path = tmp_path / "table.pt"
+    table = _save_table(path, source, destination)
+    assert table["lengths"][source.eos_token_id].item() == 1
+    assert table["subtoks"][source.eos_token_id, 0].item() == destination.eos_token_id
+    assert table["lengths"][look_alike].item() == 0
+    validate_table(path, source=source, destination=destination)
+
+    table["lengths"][look_alike] = 1
+    table["subtoks"][look_alike, 0] = destination.eos_token_id
+    torch.save(table, path)
+    with pytest.raises(ValueError, match="does not preserve its token event"):
+        validate_table(path, source=source, destination=destination)
+
+
 def test_ordinary_added_token_cannot_become_a_semantic_special():
     source = _byte_tokenizer([], [])
     source.add_tokens(["<end>"])

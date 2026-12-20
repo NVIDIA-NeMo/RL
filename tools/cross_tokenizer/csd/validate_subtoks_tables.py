@@ -83,6 +83,7 @@ def validate_table(
         raise ValueError(f"{path}: padding must be -1")
 
     roles = role_mapping(source=source, destination=destination)
+    reserved = set(roles.values())
     source_specials = hard_special_ids(source)
     destination_specials = hard_special_ids(destination)
     for source_id, destination_id in roles.items():
@@ -100,6 +101,7 @@ def validate_table(
                 roles.get(source_id) == destination_ids[0]
                 or (
                     destination_ids[0] in destination_specials
+                    and destination_ids[0] not in reserved
                     and special_match_is_valid(
                         source=source,
                         destination=destination,

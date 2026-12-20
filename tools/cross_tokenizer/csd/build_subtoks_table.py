@@ -198,6 +198,8 @@ def build_subtoks_table(
     source_specials = hard_special_ids(source)
     destination_specials = hard_special_ids(destination)
     roles = role_mapping(source=source, destination=destination)
+    # A spelling match must not give a role-mapped destination a second source.
+    reserved = set(roles.values())
     destination_vocab = destination.get_vocab()
     destination_bpe = byte_bpe_model(destination)
     byte_pair = byte_bpe_model(source) is not None and destination_bpe is not None
@@ -212,6 +214,7 @@ def build_subtoks_table(
             elif (
                 exact_id is not None
                 and exact_id in destination_specials
+                and exact_id not in reserved
                 and special_match_is_valid(
                     source=source,
                     destination=destination,
