@@ -151,7 +151,11 @@ def _check_automodel(
 
 
 def _check_megatron(
-    policy: policy_schema.PolicyConfig, *, path: str, entrypoint: EntryPoint
+    config: BaseModel,
+    policy: policy_schema.PolicyConfig,
+    *,
+    path: str,
+    entrypoint: EntryPoint,
 ) -> None:
     """Check Megatron training settings before building the model."""
     megatron = policy["megatron_cfg"]
@@ -165,6 +169,7 @@ def _check_megatron(
     overrides = megatron.get("model_overrides")
     rope_scaling = (policy.get("hf_config_overrides") or {}).get("rope_scaling") or {}
     optimizer = megatron.get("optimizer")
+    use_fused_linear_logprobs = megatron.get("use_fused_linear_logprobs")
     chunk_size = policy.get("logprob_chunk_size")
     chunking_enabled = chunk_size is not None and chunk_size > 0
     generation = policy.get("generation")
@@ -249,7 +254,7 @@ def _check_megatron(
     # fp32 lm head
     if megatron.get("fp32_lm_head") not in (None, True, False):
         raise ValueError(f"{path}.megatron_cfg.fp32_lm_head must be true or false.")
-    if megatron.get("fp32_lm_head") and megatron.get("use_fused_linear_logprobs"):
+    if megatron.get("fp32_lm_head") and use_fused_linear_logprobs:
         raise ValueError(
             f"{path}.megatron_cfg.fp32_lm_head has no effect with "
             "use_fused_linear_logprobs=true because the fused kernel bypasses "
@@ -330,6 +335,22 @@ def _check_megatron(
             f"{path}.megatron_cfg.defer_fp32_logits must be True if logprob_chunk_size is set"
         )
 
+    # fused linear logprobs
+    if (
+        entrypoint == EntryPoint.SINGLE_CONTROLLER
+        and path == "policy"
+        and use_fused_linear_logprobs
+    ):
+        # resolve config
+        opd = config.on_policy_distillation
+        full = opd.full if opd is not None and opd.enabled else None
+
+        # full-vocabulary distillation
+        if full is not None and full.enabled:
+            raise ValueError(
+                "opd_full requires raw logits. Set policy.megatron_cfg.use_fused_linear_logprobs=false."
+            )
+
     # logits storage reuse
     if megatron.get("reuse_logits_storage"):
         if not (
@@ -398,7 +419,7 @@ def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
         # dispatch checks
         if megatron_enabled:
-            _check_megatron(policy, path=path, entrypoint=entrypoint)
+            _check_megatron(config, policy, path=path, entrypoint=entrypoint)
         else:
             _check_automodel(config, policy, path=path, entrypoint=entrypoint)
 
