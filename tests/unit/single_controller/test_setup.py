@@ -235,7 +235,6 @@ def _make_master_config(
         }
         policy_config["model_name"] = "test-model"
     if backend == "sglang":
-        # The field SGLangGeneration.validate_settings reads, at an accepted value.
         generation_config["sglang_cfg"] = {
             "sglang_fault_tolerance_config": {"use_fault_tolerance": False}
         }
@@ -458,50 +457,33 @@ def test_build_generation_merges_vllm_hf_overrides():
     assert vllm_kwargs["hf_overrides"] == {"generation_only": 1, "rope_theta": 10000}
 
 
-def test_setup_rejects_sglang_fault_tolerance_before_anything_builds(
-    patched_factories,
-):
+def test_single_controller_rejects_sglang_fault_tolerance():
     """The health monitor cannot follow the handle into the SC actor."""
     master_config = _make_master_config(backend="sglang")
     master_config.policy["generation"]["sglang_cfg"][
         "sglang_fault_tolerance_config"
     ] = {"use_fault_tolerance": True}
 
-    with pytest.raises(NotImplementedError, match="fault tolerance"):
-        setup_single_controller(master_config, MagicMock(pad_token_id=0))
-
-    patched_factories["_build_clusters"].assert_not_called()
-    patched_factories["_build_generation"].assert_not_called()
+    with pytest.raises(ValueError, match="fault tolerance"):
+        check_generation(master_config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
-def test_setup_rejects_sglang_fleet_health_before_anything_builds(
-    patched_factories,
-):
+def test_single_controller_rejects_sglang_fleet_health():
     """SGLang has no worker-group shards for fleet health to track."""
     master_config = _make_master_config(backend="sglang")
     master_config.async_rl.generation_fleet_health.enabled = True
 
-    with pytest.raises(NotImplementedError, match="fleet_health.*backend='sglang'"):
-        setup_single_controller(master_config, MagicMock(pad_token_id=0))
-
-    patched_factories["_build_clusters"].assert_not_called()
-    patched_factories["_build_generation"].assert_not_called()
+    with pytest.raises(ValueError, match="fleet_health.*backend='sglang'"):
+        check_generation(master_config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
-def test_setup_rejects_sglang_refit_deadline_before_anything_builds(
-    patched_factories,
-):
+def test_single_controller_rejects_sglang_refit_deadline():
     """SGLang workers cannot abort a refit, so a deadline would be silently ignored."""
     master_config = _make_master_config(backend="sglang")
     master_config.async_rl.generation_fleet_health.refit_timeout_s = 300.0
 
-    with pytest.raises(
-        NotImplementedError, match="SGLang refit cannot enforce a refit deadline"
-    ):
-        setup_single_controller(master_config, MagicMock(pad_token_id=0))
-
-    patched_factories["_build_clusters"].assert_not_called()
-    patched_factories["_build_generation"].assert_not_called()
+    with pytest.raises(ValueError, match="refit deadline.*SGLang"):
+        check_generation(master_config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def _make_forest_master_config() -> MasterConfig:
@@ -3204,56 +3186,46 @@ class TestSetup:
             check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize(
-        ("invalid_case", "expected_error", "match"),
+        ("invalid_case", "match"),
         [
-            ("megatron_automodel_trainer", ValueError, "megatron_cfg.enabled"),
-            ("megatron_recompute_mismatch", ValueError, "kv_cache_management_mode"),
-            ("megatron_fleet_health", NotImplementedError, "generation_fleet_health"),
+            ("megatron_automodel_trainer", "megatron_cfg.enabled"),
+            ("megatron_recompute_mismatch", "kv_cache_management_mode"),
+            ("megatron_fleet_health", "generation_fleet_health"),
             (
                 "megatron_routes_without_capture",
-                ValueError,
                 "router replay requires token_capture.enabled",
             ),
             (
                 "deferred_routes_without_capture",
-                ValueError,
                 "defer_routed_experts_to_policy requires",
             ),
             (
                 "prefix_writers_without_prefix_recovery",
-                ValueError,
                 "prefix_writers > 1 applies only",
             ),
             (
                 "prefix_writers_on_local_data_plane",
-                ValueError,
                 "prefix_writers > 1 applies only.*data_plane.impl='local'",
             ),
             (
                 "prompt_group_recovery_without_capture",
-                ValueError,
                 "non-default rollout_recovery policies require",
             ),
             (
                 "recovery_override_without_capture",
-                ValueError,
                 "non-default rollout_recovery policies require",
             ),
             (
                 "legacy_agent_recovery_override_without_capture",
-                ValueError,
                 "non-default rollout_recovery policies require",
             ),
         ],
     )
-    def test_invalid_config_fails_before_setup_factories(
+    def test_invalid_single_controller_config(
         self,
         invalid_case: str,
-        expected_error: type[Exception],
         match: str,
-        patched_factories,
     ):
-        use_gym = invalid_case == "prefix_writers_on_local_data_plane"
         if invalid_case == "deferred_routes_without_capture":
             mc = _make_master_config()
             mc.token_capture.defer_routed_experts_to_policy = True
@@ -3309,20 +3281,11 @@ class TestSetup:
         else:  # pragma: no cover
             raise AssertionError(f"unknown test case {invalid_case}")
 
-        with (
-            patch.object(sc_setup_mod, "should_use_nemo_gym", return_value=use_gym),
-            patch.object(sc_setup_mod, "build_nemo_gym_actors") as mock_spinup,
-            pytest.raises(expected_error, match=match),
-        ):
+        with pytest.raises(ValueError, match=match):
             check_other_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
             check_single_controller_compatibility(mc)
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
-
-        patched_factories["setup_response_data"].assert_not_called()
-        patched_factories["_build_clusters"].assert_not_called()
-        patched_factories["_build_generation"].assert_not_called()
-        patched_factories["_build_trainer"].assert_not_called()
-        mock_spinup.assert_not_called()
+            check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+            check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize(
         ("loss_overrides", "match"),

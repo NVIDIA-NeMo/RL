@@ -99,6 +99,8 @@ from nemo_rl.models.policy.lm_policy import Policy
 from tests.unit.models.generation.config_validation import (
     GenerationTestConfig,
     check_generation,
+    check_single_controller_generation,
+    single_controller_config,
 )
 
 model_name = "Qwen/Qwen3-0.6B"
@@ -4304,24 +4306,25 @@ def test_vllm_generation_rejects_unsupported_reload_refit_config(
         VllmGeneration(DummyCluster(), vllm_config)
 
 
-def test_vllm_validate_settings_accepts_default_non_colocated_reload_refit():
+def test_vllm_accepts_default_non_colocated_reload_refit():
     vllm_config = deepcopy(basic_vllm_test_config)
     vllm_config["colocated"]["enabled"] = False
     vllm_config["refit_transport"] = None
     vllm_config["vllm_cfg"]["refit_with_reload_api"] = True
-    master_config = types.SimpleNamespace(policy={"generation": vllm_config})
+    master_config = single_controller_config({"generation": vllm_config})
 
-    VllmGeneration.validate_settings(master_config)
+    check_single_controller_generation(master_config)
 
 
-def test_vllm_validate_settings_accepts_missing_vllm_cfg_as_refit_disabled():
+def test_vllm_rejects_missing_vllm_cfg_on_single_controller():
     vllm_config = {
         "backend": "vllm",
         "colocated": {"enabled": False, "resources": {}},
     }
-    master_config = types.SimpleNamespace(policy={"generation": vllm_config})
+    master_config = single_controller_config({"generation": vllm_config})
 
-    VllmGeneration.validate_settings(master_config)
+    with pytest.raises(ValueError, match="requires generation.vllm_cfg"):
+        check_single_controller_generation(master_config)
 
 
 def _dynamo_master_config(
@@ -4332,14 +4335,12 @@ def _dynamo_master_config(
     vllm_config["vllm_cfg"]["async_engine"] = True
     vllm_config["vllm_cfg"]["expose_http_server"] = True
     vllm_config["vllm_cfg"]["skip_tokenizer_init"] = skip_tokenizer_init
-    return types.SimpleNamespace(
-        env={"should_use_nemo_gym": gym},
-        policy={"generation": vllm_config},
-        async_rl=types.SimpleNamespace(
-            generation_router=types.SimpleNamespace(enabled=router),
-            generation_fleet_health=types.SimpleNamespace(enabled=fleet_health),
-        ),
-    )
+    vllm_config["colocated"]["enabled"] = False
+    config = single_controller_config({"generation": vllm_config})
+    config.env["should_use_nemo_gym"] = gym
+    config.async_rl.generation_router.enabled = router
+    config.async_rl.generation_fleet_health.enabled = fleet_health
+    return config
 
 
 @pytest.mark.parametrize(
@@ -4347,19 +4348,19 @@ def _dynamo_master_config(
     [
         ({}, None),
         ({"router": True}, "each of which routes to the whole fleet"),
-        ({"fleet_health": True}, "Disable fleet health"),
+        ({"fleet_health": True}, "generation_fleet_health.enabled.*dynamo=true"),
         # Gym's replies need the engine's tokenizer; NeMo RL's rollouts do not.
         ({"gym": True, "skip_tokenizer_init": True}, "skip_tokenizer_init"),
         ({"skip_tokenizer_init": True}, None),
     ],
 )
-def test_vllm_validate_settings_rejects_what_dynamo_cannot_serve(settings, error):
+def test_vllm_rejects_what_dynamo_cannot_serve(settings, error):
     master_config = _dynamo_master_config(**settings)
     if error is None:
-        VllmGeneration.validate_settings(master_config)
+        check_single_controller_generation(master_config)
         return
     with pytest.raises(ValueError, match=error):
-        VllmGeneration.validate_settings(master_config)
+        check_single_controller_generation(master_config)
 
 
 @pytest.mark.parametrize("announced", [True, False])

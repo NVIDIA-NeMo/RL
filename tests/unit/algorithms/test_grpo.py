@@ -4444,7 +4444,7 @@ def test_grpo_rejects_megatron_engines_behind_dynamo(grpo_validation_config):
     config.policy["generation"].update(
         backend="megatron", dynamo=True, mcore_generation_config={}
     )
-    with pytest.raises(ValueError, match="dynamo=true.*SingleController"):
+    with pytest.raises(ValueError, match="dynamo=true.*legacy grpo"):
         check_generation(config, entrypoint=EntryPoint.GRPO)
 
 

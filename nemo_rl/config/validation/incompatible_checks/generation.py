@@ -29,6 +29,7 @@ from nemo_rl.config.utils import (
     get_policy_config,
     is_async_grpo_enabled,
     is_async_ppo_enabled,
+    is_megatron_enabled,
     uses_async_rollouts,
 )
 from nemo_rl.modelopt.utils import validate_real_quant_policy_config
@@ -455,12 +456,27 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
     policy = get_policy_config(config)
     mcore = generation["mcore_generation_config"]
     megatron = policy.get("megatron_cfg") if policy else None
+    megatron_enabled = is_megatron_enabled(megatron)
     layout: dict[str, Any] = {**(megatron or {}), **mcore}
     refit_transport = generation.get("refit_transport")
     refit_backend = mcore.get("refit_backend")
     batch_bytes = mcore.get("refit_execution_batch_bytes")
     colocated = generation.get("colocated")
     async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
+
+    # megatron trainer
+    if not megatron_enabled:
+        raise ValueError(
+            "policy.generation.backend='megatron' requires the Megatron trainer "
+            "(policy.megatron_cfg.enabled=true)."
+        )
+
+    # engine role
+    if "_disaggregation_role" in generation:
+        raise ValueError(
+            "policy.generation._disaggregation_role is set per engine by "
+            "MegatronDynamoGeneration. Remove it from the config."
+        )
 
     # colocated single controller training
     if (
@@ -477,14 +493,19 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
             )
 
     # kv cache recomputation
-    if async_grpo_enabled:
-        recompute_kv_cache = (
-            config.grpo.async_grpo.recompute_kv_cache_after_weight_updates
-        )
+    if async_grpo_enabled or entrypoint == EntryPoint.SINGLE_CONTROLLER:
+        if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+            path = "async_rl"
+            recompute_kv_cache = config.async_rl.recompute_kv_cache_after_weight_updates
+        else:
+            path = "grpo.async_grpo"
+            recompute_kv_cache = (
+                config.grpo.async_grpo.recompute_kv_cache_after_weight_updates
+            )
         kv_cache_mode = mcore["kv_cache_management_mode"]
         if recompute_kv_cache != (kv_cache_mode == "recompute"):
             raise ValueError(
-                "grpo.async_grpo.recompute_kv_cache_after_weight_updates="
+                f"{path}.recompute_kv_cache_after_weight_updates="
                 f"{recompute_kv_cache} conflicts with policy.generation."
                 f"mcore_generation_config.kv_cache_management_mode={kv_cache_mode!r}: "
                 "with policy.generation.backend='megatron' the two must agree. "
@@ -732,8 +753,16 @@ def _check_dynamo(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     else:
         path = "policy.generation"
 
-    # vllm backend
-    if backend == "vllm":
+    if backend == "megatron" and entrypoint == EntryPoint.SINGLE_CONTROLLER:
+        # megatron generation imports PolicyConfig while policy imports config
+        from nemo_rl.models.generation.megatron.dynamo_config import (
+            validate_megatron_dynamo_generation,
+        )
+
+        if generation.get("mcore_generation_config") is not None:
+            validate_megatron_dynamo_generation(generation)
+
+    elif backend == "vllm":
         # dynamo frontend
         vllm = cast("VllmConfig", generation).get("vllm_cfg")
         if vllm is not None:
@@ -768,6 +797,14 @@ def _check_dynamo(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                     "sleeps while the policy trains, and the Dynamo frontend would "
                     "keep routing requests to it."
                 )
+
+            if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+                # generation router
+                if config.async_rl.generation_router.enabled:
+                    raise ValueError(
+                        "Disable async_rl.generation_router.enabled with policy.generation.dynamo=true. "
+                        "NeMo-Gym calls the Dynamo frontends, each of which routes to the whole fleet."
+                    )
 
             # gym tokenization
             if (

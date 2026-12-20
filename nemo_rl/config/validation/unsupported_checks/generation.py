@@ -39,6 +39,7 @@ from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
 from nemo_rl.models.generation.disagg_layout import ROLES
+from nemo_rl.models.generation.sglang.config import SGLangFaultToleranceConfig
 from nemo_rl.models.generation.vllm.config import parse_nvfp4_pertoken_rollout
 
 if TYPE_CHECKING:
@@ -47,6 +48,7 @@ if TYPE_CHECKING:
     )
     from nemo_rl.models.generation.interfaces import GenerationConfig
     from nemo_rl.models.generation.megatron.config import MCoreGenerationConfig
+    from nemo_rl.models.generation.sglang.config import SGLangConfig
     from nemo_rl.models.generation.trtllm.config import TrtllmConfig
     from nemo_rl.models.generation.vllm.config import VllmConfig
 
@@ -444,6 +446,34 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
         )
 
 
+def _check_sglang(config: BaseModel, *, entrypoint: EntryPoint) -> None:
+    """Reject unsupported SGLang generation configurations."""
+    # resolve config
+    generation = cast("SGLangConfig", get_generation_config(config))
+    sglang = generation["sglang_cfg"]
+
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+        # rollout health monitor
+        fault_tolerance = SGLangFaultToleranceConfig.model_validate(
+            sglang.get("sglang_fault_tolerance_config", {})
+        )
+        if fault_tolerance.use_fault_tolerance:
+            raise_unsupported_feature(
+                feature="SGLang fault tolerance",
+                condition="using SingleController",
+                suggestion="set policy.generation.sglang_cfg.sglang_fault_tolerance_config.use_fault_tolerance=false.",
+                tracking_url="https://github.com/NVIDIA-NeMo/RL/issues/5354",
+            )
+
+        # refit deadline
+        if config.async_rl.generation_fleet_health.refit_timeout_s is not None:
+            raise_unsupported_feature(
+                feature="a refit deadline",
+                condition="using SingleController with SGLang",
+                suggestion="set async_rl.generation_fleet_health.refit_timeout_s=null.",
+            )
+
+
 def _check_trtllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported TRT-LLM generation configurations."""
     # resolve config
@@ -535,10 +565,13 @@ def _check_trtllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
 
-def _check_dynamo(generation: GenerationConfig, *, entrypoint: EntryPoint) -> None:
+def _check_dynamo(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported Dynamo generation configurations."""
     # resolve config
+    generation = cast("GenerationConfig", get_generation_config(config))
     backend = generation["backend"]
+    policy = get_policy_config(config)
+    router_replay = policy.get("router_replay") if policy else None
 
     # generation backend
     if backend not in ("vllm", "megatron"):
@@ -548,6 +581,39 @@ def _check_dynamo(generation: GenerationConfig, *, entrypoint: EntryPoint) -> No
             suggestion="use vLLM or Megatron, or disable Dynamo.",
         )
 
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+        if backend == "vllm":
+            # fleet health
+            if config.async_rl.generation_fleet_health.enabled:
+                raise_unsupported_feature(
+                    feature="async_rl.generation_fleet_health.enabled=true",
+                    condition="using vLLM with policy.generation.dynamo=true",
+                    suggestion="disable fleet health because restarted shards do not register with Dynamo.",
+                )
+        elif backend == "megatron":
+            # router replay
+            if router_replay and router_replay.get("enabled"):
+                raise_unsupported_feature(
+                    feature="policy.router_replay.enabled=true",
+                    condition="using Megatron with policy.generation.dynamo=true",
+                    suggestion="disable router replay because the KV handoff does not transfer replay buffers.",
+                )
+
+            # quantization
+            if policy and policy.get("quant_cfg") is not None:
+                raise_unsupported_feature(
+                    feature="policy.quant_cfg",
+                    condition="using Megatron with policy.generation.dynamo=true",
+                    suggestion="remove policy.quant_cfg.",
+                )
+
+            # rollout serving
+            raise_unsupported_feature(
+                feature="policy.generation.dynamo=true",
+                condition="using Megatron generation for SingleController rollouts",
+                suggestion="disable Dynamo until rollouts can be sent to the frontend.",
+            )
+
     # megatron generation
     if backend == "megatron" and entrypoint in (
         EntryPoint.GRPO,
@@ -556,7 +622,7 @@ def _check_dynamo(generation: GenerationConfig, *, entrypoint: EntryPoint) -> No
         raise_unsupported_feature(
             feature="policy.generation.dynamo=true with backend=megatron",
             condition=f"using legacy {entrypoint.value}",
-            suggestion="use SingleController or disable Dynamo.",
+            suggestion="disable Dynamo.",
         )
 
 
@@ -588,9 +654,11 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # dispatch checks
     if dynamo:
-        _check_dynamo(generation, entrypoint=entrypoint)
+        _check_dynamo(config, entrypoint=entrypoint)
     if backend == "megatron":
         _check_megatron_generation(config, entrypoint=entrypoint)
+    elif backend == "sglang":
+        _check_sglang(config, entrypoint=entrypoint)
     elif backend == "trtllm":
         _check_trtllm(config, entrypoint=entrypoint)
     elif backend == "vllm":
@@ -681,6 +749,30 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             feature=f"{backend} generation",
             condition="using SingleController with NeMo Gym",
             suggestion="use vLLM, Megatron or TRT-LLM generation.",
+        )
+
+    # single controller generation backends
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER and backend not in (
+        "vllm",
+        "megatron",
+        "sglang",
+    ):
+        raise_unsupported_feature(
+            feature=f"{backend} generation",
+            condition="using SingleController",
+            suggestion="use vLLM, Megatron or SGLang generation.",
+        )
+
+    # fleet health
+    if (
+        entrypoint == EntryPoint.SINGLE_CONTROLLER
+        and backend in ("megatron", "sglang")
+        and config.async_rl.generation_fleet_health.enabled
+    ):
+        raise_unsupported_feature(
+            feature="async_rl.generation_fleet_health.enabled=true",
+            condition=f"using policy.generation.backend={backend!r}",
+            suggestion="disable fleet health.",
         )
 
     # evaluation backend

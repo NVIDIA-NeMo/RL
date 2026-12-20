@@ -24,7 +24,6 @@ from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import DEFAULT_DISAGG_FRONTEND_PORT_RANGE_LOW
 
 if TYPE_CHECKING:
-    from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
     from nemo_rl.data.captured_media import MediaColumnSpec
     from nemo_rl.data_plane.interfaces import DataPlaneConfig
 
@@ -501,14 +500,6 @@ def reject_unenforceable_refit_deadline(
 
 class GenerationInterface(ABC):
     """Abstract base class defining the interface for RL policies."""
-
-    @classmethod
-    def validate_settings(cls, master_config: "MasterConfig") -> None:
-        """Backend-specific pure-config validation, run before any build.
-
-        Args:
-            master_config: The single-controller MasterConfig.
-        """
 
     @abstractmethod
     def init_collective(

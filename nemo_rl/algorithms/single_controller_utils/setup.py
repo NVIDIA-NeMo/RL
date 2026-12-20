@@ -160,7 +160,6 @@ from nemo_rl.experience.rollouts import (
     should_mask_flagged_samples,
 )
 from nemo_rl.modelopt.utils import prepare_real_quant_generation_config
-from nemo_rl.models.generation import resolve_generation_class
 from nemo_rl.models.generation.dynamo.config import dynamo_enabled
 from nemo_rl.models.generation.fleet_health import (
     FleetHealthPolicy,
@@ -184,6 +183,7 @@ from nemo_rl.models.generation.vllm.config import (
     merge_vllm_hf_overrides,
     normalize_nvfp4_pertoken_policy_config,
 )
+from nemo_rl.models.generation.vllm.utils import assert_reload_refit_config_supported
 from nemo_rl.models.megatron.router_replay import (
     configure_vllm_for_router_replay,
     router_replay_enabled,
@@ -2149,8 +2149,9 @@ def setup_single_controller(
         )
     data_tokenizer = processor if processor is not None else tokenizer
     is_vlm = processor is not None
-    # Backend settings checks are pure config: run them before anything builds.
-    resolve_generation_class(generation_config).validate_settings(master_config)
+    # draft and MTP refit flags are derived after config validation
+    if generation_config["backend"] == "vllm":
+        assert_reload_refit_config_supported(cast(VllmConfig, generation_config))
 
     validation_enabled = (
         algo_cfg.val_period > 0 or algo_cfg.val_at_start or algo_cfg.val_at_end

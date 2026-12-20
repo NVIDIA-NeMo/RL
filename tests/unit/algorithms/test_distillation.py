@@ -1072,7 +1072,7 @@ def test_distillation_rejects_megatron_dynamo(mock_components):
         "dynamo": True,
         "mcore_generation_config": {},
     }
-    with pytest.raises(ValueError, match="dynamo=true.*SingleController"):
+    with pytest.raises(ValueError, match="dynamo=true.*legacy distillation"):
         check_generation(config, entrypoint=EntryPoint.DISTILLATION)
 
 
