@@ -17,12 +17,13 @@
 import argparse
 import os
 import pprint
+from typing import Any, cast
 
 from omegaconf import OmegaConf
 
 from nemo_rl.algorithms.mpo import MasterConfig, mpo_train, setup
 from nemo_rl.algorithms.utils import get_tokenizer
-from nemo_rl.config import EntryPoint, check_unsupported_feature
+from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.data.processors import vlm_preference_preprocessor
 from nemo_rl.data.utils import setup_preference_data
 from nemo_rl.distributed.virtual_cluster import init_ray
@@ -32,7 +33,6 @@ from nemo_rl.utils.config import (
     register_omegaconf_resolvers,
 )
 from nemo_rl.utils.logger import get_next_experiment_dir, log_container_init_timing
-from nemo_rl.utils.outdated_config_checks import check_outdated_config
 
 
 def parse_args() -> tuple[argparse.Namespace, list[str]]:
@@ -55,10 +55,10 @@ def main() -> None:
     config = load_config(args.config)
     if overrides:
         config = parse_hydra_overrides(config, overrides)
-    resolved = OmegaConf.to_container(config, resolve=True)
-    check_outdated_config(resolved)
-    master_config = MasterConfig.model_validate(resolved)
-    check_unsupported_feature(master_config, entrypoint=EntryPoint.MPO)
+    resolved = cast(dict[str, Any], OmegaConf.to_container(config, resolve=True))
+    master_config = validate_config(
+        resolved, entrypoint=EntryPoint.MPO, config_type=MasterConfig
+    )
     pprint.pprint(master_config.model_dump())
 
     master_config.logger.log_dir = get_next_experiment_dir(master_config.logger.log_dir)

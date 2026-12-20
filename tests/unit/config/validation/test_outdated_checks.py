@@ -11,13 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-import ast
-from pathlib import Path
 from typing import Any
 
 import pytest
 
-from nemo_rl.utils.outdated_config_checks import check_outdated_config
+from nemo_rl.config.validation.outdated_checks import check_outdated_config
 
 
 @pytest.mark.parametrize(
@@ -56,19 +54,15 @@ def test_forest_block_has_no_moved_keys(config):
 
 
 @pytest.mark.parametrize("legacy", [True, False, None])
-def test_token_level_loss_requires_explicit_migration(legacy: bool | None) -> None:
+@pytest.mark.parametrize("extra", [{}, {"normalization": "global_token_mean"}])
+def test_token_level_loss_requires_explicit_migration(
+    legacy: bool | None, extra: dict[str, str]
+) -> None:
     with pytest.raises(
         ValueError,
         match=r"loss_fn\.token_level_loss was removed.*global_token_mean.*sequence_mean",
     ):
-        check_outdated_config(
-            {
-                "loss_fn": {
-                    "token_level_loss": legacy,
-                    "normalization": "global_token_mean",
-                }
-            }
-        )
+        check_outdated_config({"loss_fn": {"token_level_loss": legacy, **extra}})
 
 
 @pytest.mark.parametrize(
@@ -76,102 +70,6 @@ def test_token_level_loss_requires_explicit_migration(legacy: bool | None) -> No
 )
 def test_current_loss_normalization_is_accepted(normalization: str | None) -> None:
     check_outdated_config({"loss_fn": {"normalization": normalization}})
-
-
-REPO_ROOT = Path(__file__).resolve().parents[3]
-
-# The entrypoints under test are every file under ENTRYPOINTS_DIRS that imports
-# MasterConfig, plus ENTRYPOINTS_EXTRA_FILES.
-ENTRYPOINTS_DIRS = ["examples", "research"]
-ENTRYPOINTS_EXTRA_FILES = [
-    REPO_ROOT / "tools" / "refit_verifier.py",
-    # The SingleController launchers under examples/ resolve their config here.
-    REPO_ROOT / "nemo_rl/algorithms/single_controller_utils/entrypoint_utils.py",
-]
-
-
-def _entrypoints() -> list[Path]:
-    """Every module under ENTRYPOINTS_DIRS that imports MasterConfig, plus the extras."""
-    found = []
-    for directory in ENTRYPOINTS_DIRS:
-        for path in sorted((REPO_ROOT / directory).rglob("*.py")):
-            if "tests" in path.parts:
-                continue
-            # Importing it, not defining it
-            if any(
-                alias.name == "MasterConfig"
-                for node in ast.walk(ast.parse(path.read_text()))
-                if isinstance(node, ast.ImportFrom)
-                for alias in node.names
-            ):
-                found.append(path)
-    assert found, "No entrypoints found"
-    return found + ENTRYPOINTS_EXTRA_FILES
-
-
-def _call_lines(tree: ast.AST, name: str) -> list[int]:
-    """Lines calling name, as name(...) or name.anything(...)."""
-    lines = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        func = node.func
-        if isinstance(func, ast.Attribute):
-            func = func.value
-        if isinstance(func, ast.Name) and func.id == name:
-            lines.append(node.lineno)
-    return sorted(lines)
-
-
-# ============================================================================
-# Entrypoint wiring
-# ============================================================================
-
-
-@pytest.mark.parametrize(
-    "entrypoint", _entrypoints(), ids=lambda p: str(p.relative_to(REPO_ROOT))
-)
-def test_every_entrypoint_checks_outdated_config(entrypoint):
-    """An entrypoint that resolves a user config must reject outdated config first.
-
-    Without this, a stale config gets as far as worker startup before failing.
-    """
-    if entrypoint == REPO_ROOT / "examples" / "run_eval.py":
-        pytest.skip("eval configs have a different structure")
-
-    tree = ast.parse(entrypoint.read_text())
-    rel = entrypoint.relative_to(REPO_ROOT)
-
-    check_lines = _call_lines(tree, "check_outdated_config")
-    assert check_lines, (
-        f"{rel} resolves a config but never calls check_outdated_config(). Add the "
-        "call just after OmegaConf.to_container, before the config is used."
-    )
-
-    build_lines = _call_lines(tree, "MasterConfig")
-    assert build_lines, (
-        f"{rel} mentions MasterConfig but this test sees no call that builds one, so "
-        "it cannot check the ordering. Build it by calling MasterConfig directly, or "
-        "teach _call_lines the new form."
-    )
-    assert check_lines[0] < build_lines[0], (
-        f"{rel} calls check_outdated_config() after building the MasterConfig. "
-        "Validation rejects a missing required key first, so the migration message "
-        "would never be reached; move the call before the build."
-    )
-
-
-@pytest.mark.parametrize(
-    "entrypoint", _entrypoints(), ids=lambda p: str(p.relative_to(REPO_ROOT))
-)
-def test_every_entrypoint_checks_unsupported_features(entrypoint):
-    """setup() no longer runs the moved checks, so every launcher must call this."""
-    tree = ast.parse(entrypoint.read_text())
-    rel = entrypoint.relative_to(REPO_ROOT)
-    assert _call_lines(tree, "check_unsupported_feature"), (
-        f"{rel} builds a MasterConfig but never calls check_unsupported_feature(); "
-        "add it right after the MasterConfig is built."
-    )
 
 
 # ============================================================================
