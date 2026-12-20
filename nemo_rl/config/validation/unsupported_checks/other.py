@@ -165,6 +165,18 @@ def _check_data(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                     "data.custom_training_data_builder."
                 ),
             )
+        if use_multiple_dataloader:
+            raise_unsupported_feature(
+                feature="data.custom_training_data_builder",
+                condition=(
+                    "data.use_multiple_dataloader=true, which builds one "
+                    "dataloader per data.train task"
+                ),
+                suggestion=(
+                    "set data.use_multiple_dataloader=false or unset "
+                    "data.custom_training_data_builder."
+                ),
+            )
 
     # energon
     if entrypoint == EntryPoint.SFT and data_backend == "energon":

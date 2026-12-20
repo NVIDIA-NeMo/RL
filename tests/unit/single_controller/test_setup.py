@@ -2570,6 +2570,26 @@ class TestSetup:
             mc.data_plane["enabled"] = False
             check_other(mc, entrypoint=EntryPoint.GRPO)
 
+    def test_custom_training_data_builder_rejects_multiple_dataloader(self):
+        """The builder returns one dataset, not one per data.train task."""
+        mc = _make_master_config(
+            use_multiple_dataloader=True,
+            max_num_epochs=None,
+            sampler_cfg=InOrderSamplerConfig(max_lookahead_versions=0),
+        )
+        mc.data.update(
+            num_prompts_per_dataloader=2,
+            custom_dataloader="my_project.data.sample_batches",
+            train=[{"dataset_name": "short"}, {"dataset_name": "long"}],
+            custom_training_data_builder="my_task.data.build",
+        )
+
+        with pytest.raises(
+            ValueError,
+            match="data.custom_training_data_builder.*use_multiple_dataloader=true",
+        ):
+            check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
     @pytest.mark.parametrize(
         ("setting", "message"),
         [
