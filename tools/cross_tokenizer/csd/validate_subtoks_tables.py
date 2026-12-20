@@ -20,6 +20,7 @@ import torch
 from transformers import PreTrainedTokenizerFast
 
 from tools.cross_tokenizer.csd.build_subtoks_table import (
+    exact_ordinary_matches,
     hard_special_ids,
     load_tokenizer,
     ordinary_event_matches,
@@ -36,7 +37,7 @@ def validate_table(
     source: PreTrainedTokenizerFast,
     destination: PreTrainedTokenizerFast,
 ) -> None:
-    """Check tensor structure, tokenizer identity, roles, and every mapped event.
+    """Check tensors, tokenizer identity, roles, exact matches, and every mapped event.
 
     Args:
         path: Table saved by ``tools.cross_tokenizer.csd.build_subtoks_table``.
@@ -94,7 +95,19 @@ def validate_table(
             raise ValueError(
                 f"{path}: source row {source_id} has an incorrect semantic role"
             )
+    exact_matches = exact_ordinary_matches(source=source, destination=destination)
+    for source_id, destination_id in exact_matches.items():
+        if (
+            lengths[source_id].item() != 1
+            or subtoks[source_id, 0].item() != destination_id
+        ):
+            raise ValueError(
+                f"{path}: source row {source_id} must map to its exact destination "
+                f"token {destination_id}"
+            )
     for source_id in (lengths > 0).nonzero().flatten().tolist():
+        if source_id in exact_matches:
+            continue  # Checked above.
         destination_ids = subtoks[source_id, : lengths[source_id]].tolist()
         if source_id in source_specials:
             valid_event = len(destination_ids) == 1 and (
