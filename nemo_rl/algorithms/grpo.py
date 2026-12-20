@@ -122,7 +122,11 @@ from nemo_rl.experience.interfaces import (
     TRAINED_TASK_INDICES_KEY,
 )
 from nemo_rl.experience.mask_sample_rules import ENV_MASK_SAMPLE_RULES_KEY
-from nemo_rl.experience.metric_utils import is_histogram_metric
+from nemo_rl.experience.metric_utils import (
+    calculate_single_metric,
+    is_histogram_metric,
+    pct,
+)
 from nemo_rl.experience.rollouts import (
     EffortLevelsConfig,
     attach_initial_nemo_gym_image_payloads,
@@ -5239,9 +5243,11 @@ def aggregate_rollout_metrics(
 
     Different metric types are aggregated according to their semantics:
     - Histogram observations: flattened into one step-level distribution
+    - "{name}/median", "/stddev", "/p05", "/p95" and "/p99" with a "{name}/histogram": recomputed from
+      the flattened observations, so they match a statistic over the whole batch
     - Metrics ending with "/std_in_group": summarize the per-group values
-    - Metrics ending with "/min" or starting with "min_" (excluding "_rate" suffix): take the minimum
-    - Metrics ending with "/max" or starting with "max_" (excluding "_rate" suffix): take the maximum
+    - Metrics ending with "/min", or keys without "/" starting with "min_" (excluding "_rate" suffix): take the minimum
+    - Metrics ending with "/max", or keys without "/" starting with "max_" (excluding "_rate" suffix): take the maximum
     - "total_turns" and metrics ending with "/num_groups": summed
     - Non-numeric values: passed through as-is
     - All other numeric metrics: averaged
@@ -5252,7 +5258,7 @@ def aggregate_rollout_metrics(
     Returns:
         A dict mapping metric names to their aggregated scalar values.
     """
-    aggregated = {}
+    aggregated: dict[str, Any] = {}
     for k, v in per_group_metrics.items():
         if is_histogram_metric(k):
             aggregated[k] = [observation for group in v for observation in group]
@@ -5262,9 +5268,13 @@ def aggregate_rollout_metrics(
             aggregated[f"{k}/mean"] = sum(v) / len(v)
             aggregated[f"{k}/p05"] = float(np.percentile(v, 5))
             aggregated[f"{k}/p95"] = float(np.percentile(v, 95))
-        elif k.endswith("/min") or (k.startswith("min_") and not k.endswith("_rate")):
+        elif k.endswith("/min") or (
+            "/" not in k and k.startswith("min_") and not k.endswith("_rate")
+        ):
             aggregated[k] = min(v)
-        elif k.endswith("/max") or (k.startswith("max_") and not k.endswith("_rate")):
+        elif k.endswith("/max") or (
+            "/" not in k and k.startswith("max_") and not k.endswith("_rate")
+        ):
             aggregated[k] = max(v)
         elif k == "total_turns" or k.endswith("/num_groups"):
             # Counts add up across groups; averaging would always give 1.
@@ -5279,6 +5289,19 @@ def aggregate_rollout_metrics(
             )
         else:
             aggregated[k] = sum(v) / len(v)
+
+    # Per-group medians, spreads and percentiles do not average to the batch value.
+    for k, observations in list(aggregated.items()):
+        if not k.endswith("/histogram") or not observations:
+            continue
+        name = k.removesuffix("/histogram")
+        pooled = calculate_single_metric(observations, len(observations), name)
+        for stat in ("median", "stddev"):
+            if f"{name}/{stat}" in aggregated:
+                aggregated[f"{name}/{stat}"] = pooled[f"{name}/{stat}"]
+        for p in (5, 95, 99):
+            if f"{name}/p{p:02d}" in aggregated:
+                aggregated[f"{name}/p{p:02d}"] = pct(observations, p)
     return aggregated
 
 

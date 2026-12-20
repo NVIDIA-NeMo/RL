@@ -125,6 +125,7 @@ from nemo_rl.experience.interfaces import (
     RETAINED_TASK_INDICES_KEY,
     TRAINED_TASK_INDICES_KEY,
 )
+from nemo_rl.experience.metric_utils import calculate_single_metric, pct
 from nemo_rl.experience.rollouts import calculate_rewards
 from nemo_rl.models.generation import configure_generation_config
 from nemo_rl.models.generation.interfaces import (
@@ -8950,6 +8951,52 @@ class TestAggregateRolloutMetrics:
         result = aggregate_rollout_metrics({"histogram/gen_tokens_length": [[], []]})
 
         assert result["histogram/gen_tokens_length"] == []
+
+    @pytest.mark.parametrize(
+        "name,groups",
+        [
+            ("agent/exact", [[0] * 8, [0] * 8, [1] * 8]),
+            ("max_gen_tokens_per_turn", [[100] * 8, [100] * 8, [100] * 7 + [900]]),
+            ("turns_per_sample", [[1] * 8, [1] * 8, [1] * 7 + [9]]),
+            ("total_reward", [[1.0], [3.0]]),
+        ],
+    )
+    def test_group_summaries_match_the_pooled_batch(self, name, groups):
+        """Async per-group summaries aggregate to the sync whole-batch statistics (#5851)."""
+
+        def summarize(values):
+            return {
+                **calculate_single_metric(values, len(values), name),
+                f"{name}/p05": pct(values, 5),
+                f"{name}/p95": pct(values, 95),
+                f"{name}/p99": pct(values, 99),
+            }
+
+        per_group_metrics = {}
+        for group in groups:
+            for metric_name, value in summarize(group).items():
+                per_group_metrics.setdefault(metric_name, []).append(value)
+        result = aggregate_rollout_metrics(per_group_metrics)
+        expected = summarize([value for group in groups for value in group])
+
+        assert result.pop(f"{name}/histogram") == expected.pop(f"{name}/histogram")
+        assert result == pytest.approx(expected)
+
+    def test_stat_keys_with_max_prefix_are_not_maxed(self):
+        """A max_ prefix names a per-sample extreme; its batch mean is still a mean."""
+        result = aggregate_rollout_metrics(
+            {
+                "max_gen_tokens_per_turn/mean": [100.0, 100.0, 200.0],
+                "max_gen_tokens_per_turn/max": [100, 100, 900],
+                "max_agent/reward/mean": [0.0, 1.0],
+                "max_agent/num_groups": [1, 1],
+            }
+        )
+
+        assert result["max_gen_tokens_per_turn/mean"] == pytest.approx(400.0 / 3)
+        assert result["max_gen_tokens_per_turn/max"] == 900
+        assert result["max_agent/reward/mean"] == pytest.approx(0.5)
+        assert result["max_agent/num_groups"] == 2
 
     def test_mixed_metrics(self):
         """Full integration test with a realistic mix of metric types."""
