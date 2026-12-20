@@ -38,11 +38,12 @@ from nemo_rl.config.validation.unsupported_checks.utils import (
 )
 
 if TYPE_CHECKING:
+    from nemo_rl.models.generation.interfaces import GenerationConfig
     from nemo_rl.models.generation.trtllm.config import TrtllmConfig
     from nemo_rl.models.generation.vllm.config import VllmConfig
 
 
-def _check_vllm_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
+def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported vLLM generation configurations."""
     # resolve config
     generation = cast("VllmConfig", get_generation_config(config))
@@ -184,20 +185,7 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
     """Reject unsupported Megatron generation configurations."""
     # resolve config
     policy = get_policy_config(config)
-    generation = get_generation_config(config)
     router_replay = policy.get("router_replay") if policy is not None else None
-
-    # dynamo
-    if (
-        entrypoint in (EntryPoint.GRPO, EntryPoint.DISTILLATION)
-        and generation
-        and generation.get("dynamo")
-    ):
-        raise_unsupported_feature(
-            feature="policy.generation.dynamo=true with backend=megatron",
-            condition=f"using legacy {entrypoint.value}",
-            suggestion="use SingleController or disable Dynamo.",
-        )
 
     # router_replay
     if (
@@ -211,7 +199,7 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
         )
 
 
-def _check_trtllm_generation(config: BaseModel) -> None:
+def _check_trtllm(config: BaseModel) -> None:
     """Reject unsupported TRT-LLM generation configurations."""
     # resolve config
     generation = cast("TrtllmConfig", get_generation_config(config))
@@ -226,6 +214,23 @@ def _check_trtllm_generation(config: BaseModel) -> None:
         )
 
 
+def _check_dynamo(generation: GenerationConfig, *, entrypoint: EntryPoint) -> None:
+    """Reject unsupported Dynamo generation configurations."""
+    # resolve config
+    backend = generation["backend"]
+
+    # megatron generation
+    if backend == "megatron" and entrypoint in (
+        EntryPoint.GRPO,
+        EntryPoint.DISTILLATION,
+    ):
+        raise_unsupported_feature(
+            feature="policy.generation.dynamo=true with backend=megatron",
+            condition=f"using legacy {entrypoint.value}",
+            suggestion="use SingleController or disable Dynamo.",
+        )
+
+
 def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported generation configurations."""
     generation = get_generation_config(config)
@@ -234,6 +239,7 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # resolve config
     backend = generation["backend"]
+    dynamo = generation.get("dynamo")
     colocated = generation.get("colocated")
     refit_transport = generation.get("refit_transport")
     replay = generation.get("sampler_replay")
@@ -251,12 +257,14 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
 
     # dispatch checks
+    if dynamo:
+        _check_dynamo(generation, entrypoint=entrypoint)
     if backend == "megatron":
         _check_megatron_generation(config, entrypoint=entrypoint)
     elif backend == "trtllm":
-        _check_trtllm_generation(config)
+        _check_trtllm(config)
     elif backend == "vllm":
-        _check_vllm_generation(config, entrypoint=entrypoint)
+        _check_vllm(config, entrypoint=entrypoint)
 
     # single controller with automodel
     if entrypoint == EntryPoint.SINGLE_CONTROLLER and automodel_enabled:

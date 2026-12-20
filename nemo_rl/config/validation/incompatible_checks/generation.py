@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from nemo_rl.models.generation.vllm.config import VllmConfig
 
 
-def _check_vllm_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
+def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Check vLLM generation prerequisites."""
     generation = cast("VllmConfig", get_generation_config(config))
     if generation.get("vllm_cfg") is None:
@@ -83,7 +83,7 @@ def _check_vllm_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None
 
     # sparse storage
     if entrypoint == EntryPoint.GRPO and transport in VLLM_SPARSE_REFIT_TRANSPORTS:
-        # importing the vLLM package also loads its workers
+        # vllm.config imports config.constants before defining the refit helper
         from nemo_rl.models.generation.vllm.config import normalize_vllm_refit_config
 
         refit = normalize_vllm_refit_config(generation.copy())
@@ -108,7 +108,7 @@ def _check_megatron_generation(
     if entrypoint in (EntryPoint.GRPO, EntryPoint.DISTILLATION) and not generation.get(
         "dynamo"
     ):
-        # importing the Megatron generation package also loads the engine
+        # megatron generation imports PolicyConfig while policy imports config
         from nemo_rl.models.generation.megatron.dynamo_config import (
             reject_role_layouts_without_dynamo,
         )
@@ -116,13 +116,13 @@ def _check_megatron_generation(
         reject_role_layouts_without_dynamo(generation)
 
 
-def _check_sglang_generation(generation: GenerationConfig) -> None:
+def _check_sglang(generation: GenerationConfig) -> None:
     """Check SGLang generation prerequisites."""
     if generation.get("sglang_cfg") is None:
         raise ValueError("SGLang generation requires generation.sglang_cfg.")
 
 
-def _check_trtllm_generation(generation: GenerationConfig) -> None:
+def _check_trtllm(generation: GenerationConfig) -> None:
     """Check TRT-LLM generation prerequisites."""
     if generation.get("trtllm_cfg") is None:
         raise ValueError("TRT-LLM generation requires generation.trtllm_cfg.")
@@ -154,11 +154,11 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     if backend == "megatron":
         _check_megatron_generation(generation, entrypoint=entrypoint)
     elif backend == "sglang":
-        _check_sglang_generation(generation)
+        _check_sglang(generation)
     elif backend == "trtllm":
-        _check_trtllm_generation(generation)
+        _check_trtllm(generation)
     elif backend == "vllm":
-        _check_vllm_generation(config, entrypoint=entrypoint)
+        _check_vllm(config, entrypoint=entrypoint)
 
     # only NeMo-Gym reaches disaggregated frontends over HTTP
     if (
@@ -170,18 +170,6 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         raise ValueError(
             "policy.generation.disaggregation.enabled requires NeMo-Gym rollouts (env.should_use_nemo_gym=true)."
         )
-
-    # nccl reshard refit
-    if (
-        entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
-        and generation.get("refit_transport") == "nccl_reshard"
-    ):
-        # defer torch.distributed until NCCL resharding is requested
-        from nemo_rl.weight_sync.nccl_reshard_utils import (
-            check_nccl_reshard_refit_support,
-        )
-
-        check_nccl_reshard_refit_support(config)
 
     # offload before refit
     if (

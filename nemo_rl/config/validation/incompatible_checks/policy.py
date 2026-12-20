@@ -55,7 +55,7 @@ def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 or megatron.get("batch_invariant_mode")
             )
         ):
-            # defer the Megatron dependency until this check is needed
+            # zero_train_gen_mismatch imports config through generation
             from nemo_rl.models.megatron.zero_train_gen_mismatch import (
                 validate_zero_train_gen_kl,
             )

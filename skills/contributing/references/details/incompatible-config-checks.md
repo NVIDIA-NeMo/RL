@@ -12,6 +12,8 @@ Keep types, individual field ranges and allowed names in the schema. Check condi
 
 Split mixed cases by cause. For example, SingleController router replay requires `token_capture.enabled`. That prerequisite belongs here. The restriction on Megatron-generation router replay outside SingleController belongs in `unsupported_checks/generation.py`.
 
+**Check which backends implement a feature in `unsupported_checks/`.** For example, only vLLM and Megatron support Dynamo, so enforce that restriction in `unsupported_checks/generation.py`. A user who sets `dynamo_cfg` without enabling Dynamo has supplied an unused setting. Reject it in `incompatible_checks/generation.py`.
+
 ## Call from the entrypoint
 
 Follow [run_grpo.py](../../../../examples/run_grpo.py). Pass the resolved dictionary to the shared validator. It builds the model and runs compatibility checks before feature support checks. Both checks receive the same model and entrypoint.
@@ -39,7 +41,7 @@ Follow these steps in order and stop at the first match.
 
 Reuse the [config getters](../../../../nemo_rl/config/utils.py). Iterate over `get_policy_configs(config)` for checks shared by training blocks and use the returned path in errors. Check prerequisites before reading dependent fields.
 
-Follow the [shared check organization rules](unsupported-feature-checks.md#organize-the-checks) for naming, comments, block order and helper placement. Only `cross_section.py` uses one private helper per feature. Call each helper once under `# dispatch checks`.
+Follow the [shared check organization rules](unsupported-feature-checks.md#organize-the-checks) for naming, comments, block order and helper placement. In both validation modules, `check_cross_section` only resolves shared sections and calls each private feature helper once, unconditionally. Put entrypoint and feature guards at the start of each helper and return early when the check does not apply.
 
 Follow the shared rule for early returns. Separate independent checks with a blank line even when they share an outer condition.
 

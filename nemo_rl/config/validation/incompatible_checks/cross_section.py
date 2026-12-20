@@ -197,6 +197,23 @@ def _check_resources(
                 )
 
 
+def _check_nccl_reshard_refit_support(
+    config: BaseModel, generation: GenerationConfig | None, *, entrypoint: EntryPoint
+) -> None:
+    """Check NCCL reshard refit across training and generation backends."""
+    if (
+        entrypoint not in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
+        or generation is None
+        or generation.get("refit_transport") != "nccl_reshard"
+    ):
+        return
+
+    # weight_sync imports vllm.config, which imports config.constants
+    from nemo_rl.weight_sync.nccl_reshard_utils import check_nccl_reshard_refit_support
+
+    check_nccl_reshard_refit_support(config)
+
+
 def check_cross_section(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Check shared features whose compatibility depends on multiple config sections.
 
@@ -210,3 +227,4 @@ def check_cross_section(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # dispatch checks
     _check_validation_sampling(config, generation, entrypoint=entrypoint)
     _check_resources(config, generation, entrypoint=entrypoint)
+    _check_nccl_reshard_refit_support(config, generation, entrypoint=entrypoint)
