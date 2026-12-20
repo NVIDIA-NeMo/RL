@@ -11,12 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Build one direction of the CSD sub-token tables on CPU.
+"""Build and validate the CSD sub-token tables on CPU.
 
-Invoke once for student-to-teacher and once with the tokenizers reversed.
-Each source vocabulary row contains a complete destination token chain;
-unmapped rows have length zero and padding is -1. No model weights are loaded.
-Both tokenizers must use a BPE model with a ByteLevel decoder.
+``build`` writes one direction: run it once for student-to-teacher and once
+with the tokenizers reversed. Each source vocabulary row contains a complete
+destination token chain; unmapped rows have length zero and padding is -1.
+``validate`` checks both tables against the exact student and teacher
+tokenizers. No model weights are loaded. Both tokenizers must use a BPE model
+with a ByteLevel decoder.
 """
 
 import argparse
@@ -289,6 +291,114 @@ def build_subtoks_table(
     return subtoks, lengths
 
 
+def validate_table(
+    path: Path,
+    *,
+    source: PreTrainedTokenizerFast,
+    destination: PreTrainedTokenizerFast,
+) -> None:
+    """Check tensors, tokenizer identity, roles, exact matches, and every mapped event.
+
+    Args:
+        path: Table saved by the ``build`` command.
+        source: Tokenizer whose vocabulary indexes rows.
+        destination: Tokenizer whose IDs populate each chain.
+
+    Raises:
+        ValueError: The table is inconsistent or maps a different token event.
+    """
+    require_supported_tokenizer(source, label="source tokenizer")
+    require_supported_tokenizer(destination, label="destination tokenizer")
+    table = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(table, dict):
+        raise ValueError(f"{path}: expected a table dictionary")
+    for key, expected in (
+        ("V_src", len(source)),
+        ("V_dst", len(destination)),
+        ("source_fingerprint", tokenizer_fingerprint(source)),
+        ("destination_fingerprint", tokenizer_fingerprint(destination)),
+    ):
+        if table.get(key) != expected:
+            raise ValueError(
+                f"{path}: {key} does not match the supplied tokenizer pair"
+            )
+    subtoks, lengths = table.get("subtoks"), table.get("lengths")
+    if not isinstance(subtoks, torch.Tensor) or not isinstance(lengths, torch.Tensor):
+        raise ValueError(f"{path}: missing subtoks or lengths tensors")
+    if subtoks.dtype != torch.long or lengths.dtype != torch.long:
+        raise ValueError(f"{path}: subtoks and lengths must be int64")
+    if (
+        subtoks.ndim != 2
+        or subtoks.shape[0] != len(source)
+        or subtoks.shape[1] < 1
+        or lengths.shape != (len(source),)
+        or table.get("N_max") != subtoks.shape[1]
+    ):
+        raise ValueError(f"{path}: invalid tensor shapes or N_max metadata")
+    if bool(((lengths < 0) | (lengths > subtoks.shape[1])).any()):
+        raise ValueError(f"{path}: invalid chain lengths")
+    valid = torch.arange(subtoks.shape[1])[None, :] < lengths[:, None]
+    if bool(((subtoks[valid] < 0) | (subtoks[valid] >= len(destination))).any()):
+        raise ValueError(f"{path}: destination token ID out of range")
+    if bool((subtoks[~valid] != -1).any()):
+        raise ValueError(f"{path}: padding must be -1")
+
+    roles = role_mapping(source=source, destination=destination)
+    reserved = set(roles.values())
+    source_specials = hard_special_ids(source)
+    destination_specials = hard_special_ids(destination)
+    for source_id, destination_id in roles.items():
+        if (
+            lengths[source_id].item() != 1
+            or subtoks[source_id, 0].item() != destination_id
+        ):
+            raise ValueError(
+                f"{path}: source row {source_id} has an incorrect semantic role"
+            )
+    exact_matches = exact_ordinary_matches(source=source, destination=destination)
+    for source_id, destination_id in exact_matches.items():
+        if (
+            lengths[source_id].item() != 1
+            or subtoks[source_id, 0].item() != destination_id
+        ):
+            raise ValueError(
+                f"{path}: source row {source_id} must map to its exact destination "
+                f"token {destination_id}"
+            )
+    for source_id in (lengths > 0).nonzero().flatten().tolist():
+        if source_id in exact_matches:
+            continue  # Checked above.
+        destination_ids = subtoks[source_id, : lengths[source_id]].tolist()
+        if source_id in source_specials:
+            valid_event = len(destination_ids) == 1 and (
+                roles.get(source_id) == destination_ids[0]
+                or (
+                    destination_ids[0] in destination_specials
+                    and destination_ids[0] not in reserved
+                    and special_match_is_valid(
+                        source=source,
+                        destination=destination,
+                        source_id=source_id,
+                        destination_id=destination_ids[0],
+                    )
+                )
+            )
+        else:
+            valid_event = not any(
+                i in destination_specials for i in destination_ids
+            ) and ordinary_event_matches(
+                source=source,
+                destination=destination,
+                source_id=source_id,
+                destination_ids=destination_ids,
+            )
+        if not valid_event:
+            raise ValueError(
+                f"{path}: source row {source_id} does not preserve its token event"
+            )
+    print(f"Validated {path}: {int((lengths > 0).sum())} mapped rows")
+
+
 def load_tokenizer(name: str, *, revision: str | None) -> PreTrainedTokenizerFast:
     """Load only tokenizer assets and reject unsupported slow implementations."""
     tokenizer = AutoTokenizer.from_pretrained(name, revision=revision, use_fast=True)
@@ -299,41 +409,86 @@ def load_tokenizer(name: str, *, revision: str | None) -> PreTrainedTokenizerFas
 
 
 def main() -> None:
-    """Build and save a directional table with tokenizer identity metadata."""
+    """Run the ``build`` or ``validate`` command."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    commands = parser.add_subparsers(dest="command", required=True)
+    build_parser = commands.add_parser(
+        "build",
+        help="Build and save one directional table with tokenizer identity metadata.",
+    )
+    build_parser.add_argument(
         "--source-tokenizer",
         required=True,
         help="Hugging Face name or local path of the tokenizer that indexes rows.",
     )
-    parser.add_argument(
+    build_parser.add_argument(
         "--destination-tokenizer",
         required=True,
         help="Hugging Face name or local path of the tokenizer that fills chains.",
     )
-    parser.add_argument(
+    build_parser.add_argument(
         "--source-revision", default=None, help="Revision of the source tokenizer."
     )
-    parser.add_argument(
+    build_parser.add_argument(
         "--destination-revision",
         default=None,
         help="Revision of the destination tokenizer.",
     )
-    parser.add_argument(
+    build_parser.add_argument(
         "--max-subtokens",
         type=int,
         default=8,
         help="Maximum chain length (default: 8); longer chains leave the row unmapped.",
     )
-    parser.add_argument(
+    build_parser.add_argument(
         "--output", type=Path, required=True, help="Path of the .pt table to write."
     )
-    parser.add_argument(
+    build_parser.add_argument(
         "--overwrite", action="store_true", help="Replace an existing output file."
     )
+    validate_parser = commands.add_parser(
+        "validate",
+        help="Validate both directional tables before starting a GPU training job.",
+    )
+    validate_parser.add_argument(
+        "--student-tokenizer",
+        required=True,
+        help="Hugging Face name or local path of the student tokenizer.",
+    )
+    validate_parser.add_argument(
+        "--teacher-tokenizer",
+        required=True,
+        help="Hugging Face name or local path of the teacher tokenizer.",
+    )
+    validate_parser.add_argument(
+        "--student-revision", default=None, help="Revision of the student tokenizer."
+    )
+    validate_parser.add_argument(
+        "--teacher-revision", default=None, help="Revision of the teacher tokenizer."
+    )
+    validate_parser.add_argument(
+        "--student-to-teacher",
+        type=Path,
+        required=True,
+        help="Table built with the student as source and the teacher as destination.",
+    )
+    validate_parser.add_argument(
+        "--teacher-to-student",
+        type=Path,
+        required=True,
+        help="Table built with the teacher as source and the student as destination.",
+    )
     args = parser.parse_args()
+    if args.command == "validate":
+        student = load_tokenizer(args.student_tokenizer, revision=args.student_revision)
+        teacher = load_tokenizer(args.teacher_tokenizer, revision=args.teacher_revision)
+        validate_table(args.student_to_teacher, source=student, destination=teacher)
+        validate_table(args.teacher_to_student, source=teacher, destination=student)
+        return
     if args.output.exists() and not args.overwrite:
-        parser.error(f"{args.output} already exists; use --overwrite to replace it")
+        build_parser.error(
+            f"{args.output} already exists; use --overwrite to replace it"
+        )
     source = load_tokenizer(args.source_tokenizer, revision=args.source_revision)
     destination = load_tokenizer(
         args.destination_tokenizer, revision=args.destination_revision
