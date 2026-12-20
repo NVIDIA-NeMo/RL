@@ -145,6 +145,19 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             suggestion=f"set {path}.vllm_cfg.enable_prefix_caching=true.",
         )
 
+    # fleet health probes
+    if (
+        entrypoint == EntryPoint.SINGLE_CONTROLLER
+        and vllm.get("http_api_server_count", 1) > 1
+        and config.async_rl.generation_fleet_health.enabled
+    ):
+        raise_unsupported_feature(
+            feature="multiple HTTP API servers",
+            condition="using async_rl.generation_fleet_health.enabled=true",
+            suggestion="set policy.generation.vllm_cfg.http_api_server_count=1.",
+            tracking_url="https://github.com/NVIDIA-NeMo/RL/pull/5075",
+        )
+
     # worker profiling
     if "ray_workers_use_nsight" in vllm_kwargs:
         raise_unsupported_feature(

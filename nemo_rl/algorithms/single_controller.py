@@ -139,7 +139,6 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     AdvantageConfig,
     MasterConfig,
     dedicated_value_enabled,
-    rollout_snapshots_enabled,
     validate_forest_objective,
 )
 from nemo_rl.algorithms.single_controller_utils.debug_writer import (
@@ -176,7 +175,7 @@ from nemo_rl.algorithms.single_controller_utils.utils import (
     aggregate_step_metrics,
     reduce_advantage_pump_metrics,
 )
-from nemo_rl.config.utils import get_algo_config, is_ppo_run
+from nemo_rl.config.utils import get_algo_config, is_ppo_run, rollout_snapshots_enabled
 from nemo_rl.data.interfaces import DatumSpec, LLMMessageLogType, VLMMessageLogType
 from nemo_rl.data.llm_message_utils import get_keys_from_message_log
 from nemo_rl.data.multimodal_utils import present_multimodal_fields

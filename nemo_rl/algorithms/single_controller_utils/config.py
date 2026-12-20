@@ -51,12 +51,6 @@ from nemo_rl.algorithms.logits_sampling_utils import (
 )
 from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.loss.loss_functions import MseValueLossConfig
-from nemo_rl.algorithms.metric_utils import (
-    VALIDATION_ACCURACY_KEY,
-    VALIDATION_AVG_LENGTH_KEY,
-    VALIDATION_NUM_SAMPLES_KEY,
-    VALIDATION_PASS_K_KEY,
-)
 from nemo_rl.algorithms.opd import OnPolicyDistillationConfig
 from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.single_controller_utils.debug_writer import DebugWriterConfig
@@ -80,7 +74,6 @@ from nemo_rl.distributed.virtual_cluster import (
 )
 from nemo_rl.environments.call_selection import resolve_selection_policy
 from nemo_rl.environments.nemo_gym import (
-    should_use_nemo_gym,
     validate_rewritten_history_compaction,
 )
 from nemo_rl.environments.nemo_gym_task import (
@@ -941,18 +934,6 @@ def forest_execution_row_multiple(
     )
 
 
-def rollout_snapshots_enabled(master_config: MasterConfig) -> bool:
-    """Whether the run saves and restores rollout snapshots.
-
-    Periodic snapshots turn them on, and so does turn-level recovery, whose
-    environment state only a rollout snapshot holds.
-    """
-    return (
-        master_config.rollout_checkpointing.snapshot_attempt_interval_s is not None
-        or master_config.rollout_recovery.turn_checkpointing_enabled
-    )
-
-
 def dedicated_value_enabled(master_config: MasterConfig) -> bool:
     value_config = getattr(master_config, "value", None)
     return bool(value_config and value_config.get("dedicated"))
@@ -1242,24 +1223,6 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
     assert value_config is not None
     if master_config.policy.get("is_vlm", False):
         _validate_vlm_critic_compatibility(master_config.policy, value_config)
-
-    failure_config = async_config.rollout_failure
-    drop_budget = (
-        failure_config.max_skipped_prompts
-        + failure_config.max_consecutive_dropped_prompts
-    )
-    # Forest critics train on the step's actual rows (gbs = its row count), so a
-    # short step is fine there.
-    if drop_budget > 0 and not master_config.token_capture.forest.enabled:
-        raise ValueError(
-            "PPO on the SingleController path without Forest training requires "
-            "async_rl.rollout_failure.max_skipped_prompts=0 and "
-            "max_consecutive_dropped_prompts=0, but they sum to "
-            f"{drop_budget}. A drop shortens the step, but the critic split API "
-            "requires each epoch to contain exactly value.train_global_batch_size "
-            "samples, whether replayed as chunks or one full batch. "
-            "Shortened PPO steps are not supported yet."
-        )
 
     _validate_privileged_value(master_config)
 
@@ -1608,82 +1571,10 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             refit_transport=cast(VllmConfig, generation_config).get("refit_transport"),
         )
 
-    if async_config.defer_async_checkpoint_finalize:
-        megatron_cfg = master_config.policy.get("megatron_cfg")
-        megatron_checkpoint_cfg = (
-            megatron_cfg.get("checkpoint")
-            if megatron_cfg is not None and megatron_cfg["enabled"]
-            else None
-        )
-        if megatron_checkpoint_cfg is None or not megatron_checkpoint_cfg.get(
-            "async_save"
-        ):
-            raise ValueError(
-                "async_rl.defer_async_checkpoint_finalize requires the Megatron "
-                "policy backend with policy.megatron_cfg.checkpoint.async_save=true."
-            )
-        # A rollout snapshot needs step_N published while training is still on
-        # step N; a deferred finalize publishes it at a later step boundary.
-        # The deadline snapshot is exempt: the run publishes it first, then stops.
-        rollout_checkpoint_cfg = master_config.rollout_checkpointing
-        if rollout_checkpoint_cfg.snapshot_attempt_interval_s is not None or (
-            master_config.rollout_recovery.turn_checkpointing_enabled
-            and rollout_checkpoint_cfg.snapshot_on_trainer_checkpoint
-        ):
-            raise ValueError(
-                "async_rl.defer_async_checkpoint_finalize cannot be combined with "
-                "rollout_checkpointing.snapshot_attempt_interval_s or, with "
-                "rollout_recovery.target_level='turn', "
-                "rollout_checkpointing.snapshot_on_trainer_checkpoint: rollout "
-                "snapshots need each step's policy checkpoint published before the "
-                "next optimizer step, and a deferred finalize publishes it later."
-            )
-
     generation_cfg = master_config.policy["generation"]
-    if (
-        generation_cfg["backend"] == "vllm"
-        and cast(VllmConfig, generation_cfg)["vllm_cfg"].get("http_api_server_count", 1)
-        > 1
-        and async_config.generation_fleet_health.enabled
-    ):
-        raise ValueError(
-            "Multiple HTTP API servers do not support fault tolerance with "
-            "async_rl.generation_fleet_health.enabled=true. "
-            "See https://github.com/NVIDIA-NeMo/RL/pull/5075."
-        )
-
     validation_enabled = (
         algo_cfg.val_period > 0 or algo_cfg.val_at_start or algo_cfg.val_at_end
     )
-    rank_metric = (
-        master_config.checkpointing.metric_name
-        if master_config.checkpointing.enabled
-        else None
-    )
-    if rank_metric is not None and not (
-        rank_metric.startswith(("train:", "val:")) and rank_metric.split(":", 1)[1]
-    ):
-        raise ValueError(
-            "checkpointing.metric_name requires train:<name> or val:<name>"
-        )
-    val_rank_metric = (
-        rank_metric.removeprefix("val:")
-        if rank_metric and rank_metric.startswith("val:")
-        else None
-    )
-    stop_metric = None
-    if isinstance(algo_cfg, GRPOConfig):
-        stop_metric = algo_cfg.stop_at_validation_metric
-        if (stop_metric is None) != (algo_cfg.stop_at_validation_threshold is None):
-            raise ValueError(
-                "Set both stop_at_validation_metric and stop_at_validation_threshold"
-            )
-    if not validation_enabled and (
-        val_rank_metric is not None or stop_metric is not None
-    ):
-        raise ValueError(
-            "Validation checkpoint ranking and early stopping require validation to be enabled"
-        )
     if validation_enabled:
         if generation_cfg["backend"] == "sglang":
             temperature = generation_cfg["val_temperature"]
@@ -1697,52 +1588,8 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             top_k = generation_cfg["val_top_k"]
             if temperature >= 1e-6 and top_k is not None and top_k != -1 and top_k < 1:
                 raise ValueError("SGLang val_top_k must be null, -1 or positive")
-        if val_rank_metric is not None and not (
-            algo_cfg.val_period > 0 or algo_cfg.val_at_end
-        ):
-            raise ValueError(
-                "Validation checkpoint ranking requires periodic or final validation"
-            )
-        if (
-            algo_cfg.val_batch_size is None
-            or algo_cfg.val_batch_size < 1
-            or algo_cfg.val_num_generations_per_prompt < 1
-        ):
-            raise ValueError(
-                "Validation batch size and generations per prompt must be positive"
-            )
-        if algo_cfg.max_val_samples is not None and algo_cfg.max_val_samples < 1:
-            raise ValueError("max_val_samples must be positive or null")
-        allowed_metrics = {
-            VALIDATION_ACCURACY_KEY,
-            VALIDATION_NUM_SAMPLES_KEY,
-        }
-        if not should_use_nemo_gym(master_config):
-            allowed_metrics.add(VALIDATION_AVG_LENGTH_KEY)
-        if algo_cfg.val_num_generations_per_prompt > 1:
-            allowed_metrics.add(VALIDATION_PASS_K_KEY)
-        for metric in (val_rank_metric, stop_metric):
-            if metric is not None and metric not in allowed_metrics:
-                raise ValueError(
-                    f"Validation metric {metric!r} requires one of {sorted(allowed_metrics)}"
-                )
 
     token_capture_config = master_config.token_capture
-    recovery_config = master_config.rollout_recovery
-    if (
-        not token_capture_config.enabled
-        and not recovery_config.turn_checkpointing_enabled
-        and (
-            recovery_config.target_level is not RecoveryTargetLevel.SIBLING
-            or recovery_config.task_source_target_level_overrides
-            or recovery_config.agent_target_level_overrides
-        )
-    ):
-        raise ValueError(
-            "non-default rollout_recovery policies require "
-            "token_capture.enabled=true; without token capture, unfinished Gym "
-            "siblings have no durable receipts to recover"
-        )
     if token_capture_config.forest.enabled:
         forest_algo_cfg = get_algo_config(master_config)
         if not token_capture_config.enabled:
@@ -1764,21 +1611,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 raise ValueError(
                     "forest training requires ppo.value_training_mode=whole_batch"
                 )
-    if recovery_config.turn_checkpointing_enabled:
-        # A turn snapshot holds rollout dispatch through Gym's prepare, commit and
-        # drain, and the stall watchdog keeps counting meanwhile.
-        gym_park_s = (
-            recovery_config.gym_prepare_timeout_s
-            + 2 * token_capture_config.control_timeout_s
-        )
-        stall_s = async_config.stall_watchdog.stall_timeout_s
-        if stall_s <= gym_park_s:
-            raise ValueError(
-                f"async_rl.stall_watchdog.stall_timeout_s ({stall_s}) must be > "
-                "rollout_recovery.gym_prepare_timeout_s + 2 * "
-                f"token_capture.control_timeout_s ({gym_park_s}); a turn snapshot "
-                "can hold rollout dispatch that long."
-            )
     if token_capture_config.defer_routed_experts_to_policy and not (
         token_capture_config.enabled
     ):
@@ -1798,10 +1630,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         )
 
     reference_policy_kl_penalty = master_config.loss_fn.reference_policy_kl_penalty
-    # ``env`` is required in production configs, but model_construct-based unit
-    # configs can omit it. Only apply rollout-path validation when it is present.
-    env_config = getattr(master_config, "env", None)
-
     _warn_opd_full_config(master_config)
 
     if (
@@ -1819,31 +1647,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         algo_cfg.num_prompts_per_step,
         token_capture_enabled=token_capture_config.enabled,
     )
-
-    # Nesting says which knob applies to which path, but nothing stops an operator
-    # filling in the block for the path this run is not taking -- and a populated
-    # wrong-path block is still a silent no-op, which is the failure this whole
-    # restructure exists to remove. Only a check at setup actually closes it.
-    #
-    if env_config is not None:
-        use_nemo_gym = bool(env_config.get("should_use_nemo_gym"))
-        unused_name = "native" if use_nemo_gym else "nemo_gym"
-        unused_block = getattr(async_config.rollout_failure, unused_name)
-        unused_defaults = type(unused_block)()
-        populated = [
-            f"  async_rl.rollout_failure.{unused_name}.{field}="
-            f"{getattr(unused_block, field)!r}"
-            for field in type(unused_block).model_fields
-            if getattr(unused_block, field) != getattr(unused_defaults, field)
-        ]
-        if populated:
-            active = "nemo_gym" if use_nemo_gym else "native"
-            raise ValueError(
-                f"this run uses the {active} rollout path, so these "
-                f"{unused_name}-only settings would be silently ignored:\n"
-                + "\n".join(populated)
-                + f"\nMove them under async_rl.rollout_failure.{active}, or remove them."
-            )
 
 
 # ── Internal SingleController configs ────────────────────────────────────

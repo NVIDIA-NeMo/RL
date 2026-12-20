@@ -896,6 +896,13 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 f"must be < probe_interval_s ({fleet_health.probe_interval_s}) to avoid overlapping probes."
             )
 
+        # router rollout path
+        if router.enabled and not enable_nemo_gym:
+            raise ValueError(
+                "async_rl.generation_router.enabled=true has no effect on the native rollout path. "
+                "Set env.should_use_nemo_gym=true or disable the router."
+            )
+
         # router port range
         if router.port_range_low >= router.port_range_high:
             raise ValueError(

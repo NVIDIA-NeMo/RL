@@ -567,6 +567,18 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 suggestion="remove env.nemo_gym.effort_levels.",
             )
 
+    # ppo critic batch size
+    if (
+        ppo is not None
+        and not token_capture.forest.enabled
+        and (failure.max_skipped_prompts or failure.max_consecutive_dropped_prompts)
+    ):
+        raise_unsupported_feature(
+            feature="shortened PPO steps",
+            condition="using SingleController PPO without Forest training",
+            suggestion="set async_rl.rollout_failure.max_skipped_prompts=0 and max_consecutive_dropped_prompts=0 so each critic epoch receives a full batch.",
+        )
+
     # ppo sampler
     if ppo is not None and sampler.name not in ("in_order", "ready_first"):
         raise_unsupported_feature(

@@ -90,7 +90,6 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     forest_execution_row_multiple,
     resolve_grpo_chunk_alignment,
     resolve_ppo_chunk_alignment,
-    rollout_snapshots_enabled,
     validate_automodel_grpo_chunk_alignment,
     validate_single_controller_config,
 )
@@ -101,7 +100,12 @@ from nemo_rl.algorithms.single_controller_utils.simulator import (
     validate_simulator_config,
 )
 from nemo_rl.algorithms.utils import set_seed
-from nemo_rl.config.utils import get_algo_config, get_required_env_names, is_ppo_run
+from nemo_rl.config.utils import (
+    get_algo_config,
+    get_required_env_names,
+    is_ppo_run,
+    rollout_snapshots_enabled,
+)
 from nemo_rl.data import DataConfig, ResponseDatasetConfig
 from nemo_rl.data.captured_media import media_capture_family
 from nemo_rl.data.collate_fn import rl_collate_fn
@@ -1763,12 +1767,6 @@ def setup_single_controller(
         nvfp4_entry_point = "single_controller"
     normalize_nvfp4_pertoken_policy_config(policy_config, entry_point=nvfp4_entry_point)
 
-    if dp_config is None or not dp_config.get("enabled", False):
-        raise ValueError(
-            "single_controller_utils.setup requires "
-            "master_config.data_plane.enabled=True. The async-RL "
-            "SingleController path is built on the TransferQueue data plane."
-        )
     if algo_cfg.use_dynamic_sampling:
         if not sampler_supports_transactional_admission(master_config.async_rl.sampler):
             raise ValueError(
@@ -1778,50 +1776,6 @@ def setup_single_controller(
     data_plane_checkpointing_supported = data_plane_supports_checkpointing(dp_config)
     rollout_checkpoint_cfg = master_config.rollout_checkpointing
     snapshots_enabled = rollout_snapshots_enabled(master_config)
-    if master_config.rollout_recovery.turn_checkpointing_enabled:
-        recovery_target = master_config.rollout_recovery.target_level.value
-        if generation_config["backend"] != "vllm":
-            raise NotImplementedError(
-                f"rollout_recovery.target_level={recovery_target!r} currently "
-                "supports only "
-                "the vllm generation backend; "
-                f"got {generation_config['backend']!r}"
-            )
-        if not should_use_nemo_gym(master_config):
-            raise ValueError(
-                f"rollout_recovery.target_level={recovery_target!r} requires "
-                "the NeMo-Gym "
-                "rollout path (env.should_use_nemo_gym=true)"
-            )
-        if (
-            rollout_checkpoint_cfg.snapshot_attempt_interval_s is None
-            and not rollout_checkpoint_cfg.snapshot_on_trainer_checkpoint
-            and master_config.checkpointing.checkpoint_must_save_by is None
-        ):
-            raise ValueError(
-                f"rollout_recovery.target_level={recovery_target!r} would never save "
-                "environment state: set "
-                "rollout_checkpointing.snapshot_on_trainer_checkpoint=true, "
-                "rollout_checkpointing.snapshot_attempt_interval_s, or "
-                "checkpointing.checkpoint_must_save_by"
-            )
-        if not master_config.token_capture.enabled:
-            raise ValueError(
-                f"rollout_recovery.target_level={recovery_target!r} requires "
-                "token_capture.enabled=true"
-            )
-        if rollout_checkpoint_cfg.restore_mode != "latest":
-            raise ValueError(
-                f"rollout_recovery.target_level={recovery_target!r} requires "
-                "rollout_checkpointing.restore_mode='latest'"
-            )
-    if (
-        master_config.checkpointing.save_data_plane or snapshots_enabled
-    ) and not data_plane_checkpointing_supported:
-        raise NotImplementedError(
-            "SingleController data-plane checkpointing is not supported for "
-            f"data_plane.backend={dp_config['backend']!r}."
-        )
     if master_config.checkpointing.enabled:
         sampler_supports_replay_recovery = sampler_supports_buffer_checkpoint(
             master_config.async_rl.sampler
@@ -1955,32 +1909,7 @@ def setup_single_controller(
             "token_capture.defer_routed_experts_to_policy requires "
             "policy.router_replay.enabled=true"
         )
-    if master_config.rollout_recovery.prefix_writers > 1 and not (
-        generation_prefix_cuts_enabled
-        and dp_config is not None
-        and dp_config["impl"] == "transfer_queue"
-    ):
-        raise ValueError(
-            "rollout_recovery.prefix_writers > 1 applies only to "
-            "rollout_recovery.target_level='prefix' with "
-            "data_plane.impl='transfer_queue'; elsewhere no writer actor runs. Got "
-            f"prefix_writers={master_config.rollout_recovery.prefix_writers}, "
-            f"target_level={master_config.rollout_recovery.target_level.value!r}, "
-            f"data_plane.impl={None if dp_config is None else dp_config['impl']!r}"
-        )
     if snapshots_enabled:
-        if not master_config.checkpointing.enabled:
-            raise ValueError(
-                "rollout checkpointing requires checkpointing.enabled=true"
-            )
-        if not master_config.checkpointing.save_data_plane:
-            raise ValueError(
-                "rollout checkpointing requires checkpointing.save_data_plane=true"
-            )
-        if not token_capture_cfg.enabled:
-            raise ValueError(
-                "rollout checkpointing currently requires token_capture.enabled=true"
-            )
         if not sampler_supports_buffer_checkpoint(master_config.async_rl.sampler):
             raise ValueError(
                 "rollout checkpointing requires a sampler that supports "
@@ -2640,16 +2569,6 @@ def setup_single_controller(
         time_metrics["gen_time"] = time.perf_counter() - t0
 
         return generation, trainer, value, time_metrics
-
-    if not use_nemo_gym and master_config.async_rl.generation_router.enabled:
-        # The router exists to hand NeMo-Gym one URL; the native path calls generation
-        # over Ray and never sees it. Silently ignoring the flag would be the opposite of
-        # how generation_fleet_health treats an unsupported backend.
-        raise ValueError(
-            "async_rl.generation_router.enabled=true has no effect on the native rollout "
-            "path: the router fronts NeMo-Gym's HTTP traffic, and this run does not use "
-            "NeMo-Gym. Set env.should_use_nemo_gym=true, or disable the router."
-        )
 
     early_trainer_executor: Optional[ThreadPoolExecutor] = None
     early_trainer_future = None

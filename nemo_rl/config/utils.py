@@ -210,6 +210,14 @@ def skip_reference_logprob(
     )
 
 
+def rollout_snapshots_enabled(config: BaseModel) -> bool:
+    """Return whether periodic snapshots or turn recovery require rollout snapshots."""
+    return (
+        config.rollout_checkpointing.snapshot_attempt_interval_s is not None
+        or config.rollout_recovery.turn_checkpointing_enabled
+    )
+
+
 def is_validation_enabled(algo: GRPOConfig | PPOConfig) -> bool:
     """Return whether validation runs at the start, periodically or at the end."""
     return algo.val_period > 0 or algo.val_at_start or algo.val_at_end

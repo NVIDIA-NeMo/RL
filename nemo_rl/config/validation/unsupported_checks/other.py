@@ -22,10 +22,12 @@ from nemo_rl.config.utils import (
     get_env_config,
     is_async_grpo_enabled,
     is_async_ppo_enabled,
+    rollout_snapshots_enabled,
 )
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
+from nemo_rl.data_plane.interfaces import data_plane_supports_checkpointing
 from nemo_rl.utils.path_utils import is_msc_path
 
 if TYPE_CHECKING:
@@ -180,19 +182,27 @@ def _check_data(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
 
 def _check_data_plane(config: BaseModel, *, entrypoint: EntryPoint) -> None:
-    if entrypoint != EntryPoint.GRPO:
-        return
-
     # resolve config
     data_plane = getattr(config, "data_plane", None)
 
-    # data_plane
-    if data_plane and data_plane.get("enabled"):
+    # legacy grpo
+    if entrypoint == EntryPoint.GRPO and data_plane and data_plane.get("enabled"):
         raise_unsupported_feature(
             feature="data_plane.enabled=true",
             condition="using legacy GRPO",
             suggestion="use SingleController or set data_plane.enabled=false.",
         )
+
+    # data plane snapshots
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER and data_plane:
+        if (
+            config.checkpointing.save_data_plane or rollout_snapshots_enabled(config)
+        ) and not data_plane_supports_checkpointing(data_plane):
+            raise_unsupported_feature(
+                feature="SingleController data-plane checkpointing",
+                condition=f"using data_plane.backend={data_plane['backend']!r}",
+                suggestion="use data_plane.backend='simple', 'mooncake_cpu' or 'nixl'.",
+            )
 
 
 def _check_env(config: BaseModel, *, entrypoint: EntryPoint) -> None:
@@ -220,8 +230,17 @@ def _check_fault_tolerance(config: BaseModel, *, entrypoint: EntryPoint) -> None
     config = cast("SingleControllerMasterConfig", config)
     recovery = config.rollout_recovery
 
-    # recovery overrides with environment checkpointing
-    if recovery.target_level.requires_environment_checkpoint:
+    # environment checkpoints
+    if recovery.turn_checkpointing_enabled:
+        backend = config.policy["generation"]["backend"]
+        if backend != "vllm":
+            raise_unsupported_feature(
+                feature=f"rollout_recovery.target_level='{recovery.target_level.value}'",
+                condition=f"using {backend} generation",
+                suggestion="use policy.generation.backend=vllm.",
+            )
+
+        # recovery overrides
         for name, overrides in (
             (
                 "task_source_target_level_overrides",

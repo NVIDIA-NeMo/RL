@@ -916,7 +916,7 @@ class TestPPOValidation:
         setattr(mc.async_rl.rollout_failure, field, 1)
 
         with pytest.raises(ValueError, match=r"max_skipped_prompts=0"):
-            validate_single_controller_config(mc)
+            check_single_controller(mc)
 
     def test_warmup_window_below_the_steady_window_is_rejected(self):
         mc = _ppo_master_config()

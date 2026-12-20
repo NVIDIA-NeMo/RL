@@ -124,7 +124,6 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     ForestConfig,
     ForestConfigDisabled,
     TokenCaptureConfig,
-    validate_single_controller_config,
 )
 from nemo_rl.algorithms.single_controller_utils.setup import (
     SingleControllerActorArgs,
@@ -133,6 +132,8 @@ from nemo_rl.algorithms.single_controller_utils.setup import (
 from nemo_rl.algorithms.single_controller_utils.step_assembly import (
     StepAssembly as _StepAssembly,
 )
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.other import check_other
 from nemo_rl.data import ResponseDatasetConfig
 from nemo_rl.data.dataloader import MultipleDataloaderWrapper
 from nemo_rl.data.interfaces import DatumSpec
@@ -1091,7 +1092,7 @@ def _actor_master_config(
     """MasterConfig for in-process SingleControllerActor tests.
 
     All fields are populated (init_tmp_checkpoint dumps the whole config to
-    config.yaml); values satisfy validate_single_controller_config.
+    config.yaml).
     """
     sampler_cfg = (
         WindowedSamplerConfig(max_staleness_versions=1)
@@ -2179,7 +2180,7 @@ class TestSaveTrigger:
             mc.policy["megatron_cfg"] = megatron_cfg
 
         with pytest.raises(ValueError, match="checkpoint.async_save=true"):
-            validate_single_controller_config(mc)
+            check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_deferred_finalize_accepts_megatron_async_save(self, tmp_path):
         mc = _actor_master_config(tmp_path, defer_finalize=True)
@@ -2188,7 +2189,7 @@ class TestSaveTrigger:
             "checkpoint": {"async_save": True},
         }
 
-        validate_single_controller_config(mc)
+        check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_deferred_finalize_rejects_rollout_snapshots(self, tmp_path):
         mc = _actor_master_config(
@@ -2200,14 +2201,20 @@ class TestSaveTrigger:
         }
 
         with pytest.raises(ValueError, match="rollout_checkpointing"):
-            validate_single_controller_config(mc)
+            check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize("on_trainer_checkpoint", [True, False])
     def test_deferred_finalize_allows_only_deadline_turn_snapshots(
         self, tmp_path, on_trainer_checkpoint
     ):
         """Only a snapshot after each trainer checkpoint needs step_N published early."""
-        mc = _actor_master_config(tmp_path, defer_finalize=True)
+        mc = _actor_master_config(
+            tmp_path,
+            defer_finalize=True,
+            token_capture_enabled=True,
+            checkpoint_must_save_by="01:00:00:00",
+        )
+        mc.env["should_use_nemo_gym"] = True
         mc.policy["megatron_cfg"] = {
             "enabled": True,
             "checkpoint": {"async_save": True},
@@ -2217,9 +2224,9 @@ class TestSaveTrigger:
 
         if on_trainer_checkpoint:
             with pytest.raises(ValueError, match="snapshot_on_trainer_checkpoint"):
-                validate_single_controller_config(mc)
+                check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
         else:
-            validate_single_controller_config(mc)
+            check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 class TestFinalizerStateRelease:
@@ -5568,7 +5575,7 @@ class TestMetricName:
         )
 
         with pytest.raises(ValueError, match="require validation to be enabled"):
-            validate_single_controller_config(mc)
+            check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize(
         ("training_limit", "validation_limit", "expected_peak"),
@@ -5717,7 +5724,7 @@ class TestMetricName:
         mc = _actor_master_config(tmp_path, metric_name="val:accuracy")
         mc.grpo.val_at_start = True
         with pytest.raises(ValueError, match="requires periodic or final validation"):
-            validate_single_controller_config(mc)
+            check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize(
         ("save_period", "periodic"), [(1, False), (4, False), (1, True), (4, True)]
@@ -5761,7 +5768,7 @@ class TestMetricName:
         mc.grpo.val_period = 2
         mc.checkpointing.keep_top_k = 1
         mc.checkpointing.ft_keep_latest_k = 2
-        validate_single_controller_config(mc)
+        check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
         validation_steps = []
 
         def seed(actor):
@@ -5790,7 +5797,7 @@ class TestMetricName:
         mc.grpo.val_period = 2
         mc.grpo.stop_at_validation_metric = "accuracy"
         mc.grpo.stop_at_validation_threshold = 0.75
-        validate_single_controller_config(mc)
+        check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
         def seed(actor):
             actor._run_validation = AsyncMock(return_value={"accuracy": 0.75})
@@ -5858,7 +5865,7 @@ class TestMetricName:
         )
 
         with pytest.raises(ValueError, match="requires train:<name> or val:<name>"):
-            validate_single_controller_config(mc)
+            check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 # ── setup resume-path wiring ─────────────────────────────────────────────────

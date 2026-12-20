@@ -38,6 +38,7 @@ from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.data.interfaces import DatumSpec
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
+from nemo_rl.utils.checkpoint import CheckpointingConfig
 from tests.unit.algorithms.utils import create_mock_batch_with_responses
 
 
@@ -45,6 +46,10 @@ def _check_reward_scaling(scaling, algorithm_type=GRPOConfig):
     algo = algorithm_type(reward_scaling=scaling)
     config = MasterConfig.model_construct(
         async_rl=AsyncRLConfig(),
+        checkpointing=CheckpointingConfig.model_construct(
+            enabled=False, metric_name=None
+        ),
+        data_plane={"enabled": True, "impl": "transfer_queue", "backend": "simple"},
         grpo=algo if algorithm_type is GRPOConfig else None,
         ppo=algo if algorithm_type is PPOConfig else None,
         loss_fn=ClippedPGLossConfig(),

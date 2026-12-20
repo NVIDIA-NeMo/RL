@@ -115,6 +115,9 @@ from nemo_rl.config.validation.incompatible_checks.cross_section import (
 from nemo_rl.config.validation.incompatible_checks.generation import (
     check_generation as check_generation_compatibility,
 )
+from nemo_rl.config.validation.incompatible_checks.other import (
+    check_other as check_other_compatibility,
+)
 from nemo_rl.config.validation.incompatible_checks.policy import (
     check_policy as check_policy_compatibility,
 )
@@ -608,7 +611,6 @@ def test_forest_restores_discovered_checkpoint(
     ],
 )
 def test_forest_retains_shared_checkpoint_requirements(
-    patched_factories: dict[str, Any],
     invalid: str,
     reason: str,
 ) -> None:
@@ -617,10 +619,7 @@ def test_forest_retains_shared_checkpoint_requirements(
     mc.checkpointing.save_data_plane = invalid != "no_data"
     mc.rollout_checkpointing.snapshot_attempt_interval_s = 60
     with pytest.raises(ValueError, match=reason):
-        setup_single_controller(mc, MagicMock(pad_token_id=0))
-    patched_factories["setup_response_data"].assert_not_called()
-    patched_factories["_build_generation"].assert_not_called()
-    patched_factories["_build_trainer"].assert_not_called()
+        check_other_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_single_controller_rejects_discard_weights_on_sleep() -> None:
@@ -1799,10 +1798,27 @@ class TestSetup:
 
         require_members.assert_called_once_with(mc.async_rl.sampler)
 
+    def test_router_requires_gym_rollouts(self):
+        mc = _make_master_config()
+        mc.async_rl.generation_router.enabled = True
+        with pytest.raises(ValueError, match="generation_router.enabled=true.*native"):
+            check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+    def test_fleet_health_requires_one_http_api_server(self):
+        mc = _make_master_config()
+        mc.policy["generation"]["vllm_cfg"].update(
+            async_engine=True, expose_http_server=True, http_api_server_count=2
+        )
+        mc.async_rl.generation_fleet_health.enabled = True
+        with pytest.raises(
+            ValueError, match="multiple HTTP API servers.*generation_fleet_health"
+        ):
+            check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
     def test_raises_when_data_plane_disabled(self):
         mc = _make_master_config(dp_enabled=False)
         with pytest.raises(ValueError, match="data_plane.enabled=True"):
-            setup_single_controller(mc, MagicMock())
+            check_other_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_nonzero_kl_rejects_skipping_reference_logprobs(self):
         mc = _make_master_config(
@@ -1864,8 +1880,8 @@ class TestSetup:
         mc = _make_master_config()
         mc.data_plane["backend"] = "future_backend"
         mc.checkpointing.save_data_plane = True
-        with pytest.raises(NotImplementedError, match="backend='future_backend'"):
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
+        with pytest.raises(ValueError, match="backend='future_backend'"):
+            check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize(
         "backend,checkpointing_enabled,save_data_plane,restart_dead_shards",
@@ -1911,27 +1927,20 @@ class TestSetup:
         )
 
         with pytest.raises(ValueError, match="requires checkpointing.enabled=true"):
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
+            check_other_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_periodic_checkpointing_requires_data_plane_save(self):
-        mc = _make_master_config(
-            sampler_cfg=CustomSamplerConfig(
-                target=f"{__name__}:_NonCheckpointingCustomSampler"
-            )
-        )
+        mc = _make_master_config()
         mc.checkpointing.enabled = True
         mc.checkpointing.save_data_plane = False
         mc.rollout_checkpointing = RolloutCheckpointConfig(
             snapshot_attempt_interval_s=1.0
         )
 
-        with (
-            pytest.warns(UserWarning, match="cannot recover completed buffered"),
-            pytest.raises(
-                ValueError, match="requires checkpointing.save_data_plane=true"
-            ),
+        with pytest.raises(
+            ValueError, match="requires checkpointing.save_data_plane=true"
         ):
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
+            check_other_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_periodic_checkpointing_requires_token_capture(self):
         mc = _make_master_config()
@@ -1942,7 +1951,7 @@ class TestSetup:
         )
 
         with pytest.raises(ValueError, match="requires token_capture.enabled=true"):
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
+            check_other_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_agent_overrides_require_token_capture(self):
         """Without token capture no row is tagged, so the overrides would be ignored."""
@@ -2066,6 +2075,8 @@ class TestSetup:
             "async_engine": True,
             "expose_http_server": True,
         }
+        mc.checkpointing.enabled = True
+        mc.checkpointing.save_data_plane = True
         mc.token_capture.enabled = True
         mc.rollout_recovery.target_level = target_level
         mc.rollout_checkpointing = RolloutCheckpointConfig(
@@ -2079,7 +2090,7 @@ class TestSetup:
                 "environment state"
             ),
         ):
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
+            check_other_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize("save_data_plane", [False, True])
     @pytest.mark.parametrize(
@@ -2120,71 +2131,51 @@ class TestSetup:
 
         assert cause in str(raised.value)
 
-    # Every feature `prefix` cannot do yet; the PR that adds one deletes its case.
     @pytest.mark.parametrize(
-        ("feature", "match"),
+        ("target", "backend"),
         [
-            (
-                "megatron",
-                "target_level='prefix' currently supports only the vllm generation",
-            ),
+            (RecoveryTargetLevel.PREFIX, "megatron"),
+            (RecoveryTargetLevel.TURN, "sglang"),
         ],
     )
-    def test_prefix_recovery_rejects_unsupported_features(self, feature, match):
-        mc = _make_master_config(
-            env={"should_use_nemo_gym": True},
-            backend="megatron" if feature == "megatron" else "vllm",
-        )
-        mc.policy["generation"]["vllm_cfg"] = {
-            "async_engine": True,
-            "expose_http_server": True,
-        }
+    def test_recovery_rejects_unsupported_backends(self, target, backend):
+        mc = _make_master_config(env={"should_use_nemo_gym": True}, backend=backend)
         mc.token_capture.enabled = True
-        mc.rollout_recovery.target_level = RecoveryTargetLevel.PREFIX
-        mc.rollout_checkpointing = RolloutCheckpointConfig(
-            snapshot_attempt_interval_s=1.0
-        )
+        mc.rollout_recovery.target_level = target
 
-        with pytest.raises(NotImplementedError, match=match):
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
+        with pytest.raises(
+            ValueError, match=f"target_level='{target.value}'.*{backend} generation"
+        ):
+            check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize(
-        ("overrides", "error", "match"),
+        ("overrides", "match"),
         [
             (
-                {"backend": "sglang"},
-                NotImplementedError,
-                "target_level='turn' currently supports only the vllm",
-            ),
-            (
                 {"use_gym": False},
-                ValueError,
                 "target_level='turn' requires the NeMo-Gym",
             ),
             (
                 {"token_capture": False},
-                ValueError,
                 r"target_level='turn' requires token_capture\.enabled=true",
             ),
             (
                 {"restore_mode": "trainer_checkpoint"},
-                ValueError,
                 "target_level='turn' requires rollout_checkpointing.restore_mode",
             ),
         ],
-        ids=["non-vllm", "no-gym", "no-token-capture", "trainer-restore"],
+        ids=["no-gym", "no-token-capture", "trainer-restore"],
     )
-    def test_turn_recovery_rejects_each_missing_prerequisite(
-        self, overrides, error, match
-    ):
+    def test_turn_recovery_rejects_each_missing_prerequisite(self, overrides, match):
         mc = _make_master_config(
             env={"should_use_nemo_gym": overrides.pop("use_gym", True)},
-            backend=overrides.pop("backend", "vllm"),
         )
         mc.policy["generation"]["vllm_cfg"] = {
             "async_engine": True,
             "expose_http_server": True,
         }
+        mc.checkpointing.enabled = True
+        mc.checkpointing.save_data_plane = True
         mc.token_capture.enabled = overrides.pop("token_capture", True)
         mc.rollout_recovery.target_level = RecoveryTargetLevel.TURN
         mc.rollout_checkpointing = RolloutCheckpointConfig(
@@ -2192,8 +2183,8 @@ class TestSetup:
             restore_mode=overrides.pop("restore_mode", "latest"),
         )
 
-        with pytest.raises(error, match=match):
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
+        with pytest.raises(ValueError, match=match):
+            check_other_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize(
         ("prepare_s", "control_s", "stall_s", "rejected"),
@@ -2209,6 +2200,8 @@ class TestSetup:
     ):
         mc = _make_master_config(env={"should_use_nemo_gym": True})
         mc.token_capture.enabled = True
+        mc.checkpointing.enabled = True
+        mc.checkpointing.save_data_plane = True
         mc.token_capture.control_timeout_s = control_s
         mc.rollout_recovery.target_level = RecoveryTargetLevel.TURN
         mc.rollout_recovery.gym_prepare_timeout_s = prepare_s
@@ -2218,9 +2211,9 @@ class TestSetup:
             with pytest.raises(
                 ValueError, match=r"stall_timeout_s \(.*\) must be > .*gym_prepare"
             ):
-                validate_single_controller_config(mc)
+                check_other_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
         else:
-            validate_single_controller_config(mc)
+            check_other_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_stall_timeout_is_not_tied_to_gym_without_turn_recovery(self):
         mc = _make_master_config(env={"should_use_nemo_gym": True})
@@ -2228,7 +2221,7 @@ class TestSetup:
         mc.rollout_recovery.target_level = RecoveryTargetLevel.SIBLING
         mc.rollout_recovery.gym_prepare_timeout_s = 900.0
 
-        validate_single_controller_config(mc)
+        check_other_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize(
         ("interval_s", "on_trainer_checkpoint", "must_save_by"),
@@ -3299,6 +3292,7 @@ class TestSetup:
             patch.object(sc_setup_mod, "build_nemo_gym_actors") as mock_spinup,
             pytest.raises(expected_error, match=match),
         ):
+            check_other_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
             setup_single_controller(mc, MagicMock(pad_token_id=0))
 
         patched_factories["setup_response_data"].assert_not_called()
@@ -7091,7 +7085,7 @@ def test_forest_startup_accepts_ppo_drop_budget(forest_config, field):
     # The Forest critic trains on the step's actual rows, so a short step fits.
     mc = _forest_ppo_config(forest_config)
     setattr(mc.async_rl.rollout_failure, field, 1)
-    validate_single_controller_config(mc)
+    check_single_controller(mc)
 
 
 def test_forest_startup_rejects_unsupported_critic_shape(forest_config):

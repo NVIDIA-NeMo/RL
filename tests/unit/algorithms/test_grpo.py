@@ -8163,6 +8163,8 @@ class TestValidateFunction:
         generation["colocated"]["enabled"] = False
         generation["val_top_k"] = 5
         sc = SingleControllerMasterConfig.model_construct(
+            checkpointing=config.checkpointing,
+            data_plane={"enabled": True, "impl": "transfer_queue", "backend": "simple"},
             policy=config.policy,
             grpo=config.grpo,
             loss_fn=config.loss_fn,

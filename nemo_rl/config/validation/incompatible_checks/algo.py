@@ -28,6 +28,7 @@ from nemo_rl.config.utils import (
     is_async_ppo_enabled,
     is_automodel_enabled,
     is_megatron_enabled,
+    is_validation_enabled,
     skip_policy_logprob,
 )
 from nemo_rl.data.energon.config import EnergonSourceConfig
@@ -768,6 +769,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     grpo = config.grpo
     ppo = config.ppo
     algo = get_algo_config(config)
+    validation_enabled = is_validation_enabled(algo)
     policy = config.policy
     value = config.value
     privilege = value.get("privileged_value") if value else None
@@ -1103,6 +1105,13 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             raise ValueError(
                 "on_policy_distillation.teacher_model_by_agent_name must contain at least one teacher mapping."
             )
+
+    # validation batch size
+    if validation_enabled and grpo is not None:
+        if grpo.val_batch_size is None or grpo.val_batch_size < 1:
+            raise ValueError("Validation batch size must be positive")
+        if grpo.max_val_samples is not None and grpo.max_val_samples < 1:
+            raise ValueError("max_val_samples must be positive or null")
 
     # logits storage reuse
     if (
