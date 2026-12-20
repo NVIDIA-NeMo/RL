@@ -21,16 +21,13 @@ import torch
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
-from tools.cross_tokenizer.csd.build_subtoks_table import (
+from tools.cross_tokenizer.csd.subtoken_tables import (
     build_subtoks_table,
     load_tokenizer,
+    main,
     tokenizer_fingerprint,
+    validate_table,
 )
-from tools.cross_tokenizer.csd.build_subtoks_table import (
-    main as build_main,
-)
-from tools.cross_tokenizer.csd.validate_subtoks_tables import main as validate_main
-from tools.cross_tokenizer.csd.validate_subtoks_tables import validate_table
 
 
 def _byte_tokenizer(
@@ -328,7 +325,8 @@ def test_public_build_and_validate_cli_workflow(tmp_path: Path, monkeypatch):
             sys,
             "argv",
             [
-                "build_subtoks_table",
+                "subtoken_tables",
+                "build",
                 "--source-tokenizer",
                 str(source),
                 "--destination-tokenizer",
@@ -339,12 +337,13 @@ def test_public_build_and_validate_cli_workflow(tmp_path: Path, monkeypatch):
                 str(output),
             ],
         )
-        build_main()
+        main()
     monkeypatch.setattr(
         sys,
         "argv",
         [
-            "validate_subtoks_tables",
+            "subtoken_tables",
+            "validate",
             "--student-tokenizer",
             str(student_dir),
             "--teacher-tokenizer",
@@ -355,4 +354,4 @@ def test_public_build_and_validate_cli_workflow(tmp_path: Path, monkeypatch):
             str(reverse),
         ],
     )
-    validate_main()
+    main()
