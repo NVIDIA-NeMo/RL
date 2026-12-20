@@ -148,7 +148,8 @@ def _refit_state_items(
 ) -> Iterator[tuple[str, torch.Tensor, torch.distributed.ProcessGroup | None]]:
     """Read ownership before detaching entries from state_dict(keep_vars=True)."""
     for name, value in state_dict.items():
-        if _is_lora_adapter_tensor(name):
+        # Module extra state (e.g. Transformer Engine metadata) is not an HF weight.
+        if name.rpartition(".")[2] == "_extra_state" or _is_lora_adapter_tensor(name):
             continue
         # AutoModel exposes ownership only through this optional parameter marker.
         if getattr(value, _MODEL_OWNED_GRAD_DIVISOR_ATTR, None) is None:
@@ -162,7 +163,6 @@ def _refit_state_items(
             )
         else:
             owner_group = value.device_mesh.get_group()
-        # Module extra state can be a non-tensor that the HF adapter filters out.
         tensor = value.detach() if isinstance(value, torch.Tensor) else value
         yield name, tensor, owner_group
 
