@@ -75,8 +75,10 @@ from nemo_rl.config.validation.unsupported_checks.generation import (
 from nemo_rl.config.validation.unsupported_checks.other import (
     check_other as check_other_support,
 )
+from nemo_rl.data_plane.interfaces import SimpleStorageConfig, SsdOffloadConfig
 from nemo_rl.experience.rollout_recovery import RecoveryTargetLevel
 from nemo_rl.utils.checkpoint import CheckpointingConfig
+from nemo_rl.utils.logger import LoggerConfig
 
 
 def _all_sampler_names() -> list[str]:
@@ -213,6 +215,26 @@ def test_sglang_validation_accepts_greedy_or_unrestricted_top_k(
     cfg = sglang_validation_config
     cfg.policy["generation"].update(val_temperature=temperature, val_top_k=top_k)
     validate_single_controller_config(cfg)
+
+
+def test_async_checkpoint_rejects_ssd_offload() -> None:
+    config = _master_config()
+    config.data_plane["simple"] = SimpleStorageConfig(
+        num_storage_units=2,
+        async_checkpoint=True,
+        ssd_offload=SsdOffloadConfig(enabled=True, path="/tmp/tq"),
+    )
+    with pytest.raises(ValueError, match="does not support SSD"):
+        check_other(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+@pytest.mark.parametrize("backend", ["wandb", "swanlab", "tensorboard", "mlflow"])
+def test_enabled_logger_requires_settings(backend: str) -> None:
+    config = _master_config()
+    config.logger = LoggerConfig(log_dir="logs")
+    setattr(config.logger, f"{backend}_enabled", True)
+    with pytest.raises(ValueError, match=f"requires a logger.{backend} block"):
+        check_other(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_queue_recycle_rejects_dynamic_filtering(queue_sampler: SamplerConfig) -> None:

@@ -231,11 +231,16 @@ def _check_data_plane(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # resolve config
     config = cast("SingleControllerMasterConfig", config)
     data_plane = config.data_plane
+    simple = data_plane.get("simple") if data_plane else None
     recovery = config.rollout_recovery
 
     # rollout storage
     if not data_plane or not data_plane.get("enabled"):
         raise ValueError("SingleController requires data_plane.enabled=True.")
+
+    # async checkpointing
+    if simple and simple.async_checkpoint and simple.ssd_offload.enabled:
+        raise ValueError("SimpleStorage async_checkpoint does not support SSD offload")
 
     # prefix writers
     if recovery.prefix_writers > 1 and not (
@@ -444,6 +449,28 @@ def _check_fault_tolerance(config: BaseModel, *, entrypoint: EntryPoint) -> None
             )
 
 
+def _check_logger(config: BaseModel, *, entrypoint: EntryPoint) -> None:
+    if entrypoint == EntryPoint.EVAL:
+        return
+
+    # resolve config
+    logger = getattr(config, "logger", None)
+    if logger is None:
+        return
+
+    # enabled backends
+    for name, enabled, block in (
+        ("wandb", logger.wandb_enabled, logger.wandb),
+        ("swanlab", logger.swanlab_enabled, logger.swanlab),
+        ("tensorboard", logger.tensorboard_enabled, logger.tensorboard),
+        ("mlflow", logger.mlflow_enabled, logger.mlflow),
+    ):
+        if enabled and block is None:
+            raise ValueError(
+                f"logger.{name}_enabled=true requires a logger.{name} block."
+            )
+
+
 def check_other(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Check compatibility within the remaining configuration sections.
 
@@ -455,3 +482,4 @@ def check_other(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     _check_data_plane(config, entrypoint=entrypoint)
     _check_env(config, entrypoint=entrypoint)
     _check_fault_tolerance(config, entrypoint=entrypoint)
+    _check_logger(config, entrypoint=entrypoint)

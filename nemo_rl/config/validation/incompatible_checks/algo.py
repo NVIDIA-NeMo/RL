@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import warnings
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
@@ -38,6 +39,7 @@ from nemo_rl.models.megatron.alignment import (
     get_fp8_token_alignment,
     get_parallel_token_alignment,
 )
+from nemo_rl.utils.length_penalty import split_length_settings_in_use
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.cross_tokenizer_distillation import (
@@ -88,6 +90,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         algo = get_algo_config(config)
         loss_fn = config.loss_fn
         scaling = algo.reward_scaling
+        shaping = algo.reward_shaping
         normalization = loss_fn.resolved_normalization
         sequence_ratios = loss_fn.sequence_level_importance_ratios
         correction = loss_fn.use_importance_sampling_correction
@@ -195,6 +198,66 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 f"{path}.reward_scaling.source_min={scaling.source_min} must be less "
                 f"than {path}.reward_scaling.source_max={scaling.source_max}."
             )
+
+        # reward shaping
+        if shaping.enabled:
+            coef = shaping.stop_properly_penalty_coef
+            if (
+                coef is not None
+                and not shaping.combine_stop_properly_and_overlong
+                and shaping.clamp_overlong_penalty
+            ):
+                raise ValueError(
+                    "reward_shaping.clamp_overlong_penalty=true has no effect while "
+                    "stop_properly_penalty_coef is set and combine_stop_properly_and_overlong "
+                    "is false. Set combine_stop_properly_and_overlong=true or clamp_overlong_penalty=false."
+                )
+            if coef is None and shaping.combine_stop_properly_and_overlong:
+                raise ValueError(
+                    "reward_shaping.combine_stop_properly_and_overlong=true needs "
+                    "stop_properly_penalty_coef to be set; there is no truncation "
+                    "penalty to combine with the overlong penalty."
+                )
+
+            # overlong penalty
+            if coef is None or shaping.combine_stop_properly_and_overlong:
+                buffer_length = shaping.overlong_buffer_length
+                buffer_penalty = shaping.overlong_buffer_penalty
+                max_response_length = shaping.max_response_length
+                if (
+                    buffer_length is None
+                    or buffer_penalty is None
+                    or max_response_length is None
+                ):
+                    missing = [
+                        name
+                        for name, value in (
+                            ("overlong_buffer_length", buffer_length),
+                            ("overlong_buffer_penalty", buffer_penalty),
+                            ("max_response_length", max_response_length),
+                        )
+                        if value is None
+                    ]
+                    raise ValueError(
+                        f"reward_shaping is enabled but {', '.join(missing)} "
+                        f"{'is' if len(missing) == 1 else 'are'} unset. DAPO overlong "
+                        "shaping needs all three"
+                        + (
+                            "."
+                            if shaping.combine_stop_properly_and_overlong
+                            else ", or set stop_properly_penalty_coef to use the truncation "
+                            "penalty instead."
+                        )
+                    )
+
+                if max_response_length <= buffer_length:
+                    warnings.warn(
+                        f"reward_shaping.max_response_length={max_response_length} is not "
+                        f"greater than reward_shaping.overlong_buffer_length={buffer_length}. "
+                        "The overlong penalty starts at a non-positive response length; "
+                        "check whether these values were swapped.",
+                        stacklevel=2,
+                    )
 
         # dynamic sampling
         if (
@@ -353,8 +416,74 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     ):
         # resolve config
         loss_fn = config.loss_fn
+        estimator = grpo.adv_estimator
+        length_penalty = grpo.length_penalty
         overrides = grpo.agent_overrides
         opd = getattr(config, "on_policy_distillation", None)
+
+        # length penalty
+        if length_penalty is not None:
+            profile_band = length_penalty.profile_band
+            if profile_band is not None:
+                for _, channel in profile_band.defaults:
+                    if channel is not None and channel.b <= channel.a:
+                        raise ValueError(
+                            f"profile band requires b > a, got a={channel.a}, b={channel.b}"
+                        )
+
+            for name, params in length_penalty.resolved_agent_params():
+                if not params["enabled"]:
+                    continue
+
+                zero_over_max = (
+                    params["profiled_length_penalty_type"] == "zero_over_max"
+                )
+                if zero_over_max and params["profiled_length_penalty"] != 0.0:
+                    raise ValueError(
+                        f"{name}: profiled_length_penalty_type is zero_over_max, which sets "
+                        "over-cap rewards to 0, so profiled_length_penalty="
+                        f"{params['profiled_length_penalty']} would be ignored. Set "
+                        "profiled_length_penalty_type: constant_over_n_std to subtract the "
+                        "constant, or leave profiled_length_penalty at 0."
+                    )
+                if (
+                    params["profiled_length_allow_non_binary_rewards"]
+                    and not zero_over_max
+                ):
+                    raise ValueError(
+                        f"{name}: profiled_length_allow_non_binary_rewards only applies to "
+                        "profiled_length_penalty_type: zero_over_max; every other length "
+                        "penalty requires binary (0/1) rewards. Set it to false, or use "
+                        "zero_over_max."
+                    )
+                if params["length_type"] == "all_generated_tokens":
+                    in_use = split_length_settings_in_use(params)
+                    if in_use:
+                        raise ValueError(
+                            f"{name}: length_type all_generated_tokens counts generated "
+                            "tokens with no reasoning/answer split, so it cannot drive "
+                            f"{in_use}. Use total-length settings only, or length_type "
+                            "tokens or chars."
+                        )
+
+        # full group standard deviation
+        if estimator.full_group_std and estimator.name != "grpo":
+            raise ValueError(
+                f"adv_estimator.full_group_std is only supported for name='grpo', got {estimator.name!r}."
+            )
+        if estimator.full_group_std and not estimator.normalize_rewards:
+            raise ValueError(
+                "adv_estimator.full_group_std requires normalize_rewards=true; "
+                "without normalization the group std is never applied."
+            )
+        if (
+            estimator.full_group_std is not None
+            and not estimator.use_leave_one_out_baseline
+        ):
+            raise ValueError(
+                "adv_estimator.full_group_std requires use_leave_one_out_baseline=true; "
+                "without it the std already covers the whole group."
+            )
 
         # dynamic sampling
         if grpo.use_dynamic_sampling and grpo.num_generations_per_prompt < 2:
@@ -386,13 +515,10 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                     )
 
                 # reward normalization
-                if (
-                    override.normalize_rewards is not None
-                    and grpo.adv_estimator.name != "grpo"
-                ):
+                if override.normalize_rewards is not None and estimator.name != "grpo":
                     raise ValueError(
                         f"grpo.agent_overrides.{agent}.normalize_rewards needs "
-                        f"grpo.adv_estimator.name 'grpo', got {grpo.adv_estimator.name}."
+                        f"grpo.adv_estimator.name 'grpo', got {estimator.name}."
                     )
 
                 # dynamic sampling uses the run-wide filter to select voters
@@ -408,7 +534,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                     )
 
         # opd teacher logprobs
-        if grpo.adv_estimator.name == "opd" and (opd is None or not opd.enabled):
+        if estimator.name == "opd" and (opd is None or not opd.enabled):
             raise ValueError(
                 "grpo.adv_estimator.name='opd' requires on_policy_distillation.enabled=true."
             )
@@ -416,7 +542,6 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         # on-policy distillation
         if opd is not None and opd.enabled:
             # resolve config
-            estimator = grpo.adv_estimator
             full = opd.full
             teachers = opd.non_colocated_teachers
             alias = opd.default_teacher_alias

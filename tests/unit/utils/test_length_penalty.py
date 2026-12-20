@@ -22,6 +22,10 @@ from types import SimpleNamespace
 import pytest
 
 import nemo_rl.utils.length_penalty as length_penalty_mod
+from nemo_rl.algorithms.grpo import GRPOConfig, MasterConfig
+from nemo_rl.algorithms.loss import ClippedPGLossConfig
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.algo import check_common
 from nemo_rl.utils.length_penalty import (
     LengthPenaltyConfig,
     LengthPenaltyInput,
@@ -32,6 +36,15 @@ from nemo_rl.utils.length_penalty import (
 )
 
 AGENT = "math_with_judge_simple_agent"
+
+
+def _check_length_penalty(settings) -> None:
+    config = MasterConfig.model_construct(
+        grpo=GRPOConfig(length_penalty=LengthPenaltyConfig.model_validate(settings)),
+        loss_fn=ClippedPGLossConfig(),
+        env={"should_use_nemo_gym": True},
+    )
+    check_common(config, entrypoint=EntryPoint.GRPO)
 
 
 def make_result(reasoning: str, answer: str, reward: float, band=None):
@@ -234,7 +247,7 @@ class TestProfileBandGlobalDefaults:
         # rather than silently ignoring the channel at rollout time.
         for channel in ({"a": 20, "b": 10, "f": 0.5}, {"a": 10, "b": 20, "f": 1.5}):
             with pytest.raises(ValueError):
-                LengthPenaltyConfig.model_validate(
+                _check_length_penalty(
                     {"profile_band": {"enabled": True, "defaults": {"total": channel}}}
                 )
 
@@ -622,7 +635,7 @@ class TestProfiledLengthZeroOverMax:
         # zero_over_max ignores the constant, so setting both is a config error
         # rather than a penalty that silently does nothing.
         with pytest.raises(ValueError, match="profiled_length_penalty"):
-            LengthPenaltyConfig.model_validate(
+            _check_length_penalty(
                 {
                     "default": {
                         "profiled_length_penalty_type": "zero_over_max",
@@ -846,7 +859,7 @@ class TestProfiledLengthZeroOverMax:
         # Every other length penalty needs binary rewards, so the option would
         # silently do nothing next to constant_over_n_std.
         with pytest.raises(ValueError, match="zero_over_max"):
-            LengthPenaltyConfig.model_validate(
+            _check_length_penalty(
                 {
                     "default": {
                         "profiled_length_penalty": 0.3,
@@ -888,7 +901,7 @@ class TestProfiledLengthZeroOverMax:
         # Each block is fine alone; the agent runs on default merged with its
         # override, and that is not.
         with pytest.raises(ValueError, match=f"{AGENT}.*{match}"):
-            LengthPenaltyConfig.model_validate(
+            _check_length_penalty(
                 {"default": default, "agent_overrides": {AGENT: override}}
             )
 
@@ -1022,7 +1035,7 @@ class TestAllGeneratedTokens:
         # Generated token ids have no reasoning/answer split: these settings
         # would silently see length 0.
         with pytest.raises(ValueError, match=next(iter(setting))):
-            LengthPenaltyConfig.model_validate(
+            _check_length_penalty(
                 {"default": {"length_type": "all_generated_tokens", **setting}}
             )
 
@@ -1044,20 +1057,20 @@ class TestAllGeneratedTokens:
     def test_rejected_on_merged_agent_settings(self, default, override):
         # Each block is fine alone; the agent's merged settings are not.
         with pytest.raises(ValueError, match=AGENT):
-            LengthPenaltyConfig.model_validate(
+            _check_length_penalty(
                 {"default": default, "agent_overrides": {AGENT: override}}
             )
 
     def test_global_reasoning_band_rejected_unless_turned_off(self):
         band = {"enabled": True, "defaults": {"reasoning": {"a": 1, "b": 2, "f": 0.5}}}
         with pytest.raises(ValueError, match="profile_band_reasoning"):
-            LengthPenaltyConfig.model_validate(
+            _check_length_penalty(
                 {
                     "default": {"length_type": "all_generated_tokens"},
                     "profile_band": band,
                 }
             )
-        LengthPenaltyConfig.model_validate(
+        _check_length_penalty(
             {
                 "default": {
                     "length_type": "all_generated_tokens",
