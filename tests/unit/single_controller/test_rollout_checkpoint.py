@@ -279,6 +279,7 @@ def test_bootstrap_fingerprint_ignores_default_operational_paths() -> None:
         "async_rl": {
             **base["async_rl"],
             "stall_watchdog": {"interval_s": 5},
+            "max_inflight_val_prompts": 120,
         },
         "checkpointing": CheckpointingConfig.model_construct(
             checkpoint_dir="/run/two/checkpoints"

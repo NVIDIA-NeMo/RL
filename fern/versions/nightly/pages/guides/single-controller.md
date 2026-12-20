@@ -747,9 +747,12 @@ Enable validation with a separate `data.validation` dataset or a dataset-provide
 | --- | --- |
 | `grpo.val_at_start`, `grpo.val_period`, `grpo.val_start_at`, `grpo.val_at_end` | Evaluate at step zero, on absolute multiples of the period at or above the start step, or at the final step. |
 | `grpo.max_val_samples`, `grpo.val_batch_size`, `grpo.val_num_generations_per_prompt` | Set the prompt cap, evaluation batch size, and completions per prompt. |
+| `async_rl.max_inflight_val_prompts` | Limit concurrent validation prompts within each batch. Set a positive integer or leave it at `null` to inherit `async_rl.max_inflight_prompts`. Training concurrency stays unchanged. |
 | `policy.generation.val_temperature`, `val_top_p`, `val_top_k` | Set validation sampling. With NeMo Gym, changing `val_top_k` also requires changing `val_temperature` or `val_top_p` from the training value. Use temperature zero and one completion for greedy evaluation. With multiple sampled completions, `validation/pass_k` reports the fraction of prompts with a positive reward among their completions. |
 | `grpo.stop_at_validation_metric`, `grpo.stop_at_validation_threshold` | Stop when the selected validation metric meets or exceeds the threshold. If checkpointing is enabled, a stop after a training update saves that step. |
 | `checkpointing.metric_name` | Set `val:accuracy` or `val:pass_k` to rank checkpoints by validation. A checkpoint records the score from its own step. Align the save and validation periods to rank periodic checkpoints. |
+
+If training samples eight completions per prompt and validation samples one, the same prompt limit gives validation one eighth as many concurrent completions. For example, set `async_rl.max_inflight_prompts=8`, `grpo.val_batch_size=120`, and `async_rl.max_inflight_val_prompts=120` to allow up to 120 validation prompts at once. With a smaller limit, each completed prompt frees a slot for the next prompt in the batch. Size the limit for the generation and environment capacity, accounting for `grpo.val_num_generations_per_prompt` completions per prompt.
 
 Periodic and final validation require a sampler other than `queue_recycle`, whose completed queue may need trainer consumption before in-flight rollouts can finish.
 Validation logs its metrics under `validation/` and writes completion records to `val_data_step{N}.jsonl`.

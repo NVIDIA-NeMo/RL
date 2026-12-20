@@ -49,6 +49,8 @@ async_rl:
   # Default to full-batch dispatch. A smaller value enables streaming.
   min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
   max_inflight_prompts: ${grpo.num_prompts_per_step}
+  # Concurrent validation prompts per batch. Null inherits max_inflight_prompts.
+  max_inflight_val_prompts: null
   max_buffered_rollouts: ${grpo.num_prompts_per_step}
 
 checkpointing:
