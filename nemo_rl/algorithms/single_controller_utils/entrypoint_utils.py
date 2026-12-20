@@ -28,10 +28,7 @@ from omegaconf import OmegaConf
 from transformers import PreTrainedTokenizerBase
 
 from nemo_rl.algorithms.single_controller import SingleControllerActor
-from nemo_rl.algorithms.single_controller_utils.config import (
-    MasterConfig,
-    is_ppo_run,
-)
+from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
 from nemo_rl.algorithms.single_controller_utils.setup import setup_single_controller
 from nemo_rl.algorithms.single_controller_utils.simulator import (
     SimulatorConfig,
@@ -45,6 +42,7 @@ from nemo_rl.algorithms.single_controller_utils.watchdog import (
 )
 from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.config import EntryPoint, validate_config
+from nemo_rl.config.utils import is_ppo_run
 from nemo_rl.data_plane.factory import maybe_configure_data_plane_env
 from nemo_rl.distributed.virtual_cluster import init_ray
 from nemo_rl.environments.nemo_gym import setup_nemo_gym_config

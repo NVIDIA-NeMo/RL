@@ -14,12 +14,13 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
 
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
+    get_algo_config,
     get_draft_config,
     get_policy_config,
     is_async_grpo_enabled,
@@ -35,7 +36,6 @@ from nemo_rl.config.validation.unsupported_checks.utils import (
 if TYPE_CHECKING:
     from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
     from nemo_rl.algorithms.dpo import MasterConfig as DPOMasterConfig
-    from nemo_rl.algorithms.grpo import GRPOConfig
     from nemo_rl.algorithms.grpo import MasterConfig as GRPOMasterConfig
     from nemo_rl.algorithms.mpo import MasterConfig as MPOMasterConfig
     from nemo_rl.algorithms.ppo import MasterConfig as PPOMasterConfig
@@ -80,7 +80,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         # resolve config
         loss_fn = config.loss_fn
         path = entrypoint.value
-        algo = getattr(config, path)
+        algo = get_algo_config(config)
         async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
         async_ppo_enabled = is_async_ppo_enabled(config, entrypoint=entrypoint)
         async_rl_enabled = async_grpo_enabled or async_ppo_enabled
@@ -401,7 +401,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     # resolve config
     grpo = config.grpo
     ppo = config.ppo
-    algo = ppo if ppo is not None else cast("GRPOConfig", grpo)
+    algo = get_algo_config(config)
     token_capture = config.token_capture
     on_policy_distillation = config.on_policy_distillation
     ppo_length_penalty = getattr(ppo, "length_penalty", None)

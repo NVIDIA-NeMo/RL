@@ -66,7 +66,7 @@ from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.ppo_utils.privileged_value import privilege_budget_tokens
 from nemo_rl.algorithms.single_controller_utils.debug_writer import DebugWriterConfig
 from nemo_rl.algorithms.single_controller_utils.watchdog import WatchdogConfig
-from nemo_rl.config.utils import skips_policy_logprob_pass
+from nemo_rl.config.utils import get_algo_config, is_ppo_run, skips_policy_logprob_pass
 from nemo_rl.data import DataConfig
 from nemo_rl.data_plane.interfaces import DataPlaneConfig
 from nemo_rl.data_plane.schema import (
@@ -961,17 +961,6 @@ def forest_execution_row_multiple(
     )
 
 
-def is_ppo_run(master_config: MasterConfig) -> bool:
-    """Whether this SingleController run trains a PPO critic alongside the policy.
-
-    Single source of truth for the flag: setup reads it to decide whether to
-    build the value model, and the controller reads it to decide whether the
-    train pump runs the critic stages. ``model_construct`` skips defaults, so
-    the attribute can genuinely be missing on a hand-built config.
-    """
-    return getattr(master_config, "ppo", None) is not None
-
-
 def rollout_snapshots_enabled(master_config: MasterConfig) -> bool:
     """Whether the run saves and restores rollout snapshots.
 
@@ -987,13 +976,6 @@ def rollout_snapshots_enabled(master_config: MasterConfig) -> bool:
 def dedicated_value_enabled(master_config: MasterConfig) -> bool:
     value_config = getattr(master_config, "value", None)
     return bool(value_config and value_config.get("dedicated"))
-
-
-def algo_config(master_config: MasterConfig) -> GRPOConfig | PPOConfig:
-    """Return the active algorithm block after config validation."""
-    if is_ppo_run(master_config):
-        return master_config.ppo  # type: ignore
-    return master_config.grpo  # type: ignore
 
 
 def validate_sampler_buffer_capacity(
@@ -1356,7 +1338,7 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
     one a GRPO run carries and would never build, plus sampling and length-penalty
     settings the SC path does not implement.
     """
-    algo_cfg = algo_config(master_config)
+    algo_cfg = get_algo_config(master_config)
 
     # None means no epoch bound. SC has no -1 convention though: the rollout pump
     # gates on _current_epoch < max_num_epochs, so <= 0 trains nothing and exits 0.
@@ -1742,7 +1724,7 @@ def resolve_grpo_group_multiple(master_config: MasterConfig, policy_dp: int) -> 
         # forest_execution_row_multiple (pad_forest_step_rows), so any number of
         # whole groups already shards evenly.
         return 1
-    algo_cfg = algo_config(master_config)
+    algo_cfg = get_algo_config(master_config)
     chunk_multiple = sample_multiple(
         master_config.policy,
         policy_dp,
@@ -1780,7 +1762,7 @@ def resolve_grpo_chunk_alignment(master_config: MasterConfig, policy_dp: int) ->
     """
     if is_ppo_run(master_config) or master_config.token_capture.forest.enabled:
         return 1
-    algo_cfg = algo_config(master_config)
+    algo_cfg = get_algo_config(master_config)
     group_multiple = resolve_grpo_group_multiple(master_config, policy_dp)
     if algo_cfg.num_prompts_per_step % group_multiple:
         raise ValueError(
@@ -1882,7 +1864,7 @@ def _validate_automodel_dynamic_batching(master_config: MasterConfig) -> None:
     )
     for budget_key in ("train_mb_tokens", "logprob_mb_tokens"):
         if budget_key == "logprob_mb_tokens" and not any(
-            logprob_passes_required(master_config, algo_config(master_config))
+            logprob_passes_required(master_config, get_algo_config(master_config))
         ):
             continue
         if (
@@ -1917,7 +1899,7 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
     if forest.enabled and forest.invalidate_rewritten_history:
         _validate_rewritten_history_compaction(master_config)
     async_config = master_config.async_rl
-    algo_cfg = algo_config(master_config)
+    algo_cfg = get_algo_config(master_config)
 
     if master_config.data.get("use_multiple_dataloader"):
         data_config = master_config.data
@@ -2273,7 +2255,7 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "siblings have no durable receipts to recover"
         )
     if token_capture_config.forest.enabled:
-        forest_algo_cfg = algo_config(master_config)
+        forest_algo_cfg = get_algo_config(master_config)
         if not token_capture_config.enabled:
             raise ValueError(
                 "token_capture.forest.enabled requires token_capture.enabled=true"

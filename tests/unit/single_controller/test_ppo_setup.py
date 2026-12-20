@@ -48,16 +48,15 @@ from nemo_rl.algorithms.reward_functions import RewardShapingConfig
 from nemo_rl.algorithms.single_controller_utils import (
     AsyncRLConfig,
     MasterConfig,
-    is_ppo_run,
     setup_single_controller,
 )
 from nemo_rl.algorithms.single_controller_utils.config import (
     ForestConfig,
-    algo_config,
     logprob_passes_required,
     validate_single_controller_config,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.utils import get_algo_config, is_ppo_run
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.incompatible_checks.algo import check_common
 from nemo_rl.config.validation.incompatible_checks.generation import (
@@ -237,12 +236,12 @@ class TestAlgoConfigSelection:
     def test_returns_the_ppo_block_on_a_ppo_run(self):
         mc = _ppo_master_config()
 
-        assert algo_config(mc) is mc.ppo
+        assert get_algo_config(mc) is mc.ppo
 
     def test_returns_the_grpo_block_otherwise(self):
         mc = _make_master_config()
 
-        assert algo_config(mc) is mc.grpo
+        assert get_algo_config(mc) is mc.grpo
 
 
 @pytest.mark.parametrize("make_config", [_make_master_config, _ppo_master_config])
@@ -948,7 +947,7 @@ class TestPPOValidation:
         """docs/guides/ppo.md tells async-PPO users to set -1; carried onto SC it
         makes the rollout pump's epoch gate unsatisfiable and the run exits 0."""
         mc = make_config()
-        algo_config(mc).max_num_epochs = epochs
+        get_algo_config(mc).max_num_epochs = epochs
 
         with pytest.raises(ValueError, match="trains zero steps"):
             validate_single_controller_config(mc)
@@ -961,7 +960,7 @@ class TestPPOValidation:
         over-generates. Checked with the filter off too, since the knob is inert
         either way and a user who sets it has sized their run around it."""
         mc = make_config()
-        algo_config(mc).batch_multiplier = 1.5
+        get_algo_config(mc).batch_multiplier = 1.5
 
         with pytest.raises(ValueError, match="batch_multiplier"):
             validate_single_controller_config(mc)

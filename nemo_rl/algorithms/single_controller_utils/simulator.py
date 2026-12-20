@@ -40,12 +40,9 @@ from pydantic import BaseModel, NonNegativeFloat, PositiveInt
 from transformers import AutoConfig
 
 from nemo_rl.algorithms import opd as opd_module
-from nemo_rl.algorithms.single_controller_utils.config import (
-    MasterConfig,
-    algo_config,
-    is_ppo_run,
-)
+from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
 from nemo_rl.config.constants import REFITTABLE_FP8_KV_CACHE_DTYPES
+from nemo_rl.config.utils import get_algo_config, is_ppo_run
 from nemo_rl.data_plane import is_metrics_client
 from nemo_rl.data_plane.factory import build_data_plane_client
 from nemo_rl.data_plane.interfaces import DataPlaneRuntimeConfig
@@ -243,7 +240,7 @@ def validate_simulator_config(
             "rollout_only does not support PPO: the critic is a second trainer, "
             "and the no_op train backend stands in for neither."
         )
-    algo = algo_config(master_config)
+    algo = get_algo_config(master_config)
     if algo.val_at_start or algo.val_period > 0 or algo.val_at_end:
         raise ValueError("rollout_only does not support training-time validation")
     generation_config = cast(dict[str, Any], master_config.policy["generation"])

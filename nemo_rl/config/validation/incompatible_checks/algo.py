@@ -21,6 +21,7 @@ from pydantic import BaseModel
 from nemo_rl.config.constants import SFT_V2_WORKER
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
+    get_algo_config,
     get_env_config,
     get_policy_config,
     is_async_grpo_enabled,
@@ -59,7 +60,6 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # resolve config
     grpo = getattr(config, "grpo", None)
     ppo = getattr(config, "ppo", None)
-    algo = ppo if ppo is not None else grpo
     policy = get_policy_config(config)
     path = "ppo" if ppo is not None else "grpo"
     penalties = getattr(config, "reward_penalties", None)
@@ -83,6 +83,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # grpo and ppo (legacy and single controller)
     if entrypoint in (EntryPoint.GRPO, EntryPoint.PPO, EntryPoint.SINGLE_CONTROLLER):
         # resolve config
+        algo = get_algo_config(config)
         loss_fn = config.loss_fn
         scaling = algo.reward_scaling
         normalization = loss_fn.resolved_normalization
@@ -228,6 +229,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # grpo and ppo (legacy only)
     if entrypoint in (EntryPoint.GRPO, EntryPoint.PPO):
         # resolve config
+        algo = get_algo_config(config)
         loss_fn = config.loss_fn
         async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
         async_ppo_enabled = is_async_ppo_enabled(config, entrypoint=entrypoint)
@@ -260,6 +262,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # grpo (legacy and single controller) and ppo (single controller only)
     if entrypoint in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER):
         # resolve config
+        algo = get_algo_config(config)
         loss_fn = config.loss_fn
         env = get_env_config(config)
         enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))

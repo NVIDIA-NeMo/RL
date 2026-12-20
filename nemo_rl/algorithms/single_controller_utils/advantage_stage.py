@@ -94,6 +94,7 @@ from nemo_rl.algorithms.single_controller_utils.utils import (
     tensor_field,
 )
 from nemo_rl.algorithms.utils import get_gdpo_reward_component_keys
+from nemo_rl.config.utils import get_algo_config, is_ppo_run
 from nemo_rl.data_plane import KVBatchMeta
 from nemo_rl.data_plane.async_utils import call_data_plane
 from nemo_rl.data_plane.grouping import group_index_column, row_group_ids
@@ -231,13 +232,9 @@ class AdvantageStageConfig:
         # Deferred: this module is imported from the controller, and opd pulls
         # ray in transitively.
         from nemo_rl.algorithms import opd as opd_module
-        from nemo_rl.algorithms.single_controller_utils.config import (
-            algo_config,
-            is_ppo_run,
-        )
 
         is_ppo = is_ppo_run(master_config)
-        algo_cfg = algo_config(master_config)
+        algo_cfg = get_algo_config(master_config)
         loss_cfg = master_config.loss_fn
         policy_logprobs, reference_logprobs = logprob_passes_required(
             master_config, algo_cfg

@@ -86,10 +86,8 @@ from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
 )
 from nemo_rl.algorithms.single_controller_utils.config import (
     MasterConfig,
-    algo_config,
     dedicated_value_enabled,
     forest_execution_row_multiple,
-    is_ppo_run,
     resolve_grpo_chunk_alignment,
     resolve_ppo_chunk_alignment,
     rollout_snapshots_enabled,
@@ -103,7 +101,7 @@ from nemo_rl.algorithms.single_controller_utils.simulator import (
     validate_simulator_config,
 )
 from nemo_rl.algorithms.utils import set_seed
-from nemo_rl.config.utils import get_required_env_names
+from nemo_rl.config.utils import get_algo_config, get_required_env_names, is_ppo_run
 from nemo_rl.data import DataConfig, ResponseDatasetConfig
 from nemo_rl.data.captured_media import media_capture_family
 from nemo_rl.data.collate_fn import rl_collate_fn
@@ -458,7 +456,7 @@ def _register_single_controller_partitions(
     the media columns the generation workers (vLLM or Megatron Inference) stage
     beside each captured call to the staging partition.
     """
-    algo_cfg = algo_config(master_config)
+    algo_cfg = get_algo_config(master_config)
     policy_config = master_config.policy
     token_capture_cfg = master_config.token_capture
     r3_enabled = router_replay_enabled(policy_config)
@@ -1333,7 +1331,7 @@ def _clamp_max_num_steps(
     master_config: MasterConfig, dataloader: StatefulDataLoader
 ) -> None:
     """Clamp max_num_steps to max_num_epochs * len(dataloader)."""
-    algo_cfg = algo_config(master_config)
+    algo_cfg = get_algo_config(master_config)
     max_num_epochs = algo_cfg.max_num_epochs
     if max_num_epochs is None:
         return
@@ -1358,7 +1356,7 @@ def _megatron_train_iters(
         A tuple of (policy train_iters, value train_iters). Each is None when that
         model does not train with Megatron; the value entry is also None outside PPO.
     """
-    algo_cfg = algo_config(master_config)
+    algo_cfg = get_algo_config(master_config)
     ppo_config = master_config.ppo if is_ppo_run(master_config) else None
     # train_iters is a scheduler-tick budget. Policy and value need separate
     # budgets when their epoch counts or training start steps differ.
@@ -1680,7 +1678,7 @@ def _dump_loss_outputs(master_config: MasterConfig, *, opd_full: Any) -> bool:
         master_config.async_rl.log_full_train_data
         and opd_full is None
         and not (
-            is_ppo_run(master_config) and algo_config(master_config).ppo_epochs > 1
+            is_ppo_run(master_config) and get_algo_config(master_config).ppo_epochs > 1
         )
     )
 
@@ -1691,7 +1689,7 @@ def _build_loss_fn(master_config: MasterConfig) -> ClippedPGLossFn:
     The SingleController check of tests/unit/test_config_validation.py calls it too, so the
     check builds the loss as training does.
     """
-    algo_cfg = algo_config(master_config)
+    algo_cfg = get_algo_config(master_config)
     opd_full = opd_module.get_opd_full_config(master_config)
     dump_loss_outputs = _dump_loss_outputs(master_config, opd_full=opd_full)
     return ClippedPGLossFn(
@@ -1754,7 +1752,7 @@ def setup_single_controller(
     )
 
     # short names for config sections
-    algo_cfg = algo_config(master_config)
+    algo_cfg = get_algo_config(master_config)
     dp_config = master_config.data_plane
     policy_config = master_config.policy
     generation_config = policy_config["generation"]

@@ -119,6 +119,11 @@ def get_policy_configs(
             yield path, cast("PolicyConfig", block)
 
 
+def get_algo_config(config: BaseModel) -> GRPOConfig | PPOConfig:
+    """Return the active algorithm block for a GRPO or PPO run."""
+    return config.ppo if is_ppo_run(config) else config.grpo
+
+
 # =============================================================================
 # Derived config values
 # =============================================================================
@@ -273,3 +278,8 @@ def is_blockwise_fp8_param_storage(fp8: Fp8Config | None) -> bool:
     return bool(
         fp8 and fp8.get("fp8_param", False) and fp8.get("fp8_recipe") == "blockwise"
     )
+
+
+def is_ppo_run(config: BaseModel) -> bool:
+    """Return whether the run has a PPO block."""
+    return getattr(config, "ppo", None) is not None
