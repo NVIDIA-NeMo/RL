@@ -258,6 +258,10 @@ def attach_source_sample_id_column(
     Returns:
         The source columns plus a string ``sample_id`` column.
     """
+    if len(dataset) == 0:
+        if "sample_id" in dataset.column_names:
+            dataset = dataset.remove_columns("sample_id")
+        return dataset.add_column("sample_id", [], feature=Value("string"))
     sample_ids = dataset.map(
         attach_source_sample_id,
         with_indices=True,
