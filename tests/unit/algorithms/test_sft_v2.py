@@ -29,7 +29,8 @@ from nemo_rl.algorithms.sft_v2 import (
     SFTV2SaveState,
     _max_train_steps,
 )
-from nemo_rl.config import EntryPoint, check_unsupported_feature
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from nemo_rl.data.energon.config import EnergonLoaderConfig
 from nemo_rl.data.energon.sft_types import StepEnvelope

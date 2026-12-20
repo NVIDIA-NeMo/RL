@@ -1935,7 +1935,9 @@ def test_vllm_async_http_server_loads_reasoning_parser_plugin(monkeypatch):
             },
         },
     }
-    worker.llm = MagicMock(model_config="model-config", renderer="renderer")
+    worker.llm = MagicMock(
+        model_config="model-config", renderer=types.SimpleNamespace(tokenizer=None)
+    )
     worker._http_engine_client = worker.llm
     model_config = MagicMock(served_model_name="served-model", model="model-path")
     worker.llm_async_engine_args = MagicMock()
@@ -2011,7 +2013,9 @@ def _setup_fake_vllm_app(
         "val_top_k": None,
         "vllm_cfg": {},
     }
-    worker.llm = MagicMock(model_config="model-config", renderer="renderer")
+    worker.llm = MagicMock(
+        model_config="model-config", renderer=types.SimpleNamespace(tokenizer=None)
+    )
     worker._http_engine_client = worker.llm
     from nemo_rl.models.generation.prefix_recovery import (
         CaptureRegistry,
