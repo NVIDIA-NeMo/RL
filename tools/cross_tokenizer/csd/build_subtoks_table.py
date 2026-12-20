@@ -172,6 +172,34 @@ def ordinary_event_matches(
     )
 
 
+def exact_ordinary_matches(
+    *, source: PreTrainedTokenizerFast, destination: PreTrainedTokenizerFast
+) -> dict[int, int]:
+    """Map ordinary source IDs to ordinary destination IDs with the same surface.
+
+    Each pair also spells the same event, so its table row is that single ID.
+    """
+    source_specials = hard_special_ids(source)
+    destination_specials = hard_special_ids(destination)
+    destination_vocab = destination.get_vocab()
+    matches: dict[int, int] = {}
+    for source_id in range(len(source)):
+        exact_id = destination_vocab.get(source.convert_ids_to_tokens(source_id))
+        if (
+            source_id not in source_specials
+            and exact_id is not None
+            and exact_id not in destination_specials
+            and ordinary_event_matches(
+                source=source,
+                destination=destination,
+                source_id=source_id,
+                destination_ids=[exact_id],
+            )
+        ):
+            matches[source_id] = exact_id
+    return matches
+
+
 def build_subtoks_table(
     *,
     source: PreTrainedTokenizerFast,
@@ -200,6 +228,7 @@ def build_subtoks_table(
     roles = role_mapping(source=source, destination=destination)
     # A spelling match must not give a role-mapped destination a second source.
     reserved = set(roles.values())
+    exact_matches = exact_ordinary_matches(source=source, destination=destination)
     destination_vocab = destination.get_vocab()
     destination_bpe = byte_bpe_model(destination)
     byte_pair = byte_bpe_model(source) is not None and destination_bpe is not None
@@ -224,17 +253,8 @@ def build_subtoks_table(
             ):
                 destination_ids = [exact_id]
         else:
-            if (
-                exact_id is not None
-                and exact_id not in destination_specials
-                and ordinary_event_matches(
-                    source=source,
-                    destination=destination,
-                    source_id=source_id,
-                    destination_ids=[exact_id],
-                )
-            ):
-                destination_ids = [exact_id]
+            if source_id in exact_matches:
+                destination_ids = [exact_matches[source_id]]
             else:
                 text = source.decode([source_id], clean_up_tokenization_spaces=False)
                 candidate = destination.encode(text, add_special_tokens=False)

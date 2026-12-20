@@ -289,6 +289,27 @@ def test_validator_rejects_invalid_tables(tmp_path: Path, corruption: str):
         validate_table(path, source=source, destination=destination)
 
 
+def test_validator_requires_exact_ordinary_matches(tmp_path: Path):
+    source = _byte_tokenizer(["ab"], [("a", "b")])
+    # Unmappable control: its only destination spelling is a special token.
+    source.add_tokens(["<end>"])
+    destination = _byte_tokenizer(["xy", "ab"], [("x", "y"), ("a", "b")])
+    destination.add_special_tokens({"eos_token": "<end>"})
+    path = tmp_path / "table.pt"
+    table = _save_table(path, source, destination)
+    row = source.convert_tokens_to_ids("ab")
+    assert table["lengths"][row].item() == 1
+    assert table["subtoks"][row, 0].item() == destination.convert_tokens_to_ids("ab")
+    assert table["lengths"][source.convert_tokens_to_ids("<end>")].item() == 0
+    validate_table(path, source=source, destination=destination)
+
+    table["lengths"][row] = 0
+    table["subtoks"][row] = -1
+    torch.save(table, path)
+    with pytest.raises(ValueError, match="must map to its exact destination token"):
+        validate_table(path, source=source, destination=destination)
+
+
 def test_public_build_and_validate_cli_workflow(tmp_path: Path, monkeypatch):
     student = _byte_tokenizer(["ab"], [("a", "b")])
     teacher = _byte_tokenizer(["xy"], [("x", "y")])
