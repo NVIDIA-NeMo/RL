@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, cast, get_args
 
 from pydantic import BaseModel
 
+from nemo_rl.config.constants import REFITTABLE_FP8_KV_CACHE_DTYPES
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_env_config,
@@ -145,6 +146,15 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # fp8 cache precision
     if kv_cache_dtype.startswith("fp8") and vllm.get("precision") != "fp8":
         raise ValueError(f"kv_cache_dtype='{kv_cache_dtype}' requires precision='fp8'.")
+
+    if (
+        kv_cache_dtype in REFITTABLE_FP8_KV_CACHE_DTYPES
+        and "calibrate_kv_cache_scales" not in vllm
+    ):
+        raise ValueError(
+            f"kv_cache_dtype={kv_cache_dtype!r} requires {path}.vllm_cfg.calibrate_kv_cache_scales "
+            "to be true (Megatron calibration) or false (fixed 1.0 scales)."
+        )
 
     # real quantization
     if (

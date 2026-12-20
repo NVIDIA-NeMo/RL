@@ -26,6 +26,7 @@ from pydantic import (
     PositiveInt,
 )
 
+from nemo_rl.config.constants import REFITTABLE_FP8_KV_CACHE_DTYPES
 from nemo_rl.models.generation.dynamo.config import DynamoCfg
 from nemo_rl.models.generation.interfaces import (
     GenerationConfig,
@@ -108,6 +109,8 @@ class VllmSpecificArgs(TypedDict):
     kv_cache_dtype: Literal[
         "auto", "fp8", "fp8_e4m3", "fp8_ds_mla", "fp8_per_token_head"
     ]
+    # For per-tensor FP8, false fixes Q/K/V scales at 1.0 and skips trainer calibration.
+    calibrate_kv_cache_scales: NotRequired[bool]
     enforce_eager: NotRequired[bool]
     enable_prefix_caching: NotRequired[bool | None]
     enable_return_routed_experts: NotRequired[bool]
@@ -389,6 +392,14 @@ def resolve_vllm_logprobs_mode(config: VllmConfig) -> str | None:
     if logprobs_mode is None:
         logprobs_mode = (config.get("vllm_kwargs") or {}).get("logprobs_mode")
     return logprobs_mode
+
+
+def calibrates_fp8_kv_cache_scales(vllm_cfg: VllmSpecificArgs) -> bool:
+    """Only per-tensor FP8 caches can receive calibrated scales during refit."""
+    return (
+        vllm_cfg.get("kv_cache_dtype") in REFITTABLE_FP8_KV_CACHE_DTYPES
+        and vllm_cfg["calibrate_kv_cache_scales"]
+    )
 
 
 def enable_vllm_turn_priority(config: VllmConfig) -> None:

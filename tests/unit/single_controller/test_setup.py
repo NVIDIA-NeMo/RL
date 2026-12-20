@@ -620,13 +620,18 @@ def test_single_controller_rejects_pipeline_parallel_fp8_kv_calibration() -> Non
     mc = _make_master_config(megatron_enabled=True)
     cast(MegatronConfig, mc.policy["megatron_cfg"])["pipeline_model_parallel_size"] = 2
     vllm = cast(VllmConfig, mc.policy["generation"])["vllm_cfg"]
-    vllm.update(precision="fp8", kv_cache_dtype="fp8_e4m3")
+    vllm.update(
+        precision="fp8", kv_cache_dtype="fp8_e4m3", calibrate_kv_cache_scales=True
+    )
     with pytest.raises(
         ValueError, match="policy.megatron_cfg.pipeline_model_parallel_size=1"
     ):
         check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
-    vllm["kv_cache_dtype"] = "fp8_per_token_head"
+    vllm["calibrate_kv_cache_scales"] = False
+    check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+    vllm.update(kv_cache_dtype="fp8_per_token_head", calibrate_kv_cache_scales=True)
     check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
@@ -634,14 +639,17 @@ def test_single_controller_requires_kv_recompute_for_fp8_kv_calibration() -> Non
     mc = _make_master_config(megatron_enabled=True)
     cast(MegatronConfig, mc.policy["megatron_cfg"])["pipeline_model_parallel_size"] = 1
     vllm = cast(VllmConfig, mc.policy["generation"])["vllm_cfg"]
-    vllm.update(precision="fp8", kv_cache_dtype="fp8")
+    vllm.update(precision="fp8", kv_cache_dtype="fp8", calibrate_kv_cache_scales=True)
     mc.async_rl.recompute_kv_cache_after_weight_updates = False
     with pytest.raises(
         ValueError, match="recompute_kv_cache_after_weight_updates=true"
     ):
         check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
-    vllm["kv_cache_dtype"] = "fp8_per_token_head"
+    vllm["calibrate_kv_cache_scales"] = False
+    check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+    vllm.update(kv_cache_dtype="fp8_per_token_head", calibrate_kv_cache_scales=True)
     check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 

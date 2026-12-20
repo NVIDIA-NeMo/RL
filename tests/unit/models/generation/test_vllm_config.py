@@ -39,7 +39,19 @@ from tests.unit.models.generation.config_validation import (
     "cache_dtype", ["auto", "fp8", "fp8_e4m3", "fp8_ds_mla", "fp8_per_token_head"]
 )
 def test_supported_kv_cache_dtype_is_accepted(cache_dtype: str) -> None:
-    check_vllm({"vllm_cfg": {"precision": "fp8", "kv_cache_dtype": cache_dtype}})
+    cfg = {"precision": "fp8", "kv_cache_dtype": cache_dtype}
+    if cache_dtype in ("fp8", "fp8_e4m3"):
+        cfg["calibrate_kv_cache_scales"] = False
+    check_vllm({"vllm_cfg": cfg})
+
+
+@pytest.mark.parametrize("cache_dtype", ["fp8", "fp8_e4m3"])
+def test_fp8_kv_cache_requires_explicit_calibration_mode(cache_dtype: str) -> None:
+    with pytest.raises(
+        ValueError,
+        match="requires policy.generation.vllm_cfg.calibrate_kv_cache_scales",
+    ):
+        check_vllm({"vllm_cfg": {"precision": "fp8", "kv_cache_dtype": cache_dtype}})
 
 
 @pytest.mark.parametrize(

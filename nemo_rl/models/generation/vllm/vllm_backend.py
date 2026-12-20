@@ -1155,15 +1155,26 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         applier = self._get_sparse_delta_applier()
         return sorted(applier.discover_native_skips(state_dict_info))
 
-    def _uses_fp8_kv_cache(self) -> bool:
-        """Return whether this worker owns separately refittable FP8 KV scales."""
+    def _requires_kv_scale_refit(self) -> bool:
+        """Return whether the layerwise refit would need to update KV scales."""
         vllm_config = getattr(self.model_runner, "vllm_config", None)
         cache_config = getattr(vllm_config, "cache_config", None)
         kv_cache_dtype = getattr(cache_config, "cache_dtype", None)
         if kv_cache_dtype is None:
             return False
         kv_cache_dtype = str(kv_cache_dtype).lower()
-        return kv_cache_dtype in REFITTABLE_FP8_KV_CACHE_DTYPES
+        if kv_cache_dtype not in REFITTABLE_FP8_KV_CACHE_DTYPES:
+            return False
+
+        # Only NeMo-RL's FP8 setup can guarantee fixed scales.
+        from nemo_rl.models.generation.vllm.quantization import fp8
+
+        config = fp8.global_fp8_config
+        return (
+            config is None
+            or config.kv_cache_dtype not in REFITTABLE_FP8_KV_CACHE_DTYPES
+            or config.calibrate_kv_cache_scales
+        )
 
     @staticmethod
     def _split_policy_and_draft_weights(
@@ -1723,12 +1734,11 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
             return
 
         if transport in ("ipc", "collective", "nccl_reshard") and (
-            self._uses_fp8_kv_cache()
+            self._requires_kv_scale_refit()
         ):
             raise RuntimeError(
-                "Native layerwise refit does not support an FP8 KV cache "
-                "because its static scales are outside the targeted reload "
-                "lifecycle"
+                "Native layerwise refit cannot update FP8 KV cache scales. "
+                "Set calibrate_kv_cache_scales=false to use fixed scales."
             )
 
         if transport == "nccl_reshard" and uses_native_mxfp8_linear:
@@ -3112,7 +3122,7 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         # the per-MoE-backend w13 layout (FlashInfer CUTLASS/TRTLLM) that the
         # canonical [gate; up] bulk write above defers to here, and the MTP
         # drafter's mirror of the same. The BF16 TRTLLM nccl_reshard path
-        # rejects FP8 KV cache above because its static scales are outside this
+        # rejects calibrated FP8 KV scales because their updates are outside this
         # targeted MoE lifecycle.
         finalize()
 

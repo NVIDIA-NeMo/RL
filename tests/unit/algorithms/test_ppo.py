@@ -2508,9 +2508,13 @@ def test_async_ppo_rejects_unsupported_features(mutate, message):
 @pytest.mark.parametrize("dtype", ["fp8", "fp8_e4m3"])
 def test_async_ppo_rejects_fp8_kv_scale_sync(dtype):
     config = _make_ppo_validation_config()
-    config.policy["generation"]["vllm_cfg"]["kv_cache_dtype"] = dtype
+    vllm = config.policy["generation"]["vllm_cfg"]
+    vllm.update(kv_cache_dtype=dtype, calibrate_kv_cache_scales=True)
     with pytest.raises(ValueError, match="FP8 KV-scale.*async PPO"):
         check_unsupported_feature(config, entrypoint=EntryPoint.PPO)
+
+    vllm["calibrate_kv_cache_scales"] = False
+    check_unsupported_feature(config, entrypoint=EntryPoint.PPO)
 
 
 def test_async_ppo_config_warmup_lead_defaults_to_training_age():

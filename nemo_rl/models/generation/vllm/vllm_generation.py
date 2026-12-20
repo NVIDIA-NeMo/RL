@@ -36,7 +36,6 @@ from ray.util.placement_group import PlacementGroup
 from ray.util.queue import Empty
 from ray.util.queue import Queue as RayQueue
 
-from nemo_rl.config.constants import REFITTABLE_FP8_KV_CACHE_DTYPES
 from nemo_rl.data.multimodal_utils import VLLM_PROMPT_KEYS
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict, SlicedDataDict
 from nemo_rl.distributed.named_sharding import NamedSharding
@@ -61,7 +60,10 @@ from nemo_rl.models.generation.interfaces import (
     verify_right_padding,
 )
 from nemo_rl.models.generation.rollout_result import rollout_result_from_wire
-from nemo_rl.models.generation.vllm.config import VllmConfig
+from nemo_rl.models.generation.vllm.config import (
+    VllmConfig,
+    calibrates_fp8_kv_cache_scales,
+)
 from nemo_rl.models.generation.vllm.draft_utils import (
     DRAFT_DISABLE_MODULE_SHARING_ENV,
     draft_module_sharing_disable_required,
@@ -2311,10 +2313,5 @@ class VllmGeneration(GenerationInterface):
 
     @property
     def requires_kv_scale_sync(self) -> bool:
-        """Check if KV cache scales should be synchronized during refit.
-
-        Only traditional per-tensor FP8 caches expose separately refittable
-        k_scale/v_scale parameters.
-        """
-        kv_cache_dtype = self.cfg["vllm_cfg"].get("kv_cache_dtype")
-        return kv_cache_dtype in REFITTABLE_FP8_KV_CACHE_DTYPES
+        """Check if KV cache scales should be calibrated and synchronized during refit."""
+        return calibrates_fp8_kv_cache_scales(self.cfg["vllm_cfg"])

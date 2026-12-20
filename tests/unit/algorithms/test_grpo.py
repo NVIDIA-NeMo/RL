@@ -4312,17 +4312,18 @@ def test_megatron_kv_consistency_only_applies_to_async_grpo(
 
 
 @pytest.mark.parametrize(
-    ("kv_cache_dtype", "precision", "error"),
+    ("kv_cache_dtype", "precision", "calibrate_kv_cache_scales", "error"),
     [
-        ("fp8", "fp8", "Automodel backend is not supported"),
-        ("fp8_e4m3", "fp8", "Automodel backend is not supported"),
-        ("fp8_ds_mla", "fp8", None),
-        ("fp8_ds_mla", "bfloat16", "requires precision='fp8'"),
-        ("auto", "bfloat16", None),
+        ("fp8", "fp8", True, "Automodel backend is not supported"),
+        ("fp8_e4m3", "fp8", True, "Automodel backend is not supported"),
+        ("fp8_e4m3", "fp8", False, None),
+        ("fp8_ds_mla", "fp8", True, None),
+        ("fp8_ds_mla", "bfloat16", True, "requires precision='fp8'"),
+        ("auto", "bfloat16", True, None),
     ],
 )
 def test_automodel_fp8_kv_cache_guard(
-    mock_grpo_components, kv_cache_dtype, precision, error
+    mock_grpo_components, kv_cache_dtype, precision, calibrate_kv_cache_scales, error
 ):
     master_config = mock_grpo_components["master_config"]
     master_config.grpo.val_period = 0
@@ -4334,7 +4335,10 @@ def test_automodel_fp8_kv_cache_guard(
         megatron_cfg={"enabled": False},
     )
     master_config.policy["generation"]["vllm_cfg"].update(
-        async_engine=False, precision=precision, kv_cache_dtype=kv_cache_dtype
+        async_engine=False,
+        precision=precision,
+        kv_cache_dtype=kv_cache_dtype,
+        calibrate_kv_cache_scales=calibrate_kv_cache_scales,
     )
     with pytest.raises(ValueError, match=error) if error else nullcontext():
         check_incompatible_config(master_config, entrypoint=EntryPoint.GRPO)

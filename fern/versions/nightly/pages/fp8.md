@@ -143,7 +143,7 @@ policy:
       linear_backend: flashinfer_trtllm # or flashinfer_cutedsl
 ```
 
-These native kernels use vLLM's layerwise reload during weight refit. Use `refit_transport: null` with collective or IPC refit. NCCL Reshard and other explicit refit transports are not supported. Native layerwise refit also does not support an FP8 KV cache or a co-trained MTP drafter.
+These native kernels use vLLM's layerwise reload during weight refit. Use `refit_transport: null` with collective or IPC refit. NCCL Reshard and other explicit refit transports are not supported. Native layerwise refit also does not support calibrated FP8 KV-cache scales or a co-trained MTP drafter.
 
 To train with FP8, you need to set the Megatron path and configure it using the following settings:
 
@@ -188,6 +188,32 @@ Each matcher must set `enabled: true`; omitted or false `enabled` values are par
 
 When both `fp8_cfg` and `te_precision_config_file` are set, matched modules use the recipe's per-module quantization config. NeMo RL still derives sequence padding and FP8 refit behavior from `fp8_cfg`, so matched FP8 recipes must use the same `fp8_quantization_recipe` as `fp8_cfg.fp8_recipe`. Per-module `fp8_param: true` is supported only with `megatron_cfg.zero_train_gen_mismatch: true` and both `fp8_cfg.enabled` and `fp8_cfg.fp8_param` true; otherwise use `fp8_cfg.fp8_param`. Per-module `fp4_param: true` remains unsupported.
 Matched BF16 blocks may leave both parameter-storage flags unset.
+
+### FP8 KV cache
+
+For vLLM rollouts, set `policy.generation.vllm_cfg.precision: fp8` and choose `kv_cache_dtype: fp8` or `fp8_e4m3` for per-tensor FP8 KV storage.
+The base configs enable `calibrate_kv_cache_scales` to preserve existing behavior. Set this key explicitly in standalone configs.
+
+| `calibrate_kv_cache_scales` | Scale source | Requirements |
+|---|---|---|
+| `true` | Megatron calibrates Q/K/V on the training batch and sends scales on refit. | MHA/GQA, PP=1 and an attention backend other than FlashInfer. SingleController requires `async_rl.recompute_kv_cache_after_weight_updates=true`. Legacy GRPO and PPO require synchronous rollouts. |
+| `false` | Fixed 1.0, including after dummy loading. No calibration or scale refit. | Use for Automodel, MLA or FlashInfer when the model and refit path support per-tensor FP8. |
+
+Other cache formats ignore this setting. DeepSeek V4 uses `fp8_ds_mla`.
+For FlashInfer with BF16 queries and FP8 keys and values, use the following settings.
+
+```yaml
+policy:
+  generation:
+    vllm_cfg:
+      precision: fp8
+      kv_cache_dtype: fp8_e4m3
+      calibrate_kv_cache_scales: false
+    vllm_kwargs:
+      attention_backend: FLASHINFER
+      attention_config:
+        disable_flashinfer_q_quantization: true
+```
 
 ## Compatibility Note for DeepSeek-Style FP8 Training
 

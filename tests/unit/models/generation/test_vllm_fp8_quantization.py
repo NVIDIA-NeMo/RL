@@ -1963,6 +1963,81 @@ def test_dynamic_cache_skips_static_kv_scale_patch(
     assert not any("BaseKVCacheMethod" in path for path in patched_paths)
 
 
+def _vllm_fp8_kv_attention_layer() -> torch.nn.Module:
+    """Carry vLLM's own KV-scale buffers and parameters, as an Attention layer does."""
+    from vllm.model_executor.layers.attention.attention import (
+        set_default_quant_scales,
+    )
+    from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
+
+    layer = torch.nn.Module()
+    layer.kv_cache_dtype = "fp8_e4m3"
+    set_default_quant_scales(layer, register_buffer=True)
+    BaseKVCacheMethod(None).create_weights(layer)
+    return layer
+
+
+@pytest.mark.parametrize("reload_api", [False, True])
+@pytest.mark.parametrize("calibrate", [False, True])
+def test_fp8_kv_scales_across_refits(
+    fp8_module, reload_api: bool, calibrate: bool
+) -> None:
+    from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
+
+    layer = _vllm_fp8_kv_attention_layer()
+    layer.attn_backend = types.SimpleNamespace(get_name=lambda: "FLASH_ATTN")
+    method = BaseKVCacheMethod(None)
+    config = fp8_module.FP8Config(
+        kv_cache_dtype="fp8_e4m3",
+        calibrate_kv_cache_scales=calibrate,
+        refit_with_reload_api=reload_api,
+    )
+    ptr = layer._k_scale.data_ptr()
+    try:
+        fp8_module.apply_fp8_patches(None, config)
+        for value in (5e-4, 0.25):
+            for scale in (
+                layer.q_scale,
+                layer.k_scale,
+                layer.v_scale,
+                layer.prob_scale,
+            ):
+                scale.fill_(value)
+            method.process_weights_after_loading(layer)
+            expected = pytest.approx(value if calibrate else 1.0)
+            assert layer._k_scale.data_ptr() == ptr
+            for buf in (
+                layer._q_scale,
+                layer._k_scale,
+                layer._v_scale,
+                layer._prob_scale,
+                layer._k_scale_cpu,
+                layer._v_scale_cpu,
+            ):
+                assert buf.item() == expected
+            for host in (
+                layer._q_scale_float,
+                layer._k_scale_float,
+                layer._v_scale_float,
+            ):
+                assert host == expected
+    finally:
+        for patcher in reversed(fp8_module.fp8_state.vllm_patches):
+            patcher.stop()
+
+
+def test_calibrated_fp8_kv_scales_reject_flashinfer(fp8_module) -> None:
+    from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
+
+    layer = _vllm_fp8_kv_attention_layer()
+    layer.attn_backend = types.SimpleNamespace(get_name=lambda: "FLASHINFER")
+    post_load = fp8_module.kv_cache_post_load(
+        BaseKVCacheMethod.process_weights_after_loading, calibrate=True
+    )
+    with pytest.raises(ValueError, match="FlashInfer"):
+        post_load(BaseKVCacheMethod(None), layer)
+
+
 @pytest.mark.parametrize("per_token", [False, True])
 def test_init_fp8_accepts_dynamic_cache(fp8_module, monkeypatch, per_token):
     fp8 = fp8_module
