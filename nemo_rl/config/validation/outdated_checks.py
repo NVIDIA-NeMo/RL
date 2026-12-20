@@ -435,6 +435,71 @@ def reject_outdated_vllm_fp32_lm_head(config: dict[str, Any]) -> None:
         )
 
 
+def reject_outdated_async_rl_blocks(config: dict[str, Any]) -> None:
+    """Reject renamed watchdog, fleet health and router blocks."""
+    async_rl = config.get("async_rl")
+    if not isinstance(async_rl, dict):
+        return
+
+    renamed = {
+        "watchdog": "stall_watchdog",
+        "fleet_health": "generation_fleet_health",
+        "policy_router": "generation_router",
+    }
+    stale = [
+        f"  async_rl.{old} -> async_rl.{new}"
+        for old, new in renamed.items()
+        if async_rl.get(old) is not None
+    ]
+    if stale:
+        raise ValueError("async_rl blocks have been renamed:\n" + "\n".join(stale))
+
+
+def reject_outdated_rollout_timeouts(config: dict[str, Any]) -> None:
+    """Reject rollout timeouts that moved under rollout_failure."""
+    async_rl = config.get("async_rl")
+    if not isinstance(async_rl, dict):
+        return
+
+    moved = {
+        "rollout_timeout_s": "nemo_gym.rollout_timeout_s",
+        "generation_timeout_s": "native.generation_timeout_s",
+        "env_timeout_s": "native.env_timeout_s",
+    }
+    stale = [
+        f"  async_rl.{old} -> async_rl.rollout_failure.{new}"
+        for old, new in moved.items()
+        if async_rl.get(old) is not None
+    ]
+    if stale:
+        raise ValueError("async_rl timeout keys have moved:\n" + "\n".join(stale))
+
+
+def reject_outdated_rollout_failure_keys(config: dict[str, Any]) -> None:
+    """Reject renamed rollout failure settings."""
+    async_rl = config.get("async_rl")
+    if not isinstance(async_rl, dict):
+        return
+    failure = async_rl.get("rollout_failure")
+    if not isinstance(failure, dict):
+        return
+
+    renamed = {
+        "max_attempts_per_prompt": "max_infra_attempts_per_prompt",
+        "on_data_exhausted": "max_skipped_prompts (0 = the old 'fail_fast')",
+        "max_gym_row_attempts": "nemo_gym.max_row_attempts",
+    }
+    stale = [
+        f"  async_rl.rollout_failure.{old} -> async_rl.rollout_failure.{new}"
+        for old, new in renamed.items()
+        if failure.get(old) is not None
+    ]
+    if stale:
+        raise ValueError(
+            "async_rl.rollout_failure keys have been renamed:\n" + "\n".join(stale)
+        )
+
+
 def check_outdated_config(config: dict[str, Any]) -> None:
     """Reject outdated settings in training YAML files and explain how to migrate.
 
@@ -462,3 +527,6 @@ def check_outdated_config(config: dict[str, Any]) -> None:
     reject_outdated_token_level_loss(config)
     reject_outdated_checkpoint_engine(config)
     reject_outdated_vllm_fp32_lm_head(config)
+    reject_outdated_async_rl_blocks(config)
+    reject_outdated_rollout_timeouts(config)
+    reject_outdated_rollout_failure_keys(config)

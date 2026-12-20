@@ -26,7 +26,10 @@ from nemo_rl.algorithms.loss import ClippedPGLossConfig
 from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
     agent_override_rows,
 )
-from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
+from nemo_rl.algorithms.single_controller_utils.config import (
+    AsyncRLConfig,
+    MasterConfig,
+)
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -65,6 +68,7 @@ def test_agent_override_leaves_unset_fields_to_the_run():
 
 def _check_agent_overrides(**kwargs):
     config = MasterConfig.model_construct(
+        async_rl=AsyncRLConfig(),
         grpo=GRPOConfig(**kwargs),
         loss_fn=ClippedPGLossConfig(),
         policy={

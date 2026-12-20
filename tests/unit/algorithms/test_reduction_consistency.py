@@ -35,7 +35,10 @@ from nemo_rl.algorithms.opd import (
     OnPolicyDistillationConfig,
     OnPolicyDistillationFullConfig,
 )
-from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
+from nemo_rl.algorithms.single_controller_utils.config import (
+    AsyncRLConfig,
+    MasterConfig,
+)
 from nemo_rl.algorithms.utils import calculate_kl
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.unsupported_checks.algo import check_common
@@ -292,6 +295,7 @@ def test_batch_distinguishes_the_reductions() -> None:
 def test_unsupported_combinations_are_rejected(normalization: str, term: str) -> None:
     cfg, extra = _loss_config(normalization, term)
     config = MasterConfig.model_construct(
+        async_rl=AsyncRLConfig(),
         policy={"megatron_cfg": {"enabled": True}},
         loss_fn=cfg,
         on_policy_distillation=OnPolicyDistillationConfig(

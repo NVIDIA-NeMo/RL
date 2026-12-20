@@ -39,7 +39,10 @@ from nemo_rl.algorithms.opd import (
     get_opd_full_config,
     opd_full_teacher_index_field,
 )
-from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
+from nemo_rl.algorithms.single_controller_utils.config import (
+    AsyncRLConfig,
+    MasterConfig,
+)
 from nemo_rl.config.validation.incompatible_checks.algo import check_single_controller
 from nemo_rl.data_plane.column_io import TOKEN_ALIGNED_FIELDS
 from nemo_rl.data_plane.schema import (
@@ -238,6 +241,7 @@ def test_opd_full_rejects_knobs_with_no_code_path(overrides, match):
     been silently dropped on a real run.
     """
     config = MasterConfig.model_construct(
+        async_rl=AsyncRLConfig(),
         policy={},
         loss_fn=ClippedPGLossConfig.model_validate(
             {"disable_ppo_ratio": True, "reference_policy_kl_penalty": 0.0, **overrides}

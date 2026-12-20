@@ -749,8 +749,18 @@ def check_sft_v2(config: SFTV2MasterConfig) -> None:
 def check_single_controller(config: SingleControllerMasterConfig) -> None:
     """Check configuration prerequisites and conflicts for SingleController."""
     # resolve config
+    async_rl = config.async_rl
+    max_groups = async_rl.max_groups_for_streaming_train
     opd = config.on_policy_distillation
     full = opd.full if opd is not None and opd.enabled else None
+
+    # streaming chunk bounds
+    if max_groups is not None and max_groups < async_rl.min_groups_for_streaming_train:
+        raise ValueError(
+            f"async_rl.max_groups_for_streaming_train ({max_groups}) must be >= "
+            f"async_rl.min_groups_for_streaming_train ({async_rl.min_groups_for_streaming_train}), "
+            "otherwise the minimum has no effect."
+        )
 
     # full-vocabulary distillation
     if full is not None and full.enabled:

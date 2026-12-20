@@ -1534,8 +1534,12 @@ def test_length_penalty_requires_nemo_gym(grpo_validation_config):
     ],
 )
 @pytest.mark.parametrize("generation", [None, {}, {"backend": ""}])
-def test_generation_backend_required(mock_grpo_components, entrypoint, generation):
-    config = mock_grpo_components["master_config"]
+def test_generation_backend_required(grpo_validation_config, entrypoint, generation):
+    config = grpo_validation_config
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+        config = SingleControllerMasterConfig.model_construct(
+            grpo=config.grpo, policy=config.policy, async_rl=AsyncRLConfig()
+        )
     config.policy["generation"] = generation
 
     with pytest.raises(ValueError, match="policy.generation.backend"):
@@ -1559,9 +1563,9 @@ def test_generation_optional_for_common_checks(mock_grpo_components):
 )
 @pytest.mark.parametrize("entrypoint", [EntryPoint.GRPO, EntryPoint.EVAL])
 def test_generation_requires_selected_backend_config(
-    mock_grpo_components, backend, key, entrypoint
+    grpo_validation_config, backend, key, entrypoint
 ):
-    config = mock_grpo_components["master_config"]
+    config = grpo_validation_config
     generation = config.policy["generation"]
     generation["backend"] = backend
     generation.pop(key, None)
@@ -8126,6 +8130,7 @@ class TestValidateFunction:
                 grpo=config.grpo,
                 loss_fn=config.loss_fn,
                 env=config.env,
+                async_rl=AsyncRLConfig(),
             )
 
         with pytest.raises(ValueError, match="set them equal to"):

@@ -29,7 +29,6 @@ from pydantic import (
     PositiveFloat,
     PositiveInt,
     field_validator,
-    model_validator,
 )
 
 from nemo_rl.algorithms import opd as opd_module
@@ -276,58 +275,6 @@ class RolloutFailureConfig(BaseModel, extra="allow"):
     native: NativeRolloutFTConfig = Field(default_factory=NativeRolloutFTConfig)
     nemo_gym: NemoGymRolloutFTConfig = Field(default_factory=NemoGymRolloutFTConfig)
 
-    @model_validator(mode="after")
-    def _check_consistent(self) -> "RolloutFailureConfig":
-        if self.max_backoff_s < self.backoff_base_s:
-            raise ValueError(
-                f"async_rl.rollout_failure.max_backoff_s ({self.max_backoff_s}) must be "
-                f">= backoff_base_s ({self.backoff_base_s})"
-            )
-        # Both of these would leave on_dropped_prompt="replace" configured but unable to
-        # ever produce a replacement, so it would quietly behave as "shrink". Rejected
-        # rather than tolerated: the whole point of asking for "replace" is the batch
-        # size guarantee, and losing it silently is the failure mode worth preventing.
-        if self.on_dropped_prompt == "replace":
-            if self.max_replacement_attempts < 1:
-                raise ValueError(
-                    "async_rl.rollout_failure.on_dropped_prompt='replace' requires "
-                    "max_replacement_attempts >= 1, got "
-                    f"{self.max_replacement_attempts}; at 0 no replacement is ever "
-                    "dispatched, which is on_dropped_prompt='shrink'"
-                )
-            if self.replacement_reserve_prompts < 1:
-                raise ValueError(
-                    "async_rl.rollout_failure.on_dropped_prompt='replace' requires "
-                    "replacement_reserve_prompts >= 1, got "
-                    f"{self.replacement_reserve_prompts}; at 0 the spare pool is never "
-                    "refilled, so every replacement falls back to shrinking"
-                )
-        return self
-
-    @model_validator(mode="after")
-    def _reject_renamed_keys(self) -> "RolloutFailureConfig":
-        """Fail loudly on the previous key names rather than ignoring them.
-
-        ``extra="allow"`` means an old key parses fine and then does nothing. For
-        ``on_data_exhausted: skip`` that is a behaviour change -- prompts that used to be
-        skipped now fail the run -- arriving with no diagnostic at all.
-        """
-        renamed = {
-            "max_attempts_per_prompt": "max_infra_attempts_per_prompt",
-            "on_data_exhausted": "max_skipped_prompts (0 = the old 'fail_fast')",
-            "max_gym_row_attempts": "nemo_gym.max_row_attempts",
-        }
-        stale = [
-            f"  async_rl.rollout_failure.{old} -> async_rl.rollout_failure.{new}"
-            for old, new in renamed.items()
-            if getattr(self, old, None) is not None
-        ]
-        if stale:
-            raise ValueError(
-                "async_rl.rollout_failure keys have been renamed:\n" + "\n".join(stale)
-            )
-        return self
-
 
 class FleetHealthConfig(BaseModel, extra="allow"):
     """Liveness tracking for the vLLM generation fleet.
@@ -420,21 +367,7 @@ class FleetHealthConfig(BaseModel, extra="allow"):
     # every attempt inside that window failed on placement for the same reason.
     restart_backoff_s: PositiveFloat = 60.0
 
-    @model_validator(mode="after")
-    def _check_consistent(self) -> "FleetHealthConfig":
-        if self.probe_timeout_s >= self.probe_interval_s:
-            raise ValueError(
-                f"async_rl.generation_fleet_health.probe_timeout_s ({self.probe_timeout_s}) must "
-                f"be < probe_interval_s ({self.probe_interval_s}); otherwise probes "
-                "overlap and a slow fleet is reported as a dead one."
-            )
-        return self
 
-
-# HTTP statuses NeMo-Gym retries internally (nemo_gym/openai_utils.py). For the
-# rate-limit subset it raises its own retry ceiling on each attempt, so answering with
-# one of these is an unbounded loop rather than a bounded one.
-_GYM_RETRY_STATUSES: frozenset[int] = frozenset({429, 500, 502, 503, 504, 520})
 _QUEUE_RECYCLE_EXCESS_WARN_FRACTION = 0.25
 _QUEUE_RECYCLE_EXCESS_ERROR_FRACTION = 0.50
 
@@ -464,40 +397,6 @@ class GenerationRouterConfig(BaseModel, extra="allow"):
     connect_timeout_s: PositiveFloat = 5.0
     # Status returned when no shard is eligible.
     no_healthy_backend_status: PositiveInt = 409
-
-    @model_validator(mode="after")
-    def _check_port_range(self) -> "GenerationRouterConfig":
-        if self.port_range_low >= self.port_range_high:
-            raise ValueError(
-                f"async_rl.generation_router.port_range_low ({self.port_range_low}) must be "
-                f"< port_range_high ({self.port_range_high}). Transposed, this surfaces "
-                "at setup as 'ValueError: empty range for randrange()' from deep inside "
-                "port allocation, far from the typo."
-            )
-        return self
-
-    @model_validator(mode="after")
-    def _check_connect_timeout_fits(self) -> "GenerationRouterConfig":
-        if self.connect_timeout_s > self.backend_timeout_s:
-            raise ValueError(
-                f"async_rl.generation_router.connect_timeout_s ({self.connect_timeout_s}) "
-                f"exceeds backend_timeout_s ({self.backend_timeout_s}), so the total "
-                "deadline would expire before the handshake one could ever fire."
-            )
-        return self
-
-    @model_validator(mode="after")
-    def _check_status_is_not_retried_by_gym(self) -> "GenerationRouterConfig":
-        if self.no_healthy_backend_status in _GYM_RETRY_STATUSES:
-            raise ValueError(
-                "async_rl.generation_router.no_healthy_backend_status="
-                f"{self.no_healthy_backend_status} is a status NeMo-Gym retries "
-                f"internally ({sorted(_GYM_RETRY_STATUSES)}). For the rate-limit codes "
-                "Gym raises its own retry ceiling on each attempt, so returning one "
-                "would make it retry forever -- exactly the hang the router exists to "
-                "prevent. Use a 4xx outside that set, e.g. 409."
-            )
-        return self
 
 
 class RefitActorConfig(BaseModel, extra="allow"):
@@ -570,7 +469,7 @@ class AsyncRLConfig(BaseModel, extra="allow"):
     # worth of rows together. A cap bounds that peak: the chunk is what gets
     # sharded to the DP ranks and what the advantage stage fetches, so it is
     # what decides host-memory high-water mark on a generation-bound run.
-    max_groups_for_streaming_train: Optional[int] = None
+    max_groups_for_streaming_train: Optional[PositiveInt] = None
     # Cap on in-flight generate_and_push calls in the rollout pump.
     max_inflight_prompts: PositiveInt = 32
     # Validation may need more prompts to saturate generation when it samples fewer completions per prompt.
@@ -600,146 +499,6 @@ class AsyncRLConfig(BaseModel, extra="allow"):
     # Synthetic first training pass that overlaps the trainer's first compiles with
     # generation start-up.
     trainer_warmup: TrainerWarmupConfig = Field(default_factory=TrainerWarmupConfig)
-
-    @model_validator(mode="after")
-    def _reject_renamed_blocks(self) -> "AsyncRLConfig":
-        """Fail loudly on the previous block names rather than ignoring them.
-
-        ``extra="allow"`` means an old key parses fine and then does nothing at all --
-        so a config carrying ``watchdog:`` would silently lose its stall detection and
-        run with the defaults, which is precisely the class of silent misconfiguration
-        this work exists to remove. ``watchdog`` in particular shipped, so this is a
-        migration path rather than a courtesy.
-        """
-        renamed = {
-            "watchdog": "stall_watchdog",
-            "fleet_health": "generation_fleet_health",
-            "policy_router": "generation_router",
-        }
-        stale = [
-            f"  async_rl.{old} -> async_rl.{new}"
-            for old, new in renamed.items()
-            if getattr(self, old, None) is not None
-        ]
-        if stale:
-            raise ValueError(
-                "async_rl blocks have been renamed to say what they watch or route:\n"
-                + "\n".join(stale)
-            )
-        return self
-
-    @model_validator(mode="after")
-    def _check_streaming_chunk_bounds(self) -> "AsyncRLConfig":
-        """The chunk cap must leave room for the floor it is capping.
-
-        ``_train_pump`` clamps the floor down to the cap so a short tail chunk can
-        still close the step. Set the cap below the floor and that clamp fires on
-        *every* chunk, so the configured floor never applies and the run streams at
-        the cap instead -- the floor becomes dead config rather than a bound.
-        """
-        max_groups = self.max_groups_for_streaming_train
-        if max_groups is None:
-            return self
-        if max_groups < 1:
-            raise ValueError(
-                f"async_rl.max_groups_for_streaming_train ({max_groups}) must be >= 1"
-            )
-        if max_groups < self.min_groups_for_streaming_train:
-            raise ValueError(
-                "async_rl.max_groups_for_streaming_train "
-                f"({max_groups}) must be >= "
-                "async_rl.min_groups_for_streaming_train "
-                f"({self.min_groups_for_streaming_train}): the cap would clamp the "
-                "floor on every chunk, leaving the floor with no effect."
-            )
-        return self
-
-    @model_validator(mode="after")
-    def _check_router_deadline_fits_inside_the_rollout(self) -> "AsyncRLConfig":
-        """The router's per-request deadline must not outlast the whole rollout's.
-
-        ``backend_timeout_s`` bounds ONE HTTP call; ``rollout_timeout_s`` bounds the whole
-        prompt-group stream, which is many of them. Set the inner one larger and it can
-        never fire: the rollout deadline always expires first, so the timeout the router
-        exists to add is dead config -- the silent no-op shape this series exists to
-        remove. It is also the wrong failure to surface, because the rollout layer reports
-        the group while the router could have named the backend.
-        """
-        rollout_timeout_s = self.rollout_failure.nemo_gym.rollout_timeout_s
-        if (
-            self.generation_router.enabled
-            and rollout_timeout_s is not None
-            and self.generation_router.backend_timeout_s > rollout_timeout_s
-        ):
-            raise ValueError(
-                "async_rl.generation_router.backend_timeout_s "
-                f"({self.generation_router.backend_timeout_s}) exceeds "
-                "async_rl.rollout_failure.nemo_gym.rollout_timeout_s "
-                f"({rollout_timeout_s}), which bounds the whole prompt-group stream that "
-                "request belongs to. The rollout deadline would always fire first and the "
-                "router's would never fire at all."
-            )
-        return self
-
-    @model_validator(mode="after")
-    def _check_stall_watchdog_outlasts_rollouts(self) -> "AsyncRLConfig":
-        # A rollout that is merely slow already has its own deadline; the watchdog must
-        # give it a chance to fire first, or every long rollout reads as a stall.
-        #
-        # Checks EVERY deadline, not just the NeMo-Gym one. This previously compared
-        # against rollout_timeout_s alone, so the invariant it advertises went unchecked
-        # on the native path -- where generation_timeout_s and env_timeout_s are the
-        # deadlines, and where a stall_timeout_s below either produces exactly the false
-        # stall reports this guard exists to prevent.
-        deadlines = (
-            (
-                "rollout_failure.nemo_gym.rollout_timeout_s",
-                self.rollout_failure.nemo_gym.rollout_timeout_s,
-            ),
-            (
-                "rollout_failure.native.generation_timeout_s",
-                self.rollout_failure.native.generation_timeout_s,
-            ),
-            (
-                "rollout_failure.native.env_timeout_s",
-                self.rollout_failure.native.env_timeout_s,
-            ),
-        )
-        for name, deadline in deadlines:
-            if deadline is not None and self.stall_watchdog.stall_timeout_s <= deadline:
-                raise ValueError(
-                    f"async_rl.stall_watchdog.stall_timeout_s "
-                    f"({self.stall_watchdog.stall_timeout_s}) must be > async_rl.{name} "
-                    f"({deadline}); otherwise the watchdog reports a stall for rollouts "
-                    "that are merely slow and would have timed out on their own."
-                )
-        return self
-
-    @model_validator(mode="after")
-    def _reject_relocated_keys(self) -> "AsyncRLConfig":
-        """Fail loudly on keys that moved, instead of ignoring them.
-
-        These models are ``extra="allow"``, so a config written against the previous
-        layout keeps parsing and its fault-tolerance settings simply stop taking effect.
-        A silently ignored ``rollout_timeout_s: 900`` is precisely the failure mode the
-        restructure was meant to remove, so the move must not create one on its way out.
-        """
-        moved = {
-            "rollout_timeout_s": "rollout_failure.nemo_gym.rollout_timeout_s",
-            "generation_timeout_s": "rollout_failure.native.generation_timeout_s",
-            "env_timeout_s": "rollout_failure.native.env_timeout_s",
-        }
-        stale = [
-            f"  async_rl.{old} -> async_rl.{new}"
-            for old, new in moved.items()
-            if getattr(self, old, None) is not None
-        ]
-        if stale:
-            raise ValueError(
-                "async_rl fault-tolerance keys have moved into rollout_failure:\n"
-                + "\n".join(stale)
-            )
-        return self
 
 
 class ForestConfigDisabled(BaseModel):
@@ -901,51 +660,6 @@ class RolloutRecoveryConfig(BaseModel, extra="allow"):
     # Rows per TQ read at restore. 1 = each restore reads on its own.
     prefix_read_max_rows: Annotated[int, Field(gt=0)] = 256
 
-    @model_validator(mode="after")
-    def _validate_restart_only_opt_in(self) -> "RolloutRecoveryConfig":
-        """Reject the restart-only opt-in where Gym does not checkpoint rollouts."""
-        if (
-            self.allow_restart_only_gym_servers
-            and not self.target_level.requires_environment_checkpoint
-        ):
-            raise ValueError(
-                "rollout_recovery.allow_restart_only_gym_servers applies only to "
-                "target_level='turn' or 'prefix'; with "
-                f"target_level={self.target_level.value!r} every unfinished "
-                "rollout already starts over"
-            )
-        return self
-
-    @model_validator(mode="after")
-    def _validate_target_overrides(self) -> "RolloutRecoveryConfig":
-        """Reject overrides finer than the global target."""
-        for mapping_name, overrides in (
-            (
-                "task_source_target_level_overrides",
-                self.task_source_target_level_overrides,
-            ),
-            ("agent_target_level_overrides", self.agent_target_level_overrides),
-        ):
-            finer = sorted(
-                name
-                for name, level in overrides.items()
-                if level.rank < self.target_level.rank
-            )
-            if finer:
-                raise ValueError(
-                    f"{mapping_name} may only force a coarser recovery level than "
-                    f"target_level={self.target_level.value!r}; invalid={finer!r}"
-                )
-            if self.target_level.requires_environment_checkpoint and overrides:
-                # A checkpointing Gym deployment exports every live episode, so
-                # a coarser route on it would fall outside the commit scope.
-                raise ValueError(
-                    f"{mapping_name} is not supported with "
-                    f"target_level={self.target_level.value!r} yet; "
-                    f"got {sorted(overrides)!r}"
-                )
-        return self
-
     @property
     def turn_checkpointing_enabled(self) -> bool:
         """Whether Gym participant state is required for the requested target."""
@@ -1069,24 +783,6 @@ class RolloutCheckpointConfig(BaseModel, extra="forbid"):
     extra_fingerprint_excluded_paths: list[str] = Field(default_factory=list)
     trace: bool = False
 
-    @model_validator(mode="after")
-    def validate_extra_fingerprint_excluded_paths(self) -> "RolloutCheckpointConfig":
-        """Reject ambiguous paths that could silently fail to exclude a value."""
-        invalid = [
-            path
-            for path in self.extra_fingerprint_excluded_paths
-            if not path
-            or path != path.strip()
-            or any(not segment for segment in path.split("."))
-            or path in {"*", "**"}
-        ]
-        if invalid:
-            raise ValueError(
-                "extra_fingerprint_excluded_paths must contain non-empty dotpaths "
-                f"and cannot exclude the whole config, got {invalid!r}"
-            )
-        return self
-
 
 class MasterConfig(BaseModel, extra="allow"):
     # algo configs
@@ -1114,20 +810,6 @@ class MasterConfig(BaseModel, extra="allow"):
     on_policy_distillation: Optional[OnPolicyDistillationConfig] = None
     telemetry: Optional[TelemetryConfig] = None
     token_capture: TokenCaptureConfig = Field(default_factory=TokenCaptureConfig)
-
-    @model_validator(mode="after")
-    def validate_algorithm_block(self) -> "MasterConfig":
-        # Both are Optional so a PPO run can omit `grpo`; without this the
-        # entrypoint dereferences the absent block before validation runs.
-        if self.grpo is not None and self.ppo is not None:
-            raise ValueError(
-                "Only one algorithm block can be set, either `grpo` or `ppo`."
-            )
-        if self.grpo is None and self.ppo is None:
-            raise ValueError(
-                "At least one algorithm block must be set, either `grpo` or `ppo`."
-            )
-        return self
 
 
 def validate_forest_objective(
@@ -1308,11 +990,7 @@ def dedicated_value_enabled(master_config: MasterConfig) -> bool:
 
 
 def algo_config(master_config: MasterConfig) -> GRPOConfig | PPOConfig:
-    """The active algorithm block: ``ppo`` on a PPO run, else ``grpo``.
-
-    Exactly one of the two is set; MasterConfig.validate_algorithm_block checks
-    that at construction.
-    """
+    """Return the active algorithm block after config validation."""
     if is_ppo_run(master_config):
         return master_config.ppo  # type: ignore
     return master_config.grpo  # type: ignore
@@ -1442,10 +1120,6 @@ def _validate_failure_settings(
     token_capture_enabled: bool,
 ) -> None:
     """Check rollout_failure settings that cannot do what they were set for.
-
-    ``RolloutFailureConfig._check_consistent`` rejects the two combinations that make
-    ``on_dropped_prompt="replace"`` unable to ever produce a replacement. These are the
-    combinations it cannot see, because each depends on a field outside that block.
 
     Most checks warn rather than raise: strict full batches, per-experiment sampler
     overrides, and deep spare pools can be intentional. A nonzero drop budget

@@ -28,8 +28,6 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from omegaconf import OmegaConf
-from pydantic import ValidationError
 
 import nemo_rl.algorithms.single_controller_utils.setup as sc_setup_mod
 from nemo_rl.algorithms.advantage_estimator import (
@@ -203,34 +201,19 @@ def _colocated_megatron_ppo_config(
 
 
 class TestAlgorithmBlockValidator:
-    """Exactly-one-block, enforced at construction so no reader sees a bad pair."""
-
-    @staticmethod
-    def _resolved(name: str) -> dict:
-        from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
-
-        register_omegaconf_resolvers()
-        repo_root = Path(__file__).parents[3]
-        raw = load_config(repo_root / "examples/configs" / name)
-        resolved = OmegaConf.to_container(raw, resolve=True)
-        assert isinstance(resolved, dict)
-        return resolved
-
     def test_rejects_a_config_with_no_algorithm_block(self):
-        resolved = self._resolved("grpo_math_1B_megatron_single_controller.yaml")
-        del resolved["grpo"]
+        config = _make_master_config(megatron_enabled=True)
+        config.grpo = None
 
-        with pytest.raises(ValidationError, match="At least one algorithm block"):
-            MasterConfig(**resolved)
+        with pytest.raises(ValueError, match="Exactly one of grpo or ppo must be set"):
+            check_incompatible_config(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_rejects_a_config_with_both_blocks(self):
-        resolved = self._resolved("ppo_math_1B_megatron_single_controller.yaml")
-        resolved["grpo"] = self._resolved(
-            "grpo_math_1B_megatron_single_controller.yaml"
-        )["grpo"]
+        config = _ppo_master_config(megatron_enabled=True)
+        config.grpo = GRPOConfig()
 
-        with pytest.raises(ValidationError, match="Only one algorithm block"):
-            MasterConfig(**resolved)
+        with pytest.raises(ValueError, match="Exactly one of grpo or ppo must be set"):
+            check_incompatible_config(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 class TestIsPPORun:

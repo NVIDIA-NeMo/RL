@@ -30,7 +30,10 @@ from nemo_rl.algorithms.reward_functions import (
     RewardShapingConfig,
     apply_reward_shaping,
 )
-from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
+from nemo_rl.algorithms.single_controller_utils.config import (
+    AsyncRLConfig,
+    MasterConfig,
+)
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.data.interfaces import DatumSpec
@@ -41,6 +44,7 @@ from tests.unit.algorithms.utils import create_mock_batch_with_responses
 def _check_reward_scaling(scaling, algorithm_type=GRPOConfig):
     algo = algorithm_type(reward_scaling=scaling)
     config = MasterConfig.model_construct(
+        async_rl=AsyncRLConfig(),
         grpo=algo if algorithm_type is GRPOConfig else None,
         ppo=algo if algorithm_type is PPOConfig else None,
         loss_fn=ClippedPGLossConfig(),

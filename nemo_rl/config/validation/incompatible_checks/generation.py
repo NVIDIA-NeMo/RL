@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, cast, get_args
 
 from pydantic import BaseModel
 
+from nemo_rl.config.constants import GYM_RETRY_STATUSES
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_env_config,
@@ -793,6 +794,52 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         _check_trtllm(config)
     elif backend == "vllm":
         _check_vllm(config, entrypoint=entrypoint)
+
+    # single controller generation
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+        # resolve config
+        async_rl = config.async_rl
+        fleet_health = async_rl.generation_fleet_health
+        router = async_rl.generation_router
+        rollout_timeout_s = async_rl.rollout_failure.nemo_gym.rollout_timeout_s
+
+        # fleet health probes
+        if fleet_health.probe_timeout_s >= fleet_health.probe_interval_s:
+            raise ValueError(
+                f"async_rl.generation_fleet_health.probe_timeout_s ({fleet_health.probe_timeout_s}) "
+                f"must be < probe_interval_s ({fleet_health.probe_interval_s}) to avoid overlapping probes."
+            )
+
+        # router port range
+        if router.port_range_low >= router.port_range_high:
+            raise ValueError(
+                f"async_rl.generation_router.port_range_low ({router.port_range_low}) must be "
+                f"< port_range_high ({router.port_range_high})."
+            )
+
+        # router timeouts
+        if router.connect_timeout_s > router.backend_timeout_s:
+            raise ValueError(
+                f"async_rl.generation_router.connect_timeout_s ({router.connect_timeout_s}) "
+                f"exceeds backend_timeout_s ({router.backend_timeout_s})."
+            )
+        if (
+            router.enabled
+            and rollout_timeout_s is not None
+            and router.backend_timeout_s > rollout_timeout_s
+        ):
+            raise ValueError(
+                f"async_rl.generation_router.backend_timeout_s ({router.backend_timeout_s}) exceeds "
+                f"async_rl.rollout_failure.nemo_gym.rollout_timeout_s ({rollout_timeout_s})."
+            )
+
+        # router retry status
+        if router.no_healthy_backend_status in GYM_RETRY_STATUSES:
+            raise ValueError(
+                f"async_rl.generation_router.no_healthy_backend_status={router.no_healthy_backend_status} "
+                f"is a status NeMo-Gym retries internally ({GYM_RETRY_STATUSES}). "
+                "Use a 4xx outside that set, e.g. 409."
+            )
 
     # async grpo generation
     if (

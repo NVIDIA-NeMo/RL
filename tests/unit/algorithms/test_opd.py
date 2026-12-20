@@ -1496,6 +1496,9 @@ def test_rejects_tropd_with_full_vocab_opd(tropd_overrides, match, entrypoint):
         OnPolicyDistillationFullConfig,
     )
     from nemo_rl.algorithms.single_controller_utils.config import (
+        AsyncRLConfig,
+    )
+    from nemo_rl.algorithms.single_controller_utils.config import (
         MasterConfig as SingleControllerMasterConfig,
     )
     from nemo_rl.distributed.virtual_cluster import ClusterConfig
@@ -1523,6 +1526,8 @@ def test_rejects_tropd_with_full_vocab_opd(tropd_overrides, match, entrypoint):
             full=OnPolicyDistillationFullConfig(enabled=True),
         ),
     )
+    if isinstance(master_config, SingleControllerMasterConfig):
+        master_config.async_rl = AsyncRLConfig()
     with pytest.raises(ValueError, match=match):
         check_incompatible_config(master_config, entrypoint=entrypoint)
 

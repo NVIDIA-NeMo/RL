@@ -17,6 +17,11 @@ from typing import TYPE_CHECKING, cast
 from pydantic import BaseModel
 
 from nemo_rl.config.interfaces import EntryPoint
+from nemo_rl.config.utils import (
+    get_policy_configs,
+    is_automodel_enabled,
+    is_megatron_enabled,
+)
 from nemo_rl.config.validation.incompatible_checks import algo
 from nemo_rl.config.validation.incompatible_checks.cross_section import (
     check_cross_section,
@@ -53,6 +58,33 @@ def check_incompatible_config(config: BaseModel, *, entrypoint: EntryPoint) -> N
         config: The validated MasterConfig.
         entrypoint: The execution entrypoint, or EntryPoint.NONE for common checks only.
     """
+    # algorithm selection
+    # shared checks need to know which algorithm supplies the rollout settings
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+        sc = cast("SingleControllerMasterConfig", config)
+        if (sc.grpo is not None) == (sc.ppo is not None):
+            raise ValueError("Exactly one of grpo or ppo must be set.")
+
+    # training backend selection
+    # generation and policy checks rely on a single active backend per training block
+    for path, policy in get_policy_configs(config):
+        megatron = policy.get("megatron_cfg")
+        automodel = policy.get("automodel_cfg")
+        if (
+            entrypoint in (EntryPoint.EVAL, EntryPoint.NONE)
+            and megatron is None
+            and automodel is None
+        ):
+            continue
+
+        megatron_enabled = is_megatron_enabled(megatron)
+        automodel_enabled = is_automodel_enabled(automodel)
+        if megatron_enabled == automodel_enabled:
+            raise ValueError(
+                f"Exactly one of {path}.megatron_cfg.enabled or "
+                f"{path}.automodel_cfg.enabled must be true."
+            )
+
     # dispatch common checks
     check_generation(config, entrypoint=entrypoint)
     check_policy(config, entrypoint=entrypoint)

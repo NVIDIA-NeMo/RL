@@ -212,6 +212,31 @@ def _check_env(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         )
 
 
+def _check_fault_tolerance(config: BaseModel, *, entrypoint: EntryPoint) -> None:
+    if entrypoint != EntryPoint.SINGLE_CONTROLLER:
+        return
+
+    # resolve config
+    config = cast("SingleControllerMasterConfig", config)
+    recovery = config.rollout_recovery
+
+    # recovery overrides with environment checkpointing
+    if recovery.target_level.requires_environment_checkpoint:
+        for name, overrides in (
+            (
+                "task_source_target_level_overrides",
+                recovery.task_source_target_level_overrides,
+            ),
+            ("agent_target_level_overrides", recovery.agent_target_level_overrides),
+        ):
+            if overrides:
+                raise_unsupported_feature(
+                    feature=f"rollout_recovery.{name}",
+                    condition=f"rollout_recovery.target_level='{recovery.target_level.value}'",
+                    suggestion=f"remove rollout_recovery.{name}.",
+                )
+
+
 def check_other(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Check feature support in other configuration sections.
 
@@ -221,4 +246,5 @@ def check_other(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     _check_checkpointing(config, entrypoint=entrypoint)
     _check_data(config, entrypoint=entrypoint)
     _check_data_plane(config, entrypoint=entrypoint)
+    _check_fault_tolerance(config, entrypoint=entrypoint)
     _check_env(config, entrypoint=entrypoint)
