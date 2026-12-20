@@ -19,6 +19,7 @@ import pickle
 import sys
 import threading
 import unittest
+import warnings
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -446,22 +447,23 @@ class MultiAPITest(unittest.IsolatedAsyncioTestCase):
         child.send(("error", "initialization failed"))
         try:
             with self.assertRaisesRegex(
-                RuntimeError, "initialization failed"
+                module.HTTPAPIPoolUnavailableError, "initialization failed"
             ) as failure:
                 await pool.command("capture", {}, "stage", {"top_logprobs": 4})
             engine.shutdown.assert_called_once()
             process.terminate.assert_called_once()
             self.assertEqual(pool.children, [])
-            self.assertIs(pool._failure, failure.exception)
+            self.assertIsInstance(failure.exception.__cause__, RuntimeError)
+            self.assertIs(pool._failure, failure.exception.__cause__)
             for name, args in [
                 ("version", (10,)),
                 ("capture", ({}, "stage", {"top_logprobs": 4})),
             ]:
                 with self.assertRaisesRegex(
-                    RuntimeError, "initialization failed"
+                    module.HTTPAPIPoolUnavailableError, "initialization failed"
                 ) as later:
                     await pool.command(name, *args)
-                self.assertIs(later.exception.__cause__, failure.exception)
+                self.assertIs(later.exception.__cause__, failure.exception.__cause__)
             self.assertEqual(await pool.command("stop"), [])
             pool.stop_children()
             pool.close_engines()
@@ -471,8 +473,8 @@ class MultiAPITest(unittest.IsolatedAsyncioTestCase):
             child.close()
 
     async def test_command_send_failure_cleans_pool_and_engines(self):
-        for alive, send_error, error_type, message in [
-            (False, None, RuntimeError, "exited"),
+        for alive, send_error, cause_type, message in [
+            (False, None, None, "exited"),
             (True, BrokenPipeError("closed pipe"), BrokenPipeError, "closed pipe"),
         ]:
             with self.subTest(alive=alive):
@@ -488,8 +490,14 @@ class MultiAPITest(unittest.IsolatedAsyncioTestCase):
                 pool.engine_manager = engine
                 pool.coordinator = coordinator
 
-                with self.assertRaisesRegex(error_type, message):
+                with self.assertRaisesRegex(
+                    module.HTTPAPIPoolUnavailableError, message
+                ) as ctx:
                     await pool.command("version", 10)
+                if cause_type is None:
+                    self.assertIsNone(ctx.exception.__cause__)
+                else:
+                    self.assertIsInstance(ctx.exception.__cause__, cause_type)
 
                 engine.shutdown.assert_called_once()
                 coordinator.shutdown.assert_called_once()
@@ -519,15 +527,184 @@ class MultiAPITest(unittest.IsolatedAsyncioTestCase):
     def test_health_detects_an_exited_frontend(self):
         pool = module.MultiAPIServerPool(SimpleNamespace(), 2)
         pool.children = [
-            Mock(
-                name="frontend",
+            SimpleNamespace(
+                name="NRL-HTTP-1",
                 pid=1234,
                 exitcode=-9,
-                is_alive=Mock(return_value=False),
+                is_alive=lambda: False,
             )
         ]
-        with self.assertRaisesRegex(RuntimeError, "exited"):
+        with self.assertRaisesRegex(
+            module.HTTPAPIPoolUnavailableError, r"NRL-HTTP-1.*pid 1234.*-9"
+        ):
             pool.raise_if_unavailable()
+
+    async def test_stop_command_tolerates_exited_frontend(self):
+        pool = module.MultiAPIServerPool(SimpleNamespace(), 3)
+        dead_conn = Mock()
+        live_conn = Mock()
+        live_conn.poll.return_value = True
+        live_conn.recv.return_value = ("ok", "stopped")
+        pool.children = [
+            SimpleNamespace(
+                name="NRL-HTTP-1", pid=1234, exitcode=-9, is_alive=lambda: False
+            ),
+            SimpleNamespace(
+                name="NRL-HTTP-2", pid=1235, exitcode=None, is_alive=lambda: True
+            ),
+        ]
+        pool.connections = [dead_conn, live_conn]
+        self.assertEqual(await pool.command("stop"), ["stopped"])
+        dead_conn.send.assert_not_called()
+        live_conn.send.assert_called_once_with(("stop", ()))
+        self.assertIsNone(pool._failure)
+
+    async def test_command_checks_all_children_before_sending(self):
+        pool = module.MultiAPIServerPool(SimpleNamespace(), 3)
+        live_process = Mock(pid=1234, exitcode=None)
+        live_process.name = "NRL-HTTP-1"
+        live_process.is_alive.side_effect = [True, True, False]
+        dead_process = Mock(pid=1235, exitcode=-9)
+        dead_process.name = "NRL-HTTP-2"
+        dead_process.is_alive.return_value = False
+        live_conn = Mock()
+        dead_conn = Mock()
+        pool.children = [live_process, dead_process]
+        pool.connections = [live_conn, dead_conn]
+
+        with self.assertRaisesRegex(
+            module.HTTPAPIPoolUnavailableError, r"NRL-HTTP-2.*pid 1235.*-9"
+        ):
+            await pool.command("version", 1)
+
+        live_conn.send.assert_not_called()
+        dead_conn.send.assert_not_called()
+        self.assertEqual(pool.children, [])
+        self.assertEqual(pool.connections, [])
+
+    async def test_stop_command_tolerates_send_and_receive_errors(self):
+        pool = module.MultiAPIServerPool(SimpleNamespace(), 4)
+        send_fail_conn = Mock()
+        send_fail_conn.send.side_effect = BrokenPipeError("broken pipe")
+        recv_fail_conn = Mock()
+        recv_fail_conn.poll.return_value = True
+        recv_fail_conn.recv.side_effect = EOFError("closed pipe")
+        ok_conn = Mock()
+        ok_conn.poll.return_value = True
+        ok_conn.recv.return_value = ("ok", "stopped")
+        pool.children = [
+            SimpleNamespace(
+                name=f"NRL-HTTP-{idx}",
+                pid=1234 + idx,
+                exitcode=None,
+                is_alive=lambda: True,
+            )
+            for idx in range(1, 4)
+        ]
+        pool.connections = [send_fail_conn, recv_fail_conn, ok_conn]
+
+        with self.assertLogs(module.__name__, level="WARNING") as logs:
+            replies = await pool.command("stop")
+
+        self.assertEqual(replies, ["stopped"])
+        self.assertTrue(any("closed pipe" in msg for msg in logs.output))
+        send_fail_conn.send.assert_called_once_with(("stop", ()))
+        recv_fail_conn.send.assert_called_once_with(("stop", ()))
+        ok_conn.send.assert_called_once_with(("stop", ()))
+        self.assertIsNone(pool._failure)
+
+    async def test_cleanup_errors_do_not_mask_primary_failure_or_cancellation(self):
+        with self.subTest(case="send_error"):
+            pool = module.MultiAPIServerPool(SimpleNamespace(), 2)
+            process = Mock()
+            process.is_alive.side_effect = [True, True, False]
+            connection = Mock()
+            connection.send.side_effect = BrokenPipeError("closed pipe")
+            engine_manager = Mock()
+            engine_manager.shutdown.side_effect = RuntimeError("engine shutdown failed")
+            coordinator = Mock()
+            coordinator.shutdown.side_effect = RuntimeError(
+                "coordinator shutdown failed"
+            )
+            zmq_listeners = Mock()
+            pool.children = [process]
+            pool.connections = [connection]
+            pool.engine_manager = engine_manager
+            pool.coordinator = coordinator
+            pool._zmq_listeners = zmq_listeners
+
+            with (
+                warnings.catch_warnings(),
+                self.assertLogs(module.__name__, level="WARNING") as logs,
+                self.assertRaisesRegex(
+                    module.HTTPAPIPoolUnavailableError, "closed pipe"
+                ) as ctx,
+            ):
+                warnings.simplefilter("error", RuntimeWarning)
+                await pool.command("version", 10)
+
+            self.assertIsInstance(ctx.exception.__cause__, BrokenPipeError)
+            engine_manager.shutdown.assert_called_once_with()
+            coordinator.shutdown.assert_called_once_with()
+            zmq_listeners.cleanup.assert_called_once_with()
+            self.assertEqual(pool.children, [])
+            self.assertEqual(pool.connections, [])
+            self.assertTrue(any("engine shutdown failed" in msg for msg in logs.output))
+            self.assertTrue(
+                any("coordinator shutdown failed" in msg for msg in logs.output)
+            )
+
+        with self.subTest(case="cancellation"):
+            pool = module.MultiAPIServerPool(SimpleNamespace(), 2)
+            process = Mock()
+            process.is_alive.side_effect = [True, True, False]
+            entered = threading.Event()
+            release = threading.Event()
+
+            def blocking_poll(_timeout):
+                entered.set()
+                release.wait(timeout=5)
+                return True
+
+            connection = Mock()
+            connection.poll.side_effect = blocking_poll
+            connection.recv.return_value = ("ok", None)
+            engine_manager = Mock()
+            engine_manager.shutdown.side_effect = RuntimeError("engine shutdown failed")
+            coordinator = Mock()
+            coordinator.shutdown.side_effect = RuntimeError(
+                "coordinator shutdown failed"
+            )
+            zmq_listeners = Mock()
+            pool.children = [process]
+            pool.connections = [connection]
+            pool.engine_manager = engine_manager
+            pool.coordinator = coordinator
+            pool._zmq_listeners = zmq_listeners
+
+            try:
+                task = asyncio.create_task(pool.command("version", 10))
+                self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+                task.cancel()
+                with (
+                    warnings.catch_warnings(),
+                    self.assertLogs(module.__name__, level="WARNING") as logs,
+                    self.assertRaises(asyncio.CancelledError),
+                ):
+                    warnings.simplefilter("error", RuntimeWarning)
+                    await task
+            finally:
+                release.set()
+
+            engine_manager.shutdown.assert_called_once_with()
+            coordinator.shutdown.assert_called_once_with()
+            zmq_listeners.cleanup.assert_called_once_with()
+            self.assertEqual(pool.children, [])
+            self.assertEqual(pool.connections, [])
+            self.assertTrue(any("engine shutdown failed" in msg for msg in logs.output))
+            self.assertTrue(
+                any("coordinator shutdown failed" in msg for msg in logs.output)
+            )
 
 
 if __name__ == "__main__":

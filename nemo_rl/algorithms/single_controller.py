@@ -67,7 +67,7 @@ from typing import (
 )
 
 import ray
-from ray.exceptions import RayActorError
+from ray.exceptions import RayActorError, RayTaskError
 from wandb import Table
 
 from nemo_rl.algorithms import opd as opd_module
@@ -224,7 +224,10 @@ from nemo_rl.experience.rollout_manager import (
 )
 from nemo_rl.experience.route_plan import decode_route_plan
 from nemo_rl.models.generation.engine_supervisor import EngineSupervisor
-from nemo_rl.models.generation.fleet_health import ShardState
+from nemo_rl.models.generation.fleet_health import (
+    GenerationShardUnavailableError,
+    ShardState,
+)
 from nemo_rl.models.generation.interfaces import GenerationSamplingParams
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
@@ -287,6 +290,13 @@ log = logging.getLogger(__name__)
 # budget: at this point the run is over, so the only thing a completed restart buys is a
 # cleaner exit. Not configurable for the same reason.
 _SUPERVISOR_DRAIN_TIMEOUT_S = 30.0
+
+
+def _is_generation_shard_unavailable(error: BaseException) -> bool:
+    return isinstance(error, GenerationShardUnavailableError) or (
+        isinstance(error, RayTaskError)
+        and isinstance(error.cause, GenerationShardUnavailableError)
+    )
 
 
 def _latest_generation_values(
@@ -4874,9 +4884,18 @@ class SingleControllerActor:
                 # stand_down_armed_watchdogs.
                 self._stand_down_refit_deadline(shard_idx)
             except (Exception, asyncio.TimeoutError) as error:
-                self._gen_fleet.record_probe(
-                    shard_idx, ok=False, error=f"{type(error).__name__}: {error}"
-                )
+                if _is_generation_shard_unavailable(error):
+                    # Conclusive shard unavailability (e.g. a dead frontend pool) while
+                    # the Ray actor itself is still up: condemn the shard immediately
+                    # without waiting out unhealthy_threshold, but do NOT stand down the
+                    # refit deadline because the NCCL peer process may still be alive.
+                    self._gen_fleet.record_actor_death(
+                        shard_idx, error=f"{type(error).__name__}: {error}"
+                    )
+                else:
+                    self._gen_fleet.record_probe(
+                        shard_idx, ok=False, error=f"{type(error).__name__}: {error}"
+                    )
             else:
                 self._gen_fleet.record_probe(shard_idx, ok=True)
 

@@ -103,6 +103,10 @@ class GenerationFleetExhausted(RuntimeError):
     """Too few shards remain for the run to be worth continuing."""
 
 
+class GenerationShardUnavailableError(RuntimeError):
+    """Raised when a generation shard is conclusively unavailable (e.g. an HTTP frontend child exited)."""
+
+
 @dataclass
 class FleetHealthPolicy:
     """Thresholds resolved from ``async_rl.generation_fleet_health``.

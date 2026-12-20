@@ -1849,16 +1849,13 @@ class TestSetup:
         with pytest.raises(ValueError, match="generation_router.enabled=true.*native"):
             check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
-    def test_fleet_health_requires_one_http_api_server(self):
+    def test_fleet_health_allows_multiple_http_api_servers(self):
         mc = _make_master_config()
         mc.policy["generation"]["vllm_cfg"].update(
             async_engine=True, expose_http_server=True, http_api_server_count=2
         )
         mc.async_rl.generation_fleet_health.enabled = True
-        with pytest.raises(
-            ValueError, match="multiple HTTP API servers.*generation_fleet_health"
-        ):
-            check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_raises_when_data_plane_disabled(self):
         mc = _make_master_config(dp_enabled=False)

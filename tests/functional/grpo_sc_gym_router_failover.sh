@@ -35,6 +35,9 @@ EXPECT=${EXPECT:-quarantine}
 case "$KILL_TARGET" in worker|frontend) ;; *) echo "Invalid KILL_TARGET=$KILL_TARGET"; exit 1 ;; esac
 case "$EXPECT" in quarantine|survival) ;; *) echo "Invalid EXPECT=$EXPECT"; exit 1 ;; esac
 COMPLETION_DEADLINE_S=${COMPLETION_DEADLINE_S:-1800}
+# Ray hides repeated actor log lines from a second worker; the frontend PID lookup
+# below needs every shard's "NRL HTTP frontend ready" line.
+export RAY_DEDUP_LOGS=0
 EXP_NAME=$(basename "$0" .sh)
 EXP_DIR=$SCRIPT_DIR/$EXP_NAME/$KILL_TARGET-$EXPECT
 LOG_DIR=$EXP_DIR/logs
@@ -125,6 +128,14 @@ trap cleanup EXIT
 # line for the same reason (job 5892910); this one was written without it and job 6262310
 # paid for that exactly as predicted: the step gate saw 0 steps for 26 minutes and then
 # 150 at once, so the kill had nothing left to land on.
+FRONTEND_ARGS=()
+if [[ "$KILL_TARGET" == "frontend" ]]; then
+    FRONTEND_ARGS=(
+        ++policy.generation.vllm_cfg.http_api_server_count=8
+        ++async_rl.generation_fleet_health.restart_dead_shards=false
+    )
+fi
+
 PYTHONUNBUFFERED=1 uv run "$PROJECT_ROOT/examples/run_single_controller.py" \
     --config "$PROJECT_ROOT/examples/nemo_gym/grpo_qwen3_30ba3b_instruct.yaml" \
     policy.model_name=Qwen/Qwen3-0.6B \
@@ -137,7 +148,7 @@ PYTHONUNBUFFERED=1 uv run "$PROJECT_ROOT/examples/run_single_controller.py" \
     policy.megatron_cfg.sequence_parallel=false \
     policy.generation.vllm_cfg.tensor_parallel_size=1 \
     policy.generation.vllm_cfg.async_engine=true \
-    ++policy.generation.vllm_cfg.http_api_server_count=8 \
+    "${FRONTEND_ARGS[@]}" \
     policy.max_total_sequence_length=512 \
     policy.generation.colocated.enabled=false \
     policy.generation.colocated.resources.num_nodes=1 \
@@ -175,8 +186,6 @@ PYTHONUNBUFFERED=1 uv run "$PROJECT_ROOT/examples/run_single_controller.py" \
     ++async_rl.generation_fleet_health.enabled=true \
     ++async_rl.generation_router.enabled=true \
     ++async_rl.generation_fleet_health.min_healthy_shards=1 \
-    ++async_rl.generation_fleet_health.restart_dead_shards=false \
-    ++token_capture.enabled=false \
     "$@" \
     > "$RUN_LOG" 2>&1 &
 TRAIN_PID=$!
@@ -277,6 +286,7 @@ PYCODE
     fi
 fi
 STEPS_AT_KILL=$(grep -cE "train step [0-9]+/" "$RUN_LOG" || true)
+LOG_LINES_BEFORE_KILL=$(wc -l < "$RUN_LOG")
 echo "[failover] killing $KILL_TARGET pid=$VICTIM"
 kill -9 "$VICTIM"
 COMPLETION_END=$((SECONDS + COMPLETION_DEADLINE_S))
@@ -289,7 +299,7 @@ fi
 echo "[failover] waiting up to ${QUARANTINE_WAIT_S}s for the shard to be quarantined..."
 QUARANTINED=0
 for _ in $(seq 1 "$QUARANTINE_WAIT_S"); do
-    if grep -qE "gen_fleet: shard [0-9]+ (healthy|suspect) -> dead" "$RUN_LOG"; then
+    if tail -n +"$((LOG_LINES_BEFORE_KILL + 1))" "$RUN_LOG" | grep -E "gen_fleet: shard [0-9]+ (healthy|suspect) -> dead" >/dev/null; then
         QUARANTINED=1
         break
     fi
@@ -303,7 +313,20 @@ if (( QUARANTINED == 0 )); then
     exit 1
 fi
 echo "[failover] shard quarantined:"
-grep -oE "gen_fleet: shard [0-9]+ [a-z]+ -> [a-z]+" "$RUN_LOG" | sed 's/^/[failover]   /'
+tail -n +"$((LOG_LINES_BEFORE_KILL + 1))" "$RUN_LOG" | grep -oE "gen_fleet: shard [0-9]+ [a-z]+ -> [a-z]+" | sed 's/^/[failover]   /'
+
+if [[ "$KILL_TARGET" == "frontend" ]]; then
+    if ! kill -0 "$OWNER_PID" 2>/dev/null; then
+        echo "[failover] FAIL: owning Ray worker pid=$OWNER_PID died before or during quarantine"
+        tail -60 "$RUN_LOG"
+        exit 1
+    fi
+    if ! tail -n +"$((LOG_LINES_BEFORE_KILL + 1))" "$RUN_LOG" | grep -E "HTTP API process .*pid ${VICTIM}" >/dev/null; then
+        echo "[failover] FAIL: post-kill log is missing frontend-failure attribution for pid=$VICTIM"
+        tail -60 "$RUN_LOG"
+        exit 1
+    fi
+fi
 
 if [[ "$EXPECT" == "survival" ]]; then
     echo "[failover] EXPECT=survival: waiting for the run to finish on the survivor..."

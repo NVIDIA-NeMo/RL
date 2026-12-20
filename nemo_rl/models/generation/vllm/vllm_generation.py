@@ -51,6 +51,7 @@ from nemo_rl.models.generation.dynamo.config import (
 )
 from nemo_rl.models.generation.fleet_health import (
     GenerationFleetHealth,
+    GenerationShardUnavailableError,
     HealthyShardSelector,
 )
 from nemo_rl.models.generation.interfaces import (
@@ -99,6 +100,16 @@ if TYPE_CHECKING:
     from nemo_rl.models.generation.dynamo.managed_runtime import ManagedDynamoRuntime
 
 logger = logging.getLogger(__name__)
+
+
+def _is_shard_unavailable_error(exc: BaseException) -> bool:
+    return isinstance(
+        exc,
+        (ray.exceptions.ActorDiedError, GenerationShardUnavailableError),
+    ) or (
+        isinstance(exc, ray.exceptions.RayTaskError)
+        and isinstance(exc.cause, GenerationShardUnavailableError)
+    )
 
 
 def resolve_refit_rank_prefixes(
@@ -920,11 +931,29 @@ class VllmGeneration(GenerationInterface):
 
     def get_data_plane_snapshots(self) -> list[dict[str, Any]]:
         """Capture-client counters from every frontend on each DP-leader worker."""
-        futures = self.worker_group.run_all_workers_single_data(
-            "get_data_plane_snapshots",
-            run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
-        )
-        return [snapshot for snapshots in ray.get(futures) for snapshot in snapshots]
+        fleet_monitor = getattr(self, "fleet_monitor", None)
+        if fleet_monitor is None:
+            futures = self.worker_group.run_all_workers_single_data(
+                "get_data_plane_snapshots",
+                run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
+            )
+            return [
+                snapshot for snapshots in ray.get(futures) for snapshot in snapshots
+            ]
+
+        leaders = self._active_dp_leaders_by_shard()
+        futures = [worker.get_data_plane_snapshots.remote() for _, _, worker in leaders]
+        flattened: list[dict[str, Any]] = []
+        for (shard_idx, leader_idx, worker), future in zip(leaders, futures):
+            try:
+                snapshots = ray.get(future)
+            except Exception as exc:
+                if _is_shard_unavailable_error(exc):
+                    self._record_shard_unavailable(shard_idx, leader_idx, worker, exc)
+                    continue
+                raise
+            flattened.extend(snapshots)
+        return flattened
 
     def set_rollout_weight_version(self, version: int) -> None:
         """Rotate the weight version refit members stamp on captured model calls.
@@ -937,13 +966,14 @@ class VllmGeneration(GenerationInterface):
         """
         self._rollout_weight_version = version
         leaders = self._refit_leaders_by_shard()
-        if self.fleet_monitor is not None:
+        fleet_monitor = getattr(self, "fleet_monitor", None)
+        if fleet_monitor is not None:
             # The membership is the last reconcile's, but the handles are live: a shard
             # condemned since then may already hold a replacement that is still loading.
             # A shard is absent before its handle is swapped and until restart_shard
             # returns, and restart_shard stamps the replacement itself, so reading the
             # absent set after the snapshot never addresses a replacement mid-build.
-            absent = set(self.fleet_monitor.absent_shards())
+            absent = set(fleet_monitor.absent_shards())
             leaders = [leader for leader in leaders if leader[0] not in absent]
         futures = [
             worker.set_rollout_weight_version.remote(version=version)
@@ -952,12 +982,12 @@ class VllmGeneration(GenerationInterface):
         for (shard_idx, leader_idx, worker), future in zip(leaders, futures):
             try:
                 ray.get(future)
-            except ray.exceptions.ActorDiedError as exc:
-                if self.fleet_monitor is None:
+            except Exception as exc:
+                if fleet_monitor is None or not _is_shard_unavailable_error(exc):
                     raise
                 # A late error from an old actor must not condemn its replacement.
-                if self.worker_group.workers[leader_idx] is worker:
-                    self.fleet_monitor.record_actor_death(shard_idx, error=str(exc))
+                self._record_shard_unavailable(shard_idx, leader_idx, worker, exc)
+                continue
 
     def _get_raw_spec_counters(self) -> dict[str | tuple[str, int], float]:
         """Collect raw spec decode counters from workers."""
@@ -1242,6 +1272,40 @@ class VllmGeneration(GenerationInterface):
     def _refit_leader_workers(self) -> list[Any]:
         """DP leaders that should receive refit calls, in rank order."""
         return [worker for _, _, worker in self._refit_leaders_by_shard()]
+
+    def _record_shard_unavailable(
+        self, shard_idx: int, leader_idx: int, worker: Any, exc: BaseException
+    ) -> None:
+        """Record shard death when the error came from the current leader handle."""
+        fleet_monitor = getattr(self, "fleet_monitor", None)
+        if (
+            fleet_monitor is not None
+            and self.worker_group.workers[leader_idx] is worker
+        ):
+            fleet_monitor.record_actor_death(shard_idx, error=str(exc))
+
+    def _active_dp_leaders_by_shard(self) -> list[tuple[int, int, Any]]:
+        """Snapshot (shard index, leader index, worker) for all non-absent DP leaders."""
+        if not self.worker_group or not self.worker_group.workers:
+            raise RuntimeError("Worker group is not initialized")
+        workers = self.worker_group.workers
+        per_shard = len(workers) // self.dp_size
+        # Snapshot handles BEFORE reading absent_shards() so a replacement swapped in
+        # mid-restart is never addressed before restart_shard finishes initializing it.
+        leaders = []
+        for shard_idx in range(self.dp_size):
+            leader_idx = shard_idx * per_shard
+            if leader_idx >= len(workers):
+                raise RuntimeError(
+                    f"shard {shard_idx} maps to worker {leader_idx}, but the group has "
+                    f"{len(workers)} workers"
+                )
+            leaders.append((shard_idx, leader_idx, workers[leader_idx]))
+        fleet_monitor = getattr(self, "fleet_monitor", None)
+        if fleet_monitor is not None:
+            absent = set(fleet_monitor.absent_shards())
+            leaders = [leader for leader in leaders if leader[0] not in absent]
+        return leaders
 
     def rebuild_collective(
         self, membership: "RefitMembership", ip: str, port: int
@@ -2194,18 +2258,57 @@ class VllmGeneration(GenerationInterface):
         # Address surviving DP leaders directly. SingleController may have rebuilt the
         # refit communicator after losing a shard; walking the whole worker group here
         # would call the dead Ray actor and undo that recovery before the refit starts.
+        leaders = self._refit_leaders_by_shard()
+        fleet_monitor = getattr(self, "fleet_monitor", None)
+        if fleet_monitor is None:
+            futures = [
+                worker.pause_generation_async.remote(clear_cache=clear_cache)
+                for _, _, worker in leaders
+            ]
+            try:
+                results = ray.get(futures, timeout=timeout_s)
+            except ray.exceptions.GetTimeoutError as exc:
+                raise RefitAborted(
+                    f"vLLM generation pause did not return within {timeout_s}s"
+                ) from exc
+            if not all(results):
+                raise RuntimeError("Failed to pause every async vLLM engine")
+            return True
+
+        absent = set(fleet_monitor.absent_shards())
+        absent_committed = [
+            shard_idx for shard_idx, _, _ in leaders if shard_idx in absent
+        ]
+        if absent_committed:
+            raise RefitAborted(
+                f"vLLM generation pause aborted: committed shard(s) {absent_committed} are absent"
+            )
+
         futures = [
             worker.pause_generation_async.remote(clear_cache=clear_cache)
-            for worker in self._refit_leader_workers()
+            for _, _, worker in leaders
         ]
-        try:
-            results = ray.get(futures, timeout=timeout_s)
-        except ray.exceptions.GetTimeoutError as exc:
+        _, pending = ray.wait(futures, num_returns=len(futures), timeout=timeout_s)
+        if pending:
             raise RefitAborted(
                 f"vLLM generation pause did not return within {timeout_s}s"
-            ) from exc
-        if not all(results):
-            raise RuntimeError("Failed to pause every async vLLM engine")
+            )
+        unavailable_shards: list[int] = []
+        for (shard_idx, leader_idx, worker), future in zip(leaders, futures):
+            try:
+                paused = ray.get(future)
+            except Exception as exc:
+                if _is_shard_unavailable_error(exc):
+                    self._record_shard_unavailable(shard_idx, leader_idx, worker, exc)
+                    unavailable_shards.append(shard_idx)
+                    continue
+                raise
+            if not paused:
+                raise RuntimeError("Failed to pause every async vLLM engine")
+        if unavailable_shards:
+            raise RefitAborted(
+                f"vLLM generation pause aborted: shard(s) {unavailable_shards} unavailable"
+            )
         return True
 
     def captured_call_progress(
@@ -2214,20 +2317,48 @@ class VllmGeneration(GenerationInterface):
         """Collect each paused engine's running captured calls and their lengths."""
         if not self.cfg["vllm_cfg"]["async_engine"]:
             return []
-        futures = [
-            worker.captured_call_progress.remote()
-            for worker in self._refit_leader_workers()
-        ]
-        return [
-            progress
-            for progress in ray.get(futures, timeout=timeout_s)
-            if progress is not None
-        ]
+        fleet_monitor = getattr(self, "fleet_monitor", None)
+        if fleet_monitor is None:
+            futures = [
+                worker.captured_call_progress.remote()
+                for worker in self._refit_leader_workers()
+            ]
+            return [
+                progress
+                for progress in ray.get(futures, timeout=timeout_s)
+                if progress is not None
+            ]
+
+        # Snapshot handles BEFORE reading absent_shards() so a replacement swapped in
+        # mid-restart is never addressed before restart_shard finishes initializing it.
+        leaders = self._refit_leaders_by_shard()
+        absent = set(fleet_monitor.absent_shards())
+        leaders = [leader for leader in leaders if leader[0] not in absent]
+        if not leaders:
+            return []
+        futures = [worker.captured_call_progress.remote() for _, _, worker in leaders]
+        _, pending = ray.wait(futures, num_returns=len(futures), timeout=timeout_s)
+        if pending:
+            raise ray.exceptions.GetTimeoutError(
+                f"captured_call_progress did not return within {timeout_s}s"
+            )
+        results: list[dict[str, Any]] = []
+        for (shard_idx, leader_idx, worker), future in zip(leaders, futures):
+            try:
+                progress = ray.get(future)
+            except Exception as exc:
+                if _is_shard_unavailable_error(exc):
+                    self._record_shard_unavailable(shard_idx, leader_idx, worker, exc)
+                    continue
+                raise
+            if progress is not None:
+                results.append(progress)
+        return results
 
     def resume_generation_after_refit(
         self, *, timeout_s: Optional[float] = None
     ) -> bool:
-        """Resume surviving engines; fleet health excludes confirmed actor deaths."""
+        """Resume surviving engines; fleet health excludes confirmed shard unavailability."""
         if not self.cfg["vllm_cfg"]["async_engine"]:
             return super().resume_generation_after_refit(timeout_s=timeout_s)
         if not self.worker_group or not self.worker_group.workers:
@@ -2242,20 +2373,20 @@ class VllmGeneration(GenerationInterface):
             raise RefitAborted(
                 f"vLLM generation resume did not return within {timeout_s}s"
             )
+        fleet_monitor = getattr(self, "fleet_monitor", None)
         for (shard_idx, leader_idx, worker), future in zip(leaders, futures):
             try:
                 resumed = ray.get(future)
-            except ray.exceptions.ActorDiedError as exc:
-                if self.fleet_monitor is None:
+            except Exception as exc:
+                if fleet_monitor is None or not _is_shard_unavailable_error(exc):
                     raise
                 # A late error from an old actor must not condemn its replacement.
-                if self.worker_group.workers[leader_idx] is worker:
-                    self.fleet_monitor.record_actor_death(shard_idx, error=str(exc))
+                self._record_shard_unavailable(shard_idx, leader_idx, worker, exc)
                 continue
             if not resumed:
                 raise RuntimeError("Failed to resume every async vLLM engine")
-        if self.fleet_monitor is not None:
-            self.fleet_monitor.raise_if_exhausted()
+        if fleet_monitor is not None:
+            fleet_monitor.raise_if_exhausted()
         return True
 
     def flush_obsolete_generation_cut_rows(
@@ -2268,31 +2399,80 @@ class VllmGeneration(GenerationInterface):
             )
         if not self.worker_group or not self.worker_group.workers:
             raise RuntimeError("Worker group is not initialized")
-        futures = self.worker_group.run_all_workers_single_data(
-            "flush_obsolete_generation_cut_rows_async",
-            run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
-            epoch=epoch,
-        )
-        if not all(ray.get(futures, timeout=timeout_s)):
-            raise RuntimeError(
-                "flush_obsolete_generation_cut_rows failed on an async vLLM engine"
+        fleet_monitor = getattr(self, "fleet_monitor", None)
+        if fleet_monitor is None:
+            futures = self.worker_group.run_all_workers_single_data(
+                "flush_obsolete_generation_cut_rows_async",
+                run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
+                epoch=epoch,
             )
+            if not all(ray.get(futures, timeout=timeout_s)):
+                raise RuntimeError(
+                    "flush_obsolete_generation_cut_rows failed on an async vLLM engine"
+                )
+            return True
+
+        leaders = self._active_dp_leaders_by_shard()
+        if not leaders:
+            return True
+        futures = [
+            worker.flush_obsolete_generation_cut_rows_async.remote(epoch=epoch)
+            for _, _, worker in leaders
+        ]
+        _, pending = ray.wait(futures, num_returns=len(futures), timeout=timeout_s)
+        if pending:
+            raise ray.exceptions.GetTimeoutError(
+                f"flush_obsolete_generation_cut_rows did not return within {timeout_s}s"
+            )
+        for (shard_idx, leader_idx, worker), future in zip(leaders, futures):
+            try:
+                flushed = ray.get(future)
+            except Exception as exc:
+                if _is_shard_unavailable_error(exc):
+                    self._record_shard_unavailable(shard_idx, leader_idx, worker, exc)
+                    continue
+                raise
+            if not flushed:
+                raise RuntimeError(
+                    "flush_obsolete_generation_cut_rows failed on an async vLLM engine"
+                )
         return True
 
     def get_generation_prefix_counts(self) -> dict[str, int]:
         """Sum over workers and their HTTP frontends of generation-prefix counts."""
         if not self.worker_group or not self.worker_group.workers:
             raise RuntimeError("Worker group is not initialized")
-        futures = self.worker_group.run_all_workers_single_data(
-            "get_generation_prefix_counts_per_frontend",
-            run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
-        )
-        totals: dict[str, int] = {}
-        for counts in (
-            frontend for frontends in ray.get(futures) for frontend in frontends
-        ):
-            for name, value in counts.items():
-                totals[name] = totals.get(name, 0) + value
+        fleet_monitor = getattr(self, "fleet_monitor", None)
+        if fleet_monitor is None:
+            futures = self.worker_group.run_all_workers_single_data(
+                "get_generation_prefix_counts_per_frontend",
+                run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
+            )
+            totals: dict[str, int] = {}
+            for counts in (
+                frontend for frontends in ray.get(futures) for frontend in frontends
+            ):
+                for name, value in counts.items():
+                    totals[name] = totals.get(name, 0) + value
+            return totals
+
+        leaders = self._active_dp_leaders_by_shard()
+        futures = [
+            worker.get_generation_prefix_counts_per_frontend.remote()
+            for _, _, worker in leaders
+        ]
+        totals = {}
+        for (shard_idx, leader_idx, worker), future in zip(leaders, futures):
+            try:
+                frontends = ray.get(future)
+            except Exception as exc:
+                if _is_shard_unavailable_error(exc):
+                    self._record_shard_unavailable(shard_idx, leader_idx, worker, exc)
+                    continue
+                raise
+            for counts in frontends:
+                for name, value in counts.items():
+                    totals[name] = totals.get(name, 0) + value
         return totals
 
     @property
