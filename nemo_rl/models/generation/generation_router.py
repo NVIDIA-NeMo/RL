@@ -88,6 +88,7 @@ class GenerationRouterImpl:
         # to a shard that turns out to be dead is self-correcting on the next push.
         self._serving: list[str] = list(backend_urls)
         self._inflight: dict[str, int] = {url: 0 for url in backend_urls}
+        self._last_dispatch: dict[str, int] = {}
         self._backend_failures: dict[str, int] = {url: 0 for url in backend_urls}
         # Counted for the same reason failures are, and drained in the same breath: the
         # reported streak is what condemns a wedged engine, and without a success signal
@@ -190,7 +191,16 @@ class GenerationRouterImpl:
         serving = self._serving
         if not serving:
             return None
-        return min(serving, key=lambda url: (self._inflight.get(url, 0), url))
+        # Prefer the least recently dispatched backend on ties so serial requests
+        # and client retries do not all go to the first URL.
+        return min(
+            serving,
+            key=lambda url: (
+                self._inflight.get(url, 0),
+                self._last_dispatch.get(url, 0),
+                url,
+            ),
+        )
 
     @staticmethod
     def _target_url(backend: str, path_qs: str) -> str:
@@ -223,6 +233,7 @@ class GenerationRouterImpl:
                 status=self._no_healthy_backend_status,
             )
 
+        self._last_dispatch[backend] = self._requests_total
         self._inflight[backend] = self._inflight.get(backend, 0) + 1
         try:
             return await self._forward(request, backend)
