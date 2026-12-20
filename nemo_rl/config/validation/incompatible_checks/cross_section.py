@@ -23,7 +23,8 @@ from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_generation_config,
     get_policy_config,
-    get_required_env_names,
+    get_reward_model_config,
+    get_reward_model_reservation,
     is_automodel_enabled,
     is_blockwise_fp8_param_storage,
     is_lora_enabled,
@@ -31,6 +32,7 @@ from nemo_rl.config.utils import (
     is_validation_enabled,
     is_validation_sampling_overridden,
     uses_async_rollouts,
+    uses_reward_model,
 )
 from nemo_rl.models import policy as policy_schema
 from nemo_rl.models.generation.disagg_layout import resolve_disagg_layout
@@ -41,9 +43,6 @@ from nemo_rl.models.generation.trtllm.config import (
 from nemo_rl.models.generation.vllm.config import parse_nvfp4_pertoken_rollout
 
 if TYPE_CHECKING:
-    from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
-    from nemo_rl.algorithms.grpo import MasterConfig as GRPOMasterConfig
-    from nemo_rl.algorithms.ppo import MasterConfig as PPOMasterConfig
     from nemo_rl.algorithms.single_controller_utils.config import (
         MasterConfig as SingleControllerMasterConfig,
     )
@@ -95,46 +94,80 @@ def _check_resources(
     ):
         return
 
+    cluster = getattr(config, "cluster", None)
+    if cluster is None:
+        return
+
     # resolve config
-    config = cast(
-        "GRPOMasterConfig | PPOMasterConfig | DistillationMasterConfig | SingleControllerMasterConfig",
-        config,
-    )
     opd = getattr(config, "on_policy_distillation", None)
     value = getattr(config, "value", None)
     teachers = opd.non_colocated_teachers if opd is not None and opd.enabled else None
     teachers_enabled = teachers is not None and teachers.enabled
     dedicated_value = bool(value and value.get("dedicated"))
-
-    # single controller can run without a trainer in the simulator
-    if entrypoint == EntryPoint.SINGLE_CONTROLLER and not (
-        teachers_enabled or dedicated_value
-    ):
-        return
-
-    cluster = config.cluster
+    reward_model_enabled = uses_reward_model(config, entrypoint=entrypoint)
+    reward_model = get_reward_model_config(config) if reward_model_enabled else None
     colocated = generation["colocated"]
-    policy_nodes = cluster.num_nodes
-    policy_gpus = cluster.gpus_per_node
+    reward_nodes, reward_gpus = get_reward_model_reservation(
+        reward_model, cluster.num_nodes
+    )
+    policy_nodes = cluster.num_nodes - reward_nodes
+    policy_gpus = cluster.gpus_per_node - reward_gpus
     grpo_teachers = entrypoint == EntryPoint.GRPO and teachers_enabled
 
     # reward model
-    if entrypoint in (
-        EntryPoint.GRPO,
-        EntryPoint.PPO,
-    ) and "reward_model" in get_required_env_names(config.data):
-        reward = config.env["reward_model"]["resources"]
-        if cluster.num_nodes == 1:
-            policy_gpus -= reward["gpus_per_node"]
-        else:
-            policy_nodes -= reward["num_nodes"]
+    if reward_model_enabled:
+        if reward_model is None:
+            raise ValueError("A reward_model dataset requires env.reward_model.")
+        reward = reward_model["resources"]
+        rm_nodes = reward["num_nodes"]
+        rm_gpus = reward["gpus_per_node"]
+
+        # reward model placement
+        if rm_nodes <= 0 or rm_gpus <= 0:
+            raise ValueError(
+                "env.reward_model.resources requires positive num_nodes and "
+                f"gpus_per_node; got num_nodes={rm_nodes}, gpus_per_node={rm_gpus}."
+            )
+        if rm_gpus > cluster.gpus_per_node:
+            raise ValueError(
+                f"env.reward_model.resources.gpus_per_node={rm_gpus} exceeds "
+                f"cluster.gpus_per_node={cluster.gpus_per_node}."
+            )
+        if cluster.num_nodes == 1 and rm_nodes != 1:
+            raise ValueError(
+                f"env.reward_model.resources.num_nodes={rm_nodes} exceeds cluster.num_nodes=1."
+            )
+
+        # single controller scores one sample at a time
+        if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+            automodel = reward_model.get("automodel_cfg") or {}
+            tp = automodel.get("tensor_parallel_size", 1)
+            cp = automodel.get("context_parallel_size", 1)
+            pp = automodel.get("pipeline_parallel_size", 1)
+            if min(tp, cp, pp) <= 0:
+                raise ValueError(
+                    "env.reward_model.automodel_cfg parallel sizes must be positive."
+                )
+            model_parallel_size = tp * cp * pp
+            rm_dp_size = rm_nodes * rm_gpus // model_parallel_size
+            if rm_dp_size > 1:
+                raise ValueError(
+                    f"env.reward_model would run {rm_dp_size} data-parallel copies "
+                    f"({rm_nodes * rm_gpus} GPUs / tensor x context x pipeline "
+                    f"parallel size {model_parallel_size}). SingleController scores one "
+                    "sample at a time, so extra copies add no throughput. Give the reward "
+                    "model one GPU, or spread it with automodel_cfg.tensor_parallel_size, "
+                    "context_parallel_size or pipeline_parallel_size."
+                )
+
+        # remaining policy resources
         if policy_nodes <= 0 or policy_gpus <= 0:
             raise ValueError(
                 "The reward model must leave nodes and GPUs for the policy. "
                 f"Got policy_nodes={policy_nodes}, policy_gpus={policy_gpus}, "
                 f"cluster.num_nodes={cluster.num_nodes}, cluster.gpus_per_node={cluster.gpus_per_node}, "
-                f"reward_nodes={cluster.num_nodes - policy_nodes}, "
-                f"reward_gpus_on_shared_node={cluster.gpus_per_node - policy_gpus}."
+                f"reward_nodes={reward_nodes}, "
+                f"reward_gpus_on_shared_node={reward_gpus}."
             )
 
     # non-colocated teachers
@@ -171,6 +204,7 @@ def _check_resources(
     # dedicated critic
     if entrypoint == EntryPoint.SINGLE_CONTROLLER and dedicated_value:
         # resolve config
+        config = cast("SingleControllerMasterConfig", config)
         megatron = config.policy.get("megatron_cfg")
         megatron_enabled = is_megatron_enabled(megatron)
         resources = value.get("resources")
@@ -201,27 +235,29 @@ def _check_resources(
 
         # policy nodes
         inference_nodes = inference.get("num_nodes") or 1
-        if cluster.num_nodes - value_nodes - inference_nodes < 1:
+        if policy_nodes - value_nodes - inference_nodes < 1:
             raise ValueError(
                 "cluster.num_nodes must leave at least one full policy node after "
-                "reserving generation and dedicated value nodes"
+                "reserving nodes for generation, the dedicated critic and any reward model."
             )
 
     # non-colocated generation
     # GRPO setup checks the remaining nodes after resolving teacher overrides and shared checkpoints.
-    if (
-        entrypoint != EntryPoint.SINGLE_CONTROLLER
-        and not colocated["enabled"]
-        and not grpo_teachers
-    ):
+    if not colocated["enabled"] and not grpo_teachers:
         # resolve config
         resources = colocated.get("resources") or {}
         nodes = resources.get("num_nodes")
         gpus = resources.get("gpus_per_node")
         path = "policy.generation.colocated.resources"
 
-        # shared node
-        if policy_nodes == 1:
+        # the single controller simulator can use every node for inference
+        if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+            if gpus is None:
+                raise ValueError(
+                    f"Non-colocated generation requires {path}.gpus_per_node."
+                )
+        elif policy_nodes == 1:
+            # shared node
             if gpus is None or gpus <= 0:
                 raise ValueError(
                     f"{path}.gpus_per_node must be explicitly set to a value > 0 "
@@ -239,7 +275,7 @@ def _check_resources(
                 raise ValueError(
                     "Not enough GPUs for training after reserving non-colocated generation resources. "
                     f"Got cluster.gpus_per_node={cluster.gpus_per_node}, "
-                    f"reward_gpus={cluster.gpus_per_node - policy_gpus}, "
+                    f"reward_gpus={reward_gpus}, "
                     f"{path}.gpus_per_node={gpus}, training_gpus={policy_gpus - gpus}."
                 )
         else:

@@ -68,7 +68,7 @@ def test_agent_override_leaves_unset_fields_to_the_run():
 
 
 def _check_agent_overrides(**kwargs):
-    grpo = GRPOConfig(**kwargs)
+    grpo = GRPOConfig(async_grpo=None, **kwargs)
     config = MasterConfig.model_construct(
         async_rl=AsyncRLConfig(),
         env={"should_use_nemo_gym": True},

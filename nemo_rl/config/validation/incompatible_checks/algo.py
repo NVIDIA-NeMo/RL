@@ -940,6 +940,18 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     opd_enabled = opd is not None and opd.enabled
     full = opd.full if opd_enabled else None
 
+    # legacy async settings
+    if grpo is not None and grpo.async_grpo is not None:
+        raise ValueError(
+            "SC requires `grpo.async_grpo: null`; use `async_rl.*` instead. "
+            "See docs/guides/single-controller.md#migrating-a-legacy-async-config."
+        )
+    if ppo is not None and ppo.async_ppo is not None:
+        raise ValueError(
+            "SC requires `ppo.async_ppo: null`; use `async_rl.*` instead. "
+            "See docs/guides/single-controller.md#migrating-a-legacy-async-config."
+        )
+
     # streaming chunk bounds
     if automodel_enabled and min_groups < 1:
         raise ValueError(

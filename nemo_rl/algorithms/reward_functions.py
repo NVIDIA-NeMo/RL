@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from typing import Optional, TypeVar
+from typing import Optional, TypeVar, cast
 
 import torch
 from pydantic import BaseModel, Field, PositiveInt
@@ -75,9 +75,6 @@ def apply_reward_shaping(
     # Apply stop properly penalty if configured
     if cfg.stop_properly_penalty_coef is not None:
         stop_properly_penalty_coef = cfg.stop_properly_penalty_coef
-        assert 0 <= stop_properly_penalty_coef <= 1, (
-            f"stop_properly_penalty_coef must be in [0, 1], got {stop_properly_penalty_coef}"
-        )
         combine = cfg.combine_stop_properly_and_overlong
         # Warn user that DAPO overlong parameters are ignored when stop_properly_penalty_coef is set
         ignored_params = []
@@ -126,20 +123,11 @@ def apply_reward_shaping(
         if not combine:
             return batch
 
-    # DAPO reward shaping requires overlong_buffer_length, overlong_buffer_penalty, and max_response_length to be set.
-    overlong_buffer_length = cfg.overlong_buffer_length
-    overlong_buffer_penalty = cfg.overlong_buffer_penalty
-    max_response_length = cfg.max_response_length
-    if (
-        overlong_buffer_length is None
-        or overlong_buffer_penalty is None
-        or max_response_length is None
-    ):
-        raise ValueError(
-            "Reward function is enabled but only DAPO reward shaping is currently supported. Please ensure overlong_buffer_length, overlong_buffer_penalty, and max_response_length are properly configured."
-        )
+    # Startup validation requires all three settings for the overlong penalty.
+    overlong_buffer_length = cast(int, cfg.overlong_buffer_length)
+    overlong_buffer_penalty = cast(float, cfg.overlong_buffer_penalty)
+    max_response_length = cast(int, cfg.max_response_length)
 
-    assert overlong_buffer_penalty >= 0, f"{overlong_buffer_penalty=} must be >=0"
     # Calculate the expected response length
     expected_response_length = max_response_length - overlong_buffer_length
 

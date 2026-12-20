@@ -100,11 +100,15 @@ from nemo_rl.algorithms.single_controller_utils.simulator import (
     validate_simulator_config,
 )
 from nemo_rl.algorithms.utils import set_seed
+from nemo_rl.config import EntryPoint
 from nemo_rl.config.utils import (
     get_algo_config,
-    get_required_env_names,
+    get_inference_resources,
+    get_reward_model_config,
+    get_reward_model_reservation,
     is_ppo_run,
     rollout_snapshots_enabled,
+    uses_reward_model,
 )
 from nemo_rl.data import DataConfig, ResponseDatasetConfig
 from nemo_rl.data.captured_media import media_capture_family
@@ -594,14 +598,9 @@ def _build_inference_only_cluster(
             "An inference-only cluster needs policy.generation.colocated.enabled="
             "false: colocated generation is sized by the training cluster it shares."
         )
-    inference_resources = generation_config["colocated"]["resources"]
-    inference_gpus_per_node = inference_resources["gpus_per_node"]
-    if inference_gpus_per_node is None:
-        raise ValueError(
-            "Non-colocated generation requires "
-            "policy.generation.colocated.resources.gpus_per_node."
-        )
-    inference_nodes = inference_resources["num_nodes"] or 1
+    inference_nodes, inference_gpus_per_node = get_inference_resources(
+        generation_config
+    )
     segment_size = cluster_config.segment_size
 
     inference_constraints = None
@@ -640,61 +639,6 @@ def _build_inference_only_cluster(
     return inference_cluster
 
 
-def _reward_model_reservation(master_config: MasterConfig) -> tuple[int, int]:
-    """Return the (whole nodes, GPUs on the shared node) the reward-model env claims.
-
-    ``RewardModelEnvironment`` builds its own ``RayVirtualCluster`` from
-    ``env.reward_model.resources``, and on the native path ``setup_response_data``
-    constructs it before the student clusters exist. The student clusters must
-    leave those GPUs free, or each side waits on a placement group the other
-    holds. Same split as legacy GRPO setup: on one node the reward model shares
-    the node with the student; on more, it takes whole nodes. NeMo-Gym runs build
-    no native environments, so they reserve nothing.
-    """
-    env_names = get_required_env_names(master_config.data)
-    if "reward_model" not in env_names or should_use_nemo_gym(master_config):
-        return 0, 0
-    resources = master_config.env["reward_model"]["resources"]
-    rm_nodes = resources["num_nodes"]
-    rm_gpus_per_node = resources["gpus_per_node"]
-    if rm_nodes <= 0 or rm_gpus_per_node <= 0:
-        raise ValueError(
-            "env.reward_model.resources requires positive num_nodes and "
-            f"gpus_per_node; got num_nodes={rm_nodes}, gpus_per_node={rm_gpus_per_node}."
-        )
-    if rm_gpus_per_node > master_config.cluster.gpus_per_node:
-        raise ValueError(
-            f"env.reward_model.resources.gpus_per_node={rm_gpus_per_node} exceeds "
-            f"cluster.gpus_per_node={master_config.cluster.gpus_per_node}."
-        )
-    # SC scores one sample at a time, so extra DP copies add no throughput.
-    # Read parallel sizes like setup_distributed so this matches the worker.
-    automodel_cfg = master_config.env["reward_model"]["automodel_cfg"]
-    model_parallel_size = (
-        automodel_cfg.get("tensor_parallel_size", 1)
-        * automodel_cfg.get("context_parallel_size", 1)
-        * automodel_cfg["pipeline_parallel_size"]
-    )
-    rm_dp_size = rm_nodes * rm_gpus_per_node // model_parallel_size
-    if rm_dp_size > 1:
-        raise ValueError(
-            f"env.reward_model would run {rm_dp_size} data-parallel copies "
-            f"({rm_nodes * rm_gpus_per_node} GPUs / tensor x context x pipeline "
-            f"parallel size {model_parallel_size}). SingleController scores one "
-            "sample at a time, so extra copies add no throughput. Give the reward "
-            "model one GPU, or spread it with automodel_cfg.tensor_parallel_size, "
-            "context_parallel_size or pipeline_parallel_size."
-        )
-    if master_config.cluster.num_nodes == 1:
-        if rm_nodes != 1:
-            raise ValueError(
-                f"env.reward_model.resources.num_nodes={rm_nodes} exceeds "
-                "cluster.num_nodes=1."
-            )
-        return 0, rm_gpus_per_node
-    return rm_nodes, 0
-
-
 def _dedicated_value_node_count(master_config: MasterConfig) -> int:
     """Return the nodes a dedicated PPO critic takes, or 0 when it shares the trainer's."""
     if not dedicated_value_enabled(master_config):
@@ -702,38 +646,6 @@ def _dedicated_value_node_count(master_config: MasterConfig) -> int:
     value_config = master_config.value
     assert value_config is not None, "dedicated value resources need a value config"
     return cast(int, value_config["resources"].num_nodes)
-
-
-def _student_room(master_config: MasterConfig) -> tuple[int, int]:
-    """Return (student nodes, GPUs per student node) left after teachers, value and reward model.
-
-    Raises if nothing is left. Pure config arithmetic, so setup runs it before it
-    loads data or starts environments, and ``_build_clusters`` sizes the student
-    clusters from it.
-    """
-    cluster_config = master_config.cluster
-    num_nodes = cluster_config.num_nodes
-    gpus_per_node = cluster_config.gpus_per_node
-    teacher_nodes = _non_colocated_teacher_node_count(master_config)
-    value_nodes = _dedicated_value_node_count(master_config)
-    rm_nodes, rm_gpus_per_node = _reward_model_reservation(master_config)
-    policy_nodes = num_nodes - teacher_nodes - value_nodes - rm_nodes
-    if policy_nodes <= 0:
-        raise ValueError(
-            "cluster.num_nodes must leave at least one node for the student after "
-            f"reserving {teacher_nodes} non-colocated teacher node(s), "
-            f"{value_nodes} value node(s) and {rm_nodes} reward-model node(s); "
-            f"got cluster.num_nodes={num_nodes}."
-        )
-    # GPUs of the shared node left to the student (only nonzero with one node).
-    student_gpus_per_node = gpus_per_node - rm_gpus_per_node
-    if student_gpus_per_node <= 0:
-        raise ValueError(
-            f"cluster.gpus_per_node={gpus_per_node} leaves no GPU for the student "
-            f"after reserving env.reward_model.resources.gpus_per_node="
-            f"{rm_gpus_per_node} on the same node."
-        )
-    return policy_nodes, student_gpus_per_node
 
 
 def _build_clusters(
@@ -748,8 +660,8 @@ def _build_clusters(
 
     Colocated (Megatron generation only) shares one cluster for policy and generation;
     other backends split nodes into training and inference clusters. Dedicated value
-    resources reserve a third cluster. A reward-model environment's GPUs are left
-    out; see ``_reward_model_reservation``.
+    resources reserve a third cluster. The native reward model claims its own
+    GPUs during environment setup, so leave those out of the student clusters.
     """
     cluster_config = master_config.cluster
     generation_config = master_config.policy["generation"]
@@ -761,7 +673,17 @@ def _build_clusters(
     port_range_high = cluster_config.master_port_range_high
     dedicated_value = dedicated_value_enabled(master_config)
     value_nodes = _dedicated_value_node_count(master_config)
-    policy_nodes, student_gpus_per_node = _student_room(master_config)
+    teacher_nodes = _non_colocated_teacher_node_count(master_config)
+    reward_model = (
+        get_reward_model_config(master_config)
+        if uses_reward_model(master_config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        else None
+    )
+    rm_nodes, rm_gpus_per_node = get_reward_model_reservation(
+        reward_model, cluster_config.num_nodes
+    )
+    policy_nodes = cluster_config.num_nodes - teacher_nodes - value_nodes - rm_nodes
+    student_gpus_per_node = gpus_per_node - rm_gpus_per_node
 
     # Worker groups sharing the training GPUs: the policy, plus the critic on
     # the PPO path.
@@ -797,14 +719,9 @@ def _build_clusters(
         return cluster, cluster, None, teacher_topology
 
     # Non-colocated: split node into train + inference clusters.
-    inference_resources = generation_config["colocated"]["resources"]
-    inference_gpus_per_node = inference_resources["gpus_per_node"]
-    if inference_gpus_per_node is None:
-        raise ValueError(
-            "Non-colocated generation requires "
-            "policy.generation.colocated.resources.gpus_per_node."
-        )
-    inference_nodes = inference_resources["num_nodes"] or 1
+    inference_nodes, inference_gpus_per_node = get_inference_resources(
+        generation_config
+    )
     if policy_nodes == 1:
         train_gpus_per_node = student_gpus_per_node - inference_gpus_per_node
         train_nodes = 1
@@ -1727,10 +1644,6 @@ def setup_single_controller(
     if simulator is not None:
         validate_simulator_config(master_config, simulator)
     no_op_trainer = simulator is not None and simulator.uses_no_op_trainer
-    if not no_op_trainer:
-        # Fail on GPU budgets that cannot fit before loading data or starting
-        # environments (a reward-model env claims its GPUs as soon as it starts).
-        _student_room(master_config)
 
     generation_config = master_config.policy["generation"]
     # Normalize the optional request count once before partitions/workers start.
@@ -1810,10 +1723,6 @@ def setup_single_controller(
                 UserWarning,
                 stacklevel=2,
             )
-
-    assert generation_config is not None, (
-        "single_controller_utils.setup requires policy.generation in master_config"
-    )
 
     telemetry_interval_s = master_config.rollout_checkpointing.telemetry_interval_s
     if telemetry_interval_s is not None:

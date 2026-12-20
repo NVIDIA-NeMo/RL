@@ -156,24 +156,6 @@ def _load_config(
     )
     print("Applied CLI overrides")
 
-    if is_ppo_run(master_config):
-        legacy_async_block = "ppo.async_ppo"
-        legacy_async = master_config.ppo.async_ppo
-    else:
-        legacy_async_block = "grpo.async_grpo"
-        legacy_async = master_config.grpo.async_grpo
-    if legacy_async is not None:
-        raise ValueError(
-            f"SC requires `{legacy_async_block}: null`; use `async_rl.*` instead. "
-            "See docs/guides/single-controller.md#migrating-a-legacy-async-config."
-        )
-
-    dp_cfg = master_config.data_plane
-    if not dp_cfg["enabled"]:
-        raise ValueError(
-            "The SingleController entrypoints require data_plane.enabled=true. "
-            "Use examples/run_grpo.py for the legacy / sync paths."
-        )
     return master_config
 
 
@@ -190,9 +172,6 @@ def _configure_generation(
         tokenizer: Tokenizer used by the policy.
         simulator: The simulator config, or None on a training run.
     """
-    assert config.policy["generation"] is not None, (
-        "A generation config is required for SC-driven async GRPO"
-    )
     if simulator is None:
         has_refit_draft_weights = draft_refit_enabled(config.policy.get("draft"))
         megatron_cfg = config.policy.get("megatron_cfg") or {}

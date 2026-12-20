@@ -43,6 +43,10 @@ from tests.unit.algorithms.utils import create_mock_batch_with_responses
 
 
 def _check_rewards(algo: GRPOConfig | PPOConfig) -> None:
+    if isinstance(algo, GRPOConfig):
+        algo.async_grpo = None
+    else:
+        algo.async_ppo = None
     config = MasterConfig.model_construct(
         async_rl=AsyncRLConfig(),
         checkpointing=CheckpointingConfig.model_construct(
@@ -447,35 +451,6 @@ def test_reward_shaping_disabled_does_not_save_unshaped_reward():
     assert "unshaped_total_reward" not in result_batch
 
 
-def test_reward_shaping_missing_config_values():
-    """Test that missing required DAPO config values raise ValueError."""
-    batch = create_mock_batch_with_responses(
-        num_samples=1, response_lengths=[20], initial_rewards=[1.0]
-    )
-
-    config = RewardShapingConfig(
-        enabled=False,
-        overlong_buffer_penalty=0.1,
-        max_response_length=25,
-    )
-    config.enabled = True
-
-    with pytest.raises(ValueError, match="DAPO reward shaping is currently supported"):
-        apply_reward_shaping(batch, config)
-
-    config.overlong_buffer_length = 5
-    config.overlong_buffer_penalty = None
-
-    with pytest.raises(ValueError, match="DAPO reward shaping is currently supported"):
-        apply_reward_shaping(batch, config)
-
-    config.overlong_buffer_penalty = 0.1
-    config.max_response_length = None
-
-    with pytest.raises(ValueError, match="DAPO reward shaping is currently supported"):
-        apply_reward_shaping(batch, config)
-
-
 def test_reward_shaping_missing_assistant_response():
     """Test that missing assistant response raises assertion error."""
     # Create a batch with only user messages (no assistant responses)
@@ -661,25 +636,13 @@ def test_stop_properly_penalty_boundary_coefs():
     assert torch.allclose(result["total_reward"], torch.tensor([1.0, 0.5]), atol=1e-6)
 
 
-def test_stop_properly_penalty_error_cases():
-    """Test error handling for invalid coef and missing truncated field."""
+def test_stop_properly_penalty_requires_truncated_field():
     batch = create_mock_batch_with_responses(
         num_samples=2, response_lengths=[10, 20], initial_rewards=[1.0, 0.5]
     )
 
-    # Missing truncated field
     config = RewardShapingConfig(enabled=True, stop_properly_penalty_coef=0.5)
     with pytest.raises(AssertionError, match="truncated field not found"):
-        apply_reward_shaping(batch, config)
-
-    # Invalid coef values
-    batch["truncated"] = torch.tensor([False, True])
-    config.stop_properly_penalty_coef = -0.1
-    with pytest.raises(AssertionError, match="stop_properly_penalty_coef must be in"):
-        apply_reward_shaping(batch, config)
-
-    config.stop_properly_penalty_coef = 1.5
-    with pytest.raises(AssertionError, match="stop_properly_penalty_coef must be in"):
         apply_reward_shaping(batch, config)
 
 

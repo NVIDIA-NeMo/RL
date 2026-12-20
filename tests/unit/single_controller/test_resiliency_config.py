@@ -102,6 +102,7 @@ def _master_config(*, num_prompts_per_step: int = 8, **async_kwargs) -> MasterCo
             **async_kwargs,
         ),
         grpo=GRPOConfig.model_construct(
+            async_grpo=None,
             val_period=0,
             num_prompts_per_step=num_prompts_per_step,
             num_generations_per_prompt=4,

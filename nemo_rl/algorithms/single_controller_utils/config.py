@@ -1176,13 +1176,11 @@ def resolve_ppo_chunk_alignment(
     master_config: MasterConfig, policy_dp: int, value_dp: int
 ) -> tuple[int, int]:
     """Validate PPO batch alignment and return sampler group and tail multiples."""
-    if not is_ppo_run(master_config):
+    ppo_config = master_config.ppo
+    if ppo_config is None:
         return 1, 0
     value_config = master_config.value
-    if value_config is None:
-        raise ValueError("PPO requires a value model configuration")
-    ppo_config = master_config.ppo
-    assert ppo_config is not None
+    assert value_config is not None
     min_groups = master_config.async_rl.min_groups_for_streaming_train
     min_remaining_groups = (
         (min_groups + 1) // 2 if min_groups < ppo_config.num_prompts_per_step else 0

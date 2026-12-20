@@ -74,12 +74,15 @@ from nemo_rl.algorithms.utils import (
     print_performance_metrics,
     set_seed,
 )
+from nemo_rl.config import EntryPoint
 from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
 from nemo_rl.config.utils import (
     get_grpo_batch_sizes,
     get_inference_resources,
-    get_required_env_names,
+    get_reward_model_config,
+    get_reward_model_reservation,
     skip_policy_logprob,
+    uses_reward_model,
 )
 from nemo_rl.data import DataConfig
 from nemo_rl.data.collate_fn import rl_collate_fn
@@ -812,9 +815,6 @@ def setup(
     print("\n▶ Setting up compute cluster...", flush=True)
     colocated_inference = generation_config["colocated"]["enabled"]
 
-    env_name_list = get_required_env_names(data_config)
-    rm_env_enabled = "reward_model" in env_name_list
-
     # NeMo Gym is initialized inside setup() (rather than by the caller) so its
     # spinup can overlap with vLLM model loading via deferred model load.
     nemo_gym_actor = None
@@ -859,18 +859,13 @@ def setup(
     # Topology of nodes left over after policy/inference placement; non-colocated
     # OPD teachers are placed within it so their collectives stay on NVLink.
     teacher_segment_topology: Optional[dict[str, tuple[str, int]]] = None
-    if rm_env_enabled:
-        rm_resource = env_configs["reward_model"]["resources"]
-        rm_nodes = rm_resource["num_nodes"]
-        rm_gpus_per_node = rm_resource["gpus_per_node"]
-    else:
-        rm_nodes = 0
-        rm_gpus_per_node = 0
-
-    if total_nodes == 1:
-        policy_nodes = total_nodes
-    else:
-        policy_nodes = total_nodes - rm_nodes
+    reward_model = (
+        get_reward_model_config(master_config)
+        if uses_reward_model(master_config, entrypoint=EntryPoint.GRPO)
+        else None
+    )
+    rm_nodes, rm_gpus_per_node = get_reward_model_reservation(reward_model, total_nodes)
+    policy_nodes = total_nodes - rm_nodes
 
     # Reserve nodes for non-colocated OPD teachers so training doesn't claim them.
     opd_teacher_nodes = 0
@@ -900,10 +895,7 @@ def setup(
         )
 
     if colocated_inference:
-        if total_nodes == 1:
-            policy_gpus_per_node = cluster_config.gpus_per_node - rm_gpus_per_node
-        else:
-            policy_gpus_per_node = cluster_config.gpus_per_node
+        policy_gpus_per_node = cluster_config.gpus_per_node - rm_gpus_per_node
 
         node_resource_constraints, policy_remaining_ids, policy_topology = (
             prepare_segment_topology(segment_size, policy_nodes)
@@ -944,7 +936,7 @@ def setup(
         train_nodes = policy_nodes
 
         inference_nodes, inference_gpus_per_node = get_inference_resources(
-            generation_config, policy_nodes
+            generation_config
         )
 
         if policy_nodes == 1:
@@ -966,18 +958,14 @@ def setup(
                     f"but got {configured_nodes}."
                 )
 
-            # If total_nodes == 1, reward model is also on the same node; otherwise it's on a different node
-            reward_gpus_to_subtract = (
-                rm_gpus_per_node if total_nodes == 1 and rm_env_enabled else 0
-            )
-            train_gpus_per_node -= inference_gpus_per_node + reward_gpus_to_subtract
+            train_gpus_per_node -= inference_gpus_per_node + rm_gpus_per_node
             if enable_opd_teachers:
                 assert train_gpus_per_node > 0, (
                     "No enough GPUs for training, "
                     f"train_gpus_per_node:{train_gpus_per_node} = cluster_config.gpus_per_node:{cluster_config.gpus_per_node} - inference_gpus_per_node:{inference_gpus_per_node}"
                     + (
                         f" - rm_gpus_per_node:{rm_gpus_per_node}"
-                        if total_nodes == 1 and rm_env_enabled
+                        if rm_gpus_per_node
                         else ""
                     )
                 )

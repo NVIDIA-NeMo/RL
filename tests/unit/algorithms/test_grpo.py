@@ -8166,7 +8166,7 @@ class TestValidateFunction:
             checkpointing=config.checkpointing,
             data_plane={"enabled": True, "impl": "transfer_queue", "backend": "simple"},
             policy=config.policy,
-            grpo=config.grpo,
+            grpo=config.grpo.model_copy(update={"async_grpo": None}),
             loss_fn=config.loss_fn,
             env=config.env,
             async_rl=AsyncRLConfig(

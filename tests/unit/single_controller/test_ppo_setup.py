@@ -147,7 +147,9 @@ def _make_master_config(
         },
         grpo=None
         if ppo is not None
-        else GRPOConfig.model_construct(max_num_steps=max_num_steps, **_STEP_CONFIG),
+        else GRPOConfig.model_construct(
+            async_grpo=None, max_num_steps=max_num_steps, **_STEP_CONFIG
+        ),
         policy={
             "train_global_batch_size": _GLOBAL_BATCH_SIZE,
             "train_micro_batch_size": 1,
@@ -158,7 +160,10 @@ def _make_master_config(
             "generation": {
                 "backend": "vllm",
                 "vllm_cfg": {"http_api_server_count": 1},
-                "colocated": {"enabled": False, "resources": {}},
+                "colocated": {
+                    "enabled": False,
+                    "resources": {"gpus_per_node": 8, "num_nodes": 1},
+                },
             },
         },
         checkpointing=CheckpointingConfig(
@@ -188,7 +193,9 @@ def _ppo_master_config(**kwargs) -> MasterConfig:
     kwargs.setdefault(
         "ppo",
         PPOConfig.model_construct(
-            max_num_steps=kwargs.get("max_num_steps", 100), **_STEP_CONFIG
+            async_ppo=None,
+            max_num_steps=kwargs.get("max_num_steps", 100),
+            **_STEP_CONFIG,
         ),
     )
     kwargs.setdefault(
@@ -285,6 +292,12 @@ def test_single_controller_real_quant_uses_shared_validation(make_config) -> Non
 
 
 class TestPPOValidation:
+    def test_rejects_legacy_async_ppo(self):
+        mc = _ppo_master_config()
+        mc.ppo.async_ppo = PPOConfig().async_ppo
+        with pytest.raises(ValueError, match="ppo.async_ppo: null"):
+            check_single_controller_compatibility(mc)
+
     def test_megatron_critic_requires_sequence_packing(self):
         mc = _ppo_master_config(megatron_enabled=True)
         mc.value["megatron_cfg"]["context_parallel_size"] = 2
@@ -305,6 +318,7 @@ class TestPPOValidation:
             ("missing_resources", "value.resources.num_nodes >= 1"),
             ("partial_generation_node", "generation to use full nodes"),
             ("no_policy_node", "at least one full policy node"),
+            ("reward_model_node", "at least one full policy node"),
         ],
     )
     def test_rejects_invalid_dedicated_value_layout(
@@ -330,6 +344,12 @@ class TestPPOValidation:
             del mc.value["resources"]
         elif invalid_setting == "partial_generation_node":
             mc.policy["generation"]["colocated"]["resources"]["gpus_per_node"] = 4
+        elif invalid_setting == "reward_model_node":
+            mc.data["train"] = [{"env_name": "reward_model"}]
+            mc.env["reward_model"] = {
+                "resources": {"num_nodes": 1, "gpus_per_node": 8},
+                "automodel_cfg": {"tensor_parallel_size": 8},
+            }
         else:
             mc.cluster = ClusterConfig(num_nodes=2, gpus_per_node=8)
 

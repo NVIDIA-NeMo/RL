@@ -297,7 +297,7 @@ def test_unsupported_combinations_are_rejected(normalization: str, term: str) ->
     cfg, extra = _loss_config(normalization, term)
     config = MasterConfig.model_construct(
         async_rl=AsyncRLConfig(),
-        grpo=GRPOConfig(adv_estimator={"name": "opd"}),
+        grpo=GRPOConfig(async_grpo=None, adv_estimator={"name": "opd"}),
         policy={"megatron_cfg": {"enabled": True}, "generation": {"temperature": 1.0}},
         loss_fn=cfg,
         on_policy_distillation=OnPolicyDistillationConfig(

@@ -217,7 +217,10 @@ def _make_master_config(
         "backend": backend,
         "vllm_cfg": {"http_api_server_count": 1},
         "top_logprobs": 0,
-        "colocated": {"enabled": colocated, "resources": {}},
+        "colocated": {
+            "enabled": colocated,
+            "resources": {"gpus_per_node": 8, "num_nodes": 1},
+        },
     }
     policy_config: dict = {
         "train_global_batch_size": num_prompts_per_step * 2,
@@ -251,6 +254,7 @@ def _make_master_config(
             "train": [{"env_name": "math"}],
         },
         grpo=GRPOConfig.model_construct(
+            async_grpo=None,
             seed=42,
             max_num_steps=max_num_steps,
             max_num_epochs=max_num_epochs,
@@ -851,6 +855,7 @@ def test_build_clusters_leaves_reward_model_gpus(
         "gpus_per_node": inference_gpus_per_node,
         "num_nodes": inference_nodes,
     }
+    check_cross_section(master_config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     monkeypatch.setattr(sc_setup_mod, "RayVirtualCluster", _RecordingCluster)
 
     train_cluster, inference_cluster, _, _ = sc_setup_mod._build_clusters(master_config)
@@ -920,21 +925,20 @@ def test_build_clusters_leaves_reward_model_gpus_colocated(monkeypatch):
 @pytest.mark.parametrize(
     ("num_nodes", "rm_resources", "match"),
     [
-        (1, {"num_nodes": 1, "gpus_per_node": 8}, "leaves no GPU for the student"),
-        (2, {"num_nodes": 2, "gpus_per_node": 8}, "2 reward-model node"),
+        (1, {"num_nodes": 1, "gpus_per_node": 8}, "policy_gpus=0"),
+        (2, {"num_nodes": 2, "gpus_per_node": 8}, "policy_nodes=0"),
     ],
     ids=["rm_takes_the_node", "rm_takes_every_node"],
 )
-def test_build_clusters_rejects_reward_model_leaving_no_student_room(
-    monkeypatch, num_nodes, rm_resources, match
+def test_config_rejects_reward_model_leaving_no_student_room(
+    num_nodes, rm_resources, match
 ):
     master_config = _reward_model_master_config(
         num_nodes=num_nodes, gpus_per_node=8, rm_resources=rm_resources
     )
-    monkeypatch.setattr(sc_setup_mod, "RayVirtualCluster", _RecordingCluster)
 
     with pytest.raises(ValueError, match=match):
-        sc_setup_mod._build_clusters(master_config)
+        check_cross_section(master_config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize(
@@ -948,17 +952,14 @@ def test_build_clusters_rejects_reward_model_leaving_no_student_room(
     ],
     ids=["zero_nodes", "zero_gpus", "more_gpus_than_a_node", "multi_node_on_one_node"],
 )
-def test_build_clusters_rejects_invalid_reward_model_resources(
-    monkeypatch, num_nodes, rm_resources, match
-):
-    """Resources the reward-model env could never place fail at setup, not after a 180s wait."""
+def test_config_rejects_invalid_reward_model_resources(num_nodes, rm_resources, match):
+    """Resources the reward-model env could never place fail during validation."""
     master_config = _reward_model_master_config(
         num_nodes=num_nodes, gpus_per_node=8, rm_resources=rm_resources
     )
-    monkeypatch.setattr(sc_setup_mod, "RayVirtualCluster", _RecordingCluster)
 
     with pytest.raises(ValueError, match=match):
-        sc_setup_mod._build_clusters(master_config)
+        check_cross_section(master_config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize(
@@ -987,8 +988,8 @@ def test_build_clusters_rejects_invalid_reward_model_resources(
     ],
     ids=["two_copies_on_one_node", "half_node_tp_on_dedicated_node"],
 )
-def test_build_clusters_rejects_data_parallel_reward_model(
-    monkeypatch, num_nodes, rm_resources, rm_parallel
+def test_config_rejects_data_parallel_reward_model(
+    num_nodes, rm_resources, rm_parallel
 ):
     """SC scores one sample at a time, so data-parallel reward-model copies are rejected."""
     master_config = _reward_model_master_config(
@@ -997,33 +998,46 @@ def test_build_clusters_rejects_data_parallel_reward_model(
         rm_resources=rm_resources,
         rm_parallel=rm_parallel,
     )
-    monkeypatch.setattr(sc_setup_mod, "RayVirtualCluster", _RecordingCluster)
 
     with pytest.raises(ValueError, match="would run 2 data-parallel copies"):
-        sc_setup_mod._build_clusters(master_config)
+        check_cross_section(master_config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize(
-    ("rm_resources", "match"),
-    [
-        ({"num_nodes": 1, "gpus_per_node": 16}, "exceeds cluster.gpus_per_node=8"),
-        ({"num_nodes": 1, "gpus_per_node": 8}, "leaves no GPU for the student"),
-    ],
-    ids=["more_gpus_than_the_node", "rm_takes_the_whole_node"],
+    "entrypoint", [EntryPoint.GRPO, EntryPoint.PPO, EntryPoint.SINGLE_CONTROLLER]
 )
-def test_setup_rejects_reward_model_budget_before_starting_anything(
-    patched_factories, rm_resources, match
-):
-    """Bad reward-model GPU budgets fail before data loads or the env starts."""
-    master_config = _reward_model_master_config(
-        num_nodes=1, gpus_per_node=8, rm_resources=rm_resources
+def test_reward_model_must_fit_on_cluster_nodes(entrypoint):
+    config = _reward_model_master_config(
+        num_nodes=2, gpus_per_node=4, rm_resources={"num_nodes": 1, "gpus_per_node": 8}
     )
+    with pytest.raises(ValueError, match="exceeds cluster.gpus_per_node=4"):
+        check_cross_section(config, entrypoint=entrypoint)
 
-    with pytest.raises(ValueError, match=match):
-        setup_single_controller(master_config, MagicMock(pad_token_id=0))
 
-    patched_factories["setup_response_data"].assert_not_called()
-    patched_factories["_build_clusters"].assert_not_called()
+def test_reward_model_requires_positive_parallel_sizes():
+    config = _reward_model_master_config(
+        num_nodes=2,
+        gpus_per_node=8,
+        rm_resources={"num_nodes": 1, "gpus_per_node": 1},
+        rm_parallel={"tensor_parallel_size": 0},
+    )
+    with pytest.raises(ValueError, match="parallel sizes must be positive"):
+        check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+def test_non_colocated_generation_requires_explicit_gpu_count():
+    config = _make_master_config()
+    config.policy["generation"]["colocated"]["resources"]["gpus_per_node"] = None
+    with pytest.raises(ValueError, match="colocated.resources.gpus_per_node"):
+        check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+def test_simulator_can_allocate_every_node_to_inference():
+    config = _make_master_config()
+    config.policy["generation"]["colocated"]["resources"]["num_nodes"] = (
+        config.cluster.num_nodes
+    )
+    check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_build_clusters_ignores_reward_model_config_no_dataset_uses(monkeypatch):
@@ -1065,7 +1079,8 @@ def test_build_clusters_reserves_nothing_for_reward_model_on_nemo_gym(monkeypatc
         "gpus_per_node": 1,
         "num_nodes": 1,
     }
-    monkeypatch.setattr(sc_setup_mod, "should_use_nemo_gym", lambda _: True)
+    master_config.env["should_use_nemo_gym"] = True
+    check_cross_section(master_config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     monkeypatch.setattr(sc_setup_mod, "RayVirtualCluster", _RecordingCluster)
 
     train_cluster, _, _, _ = sc_setup_mod._build_clusters(master_config)
@@ -1642,6 +1657,12 @@ class TestSetup:
         patched_factories["fake_policy"].run_all_workers_single_data.assert_any_call(
             "validate_sc_lora"
         )
+
+    def test_rejects_legacy_async_grpo(self):
+        mc = _make_master_config(megatron_enabled=True)
+        mc.grpo.async_grpo = GRPOConfig().async_grpo
+        with pytest.raises(ValueError, match="grpo.async_grpo: null"):
+            check_single_controller_compatibility(mc)
 
     def test_accepts_null_legacy_async_grpo(self):
         mc = _make_master_config(megatron_enabled=True)
@@ -7040,7 +7061,7 @@ def _forest_ppo_config(mc, **adv_estimator):
     # Only fields PPOConfig declares, so GRPO-only fields cannot mask a bug.
     fields = {k: v for k, v in dict(mc.grpo).items() if k in PPOConfig.model_fields}
     mc.ppo = PPOConfig.model_construct(
-        **(fields | {"adv_estimator": GAEConfig(**adv_estimator)})
+        async_ppo=None, **(fields | {"adv_estimator": GAEConfig(**adv_estimator)})
     )
     mc.grpo = None
     mc.value = copy.deepcopy(mc.policy)
