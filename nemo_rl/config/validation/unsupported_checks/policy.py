@@ -71,7 +71,6 @@ def _check_automodel(
     if entrypoint == EntryPoint.SINGLE_CONTROLLER and path == "policy":
         unsupported = {
             "policy.sequence_packing.enabled": packing_enabled,
-            "policy.dynamic_batching.enabled": policy["dynamic_batching"]["enabled"],
             "policy.automodel_cfg.tensor_parallel_size": (
                 automodel["tensor_parallel_size"] != 1
             ),
@@ -101,7 +100,7 @@ def _check_automodel(
             raise_unsupported_feature(
                 feature=", ".join(enabled),
                 condition="using an Automodel policy with SingleController",
-                suggestion="use full-parameter text training in bf16 or fp32 with fixed microbatches and TP=1; disable router replay when CP>1 or the generation backend is not vLLM.",
+                suggestion="use full-parameter text training in bf16 or fp32 with TP=1. Disable router replay when CP>1 or the generation backend is not vLLM.",
             )
 
     # sft v2 policy backend

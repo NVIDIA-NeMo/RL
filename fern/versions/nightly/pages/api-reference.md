@@ -19,6 +19,10 @@ This API reference documents the public Python interfaces of NeMo RL. It is gene
       <td>Training algorithms (GRPO, PPO, DPO, SFT, reward modeling, and distillation), their loss functions, and advantage estimators</td>
     </tr>
     <tr>
+      <td style={{ whiteSpace: 'nowrap' }}><code>nemo_rl.config</code></td>
+      <td>Configuration validation, entrypoints, and checks for outdated settings and unsupported features</td>
+    </tr>
+    <tr>
       <td style={{ whiteSpace: 'nowrap' }}><code>nemo_rl.data</code></td>
       <td>Datasets, processors, chat templates, collation, and dataloaders</td>
     </tr>
