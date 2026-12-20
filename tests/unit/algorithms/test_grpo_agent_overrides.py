@@ -71,6 +71,7 @@ def _check_agent_overrides(**kwargs):
     grpo = GRPOConfig(**kwargs)
     config = MasterConfig.model_construct(
         async_rl=AsyncRLConfig(),
+        env={"should_use_nemo_gym": True},
         checkpointing=CheckpointingConfig.model_construct(
             enabled=False, metric_name=None
         ),

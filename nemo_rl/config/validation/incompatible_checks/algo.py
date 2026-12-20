@@ -30,6 +30,7 @@ from nemo_rl.config.utils import (
     is_megatron_enabled,
     is_validation_enabled,
     skip_policy_logprob,
+    skip_reference_logprob,
 )
 from nemo_rl.data.energon.config import EnergonSourceConfig
 from nemo_rl.data.packing import PackingAlgorithm
@@ -780,6 +781,12 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     megatron = policy.get("megatron_cfg")
     megatron_enabled = is_megatron_enabled(megatron)
     generation = policy["generation"]
+    router_replay = policy.get("router_replay")
+    router_replay_enabled = bool(router_replay and router_replay.get("enabled"))
+    token_capture = config.token_capture
+    forest = token_capture.forest
+    env = get_env_config(config)
+    enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
     score_centering = loss_fn.score_centering
     replay = generation.get("sampler_replay")
     replay_enabled = replay is not None and replay.enabled
@@ -936,7 +943,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     if (
         grpo is not None
         and grpo.agent_overrides is not None
-        and not config.token_capture.enabled
+        and not token_capture.enabled
     ):
         raise ValueError(
             "grpo.agent_overrides requires token_capture.enabled=true on "
@@ -1097,7 +1104,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             raise ValueError(
                 "SingleController MOPD currently requires on_policy_distillation.non_colocated_teachers.enabled=true."
             )
-        if not config.env.get("should_use_nemo_gym"):
+        if not enable_nemo_gym:
             raise ValueError(
                 "on_policy_distillation requires env.should_use_nemo_gym=true for teacher routing."
             )
@@ -1105,6 +1112,80 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             raise ValueError(
                 "on_policy_distillation.teacher_model_by_agent_name must contain at least one teacher mapping."
             )
+
+    # multimodal critic
+    if ppo is not None and policy.get("is_vlm") and value is not None:
+        if not policy.get("model_name") or not value.get("model_name"):
+            raise ValueError(
+                "Multimodal PPO requires model_name for both the policy and critic."
+            )
+
+    # megatron router replay
+    if (
+        router_replay_enabled
+        and generation["backend"] == "megatron"
+        and not token_capture.enabled
+    ):
+        raise ValueError(
+            "Megatron router replay requires token_capture.enabled=true so "
+            "MInf routing indices can be joined with Gym lineage"
+        )
+
+    # deferred routed experts
+    if token_capture.defer_routed_experts_to_policy:
+        if not token_capture.enabled:
+            raise ValueError(
+                "token_capture.defer_routed_experts_to_policy requires token_capture.enabled=true"
+            )
+        if not router_replay_enabled:
+            raise ValueError(
+                "token_capture.defer_routed_experts_to_policy requires policy.router_replay.enabled=true"
+            )
+
+    # token capture
+    if token_capture.enabled and not enable_nemo_gym:
+        raise ValueError(
+            "token_capture.enabled requires the NeMo-Gym rollout path "
+            "(env.should_use_nemo_gym=true)."
+        )
+
+    # forest
+    if forest.enabled:
+        if not token_capture.enabled:
+            raise ValueError(
+                "token_capture.forest.enabled requires token_capture.enabled=true"
+            )
+
+        # rewritten history
+        if forest.invalidate_rewritten_history:
+            gym = env.get("nemo_gym") if env else None
+            if gym and not gym.get("shards"):
+                # nemo_gym imports config through models.generation
+                from nemo_rl.environments.nemo_gym import (
+                    validate_rewritten_history_compaction,
+                )
+
+                validate_rewritten_history_compaction(gym)
+
+        # fixed microbatch sizes
+        logprobs_required = not (
+            skip_policy_logprob(loss_fn, algo) and skip_reference_logprob(loss_fn, algo)
+        )
+        for path, model in (("policy", policy), ("value", value)):
+            if model is None:
+                continue
+            packing = model.get("sequence_packing")
+            if packing and packing["enabled"]:
+                continue
+            sizes: list[int | None] = [model.get("train_micro_batch_size")]
+            if (path == "policy" and logprobs_required) or (
+                path == "value" and "logprob_batch_size" in model
+            ):
+                sizes.append(model.get("logprob_batch_size"))
+            if any(type(size) is not int or size < 1 for size in sizes):
+                raise ValueError(
+                    f"Forest {path} microbatch sizes must be positive integers"
+                )
 
     # validation batch size
     if validation_enabled and grpo is not None:

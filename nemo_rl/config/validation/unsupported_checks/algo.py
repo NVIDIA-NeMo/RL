@@ -411,7 +411,10 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     grpo = config.grpo
     ppo = config.ppo
     algo = get_algo_config(config)
+    loss_fn = config.loss_fn
+    section = "ppo" if ppo is not None else "grpo"
     token_capture = config.token_capture
+    forest = token_capture.forest
     on_policy_distillation = config.on_policy_distillation
     ppo_length_penalty = getattr(ppo, "length_penalty", None)
     policy = config.policy
@@ -490,7 +493,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             # algorithm and rollouts
             "ppo": ppo is not None,
             "loss_fn.positive_example_nll_weight": (
-                config.loss_fn.positive_example_nll_weight != 0
+                loss_fn.positive_example_nll_weight != 0
             ),
             "on_policy_distillation.enabled": (
                 on_policy_distillation is not None and on_policy_distillation.enabled
@@ -523,10 +526,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     # gdpo uses per-objective rewards
     if grpo is not None and grpo.adv_estimator.name == "gdpo":
         # reward-side kl
-        if (
-            config.loss_fn.use_kl_in_reward
-            and config.loss_fn.reference_policy_kl_penalty > 0
-        ):
+        if loss_fn.use_kl_in_reward and loss_fn.reference_policy_kl_penalty > 0:
             raise_unsupported_feature(
                 feature="reward-side KL",
                 condition="using GDPO",
@@ -570,7 +570,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     # ppo critic batch size
     if (
         ppo is not None
-        and not token_capture.forest.enabled
+        and not forest.enabled
         and (failure.max_skipped_prompts or failure.max_consecutive_dropped_prompts)
     ):
         raise_unsupported_feature(
@@ -666,7 +666,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             raise_unsupported_feature(
                 feature="message-level advantage overrides",
                 condition="using token capture, which does not emit per-message masks",
-                suggestion="set invalid_tool_call_advantage and malformed_thinking_advantage to null in the active algorithm block.",
+                suggestion=f"set {section}.invalid_tool_call_advantage and {section}.malformed_thinking_advantage to null.",
             )
 
         # replacement of a dropped prompt
@@ -681,9 +681,9 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             )
 
     # forest
-    if token_capture.forest.enabled:
+    if forest.enabled:
         # rewritten history invalidation
-        if token_capture.forest.invalidate_rewritten_history and backend != "vllm":
+        if forest.invalidate_rewritten_history and backend != "vllm":
             raise_unsupported_feature(
                 feature="token_capture.forest.invalidate_rewritten_history",
                 condition=f"using {backend} generation",
@@ -704,6 +704,93 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 feature="on-policy distillation",
                 condition="using Forest training",
                 suggestion="set on_policy_distillation.enabled=false.",
+            )
+
+        # direct route assembly
+        if token_capture.defer_routed_experts_to_policy:
+            raise_unsupported_feature(
+                feature="token_capture.defer_routed_experts_to_policy",
+                condition="using Forest training",
+                suggestion="set token_capture.defer_routed_experts_to_policy=false for direct routed-expert assembly.",
+            )
+
+        # critic training mode
+        if ppo is not None and ppo.value_training_mode != "whole_batch":
+            raise_unsupported_feature(
+                feature="split critic training",
+                condition="using Forest training",
+                suggestion="set ppo.value_training_mode=whole_batch.",
+            )
+
+        # policy and critic execution
+        for path, model in (("policy", policy), ("value", config.value)):
+            if model is None:
+                continue
+            megatron = model.get("megatron_cfg")
+            megatron_enabled = is_megatron_enabled(megatron)
+            dynamic_batching = model.get("dynamic_batching")
+            if (
+                not megatron_enabled
+                or (dynamic_batching and dynamic_batching["enabled"])
+                or megatron.get("virtual_pipeline_model_parallel_size") is not None
+            ):
+                raise_unsupported_feature(
+                    feature=f"Forest training with the configured {path} backend",
+                    condition="using Automodel, dynamic batching or interleaved pipeline parallelism",
+                    suggestion=f"use fixed or packed, non-interleaved Megatron for {path}.",
+                )
+
+        # forest objective
+        supported_estimators = (
+            ("gae",) if ppo is not None else ("grpo", "reinforce_plus_plus")
+        )
+        reinforce_pp = (
+            grpo is not None and grpo.adv_estimator.name == "reinforce_plus_plus"
+        )
+        seq_mask_tis = loss_fn.truncated_importance_sampling_type == "seq-mask-tis"
+        unsupported = {
+            f"{section}.adv_estimator.name": algo.adv_estimator.name
+            not in supported_estimators,
+            "loss_fn.normalization": loss_fn.resolved_normalization
+            != "global_token_mean",
+            "loss_fn.sequence_level_importance_ratios": loss_fn.sequence_level_importance_ratios,
+            "loss_fn.truncated_importance_sampling_type": seq_mask_tis != reinforce_pp,
+            "loss_fn.use_kl_in_reward": loss_fn.use_kl_in_reward,
+            "loss_fn.positive_example_nll_weight": loss_fn.positive_example_nll_weight
+            != 0,
+            "loss_fn.seq_logprob_error_in_loss": loss_fn.seq_logprob_error_in_loss,
+            f"{section}.use_dynamic_sampling": algo.use_dynamic_sampling,
+            f"{section}.reward_shaping.enabled": algo.reward_shaping.enabled,
+        }
+        if grpo is not None:
+            unsupported["grpo.calculate_advantages_on_gpu"] = bool(
+                grpo.calculate_advantages_on_gpu
+            )
+
+        # reinforce++ objective
+        if grpo is not None and reinforce_pp:
+            ratio_min = loss_fn.truncated_importance_sampling_ratio_min
+            ratio_max = loss_fn.truncated_importance_sampling_ratio
+            unsupported |= {
+                "grpo.adv_estimator.minus_baseline": not grpo.adv_estimator.minus_baseline,
+                "grpo.masked_reward_policy": grpo.masked_reward_policy != "include",
+                "loss_fn.use_importance_sampling_correction": not loss_fn.use_importance_sampling_correction,
+                "loss_fn.truncated_importance_sampling_ratio_min/ratio": ratio_min
+                is None
+                or ratio_max is None
+                or not 0 < ratio_min <= ratio_max,
+                "loss_fn.force_on_policy_ratio": not loss_fn.force_on_policy_ratio,
+                "loss_fn.disable_ppo_ratio": loss_fn.disable_ppo_ratio,
+                "loss_fn.use_cispo": loss_fn.use_cispo,
+                "loss_fn.use_on_policy_kl_approximation": loss_fn.use_on_policy_kl_approximation,
+            }
+
+        enabled = [name for name, active in unsupported.items() if active]
+        if enabled:
+            raise_unsupported_feature(
+                feature=", ".join(enabled),
+                condition="using Forest training",
+                suggestion="use token-level GRPO, Reinforce++ with minus_baseline=true, token-level importance sampling and seq-mask-tis, or PPO with GAE.",
             )
 
     # ppo length penalty

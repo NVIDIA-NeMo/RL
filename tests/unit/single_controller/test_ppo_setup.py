@@ -455,7 +455,7 @@ class TestPPOValidation:
         with pytest.raises(
             ValueError, match="requires model_name for both the policy and critic"
         ):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     def test_rejects_vlm_policy_with_a_different_critic_model(self):
         mc = _ppo_master_config()
@@ -777,6 +777,7 @@ class TestPPOValidation:
         mc = self._privileged_config(value_seq_len=value_seq_len)
         mc.token_capture.enabled = True
         mc.token_capture.forest = ForestConfig(enabled=True)
+        mc.env["should_use_nemo_gym"] = True
         mc.ppo.value_training_mode = training_mode
         for model_config in (mc.policy, mc.value):
             model_config["megatron_cfg"]["enabled"] = True

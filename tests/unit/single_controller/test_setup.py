@@ -1798,6 +1798,23 @@ class TestSetup:
 
         require_members.assert_called_once_with(mc.async_rl.sampler)
 
+    def test_token_capture_requires_gym_rollouts(self):
+        mc = _make_master_config()
+        mc.token_capture.enabled = True
+        with pytest.raises(
+            ValueError, match="token_capture.enabled requires the NeMo-Gym"
+        ):
+            check_single_controller_compatibility(mc)
+
+    def test_deferred_routes_require_router_replay(self):
+        mc = _make_master_config(env={"should_use_nemo_gym": True})
+        mc.token_capture.enabled = True
+        mc.token_capture.defer_routed_experts_to_policy = True
+        with pytest.raises(
+            ValueError, match="requires policy.router_replay.enabled=true"
+        ):
+            check_single_controller_compatibility(mc)
+
     def test_router_requires_gym_rollouts(self):
         mc = _make_master_config()
         mc.async_rl.generation_router.enabled = True
@@ -3293,6 +3310,7 @@ class TestSetup:
             pytest.raises(expected_error, match=match),
         ):
             check_other_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+            check_single_controller_compatibility(mc)
             setup_single_controller(mc, MagicMock(pad_token_id=0))
 
         patched_factories["setup_response_data"].assert_not_called()
@@ -5299,13 +5317,16 @@ def test_forest_row_multiple_depends_on_packing(packing: bool, logprobs: bool) -
             _forest_consumer_row_multiple(
                 mc.policy, dp_size=invalid_dp, logprobs_required=logprobs
             )
+    mc.token_capture = TokenCaptureConfig(
+        enabled=True, forest=ForestConfig(enabled=True)
+    )
     mc.policy["dynamic_batching"]["enabled"] = True
     with pytest.raises(ValueError, match="non-interleaved Megatron"):
-        _forest_consumer_row_multiple(mc.policy, dp_size=2, logprobs_required=logprobs)
+        check_single_controller(mc)
     mc.policy["dynamic_batching"]["enabled"] = False
     mc.policy["megatron_cfg"]["virtual_pipeline_model_parallel_size"] = 2
     with pytest.raises(ValueError, match="non-interleaved Megatron"):
-        _forest_consumer_row_multiple(mc.policy, dp_size=2, logprobs_required=logprobs)
+        check_single_controller(mc)
 
 
 @pytest.mark.parametrize("dynamic,group_multiple", [(False, 4), (True, 2)])
@@ -6875,14 +6896,13 @@ def forest_config():
         train_micro_batch_size=4,
         logprob_batch_size=6,
     )
-    validate_single_controller_config(mc)
+    check_single_controller(mc)
     return mc
 
 
 @pytest.mark.parametrize(
     "path,value,reason",
     [
-        ("token_capture.enabled", False, "requires token_capture.enabled"),
         ("grpo.invalid_tool_call_advantage", 0.0, "invalid_tool_call_advantage"),
         ("grpo.malformed_thinking_advantage", 0.0, "malformed_thinking_advantage"),
         ("token_capture.defer_routed_experts_to_policy", True, "direct routed-expert"),
@@ -6898,7 +6918,13 @@ def forest_config():
 def test_forest_startup_rejects_unsupported_setting(forest_config, path, value, reason):
     _set_config_path(forest_config, path, value)
     with pytest.raises(ValueError, match=reason):
-        validate_single_controller_config(forest_config)
+        check_single_controller(forest_config)
+
+
+def test_forest_requires_token_capture(forest_config):
+    forest_config.token_capture.enabled = False
+    with pytest.raises(ValueError, match="requires token_capture.enabled"):
+        check_single_controller_compatibility(forest_config)
 
 
 def _set_config_path(mc: MasterConfig, path: str, value: Any) -> None:
@@ -6919,9 +6945,7 @@ def test_forest_row_multiple_rejects_invalid_microbatch_sizes(
 ):
     forest_config.policy[field] = value
     with pytest.raises(ValueError, match="positive integers"):
-        _forest_consumer_row_multiple(
-            forest_config.policy, dp_size=2, logprobs_required=True
-        )
+        check_single_controller_compatibility(forest_config)
 
 
 @pytest.mark.parametrize("force_on_policy", [False, True])
@@ -6953,7 +6977,7 @@ def test_setup_and_advantage_share_logprob_requirements(
 @pytest.mark.parametrize("fraction", [0.5, 0.9, 1.0])
 def test_forest_startup_accepts_partial_step_policy(forest_config, fraction):
     forest_config.async_rl.rollout_failure.min_step_batch_fraction = fraction
-    validate_single_controller_config(forest_config)
+    check_single_controller_compatibility(forest_config)
 
 
 @pytest.mark.parametrize("guard", [False, True])
@@ -6995,9 +7019,9 @@ def test_rewritten_history_guard_rejects_explicit_compaction(
         with pytest.raises(
             ValueError, match=f"invalidate_rewritten_history.*{conflict}"
         ):
-            validate_single_controller_config(forest_config)
+            check_single_controller_compatibility(forest_config)
     else:
-        validate_single_controller_config(forest_config)
+        check_single_controller_compatibility(forest_config)
 
 
 def test_rewritten_history_defers_sharded_overrides_to_actor_builder(forest_config):
@@ -7020,7 +7044,7 @@ def test_rewritten_history_defers_sharded_overrides_to_actor_builder(forest_conf
             }
         ],
     }
-    validate_single_controller_config(forest_config)
+    check_single_controller_compatibility(forest_config)
 
 
 @pytest.mark.parametrize("backend", ["vllm", "megatron"])
@@ -7043,7 +7067,7 @@ def test_forest_rewritten_history_invalidation_requires_vllm(forest_config, back
 )
 def test_forest_startup_accepts_reward_penalties(forest_config, penalties):
     forest_config.reward_penalties = RewardPenaltyConfig(**penalties)
-    validate_single_controller_config(forest_config)
+    check_single_controller_compatibility(forest_config)
 
 
 def _forest_ppo_config(mc, **adv_estimator):
@@ -7059,7 +7083,7 @@ def _forest_ppo_config(mc, **adv_estimator):
 
 
 def test_forest_startup_accepts_ppo_with_gae(forest_config):
-    validate_single_controller_config(_forest_ppo_config(forest_config))
+    check_single_controller(_forest_ppo_config(forest_config))
 
 
 @pytest.mark.parametrize("enabled", [False, True], ids=["neither", "both"])
@@ -7075,7 +7099,7 @@ def test_forest_startup_rejects_split_value_training(forest_config):
     mc = _forest_ppo_config(forest_config)
     mc.ppo.value_training_mode = "split"
     with pytest.raises(ValueError, match="value_training_mode=whole_batch"):
-        validate_single_controller_config(mc)
+        check_single_controller(mc)
 
 
 @pytest.mark.parametrize(
@@ -7092,14 +7116,12 @@ def test_forest_startup_rejects_unsupported_critic_shape(forest_config):
     mc = _forest_ppo_config(forest_config)
     mc.value["dynamic_batching"] = {"enabled": True}
     with pytest.raises(ValueError, match="non-interleaved Megatron"):
-        validate_single_controller_config(mc)
+        check_single_controller(mc)
 
 
 def test_forest_startup_rejects_ppo_without_gae(forest_config):
     with pytest.raises(ValueError, match="ppo.adv_estimator.name"):
-        validate_single_controller_config(
-            _forest_ppo_config(forest_config, name="raw_reward")
-        )
+        check_single_controller(_forest_ppo_config(forest_config, name="raw_reward"))
 
 
 @pytest.mark.parametrize(
@@ -7113,9 +7135,6 @@ def test_forest_startup_rejects_ppo_without_gae(forest_config):
             2,
             "non-interleaved Megatron",
         ),
-        ("value.train_micro_batch_size", 0, "positive integers"),
-        # A set value logprob_batch_size joins the critic's row multiple.
-        ("value.logprob_batch_size", 0, "positive integers"),
     ],
 )
 def test_forest_ppo_startup_rejects_unsupported_setting(
@@ -7124,7 +7143,15 @@ def test_forest_ppo_startup_rejects_unsupported_setting(
     mc = _forest_ppo_config(forest_config)
     _set_config_path(mc, path, value)
     with pytest.raises(ValueError, match=reason):
-        validate_single_controller_config(mc)
+        check_single_controller(mc)
+
+
+@pytest.mark.parametrize("field", ["train_micro_batch_size", "logprob_batch_size"])
+def test_forest_ppo_rejects_invalid_critic_microbatch_sizes(forest_config, field):
+    mc = _forest_ppo_config(forest_config)
+    mc.value[field] = 0
+    with pytest.raises(ValueError, match="positive integers"):
+        check_single_controller_compatibility(mc)
 
 
 @pytest.mark.parametrize("value_packing", [False, True])

@@ -1861,22 +1861,7 @@ def setup_single_controller(
     if checkpointing_pretrained is not None:
         policy_config["pretrained_checkpoint"] = checkpointing_pretrained
 
-    # Token capture: validate the supported combination loudly at setup
-    # (NeMo-Gym rollout path; vLLM with async_engine=true, or Megatron with
-    # expose_http_server=true). The serving worker's venv already carries
-    # nemo_gym for both backends (see ACTOR_ENVIRONMENTS in
-    # nemo_rl/distributed/actor_environments.py), so nothing here needs to
-    # change the worker's environment.
     token_capture_cfg = master_config.token_capture
-    if (
-        generation_config["backend"] == "megatron"
-        and router_replay_enabled(master_config.policy)
-        and not token_capture_cfg.enabled
-    ):
-        raise ValueError(
-            "Megatron router replay requires token_capture.enabled=true so "
-            "MInf routing indices can be joined with Gym lineage"
-        )
     capture_media = token_capture_cfg.enabled and processor is not None
     # The driver picks the media family from the processor; the serving workers
     # only confirm that their engine built the matching processor.
@@ -1900,15 +1885,6 @@ def setup_single_controller(
             )
         if token_capture_cfg.defer_routed_experts_to_policy:
             raise ValueError("VLM token capture requires direct router replay assembly")
-    if (
-        token_capture_cfg.enabled
-        and token_capture_cfg.defer_routed_experts_to_policy
-        and not router_replay_enabled(master_config.policy)
-    ):
-        raise ValueError(
-            "token_capture.defer_routed_experts_to_policy requires "
-            "policy.router_replay.enabled=true"
-        )
     if snapshots_enabled:
         if not sampler_supports_buffer_checkpoint(master_config.async_rl.sampler):
             raise ValueError(
@@ -1934,12 +1910,6 @@ def setup_single_controller(
                 stacklevel=2,
             )
     if token_capture_cfg.enabled:
-        if not should_use_nemo_gym(master_config):
-            raise ValueError(
-                "token_capture.enabled requires the NeMo-Gym rollout path "
-                "(env.should_use_nemo_gym=true) — the ledger lives in Gym's "
-                "policy model server"
-            )
         if (
             capture_media
             and not is_ppo_run(master_config)
@@ -1950,6 +1920,8 @@ def setup_single_controller(
                 "grpo.deduplicate_multimodal_data=true: capture rows carry "
                 "their own media"
             )
+
+        # check the capture host after NeMo-Gym applies its generation overrides
         generation_config_dict = cast(dict[str, Any], generation_config)
         generation_backend = generation_config["backend"]
         if generation_backend == "vllm":

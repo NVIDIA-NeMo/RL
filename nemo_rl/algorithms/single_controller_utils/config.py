@@ -73,9 +73,6 @@ from nemo_rl.distributed.virtual_cluster import (
     ClusterConfig,
 )
 from nemo_rl.environments.call_selection import resolve_selection_policy
-from nemo_rl.environments.nemo_gym import (
-    validate_rewritten_history_compaction,
-)
 from nemo_rl.environments.nemo_gym_task import (
     get_nemo_gym_attribution_key,
     is_nemo_gym_task,
@@ -797,66 +794,6 @@ class MasterConfig(BaseModel, extra="allow"):
     token_capture: TokenCaptureConfig = Field(default_factory=TokenCaptureConfig)
 
 
-def validate_forest_objective(
-    algo_cfg: GRPOConfig | PPOConfig, loss: ClippedPGLossConfig
-) -> None:
-    """Keep the initial Forest objective identical at startup and before fanout.
-
-    GRPO and Reinforce++ (``minus_baseline=True`` with token-level IS correction
-    and ``seq-mask-tis``) compute one advantage per logical rollout; PPO runs
-    GAE per physical row.
-    """
-    is_ppo = isinstance(algo_cfg, PPOConfig)
-    section = "ppo" if is_ppo else "grpo"
-    reinforce_pp = not is_ppo and algo_cfg.adv_estimator.name == "reinforce_plus_plus"
-    seq_mask_tis = loss.truncated_importance_sampling_type == "seq-mask-tis"
-    unsupported = {
-        f"{section}.adv_estimator.name": algo_cfg.adv_estimator.name
-        not in (("gae",) if is_ppo else ("grpo", "reinforce_plus_plus")),
-        "loss_fn.normalization": loss.resolved_normalization != "global_token_mean",
-        "loss_fn.sequence_level_importance_ratios": loss.sequence_level_importance_ratios,
-        "loss_fn.truncated_importance_sampling_type": seq_mask_tis != reinforce_pp,
-        "loss_fn.use_kl_in_reward": loss.use_kl_in_reward,
-        "loss_fn.positive_example_nll_weight": loss.positive_example_nll_weight != 0,
-        # The loss filters physical rows; forest training masks whole owners.
-        "loss_fn.seq_logprob_error_in_loss": loss.seq_logprob_error_in_loss,
-        f"{section}.use_dynamic_sampling": algo_cfg.use_dynamic_sampling,
-        f"{section}.reward_shaping.enabled": algo_cfg.reward_shaping.enabled,
-        f"{section}.invalid_tool_call_advantage": algo_cfg.invalid_tool_call_advantage
-        is not None,
-        f"{section}.malformed_thinking_advantage": algo_cfg.malformed_thinking_advantage
-        is not None,
-    }
-    if not is_ppo:
-        # PPOConfig has no GPU advantage option.
-        unsupported["grpo.calculate_advantages_on_gpu"] = bool(
-            algo_cfg.calculate_advantages_on_gpu
-        )
-    if reinforce_pp:
-        ratio_min = loss.truncated_importance_sampling_ratio_min
-        ratio_max = loss.truncated_importance_sampling_ratio
-        unsupported |= {
-            "grpo.adv_estimator.minus_baseline": not algo_cfg.adv_estimator.minus_baseline,
-            "grpo.masked_reward_policy": algo_cfg.masked_reward_policy != "include",
-            "loss_fn.use_importance_sampling_correction": not loss.use_importance_sampling_correction,
-            "loss_fn.truncated_importance_sampling_ratio_min/ratio": ratio_min is None
-            or ratio_max is None
-            or not 0 < ratio_min <= ratio_max,
-            "loss_fn.force_on_policy_ratio": not loss.force_on_policy_ratio,
-            "loss_fn.disable_ppo_ratio": loss.disable_ppo_ratio,
-            "loss_fn.use_cispo": loss.use_cispo,
-            "loss_fn.use_on_policy_kl_approximation": loss.use_on_policy_kl_approximation,
-        }
-    bad = [name for name, enabled in unsupported.items() if enabled]
-    if bad:
-        raise ValueError(
-            "Forest training (token_capture.forest.enabled) requires token-level "
-            "GRPO, reinforce_plus_plus (minus_baseline=True) with token-level IS "
-            "correction and seq-mask-tis, or PPO with GAE; "
-            f"unsupported settings: {', '.join(bad)}"
-        )
-
-
 def _forest_consumer_row_multiple(
     config: PolicyConfig | ValueConfig, *, dp_size: int, logprobs_required: bool
 ) -> int:
@@ -866,26 +803,13 @@ def _forest_consumer_row_multiple(
     Non-interleaved PP admits any positive microbatch count; interleaved PP
     and dynamic batching require separate qualification.
     """
-    if (
-        not config["megatron_cfg"]["enabled"]
-        or config["dynamic_batching"]["enabled"]
-        or config["megatron_cfg"].get("virtual_pipeline_model_parallel_size")
-        is not None
-    ):
-        raise ValueError(
-            "Forest execution padding requires fixed or packed, non-interleaved Megatron"
-        )
+    if type(dp_size) is not int or dp_size < 1:
+        raise ValueError("Forest consumer DP size must be a positive integer")
     if config["sequence_packing"]["enabled"]:
-        if type(dp_size) is not int or dp_size < 1:
-            raise ValueError("Forest consumer DP size must be a positive integer")
         return dp_size
     sizes = [config["train_micro_batch_size"]]
     if logprobs_required:
         sizes.append(config["logprob_batch_size"])
-    if any(type(size) is not int or size < 1 for size in [dp_size, *sizes]):
-        raise ValueError(
-            "Forest consumer DP and microbatch sizes must be positive integers"
-        )
     return dp_size * math.lcm(*sizes)
 
 
@@ -1142,13 +1066,8 @@ def _validate_vlm_critic_compatibility(
     policy_config: Mapping[str, Any], value_config: Mapping[str, Any]
 ) -> None:
     """Allow distinct checkpoints only when their media and token contracts match."""
-    policy_model_name = policy_config.get("model_name")
-    value_model_name = value_config.get("model_name")
-    if not policy_model_name or not value_model_name:
-        raise ValueError(
-            "Multimodal PPO requires model_name for both the policy and critic."
-        )
-
+    policy_model_name = policy_config["model_name"]
+    value_model_name = value_config["model_name"]
     policy_hf_overrides = policy_config.get("hf_config_overrides") or {}
     value_hf_overrides = value_config.get("hf_config_overrides") or {}
     if (
@@ -1455,14 +1374,6 @@ def validate_automodel_grpo_chunk_alignment(
         )
 
 
-def _validate_rewritten_history_compaction(master_config: MasterConfig) -> None:
-    """Reject explicit Gym compaction settings incompatible with the rewrite guard."""
-    gym = master_config.env.get("nemo_gym")
-    if gym is None or gym.get("shards"):
-        return
-    validate_rewritten_history_compaction(gym)
-
-
 def validate_single_controller_config(master_config: MasterConfig) -> None:
     """Validate cross-section SingleController constraints before setup."""
     generation_config = master_config.policy.get("generation")
@@ -1472,9 +1383,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         and generation_config.get("real_quant")
     ):
         validate_real_quant_policy_config(master_config.policy)
-    forest = master_config.token_capture.forest
-    if forest.enabled and forest.invalidate_rewritten_history:
-        _validate_rewritten_history_compaction(master_config)
     async_config = master_config.async_rl
     algo_cfg = get_algo_config(master_config)
 
@@ -1590,34 +1498,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 raise ValueError("SGLang val_top_k must be null, -1 or positive")
 
     token_capture_config = master_config.token_capture
-    if token_capture_config.forest.enabled:
-        forest_algo_cfg = get_algo_config(master_config)
-        if not token_capture_config.enabled:
-            raise ValueError(
-                "token_capture.forest.enabled requires token_capture.enabled=true"
-            )
-        if token_capture_config.defer_routed_experts_to_policy:
-            raise ValueError("forest training requires direct routed-expert assembly")
-        validate_forest_objective(forest_algo_cfg, master_config.loss_fn)
-        # Validate the fixed-batch policy and critic shapes before
-        # workers/generation start. Setup recomputes Q from the actual DP meshes.
-        forest_execution_row_multiple(
-            master_config, forest_algo_cfg, policy_dp=1, value_dp=1
-        )
-        if is_ppo_run(master_config):
-            if forest_algo_cfg.value_training_mode != "whole_batch":  # type: ignore
-                # Not yet validated with Forest: padding aligns every chunk to both
-                # models, but no test or run covers the per-chunk critic update.
-                raise ValueError(
-                    "forest training requires ppo.value_training_mode=whole_batch"
-                )
-    if token_capture_config.defer_routed_experts_to_policy and not (
-        token_capture_config.enabled
-    ):
-        raise ValueError(
-            "token_capture.defer_routed_experts_to_policy requires "
-            "token_capture.enabled=true"
-        )
     if (
         token_capture_config.enabled
         and token_capture_config.num_reassembler_workers
