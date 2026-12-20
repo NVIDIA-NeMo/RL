@@ -36,11 +36,12 @@ if TYPE_CHECKING:
 
 def _check_checkpointing(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     checkpointing = getattr(config, "checkpointing", None)
-    if checkpointing is None:
+    sft = getattr(config, "sft", None)
+    if checkpointing is None and sft is None:
         return
 
     # resolve config
-    is_msc = is_msc_path(checkpointing.checkpoint_dir)
+    is_msc = checkpointing is not None and is_msc_path(checkpointing.checkpoint_dir)
     snapshot_cause = None
     if entrypoint == EntryPoint.SINGLE_CONTROLLER:
         config = cast("SingleControllerMasterConfig", config)
@@ -51,6 +52,18 @@ def _check_checkpointing(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
         elif config.rollout_checkpointing.snapshot_attempt_interval_s is not None:
             snapshot_cause = "rollout_checkpointing.snapshot_attempt_interval_s"
+
+    # defer_async_checkpoint_finalize
+    if (
+        entrypoint == EntryPoint.SFT
+        and sft is not None
+        and sft.defer_async_checkpoint_finalize
+    ):
+        raise_unsupported_feature(
+            feature="sft.defer_async_checkpoint_finalize",
+            condition="using SFT v1",
+            suggestion="disable it or use SFT v2.",
+        )
 
     # rollout snapshots
     if is_msc and snapshot_cause:

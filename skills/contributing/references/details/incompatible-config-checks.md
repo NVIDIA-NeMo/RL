@@ -30,10 +30,12 @@ Keep dispatch in [incompatible_checks/__init__.py](../../../../nemo_rl/config/va
 
 ## Choose where to add a check
 
+**Identify the feature's owner first.** A feature implemented by only one entrypoint can still belong to a backend or configuration section. For example, SingleController is currently the only entrypoint that uses the generation router and fleet health probes. Keep their checks in `generation.py` and rollout failure and watchdog checks in `other.py`.
+
 Follow these steps in order and stop at the first match.
 
 1. **Entrypoint-specific feature.** Use the corresponding `check_*` in `algo.py`, even if the feature spans sections. For example, keep SingleController token capture prerequisites in `check_single_controller`.
-2. **Shared feature with a clear owner.** Group checks by the feature they constrain, even when the requirements differ by entrypoint. Use `policy.py` for training backends, `generation.py` for generation backends and `other.py` for sections such as checkpointing, data and the data plane.
+2. **Feature with a clear owner.** Group checks by the feature they constrain, even when the requirements differ by entrypoint. Use `policy.py` for training backends, `generation.py` for generation backends and `other.py` for sections such as checkpointing, data and the data plane.
 3. **Algorithms own their losses.** Keep algorithm and loss checks in `algo.py`, even when they read multiple sections. Never put a loss check in `cross_section.py`. Use the corresponding `check_*` for one entrypoint. Put shared checks directly in `check_common` under the applicable entrypoints, as with in-loss filtering for GRPO and SingleController.
 4. **Shared feature spanning sections with no single owner.** Use `cross_section.py` as a last resort. For example, validation sampling depends on the generation settings and the algorithm's validation schedule.
 

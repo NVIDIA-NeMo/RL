@@ -14,14 +14,13 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
 
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_draft_config,
-    get_generation_config,
     get_policy_config,
     is_async_grpo_enabled,
     is_async_ppo_enabled,
@@ -45,7 +44,6 @@ if TYPE_CHECKING:
     from nemo_rl.algorithms.single_controller_utils.config import (
         MasterConfig as SingleControllerMasterConfig,
     )
-    from nemo_rl.models.generation.interfaces import GenerationConfig
 
 
 def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
@@ -157,8 +155,6 @@ def check_grpo(config: GRPOMasterConfig) -> None:
     """Reject unsupported configurations for grpo."""
     # resolve config
     grpo = config.grpo
-    generation = cast("GenerationConfig", get_generation_config(config))
-    backend = generation["backend"]
     opd = config.on_policy_distillation
 
     # full-vocabulary distillation
@@ -167,14 +163,6 @@ def check_grpo(config: GRPOMasterConfig) -> None:
             feature="on_policy_distillation.full",
             condition="using legacy GRPO",
             suggestion="use SingleController.",
-        )
-
-    # deduplicate_multimodal_data
-    if grpo.deduplicate_multimodal_data and backend != "vllm":
-        raise_unsupported_feature(
-            feature="grpo.deduplicate_multimodal_data",
-            condition=f"using {backend} generation",
-            suggestion="set policy.generation.backend=vllm.",
         )
 
     # agent_overrides
@@ -298,14 +286,6 @@ def check_sft(config: SFTMasterConfig) -> None:
         if split is not None
         for dataset in (split if isinstance(split, list) else [split])
     )
-
-    # defer_async_checkpoint_finalize
-    if sft.defer_async_checkpoint_finalize:
-        raise_unsupported_feature(
-            feature="sft.defer_async_checkpoint_finalize",
-            condition="using SFT v1",
-            suggestion="disable it or use SFT v2.",
-        )
 
     # direct megatron-lm prepacked sft
     if direct_packing:

@@ -247,6 +247,7 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
     async_ppo_enabled = is_async_ppo_enabled(config, entrypoint=entrypoint)
     async_rl_enabled = async_grpo_enabled or async_ppo_enabled
+    grpo = getattr(config, "grpo", None)
     disaggregation = generation.get("disaggregation")
     policy = get_policy_config(config)
     megatron = policy.get("megatron_cfg") if policy else None
@@ -283,6 +284,18 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 condition="using SingleController with Automodel",
                 suggestion="set policy.generation.vllm_cfg.async_engine=true.",
             )
+
+    # deduplicate_multimodal_data
+    if (
+        entrypoint == EntryPoint.GRPO
+        and backend != "vllm"
+        and getattr(grpo, "deduplicate_multimodal_data", False)
+    ):
+        raise_unsupported_feature(
+            feature="grpo.deduplicate_multimodal_data",
+            condition=f"using {backend} generation",
+            suggestion="set policy.generation.backend=vllm.",
+        )
 
     # async grpo backend
     if async_grpo_enabled and backend not in ("vllm", "megatron", "trtllm"):

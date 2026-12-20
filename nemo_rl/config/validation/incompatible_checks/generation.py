@@ -24,11 +24,15 @@ from nemo_rl.config.utils import (
     get_env_config,
     get_generation_config,
     get_policy_config,
+    is_async_grpo_enabled,
+    is_async_ppo_enabled,
+    uses_async_rollouts,
 )
 from nemo_rl.modelopt.utils import validate_real_quant_policy_config
 
 if TYPE_CHECKING:
     from nemo_rl.models.generation.interfaces import GenerationConfig
+    from nemo_rl.models.generation.megatron.config import MCoreGenerationConfig
     from nemo_rl.models.generation.vllm.config import VllmConfig
 
 
@@ -44,6 +48,13 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     policy = get_policy_config(config)
     env = get_env_config(config)
     transport = generation.get("refit_transport")
+    async_ppo_enabled = is_async_ppo_enabled(config, entrypoint=entrypoint)
+
+    # async ppo generation
+    if async_ppo_enabled and not uses_async_rollouts(config, generation):
+        raise ValueError(
+            "Async PPO with vLLM requires policy.generation.vllm_cfg.async_engine=true."
+        )
 
     # grpo and ppo (legacy only)
     if entrypoint in (EntryPoint.GRPO, EntryPoint.PPO):
@@ -95,14 +106,33 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 )
 
 
-def _check_megatron_generation(
-    generation: GenerationConfig, *, entrypoint: EntryPoint
-) -> None:
+def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Check Megatron generation prerequisites."""
+    generation = cast("MCoreGenerationConfig", get_generation_config(config))
     if generation.get("mcore_generation_config") is None:
         raise ValueError(
             "Megatron generation requires generation.mcore_generation_config."
         )
+
+    # resolve config
+    mcore = generation["mcore_generation_config"]
+    async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
+
+    # kv cache recomputation
+    if async_grpo_enabled:
+        recompute_kv_cache = (
+            config.grpo.async_grpo.recompute_kv_cache_after_weight_updates
+        )
+        kv_cache_mode = mcore["kv_cache_management_mode"]
+        if recompute_kv_cache != (kv_cache_mode == "recompute"):
+            raise ValueError(
+                "grpo.async_grpo.recompute_kv_cache_after_weight_updates="
+                f"{recompute_kv_cache} conflicts with policy.generation."
+                f"mcore_generation_config.kv_cache_management_mode={kv_cache_mode!r}: "
+                "with policy.generation.backend='megatron' the two must agree. "
+                "Either set the flag to true with kv_cache_management_mode="
+                "'recompute', or leave the flag false with 'persist'/'offload'."
+            )
 
     # megatron engine layouts
     if entrypoint in (EntryPoint.GRPO, EntryPoint.DISTILLATION) and not generation.get(
@@ -149,16 +179,23 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     env = get_env_config(config)
     enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
     disaggregation = generation.get("disaggregation")
+    async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
 
     # dispatch checks
     if backend == "megatron":
-        _check_megatron_generation(generation, entrypoint=entrypoint)
+        _check_megatron_generation(config, entrypoint=entrypoint)
     elif backend == "sglang":
         _check_sglang(generation)
     elif backend == "trtllm":
         _check_trtllm(generation)
     elif backend == "vllm":
         _check_vllm(config, entrypoint=entrypoint)
+
+    # async grpo generation
+    if async_grpo_enabled and not uses_async_rollouts(config, generation):
+        raise ValueError(
+            "Async GRPO requires Megatron, or an async vLLM or TRT-LLM generation engine. Set async_engine=true."
+        )
 
     # only NeMo-Gym reaches disaggregated frontends over HTTP
     if (

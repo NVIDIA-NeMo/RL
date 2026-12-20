@@ -61,3 +61,17 @@ def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
             validate_zero_train_gen_kl(policy, check_environment=False)
+
+        # automodel pipeline buffers use the training microbatch size
+        if (
+            entrypoint == EntryPoint.SFT
+            and path == "policy"
+            and automodel_enabled
+            and automodel.get("pipeline_parallel_size", 1) > 1
+        ):
+            if config.sft.val_micro_batch_size != policy["train_micro_batch_size"]:
+                raise ValueError(
+                    "policy.automodel_cfg.pipeline_parallel_size > 1 requires "
+                    "sft.val_micro_batch_size to equal policy.train_micro_batch_size, got "
+                    f"{config.sft.val_micro_batch_size} and {policy['train_micro_batch_size']}."
+                )

@@ -26,10 +26,12 @@ Keep dispatch in [unsupported_checks/__init__.py](../../../../nemo_rl/config/val
 
 ## Choose where to add a check
 
+**Identify the feature's owner first.** A feature implemented by only one entrypoint can still belong to a backend or configuration section. For example, SingleController is currently the only entrypoint that uses the generation router and fleet health probes. Keep their checks in `generation.py` and rollout failure and watchdog checks in `other.py`.
+
 Follow these steps in order and stop at the first match.
 
-1. **First check whether a feature is specific to one entrypoint or an entrypoint lacks the entire feature.** Group the related checks directly in that entrypoint's `check_*` function in `algo.py`, even when they span multiple configuration sections or apply to several algorithms within that entrypoint.
-2. **Check whether a shared feature belongs to an existing backend or section.** Keep its checks in `policy.py`, `generation.py` or `other.py`, even if only one entrypoint lacks support or the check reads another section.
+1. **Check whether the feature is intrinsic to an entrypoint or the entrypoint lacks the entire feature.** Group the related checks directly in that entrypoint's `check_*` function in `algo.py`, even when they span multiple configuration sections or apply to several algorithms within that entrypoint.
+2. **Check whether the feature belongs to an existing backend or section.** Keep its checks in `policy.py`, `generation.py` or `other.py`, even if only one entrypoint lacks support or the check reads another section.
 3. **Algorithms own their losses.** Keep checks for algorithm and loss features in `algo.py`. Never put a loss check in `cross_section.py`, even when it also reads policy, draft or distillation settings. Use the corresponding `check_*` for one entrypoint. Put shared checks directly in `check_common` and guard them with the entrypoints they apply to.
 4. **Use `cross_section.py` only as a last resort.** Choose it only for a shared feature that spans multiple sections and has no single owner in steps 1–3. Group all checks for that feature in one private helper.
 
@@ -49,7 +51,7 @@ Follow these steps in order and stop at the first match.
 
 **Example — SFT v2 validation.** SFT v2 lacks a validation loop. Adding that loop would let us lift the restrictions on validation scheduling, `data.validation` and `val:` checkpoint metrics together. Keep all three in `check_sft_v2`.
 
-**Example — Energon packing.** Only SFT v2 uses Energon packing. Keep its dynamic batching and HybridEP checks in `check_sft_v2` under `# energon packing`, even though they read both `data` and `policy`.
+**Example — Energon packing.** Energon packing is part of the SFT v2 training path. Keep its dynamic batching and HybridEP checks in `check_sft_v2` under `# energon packing`, even though they read both `data` and `policy`.
 
 **Examples — token capture and Forest.** Both features are specific to SingleController, even though they apply to both GRPO and PPO. Group their checks directly in `check_single_controller` under `# token capture` and `# forest`. Token capture limits GDPO and message-level advantage overrides. Forest adds restrictions on GRPO length penalties and on-policy distillation.
 
@@ -70,6 +72,8 @@ Follow these steps in order and stop at the first match.
 ## Organize the checks
 
 **Add new checks directly to the existing algorithm, backend or section function in `algo.py`, `policy.py`, `generation.py` and `other.py`.** Do not create a separate helper for each feature in these modules.
+
+**Do not add standalone utility functions to `incompatible_checks/` or `unsupported_checks/`.** Keep small calculations inline in the relevant check. Leave feature-specific helpers in the module that owns the feature, even when validation is their only caller.
 
 Define helpers before callers. Within each function, use the following order and omit any step that does not apply.
 

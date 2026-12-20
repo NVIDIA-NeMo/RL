@@ -1632,14 +1632,14 @@ def test_multimodal_dedup_rejects_unqualified_transfer_paths(
     master_config.policy["generation"]["backend"] = "sglang"
 
     with pytest.raises(ValueError, match="backend=vllm"):
-        check_grpo(master_config)
+        check_generation(master_config, entrypoint=EntryPoint.GRPO)
 
     master_config.policy["generation"]["backend"] = "vllm"
-    check_grpo(master_config)
+    check_generation(master_config, entrypoint=EntryPoint.GRPO)
 
     master_config.grpo.deduplicate_multimodal_data = False
     master_config.policy["generation"]["backend"] = "sglang"
-    check_grpo(master_config)
+    check_generation(master_config, entrypoint=EntryPoint.GRPO)
 
 
 # ============================================================================
@@ -4284,8 +4284,6 @@ def test_megatron_kv_consistency_only_applies_to_async_grpo(
     recompute: bool | None,
 ) -> None:
     master_config = mock_grpo_components["master_config"]
-    master_config.grpo.val_period = 0
-    master_config.grpo.batch_multiplier = 1
     master_config.grpo.async_grpo = (
         None
         if async_enabled is None
@@ -4294,7 +4292,6 @@ def test_megatron_kv_consistency_only_applies_to_async_grpo(
             recompute_kv_cache_after_weight_updates=recompute,
         )
     )
-    master_config.data.update(shuffle=False, num_workers=0)
     master_config.policy.update(
         model_name="test-model",
         automodel_cfg={"enabled": False},
@@ -4306,9 +4303,11 @@ def test_megatron_kv_consistency_only_applies_to_async_grpo(
     )
     if async_enabled and recompute != (kv_cache_mode == "recompute"):
         with pytest.raises(ValueError, match="recompute_kv_cache_after_weight_updates"):
-            check_incompatible_config(master_config, entrypoint=EntryPoint.GRPO)
+            generation_checks.check_generation(
+                master_config, entrypoint=EntryPoint.GRPO
+            )
     else:
-        check_incompatible_config(master_config, entrypoint=EntryPoint.GRPO)
+        generation_checks.check_generation(master_config, entrypoint=EntryPoint.GRPO)
 
 
 @pytest.mark.parametrize(

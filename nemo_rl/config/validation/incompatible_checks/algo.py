@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
 
@@ -22,14 +22,12 @@ from nemo_rl.config.constants import SFT_V2_WORKER
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
     get_env_config,
-    get_grpo_batch_sizes,
     get_policy_config,
     is_async_grpo_enabled,
     is_async_ppo_enabled,
     is_automodel_enabled,
     is_megatron_enabled,
     skips_policy_logprob_pass,
-    uses_async_rollouts,
 )
 from nemo_rl.data.energon.config import EnergonSourceConfig
 from nemo_rl.data.packing import PackingAlgorithm
@@ -54,7 +52,6 @@ if TYPE_CHECKING:
         MasterConfig as SingleControllerMasterConfig,
     )
     from nemo_rl.evals.eval import MasterConfig as EvalMasterConfig
-    from nemo_rl.models.generation.megatron.config import MCoreGenerationConfig
 
 
 def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
@@ -472,33 +469,7 @@ def check_grpo(config: GRPOMasterConfig) -> None:
 
     # resolve config
     grpo = config.grpo
-    data = config.data
     loss_fn = config.loss_fn
-    generation = config.policy["generation"]
-    async_grpo = grpo.async_grpo
-
-    # async grpo
-    if async_grpo.enabled:
-        # async generation
-        if not uses_async_rollouts(config, generation):
-            raise ValueError(
-                "Async GRPO requires Megatron, or an async vLLM or TRT-LLM generation engine. Set async_engine=true."
-            )
-
-        # kv cache recomputation
-        if generation["backend"] == "megatron":
-            recompute_kv_cache = async_grpo.recompute_kv_cache_after_weight_updates
-            mcore = cast("MCoreGenerationConfig", generation)["mcore_generation_config"]
-            kv_cache_mode = mcore["kv_cache_management_mode"]
-            if recompute_kv_cache != (kv_cache_mode == "recompute"):
-                raise ValueError(
-                    "grpo.async_grpo.recompute_kv_cache_after_weight_updates="
-                    f"{recompute_kv_cache} conflicts with policy.generation."
-                    f"mcore_generation_config.kv_cache_management_mode={kv_cache_mode!r}: "
-                    "with policy.generation.backend='megatron' the two must agree. "
-                    "Either set the flag to true with kv_cache_management_mode="
-                    "'recompute', or leave the flag false with 'persist'/'offload'."
-                )
 
     # pass at k
     if (
@@ -519,16 +490,6 @@ def check_grpo(config: GRPOMasterConfig) -> None:
             "grpo.stop_at_validation_threshold must be set when "
             "grpo.stop_at_validation_metric is set."
         )
-
-    # multiple dataloaders
-    if data.get("use_multiple_dataloader"):
-        step_size, loader_size = get_grpo_batch_sizes(grpo, data)
-        if loader_size <= 0 or step_size % loader_size:
-            raise ValueError(
-                "grpo.num_prompts_per_step must be a multiple of a positive "
-                "data.num_prompts_per_dataloader after applying batch_multiplier, "
-                f"got {step_size} and {loader_size}."
-            )
 
     # kl in reward
     if (
@@ -591,16 +552,7 @@ def check_ppo(config: PPOMasterConfig) -> None:
     # async ppo
     if config.ppo.async_ppo.enabled:
         # resolve config
-        generation = config.policy["generation"]
         loss_fn = config.loss_fn
-
-        # async generation
-        if generation["backend"] == "vllm" and not uses_async_rollouts(
-            config, generation
-        ):
-            raise ValueError(
-                "Async PPO with vLLM requires policy.generation.vllm_cfg.async_engine=true."
-            )
 
         # on-policy ratio
         if loss_fn.force_on_policy_ratio:
@@ -622,8 +574,6 @@ def check_sft(config: SFTMasterConfig) -> None:
     # resolve config
     megatron = config.policy.get("megatron_cfg")
     megatron_enabled = is_megatron_enabled(megatron)
-    automodel = config.policy.get("automodel_cfg")
-    automodel_enabled = is_automodel_enabled(automodel)
 
     # data
     data = config.data
@@ -652,15 +602,6 @@ def check_sft(config: SFTMasterConfig) -> None:
                     packed_validation += 1
             else:
                 packed_validation += 1
-
-    # automodel pipeline buffers use the training microbatch size
-    if automodel_enabled and automodel.get("pipeline_parallel_size", 1) > 1:
-        if config.sft.val_micro_batch_size != config.policy["train_micro_batch_size"]:
-            raise ValueError(
-                "policy.automodel_cfg.pipeline_parallel_size > 1 requires "
-                "sft.val_micro_batch_size to equal policy.train_micro_batch_size, got "
-                f"{config.sft.val_micro_batch_size} and {config.policy['train_micro_batch_size']}."
-            )
 
     # direct megatron-lm prepacked sft
     if (packed_train or packed_validation) and not megatron_enabled:
@@ -701,7 +642,6 @@ def check_sft_v2(config: SFTV2MasterConfig) -> None:
     worker = policy.get("worker_extension_cls_fqn")
     megatron = policy.get("megatron_cfg")
     megatron_enabled = is_megatron_enabled(megatron)
-    checkpoint = megatron.get("checkpoint") if megatron_enabled else None
     sequence_packing = policy.get("sequence_packing")
     packing_enabled = bool(sequence_packing and sequence_packing["enabled"])
     fuse_loss = bool(sequence_packing and sequence_packing.get("fuse_loss"))
@@ -719,15 +659,6 @@ def check_sft_v2(config: SFTV2MasterConfig) -> None:
     if worker not in (None, SFT_V2_WORKER):
         raise ValueError(
             f"SFTv2 requires policy.worker_extension_cls_fqn={SFT_V2_WORKER}, got {worker}."
-        )
-
-    # deferred checkpoint finalization
-    if config.sft.defer_async_checkpoint_finalize and not (
-        checkpoint and checkpoint.get("async_save")
-    ):
-        raise ValueError(
-            "sft.defer_async_checkpoint_finalize requires "
-            "policy.megatron_cfg.checkpoint.async_save=true."
         )
 
     # sequence length
