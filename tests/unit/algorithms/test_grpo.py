@@ -8244,6 +8244,15 @@ class TestValidateFunction:
         with pytest.raises(ValueError, match="set them equal to"):
             check_unsupported_feature(config, entrypoint=entrypoint)
 
+    def test_grpo_rejects_vllm_router_replay_without_prefix_caching(
+        self, sampling_config: MasterConfig
+    ) -> None:
+        policy = sampling_config.policy
+        policy["router_replay"] = {"enabled": True}
+        policy["generation"]["vllm_cfg"]["enable_prefix_caching"] = False
+        with pytest.raises(ValueError, match="enable_prefix_caching=false"):
+            check_unsupported_feature(sampling_config, entrypoint=EntryPoint.GRPO)
+
     def test_grpo_rejects_megatron_generation_router_replay(self, sampling_config):
         sampling_config.policy["generation"].update(
             backend="megatron", mcore_generation_config={}

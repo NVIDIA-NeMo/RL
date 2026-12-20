@@ -27,6 +27,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from nemo_rl.models.generation.openai_server_utils import ThinkTagIds
 from nemo_rl.models.generation.trtllm.trtllm_disagg_server import (
     _GYM_ONLY_REQUEST_FIELDS,
     _DropGymOnlyRequestFields,
@@ -411,8 +412,17 @@ def test_the_frontend_tokenizer_renders_the_history_tool_calls(monkeypatch):
         _build_frontend_tokenizer,
     )
 
+    tokenizer = SimpleNamespace(
+        eos_token_id=11,
+        get_added_vocab=lambda: {
+            "<|im_start|>": 10,
+            "<think>": 12,
+            "</think>": 13,
+            "<|im_end|>": 11,
+        },
+    )
     monkeypatch.setattr(
-        transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: MagicMock()
+        transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: tokenizer
     )
     monkeypatch.setattr(
         transformers.AutoConfig, "from_pretrained", lambda *a, **k: MagicMock()
@@ -432,7 +442,10 @@ def test_the_frontend_tokenizer_renders_the_history_tool_calls(monkeypatch):
         template_kwargs,
         eos_token_ids,
         chat_template=None,
+        *,
+        thinking_markers,
     ):
+        rendered["thinking_markers"] = thinking_markers
         rendered["messages"] = messages
         return [1, 2, 3]
 
@@ -441,5 +454,6 @@ def test_the_frontend_tokenizer_renders_the_history_tool_calls(monkeypatch):
 
     asyncio.run(tokenize({"model": "m", "messages": _REASONING_TOOL_CALL_MESSAGES}))
 
+    assert rendered["thinking_markers"] == ThinkTagIds(open=12, close=13, turn_end=11)
     [tool_calls] = _dumped_tool_calls({"messages": rendered["messages"]})
     assert [c["function"]["name"] for c in tool_calls] == ["execute_bash"]
