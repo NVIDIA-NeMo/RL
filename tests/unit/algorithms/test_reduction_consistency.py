@@ -28,6 +28,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from nemo_rl.algorithms.grpo import GRPOConfig
 from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
 from nemo_rl.algorithms.loss.interfaces import group_token_mean_weights
 from nemo_rl.algorithms.loss.score_centering import compute_score_centering_term
@@ -296,7 +297,8 @@ def test_unsupported_combinations_are_rejected(normalization: str, term: str) ->
     cfg, extra = _loss_config(normalization, term)
     config = MasterConfig.model_construct(
         async_rl=AsyncRLConfig(),
-        policy={"megatron_cfg": {"enabled": True}},
+        grpo=GRPOConfig(adv_estimator={"name": "opd"}),
+        policy={"megatron_cfg": {"enabled": True}, "generation": {"temperature": 1.0}},
         loss_fn=cfg,
         on_policy_distillation=OnPolicyDistillationConfig(
             enabled=True, full=extra["opd_full"]

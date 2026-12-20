@@ -99,15 +99,21 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     TokenCaptureConfig,
     TrainerWarmupConfig,
     _forest_consumer_row_multiple,
-    _validate_opd_full_config,
+    _warn_opd_full_config,
     forest_execution_row_multiple,
     logprob_passes_required,
     validate_single_controller_config,
 )
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
+from nemo_rl.config.validation.incompatible_checks.algo import (
+    check_single_controller as check_single_controller_compatibility,
+)
 from nemo_rl.config.validation.incompatible_checks.generation import (
     check_generation as check_generation_compatibility,
+)
+from nemo_rl.config.validation.incompatible_checks.policy import (
+    check_policy as check_policy_compatibility,
 )
 from nemo_rl.config.validation.unsupported_checks.algo import check_single_controller
 from nemo_rl.config.validation.unsupported_checks.cross_section import (
@@ -1207,9 +1213,9 @@ def test_generation_top_logprobs_requires_capture():
         top_logprobs=4, temperature=1.0, top_p=1.0, top_k=None
     )
     with pytest.raises(ValueError, match="token_capture.enabled"):
-        validate_single_controller_config(mc)
+        check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     mc.token_capture.enabled = True
-    validate_single_controller_config(mc)
+    check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize("token_capture", [False, True])
@@ -1233,10 +1239,10 @@ def test_gdpo_reward_side_kl(use_kl_in_reward, coefficient):
     )
     mc.grpo.adv_estimator = AdvEstimatorConfig(name="gdpo")
     if use_kl_in_reward and coefficient:
-        with pytest.raises(NotImplementedError, match="use_kl_in_reward=false"):
-            validate_single_controller_config(mc)
+        with pytest.raises(ValueError, match="use_kl_in_reward=false"):
+            check_single_controller(mc)
     else:
-        validate_single_controller_config(mc)
+        check_single_controller(mc)
 
 
 def test_gdpo_rejects_reward_shaping():
@@ -1248,8 +1254,8 @@ def test_gdpo_rejects_reward_shaping():
         overlong_buffer_penalty=1,
         max_response_length=4096,
     )
-    with pytest.raises(NotImplementedError, match="reward_shaping.enabled=false"):
-        validate_single_controller_config(mc)
+    with pytest.raises(ValueError, match="reward_shaping.enabled=false"):
+        check_single_controller(mc)
 
 
 def test_gdpo_rejects_length_penalty():
@@ -1260,8 +1266,8 @@ def test_gdpo_rejects_length_penalty():
     }
     mc.grpo.adv_estimator = AdvEstimatorConfig(name="gdpo")
     mc.grpo.length_penalty = LengthPenaltyConfig()
-    with pytest.raises(NotImplementedError, match="Remove grpo.length_penalty"):
-        validate_single_controller_config(mc)
+    with pytest.raises(ValueError, match="remove grpo.length_penalty"):
+        check_single_controller(mc)
 
 
 def test_gdpo_rejects_reward_penalties():
@@ -1272,8 +1278,8 @@ def test_gdpo_rejects_reward_penalties():
     }
     mc.grpo.adv_estimator = AdvEstimatorConfig(name="gdpo")
     mc.reward_penalties = RewardPenaltyConfig(penalize_empty_final_answer=True)
-    with pytest.raises(NotImplementedError, match="reward_penalties.penalize_"):
-        validate_single_controller_config(mc)
+    with pytest.raises(ValueError, match="reward_penalties.penalize_"):
+        check_single_controller(mc)
 
 
 def test_gdpo_rejects_effort_shaping():
@@ -1291,8 +1297,8 @@ def test_gdpo_rejects_effort_shaping():
         "expose_http_server": True,
     }
     mc.grpo.adv_estimator = AdvEstimatorConfig(name="gdpo")
-    with pytest.raises(NotImplementedError, match="env.nemo_gym.effort_levels"):
-        validate_single_controller_config(mc)
+    with pytest.raises(ValueError, match="env.nemo_gym.effort_levels"):
+        check_single_controller(mc)
 
 
 def test_token_capture_top_logprobs_rejects_megatron_generation():
@@ -1304,7 +1310,7 @@ def test_token_capture_top_logprobs_rejects_megatron_generation():
     mc.token_capture.enabled = True
     mc.policy["generation"]["top_logprobs"] = 4
     with pytest.raises(ValueError, match="vllm generation backend"):
-        validate_single_controller_config(mc)
+        check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize(
@@ -1321,6 +1327,7 @@ def test_rollout_recovery_accepts_sampler_top_k_capture(target_level):
         top_logprobs=4, temperature=1.0, top_p=1.0, top_k=None
     )
     mc.rollout_recovery.target_level = target_level
+    check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     validate_single_controller_config(mc)
 
 
@@ -1328,7 +1335,7 @@ def test_score_centering_requires_top_logprobs():
     mc = _make_master_config(loss_cfg=ClippedPGLossConfig(score_centering=True))
 
     with pytest.raises(ValueError, match="policy.generation.top_logprobs > 0"):
-        validate_single_controller_config(mc)
+        check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_score_centering_with_filtered_sampling_requires_head_covering_top_k():
@@ -1348,10 +1355,10 @@ def test_score_centering_with_filtered_sampling_requires_head_covering_top_k():
     for top_logprobs in (4, 19):
         generation["top_logprobs"] = top_logprobs
         with pytest.raises(ValueError, match="top_logprobs >= policy.generation.top_k"):
-            validate_single_controller_config(mc)
+            check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     generation["top_logprobs"] = 20
-    validate_single_controller_config(mc)
+    check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_score_centering_with_filtered_sampling_requires_sampler_support_replay():
@@ -1368,7 +1375,7 @@ def test_score_centering_with_filtered_sampling_requires_sampler_support_replay(
     )
     generation.setdefault("vllm_cfg", {})["logprobs_mode"] = "processed_logprobs"
     with pytest.raises(ValueError, match="sampler_replay.enabled=true"):
-        validate_single_controller_config(mc)
+        check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_sampler_support_replay_without_score_centering():
@@ -1386,10 +1393,10 @@ def test_sampler_support_replay_without_score_centering():
     )
     generation.setdefault("vllm_cfg", {})["logprobs_mode"] = "processed_logprobs"
     with pytest.raises(ValueError, match="top_logprobs >= policy.generation.top_k"):
-        validate_single_controller_config(mc)
+        check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     generation["top_logprobs"] = 20
-    validate_single_controller_config(mc)
+    check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize(
@@ -1422,10 +1429,10 @@ def test_score_centering_validates_sampler_distribution(
     )
     generation.setdefault(source, {})["logprobs_mode"] = mode
     if valid:
-        validate_single_controller_config(mc)
+        check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     else:
         with pytest.raises(ValueError, match="score_centering requires"):
-            validate_single_controller_config(mc)
+            check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize(
@@ -1791,7 +1798,7 @@ class TestSetup:
         ):
             check_incompatible_config(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
-    def test_reward_kl_rejects_skipping_policy_logprobs(self, patched_factories):
+    def test_reward_kl_rejects_skipping_policy_logprobs(self):
         mc = _make_master_config(
             loss_cfg=ClippedPGLossConfig(
                 reference_policy_kl_penalty=0.01,
@@ -1801,11 +1808,7 @@ class TestSetup:
         )
 
         with pytest.raises(ValueError, match="requires policy logprobs"):
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
-
-        patched_factories["setup_response_data"].assert_not_called()
-        patched_factories["_build_clusters"].assert_not_called()
-        patched_factories["_build_trainer"].assert_not_called()
+            check_single_controller_compatibility(mc)
 
     def test_warns_when_rollout_telemetry_lacks_vllm_metrics(self, patched_factories):
         mc = _make_master_config()
@@ -1933,7 +1936,7 @@ class TestSetup:
         with pytest.raises(
             ValueError, match="grpo.agent_overrides requires token_capture.enabled=true"
         ):
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
+            check_single_controller_compatibility(mc)
 
     def test_periodic_checkpointing_requires_replay_capable_sampler(self):
         mc = _make_master_config(
@@ -3003,14 +3006,13 @@ class TestSetup:
             (True, True, "opd", False, "requires env.should_use_nemo_gym=true"),
         ],
     )
-    def test_invalid_mopd_config_fails_before_allocating_resources(
+    def test_rejects_invalid_mopd_config(
         self,
         opd_enabled: bool,
         teacher_enabled: bool,
         adv_name: str,
         use_nemo_gym: bool,
         match: str,
-        patched_factories,
     ):
         mc = _make_master_config()
         mc.env["should_use_nemo_gym"] = use_nemo_gym
@@ -3022,9 +3024,7 @@ class TestSetup:
         )
 
         with pytest.raises(ValueError, match=match):
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
-
-        patched_factories["_build_clusters"].assert_not_called()
+            check_single_controller_compatibility(mc)
 
     def test_mopd_global_baseline_requires_one_streaming_chunk_per_step(
         self, patched_factories
@@ -6558,12 +6558,7 @@ def _load_fullvocab_master_config(
 
 
 class TestOPDFullValidation:
-    """``_validate_opd_full_config`` rejects at startup, not mid-training.
-
-    Each combination below otherwise fails only once the whole cluster and
-    every teacher worker are already up -- or, for the fused packing path, not
-    until the first training forward.
-    """
+    """Check full-vocabulary OPD settings before training."""
 
     @pytest.mark.parametrize("full_vocab", [False, True])
     def test_advantage_stage_config_derives_full_vocab_mode(self, full_vocab):
@@ -6598,7 +6593,7 @@ class TestOPDFullValidation:
         generation_config = config.policy["generation"]
         generation_config.update(top_k=top_k, top_p=top_p)
 
-        _validate_opd_full_config(config, config.on_policy_distillation)
+        _warn_opd_full_config(config)
 
         assert len(recwarn) == int(expected_warning)
         if expected_warning:
@@ -6616,7 +6611,7 @@ class TestOPDFullValidation:
         config = _load_fullvocab_master_config()
         config.on_policy_distillation.full = None
         config.policy["generation"].update(top_k=20, top_p=0.95)
-        _validate_opd_full_config(config, config.on_policy_distillation)
+        _warn_opd_full_config(config)
         assert not recwarn
 
     def test_rejects_fused_linear_logprobs(self):
@@ -6637,7 +6632,7 @@ class TestOPDFullValidation:
         config.policy["sequence_packing"]["enabled"] = True
         config.policy["sequence_packing"]["fuse_loss"] = True
         with pytest.raises(ValueError, match="fuse_loss"):
-            _validate_opd_full_config(config, config.on_policy_distillation)
+            check_policy_compatibility(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_allows_more_than_one_teacher_checkpoint(self):
         """Each unique checkpoint gets its own LM-head shard and teacher index.
@@ -6650,7 +6645,7 @@ class TestOPDFullValidation:
             "a": "/ckpt/teacher-a",
             "b": "/ckpt/teacher-b",
         }
-        _validate_opd_full_config(config, config.on_policy_distillation)
+        check_single_controller_compatibility(config)
 
         # What makes the second checkpoint legal is the routing column; a run
         # that dropped the cardinality check without arming it would pass this
@@ -6669,7 +6664,7 @@ class TestOPDFullValidation:
         """
         config = _load_fullvocab_master_config()
         config.policy["megatron_cfg"]["pipeline_model_parallel_size"] = 2
-        _validate_opd_full_config(config, config.on_policy_distillation)
+        check_single_controller_compatibility(config)
 
     def test_rejects_a_sampling_temperature_on_the_hidden_state_path(self):
         """Temperature divides the training logits after the capture hook reads them.
@@ -6681,7 +6676,7 @@ class TestOPDFullValidation:
         config = _load_fullvocab_master_config()
         config.policy["generation"]["temperature"] = 0.7
         with pytest.raises(ValueError, match="temperature != 1.0"):
-            _validate_opd_full_config(config, config.on_policy_distillation)
+            check_single_controller_compatibility(config)
 
     def test_allows_a_sampling_temperature_on_the_logits_path(self):
         """Both sides come from the same divided tensor there, so they agree."""
@@ -6689,7 +6684,7 @@ class TestOPDFullValidation:
         config.policy["generation"]["temperature"] = 0.7
         assert config.on_policy_distillation.full is not None
         config.on_policy_distillation.full.teacher_payload = "logits"
-        _validate_opd_full_config(config, config.on_policy_distillation)
+        check_single_controller_compatibility(config)
 
     def test_allows_pipeline_parallel_on_the_logits_path(self):
         """The logits payload needs no teacher LM head, so no such collective."""
@@ -6697,14 +6692,15 @@ class TestOPDFullValidation:
         config.policy["megatron_cfg"]["pipeline_model_parallel_size"] = 2
         assert config.on_policy_distillation.full is not None
         config.on_policy_distillation.full.teacher_payload = "logits"
-        _validate_opd_full_config(config, config.on_policy_distillation)
+        check_single_controller_compatibility(config)
 
     def test_rejects_a_non_megatron_backend(self):
         """Automodel has no vocabulary-parallel logit path for the kernels."""
         config = _load_fullvocab_master_config()
         config.policy["megatron_cfg"]["enabled"] = False
-        with pytest.raises(ValueError, match="requires the Megatron backend"):
-            _validate_opd_full_config(config, config.on_policy_distillation)
+        config.policy["automodel_cfg"] = {"enabled": True}
+        with pytest.raises(ValueError, match="on_policy_distillation.enabled"):
+            check_single_controller(config)
 
 
 @pytest.mark.parametrize(
@@ -7414,25 +7410,14 @@ def test_minf_image_preprocessing_emits_float32_pixels():
     assert imgs_sizes.tolist() == [[4, 4]]
 
 
-@pytest.mark.parametrize(
-    "backend_cfg",
-    [
-        {"megatron_cfg": {"enabled": True, "use_fused_linear_logprobs": True}},
-        {"megatron_cfg": {"enabled": True, "reuse_logits_storage": True}},
-    ],
-)
-def test_score_centering_rejects_unsupported_trainer_logits(backend_cfg):
-    mc = _make_master_config(loss_cfg=ClippedPGLossConfig(score_centering=True))
-    mc.token_capture.enabled = True
-    mc.policy["generation"]["top_logprobs"] = 4
-    mc.policy["generation"].update(
-        temperature=1.0, top_p=1.0, top_k=None, vllm_kwargs={"max_logprobs": 4}
+def test_score_centering_rejects_logits_storage_reuse():
+    mc = _make_master_config(
+        megatron_enabled=True, loss_cfg=ClippedPGLossConfig(score_centering=True)
     )
-    validate_single_controller_config(mc)
-    for name, cfg in backend_cfg.items():
-        mc.policy[name] = {**(mc.policy.get(name) or {}), **cfg}
+    check_single_controller_compatibility(mc)
+    mc.policy["megatron_cfg"]["reuse_logits_storage"] = True
     with pytest.raises(ValueError, match="loss_fn.score_centering"):
-        validate_single_controller_config(mc)
+        check_single_controller_compatibility(mc)
 
 
 def _fused_linear_logprobs_config() -> MasterConfig:
@@ -7448,6 +7433,20 @@ def _fused_linear_logprobs_config() -> MasterConfig:
 def test_fused_linear_logprobs_accepts_unpacked_unfiltered_run():
     mc = _fused_linear_logprobs_config()
     check_policy(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+@pytest.mark.parametrize(
+    "score_centering", [True, False], ids=["score-centering", "sampler-replay"]
+)
+def test_fused_linear_logprobs_rejects_sampler_head_scoring(score_centering):
+    mc = _fused_linear_logprobs_config()
+    check_policy_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    mc.loss_fn.score_centering = score_centering
+    mc.policy["generation"]["sampler_replay"] = SamplerReplayConfig(
+        enabled=not score_centering
+    )
+    with pytest.raises(ValueError, match="use_fused_linear_logprobs"):
+        check_policy_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_fused_linear_logprobs_rejects_sequence_packing():
@@ -7556,7 +7555,7 @@ def test_score_centering_rejects_invalid_top_logprobs(count):
     mc = _make_master_config(loss_cfg=ClippedPGLossConfig(score_centering=True))
     mc.policy["generation"]["top_logprobs"] = count
     with pytest.raises(ValueError, match="nonnegative integer"):
-        validate_single_controller_config(mc)
+        check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_generation_top_logprobs_requires_score_centering_or_replay():
@@ -7564,7 +7563,7 @@ def test_generation_top_logprobs_requires_score_centering_or_replay():
     mc.token_capture.enabled = True
     mc.policy["generation"]["top_logprobs"] = 4
     with pytest.raises(ValueError, match="only read by loss_fn.score_centering"):
-        validate_single_controller_config(mc)
+        check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 # ── simulator (rollout_only): inference-only cluster, no-op trainer and refit ──

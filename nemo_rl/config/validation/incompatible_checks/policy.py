@@ -308,6 +308,7 @@ def check_megatron_settings(policy: policy_schema.PolicyConfig, *, path: str) ->
 
 
 def _check_megatron(
+    config: BaseModel,
     policy: policy_schema.PolicyConfig,
     *,
     path: str,
@@ -387,6 +388,25 @@ def _check_megatron(
             f"{path}.megatron_cfg.optimizer.overlap_cpu_optimizer_d2h_h2d=True requires optimizer_cpu_offload=True"
         )
 
+    # fused linear logprobs
+    if (
+        entrypoint == EntryPoint.SINGLE_CONTROLLER
+        and path == "policy"
+        and use_fused_linear_logprobs
+    ):
+        # resolve config
+        generation = policy.get("generation")
+        replay = generation.get("sampler_replay") if generation else None
+        replay_enabled = replay is not None and replay.enabled
+
+        # trainer logits
+        if config.loss_fn.score_centering or replay_enabled:
+            raise ValueError(
+                "loss_fn.score_centering and policy.generation.sampler_replay.enabled "
+                "need vocabulary logits; disable "
+                "policy.megatron_cfg.use_fused_linear_logprobs"
+            )
+
     # zero train-gen mismatch
     if (
         entrypoint == EntryPoint.GRPO
@@ -420,7 +440,7 @@ def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
         # dispatch checks
         if megatron_enabled:
-            _check_megatron(policy, path=path, entrypoint=entrypoint)
+            _check_megatron(config, policy, path=path, entrypoint=entrypoint)
         else:
             _check_automodel(config, policy, path=path, entrypoint=entrypoint)
 
@@ -434,6 +454,22 @@ def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             raise ValueError(
                 f"{path}.dynamic_batching and {path}.sequence_packing cannot both be enabled."
             )
+
+        # fused packing loss
+        if (
+            entrypoint == EntryPoint.SINGLE_CONTROLLER
+            and path == "policy"
+            and packing
+            and packing["enabled"]
+            and packing.get("fuse_loss")
+        ):
+            opd = config.on_policy_distillation
+            full = opd.full if opd is not None and opd.enabled else None
+            if full is not None and full.enabled:
+                raise ValueError(
+                    "on_policy_distillation.full is incompatible with policy.sequence_packing.fuse_loss. "
+                    "Set policy.sequence_packing.fuse_loss=false to preserve the teacher logits."
+                )
 
         # draft optimizer
         if draft and draft.speculator_type == "eagle3" and draft.optimizer:

@@ -59,6 +59,9 @@ from nemo_rl.config import EntryPoint
 from nemo_rl.config.utils import get_algo_config, is_ppo_run
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.incompatible_checks.algo import check_common
+from nemo_rl.config.validation.incompatible_checks.algo import (
+    check_single_controller as check_single_controller_compatibility,
+)
 from nemo_rl.config.validation.incompatible_checks.generation import (
     check_generation as check_generation_compatibility,
 )
@@ -338,7 +341,9 @@ class TestPPOValidation:
         ids=["base", "colocated_megatron", "colocated_megatron_warmup"],
     )
     def test_accepts_a_well_formed_ppo_config(self, make_config):
-        validate_single_controller_config(make_config())
+        mc = make_config()
+        check_single_controller_compatibility(mc)
+        validate_single_controller_config(mc)
 
     def test_rejects_message_penalties_without_nemo_gym(self):
         mc = _ppo_master_config()
@@ -355,14 +360,14 @@ class TestPPOValidation:
         mc = _ppo_master_config(**{missing: None})
 
         with pytest.raises(ValueError, match=f"needs `{missing}`"):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     def test_rejects_value_block_without_ppo_block(self):
         """A value model nothing builds is a silently-downgraded PPO run."""
         mc = _make_master_config(value=_value_config())
 
         with pytest.raises(ValueError, match="the `ppo` block is absent"):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     def test_vlm_architecture_signature_uses_media_structure(self):
         from nemo_rl.algorithms.single_controller_utils.config import (
@@ -521,7 +526,7 @@ class TestPPOValidation:
         mc.ppo.critic_ppo_epochs = critic_epochs
         mc.ppo.adv_estimator.normalize_advantages = False
 
-        validate_single_controller_config(mc)
+        check_single_controller_compatibility(mc)
 
     def test_rejects_streaming_with_multiple_policy_epochs(self):
         mc = _ppo_master_config(min_groups_for_streaming_train=1, megatron_enabled=True)
@@ -529,13 +534,13 @@ class TestPPOValidation:
         mc.ppo.adv_estimator.normalize_advantages = False
 
         with pytest.raises(ValueError, match=r"ppo\.ppo_epochs.*1"):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     def test_full_batch_retains_multiple_policy_epochs(self):
         mc = _ppo_master_config()
         mc.ppo.ppo_epochs = 2
 
-        validate_single_controller_config(mc)
+        check_single_controller_compatibility(mc)
 
     @pytest.mark.parametrize(
         ("min_groups", "normalize_advantages", "expect_error"),
@@ -562,8 +567,9 @@ class TestPPOValidation:
         mc.ppo.ppo_epochs = 1
         mc.ppo.adv_estimator.normalize_advantages = False
 
-        with pytest.raises(ValueError, match="Megatron"):
-            validate_single_controller_config(mc)
+        mc.policy["automodel_cfg"] = {"enabled": True}
+        with pytest.raises(ValueError, match="ppo.*Automodel"):
+            check_single_controller(mc)
 
     @pytest.mark.parametrize("fsdp_key", ["use_custom_fsdp", "use_megatron_fsdp"])
     def test_rejects_streaming_with_megatron_fsdp(self, fsdp_key):
@@ -727,13 +733,15 @@ class TestPPOValidation:
 
     def test_accepts_a_privileged_value_with_room_for_the_block(self):
         # policy 32 + budget (64 + 256 template slack)
-        validate_single_controller_config(self._privileged_config(value_seq_len=352))
+        check_single_controller_compatibility(
+            self._privileged_config(value_seq_len=352)
+        )
 
     def test_rejects_a_privileged_value_without_room_for_the_block(self):
         mc = self._privileged_config(value_seq_len=351)
 
         with pytest.raises(ValueError, match="value.max_total_sequence_length"):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     def test_rejects_a_privileged_value_packing_budget_without_room(self):
         mc = self._privileged_config(value_seq_len=352)
@@ -746,14 +754,14 @@ class TestPPOValidation:
         with pytest.raises(
             ValueError, match="value.sequence_packing.logprob_mb_tokens"
         ):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     def test_rejects_a_privileged_value_with_split_value_training(self):
         mc = self._privileged_config(value_seq_len=352)
         mc.ppo.value_training_mode = "split"
 
         with pytest.raises(ValueError, match="value_training_mode=whole_batch"):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     @pytest.mark.parametrize("value_seq_len", [351, 352])
     @pytest.mark.parametrize("training_mode", ["whole_batch", "split"])
@@ -770,12 +778,12 @@ class TestPPOValidation:
             model_config["logprob_batch_size"] = 1
         if training_mode == "split":
             with pytest.raises(ValueError, match="value_training_mode=whole_batch"):
-                validate_single_controller_config(mc)
+                check_single_controller_compatibility(mc)
         elif value_seq_len < 352:
             with pytest.raises(ValueError, match="value.max_total_sequence_length"):
-                validate_single_controller_config(mc)
+                check_single_controller_compatibility(mc)
         else:
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     def test_rejects_an_unloadable_privileged_value_prefix_builder(self):
         mc = self._privileged_config(builder="no_such_module")
@@ -795,7 +803,7 @@ class TestPPOValidation:
         mc.value["max_total_sequence_length"] = 32
         mc.value["privileged_value"] = PrivilegedValueConfigDisabled(enabled=False)
 
-        validate_single_controller_config(mc)
+        check_single_controller_compatibility(mc)
 
     def test_accepts_dapo_reward_shaping_on_a_ppo_run(self) -> None:
         """SC setup accepts a validated PPO reward-shaping configuration."""
@@ -926,7 +934,7 @@ class TestPPOValidation:
         mc.loss_fn.reference_policy_kl_penalty = -0.1
 
         with pytest.raises(ValueError, match="must not be negative"):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     @pytest.mark.parametrize(
         "make_config", [_ppo_master_config, _make_master_config], ids=["ppo", "grpo"]
@@ -950,7 +958,7 @@ class TestPPOValidation:
         get_algo_config(mc).max_num_epochs = epochs
 
         with pytest.raises(ValueError, match="trains zero steps"):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     @pytest.mark.parametrize(
         "make_config", [_ppo_master_config, _make_master_config], ids=["ppo", "grpo"]
@@ -963,7 +971,7 @@ class TestPPOValidation:
         get_algo_config(mc).batch_multiplier = 1.5
 
         with pytest.raises(ValueError, match="batch_multiplier"):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     def test_grpo_is_free_to_use_any_sampler(self):
         mc = _make_master_config()
@@ -1021,7 +1029,7 @@ class TestDynamicSamplingValidation:
         mc = _dynamic_sampling_config()
         mc.grpo.adv_estimator.name = estimator
         with pytest.raises(ValueError, match="requires grpo.adv_estimator.name='grpo'"):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     @pytest.mark.parametrize(
         "key", ["invalid_tool_call_advantage", "malformed_thinking_advantage"]
@@ -1031,7 +1039,7 @@ class TestDynamicSamplingValidation:
         mc = _dynamic_sampling_config()
         setattr(mc.grpo, key, value)
         with pytest.raises(ValueError, match=f"grpo.{key} to be 0 or null"):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     @pytest.mark.parametrize("value", [0.0, None])
     def test_accepts_zero_or_absent_message_advantage_overrides(self, value):
@@ -1043,7 +1051,7 @@ class TestDynamicSamplingValidation:
         }
         mc.grpo.invalid_tool_call_advantage = value
         mc.grpo.malformed_thinking_advantage = value
-        validate_single_controller_config(mc)
+        check_single_controller_compatibility(mc)
 
     def test_accepts_replace_with_a_stamping_sampler(self):
         validate_single_controller_config(_dynamic_sampling_config())
@@ -1105,6 +1113,11 @@ class TestDynamicSamplingValidation:
 
         validate_single_controller_config(mc)
 
+    def test_rejects_a_single_generation_per_prompt(self):
+        mc = _dynamic_sampling_config(num_generations_per_prompt=1)
+        with pytest.raises(ValueError, match="num_generations_per_prompt >= 2"):
+            check_single_controller_compatibility(mc)
+
     def test_rejects_a_zero_generation_batch_allowance(self):
         mc = _dynamic_sampling_config(max_gen_batches=0)
 
@@ -1137,13 +1150,11 @@ class TestDynamicSamplingValidation:
         validate_single_controller_config(_dynamic_sampling_config(sampler=sampler))
 
     def test_ppo_rejects_dynamic_sampling_outright(self):
-        # Removed from the SC `unsupported` list, PPO dynamic sampling is now rejected
-        # by the GRPO-only guard at the top of the dynamic-sampling block instead.
         mc = _ppo_master_config()
         mc.ppo.use_dynamic_sampling = True
 
         with pytest.raises(ValueError, match="GRPO-only"):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     def test_ppo_rejects_dynamic_sampling_even_when_grpo_requirements_are_met(self):
         # PPO advantages depend on the critic, so uniform rewards can still train.
@@ -1157,7 +1168,7 @@ class TestDynamicSamplingValidation:
         )
 
         with pytest.raises(ValueError, match="GRPO-only"):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
 
 class TestAdvantageEstimatorSelection:

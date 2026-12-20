@@ -47,7 +47,6 @@ from nemo_rl.algorithms.async_utils.staleness_sampler import (
 from nemo_rl.algorithms.grpo import (
     GRPOConfig,
     RewardPenaltyConfig,
-    uses_fused_linear_logprobs,
 )
 from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
@@ -63,7 +62,6 @@ from nemo_rl.algorithms.metric_utils import (
 )
 from nemo_rl.algorithms.opd import OnPolicyDistillationConfig
 from nemo_rl.algorithms.ppo import PPOConfig
-from nemo_rl.algorithms.ppo_utils.privileged_value import privilege_budget_tokens
 from nemo_rl.algorithms.single_controller_utils.debug_writer import DebugWriterConfig
 from nemo_rl.algorithms.single_controller_utils.watchdog import WatchdogConfig
 from nemo_rl.config.utils import get_algo_config, is_ppo_run, skips_policy_logprob_pass
@@ -87,17 +85,13 @@ from nemo_rl.environments.nemo_gym_task import (
     get_nemo_gym_attribution_key,
     is_nemo_gym_task,
 )
-from nemo_rl.experience.reward_penalties import effort_shaping_enabled
 from nemo_rl.experience.rollout_recovery import (
     RecoveryGranularity,
     RecoveryTargetLevel,
 )
-from nemo_rl.experience.rollouts import get_effort_config
 from nemo_rl.modelopt.utils import validate_real_quant_policy_config
-from nemo_rl.models.generation.interfaces import sampler_replay_enabled
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
-    resolve_vllm_logprobs_mode,
 )
 from nemo_rl.models.policy import DynamicBatchingConfig, PolicyConfig
 from nemo_rl.models.value import ValueConfig
@@ -1017,61 +1011,14 @@ def validate_queue_recycle_concurrency(
     warnings.warn(message, stacklevel=2)
 
 
-def _validate_opd_full_config(
-    master_config: MasterConfig, opd_config: OnPolicyDistillationConfig
-) -> None:
-    """Validate the full-vocabulary MOPD block against the rest of the run.
-
-    Args:
-        master_config: Full SingleController config, already known to have OPD on.
-        opd_config: The resolved ``on_policy_distillation`` block.
-
-    Raises:
-        ValueError: If ``opd_full`` is enabled with an unsupported backend, an
-            incompatible logprob path, a fused packing path that never reaches
-            the opd_full branch, or a sampling temperature the hidden-state
-            payload cannot honor.
-    """
+def _warn_opd_full_config(master_config: MasterConfig) -> None:
+    """Report rollout filtering and teacher payload costs for full-vocabulary OPD."""
     full_cfg = opd_module.get_opd_full_config(master_config)
     if full_cfg is None:
         return
 
-    policy_config = master_config.policy
-    if not policy_config.get("megatron_cfg", {}).get("enabled", False):
-        raise ValueError(
-            "on_policy_distillation.full requires the Megatron backend: the "
-            "teacher payload and the distributed reverse-KL kernels both run on "
-            "the vocabulary-parallel logit path."
-        )
-    sequence_packing_config = policy_config.get("sequence_packing", {})
-    if sequence_packing_config.get("enabled", False) and sequence_packing_config.get(
-        "fuse_loss", False
-    ):
-        raise ValueError(
-            "on_policy_distillation.full is incompatible with "
-            "policy.sequence_packing.fuse_loss: the fused packing path routes "
-            "through prepare_packed_loss_input, which only supports "
-            "LossInputType.LOGPROB and never reaches the opd_full branch. "
-            "Without this check the run fails inside the first training forward, "
-            "after the whole cluster and every teacher have already come up. "
-            "Set sequence_packing.fuse_loss=false."
-        )
-
-    generation_config = policy_config.get("generation")
-    temperature = 1.0 if generation_config is None else generation_config["temperature"]
-    if full_cfg.teacher_payload == "hidden_states" and temperature != 1.0:
-        raise ValueError(
-            "on_policy_distillation.full.teacher_payload='hidden_states' does not "
-            f"support policy.generation.temperature != 1.0 (got {temperature}). "
-            "Temperature scaling divides the training logits in place, but the "
-            "capture hook reads output_layer's input, which is upstream of that "
-            "division -- so the student would be scaled while the teacher logits "
-            "reconstructed from its hidden states would not, silently optimizing a "
-            "mismatched objective. Use teacher_payload='logits', where both sides "
-            "come from the same scaled tensor."
-        )
-
-    if generation_config is not None and need_top_k_or_top_p_filtering(
+    generation_config = master_config.policy["generation"]
+    if need_top_k_or_top_p_filtering(
         TrainingSamplingParams(
             top_k=generation_config["top_k"], top_p=generation_config["top_p"]
         )
@@ -1191,46 +1138,19 @@ def _validate_failure_settings(
 
 
 def _validate_privileged_value(master_config: MasterConfig) -> None:
-    """Check the critic can hold the privileged sequences."""
+    """Load the privileged prefix builder and validate its arguments."""
     value_cfg = master_config.value
     if value_cfg is None:
         return
     privilege_cfg = value_cfg.get("privileged_value")
     if not isinstance(privilege_cfg, PrivilegedValueConfig):
         return
-    ppo_config = master_config.ppo
-    assert ppo_config is not None  # a value block implies the PPO path
-    if ppo_config.value_training_mode != "whole_batch":
-        raise ValueError(
-            "value.privileged_value requires ppo.value_training_mode="
-            "whole_batch: the split value-training path does not splice the "
-            "reference block, so the critic would train blind."
-        )
     builder = get_method(privilege_cfg.prefix_builder_fqn)
     validate_kwargs = getattr(
         sys.modules[builder.__module__], "validate_prefix_builder_kwargs", None
     )
     if validate_kwargs is not None:
         validate_kwargs(privilege_cfg.prefix_builder_kwargs)
-    needed = master_config.policy["max_total_sequence_length"] + (
-        privilege_budget_tokens(privilege_cfg)
-    )
-    budgets = {
-        "value.max_total_sequence_length": value_cfg["max_total_sequence_length"]
-    }
-    for batching in ("sequence_packing", "dynamic_batching"):
-        batching_cfg = cast(Optional[Mapping[str, Any]], value_cfg.get(batching))
-        if batching_cfg is not None and batching_cfg["enabled"]:
-            for key in ("train_mb_tokens", "logprob_mb_tokens"):
-                budgets[f"value.{batching}.{key}"] = batching_cfg[key]
-    too_small = {name: size for name, size in budgets.items() if size < needed}
-    if too_small:
-        raise ValueError(
-            "value.privileged_value prefixes every critic row with up to "
-            f"{privilege_budget_tokens(privilege_cfg)} tokens, so the critic needs "
-            f"policy.max_total_sequence_length + that = {needed} tokens, but "
-            f"{too_small} is smaller."
-        )
 
 
 def _vlm_architecture_signature(
@@ -1332,88 +1252,8 @@ def _validate_vlm_critic_compatibility(
 
 
 def _validate_algo_settings(master_config: MasterConfig) -> None:
-    """Reject algorithm blocks the SingleController path cannot honour.
-
-    Both directions on the critic: one the PPO path needs and does not have, and
-    one a GRPO run carries and would never build, plus sampling and length-penalty
-    settings the SC path does not implement.
-    """
+    """Check sampler, estimator and critic requirements at setup."""
     algo_cfg = get_algo_config(master_config)
-
-    # None means no epoch bound. SC has no -1 convention though: the rollout pump
-    # gates on _current_epoch < max_num_epochs, so <= 0 trains nothing and exits 0.
-    if algo_cfg.max_num_epochs is not None and algo_cfg.max_num_epochs <= 0:
-        raise ValueError(
-            f"max_num_epochs={algo_cfg.max_num_epochs} trains zero steps on the "
-            "SingleController path, which does not use the -1 convention that v1 "
-            "async PPO requires. Set a positive max_num_epochs and bound the run "
-            "with max_num_steps."
-        )
-
-    # The SC dataloader batches num_prompts_per_step directly, so nothing over-generates.
-    if algo_cfg.batch_multiplier != 1.0:
-        raise ValueError(
-            f"batch_multiplier={algo_cfg.batch_multiplier} has no effect on the "
-            "SingleController path: the dataloader batches num_prompts_per_step "
-            "directly, so nothing over-generates. Set it to 1."
-        )
-
-    if (
-        master_config.grpo is not None
-        and master_config.grpo.agent_overrides is not None
-        and not master_config.token_capture.enabled
-    ):
-        raise ValueError(
-            "grpo.agent_overrides requires token_capture.enabled=true on "
-            "SingleController: only the token-capture finalizer tags rows with "
-            "their attribution key, so without it every row keeps the run-wide "
-            "settings"
-        )
-
-    if (
-        algo_cfg.adv_estimator.name == "gdpo"
-        and master_config.loss_fn.use_kl_in_reward
-        and master_config.loss_fn.reference_policy_kl_penalty > 0
-    ):
-        raise NotImplementedError(
-            "GDPO does not apply KL to reward. Set loss_fn.use_kl_in_reward=false "
-            "to apply the reference-policy KL penalty in the loss."
-        )
-    if algo_cfg.adv_estimator.name == "gdpo" and algo_cfg.reward_shaping.enabled:
-        raise NotImplementedError(
-            "grpo.reward_shaping adjusts only the scalar reward, which GDPO does "
-            "not read -- the run would silently skip the shaping. Set "
-            "grpo.reward_shaping.enabled=false to use GDPO."
-        )
-
-    if (
-        algo_cfg.adv_estimator.name == "gdpo"
-        and getattr(algo_cfg, "length_penalty", None) is not None
-    ):
-        raise NotImplementedError(
-            "grpo.length_penalty adjusts only the scalar reward, which GDPO does "
-            "not read -- the run would silently skip the penalty. Remove "
-            "grpo.length_penalty to use GDPO."
-        )
-
-    if (
-        algo_cfg.adv_estimator.name == "gdpo"
-        and master_config.reward_penalties.any_enabled
-    ):
-        raise NotImplementedError(
-            "reward_penalties zero only the scalar reward, which GDPO does not "
-            "read -- the run would silently skip the penalties. Disable every "
-            "reward_penalties.penalize_* flag to use GDPO."
-        )
-
-    if algo_cfg.adv_estimator.name == "gdpo" and effort_shaping_enabled(
-        get_effort_config(master_config.env)
-    ):
-        raise NotImplementedError(
-            "env.nemo_gym.effort_levels adjusts only the scalar reward, which "
-            "GDPO does not read -- the run would silently skip the shaping. "
-            "Remove env.nemo_gym.effort_levels to use GDPO."
-        )
 
     async_config = master_config.async_rl
     generation_config = master_config.policy["generation"]
@@ -1447,42 +1287,16 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
             "Remove it, or add a `ppo` block with policy_training_start_step > 0."
         )
 
-    # Dynamic sampling uses a replacement budget separate from rollout failures.
-    if algo_cfg.use_dynamic_sampling:
-        # Zero within-group reward variance does not imply zero PPO advantage.
-        if is_ppo_run(master_config):
-            raise ValueError(
-                "ppo.use_dynamic_sampling must be false: zero within-group reward "
-                "variance does not imply zero PPO advantage. This filtering rule "
-                "is GRPO-only."
-            )
-        if sampler_requires_single_weight_batch(async_config.sampler):
-            raise ValueError(
-                "grpo.use_dynamic_sampling cannot be combined with "
-                f"async_rl.sampler.name={async_config.sampler.name!r}: the resolved sampler "
-                "requires a complete batch from one weight version. Replacements can carry a newer "
-                "weight version and leave the oldest bucket permanently short. "
-                "Use 'in_order', 'ready_first', or 'windowed'."
-            )
-        grpo_cfg = cast(GRPOConfig, algo_cfg)
-        if grpo_cfg.adv_estimator.name != "grpo":
-            raise ValueError(
-                "grpo.use_dynamic_sampling requires grpo.adv_estimator.name='grpo': "
-                "constant rewards do not imply zero advantage for other estimators."
-            )
-        for key in ("invalid_tool_call_advantage", "malformed_thinking_advantage"):
-            if getattr(grpo_cfg, key) not in (None, 0):
-                raise ValueError(
-                    f"grpo.use_dynamic_sampling requires grpo.{key} to be 0 or null: "
-                    "nonzero message-level overrides can train constant-reward groups."
-                )
-        if algo_cfg.num_generations_per_prompt < 2:
-            raise ValueError(
-                "grpo.use_dynamic_sampling requires "
-                "num_generations_per_prompt >= 2: a single generation has no "
-                "within-group spread, so every group would be filtered "
-                f"(got {algo_cfg.num_generations_per_prompt})."
-            )
+    if algo_cfg.use_dynamic_sampling and sampler_requires_single_weight_batch(
+        async_config.sampler
+    ):
+        raise ValueError(
+            "grpo.use_dynamic_sampling cannot be combined with "
+            f"async_rl.sampler.name={async_config.sampler.name!r}: the resolved sampler "
+            "requires a complete batch from one weight version. Replacements can carry a newer "
+            "weight version and leave the oldest bucket permanently short. "
+            "Use 'in_order', 'ready_first', or 'windowed'."
+        )
 
     estimator = create_advantage_estimator(
         algo_cfg.adv_estimator, master_config.loss_fn
@@ -1506,49 +1320,15 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
         )
 
     if not is_ppo_run(master_config):
-        # A value block without `ppo` is inert -- nothing builds the critic --
-        # and a config carrying one is asking for PPO by every reading except
-        # the one the code uses. Say so rather than training GRPO silently.
-        for name in ("value", "value_loss_fn"):
-            if getattr(master_config, name, None) is not None:
-                raise ValueError(
-                    f"{name} is set but the `ppo` block is absent, so this run "
-                    "trains GRPO and the value model would never be built. Add a "
-                    f"`ppo` block, or remove `{name}`."
-                )
         return
 
     algo_cfg = cast(PPOConfig, algo_cfg)
-    for name in ("value", "value_loss_fn"):
-        if getattr(master_config, name, None) is None:
-            raise ValueError(
-                f"the `ppo` block selects the PPO path, which needs `{name}`. "
-                "See examples/configs/ppo_math_1B_megatron_single_controller.yaml."
-            )
-
     value_config = master_config.value
     assert value_config is not None
     if master_config.policy.get("is_vlm", False):
         _validate_vlm_critic_compatibility(master_config.policy, value_config)
 
     policy_megatron_cfg = master_config.policy.get("megatron_cfg")
-    if async_config.min_groups_for_streaming_train < algo_cfg.num_prompts_per_step:
-        # Policy chunks accumulate into one optimizer update; critic epochs
-        # still consume the complete batch after the final policy chunk.
-        if algo_cfg.ppo_epochs != 1:
-            raise ValueError(
-                "Streaming PPO requires ppo.ppo_epochs=1 when "
-                "async_rl.min_groups_for_streaming_train < ppo.num_prompts_per_step. "
-                f"Got ppo.ppo_epochs={algo_cfg.ppo_epochs}. Use a full-batch chunk "
-                "to run multiple policy epochs."
-            )
-        if not policy_megatron_cfg or not policy_megatron_cfg.get("enabled"):
-            raise ValueError(
-                "Streaming PPO requires a Megatron policy "
-                "(policy.megatron_cfg.enabled=true) to preserve accumulated "
-                "gradients across policy/value model switches."
-            )
-
     failure_config = async_config.rollout_failure
     drop_budget = (
         failure_config.max_skipped_prompts
@@ -2036,85 +1816,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "async_rl.generation_fleet_health.enabled=true. "
             "See https://github.com/NVIDIA-NeMo/RL/pull/5075."
         )
-    top_logprobs = generation_cfg.get("top_logprobs", 0)
-    if (
-        isinstance(top_logprobs, bool)
-        or not isinstance(top_logprobs, int)
-        or top_logprobs < 0
-    ):
-        raise ValueError("policy.generation.top_logprobs must be a nonnegative integer")
-    score_centering = master_config.loss_fn.score_centering
-    replay = sampler_replay_enabled(generation_cfg)
-    if top_logprobs > 0 and not (score_centering or replay):
-        raise ValueError(
-            "policy.generation.top_logprobs > 0 is only read by loss_fn.score_centering "
-            "and policy.generation.sampler_replay.enabled; set it to 0 or enable one"
-        )
-    if top_logprobs > 0:
-        if master_config.policy["generation"]["backend"] != "vllm":
-            raise ValueError(
-                "policy.generation.top_logprobs requires the vllm generation backend"
-            )
-        if not master_config.token_capture.enabled:
-            raise ValueError(
-                "policy.generation.top_logprobs requires token_capture.enabled=true"
-            )
-    if score_centering:
-        if top_logprobs == 0:
-            raise ValueError(
-                "loss_fn.score_centering requires policy.generation.top_logprobs > 0"
-            )
-        temperature = generation_cfg["temperature"]
-        logprobs_mode = resolve_vllm_logprobs_mode(cast(VllmConfig, generation_cfg))
-        if temperature <= 0 or not math.isfinite(temperature):
-            raise ValueError(
-                "loss_fn.score_centering requires a finite positive sampling temperature"
-            )
-        if logprobs_mode not in (None, "raw_logprobs", "processed_logprobs"):
-            raise ValueError(
-                "loss_fn.score_centering requires log probabilities, not raw/processed logits"
-            )
-        if logprobs_mode != "processed_logprobs" and temperature != 1.0:
-            raise ValueError(
-                "loss_fn.score_centering requires policy.generation.vllm_cfg.logprobs_mode="
-                "processed_logprobs when policy.generation.temperature != 1.0"
-            )
-        if (
-            need_top_k_or_top_p_filtering(
-                TrainingSamplingParams(
-                    top_k=generation_cfg["top_k"], top_p=generation_cfg["top_p"]
-                )
-            )
-            and not replay
-        ):
-            raise ValueError(
-                "loss_fn.score_centering with top-k/top-p sampling requires "
-                "policy.generation.sampler_replay.enabled=true: the estimator is "
-                "exact only over the support the sampler drew from"
-            )
-    if score_centering or replay:
-        # Both score the trainer's logits at the captured sampler head ids.
-        top_k = generation_cfg["top_k"]
-        if top_k is not None and top_logprobs < top_k:
-            raise ValueError(
-                "loss_fn.score_centering and policy.generation.sampler_replay.enabled "
-                "with top-k sampling require policy.generation.top_logprobs >= "
-                "policy.generation.top_k, so the captured head holds the kept set. "
-                "See docs/guides/sampler-replay.md#head-size-and-top-p"
-            )
-
-        if uses_fused_linear_logprobs(master_config.policy):
-            raise ValueError(
-                "loss_fn.score_centering and policy.generation.sampler_replay.enabled "
-                "need vocabulary logits; disable "
-                "policy.megatron_cfg.use_fused_linear_logprobs"
-            )
-        megatron_cfg = master_config.policy.get("megatron_cfg") or {}
-        if megatron_cfg.get("enabled") and megatron_cfg.get("reuse_logits_storage"):
-            raise ValueError(
-                "loss_fn.score_centering reads the packed logits again; disable "
-                "policy.megatron_cfg.reuse_logits_storage"
-            )
 
     automodel = master_config.policy.get("automodel_cfg")
     if automodel and automodel["enabled"]:
@@ -2308,72 +2009,12 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             stacklevel=2,
         )
 
-    reference_policy_kl_penalty = getattr(
-        master_config.loss_fn, "reference_policy_kl_penalty", 0
-    )
-
-    if reference_policy_kl_penalty < 0:
-        raise ValueError(
-            "loss_fn.reference_policy_kl_penalty="
-            f"{reference_policy_kl_penalty} must not be negative; "
-            "use 0 to disable the KL penalty."
-        )
-
-    if (
-        master_config.loss_fn.use_kl_in_reward
-        and reference_policy_kl_penalty > 0
-        and master_config.loss_fn.force_on_policy_ratio
-        and algo_cfg.seq_logprob_error_threshold is None
-    ):
-        raise ValueError(
-            "loss_fn.use_kl_in_reward=true with a nonzero "
-            "loss_fn.reference_policy_kl_penalty requires policy logprobs, but "
-            "loss_fn.force_on_policy_ratio=true without "
-            "seq_logprob_error_threshold skips them. Set "
-            "loss_fn.force_on_policy_ratio=false or configure "
-            "seq_logprob_error_threshold."
-        )
-
+    reference_policy_kl_penalty = master_config.loss_fn.reference_policy_kl_penalty
     # ``env`` is required in production configs, but model_construct-based unit
     # configs can omit it. Only apply rollout-path validation when it is present.
     env_config = getattr(master_config, "env", None)
 
-    opd_enabled = opd_module.is_opd_enabled(master_config)
-    if opd_enabled and is_ppo_run(master_config):
-        raise ValueError(
-            "on_policy_distillation is only supported with the `grpo` algorithm block."
-        )
-    if algo_cfg.adv_estimator.name == "opd" and not opd_enabled:
-        raise ValueError(
-            "grpo.adv_estimator.name='opd' requires "
-            "on_policy_distillation.enabled=true."
-        )
-    if opd_enabled:
-        algo_cfg = cast(GRPOConfig, algo_cfg)
-        opd_config = master_config.on_policy_distillation
-        assert opd_config is not None
-        if algo_cfg.adv_estimator.name != "opd":
-            raise ValueError(
-                "on_policy_distillation.enabled=true requires "
-                "grpo.adv_estimator.name='opd'."
-            )
-        if not opd_module.is_non_colocated_teachers_enabled(master_config):
-            raise ValueError(
-                "SingleController MOPD currently requires "
-                "on_policy_distillation.non_colocated_teachers.enabled=true."
-            )
-        if env_config is not None and not bool(env_config.get("should_use_nemo_gym")):
-            raise ValueError(
-                "on_policy_distillation requires env.should_use_nemo_gym=true: "
-                "teacher routing keys off the gym rollout path's per-agent "
-                "agent_ref."
-            )
-        if not opd_config.teacher_model_by_agent_name:
-            raise ValueError(
-                "on_policy_distillation.teacher_model_by_agent_name must contain "
-                "at least one teacher mapping."
-            )
-        _validate_opd_full_config(master_config, opd_config)
+    _warn_opd_full_config(master_config)
 
     if (
         reference_policy_kl_penalty == 0

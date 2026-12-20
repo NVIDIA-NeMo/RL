@@ -25,6 +25,7 @@ from __future__ import annotations
 import pytest
 import torch
 
+from nemo_rl.algorithms.grpo import GRPOConfig
 from nemo_rl.algorithms.loss import (
     ClippedPGLossConfig,
     ClippedPGLossFn,
@@ -242,7 +243,8 @@ def test_opd_full_rejects_knobs_with_no_code_path(overrides, match):
     """
     config = MasterConfig.model_construct(
         async_rl=AsyncRLConfig(),
-        policy={},
+        grpo=GRPOConfig(adv_estimator={"name": "opd"}),
+        policy={"generation": {"temperature": 1.0}},
         loss_fn=ClippedPGLossConfig.model_validate(
             {"disable_ppo_ratio": True, "reference_policy_kl_penalty": 0.0, **overrides}
         ),

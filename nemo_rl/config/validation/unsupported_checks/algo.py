@@ -32,6 +32,7 @@ from nemo_rl.config.utils import (
 from nemo_rl.config.validation.unsupported_checks.utils import (
     raise_unsupported_feature,
 )
+from nemo_rl.experience.reward_penalties import effort_shaping_enabled
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
@@ -397,7 +398,15 @@ def check_sft_v2(config: SFTV2MasterConfig) -> None:
 
 
 def check_single_controller(config: SingleControllerMasterConfig) -> None:
-    """Reject unsupported configurations for SingleController."""
+    """Reject unsupported configurations for SingleController.
+
+    Keep only algorithm checks specific to SingleController here. Put checks
+    shared with legacy GRPO or PPO in check_common.
+
+    Once the legacy entrypoints are removed, keep checks shared by GRPO and
+    PPO here and dispatch to _check_grpo or _check_ppo for algorithm-specific
+    checks.
+    """
     # resolve config
     grpo = config.grpo
     ppo = config.ppo
@@ -508,6 +517,53 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                     "For LoRA, set policy.automodel_cfg.lora_cfg.expert_weight_format=unquantized. "
                     "AutoModel DAPO requires PP=1."
                 ),
+            )
+
+    # gdpo uses per-objective rewards
+    if grpo is not None and grpo.adv_estimator.name == "gdpo":
+        # reward-side kl
+        if (
+            config.loss_fn.use_kl_in_reward
+            and config.loss_fn.reference_policy_kl_penalty > 0
+        ):
+            raise_unsupported_feature(
+                feature="reward-side KL",
+                condition="using GDPO",
+                suggestion="set loss_fn.use_kl_in_reward=false to apply the KL penalty in the loss.",
+            )
+
+        # reward shaping
+        if grpo.reward_shaping.enabled:
+            raise_unsupported_feature(
+                feature="scalar reward shaping",
+                condition="using GDPO",
+                suggestion="set grpo.reward_shaping.enabled=false.",
+            )
+
+        # length penalty
+        if grpo.length_penalty is not None:
+            raise_unsupported_feature(
+                feature="grpo.length_penalty",
+                condition="using GDPO",
+                suggestion="remove grpo.length_penalty.",
+            )
+
+        # reward penalties
+        if config.reward_penalties.any_enabled:
+            raise_unsupported_feature(
+                feature="scalar reward penalties",
+                condition="using GDPO",
+                suggestion="disable every reward_penalties.penalize_* flag.",
+            )
+
+        # rollouts imports models.policy through algorithms.utils
+        from nemo_rl.experience.rollouts import get_effort_config
+
+        if effort_shaping_enabled(get_effort_config(config.env)):
+            raise_unsupported_feature(
+                feature="effort shaping",
+                condition="using GDPO",
+                suggestion="remove env.nemo_gym.effort_levels.",
             )
 
     # streaming ppo

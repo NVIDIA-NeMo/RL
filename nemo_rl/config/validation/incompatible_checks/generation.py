@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, cast, get_args
 
@@ -767,6 +768,7 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
     disaggregation = generation.get("disaggregation")
     replay = generation.get("sampler_replay")
+    replay_enabled = replay is not None and replay.enabled
     top_k = generation.get("top_k")
     top_p = generation.get("top_p")
     top_k_enabled = top_k is not None and top_k > 0
@@ -799,9 +801,78 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     if entrypoint == EntryPoint.SINGLE_CONTROLLER:
         # resolve config
         async_rl = config.async_rl
+        top_logprobs = generation.get("top_logprobs", 0)
+        score_centering = config.loss_fn.score_centering
         fleet_health = async_rl.generation_fleet_health
         router = async_rl.generation_router
         rollout_timeout_s = async_rl.rollout_failure.nemo_gym.rollout_timeout_s
+
+        # captured sampler head
+        if (
+            isinstance(top_logprobs, bool)
+            or not isinstance(top_logprobs, int)
+            or top_logprobs < 0
+        ):
+            raise ValueError(
+                "policy.generation.top_logprobs must be a nonnegative integer"
+            )
+        if top_logprobs > 0 and not (score_centering or replay_enabled):
+            raise ValueError(
+                "policy.generation.top_logprobs > 0 is only read by loss_fn.score_centering "
+                "and policy.generation.sampler_replay.enabled; set it to 0 or enable one"
+            )
+        if top_logprobs > 0:
+            if backend != "vllm":
+                raise ValueError(
+                    "policy.generation.top_logprobs requires the vllm generation backend"
+                )
+            if not config.token_capture.enabled:
+                raise ValueError(
+                    "policy.generation.top_logprobs requires token_capture.enabled=true"
+                )
+
+        # score centering
+        if score_centering:
+            if top_logprobs == 0:
+                raise ValueError(
+                    "loss_fn.score_centering requires policy.generation.top_logprobs > 0"
+                )
+            temperature = generation["temperature"]
+            logprobs_mode = resolve_vllm_logprobs_mode(cast("VllmConfig", generation))
+            if temperature <= 0 or not math.isfinite(temperature):
+                raise ValueError(
+                    "loss_fn.score_centering requires a finite positive sampling temperature"
+                )
+            if logprobs_mode not in (None, "raw_logprobs", "processed_logprobs"):
+                raise ValueError(
+                    "loss_fn.score_centering requires log probabilities, not raw/processed logits"
+                )
+            if logprobs_mode != "processed_logprobs" and temperature != 1.0:
+                raise ValueError(
+                    "loss_fn.score_centering requires policy.generation.vllm_cfg.logprobs_mode="
+                    "processed_logprobs when policy.generation.temperature != 1.0"
+                )
+
+        # sampler head size
+        if (
+            (score_centering or replay_enabled)
+            and top_k is not None
+            and top_logprobs < top_k
+        ):
+            raise ValueError(
+                "loss_fn.score_centering and policy.generation.sampler_replay.enabled "
+                "with top-k sampling require policy.generation.top_logprobs >= "
+                "policy.generation.top_k, so the captured head holds the kept set. "
+                "See docs/guides/sampler-replay.md#head-size-and-top-p"
+            )
+
+        # score centering with filtered sampling
+        if score_centering and filtered and not replay_enabled:
+            raise ValueError(
+                "loss_fn.score_centering with top-k/top-p sampling requires "
+                "policy.generation.sampler_replay.enabled=true: the estimator is "
+                "exact only over the support the sampler drew from"
+            )
 
         # fleet health probes
         if fleet_health.probe_timeout_s >= fleet_health.probe_interval_s:
@@ -860,12 +931,7 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         )
 
     # sampler replay
-    if (
-        entrypoint != EntryPoint.EVAL
-        and backend == "vllm"
-        and replay is not None
-        and replay.enabled
-    ):
+    if entrypoint != EntryPoint.EVAL and backend == "vllm" and replay_enabled:
         # top-p replay
         if top_p_enabled and not top_k_enabled:
             raise ValueError(

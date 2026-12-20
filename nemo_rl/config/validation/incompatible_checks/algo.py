@@ -750,12 +750,35 @@ def check_sft_v2(config: SFTV2MasterConfig) -> None:
 
 
 def check_single_controller(config: SingleControllerMasterConfig) -> None:
-    """Check configuration prerequisites and conflicts for SingleController."""
+    """Check configuration prerequisites and conflicts for SingleController.
+
+    Keep only algorithm checks specific to SingleController here. Put checks
+    shared with legacy GRPO or PPO in check_common.
+
+    Once the legacy entrypoints are removed, keep checks shared by GRPO and
+    PPO here and dispatch to _check_grpo or _check_ppo for algorithm-specific
+    checks.
+    """
     # resolve config
+    grpo = config.grpo
+    ppo = config.ppo
+    algo = get_algo_config(config)
+    policy = config.policy
+    value = config.value
+    privilege = value.get("privileged_value") if value else None
+    loss_fn = config.loss_fn
+    reference_policy_kl_penalty = loss_fn.reference_policy_kl_penalty
+    megatron = policy.get("megatron_cfg")
+    megatron_enabled = is_megatron_enabled(megatron)
+    generation = policy["generation"]
+    score_centering = loss_fn.score_centering
+    replay = generation.get("sampler_replay")
+    replay_enabled = replay is not None and replay.enabled
     async_rl = config.async_rl
     max_groups = async_rl.max_groups_for_streaming_train
     opd = config.on_policy_distillation
-    full = opd.full if opd is not None and opd.enabled else None
+    opd_enabled = opd is not None and opd.enabled
+    full = opd.full if opd_enabled else None
 
     # streaming chunk bounds
     if max_groups is not None and max_groups < async_rl.min_groups_for_streaming_train:
@@ -768,9 +791,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     # full-vocabulary distillation
     if full is not None and full.enabled:
         # resolve config
-        loss_fn = config.loss_fn
-        megatron = config.policy.get("megatron_cfg")
-        megatron_enabled = is_megatron_enabled(megatron)
+        temperature = generation["temperature"]
 
         # fused linear logprobs
         if megatron_enabled and megatron.get("use_fused_linear_logprobs"):
@@ -812,6 +833,200 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 raise ValueError(
                     f"opd_full computes reverse KL directly. Set loss_fn.{option}=false."
                 )
+
+        # teacher temperature
+        if full.teacher_payload == "hidden_states" and temperature != 1.0:
+            raise ValueError(
+                "on_policy_distillation.full.teacher_payload='hidden_states' does not "
+                f"support policy.generation.temperature != 1.0 (got {temperature}). "
+                "Use teacher_payload='logits' to scale both student and teacher logits."
+            )
+
+    # epoch limit
+    if algo.max_num_epochs is not None and algo.max_num_epochs <= 0:
+        raise ValueError(
+            f"max_num_epochs={algo.max_num_epochs} trains zero steps on the "
+            "SingleController path, which does not use the -1 convention that v1 "
+            "async PPO requires. Set a positive max_num_epochs and bound the run "
+            "with max_num_steps."
+        )
+
+    # batch multiplier
+    if algo.batch_multiplier != 1.0:
+        raise ValueError(
+            f"batch_multiplier={algo.batch_multiplier} has no effect on the "
+            "SingleController path: the dataloader batches num_prompts_per_step "
+            "directly, so nothing over-generates. Set it to 1."
+        )
+
+    # agent overrides
+    if (
+        grpo is not None
+        and grpo.agent_overrides is not None
+        and not config.token_capture.enabled
+    ):
+        raise ValueError(
+            "grpo.agent_overrides requires token_capture.enabled=true on "
+            "SingleController: only the token-capture finalizer tags rows with "
+            "their attribution key, so without it every row keeps the run-wide "
+            "settings"
+        )
+
+    # dynamic sampling
+    if ppo is not None and ppo.use_dynamic_sampling:
+        raise ValueError(
+            "ppo.use_dynamic_sampling must be false. Filtering constant rewards is GRPO-only "
+            "because PPO advantages depend on the critic."
+        )
+    if grpo is not None and grpo.use_dynamic_sampling:
+        if grpo.adv_estimator.name != "grpo":
+            raise ValueError(
+                "grpo.use_dynamic_sampling requires grpo.adv_estimator.name='grpo': "
+                "constant rewards do not imply zero advantage for other estimators."
+            )
+        for key in ("invalid_tool_call_advantage", "malformed_thinking_advantage"):
+            if getattr(grpo, key) not in (None, 0):
+                raise ValueError(
+                    f"grpo.use_dynamic_sampling requires grpo.{key} to be 0 or null: "
+                    "nonzero message-level overrides can train constant-reward groups."
+                )
+        if grpo.num_generations_per_prompt < 2:
+            raise ValueError(
+                "grpo.use_dynamic_sampling requires "
+                "num_generations_per_prompt >= 2: a single generation has no "
+                "within-group spread, so every group would be filtered "
+                f"(got {grpo.num_generations_per_prompt})."
+            )
+
+    # critic selection
+    for name, block in (("value", value), ("value_loss_fn", config.value_loss_fn)):
+        if ppo is None and block is not None:
+            raise ValueError(
+                f"{name} is set but the `ppo` block is absent. Add a `ppo` block or remove `{name}`."
+            )
+        if ppo is not None and block is None:
+            raise ValueError(
+                f"the `ppo` block selects the PPO path, which needs `{name}`. "
+                "See examples/configs/ppo_math_1B_megatron_single_controller.yaml."
+            )
+
+    # streaming ppo
+    if (
+        ppo is not None
+        and async_rl.min_groups_for_streaming_train < ppo.num_prompts_per_step
+        and ppo.ppo_epochs != 1
+    ):
+        raise ValueError(
+            "Streaming PPO requires ppo.ppo_epochs=1 when "
+            "async_rl.min_groups_for_streaming_train < ppo.num_prompts_per_step. "
+            f"Got ppo.ppo_epochs={ppo.ppo_epochs}. Use a full-batch chunk "
+            "to run multiple policy epochs."
+        )
+
+    # privileged critic
+    if (
+        ppo is not None
+        and value is not None
+        and privilege is not None
+        and privilege.enabled is True
+    ):
+        # privileged_value imports models.policy, which imports config
+        from nemo_rl.algorithms.ppo_utils.privileged_value import (
+            privilege_budget_tokens,
+        )
+
+        if ppo.value_training_mode != "whole_batch":
+            raise ValueError(
+                "value.privileged_value requires ppo.value_training_mode=whole_batch "
+                "because split training omits the reference block."
+            )
+
+        # critic token budgets
+        prefix_tokens = privilege_budget_tokens(privilege)
+        needed = policy["max_total_sequence_length"] + prefix_tokens
+        budgets = {
+            "value.max_total_sequence_length": value["max_total_sequence_length"]
+        }
+        for name, batching in (
+            ("sequence_packing", value.get("sequence_packing")),
+            ("dynamic_batching", value.get("dynamic_batching")),
+        ):
+            if batching is not None and batching["enabled"] is True:
+                budgets[f"value.{name}.train_mb_tokens"] = batching["train_mb_tokens"]
+                budgets[f"value.{name}.logprob_mb_tokens"] = batching[
+                    "logprob_mb_tokens"
+                ]
+        too_small = {name: size for name, size in budgets.items() if size < needed}
+        if too_small:
+            raise ValueError(
+                f"value.privileged_value adds up to {prefix_tokens} tokens to each critic row. "
+                f"The critic needs at least {needed} tokens, but {too_small} is smaller."
+            )
+
+    # reference policy kl penalty
+    if reference_policy_kl_penalty < 0:
+        raise ValueError(
+            "loss_fn.reference_policy_kl_penalty="
+            f"{reference_policy_kl_penalty} must not be negative; "
+            "use 0 to disable the KL penalty."
+        )
+
+    # reward kl requires policy logprobs
+    if (
+        loss_fn.use_kl_in_reward
+        and reference_policy_kl_penalty > 0
+        and loss_fn.force_on_policy_ratio
+        and algo.seq_logprob_error_threshold is None
+    ):
+        raise ValueError(
+            "loss_fn.use_kl_in_reward=true with a nonzero "
+            "loss_fn.reference_policy_kl_penalty requires policy logprobs, but "
+            "loss_fn.force_on_policy_ratio=true without "
+            "seq_logprob_error_threshold skips them. Set "
+            "loss_fn.force_on_policy_ratio=false or configure "
+            "seq_logprob_error_threshold."
+        )
+
+    # on-policy distillation
+    if algo.adv_estimator.name == "opd" and not opd_enabled:
+        raise ValueError(
+            "grpo.adv_estimator.name='opd' requires on_policy_distillation.enabled=true."
+        )
+    if opd_enabled:
+        if ppo is not None:
+            raise ValueError(
+                "on_policy_distillation is only supported with the `grpo` algorithm block."
+            )
+        if algo.adv_estimator.name != "opd":
+            raise ValueError(
+                "on_policy_distillation.enabled=true requires grpo.adv_estimator.name='opd'."
+            )
+
+        # teacher routing
+        teachers = opd.non_colocated_teachers
+        if teachers is None or not teachers.enabled:
+            raise ValueError(
+                "SingleController MOPD currently requires on_policy_distillation.non_colocated_teachers.enabled=true."
+            )
+        if not config.env.get("should_use_nemo_gym"):
+            raise ValueError(
+                "on_policy_distillation requires env.should_use_nemo_gym=true for teacher routing."
+            )
+        if not opd.teacher_model_by_agent_name:
+            raise ValueError(
+                "on_policy_distillation.teacher_model_by_agent_name must contain at least one teacher mapping."
+            )
+
+    # logits storage reuse
+    if (
+        (score_centering or replay_enabled)
+        and megatron_enabled
+        and megatron.get("reuse_logits_storage")
+    ):
+        raise ValueError(
+            "loss_fn.score_centering and sampler replay need the original packed logits. Disable "
+            "policy.megatron_cfg.reuse_logits_storage"
+        )
 
 
 def check_xtoken_off_policy_distillation(config: XTokenMasterConfig) -> None:

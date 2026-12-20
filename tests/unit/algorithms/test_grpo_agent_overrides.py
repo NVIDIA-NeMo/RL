@@ -76,6 +76,7 @@ def _check_agent_overrides(**kwargs):
             "generation": {"backend": "vllm", "vllm_cfg": {}},
         },
     )
+    config.token_capture.enabled = True
     check_incompatible_config(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
