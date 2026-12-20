@@ -149,7 +149,7 @@ def _packs_from(rows: list[dict], chars: int, task_name: str = "kd") -> list[dic
         _pack_generator,
     )
 
-    ds = Dataset.from_list(rows)
+    ds = Dataset.from_list([{"sample_id": str(i), **row} for i, row in enumerate(rows)])
     return list(
         _pack_generator(
             raw=ds,
@@ -230,7 +230,9 @@ class TestPackGenerator:
             _pack_generator,
         )
 
-        ds = Dataset.from_list(rows)
+        ds = Dataset.from_list(
+            [{"sample_id": str(i), **row} for i, row in enumerate(rows)]
+        )
         packs_v1 = list(
             _pack_generator(
                 raw=ds,

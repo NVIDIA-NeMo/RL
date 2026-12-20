@@ -133,10 +133,10 @@ def _pack_generator(
     buf: list[str] = []
     sample_ids: list[str] = []
     n = 0
-    for source_ordinal, row in enumerate(raw):
+    for row in raw:
         text = row[text_key]
         buf.append(text)
-        sample_ids.append(str(row.get("sample_id", source_ordinal)))
+        sample_ids.append(str(row["sample_id"]))
         n += len(text)
         if n >= characters_per_sample:
             packed = "\n".join(buf)
