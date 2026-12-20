@@ -16,14 +16,26 @@
 import functools
 import importlib.util
 import os
+import re
 import shutil
+from typing import TYPE_CHECKING, Iterable
 
 import torch
+
+if TYPE_CHECKING:
+    # Megatron-Bridge is only installed in trainer workers.
+    from megatron.bridge.models.conversion.model_bridge import WeightConversionTask
 
 MXFP8_BLOCK_SIZE = 32
 MXFP8_VALUE_DTYPE = torch.float8_e4m3fn
 MXFP8_SCALE_DTYPE = torch.uint8
 MXFP8_SCALE_SUFFIX = "_scale_from_checkpoint"
+_ATTENTION_QKV_SUFFIX = ".linear_qkv.weight"
+# Language-model (decoder or MTP) attention, optionally under a multimodal root;
+# encoder attention (e.g. vision) also uses linear_qkv but has no KV cache.
+_LANGUAGE_ATTENTION_PREFIX = re.compile(
+    r"^(?:(?:\w+\.)*language_model\.)?(?:decoder|mtp)\.layers\."
+)
 
 
 def canonicalize_mxfp8_refit_output(
@@ -170,14 +182,35 @@ def mxfp8_e4m3_quantize_for_refit(
     return canonicalize_mxfp8_refit_output(x.shape, x_q, x_scales)
 
 
-def get_vllm_qkv_scale_names(layer_idx: int) -> dict[str, str]:
+def get_hf_attention_prefixes(
+    conversion_tasks: Iterable["WeightConversionTask | None"],
+) -> dict[str, str]:
+    """Map Megatron decoder and MTP attention modules to their HF Q/QKV projection parents."""
+    prefixes = {}
+    for task in conversion_tasks:
+        if task is None:
+            continue
+        # LoRA keeps the wrapped base weight as "<module>.linear_qkv.to_wrap.weight".
+        megatron_name = task.global_param_name.replace(".to_wrap.", ".")
+        if not megatron_name.endswith(
+            _ATTENTION_QKV_SUFFIX
+        ) or not _LANGUAGE_ATTENTION_PREFIX.match(megatron_name):
+            continue
+        hf_param = task.mapping.hf_param
+        hf_name = hf_param["q"] if isinstance(hf_param, dict) else hf_param
+        megatron_prefix = megatron_name.removesuffix(_ATTENTION_QKV_SUFFIX)
+        prefixes[megatron_prefix] = hf_name.rsplit(".", 2)[0]
+    return prefixes
+
+
+def get_vllm_qkv_scale_names(attention_prefix: str) -> dict[str, str]:
     """Get vLLM-compatible parameter names for Q/K/V FP8 scales.
 
     This function centralizes the naming convention for Q/K/V scale parameters
     that vLLM expects. These names must match vLLM's internal parameter structure.
 
     Args:
-        layer_idx: The transformer layer index (0-based)
+        attention_prefix: HF attention module name from Megatron Bridge.
 
     Returns:
         Dictionary mapping scale types to vLLM parameter names:
@@ -186,22 +219,22 @@ def get_vllm_qkv_scale_names(layer_idx: int) -> dict[str, str]:
         - 'v_scale': V activation scale name
 
     Note:
-        The q_scale has an extra '.attn.' component compared to k_scale/v_scale.
+        All three scales use the exact '.attn.' parameter names.
         This matches vLLM's parameter remapping logic in:
         vllm.model_executor.model_loader.weight_utils.maybe_remap_kv_scale_name
 
     Example:
-        >>> get_vllm_qkv_scale_names(0)
+        >>> get_vllm_qkv_scale_names("model.layers.0.self_attn")
         {
             'q_scale': 'model.layers.0.self_attn.attn.q_scale',
-            'k_scale': 'model.layers.0.self_attn.k_scale',
-            'v_scale': 'model.layers.0.self_attn.v_scale'
+            'k_scale': 'model.layers.0.self_attn.attn.k_scale',
+            'v_scale': 'model.layers.0.self_attn.attn.v_scale'
         }
     """
     return {
-        "q_scale": f"model.layers.{layer_idx}.self_attn.attn.q_scale",
-        "k_scale": f"model.layers.{layer_idx}.self_attn.k_scale",
-        "v_scale": f"model.layers.{layer_idx}.self_attn.v_scale",
+        "q_scale": f"{attention_prefix}.attn.q_scale",
+        "k_scale": f"{attention_prefix}.attn.k_scale",
+        "v_scale": f"{attention_prefix}.attn.v_scale",
     }
 
 
@@ -213,12 +246,12 @@ def convert_calibration_to_vllm_format(
     Currently only used by megatron policy worker.
     After FP8 KV cache is supported by the Automodel path, this function can be reused.
 
-    This function transforms the calibration output format (with layer_N keys)
+    This function transforms the calibration output format (keyed by HF attention module)
     into the flat dictionary format that vLLM expects for parameter loading.
 
     Args:
-        calibration_results: Dict with keys like "layer_0", "layer_1", etc.
-            Each value is a dict with keys: "q_scale", "k_scale", "v_scale"
+        calibration_results: Dict with keys like "model.layers.0.self_attn".
+            Each value is a dict with "k_scale", "v_scale" and optional "q_scale"
             and corresponding float scale values.
 
     Returns:
@@ -227,27 +260,23 @@ def convert_calibration_to_vllm_format(
 
     Example:
         >>> calib = {
-        ...     "layer_0": {"q_scale": 1.0, "k_scale": 2.0, "v_scale": 3.0},
-        ...     "layer_1": {"q_scale": 1.5, "k_scale": 2.5, "v_scale": 3.5}
+        ...     "model.layers.0.self_attn": {"q_scale": 1.0, "k_scale": 2.0, "v_scale": 3.0},
+        ...     "model.layers.1.self_attn": {"q_scale": 1.5, "k_scale": 2.5, "v_scale": 3.5}
         ... }
         >>> convert_calibration_to_vllm_format(calib)
         {
             'model.layers.0.self_attn.attn.q_scale': 1.0,
-            'model.layers.0.self_attn.k_scale': 2.0,
-            'model.layers.0.self_attn.v_scale': 3.0,
+            'model.layers.0.self_attn.attn.k_scale': 2.0,
+            'model.layers.0.self_attn.attn.v_scale': 3.0,
             'model.layers.1.self_attn.attn.q_scale': 1.5,
-            'model.layers.1.self_attn.k_scale': 2.5,
-            'model.layers.1.self_attn.v_scale': 3.5
+            'model.layers.1.self_attn.attn.k_scale': 2.5,
+            'model.layers.1.self_attn.attn.v_scale': 3.5
         }
     """
     vllm_scales = {}
-    for layer_key, scales in calibration_results.items():
-        # Extract layer index from "layer_N" format
-        layer_idx = int(layer_key.split("_")[1])
-        param_names = get_vllm_qkv_scale_names(layer_idx)
-
-        vllm_scales[param_names["q_scale"]] = scales["q_scale"]
-        vllm_scales[param_names["k_scale"]] = scales["k_scale"]
-        vllm_scales[param_names["v_scale"]] = scales["v_scale"]
+    for attention_prefix, scales in calibration_results.items():
+        param_names = get_vllm_qkv_scale_names(attention_prefix)
+        for key, value in scales.items():
+            vllm_scales[param_names[key]] = value
 
     return vllm_scales

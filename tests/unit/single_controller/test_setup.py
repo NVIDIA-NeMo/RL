@@ -28,7 +28,7 @@ import warnings
 from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, cast
 from unittest.mock import ANY, MagicMock, patch
 
 import pytest
@@ -135,6 +135,8 @@ from nemo_rl.experience.rollout_recovery import RecoveryTargetLevel
 from nemo_rl.experience.rollouts import EffortLevelsConfig
 from nemo_rl.models.generation.interfaces import SamplerReplayConfig
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
+from nemo_rl.models.generation.vllm.config import VllmConfig
+from nemo_rl.models.policy import MegatronConfig
 from nemo_rl.utils.checkpoint import CheckpointingConfig
 from nemo_rl.utils.config import (
     load_config,
@@ -612,6 +614,20 @@ def test_forest_retains_shared_checkpoint_requirements(
     patched_factories["setup_response_data"].assert_not_called()
     patched_factories["_build_generation"].assert_not_called()
     patched_factories["_build_trainer"].assert_not_called()
+
+
+def test_single_controller_rejects_pipeline_parallel_fp8_kv_calibration() -> None:
+    mc = _make_master_config(megatron_enabled=True)
+    cast(MegatronConfig, mc.policy["megatron_cfg"])["pipeline_model_parallel_size"] = 2
+    vllm = cast(VllmConfig, mc.policy["generation"])["vllm_cfg"]
+    vllm.update(precision="fp8", kv_cache_dtype="fp8_e4m3")
+    with pytest.raises(
+        ValueError, match="policy.megatron_cfg.pipeline_model_parallel_size=1"
+    ):
+        check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+    vllm["kv_cache_dtype"] = "fp8_per_token_head"
+    check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_single_controller_rejects_discard_weights_on_sleep() -> None:

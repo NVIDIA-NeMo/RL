@@ -16,13 +16,13 @@ import datetime
 import gc
 import logging
 import os
-import re
 import time
 import warnings
 from collections import OrderedDict, defaultdict
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
-from typing import Any, Iterable, Iterator, Optional, TypeVar, cast
+from functools import cached_property
+from typing import Any, Callable, Iterable, Iterator, Optional, TypeVar, cast
 
 log = logging.getLogger(__name__)
 
@@ -76,6 +76,7 @@ from nemo_rl.algorithms.loss.utils import (
 )
 from nemo_rl.algorithms.loss.wrapper import StreamingObjectiveLoss
 from nemo_rl.algorithms.metric_utils import LEARNING_RATE_KEY, TOTAL_FLOPS_KEY
+from nemo_rl.config.constants import REFITTABLE_FP8_KV_CACHE_DTYPES
 from nemo_rl.config.utils import is_blockwise_fp8_param_storage
 from nemo_rl.data.multimodal_utils import (
     attach_media_token_validity_mask,
@@ -96,6 +97,11 @@ from nemo_rl.models.generation.megatron.megatron_worker import (
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
     parse_nvfp4_pertoken_rollout,
+)
+from nemo_rl.models.generation.vllm.quantization.fp8_train_utils import (
+    convert_calibration_to_vllm_format,
+    get_hf_attention_prefixes,
+    get_vllm_qkv_scale_names,
 )
 from nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken_config import (
     NVFP4_PERTOKEN_ZMQ_TIMEOUT_MS,
@@ -3876,6 +3882,19 @@ class MegatronPolicyWorkerImpl(
             self.zmq_socket.setsockopt(zmq.SNDTIMEO, NVFP4_PERTOKEN_ZMQ_TIMEOUT_MS)
             self.zmq_socket.setsockopt(zmq.RCVTIMEO, NVFP4_PERTOKEN_ZMQ_TIMEOUT_MS)
 
+    @cached_property
+    def _fp8_kv_attention_prefixes(self) -> dict[str, str]:
+        tasks = self.refit_conversion_tasks
+        if tasks is None:
+            tasks = self._build_refit_conversion_tasks()
+        prefixes = get_hf_attention_prefixes(tasks)
+        if not prefixes:
+            raise ValueError(
+                "FP8 KV calibration found no language-model linear_qkv weights. "
+                "For MLA, use kv_cache_dtype='auto'."
+            )
+        return prefixes
+
     def _iter_params_with_optional_kv_scales(
         self,
         kv_scales: Optional[dict[str, float]] = None,
@@ -3895,10 +3914,6 @@ class MegatronPolicyWorkerImpl(
         sets it False: the engine keeps draft weights via
         ``enable_draft_weights_cpu_backup`` rather than receiving them.
         """
-        from nemo_rl.models.generation.vllm.quantization.fp8_train_utils import (
-            get_vllm_qkv_scale_names,
-        )
-
         if conversion_tasks is None:
             # Default to the full conversion tasks
             conversion_tasks = self.refit_conversion_tasks
@@ -3944,18 +3959,17 @@ class MegatronPolicyWorkerImpl(
             use_fp8_kv_cache = (
                 "vllm_cfg" in generation_cfg
                 and "kv_cache_dtype" in generation_cfg["vllm_cfg"]
-                and generation_cfg["vllm_cfg"]["kv_cache_dtype"].startswith("fp8")
+                and generation_cfg["vllm_cfg"]["kv_cache_dtype"]
+                in REFITTABLE_FP8_KV_CACHE_DTYPES
             )
 
         if not use_fp8_kv_cache:
             return
 
         # Append KV (and potentially Q) scale entries to match metadata.
-        num_layers = self.megatron_bridge.transformer_config.num_layers
         keys: list[str] = []
-        for layer_idx in range(num_layers):
-            scale_names = get_vllm_qkv_scale_names(layer_idx)
-            keys.extend(scale_names.values())
+        for prefix in self._fp8_kv_attention_prefixes.values():
+            keys.extend(get_vllm_qkv_scale_names(prefix).values())
 
         for param_name in keys:
             if kv_scales and param_name in kv_scales:
@@ -5511,8 +5525,8 @@ class MegatronPolicyWorkerImpl(
     ) -> dict[str, Any]:
         """One-shot calibration of Q/K/V activation scales (for FP8 KV cache).
 
-        - Captures each layer's `query_key_value` output through forward hooks, splits Q/K/V, and computes percentile amax.
-        - In parallel (DP/TP/PP) environments, first computes local percentiles, then takes max across all ranks for conservativeness.
+        - Captures Q/K/V inputs to each mapped `core_attention` and computes percentile amax.
+        - In parallel (DP/TP) environments, first computes local percentiles, then takes max across all ranks for conservativeness.
         - By default only returns and saves K/V scales, optionally returns Q.
 
         Args:
@@ -5525,11 +5539,8 @@ class MegatronPolicyWorkerImpl(
 
         Returns:
             { "format": "fp8", "percentile": float, "margin": float,
-              "layers": { layer_name: {"k_scale": float, "v_scale": float[, "q_scale": float] } } }
+              "layers": { vllm_scale_param_name: float } }
         """
-        from nemo_rl.models.generation.vllm.quantization.fp8_train_utils import (
-            convert_calibration_to_vllm_format,
-        )
 
         # Allow overriding FP8 max for Q, K, V via environment variables for ease of testing.
         # Defaults align with FP8 e4m3 max magnitude.
@@ -5553,18 +5564,18 @@ class MegatronPolicyWorkerImpl(
         layer_to_samples_v: dict[str, list[float]] = defaultdict(list)
         hook_handles = []
 
-        def _extract_layer_key(module_name: str) -> str:
-            # Expected format: "module.decoder.layers.<idx>.self_attention.query_key_value"
-            m = re.search(r"module\.decoder\.layers\.(\d+)", module_name)
-            if m is not None:
-                return f"layer_{m.group(1)}"
-            return module_name
+        attention_prefixes = {
+            f"{name}.core_attention": prefix
+            for name, prefix in self._fp8_kv_attention_prefixes.items()
+        }
 
         # Hook to capture q/k/v after q/k norm and RoPE
-        def _pre_hook_builder_core_attention(module_name: str):
-            layer_key = _extract_layer_key(module_name)
-
-            def _pre_hook(module, inputs):
+        def _pre_hook_builder_core_attention(
+            layer_key: str,
+        ) -> Callable[[torch.nn.Module, tuple[torch.Tensor, ...]], None]:
+            def _pre_hook(
+                _module: torch.nn.Module, inputs: tuple[torch.Tensor, ...]
+            ) -> None:
                 args = inputs if isinstance(inputs, (tuple, list)) else (inputs,)
                 if len(args) == 1 and isinstance(args[0], (tuple, list)):
                     args = args[0]
@@ -5587,11 +5598,11 @@ class MegatronPolicyWorkerImpl(
 
         matched_modules = []
         # Try to register forward_pre_hook on core_attention first
-        for name, module in self.model.named_modules():
-            if "self_attention.core_attention" in name:
+        for name, module in unwrap_model(self.model).named_modules():
+            if name in attention_prefixes:
                 try:
                     handle = module.register_forward_pre_hook(
-                        _pre_hook_builder_core_attention(name)
+                        _pre_hook_builder_core_attention(attention_prefixes[name])
                     )
                     hook_handles.append(handle)
                     matched_modules.append((name, module.__class__.__name__, "pre"))
@@ -5669,6 +5680,9 @@ class MegatronPolicyWorkerImpl(
             layer_to_pamax = dict(merged)
         else:
             layer_to_pamax = local_layer_to_pamax
+
+        if missing := set(attention_prefixes.values()) - layer_to_pamax.keys():
+            raise RuntimeError(f"No FP8 KV calibration samples for {sorted(missing)}")
 
         # Compute scale (symmetric quantization): scale = pamax / fp8_max
         result_layers = {}
