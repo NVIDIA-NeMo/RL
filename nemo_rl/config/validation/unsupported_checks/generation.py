@@ -745,26 +745,35 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 suggestion=suggestion,
             )
 
-    # sampler replay
-    if replay_enabled and entrypoint != EntryPoint.EVAL:
-        # generation backend
-        if backend != "vllm":
-            raise_unsupported_feature(
-                feature="policy.generation.sampler_replay.enabled",
-                condition=f"using {backend} generation",
-                suggestion="use the vLLM generation backend.",
-            )
+    # sampler replay backend
+    if replay_enabled and entrypoint != EntryPoint.EVAL and backend != "vllm":
+        raise_unsupported_feature(
+            feature="policy.generation.sampler_replay.enabled",
+            condition=f"using {backend} generation",
+            suggestion="use the vLLM generation backend.",
+        )
 
-        # entrypoint
-        if entrypoint in (EntryPoint.GRPO, EntryPoint.PPO, EntryPoint.DISTILLATION):
-            if entrypoint == EntryPoint.DISTILLATION:
-                condition = "using distillation"
-            else:
-                condition = f"using legacy {entrypoint.value.upper()}"
+    # sampler head capture
+    if entrypoint in (EntryPoint.GRPO, EntryPoint.PPO, EntryPoint.DISTILLATION):
+        if entrypoint == EntryPoint.DISTILLATION:
+            condition = "using distillation"
+        else:
+            condition = f"using legacy {entrypoint.value.upper()}"
+
+        # sampler replay
+        if replay_enabled:
             raise_unsupported_feature(
                 feature="policy.generation.sampler_replay.enabled",
                 condition=condition,
                 suggestion="use SingleController with NeMo-Gym and vLLM.",
+            )
+
+        # unused sampler candidates
+        if generation.get("top_logprobs", 0) > 0:
+            raise_unsupported_feature(
+                feature="policy.generation.top_logprobs > 0",
+                condition=condition,
+                suggestion="set policy.generation.top_logprobs=0.",
             )
 
     # offload before refit

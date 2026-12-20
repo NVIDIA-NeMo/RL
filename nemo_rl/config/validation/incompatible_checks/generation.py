@@ -541,9 +541,16 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
         )
 
     # megatron engine layouts
-    if entrypoint in (EntryPoint.GRPO, EntryPoint.DISTILLATION) and not generation.get(
-        "dynamo"
-    ):
+    if entrypoint in (
+        EntryPoint.GRPO,
+        EntryPoint.DISTILLATION,
+        EntryPoint.SINGLE_CONTROLLER,
+    ) and not generation.get("dynamo"):
+        if resolve_disagg_layout(generation).enabled:
+            raise ValueError(
+                "policy.generation.disaggregation.enabled=true with Megatron generation "
+                "requires policy.generation.dynamo=true."
+            )
         reject_role_layouts_without_dynamo(generation)
 
 
@@ -713,10 +720,13 @@ def _check_trtllm(config: BaseModel) -> None:
                         )
 
 
-def _check_dynamo(generation: GenerationConfig, *, entrypoint: EntryPoint) -> None:
+def _check_dynamo(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Check Dynamo settings for each generation backend."""
     # resolve config
+    generation = cast("GenerationConfig", get_generation_config(config))
     backend = generation["backend"]
+    env = get_env_config(config)
+    enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
     if entrypoint == EntryPoint.EVAL:
         path = "generation"
     else:
@@ -757,6 +767,22 @@ def _check_dynamo(generation: GenerationConfig, *, entrypoint: EntryPoint) -> No
                     f"({path}.colocated.enabled=false): a colocated engine "
                     "sleeps while the policy trains, and the Dynamo frontend would "
                     "keep routing requests to it."
+                )
+
+            # gym tokenization
+            if (
+                entrypoint
+                in (
+                    EntryPoint.GRPO,
+                    EntryPoint.DISTILLATION,
+                    EntryPoint.SINGLE_CONTROLLER,
+                )
+                and enable_nemo_gym
+                and vllm.get("skip_tokenizer_init")
+            ):
+                raise ValueError(
+                    "vllm_cfg.skip_tokenizer_init=true does not work with NeMo-Gym "
+                    "and policy.generation.dynamo=true. The engine must detokenize replies."
                 )
 
 
@@ -802,7 +828,7 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # dispatch checks
     if dynamo:
-        _check_dynamo(generation, entrypoint=entrypoint)
+        _check_dynamo(config, entrypoint=entrypoint)
     if backend == "megatron":
         _check_megatron_generation(config, entrypoint=entrypoint)
     elif backend == "sglang":

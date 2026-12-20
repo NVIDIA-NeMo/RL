@@ -51,6 +51,7 @@ if TYPE_CHECKING:
 def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Check feature support across algorithms."""
     # resolve config
+    grpo = getattr(config, "grpo", None)
     ppo = getattr(config, "ppo", None)
     opd = getattr(config, "on_policy_distillation", None)
     opd_enabled = opd is not None and opd.enabled
@@ -157,6 +158,31 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                     feature="MTP, draft, positive-example NLL or distillation losses",
                     condition="using loss_fn.seq_logprob_error_in_loss",
                     suggestion="set loss_fn.seq_logprob_error_in_loss=false.",
+                )
+
+    # grpo (legacy and single controller)
+    if entrypoint == EntryPoint.GRPO or (
+        entrypoint == EntryPoint.SINGLE_CONTROLLER and grpo is not None
+    ):
+        # resolve config
+        loss_fn = config.loss_fn
+
+        # gdpo uses per-objective rewards
+        if grpo.adv_estimator.name == "gdpo":
+            # reward-side kl
+            if loss_fn.use_kl_in_reward and loss_fn.reference_policy_kl_penalty > 0:
+                raise_unsupported_feature(
+                    feature="reward-side KL",
+                    condition="using GDPO",
+                    suggestion="set loss_fn.use_kl_in_reward=false to apply the KL penalty in the loss.",
+                )
+
+            # reward shaping
+            if grpo.reward_shaping.enabled:
+                raise_unsupported_feature(
+                    feature="scalar reward shaping",
+                    condition="using GDPO",
+                    suggestion="set grpo.reward_shaping.enabled=false.",
                 )
 
 
@@ -525,22 +551,6 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
 
     # gdpo uses per-objective rewards
     if grpo is not None and grpo.adv_estimator.name == "gdpo":
-        # reward-side kl
-        if loss_fn.use_kl_in_reward and loss_fn.reference_policy_kl_penalty > 0:
-            raise_unsupported_feature(
-                feature="reward-side KL",
-                condition="using GDPO",
-                suggestion="set loss_fn.use_kl_in_reward=false to apply the KL penalty in the loss.",
-            )
-
-        # reward shaping
-        if grpo.reward_shaping.enabled:
-            raise_unsupported_feature(
-                feature="scalar reward shaping",
-                condition="using GDPO",
-                suggestion="set grpo.reward_shaping.enabled=false.",
-            )
-
         # length penalty
         if grpo.length_penalty is not None:
             raise_unsupported_feature(

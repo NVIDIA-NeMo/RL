@@ -106,6 +106,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.utils import skip_policy_logprob, skip_reference_logprob
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
+from nemo_rl.config.validation.incompatible_checks.algo import check_common
 from nemo_rl.config.validation.incompatible_checks.algo import (
     check_single_controller as check_single_controller_compatibility,
 )
@@ -120,6 +121,9 @@ from nemo_rl.config.validation.incompatible_checks.other import (
 )
 from nemo_rl.config.validation.incompatible_checks.policy import (
     check_policy as check_policy_compatibility,
+)
+from nemo_rl.config.validation.unsupported_checks.algo import (
+    check_common as check_common_support,
 )
 from nemo_rl.config.validation.unsupported_checks.algo import check_single_controller
 from nemo_rl.config.validation.unsupported_checks.cross_section import (
@@ -1257,9 +1261,9 @@ def test_gdpo_reward_side_kl(use_kl_in_reward, coefficient):
     mc.grpo.adv_estimator = AdvEstimatorConfig(name="gdpo")
     if use_kl_in_reward and coefficient:
         with pytest.raises(ValueError, match="use_kl_in_reward=false"):
-            check_single_controller(mc)
+            check_common_support(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     else:
-        check_single_controller(mc)
+        check_common_support(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_gdpo_rejects_reward_shaping():
@@ -1272,7 +1276,7 @@ def test_gdpo_rejects_reward_shaping():
         max_response_length=4096,
     )
     with pytest.raises(ValueError, match="reward_shaping.enabled=false"):
-        check_single_controller(mc)
+        check_common_support(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_gdpo_rejects_length_penalty():
@@ -3052,6 +3056,7 @@ class TestSetup:
         )
 
         with pytest.raises(ValueError, match=match):
+            check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
             check_single_controller_compatibility(mc)
 
     def test_mopd_global_baseline_requires_one_streaming_chunk_per_step(

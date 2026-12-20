@@ -40,6 +40,9 @@ from nemo_rl.models.generation.megatron.dynamo_generation import (
     MegatronDynamoGeneration,
 )
 from tests.unit.models.generation.config_validation import (
+    GenerationTestConfig,
+)
+from tests.unit.models.generation.config_validation import (
     check_generation as check_generation_settings,
 )
 
@@ -651,6 +654,14 @@ def test_megatron_generation_refuses_role_layouts_without_dynamo(role_key) -> No
         MegatronGeneration.validate_settings(_master_config(generation))
 
 
+@pytest.mark.parametrize("entrypoint", [EntryPoint.GRPO, EntryPoint.DISTILLATION])
+def test_legacy_megatron_disaggregation_requires_dynamo(entrypoint):
+    generation = _megatron_config(dynamo=False)
+    config = GenerationTestConfig(policy=_policy(generation))
+    with pytest.raises(ValueError, match="requires policy.generation.dynamo=true"):
+        check_generation(config, entrypoint=entrypoint)
+
+
 @pytest.mark.parametrize("role_key", ["prefill_engine", "decode_engine"])
 @pytest.mark.parametrize("entrypoint", [EntryPoint.GRPO, EntryPoint.DISTILLATION])
 def test_legacy_entrypoints_refuse_role_layouts_without_dynamo(
@@ -661,6 +672,7 @@ def test_legacy_entrypoints_refuse_role_layouts_without_dynamo(
     generation = _megatron_config(
         dynamo=False, **{role_key: {"tensor_model_parallel_size": 8}}
     )
+    generation["disaggregation"]["enabled"] = False
     with pytest.raises(ValueError, match="ignored without it"):
         check_generation(_master_config(generation), entrypoint=entrypoint)
 

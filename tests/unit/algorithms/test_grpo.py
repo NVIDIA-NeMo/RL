@@ -9064,6 +9064,14 @@ def grpo_validation_config(mock_grpo_components):
         ({"batch_multiplier": 2}, "batch_multiplier"),
         ({"async_grpo": None}, "Legacy GRPO requires grpo.async_grpo"),
         (
+            {"adv_estimator": AdvEstimatorConfig(name="opd")},
+            "requires on_policy_distillation.enabled=true",
+        ),
+        (
+            {"use_dynamic_sampling": True, "num_generations_per_prompt": 1},
+            "num_generations_per_prompt >= 2",
+        ),
+        (
             {"use_dynamic_sampling": True, "dynamic_sampling_max_gen_batches": 0},
             "dynamic_sampling_max_gen_batches",
         ),
@@ -9082,10 +9090,25 @@ def test_grpo_rejects_incompatible_training_settings(
         check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
 
 
+@pytest.mark.parametrize("option", ["reward-side KL", "scalar reward shaping"])
+def test_grpo_rejects_scalar_gdpo_rewards(grpo_validation_config, option):
+    config = grpo_validation_config
+    config.grpo.adv_estimator = AdvEstimatorConfig(name="gdpo")
+    if option == "reward-side KL":
+        config.loss_fn.use_kl_in_reward = True
+        config.loss_fn.reference_policy_kl_penalty = 0.01
+    else:
+        config.grpo.reward_shaping.enabled = True
+
+    with pytest.raises(ValueError, match=option):
+        check_common_support(config, entrypoint=EntryPoint.GRPO)
+
+
 def test_grpo_checks_scaled_dataloader_batches(grpo_validation_config):
     config = grpo_validation_config
     config.grpo.use_dynamic_sampling = True
     config.grpo.num_prompts_per_step = 6
+    config.grpo.num_generations_per_prompt = 2
     config.data.update(use_multiple_dataloader=True, num_prompts_per_dataloader=3)
     config.grpo.batch_multiplier = 1.5
     with pytest.raises(ValueError, match="num_prompts_per_dataloader"):

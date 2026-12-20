@@ -946,12 +946,8 @@ class TestPPOValidation:
             check_single_controller_compatibility(mc)
 
     def test_rejects_a_negative_reference_policy_kl_penalty(self):
-        """ClippedPGLossConfig has no ge= constraint, so the guard is reachable."""
-        mc = _ppo_master_config()
-        mc.loss_fn.reference_policy_kl_penalty = -0.1
-
-        with pytest.raises(ValueError, match="must not be negative"):
-            check_single_controller_compatibility(mc)
+        with pytest.raises(ValueError, match="reference_policy_kl_penalty"):
+            ClippedPGLossConfig(reference_policy_kl_penalty=-0.1)
 
     @pytest.mark.parametrize(
         "make_config", [_ppo_master_config, _make_master_config], ids=["ppo", "grpo"]
@@ -1133,7 +1129,7 @@ class TestDynamicSamplingValidation:
     def test_rejects_a_single_generation_per_prompt(self):
         mc = _dynamic_sampling_config(num_generations_per_prompt=1)
         with pytest.raises(ValueError, match="num_generations_per_prompt >= 2"):
-            check_single_controller_compatibility(mc)
+            check_common(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_rejects_a_zero_generation_batch_allowance(self):
         mc = _dynamic_sampling_config(max_gen_batches=0)

@@ -356,6 +356,15 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         overrides = grpo.agent_overrides
         opd = getattr(config, "on_policy_distillation", None)
 
+        # dynamic sampling
+        if grpo.use_dynamic_sampling and grpo.num_generations_per_prompt < 2:
+            raise ValueError(
+                "grpo.use_dynamic_sampling requires "
+                "num_generations_per_prompt >= 2: a single generation has no "
+                "within-group spread, so every group would be filtered "
+                f"(got {grpo.num_generations_per_prompt})."
+            )
+
         # agent overrides
         if overrides is not None:
             if not overrides:
@@ -397,6 +406,12 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                         "grpo.overlong_filtering when using dynamic sampling with "
                         "masked_reward_policy 'exclude'."
                     )
+
+        # opd teacher logprobs
+        if grpo.adv_estimator.name == "opd" and (opd is None or not opd.enabled):
+            raise ValueError(
+                "grpo.adv_estimator.name='opd' requires on_policy_distillation.enabled=true."
+            )
 
         # on-policy distillation
         if opd is not None and opd.enabled:
@@ -970,13 +985,6 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                     f"grpo.use_dynamic_sampling requires grpo.{key} to be 0 or null: "
                     "nonzero message-level overrides can train constant-reward groups."
                 )
-        if grpo.num_generations_per_prompt < 2:
-            raise ValueError(
-                "grpo.use_dynamic_sampling requires "
-                "num_generations_per_prompt >= 2: a single generation has no "
-                "within-group spread, so every group would be filtered "
-                f"(got {grpo.num_generations_per_prompt})."
-            )
 
     # critic selection
     for name, block in (("value", value), ("value_loss_fn", config.value_loss_fn)):
@@ -1059,14 +1067,6 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 f"The critic needs at least {needed} tokens, but {too_small} is smaller."
             )
 
-    # reference policy kl penalty
-    if reference_policy_kl_penalty < 0:
-        raise ValueError(
-            "loss_fn.reference_policy_kl_penalty="
-            f"{reference_policy_kl_penalty} must not be negative; "
-            "use 0 to disable the KL penalty."
-        )
-
     # reward kl requires policy logprobs
     if (
         loss_fn.use_kl_in_reward
@@ -1084,10 +1084,6 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
         )
 
     # on-policy distillation
-    if algo.adv_estimator.name == "opd" and not opd_enabled:
-        raise ValueError(
-            "grpo.adv_estimator.name='opd' requires on_policy_distillation.enabled=true."
-        )
     if opd_enabled:
         if ppo is not None:
             raise ValueError(
