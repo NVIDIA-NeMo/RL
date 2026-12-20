@@ -5223,8 +5223,7 @@ class TestSetup:
         assert finalizer_config.defer_routed_experts_to_policy is False
         assert actor_args.tq_buffer._require_routed_experts is True
 
-    def test_mask_sample_rules_require_nemo_gym(self, patched_factories):
-        """env.mask_sample_rules read Gym response fields; the native path must refuse them."""
+    def test_mask_sample_rules_require_nemo_gym(self):
         mc = _make_master_config(
             env={
                 "mask_sample_rules": [
@@ -5232,12 +5231,11 @@ class TestSetup:
                 ]
             }
         )
-        with (
-            patch.object(sc_setup_mod, "should_use_nemo_gym", return_value=False),
-            pytest.raises(ValueError, match="mask_sample_rules"),
-        ):
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
-        patched_factories["_build_clusters"].assert_not_called()
+        with pytest.raises(ValueError, match="mask_sample_rules"):
+            check_other_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+        mc.env["should_use_nemo_gym"] = True
+        check_other_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_megatron_fleet_health_rejected_with_clean_backend_error(self):
         """megatron + generation_fleet_health fails naming the backend.

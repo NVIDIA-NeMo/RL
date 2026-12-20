@@ -152,7 +152,8 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # real quantization
     if (
-        entrypoint in (EntryPoint.GRPO, EntryPoint.DISTILLATION)
+        entrypoint
+        in (EntryPoint.GRPO, EntryPoint.DISTILLATION, EntryPoint.SINGLE_CONTROLLER)
         and generation.get("real_quant")
         and policy is not None
     ):
@@ -884,6 +885,13 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         fleet_health = async_rl.generation_fleet_health
         router = async_rl.generation_router
         rollout_timeout_s = async_rl.rollout_failure.nemo_gym.rollout_timeout_s
+
+        # refit actor placement
+        if async_rl.refit_actor.enabled and generation["colocated"]["enabled"]:
+            raise ValueError(
+                "async_rl.refit_actor.enabled requires non-colocated generation. "
+                "Set policy.generation.colocated.enabled=false or disable the refit actor."
+            )
 
         # captured sampler head
         if (

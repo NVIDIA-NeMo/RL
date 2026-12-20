@@ -265,5 +265,5 @@ def check_other(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     _check_checkpointing(config, entrypoint=entrypoint)
     _check_data(config, entrypoint=entrypoint)
     _check_data_plane(config, entrypoint=entrypoint)
-    _check_fault_tolerance(config, entrypoint=entrypoint)
     _check_env(config, entrypoint=entrypoint)
+    _check_fault_tolerance(config, entrypoint=entrypoint)

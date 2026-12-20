@@ -2140,13 +2140,6 @@ def setup_single_controller(
     # ==========================
     use_nemo_gym = should_use_nemo_gym(master_config)
     mask_sample_rules = parse_mask_sample_rules(master_config.env)
-    if mask_sample_rules and not use_nemo_gym:
-        # The rules read fields of the NeMo-Gym response; the native rollout
-        # path has none, so they would silently mask nothing.
-        raise ValueError(
-            "env.mask_sample_rules requires the NeMo-Gym rollout path "
-            "(env.should_use_nemo_gym=true)."
-        )
     data_tokenizer = processor if processor is not None else tokenizer
     is_vlm = processor is not None
     # draft and MTP refit flags are derived after config validation

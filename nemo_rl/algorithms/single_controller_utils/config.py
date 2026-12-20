@@ -81,17 +81,12 @@ from nemo_rl.experience.rollout_recovery import (
     RecoveryGranularity,
     RecoveryTargetLevel,
 )
-from nemo_rl.modelopt.utils import validate_real_quant_policy_config
-from nemo_rl.models.generation.vllm.config import (
-    VllmConfig,
-)
 from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.models.value import ValueConfig
 from nemo_rl.models.value.config import PrivilegedValueConfig
 from nemo_rl.telemetry.config import TelemetryConfig
 from nemo_rl.utils.checkpoint import CheckpointingConfig
 from nemo_rl.utils.logger import LoggerConfig
-from nemo_rl.weight_sync.factory import validate_refit_actor_transport
 
 # ── User-facing SingleController configs ────────────────────────────────────
 
@@ -1375,14 +1370,7 @@ def validate_automodel_grpo_chunk_alignment(
 
 
 def validate_single_controller_config(master_config: MasterConfig) -> None:
-    """Validate cross-section SingleController constraints before setup."""
-    generation_config = master_config.policy.get("generation")
-    if (
-        generation_config is not None
-        and generation_config["backend"] == "vllm"
-        and generation_config.get("real_quant")
-    ):
-        validate_real_quant_policy_config(master_config.policy)
+    """Check resolved SingleController components and warn about ineffective settings."""
     async_config = master_config.async_rl
     algo_cfg = get_algo_config(master_config)
 
@@ -1470,14 +1458,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
     # The sampler's drop-accounting members are read on the async SC path regardless
     # of dynamic sampling, so a custom sampler missing one must fail validation here.
     require_drop_accounting_members(async_config.sampler)
-
-    if async_config.refit_actor.enabled:
-        generation_config = master_config.policy["generation"]
-        validate_refit_actor_transport(
-            generation_backend=generation_config["backend"],
-            colocated=generation_config["colocated"]["enabled"],
-            refit_transport=cast(VllmConfig, generation_config).get("refit_transport"),
-        )
 
     generation_cfg = master_config.policy["generation"]
     validation_enabled = (

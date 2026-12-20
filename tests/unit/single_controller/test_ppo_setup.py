@@ -258,13 +258,15 @@ class TestAlgoConfigSelection:
 def test_single_controller_real_quant_support(make_config, real_quant: bool) -> None:
     mc = make_config(megatron_enabled=True)
     mc.policy["quant_cfg"] = "W4A16_NVFP4_CFG"
-    mc.policy["generation"].update(quant_cfg=None, real_quant=real_quant)
+    mc.policy["generation"].update(
+        quant_cfg=None, real_quant=real_quant, real_quant_export_cpu_offload=True
+    )
     mc.policy["generation"]["vllm_cfg"].update(
         load_format="dummy", kv_cache_dtype="auto"
     )
 
+    check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
-    validate_single_controller_config(mc)
 
 
 @pytest.mark.parametrize("make_config", [_make_master_config, _ppo_master_config])
@@ -278,9 +280,8 @@ def test_single_controller_real_quant_uses_shared_validation(make_config) -> Non
         load_format="dummy", kv_cache_dtype="auto"
     )
 
-    check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     with pytest.raises(ValueError, match="refit_transport must be null"):
-        validate_single_controller_config(mc)
+        check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 class TestPPOValidation:

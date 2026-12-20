@@ -266,6 +266,23 @@ def _check_data_plane(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
 
+def _check_env(config: BaseModel, *, entrypoint: EntryPoint) -> None:
+    # resolve config
+    env = get_env_config(config)
+
+    # sample masking
+    if (
+        entrypoint == EntryPoint.SINGLE_CONTROLLER
+        and env
+        and env.get("mask_sample_rules")
+        and not env.get("should_use_nemo_gym")
+    ):
+        raise ValueError(
+            "env.mask_sample_rules requires the NeMo-Gym rollout path "
+            "(env.should_use_nemo_gym=true)."
+        )
+
+
 def _check_fault_tolerance(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     if entrypoint != EntryPoint.SINGLE_CONTROLLER:
         return
@@ -436,4 +453,5 @@ def check_other(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     _check_checkpointing(config, entrypoint=entrypoint)
     _check_data(config, entrypoint=entrypoint)
     _check_data_plane(config, entrypoint=entrypoint)
+    _check_env(config, entrypoint=entrypoint)
     _check_fault_tolerance(config, entrypoint=entrypoint)

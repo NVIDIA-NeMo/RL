@@ -69,6 +69,9 @@ from nemo_rl.config.validation.unsupported_checks.algo import (
 from nemo_rl.config.validation.unsupported_checks.cross_section import (
     check_cross_section,
 )
+from nemo_rl.config.validation.unsupported_checks.generation import (
+    check_generation as check_generation_support,
+)
 from nemo_rl.config.validation.unsupported_checks.other import (
     check_other as check_other_support,
 )
@@ -393,25 +396,52 @@ def test_streaming_uses_the_estimator_batch_requirement(monkeypatch) -> None:
     validate_single_controller_config(cfg)
 
 
-def test_refit_actor_accepted_with_non_colocated_nccl_refit() -> None:
-    validate_single_controller_config(
-        _master_config(refit_actor=RefitActorConfig(enabled=True))
-    )
-
-
-def test_refit_actor_rejected_with_colocated_generation() -> None:
-    # Megatron is the one backend the SingleController runs colocated.
+@pytest.mark.parametrize("transport", [None, "nccl_reshard"])
+def test_refit_actor_accepts_non_colocated_nccl_refit(transport) -> None:
     cfg = _master_config(refit_actor=RefitActorConfig(enabled=True))
-    cfg.policy["generation"] = {"backend": "megatron", "colocated": {"enabled": True}}
-    with pytest.raises(ValueError, match="non-colocated"):
-        validate_single_controller_config(cfg)
+    cfg.policy["generation"]["refit_transport"] = transport
+    check_generation(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    check_generation_support(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
-def test_refit_actor_rejected_with_non_nccl_refit_transport() -> None:
+@pytest.mark.parametrize("backend", ["megatron", "vllm"])
+def test_refit_actor_rejects_colocated_generation(backend) -> None:
     cfg = _master_config(refit_actor=RefitActorConfig(enabled=True))
-    cfg.policy["generation"]["refit_transport"] = "nixl"
-    with pytest.raises(ValueError, match="NCCL refit transports"):
-        validate_single_controller_config(cfg)
+    generation = cfg.policy["generation"]
+    generation["backend"] = backend
+    generation["colocated"]["enabled"] = True
+    if backend == "megatron":
+        cfg.policy["megatron_cfg"] = {"enabled": True}
+        generation["refit_transport"] = "mcore"
+        generation["mcore_generation_config"] = {
+            "kv_cache_management_mode": "recompute",
+            "refit_backend": "gloo",
+        }
+
+    with pytest.raises(ValueError, match="refit_actor.enabled requires non-colocated"):
+        check_generation(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+@pytest.mark.parametrize(
+    ("backend", "transport"),
+    [
+        ("vllm", "nixl"),
+        ("vllm", "vllm_zmq_sparse"),
+        ("megatron", None),
+        ("megatron", "mcore"),
+        ("sglang", None),
+    ],
+)
+def test_refit_actor_rejects_non_nccl_refit(backend, transport) -> None:
+    cfg = _master_config(refit_actor=RefitActorConfig(enabled=True))
+    cfg.env["should_use_nemo_gym"] = False
+    cfg.policy["generation"].update(backend=backend, refit_transport=transport)
+    if backend == "sglang":
+        cfg.policy["generation"]["sglang_cfg"] = {}
+        cfg.async_rl.generation_fleet_health.refit_timeout_s = None
+
+    with pytest.raises(ValueError, match="refit_actor.enabled"):
+        check_generation_support(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_group_token_mean_requires_megatron_before_setup() -> None:
