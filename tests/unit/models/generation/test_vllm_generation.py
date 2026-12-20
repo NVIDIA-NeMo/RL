@@ -913,7 +913,7 @@ def test_generation_config_rejects_worker_extension_for_other_backends(
         ValueError,
         match=rf"generation\.worker_extension_cls_fqn is not supported when using the {backend} backend",
     ):
-        check_generation(config)
+        check_generation(config, megatron_cfg={"enabled": True})
 
 
 @pytest.mark.parametrize("backend", ["vllm", "sglang", "megatron", "trtllm"])
@@ -933,7 +933,7 @@ def test_generation_config_allows_no_worker_extension(
     if include_null:
         config["worker_extension_cls_fqn"] = None
 
-    check_generation(config)
+    check_generation(config, megatron_cfg={"enabled": True})
 
 
 def test_generation_config_allows_vllm_worker_extension() -> None:
@@ -3308,7 +3308,7 @@ def test_generation_requires_top_k_for_top_p_replay(
     config["colocated"]["enabled"] = False
     config.update(backend=backend, top_p=0.9, top_k=None, top_logprobs=20)
     config["vllm_cfg"]["logprobs_mode"] = "processed_logprobs"
-    check_generation(config)
+    check_generation(config, megatron_cfg={"enabled": True})
 
     # Replay itself needs vLLM (see the test below).
     config.update(backend="vllm", sampler_replay=SamplerReplayConfig(enabled=True))
@@ -3334,7 +3334,7 @@ def test_generation_sampler_replay_requires_vllm(
         top_logprobs=0,
     )
     with pytest.raises(ValueError, match="use the vLLM generation backend"):
-        check_generation(config)
+        check_generation(config, megatron_cfg={"enabled": True})
 
 
 @pytest.mark.parametrize(

@@ -30,40 +30,21 @@ from nemo_rl.algorithms.reward_functions import (
     RewardShapingConfig,
     apply_reward_shaping,
 )
-from nemo_rl.algorithms.single_controller_utils.config import (
-    AsyncRLConfig,
-    MasterConfig,
-)
+from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
 from nemo_rl.config import EntryPoint
-from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
+from nemo_rl.config.validation.incompatible_checks.algo import check_common
 from nemo_rl.data.interfaces import DatumSpec
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
-from nemo_rl.utils.checkpoint import CheckpointingConfig
 from tests.unit.algorithms.utils import create_mock_batch_with_responses
 
 
 def _check_rewards(algo: GRPOConfig | PPOConfig) -> None:
-    if isinstance(algo, GRPOConfig):
-        algo.async_grpo = None
-    else:
-        algo.async_ppo = None
     config = MasterConfig.model_construct(
-        async_rl=AsyncRLConfig(),
-        checkpointing=CheckpointingConfig.model_construct(
-            enabled=False, metric_name=None
-        ),
-        data_plane={"enabled": True, "impl": "transfer_queue", "backend": "simple"},
         grpo=algo if isinstance(algo, GRPOConfig) else None,
         ppo=algo if isinstance(algo, PPOConfig) else None,
         loss_fn=ClippedPGLossConfig(),
-        policy={
-            "train_global_batch_size": algo.num_prompts_per_step
-            * algo.num_generations_per_prompt,
-            "megatron_cfg": {"enabled": True},
-            "generation": {"backend": "vllm", "vllm_cfg": {}},
-        },
     )
-    check_incompatible_config(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    check_common(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def _check_reward_shaping(**settings) -> None:
@@ -172,8 +153,9 @@ class TestRewardShapingValidation:
         ],
     )
     def test_rejects_invalid_shaping_field(self, enabled, field, value) -> None:
+        settings = {field: value}
         with pytest.raises(ValidationError) as error:
-            RewardShapingConfig.model_validate({"enabled": enabled, field: value})
+            RewardShapingConfig(enabled=enabled, **settings)
         assert error.value.errors()[0]["loc"] == (field,)
 
     @pytest.mark.parametrize("algorithm_type", [GRPOConfig, PPOConfig])
@@ -191,7 +173,7 @@ class TestRewardShapingValidation:
             "max_response_length": 4096,
         }
         del settings[missing]
-        shaping = RewardShapingConfig.model_validate(settings)
+        shaping = RewardShapingConfig(**settings)
         with pytest.raises(ValueError, match=missing):
             _check_rewards(algorithm_type(reward_shaping=shaping))
 

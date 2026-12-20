@@ -30,6 +30,9 @@ from nemo_rl.utils.length_penalty import (
     LengthPenaltyConfig,
     LengthPenaltyInput,
     LengthPenaltyParams,
+    ProfileBandChannel,
+    ProfileBandConfig,
+    ProfileBandDefaults,
     _band_multiplier,
     apply_group_length_penalties,
     apply_group_length_penalties_from_inputs,
@@ -38,9 +41,9 @@ from nemo_rl.utils.length_penalty import (
 AGENT = "math_with_judge_simple_agent"
 
 
-def _check_length_penalty(settings) -> None:
+def _check_length_penalty(**settings) -> None:
     config = MasterConfig.model_construct(
-        grpo=GRPOConfig(length_penalty=LengthPenaltyConfig.model_validate(settings)),
+        grpo=GRPOConfig(length_penalty=LengthPenaltyConfig(**settings)),
         loss_fn=ClippedPGLossConfig(),
         env={"should_use_nemo_gym": True},
     )
@@ -248,7 +251,12 @@ class TestProfileBandGlobalDefaults:
         for channel in ({"a": 20, "b": 10, "f": 0.5}, {"a": 10, "b": 20, "f": 1.5}):
             with pytest.raises(ValueError):
                 _check_length_penalty(
-                    {"profile_band": {"enabled": True, "defaults": {"total": channel}}}
+                    profile_band=ProfileBandConfig(
+                        enabled=True,
+                        defaults=ProfileBandDefaults(
+                            total=ProfileBandChannel(**channel)
+                        ),
+                    )
                 )
 
 
@@ -636,12 +644,10 @@ class TestProfiledLengthZeroOverMax:
         # rather than a penalty that silently does nothing.
         with pytest.raises(ValueError, match="profiled_length_penalty"):
             _check_length_penalty(
-                {
-                    "default": {
-                        "profiled_length_penalty_type": "zero_over_max",
-                        "profiled_length_penalty": 0.3,
-                    }
-                }
+                default=LengthPenaltyParams(
+                    profiled_length_penalty=0.3,
+                    profiled_length_penalty_type="zero_over_max",
+                )
             )
 
     def test_counts_tokens_when_length_type_is_tokens(self):
@@ -860,12 +866,10 @@ class TestProfiledLengthZeroOverMax:
         # silently do nothing next to constant_over_n_std.
         with pytest.raises(ValueError, match="zero_over_max"):
             _check_length_penalty(
-                {
-                    "default": {
-                        "profiled_length_penalty": 0.3,
-                        "profiled_length_allow_non_binary_rewards": True,
-                    }
-                }
+                default=LengthPenaltyParams(
+                    profiled_length_penalty=0.3,
+                    profiled_length_allow_non_binary_rewards=True,
+                )
             )
 
     @pytest.mark.parametrize(
@@ -902,7 +906,8 @@ class TestProfiledLengthZeroOverMax:
         # override, and that is not.
         with pytest.raises(ValueError, match=f"{AGENT}.*{match}"):
             _check_length_penalty(
-                {"default": default, "agent_overrides": {AGENT: override}}
+                default=LengthPenaltyParams(**default),
+                agent_overrides={AGENT: LengthPenaltyParams(**override)},
             )
 
     @pytest.mark.parametrize(
@@ -942,8 +947,9 @@ class TestProfiledLengthZeroOverMax:
     def test_profiled_settings_accepted_when_merged(self, default, override):
         # Checked on the merged settings the agent runs with, whatever each
         # block looks like alone.
-        LengthPenaltyConfig.model_validate(
-            {"default": default, "agent_overrides": {AGENT: override}}
+        _check_length_penalty(
+            default=LengthPenaltyParams(**default),
+            agent_overrides={AGENT: LengthPenaltyParams(**override)},
         )
 
     def test_override_allows_non_binary_under_default_zero_over_max(self):
@@ -1036,7 +1042,9 @@ class TestAllGeneratedTokens:
         # would silently see length 0.
         with pytest.raises(ValueError, match=next(iter(setting))):
             _check_length_penalty(
-                {"default": {"length_type": "all_generated_tokens", **setting}}
+                default=LengthPenaltyParams(
+                    length_type="all_generated_tokens", **setting
+                )
             )
 
     @pytest.mark.parametrize(
@@ -1058,46 +1066,42 @@ class TestAllGeneratedTokens:
         # Each block is fine alone; the agent's merged settings are not.
         with pytest.raises(ValueError, match=AGENT):
             _check_length_penalty(
-                {"default": default, "agent_overrides": {AGENT: override}}
+                default=LengthPenaltyParams(**default),
+                agent_overrides={AGENT: LengthPenaltyParams(**override)},
             )
 
     def test_global_reasoning_band_rejected_unless_turned_off(self):
-        band = {"enabled": True, "defaults": {"reasoning": {"a": 1, "b": 2, "f": 0.5}}}
+        band = ProfileBandConfig(
+            enabled=True,
+            defaults=ProfileBandDefaults(reasoning=ProfileBandChannel(a=1, b=2, f=0.5)),
+        )
         with pytest.raises(ValueError, match="profile_band_reasoning"):
             _check_length_penalty(
-                {
-                    "default": {"length_type": "all_generated_tokens"},
-                    "profile_band": band,
-                }
+                default=LengthPenaltyParams(length_type="all_generated_tokens"),
+                profile_band=band,
             )
         _check_length_penalty(
-            {
-                "default": {
-                    "length_type": "all_generated_tokens",
-                    "profile_band_reasoning": False,
-                },
-                "profile_band": band,
-            }
+            default=LengthPenaltyParams(
+                length_type="all_generated_tokens", profile_band_reasoning=False
+            ),
+            profile_band=band,
         )
 
     def test_total_only_and_disabled_agents_accepted(self):
-        LengthPenaltyConfig.model_validate(
-            {
-                "default": {
-                    "length_type": "all_generated_tokens",
-                    "profiled_length_penalty_type": "zero_over_max",
-                    "group_total_length_penalty_coeff": 0.1,
-                    "total_zmad_threshold": 2.0,
-                    "total_zmad_penalty": 0.1,
-                    "profile_band_total": True,
-                },
-                "agent_overrides": {
-                    "code_agent": {
-                        "enabled": False,
-                        "group_reasoning_length_penalty_coeff": 0.1,
-                    }
-                },
-            }
+        _check_length_penalty(
+            default=LengthPenaltyParams(
+                length_type="all_generated_tokens",
+                profiled_length_penalty_type="zero_over_max",
+                group_total_length_penalty_coeff=0.1,
+                total_zmad_threshold=2.0,
+                total_zmad_penalty=0.1,
+                profile_band_total=True,
+            ),
+            agent_overrides={
+                "code_agent": LengthPenaltyParams(
+                    enabled=False, group_reasoning_length_penalty_coeff=0.1
+                )
+            },
         )
 
 
@@ -1304,7 +1308,7 @@ class TestReviewFixes:
             {"length_type": "generated_tokens"},
         ):
             with pytest.raises(ValueError):
-                LengthPenaltyConfig.model_validate({"default": bad})
+                LengthPenaltyParams(**bad)
 
     def test_agent_override_replaces_only_set_keys(self):
         # An override that sets one key inherits every other value from

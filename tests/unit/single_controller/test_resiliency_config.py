@@ -591,13 +591,15 @@ class TestRolloutFailureValidation:
             RolloutFailureConfig(on_dropped_prompt=policy)
 
     @pytest.mark.parametrize(
-        ("field", "message"),
+        ("attempts", "reserve", "message"),
         [
-            ("max_replacement_attempts", "max_replacement_attempts"),
-            ("replacement_reserve_prompts", "replacement_reserve_prompts"),
+            (0, 1, "max_replacement_attempts"),
+            (1, 0, "replacement_reserve_prompts"),
         ],
     )
-    def test_replace_mode_that_could_never_replace_is_rejected(self, field, message):
+    def test_replace_mode_that_could_never_replace_is_rejected(
+        self, attempts, reserve, message
+    ):
         """Either zero leaves "replace" configured but behaving as "shrink".
 
         Silently degrading is the failure worth catching: the only reason to ask for
@@ -608,7 +610,9 @@ class TestRolloutFailureValidation:
         with pytest.raises(ValueError, match=message):
             _check_async_rl(
                 rollout_failure=RolloutFailureConfig(
-                    on_dropped_prompt="replace", **{field: 0}
+                    on_dropped_prompt="replace",
+                    max_replacement_attempts=attempts,
+                    replacement_reserve_prompts=reserve,
                 )
             )
 

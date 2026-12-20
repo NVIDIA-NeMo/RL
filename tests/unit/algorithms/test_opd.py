@@ -16,7 +16,7 @@ import pytest
 import torch
 
 from nemo_rl.config import EntryPoint
-from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
+from nemo_rl.config.validation.incompatible_checks.algo import check_common
 from nemo_rl.data.multimodal_utils import PackedTensor
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
@@ -1496,27 +1496,13 @@ def test_rejects_tropd_with_full_vocab_opd(tropd_overrides, match, entrypoint):
         OnPolicyDistillationFullConfig,
     )
     from nemo_rl.algorithms.single_controller_utils.config import (
-        AsyncRLConfig,
-    )
-    from nemo_rl.algorithms.single_controller_utils.config import (
         MasterConfig as SingleControllerMasterConfig,
     )
-    from nemo_rl.distributed.virtual_cluster import ClusterConfig
 
     config_type = (
         MasterConfig if entrypoint == EntryPoint.GRPO else SingleControllerMasterConfig
     )
     master_config = config_type.model_construct(
-        policy={
-            "megatron_cfg": {"enabled": True},
-            "generation": {
-                "backend": "vllm",
-                "vllm_cfg": {},
-                "colocated": {"enabled": True},
-            },
-        },
-        cluster=ClusterConfig(num_nodes=1, gpus_per_node=1),
-        data={},
         grpo=GRPOConfig(
             adv_estimator=AdvEstimatorConfig(name="opd", **tropd_overrides)
         ),
@@ -1526,10 +1512,8 @@ def test_rejects_tropd_with_full_vocab_opd(tropd_overrides, match, entrypoint):
             full=OnPolicyDistillationFullConfig(enabled=True),
         ),
     )
-    if isinstance(master_config, SingleControllerMasterConfig):
-        master_config.async_rl = AsyncRLConfig()
     with pytest.raises(ValueError, match=match):
-        check_incompatible_config(master_config, entrypoint=entrypoint)
+        check_common(master_config, entrypoint=entrypoint)
 
 
 def _meta_teacher_class():
