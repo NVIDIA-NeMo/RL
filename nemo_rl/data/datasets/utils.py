@@ -14,9 +14,11 @@
 
 import base64
 import functools
+import hashlib
 import importlib
 import inspect
 import io
+import json
 import os
 import warnings
 from pathlib import Path
@@ -27,6 +29,8 @@ import torch
 from datasets import (
     Dataset,
     DatasetDict,
+    Features,
+    Value,
     concatenate_datasets,
     load_dataset,
     load_from_disk,
@@ -159,6 +163,111 @@ def load_dataset_from_path(
         raw_dataset = raw_dataset["train"]
 
     return raw_dataset
+
+
+_SOURCE_ID_KEYS = ("sample_id", "id", "uuid")
+
+
+def resolve_source_sample_id(
+    data: Mapping[str, Any],
+    raw_ordinal: int,
+    *,
+    data_path: str,
+    subset: str | None,
+    split: str | None,
+) -> str:
+    """Resolve a durable identity before dataset transformations.
+
+    Explicit source identities are retained verbatim (after conversion to a
+    string). Otherwise, the identity combines a collision-resistant digest of
+    the complete dataset namespace with the original row ordinal. JSON
+    serialization keeps path/subset/split boundaries unambiguous.
+
+    Args:
+        data: Unmodified source row.
+        raw_ordinal: Row position in the source before filtering or splitting.
+        data_path: Local path, shard/glob, URL, or Hugging Face dataset name.
+        subset: Optional Hugging Face subset/config name.
+        split: Requested source split. ``None`` has the loader's effective
+            default of ``"train"``.
+
+    Returns:
+        The upstream identity, when present, or a deterministic synthesized ID.
+    """
+    for key in _SOURCE_ID_KEYS:
+        value = data.get(key)
+        if value is not None:
+            source_id = str(value)
+            if source_id.strip():
+                return source_id
+
+    namespace = json.dumps(
+        {
+            "data_path": data_path,
+            "split": split or "train",
+            "subset": subset,
+        },
+        ensure_ascii=True,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    namespace_digest = hashlib.sha256(namespace.encode("utf-8")).hexdigest()
+    return f"source-row:{namespace_digest}:{raw_ordinal}"
+
+
+def attach_source_sample_id(
+    data: Mapping[str, Any],
+    raw_ordinal: int,
+    *,
+    data_path: str,
+    subset: str | None,
+    split: str | None,
+) -> dict[str, str]:
+    """Build the ``Dataset.map`` update that attaches source identity."""
+    return {
+        "sample_id": resolve_source_sample_id(
+            data,
+            raw_ordinal,
+            data_path=data_path,
+            subset=subset,
+            split=split,
+        )
+    }
+
+
+def attach_source_sample_id_column(
+    dataset: Dataset,
+    *,
+    data_path: str,
+    subset: str | None,
+    split: str | None,
+) -> Dataset:
+    """Add a string ``sample_id`` column to untouched source rows.
+
+    The map writes only the ``sample_id`` column to its cache file, and the
+    source columns are joined beside it without a copy. A source ``sample_id``
+    column is replaced by the resolved string IDs.
+
+    Args:
+        dataset: Unmodified source rows.
+        data_path: Local path, shard/glob, URL, or Hugging Face dataset name.
+        subset: Optional Hugging Face subset/config name.
+        split: Requested source split. ``None`` has the loader's effective
+            default of ``"train"``.
+
+    Returns:
+        The source columns plus a string ``sample_id`` column.
+    """
+    sample_ids = dataset.map(
+        attach_source_sample_id,
+        with_indices=True,
+        remove_columns=dataset.column_names,
+        features=Features({"sample_id": Value("string")}),
+        fn_kwargs={"data_path": data_path, "subset": subset, "split": split},
+    )
+    if "sample_id" in dataset.column_names:
+        dataset = dataset.remove_columns("sample_id")
+    return concatenate_datasets([dataset, sample_ids], axis=1)
 
 
 def resolve_external_dataset_class(dataset_name: str) -> type:

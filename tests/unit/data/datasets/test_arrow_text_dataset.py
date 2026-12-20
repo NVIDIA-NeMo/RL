@@ -261,9 +261,7 @@ def test_sample_id_is_created_before_filtering(mixed_arrow_file):
     from nemo_rl.data.datasets.response_datasets.arrow_text_dataset import (
         ArrowTextDataset,
     )
-    from nemo_rl.data.datasets.response_datasets.response_dataset import (
-        resolve_source_sample_id,
-    )
+    from nemo_rl.data.datasets.utils import resolve_source_sample_id
 
     ds = ArrowTextDataset(
         data_files=mixed_arrow_file,
@@ -289,9 +287,7 @@ def test_packed_sample_id_joins_member_source_ids(mixed_arrow_file):
     from nemo_rl.data.datasets.response_datasets.arrow_text_dataset import (
         ArrowTextDataset,
     )
-    from nemo_rl.data.datasets.response_datasets.response_dataset import (
-        resolve_source_sample_id,
-    )
+    from nemo_rl.data.datasets.utils import resolve_source_sample_id
 
     ds = ArrowTextDataset(
         data_files=mixed_arrow_file,
@@ -354,7 +350,7 @@ def test_arrow_integer_upstream_sample_id_is_kept_as_string(tmp_path: Path):
 
 
 def test_sample_id_pass_saves_only_the_id_column(tmp_path: Path):
-    from nemo_rl.data.datasets.response_datasets.response_dataset import (
+    from nemo_rl.data.datasets.utils import (
         attach_source_sample_id_column,
         resolve_source_sample_id,
     )
