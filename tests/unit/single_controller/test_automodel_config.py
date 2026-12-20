@@ -29,6 +29,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 )
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
+from nemo_rl.config.validation.unsupported_checks.algo import check_single_controller
 from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
 
 
@@ -452,17 +453,38 @@ def test_dapo_rejects_independent_loss_normalization(
         )
 
 
-@pytest.mark.parametrize(
-    "path,value",
-    [
-        ("policy.automodel_cfg.pipeline_parallel_size", 2),
-        ("policy.generation.backend", "sglang"),
-    ],
-)
-def test_dapo_unsupported(config: dict[str, Any], path: str, value: int | str) -> None:
+@pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
+def test_dapo_sglang_supported(streaming: bool) -> None:
+    register_omegaconf_resolvers()
+    repo_root = Path(__file__).resolve().parents[3]
+    raw = load_config(
+        repo_root
+        / "examples/configs/grpo_math_1B_automodel_sglang_single_controller.yaml"
+    )
+    raw.grpo.use_dynamic_sampling = True
+    if streaming:
+        raw.async_rl.min_groups_for_streaming_train = 1
+    master = MasterConfig.model_validate(OmegaConf.to_container(raw, resolve=True))
+    check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    validate_single_controller_config(master)
+
+
+def test_dapo_rejects_pipeline_parallelism(config: dict[str, Any]) -> None:
     config["grpo"]["use_dynamic_sampling"] = True
-    raw = OmegaConf.create(config)
-    OmegaConf.update(raw, path, value, merge=False)
-    master = MasterConfig(**OmegaConf.to_container(raw, resolve=True))
-    with pytest.raises(ValueError, match=path):
+    config["policy"]["automodel_cfg"]["pipeline_parallel_size"] = 2
+    master = MasterConfig(**config)
+    # The common policy guard rejects disaggregated PP before the DAPO guard.
+    with pytest.raises(
+        ValueError, match=r"policy\.automodel_cfg\.pipeline_parallel_size"
+    ):
+        check_single_controller(master)
+
+
+def test_dapo_unsupported(config: dict[str, Any]) -> None:
+    config["grpo"]["use_dynamic_sampling"] = True
+    config["policy"]["automodel_cfg"]["pipeline_parallel_size"] = 2
+    master = MasterConfig(**config)
+    with pytest.raises(
+        ValueError, match=r"policy\.automodel_cfg\.pipeline_parallel_size"
+    ):
         check_unsupported_feature(master, entrypoint=EntryPoint.SINGLE_CONTROLLER)

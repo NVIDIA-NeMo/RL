@@ -81,7 +81,8 @@ See the [AutoModel full-batch design](/design-docs/automodel-single-controller-f
 
 Text GRPO with the per-prompt `grpo` advantage estimator also accepts `0 < async_rl.min_groups_for_streaming_train < grpo.num_prompts_per_step`.
 The `in_order` sampler accepts the same lookahead settings as full-batch dispatch.
-Ready prompt groups are processed while the remaining groups generate; one optimizer/scheduler update and refit still occur after the entire step.
+The trainer processes ready prompt groups while the remaining groups generate. Each trained step ends with one optimizer update, one scheduler update and one refit.
+If DAPO exhausts the data below the training threshold, the controller aborts any open step and skips both updates and the refit.
 With static batching, the sampler aligns chunks to the training microbatches on every DP rank, and to the logprob microbatches when a policy or reference logprob pass runs.
 With dynamic batching, chunks need only align to the DP split. Each dispatch is divided into synchronized token-budget microbatches.
 For DP16 with four responses per prompt and MBS1, chunks contain multiples of four prompt groups, so an eight-prompt step can split 4+4.
@@ -522,7 +523,7 @@ With data-plane checkpointing, completed groups retain their queue order, select
 
 ## Dynamic sampling
 
-AutoModel DAPO requires `in_order`, disaggregated async vLLM and TP=PP=1. Context parallelism is supported with router replay disabled.
+AutoModel DAPO requires `in_order`, TP=PP=1 and disaggregated generation with async vLLM or native SGLang. Context parallelism is supported with router replay disabled.
 The [DAPO recipe](https://github.com/NVIDIA-NeMo/RL/blob/main/examples/configs/recipes/llm/dapo-qwen2.5-1.5b-instruct-1n8g-automodel-single-controller.yaml) uses fixed microbatches by default. Set `policy.dynamic_batching.enabled=true` to use token budgets with either full-batch or streaming dispatch.
 Set `loss_fn.positive_example_nll_weight` and MoE auxiliary-loss coefficients to zero.
 Each dispatch must split evenly across policy data-parallel ranks. Fixed batching also requires complete train and active logprob microbatches on each rank. Several prompt groups can satisfy these requirements together.

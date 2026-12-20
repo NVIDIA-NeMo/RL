@@ -19,7 +19,7 @@ Supported expert layouts, model architectures, and weight-refit formats remain s
 
 AutoModel SC dynamic batching uses synchronized token-budget microbatches in both full-batch and streaming execution, including with [dynamic sampling (DAPO)](/guides/single-controller#dynamic-sampling).
 Packing, HSDP, CPU offload, LoRA, draft training, VLM, quantization, PPO, distillation, token capture, and colocation are outside the supported scope.
-Configuration validation rejects unsupported combinations before allocation.
+Configuration-only checks run before resource allocation. After building the trainer, setup inspects the loaded MoE gates for unsupported settings.
 
 ## Configuration entrypoint
 
@@ -74,9 +74,9 @@ loss_fn:
 ```
 
 The capacities must cover the current and the `N` lookahead prompt batches, so both are `(N + 1) × num_prompts_per_step`; each prompt group contains `num_generations_per_prompt` responses.
-The worker is unaware of lookahead: it always receives one complete batch, and `train/weight_version_lag_max` reports how many policy versions behind the trainer each batch was generated, at most `N`.
-Selection remains in target-step order and waits for every prompt group in the current batch.
-Training still accumulates the complete batch before one optimizer step.
+The worker receives one dispatch per trained step regardless of lookahead. The metric `train/weight_version_lag_max` reports how many policy versions behind the trainer each batch was generated, at most `N`.
+Selection proceeds in target-step order and waits for every prompt group unless DAPO exhausts the data.
+A short batch that meets the training threshold still produces one optimizer step. Below the threshold, the controller skips the step.
 
 The Gemma4 E2B recipe above was also run for 50 steps at `max_lookahead_versions: 4` with both capacities at `5 × num_prompts_per_step`.
 The lag climbed one version per step and held at four from step five onward; mean `gen_kl_error` was 4.6e-4 and the median token-multiplier error 1.009, matching the lookahead-one nightly.
@@ -148,7 +148,8 @@ SC implements the split lifecycle using the same numerical primitives, so model 
 | `aggregate_training_statistics` | Existing metric reductions. |
 | `scale_grads_and_clip_grad_norm` | Existing distributed clipping and norm calculation. |
 
-The dispatch uses `num_global_batches=1` and known global denominators.
+The dispatch uses `num_global_batches=1`. A complete batch has known global denominators.
+If DAPO exhausts the data and trains a short batch, the worker defers normalization until it has the actual valid counts, even for a single dispatch.
 It may perform many forward/backward passes.
 Gradient clipping, optimizer and scheduler each happen once at finish.
 Learning-rate metrics record the pre-update rate, matching V1.
