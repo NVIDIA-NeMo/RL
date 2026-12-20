@@ -5228,7 +5228,10 @@ def test_automodel_dapo_accepts_aligned_multi_group_dispatches(
     group_multiple: int,
 ) -> None:
     register_omegaconf_resolvers()
-    raw = load_config("examples/configs/grpo_math_1B_automodel_single_controller.yaml")
+    repo_root = Path(__file__).resolve().parents[3]
+    raw = load_config(
+        repo_root / "examples/configs/grpo_math_1B_automodel_single_controller.yaml"
+    )
     raw.grpo.use_dynamic_sampling = True
     raw.grpo.num_generations_per_prompt = 2
     raw.policy.dynamic_batching.enabled = dynamic
