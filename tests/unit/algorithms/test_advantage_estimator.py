@@ -91,7 +91,7 @@ def test_opd_mask_applied():
 def test_opd_mask_excludes_nonfinite_logprob_from_actor_signal(alpha: float) -> None:
     teacher = torch.tensor([[0.0, -1.0, -torch.inf, torch.nan]])
     student = torch.tensor([[-1.0, -1.0, -1.0, -1.0]])
-    mask = torch.tensor([[1.0, 1.0, 0.0, 0.0]])
+    mask = torch.tensor([[0.5, 0.5, 0.0, 0.0]])
     estimator = _make_estimator(alpha=alpha, subtract_global_baseline=True)
 
     advantages = estimator.compute_advantage(
@@ -99,7 +99,7 @@ def test_opd_mask_excludes_nonfinite_logprob_from_actor_signal(alpha: float) -> 
     )
 
     score = torch.log(alpha * torch.exp(torch.tensor(1.0)) + 1.0 - alpha)
-    expected = torch.stack((score / 2, -score / 2, score * 0, score * 0)).unsqueeze(0)
+    expected = torch.stack((score / 4, -score / 4, score * 0, score * 0)).unsqueeze(0)
     torch.testing.assert_close(advantages, expected)
     assert estimator.last_metrics[
         "on_policy_distillation/teacher_student_logprob_gap_mean"
