@@ -1,0 +1,177 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Check the SingleController side of a generator served by another job."""
+
+import threading
+from collections.abc import Iterator
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from nemo_rl.components.api import GeneratorInfo
+from nemo_rl.components.remote import (
+    connect_remote_generator,
+    remote_generation_config,
+    validate_remote_generation,
+)
+
+
+def _config(**changes: Any) -> SimpleNamespace:
+    generation = {
+        "backend": "vllm",
+        "colocated": {"enabled": False},
+        "vllm_cfg": {},
+        "remote": {"endpoint": "http://127.0.0.1:1", "run_id": "run-1"},
+    }
+    generation.update(changes.pop("generation", {}))
+    config = SimpleNamespace(
+        policy={"model_name": "m", "generation": generation},
+        async_rl=SimpleNamespace(
+            generation_fleet_health=SimpleNamespace(enabled=False),
+            refit_actor=SimpleNamespace(enabled=False),
+        ),
+        checkpointing=SimpleNamespace(enabled=False),
+        rollout_checkpointing=SimpleNamespace(snapshot_attempt_interval_s=None),
+        env={"should_use_nemo_gym": True},
+        token_capture=SimpleNamespace(enabled=True),
+        data_plane={"backend": "simple"},
+        ppo=None,
+        on_policy_distillation=None,
+    )
+    for name, value in changes.items():
+        setattr(config, name, value)
+    return config
+
+
+def test_in_process_generation_is_not_checked() -> None:
+    config = _config(generation={"remote": None, "colocated": {"enabled": True}})
+    config.policy["generation"].pop("remote")
+    assert remote_generation_config(config) is None
+    validate_remote_generation(config)
+
+
+def test_supported_remote_recipe_passes() -> None:
+    validate_remote_generation(_config())
+
+
+@pytest.mark.parametrize(
+    ("changes", "named"),
+    [
+        ({"generation": {"colocated": {"enabled": True}}}, "colocated"),
+        ({"generation": {"refit_transport": "nccl_reshard"}}, "refit_transport"),
+        ({"checkpointing": SimpleNamespace(enabled=True)}, "checkpointing"),
+        ({"env": {"should_use_nemo_gym": False}}, "NeMo-Gym"),
+        ({"data_plane": {"backend": "mooncake_cpu"}}, "simple TQ"),
+        ({"ppo": object()}, "PPO"),
+        (
+            {"generation": {"vllm_cfg": {"http_server_api_key_required": True}}},
+            "key-protected",
+        ),
+    ],
+)
+def test_features_needing_a_local_generator_are_rejected(
+    changes: dict[str, Any], named: str
+) -> None:
+    with pytest.raises(ValueError, match=named):
+        validate_remote_generation(_config(**changes))
+
+
+class _Served:
+    """A generator whose describe() each test can change."""
+
+    def __init__(self) -> None:
+        self.info = GeneratorInfo(
+            backend="vllm",
+            model_name="m",
+            capabilities=("collective_weights", "token_capture"),
+            openai_base_urls=("http://10.0.0.5:3000/v1",),
+            world_size=1,
+        )
+
+    def describe(self) -> GeneratorInfo:
+        return self.info
+
+    def prepare_for_generation(self) -> bool:
+        return True
+
+    def finish_generation(self) -> bool:
+        return True
+
+    def invalidate_kv_cache(self) -> bool:
+        return True
+
+    def shutdown(self) -> bool:
+        return True
+
+
+@pytest.fixture
+def served() -> Iterator[tuple[_Served, str, threading.Event]]:
+    pytest.importorskip("fastapi")
+    from nemo_rl.components.http import ComponentServer, ComponentService
+    from nemo_rl.components.local import local_generator
+
+    backend, stopped = _Served(), threading.Event()
+    service = ComponentService(
+        local_generator(backend),
+        role="generator",
+        run_id="run-1",
+        request_stop=stopped.set,
+    )
+    server = ComponentServer(service, host="127.0.0.1", port=0)
+    server.start()
+    try:
+        yield backend, f"http://127.0.0.1:{server.port}", stopped
+    finally:
+        server.close()
+
+
+def _remote_config(endpoint: str) -> SimpleNamespace:
+    return _config(generation={"remote": {"endpoint": endpoint, "run_id": "run-1"}})
+
+
+def test_connect_checks_what_the_host_serves(served) -> None:
+    backend, url, _ = served
+    client = connect_remote_generator(_remote_config(url))
+    assert client.info.world_size == 1
+    assert client.api.prepare_for_generation() is True
+    client.close()
+
+
+@pytest.mark.parametrize(
+    ("info_changes", "problem"),
+    [
+        ({"backend": "sglang"}, "serves backend 'sglang'"),
+        ({"model_name": "other"}, "serves model 'other'"),
+        ({"capabilities": ("collective_weights",)}, "token_capture"),
+        ({"openai_base_urls": ()}, "no OpenAI-compatible endpoints"),
+        ({"world_size": None}, "world size"),
+    ],
+)
+def test_connect_rejects_a_mismatched_host(
+    served, info_changes: dict[str, Any], problem: str
+) -> None:
+    import dataclasses
+
+    backend, url, _ = served
+    backend.info = dataclasses.replace(backend.info, **info_changes)
+    with pytest.raises(ValueError, match=problem):
+        connect_remote_generator(_remote_config(url))
+
+
+def test_shutting_the_backend_down_stops_its_host(served) -> None:
+    _, url, stopped = served
+    client = connect_remote_generator(_remote_config(url))
+    assert client.api.shutdown() is True
+    assert stopped.wait(5)

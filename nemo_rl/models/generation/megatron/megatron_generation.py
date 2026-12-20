@@ -57,6 +57,10 @@ if TYPE_CHECKING:
 class MegatronGeneration(GenerationInterface):
     """Generation interface backed by Megatron (colocated or non-colocated)."""
 
+    # Optional GeneratorAPI capabilities (nemo_rl.components.api) this backend
+    # implements; the client returns the declared fallback for the rest.
+    GENERATOR_CAPABILITIES: tuple[str, ...] = ("token_capture", "collective_weights")
+
     @staticmethod
     def effective_megatron_cfg(config: PolicyConfig) -> dict[str, Any]:
         """The megatron_cfg the generation workers actually run with.

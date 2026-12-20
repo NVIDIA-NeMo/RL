@@ -224,6 +224,10 @@ class _TokenCaptureSetup:
 
 
 class VllmGeneration(GenerationInterface):
+    # Optional GeneratorAPI capabilities (nemo_rl.components.api) this backend
+    # implements; the client returns the declared fallback for the rest.
+    GENERATOR_CAPABILITIES: tuple[str, ...] = ("token_capture", "collective_weights")
+
     # Dynamo serving (policy.generation.dynamo): __init__ starts etcd, NATS and
     # the frontends; each engine registers itself once its AsyncLLM runs. Class
     # defaults, so shutdown() also works when __init__ failed before starting them.
@@ -947,6 +951,14 @@ class VllmGeneration(GenerationInterface):
             "token capture requires the async vLLM engine (the capture host "
             "is the worker's in-process HTTP server)"
         )
+        if "connection" in dp_cfg:
+            # A remote controller sends the JSON form of its config together with
+            # the TQ endpoints it owns; restore the typed config before use.
+            from pydantic import TypeAdapter
+
+            from nemo_rl.data_plane.interfaces import DataPlaneConfig
+
+            dp_cfg = TypeAdapter(DataPlaneConfig).validate_python(dp_cfg)
         setup = _TokenCaptureSetup(
             dp_cfg,
             staging_partition,

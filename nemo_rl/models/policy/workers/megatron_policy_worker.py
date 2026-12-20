@@ -194,6 +194,7 @@ from nemo_rl.utils.path_utils import maybe_enable_msc
 from nemo_rl.utils.r3_trace import maybe_r3_trace_stage
 from nemo_rl.utils.tensor_ops import pad_and_concat
 from nemo_rl.utils.timer import Timer
+from nemo_rl.utils.torch_serialization import register_ray_storage_serialization
 from nemo_rl.weight_sync.nccl_reshard_utils import (
     _INDIVIDUAL_EXPERT_RE,
     _STR_TO_DTYPE,
@@ -207,6 +208,11 @@ from nemo_rl.weight_sync.nccl_reshard_utils import (
     is_blockwise_fp8_param_storage,
     is_nccl_reshard_param,
 )
+
+# Preserve Megatron's weights-only storage loader without making its module a
+# dependency of tensor receivers in generation-only Python environments.
+if torch.storage._load_from_bytes.__module__ == "megatron.core.safe_globals":
+    register_ray_storage_serialization()
 
 TokenizerType = TypeVar("TokenizerType", bound=PreTrainedTokenizerBase)
 

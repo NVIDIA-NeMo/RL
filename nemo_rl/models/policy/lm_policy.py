@@ -101,6 +101,10 @@ def _aggregate_megatron_flops_metrics(
 
 
 class Policy(ColocatablePolicyInterface, GenerationInterface):
+    # Optional TrainerAPI capabilities (nemo_rl.components.api) this backend
+    # implements; the client returns the declared fallback for the rest.
+    TRAINER_CAPABILITIES: tuple[str, ...] = ("collective_weights", "memory_phases")
+
     def __init__(
         self,
         cluster: RayVirtualCluster,

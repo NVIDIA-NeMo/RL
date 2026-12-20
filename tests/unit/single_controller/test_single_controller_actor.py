@@ -1610,7 +1610,9 @@ def test_sync_weights_rejects_unconfirmed_inflight_kv_recomputation() -> None:
     )
     ctrl._inflight_by_group_id = {}
     ctrl._rollout_recovery_enabled = False
-    ctrl._master_config = SimpleNamespace(env={})
+    ctrl._master_config = SimpleNamespace(
+        env={}, token_capture=SimpleNamespace(enabled=False)
+    )
 
     with pytest.raises(NotImplementedError, match="active-request KV state"):
         asyncio.run(ctrl._sync_weights())
