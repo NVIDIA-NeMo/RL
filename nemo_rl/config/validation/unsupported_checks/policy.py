@@ -77,9 +77,6 @@ def _check_automodel(
             "policy.router_replay.enabled with non-vLLM generation": (
                 is_router_replay_enabled and policy["generation"]["backend"] != "vllm"
             ),
-            "policy.router_replay.enabled with context_parallel_size > 1": (
-                is_router_replay_enabled and cp_enabled
-            ),
             "policy.automodel_cfg.dp_replicate_size": (
                 automodel.get("dp_replicate_size") not in (None, 1)
             ),
@@ -100,7 +97,7 @@ def _check_automodel(
             raise_unsupported_feature(
                 feature=", ".join(enabled),
                 condition="using an Automodel policy with SingleController",
-                suggestion="use full-parameter text training in bf16 or fp32 with TP=1. Disable router replay when CP>1 or the generation backend is not vLLM.",
+                suggestion="use full-parameter text training in bf16 or fp32 with TP=1. Disable router replay when the generation backend is not vLLM.",
             )
 
     # sft v2 policy backend
