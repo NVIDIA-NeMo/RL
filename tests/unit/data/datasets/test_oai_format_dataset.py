@@ -120,6 +120,39 @@ def test_message_formatting(sample_data, tokenizer):
     )
 
 
+@pytest.mark.parametrize(
+    "row,expected",
+    [
+        ({"sample_id": "s", "id": "i", "uuid": "u"}, "s"),
+        ({"id": "i", "uuid": "u"}, "i"),
+        ({"sample_id": " ", "id": None, "uuid": "u"}, "u"),
+        ({"id": 0}, "0"),
+    ],
+    ids=["sample_id-first", "id-before-uuid", "blank-and-none-skipped", "zero-kept"],
+)
+def test_resolve_source_sample_id_takes_first_non_blank_upstream_id(row, expected):
+    sample_id = resolve_source_sample_id(
+        row, 5, data_path="org/corpus", subset=None, split="train"
+    )
+
+    assert sample_id == expected
+
+
+def test_resolve_source_sample_id_synthesized_format():
+    sample_id = resolve_source_sample_id(
+        {}, 7, data_path="org/corpus", subset="subset-a", split="train"
+    )
+
+    # The ID text is the row's identity: changing the format renames every row.
+    assert sample_id == (
+        "source-row:2530aa6d434b5f23234ecf4f166a5e911eb0e514f45017698cc6d68da110e949:7"
+    )
+    # split=None names the same namespace as an explicit "train".
+    assert sample_id == resolve_source_sample_id(
+        {}, 7, data_path="org/corpus", subset="subset-a", split=None
+    )
+
+
 @pytest.mark.parametrize("use_preserving_dataset", [False, True])
 def test_identity_is_attached_before_both_openai_formatting_paths(
     tmp_path, use_preserving_dataset
