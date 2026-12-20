@@ -191,12 +191,22 @@ def is_hybridep_prepadding_enabled(megatron: MegatronConfig) -> bool:
     )
 
 
-def skips_policy_logprob_pass(
-    loss_fn: ClippedPGLossConfig, seq_logprob_error_threshold: float | None
+def skip_policy_logprob(
+    loss_fn: ClippedPGLossConfig, algo: GRPOConfig | PPOConfig
 ) -> bool:
     """Return whether training can skip the separate policy logprob pass."""
     return loss_fn.force_on_policy_ratio and (
-        seq_logprob_error_threshold is None or loss_fn.seq_logprob_error_in_loss
+        algo.seq_logprob_error_threshold is None or loss_fn.seq_logprob_error_in_loss
+    )
+
+
+def skip_reference_logprob(
+    loss_fn: ClippedPGLossConfig, algo: GRPOConfig | PPOConfig
+) -> bool:
+    """Return whether training can skip the reference logprob pass."""
+    return (
+        not (loss_fn.reference_policy_kl_penalty > 0)
+        or algo.skip_reference_policy_logprobs_calculation
     )
 
 

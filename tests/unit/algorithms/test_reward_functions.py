@@ -49,6 +49,8 @@ def _check_reward_scaling(scaling, algorithm_type=GRPOConfig):
         ppo=algo if algorithm_type is PPOConfig else None,
         loss_fn=ClippedPGLossConfig(),
         policy={
+            "train_global_batch_size": algo.num_prompts_per_step
+            * algo.num_generations_per_prompt,
             "megatron_cfg": {"enabled": True},
             "generation": {"backend": "vllm", "vllm_cfg": {}},
         },

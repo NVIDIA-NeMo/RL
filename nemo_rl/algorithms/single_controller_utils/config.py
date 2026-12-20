@@ -35,11 +35,8 @@ from nemo_rl.algorithms import opd as opd_module
 from nemo_rl.algorithms.advantage_estimator import create_advantage_estimator
 from nemo_rl.algorithms.async_utils.staleness_sampler import (
     InOrderSamplerConfig,
-    QueueRecycleSamplerConfig,
-    ReadyFirstSamplerConfig,
     SamplerConfig,
     require_drop_accounting_members,
-    required_buffer_capacity_for_config,
     sampler_requires_single_weight_batch,
     sampler_uses_pooled_replacements,
     sampler_uses_queue_recycling,
@@ -64,7 +61,12 @@ from nemo_rl.algorithms.opd import OnPolicyDistillationConfig
 from nemo_rl.algorithms.ppo import PPOConfig
 from nemo_rl.algorithms.single_controller_utils.debug_writer import DebugWriterConfig
 from nemo_rl.algorithms.single_controller_utils.watchdog import WatchdogConfig
-from nemo_rl.config.utils import get_algo_config, is_ppo_run, skips_policy_logprob_pass
+from nemo_rl.config.utils import (
+    get_algo_config,
+    is_ppo_run,
+    skip_policy_logprob,
+    skip_reference_logprob,
+)
 from nemo_rl.data import DataConfig
 from nemo_rl.data_plane.interfaces import DataPlaneConfig
 from nemo_rl.data_plane.schema import (
@@ -93,7 +95,7 @@ from nemo_rl.modelopt.utils import validate_real_quant_policy_config
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
 )
-from nemo_rl.models.policy import DynamicBatchingConfig, PolicyConfig
+from nemo_rl.models.policy import PolicyConfig
 from nemo_rl.models.value import ValueConfig
 from nemo_rl.models.value.config import PrivilegedValueConfig
 from nemo_rl.telemetry.config import TelemetryConfig
@@ -360,10 +362,6 @@ class FleetHealthConfig(BaseModel, extra="allow"):
     # failure has exactly that shape -- an orphaned EngineCore held its GPU for 370s, so
     # every attempt inside that window failed on placement for the same reason.
     restart_backoff_s: PositiveFloat = 60.0
-
-
-_QUEUE_RECYCLE_EXCESS_WARN_FRACTION = 0.25
-_QUEUE_RECYCLE_EXCESS_ERROR_FRACTION = 0.50
 
 
 class GenerationRouterConfig(BaseModel, extra="allow"):
@@ -866,21 +864,6 @@ def validate_forest_objective(
         )
 
 
-def logprob_passes_required(
-    master_config: MasterConfig, algo_cfg: GRPOConfig | PPOConfig
-) -> tuple[bool, bool]:
-    """Return policy/reference forward requirements for both setup and execution."""
-    return (
-        not skips_policy_logprob_pass(
-            master_config.loss_fn, algo_cfg.seq_logprob_error_threshold
-        ),
-        bool(
-            master_config.loss_fn.reference_policy_kl_penalty > 0
-            and not algo_cfg.skip_reference_policy_logprobs_calculation
-        ),
-    )
-
-
 def _forest_consumer_row_multiple(
     config: PolicyConfig | ValueConfig, *, dp_size: int, logprobs_required: bool
 ) -> int:
@@ -938,7 +921,10 @@ def forest_execution_row_multiple(
     multiple = _forest_consumer_row_multiple(
         master_config.policy,
         dp_size=policy_dp,
-        logprobs_required=any(logprob_passes_required(master_config, algo_cfg)),
+        logprobs_required=not (
+            skip_policy_logprob(master_config.loss_fn, algo_cfg)
+            and skip_reference_logprob(master_config.loss_fn, algo_cfg)
+        ),
     )
     if not is_ppo_run(master_config):
         return multiple
@@ -970,45 +956,6 @@ def rollout_snapshots_enabled(master_config: MasterConfig) -> bool:
 def dedicated_value_enabled(master_config: MasterConfig) -> bool:
     value_config = getattr(master_config, "value", None)
     return bool(value_config and value_config.get("dedicated"))
-
-
-def validate_sampler_buffer_capacity(
-    async_config: AsyncRLConfig,
-    *,
-    required_capacity: Optional[int],
-    sampler_name: str,
-) -> None:
-    """Validate that backpressure cannot deadlock the selected sampler."""
-    if (
-        required_capacity is not None
-        and async_config.max_buffered_rollouts < required_capacity
-    ):
-        raise ValueError(
-            f"max_buffered_rollouts ({async_config.max_buffered_rollouts}) is below "
-            f"the {sampler_name} sampler's required capacity "
-            f"({required_capacity}); the rollout pump would deadlock waiting for "
-            f"buffer slots."
-        )
-
-
-def validate_queue_recycle_concurrency(
-    *, max_inflight_prompts: int, num_prompts_per_step: int, max_staleness_versions: int
-) -> None:
-    """Check the in-flight prompt limit against one staleness window of training."""
-    window_groups = num_prompts_per_step * max_staleness_versions
-    excess_fraction = (max_inflight_prompts - window_groups) / max_inflight_prompts
-    if excess_fraction <= _QUEUE_RECYCLE_EXCESS_WARN_FRACTION:
-        return
-
-    message = (
-        f"queue_recycle: {excess_fraction:.1%} of max_inflight_prompts={max_inflight_prompts} "
-        f"falls outside the {window_groups}-group training window "
-        f"({num_prompts_per_step} prompts per step × {max_staleness_versions} versions). "
-        "Lower max_inflight_prompts or raise max_staleness_versions."
-    )
-    if excess_fraction > _QUEUE_RECYCLE_EXCESS_ERROR_FRACTION:
-        raise ValueError(message)
-    warnings.warn(message, stacklevel=2)
 
 
 def _warn_opd_full_config(master_config: MasterConfig) -> None:
@@ -1253,39 +1200,8 @@ def _validate_vlm_critic_compatibility(
 
 def _validate_algo_settings(master_config: MasterConfig) -> None:
     """Check sampler, estimator and critic requirements at setup."""
-    algo_cfg = get_algo_config(master_config)
-
     async_config = master_config.async_rl
-    generation_config = master_config.policy["generation"]
-    if (
-        generation_config["backend"] == "megatron"
-        and generation_config["colocated"]["enabled"]
-        and async_config.min_groups_for_streaming_train != algo_cfg.num_prompts_per_step
-    ):
-        raise ValueError(
-            "colocated megatron generation requires async_rl.min_groups_for_streaming_train "
-            f"({async_config.min_groups_for_streaming_train}) == "
-            f"num_prompts_per_step ({algo_cfg.num_prompts_per_step})."
-        )
-
-    # Capacity is sized from the peak window whatever the algorithm, so an inert
-    # setting still costs buffer and fails setup naming the wrong cause.
-    if (
-        getattr(async_config.sampler, "warmup_lookahead_versions", None) is not None
-        and getattr(algo_cfg, "policy_training_start_step", 0) == 0
-    ):
-        if is_ppo_run(master_config):
-            raise ValueError(
-                "async_rl.sampler.warmup_lookahead_versions requires "
-                "ppo.policy_training_start_step > 0; without critic warmup there is "
-                "no frozen-policy window to widen."
-            )
-        raise ValueError(
-            "async_rl.sampler.warmup_lookahead_versions is a PPO critic-warmup knob "
-            "and this run has no `ppo` block, so nothing ever widens the window -- "
-            "but max_buffered_rollouts is still validated against the wider one. "
-            "Remove it, or add a `ppo` block with policy_training_start_step > 0."
-        )
+    algo_cfg = get_algo_config(master_config)
 
     if algo_cfg.use_dynamic_sampling and sampler_requires_single_weight_batch(
         async_config.sampler
@@ -1322,13 +1238,11 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
     if not is_ppo_run(master_config):
         return
 
-    algo_cfg = cast(PPOConfig, algo_cfg)
     value_config = master_config.value
     assert value_config is not None
     if master_config.policy.get("is_vlm", False):
         _validate_vlm_critic_compatibility(master_config.policy, value_config)
 
-    policy_megatron_cfg = master_config.policy.get("megatron_cfg")
     failure_config = async_config.rollout_failure
     drop_budget = (
         failure_config.max_skipped_prompts
@@ -1347,55 +1261,7 @@ def _validate_algo_settings(master_config: MasterConfig) -> None:
             "Shortened PPO steps are not supported yet."
         )
 
-    value_resources = master_config.value.get("resources")  # type: ignore
-    if dedicated_value_enabled(master_config):
-        if not policy_megatron_cfg or not policy_megatron_cfg.get("enabled"):
-            raise ValueError(
-                "value.dedicated=true requires policy.megatron_cfg.enabled=true"
-            )
-        generation_config = master_config.policy["generation"]
-        if generation_config["colocated"]["enabled"]:
-            raise ValueError("value.dedicated=true requires non-colocated generation")
-        value_nodes = value_resources.num_nodes if value_resources is not None else None
-        if value_nodes is None or value_nodes < 1:
-            raise ValueError(
-                "value.dedicated=true requires value.resources.num_nodes >= 1"
-            )
-        cluster_gpus = master_config.cluster.gpus_per_node
-        inference_resources = generation_config["colocated"]["resources"]
-        if inference_resources["gpus_per_node"] != cluster_gpus:
-            raise ValueError(
-                "value.dedicated=true requires generation to use full nodes"
-            )
-        inference_nodes = inference_resources["num_nodes"] or 1
-        if master_config.cluster.num_nodes - value_nodes - inference_nodes < 1:
-            raise ValueError(
-                "cluster.num_nodes must leave at least one full policy node after "
-                "reserving generation and dedicated value nodes"
-            )
-
     _validate_privileged_value(master_config)
-
-    sampler_name = async_config.sampler.name
-    if sampler_name not in ("in_order", "ready_first"):
-        raise ValueError(
-            "PPO on the SingleController path only supports "
-            f"async_rl.sampler.name in ('in_order', 'ready_first'), but got '{sampler_name}'. "
-            "Other samplers are not supported yet (in particular during critic "
-            "warmup) (#2625)."
-        )
-
-    rl_step_samples = (
-        algo_cfg.num_prompts_per_step * algo_cfg.num_generations_per_prompt
-    )
-    value_global_batch_size = master_config.value["train_global_batch_size"]  # type: ignore
-    if rl_step_samples != value_global_batch_size:
-        raise ValueError(
-            "num_prompts_per_step * num_generations_per_prompt "
-            f"({rl_step_samples}) must equal value.train_global_batch_size "
-            f"({value_global_batch_size}) so that each critic epoch consumes one "
-            "complete RL batch."
-        )
 
 
 def sample_multiple(
@@ -1508,7 +1374,10 @@ def resolve_grpo_group_multiple(master_config: MasterConfig, policy_dp: int) -> 
     chunk_multiple = sample_multiple(
         master_config.policy,
         policy_dp,
-        logprob_required=any(logprob_passes_required(master_config, algo_cfg)),
+        logprob_required=not (
+            skip_policy_logprob(master_config.loss_fn, algo_cfg)
+            and skip_reference_logprob(master_config.loss_fn, algo_cfg)
+        ),
     )
     return chunk_multiple // math.gcd(
         chunk_multiple, algo_cfg.num_generations_per_prompt
@@ -1623,41 +1492,6 @@ def validate_automodel_grpo_chunk_alignment(
         )
 
 
-def _validate_automodel_dynamic_batching(master_config: MasterConfig) -> None:
-    """Check token budgets against the longest padded sample before allocating workers."""
-    policy = master_config.policy
-    dynamic = policy["dynamic_batching"]
-    if not dynamic["enabled"]:
-        return
-    dynamic = cast(DynamicBatchingConfig, dynamic)
-    sequence_round = dynamic["sequence_length_round"]
-    alignment = policy["make_sequence_length_divisible_by"]
-    if sequence_round <= 0 or alignment <= 0 or sequence_round % alignment:
-        raise ValueError(
-            "AutoModel SC dynamic sequence_length_round must be positive and "
-            "divisible by make_sequence_length_divisible_by, got "
-            f"sequence_length_round={sequence_round} and "
-            f"make_sequence_length_divisible_by={alignment}"
-        )
-    padded_max = (
-        math.ceil(policy["max_total_sequence_length"] / sequence_round) * sequence_round
-    )
-    for budget_key in ("train_mb_tokens", "logprob_mb_tokens"):
-        if budget_key == "logprob_mb_tokens" and not any(
-            logprob_passes_required(master_config, get_algo_config(master_config))
-        ):
-            continue
-        if (
-            budget_key not in dynamic
-            or dynamic[budget_key] <= 0
-            or dynamic[budget_key] < padded_max
-        ):
-            raise ValueError(
-                f"AutoModel SC dynamic {budget_key} must fit the padded "
-                f"max_total_sequence_length ({padded_max}), got {dynamic.get(budget_key)}"
-            )
-
-
 def _validate_rewritten_history_compaction(master_config: MasterConfig) -> None:
     """Reject explicit Gym compaction settings incompatible with the rewrite guard."""
     gym = master_config.env.get("nemo_gym")
@@ -1718,8 +1552,16 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "grpo.num_prompts_per_step to twice data.num_prompts_per_dataloader."
             )
 
-    uses_queue_recycling = sampler_uses_queue_recycling(async_config.sampler)
-    if uses_queue_recycling:
+    # custom samplers can inherit queue recycling from their resolved class
+    if sampler_uses_queue_recycling(async_config.sampler):
+        if (
+            async_config.sampler.name == "custom"
+            and async_config.max_buffered_rollouts < 1
+        ):
+            raise ValueError(
+                f"max_buffered_rollouts ({async_config.max_buffered_rollouts}) is below "
+                "the custom sampler's required capacity (1)."
+            )
         if algo_cfg.val_period > 0 or algo_cfg.val_at_end:
             # The validation drain cannot free slots in the completed queue.
             raise ValueError(
@@ -1750,13 +1592,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
         if failure.max_skipped_prompts or failure.max_consecutive_dropped_prompts:
             raise ValueError(
                 "queue_recycle requires fail-fast rollout failure budgets (both drop limits=0)"
-            )
-        # Custom samplers supply their effective bound when constructed.
-        if isinstance(async_config.sampler, QueueRecycleSamplerConfig):
-            validate_queue_recycle_concurrency(
-                max_inflight_prompts=async_config.max_inflight_prompts,
-                num_prompts_per_step=algo_cfg.num_prompts_per_step,
-                max_staleness_versions=async_config.sampler.max_staleness_versions,
             )
 
     _validate_algo_settings(master_config)
@@ -1816,53 +1651,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "async_rl.generation_fleet_health.enabled=true. "
             "See https://github.com/NVIDIA-NeMo/RL/pull/5075."
         )
-
-    automodel = master_config.policy.get("automodel_cfg")
-    if automodel and automodel["enabled"]:
-        if async_config.min_groups_for_streaming_train < 1:
-            raise ValueError(
-                "Automodel requires async_rl.min_groups_for_streaming_train >= 1"
-            )
-        _validate_automodel_dynamic_batching(master_config)
-    if algo_cfg.num_prompts_per_step < async_config.min_groups_for_streaming_train:
-        raise ValueError(
-            f"num_prompts_per_step ({algo_cfg.num_prompts_per_step}) "
-            f"must be >= async_rl.min_groups_for_streaming_train "
-            f"({async_config.min_groups_for_streaming_train})"
-        )
-
-    rl_step_samples = (
-        algo_cfg.num_prompts_per_step * algo_cfg.num_generations_per_prompt
-    )
-    train_global_batch_size = master_config.policy["train_global_batch_size"]
-    if rl_step_samples != train_global_batch_size:
-        raise ValueError(
-            "num_prompts_per_step * num_generations_per_prompt "
-            f"({rl_step_samples}) must equal policy.train_global_batch_size "
-            f"({train_global_batch_size}) so that one RL step maps to exactly one "
-            "optimizer.step. Multi-mini-step inside a single RL step is not "
-            "supported on the SC split path."
-        )
-
-    required_capacity = required_buffer_capacity_for_config(
-        async_config.sampler,
-        algo_cfg.num_prompts_per_step,
-        min_groups_for_streaming_train=async_config.min_groups_for_streaming_train,
-    )
-    validate_sampler_buffer_capacity(
-        async_config,
-        required_capacity=required_capacity,
-        sampler_name=async_config.sampler.name,
-    )
-
-    if isinstance(async_config.sampler, ReadyFirstSamplerConfig):
-        if not master_config.loss_fn.use_importance_sampling_correction:
-            raise ValueError(
-                "the ready_first sampler requires "
-                "loss_fn.use_importance_sampling_correction=true"
-            )
-        # TIS corrects generation staleness; a forced ratio stays exact with one
-        # optimizer step per batch (enforced for PPO in _validate_algo_settings).
 
     validation_enabled = (
         algo_cfg.val_period > 0 or algo_cfg.val_at_start or algo_cfg.val_at_end

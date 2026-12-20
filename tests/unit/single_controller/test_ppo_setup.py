@@ -52,15 +52,21 @@ from nemo_rl.algorithms.single_controller_utils import (
 )
 from nemo_rl.algorithms.single_controller_utils.config import (
     ForestConfig,
-    logprob_passes_required,
     validate_single_controller_config,
 )
 from nemo_rl.config import EntryPoint
-from nemo_rl.config.utils import get_algo_config, is_ppo_run
+from nemo_rl.config.utils import (
+    get_algo_config,
+    is_ppo_run,
+    skip_policy_logprob,
+)
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.incompatible_checks.algo import check_common
 from nemo_rl.config.validation.incompatible_checks.algo import (
     check_single_controller as check_single_controller_compatibility,
+)
+from nemo_rl.config.validation.incompatible_checks.cross_section import (
+    check_cross_section,
 )
 from nemo_rl.config.validation.incompatible_checks.generation import (
     check_generation as check_generation_compatibility,
@@ -327,7 +333,7 @@ class TestPPOValidation:
             mc.cluster = ClusterConfig(num_nodes=2, gpus_per_node=8)
 
         with pytest.raises(ValueError, match=message):
-            validate_single_controller_config(mc)
+            check_cross_section(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     @pytest.mark.parametrize(
         "make_config",
@@ -622,7 +628,7 @@ class TestPPOValidation:
             ValueError,
             match=r"must equal value.train_global_batch_size \(4\)",
         ):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     @pytest.mark.parametrize(
         "sampler_config",
@@ -639,9 +645,9 @@ class TestPPOValidation:
 
         with pytest.raises(
             ValueError,
-            match=rf"but got '{sampler_config.name}'",
+            match=rf"async_rl.sampler.name='{sampler_config.name}'",
         ):
-            validate_single_controller_config(mc)
+            check_single_controller(mc)
 
     @pytest.mark.parametrize("warmup_steps", [0, 2])
     def test_accepts_ready_first_with_importance_sampling(
@@ -653,7 +659,7 @@ class TestPPOValidation:
         mc.loss_fn.use_importance_sampling_correction = True
         mc.loss_fn.force_on_policy_ratio = False
 
-        validate_single_controller_config(mc)
+        check_single_controller_compatibility(mc)
 
     def test_ready_first_requires_sampling_policy_correction(self) -> None:
         mc = _ppo_master_config()
@@ -662,7 +668,7 @@ class TestPPOValidation:
         mc.loss_fn.force_on_policy_ratio = False
 
         with pytest.raises(ValueError, match="use_importance_sampling_correction=true"):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     @pytest.mark.parametrize("ready_first", [False, True])
     def test_forced_ratio_requires_one_policy_epoch(self, ready_first: bool) -> None:
@@ -912,13 +918,23 @@ class TestPPOValidation:
         with pytest.raises(ValueError, match=r"max_skipped_prompts=0"):
             validate_single_controller_config(mc)
 
+    def test_warmup_window_below_the_steady_window_is_rejected(self):
+        mc = _ppo_master_config()
+        mc.ppo.policy_training_start_step = 1
+        mc.async_rl.sampler.max_lookahead_versions = 2
+        mc.async_rl.sampler.warmup_lookahead_versions = 1
+        with pytest.raises(
+            ValueError, match="greater than or equal to max_lookahead_versions"
+        ):
+            check_single_controller_compatibility(mc)
+
     def test_rejects_warmup_lookahead_on_a_grpo_run(self):
         """GRPO never widens the window, but capacity is still sized for it."""
         mc = _make_master_config()
         mc.async_rl.sampler.warmup_lookahead_versions = 2
 
         with pytest.raises(ValueError, match="PPO critic-warmup knob"):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     def test_rejects_warmup_lookahead_without_critic_warmup_on_a_ppo_run(self):
         """With policy_training_start_step=0 there is no window to widen."""
@@ -926,7 +942,7 @@ class TestPPOValidation:
         mc.async_rl.sampler.warmup_lookahead_versions = 2
 
         with pytest.raises(ValueError, match="no frozen-policy window to widen"):
-            validate_single_controller_config(mc)
+            check_single_controller_compatibility(mc)
 
     def test_rejects_a_negative_reference_policy_kl_penalty(self):
         """ClippedPGLossConfig has no ge= constraint, so the guard is reachable."""
@@ -1652,7 +1668,7 @@ class TestInLossSeqFilterForPPO:
 
         mc.loss_fn.seq_logprob_error_in_loss = False
         validate_single_controller_config(mc)
-        assert logprob_passes_required(mc, mc.ppo)[0]
+        assert not skip_policy_logprob(mc.loss_fn, mc.ppo)
 
     @pytest.mark.parametrize("streaming", [False, True])
     def test_accepts_one_policy_epoch_and_skips_policy_logprobs(
@@ -1661,8 +1677,7 @@ class TestInLossSeqFilterForPPO:
         mc = _in_loss_ppo_config(streaming=streaming)
 
         validate_single_controller_config(mc)
-        policy_pass, _ = logprob_passes_required(mc, mc.ppo)
-        assert not policy_pass
+        assert skip_policy_logprob(mc.loss_fn, mc.ppo)
 
     def test_rejects_multiple_policy_epochs(self) -> None:
         mc = _in_loss_ppo_config()

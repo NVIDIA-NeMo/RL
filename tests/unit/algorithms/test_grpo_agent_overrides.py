@@ -67,11 +67,14 @@ def test_agent_override_leaves_unset_fields_to_the_run():
 
 
 def _check_agent_overrides(**kwargs):
+    grpo = GRPOConfig(**kwargs)
     config = MasterConfig.model_construct(
         async_rl=AsyncRLConfig(),
-        grpo=GRPOConfig(**kwargs),
+        grpo=grpo,
         loss_fn=ClippedPGLossConfig(),
         policy={
+            "train_global_batch_size": grpo.num_prompts_per_step
+            * grpo.num_generations_per_prompt,
             "megatron_cfg": {"enabled": True},
             "generation": {"backend": "vllm", "vllm_cfg": {}},
         },

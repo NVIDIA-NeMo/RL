@@ -79,7 +79,7 @@ from nemo_rl.config.utils import (
     get_grpo_batch_sizes,
     get_inference_resources,
     get_required_env_names,
-    skips_policy_logprob_pass,
+    skip_policy_logprob,
 )
 from nemo_rl.data import DataConfig
 from nemo_rl.data.collate_fn import rl_collate_fn
@@ -2998,9 +2998,7 @@ def _resolve_logprob_skip_flags(
             "Computing prev_logprobs anyway for seq-level error masking."
         )
     return (
-        skips_policy_logprob_pass(
-            master_config.loss_fn, master_config.grpo.seq_logprob_error_threshold
-        ),
+        skip_policy_logprob(master_config.loss_fn, master_config.grpo),
         master_config.grpo.skip_reference_policy_logprobs_calculation,
     )
 

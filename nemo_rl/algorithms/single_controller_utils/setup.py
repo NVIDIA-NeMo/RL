@@ -526,7 +526,7 @@ def _register_single_controller_partitions(
 
 
 def _non_colocated_teacher_node_count(master_config: MasterConfig) -> int:
-    """Validate teacher GPU geometry and return its deduplicated node count."""
+    """Return the node count for distinct non-colocated teachers."""
     if not opd_module.is_non_colocated_teachers_enabled(master_config):
         return 0
 
@@ -539,14 +539,6 @@ def _non_colocated_teacher_node_count(master_config: MasterConfig) -> int:
     teacher_configs = create_teacher_configs_from_opd_config(
         opd_module._opd_cfg(master_config)
     )
-    cluster_gpus_per_node = master_config.cluster.gpus_per_node
-    for teacher_config in teacher_configs:
-        if teacher_config.gpus_per_node > cluster_gpus_per_node:
-            raise ValueError(
-                f"OPD teacher {teacher_config.alias!r} requests "
-                f"gpus_per_node={teacher_config.gpus_per_node}, which exceeds "
-                f"cluster.gpus_per_node={cluster_gpus_per_node}."
-            )
     return sum(config.num_nodes for config in teacher_configs)
 
 

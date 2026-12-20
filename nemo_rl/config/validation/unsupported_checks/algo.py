@@ -426,6 +426,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     backend = generation["backend"]
     router_replay = policy.get("router_replay")
     async_rl = config.async_rl
+    sampler = async_rl.sampler
     failure = async_rl.rollout_failure
     streaming = async_rl.min_groups_for_streaming_train < algo.num_prompts_per_step
     validation_enabled = is_validation_enabled(algo)
@@ -500,7 +501,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 dapo and automodel["pipeline_parallel_size"] != 1
             ),
             "token_capture.enabled": token_capture.enabled,
-            "async_rl.sampler.name": async_rl.sampler.name != "in_order",
+            "async_rl.sampler.name": sampler.name != "in_order",
             "async_rl.rollout_failure.max_skipped_prompts": failure.max_skipped_prompts,
             "async_rl.rollout_failure.max_consecutive_dropped_prompts": (
                 failure.max_consecutive_dropped_prompts
@@ -565,6 +566,15 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 condition="using GDPO",
                 suggestion="remove env.nemo_gym.effort_levels.",
             )
+
+    # ppo sampler
+    if ppo is not None and sampler.name not in ("in_order", "ready_first"):
+        raise_unsupported_feature(
+            feature=f"async_rl.sampler.name='{sampler.name}'",
+            condition="using SingleController PPO",
+            suggestion="use in_order or ready_first.",
+            tracking_url="https://github.com/NVIDIA-NeMo/RL/issues/2625",
+        )
 
     # streaming ppo
     if ppo is not None and streaming and megatron_enabled:

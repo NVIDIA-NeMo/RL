@@ -101,13 +101,16 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     _forest_consumer_row_multiple,
     _warn_opd_full_config,
     forest_execution_row_multiple,
-    logprob_passes_required,
     validate_single_controller_config,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.utils import skip_policy_logprob, skip_reference_logprob
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.incompatible_checks.algo import (
     check_single_controller as check_single_controller_compatibility,
+)
+from nemo_rl.config.validation.incompatible_checks.cross_section import (
+    check_cross_section,
 )
 from nemo_rl.config.validation.incompatible_checks.generation import (
     check_generation as check_generation_compatibility,
@@ -117,7 +120,7 @@ from nemo_rl.config.validation.incompatible_checks.policy import (
 )
 from nemo_rl.config.validation.unsupported_checks.algo import check_single_controller
 from nemo_rl.config.validation.unsupported_checks.cross_section import (
-    check_cross_section,
+    check_cross_section as check_cross_section_support,
 )
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.config.validation.unsupported_checks.other import check_other
@@ -404,10 +407,10 @@ def test_nccl_reshard_requires_non_colocated_generation() -> None:
     generation["refit_transport"] = "nccl_reshard"
 
     with pytest.raises(ValueError, match=r"nccl_reshard refit.*colocated generation"):
-        check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        check_cross_section_support(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     generation["colocated"]["enabled"] = False
-    check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    check_cross_section_support(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_build_generation_passes_sglang_config():
@@ -740,6 +743,21 @@ def test_build_clusters_leaves_dedicated_teacher_nodes(monkeypatch):
     assert constructed[1]["bundle_ct_per_node_list"] == [8]
     assert teacher_topology is None
     assert value_cluster is None
+
+
+def test_teacher_must_fit_on_one_cluster_node():
+    mc = _make_master_config()
+    mc.cluster = ClusterConfig(num_nodes=3, gpus_per_node=4)
+    mc.on_policy_distillation = OnPolicyDistillationConfig(
+        enabled=True,
+        teacher_model_by_agent_name={"teacher": "/ckpt/teacher"},
+        non_colocated_teachers={
+            "enabled": True,
+            "default_teacher_cfg": {"num_nodes": 1, "gpus_per_node": 8},
+        },
+    )
+    with pytest.raises(ValueError, match="OPD teacher.*gpus_per_node=8"):
+        check_cross_section(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_build_clusters_supports_two_node_shared_student_layout(monkeypatch):
@@ -3140,24 +3158,42 @@ class TestSetup:
         ):
             check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
+    def test_streaming_minimum_exceeds_step_size(self):
+        mc = _make_master_config()
+        mc.async_rl.min_groups_for_streaming_train = mc.grpo.num_prompts_per_step + 1
+        with pytest.raises(
+            ValueError, match="must be >= async_rl.min_groups_for_streaming_train"
+        ):
+            check_single_controller_compatibility(mc)
+
+    def test_policy_batch_size_must_match_step_size(self):
+        mc = _make_master_config()
+        mc.policy["train_global_batch_size"] = 7
+        with pytest.raises(
+            ValueError, match="must equal policy.train_global_batch_size"
+        ):
+            check_single_controller_compatibility(mc)
+
+    def test_buffer_must_fit_sampler_window(self):
+        mc = _make_master_config()
+        mc.async_rl.max_buffered_rollouts = 7
+        with pytest.raises(ValueError, match="required capacity"):
+            check_single_controller_compatibility(mc)
+
+    def test_colocated_megatron_requires_full_step(self):
+        mc = _make_master_config(
+            colocated=True, backend="megatron", megatron_enabled=True
+        )
+        mc.async_rl.min_groups_for_streaming_train = mc.grpo.num_prompts_per_step - 1
+        with pytest.raises(ValueError, match="min_groups_for_streaming_train"):
+            check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
     @pytest.mark.parametrize(
         ("invalid_case", "expected_error", "match"),
         [
-            ("min_groups", ValueError, "must be >="),
-            (
-                "global_batch_size",
-                ValueError,
-                "must equal policy.train_global_batch_size",
-            ),
-            ("buffer_capacity", ValueError, "required capacity"),
             ("megatron_automodel_trainer", ValueError, "megatron_cfg.enabled"),
             ("megatron_recompute_mismatch", ValueError, "kv_cache_management_mode"),
             ("megatron_fleet_health", NotImplementedError, "generation_fleet_health"),
-            (
-                "megatron_colocated_min_groups",
-                ValueError,
-                "min_groups_for_streaming_train",
-            ),
             (
                 "megatron_routes_without_capture",
                 ValueError,
@@ -3203,16 +3239,7 @@ class TestSetup:
         patched_factories,
     ):
         use_gym = invalid_case == "prefix_writers_on_local_data_plane"
-        if invalid_case == "min_groups":
-            mc = _make_master_config()
-            mc.async_rl.min_groups_for_streaming_train = 5
-        elif invalid_case == "global_batch_size":
-            mc = _make_master_config()
-            mc.policy["train_global_batch_size"] = 7
-        elif invalid_case == "buffer_capacity":
-            mc = _make_master_config()
-            mc.async_rl.max_buffered_rollouts = 7
-        elif invalid_case == "deferred_routes_without_capture":
+        if invalid_case == "deferred_routes_without_capture":
             mc = _make_master_config()
             mc.token_capture.defer_routed_experts_to_policy = True
         elif invalid_case == "prefix_writers_without_prefix_recovery":
@@ -3246,15 +3273,6 @@ class TestSetup:
                 colocated=False, backend="megatron", megatron_enabled=True
             )
             mc.async_rl.generation_fleet_health.enabled = True
-        elif invalid_case == "megatron_colocated_min_groups":
-            # The colocated engine stands down once per step, so streaming
-            # below a whole batch is rejected at setup.
-            mc = _make_master_config(
-                colocated=True, backend="megatron", megatron_enabled=True
-            )
-            mc.async_rl.min_groups_for_streaming_train = (
-                mc.grpo.num_prompts_per_step - 1
-            )
         elif invalid_case == "megatron_routes_without_capture":
             mc = _make_master_config(
                 colocated=False, backend="megatron", megatron_enabled=True
@@ -3303,20 +3321,14 @@ class TestSetup:
         self,
         loss_overrides: dict,
         match: str,
-        patched_factories,
     ):
-        # ready_first requires use_importance_sampling_correction=true; anything
-        # else is rejected at setup, before any factory allocates resources.
         mc = _make_master_config(
             sampler_cfg=ReadyFirstSamplerConfig(max_staleness_versions=1),
             loss_cfg=ClippedPGLossConfig(**loss_overrides),
         )
 
         with pytest.raises(ValueError, match=match):
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
-
-        patched_factories["setup_response_data"].assert_not_called()
-        patched_factories["_build_clusters"].assert_not_called()
+            check_single_controller_compatibility(mc)
 
     def test_ready_first_sampler_accepts_forced_ratio_for_grpo(self):
         # GRPO takes one optimizer step per RL step, so the ratio is 1 anyway.
@@ -3328,7 +3340,7 @@ class TestSetup:
             ),
         )
 
-        validate_single_controller_config(mc)
+        check_single_controller_compatibility(mc)
 
     def test_returns_actor_args(self, patched_factories):
         mc = _make_master_config()
@@ -6928,9 +6940,6 @@ def test_setup_and_advantage_share_logprob_requirements(
     from nemo_rl.algorithms.single_controller_utils.advantage_stage import (
         AdvantageStageConfig,
     )
-    from nemo_rl.algorithms.single_controller_utils.config import (
-        logprob_passes_required,
-    )
 
     mc = _make_master_config()
     mc.policy["generation"].update(top_k=None, top_p=1.0)
@@ -6938,16 +6947,13 @@ def test_setup_and_advantage_share_logprob_requirements(
     mc.loss_fn.reference_policy_kl_penalty = kl
     mc.grpo.seq_logprob_error_threshold = threshold
     mc.grpo.skip_reference_policy_logprobs_calculation = skip_reference
-    expected = (
-        not force_on_policy or threshold is not None,
-        kl > 0 and not skip_reference,
-    )
-    assert logprob_passes_required(mc, mc.grpo) == expected
+    policy_required = not force_on_policy or threshold is not None
+    reference_required = kl > 0 and not skip_reference
+    assert skip_policy_logprob(mc.loss_fn, mc.grpo) == (not policy_required)
+    assert skip_reference_logprob(mc.loss_fn, mc.grpo) == (not reference_required)
     stage = AdvantageStageConfig.from_master_config(mc)
-    assert (
-        stage.policy_logprobs_required,
-        stage.reference_logprobs_required,
-    ) == expected
+    assert stage.policy_logprobs_required == policy_required
+    assert stage.reference_logprobs_required == reference_required
 
 
 @pytest.mark.parametrize("fraction", [0.5, 0.9, 1.0])
@@ -7135,8 +7141,9 @@ def test_forest_row_multiple_includes_the_critic(forest_config, value_packing):
     assert policy_only == _forest_consumer_row_multiple(
         forest_config.policy,
         dp_size=2,
-        logprobs_required=any(
-            logprob_passes_required(forest_config, forest_config.grpo)
+        logprobs_required=not (
+            skip_policy_logprob(forest_config.loss_fn, forest_config.grpo)
+            and skip_reference_logprob(forest_config.loss_fn, forest_config.grpo)
         ),
     )
     mc = _forest_ppo_config(forest_config)
@@ -7161,7 +7168,7 @@ def test_forest_row_multiple_includes_the_critic(forest_config, value_packing):
 def test_forest_startup_rejects_mismatched_configured_batch_size(forest_config):
     forest_config.policy["train_global_batch_size"] += 1
     with pytest.raises(ValueError, match="must equal policy.train_global_batch_size"):
-        validate_single_controller_config(forest_config)
+        check_single_controller_compatibility(forest_config)
 
 
 # ── multimodal token capture guards ──────────────────────────────────────────

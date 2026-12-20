@@ -28,7 +28,7 @@ from nemo_rl.config.utils import (
     is_async_ppo_enabled,
     is_automodel_enabled,
     is_megatron_enabled,
-    skips_policy_logprob_pass,
+    skip_policy_logprob,
 )
 from nemo_rl.data.energon.config import EnergonSourceConfig
 from nemo_rl.data.packing import PackingAlgorithm
@@ -400,7 +400,6 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         if opd is not None and opd.enabled:
             # resolve config
             estimator = grpo.adv_estimator
-            threshold = grpo.seq_logprob_error_threshold
             full = opd.full
             teachers = opd.non_colocated_teachers
             alias = opd.default_teacher_alias
@@ -421,7 +420,7 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             # opd advantage estimator
             if estimator.name == "opd":
                 # student logprobs
-                if skips_policy_logprob_pass(loss_fn, threshold):
+                if skip_policy_logprob(loss_fn, config.grpo):
                     raise ValueError(
                         "adv_estimator='opd' requires real prev_logprobs, but the config zeros them "
                         "(loss_fn.force_on_policy_ratio=True with either "
@@ -571,7 +570,7 @@ def check_grpo(config: GRPOMasterConfig) -> None:
     if (
         loss_fn.use_kl_in_reward
         and loss_fn.reference_policy_kl_penalty != 0
-        and skips_policy_logprob_pass(loss_fn, grpo.seq_logprob_error_threshold)
+        and skip_policy_logprob(loss_fn, grpo)
     ):
         raise ValueError(
             "loss_fn.use_kl_in_reward with nonzero loss_fn.reference_policy_kl_penalty "
@@ -759,6 +758,12 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     PPO here and dispatch to _check_grpo or _check_ppo for algorithm-specific
     checks.
     """
+    # async_utils imports config through grpo
+    from nemo_rl.algorithms.async_utils.staleness_sampler import (
+        required_buffer_capacity_for_config,
+        validate_queue_recycle_concurrency,
+    )
+
     # resolve config
     grpo = config.grpo
     ppo = config.ppo
@@ -768,6 +773,8 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     privilege = value.get("privileged_value") if value else None
     loss_fn = config.loss_fn
     reference_policy_kl_penalty = loss_fn.reference_policy_kl_penalty
+    automodel = policy.get("automodel_cfg")
+    automodel_enabled = is_automodel_enabled(automodel)
     megatron = policy.get("megatron_cfg")
     megatron_enabled = is_megatron_enabled(megatron)
     generation = policy["generation"]
@@ -775,18 +782,82 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
     replay = generation.get("sampler_replay")
     replay_enabled = replay is not None and replay.enabled
     async_rl = config.async_rl
+    sampler = async_rl.sampler
+    warmup = getattr(sampler, "warmup_lookahead_versions", None)
+    min_groups = async_rl.min_groups_for_streaming_train
     max_groups = async_rl.max_groups_for_streaming_train
+    step_samples = algo.num_prompts_per_step * algo.num_generations_per_prompt
     opd = config.on_policy_distillation
     opd_enabled = opd is not None and opd.enabled
     full = opd.full if opd_enabled else None
 
     # streaming chunk bounds
-    if max_groups is not None and max_groups < async_rl.min_groups_for_streaming_train:
+    if automodel_enabled and min_groups < 1:
+        raise ValueError(
+            "Automodel requires async_rl.min_groups_for_streaming_train >= 1"
+        )
+    if max_groups is not None and max_groups < min_groups:
         raise ValueError(
             f"async_rl.max_groups_for_streaming_train ({max_groups}) must be >= "
-            f"async_rl.min_groups_for_streaming_train ({async_rl.min_groups_for_streaming_train}), "
+            f"async_rl.min_groups_for_streaming_train ({min_groups}), "
             "otherwise the minimum has no effect."
         )
+
+    # streaming batch size
+    if algo.num_prompts_per_step < min_groups:
+        raise ValueError(
+            f"num_prompts_per_step ({algo.num_prompts_per_step}) "
+            f"must be >= async_rl.min_groups_for_streaming_train ({min_groups})"
+        )
+
+    # sampler lookahead during critic warmup
+    if warmup is not None:
+        if sampler.name == "in_order" and warmup < sampler.max_lookahead_versions:
+            raise ValueError(
+                "warmup_lookahead_versions must be greater than or equal to max_lookahead_versions"
+            )
+        if ppo is None:
+            raise ValueError(
+                "async_rl.sampler.warmup_lookahead_versions is a PPO critic-warmup knob. "
+                "Remove it or use PPO with policy_training_start_step > 0."
+            )
+        if ppo.policy_training_start_step == 0:
+            raise ValueError(
+                "async_rl.sampler.warmup_lookahead_versions requires "
+                "ppo.policy_training_start_step > 0; without critic warmup there is "
+                "no frozen-policy window to widen."
+            )
+
+    # ready-first importance sampling
+    if sampler.name == "ready_first" and not loss_fn.use_importance_sampling_correction:
+        raise ValueError(
+            "the ready_first sampler requires loss_fn.use_importance_sampling_correction=true"
+        )
+
+    # queue recycling concurrency
+    if sampler.name == "queue_recycle":
+        validate_queue_recycle_concurrency(
+            max_inflight_prompts=async_rl.max_inflight_prompts,
+            num_prompts_per_step=algo.num_prompts_per_step,
+            max_staleness_versions=sampler.max_staleness_versions,
+        )
+
+    # sampler buffer capacity
+    if sampler.name != "custom":
+        required_capacity = required_buffer_capacity_for_config(
+            sampler,
+            algo.num_prompts_per_step,
+            min_groups_for_streaming_train=min_groups,
+        )
+        if (
+            required_capacity is not None
+            and async_rl.max_buffered_rollouts < required_capacity
+        ):
+            raise ValueError(
+                f"max_buffered_rollouts ({async_rl.max_buffered_rollouts}) is below "
+                f"the {sampler.name} sampler's required capacity ({required_capacity}); "
+                "the rollout pump would deadlock waiting for buffer slots."
+            )
 
     # full-vocabulary distillation
     if full is not None and full.enabled:
@@ -910,10 +981,26 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 "See examples/configs/ppo_math_1B_megatron_single_controller.yaml."
             )
 
+    # policy batch size
+    if step_samples != policy["train_global_batch_size"]:
+        raise ValueError(
+            "num_prompts_per_step * num_generations_per_prompt "
+            f"({step_samples}) must equal policy.train_global_batch_size "
+            f"({policy['train_global_batch_size']}) so each RL step makes one optimizer update."
+        )
+
+    # critic batch size
+    if value is not None and step_samples != value["train_global_batch_size"]:
+        raise ValueError(
+            "num_prompts_per_step * num_generations_per_prompt "
+            f"({step_samples}) must equal value.train_global_batch_size "
+            f"({value['train_global_batch_size']}) so each critic epoch consumes one RL batch."
+        )
+
     # streaming ppo
     if (
         ppo is not None
-        and async_rl.min_groups_for_streaming_train < ppo.num_prompts_per_step
+        and min_groups < ppo.num_prompts_per_step
         and ppo.ppo_epochs != 1
     ):
         raise ValueError(

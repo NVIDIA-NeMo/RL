@@ -84,6 +84,7 @@ from nemo_rl.algorithms.async_utils.staleness_sampler import (
     ReadyFirstSamplerConfig,
     TransactionalAdmissionSampler,
     create_sampler,
+    validate_queue_recycle_concurrency,
 )
 from nemo_rl.algorithms.forest_utils.utils import pad_forest_step_rows
 from nemo_rl.algorithms.grpo import (
@@ -140,7 +141,6 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     dedicated_value_enabled,
     rollout_snapshots_enabled,
     validate_forest_objective,
-    validate_queue_recycle_concurrency,
 )
 from nemo_rl.algorithms.single_controller_utils.debug_writer import (
     ChunkReceipt,

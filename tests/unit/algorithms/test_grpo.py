@@ -8167,7 +8167,9 @@ class TestValidateFunction:
             grpo=config.grpo,
             loss_fn=config.loss_fn,
             env=config.env,
-            async_rl=AsyncRLConfig(),
+            async_rl=AsyncRLConfig(
+                min_groups_for_streaming_train=config.grpo.num_prompts_per_step
+            ),
         )
 
         check_incompatible_config(sc, entrypoint=EntryPoint.SINGLE_CONTROLLER)

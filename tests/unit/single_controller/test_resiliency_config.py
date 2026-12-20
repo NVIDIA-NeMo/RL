@@ -46,7 +46,6 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     RolloutFailureConfig,
     RolloutRecoveryConfig,
     TokenCaptureConfig,
-    logprob_passes_required,
     validate_single_controller_config,
 )
 from nemo_rl.algorithms.single_controller_utils.setup import (
@@ -54,6 +53,7 @@ from nemo_rl.algorithms.single_controller_utils.setup import (
 )
 from nemo_rl.algorithms.single_controller_utils.watchdog import WatchdogConfig
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.utils import skip_policy_logprob, skip_reference_logprob
 from nemo_rl.config.validation.incompatible_checks.algo import (
     check_common,
     check_single_controller,
@@ -253,6 +253,7 @@ def test_queue_recycle_requires_space_for_one_waiting_group(
     cfg = _master_config(sampler=queue_sampler, max_buffered_rollouts=0)
     cfg.grpo.max_num_epochs = None
     with pytest.raises(ValueError, match="max_buffered_rollouts.*required capacity"):
+        check_single_controller(cfg)
         validate_single_controller_config(cfg)
 
 
@@ -301,7 +302,7 @@ def test_queue_recycle_inflight_limits(
     )
     cfg.grpo.max_num_epochs = None
     with expectation:
-        validate_single_controller_config(cfg)
+        check_single_controller(cfg)
 
 
 def _single_forward_config() -> MasterConfig:
@@ -316,9 +317,11 @@ def _single_forward_config() -> MasterConfig:
 def test_single_forward_threshold_accepted_and_skips_policy_logprobs() -> None:
     cfg = _single_forward_config()
     validate_single_controller_config(cfg)
-    assert logprob_passes_required(cfg, cfg.grpo) == (False, False)
+    assert skip_policy_logprob(cfg.loss_fn, cfg.grpo)
+    assert skip_reference_logprob(cfg.loss_fn, cfg.grpo)
     cfg.loss_fn.seq_logprob_error_in_loss = False
-    assert logprob_passes_required(cfg, cfg.grpo) == (True, False)
+    assert not skip_policy_logprob(cfg.loss_fn, cfg.grpo)
+    assert skip_reference_logprob(cfg.loss_fn, cfg.grpo)
 
 
 def test_single_forward_threshold_rejected_for_forest_training() -> None:
@@ -356,7 +359,8 @@ def test_separate_filter_preserves_reward_policy(masked_reward_policy: str) -> N
     cfg.grpo.masked_reward_policy = masked_reward_policy
 
     validate_single_controller_config(cfg)
-    assert logprob_passes_required(cfg, cfg.grpo) == (True, False)
+    assert not skip_policy_logprob(cfg.loss_fn, cfg.grpo)
+    assert skip_reference_logprob(cfg.loss_fn, cfg.grpo)
 
 
 def test_reinforce_plus_plus_requires_full_batch_statistics() -> None:
@@ -421,6 +425,9 @@ def test_group_token_mean_requires_megatron_before_setup() -> None:
 
 def _check_async_rl(**kwargs) -> AsyncRLConfig:
     config = _master_config()
+    kwargs.setdefault(
+        "min_groups_for_streaming_train", config.grpo.num_prompts_per_step
+    )
     config.async_rl = AsyncRLConfig(**kwargs)
     check_generation(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     check_other(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)

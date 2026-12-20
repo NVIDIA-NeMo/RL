@@ -44,6 +44,9 @@ if TYPE_CHECKING:
     from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
     from nemo_rl.algorithms.grpo import MasterConfig as GRPOMasterConfig
     from nemo_rl.algorithms.ppo import MasterConfig as PPOMasterConfig
+    from nemo_rl.algorithms.single_controller_utils.config import (
+        MasterConfig as SingleControllerMasterConfig,
+    )
     from nemo_rl.models.generation.interfaces import GenerationConfig
     from nemo_rl.models.generation.megatron.config import MCoreGenerationConfig
     from nemo_rl.models.generation.trtllm.config import TrtllmConfig
@@ -88,32 +91,39 @@ def _check_resources(
         EntryPoint.GRPO,
         EntryPoint.PPO,
         EntryPoint.DISTILLATION,
+        EntryPoint.SINGLE_CONTROLLER,
     ):
         return
 
     # resolve config
-    legacy = cast(
-        "GRPOMasterConfig | PPOMasterConfig | DistillationMasterConfig", config
+    config = cast(
+        "GRPOMasterConfig | PPOMasterConfig | DistillationMasterConfig | SingleControllerMasterConfig",
+        config,
     )
-    cluster = legacy.cluster
+    opd = getattr(config, "on_policy_distillation", None)
+    value = getattr(config, "value", None)
+    teachers = opd.non_colocated_teachers if opd is not None and opd.enabled else None
+    teachers_enabled = teachers is not None and teachers.enabled
+    dedicated_value = bool(value and value.get("dedicated"))
+
+    # single controller can run without a trainer in the simulator
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER and not (
+        teachers_enabled or dedicated_value
+    ):
+        return
+
+    cluster = config.cluster
     colocated = generation["colocated"]
     policy_nodes = cluster.num_nodes
     policy_gpus = cluster.gpus_per_node
-    opd = getattr(config, "on_policy_distillation", None)
-    enable_opd_teachers = (
-        entrypoint == EntryPoint.GRPO
-        and opd is not None
-        and opd.enabled
-        and opd.non_colocated_teachers is not None
-        and opd.non_colocated_teachers.enabled
-    )
+    grpo_teachers = entrypoint == EntryPoint.GRPO and teachers_enabled
 
     # reward model
     if entrypoint in (
         EntryPoint.GRPO,
         EntryPoint.PPO,
-    ) and "reward_model" in get_required_env_names(legacy.data):
-        reward = legacy.env["reward_model"]["resources"]
+    ) and "reward_model" in get_required_env_names(config.data):
+        reward = config.env["reward_model"]["resources"]
         if cluster.num_nodes == 1:
             policy_gpus -= reward["gpus_per_node"]
         else:
@@ -128,12 +138,82 @@ def _check_resources(
             )
 
     # non-colocated teachers
-    if enable_opd_teachers and not uses_async_rollouts(config, generation):
+    if grpo_teachers and not uses_async_rollouts(config, generation):
         raise ValueError("Non-colocated OPD teachers require async rollouts.")
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER and teachers_enabled:
+        nodes_before_teachers = policy_nodes
+
+        # teacher_worker_group imports the policy schema through the loss modules
+        from nemo_rl.models.policy.teacher_worker_group import (
+            create_teacher_configs_from_opd_config,
+        )
+
+        # teacher placement
+        for teacher in create_teacher_configs_from_opd_config(
+            opd.model_dump(exclude_none=True)
+        ):
+            if teacher.gpus_per_node > cluster.gpus_per_node:
+                raise ValueError(
+                    f"OPD teacher '{teacher.alias}' requests gpus_per_node={teacher.gpus_per_node} > "
+                    f"cluster.gpus_per_node={cluster.gpus_per_node}. Each teacher placement group must fit on one node."
+                )
+            policy_nodes -= teacher.num_nodes
+
+        # training nodes
+        if policy_nodes <= 0:
+            raise ValueError(
+                "policy_nodes must be > 0 after reserving OPD teacher nodes. "
+                f"Got policy_nodes={policy_nodes}, cluster.num_nodes={cluster.num_nodes}, "
+                f"reward_nodes={cluster.num_nodes - nodes_before_teachers}, "
+                f"teacher_nodes={nodes_before_teachers - policy_nodes}."
+            )
+
+    # dedicated critic
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER and dedicated_value:
+        # resolve config
+        megatron = config.policy.get("megatron_cfg")
+        megatron_enabled = is_megatron_enabled(megatron)
+        resources = value.get("resources")
+        value_nodes = resources.num_nodes if resources is not None else None
+
+        # policy backend
+        if not megatron_enabled:
+            raise ValueError(
+                "value.dedicated=true requires policy.megatron_cfg.enabled=true"
+            )
+
+        # generation placement
+        if colocated["enabled"]:
+            raise ValueError("value.dedicated=true requires non-colocated generation")
+
+        # critic nodes
+        if value_nodes is None or value_nodes < 1:
+            raise ValueError(
+                "value.dedicated=true requires value.resources.num_nodes >= 1"
+            )
+
+        # generation nodes
+        inference = colocated.get("resources") or {}
+        if inference.get("gpus_per_node") != cluster.gpus_per_node:
+            raise ValueError(
+                "value.dedicated=true requires generation to use full nodes"
+            )
+
+        # policy nodes
+        inference_nodes = inference.get("num_nodes") or 1
+        if cluster.num_nodes - value_nodes - inference_nodes < 1:
+            raise ValueError(
+                "cluster.num_nodes must leave at least one full policy node after "
+                "reserving generation and dedicated value nodes"
+            )
 
     # non-colocated generation
     # GRPO setup checks the remaining nodes after resolving teacher overrides and shared checkpoints.
-    if not colocated["enabled"] and not enable_opd_teachers:
+    if (
+        entrypoint != EntryPoint.SINGLE_CONTROLLER
+        and not colocated["enabled"]
+        and not grpo_teachers
+    ):
         # resolve config
         resources = colocated.get("resources") or {}
         nodes = resources.get("num_nodes")

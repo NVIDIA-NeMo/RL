@@ -23,6 +23,7 @@ from pydantic import BaseModel
 from nemo_rl.config.constants import GYM_RETRY_STATUSES
 from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.utils import (
+    get_algo_config,
     get_env_config,
     get_generation_config,
     get_policy_config,
@@ -460,6 +461,20 @@ def _check_megatron_generation(config: BaseModel, *, entrypoint: EntryPoint) -> 
     batch_bytes = mcore.get("refit_execution_batch_bytes")
     colocated = generation.get("colocated")
     async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
+
+    # colocated single controller training
+    if (
+        entrypoint == EntryPoint.SINGLE_CONTROLLER
+        and colocated
+        and colocated["enabled"]
+    ):
+        min_groups = config.async_rl.min_groups_for_streaming_train
+        prompts = get_algo_config(config).num_prompts_per_step
+        if min_groups != prompts:
+            raise ValueError(
+                "colocated megatron generation requires async_rl.min_groups_for_streaming_train "
+                f"({min_groups}) == num_prompts_per_step ({prompts})."
+            )
 
     # kv cache recomputation
     if async_grpo_enabled:
