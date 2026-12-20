@@ -285,6 +285,37 @@ def test_sample_id_is_created_before_filtering(mixed_arrow_file):
     ]
 
 
+def test_packed_sample_id_joins_member_source_ids(mixed_arrow_file):
+    from nemo_rl.data.datasets.response_datasets.arrow_text_dataset import (
+        ArrowTextDataset,
+    )
+    from nemo_rl.data.datasets.response_datasets.response_dataset import (
+        resolve_source_sample_id,
+    )
+
+    ds = ArrowTextDataset(
+        data_files=mixed_arrow_file,
+        text_key="text",
+        characters_per_sample=30,
+    )
+    source_ids = {
+        ordinal: resolve_source_sample_id(
+            {},
+            ordinal,
+            data_path=mixed_arrow_file,
+            subset=None,
+            split="train",
+        )
+        for ordinal in (0, 1, 3)
+    }
+    # Rows 0 and 1 (11 + 29 chars) cross the 30-char threshold together and
+    # row 3 is the trailing pack; each member keeps its pre-filter source ID.
+    assert [row["sample_id"] for row in ds.dataset] == [
+        f"legacy-pack:{source_ids[0]}|{source_ids[1]}",
+        f"legacy-pack:{source_ids[3]}",
+    ]
+
+
 def test_arrow_dataset_preserves_upstream_uuid(tmp_path: Path):
     from nemo_rl.data.datasets.response_datasets.arrow_text_dataset import (
         ArrowTextDataset,
