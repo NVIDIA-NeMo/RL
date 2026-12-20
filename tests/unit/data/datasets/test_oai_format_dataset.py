@@ -145,10 +145,7 @@ def test_identity_is_attached_before_both_openai_formatting_paths(
     )
 
     dataset = OpenAIFormatDataset(
-        str(data_path),
-        use_preserving_dataset=use_preserving_dataset,
-        subset="conversation-v2",
-        split="validation",
+        str(data_path), use_preserving_dataset=use_preserving_dataset
     )
 
     assert [row["sample_id"] for row in dataset.dataset] == [
@@ -159,8 +156,8 @@ def test_identity_is_attached_before_both_openai_formatting_paths(
             records[3],
             3,
             data_path=str(data_path),
-            subset="conversation-v2",
-            split="validation",
+            subset=None,
+            split="train",
         ),
     ]
 

@@ -111,8 +111,6 @@ class OpenAIFormatDataset(RawDataset):
             heterogeneous schemas (e.g., for tool calls with varying argument
             structures). If False, uses standard HuggingFace dataset loading.
             Default is False for backward compatibility.
-        subset: Optional source subset/config used in synthesized sample IDs.
-        split: Source split used in synthesized sample IDs.
 
     Notes:
         - system_key and system_prompt are optional. If provided, it will be added
@@ -133,8 +131,6 @@ class OpenAIFormatDataset(RawDataset):
         system_prompt: str | None = None,
         tool_key: str | None = "tools",
         use_preserving_dataset: bool = False,
-        subset: str | None = None,
-        split: str | None = "train",
         **kwargs,
     ):
         self.chat_key = chat_key
@@ -150,7 +146,7 @@ class OpenAIFormatDataset(RawDataset):
             # Use the standard HuggingFace approach (faster and more standard)
             original_dataset = load_dataset("json", data_files=data_path)["train"]
             original_dataset = attach_source_sample_id_column(
-                original_dataset, data_path=data_path, subset=subset, split=split
+                original_dataset, data_path=data_path, subset=None, split="train"
             )
             # Format the dataset
             self.dataset = original_dataset.map(self.format_data)
@@ -193,8 +189,8 @@ class OpenAIFormatDataset(RawDataset):
                         item,
                         raw_ordinal,
                         data_path=data_path,
-                        subset=subset,
-                        split=split,
+                        subset=None,
+                        split="train",
                     ),
                 }
                 for raw_ordinal, item in enumerate(original_dataset)
