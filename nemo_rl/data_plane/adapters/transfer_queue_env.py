@@ -34,12 +34,6 @@ import sys
 from typing import TYPE_CHECKING
 
 from nemo_rl.utils.nixl import (
-    _default_route_netdev as _default_route_netdev,
-)
-from nemo_rl.utils.nixl import (
-    _netdevs_of as _netdevs_of,
-)
-from nemo_rl.utils.nixl import (
     configure_nixl_ucx_env as configure_nixl_ucx_env,
 )
 from nemo_rl.utils.nixl import (

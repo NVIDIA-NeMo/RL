@@ -1063,3 +1063,13 @@ def test_configure_generation_config_trtllm_requires_processed_logprobs_for_filt
         configure_generation_config(
             _config(logprobs_mode="invalid"), _LoadFormatTokenizer()
         )
+
+
+def test_uses_nixl_cache_transceiver_matches_upstream_trtllm_default() -> None:
+    llm_args = pytest.importorskip("tensorrt_llm.llmapi.llm_args")
+    from nemo_rl.models.generation.trtllm.config import _uses_nixl_cache_transceiver
+
+    assert _uses_nixl_cache_transceiver(
+        {"backend": llm_args.CacheTransceiverConfig().backend}
+    )
+    assert _uses_nixl_cache_transceiver({"backend": "NIXL"})

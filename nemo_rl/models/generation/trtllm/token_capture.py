@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
 
 from nemo_rl.models.generation.trtllm.trtllm_http_server import (
+    CONTEXT_LENGTH_EXCEEDED_PREFIX,
     decode_prompt_token_ids_b64,
 )
 
@@ -336,7 +337,10 @@ class TokenCaptureMiddleware:
         else:
             # The engines' context-length rejection reaches here as a 400 with
             # its text intact (OpenAIDisaggServerAdaptor._handle_exception).
-            refused = response.status == 400 and b"context length" in body
+            refused = (
+                response.status == 400
+                and CONTEXT_LENGTH_EXCEEDED_PREFIX.encode() in body
+            )
             self._host.fail(
                 captured, reason="context_length" if refused else "engine_error"
             )

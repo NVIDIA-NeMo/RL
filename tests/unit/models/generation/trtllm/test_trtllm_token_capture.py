@@ -643,3 +643,39 @@ def test_real_rollout_token_capture_round_trip_over_attach_rollout_fields():
         [0.0, 0.0, 0.0, -0.1, -0.2]
     )
     assert record.weight_version == 5
+
+
+def test_capture_and_drop_gym_middleware_stack_tokenizes_once_and_strips_gym_fields():
+    from nemo_rl.models.generation.trtllm.trtllm_disagg_server import (
+        _DropGymOnlyRequestFields,
+    )
+
+    ng_capture_field, _, _ = _wire_fields()
+    host, capture = _installed_host()
+    app = _App(payload=_response([1, 2, 3]))
+    tokenize, seen = _tokenize_to([1, 2, 3])
+    middleware = TokenCaptureMiddleware(
+        _DropGymOnlyRequestFields(app, tokenize_fn=tokenize),
+        host=host,
+        tokenize_fn=tokenize,
+    )
+
+    status, _, _ = _drive(
+        middleware,
+        _request(
+            return_token_ids=True,
+            required_prefix_token_ids=[9],
+            parallel_tool_calls=True,
+            **{ng_capture_field: _text_admission()},
+        ),
+    )
+
+    assert status == 200
+    assert len(seen) == 1
+    assert app.body is not None
+    assert "prompt_token_ids_b64" in app.body
+    assert ng_capture_field not in app.body
+    assert "return_token_ids" not in app.body
+    assert "required_prefix_token_ids" not in app.body
+    assert "parallel_tool_calls" not in app.body
+    assert len(capture.completed) == 1

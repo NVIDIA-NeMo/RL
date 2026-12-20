@@ -49,6 +49,8 @@ from nemo_rl.models.generation.trtllm.config import to_trtllm_sampling_logprobs_
 
 logger = logging.getLogger(__name__)
 
+CONTEXT_LENGTH_EXCEEDED_PREFIX = "context length exceeded"
+
 
 @functools.cache
 def _choice_declares_token_ids() -> bool:
@@ -623,7 +625,7 @@ def create_app(
             return JSONResponse(
                 status_code=400,
                 content={
-                    "error": f"context length exceeded: prompt ({len(adj_prompt)} tokens) exhausted context window ({max_seq_len})"
+                    "error": f"{CONTEXT_LENGTH_EXCEEDED_PREFIX}: prompt ({len(adj_prompt)} tokens) exhausted context window ({max_seq_len})"
                 },
             )
 
@@ -657,7 +659,7 @@ def create_app(
             if "max_seq_len" in err or "max_num_tokens" in err:
                 return JSONResponse(
                     status_code=400,
-                    content={"error": f"context length exceeded: {err}"},
+                    content={"error": f"{CONTEXT_LENGTH_EXCEEDED_PREFIX}: {err}"},
                 )
             raise
 

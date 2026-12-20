@@ -56,3 +56,11 @@ def test_rdma_configs_pass(env):
 def test_tcp_capable_configs_fail(env, why):
     with pytest.raises(TransportPolicyError, match=why):
         check_rdma_only(env)
+
+
+def test_check_rdma_only_uses_custom_reason():
+    with pytest.raises(
+        TransportPolicyError,
+        match="TRT-LLM NIXL KV cache transceiver never runs over tcp",
+    ):
+        check_rdma_only({"UCX_TLS": "tcp"}, reason="TRT-LLM NIXL KV cache transceiver")

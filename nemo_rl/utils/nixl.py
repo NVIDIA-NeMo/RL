@@ -30,20 +30,22 @@ _RDMA_TLS_PREFIXES = ("rc", "dc", "ud", "ib")
 class TransportPolicyError(RuntimeError):
     """UCX is configured so that NIXL could move bytes over TCP sockets.
 
-    the NIXL data plane only runs over RDMA (plus same-host shared memory). NIXL's
-    UCX backend honours ``UCX_*`` environment variables over anything passed in
+    NIXL only runs over RDMA (plus same-host shared memory). NIXL's UCX backend
+    honours ``UCX_*`` environment variables over anything passed in
     ``backend_init_params``, so the environment is where this is decided.
     """
 
 
-def check_rdma_only(env: Mapping[str, str] | None = None) -> str:
+def check_rdma_only(
+    env: Mapping[str, str] | None = None, *, reason: str = "NIXL data plane"
+) -> str:
     """Raise :class:`TransportPolicyError` unless UCX is restricted to RDMA transports and devices."""
     env = os.environ if env is None else env
     tls = (env.get("UCX_TLS") or "").strip()
     if not tls:
         raise TransportPolicyError(
             "UCX_TLS is unset, so UCX may fall back to tcp. Set it to an RDMA list, "
-            "e.g. UCX_TLS=rc,cuda_copy,cuda_ipc,self,sm (maybe_configure_data_plane_env "
+            "e.g. UCX_TLS=rc,cuda_copy,cuda_ipc,self,sm (configure_nixl_ucx_env "
             "sets this when unset)."
         )
     items = [t.strip() for t in tls.split(",") if t.strip()]
@@ -57,7 +59,7 @@ def check_rdma_only(env: Mapping[str, str] | None = None) -> str:
         bad = [t for t in items if t == "all" or t.startswith("tcp")]
         if bad:
             raise TransportPolicyError(
-                f"UCX_TLS={tls} allows {bad}; the NIXL data plane never runs over tcp"
+                f"UCX_TLS={tls} allows {bad}; {reason} never runs over tcp"
             )
         if not any(t.split("_")[0] in _RDMA_TLS_PREFIXES for t in items):
             raise TransportPolicyError(
@@ -150,7 +152,7 @@ def configure_nixl_ucx_env(*, reason: str = "NIXL data plane") -> None:
     os.environ.setdefault("UCX_MODULES", "^fuse")
     tls = os.environ.get("UCX_TLS", "")
     try:
-        check_rdma_only({"UCX_TLS": tls})
+        check_rdma_only({"UCX_TLS": tls}, reason=reason)
     except TransportPolicyError:
         if tls:
             log.warning("Replacing UCX_TLS=%s: %s requires RDMA/CUDA", tls, reason)
@@ -172,4 +174,4 @@ def configure_nixl_ucx_env(*, reason: str = "NIXL data plane") -> None:
         # Set, never delete: init_ray() ships os.environ, so a deleted key
         # never reaches the workers.
         os.environ["UCX_NET_DEVICES"] = ",".join(rdma_devs)
-    check_rdma_only()  # asserts the swap above left UCX RDMA-only
+    check_rdma_only(reason=reason)  # asserts the swap above left UCX RDMA-only

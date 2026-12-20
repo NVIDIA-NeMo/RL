@@ -7383,6 +7383,13 @@ def test_trtllm_max_sequence_length():
     assert sc_setup_mod._generation_max_seq_len(generation_config) == 65536
 
 
+def test_trtllm_inference_gpus_per_instance():
+    mc = _trtllm_sc_config()
+    assert sc_setup_mod._inference_gpus_per_instance(mc) == 6
+    mc.policy["generation"]["disaggregation"]["enabled"] = False
+    assert sc_setup_mod._inference_gpus_per_instance(mc) == 4
+
+
 def test_trtllm_pd_gym_builds_generation_once_before_gym(patched_factories):
     """Gym gets the PD frontend URLs the single TRT-LLM build reports."""
     mc = _trtllm_sc_config()

@@ -229,6 +229,7 @@ class TrtllmGeneration(GenerationInterface):
         # One disagg server actor and one URL per replica; stay empty unless
         # disaggregation is on. See _start_disagg_servers.
         self._disagg_actors: list[ray.actor.ActorHandle] = []
+        self._disagg_capture_state: Optional[ray.actor.ActorHandle] = None
         self._disagg_server_urls: list[Optional[str]] = []
         # The synchronous TRT-LLM engine path is no longer supported: only the
         # async worker wires up colocated sleep/wakeup, IPC-ZMQ refit, and
@@ -596,6 +597,7 @@ class TrtllmGeneration(GenerationInterface):
         from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
         from nemo_rl.models.generation.trtllm.trtllm_disagg_server import (
+            DisaggCaptureStateActor,
             DisaggServerActor,
         )
 
@@ -616,6 +618,7 @@ class TrtllmGeneration(GenerationInterface):
         base_port = disagg.frontend_base_port
 
         self._disagg_actors = []
+        self._disagg_capture_state = DisaggCaptureStateActor.remote()
         futures = []
         for replica_idx in range(self.num_replicas):
             base = replica_idx * per_replica
@@ -666,6 +669,7 @@ class TrtllmGeneration(GenerationInterface):
                     num_frontends=n_fe,
                     port=base_port + replica_idx * n_fe + fe_idx,
                     serve_args=serve_args,
+                    capture_state=self._disagg_capture_state,
                 )
                 self._disagg_actors.append(actor)
                 # start() waits for readiness and returns the URL; the server
@@ -1208,6 +1212,9 @@ class TrtllmGeneration(GenerationInterface):
                 "TRT-LLM token capture is hosted by the PD disagg frontends; "
                 "enable policy.generation.disaggregation"
             )
+        capture_state = getattr(self, "_disagg_capture_state", None)
+        if capture_state is not None:
+            ray.get(capture_state.set_capture.remote(dp_cfg, staging_partition))
         ray.get(
             [
                 actor.setup_token_capture.remote(dp_cfg, staging_partition)
@@ -1218,6 +1225,9 @@ class TrtllmGeneration(GenerationInterface):
 
     def set_rollout_weight_version(self, version: int) -> None:
         """Rotate the weight version the frontends stamp on captured calls."""
+        capture_state = getattr(self, "_disagg_capture_state", None)
+        if capture_state is not None:
+            ray.get(capture_state.set_weight_version.remote(version))
         ray.get(
             [
                 actor.set_rollout_weight_version.remote(version)
@@ -1262,6 +1272,10 @@ class TrtllmGeneration(GenerationInterface):
                     print(f"Error stopping disagg server: {e}")
                 ray.kill(actor)
             self._disagg_actors = []
+            capture_state = getattr(self, "_disagg_capture_state", None)
+            if capture_state is not None:
+                ray.kill(capture_state)
+                self._disagg_capture_state = None
             self._disagg_server_urls = []
 
             return self.worker_group.shutdown(cleanup_method="shutdown")
