@@ -27,10 +27,10 @@ from typing import Any, Iterable
 from datasets import Dataset
 
 from nemo_rl.data.datasets.raw_dataset import RawDataset
-from nemo_rl.data.datasets.response_datasets.response_dataset import (
+from nemo_rl.data.datasets.utils import (
     attach_source_sample_id_column,
+    load_dataset_from_path,
 )
-from nemo_rl.data.datasets.utils import load_dataset_from_path
 
 
 class ArrowTextDataset(RawDataset):

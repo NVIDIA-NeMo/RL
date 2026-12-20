@@ -19,7 +19,7 @@ from typing import Any, Callable, Union
 from datasets import load_dataset
 
 from nemo_rl.data.datasets.raw_dataset import RawDataset
-from nemo_rl.data.datasets.response_datasets.response_dataset import (
+from nemo_rl.data.datasets.utils import (
     attach_source_sample_id,
     attach_source_sample_id_column,
 )

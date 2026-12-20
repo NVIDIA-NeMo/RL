@@ -30,10 +30,8 @@ from nemo_rl.data.datasets.response_datasets.intent import (
     _format_options,
 )
 from nemo_rl.data.datasets.response_datasets.nemogym_dataset import NemoGymDataset
-from nemo_rl.data.datasets.response_datasets.response_dataset import (
-    ResponseDataset,
-    resolve_source_sample_id,
-)
+from nemo_rl.data.datasets.response_datasets.response_dataset import ResponseDataset
+from nemo_rl.data.datasets.utils import resolve_source_sample_id
 from nemo_rl.data.interfaces import NemoGymSourceIdentity
 from nemo_rl.data.processors import PROCESSOR_REGISTRY
 

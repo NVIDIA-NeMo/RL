@@ -21,9 +21,7 @@ from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.data.chat_templates import COMMON_CHAT_TEMPLATES
 from nemo_rl.data.datasets import load_response_dataset
 from nemo_rl.data.datasets.response_datasets import OpenAIFormatDataset
-from nemo_rl.data.datasets.response_datasets.response_dataset import (
-    resolve_source_sample_id,
-)
+from nemo_rl.data.datasets.utils import resolve_source_sample_id
 
 
 @pytest.fixture
