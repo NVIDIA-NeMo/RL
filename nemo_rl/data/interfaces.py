@@ -66,8 +66,8 @@ class DatumSpec(TypedDict):
     extra_env_info: Optional[dict[str, Any]]
     loss_multiplier: float  # multiplier for the loss for this datum. 0 to mask out (say the sample is invalid)
     idx: int
-    # Durable identity of the source row.  Unlike ``idx`` this is assigned
-    # before filtering/splitting and survives validation padding.
+    # Durable identity of the source row. Unlike ``idx``, it is assigned
+    # before filtering and the train/validation split.
     sample_id: NotRequired[str | int]
     task_name: NotRequired[str]
     # One binary value per message; assistant turns only.
