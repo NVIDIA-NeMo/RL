@@ -298,9 +298,13 @@ class TerminalNotIdentified(ValueError):
 
 
 def resolve_scored_terminal(
-    records: list[CallRecord], result: dict[str, Any], *, for_telemetry: bool = False
+    records: list[CallRecord], result: dict[str, Any], *, allow_heuristic: bool = False
 ) -> tuple[CallRecord, str, str]:
-    """Require evidence for selection. Only reporting may infer a graph endpoint."""
+    """Return the scored call, selection method and attribution reason.
+
+    Only telemetry may enable graph inference when no terminal was declared.
+    Raise ``TerminalNotIdentified`` if no permitted method identifies the call.
+    """
     # Defer the optional Gym dependency until the policy is executed.
     from nemo_gym.token_id_capture.staging import resolve_terminal, select_terminal_call
 
@@ -319,7 +323,7 @@ def resolve_scored_terminal(
         raise TerminalNotIdentified(
             "declared terminal is not attributable: " + attribution.reason
         )
-    if not for_telemetry:
+    if not allow_heuristic:
         raise TerminalNotIdentified("no scored terminal: " + attribution.reason)
     heuristic = select_terminal_call(records)
     if heuristic.terminal_model_call_id is None:

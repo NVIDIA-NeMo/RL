@@ -1210,18 +1210,9 @@ class RolloutReassembler:
             )
         if logical is not None:
             metrics["finalize/segments_dropped_by_cap"] = float(logical.dropped_by_cap)
-        # Per-method terminal-selection breakdown. Witness methods
-        # (declared/response_id/content) resolve from evidence; heuristic is
-        # the no-witness parent-link fallback — a nonzero heuristic fraction
-        # on a declaring harness is a regression signal. Failed selections
-        # stamp the last stage attempted, so masked rollouts stay visible in
-        # their method's bucket (cross-reference finalize/invalid_row_rate).
-        # Receipts whose manifest never parsed carry no method (None) and
-        # fall in no bucket. Method list is derived from Gym's own type
-        # rather than hand-copied, so a new resolution method Gym adds gets a
-        # bucket automatically instead of silently missing from these
-        # metrics; the annotation is ``Literal[...] | None``, so unwrap the
-        # Literal and skip the None member.
+        # Parse failures and Forest masks without a method count in the
+        # denominator only. Failure counters report why those rollouts were masked.
+        # Derive the buckets from Gym so new methods are reported automatically.
         from typing import Literal, get_args, get_origin
 
         from nemo_gym.token_id_capture.staging.records import RolloutReceipt

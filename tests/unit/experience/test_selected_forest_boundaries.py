@@ -328,7 +328,8 @@ def test_forest_restart_retains_selection_terminal_and_once_only_loss(
         env._postprocess_receipt_mode({"_ng_rollout_id": owner}, output)
     )
     # Older checkpoints can contain a graph-attributed terminal.
-    if policy == "all_captured" and interleaved:
+    legacy_heuristic = policy == "all_captured" and interleaved
+    if legacy_heuristic:
         processed["receipt"]["terminal_selection"] = "heuristic"
     processed["receipt"]["manifest"].reverse()
     checks = RewardChecks(False, False, False)
@@ -384,6 +385,9 @@ def test_forest_restart_retains_selection_terminal_and_once_only_loss(
         reward_log_contexts=log_contexts,
     )
     assert result.meta is not None
+    assert result.metrics["finalize/terminal_selection_heuristic_count"] == int(
+        legacy_heuristic
+    )
     assert result.meta.size == expected_rows
     assert result.total_row_count == result.valid_row_count == expected_rows
     selected = (
@@ -553,7 +557,7 @@ def test_subagent_failures_reach_final_training_rows(
         or (failure == "cancel_after_commit" and policy == "all_captured")
     )
     assert processed["receipt"]["capture_poisoned"] is masked
-    if pending and policy == "all_captured":
+    if pending:
         assert processed["receipt"]["terminal_selection"] is None
         assert processed["receipt"]["terminal_model_call_id"] is None
     truncated = policy == "all_captured" and failure in (
@@ -1809,15 +1813,22 @@ def test_physical_row_cap_keeps_the_scored_row_in_plan_order(
 
 @pytest.mark.parametrize("limit", [None, 1])
 @pytest.mark.parametrize(
-    "parents,scored", [([None, None, 1], 2), ([None, 0, None], 2), ([None, 0, None], 1)]
+    "parents,scored,method",
+    [
+        ([None, None, 1], 2, "response_id"),
+        ([None, 0, None], 2, "response_id"),
+        ([None, 0, None], 1, "response_id"),
+        ([None, 0, None], 2, "declared"),
+    ],
 )
 def test_witnessed_terminal_survives_row_cap(
     forest: ForestCapture,
     limit: int | None,
     parents: list[int | None],
     scored: int,
+    method: str,
 ) -> None:
-    records, _ = forest.capture(parents)
+    records, replies = forest.capture(parents)
     # Only the continued branch contains the unwanted token.
     forest.finalizer._reward_penalty_config = RewardPenaltyConfig(
         penalize_unwanted_tokens=True, token_ids={"unwanted": [1002]}
@@ -1826,16 +1837,18 @@ def test_witnessed_terminal_survives_row_cap(
     env = _env(forest.harness)
     env._selection_policy = "all_captured"
     env._max_rows_per_rollout = limit
-    output = {
-        "reward": 1.0,
-        "response": {"id": records[scored].response_id, "output": []},
-    }
+    if method == "declared":
+        output = ordinary(replies, terminal="harness-local")
+        output["terminal_response_id"] = records[scored].response_id
+    else:
+        output = {"response": {"id": records[scored].response_id, "output": []}}
+    output["reward"] = 1.0
     processed = asyncio.run(
         env._postprocess_receipt_mode({"_ng_rollout_id": "attempt"}, output)
     )
     owner_receipt = processed["receipt"]
     assert not owner_receipt["capture_poisoned"]
-    assert owner_receipt["terminal_selection"] == "response_id"
+    assert owner_receipt["terminal_selection"] == method
     assert owner_receipt["terminal_model_call_id"] == records[scored].model_call_id
     descriptor = processed["logical_selection"]
     assert descriptor.response_ids == tuple(record.response_id for record in records)

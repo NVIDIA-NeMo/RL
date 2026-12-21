@@ -2478,7 +2478,7 @@ Depending on your data shape, you may want to change these values."""
             # stage that actually named it when the policy chose the same call.
             try:
                 named, terminal_selection, attribution_reason = resolve_scored_terminal(
-                    list(parsed.records), result, for_telemetry=True
+                    list(parsed.records), result, allow_heuristic=True
                 )
             except TerminalNotIdentified:
                 pass
@@ -2588,11 +2588,11 @@ Depending on your data shape, you may want to change these values."""
            the manifest's explicit parent links infer the terminal
            (fail-closed: ambiguity masks).
 
-        The receipt records the resolving stage in ``terminal_selection``
-        (``declared``/``response_id``/``content``/``heuristic`` — failed
-        selections stamp the last stage attempted; ``None`` when no stage ran
-        because a manifest row failed to parse) and the witness trail in
-        ``terminal_attribution_reason``. A row that fails ``CallRecord``
+        The receipt records the method in ``terminal_selection`` and the witness
+        trail in ``terminal_attribution_reason``. The method can be ``None`` when
+        a manifest row fails to parse or when graph inference is disabled
+        and no declaration or witness identifies a call. A failed declaration
+        retains the ``declared`` label. A row that fails ``CallRecord``
         validation masks the rollout (``invalid_manifest_row``) and is
         dropped from the shipped manifest, so the finalizer can still
         enumerate and clean the rows that did parse. Retry duplicates are dead-branch
