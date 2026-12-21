@@ -429,20 +429,14 @@ class BlockDraftLossFn(LossFunction):
             slot_counts = None
             denominator = global_valid_toks.float()
 
-        metrics: dict[str, Any] = {}
-        with torch.no_grad():
-            for slot in range(gamma):
-                metric_denominator = (
-                    slot_counts[slot]
-                    if slot_counts is not None
-                    else global_valid_toks.float()
-                )
-                metrics[f"draft_loss_slot_{slot}"] = float(
-                    (
-                        per_slot_sum[slot].detach()
-                        / torch.clamp(metric_denominator, min=1.0)
-                    ).item()
-                )
+        metric_counts = (
+            slot_counts if slot_counts is not None else global_valid_toks.float()
+        )
+        slot_losses = per_slot_sum.detach() / metric_counts.clamp_min(1.0)
+        metrics = {
+            f"draft_loss_slot_{slot}": value
+            for slot, value in enumerate(slot_losses.tolist())
+        }
 
         loss = total / torch.clamp(denominator, min=1.0)
         return loss, metrics
