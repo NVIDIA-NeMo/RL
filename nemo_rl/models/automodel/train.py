@@ -53,7 +53,11 @@ from nemo_rl.algorithms.loss import (
     SequencePackingLossWrapper,
     prepare_loss_input,
 )
-from nemo_rl.algorithms.loss.interfaces import LossFunction, LossInputType
+from nemo_rl.algorithms.loss.interfaces import (
+    ROW_OUTPUT_KEYS,
+    LossFunction,
+    LossInputType,
+)
 from nemo_rl.algorithms.loss.loss_input import sampler_support_logprobs
 from nemo_rl.algorithms.utils import mask_filtered_logprobs_outside_tokens
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -73,6 +77,7 @@ from nemo_rl.models.automodel.router_replay import (
     microbatch_replay_context,
 )
 from nemo_rl.models.policy import PolicyConfig
+from nemo_rl.utils.r3_trace import r3_trace_enabled, trace_train_replay_coverage
 from nemo_rl.utils.sequence_lengths import to_cpu_int_tuple
 
 # Union type for any post-processing function
@@ -502,9 +507,9 @@ def post_process_logits(
 def scale_metrics_for_global_batches(
     metrics: dict[str, Any], num_global_batches: int
 ) -> None:
-    """Average additive metrics over global batches in place, leaving min/max unchanged."""
+    """Average additive metrics over global batches in place, leaving min/max and per-row outputs unchanged."""
     for k in metrics.keys():
-        if "_min" in k or "_max" in k:
+        if "_min" in k or "_max" in k or k in ROW_OUTPUT_KEYS:
             continue
 
         metrics[k] /= num_global_batches
@@ -600,6 +605,8 @@ def automodel_forward_backward(
     else:
         capture_ctx = nullcontext()
 
+    should_trace_replay = not forward_only and r3_trace_enabled()
+    replay_counts: list[torch.Tensor] = []
     with capture_ctx:
         for mb_idx, processed_mb in enumerate(data_iterator):
             # Call optional callback at start of microbatch
@@ -616,10 +623,10 @@ def automodel_forward_backward(
             )
 
             replay_context = microbatch_replay_context(
-                router_replay_gates, processed_mb
+                router_replay_gates, processed_mb, cp_sharder=prepared.cp_sharder
             )
             with (
-                replay_context,
+                replay_context as keep_live,
                 prepared.model_context_factory(),
                 autocast_context_factory(),
             ):
@@ -660,8 +667,13 @@ def automodel_forward_backward(
                         )
                         loss.backward()
 
+            if should_trace_replay and keep_live is not None and not is_dummy:
+                replay_counts.append(keep_live.numel() - keep_live.sum())
+
             results.append((result, metrics))
 
+    if replay_counts:
+        trace_train_replay_coverage(int(torch.stack(replay_counts).sum()))
     return results
 
 
@@ -782,7 +794,6 @@ class LossPostProcessor:
         local_vocab_group = None
         if (
             chunk_size is not None
-            and token_layout is None
             and self.loss_fn.input_type == LossInputType.LOGPROB
             and not need_top_k_or_top_p_filtering(self.sampling_params)
             and not isinstance(logits, DTensor)

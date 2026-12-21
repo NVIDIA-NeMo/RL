@@ -16,14 +16,16 @@ from typing import Any, cast
 
 import pytest
 
-from nemo_rl.algorithms.dpo import _validate_stop_after_step
 from nemo_rl.algorithms.loss import MPOLossConfig, MPOLossFn
 from nemo_rl.algorithms.mpo import (
+    MasterConfig,
     MPOConfig,
     MPOSaveState,
     _update_reward_shift,
-    _validate_pair_safe_packing,
 )
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
+from nemo_rl.config.validation.incompatible_checks.algo import check_common
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
 from nemo_rl.models.policy import PolicyConfig
 
@@ -83,17 +85,17 @@ def test_reward_shift_update_ignores_empty_optimizer_step():
 def test_mpo_stop_after_step_does_not_change_final_step_limit():
     config = MPOConfig(max_num_steps=100, stop_after_step=50)
 
-    _validate_stop_after_step(config, "mpo")
+    master_config = MasterConfig.model_construct(mpo=config)
+    check_common(master_config, entrypoint=EntryPoint.MPO)
 
     assert config.max_num_steps == 100
     assert config.stop_after_step == 50
 
-    for invalid_boundary in (0, 101):
-        with pytest.raises(ValueError, match="between 1 and mpo.max_num_steps"):
-            _validate_stop_after_step(
-                MPOConfig(max_num_steps=100, stop_after_step=invalid_boundary),
-                "mpo",
-            )
+    config.stop_after_step = 101
+    with pytest.raises(
+        ValueError, match="mpo.stop_after_step must not exceed mpo.max_num_steps"
+    ):
+        check_common(master_config, entrypoint=EntryPoint.MPO)
 
 
 def _packed_policy_config() -> PolicyConfig:
@@ -119,12 +121,17 @@ def _packed_policy_config() -> PolicyConfig:
     )
 
 
-def _cluster_config() -> ClusterConfig:
-    return ClusterConfig(num_nodes=1, gpus_per_node=4)
+def _check_packing(policy: PolicyConfig) -> None:
+    config = MasterConfig.model_construct(
+        mpo=MPOConfig(),
+        policy=policy,
+        cluster=ClusterConfig(num_nodes=1, gpus_per_node=4),
+    )
+    check_incompatible_config(config, entrypoint=EntryPoint.MPO)
 
 
 def test_mpo_validates_pair_safe_sequence_packing():
-    _validate_pair_safe_packing(_packed_policy_config(), _cluster_config())
+    _check_packing(_packed_policy_config())
 
 
 def test_mpo_rejects_non_pair_grouping_key():
@@ -133,21 +140,15 @@ def test_mpo_rejects_non_pair_grouping_key():
     sequence_packing["pair_grouping_key"] = "task_name"
 
     with pytest.raises(ValueError, match="pair_grouping_key='pair_index'"):
-        _validate_pair_safe_packing(policy_config, _cluster_config())
+        _check_packing(policy_config)
 
 
-def test_mpo_rejects_non_fused_or_automodel_packed_loss():
+def test_mpo_rejects_non_fused_packed_loss():
     policy_config = _packed_policy_config()
     sequence_packing = cast(dict[str, Any], policy_config["sequence_packing"])
     sequence_packing["fuse_loss"] = False
     with pytest.raises(ValueError, match="fuse_loss=True"):
-        _validate_pair_safe_packing(policy_config, _cluster_config())
-
-    policy_config = _packed_policy_config()
-    megatron_config = cast(dict[str, Any], policy_config["megatron_cfg"])
-    megatron_config["enabled"] = False
-    with pytest.raises(ValueError, match="requires the Megatron backend"):
-        _validate_pair_safe_packing(policy_config, _cluster_config())
+        _check_packing(policy_config)
 
 
 def test_mpo_rejects_pair_batch_not_divisible_by_dp():
@@ -158,4 +159,4 @@ def test_mpo_rejects_pair_batch_not_divisible_by_dp():
         ValueError,
         match=r"train_global_batch_size=3, DP=2.*1 nodes x 4 GPUs",
     ):
-        _validate_pair_safe_packing(policy_config, _cluster_config())
+        _check_packing(policy_config)
