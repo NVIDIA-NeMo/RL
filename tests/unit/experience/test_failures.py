@@ -498,6 +498,32 @@ class TestGymFailureRowsKeepTheirRow:
         ) in str(failure)
 
     @pytest.mark.parametrize(
+        "failure_class", ["environment_server_failed", "provider_credentials_rejected"]
+    )
+    @pytest.mark.parametrize(
+        ("terminal", "expected"),
+        [(True, GymTerminalEpisodeFailure), (False, GymTransportError)],
+    )
+    def test_an_environment_server_failure_of_a_task_row_is_a_task_failure(
+        self, failure_class, terminal, expected
+    ):
+        """A materialized task row's terminal failure is a task failure, never re-sent."""
+        task_row = {
+            "_rowidx": 0,
+            "task_id": {"taskset": "t", "task_id": "0"},
+            "task_input": {},
+        }
+        failure = _gym_failure_row_error(
+            task_row,
+            {
+                "_ng_failure_class": failure_class,
+                "_ng_failure_terminal": terminal,
+                "_ng_failure_message": "model request refused with HTTP 401",
+            },
+        )
+        assert type(failure) is expected
+
+    @pytest.mark.parametrize(
         ("terminal", "expected"),
         [(True, RolloutDataFailure), (False, GymTransportError)],
     )
