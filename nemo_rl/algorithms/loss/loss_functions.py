@@ -429,20 +429,14 @@ class BlockDraftLossFn(LossFunction):
             slot_counts = None
             denominator = global_valid_toks.float()
 
-        metrics: dict[str, Any] = {}
-        with torch.no_grad():
-            for slot in range(gamma):
-                metric_denominator = (
-                    slot_counts[slot]
-                    if slot_counts is not None
-                    else global_valid_toks.float()
-                )
-                metrics[f"draft_loss_slot_{slot}"] = float(
-                    (
-                        per_slot_sum[slot].detach()
-                        / torch.clamp(metric_denominator, min=1.0)
-                    ).item()
-                )
+        metric_counts = (
+            slot_counts if slot_counts is not None else global_valid_toks.float()
+        )
+        slot_losses = per_slot_sum.detach() / metric_counts.clamp_min(1.0)
+        metrics = {
+            f"draft_loss_slot_{slot}": value
+            for slot, value in enumerate(slot_losses.tolist())
+        }
 
         loss = total / torch.clamp(denominator, min=1.0)
         return loss, metrics
@@ -591,55 +585,53 @@ class DSparkBlockLossFn(LossFunction):
             + self.confidence_head_alpha * confidence_sum
         ) / denominator
 
-        metrics: dict[str, Any] = {}
         with torch.no_grad():
-            metrics["dspark_ce_loss"] = float((ce_sum / denominator).item())
-            metrics["dspark_tv_loss"] = float((tv_sum / denominator).item())
-            metrics["dspark_confidence_loss"] = float(
-                (confidence_sum / denominator).item()
-            )
             confidence_error = (
                 torch.sigmoid(confidence_pred.float()) - accept_rate
             ) * weighted_mask
-            metrics["dspark_confidence_abs_error"] = float(
-                (confidence_error.abs().sum() / denominator).item()
-            )
-            metrics["dspark_confidence_bias"] = float(
-                (confidence_error.sum() / denominator).item()
-            )
-
             valid_accept = accept_rate * slot_mask
-            per_slot_ce_sum = (per_token_ce.float() * slot_mask).sum(dim=(0, 1))
-            per_slot_accept_sum = valid_accept.sum(dim=(0, 1))
-            for slot in range(gamma):
-                metric_denominator = torch.clamp(
-                    slot_counts[slot]
-                    if slot_counts is not None
-                    else global_valid_toks.float(),
-                    min=1.0,
-                )
-                metrics[f"draft_loss_slot_{slot}"] = float(
-                    (per_slot_ce_sum[slot] / metric_denominator).item()
-                )
-                metrics[f"accept_rate_slot_{slot}"] = float(
-                    (per_slot_accept_sum[slot] / metric_denominator).item()
-                )
-
-            # Expected accepted tokens per block (+1 bonus token), the
-            # probabilistic tau of the DeepSpec logs. Invalid slots zero the
-            # cumprod tail, matching the official eval_mask semantics. Valid
-            # blocks == slot-0-valid blocks (anchor candidates require a
-            # trained first label).
+            # Invalid slots stop the cumulative acceptance probability. Each
+            # real block contributes one bonus token, even on first rejection.
             tau_per_block = 1.0 + valid_accept.cumprod(dim=-1).sum(dim=-1)
-            tau_sum = (tau_per_block * slot_mask[:, :, 0]).sum()
+            totals = torch.stack(
+                [
+                    ce_sum,
+                    tv_sum,
+                    confidence_sum,
+                    confidence_error.abs().sum(),
+                    confidence_error.sum(),
+                    (tau_per_block * slot_mask[..., 0]).sum(),
+                ]
+            )
+            slot_ce = (per_token_ce.float() * slot_mask).reshape(-1, gamma).sum(0)
+            slot_accept = valid_accept.reshape(-1, gamma).sum(0)
+            metric_counts = (
+                slot_counts if slot_counts is not None else global_valid_toks.float()
+            ).clamp_min(1.0)
             block_count = (
-                float(slot_counts[0].item())
+                metric_counts[0]
                 if slot_counts is not None
-                else float(tau_per_block.numel())
+                else max(tau_per_block.numel(), 1)
             )
-            metrics["dspark_tau_probabilistic"] = float(
-                (tau_sum / max(block_count, 1.0)).item()
+            values = torch.cat(
+                (
+                    totals[:-1] / denominator,
+                    totals[-1:] / block_count,
+                    slot_ce / metric_counts,
+                    slot_accept / metric_counts,
+                )
             )
+            names = [
+                "dspark_ce_loss",
+                "dspark_tv_loss",
+                "dspark_confidence_loss",
+                "dspark_confidence_abs_error",
+                "dspark_confidence_bias",
+                "dspark_tau_probabilistic",
+                *(f"draft_loss_slot_{j}" for j in range(gamma)),
+                *(f"accept_rate_slot_{j}" for j in range(gamma)),
+            ]
+            metrics = dict(zip(names, values.tolist(), strict=True))
 
         return loss, metrics
 

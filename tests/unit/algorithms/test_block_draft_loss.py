@@ -124,7 +124,7 @@ def test_block_draft_loss_matches_naive_reference():
 
     # Naive reference: soft CE against teacher at position p + j.
     weights = torch.tensor(slot_weights)
-    numerator = torch.zeros(())
+    slot_sums = torch.zeros(gamma)
     for b in range(batch_size):
         for n in range(num_anchors):
             for j in range(gamma):
@@ -133,13 +133,16 @@ def test_block_draft_loss_matches_naive_reference():
                 teacher_pos = min(int(anchors[b, n]) + j, seq_len - 1)
                 target = F.softmax(teacher_logits[b, teacher_pos], dim=-1)
                 logprobs = F.log_softmax(student[b, n, j], dim=-1)
-                numerator = numerator + weights[j] * -(target * logprobs).sum()
+                slot_sums[j] -= (target * logprobs).sum().detach()
     denominator = (weights * local_counts).sum()
-    expected = numerator / denominator
+    expected = (weights * slot_sums).sum() / denominator
 
     assert torch.allclose(loss, expected, atol=1e-5), (loss, expected)
     # Per-slot metrics are normalized by the per-slot counts.
-    assert f"draft_loss_slot_{gamma - 1}" in metrics
+    torch.testing.assert_close(
+        torch.tensor([metrics[f"draft_loss_slot_{j}"] for j in range(gamma)]),
+        slot_sums / local_counts,
+    )
     loss.backward()
     assert torch.isfinite(student.grad).all()
     # Masked slots receive no gradient.
@@ -297,6 +300,8 @@ def test_dspark_block_loss_matches_official_reference():
     ce_num = torch.zeros(())
     tv_num = torch.zeros(())
     conf_num = torch.zeros(())
+    slot_ce = torch.zeros(gamma)
+    slot_accept = torch.zeros(gamma)
     for b in range(batch_size):
         for n in range(num_anchors):
             for j in range(gamma):
@@ -315,6 +320,8 @@ def test_dspark_block_loss_matches_official_reference():
                 bce = F.binary_cross_entropy_with_logits(
                     confidence_pred.detach()[b, n, j], accept
                 )
+                slot_ce[j] += ce
+                slot_accept[j] += accept
                 ce_num = ce_num + weights[j] * ce
                 tv_num = tv_num + weights[j] * tv
                 conf_num = conf_num + weights[j] * bce
@@ -339,7 +346,16 @@ def test_dspark_block_loss_matches_official_reference():
     ):
         assert key in metrics
     assert metrics["dspark_tau_probabilistic"] >= 1.0
-    assert 0.0 <= metrics["accept_rate_slot_0"] <= 1.0
+    for j in range(gamma):
+        torch.testing.assert_close(
+            metrics[f"draft_loss_slot_{j}"], (slot_ce[j] / local_counts[j]).item()
+        )
+        torch.testing.assert_close(
+            metrics[f"accept_rate_slot_{j}"],
+            (slot_accept[j] / local_counts[j]).item(),
+            atol=1e-6,
+            rtol=1e-5,
+        )
 
     loss.backward()
     assert torch.isfinite(student.grad).all()
