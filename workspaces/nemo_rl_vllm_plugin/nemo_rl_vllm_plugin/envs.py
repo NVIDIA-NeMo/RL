@@ -26,6 +26,10 @@ NSYS_WORKER_PATTERNS = "NRL_NSYS_WORKER_PATTERNS"
 # persistent compile caches are on (nemo_rl/utils/compile_cache.py).
 COMPILE_CACHE_PER_DEVICE = "NRL_VLLM_COMPILE_CACHE_PER_DEVICE"
 
+# Opt-in feature (the fp8 config as JSON): fp8 refit. NeMo RL sets it when
+# vllm_cfg.precision is "fp8" (nemo_rl/models/generation/vllm/quantization/fp8.py).
+FP8_CONFIG = "NRL_VLLM_FP8_CONFIG"
+
 # Opt-in feature ("1"): keep a co-trained drafter's embed_tokens/lm_head its own.
 # NeMo RL sets it for full-stream draft co-training
 # (nemo_rl/models/generation/vllm/draft_utils.py).

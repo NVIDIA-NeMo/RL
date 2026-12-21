@@ -312,7 +312,7 @@ def test_batched_moe_shuffle_matches_per_expert(
 ):
     """Bitwise parity of the batched TRTLLM MoE shuffle with the per-expert loop."""
     pytest.importorskip("flashinfer")
-    fp8 = pytest.importorskip("nemo_rl.models.generation.vllm.quantization.fp8")
+    fp8_refit = pytest.importorskip("nemo_rl_vllm_plugin.fp8_refit")
 
     from types import SimpleNamespace
 
@@ -336,10 +336,10 @@ def test_batched_moe_shuffle_matches_per_expert(
 
     layer = SimpleNamespace()  # holds the cached row permutations
     epilogue_tile_m = 128
-    batched = fp8._shuffle_mxfp8_moe_batched(
+    batched = fp8_refit._shuffle_mxfp8_moe_batched(
         layer, w13_weight, w2_weight, w13_scale, w2_scale, is_gated, epilogue_tile_m
     )
-    reference = fp8._shuffle_mxfp8_moe_per_expert(
+    reference = fp8_refit._shuffle_mxfp8_moe_per_expert(
         w13_weight, w2_weight, w13_scale, w2_scale, is_gated, epilogue_tile_m
     )
 
