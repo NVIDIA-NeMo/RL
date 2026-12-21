@@ -51,7 +51,8 @@ def test_draft_loss_wrapper_combines_policy_and_draft_loss(mock_draft_loss_cls):
 
     policy_loss_fn = MagicMock(return_value=(policy_loss, metrics.copy()))
     prepare_fn = MagicMock(return_value=({"prepared": torch.tensor(1.0)}, data))
-    draft_loss_fn = MagicMock(return_value=draft_loss)
+    draft_loss_fn = MagicMock()
+    draft_loss_fn.loss_stats.return_value.normalized.return_value = draft_loss
     mock_draft_loss_cls.return_value = draft_loss_fn
 
     wrapper = DraftLossWrapper(
@@ -93,7 +94,8 @@ def test_draft_loss_wrapper_reports_draft_loss_when_weight_is_zero(
 
     policy_loss_fn = MagicMock(return_value=(policy_loss, {"loss": policy_loss.item()}))
     prepare_fn = MagicMock(return_value=({"prepared": torch.tensor(1.0)}, data))
-    draft_loss_fn = MagicMock(return_value=draft_loss)
+    draft_loss_fn = MagicMock()
+    draft_loss_fn.loss_stats.return_value.normalized.return_value = draft_loss
     mock_draft_loss_cls.return_value = draft_loss_fn
 
     wrapper = DraftLossWrapper(
@@ -385,24 +387,23 @@ def test_packed_draft_loss_matches_unpacked(draft_vocab_size, d2t):
     assert packed_metrics["total_loss"] == pytest.approx(packed_loss.item())
 
 
-def test_packed_mode_rejects_deferred_normalization():
-    """The packed path emits no step payload, so deferral cannot be honored.
-
-    Accepting the flag would leave the draft grads on the policy denominator
-    with no runtime symptom, so the combination fails at construction.
-    """
+def test_packed_draft_defers_normalization():
     from nemo_rl.algorithms.loss.wrapper import DraftLossWrapper
 
     batch = _build_draft_batch(11, None)
-
-    with pytest.raises(ValueError, match="deferred draft normalization"):
-        DraftLossWrapper(
-            loss_fn=_zero_policy_loss,
-            prepare_fn=None,
-            data_dict=batch["data"],
-            cu_seqlens_q=batch["cu_seqlens"],
-            cu_seqlens_q_padded=batch["cu_seqlens_padded"],
-            d2t=None,
-            student_logits=batch["packed_student"],
-            defer_normalization=True,
-        )
+    wrapper = DraftLossWrapper(
+        loss_fn=_zero_policy_loss,
+        prepare_fn=None,
+        data_dict=batch["data"],
+        cu_seqlens_q=batch["cu_seqlens"],
+        cu_seqlens_q_padded=batch["cu_seqlens_padded"],
+        student_logits=batch["packed_student"].requires_grad_(),
+        defer_normalization=True,
+    )
+    loss, metrics = wrapper(batch["packed_logits"], batch["data"], None, torch.ones(()))
+    stats = metrics[DRAFT_STEP_PAYLOAD_KEY].stats
+    torch.testing.assert_close(stats.counts.sum(), batch["global_valid_toks"])
+    torch.testing.assert_close(stats.numerators.sum(), loss.detach())
+    assert not stats.numerators.requires_grad
+    loss.backward()
+    assert batch["packed_student"].grad is not None
