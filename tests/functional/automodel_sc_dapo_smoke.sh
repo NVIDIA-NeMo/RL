@@ -27,7 +27,7 @@ CONFIG=examples/configs/recipes/llm/dapo-qwen2.5-1.5b-instruct-1n8g-automodel-si
 uv run --group test coverage run -a --data-file="$PROJECT_ROOT/tests/.coverage" \
     --source="$PROJECT_ROOT/nemo_rl" examples/run_single_controller.py \
     --config "$CONFIG" \
-    cluster.gpus_per_node=4 policy.generation.colocated.resources.gpus_per_node=2 \
+    cluster.gpus_per_node=2 policy.generation.colocated.resources.gpus_per_node=1 \
     policy.max_total_sequence_length=1024 policy.generation.max_new_tokens=512 \
     policy.generation.vllm_cfg.enforce_eager=true data.max_input_seq_length=512 \
     grpo.reward_shaping.max_response_length=512 \
