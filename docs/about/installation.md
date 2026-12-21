@@ -98,10 +98,14 @@ For faster setup and environment isolation, we use [uv](https://docs.astral.sh/u
 
 Follow [these instructions](https://docs.astral.sh/uv/getting-started/installation/) to install uv.
 
-Quick install:
+NeMo RL requires one exact uv version, set by `required-version` in `pyproject.toml`. With any other version, uv stops and names the one it needs.
+
+Quick install of that version:
 ```sh
-curl -LsSf https://astral.sh/uv/install.sh | sh
+curl -LsSf https://astral.sh/uv/0.13.6/install.sh | sh
 ```
+
+If you installed uv with pip instead, use `pip install uv==0.13.6`.
 
 ## Create Virtual Environment
 
