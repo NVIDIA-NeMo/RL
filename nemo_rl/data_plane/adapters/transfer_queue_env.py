@@ -125,6 +125,10 @@ def fabric_is_roce_only() -> bool:
     return "Ethernet" in layers and "InfiniBand" not in layers
 
 
+# The UCX transports every NIXL user here needs: rc for RDMA, cuda_copy/cuda_ipc for GPU memory.
+NIXL_UCX_TLS = "rc,cuda_copy,cuda_ipc,self,sm"
+
+
 def _wanted_engine_env() -> dict[str, str]:
     """The ``MC_*`` values this backend needs, for this host's fabric."""
     # LOCAL_MEMCPY reinterpret_casts cross-process pointers and segfaults
@@ -193,7 +197,7 @@ def configure_engine_env(cfg: DataPlaneConfig) -> None:
         except TransportPolicyError:
             if tls:
                 log.warning("Replacing UCX_TLS=%s: NIXL data plane is RDMA-only", tls)
-            os.environ["UCX_TLS"] = "rc,cuda_copy,cuda_ipc,self,sm"
+            os.environ["UCX_TLS"] = NIXL_UCX_TLS
         devs = os.environ.get("UCX_NET_DEVICES", "all").split(",")
         if devs != ["all"] and any(d and ":" not in d for d in devs):
             log.warning(
