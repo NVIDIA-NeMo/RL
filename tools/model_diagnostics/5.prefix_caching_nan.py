@@ -38,18 +38,6 @@ parser.add_argument("--model", type=str, default=MODEL)
 parser.add_argument("--tp", type=int, default=TP)
 args = parser.parse_args()
 
-try:
-    from nemo_rl.models.generation.vllm.patches import ensure_vllm_source_compat
-except ImportError:
-    # Standalone `uv run --no-project --with "vllm==X"` bisect, which
-    # docs/adding-new-models.md documents for this script: nemo_rl is not
-    # importable there, and the patches are unnecessary for this script: they
-    # only edit RADIO, GLM and Nemotron VL model files.
-    pass
-else:
-    # Must run before vLLM imports the model files these patches edit.
-    ensure_vllm_source_compat()
-
 import vllm
 from vllm import LLM, SamplingParams  # noqa: E402
 

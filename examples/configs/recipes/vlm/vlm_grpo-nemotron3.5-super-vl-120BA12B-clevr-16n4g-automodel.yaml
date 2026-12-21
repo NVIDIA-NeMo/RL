@@ -7,9 +7,10 @@ defaults: ../../vlm_grpo_3B.yaml
 #
 # Requirements: see docs/guides/models/nemotron/nemotron-3.5-super-vl.md
 #   - Automodel 41f926247 or later (the submodule pin on main).
-#   - Stock vLLM (pyproject pin) plus NeMo RL's RADIO final vision LayerNorm
-#     source patch (_patch_vllm_radio_final_layernorm), which applies
-#     automatically when the generation workers start.
+#   - Stock vLLM (pyproject pin) plus NeMo RL's vLLM plugin fix for the RADIO
+#     final vision LayerNorm (match_final_vision_layernorm in
+#     workspaces/nemo_rl_vllm_plugin/nemo_rl_vllm_plugin/models.py), which
+#     vLLM applies in every process it starts.
 #
 # Model-specific notes:
 #   - vLLM loads the checkpoint's vision weights from disk (load_format=auto via

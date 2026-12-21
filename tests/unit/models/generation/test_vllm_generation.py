@@ -1159,9 +1159,9 @@ async def test_async_vllm_worker_gpu_profiling_leaves_outer_profiler_alone(
         (["nemo_rl"], "", "excludes"),  # vLLM loads no plugin with VLLM_PLUGINS=""
     ],
 )
-def test_vllm_nsight_plugin_check(installed, vllm_plugins, error, monkeypatch):
-    """Profiling the inner TP workers fails at engine startup unless vLLM will load
-    NeMo RL's vLLM plugin: installed, not excluded by VLLM_PLUGINS, and importable."""
+def test_vllm_plugin_check(installed, vllm_plugins, error, monkeypatch):
+    """NeMo RL's vLLM fixes run only from its plugin, so every engine start fails unless
+    vLLM will load it: installed, not excluded by VLLM_PLUGINS, and importable."""
     loaded = []
 
     def fake_entry_points(group):
@@ -1181,15 +1181,15 @@ def test_vllm_nsight_plugin_check(installed, vllm_plugins, error, monkeypatch):
     else:
         monkeypatch.setenv("VLLM_PLUGINS", vllm_plugins)
     if error is None:
-        VllmGenerationWorkerImpl._check_vllm_nsight_plugin()
+        VllmGenerationWorkerImpl._check_vllm_plugin_loaded()
         assert loaded == ["nemo_rl"]
     else:
         with pytest.raises(RuntimeError, match=error):
-            VllmGenerationWorkerImpl._check_vllm_nsight_plugin()
+            VllmGenerationWorkerImpl._check_vllm_plugin_loaded()
         assert loaded == []
 
 
-def test_vllm_nsight_plugin_check_loads_the_plugin(monkeypatch):
+def test_vllm_plugin_check_loads_the_plugin(monkeypatch):
     """vLLM only logs a plugin that fails to import and runs without it, so the check
     imports it: a stale entry point (moved module) fails at engine startup."""
 
@@ -1206,11 +1206,11 @@ def test_vllm_nsight_plugin_check_loads_the_plugin(monkeypatch):
     )
     monkeypatch.delenv("VLLM_PLUGINS", raising=False)
     with pytest.raises(RuntimeError, match="fails to import") as excinfo:
-        VllmGenerationWorkerImpl._check_vllm_nsight_plugin()
+        VllmGenerationWorkerImpl._check_vllm_plugin_loaded()
     assert isinstance(excinfo.value.__cause__, ModuleNotFoundError)
 
 
-def test_vllm_nsight_plugin_check_loads_the_last_entry_point_of_the_name(monkeypatch):
+def test_vllm_plugin_check_loads_the_last_entry_point_of_the_name(monkeypatch):
     """vLLM keeps the last entry point of a name, so the check imports that one."""
     loaded = []
     monkeypatch.setattr(
@@ -1223,7 +1223,7 @@ def test_vllm_nsight_plugin_check_loads_the_last_entry_point_of_the_name(monkeyp
         ],
     )
     monkeypatch.delenv("VLLM_PLUGINS", raising=False)
-    VllmGenerationWorkerImpl._check_vllm_nsight_plugin()
+    VllmGenerationWorkerImpl._check_vllm_plugin_loaded()
     assert loaded == ["last:register"]
 
 
@@ -3405,6 +3405,8 @@ def test_load_model_preserves_native_quant_loader(
         gpu_memory_utilization=0.7,
         precision="bfloat16",
         _create_engine=engines.append,
+        # Covered by test_vllm_plugin_check; this test is about the quant loader.
+        _check_vllm_plugin_loaded=lambda: None,
     )
 
     BaseVllmGenerationWorker._load_model(worker, bundle_indices=[], seed=42)

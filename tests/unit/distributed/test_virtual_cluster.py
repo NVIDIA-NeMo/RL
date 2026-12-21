@@ -838,9 +838,7 @@ class TestVllmPortAssignment:
 
         Leaving VLLM_PORT unset would send vLLM to kernel-assigned ephemeral
         ports, reintroducing the TOCTOU contention the port layout exists to
-        avoid. The vLLM 0.25 TCPStore/MessageQueue collision within one engine's
-        window is handled by offsetting the TCPStore search instead (see
-        _patch_vllm_ray_executor_v2_tcpstore_port).
+        avoid.
         """
         from nemo_rl.distributed.virtual_cluster import (
             DEFAULT_VLLM_PORT_RANGE_LOW,

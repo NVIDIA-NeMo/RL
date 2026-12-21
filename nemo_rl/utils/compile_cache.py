@@ -28,13 +28,14 @@ import hashlib
 import json
 import logging
 import os
-import runpy
 import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
+
+from nemo_rl_vllm_plugin.envs import COMPILE_CACHE_PER_DEVICE
 
 log = logging.getLogger(__name__)
 
@@ -97,6 +98,10 @@ def env_overrides(cache_type: str) -> dict[str, str]:
         return {}
     env = {var: f"{local}/{cache_type}/{sub}" for var, sub in COMPILER_DIRS.items()}
     env["FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED"] = "1"
+    if cache_type == "vllm":
+        # vLLM's GPU workers load folders other engines on other GPUs wrote: give
+        # each GPU its own (nemo_rl_vllm_plugin/compile_cache.py).
+        env[COMPILE_CACHE_PER_DEVICE] = "1"
     for var in TUNING_VARS:
         value = os.environ.get(f"NRL_{cache_type.upper()}_{var}")
         if value:
@@ -126,17 +131,7 @@ def vllm_engine_dir(seed: int) -> str | None:
     return None if local is None else f"{local}/vllm_engines/{seed}"
 
 
-def _vllm_patches() -> dict:
-    # By path, as tools/external_gym_vllm/serve_vllm_on_ray.py does: importing the
-    # package would pull in NeMo RL's generation stack on every node.
-    return runpy.run_path(
-        str(Path(__file__).parents[1] / "models/generation/vllm/patches.py")
-    )
-
-
 def _prepare_vllm_engine_on_this_node(engine_dir: str) -> None:
-    # The engine's GPU workers on this node load folders other engines wrote.
-    _vllm_patches()["_patch_vllm_compile_cache_per_device"](logging.getLogger(__name__))
     seed("vllm")
     shared = Path(os.environ[LOCAL_VAR]) / "vllm" / "vllm"
     if shared.is_dir() and not os.path.exists(engine_dir):
