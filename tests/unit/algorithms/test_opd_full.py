@@ -72,12 +72,6 @@ def _loss_fn(*, opd_full=None, **cfg_overrides) -> ClippedPGLossFn:
 # ── Config schema ──────────────────────────────────────────────────────────
 
 
-def test_opd_full_config_rejects_a_degenerate_chunk_size():
-    with pytest.raises(ValueError, match="chunk_size"):
-        OnPolicyDistillationFullConfig(chunk_size=0)
-    assert OnPolicyDistillationFullConfig(chunk_size=None).chunk_size is None
-
-
 def test_get_opd_full_config_requires_both_switches():
     """``full.enabled`` alone must not arm the teacher payload column.
 

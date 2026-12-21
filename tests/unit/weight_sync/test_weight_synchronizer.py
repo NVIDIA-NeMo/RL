@@ -20,7 +20,8 @@ import pytest
 
 from nemo_rl.algorithms.grpo import MasterConfig
 from nemo_rl.config import EntryPoint
-from nemo_rl.config.validation.incompatible_checks.generation import check_generation
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
+from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.models.generation.constants import (
     MEGATRON_BACKEND,
     SGLANG_BACKEND,
@@ -1466,29 +1467,52 @@ class TestFactory:
         assert policy.offload_before_refit.call_count == expected_calls
 
     @pytest.mark.parametrize(
-        "megatron, backend, colocated, transport, message",
+        "megatron, backend, colocated, transport, validator, message",
         [
-            (False, VLLM_BACKEND, False, None, "Megatron policy backend"),
-            (True, VLLM_BACKEND, True, None, "applies only to non-colocated refit"),
+            (
+                False,
+                VLLM_BACKEND,
+                False,
+                None,
+                check_unsupported_feature,
+                "non-Megatron policy",
+            ),
+            (
+                True,
+                VLLM_BACKEND,
+                True,
+                None,
+                check_incompatible_config,
+                "applies only to non-colocated refit",
+            ),
             (
                 True,
                 VLLM_BACKEND,
                 False,
                 "http",
-                "requires non-colocated vLLM or Megatron",
+                check_unsupported_feature,
+                "vllm generation with refit_transport=http",
             ),
             (
                 True,
                 SGLANG_BACKEND,
                 False,
                 None,
-                "requires non-colocated vLLM or Megatron",
+                check_unsupported_feature,
+                "sglang generation with refit_transport=None",
             ),
-            (True, "trtllm", False, "mcore", "TensorRT-LLM generation"),
+            (
+                True,
+                "trtllm",
+                False,
+                "mcore",
+                check_unsupported_feature,
+                "trtllm generation with refit_transport=mcore",
+            ),
         ],
     )
     def test_refit_memory_release_rejects_unsupported_setup(
-        self, megatron, backend, colocated, transport, message
+        self, megatron, backend, colocated, transport, validator, message
     ):
         config = MasterConfig.model_construct(
             policy={
@@ -1500,11 +1524,12 @@ class TestFactory:
                     "refit_transport": transport,
                     "vllm_cfg": {},
                     "trtllm_cfg": {},
+                    "sglang_cfg": {},
                 },
             }
         )
         with pytest.raises(ValueError, match=message):
-            check_generation(config, entrypoint=EntryPoint.GRPO)
+            validator(config, entrypoint=EntryPoint.GRPO)
 
     @patch("nemo_rl.weight_sync.nccl_reshard_weight_synchronizer.ray")
     @pytest.mark.parametrize("backend", [VLLM_BACKEND, "trtllm"])

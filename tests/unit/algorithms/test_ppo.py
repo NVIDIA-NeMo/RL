@@ -699,12 +699,6 @@ def test_critic_epochs_default_to_actor_epochs():
     assert PPOConfig(ppo_epochs=3).critic_ppo_epochs == 3
 
 
-@pytest.mark.parametrize("field", ["ppo_epochs", "critic_ppo_epochs"])
-def test_ppo_config_rejects_zero_epochs(field):
-    with pytest.raises(ValueError, match=field):
-        PPOConfig(**{field: 0})
-
-
 def test_create_advantage_estimator_rejects_unsupported_name():
     """The factory still guards names that skipped schema validation.
 

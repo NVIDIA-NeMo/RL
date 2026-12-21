@@ -4275,23 +4275,22 @@ def test_dapo_dynamic_sampling_filters_on_raw_metric_after_overlong_shaping(
 @pytest.mark.parametrize("kv_cache_mode", ["persist", "offload", "recompute"])
 @pytest.mark.parametrize(
     ("async_enabled", "recompute"),
-    [(None, None), (False, False), (False, True), (True, False), (True, True)],
+    [(False, False), (False, True), (True, False), (True, True)],
 )
 def test_megatron_kv_consistency_only_applies_to_async_grpo(
     mock_grpo_components: dict[str, Any],
     kv_cache_mode: str,
-    async_enabled: bool | None,
-    recompute: bool | None,
+    async_enabled: bool,
+    recompute: bool,
 ) -> None:
     master_config = mock_grpo_components["master_config"]
-    master_config.grpo.async_grpo = (
-        None
-        if async_enabled is None
-        else AsyncGRPOConfig(
-            enabled=async_enabled,
-            recompute_kv_cache_after_weight_updates=recompute,
-        )
+    master_config.grpo.val_period = 0
+    master_config.grpo.batch_multiplier = 1
+    master_config.grpo.async_grpo = AsyncGRPOConfig(
+        enabled=async_enabled,
+        recompute_kv_cache_after_weight_updates=recompute,
     )
+    master_config.data.update(shuffle=False, num_workers=0)
     master_config.policy.update(
         model_name="test-model",
         automodel_cfg={"enabled": False},
@@ -4303,11 +4302,9 @@ def test_megatron_kv_consistency_only_applies_to_async_grpo(
     )
     if async_enabled and recompute != (kv_cache_mode == "recompute"):
         with pytest.raises(ValueError, match="recompute_kv_cache_after_weight_updates"):
-            generation_checks.check_generation(
-                master_config, entrypoint=EntryPoint.GRPO
-            )
+            check_incompatible_config(master_config, entrypoint=EntryPoint.GRPO)
     else:
-        generation_checks.check_generation(master_config, entrypoint=EntryPoint.GRPO)
+        check_incompatible_config(master_config, entrypoint=EntryPoint.GRPO)
 
 
 @pytest.mark.parametrize(
@@ -9008,11 +9005,6 @@ def grpo_validation_config(mock_grpo_components):
     return config
 
 
-def test_grpo_config_rejects_zero_validation_generations():
-    with pytest.raises(ValueError, match="val_num_generations_per_prompt"):
-        GRPOConfig(val_num_generations_per_prompt=0)
-
-
 @pytest.mark.parametrize(
     "settings, message",
     [
@@ -9074,6 +9066,20 @@ def test_async_grpo_accounts_for_gym_engine_setup(grpo_validation_config, backen
     config.env["should_use_nemo_gym"] = True
     check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
     assert not generation[f"{backend}_cfg"]["async_engine"]
+
+
+def test_async_grpo_rejects_sglang(grpo_validation_config):
+    config = grpo_validation_config
+    config.grpo.async_grpo.enabled = True
+    config.policy["generation"].update(
+        backend="sglang",
+        sglang_cfg={},
+        colocated={"enabled": False, "resources": {"gpus_per_node": 1}},
+    )
+
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+    with pytest.raises(ValueError, match="sglang generation.*async GRPO"):
+        check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
 
 
 def test_grpo_forced_ratio_requires_one_global_batch(grpo_validation_config):

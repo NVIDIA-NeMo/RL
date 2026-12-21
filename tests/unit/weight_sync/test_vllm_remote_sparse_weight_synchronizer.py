@@ -16,10 +16,12 @@ from unittest.mock import ANY, MagicMock, patch
 
 import pytest
 
-from nemo_rl.algorithms.grpo import MasterConfig
+from nemo_rl.algorithms.grpo import GRPOConfig, MasterConfig
 from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossConfig
 from nemo_rl.config import EntryPoint
-from nemo_rl.config.validation.incompatible_checks.generation import check_generation
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
+from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
+from nemo_rl.distributed.virtual_cluster import ClusterConfig
 from nemo_rl.models.generation.vllm.config import (
     VllmRefitConfig,
     normalize_vllm_refit_config,
@@ -89,16 +91,25 @@ def _valid_config() -> dict:
 def _check_sparse_refit(generation, *, colocated=False, megatron_enabled=True):
     config = MasterConfig.model_construct(
         policy={
-            "megatron_cfg": {"enabled": megatron_enabled},
+            "megatron_cfg": {
+                "enabled": megatron_enabled,
+                "pipeline_model_parallel_size": 1,
+            },
+            "automodel_cfg": {"enabled": not megatron_enabled},
             "generation": {
                 **generation,
                 "backend": "vllm",
-                "colocated": {"enabled": colocated},
+                "colocated": {"enabled": colocated, "resources": {"gpus_per_node": 1}},
             },
         },
+        grpo=GRPOConfig(val_period=0),
+        cluster=ClusterConfig(num_nodes=1, gpus_per_node=2),
+        data={},
+        env={},
         loss_fn=ClippedPGLossConfig(use_importance_sampling_correction=True),
     )
-    check_generation(config, entrypoint=EntryPoint.GRPO)
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+    check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
 
 
 def test_validate_remote_sparse_refit_accepts_supported_scope():
@@ -121,13 +132,17 @@ def test_reject_unknown_refit_transport():
 
 
 @pytest.mark.parametrize(
-    ("change", "kwargs"),
+    ("change", "kwargs", "message"),
     [
-        ({}, {"colocated": True}),
-        ({}, {"megatron_enabled": False}),
-        ({"refit_cfg": {"sparse": {"storage": {"s3_bucket": None}}}}, {}),
-        ({"quant_cfg": "fp8"}, {}),
-        ({"vllm_cfg": {"precision": "fp8", "kv_cache_dtype": "auto"}}, {}),
+        ({}, {"colocated": True}, "refit_transport=vllm_s3_sparse"),
+        ({}, {"megatron_enabled": False}, "refit_transport=vllm_s3_sparse"),
+        ({"refit_cfg": {"sparse": {"storage": {"s3_bucket": None}}}}, {}, "s3_bucket"),
+        ({"quant_cfg": "fp8"}, {}, "refit_transport=vllm_s3_sparse"),
+        (
+            {"vllm_cfg": {"precision": "fp8", "kv_cache_dtype": "auto"}},
+            {},
+            "refit_transport=vllm_s3_sparse",
+        ),
         (
             {
                 "vllm_cfg": {
@@ -137,21 +152,23 @@ def test_reject_unknown_refit_transport():
                 }
             },
             {},
+            "refit_prequantize requires",
         ),
         (
-            {"vllm_cfg": {"precision": "bfloat16", "kv_cache_dtype": "fp8_e4m3"}},
+            {"vllm_cfg": {"precision": "fp8", "kv_cache_dtype": "fp8_e4m3"}},
             {},
+            "refit_transport=vllm_s3_sparse",
         ),
     ],
 )
-def test_validate_remote_sparse_refit_rejects_unsupported_scope(change, kwargs):
+def test_validate_remote_sparse_refit_rejects_unsupported_scope(
+    change, kwargs, message
+):
     config = _valid_config()
     config.update(change)
-    arguments = {"colocated": False, "megatron_enabled": True}
-    arguments.update(kwargs)
 
-    with pytest.raises(ValueError):
-        _check_sparse_refit(config, **arguments)
+    with pytest.raises(ValueError, match=message):
+        _check_sparse_refit(config, **kwargs)
 
 
 class TestVllmRemoteSparseWeightSynchronizer:

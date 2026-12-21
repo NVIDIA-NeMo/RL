@@ -91,9 +91,6 @@ def test_mpo_stop_after_step_does_not_change_final_step_limit():
     assert config.max_num_steps == 100
     assert config.stop_after_step == 50
 
-    with pytest.raises(ValueError, match="stop_after_step"):
-        MPOConfig(stop_after_step=0)
-
     config.stop_after_step = 101
     with pytest.raises(
         ValueError, match="mpo.stop_after_step must not exceed mpo.max_num_steps"

@@ -209,6 +209,7 @@ from nemo_rl.weight_sync.factory import (
     create_weight_synchronizer,
 )
 from nemo_rl.weight_sync.interfaces import initialize_refit_metadata
+from nemo_rl.weight_sync.nccl_reshard_utils import check_nccl_reshard_refit_support
 
 # ===============================================================================
 # Configuration
@@ -1630,6 +1631,8 @@ def setup(
     nccl_reshard_refit_enabled = (
         generation_config.get("refit_transport") == "nccl_reshard"
     )
+    if nccl_reshard_refit_enabled:
+        check_nccl_reshard_refit_support(master_config)
 
     if backend == "megatron":
         if policy_generation.weight_synchronizer is None:

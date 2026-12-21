@@ -192,7 +192,11 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         _check_vllm(config, entrypoint=entrypoint)
 
     # async grpo generation
-    if async_grpo_enabled and not uses_async_rollouts(config, generation):
+    if (
+        async_grpo_enabled
+        and backend in ("vllm", "trtllm")
+        and not uses_async_rollouts(config, generation)
+    ):
         raise ValueError(
             "Async GRPO requires Megatron, or an async vLLM or TRT-LLM generation engine. Set async_engine=true."
         )

@@ -357,6 +357,35 @@ def test_the_reshard_group_does_not_double_count_the_shard_offset():
     raise AssertionError("init_nccl_reshard_comm_group not found")
 
 
+def test_the_reshard_preconditions_are_checked_on_the_single_controller_path():
+    """The guard had one caller, in grpo.setup, which SC does not go through.
+
+    run_single_controller calls setup_single_controller directly, so every
+    nccl_reshard precondition -- colocated.enabled, enable_eplb and the rest -- went
+    unenforced there and a bad config reached the first refit before anything noticed.
+    """
+    setup = (
+        REPO_ROOT / "nemo_rl" / "algorithms" / "single_controller_utils" / "setup.py"
+    )
+    tree = ast.parse(setup.read_text())
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == "setup_single_controller"
+        ):
+            called = {
+                c.func.id
+                for c in ast.walk(node)
+                if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)
+            }
+            assert "check_nccl_reshard_refit_support" in called, (
+                "setup_single_controller must run the nccl_reshard precondition guard; "
+                "its only other caller is grpo.setup, which this path never reaches."
+            )
+            return
+    raise AssertionError("setup_single_controller not found")
+
+
 def _sent_by_reshard_synchronizer(method: str, *, receiver: str) -> set[str]:
     """Keywords NcclReshardWeightSynchronizer sends to ONE side of the refit.
 
