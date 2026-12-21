@@ -18,6 +18,7 @@ import pytest
 import torch
 
 from nemo_rl.algorithms.loss.draft import streaming_vocab_parallel_soft_ce
+from nemo_rl.algorithms.loss.utils import map_teacher_logits_to_draft_vocab
 
 
 def _run_tp2_soft_ce(
@@ -111,3 +112,23 @@ def test_tp2_streaming_soft_ce_forward_and_backward(
         partial(_run_tp2_soft_ce, token_chunk_size=token_chunk_size),
         world_size=2,
     )
+
+
+def _run_tp2_d2t_gather(rank: int, world_size: int) -> None:
+    full = torch.arange(160, device="cuda").reshape(2, 5, 16).float()
+    ids = torch.tensor([0, 3, 7, 8, 12, 15], device="cuda")
+    actual = map_teacher_logits_to_draft_vocab(
+        full.chunk(world_size, -1)[rank],
+        ids - torch.arange(len(ids), device="cuda"),
+        vocab_parallel_rank=rank,
+        vocab_parallel_group=torch.distributed.group.WORLD,
+        token_chunk_size=3,
+    )
+    torch.testing.assert_close(actual, full[..., ids.chunk(world_size)[rank]])
+
+
+@pytest.mark.mcore
+def test_tp2_chunked_d2t_gather_matches_full_vocab_slice(
+    distributed_test_runner,
+) -> None:
+    distributed_test_runner(_run_tp2_d2t_gather, world_size=2)

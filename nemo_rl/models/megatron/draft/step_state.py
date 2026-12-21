@@ -23,7 +23,6 @@ from nemo_rl.algorithms.loss.draft import DraftLossStats
 from nemo_rl.models.megatron.draft.utils import DRAFT_GRAD_NORM_GROUP
 
 DRAFT_STEP_PAYLOAD_KEY = "_draft_step_payload"
-DRAFT_LOSS_METRIC_KEY = "draft_loss"
 
 
 @dataclass(frozen=True, slots=True)

@@ -18,7 +18,11 @@ from typing import Any, Callable, Optional, TypeVar
 import torch
 import torch.distributed
 
-from nemo_rl.algorithms.loss.draft import DEFAULT_DRAFT_TOKEN_CHUNK_SIZE
+from nemo_rl.algorithms.loss.draft import (
+    DEFAULT_DRAFT_TOKEN_CHUNK_SIZE,
+    DRAFT_LOSS_METRIC_KEY,
+    DraftLossStats,
+)
 from nemo_rl.algorithms.loss.interfaces import (
     ROW_OUTPUT_KEYS,
     ROW_OUTPUTS_KEY,
@@ -308,6 +312,8 @@ class DraftLossWrapper:
       vocabulary, and the token mask is packed with the same per-sequence
       shift; ``student_logits`` must be passed explicitly (it is kept out of
       the data dict so the packing loss wrappers never slice it).
+
+    Multi-pass EAGLE uses unshifted teacher logits and DP-reduced counts per pass.
     """
 
     def __init__(
@@ -325,11 +331,14 @@ class DraftLossWrapper:
         d2t: Optional[torch.Tensor] = None,
         student_logits: Optional[torch.Tensor] = None,
         token_chunk_size: int = DEFAULT_DRAFT_TOKEN_CHUNK_SIZE,
+        global_draft_pass_counts: Optional[torch.Tensor] = None,
+        ttt_step_loss_decay: float = 1.0,
     ):
         self.loss_fn = loss_fn
         self.prepare_fn = prepare_fn
         self.data_dict = data_dict
         self.loss_weight = loss_weight
+        self.global_draft_pass_counts = global_draft_pass_counts
         self.vocab_parallel_rank = vocab_parallel_rank
         self.vocab_parallel_group = vocab_parallel_group
         self.context_parallel_group = context_parallel_group
@@ -349,12 +358,66 @@ class DraftLossWrapper:
             raise ValueError(
                 "deferred draft normalization is not supported in packed mode."
             )
-        if cu_seqlens_q is None and prepare_fn is None:
+        if (
+            cu_seqlens_q is None
+            and prepare_fn is None
+            and global_draft_pass_counts is None
+        ):
             raise ValueError("prepare_fn is required in unpacked mode.")
+        self.ttt_step_loss_decay = ttt_step_loss_decay
         self.draft_loss_fn = DraftCrossEntropyLossFn(
             vocab_parallel_group=vocab_parallel_group,
             token_chunk_size=token_chunk_size,
         )
+
+    def _ttt_loss(
+        self, logits: torch.Tensor, data: BatchedDataDict[Any]
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        """Pair pass d at position i with teacher i+d and target mask i+d+1."""
+        from nemo_rl.algorithms.loss.utils import map_teacher_logits_to_draft_vocab
+
+        counts = self.global_draft_pass_counts
+        students = data["student_logits_by_pass"]
+        if counts is None or counts.numel() != len(students):
+            raise ValueError(
+                "TTT requires one global valid-token count per draft pass."
+            )
+        teacher = map_teacher_logits_to_draft_vocab(
+            logits.detach(),
+            self.d2t,
+            vocab_parallel_rank=self.vocab_parallel_rank,
+            vocab_parallel_group=self.vocab_parallel_group,
+            token_chunk_size=self.draft_loss_fn.token_chunk_size,
+        )
+        numerators, local_counts = [], []
+        for depth, student in enumerate(students, 1):
+            targets = teacher[:, depth:-1]
+            if targets.size(1) == 0:
+                # Keep the graph connected even on a rank with no valid targets.
+                numerators.append(student[:, :0].sum(dtype=torch.float32).reshape(1))
+                local_counts.append(counts.new_zeros(1))
+                continue
+            stats = self.draft_loss_fn.loss_stats(
+                teacher_logits=targets,
+                student_logits=student[:, : targets.size(1)],
+                token_mask=data["token_mask"][:, depth + 1 :],
+                data=data,
+            )
+            numerators.append(stats.numerators)
+            local_counts.append(stats.counts)
+
+        weights = counts.new_tensor(
+            [self.ttt_step_loss_decay**i for i in range(len(students))],
+            dtype=torch.float32,
+        )
+        stats = DraftLossStats(torch.cat(numerators), torch.cat(local_counts), weights)
+        # The driver sums microbatch metrics, so use global denominators here too.
+        per_pass = stats.numerators.detach() / counts.clamp_min(1)
+        metrics = {
+            f"draft_loss_pass_{i}": value
+            for i, value in enumerate(per_pass.tolist(), 1)
+        }
+        return stats.normalized(normalization_counts=counts), metrics
 
     def _packed_draft_loss(
         self,
@@ -415,19 +478,15 @@ class DraftLossWrapper:
             **kwargs,
         )
 
-        # Function-local import: step_state lives under models.megatron.draft,
-        # whose package import pulls the modelopt chain non-megatron users avoid.
-        from nemo_rl.models.megatron.draft.step_state import (
-            DRAFT_LOSS_METRIC_KEY,
-            DRAFT_STEP_PAYLOAD_KEY,
-            DraftStepState,
-        )
-
-        if self.cu_seqlens_q is not None:
+        if "student_logits_by_pass" in data:
+            draft_loss, pass_metrics = self._ttt_loss(next_token_logits, data)
+            metrics.update(pass_metrics)
+        elif self.cu_seqlens_q is not None:
             draft_loss = self._packed_draft_loss(
                 next_token_logits, data, global_valid_seqs, global_valid_toks
             )
         else:
+            assert self.prepare_fn is not None
             loss_input, data = self.prepare_fn(
                 logits=next_token_logits,
                 data=data,
@@ -437,6 +496,12 @@ class DraftLossWrapper:
                 context_parallel_group=self.context_parallel_group,
             )
             if self.defer_normalization:
+                # Only split-step training requires the Megatron package.
+                from nemo_rl.models.megatron.draft.step_state import (
+                    DRAFT_STEP_PAYLOAD_KEY,
+                    DraftStepState,
+                )
+
                 stats = self.draft_loss_fn.loss_stats(data=data, **loss_input)
                 draft_loss = stats.normalized(
                     normalization_counts=torch.ones_like(stats.counts),

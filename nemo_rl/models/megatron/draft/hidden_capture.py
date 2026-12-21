@@ -166,7 +166,7 @@ class HiddenStateCapture:
         embeds = self._captured.get("embeds")
 
         hidden_chunks = []
-        for global_idx in sorted(self.aux_layer_indices):
+        for global_idx in self.aux_layer_indices:
             tensor = self._captured.get(f"layer_{global_idx}")
             if tensor is not None:
                 hidden_chunks.append(tensor)
@@ -288,10 +288,7 @@ class HiddenStateCapture:
 
         if gathered_hidden_by_layer:
             hidden_states = torch.cat(
-                [
-                    gathered_hidden_by_layer[layer]
-                    for layer in sorted(gathered_hidden_by_layer.keys())
-                ],
+                [gathered_hidden_by_layer[layer] for layer in self.aux_layer_indices],
                 dim=-1,
             )
         else:

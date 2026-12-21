@@ -63,6 +63,7 @@ from transformers import PreTrainedTokenizerBase
 from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
 )
+from nemo_rl.algorithms.loss.draft import DRAFT_LOSS_METRIC_KEY
 from nemo_rl.algorithms.loss.interfaces import (
     GroupTokenMeanReduction,
     LossFunction,
@@ -70,6 +71,7 @@ from nemo_rl.algorithms.loss.interfaces import (
 )
 from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossFn
 from nemo_rl.algorithms.loss.utils import (
+    compute_draft_pass_valid_counts,
     metric_normalizer_scales,
     pop_row_outputs,
     rescale_loss_metrics,
@@ -116,7 +118,6 @@ from nemo_rl.models.megatron.data import (
     process_global_batch,
 )
 from nemo_rl.models.megatron.draft.step_state import (
-    DRAFT_LOSS_METRIC_KEY,
     DRAFT_STEP_PAYLOAD_KEY,
     DraftStepPayload,
     DraftStepState,
@@ -1140,6 +1141,15 @@ class MegatronPolicyWorkerImpl(
         )
         mtp_num_layers = self._get_model_config().mtp_num_layers
         self.mtp_enabled = mtp_num_layers is not None and mtp_num_layers > 0
+        # Only the last stage owns the draft. All stages must capture the same layer IDs.
+        self.draft_aux_layer_ids = None
+        if "draft" in self.cfg and self.cfg["draft"].enabled:
+            ids = (
+                self.draft_model.config.eagle_aux_hidden_state_layer_ids
+                if self.draft_model is not None
+                else None
+            )
+            self.draft_aux_layer_ids = tuple(broadcast_obj_from_pp_rank(ids))
         # A media placeholder is an ordinary vocabulary entry, so text that
         # legitimately contains it must not be read as an anchor demanding a
         # projected feature. Only models that accept the mask are sent one.
@@ -1471,6 +1481,20 @@ class MegatronPolicyWorkerImpl(
                 global_valid_seqs = gb_result["global_valid_seqs"]
                 global_valid_toks = gb_result["global_valid_toks"]
 
+                # Only the draft owner's DP group consumes the shifted target counts.
+                draft_enabled = "draft" in self.cfg and self.cfg["draft"].enabled
+                global_draft_pass_counts = None
+                if self.draft_model is not None and self.draft_model.ttt_steps > 1:
+                    global_draft_pass_counts = compute_draft_pass_valid_counts(
+                        batch["token_mask"],
+                        batch["sample_mask"],
+                        ttt_steps=self.draft_model.ttt_steps,
+                    ).to(device=global_valid_toks.device)
+                    torch.distributed.all_reduce(
+                        global_draft_pass_counts,
+                        group=parallel_state.get_data_parallel_group(),
+                    )
+
                 # Pre-compute the MTP loss mask, only when MTP is enabled, so
                 # process_microbatch can pack it.
                 if (
@@ -1512,6 +1536,7 @@ class MegatronPolicyWorkerImpl(
                     num_microbatches=num_microbatches,
                     sampling_params=self.sampling_params,
                     draft_model=self.draft_model,
+                    global_draft_pass_counts=global_draft_pass_counts,
                     teacher_output_layer_weight_by_index=self._opd_full_teacher_lm_heads,
                 )
 
@@ -1544,7 +1569,6 @@ class MegatronPolicyWorkerImpl(
                     self._set_mtp_grad_scale_func(lambda: mtp_scale)
 
                     # Forward pass.
-                    draft_enabled = "draft" in self.cfg and self.cfg["draft"].enabled
                     use_router_replay = _should_use_router_replay(
                         enabled=self._router_replay_enabled,
                         data=batch,
@@ -1568,6 +1592,7 @@ class MegatronPolicyWorkerImpl(
                             model_slices_context_parallel_inputs=self.model_slices_context_parallel_inputs,
                             draft_model=self.draft_model,
                             enable_hidden_capture=draft_enabled,
+                            draft_aux_layer_indices=self.draft_aux_layer_ids,
                             use_fused_linear_logprobs=self.cfg["megatron_cfg"].get(
                                 "use_fused_linear_logprobs", False
                             ),
@@ -2015,6 +2040,15 @@ class MegatronPolicyWorkerImpl(
         gbs: Optional[int] = None,
         mbs: Optional[int] = None,
     ) -> None:
+        draft_cfg = self.cfg.get("draft")
+        if draft_cfg is not None and draft_cfg.enabled and draft_cfg.ttt_steps > 1:
+            # DraftStepState, this path's deferred draft normalization, takes a
+            # single loss bin; the multi-pass loss has one bin per pass.
+            raise NotImplementedError(
+                "policy.draft.ttt_steps > 1 is not supported on the split "
+                "train-step path (single controller); use the batched train() "
+                "path."
+            )
         existing = getattr(self, "_train_step_state", None)
         if existing is not None:
             raise RuntimeError(
@@ -2268,6 +2302,7 @@ class MegatronPolicyWorkerImpl(
                     model_slices_context_parallel_inputs=self.model_slices_context_parallel_inputs,
                     draft_model=self.draft_model,
                     enable_hidden_capture=draft_enabled,
+                    draft_aux_layer_indices=self.draft_aux_layer_ids,
                     use_fused_linear_logprobs=self.cfg["megatron_cfg"].get(
                         "use_fused_linear_logprobs", False
                     ),

@@ -1363,13 +1363,12 @@ def build_draft_model(
     )
     config.rotary_percent = model_provider.rotary_percent
     config.rotary_base = hf_config.get("rope_theta", model_provider.rotary_base)
+    rope_scaling = hf_config.get("rope_scaling") or {}
     config.rope_scaling = (
-        "rope_scaling" in hf_config if hf_config else model_provider.rope_scaling
+        bool(rope_scaling) if hf_config else model_provider.rope_scaling
     )
-    config.rope_scaling_factor = (
-        hf_config.get("rope_scaling", {}).get("factor")
-        if hf_config
-        else model_provider.rope_scaling_factor
+    config.rope_scaling_factor = rope_scaling.get(
+        "factor", model_provider.rope_scaling_factor
     )
 
     config.use_input_layernorm_in_first_layer = hf_config.get(
@@ -1395,7 +1394,7 @@ def build_draft_model(
     config.use_mtp_layernorm = config.parallel_draft_heads_num_layers = None
     config.has_lm_head = True
 
-    draft_model = EagleModel(config=config)
+    draft_model = EagleModel(config=config, ttt_steps=draft_config.ttt_steps)
     tp_group = getattr(pg_collection, "tp", None)
     if tp_group is not None:
         for module in draft_model.modules():

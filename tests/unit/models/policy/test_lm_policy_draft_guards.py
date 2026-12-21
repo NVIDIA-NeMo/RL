@@ -30,11 +30,12 @@ def _draft_config(
         "megatron_cfg": {
             "enabled": True,
             "context_parallel_size": context_parallel_size,
+            "sequence_parallel": False,
             "pipeline_model_parallel_size": pipeline_model_parallel_size,
             "use_fused_linear_logprobs": use_fused_linear_logprobs,
         },
         "automodel_cfg": {"enabled": False},
-        "draft": Eagle3DraftConfig(enabled=True),
+        "draft": Eagle3DraftConfig(enabled=True, ttt_steps=1),
         "sequence_packing": {"enabled": sequence_packing_enabled},
     }
 
@@ -86,3 +87,13 @@ def test_automodel_dspark_draft_config_passes_backend_guards():
         "sequence_packing": {"enabled": False},
     }
     _check_draft_policy(policy)
+
+
+@pytest.mark.parametrize("packing, sp", [(True, False), (False, True)])
+def test_ttt_requires_unpacked_full_sequences(packing: bool, sp: bool) -> None:
+    policy = _draft_config(sequence_packing_enabled=packing)
+    policy["megatron_cfg"]["sequence_parallel"] = sp
+    _check_draft_policy(policy)
+    policy["draft"] = Eagle3DraftConfig(enabled=True, ttt_steps=2)
+    with pytest.raises(ValueError, match="ttt_steps"):
+        _check_draft_policy(policy)

@@ -569,9 +569,14 @@ def prepare_loss_input(
             shifts=-1,
             dims=1,
             cp_group=context_parallel_group,
+            return_sum=False,
         )[0]
         token_mask = roll_tensor(
-            data["token_mask"], shifts=-1, dims=1, cp_group=context_parallel_group
+            data["token_mask"],
+            shifts=-1,
+            dims=1,
+            cp_group=context_parallel_group,
+            return_sum=False,
         )[0]
         teacher_logits = map_teacher_logits_to_draft_vocab(
             teacher_logits,

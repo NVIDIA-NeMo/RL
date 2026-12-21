@@ -31,7 +31,7 @@ from torch import Tensor
 
 
 class EagleModel(MegatronModule):
-    def __init__(self, config: TransformerConfig):
+    def __init__(self, config: TransformerConfig, *, ttt_steps: int = 1):
         super().__init__(config=config)
         self.config = config
 
@@ -55,10 +55,22 @@ class EagleModel(MegatronModule):
         # from ...quant_linear import RealQuantLinear -> quant_linear.py -> from ... import backends
         from modelopt.torch.speculative.plugins.megatron_eagle import EagleModule
 
-        # Many specdec libraries use LlamaForCausalLMEagle3 class by default so rope is hardcoded
-        self.eagle_module = EagleModule(
-            config=config, rotary_pos_emb=rotary_pos_emb, bias=False
-        )
+        self.ttt_steps = ttt_steps
+        if ttt_steps > 1:
+            from nemo_rl.models.megatron.draft.ttt import (
+                TTTDraftCoreAttention,
+                TTTEagleModule,
+            )
+
+            self.eagle_module = TTTEagleModule(
+                config=config, rotary_pos_emb=rotary_pos_emb, bias=False
+            )
+            for layer in self.eagle_module.decoder.layers:
+                layer.self_attention.core_attention = TTTDraftCoreAttention(config)
+        else:
+            self.eagle_module = EagleModule(
+                config=config, rotary_pos_emb=rotary_pos_emb, bias=False
+            )
 
     def sharded_state_dict(
         self,
@@ -137,6 +149,8 @@ class EagleModel(MegatronModule):
         bootstrap_hidden_states: bool = True,
         packed_seq_params: Optional[PackedSeqParams] = None,
     ) -> Tensor:
+        if self.ttt_steps > 1:
+            raise RuntimeError("Use forward_ttt for a multi-pass draft.")
         if bootstrap_hidden_states:
             hidden_states = self.eagle_module.fc(hidden_states)[0]
         elif hidden_states.shape[-1] != self.config.hidden_size:
@@ -163,3 +177,32 @@ class EagleModel(MegatronModule):
         logits, _ = self.eagle_module.eagle_output_layer(hidden_states)
         logits = logits.transpose(0, 1).contiguous()
         return logits
+
+    def forward_ttt(self, hidden_states: Tensor, input_embeds: Tensor) -> list[Tensor]:
+        """Predict x[i+d+1] at anchor i in pass d, retaining cross-pass gradients."""
+        if self.ttt_steps < 2:
+            raise RuntimeError("Multi-pass training requires ttt_steps >= 2.")
+        eagle = self.eagle_module
+        hidden = eagle.fc(hidden_states)[0]
+        length = input_embeds.size(0)
+        # Each pass advances the serving cache by one token.
+        rotary = eagle.rotary_pos_emb(length + self.ttt_steps - 1)
+        outputs = []
+        try:
+            for offset in range(self.ttt_steps):
+                # Pass 1 already receives embeddings shifted left by one.
+                if offset:
+                    input_embeds = input_embeds.roll(-1, dims=0)
+                    input_embeds[-1].zero_()
+                decoded, hidden = eagle(
+                    embeddings=input_embeds,
+                    hidden_states=hidden,
+                    attention_mask=None,
+                    rotary_pos_emb=rotary[offset : offset + length],
+                )
+                logits, _ = eagle.eagle_output_layer(decoded)
+                outputs.append(logits.transpose(0, 1).contiguous())
+        finally:
+            for layer in eagle.decoder.layers:
+                layer.self_attention.core_attention.reset()
+        return outputs

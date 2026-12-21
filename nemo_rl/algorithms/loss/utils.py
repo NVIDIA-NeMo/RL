@@ -108,6 +108,7 @@ def map_teacher_logits_to_draft_vocab(
     d2t: Optional[torch.Tensor],
     vocab_parallel_rank: Optional[int] = None,
     vocab_parallel_group: Optional[torch.distributed.ProcessGroup] = None,
+    token_chunk_size: Optional[int] = None,
 ) -> torch.Tensor:
     """Restrict full-vocab teacher logits to the draft vocabulary via ``d2t``.
 
@@ -116,26 +117,43 @@ def map_teacher_logits_to_draft_vocab(
     are gathered to the full vocab and re-sliced to this rank's shard of the
     draft vocabulary (the draft output layer is sharded the same way). No-op
     when ``d2t`` is None (full-vocab drafts).
+
+    ``token_chunk_size`` gathers and subsets that many tokens at a time: the
+    full ``[B, S, V_full]`` gather peaks at several GiB at long sequence
+    lengths while only the ``[B, S, draft_vocab/tp]`` subset survives.
     """
     if d2t is None:
         return teacher_logits
     reverse_mapping = (
         torch.arange(len(d2t), device=teacher_logits.device, dtype=d2t.dtype) + d2t
     )
-    if vocab_parallel_group is not None:
+    if vocab_parallel_group is not None and vocab_parallel_group.size() > 1:
         from megatron.core.tensor_parallel import (
             gather_from_tensor_model_parallel_region,
         )
 
-        teacher_logits = gather_from_tensor_model_parallel_region(
-            teacher_logits, vocab_parallel_group
-        )
         tp_size = torch.distributed.get_world_size(vocab_parallel_group)
         local_draft_size = len(d2t) // tp_size
         assert vocab_parallel_rank is not None
         start_index = vocab_parallel_rank * local_draft_size
         end_index = (vocab_parallel_rank + 1) * local_draft_size
         reverse_mapping = reverse_mapping[start_index:end_index]
+
+        if token_chunk_size is None:
+            teacher_logits = gather_from_tensor_model_parallel_region(
+                teacher_logits, vocab_parallel_group
+            )
+        else:
+            flat_teacher = teacher_logits.reshape(-1, teacher_logits.shape[-1])
+            subset_teacher = flat_teacher.new_empty(
+                flat_teacher.shape[0], reverse_mapping.shape[0]
+            )
+            for start in range(0, flat_teacher.shape[0], token_chunk_size):
+                end = min(start + token_chunk_size, flat_teacher.shape[0])
+                subset_teacher[start:end] = gather_from_tensor_model_parallel_region(
+                    flat_teacher[start:end], vocab_parallel_group
+                )[:, reverse_mapping]
+            return subset_teacher.reshape(*teacher_logits.shape[:-1], -1)
     return teacher_logits[:, :, reverse_mapping]
 
 
@@ -408,6 +426,20 @@ def reconstruct_opd_full_teacher_logits(
             f"width; got {teacher_logits.shape[-1]} vs {vocab_shard_size}."
         )
     return teacher_logits
+
+
+def compute_draft_pass_valid_counts(
+    token_mask: torch.Tensor,
+    sample_mask: torch.Tensor,
+    *,
+    ttt_steps: int,
+) -> torch.Tensor:
+    """Sum shifted masks in FP32 before reducing counts across DP ranks."""
+    # Pass d (starting at 1) predicts x[i+d+1], so each pass drops one more token.
+    by_position = (token_mask[:, 2:] * sample_mask[:, None]).sum(
+        dim=0, dtype=torch.float32
+    )
+    return torch.stack([by_position[step:].sum() for step in range(ttt_steps)])
 
 
 def _pack_input_ids(
