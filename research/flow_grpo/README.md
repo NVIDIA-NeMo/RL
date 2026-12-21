@@ -52,7 +52,7 @@ uv run --locked --no-sync python -m flow_grpo.data.export_ocr_prompts --out-dir 
 The exemplar scores rollouts with the `genrm_ocr` reward — a [Qwen3-VL-8B](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct) judge that transcribes each generated image. Serve it on GPUs separate from training (the pinned vLLM supports Qwen3-VL) and point the trainer at the OpenAI-compatible endpoint:
 
 ```bash
-uv run --locked --directory ../.. --extra vllm vllm serve Qwen/Qwen3-VL-8B-Instruct \
+uv run --locked --project ../../packages/vllm vllm serve Qwen/Qwen3-VL-8B-Instruct \
     --tensor-parallel-size 4 --port 30000
 export GENRM_BASE_URL=http://<judge-host>:30000/v1
 ```

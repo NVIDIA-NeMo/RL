@@ -62,12 +62,14 @@ FROM base AS build_vllm
 
 ARG MAX_JOBS=32
 WORKDIR /opt
-COPY --from=nemo-rl uv.lock /tmp/uv.lock
+# vLLM is locked in its own uv project, not the root lock.
+COPY --from=nemo-rl packages/vllm/uv.lock /tmp/uv.lock
 
 RUN <<"EOF" bash -exu
 echo "Building vLLM from source for PyTorch base image"
 VLLM_VERSION=$(grep -A 1 'name = "vllm"' /tmp/uv.lock | grep 'version =' | sed 's/version = "\(.*\)"/\1/') && \
 echo "Building vLLM version: $VLLM_VERSION"
+[[ -n "$VLLM_VERSION" ]] || { echo "No vllm version found in packages/vllm/uv.lock" >&2; exit 1; }
 git clone https://github.com/vllm-project/vllm.git
 cd vllm
 git checkout v$VLLM_VERSION
@@ -106,6 +108,7 @@ ENV CUDA_HOME=/usr/local/cuda
 
 # First copy only the dependency files
 COPY --from=nemo-rl pyproject.toml uv.lock ./
+COPY --from=nemo-rl packages/vllm/pyproject.toml packages/vllm/uv.lock ./packages/vllm/
 COPY --from=nemo-rl --link 3rdparty/ ./3rdparty/
 
 
@@ -123,7 +126,8 @@ apt-get update
 apt-get install -y --no-install-recommends libnvidia-ml-dev
 # Ensure nvshmem is installed before building DeepEP
 uv sync --link-mode symlink --locked --inexact --no-install-project $UV_NO_INSTALL_PACKAGES
-uv sync --link-mode symlink --locked --inexact --extra vllm --no-install-project $UV_NO_INSTALL_PACKAGES
+# vLLM's own uv project (packages/vllm); nemo-rl itself is installed later, as for the root.
+uv sync --link-mode symlink --locked --inexact --directory packages/vllm --no-install-package nemo-rl $UV_NO_INSTALL_PACKAGES
 uv sync --link-mode symlink --locked --inexact --extra mcore --no-install-project $UV_NO_INSTALL_PACKAGES
 uv sync --link-mode symlink --locked --inexact --extra automodel --no-install-project $UV_NO_INSTALL_PACKAGES
 uv sync --link-mode symlink --locked --inexact --extra modelopt --no-install-project $UV_NO_INSTALL_PACKAGES

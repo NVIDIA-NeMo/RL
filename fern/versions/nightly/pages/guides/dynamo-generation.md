@@ -110,7 +110,7 @@ Per-sample `max_new_tokens_for_sample` caps ([GRPO guide](/guides/grpo)) are not
 
 ## Build the image
 
-ai-dynamo is part of the `vllm` extra, so every vLLM worker venv carries it.
+ai-dynamo is a dependency of the vLLM project (`packages/vllm`), so every vLLM worker venv carries it.
 `BUILD_DYNAMO=1` adds only the etcd and nats-server binaries, under `/opt/dynamo/bin`:
 
 ```bash

@@ -301,6 +301,8 @@ def test_dockerfile_prunes_the_seed_before_any_sync() -> None:
     assert lines[restore] == "uv_cache_restore force"
     assert "uv_cache_persist prune" in lines[persist]
     assert run_start < restore < venv < prune < first_sync < run_end
+    # vLLM's wheels are pinned only by its own project's lock.
+    assert "--lock uv.lock --lock packages/vllm/uv.lock" in lines[prune]
     assert persist < run_end
 
     # Dynamo's install only downloads etcd and nats-server, so its RUN needs no
@@ -355,3 +357,24 @@ def test_main_refuses_a_suspiciously_small_lock(
 
     assert prune_uv_cache.main() == 1
     assert _names(cache / "archive-v0") == {"old"}
+
+
+def test_main_keeps_what_any_lock_pins(
+    cache: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The vLLM workers' lock pins wheels the root lock does not (flashinfer, vllm)."""
+    _wheel(cache / "wheels-v7" / "pypi", "orjson", f"3.12.0-{TAG}", "root")
+    _wheel(cache / "wheels-v7" / "pypi", "vllm", f"0.35.0-{TAG}", "vllm")
+    _wheel(cache / "wheels-v7" / "pypi", "vllm", f"0.33.0-{TAG}", "stale")
+    root, project = tmp_path / "uv.lock", tmp_path / "vllm.lock"
+    root.write_text('version = 1\n[[package]]\nname = "orjson"\nversion = "3.12.0"\n')
+    project.write_text('version = 1\n[[package]]\nname = "vllm"\nversion = "0.35.0"\n')
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["prune", "--lock", str(root), "--lock", str(project)]
+        + ["--cache-dir", str(cache), "--min-keep", "1"],
+    )
+
+    assert prune_uv_cache.main() == 0
+    assert _names(cache / "archive-v0") == {"root", "vllm"}

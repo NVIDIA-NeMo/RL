@@ -25,6 +25,9 @@ VENVS = {
     "vllm_only": "--extra vllm",
     "lookalike": "--extra mcore --extra vllm_extra_lookalike",
     "mcore_vllm": "--extra mcore --extra vllm",
+    # Built from the vLLM backend's own project, as the vLLM workers are.
+    "vllm_project": "--directory packages/vllm --no-install-package nemo-rl --extra nemo_gym",
+    "project_lookalike": "--directory packages/vllm_lookalike --no-install-package nemo-rl",
 }
 
 
@@ -83,7 +86,7 @@ def test_installs_into_every_venv_with_the_extra_only(tmp_path):
         " --default-index https://pypi.org/simple"
         " --index-strategy unsafe-best-match"
         f" --overrides {requirements_file} --requirement {requirements_file}"
-        for name in ("vllm_only", "mcore_vllm")
+        for name in ("vllm_only", "mcore_vllm", "vllm_project")
     ]
     pth_files = sorted(venv_dir.glob("*/site/nemo_rl_venv_override.pth"))
     assert pth_files == [venv_dir / "vllm_only/site/nemo_rl_venv_override.pth"]
@@ -102,5 +105,5 @@ def test_file_for_missing_extra_fails(tmp_path):
     result, _, uv_log = _run(tmp_path, {"sglang.txt": "triton==3.9.0\n"})
 
     assert result.returncode != 0
-    assert "no venv has the sglang extra" in result.stderr
+    assert "no venv has the sglang extra or project" in result.stderr
     assert not uv_log.exists()

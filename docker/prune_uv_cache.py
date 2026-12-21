@@ -15,6 +15,9 @@
 
 """Prune uv's cache down to what uv.lock still pins.
 
+``--lock`` may be given more than once (the root uv.lock and packages/vllm/uv.lock):
+an entry is kept if any of the locks pins it.
+
 uv.lock pins one version (or one git commit) per package across the WHOLE
 project -- every extra, installed in this build or not. uv's cache is
 append-only: `uv sync` downloads what a build needs and never removes a version
@@ -237,7 +240,13 @@ def prune(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--lock", type=Path, required=True, help="Path to uv.lock")
+    parser.add_argument(
+        "--lock",
+        type=Path,
+        action="append",
+        required=True,
+        help="Path to a uv.lock whose pins are kept; repeat to keep every lock's",
+    )
     parser.add_argument(
         "--cache-dir", type=Path, required=True, help="UV_CACHE_DIR to prune"
     )
@@ -254,22 +263,28 @@ def main() -> int:
     parser.add_argument("--min-keep", type=int, default=100)
     args = parser.parse_args()
 
-    if not args.lock.is_file():
-        print(f"error: {args.lock} does not exist", file=sys.stderr)
-        return 1
+    for lock in args.lock:
+        if not lock.is_file():
+            print(f"error: {lock} does not exist", file=sys.stderr)
+            return 1
     if not args.cache_dir.is_dir():
         print(f"error: {args.cache_dir} does not exist", file=sys.stderr)
         return 1
 
-    versions, shas = load_lock(args.lock)
-    if len(versions) < args.min_keep:
-        print(
-            f"error: only parsed {len(versions)} pinned packages from {args.lock} "
-            f"(expected at least {args.min_keep}) -- refusing to prune, "
-            "uv.lock's format may have changed in a way this script doesn't understand",
-            file=sys.stderr,
-        )
-        return 1
+    versions: set[tuple[str, str]] = set()
+    shas: set[str] = set()
+    for lock in args.lock:
+        lock_versions, lock_shas = load_lock(lock)
+        if len(lock_versions) < args.min_keep:
+            print(
+                f"error: only parsed {len(lock_versions)} pinned packages from {lock} "
+                f"(expected at least {args.min_keep}) -- refusing to prune, "
+                "uv.lock's format may have changed in a way this script doesn't understand",
+                file=sys.stderr,
+            )
+            return 1
+        versions |= lock_versions
+        shas |= lock_shas
 
     entries_removed, archives_removed = prune(
         args.cache_dir, versions, shas, dry_run=args.dry_run, verbose=args.verbose
@@ -278,7 +293,7 @@ def main() -> int:
     print(
         f"{verb} {entries_removed} stale cache entries and {archives_removed} "
         f"orphaned archives (kept {len(versions)} packages and {len(shas)} git "
-        f"commits pinned in {args.lock})"
+        f"commits pinned in {', '.join(str(lock) for lock in args.lock)})"
     )
     return 0
 

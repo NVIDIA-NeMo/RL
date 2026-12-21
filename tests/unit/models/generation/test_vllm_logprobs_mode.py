@@ -213,7 +213,7 @@ def test_processed_logprobs_matches_manual_computation():
     - Both vLLM and HF use float32 for consistent numerical precision
     - Validates our apply_top_k_top_p implementation matches vLLM exactly
 
-    Note: Run with: uv run --extra vllm --group test pytest ... --vllm-only
+    Note: Run with: uv run --project packages/vllm --group test pytest ... --vllm-only
     """
     import os
 

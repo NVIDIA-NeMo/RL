@@ -96,7 +96,7 @@ TensorRT-LLM does not build on that base image yet, hence `SKIP_TRTLLM_BUILD=1`.
 
 | File | Venvs it changes | What it installs |
 |---|---|---|
-| `vllm.txt` | venvs with the `vllm` extra | The locked vLLM on torch 2.15.0 built for CUDA 13.4, with matching torchvision, torchaudio and Triton, and the repository's cuBLAS |
+| `vllm.txt` | the vLLM worker venvs, built from `packages/vllm` | The locked vLLM on torch 2.15.0 built for CUDA 13.4, with matching torchvision, torchaudio and Triton, and the repository's cuBLAS |
 | `mcore.txt` | venvs with the `mcore` extra | Triton 3.9.0, the flash-linear-attention release that supports it, and the CUDA 13.4 run-time compiler (NVRTC) |
 | `automodel.txt` | venvs with the `automodel` extra | Triton 3.9.0, the flash-linear-attention release that supports it, and the CUDA 13.4 run-time compiler (NVRTC) |
 
@@ -106,13 +106,13 @@ Rules for a requirements file:
 - **Torch with its companions.** Override torch together with torchvision and torchaudio: torchaudio refuses to import next to a torch built for a different CUDA version.
 - **Training venvs keep the locked torch.** The compiled training extensions are built against it, so `mcore.txt` and `automodel.txt` hold only packages that do not link to torch.
 
-The build fails when the directory has no `<extra>.txt` file, or when a file names an extra that no venv has.
+A file applies to the venvs with that extra, or to the venvs built from `packages/<name>` (so `vllm.txt` reaches the vLLM workers). The build fails when the directory has no `<extra>.txt` file, or when a file matches no venv.
 
 Packages come from PyPI. A file can add indexes with `--extra-index-url` lines, as `vllm.txt` does.
 
 When an overridden venv has a Triton wheel with its own `ptxas-blackwell`, the build also sets `TRITON_PTXAS_BLACKWELL_PATH` to it for that venv (through a `.pth` file, unless the variable is already set). Otherwise flashinfer points Triton at the base image's `ptxas`, which can be too old for the GPU the overridden torch targets.
 
-The overridden venvs no longer match `uv.lock`. Anything that re-syncs a worker venv from the lock restores the locked packages: `NRL_FORCE_REBUILD_VENVS=true`, `nemo_rl/utils/prefetch_venvs.py`, or a `uv sync` / `uv run` with `UV_PROJECT_ENVIRONMENT` set to that venv. A `NEMO_RL_VENV_DIR` that points away from the prebuilt venvs builds new venvs from the lock. A plain `uv sync` or `uv run --extra vllm` in the container changes only `/opt/nemo_rl_venv`, which the overrides do not touch.
+The overridden venvs no longer match their lock (`uv.lock`, or `packages/vllm/uv.lock` for the vLLM venvs). Anything that re-syncs a worker venv from the lock restores the locked packages: `NRL_FORCE_REBUILD_VENVS=true`, `nemo_rl/utils/prefetch_venvs.py`, or a `uv sync` / `uv run` with `UV_PROJECT_ENVIRONMENT` set to that venv. A `NEMO_RL_VENV_DIR` that points away from the prebuilt venvs builds new venvs from the lock. A plain `uv sync` or `uv run` in the container changes only `/opt/nemo_rl_venv`, which the overrides do not touch.
 
 ## Stripping the uv Cache
 
