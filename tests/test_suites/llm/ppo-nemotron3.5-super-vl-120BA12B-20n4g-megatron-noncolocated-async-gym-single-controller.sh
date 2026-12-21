@@ -47,7 +47,7 @@ export NRL_MEGATRON_CHECKPOINT_DIR="${NRL_MEGATRON_CHECKPOINT_DIR:-$CKPT_DIR/ini
 
 # Preserve all 20 critic-only steps and exercise five policy updates and refits.
 # This smoke checks training health without retaining multi-terabyte checkpoints.
-uv run examples/run_grpo_single_controller.py \
+uv run examples/run_single_controller.py \
     --config "$CONFIG_PATH" \
     ppo.max_num_steps=$MAX_STEPS \
     logger.log_dir="$LOG_DIR" \

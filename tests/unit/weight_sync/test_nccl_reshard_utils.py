@@ -314,6 +314,32 @@ def test_check_nccl_reshard_refit_support_rejects_invalid_config(
 
 
 @pytest.mark.parametrize(
+    ("policy_update", "generation_update", "expected_violation"),
+    [
+        ({"quant_cfg": "NVFP4_DEFAULT_CFG"}, {}, "policy.quant_cfg must be null"),
+        (
+            {},
+            {"quant_cfg": "NVFP4_DEFAULT_CFG"},
+            "policy.generation.quant_cfg must be null",
+        ),
+    ],
+)
+def test_check_nccl_reshard_refit_support_rejects_modelopt_fake_quant(
+    policy_update: dict[str, object],
+    generation_update: dict[str, object],
+    expected_violation: str,
+) -> None:
+    config = _valid_nccl_reshard_config()
+    config.policy.update(policy_update)
+    config.policy["generation"].update(generation_update)
+
+    with pytest.raises(ValueError) as exc_info:
+        check_nccl_reshard_refit_support(config)
+
+    assert expected_violation in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
     ("train_fp8_cfg", "generation_fp8_cfg"),
     [
         ({"enabled": False}, {"enabled": False}),

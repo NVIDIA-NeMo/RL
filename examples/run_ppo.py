@@ -15,15 +15,16 @@
 import argparse
 import os
 import pprint
+from typing import Any, cast
 
 from omegaconf import OmegaConf
 
 from nemo_rl.algorithms.ppo import MasterConfig, async_ppo_train, ppo_train, setup
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.data.utils import setup_response_data
 from nemo_rl.distributed.virtual_cluster import init_ray
 from nemo_rl.models.generation import configure_generation_config
-from nemo_rl.models.generation.interfaces import GenerationInterface
 from nemo_rl.telemetry.setup import init_telemetry_driver, shutdown_telemetry
 from nemo_rl.utils.config import (
     load_config,
@@ -31,7 +32,6 @@ from nemo_rl.utils.config import (
     register_omegaconf_resolvers,
 )
 from nemo_rl.utils.logger import get_next_experiment_dir
-from nemo_rl.utils.outdated_config_checks import check_outdated_config
 
 
 def parse_args() -> tuple[argparse.Namespace, list[str]]:
@@ -45,49 +45,6 @@ def parse_args() -> tuple[argparse.Namespace, list[str]]:
     args, overrides = parser.parse_known_args()
 
     return args, overrides
-
-
-def _validate_async_ppo_config(
-    config: MasterConfig, policy_generation: GenerationInterface | None
-) -> None:
-    """Validate Async PPO requirements and unsupported features."""
-    generation_config = config.policy["generation"]
-    backend = generation_config.get("backend") if generation_config else None
-    vllm_config = generation_config.get("vllm_cfg") if generation_config else None
-    async_engine = bool(vllm_config and vllm_config.get("async_engine"))
-    if backend != "vllm" or not async_engine:
-        raise ValueError(
-            "Async PPO requires policy.generation.backend=vllm and "
-            "policy.generation.vllm_cfg.async_engine=true"
-        )
-    if not config.loss_fn.use_importance_sampling_correction:
-        raise ValueError(
-            "Async PPO requires loss_fn.use_importance_sampling_correction=true"
-        )
-    if config.loss_fn.force_on_policy_ratio:
-        raise ValueError("Async PPO requires loss_fn.force_on_policy_ratio=false")
-    if generation_config["colocated"]["enabled"]:
-        raise ValueError("Async PPO requires non-colocated generation")
-    if config.ppo.max_num_epochs != -1:
-        raise NotImplementedError(
-            "Async PPO does not support an epoch limit; set "
-            "ppo.max_num_epochs=-1 and use ppo.max_num_steps to control "
-            "training length"
-        )
-
-    unsupported_features = {
-        "Dynamic sampling": config.ppo.use_dynamic_sampling,
-        "Reward scaling": config.ppo.reward_scaling.enabled,
-        "Reward shaping": config.ppo.reward_shaping.enabled,
-        "Multiple dataloaders": config.data["use_multiple_dataloader"],
-        "NeMo Gym rollout": bool(config.env.get("should_use_nemo_gym")),
-        "FP8 KV-scale synchronization": bool(
-            getattr(policy_generation, "requires_kv_scale_sync", False)
-        ),
-    }
-    for feature, enabled in unsupported_features.items():
-        if enabled:
-            raise NotImplementedError(f"{feature} is not supported with async PPO")
 
 
 def main() -> None:
@@ -108,34 +65,11 @@ def main() -> None:
         print(f"Overrides: {overrides}")
         config = parse_hydra_overrides(config, overrides)
 
-    config = OmegaConf.to_container(config, resolve=True)
-    check_outdated_config(config)
-    config = MasterConfig.model_validate(config)
+    config = cast(dict[str, Any], OmegaConf.to_container(config, resolve=True))
+    config = validate_config(
+        config, entrypoint=EntryPoint.PPO, config_type=MasterConfig
+    )
     print("Applied CLI overrides")
-
-    if config.ppo.async_ppo is None:
-        raise ValueError(
-            "ppo.async_ppo: null is only supported by run_grpo_single_controller.py; "
-            "the legacy PPO entrypoint requires the block."
-        )
-    if config.ppo.value_training_mode != "whole_batch":
-        raise ValueError(
-            "ppo.value_training_mode=split is only supported by the "
-            "SingleController PPO entrypoint (run_grpo_single_controller.py); "
-            "the legacy PPO entrypoint requires whole_batch."
-        )
-    if config.ppo.masked_reward_policy != "exclude":
-        raise ValueError(
-            "ppo.masked_reward_policy=include is only supported by the "
-            "SingleController PPO entrypoint (run_grpo_single_controller.py)."
-        )
-    privilege_cfg = config.value.get("privileged_value")
-    if privilege_cfg is not None and privilege_cfg.enabled:
-        raise ValueError(
-            "value.privileged_value is only supported by "
-            "run_grpo_single_controller.py; the legacy PPO entrypoint would train "
-            "a blind critic."
-        )
 
     # Print config
     print("Final config:")
@@ -157,9 +91,6 @@ def main() -> None:
 
         # setup tokenizer
         tokenizer = get_tokenizer(config.policy["tokenizer"])
-        assert config.policy["generation"] is not None, (
-            "A generation config is required for PPO"
-        )
         config.policy["generation"] = configure_generation_config(
             config.policy["generation"], tokenizer
         )
@@ -187,13 +118,8 @@ def main() -> None:
             master_config,
         ) = setup(config, tokenizer, dataset, val_dataset)
 
-        async_config = config.ppo.async_ppo
-        async_ppo_enabled = async_config.enabled
-        if async_ppo_enabled:
-            _validate_async_ppo_config(config, policy_generation)
-
         with checkpointer:
-            if async_ppo_enabled:
+            if config.ppo.async_ppo is not None and config.ppo.async_ppo.enabled:
                 print("🚀 Running asynchronous PPO training")
                 async_ppo_train(
                     policy,

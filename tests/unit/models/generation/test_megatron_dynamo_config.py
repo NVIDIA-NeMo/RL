@@ -18,6 +18,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.generation import check_generation
 from nemo_rl.models.generation import (
     configure_generation_config,
     resolve_generation_class,
@@ -31,7 +33,6 @@ from nemo_rl.models.generation.megatron.dynamo_config import (
     engine_width,
     engine_widths,
     plan_megatron_engines,
-    reject_megatron_dynamo_outside_single_controller,
     role_overrides,
     validate_megatron_dynamo_generation,
 )
@@ -207,8 +208,10 @@ def test_engines_take_their_width_from_the_policy_layout() -> None:
             {"prefill": 1, "decode": 8},
             17,
         ),
+        # A role's EP counts toward its own width only.
+        ({}, {"expert_model_parallel_size": 4}, {"prefill": 2, "decode": 4}, 10),
     ],
-    ids=["prefill_tp4", "decode_pp2", "both"],
+    ids=["prefill_tp4", "decode_pp2", "both", "decode_ep4"],
 )
 def test_prefill_and_decode_may_differ_in_layout(
     prefill, decode, expected_widths, roles_for_gpus
@@ -244,28 +247,96 @@ def test_plan_megatron_engines_lists_each_engine_in_replica_order() -> None:
         plan_megatron_engines(policy, 12)
 
 
+def test_experts_wider_than_tp_size_every_engine_and_its_nvlink_span() -> None:
+    """TP 1 / EP 2: every engine holds the 2-rank expert grid, so placement
+    hands out 2 GPUs per engine and keeps each engine inside one NVLink domain."""
+    generation = _megatron_config()
+    generation["mcore_generation_config"].update(
+        {"tensor_model_parallel_size": 1, "expert_model_parallel_size": 2}
+    )
+    policy = _policy(generation)
+    # Replica: 1 prefill + 2 decode engines of 2 GPUs = 6 GPUs; 12 hold two.
+    roles, widths = plan_megatron_engines(policy, 12)
+    assert roles == ["prefill", "decode", "decode"] * 2
+    assert widths == [2, 2, 2] * 2
+    assert MegatronGeneration.nvlink_domain_span(policy) == 2  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match=r"replica width 6 GPUs .* 8 inference GPUs"):
+        plan_megatron_engines(policy, 8)
+
+
+def test_each_role_builds_its_engines_with_its_own_expert_grid() -> None:
+    """Shared TP 1 / EP 2; prefill overrides to EP 4 / ETP 2 and decode down to
+    EP 1: each role's dedicated inference layout carries its own EP and ETP."""
+    generation = _megatron_config(
+        prefill_engine={
+            "expert_model_parallel_size": 4,
+            "expert_tensor_parallel_size": 2,
+        },
+        decode_engine={"expert_model_parallel_size": 1},
+    )
+    generation["mcore_generation_config"].update(
+        {"tensor_model_parallel_size": 1, "expert_model_parallel_size": 2}
+    )
+    policy = _policy(generation)
+
+    for role, ep, etp in (("prefill", 4, 2), ("decode", 1, 1)):
+        layout = merged_inference_megatron_cfg(
+            policy,  # type: ignore[arg-type]
+            overrides=role_overrides(generation, role),
+        )
+        assert layout["expert_model_parallel_size"] == ep
+        assert layout["expert_tensor_parallel_size"] == etp
+    # Replica: one 8-GPU prefill engine (ETP 2 x EP 4) + two 1-GPU decode engines.
+    roles, widths = plan_megatron_engines(policy, 10)
+    assert roles == ["prefill", "decode", "decode"]
+    assert widths == [8, 1, 1]
+
+
+def test_a_role_expert_tp_override_still_refuses_inference_optimized_etp() -> None:
+    """inference_optimized MoE layers have no expert TP, per role as for the shared layout."""
+    generation = _megatron_config(
+        decode_engine={"expert_tensor_parallel_size": 2},
+    )
+    generation["mcore_generation_config"].update(
+        {"transformer_impl": "inference_optimized", "sequence_parallel": True}
+    )
+    policy = _policy(generation)
+
+    assert engine_width(policy, "prefill") == 2
+    with pytest.raises(ValueError, match="expert_tensor_parallel_size=1"):
+        engine_width(policy, "decode")
+
+
 @pytest.mark.parametrize(
-    ("layout", "decode", "match"),
+    ("layout", "decode", "expected"),
     [
         pytest.param(
             {"tensor_model_parallel_size": 4, "expert_model_parallel_size": 2},
             {},
-            None,
+            {"prefill": 4, "decode": 4},
             id="tp4_holds_ep2",
         ),
+        # Experts wider than TP: the engine grows to hold the expert grid and
+        # runs attention data-parallel over the extra ranks.
         pytest.param(
-            {"tensor_model_parallel_size": 1, "expert_model_parallel_size": 4},
+            {"tensor_model_parallel_size": 1, "expert_model_parallel_size": 2},
             {},
-            "expert_model_parallel_size=4",
-            id="ep_wider_than_the_engine",
+            {"prefill": 2, "decode": 2},
+            id="tp1_ep2",
+        ),
+        pytest.param(
+            {"tensor_model_parallel_size": 2, "expert_model_parallel_size": 8},
+            {},
+            {"prefill": 8, "decode": 8},
+            id="tp2_ep8",
         ),
         # Checked per role: a decode override that shrinks TP below the expert
-        # grid fails naming the role, while the prefill side stays valid.
+        # grid keeps the decode engine as wide as its experts.
         pytest.param(
             {"tensor_model_parallel_size": 4, "expert_model_parallel_size": 2},
             {"tensor_model_parallel_size": 1},
-            r"decode engines .*mcore_generation_config\.decode_engine",
-            id="decode_override_too_narrow",
+            {"prefill": 4, "decode": 2},
+            id="decode_override_narrower_than_experts",
         ),
         # Expert TP counts toward the expert grid too, and PP multiplies both grids.
         pytest.param(
@@ -276,24 +347,85 @@ def test_plan_megatron_engines_lists_each_engine_in_replica_order() -> None:
                 "pipeline_model_parallel_size": 2,
             },
             {},
-            "not divisible",
+            {"prefill": 8, "decode": 8},
             id="etp_and_pp",
         ),
     ],
 )
-def test_engine_width_must_hold_the_expert_parallel_grid(layout, decode, match) -> None:
-    """MCore needs the engine's ranks divisible by ETP x EP x PP; refuse otherwise."""
+def test_engine_width_holds_the_dense_and_expert_grids(
+    layout, decode, expected
+) -> None:
+    """An engine spans the wider of TP x PP x CP and ETP x EP x PP."""
     generation = _megatron_config(decode_engine=decode)
     generation["mcore_generation_config"].update(layout)
     policy = _policy(generation)
 
-    if decode:
-        assert engine_width(policy, "prefill") == 4
-    if match is None:
-        assert engine_widths(policy) == {"prefill": 4, "decode": 4}
-    else:
-        with pytest.raises(ValueError, match=match):
-            engine_widths(policy)
+    assert engine_width(policy, "prefill") == expected["prefill"]
+    assert engine_widths(policy) == expected
+
+
+@pytest.mark.parametrize(
+    ("layout", "decode", "match"),
+    [
+        # Width 3 is not divisible by TP 2, so MCore would refuse it at model build.
+        pytest.param(
+            {"tensor_model_parallel_size": 2, "expert_model_parallel_size": 3},
+            {},
+            r"prefill engines .*\(2\) .*\(3\) to divide the other",
+            id="tp2_ep3",
+        ),
+        pytest.param(
+            {"tensor_model_parallel_size": 4, "expert_model_parallel_size": 3},
+            {},
+            r"prefill engines .*\(4\) .*\(3\) to divide the other",
+            id="tp4_ep3",
+        ),
+        # Checked per role: only the decode override breaks the nesting.
+        pytest.param(
+            {"tensor_model_parallel_size": 4, "expert_model_parallel_size": 2},
+            {"expert_model_parallel_size": 3},
+            r"decode engines .*mcore_generation_config\.decode_engine",
+            id="decode_override_does_not_nest",
+        ),
+    ],
+)
+def test_engine_width_refuses_grids_that_do_not_nest(layout, decode, match) -> None:
+    """Grids that do not nest are refused at setup, naming the config key."""
+    generation = _megatron_config(decode_engine=decode)
+    generation["mcore_generation_config"].update(layout)
+    policy = _policy(generation)
+
+    with pytest.raises(ValueError, match=match):
+        engine_widths(policy)
+
+
+@pytest.mark.parametrize(
+    ("layout", "decode", "match"),
+    [
+        pytest.param(
+            {"tensor_model_parallel_size": 1, "expert_tensor_parallel_size": 2},
+            {},
+            r"prefill engines .*expert_model_parallel_size=1",
+            id="tp1_etp2_ep1",
+        ),
+        pytest.param(
+            {"tensor_model_parallel_size": 1},
+            {"expert_tensor_parallel_size": 2},
+            r"decode engines .*expert_model_parallel_size=1",
+            id="decode_override_etp2_ep1",
+        ),
+    ],
+)
+def test_engine_width_refuses_an_expert_grid_widened_by_etp_alone(
+    layout, decode, match
+) -> None:
+    """MCore reserves the dummy-forward state slot only for EP > 1, so ETP alone cannot widen an engine."""
+    generation = _megatron_config(decode_engine=decode)
+    generation["mcore_generation_config"].update(layout)
+    policy = _policy(generation)
+
+    with pytest.raises(ValueError, match=match):
+        engine_widths(policy)
 
 
 @pytest.mark.parametrize(
@@ -509,14 +641,17 @@ def test_megatron_generation_refuses_role_layouts_without_dynamo(role_key) -> No
 
 
 @pytest.mark.parametrize("role_key", ["prefill_engine", "decode_engine"])
-def test_legacy_entrypoints_refuse_role_layouts_without_dynamo(role_key) -> None:
+@pytest.mark.parametrize("entrypoint", [EntryPoint.GRPO, EntryPoint.DISTILLATION])
+def test_legacy_entrypoints_refuse_role_layouts_without_dynamo(
+    role_key, entrypoint
+) -> None:
     """Legacy entrypoints never run ``validate_settings``; without this check the
     per-role layouts would be dropped and the run would use the shared layout."""
     generation = _megatron_config(
         dynamo=False, **{role_key: {"tensor_model_parallel_size": 8}}
     )
     with pytest.raises(ValueError, match="ignored without it"):
-        reject_megatron_dynamo_outside_single_controller(generation)
+        check_generation(_master_config(generation), entrypoint=entrypoint)
 
 
 def test_dynamo_cfg_is_the_shared_dynamo_schema() -> None:

@@ -1348,6 +1348,15 @@ class RayWorkerGroup:
         if not self._workers:
             return True
 
+        # Ray is already down (e.g. a __del__ at interpreter exit): the actors died with the
+        # driver, and any Ray call here would auto-reinitialize Ray in a dying process (#4138).
+        if not ray.is_initialized():
+            self._workers = []
+            self._worker_metadata = []
+            self._initializer_pool = {}
+            forget_worker_group_nodes(self.name_prefix)
+            return True
+
         success = True
 
         # First attempt graceful shutdown if cleanup method is provided and force=False
