@@ -38,7 +38,12 @@ run_test fast uv run --no-sync bash ./tests/functional/grpo_sglang_sync.sh
 run_test fast uv run --no-sync bash ./tests/functional/grpo_sglang_async.sh
 run_test env EXPECT=survival uv run --no-sync bash ./tests/functional/grpo_sglang_fault_tolerance_chaos.sh
 run_test env EXPECT=bounded_failure uv run --no-sync bash ./tests/functional/grpo_sglang_fault_tolerance_chaos.sh
-run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_single_controller_sglang.sh
+# Fault tolerance on, so the controller actor runs the monitor. It probes every 2 s from
+# the start, as in the chaos tests: at the 60 s defaults a 2-step run may never probe.
+run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_single_controller_sglang.sh \
+    policy.generation.sglang_cfg.sglang_fault_tolerance_config.use_fault_tolerance=true \
+    policy.generation.sglang_cfg.sglang_fault_tolerance_config.rollout_health_check_interval=2 \
+    policy.generation.sglang_cfg.sglang_fault_tolerance_config.rollout_health_check_first_wait=0
 run_test fast uv run --no-sync bash ./tests/functional/automodel_sc_sglang_smoke.sh
 # The SingleController chaos test needs 3 GPUs (1 trainer + 2 engines) and self-skips
 # below that, so a pass on a 2-GPU runner says nothing about it.
