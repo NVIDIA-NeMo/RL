@@ -542,9 +542,11 @@ def test_finalize_group_counts_output_cap_stops_as_truncated(
 
 def test_finalize_group_counts_root_reasons(tq_client, partitions):
     group_id = "grp_roots"
-    rollout_ids = [f"{group_id}_g0", f"{group_id}_g1"]
+    # Two matching roots distinguish their sum from either root alone.
+    reasons = ["first_call", "no_prefix_match", "no_prefix_match"]
+    rollout_ids = [f"{group_id}_g{i}" for i in range(len(reasons))]
     receipts = []
-    for rollout_id, reason in zip(rollout_ids, ["first_call", "no_prefix_match"]):
+    for rollout_id, reason in zip(rollout_ids, reasons, strict=True):
         receipt, expected = _stage_fixture(
             tq_client, "worked_example", rollout_id=rollout_id
         )
@@ -558,18 +560,18 @@ def test_finalize_group_counts_root_reasons(tq_client, partitions):
         group_id,
         rollout_ids,
         receipts,
-        [1.0, 0.0],
-        mask_sample=[True, True],
+        [1.0, 0.0, 0.0],
+        mask_sample=[True, True, True],
         fallback_weight_version=9,
         prompt_idx=3,
         loss_multiplier=1.0,
     )
     metrics = finalized.metrics
     assert metrics["finalize/root_reason_first_call_count"] == 1.0
-    assert metrics["finalize/root_reason_no_prefix_match_count"] == 1.0
+    assert metrics["finalize/root_reason_no_prefix_match_count"] == 2.0
     assert metrics["finalize/root_reason_ambiguous_candidate_count"] == 0.0
     assert metrics["finalize/rerooted_tokens"] == float(
-        receipts[1]["manifest"][0]["delta_len"]
+        sum(receipt["manifest"][0]["delta_len"] for receipt in receipts[1:])
     )
     # A continuation row carries no reason and lands in no bucket.
     assert not [key for key in metrics if "root_reason_None" in key]

@@ -6,7 +6,9 @@ Capture diagnostics report why calls start new roots and count tokens in non-fir
 
 ## Measuring roots
 
-With token capture enabled, these metrics are computed per prompt group from its captured manifest calls, with or without the interface. Training logs report their mean over consumed groups with a nonempty manifest, not training-step totals; groups without captured calls are omitted. Calls with no recorded root reason enter neither a reason bucket nor the rerooted-token sum.
+With token capture enabled, these metrics are available with or without the interface. Training logs average each metric over consumed prompt groups with at least one captured call. Calls without a recorded reason contribute to neither metric.
+
+With Forest disabled (the default), Gym usually leaves the reason unset, so a group can have roots and still show zero in every bucket. A match on another model server can produce `model_server_changed`. With `token_capture.forest.enabled: true`, Gym uses source history and records reasons such as `first_call` and `no_prefix_match`.
 
 | Metric | Meaning |
 | --- | --- |
