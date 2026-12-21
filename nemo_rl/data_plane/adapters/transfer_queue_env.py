@@ -34,6 +34,9 @@ import sys
 from typing import TYPE_CHECKING
 
 from nemo_rl.utils.nixl import (
+    NIXL_UCX_TLS as NIXL_UCX_TLS,
+)
+from nemo_rl.utils.nixl import (
     configure_nixl_ucx_env as configure_nixl_ucx_env,
 )
 from nemo_rl.utils.nixl import (

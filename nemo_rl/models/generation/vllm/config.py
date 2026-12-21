@@ -112,6 +112,7 @@ class VllmSpecificArgs(TypedDict):
         "auto", "fp8", "fp8_e4m3", "fp8_ds_mla", "fp8_per_token_head"
     ]
     enforce_eager: NotRequired[bool]
+    enable_prefix_caching: NotRequired[bool | None]
     enable_return_routed_experts: NotRequired[bool]
     # Collect vLLM request, cache, and cumulative token counters in a model-owner
     # background thread for performance diagnostics.

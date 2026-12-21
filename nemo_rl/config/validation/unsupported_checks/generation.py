@@ -48,11 +48,25 @@ def _check_vllm_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None
     # resolve config
     generation = cast("VllmConfig", generation)
     vllm = generation["vllm_cfg"]
+    policy = get_policy_config(config)
+    router_replay = policy.get("router_replay") if policy is not None else None
     async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
     if entrypoint == EntryPoint.EVAL:
         path = "generation"
     else:
         path = "policy.generation"
+
+    # router replay
+    if (
+        router_replay
+        and router_replay["enabled"]
+        and vllm.get("enable_prefix_caching") is False
+    ):
+        raise_unsupported_feature(
+            feature=f"{path}.vllm_cfg.enable_prefix_caching=false",
+            condition="using router replay with vLLM generation",
+            suggestion=f"set {path}.vllm_cfg.enable_prefix_caching=true.",
+        )
 
     # real_quant
     if generation.get("real_quant") and entrypoint == EntryPoint.PPO:

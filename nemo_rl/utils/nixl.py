@@ -26,6 +26,9 @@ log = logging.getLogger(__name__)
 # UCX transport names that carry bytes off the host over RDMA verbs.
 _RDMA_TLS_PREFIXES = ("rc", "dc", "ud", "ib")
 
+# The UCX transports every NIXL user here needs: rc for RDMA, cuda_copy/cuda_ipc for GPU memory.
+NIXL_UCX_TLS = "rc,cuda_copy,cuda_ipc,self,sm"
+
 
 class TransportPolicyError(RuntimeError):
     """UCX is configured so that NIXL could move bytes over TCP sockets.
@@ -156,7 +159,7 @@ def configure_nixl_ucx_env(*, reason: str = "NIXL data plane") -> None:
     except TransportPolicyError:
         if tls:
             log.warning("Replacing UCX_TLS=%s: %s requires RDMA/CUDA", tls, reason)
-        os.environ["UCX_TLS"] = "rc,cuda_copy,cuda_ipc,self,sm"
+        os.environ["UCX_TLS"] = NIXL_UCX_TLS
     devs = os.environ.get("UCX_NET_DEVICES", "all").split(",")
     if devs != ["all"] and any(d and ":" not in d for d in devs):
         log.warning(

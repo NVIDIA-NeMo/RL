@@ -77,6 +77,7 @@ from nemo_rl.models.automodel.router_replay import (
     microbatch_replay_context,
 )
 from nemo_rl.models.policy import PolicyConfig
+from nemo_rl.utils.r3_trace import r3_trace_enabled, trace_train_replay_coverage
 from nemo_rl.utils.sequence_lengths import to_cpu_int_tuple
 
 # Union type for any post-processing function
@@ -604,6 +605,8 @@ def automodel_forward_backward(
     else:
         capture_ctx = nullcontext()
 
+    should_trace_replay = not forward_only and r3_trace_enabled()
+    replay_counts: list[torch.Tensor] = []
     with capture_ctx:
         for mb_idx, processed_mb in enumerate(data_iterator):
             # Call optional callback at start of microbatch
@@ -620,10 +623,10 @@ def automodel_forward_backward(
             )
 
             replay_context = microbatch_replay_context(
-                router_replay_gates, processed_mb
+                router_replay_gates, processed_mb, cp_sharder=prepared.cp_sharder
             )
             with (
-                replay_context,
+                replay_context as keep_live,
                 prepared.model_context_factory(),
                 autocast_context_factory(),
             ):
@@ -664,8 +667,13 @@ def automodel_forward_backward(
                         )
                         loss.backward()
 
+            if should_trace_replay and keep_live is not None and not is_dummy:
+                replay_counts.append(keep_live.numel() - keep_live.sum())
+
             results.append((result, metrics))
 
+    if replay_counts:
+        trace_train_replay_coverage(int(torch.stack(replay_counts).sum()))
     return results
 
 
