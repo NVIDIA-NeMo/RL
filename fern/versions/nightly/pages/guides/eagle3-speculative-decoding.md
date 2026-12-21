@@ -67,7 +67,7 @@ policy:
 ```
 
 > [!NOTE]
-> This config enables online draft training on the Megatron backend; it does not support context parallelism yet. Set `policy.megatron_cfg.enabled=true`, `policy.automodel_cfg.enabled=false`, and `policy.megatron_cfg.context_parallel_size=1`. Sequence packing (`policy.sequence_packing.enabled=true`) is supported. For the Automodel backend, see the [Automodel speculative decoding guide](/guides/automodel-speculative-decoding).
+> This config enables online draft training on the Megatron backend; it does not support context parallelism yet. Set `policy.megatron_cfg.enabled=true`, `policy.automodel_cfg.enabled=false`, and `policy.megatron_cfg.context_parallel_size=1`. For sequence packing, set `policy.draft.ttt_steps=1`. For the Automodel backend, see the [Automodel speculative decoding guide](/guides/automodel-speculative-decoding).
 
 ## How It Works
 
@@ -156,6 +156,14 @@ $$
 
 where `lambda` is `policy.draft.loss_weight`.
 
+### Multi-pass TTT
+
+Megatron trains the EAGLE-3 draft at three speculative positions by default. Set `policy.draft.ttt_steps` to the number of positions you want to train. For each later prediction, the draft consumes its previous hidden state. Pass `d` has weight `policy.draft.ttt_step_loss_decay ** (d - 1)`. The default decay of `1.0` gives each valid prediction equal weight.
+
+Use `train/draft_loss_pass_1`, `train/draft_loss_pass_2` and subsequent metrics to check each position. `train/draft_loss` averages all passes using their weighted valid-token counts.
+
+Multi-pass training requires the batched training API, FlashAttention 2.x (2.7 or newer), context parallel size 1, sequence packing off and sequence parallelism off. Set `policy.draft.ttt_steps=1` for single-pass training, including packed or split-step runs.
+
 ## Important Knobs
 
 - `policy.draft.enabled`: attach and train the Eagle draft model
@@ -172,4 +180,4 @@ where `lambda` is `policy.draft.loss_weight`.
   `total_loss` is only emitted when the draft loss wrapper is active.
 - Resume checkpoints include the nested draft model state when `policy.draft.enabled=true`.
 - If speculative decoding is enabled without trainer-owned draft weights, vLLM must load real draft weights at startup. When the trainer owns the draft model, the first refit pushes both policy and draft parameters.
-- Online draft training supports `policy.sequence_packing.enabled=true`; it does not currently support `policy.megatron_cfg.context_parallel_size > 1`, and the packed path additionally requires `policy.megatron_cfg.pipeline_model_parallel_size = 1`.
+- Single-pass training supports sequence packing with `policy.megatron_cfg.pipeline_model_parallel_size=1`. Online draft training requires `policy.megatron_cfg.context_parallel_size=1`.
