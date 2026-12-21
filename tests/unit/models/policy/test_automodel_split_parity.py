@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Two-GPU AutoModel split-API parity, paired with MCore's split parity suite.
+"""Multi-GPU AutoModel split-API parity, paired with MCore's split parity suite.
 
 Runs the same GRPO batches through ``Policy.train()`` and through the
 ``begin_train_step`` / ``train_microbatch`` / ``finish_train_step`` path on two
@@ -33,11 +33,14 @@ pytest.importorskip("nemo_automodel")
 
 from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
 from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.data_plane.column_io import kv_first_write, write_columns
+from nemo_rl.data_plane.preshard import shard_meta_for_dp
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
 from nemo_rl.models.generation import configure_generation_config
+from nemo_rl.models.policy import PytorchOptimizerConfig
 from nemo_rl.models.policy.lm_policy import Policy
-from nemo_rl.models.policy.tq_policy import _aggregate_train_results
+from nemo_rl.models.policy.tq_policy import TQPolicy, _aggregate_train_results
 from tests.unit.models.policy.test_automodel_worker import create_test_config
 
 pytestmark = pytest.mark.automodel
@@ -85,8 +88,14 @@ def _make_policy(
     *,
     expert_parallel_size: int,
     logprob_chunk_size: int | None,
+    context_parallel_size: int = 1,
     precision: str = "bfloat16",
     torch_moe: bool = False,
+    dynamic_batching: bool = False,
+    batch_size: int = 4,
+    sequence_length: int = SEQ_LEN,
+    sequence_length_round: int = 4,
+    optimizer: PytorchOptimizerConfig | None = None,
 ) -> tuple[Policy, RayVirtualCluster]:
     cluster = RayVirtualCluster(
         name=cluster_name,
@@ -96,8 +105,13 @@ def _make_policy(
         max_colocated_worker_groups=1,
     )
     config = create_test_config(
-        model_name, precision=precision, expert_parallel_size=expert_parallel_size
+        model_name,
+        cp=context_parallel_size,
+        precision=precision,
+        expert_parallel_size=expert_parallel_size,
     )
+    if optimizer is not None:
+        config["optimizer"] = optimizer
     automodel_cfg = config["automodel_cfg"]
     if expert_parallel_size == 1:
         # Shipped dense recipes omit the key; setup treats that as EP=1.
@@ -127,28 +141,55 @@ def _make_policy(
         "CUBLAS_WORKSPACE_CONFIG": ":4096:8",
         "NVTE_ALLOW_NONDETERMINISTIC_ALGO": "0",
     }
-    # Automodel SC rejects dynamic batching, so both paths use fixed microbatches.
-    config["dynamic_batching"]["enabled"] = False
+    config["dynamic_batching"].update(
+        enabled=dynamic_batching,
+        train_mb_tokens=sequence_length,
+        logprob_mb_tokens=2 * sequence_length,
+        sequence_length_round=sequence_length_round,
+    )
+    config["train_global_batch_size"] = batch_size
+    config["train_micro_batch_size"] = 2 if dynamic_batching else 1
+    config["make_sequence_length_divisible_by"] = sequence_length_round
     config["logprob_chunk_size"] = logprob_chunk_size
     tokenizer = get_tokenizer(config["tokenizer"])
     config["generation"] = configure_generation_config(config["generation"], tokenizer)
-    policy = Policy(
+    policy_class = TQPolicy if dynamic_batching else Policy
+    extra = (
+        {
+            "dp_cfg": {
+                "enabled": True,
+                "impl": "transfer_queue",
+                "backend": "simple",
+                "claim_meta_poll_interval_s": 0.5,
+                "simple": {"storage_capacity": 1024, "num_storage_units": 1},
+            }
+        }
+        if dynamic_batching
+        else {}
+    )
+    policy = policy_class(
         cluster=cluster,
         config=config,
         tokenizer=tokenizer,
-        init_reference_model=False,
+        init_reference_model=dynamic_batching,
+        **extra,
     )
     return policy, cluster
 
 
-def _make_grpo_batch(batch_size: int) -> BatchedDataDict:
+def _make_grpo_batch(
+    batch_size: int, *, sequence_length: int = SEQ_LEN
+) -> BatchedDataDict:
     """Deterministic batch with ragged lengths, a masked prefix and a masked row."""
     generator = torch.Generator().manual_seed(731)
-    input_ids = torch.randint(100, 1000, (batch_size, SEQ_LEN), generator=generator)
-    lengths = torch.tensor(
-        [SEQ_LEN - 3 * (row % 4) for row in range(batch_size)], dtype=torch.int32
+    input_ids = torch.randint(
+        100, 1000, (batch_size, sequence_length), generator=generator
     )
-    attention_mask = (torch.arange(SEQ_LEN)[None, :] < lengths[:, None]).float()
+    lengths = torch.tensor(
+        [sequence_length - 3 * (row % 4) for row in range(batch_size)],
+        dtype=torch.int32,
+    )
+    attention_mask = (torch.arange(sequence_length)[None, :] < lengths[:, None]).float()
     token_mask = attention_mask.clone()
     token_mask[:, :8] = 0
     sample_mask = torch.ones(batch_size)
@@ -160,7 +201,7 @@ def _make_grpo_batch(batch_size: int) -> BatchedDataDict:
             "attention_mask": attention_mask,
             "token_mask": token_mask,
             "sample_mask": sample_mask,
-            "advantages": torch.randn(batch_size, SEQ_LEN, generator=generator),
+            "advantages": torch.randn(batch_size, sequence_length, generator=generator),
         }
     )
 
@@ -227,8 +268,25 @@ def _dispatch_batch(policy: Policy, data: BatchedDataDict) -> None:
     )
 
 
+def _slice_to_seq_len(data: BatchedDataDict, seq_len: int) -> BatchedDataDict:
+    """Trim sequence-axis tensors to ``seq_len`` to vary sequence lengths across chunks."""
+    trimmed = {}
+    for key, value in data.items():
+        if isinstance(value, torch.Tensor) and value.ndim >= 2:
+            trimmed[key] = value[:, :seq_len].clone()
+        elif key == "input_lengths":
+            trimmed[key] = value.clamp(max=seq_len).clone()
+        else:
+            trimmed[key] = value.clone() if isinstance(value, torch.Tensor) else value
+    return BatchedDataDict(trimmed)
+
+
 def _run_split(
-    policy: Policy, data: BatchedDataDict, *, partial_dispatch: bool = False
+    policy: Policy,
+    data: BatchedDataDict,
+    *,
+    partial_dispatch: bool = False,
+    varying_chunk_seqlen: bool = False,
 ) -> list[dict[str, Any]]:
     """Drive the worker split API the way TQPolicy does, minus the TQ data plane.
 
@@ -241,11 +299,19 @@ def _run_split(
     policy.prepare_for_training()
     results = []
     midpoint = data.size // 2
-    batches = (
-        (data.slice(0, midpoint), data.slice(midpoint, data.size))
-        if partial_dispatch
-        else (data,)
-    )
+    if partial_dispatch:
+        first_chunk = data.slice(0, midpoint)
+        second_chunk = data.slice(midpoint, data.size)
+        if varying_chunk_seqlen:
+            # Trim the first chunk to a shorter aligned length so streaming
+            # dispatches exercise changing sequence lengths under CP=2.
+            first_seq_len = (
+                (int(first_chunk["input_lengths"].max().item()) + 31) // 32
+            ) * 32
+            first_chunk = _slice_to_seq_len(first_chunk, first_seq_len)
+        batches: tuple[BatchedDataDict, ...] = (first_chunk, second_chunk)
+    else:
+        batches = (data,)
     for loss_fn in _loss_fns():
         for step in range(NUM_STEPS):
             for abort in [True, False] if step == 0 else [False]:
@@ -333,7 +399,12 @@ def test_full_batch_split_matches_sync_train(
 
 
 def _assert_step_metrics_match(
-    sync_results, split_results, *, partial_dispatch: bool = False
+    sync_results,
+    split_results,
+    *,
+    partial_dispatch: bool = False,
+    rtol: float = RTOL,
+    atol: float = ATOL,
 ) -> None:
     assert len(split_results) == len(sync_results) == NUM_STEPS * len(_loss_fns())
     for step, (sync_r, split_r) in enumerate(zip(sync_results, split_results)):
@@ -341,8 +412,8 @@ def _assert_step_metrics_match(
             torch.testing.assert_close(
                 split_r[key].float(),
                 sync_r[key].float(),
-                rtol=RTOL,
-                atol=ATOL,
+                rtol=rtol,
+                atol=atol,
                 msg=f"step {step}: {key} diverged "
                 f"(sync={sync_r[key]}, split={split_r[key]})",
             )
@@ -358,7 +429,7 @@ def _assert_step_metrics_match(
             if partial_dispatch:
                 # Partial dispatch changes the sample order when gathering by rank.
                 expected, actual = sorted(expected), sorted(actual)
-            assert actual == pytest.approx(expected, rel=RTOL, abs=ATOL, nan_ok=True), (
+            assert actual == pytest.approx(expected, rel=rtol, abs=atol, nan_ok=True), (
                 f"step {step}: metric {key!r} diverged "
                 f"(sync={sync_mb[key]}, split={split_mb[key]})"
             )
@@ -471,3 +542,291 @@ def test_partial_dispatch_moe_ep2(tiny_moe_model_path) -> None:
         math.isfinite(result["grad_norm"]) and result["grad_norm"] > 0
         for result in results
     )
+
+
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize("expert_parallel_size", [1, 2], ids=["dense", "moe_ep2"])
+def test_full_batch_split_cp2_matches_cp1(request, expert_parallel_size: int) -> None:
+    """Chunked CP=2 matches unchunked CP=1 for dense and MoE/EP full-batch SC."""
+    if torch.cuda.device_count() < NUM_GPUS:
+        pytest.skip("Requires two CUDA GPUs")
+    model_path = str(
+        request.getfixturevalue(
+            "tiny_fp32_model_path"
+            if expert_parallel_size == 1
+            else "tiny_moe_model_path"
+        )
+    )
+    case = f"ep{expert_parallel_size}"
+
+    policy, cluster = _make_policy(
+        model_path,
+        f"automodel-cp1-split-{case}",
+        expert_parallel_size=expert_parallel_size,
+        logprob_chunk_size=None,
+        context_parallel_size=1,
+    )
+    data = _make_grpo_batch(policy.cfg["train_global_batch_size"])
+    try:
+        _add_logprobs(policy, data)
+        cp1_results = _run_split(policy, data)
+    finally:
+        policy.shutdown()
+        cluster.shutdown()
+
+    policy, cluster = _make_policy(
+        model_path,
+        f"automodel-cp2-split-{case}",
+        expert_parallel_size=expert_parallel_size,
+        logprob_chunk_size=16,
+        context_parallel_size=2,
+    )
+    try:
+        cp2_results = _run_split(policy, data)
+    finally:
+        policy.shutdown()
+        cluster.shutdown()
+
+    assert all(result["grad_norm"] > 0 for result in cp1_results)
+    # CP=2 runs on bf16 ring-SDPA (DP=1, CP=2 vs DP=2, CP=1), so allow bf16
+    # accumulation tolerance and sort per-microbatch metrics across DP layouts.
+    _assert_step_metrics_match(
+        cp1_results, cp2_results, partial_dispatch=True, rtol=1e-2, atol=1e-3
+    )
+
+
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize("expert_parallel_size", [1, 2], ids=["dense", "moe_ep2"])
+def test_streaming_split_cp2_matches_full_batch_cp2(
+    request, expert_parallel_size: int
+) -> None:
+    """Streaming SC with CP=2 matches full-batch SC with CP=2 across changing seqlens."""
+    if torch.cuda.device_count() < NUM_GPUS:
+        pytest.skip("Requires two CUDA GPUs")
+    model_path = str(
+        request.getfixturevalue(
+            "tiny_fp32_model_path"
+            if expert_parallel_size == 1
+            else "tiny_moe_model_path"
+        )
+    )
+    case = f"ep{expert_parallel_size}"
+
+    policy, cluster = _make_policy(
+        model_path,
+        f"automodel-cp2-full-{case}",
+        expert_parallel_size=expert_parallel_size,
+        logprob_chunk_size=None,
+        context_parallel_size=2,
+    )
+    data = _make_grpo_batch(policy.cfg["train_global_batch_size"])
+    # Make the first chunk strictly shorter than the second chunk so streaming
+    # dispatches exercise changing sequence lengths under CP=2.
+    midpoint = data.size // 2
+    data["input_lengths"][:midpoint] = torch.tensor(
+        [30, 27][:midpoint], dtype=torch.int32
+    )
+    data["attention_mask"] = (
+        torch.arange(SEQ_LEN)[None, :] < data["input_lengths"][:, None]
+    ).float()
+    data["token_mask"] = data["attention_mask"].clone()
+    data["token_mask"][:, :8] = 0
+    try:
+        _add_logprobs(policy, data)
+        full_results = _run_split(policy, data, partial_dispatch=False)
+    finally:
+        policy.shutdown()
+        cluster.shutdown()
+
+    policy, cluster = _make_policy(
+        model_path,
+        f"automodel-cp2-stream-{case}",
+        expert_parallel_size=expert_parallel_size,
+        logprob_chunk_size=None,
+        context_parallel_size=2,
+    )
+    try:
+        stream_results = _run_split(
+            policy, data, partial_dispatch=True, varying_chunk_seqlen=True
+        )
+    finally:
+        policy.shutdown()
+        cluster.shutdown()
+
+    assert all(result["grad_norm"] > 0 for result in full_results)
+    # Streaming accumulates unnormalized gradients across chunks and rescales
+    # once at finish_train_step, changing bf16 rounding vs full-batch.
+    _assert_step_metrics_match(
+        full_results, stream_results, partial_dispatch=True, rtol=1e-2, atol=1e-3
+    )
+
+
+@pytest.mark.timeout(900)
+@pytest.mark.parametrize("mask_extra_rows", [False, True])
+@pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
+@pytest.mark.parametrize(
+    ("context_parallel_size", "expert_parallel_size"),
+    [(1, 1), (1, 2), (2, 1)],
+    ids=["cp1-dense_dp2", "cp1-moe_ep2", "cp2-dense_dp1"],
+)
+def test_dynamic_tq_matches_fixed_updates(
+    request: pytest.FixtureRequest,
+    expert_parallel_size: int,
+    mask_extra_rows: bool,
+    streaming: bool,
+    context_parallel_size: int,
+) -> None:
+    """Compare logprobs and SGD updates for the same rows through real TQ workers.
+
+    SGD exposes gradient differences without Adam's amplification near zero.
+    CP2 uses 128-token alignment for FP32 ring-SDPA's padded logsumexp buffers.
+    Qwen3-MoE CP2 requires TE attention, which does not support FP32 CP.
+    """
+    if torch.cuda.device_count() < NUM_GPUS:
+        pytest.skip("Requires two CUDA GPUs")
+    model_path = str(
+        request.getfixturevalue(
+            "tiny_fp32_model_path"
+            if expert_parallel_size == 1
+            else "tiny_moe_model_path"
+        )
+    )
+    optimizer = PytorchOptimizerConfig(name="torch.optim.SGD", kwargs={"lr": 0.05})
+    sequence_scale = 4 if context_parallel_size > 1 else 1
+    sequence_length = SEQ_LEN * sequence_scale
+    sequence_round = 128 if context_parallel_size > 1 else 4
+    logprob_chunk_size = 16 if context_parallel_size > 1 else None
+    policy, cluster = _make_policy(
+        model_path,
+        "automodel-dynamic-oracle",
+        expert_parallel_size=expert_parallel_size,
+        logprob_chunk_size=logprob_chunk_size,
+        context_parallel_size=context_parallel_size,
+        precision="float32",
+        torch_moe=True,
+        batch_size=6,
+        sequence_length=sequence_length,
+        sequence_length_round=sequence_round,
+        optimizer=optimizer,
+    )
+    data = _make_grpo_batch(6, sequence_length=sequence_length)
+    data["input_lengths"] = (
+        torch.tensor([64, 8, 48, 12, 24, 16], dtype=torch.int32) * sequence_scale
+    )
+    data["attention_mask"] = (
+        torch.arange(sequence_length)[None, :] < data["input_lengths"][:, None]
+    ).float()
+    data["token_mask"] = data["attention_mask"].clone()
+    data["token_mask"][:, :4] = 0
+    if mask_extra_rows:
+        # Mask a whole DP rank at CP1 or the first sorted microbatch at CP2.
+        rows = [0, 3, 4] if context_parallel_size == 1 else [1, 3]
+        data["sample_mask"][rows] = 0
+    try:
+        _add_logprobs(policy, data)
+        expected_logprobs = data["prev_logprobs"].clone()
+        sync_results = _run_sync(policy, data)
+        sync_weights = _local_weights(policy)
+    finally:
+        policy.shutdown()
+        cluster.shutdown()
+
+    policy, cluster = _make_policy(
+        model_path,
+        "automodel-dynamic-tq",
+        expert_parallel_size=expert_parallel_size,
+        logprob_chunk_size=logprob_chunk_size,
+        context_parallel_size=context_parallel_size,
+        precision="float32",
+        torch_moe=True,
+        dynamic_batching=True,
+        batch_size=6,
+        sequence_length=sequence_length,
+        sequence_length_round=sequence_round,
+        optimizer=optimizer,
+    )
+    try:
+        policy.dp_client.register_partition(
+            partition_id="dynamic-parity",
+            fields=list(data),
+            num_samples=6,
+            consumer_tasks=["train", "prev_lp", "ref_lp"],
+        )
+        logprob_fields = ("prev_logprobs", "reference_policy_logprobs")
+        # Seeding these columns would hide missed worker writes.
+        meta = kv_first_write(
+            BatchedDataDict(
+                {key: value for key, value in data.items() if key not in logprob_fields}
+            ),
+            sample_ids=[f"row{row}" for row in range(6)],
+            dp_client=policy.dp_client,
+            partition_id="dynamic-parity",
+        )
+        _, train_args = policy._packing_args("train_mb_tokens")
+        policy_dp = policy.sharding_annotations.get_axis_size("data_parallel")
+        assert policy_dp == NUM_GPUS // context_parallel_size
+        metas, _ = shard_meta_for_dp(
+            meta, dp_world=policy_dp, dynamic_batching_args=train_args
+        )
+        if context_parallel_size == 2:
+            expected_indices = [[0, 2], [2, 4], [4, 5], [5, 6]]
+            expected_lengths = [128, 128, 256, 256]
+        else:
+            expected_indices = [[0, 2], [2, 3]]
+            expected_lengths = [24, 64]
+        for shard in metas:
+            assert shard.extra_info["micro_batch_indices"] == [expected_indices]
+            assert shard.extra_info["micro_batch_lengths"] == [expected_lengths]
+        if not streaming and context_parallel_size == 1:
+            # Both logprob passes must concatenate microbatches of different widths.
+            _, logprob_args = policy._packing_args("logprob_mb_tokens")
+            logprob_shards, _ = shard_meta_for_dp(
+                meta, dp_world=policy_dp, dynamic_batching_args=logprob_args
+            )
+            for shard in logprob_shards:
+                assert shard.extra_info["micro_batch_lengths"] == [[24, 64]]
+        dispatches = (meta.slice(0, 4), meta.slice(4, 6)) if streaming else (meta,)
+        policy.prepare_for_lp_inference()
+        for dispatch in dispatches:
+            policy.get_logprobs_from_meta(dispatch)
+            policy.get_reference_policy_logprobs_from_meta(dispatch)
+        scored = policy.read_from_dataplane(meta, select_fields=list(logprob_fields))
+        valid = data["attention_mask"].bool()
+        for key in logprob_fields:
+            torch.testing.assert_close(
+                scored[key][valid], expected_logprobs[valid], rtol=RTOL, atol=ATOL
+            )
+        write_columns(
+            policy.dp_client,
+            meta,
+            {key: data[key] for key in logprob_fields},
+        )
+        dynamic_results = []
+        policy.prepare_for_training()
+        for loss_fn in _loss_fns():
+            for step in range(NUM_STEPS):
+                if step == 0:
+                    before_abort = _local_weights(policy)
+                    policy.begin_train_step(loss_fn)
+                    policy.train_microbatches_from_meta(dispatches[0])
+                    policy.abort_train_step()
+                    torch.testing.assert_close(
+                        _local_weights(policy), before_abort, rtol=0, atol=0
+                    )
+                policy.begin_train_step(loss_fn)
+                for dispatch in dispatches:
+                    policy.train_microbatches_from_meta(dispatch)
+                dynamic_results.append(policy.finish_train_step())
+        assert all(result["grad_norm"] > 0 for result in sync_results)
+        assert all(result["grad_norm"] > 0 for result in dynamic_results)
+        for expected, actual in zip(sync_results, dynamic_results, strict=True):
+            for key in ("loss", "grad_norm"):
+                torch.testing.assert_close(
+                    actual[key], expected[key], rtol=RTOL, atol=ATOL
+                )
+        torch.testing.assert_close(
+            _local_weights(policy), sync_weights, rtol=RTOL, atol=ATOL
+        )
+    finally:
+        policy.shutdown()
+        cluster.shutdown()

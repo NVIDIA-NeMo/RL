@@ -1,0 +1,9 @@
+defaults: grpo-qwen3.8-flash-next-9n4g-automodel-ep32-single-controller.yaml
+grpo:
+  max_num_steps: 2
+checkpointing:
+  enabled: false
+logger:
+  log_dir: logs/grpo-qwen3.8-flash-next-9n4g-automodel-ep32-single-controller-quick
+  wandb:
+    name: grpo-qwen3.8-flash-next-9n4g-automodel-ep32-single-controller-quick
