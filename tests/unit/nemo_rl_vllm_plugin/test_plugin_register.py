@@ -58,6 +58,8 @@ def test_package_imports_nothing_from_nemo_rl_or_heavy_deps():
         import nemo_rl_vllm_plugin, nemo_rl_vllm_plugin.envs, nemo_rl_vllm_plugin.patching
         import nemo_rl_vllm_plugin.nsight, nemo_rl_vllm_plugin.compile_cache
         import nemo_rl_vllm_plugin.distributed, nemo_rl_vllm_plugin.models
+        import nemo_rl_vllm_plugin.speculative
+        import nemo_rl_vllm_plugin.actor, nemo_rl_vllm_plugin.refit
         import nemo_rl_vllm_plugin.versions, nemo_rl_vllm_plugin.check
         bad = sorted(
             m for m in sys.modules
@@ -182,8 +184,15 @@ def test_vllm_loader_applies_every_change():
         wrapped = [
             ("vllm.v1.executor.ray_executor_v2", "RayExecutorV2", "_build_runtime_env"),
             ("vllm.model_executor.models.llama_eagle3", "Eagle3LlamaForCausalLM", "__init__"),
+            ("vllm.v1.worker.gpu.spec_decode.eagle.utils", "", "_should_share"),
+            ("vllm.v1.worker.gpu.spec_decode.dflash.utils", "", "_should_share"),
         ]
-        if not on_0_33:
+        if on_0_33:
+            # vLLM 0.35 has no base proposer.
+            wrapped.append(
+                ("vllm.v1.spec_decode.llm_base_proposer", "SpecDecodeBaseProposer", "_maybe_share_embeddings")
+            )
+        else:
             wrapped.append(
                 ("vllm.sampling_params", "SamplingParams", "update_from_generation_config")
             )
@@ -241,5 +250,6 @@ def test_vllm_loader_applies_every_change():
         NRL_NSYS_WORKER_PATTERNS="*vllm*",
         NRL_NSYS_PROFILE_STEP_RANGE="1:2",
         NRL_VLLM_COMPILE_CACHE_PER_DEVICE="1",
+        NRL_DRAFT_DISABLE_MODULE_SHARING="1",
     )
     assert result.returncode == 0 and "ok" in result.stdout, result.stderr
