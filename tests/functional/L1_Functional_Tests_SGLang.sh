@@ -47,7 +47,7 @@ run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_single_controller
 run_test fast uv run --no-sync bash ./tests/functional/automodel_sc_sglang_smoke.sh
 # The SingleController chaos test needs 3 GPUs (1 trainer + 2 engines) and self-skips
 # below that, so a pass on a 2-GPU runner says nothing about it.
-_SGLANG_GPUS=$(nvidia-smi --list-gpus 2>/dev/null | wc -l || echo 0)
+_SGLANG_GPUS=$(nvidia-smi --list-gpus 2>/dev/null | wc -l) || _SGLANG_GPUS=0
 if (( _SGLANG_GPUS < 3 )); then
     echo "::warning title=SingleController SGLang chaos test skipped::It needs >= 3 GPUs; this runner has ${_SGLANG_GPUS}."
 fi

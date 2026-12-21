@@ -61,7 +61,12 @@ export PYTHONPATH=${PROJECT_ROOT}:${PYTHONPATH:-}
 rm -rf $EXP_DIR $LOG_DIR
 mkdir -p $EXP_DIR $LOG_DIR
 
-NUM_GPUS=${NUM_GPUS:-$(nvidia-smi --list-gpus | wc -l)}
+if [[ -z ${NUM_GPUS:-} ]]; then
+    if ! NUM_GPUS=$(nvidia-smi --list-gpus 2>/dev/null | wc -l); then
+        echo "[chaos] Unable to query the GPU count. Set NUM_GPUS explicitly." >&2
+        exit 1
+    fi
+fi
 if (( NUM_GPUS < 3 )); then
     echo "[chaos] SKIP: needs >= 3 GPUs (1 trainer + 2 engines), found $NUM_GPUS."
     exit 0
