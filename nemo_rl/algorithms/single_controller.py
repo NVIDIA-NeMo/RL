@@ -187,7 +187,7 @@ from nemo_rl.data_plane.adapters.tq_mooncake_checkpoint import (
     configure_checkpoint_workers,
 )
 from nemo_rl.data_plane.async_utils import call_data_plane
-from nemo_rl.data_plane.checkpoint import checkpoint_io
+from nemo_rl.data_plane.checkpoint import checkpoint_io, settle
 from nemo_rl.data_plane.grouping import prompt_group_ids, row_owner_group_ids
 from nemo_rl.data_plane.mooncake_storage_unit import stop_storage_units
 from nemo_rl.data_plane.observability import (
@@ -983,11 +983,13 @@ class SingleControllerActor:
             ):
                 result = await self._run_pumps()
         finally:
-            # Engines this actor restarted are unknown to the driver's handle.
+            # Engines this actor restarted are unknown to the driver's handle, so
+            # a cancel must not end the run before the stop has shut them down.
+            stop = asyncio.create_task(
+                asyncio.to_thread(self._gen.stop_fault_tolerance)
+            )
             try:
-                await asyncio.shield(asyncio.to_thread(self._gen.stop_fault_tolerance))
-            except asyncio.CancelledError:
-                pass
+                await settle(stop)
             except Exception as e:  # teardown must not mask the original failure
                 print(f"Error stopping generation fault tolerance: {e}", flush=True)
             # Outside the span so the job span is flushed too, and off the

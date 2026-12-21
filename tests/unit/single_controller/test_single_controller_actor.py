@@ -1338,6 +1338,52 @@ def test_run_stops_generation_fault_tolerance_however_it_ends(
     )
 
 
+@pytest.mark.parametrize("pumps_fail", [False, True])
+def test_run_waits_for_the_fault_tolerance_stop_through_cancellation(
+    monkeypatch: pytest.MonkeyPatch, pumps_fail: bool
+) -> None:
+    """Cancels during the stop neither end the run early nor replace its outcome."""
+    monkeypatch.setattr(single_controller, "shutdown_telemetry", lambda: None)
+    ctrl = object.__new__(SingleControllerActor.__ray_metadata__.modified_class)
+    ctrl._tracer = None
+    ctrl._is_ppo = False
+    stopping, release = threading.Event(), threading.Event()
+    stopped: list[bool] = []
+
+    def stop() -> None:
+        stopping.set()
+        release.wait(10)
+        stopped.append(True)
+
+    ctrl._gen = SimpleNamespace(stop_fault_tolerance=stop)
+
+    async def run_pumps() -> dict[str, Any]:
+        if pumps_fail:
+            raise ValueError("pump failed")
+        return {"steps": 1}
+
+    ctrl._run_pumps = run_pumps
+
+    async def run() -> dict[str, Any]:
+        task = asyncio.create_task(ctrl.run())
+        try:
+            assert await asyncio.to_thread(stopping.wait, 10)
+            for _ in range(2):
+                task.cancel()
+                await asyncio.sleep(0.1)
+            assert not task.done()
+        finally:
+            release.set()
+        return await task
+
+    if pumps_fail:
+        with pytest.raises(ValueError, match="pump failed"):
+            asyncio.run(run())
+    else:
+        assert asyncio.run(run()) == {"steps": 1}
+    assert stopped == [True]
+
+
 def _lookahead_controller(
     *,
     trainer_version: int,
