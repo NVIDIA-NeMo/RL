@@ -247,12 +247,11 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
                 suggestion="use Automodel or switch to eagle3.",
             )
 
-        # draft shifts need each complete sequence on one rank
-        if megatron["context_parallel_size"] > 1:
+        if megatron["context_parallel_size"] > 1 and not packing_enabled:
             raise_unsupported_feature(
                 feature="draft training + context parallel",
                 condition=f"using Megatron for {path}",
-                suggestion=f"set {path}.megatron_cfg.context_parallel_size=1 or disable {path}.draft.",
+                suggestion=f"enable {path}.sequence_packing or set {path}.megatron_cfg.context_parallel_size=1.",
             )
 
         # packed drafts need the first stage's embedding on the last stage

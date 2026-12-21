@@ -345,6 +345,7 @@ class DraftLossWrapper:
         if cu_seqlens_q is None and prepare_fn is None:
             raise ValueError("prepare_fn is required in unpacked mode.")
         self.draft_loss_fn = DraftCrossEntropyLossFn(
+            context_parallel_group=context_parallel_group,
             vocab_parallel_group=vocab_parallel_group,
             token_chunk_size=token_chunk_size,
         )
@@ -363,20 +364,48 @@ class DraftLossWrapper:
             roll_packed_seq_dim,
         )
 
-        teacher_logits = roll_packed_seq_dim(
-            next_token_logits.detach(), self.cu_seqlens_q_padded, seq_dim=1
-        )
-        teacher_logits = map_teacher_logits_to_draft_vocab(
-            teacher_logits,
-            self.d2t,
-            vocab_parallel_rank=self.vocab_parallel_rank,
-            vocab_parallel_group=self.vocab_parallel_group,
-        )
         token_mask = pack_rolled_draft_token_mask(
             data["token_mask"],
             data["sample_mask"],
             self.cu_seqlens_q,
             self.cu_seqlens_q_padded,
+        )
+        cp = self.context_parallel_group
+        if cp is not None and cp.size() > 1:
+            from megatron.bridge.training.utils.packed_seq_utils import (
+                get_thd_cp_partition_indices,
+            )
+            from megatron.core.packed_seq_params import PackedSeqParams
+            from megatron.core.transformer.multi_token_prediction import roll_tensor
+
+            # The mask is replicated. Only the teacher's boundary rows need
+            # to cross ranks, including the seam between the two zigzag chunks.
+            indices = get_thd_cp_partition_indices(
+                self.cu_seqlens_q_padded,
+                total_tokens=token_mask.size(1),
+                cp_group=cp,
+                device=token_mask.device,
+            )
+            token_mask = token_mask.index_select(1, indices)
+            teacher_logits, _ = roll_tensor(
+                next_token_logits.detach(),
+                dims=1,
+                cp_group=cp,
+                packed_seq_params=PackedSeqParams(
+                    cu_seqlens_q=self.cu_seqlens_q,
+                    cu_seqlens_q_padded=self.cu_seqlens_q_padded,
+                ),
+                return_sum=False,
+            )
+        else:
+            teacher_logits = roll_packed_seq_dim(
+                next_token_logits.detach(), self.cu_seqlens_q_padded, seq_dim=1
+            )
+        teacher_logits = map_teacher_logits_to_draft_vocab(
+            teacher_logits,
+            self.d2t,
+            vocab_parallel_rank=self.vocab_parallel_rank,
+            vocab_parallel_group=self.vocab_parallel_group,
         )
         # sample_mask is already folded into the packed token mask.
         ones_sample_mask = torch.ones(

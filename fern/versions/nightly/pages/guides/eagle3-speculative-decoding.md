@@ -67,7 +67,7 @@ policy:
 ```
 
 > [!NOTE]
-> This config enables online draft training on the Megatron backend; it does not support context parallelism yet. Set `policy.megatron_cfg.enabled=true`, `policy.automodel_cfg.enabled=false`, and `policy.megatron_cfg.context_parallel_size=1`. Sequence packing (`policy.sequence_packing.enabled=true`) is supported. For the Automodel backend, see the [Automodel speculative decoding guide](/guides/automodel-speculative-decoding).
+> To train with context parallelism, set `policy.megatron_cfg.context_parallel_size` to the desired group size and enable `policy.sequence_packing.enabled`. For example, CP=2 splits each padded document into four chunks and assigns two to each rank. The draft uses the same partition as the policy. For the Automodel backend, see the [Automodel speculative decoding guide](/guides/automodel-speculative-decoding).
 
 ## How It Works
 
@@ -172,4 +172,4 @@ where `lambda` is `policy.draft.loss_weight`.
   `total_loss` is only emitted when the draft loss wrapper is active.
 - Resume checkpoints include the nested draft model state when `policy.draft.enabled=true`.
 - If speculative decoding is enabled without trainer-owned draft weights, vLLM must load real draft weights at startup. When the trainer owns the draft model, the first refit pushes both policy and draft parameters.
-- Online draft training supports `policy.sequence_packing.enabled=true`; it does not currently support `policy.megatron_cfg.context_parallel_size > 1`, and the packed path additionally requires `policy.megatron_cfg.pipeline_model_parallel_size = 1`.
+- With sequence packing, the trainer shifts the captured embeddings and teacher logits within each document. Padding and predictions across document boundaries do not contribute to the draft loss.
