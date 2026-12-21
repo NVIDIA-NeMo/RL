@@ -10,7 +10,7 @@ Use [incompatible_checks](../../../../nemo_rl/config/validation/incompatible_che
 
 Keep types, individual field ranges and allowed names in the schema. Check conditions that need actual data, hardware or initialized objects at runtime. Use [unsupported feature checks](unsupported-feature-checks.md) for valid combinations that the selected implementation cannot run.
 
-Split mixed cases by cause. For example, SingleController router replay requires `token_capture.enabled`. That prerequisite belongs here. The restriction on Megatron-generation router replay outside SingleController belongs in `unsupported_checks/generation.py`.
+Split mixed cases by cause. For example, SingleController router replay with Megatron generation requires `token_capture.enabled`. That prerequisite belongs here. The restriction on Megatron-generation router replay outside SingleController belongs in `unsupported_checks/generation.py`.
 
 **Check which backends implement a feature in `unsupported_checks/`.** For example, only vLLM and Megatron support Dynamo, so enforce that restriction in `unsupported_checks/generation.py`. A user who sets `dynamo_cfg` without enabling Dynamo has supplied an unused setting. Reject it in `incompatible_checks/generation.py`.
 
