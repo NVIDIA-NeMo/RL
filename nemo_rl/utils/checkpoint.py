@@ -264,9 +264,11 @@ class CheckpointLoadConfig(BaseModel, extra="allow"):
     Attributes:
         load_replay_buffer (bool): Whether async GRPO or SingleController restores
             replay-buffer state when resuming from a checkpoint. When False, a
-            frontier-aligned async resume or a SingleController native TQ resume
-            regenerates the buffered prompt groups on the current policy instead
-            of reusing completed groups.
+            frontier-aligned async resume or a single-dataloader SingleController
+            native TQ resume regenerates the buffered prompt groups on the current
+            policy instead of reusing completed groups. Checkpointed SingleController
+            runs with multiple dataloaders require both save.save_data_plane and
+            load_replay_buffer to be True.
         pretrained_checkpoint (Optional[PretrainedCheckpointConfig]): Megatron checkpoint overriding
             policy.pretrained_checkpoint for the initial weights when nothing is resumed.
             None leaves the policy setting unchanged; model_name supplies the weights when

@@ -30,6 +30,9 @@ from typing import Any, Iterator, Optional, cast
 
 import torch
 from nemo_automodel._transformers.registry import ModelRegistry
+from nemo_automodel.components.distributed.context_parallel import (
+    ContextParallelSharder,
+)
 from nemo_automodel.components.moe.router_replay import RouterReplay
 from torch import nn
 
@@ -56,7 +59,7 @@ def validate_automodel_router_replay_config(config: PolicyConfig) -> None:
     Raises:
         ValueError: If generation is not vLLM (the only backend that returns routes),
             or policy.automodel_cfg is disabled.
-        NotImplementedError: If sequence packing, context parallelism or sequence
+        NotImplementedError: If sequence packing or sequence
             parallelism is on; the gate would then see tokens that do not line up with
             the ``[batch, seq]`` routes.
     """
@@ -77,7 +80,6 @@ def validate_automodel_router_replay_config(config: PolicyConfig) -> None:
     packing = config.get("sequence_packing")
     unsupported = {
         "sequence_packing": bool(packing and packing["enabled"]),
-        "context_parallel_size > 1": automodel_cfg["context_parallel_size"] > 1,
         "sequence_parallel": automodel_cfg["sequence_parallel"],
     }
     enabled = [name for name, on in unsupported.items() if on]
@@ -230,7 +232,11 @@ def microbatch_routed_experts(
 
 
 def _validated_targets(
-    gates: list[ReplayGate], routed_experts: torch.Tensor
+    gates: list[ReplayGate],
+    routed_experts: torch.Tensor,
+    *,
+    cp_sharder: ContextParallelSharder | None,
+    original_seq_len: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Per-gate replay targets ``[tokens, gates, topk]`` and keep-live mask ``[tokens, gates, 1]``.
 
@@ -259,9 +265,17 @@ def _validated_targets(
     if invalid.any():
         row, gate_idx = (int(i) for i in invalid.nonzero()[0])
         gate = gates[gate_idx]
+        sample, local_token = divmod(row, seq)
+        if cp_sharder is None:
+            token = local_token
+        else:
+            positions = cp_sharder.shard_token_tensor(
+                torch.arange(original_seq_len), seq_dim=0, fill=-1
+            )
+            token = int(positions[local_token])
         raise ValueError(
             f"Corrupt routed_experts for MoE gate {gate.name}: token "
-            f"{row % seq} of microbatch sample {row // seq} has route "
+            f"{token} of microbatch sample {sample} has route "
             f"{targets[row, gate_idx].tolist()}. Experts must be distinct ids in "
             f"[0, {gate.num_experts}); only an all-{ROUTED_EXPERTS_MISSING_ROUTE_SENTINEL} row "
             "marks a missing route."
@@ -271,12 +285,18 @@ def _validated_targets(
 
 @contextmanager
 def replay_routes(
-    gates: list[ReplayGate], routed_experts: torch.Tensor
-) -> Iterator[None]:
+    gates: list[ReplayGate],
+    routed_experts: torch.Tensor,
+    *,
+    cp_sharder: ContextParallelSharder | None = None,
+) -> Iterator[torch.Tensor]:
     """Replay ``routed_experts`` ([B, S, layer slots, topk], aligned with input_ids) on ``gates``.
 
     Wrap both the forward and the backward of a microbatch so activation-checkpoint
     recomputation replays the same selection.
+
+    Yields:
+        A mask of token-layer pairs that keep the live routing decision.
 
     Raises:
         ValueError: If the routes do not match the gates' layer slots or contain a
@@ -284,12 +304,19 @@ def replay_routes(
         RuntimeError: If a gate never consulted its replay handle during the block,
             i.e. its routing was not replayed.
     """
-    targets, keep_live = _validated_targets(gates, routed_experts)
+    original_seq_len = routed_experts.shape[1]
+    if cp_sharder is not None:
+        routed_experts = cp_sharder.shard_token_tensor(
+            routed_experts, seq_dim=1, fill=ROUTED_EXPERTS_MISSING_ROUTE_SENTINEL
+        )
+    targets, keep_live = _validated_targets(
+        gates, routed_experts, cp_sharder=cp_sharder, original_seq_len=original_seq_len
+    )
     try:
         for i, gate in enumerate(gates):
             gate.handle._nrl_replay = (targets[:, i], keep_live[:, i])
             gate.handle._nrl_consulted = False
-        yield
+        yield keep_live
         # A gate class that builds a RouterReplay handle but never calls
         # replay_selection would otherwise route live without any error.
         skipped = [g.name for g in gates if not g.handle._nrl_consulted]
@@ -305,12 +332,15 @@ def replay_routes(
 
 
 def microbatch_replay_context(
-    gates: Optional[list[ReplayGate]], processed_mb: ProcessedMicrobatch
-) -> AbstractContextManager[None]:
+    gates: Optional[list[ReplayGate]],
+    processed_mb: ProcessedMicrobatch,
+    *,
+    cp_sharder: ContextParallelSharder | None,
+) -> AbstractContextManager[torch.Tensor | None]:
     """Replay the microbatch's rollout routes on ``gates``; a no-op when ``gates`` is None."""
     if gates is None:
         return nullcontext()
     routed_experts = microbatch_routed_experts(
         processed_mb.data_dict, processed_mb.processed_inputs.input_ids
     )
-    return replay_routes(gates, routed_experts)
+    return replay_routes(gates, routed_experts, cp_sharder=cp_sharder)

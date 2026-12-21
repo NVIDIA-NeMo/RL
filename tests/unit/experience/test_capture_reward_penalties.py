@@ -15,12 +15,13 @@
 """Capture reward parity with the standard path (think-tag checks use a stub decoder)."""
 
 import json
+from collections.abc import Sequence
 from itertools import product
 
 import pytest
 import torch
 
-from nemo_rl.algorithms.grpo import RewardPenaltyConfig
+from nemo_rl.algorithms.grpo import RewardPenaltyConfig, RewardPenaltyTokenIdsConfig
 from nemo_rl.experience.reward_penalties import (
     CaptureRewardSettings,
     FinalizedReward,
@@ -40,6 +41,7 @@ from nemo_rl.experience.rollouts import (
     apply_reward_penalties,
     resolve_reward_penalty_config,
 )
+from nemo_rl.models.generation.openai_server_utils import ThinkTagIds
 
 OUTPUTS = [
     ([], False, True),
@@ -242,6 +244,119 @@ def test_malformed_think_tag_string_check_catches_spelled_out_tags():
             vocab.get(token, _THINK_VOCAB.get(token, "x")) for token in ids
         ),
     )
+
+
+@pytest.mark.parametrize(
+    "markers",
+    [
+        pytest.param(None, id="no-markers"),
+        pytest.param(
+            ThinkTagIds(open=THINK_OPEN, close=THINK_CLOSE, turn_end=None),
+            id="no-turn-end",
+        ),
+        pytest.param(
+            ThinkTagIds(open=5, close=THINK_CLOSE, turn_end=11),
+            id="open-marker-mismatch",
+        ),
+        pytest.param(
+            ThinkTagIds(open=THINK_OPEN, close=6, turn_end=11),
+            id="close-marker-mismatch",
+        ),
+    ],
+)
+def test_cutoff_credit_requires_matching_markers(
+    markers: ThinkTagIds | None,
+) -> None:
+    closing = markers.close if markers else THINK_CLOSE
+    reward, counts, _ = finalize_capture_reward(
+        0.75,
+        checks=None,
+        penalty_config=RewardPenaltyConfig(
+            penalize_malformed_think_tag=True,
+            token_ids=RewardPenaltyTokenIdsConfig(
+                think_open=THINK_OPEN, think_close=THINK_CLOSE
+            ),
+        ),
+        effort_config=None,
+        token_ids=[10, THINK_OPEN, 30, closing, 11, 10, THINK_OPEN, 31, THINK_CLOSE],
+        link_spans=[("a", 2, 1), ("b", 4, 2)],
+        cutoff_call_ids=frozenset({"a"}),
+        thinking_markers=markers,
+        decode=_decode,
+        thinking_tags=["<think>", "</think>"],
+    )
+    assert (reward, counts["malformed_think_tag"]) == (0.0, 1)
+
+
+@pytest.mark.parametrize(
+    ("first", "retry_prompt", "retry", "expected"),
+    [
+        ([30], [2, 11, 10, 1], [31, 2], 0.75),
+        ([30, 2], [11, 10, 1], [31, 2], 0.75),
+        ([30], [2, 11, 10, 1, 2], [31], 0.75),
+        ([30], [11, 10, 1], [31, 2], 0.0),
+        ([30], [2, 99, 10, 1], [31, 2], 0.0),
+        ([30], [99, 2, 11, 10, 1], [31, 2], 0.0),
+        ([30], [2], [11, 31], 0.0),
+        ([30], [2, 11, 10, 1], [31], 0.0),
+        ([30], [2, 11, 10, 1], [31, 2, 2], 0.0),
+        ([1, 30], [2, 11, 10, 1], [31, 2], 0.0),
+        ([30, 2], [2, 11, 10, 1], [31], 0.0),
+        ([30, 33], [2, 11, 10, 1], [31, 2], 0.0),
+        ([30], [2, 11, 10, 1], [], 0.0),
+        ([], [2, 11, 10, 1], [31, 2], 0.0),
+        ([30], [2, 11, 10, 1, 2], [], 0.0),
+    ],
+)
+def test_cutoff_only_accepts_one_template_close(
+    first: list[int], retry_prompt: list[int], retry: list[int], expected: float
+) -> None:
+    def decode(ids: Sequence[int]) -> str:
+        return "".join("</think>" if t == 33 else _decode([t]) for t in ids)
+
+    reward, counts, _ = finalize_capture_reward(
+        0.75,
+        checks=None,
+        penalty_config=RewardPenaltyConfig(
+            penalize_malformed_think_tag=True,
+            token_ids=RewardPenaltyTokenIdsConfig(
+                think_open=THINK_OPEN, think_close=THINK_CLOSE
+            ),
+        ),
+        effort_config=None,
+        token_ids=[10, THINK_OPEN] + first + retry_prompt + retry,
+        link_spans=[("a", 2, len(first)), ("b", len(retry_prompt), len(retry))],
+        cutoff_call_ids=frozenset({"a"}),
+        thinking_markers=ThinkTagIds(open=THINK_OPEN, close=THINK_CLOSE, turn_end=11),
+        decode=decode,
+        thinking_tags=["<think>", "</think>"],
+    )
+    assert (reward, counts["malformed_think_tag"]) == (expected, int(expected == 0))
+
+
+@pytest.mark.parametrize("unwanted", [30, 31, 32, 99])
+def test_consecutive_cutoffs_keep_sampled_token_penalties(unwanted: int) -> None:
+    reward, counts, _ = finalize_capture_reward(
+        0.75,
+        checks=None,
+        penalty_config=RewardPenaltyConfig(
+            penalize_malformed_think_tag=True,
+            penalize_unwanted_tokens=True,
+            token_ids=RewardPenaltyTokenIdsConfig(
+                think_open=THINK_OPEN, think_close=THINK_CLOSE, unwanted=[unwanted]
+            ),
+        ),
+        effort_config=None,
+        token_ids=[10, 1, 30, 2, 11, 10, 1, 31, 2, 11, 10, 1, 32, 2],
+        link_spans=[("a", 2, 1), ("b", 4, 1), ("c", 4, 2)],
+        cutoff_call_ids=frozenset({"a", "b"}),
+        thinking_markers=ThinkTagIds(open=THINK_OPEN, close=THINK_CLOSE, turn_end=11),
+        decode=_decode,
+        thinking_tags=["<think>", "</think>"],
+    )
+    assert counts["malformed_think_tag"] == 0
+    assert counts["unwanted_token"] == int(unwanted != 99)
+    assert reward == (0.75 if unwanted == 99 else 0.0)
 
 
 def test_malformed_think_tag_requires_decode():
@@ -567,6 +682,18 @@ def test_reward_settings_reject_semantic_changes_with_field_names(change, expect
 )
 def test_reward_settings_reject_invalid_records(state):
     with pytest.raises(ValueError):
+        CaptureRewardSettings.from_state(state)
+
+
+@pytest.mark.parametrize("token_ids", [None, {}, {"unwanted": None}, {"unwanted": []}])
+def test_saved_unwanted_token_penalty_requires_ids(token_ids):
+    state = {
+        "version": 2,
+        "penalties": {"penalize_unwanted_tokens": True, "token_ids": token_ids},
+        "effort": None,
+        "length_penalty": None,
+    }
+    with pytest.raises(ValueError, match=r"reward_penalties\.token_ids\.unwanted"):
         CaptureRewardSettings.from_state(state)
 
 

@@ -44,7 +44,7 @@ from nemo_rl.algorithms.single_controller_utils.watchdog import (
     run_with_controller_liveness_watch,
 )
 from nemo_rl.algorithms.utils import get_tokenizer
-from nemo_rl.config import EntryPoint, check_unsupported_feature
+from nemo_rl.config import EntryPoint, validate_config
 from nemo_rl.data_plane.factory import maybe_configure_data_plane_env
 from nemo_rl.distributed.virtual_cluster import init_ray
 from nemo_rl.environments.nemo_gym import setup_nemo_gym_config
@@ -64,7 +64,6 @@ from nemo_rl.utils.config import (
     register_omegaconf_resolvers,
 )
 from nemo_rl.utils.logger import get_next_experiment_dir
-from nemo_rl.utils.outdated_config_checks import check_outdated_config
 
 # A command-line override with this prefix addresses the simulator YAML.
 _SIMULATOR_OVERRIDE_PREFIX = "simulator."
@@ -144,12 +143,12 @@ def _load_config(
         # recipe; before resolving, so keys derived from cluster.num_nodes follow it.
         apply_simulator_node_count(config, simulator)
     raw_config = cast(dict[str, Any], OmegaConf.to_container(config, resolve=True))
-    check_outdated_config(raw_config)
     if simulator is not None:
         # After the CLI overrides, so the simulator's step count wins over the recipe.
         apply_simulator_overrides(raw_config, simulator)
-    master_config = MasterConfig.model_validate(raw_config)
-    check_unsupported_feature(master_config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    master_config = validate_config(
+        raw_config, entrypoint=EntryPoint.SINGLE_CONTROLLER, config_type=MasterConfig
+    )
     # Keep the processor, dataset and vLLM MediaIO on one frame-count contract.
     # Without this, vLLM's VideoMediaIO silently falls back to 32 frames even
     # when a video recipe requests (and caches) 64 frames.
