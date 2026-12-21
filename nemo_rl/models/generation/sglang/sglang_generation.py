@@ -502,6 +502,13 @@ class SGLangGeneration(GenerationInterface):
         # None only after stop_fault_tolerance: fail before registering an engine
         # that teardown is shutting down.
         self._health_monitor.pause()
+        # A probe after the KV restore can remove every engine; report that here
+        # rather than a refit that succeeded with nothing left to serve.
+        if all(engine is None for engine in self.engines):
+            raise RuntimeError(
+                "No SGLang engine survived the refit: every engine failed a health "
+                "check before its replacements joined the router."
+            )
         engines = [self.engines[i] for i in sorted(self._unregistered_engine_ids)]
         ray.get(
             [e.register_with_router.remote() for e in engines if e is not None],

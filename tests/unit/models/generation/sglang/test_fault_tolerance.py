@@ -1027,6 +1027,24 @@ def test_registration_skips_a_slot_the_monitor_emptied(
     assert gen._unregistered_engine_ids == frozenset()
 
 
+def test_registration_fails_the_refit_when_the_monitor_emptied_every_slot(
+    monkeypatch: pytest.MonkeyPatch, fake_ray: _FakeRay
+) -> None:
+    monkeypatch.setattr(sglang_generation, "ray", fake_ray)
+    monitor = _RecordingMonitor()
+    gen = _make_generation(monitor)
+    # A probe after the KV restore killed the survivor and the replacement.
+    gen.all_engines = [None, None]
+    gen._unregistered_engine_ids = frozenset({0})
+
+    with pytest.raises(RuntimeError, match="No SGLang engine survived the refit"):
+        gen.register_recovered_engines()
+
+    assert fake_ray.get_timeouts == []
+    assert gen._unregistered_engine_ids == {0}
+    assert monitor.events == ["pause"]
+
+
 def test_pending_registrations_name_logical_engines(
     monkeypatch: pytest.MonkeyPatch, fake_ray: _FakeRay
 ) -> None:
