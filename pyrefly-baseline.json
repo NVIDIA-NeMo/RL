@@ -226,13 +226,6 @@
       "severity": "error"
     },
     {
-      "column": 19,
-      "path": "examples/run_grpo_sliding_puzzle.py",
-      "name": "bad-assignment",
-      "concise_description": "`dict[str, Any]` is not assignable to variable `game_config` with type `SlidingPuzzleConfig`",
-      "severity": "error"
-    },
-    {
       "column": 27,
       "path": "examples/run_grpo_sliding_puzzle.py",
       "name": "bad-assignment",
@@ -517,13 +510,6 @@
       "path": "nemo_rl/algorithms/cross_tokenizer_distillation.py",
       "name": "bad-typed-dict-key",
       "concise_description": "TypedDict `AutomodelConfigDisabled` does not have key `context_parallel_size`",
-      "severity": "error"
-    },
-    {
-      "column": 48,
-      "path": "nemo_rl/algorithms/cross_tokenizer_distillation.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[str, int | list[bool | None] | list[str | None] | list[float] | list[int] | object]` is not assignable to parameter `cfg` with type `CrossTokenizerDistillationLossConfig` in function `nemo_rl.algorithms.loss.cross_tokenizer.projection_based.CrossTokenizerDistillationLossFn.__init__`",
       "severity": "error"
     },
     {
@@ -8315,27 +8301,6 @@
       "path": "nemo_rl/utils/flops_tracker.py",
       "name": "bad-assignment",
       "concise_description": "`float` is not assignable to attribute `total_flops` with type `int`",
-      "severity": "error"
-    },
-    {
-      "column": 12,
-      "path": "nemo_rl/utils/length_penalty.py",
-      "name": "bad-return",
-      "concise_description": "Returned type `tuple[list[bool | float | str | Unknown], dict[str, float]]` is not assignable to declared return type `tuple[list[float], dict[str, float]]`",
-      "severity": "error"
-    },
-    {
-      "column": 13,
-      "path": "nemo_rl/utils/length_penalty.py",
-      "name": "bad-index",
-      "concise_description": "Cannot index into `bool`",
-      "severity": "error"
-    },
-    {
-      "column": 13,
-      "path": "nemo_rl/utils/length_penalty.py",
-      "name": "unsupported-operation",
-      "concise_description": "`None` is not subscriptable",
       "severity": "error"
     },
     {
