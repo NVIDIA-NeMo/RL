@@ -474,20 +474,6 @@
       "column": 49,
       "path": "nemo_rl/algorithms/cross_tokenizer_distillation.py",
       "name": "bad-typed-dict-key",
-      "concise_description": "TypedDict `AutomodelConfigDisabled` does not have key `context_parallel_size`",
-      "severity": "error"
-    },
-    {
-      "column": 42,
-      "path": "nemo_rl/algorithms/cross_tokenizer_distillation.py",
-      "name": "bad-typed-dict-key",
-      "concise_description": "TypedDict `AutomodelConfigDisabled` does not have key `context_parallel_size`",
-      "severity": "error"
-    },
-    {
-      "column": 49,
-      "path": "nemo_rl/algorithms/cross_tokenizer_distillation.py",
-      "name": "bad-typed-dict-key",
       "concise_description": "TypedDict `AutomodelConfigDisabled` does not have key `tensor_parallel_size`",
       "severity": "error"
     },
@@ -527,55 +513,6 @@
       "severity": "error"
     },
     {
-      "column": 25,
-      "path": "nemo_rl/algorithms/distillation.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `object | None` is not assignable to parameter `refit_transport` with type `str | None` in function `nemo_rl.weight_sync.factory.validate_offload_policy_before_refit`",
-      "severity": "error"
-    },
-    {
-      "column": 20,
-      "path": "nemo_rl/algorithms/distillation.py",
-      "name": "unsupported-operation",
-      "concise_description": "`>` is not supported between `None` and `Literal[0]`",
-      "severity": "error"
-    },
-    {
-      "column": 13,
-      "path": "nemo_rl/algorithms/distillation.py",
-      "name": "unsupported-operation",
-      "concise_description": "`-=` is not supported between `int` and `None`",
-      "severity": "error"
-    },
-    {
-      "column": 54,
-      "path": "nemo_rl/algorithms/distillation.py",
-      "name": "unsupported-operation",
-      "concise_description": "`>` is not supported between `None` and `Literal[0]`",
-      "severity": "error"
-    },
-    {
-      "column": 43,
-      "path": "nemo_rl/algorithms/distillation.py",
-      "name": "unsupported-operation",
-      "concise_description": "`%` is not supported between `None` and `int`",
-      "severity": "error"
-    },
-    {
-      "column": 21,
-      "path": "nemo_rl/algorithms/distillation.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `int | None` is not assignable to parameter `num_nodes` with type `int` in function `nemo_rl.distributed.virtual_cluster.prepare_segment_topology`",
-      "severity": "error"
-    },
-    {
-      "column": 37,
-      "path": "nemo_rl/algorithms/distillation.py",
-      "name": "unsupported-operation",
-      "concise_description": "`*` is not supported between `list[int]` and `None`",
-      "severity": "error"
-    },
-    {
       "column": 40,
       "path": "nemo_rl/algorithms/distillation.py",
       "name": "bad-typed-dict-key",
@@ -608,13 +545,6 @@
       "path": "nemo_rl/algorithms/distillation.py",
       "name": "unbound-name",
       "concise_description": "`inference_nodes` may be uninitialized",
-      "severity": "error"
-    },
-    {
-      "column": 41,
-      "path": "nemo_rl/algorithms/distillation.py",
-      "name": "unsupported-operation",
-      "concise_description": "`*` is not supported between `None` and `int`",
       "severity": "error"
     },
     {
@@ -772,66 +702,10 @@
       "severity": "error"
     },
     {
-      "column": 49,
-      "path": "nemo_rl/algorithms/grpo.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `DataConfig` is not assignable to parameter `data_config` with type `dict[Unknown, Unknown]` in function `nemo_rl.data.datasets.utils.extract_necessary_env_names`",
-      "severity": "error"
-    },
-    {
-      "column": 20,
-      "path": "nemo_rl/algorithms/grpo.py",
-      "name": "unsupported-operation",
-      "concise_description": "`>` is not supported between `None` and `Literal[0]`",
-      "severity": "error"
-    },
-    {
-      "column": 13,
-      "path": "nemo_rl/algorithms/grpo.py",
-      "name": "unsupported-operation",
-      "concise_description": "`-=` is not supported between `int` and `None`",
-      "severity": "error"
-    },
-    {
-      "column": 36,
-      "path": "nemo_rl/algorithms/grpo.py",
-      "name": "unsupported-operation",
-      "concise_description": "`>` is not supported between `None` and `Literal[0]`",
-      "severity": "error"
-    },
-    {
-      "column": 30,
-      "path": "nemo_rl/algorithms/grpo.py",
-      "name": "unsupported-operation",
-      "concise_description": "`+` is not supported between `int` and `None`",
-      "severity": "error"
-    },
-    {
       "column": 41,
       "path": "nemo_rl/algorithms/grpo.py",
       "name": "bad-index",
       "concise_description": "Cannot index into `object`",
-      "severity": "error"
-    },
-    {
-      "column": 47,
-      "path": "nemo_rl/algorithms/grpo.py",
-      "name": "unsupported-operation",
-      "concise_description": "`%` is not supported between `None` and `int`",
-      "severity": "error"
-    },
-    {
-      "column": 25,
-      "path": "nemo_rl/algorithms/grpo.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `int | None` is not assignable to parameter `num_nodes` with type `int` in function `nemo_rl.distributed.virtual_cluster.prepare_segment_topology`",
-      "severity": "error"
-    },
-    {
-      "column": 37,
-      "path": "nemo_rl/algorithms/grpo.py",
-      "name": "unsupported-operation",
-      "concise_description": "`*` is not supported between `list[int]` and `None`",
       "severity": "error"
     },
     {
@@ -842,24 +716,10 @@
       "severity": "error"
     },
     {
-      "column": 25,
-      "path": "nemo_rl/algorithms/grpo.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `object | None` is not assignable to parameter `refit_transport` with type `str | None` in function `nemo_rl.weight_sync.factory.validate_offload_policy_before_refit`",
-      "severity": "error"
-    },
-    {
       "column": 39,
       "path": "nemo_rl/algorithms/grpo.py",
       "name": "bad-typed-dict-key",
       "concise_description": "TypedDict `MegatronConfigDisabled` does not have key `train_iters`",
-      "severity": "error"
-    },
-    {
-      "column": 43,
-      "path": "nemo_rl/algorithms/grpo.py",
-      "name": "bad-typed-dict-key",
-      "concise_description": "TypedDict `GenerationConfig` does not have key `mcore_generation_config`",
       "severity": "error"
     },
     {
@@ -881,13 +741,6 @@
       "path": "nemo_rl/algorithms/grpo.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `GenerationConfig | SGLangConfig | TrtllmConfig | VllmConfig` is not assignable to parameter `sglang_cfg` with type `SGLangConfig` in function `nemo_rl.models.generation.sglang.sglang_generation.SGLangGeneration.__init__`",
-      "severity": "error"
-    },
-    {
-      "column": 50,
-      "path": "nemo_rl/algorithms/grpo.py",
-      "name": "bad-typed-dict-key",
-      "concise_description": "TypedDict `MegatronConfigDisabled` does not have key `pipeline_model_parallel_size`",
       "severity": "error"
     },
     {
@@ -923,13 +776,6 @@
       "path": "nemo_rl/algorithms/grpo.py",
       "name": "unbound-name",
       "concise_description": "`inference_nodes` may be uninitialized",
-      "severity": "error"
-    },
-    {
-      "column": 36,
-      "path": "nemo_rl/algorithms/grpo.py",
-      "name": "unsupported-operation",
-      "concise_description": "`*` is not supported between `None` and `int`",
       "severity": "error"
     },
     {
@@ -2095,20 +1941,6 @@
       "severity": "error"
     },
     {
-      "column": 25,
-      "path": "nemo_rl/algorithms/ppo.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `object | None` is not assignable to parameter `refit_transport` with type `str | None` in function `nemo_rl.weight_sync.factory.validate_offload_policy_before_refit`",
-      "severity": "error"
-    },
-    {
-      "column": 74,
-      "path": "nemo_rl/algorithms/ppo.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `DataConfig` is not assignable to parameter `data_config` with type `dict[Unknown, Unknown]` in function `nemo_rl.data.datasets.utils.extract_necessary_env_names`",
-      "severity": "error"
-    },
-    {
       "column": 41,
       "path": "nemo_rl/algorithms/ppo.py",
       "name": "bad-index",
@@ -2155,13 +1987,6 @@
       "path": "nemo_rl/algorithms/ppo.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `GenerationConfig | SGLangConfig | VllmConfig` is not assignable to parameter `sglang_cfg` with type `SGLangConfig` in function `nemo_rl.models.generation.sglang.sglang_generation.SGLangGeneration.__init__`",
-      "severity": "error"
-    },
-    {
-      "column": 50,
-      "path": "nemo_rl/algorithms/ppo.py",
-      "name": "bad-typed-dict-key",
-      "concise_description": "TypedDict `MegatronConfigDisabled` does not have key `pipeline_model_parallel_size`",
       "severity": "error"
     },
     {
@@ -2715,13 +2540,6 @@
       "path": "nemo_rl/data/utils.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `Any | None` is not assignable to parameter `data_config` with type `DataConfig` in function `get_train_dataset_name`",
-      "severity": "error"
-    },
-    {
-      "column": 53,
-      "path": "nemo_rl/data/utils.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `DataConfig` is not assignable to parameter `data_config` with type `dict[Unknown, Unknown]` in function `nemo_rl.data.datasets.utils.extract_necessary_env_names`",
       "severity": "error"
     },
     {

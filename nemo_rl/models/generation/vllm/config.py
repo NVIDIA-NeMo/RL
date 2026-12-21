@@ -43,7 +43,6 @@ from nemo_rl.models.generation.vllm.worker_utils import resolve_vllm_dp_size
 
 VllmRefitTransportName = Literal["s3", "zmq"]
 VllmRefitSelector = Literal["vllm_s3_sparse", "vllm_zmq_sparse", "nixl", "nccl_reshard"]
-REFITTABLE_FP8_KV_CACHE_DTYPES = frozenset({"fp8", "fp8_e4m3"})
 
 
 # TODO(rohitrango): Move model-specific video fields behind ProcessorInterface.
@@ -112,6 +111,7 @@ class VllmSpecificArgs(TypedDict):
         "auto", "fp8", "fp8_e4m3", "fp8_ds_mla", "fp8_per_token_head"
     ]
     enforce_eager: NotRequired[bool]
+    enable_prefix_caching: NotRequired[bool | None]
     enable_return_routed_experts: NotRequired[bool]
     # Collect vLLM request, cache, and cumulative token counters in a model-owner
     # background thread for performance diagnostics.

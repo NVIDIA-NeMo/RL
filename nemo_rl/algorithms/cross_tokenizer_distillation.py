@@ -352,18 +352,6 @@ def setup(
         f"tokenizers for {len(teachers)} teachers."
     )
 
-    # Backend gate: Automodel only, for the student and every teacher. Unlike
-    # the TP=CP=1 multi-teacher prototype, this path supports TP/CP/diff-DP
-    # sharding (the loss is parallelism-invariant), so there is deliberately NO
-    # tensor/context_parallel_size==1 assert.
-    assert (policy_config.get("automodel_cfg") or {}).get("enabled"), (
-        "xtoken distillation requires policy.automodel_cfg.enabled=true."
-    )
-    for i, tc in enumerate(teacher_configs):
-        assert (tc.get("automodel_cfg") or {}).get("enabled"), (
-            f"xtoken distillation requires teachers.{i}.automodel_cfg.enabled=true."
-        )
-
     # A null projection path marks a same-vocab teacher (direct KL, no
     # projection/alignment); that only makes sense when it shares the student's
     # vocab, so check vocab SIZE (tokenizer names differ for same-vocab pairs
@@ -379,32 +367,6 @@ def setup(
                 f"({student_vocab}). A same-vocab teacher must share the "
                 "student tokenizer; set aligner.projection_matrix_path to run "
                 "it as a cross-tokenizer teacher."
-            )
-
-    # With context parallelism every forwarded sequence width must split
-    # evenly across the CP ranks, and batch widths follow the data.
-    student_div = policy_config["make_sequence_length_divisible_by"]
-    student_cp = policy_config["automodel_cfg"]["context_parallel_size"]
-    assert student_div % student_cp == 0, (
-        f"policy.make_sequence_length_divisible_by ({student_div}) must be a "
-        f"multiple of policy.automodel_cfg.context_parallel_size ({student_cp})."
-    )
-    for i, (teacher, tc) in enumerate(zip(teachers, teacher_configs)):
-        teacher_cp = tc["automodel_cfg"]["context_parallel_size"]
-        if teacher.aligner.projection_matrix_path is None:
-            # A same-vocab teacher forwards the student batch.
-            assert student_div % teacher_cp == 0, (
-                f"teachers.{i} is a same-vocab teacher, which forwards the "
-                f"student batch: policy.make_sequence_length_divisible_by "
-                f"({student_div}) must be a multiple of its "
-                f"automodel_cfg.context_parallel_size ({teacher_cp})."
-            )
-        else:
-            teacher_div = tc["make_sequence_length_divisible_by"]
-            assert teacher_div % teacher_cp == 0, (
-                f"teachers.{i}.make_sequence_length_divisible_by ({teacher_div}) "
-                f"must be a multiple of its automodel_cfg.context_parallel_size "
-                f"({teacher_cp})."
             )
 
     set_seed(distillation_config.seed)
