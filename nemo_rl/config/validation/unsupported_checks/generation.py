@@ -128,9 +128,11 @@ def _check_trtllm_generation(config: BaseModel, *, entrypoint: EntryPoint) -> No
 
     if entrypoint == EntryPoint.SINGLE_CONTROLLER:
         sc_config = cast("SingleControllerMasterConfig", config)
+        env = get_env_config(config)
+        enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
 
-        # async_engine
-        if not trtllm.get("async_engine"):
+        # async_engine (NeMo-Gym sets async_engine=true later in setup_nemo_gym_config)
+        if not enable_nemo_gym and not trtllm.get("async_engine"):
             raise_unsupported_feature(
                 feature="policy.generation.trtllm_cfg.async_engine=false",
                 condition="using TRT-LLM generation in SingleController",
@@ -200,23 +202,12 @@ def _check_trtllm_generation(config: BaseModel, *, entrypoint: EntryPoint) -> No
                 suggestion="disable async_rl.generation_router.",
             )
 
-        # nemo_gym & http server
-        env = get_env_config(config)
-        enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
+        # nemo_gym & disaggregation
         if disagg_enabled and not enable_nemo_gym:
             raise_unsupported_feature(
                 feature="TRT-LLM PD disaggregation without NeMo-Gym",
                 condition="using SingleController",
                 suggestion="set env.should_use_nemo_gym=true.",
-            )
-        if enable_nemo_gym and not trtllm.get("expose_http_server"):
-            raise_unsupported_feature(
-                feature=(
-                    "env.should_use_nemo_gym=true without "
-                    "policy.generation.trtllm_cfg.expose_http_server=true"
-                ),
-                condition="using TRT-LLM generation in SingleController",
-                suggestion="set policy.generation.trtllm_cfg.expose_http_server=true.",
             )
 
 

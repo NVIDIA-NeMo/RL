@@ -356,9 +356,8 @@ def resolve_disagg_server_config(config: TrtllmConfig) -> TrtllmDisaggServerConf
 
 def _uses_nixl_cache_transceiver(transceiver_cfg: Any) -> bool:
     """Whether a ``cache_transceiver_config`` selects TRT-LLM's NIXL backend."""
-    # Mirrors tensorrt_llm.llmapi.llm_args.CacheTransceiverConfig (default
-    # backend="DEFAULT" resolves to NIXL); kept string-based because this runs
-    # before init_ray() in the driver venv where tensorrt_llm is unavailable.
+    # trtllm_worker_async.py supplies backend="DEFAULT" (resolved to "NIXL" by
+    # TRT-LLM's CacheTransceiverConfig); kept string-based before init_ray().
     backend = (
         transceiver_cfg.get("backend") if isinstance(transceiver_cfg, Mapping) else None
     )

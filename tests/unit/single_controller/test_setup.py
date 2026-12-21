@@ -7504,7 +7504,6 @@ def test_spinup_gym_after_generation_propagates_build_failure():
         ("capture_router_replay", "router_replay"),
         ("router", "generation_router"),
         ("sync_engine", "async_engine"),
-        ("http", "expose_http_server"),
         ("native_pd", "should_use_nemo_gym"),
         ("colocated", "colocated"),
     ],
@@ -7534,15 +7533,22 @@ def test_trtllm_unsupported_options_fail_before_resources(option, expected_match
     elif option == "router":
         mc.async_rl.generation_router.enabled = True
     elif option == "sync_engine":
+        mc.env["should_use_nemo_gym"] = False
+        mc.policy["generation"]["disaggregation"]["enabled"] = False
         mc.policy["generation"]["trtllm_cfg"]["async_engine"] = False
-    elif option == "http":
-        mc.policy["generation"]["trtllm_cfg"]["expose_http_server"] = False
     elif option == "native_pd":
         mc.env["should_use_nemo_gym"] = False
     elif option == "colocated":
         mc.policy["generation"]["colocated"]["enabled"] = True
     with pytest.raises(ValueError, match=expected_match):
         check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+def test_trtllm_gym_allows_omitted_async_and_http_before_gym_setup():
+    mc = _trtllm_sc_config()
+    mc.policy["generation"]["trtllm_cfg"].pop("async_engine", None)
+    mc.policy["generation"]["trtllm_cfg"].pop("expose_http_server", None)
+    check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_trtllm_in_flight_kv_recompute_mismatch_fails_before_resources(

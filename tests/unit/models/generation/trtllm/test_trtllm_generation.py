@@ -1065,11 +1065,24 @@ def test_configure_generation_config_trtllm_requires_processed_logprobs_for_filt
         )
 
 
-def test_uses_nixl_cache_transceiver_matches_upstream_trtllm_default() -> None:
-    llm_args = pytest.importorskip("tensorrt_llm.llmapi.llm_args")
+def test_uses_nixl_cache_transceiver_matches_upstream_trtllm_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm.llmapi.llm_args import (
+        _CACHE_TRANSCEIVER_BACKEND_ENV_VARS,
+        CacheTransceiverConfig,
+    )
+
     from nemo_rl.models.generation.trtllm.config import _uses_nixl_cache_transceiver
 
+    for env_var, _ in _CACHE_TRANSCEIVER_BACKEND_ENV_VARS:
+        monkeypatch.delenv(env_var, raising=False)
+
+    resolved_default, _ = CacheTransceiverConfig(
+        backend="DEFAULT"
+    )._resolve_default_backend()
+    assert resolved_default == "NIXL"
+    assert _uses_nixl_cache_transceiver({"backend": resolved_default})
     assert _uses_nixl_cache_transceiver(
-        {"backend": llm_args.CacheTransceiverConfig().backend}
+        {"backend": CacheTransceiverConfig(backend="NIXL").backend}
     )
-    assert _uses_nixl_cache_transceiver({"backend": "NIXL"})
