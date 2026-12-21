@@ -1,0 +1,74 @@
+# Copyright (c) 2026, NVIDIA CORPORATION.  All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+defaults: ../../grpo_math_1B_megatron_single_controller.yaml
+grpo:
+  max_num_steps: 10
+  num_prompts_per_step: 8
+  num_generations_per_prompt: 8
+async_rl:
+  max_inflight_prompts: ${mul:${grpo.num_prompts_per_step}, 2}
+  max_buffered_rollouts: ${mul:${grpo.num_prompts_per_step}, 2}
+checkpointing:
+  checkpoint_dir: results/grpo-qwen3-8b-base-2n4g-megatron-tp2-fp8-kvcache-flashinfer-single-controller-lag1
+loss_fn:
+  use_importance_sampling_correction: true
+policy:
+  model_name: Qwen/Qwen3-8B-Base
+  train_global_batch_size: 64
+  train_micro_batch_size: 1
+  logprob_batch_size: 1
+  max_total_sequence_length: 8192
+  optimizer: null
+  scheduler: null
+  megatron_cfg:
+    tensor_model_parallel_size: 2
+    sequence_parallel: true
+    optimizer:
+      lr: 1.0e-06
+      min_lr: 1.0e-06
+      weight_decay: 0.1
+    scheduler:
+      lr_decay_iters: null
+      lr_warmup_iters: 10
+      lr_warmup_init: 1.0e-07
+  make_sequence_length_divisible_by: ${mul:${policy.megatron_cfg.tensor_model_parallel_size},
+    2}
+  generation:
+    colocated:
+      resources:
+        gpus_per_node: 4
+    vllm_cfg:
+      enable_prefix_caching: true
+      precision: fp8
+      kv_cache_dtype: fp8
+      calibrate_kv_cache_scales: false
+      use_deep_gemm: true
+      gpu_memory_utilization: 0.85
+    vllm_kwargs:
+      attention_backend: FLASHINFER
+      # Keep queries in BF16; only K/V are stored in FP8.
+      attention_config:
+        disable_flashinfer_q_quantization: true
+      compilation_config:
+        cudagraph_mode: FULL_AND_PIECEWISE
+data:
+  max_input_seq_length: 2048
+  train:
+    dataset_name: DAPOMath17K
+  validation:
+    dataset_name: DAPOMathAIME2024
+  default:
+    prompt_file: null
+env:
+  dapo:
+    num_workers: 16
+  math:
+    num_workers: 16
+    math_verify_impl: dapo_math_verify
+logger:
+  wandb:
+    name: grpo-qwen3-8b-base-2n4g-megatron-tp2-fp8-kvcache-flashinfer-single-controller-lag1
+cluster:
+  gpus_per_node: 4
+  num_nodes: 2
