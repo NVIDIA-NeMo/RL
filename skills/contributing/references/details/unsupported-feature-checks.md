@@ -4,13 +4,13 @@
 
 Use `nemo_rl/config/validation/unsupported_checks/` when a feature or combination is valid in principle but NeMo-RL has no implementation for the selected path. The final config must contain enough information to decide. For example, DPO cannot use dynamic batching.
 
-- **Keep incompatible configuration checks out of `unsupported_checks/`.** Conflicting settings and missing prerequisites belong to compatibility validation. For example, Automodel PP lacks LoRA support, so check that combination here. A pipeline schedule with fewer microbatches than stages violates a scheduling requirement, so validate it separately.
+- **Keep incompatible configuration checks out of `unsupported_checks/`.** Conflicting settings and missing prerequisites belong in [incompatible config checks](incompatible-config-checks.md). For example, Automodel PP lacks LoRA support, so check that combination here. A pipeline schedule with fewer microbatches than stages violates a scheduling requirement, so validate it separately.
 - Use the schema for types, names and value ranges. Validate required inputs, metadata and shape or batch alignment where the schema or setup code defines them. Check conditions that depend on actual data, hardware or initialized objects at runtime.
-- For a feature with both a support restriction and a prerequisite, check each in its own place. For example, `generation.py` checks that Megatron generation uses router replay only on SingleController. SingleController setup checks that token capture is enabled for router replay.
+- For a feature with both a support restriction and a prerequisite, check each in its own place. For example, `generation.py` checks that Megatron generation uses router replay only on SingleController. The requirement to enable token capture for router replay belongs in `incompatible_checks/algo.py`.
 
 ## Call from the entrypoint
 
-Follow [run_grpo.py](../../../../examples/run_grpo.py). Pass the resolved dictionary to the shared validator. It runs support checks on the model with schema defaults applied.
+Follow [run_grpo.py](../../../../examples/run_grpo.py). Pass the resolved dictionary to the shared validator. It runs support checks after schema and compatibility validation.
 
 ```python
 from nemo_rl.config import EntryPoint, validate_config
@@ -20,17 +20,19 @@ config = validate_config(config, entrypoint=EntryPoint.GRPO, config_type=MasterC
 
 **Treat the validated config and its nested sections as read-only.** Checks must not change values, fill in defaults or normalize settings. Leave defaults and normalization to the schema or the code that prepares the config.
 
-Select the entrypoint by the execution path. A tool that reuses the GRPO schema solely to verify refitting passes `EntryPoint.NONE` and still runs all common checks. Add an enum member in `config/interfaces.py` only for a distinct support path and handle it explicitly in the dispatcher. Unknown entrypoints raise `ValueError`.
+Select the entrypoint by the execution path. A tool that reuses the GRPO schema solely to verify refitting passes `EntryPoint.NONE` and still runs all common checks. Add an enum member in `config/interfaces.py` only for a distinct support path and handle it explicitly in both dispatchers. Unknown entrypoints raise `ValueError`.
 
 Keep dispatch in [unsupported_checks/__init__.py](../../../../nemo_rl/config/validation/unsupported_checks/__init__.py). Run common checks first, then call the selected algorithm check. **Do not call these validators from backend setup or workers.** Keep training module imports used only for annotations under `TYPE_CHECKING` so importing validation stays lightweight.
 
 ## Choose where to add a check
 
+**Identify the feature's owner first.** A feature implemented by only one entrypoint can still belong to a backend or configuration section. For example, SingleController is currently the only entrypoint that uses the generation router and fleet health probes. Keep their checks in `generation.py` and rollout failure and watchdog checks in `other.py`.
+
 Follow these steps in order and stop at the first match.
 
-1. **First check whether a feature is specific to one entrypoint or an entrypoint lacks the entire feature.** Group the related checks directly in that entrypoint's `check_*` function in `algo.py`, even when they span multiple configuration sections or apply to several algorithms within that entrypoint.
-2. **Check whether a shared feature belongs to an existing backend or section.** Keep its checks in `policy.py`, `generation.py` or `other.py`, even if only one entrypoint lacks support or the check reads another section.
-3. **Keep algorithm-specific restrictions in the corresponding algorithm function in `algo.py`.** Treat restrictions that read only `loss_fn` as algorithm-specific, even when several algorithms use the same loss. For example, check `loss_fn.score_centering` in both `check_grpo` and `check_ppo`.
+1. **Check whether the feature is intrinsic to an entrypoint or the entrypoint lacks the entire feature.** Group the related checks directly in that entrypoint's `check_*` function in `algo.py`, even when they span multiple configuration sections or apply to several algorithms within that entrypoint.
+2. **Check whether the feature belongs to an existing backend or section.** Keep its checks in `policy.py`, `generation.py` or `other.py`, even if only one entrypoint lacks support or the check reads another section.
+3. **Algorithms own their losses.** Keep checks for algorithm and loss features in `algo.py`. Never put a loss check in `cross_section.py`, even when it also reads policy, draft or distillation settings. Use the corresponding `check_*` for one entrypoint. Put shared checks directly in `check_common` and guard them with the entrypoints they apply to.
 4. **Use `cross_section.py` only as a last resort.** Choose it only for a shared feature that spans multiple sections and has no single owner in steps 1–3. Group all checks for that feature in one private helper.
 
 **When ownership is unclear, ask which checks you would remove together after implementing the missing functionality.** Prefer to group those checks together. The number of affected entrypoints alone cannot determine where a check belongs.
@@ -45,9 +47,11 @@ Follow these steps in order and stop at the first match.
 
 ### Examples
 
+**Example — loss normalization and filtering.** Keep `group_token_mean` and `loss_fn.seq_logprob_error_in_loss` in `algo.check_common` even though both check the training backend. Check normalization for GRPO, PPO and SingleController. Check in-loss filtering for GRPO and SingleController, including SingleController PPO.
+
 **Example — SFT v2 validation.** SFT v2 lacks a validation loop. Adding that loop would let us lift the restrictions on validation scheduling, `data.validation` and `val:` checkpoint metrics together. Keep all three in `check_sft_v2`.
 
-**Example — Energon packing.** Only SFT v2 uses Energon packing. Keep its dynamic batching and HybridEP checks in `check_sft_v2` under `# energon packing`, even though they read both `data` and `policy`.
+**Example — Energon packing.** Energon packing is part of the SFT v2 training path. Keep its dynamic batching and HybridEP checks in `check_sft_v2` under `# energon packing`, even though they read both `data` and `policy`.
 
 **Examples — token capture and Forest.** Both features are specific to SingleController, even though they apply to both GRPO and PPO. Group their checks directly in `check_single_controller` under `# token capture` and `# forest`. Token capture limits GDPO and message-level advantage overrides. Forest adds restrictions on GRPO length penalties and on-policy distillation.
 
@@ -69,6 +73,8 @@ Follow these steps in order and stop at the first match.
 
 **Add new checks directly to the existing algorithm, backend or section function in `algo.py`, `policy.py`, `generation.py` and `other.py`.** Do not create a separate helper for each feature in these modules.
 
+**Do not add standalone utility functions to `incompatible_checks/` or `unsupported_checks/`.** Keep small calculations inline in the relevant check. Leave feature-specific helpers in the module that owns the feature, even when validation is their only caller.
+
 Define helpers before callers. Within each function, use the following order and omit any step that does not apply.
 
 1. `# resolve config` — Read the settings the checks need into local variables.
@@ -77,16 +83,25 @@ Define helpers before callers. Within each function, use the following order and
 
 For example, [`check_generation`](../../../../nemo_rl/config/validation/unsupported_checks/generation.py) resolves the generation settings, dispatches Megatron checks when applicable, then checks `refit_transport` directly.
 
-Throughout `unsupported_checks/`, keep `config` for the top-level argument. Omit `_config`, `_configs`, `_cfg` and `_cfgs` from local variables and helper parameters. Preserve getter names, types, config keys and user-facing paths. For example, write `automodel = policy.get("automodel_cfg")`.
+**Return early only before the first validation check.** A guard may follow `# resolve config` when it needs the resolved settings to decide whether the checks apply. For example, `_check_validation_sampling` can skip native SingleController validation after reading the backend and environment. Once validation begins, wrap conditional checks in `if` blocks so readers can see which checks run without tracking scattered returns.
 
-**Only [cross_section.py](../../../../nemo_rl/config/validation/unsupported_checks/cross_section.py) requires one private helper per feature.**
+Throughout `incompatible_checks/` and `unsupported_checks/`, keep `config` for the top-level argument. Omit `_config`, `_configs`, `_cfg` and `_cfgs` from local variables and helper parameters. Preserve getter names, types, config keys and user-facing paths. For example, write `automodel = policy.get("automodel_cfg")`.
 
-- Group all checks for one feature in its helper. Give each helper its own call under `# dispatch checks` in `check_cross_section`.
+**Use one private helper per feature in [unsupported_checks/cross_section.py](../../../../nemo_rl/config/validation/unsupported_checks/cross_section.py) and [incompatible_checks/cross_section.py](../../../../nemo_rl/config/validation/incompatible_checks/cross_section.py).**
+
+- Keep `check_cross_section` limited to resolving shared sections and calling each helper exactly once, unconditionally, under `# dispatch checks`.
+- Put all applicability checks inside the helper. Return early before validation if the entrypoint, transport or other settings make the feature inapplicable.
 - Resolve only general-purpose sections such as `policy`, `generation`, `data` and `env` in `check_cross_section` and pass them to the helpers that use them.
 - Pass `config` directly to helpers that need feature-specific or algorithm-specific settings. Read those settings inside the helper.
-- Keep early returns inside the helper so a missing generation section cannot skip unrelated checks.
+- If only one feature needs a config section, handle its absence at the start of that feature's helper so other checks still run.
 
 ```text
+_check_feature_b(config, entrypoint):
+    if entrypoint not in applicable_entrypoints or not feature_enabled(config):
+        return
+
+    validate_feature_b(config)
+
 check_cross_section(config, entrypoint):
     # resolve config
     section_a = get_section_a(config)

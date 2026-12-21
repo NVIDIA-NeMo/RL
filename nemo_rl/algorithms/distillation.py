@@ -26,7 +26,6 @@ from transformers import AutoConfig, AutoTokenizer
 from transformers.tokenization_utils_base import PreTrainedTokenizerBase
 
 from nemo_rl.algorithms.grpo import (
-    _raise_if_single_controller_masking_options_set,
     aggregate_rollout_metrics,
     refit_policy_generation,
 )
@@ -41,6 +40,7 @@ from nemo_rl.algorithms.metric_utils import (
     TRAIN_FP_UTILIZATION_KEY,
 )
 from nemo_rl.algorithms.utils import set_seed
+from nemo_rl.config.utils import get_inference_resources
 from nemo_rl.data import DataConfig
 from nemo_rl.data.collate_fn import rl_collate_fn
 from nemo_rl.data.datasets import AllTaskProcessedDataset
@@ -59,7 +59,6 @@ from nemo_rl.distributed.virtual_cluster import (
 from nemo_rl.environments.interfaces import EnvironmentInterface
 from nemo_rl.environments.nemo_gym import (
     build_nemo_gym_actors,
-    reject_turn_priority_without_nemo_gym,
     set_nemo_gym_log_dir,
     should_use_nemo_gym,
     validate_dataset_agent_coverage,
@@ -74,12 +73,8 @@ from nemo_rl.models.generation.interfaces import (
     GenerationInterface,
     should_use_async_rollouts,
 )
-from nemo_rl.models.generation.megatron.dynamo_config import (
-    reject_megatron_dynamo_outside_single_controller,
-)
 from nemo_rl.models.generation.vllm import VllmConfig, VllmGeneration
 from nemo_rl.models.generation.vllm.config import (
-    VLLM_SPARSE_REFIT_TRANSPORTS,
     merge_vllm_hf_overrides,
     normalize_nvfp4_pertoken_policy_config,
     normalize_vllm_refit_config,
@@ -116,7 +111,6 @@ from nemo_rl.weight_sync.checkpoint_engine_config import (
 )
 from nemo_rl.weight_sync.factory import (
     create_weight_synchronizer,
-    validate_offload_policy_before_refit,
 )
 from nemo_rl.weight_sync.interfaces import initialize_refit_metadata
 
@@ -258,7 +252,6 @@ def setup(
     loss_config = master_config.loss_fn
     data_config = master_config.data
     env_configs = getattr(master_config, "env", {}) or {}
-    _raise_if_single_controller_masking_options_set(env_configs)
     distillation_config = master_config.distillation
     logger_config = master_config.logger
     cluster_config = master_config.cluster
@@ -268,46 +261,20 @@ def setup(
     if checkpointing_pretrained is not None:
         policy_config["pretrained_checkpoint"] = checkpointing_pretrained
 
-    assert generation_config is not None, (
-        "A generation config in the PolicyConfig is required for distillation"
-    )
     real_quant = generation_config["backend"] == "vllm" and bool(
         generation_config.get("real_quant")
     )
     checkpoint_engine_config = None
     configure_lora_refit(policy_config)
-    # Refuse before any cluster, logger or data side effect.
-    reject_megatron_dynamo_outside_single_controller(generation_config)
-    reject_turn_priority_without_nemo_gym(master_config)
     if generation_config["backend"] == "vllm":
         vllm_config = cast(VllmConfig, generation_config)
         normalize_nvfp4_pertoken_policy_config(
             policy_config, entry_point="distillation"
         )
         normalize_vllm_refit_config(vllm_config)
-        if real_quant:
-            from nemo_rl.modelopt.utils import validate_real_quant_policy_config
-
-            validate_real_quant_policy_config(policy_config)
-        refit_transport = vllm_config.get("refit_transport")
-        if refit_transport in VLLM_SPARSE_REFIT_TRANSPORTS:
-            raise ValueError(
-                "Remote sparse refit is currently supported only by GRPO; "
-                "distillation support is tracked in "
-                "https://github.com/NVIDIA-NeMo/RL/issues/3275."
-            )
         checkpoint_engine_config = checkpoint_engine_refit_config(vllm_config)
 
     offload_policy_before_refit = policy_config["offload_policy_before_refit"]
-    validate_offload_policy_before_refit(
-        enabled=offload_policy_before_refit,
-        megatron_enabled=bool(
-            (policy_config.get("megatron_cfg") or {}).get("enabled", False)
-        ),
-        generation_backend=generation_config["backend"],
-        colocated=generation_config["colocated"]["enabled"],
-        refit_transport=generation_config.get("refit_transport"),
-    )
 
     # Set random seed
     set_seed(distillation_config.seed)
@@ -408,40 +375,12 @@ def setup(
         train_gpus_per_node = cluster_config.gpus_per_node
         train_nodes = cluster_config.num_nodes
 
-        inference_resources = generation_config["colocated"]["resources"]
-        inference_gpus_per_node = inference_resources["gpus_per_node"]
-        inference_nodes = inference_resources["num_nodes"]
-
-        # validate and configure resources
-        if cluster_config.num_nodes == 1:
-            assert (
-                inference_gpus_per_node is not None and inference_gpus_per_node > 0
-            ), (
-                "policy.generation.colocated.resources.gpus_per_node must be explicitly set to a value > 0 "
-                "when cluster.num_nodes = 1 and inference is non-colocated, "
-                f"but got {inference_gpus_per_node}."
-            )
-            assert inference_nodes is None or inference_nodes == 1, (
-                "policy.generation.colocated.resources.num_nodes must be 1 or set to null "
-                "when cluster.num_nodes = 1 and inference is non-colocated, "
-                f"but got {inference_nodes}."
-            )
-            inference_nodes = 1
+        inference_nodes, inference_gpus_per_node = get_inference_resources(
+            generation_config, train_nodes
+        )
+        if train_nodes == 1:
             train_gpus_per_node -= inference_gpus_per_node
         else:
-            assert inference_nodes > 0, (
-                "policy.generation.colocated.resources.num_nodes must be > 0 "
-                "when cluster.num_nodes > 1 and inference is non-colocated, "
-                f"but got {inference_nodes}."
-            )
-            assert (
-                inference_gpus_per_node is not None
-                and inference_gpus_per_node == cluster_config.gpus_per_node
-            ), (
-                "policy.generation.colocated.resources.gpus_per_node must be explicitly set and equal to cluster.gpus_per_node "
-                "when cluster.num_nodes > 1 and inference is non-colocated, "
-                f"but got inference_gpus_per_node={inference_gpus_per_node}, cluster.gpus_per_node={cluster_config.gpus_per_node}."
-            )
             train_nodes -= inference_nodes
 
         # Topology-aware node selection for non-colocated distillation

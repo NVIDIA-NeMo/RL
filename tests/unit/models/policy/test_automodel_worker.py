@@ -756,6 +756,24 @@ class TestMaybeAdaptTensorToHF:
 class TestAutomodelParamsGenerator:
     """Tests for the automodel_params_generator helper function."""
 
+    def test_refit_excludes_module_extra_state(self) -> None:
+        class LinearWithExtraState(nn.Linear):
+            def get_extra_state(self) -> torch.Tensor:
+                return torch.empty(0, dtype=torch.uint8)
+
+        worker = object.__new__(AutomodelPolicyWorkerImpl)
+        worker.model = nn.Sequential(LinearWithExtraState(2, 2, bias=False))
+        worker.model.register_buffer("keep_extra_state", torch.ones(1))
+        worker.draft_model = None
+        worker.dtype = torch.bfloat16
+        worker._weight_exporter = None
+        worker.lora_enabled = False
+
+        metadata = worker.prepare_refit_info()
+        payload = dict(worker._refit_params_generator())
+        assert payload.keys() == {"0.weight", "keep_extra_state"}
+        assert metadata == {k: (v.shape, v.dtype) for k, v in payload.items()}
+
     def test_simple_model_yields_adapted_tensors(self):
         """Test that generator yields correct (name, tensor) pairs for a simple model."""
         # Arrange
