@@ -28,9 +28,16 @@ from pathlib import Path
 
 import pytest
 
-from nemo_rl.distributed.actor_environments import ACTOR_ENVIRONMENTS, _build_stage
+from nemo_rl.distributed.actor_environments import (
+    ACTOR_ENVIRONMENTS,
+    VLLM_PROJECT,
+    UvProject,
+    _build_stage,
+    sync_flags,
+)
 from nemo_rl.distributed.ray_actor_environment_registry import (
     ACTOR_ENVIRONMENT_REGISTRY,
+    actor_py_executable,
 )
 from nemo_rl.distributed.virtual_cluster import (
     PY_EXECUTABLES,
@@ -48,7 +55,7 @@ USE_SYSTEM_EXECUTABLE = os.environ.get("NEMO_RL_PY_EXECUTABLES_SYSTEM", "0") == 
 
 @pytest.mark.parametrize("actor_fqn", sorted(ACTOR_ENVIRONMENTS))
 def test_actor_extras_is_none_or_a_list_of_str(actor_fqn):
-    """Each value is None or a list of strings.
+    """Each value is None, a list of strings, or a UvProject with string extras.
 
     This deliberately does NOT re-check that the extras are declared in
     pyproject.toml. Importing this module imports the registry, which runs
@@ -59,6 +66,10 @@ def test_actor_extras_is_none_or_a_list_of_str(actor_fqn):
     """
     extras = ACTOR_ENVIRONMENTS[actor_fqn]
     if extras is None:
+        return
+    if isinstance(extras, UvProject):
+        assert isinstance(extras.extras, tuple), actor_fqn
+        assert all(isinstance(e, str) for e in extras.extras), actor_fqn
         return
     assert isinstance(extras, list) and all(isinstance(e, str) for e in extras), (
         f"{actor_fqn}: value must be None or a list of extras, got {extras!r}"
@@ -100,8 +111,9 @@ def test_policy_worker_override_names_registered_actors(default_cls):
 def test_registry_matches_py_executables():
     """The generated py_executable is the string the worker actually needs."""
     expected = {
-        ("vllm",): PY_EXECUTABLES.VLLM,
-        ("vllm", "nemo_gym"): PY_EXECUTABLES.VLLM_GYM,
+        UvProject(VLLM_PROJECT): PY_EXECUTABLES.VLLM,
+        UvProject(VLLM_PROJECT, ("nemo_gym",)): PY_EXECUTABLES.VLLM_GYM,
+        UvProject(VLLM_PROJECT, ("modelopt",)): PY_EXECUTABLES.MODELOPT_VLLM,
         ("sglang",): PY_EXECUTABLES.SGLANG,
         ("automodel",): PY_EXECUTABLES.AUTOMODEL,
         ("mcore",): PY_EXECUTABLES.MCORE,
@@ -112,6 +124,8 @@ def test_registry_matches_py_executables():
         got = ACTOR_ENVIRONMENT_REGISTRY[actor_fqn]
         if extras is None:
             assert got == PY_EXECUTABLES.SYSTEM, actor_fqn
+        elif isinstance(extras, UvProject):
+            assert got == expected[extras], actor_fqn
         else:
             assert got == expected.get(tuple(extras), uv_py_executable(extras)), (
                 actor_fqn
@@ -130,16 +144,13 @@ def test_every_extras_py_executable_is_wired_to_an_actor():
 
     PY_EXECUTABLES.BASE is excluded: it names no extra and is not an actor environment.
     """
+    used = {actor_py_executable(env) for env in ACTOR_ENVIRONMENTS.values()}
     unused = []
     for name in sorted(n for n in dir(PY_EXECUTABLES) if n.isupper()):
         value = getattr(PY_EXECUTABLES, name)
-        if "--extra" not in value:
+        if "--extra" not in value and VLLM_PROJECT not in value:
             continue
-        if not any(
-            uv_py_executable(extras) == value
-            for extras in ACTOR_ENVIRONMENTS.values()
-            if extras is not None
-        ):
+        if value not in used:
             unused.append(name)
     assert not unused, (
         f"PY_EXECUTABLES {unused} name extras but no actor in ACTOR_ENVIRONMENTS uses "
@@ -243,7 +254,7 @@ def test_script_emits_the_stage_and_extra_flags_each_actor_needs():
         if line.strip()
     }
     expected = {
-        fqn: [_build_stage(extras), " ".join(f"--extra {e}" for e in extras)]
+        fqn: [_build_stage(extras), sync_flags(extras)]
         for fqn, extras in ACTOR_ENVIRONMENTS.items()
         if extras is not None
     }
@@ -297,3 +308,80 @@ def test_script_skips_by_extra_not_by_name():
         "nemo_rl.models.policy.workers.megatron_policy_worker.MegatronPolicyWorker"
         in listed
     )
+
+
+def test_vllm_actors_build_from_the_vllm_project():
+    """Every actor that runs vLLM gets its venv from packages/vllm, not a root extra.
+
+    The Dockerfile syncs that venv in a layer without the nemo_rl source, so its flags
+    leave the path-dependent nemo-rl out the way the root sync leaves out the project.
+    """
+    vllm_actors = {
+        fqn: env
+        for fqn, env in ACTOR_ENVIRONMENTS.items()
+        if isinstance(env, UvProject) and env.path == VLLM_PROJECT
+    }
+    async_worker = (
+        "nemo_rl.models.generation.vllm.vllm_worker_async.VllmAsyncGenerationWorker"
+    )
+    assert async_worker in vllm_actors
+    for fqn, env in ACTOR_ENVIRONMENTS.items():
+        assert not (isinstance(env, list) and "vllm" in env), fqn
+    worker = vllm_actors[async_worker]
+    assert sync_flags(worker) == (
+        "--directory packages/vllm --no-install-package nemo-rl --extra nemo_gym"
+    )
+
+
+def test_script_skips_a_backend_project_by_its_name():
+    """SKIP_VLLM_BUILD drops every actor built from packages/vllm."""
+    proc = subprocess.run(
+        [sys.executable, str(MODULE_PATH), "all", "vllm"],
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=git_root,
+    )
+    listed = {line.split("\t")[0] for line in proc.stdout.splitlines() if line.strip()}
+    for fqn, env in ACTOR_ENVIRONMENTS.items():
+        if isinstance(env, UvProject) and env.backend == "vllm":
+            assert fqn not in listed, fqn
+
+
+def test_registry_import_rejects_a_missing_project_or_extra(monkeypatch):
+    """A UvProject must name an existing project and extras it declares."""
+    import nemo_rl.distributed.actor_environments as table
+
+    registry_path = (
+        Path(git_root) / "nemo_rl" / "distributed" / "ray_actor_environment_registry.py"
+    )
+
+    def _import_registry_fresh(name):
+        spec = importlib.util.spec_from_file_location(name, registry_path)
+        spec.loader.exec_module(importlib.util.module_from_spec(spec))
+
+    for environment, match in (
+        (UvProject("packages/not_a_backend"), "has no pyproject.toml"),
+        (UvProject(VLLM_PROJECT, ("not_an_extra",)), "not_an_extra"),
+    ):
+        monkeypatch.setattr(
+            table,
+            "ACTOR_ENVIRONMENTS",
+            {**table.ACTOR_ENVIRONMENTS, "nemo_rl.fake.Worker": environment},
+        )
+        with pytest.raises(ValueError, match=match):
+            _import_registry_fresh("_registry_bad_project")
+
+
+def test_fingerprint_covers_backend_projects():
+    """A backend project's own lock must invalidate pre-built venvs like the root's."""
+    script = Path(git_root) / "tools" / "generate_fingerprint.py"
+    spec = importlib.util.spec_from_file_location("_gen_fingerprint_projects", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    fingerprint = module.generate_fingerprint()
+    for name in ("pyproject.toml", "uv.lock"):
+        path = Path(git_root) / VLLM_PROJECT / name
+        assert fingerprint[f"{VLLM_PROJECT}/{name}"] == (
+            hashlib.md5(path.read_bytes()).hexdigest()
+        )

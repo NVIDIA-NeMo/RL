@@ -255,3 +255,31 @@ def test_create_local_venv_base_sync_lock_flag(
         "--directory",
         venv_module.git_root,
     ]
+
+
+def test_create_local_venv_base_sync_uses_the_named_project(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A backend project's venv starts from that project's lock, not the root's."""
+    monkeypatch.setenv("NEMO_RL_VENV_DIR", str(tmp_path))
+    monkeypatch.delenv("UV_FROZEN", raising=False)
+    project = os.path.join(venv_module.git_root, "packages", "vllm")
+    create_local_venv.cache_clear()
+    try:
+        with patch.object(venv_module.subprocess, "run") as mock_run:
+            create_local_venv(
+                py_executable=f"uv run --locked --extra nemo_gym --directory {project}",
+                venv_name="project_check",
+            )
+    finally:
+        create_local_venv.cache_clear()
+
+    sync_call = mock_run.call_args_list[1]
+    assert sync_call.args[0] == [
+        "uv",
+        "sync",
+        "--locked",
+        "--inexact",
+        "--directory",
+        project,
+    ]

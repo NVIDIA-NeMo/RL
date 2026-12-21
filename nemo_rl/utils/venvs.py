@@ -72,6 +72,16 @@ def add_hf_modules_cache_to_pythonpath(env_vars: dict[str, str]) -> dict[str, st
     return result
 
 
+def _uv_project(command: list[str]) -> str:
+    """The project a ``uv run`` command names with --directory, or the root."""
+    for i, token in enumerate(command):
+        if token == "--directory" and i + 1 < len(command):
+            return command[i + 1]
+        if token.startswith("--directory="):
+            return token.split("=", 1)[1]
+    return git_root
+
+
 @lru_cache(maxsize=None)
 def create_local_venv(
     py_executable: str, venv_name: str, force_rebuild: bool = False
@@ -150,8 +160,17 @@ def create_local_venv(
     # --inexact: this base-set sync must not prune extras out of a venv that was
     # pre-materialized in the image; pruning and re-adding hardlinked packages would copy
     # them up into the image's final layer.
+    # A backend's own uv project (e.g. packages/vllm) syncs from its own lock, named by
+    # the command's --directory; the root project syncs from the root lock.
     subprocess.run(
-        ["uv", "sync", uv_lock_flag(), "--inexact", "--directory", git_root],
+        [
+            "uv",
+            "sync",
+            uv_lock_flag(),
+            "--inexact",
+            "--directory",
+            _uv_project(exec_cmd),
+        ],
         env=env,
         check=True,
     )

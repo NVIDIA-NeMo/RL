@@ -110,6 +110,8 @@ def generate_fingerprint() -> dict[str, str]:
         - "pyproject.toml": MD5 hash of pyproject.toml
         - "uv.lock": MD5 hash of uv.lock
         - "nemo_rl/distributed/actor_environments.py": MD5 hash of the actor -> extras table
+        - "packages/<backend>/pyproject.toml", "packages/<backend>/uv.lock": MD5 hashes
+          of each backend's own uv project
         - "submodules/<path>": Commit SHA for each submodule
     """
     repo_root = get_repo_root()
@@ -130,6 +132,14 @@ def generate_fingerprint() -> dict[str, str]:
     fingerprint["nemo_rl/distributed/actor_environments.py"] = compute_file_hash(
         repo_root / "nemo_rl" / "distributed" / "actor_environments.py"
     )
+
+    # Backend projects (packages/<backend>) lock their workers' venvs independently of
+    # the root, so a change to one must invalidate the fingerprint just the same.
+    for project in sorted((repo_root / "packages").glob("*/pyproject.toml")):
+        for name in ("pyproject.toml", "uv.lock"):
+            path = project.parent / name
+            if path.exists():
+                fingerprint[str(path.relative_to(repo_root))] = compute_file_hash(path)
 
     # Get submodule SHAs (sorted by path for consistency)
     submodules = get_submodule_shas(repo_root)
