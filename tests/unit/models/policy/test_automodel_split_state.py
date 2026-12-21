@@ -33,7 +33,7 @@ from nemo_automodel.components.moe.layers import Gate, MoE
 from nemo_automodel.components.moe.parallelizer import (
     _preserve_gate_load_during_recompute,
 )
-from transformers import LlamaConfig
+from transformers import Gemma4Config, LlamaConfig, Qwen3_5MoeConfig
 
 from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
 from nemo_rl.algorithms.loss.interfaces import CURR_LOGPROBS_KEY, ROW_OUTPUTS_KEY
@@ -772,12 +772,21 @@ def test_sc_lora_rejects_dynamic_router_bias(
 
 
 @pytest.mark.parametrize("is_tied", [True, False])
+@pytest.mark.parametrize("composite", [False, True])
 def test_sc_lora_checks_only_adapted_output_head(
-    worker: implementation.AutomodelPolicyWorkerImpl, is_tied: bool
+    worker: implementation.AutomodelPolicyWorkerImpl, *, is_tied: bool, composite: bool
 ) -> None:
-    worker.model_config = LlamaConfig(tie_word_embeddings=is_tied)
+    if composite:
+        config_cls = Gemma4Config if is_tied else Qwen3_5MoeConfig
+        worker.model_config = config_cls(
+            tie_word_embeddings=is_tied,
+            text_config={"tie_word_embeddings": not is_tied},
+        )
+    else:
+        worker.model_config = LlamaConfig(tie_word_embeddings=is_tied)
     worker.lora_enabled = True
     worker.model = torch.nn.Module()
+    worker.model.config = worker.model_config
     worker.model.proj = torch.nn.Linear(2, 2)
     worker.model.lm_head = torch.nn.Linear(2, 4)
     apply_lora_to_linear_modules(worker.model, PeftConfig(target_modules=["proj"]))

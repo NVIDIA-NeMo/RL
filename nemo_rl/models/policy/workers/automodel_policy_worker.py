@@ -32,6 +32,7 @@ from nemo_automodel.components.distributed.tp_replicas import (
 from nemo_automodel.components.moe.layers import Gate
 from nemo_automodel.components.training.utils import scale_grads_and_clip_grad_norm
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
+from nemo_automodel.shared.tied_weights import is_tied_word_embeddings
 from torch import nn
 from torch.distributed.tensor import DTensor, Shard
 
@@ -884,6 +885,7 @@ class AutomodelPolicyWorkerImpl(
 
     def validate_sc_lora(self) -> None:
         """Check the loaded modules after AutoModel has applied the LoRA targets."""
+        tied_lm_head = is_tied_word_embeddings(self.model)
         for name, module in self.model.named_modules():
             # PEFT checkpoints save adapters only, not mutable router buffers.
             if isinstance(module, Gate) and module.bias_update_factor > 0:
@@ -892,9 +894,9 @@ class AutomodelPolicyWorkerImpl(
                     "PEFT checkpoints cannot restore dynamic router bias."
                 )
             if (
-                isinstance(module, LinearLoRA)
+                tied_lm_head
+                and isinstance(module, LinearLoRA)
                 and canonical_parameter_fqn(name).rsplit(".", 1)[-1] == "lm_head"
-                and self.model_config.get_text_config().tie_word_embeddings
             ):
                 raise ValueError(
                     "AutoModel SC merged LoRA cannot refit a tied lm_head separately "
