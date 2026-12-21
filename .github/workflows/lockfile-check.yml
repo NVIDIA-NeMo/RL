@@ -17,7 +17,8 @@
 # submodules' own pyproject.toml files, so a submodule bump without a
 # corresponding `uv lock` makes uv.lock stale. The container build catches
 # this too (`uv sync --locked`), but only inside the gated GPU pipeline —
-# this job catches it on every PR before `/ok to test`.
+# this job catches it on every PR before `/ok to test`. The vLLM project's lock
+# (packages/vllm) records the core's full metadata, so it is checked as well.
 name: "Lockfile freshness"
 
 on:
@@ -26,6 +27,7 @@ on:
       - "pyproject.toml"
       - "uv.lock"
       - "3rdparty/**"
+      - "packages/**"
       - ".github/workflows/lockfile-check.yml"
 
 jobs:
@@ -62,5 +64,7 @@ jobs:
       # Building megatron-bridge's metadata provisions its build requirements
       # (incl. torch) into an isolated env on a cold cache — first run on a new
       # uv.lock is slow (~5 min); cached runs are fast.
-      - name: Check lockfile is up to date
-        run: uv lock --check
+      - name: Check lockfiles are up to date
+        run: |
+          uv lock --check
+          uv lock --check --directory packages/vllm
