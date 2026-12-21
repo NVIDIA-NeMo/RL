@@ -55,6 +55,7 @@ from nemo_rl.algorithms.async_utils.replay_buffer import (
     DataPlaneMutationCut,
     TQReplayGroupMetadata,
     TQReplayMetadataState,
+    is_queue_prefetch_for,
 )
 from nemo_rl.algorithms.metric_utils import (
     ROLLOUT_CHECKPOINT_ATTEMPT_DURATION_KEY,
@@ -93,6 +94,7 @@ from nemo_rl.algorithms.rollout_checkpointing.state import (
     RolloutParts,
     _UsesRolloutParts,
 )
+from nemo_rl.data.dataloader import MultipleDataloaderWrapper
 from nemo_rl.data.utils import save_dataloader_state
 from nemo_rl.data_plane import (
     DATA_PLANE_CHECKPOINT_SCHEMA_VERSION,
@@ -197,10 +199,14 @@ async def write_controller_sidecars(
     captured: CapturedRolloutState,
 ) -> list[str]:
     """Write the captured controller state beside TQ; return the files written."""
-    written_paths = [os.path.join(checkpoint_path, "train_dataloader.pt")]
-    await asyncio.to_thread(
-        save_dataloader_state, captured.dataloader_state, checkpoint_path
-    )
+    written_paths = []
+    for suffix, state in captured.dataloader_states_by_suffix.items():
+        await asyncio.to_thread(
+            save_dataloader_state, state, checkpoint_path, suffix=suffix
+        )
+        written_paths.append(
+            os.path.join(checkpoint_path, f"train_dataloader{suffix}.pt")
+        )
     objects = {
         REPLACEMENT_RESERVE_FILENAME: captured.replacement_reserve,
         REPLAY_BUFFER_METADATA_FILENAME: captured.replay_metadata,
@@ -586,7 +592,13 @@ class RolloutSnapshotter(_UsesRolloutParts):
         if self._rollout_runtime.shortfall_reconciliation_pending:
             raise RuntimeError("cannot checkpoint unreconciled selection shortfalls")
         snapshot = kind == "rollout_snapshot"
-        dataloader_state = self._dataloader.state_dict()
+        if isinstance(self._dataloader, MultipleDataloaderWrapper):
+            dataloader_states_by_suffix = {
+                f"_{task_name}": dataloader.state_dict()
+                for task_name, dataloader in self._dataloader.dataloaders.items()
+            }
+        else:
+            dataloader_states_by_suffix = {"": self._dataloader.state_dict()}
         next_nemo_gym_task_index = self._rollout_manager.get_next_nemo_gym_task_index()
         # The spare pool and dataloader advance together under the same mutation
         # cut in recovery-enabled dispatch, so preserve them in this cut too.
@@ -608,7 +620,14 @@ class RolloutSnapshotter(_UsesRolloutParts):
         data_plane_capture: CheckpointCapture | None = None
         if snapshot or self._master_config.checkpointing.save_data_plane:
             training_owned_groups = self._buffer.training_owned_replay_groups()
-            if training_owned_groups and not snapshot:
+            progress = self._read_progress()
+            # A full save follows the version increment. Only the batch
+            # prefetched before that update can still own canonical rows.
+            if not snapshot and any(
+                not self._buffer.queue_recycle_enabled
+                or not is_queue_prefetch_for(group, progress.trainer_version)
+                for group in training_owned_groups
+            ):
                 raise RuntimeError(
                     "full trainer checkpoint still owns streamed training rows: "
                     f"groups={[group['group_id'] for group in training_owned_groups]!r}"
@@ -620,9 +639,9 @@ class RolloutSnapshotter(_UsesRolloutParts):
                 )
             data_plane_metadata: dict[str, Any] = dict(
                 self._data_plane_checkpoint_metadata(
-                    train_steps=self._read_progress().train_steps,
-                    trainer_version=self._read_progress().trainer_version,
-                    current_epoch=self._read_progress().current_epoch,
+                    train_steps=progress.train_steps,
+                    trainer_version=progress.trainer_version,
+                    current_epoch=progress.current_epoch,
                     replay_metadata=replay_metadata,
                 )
             )
@@ -644,6 +663,13 @@ class RolloutSnapshotter(_UsesRolloutParts):
                 runtime = self._rollout_runtime
                 # The build runs in a thread. Every ledger mutation needs the
                 # barrier, but these controller maps are copied here on the loop.
+                canonical_group_ids = (
+                    {group["group_id"] for group in replay_metadata["groups"]}
+                    if replay_metadata is not None
+                    else set()
+                )
+                if self._buffer.queue_recycle_enabled:
+                    canonical_group_ids.update(self._buffer.recycled_prompt_group_ids)
                 phases["recovery_state"] = asyncio.to_thread(
                     build_rollout_recovery_state,
                     self._rollout_manager.recovery_ledger,
@@ -660,11 +686,7 @@ class RolloutSnapshotter(_UsesRolloutParts):
                     },
                     reward_settings=capture_reward_settings(self._master_config),
                     multi_harness_routes=self._rollout_manager.multi_harness_routes_state(),
-                    canonical_group_ids={
-                        group["group_id"] for group in replay_metadata["groups"]
-                    }
-                    if replay_metadata is not None
-                    else set(),
+                    canonical_group_ids=canonical_group_ids,
                 )
             if (
                 self._master_config.token_capture.enabled
@@ -708,7 +730,9 @@ class RolloutSnapshotter(_UsesRolloutParts):
                     tq_save_seconds = time.monotonic() - tq_save_started
                 else:
                     # These containers outlive the barrier while dispatch advances.
-                    dataloader_state = copy.deepcopy(dataloader_state)
+                    dataloader_states_by_suffix = copy.deepcopy(
+                        dataloader_states_by_suffix
+                    )
                     replacement_reserve = copy.deepcopy(replacement_reserve)
                     replay_metadata = copy.deepcopy(replay_metadata)
             except BaseException:
@@ -723,7 +747,7 @@ class RolloutSnapshotter(_UsesRolloutParts):
                     self._data_plane_checkpoint_barrier.mutation_version
                 )
         state = CapturedRolloutState(
-            dataloader_state=dataloader_state,
+            dataloader_states_by_suffix=dataloader_states_by_suffix,
             sampler_dispatch_index=self._sampler.dispatch_index,
             next_nemo_gym_task_index=next_nemo_gym_task_index,
             replacement_reserve=replacement_reserve,
