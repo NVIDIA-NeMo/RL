@@ -255,7 +255,7 @@ def test_real_executor_creates_workers_through_module_ray():
 @pytest.fixture
 def supported_vllm(monkeypatch):
     """Report a vLLM the nsight change supports, so register() runs without vLLM."""
-    monkeypatch.setattr(versions, "installed_vllm", lambda: "0.33.0")
+    monkeypatch.setattr(versions, "installed_vllm", lambda: "0.35.0")
 
 
 def test_register_skips_nsight_without_worker_patterns(

@@ -57,7 +57,6 @@ conflicts = [[
 members = [
     "flow-grpo",
     "nemo-rl",
-    "nemo-rl-vllm-plugin",
     "template-project",
 ]
 constraints = [
@@ -4378,7 +4377,7 @@ dependencies = [
     { name = "nccl-extensions" },
     { name = "nccl4py" },
     { name = "nemo-lens", extra = ["aiohttp", "fastapi", "sdk"] },
-    { name = "nemo-rl-vllm-plugin" },
+    { name = "nemo-rl-vllm-plugin-0-35" },
     { name = "ninja" },
     { name = "nixl" },
     { name = "num2words" },
@@ -4589,9 +4588,9 @@ test = [
 ]
 
 [[package]]
-name = "nemo-rl-vllm-plugin"
+name = "nemo-rl-vllm-plugin-0-35"
 version = "0.8.0"
-source = { editable = "workspaces/nemo_rl_vllm_plugin" }
+source = { editable = "workspaces/vllm_plugins/vllm_0_35" }
 
 [[package]]
 name = "networkx"

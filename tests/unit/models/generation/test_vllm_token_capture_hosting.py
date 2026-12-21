@@ -1041,9 +1041,7 @@ def test_finished_request_is_released_once_its_consumer_has_the_output(monkeypat
 
 
 def test_progress_reads_refuse_an_unchecked_vllm(monkeypatch):
-    with pytest.raises(
-        RuntimeError, match=r"was tested on vLLM >=0\.33,<0\.34, >=0\.35,<0\.36"
-    ):
+    with pytest.raises(RuntimeError, match=r"was tested on vLLM >=0\.35,<0\.36, not"):
         _progress_reader(
             monkeypatch, _progress_client(_OutputProcessor()), vllm_version="0.36.0"
         )

@@ -53,13 +53,13 @@ class _FakeSocket:
 
 
 @pytest.fixture
-def vllm_0_33(monkeypatch):
-    """Pick each change's code as if vLLM 0.33.0 were installed."""
-    monkeypatch.setattr(versions, "installed_vllm", lambda: "0.33.0")
+def vllm_0_35(monkeypatch):
+    """Pick each change's code as if vLLM 0.35.0 were installed."""
+    monkeypatch.setattr(versions, "installed_vllm", lambda: "0.35.0")
 
 
 @pytest.fixture
-def fake_core_client(monkeypatch, vllm_0_33):
+def fake_core_client(monkeypatch, vllm_0_35):
     """Stand-in for vllm.v1.engine.core_client with a fresh AsyncMPClient class."""
     client_cls = type("AsyncMPClient", (_FakeAsyncMPClient,), {})
     module = types.ModuleType("vllm.v1.engine.core_client")
@@ -152,7 +152,7 @@ async def test_reader_budget_restarts_after_a_real_wait(fake_core_client, monkey
     assert sleeps == []
 
 
-def test_missing_vllm_internals_fail_loudly(monkeypatch, vllm_0_33):
+def test_missing_vllm_internals_fail_loudly(monkeypatch, vllm_0_35):
     monkeypatch.setitem(
         sys.modules,
         "vllm.v1.engine.core_client",

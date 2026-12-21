@@ -25,9 +25,11 @@ dependencies = [
   "setuptools",
   "pip",        # Required for frozen environments; uv venv --seed may not reliably install pip
   "ninja",      # for flash-attn parallel build
-  # NeMo RL's vLLM plugin (workspaces/nemo_rl_vllm_plugin): every change NeMo RL makes to
-  # vLLM, loaded by vLLM in every process it starts. nemo_rl.utils.nsys imports it too.
-  "nemo-rl-vllm-plugin",
+  # NeMo RL's vLLM plugin for the pinned vLLM (workspaces/vllm_plugins/vllm_0_35): every
+  # change NeMo RL makes to vLLM, loaded by vLLM in every process it starts.
+  # nemo_rl.utils.nsys imports it too. A vLLM bump to a new minor version switches this
+  # line and its [tool.uv.sources] path to that version's folder.
+  "nemo-rl-vllm-plugin-0-35",
   # Deliberately a range, not an exact pin: each backend extra pins the torch its
   # wheels were built against (trtllm: 2.15.0; vllm: 2.14.0; mcore/automodel:
   # 2.13.0; sglang: 2.11.0) and resolves in its own uv conflict fork, so the base
@@ -394,7 +396,9 @@ megatron-bridge = { path = "3rdparty/Megatron-Bridge-workspace/Megatron-Bridge",
 # uv applies a requested extra name to every selected workspace member, which
 # makes the RL vLLM + base Gym worker environment impossible to select.
 nemo_gym = { path = "3rdparty/Gym-workspace/Gym", editable = true }
-nemo-rl-vllm-plugin = { workspace = true }
+# A path source, not a workspace member: only the plugin for the pinned vLLM is locked,
+# and the folders for other vLLM versions stay out of uv.lock.
+nemo-rl-vllm-plugin-0-35 = { path = "workspaces/vllm_plugins/vllm_0_35", editable = true }
 nemo_run = { git = "https://github.com/NVIDIA-NeMo/Run", rev = "414f0077c648fde2c71bb1186e97ccbf96d6844c" }
 # Deliberately ahead of the v0.2.0 rev megatron-core pins: this rev carries the
 # SpanRegistry that `span_groups` registers into and the metric registry the
@@ -463,8 +467,6 @@ members = [
   # globally we must choose 1.X otherwise we run into pickle issues from ray.
   "research/template_project",
   "research/flow_grpo",
-  # First-party packages that also install on their own; see workspaces/README.md.
-  "workspaces/nemo_rl_vllm_plugin",
 ]
 
 [[tool.uv.index]]
@@ -885,6 +887,7 @@ convention = "google"
 # Ignore all directories named `tests`.
 "tests/**" = ["D"]
 "research/*/tests/**" = ["D"]
+"workspaces/vllm_plugins/*/tests/**" = ["D"]
 # Ignore all files that end in `_test.py`.
 "*_test.py" = ["D"]
 # Ignore F401 (import but unused) in __init__.py
