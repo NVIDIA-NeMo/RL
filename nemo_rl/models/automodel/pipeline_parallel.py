@@ -109,7 +109,7 @@ def plan_execution_batches(
 
     Match the maximum call count across DP ranks to keep FSDP collectives aligned.
     Padding rows have zero loss masks and, where supported, a router padding mask.
-    Keep sequence lengths fixed across calls: resizing stages clears gradients.
+    All calls use the same sequence length to avoid rebuilding stages mid-batch.
     """
     num_samples = data.size
     if num_samples == 0:
@@ -466,7 +466,8 @@ def broadcast_tensor_from_last_stage(
 def release_pipeline_runtime_state(pipeline: AutoPipeline) -> None:
     """Release stage caches and communication buffers before rollout.
 
-    Gradients must already be zero: stage re-initialization clears them.
+    Call only after the training step ends. Reinitializing stages can clear
+    accumulated gradients if AutoModel falls back to dynamic metadata.
     """
     info = pipeline.info
     for stage in info.stages:

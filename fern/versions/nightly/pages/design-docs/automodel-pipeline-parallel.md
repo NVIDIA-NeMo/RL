@@ -73,7 +73,7 @@ The rank's stage, `AutoPipeline.parts[0]`, becomes `worker.model`, so the optimi
 - Models whose `forward` names a `padding_mask` parameter (Automodel's MoE models) also get a mask that is true on padding rows, so routers exclude them from the auxiliary loss and expert load.
 - Each row's sample ID is passed as the schedule `target`. The schedule splits it with the inputs, and the loss function uses it to find the microbatch.
 - With CP, `ContextParallelSharder(num_chunks=M)` shards the whole execution batch once. The loss function maps targets and logprobs through the same sharder.
-- Every call uses the data's sequence length, because re-initializing a stage clears FSDP gradients.
+- Each call uses the batch sequence length. AutoModel preserves accumulated gradients across stage reinitialization with static metadata. The dynamic metadata fallback can still clear gradients.
 
 ### Loss Function
 
@@ -123,5 +123,5 @@ For full-batch SingleController `PP=1` versus `PP=2` results, see [AutoModel ful
 
 - Only 1F1B. Interleaved and V-shaped schedules place several stages on one rank and would need per-rank lists of stages, optimizers, and schedulers.
 - Inputs that a model's `get_pipeline_kwargs_chunk_dims` hook splits along a non-batch dimension, such as multimodal M-RoPE `position_ids`, are rejected when a batch is planned.
-- SingleController full-batch PP training (`min_groups_for_streaming_train == num_prompts_per_step`) is supported through the split lifecycle (`begin_train_step` / `train_microbatch` / `finish_train_step` / `abort_train_step`). SingleController streaming PP updates remain rejected because they need an upstream fix that preserves gradients across stage re-initialization.
+- SingleController full-batch PP training (`min_groups_for_streaming_train == num_prompts_per_step`) is supported through the split lifecycle (`begin_train_step` / `train_microbatch` / `finish_train_step` / `abort_train_step`). SingleController streaming PP updates remain disabled until NeMo-RL validates variable-length streaming dispatches and interleaved evaluation during a PP training step.
 

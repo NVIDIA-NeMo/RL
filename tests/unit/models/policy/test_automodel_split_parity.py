@@ -712,8 +712,8 @@ def test_pipeline_parallel_full_batch_split_matches_sync_train(
         microbatches_per_step=2,
     )
     try:
-        # Full-batch SC runs logprobs before begin_train_step, never interleaved
-        # with an open PP step (where schedule.eval() would clear FSDP grads).
+        # Match full-batch SC, which computes logprobs before begin_train_step.
+        # Interleaved evaluation during a streaming PP step is still unvalidated.
         split_results = _run_split(
             policy, data, partial_dispatch=False, interleaved_logprobs=False
         )
