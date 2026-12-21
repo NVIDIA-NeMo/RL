@@ -280,6 +280,9 @@ ENV LD_LIBRARY_PATH="/opt/nemo_rl_venv/lib/python3.13/site-packages/z3/lib:/opt/
 
 # First copy only the dependency files
 COPY --from=nemo-rl pyproject.toml uv.lock ./
+# Backends with their own uv project (see UvProject in actor_environments.py); their
+# worker venvs are pre-built from these locks by the prefetch below.
+COPY --from=nemo-rl packages/vllm/pyproject.toml packages/vllm/uv.lock ./packages/vllm/
 # Copy in the top level __init__.py/package_info.py since build-custom-vllm.sh needs the nemo_rl package to exist.
 # transformers_compat.py comes along because __init__.py imports it, and setuptools imports the
 # package to resolve the dynamic version whenever `uv lock --check` below has to build root metadata.
@@ -499,6 +502,8 @@ trap 'uv_cache_persist' EXIT
 # WARNING: removing this check (or this layer) without also reverting --frozen
 # above would let an out-of-date lock ship silently. Keep it before the SKIP exit.
 uv lock --check
+# Backend projects lock separately, against the same core nemo-rl.
+uv lock --check --directory packages/vllm
 
 if [[ -n "${SKIP_TRTLLM_BUILD:-}" ]]; then
     echo "SKIP_TRTLLM_BUILD is set; skipping the isolated TRT-LLM build"

@@ -15,28 +15,41 @@
 import tomllib
 from pathlib import Path
 
-from nemo_rl.distributed.actor_environments import ACTOR_ENVIRONMENTS
+from nemo_rl.distributed.actor_environments import ACTOR_ENVIRONMENTS, UvProject
 from nemo_rl.distributed.virtual_cluster import (
     PY_EXECUTABLES,
     git_root,
+    uv_project_py_executable,
     uv_py_executable,
 )
 
-# Actor FQN -> the py_executable its workers launch under. The extras come from
+# Actor FQN -> the py_executable its workers launch under: root extras, or a
+# backend's own uv project (UvProject). The table is
 # nemo_rl.distributed.actor_environments, which docker/Dockerfile also reads to
 # pre-build one venv per actor into the image.
 #
 # NEMO_RL_PY_EXECUTABLES_SYSTEM=1 is not checked here. PY_EXECUTABLES and
 # uv_py_executable both already return the driver's interpreter when it is set,
 # so there is one place that knows about the flag rather than two.
+
+
+def actor_py_executable(environment: list[str] | UvProject | None) -> str:
+    """The py_executable an ACTOR_ENVIRONMENTS entry launches its workers under."""
+    if environment is None:
+        return PY_EXECUTABLES.SYSTEM
+    if isinstance(environment, UvProject):
+        return uv_project_py_executable(environment.path, environment.extras)
+    return uv_py_executable(environment)
+
+
 ACTOR_ENVIRONMENT_REGISTRY: dict[str, str] = {
-    actor_fqn: PY_EXECUTABLES.SYSTEM if extras is None else uv_py_executable(extras)
-    for actor_fqn, extras in ACTOR_ENVIRONMENTS.items()
+    actor_fqn: actor_py_executable(environment)
+    for actor_fqn, environment in ACTOR_ENVIRONMENTS.items()
 }
 
 
 def _reject_undeclared_extras() -> None:
-    """Fail at import if an actor names an extra that does not exist.
+    """Fail at import if an actor names an extra or a uv project that does not exist.
 
     Without this a typo like "mcore2" builds a valid-looking
     ``uv run --locked --extra mcore2 ...`` and only fails when that actor first
@@ -46,16 +59,34 @@ def _reject_undeclared_extras() -> None:
     must stay dependency-free: docker/Dockerfile runs it from a layer where the
     rest of the source tree does not exist.
     """
-    with open(Path(git_root) / "pyproject.toml", "rb") as f:
-        declared = set(tomllib.load(f)["project"]["optional-dependencies"])
-    for actor_fqn, extras in ACTOR_ENVIRONMENTS.items():
-        unknown = set(extras or ()) - declared
+    for actor_fqn, environment in ACTOR_ENVIRONMENTS.items():
+        if environment is None:
+            continue
+        if isinstance(environment, UvProject):
+            pyproject = Path(git_root) / environment.path / "pyproject.toml"
+            if not pyproject.is_file():
+                raise ValueError(
+                    f"{actor_fqn!r} in nemo_rl/distributed/actor_environments.py "
+                    f"names the uv project {environment.path!r}, which has no "
+                    "pyproject.toml"
+                )
+            extras: tuple[str, ...] | list[str] = environment.extras
+        else:
+            pyproject = Path(git_root) / "pyproject.toml"
+            extras = environment
+        unknown = set(extras) - _declared_extras(pyproject)
         if unknown:
+            relative = pyproject.relative_to(git_root)
             raise ValueError(
                 f"{actor_fqn!r} in nemo_rl/distributed/actor_environments.py names "
                 f"extras {sorted(unknown)} that are not in "
-                "[project.optional-dependencies] of pyproject.toml"
+                f"[project.optional-dependencies] of {relative}"
             )
+
+
+def _declared_extras(pyproject: Path) -> set[str]:
+    with open(pyproject, "rb") as f:
+        return set(tomllib.load(f)["project"].get("optional-dependencies", {}))
 
 
 _reject_undeclared_extras()

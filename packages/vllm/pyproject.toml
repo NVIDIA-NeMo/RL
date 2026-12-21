@@ -1,0 +1,284 @@
+# The vLLM generation backend as its own uv project.
+#
+# NeMo RL starts vLLM workers (nemo_rl/distributed/actor_environments.py) in a venv
+# built from this file and its uv.lock, not from the root project's extras. Change
+# the vLLM version here and re-lock only this project; the root lock and every
+# other worker's venv stay as they are.
+#
+# Depends on the core nemo-rl project by path, so a change to the core's
+# dependencies needs this lock refreshed too:
+#   uv lock --directory packages/vllm
+#
+# The [tool.uv] tables below repeat what the root pyproject.toml sets for the vLLM
+# environment (indexes, sources, overrides, constraints). A path dependency does not
+# inherit them, so keep them in step with the root when those change.
+
+[project]
+name = "nemo-rl-vllm"
+version = "0.0.0"
+description = "vLLM generation workers for NeMo RL"
+requires-python = ">=3.13.14,<3.14"
+dependencies = [
+  "nemo-rl",
+  # ABI of the vLLM 0.35.0 cu130 wheels.
+  "torch==2.14.0",
+  "torchvision==0.29.2",
+  "apache-tvm-ffi==0.1.11",
+  # vLLM 0.35 needs huggingface-hub>=2.0; 5.18.0 is the first transformers that allows it.
+  "transformers==5.18.0",
+  "tilelang==0.1.12; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+  "cuda-python",
+  # No standalone deep_gemm: the vLLM wheel ships its own prebuilt DeepGEMM
+  # (vllm.third_party.deep_gemm) and only falls back to it when `import deep_gemm`
+  # fails, so a separately pinned build would shadow the one vLLM was tested with.
+  # No deep_ep either: the pinned DeepEP compiles as C++17, which torch 2.14's
+  # headers reject, and vLLM's default `auto` all2all backend resolves to
+  # allgather_reducescatter or FlashInfer's NVLink all2all, neither of which
+  # needs it.
+  # PyPI publishes the default cu130 wheels for both supported architectures.
+  # https://github.com/vllm-project/vllm/releases/tag/v0.35.0
+  "vllm==0.35.0",
+  "num2words>=0.5.14",
+  "flashinfer-python==0.7.6.post1",
+  "flashinfer-cubin==0.7.6.post1",
+  "flashinfer-jit-cache==0.7.6.post1",
+  # flashinfer-jit-cache 0.7.6 is a meta package over one wheel per GPU arch. They only
+  # exist on the flashinfer cu130 index, and [tool.uv.sources] index pins only apply to
+  # direct requirements, so each one is named here.
+  # sm110a and sm121a ship aarch64 wheels only (see [[tool.uv.dependency-metadata]]).
+  "flashinfer-jit-cache-sm80==0.7.6.post1",
+  "flashinfer-jit-cache-sm89==0.7.6.post1",
+  "flashinfer-jit-cache-sm90a==0.7.6.post1",
+  "flashinfer-jit-cache-sm100a==0.7.6.post1",
+  "flashinfer-jit-cache-sm103a==0.7.6.post1",
+  "flashinfer-jit-cache-sm110a==0.7.6.post1; platform_machine == 'aarch64'",
+  "flashinfer-jit-cache-sm120f==0.7.6.post1",
+  "flashinfer-jit-cache-sm121a==0.7.6.post1; platform_machine == 'aarch64'",
+  "nvidia-cutlass-dsl[cu13]==4.8.0",
+  # Dynamo serving (policy.generation.dynamo=true) hosts these vLLM workers behind
+  # dynamo.frontend through Dynamo's engine-agnostic backend SDK. Only the base
+  # package: its [vllm] extra pins Dynamo's own vLLM, which NeMo RL never runs.
+  # A nightly built from Dynamo's main, where 1.8.0 is in development. The 1.7.0
+  # release branch lacks what NeMo RL embeds Dynamo with (custom chat processors,
+  # route extensions that take a POST, the Worker's logging opt-out), so pin
+  # 1.8.0 once it is released.
+  "ai-dynamo==1.8.0.dev20261117",
+  "ai-dynamo-runtime==1.8.0.dev20261117",
+]
+
+[project.optional-dependencies]
+# vLLM generation workers host NeMo-Gym token capture.
+nemo_gym = ["nemo_gym"]
+# ModelOpt quantization-aware vLLM workers.
+modelopt = ["nvidia-modelopt"]
+
+[tool.uv]
+# A dependency set, not an installable package.
+package = false
+managed = true
+required-version = "==0.13.6"
+environments = [
+  "python_version == '3.13' and sys_platform == 'linux' and platform_machine == 'x86_64'",
+  "python_version == '3.13' and sys_platform == 'linux' and platform_machine == 'aarch64'",
+]
+link-mode = "copy"
+override-dependencies = [
+  # Gym requires hydra-core>=1.4.0rc3 (its security floor, only on the 1.4 pre-release line)
+  # but Megatron-Bridge caps hydra-core <1.4. Remove once Bridge allows 1.4.
+  { package = { name = "megatron-bridge" }, dependencies = [
+    "hydra-core>=1.3.4,<1.5",
+  ] },
+  # Keep TRT-LLM on apache-tvm-ffi 0.1.12 for tilelang 0.1.13 compat without constraining Megatron.
+  { package = { name = "tensorrt-llm" }, dependencies = [
+    "apache-tvm-ffi==0.1.12",
+  ] },
+  # Keep the automodel extra on TE 2.18.0, which it ran on under the former global TE
+  # override; nemo-automodel itself asks for >=2.19. Megatron takes Megatron-LM's TE pin.
+  { package = { name = "nemo-automodel" }, dependencies = [
+    "transformer-engine[pytorch]==2.18.0",
+  ] },
+  "nvidia-cublas==13.8.2.12; sys_platform != 'darwin'",
+  "nvidia-cudnn-cu13==9.26.0.51; sys_platform != 'darwin'",
+  # NCCL 2.30.4 fixes a context-parallel hang on GB200 when GPUs are non-contiguous;
+  # 2.30.7 additionally fixes hangs in the NCCL m2n reshard (<link to NCCL release note / internal bug>).
+  "nvidia-nccl-cu13==2.30.7",
+  "nvidia-nvshmem-cu13>=3.6.5; sys_platform != 'darwin'",
+  "opencv-python-headless; sys_platform == 'never'",
+  # ai-dynamo (vllm extra) requires these for its planner and simulators only
+  # (aisimulate brings jax, flax and tfp-nightly). The backend SDK and frontend
+  # that Dynamo serving uses import neither.
+  "aisimulate; sys_platform == 'never'",
+  "kubernetes; sys_platform == 'never'",
+  "timm<=1.0.22",
+  "fastapi[standard]>=0.133.0,<0.137.0",
+  "nvidia-modelopt[torch]>=0.44.0a0",
+  # vLLM 0.29 lists instanttensor (the optional `load_format="instanttensor"`
+  # safetensors loader) as an unconditional dependency. NeMo-RL never selects
+  # that load format and vLLM imports it lazily, so it is kept on x86_64 only;
+  # on aarch64 (GB200) the dependency is dropped rather than installed. 0.2.0
+  # ships aarch64 wheels, so this is a choice, not a wheel-availability limit.
+  "instanttensor>=0.1.9; platform_machine == 'x86_64'",
+  "llguidance>=1.7.0,<1.8.0",
+  # Override setuptools range in other dependencies to address CVE GHSA-58pv-8j8x-9vj2
+  "setuptools>=80.10.2",
+  "deep_ep @ git+https://github.com/deepseek-ai/DeepEP.git@17cfb817bccec3a9c247013360cc550c2bac441e",
+  # Relax megatron-core workspace member's opentelemetry-api ceiling (<1.34) for protobuf 6.x compat with ray
+  "opentelemetry-api>=1.33.1",
+  # Override sglang's xgrammar==0.1.32 to address CVE GHSA-7rgv-gqhr-fxg3.
+  # Floor raised to 0.2.1 for vLLM 0.25.1, whose tool-choice handling imports
+  # xgrammar.normalize_tool_choice (vLLM requires xgrammar>=0.2.1,<1.0.0; the
+  # override would otherwise force an incompatible downgrade).
+  "xgrammar>=0.2.1,<1.0.0",
+  # Override dependencies to address CVEs
+  "mlflow>=3.18.0",
+  # Override langchain-core to address CVE GHSA-qh6h-p6c9-ff54 (path traversal in load_prompt)
+  "langchain-core>=1.2.22",
+  # Override outlines for Python 3.13 support
+  "outlines>=0.2.0",
+  # Upgrade pytest to 9.0.3
+  "pytest>=9.0.3",
+  "langchain>=0.3.28",      # Address CVE-2025-65106
+  "langchain-core>=0.3.80", # Address CVE-2025-65106
+  # Forces numpy past tensorrt-llm's `numpy>=2.0.0,<2.4` cap. The original
+  # driver — TransferQueue pinning `numpy<2.0.0` — is gone as of TQ v0.1.9;
+  # drop this override once the trtllm cap lifts. The `<2.5` ceiling keeps the
+  # override inside numba's metadata bound: vLLM 0.29 pins `numba==0.65.0`,
+  # which requires `numpy<2.5` and refuses to import against 2.5.x
+  # ("Numba needs NumPy 2.4 or less"), leaving a broken numba in the vLLM venv.
+  "numpy>=2.1.0,<2.5",
+  # av (PyAV) bundles FFmpeg-derived codecs that may incur royalties. Exclude it from the
+  # shipped container; audio/video tests install it via tools/install_audio_deps.sh.
+  "av; sys_platform == 'never'",
+  # pynvvideocodec (hard dependency of vllm 0.29.0) bundles FFmpeg 8.1.x shared libs and the
+  # FFmpeg source tarball (external/ffmpeg/). Exclude it from the shipped container for the
+  # same reason as av/opencv; vllm's video decoder backends (opencv/torchcodec/pynvvideocodec/
+  # deepstream) are selected at runtime and pynvvideocodec is not needed by default.
+  "pynvvideocodec; sys_platform == 'never'",
+  # decord2 is pulled transitively by sglang → qwen-vl-utils[decord] on aarch64 Linux.
+  # NeMo-RL no longer calls any decord API (replaced by torchvision/torchaudio).
+  "decord2; sys_platform == 'never'",
+  # megatron-bridge[ssm] pins mamba-ssm==2.3.1 for its patched Docker sdist build; we build
+  # mamba-ssm from the git rev in [tool.uv.sources] instead.
+  "mamba-ssm==2.3.2.post1",
+  # megatron-core still pins lens v0.2.0 in its own [tool.uv.sources]; without an
+  # override the two git URLs are a hard conflict, since the workspace resolves a
+  # single nemo-lens. The rev here is lens main past v0.3.0, which we need for
+  # `SpanRegistry` (which replaced the shipped `SpanGroup` class), the
+  # consumer-driven metric registry (`MetricSpec`/`register_metric_group`), the
+  # scoped span attributes behind `rl.iteration`, and the observable metric
+  # kinds behind `rl.host.memory.*` -- a rev rather than a tag because there is
+  # no release carrying the last of those yet. Drop this once Megatron-LM bumps
+  # to the same or newer rev.
+  "nemo-lens[sdk,aiohttp,fastapi] @ git+https://github.com/NVIDIA-NeMo/Lens.git@4d045c03186b90afdc815db46b671f6a21bc7e98",
+]
+constraint-dependencies = [
+  # emerging-optimizers / fast-hadamard-transform flow transitively from megatron-core[dev],
+  # whose [tool.uv.sources] pins them to git. uv requires such URL deps to also appear as a
+  # direct requirement or constraint of the root project. Keep these URLs/revs in sync with
+  # Megatron-LM's [tool.uv.sources] (uv errors loudly on mismatch after a submodule bump).
+  "emerging-optimizers @ git+https://github.com/NVIDIA-NeMo/Emerging-Optimizers.git@v0.5.0",
+  "fast-hadamard-transform @ git+https://github.com/Dao-AILab/fast-hadamard-transform.git@f134af63deb2df17e1171a9ec1ea4a7d8604d5ca",
+  # Same story for megatron-fsdp, which nemo-automodel resolves from a
+  # Megatron-LM fork via its own [tool.uv.sources] instead of PyPI. Keep this URL/rev
+  # in sync with 3rdparty/Automodel-workspace/Automodel/pyproject.toml.
+  "megatron-fsdp @ git+https://github.com/yuhezhang-ai/Megatron-LM.git@455389c480af6b3acdca74c7830c68b3274eb083#subdirectory=megatron/core/distributed/fsdp/src",
+  # megatron-energon pulls s3fs; without a floor uv picks the 2020-era s3fs 0.4.2
+  # (which needs only plain botocore) instead of a modern aiobotocore-based release.
+  "s3fs>=2024.6.0",
+  "brotli>=1.2.0",            # Address CVE GHSA-2qfp-q593-8484
+  "starlette>=0.49.1",        # Address CVE GHSA-7f5h-v6xp-fcq8
+  "urllib3>=2.7.0",           # Address CVE GHSA-38jv-5279-wg99
+  "aiohttp>=3.13.3",          # Address CVE GHSA-mqqc-3gqh-h2x8
+  "pyasn1>=0.6.3",            # Address CVE GHSA-jr27-m4p2-rc6r
+  "wheel>=0.46.2",            # Address CVE GHSA-8rrh-rw8j-w5fx
+  "protobuf>=6.33.5",         # Address CVE GHSA-7gcm-g887-7qv7
+  "python-multipart>=0.0.22", # Address CVE GHSA-wp53-j4wj-2cfg
+  "pygments>=2.20.0",         # Address CVE GHSA-5239-wwwm-4pmq
+  "cbor2>=5.9.0",             # Address CVE GHSA-3c37-wwvx-h642
+  "onnx>=1.21.0rc4",          # Address CVE GHSA-hqmj-h5c6-369m
+  "cryptography>=48.0.1",     # Address CVE GHSA-6w46-j5rx-g56g, GHSA-537c-gmf6-5ccf
+  "orjson>=3.11.6",           # Address CVE GHSA-hx9q-6w63-j58v
+  "pyjwt>=2.13.0",
+  "dulwich>=1.2.5",
+  "diffusers>=0.38.0",
+  # 8.0.1 fixed _IncludedRouter.path crash on fastapi>=0.137 (github.com/trallnag/prometheus-fastapi-instrumentator/issues/370)
+  "prometheus-fastapi-instrumentator>=8.0.2",
+  "av>=17.1.0",                               # Address CVE-2026-40962 (FFmpeg 8.0.1 bundled in av.libs; 17.1.0+ ships FFmpeg 8.1.x)
+  "opencv-python-headless>=5.0.0",            # CVE floor: patches CVE-2025-9951, CVE-2025-1594, CVE-2024-31582 (bundled FFmpeg 5.1.6 in 4.x)
+  "virtualenv>=21.17.0",                      # Security fix floor (transitive)
+  "soupsieve>=4.1.3",                         # Security fix floor (transitive)
+  "dnspython>=2.9.2",                         # Security fix floor (transitive)
+  "msgpack>=1.2.4",                           # Security fix floor (transitive)
+  "diskcache>=5.6.4",                         # Off the scanner-flagged 5.6.3; same code, no upstream fix yet
+]
+
+[tool.uv.sources]
+nemo-rl = { path = "../..", editable = true }
+nemo_gym = { path = "../../3rdparty/Gym-workspace/Gym", editable = true }
+nemo-lens = { git = "https://github.com/NVIDIA-NeMo/Lens.git", rev = "4d045c03186b90afdc815db46b671f6a21bc7e98" }
+nvidia-modelopt = { git = "https://github.com/NVIDIA/Model-Optimizer", rev = "4bfb2a595cfea5d62f132b56b540912505098e5f" }
+torch = { index = "pytorch-cu130" }
+triton = { index = "pytorch-cu130" }
+# The vLLM wheels are built against PyPI's torchvision, as in the root's vllm extra.
+torchvision = { index = "pypi" }
+flashinfer-cubin = { index = "flashinfer" }
+flashinfer-jit-cache = { index = "flashinfer-cu130" }
+flashinfer-jit-cache-sm80 = { index = "flashinfer-cu130" }
+flashinfer-jit-cache-sm89 = { index = "flashinfer-cu130" }
+flashinfer-jit-cache-sm90a = { index = "flashinfer-cu130" }
+flashinfer-jit-cache-sm100a = { index = "flashinfer-cu130" }
+flashinfer-jit-cache-sm103a = { index = "flashinfer-cu130" }
+flashinfer-jit-cache-sm110a = { index = "flashinfer-cu130" }
+flashinfer-jit-cache-sm120f = { index = "flashinfer-cu130" }
+flashinfer-jit-cache-sm121a = { index = "flashinfer-cu130" }
+
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.org/simple"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[[tool.uv.index]]
+name = "flashinfer"
+# Keep this spelling (trailing slash included) identical to Megatron-Bridge's
+# flashinfer [[tool.uv.index]] entry: uv treats differently spelled URLs for the
+# same package as conflicting indexes and refuses to lock.
+url = "https://flashinfer.ai/whl/"
+explicit = true
+
+[[tool.uv.index]]
+name = "flashinfer-cu130"
+url = "https://flashinfer.ai/whl/cu130"
+explicit = true
+
+[[tool.uv.dependency-metadata]]
+name = "flashinfer-jit-cache"
+version = "0.7.6.post1+cu130"
+requires-dist = [
+  "flashinfer-jit-cache-sm80==0.7.6.post1",
+  "flashinfer-jit-cache-sm89==0.7.6.post1",
+  "flashinfer-jit-cache-sm90a==0.7.6.post1",
+  "flashinfer-jit-cache-sm100a==0.7.6.post1",
+  "flashinfer-jit-cache-sm103a==0.7.6.post1",
+  "flashinfer-jit-cache-sm110a==0.7.6.post1; platform_machine == 'aarch64'",
+  "flashinfer-jit-cache-sm120f==0.7.6.post1",
+  "flashinfer-jit-cache-sm121a==0.7.6.post1; platform_machine == 'aarch64'",
+]
+
+[[tool.uv.dependency-metadata]]
+name = "flashinfer-jit-cache"
+version = "0.7.6+cu130"
+requires-dist = [
+  "flashinfer-jit-cache-sm80==0.7.6",
+  "flashinfer-jit-cache-sm89==0.7.6",
+  "flashinfer-jit-cache-sm90a==0.7.6",
+  "flashinfer-jit-cache-sm100a==0.7.6",
+  "flashinfer-jit-cache-sm103a==0.7.6",
+  "flashinfer-jit-cache-sm110a==0.7.6; platform_machine == 'aarch64'",
+  "flashinfer-jit-cache-sm120f==0.7.6",
+  "flashinfer-jit-cache-sm121a==0.7.6; platform_machine == 'aarch64'",
+]

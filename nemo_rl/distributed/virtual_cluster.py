@@ -29,6 +29,7 @@ from ray.util.placement_group import (
 )
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
+from nemo_rl.distributed.actor_environments import VLLM_PROJECT
 from nemo_rl.telemetry.instrumentation import (
     safe_set_span_attributes,
     setup_span,
@@ -86,8 +87,8 @@ class PY_EXECUTABLES:
     # Use NeMo-RL direct dependencies.
     BASE = f"uv run {_uv_lock} --directory {git_root}"
 
-    # Use NeMo-RL direct dependencies and vllm.
-    VLLM = f"uv run {_uv_lock} --extra vllm --directory {git_root}"
+    # vLLM's own uv project (packages/vllm), not a root extra.
+    VLLM = f"uv run {_uv_lock} --directory {os.path.join(git_root, VLLM_PROJECT)}"
 
     # Use NeMo-RL direct dependencies and nemo-automodel.
     AUTOMODEL = f"uv run {_uv_lock} --extra automodel --directory {git_root}"
@@ -104,7 +105,10 @@ class PY_EXECUTABLES:
     # worker's env at runtime: worker venvs are cached by actor class name, so
     # a venv prebuilt with plain `--extra vllm` would be reused as-is and the
     # nemo_gym import would fail.
-    VLLM_GYM = f"uv run {_uv_lock} --extra vllm --extra nemo_gym --directory {git_root}"
+    VLLM_GYM = (
+        f"uv run {_uv_lock} --extra nemo_gym "
+        f"--directory {os.path.join(git_root, VLLM_PROJECT)}"
+    )
 
     # Use NeMo-RL direct dependencies and SGLang.
     SGLANG = f"uv run {_uv_lock} --extra sglang --directory {git_root}"
@@ -114,7 +118,8 @@ class PY_EXECUTABLES:
 
     # Use NeMo-RL direct dependencies and ModelOpt.
     MODELOPT_VLLM = (
-        f"uv run {_uv_lock} --extra modelopt --extra vllm --directory {git_root}"
+        f"uv run {_uv_lock} --extra modelopt "
+        f"--directory {os.path.join(git_root, VLLM_PROJECT)}"
     )
     MODELOPT_AUTOMODEL = (
         f"uv run {_uv_lock} --extra modelopt --extra automodel --directory {git_root}"
@@ -146,6 +151,21 @@ def uv_py_executable(extras: Sequence[str]) -> str:
         return PY_EXECUTABLES.SYSTEM
     extra_flags = "".join(f"--extra {extra} " for extra in extras)
     return f"uv run {uv_lock_flag()} {extra_flags}--directory {git_root}"
+
+
+def uv_project_py_executable(path: str, extras: Sequence[str] = ()) -> str:
+    """py_executable of a venv built from a backend's own uv project.
+
+    Args:
+        path: The project directory relative to the repository root, e.g.
+            ``packages/vllm``.
+        extras: Extras of that project to add.
+    """
+    if os.environ.get("NEMO_RL_PY_EXECUTABLES_SYSTEM", "0") == "1":
+        return PY_EXECUTABLES.SYSTEM
+    extra_flags = "".join(f"--extra {extra} " for extra in extras)
+    project = os.path.join(git_root, path)
+    return f"uv run {uv_lock_flag()} {extra_flags}--directory {project}"
 
 
 # Default port ranges — kept below the OS ephemeral range.  On some DGX/GB200
