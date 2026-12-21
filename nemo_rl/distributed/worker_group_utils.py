@@ -17,12 +17,13 @@ import logging
 from copy import deepcopy
 from typing import Any
 
-from nemo_rl.utils.nsys import (
+from nemo_rl_vllm_plugin.nsight import (
     NRL_NSYS_EXTRA_OPTIONS,
     NRL_NSYS_PROFILE_STEP_RANGE,
-    NRL_NSYS_WORKER_PATTERNS,
     apply_nsys_extra_options,
 )
+
+from nemo_rl.utils.nsys import NRL_NSYS_WORKER_PATTERNS
 
 
 def get_nsight_config_if_pattern_matches(worker_name: str) -> dict[str, Any]:
