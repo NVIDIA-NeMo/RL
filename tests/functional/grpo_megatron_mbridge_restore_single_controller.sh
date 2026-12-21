@@ -59,9 +59,15 @@ elif [[ -n "${HF_HOME:-}" ]]; then
 else
     MEGATRON_CKPT_BASE="$HOME/.cache/huggingface/nemo_rl"
 fi
-BRIDGE_CKPT="${MEGATRON_CKPT_BASE}/${DONOR_MODEL}/iter_0000000"
+# Conversions are keyed by the Megatron-Bridge build (see get_megatron_conversion_cache_tag()).
+# The driver environment has no Megatron-Bridge, so point it at the checked-out source.
+MBRIDGE_TAG=$(cd "$PROJECT_ROOT" && \
+    PYTHONPATH="$PROJECT_ROOT/3rdparty/Megatron-Bridge-workspace/Megatron-Bridge/src:${PYTHONPATH:-}" \
+    uv run --no-sync python -c \
+    "from nemo_rl.models.policy.utils import get_megatron_conversion_cache_tag as t; print(t())")
+BRIDGE_CKPT="${MEGATRON_CKPT_BASE}/${DONOR_MODEL}__${MBRIDGE_TAG}/iter_0000000"
 # MODEL_NAME's own conversion: the restore phases must never load it.
-POLICY_OWN_CKPT="${MEGATRON_CKPT_BASE}/${MODEL_NAME}"
+POLICY_OWN_CKPT="${MEGATRON_CKPT_BASE}/${MODEL_NAME}__${MBRIDGE_TAG}"
 
 cd $PROJECT_ROOT
 
@@ -88,7 +94,7 @@ COMMON_OVERRIDES=(
 # ---------------------------------------------------------------------------
 echo "[INFO] Phase 1: SC run on ${DONOR_MODEL} (triggers HF→bridge conversion)"
 uv run --no-sync coverage run -a --data-file=$PROJECT_ROOT/tests/.coverage --source=$PROJECT_ROOT/nemo_rl \
-    $PROJECT_ROOT/examples/run_grpo_single_controller.py \
+    $PROJECT_ROOT/examples/run_single_controller.py \
     --config "$EXEMPLAR_CONFIG" \
     policy.model_name="$DONOR_MODEL" \
     "${COMMON_OVERRIDES[@]}" \
@@ -127,7 +133,7 @@ checkpointing:
 YAML
 
     uv run --no-sync coverage run -a --data-file=$PROJECT_ROOT/tests/.coverage --source=$PROJECT_ROOT/nemo_rl \
-        $PROJECT_ROOT/examples/run_grpo_single_controller.py \
+        $PROJECT_ROOT/examples/run_single_controller.py \
         --config "$temp_config" \
         policy.model_name="$MODEL_NAME" \
         "${COMMON_OVERRIDES[@]}" \
