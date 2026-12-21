@@ -647,6 +647,7 @@ def test_gym_calls_generate_with_the_native_servers_sampling_params(
     assert kwargs == {
         "reasoning_ended": False,
         "reasoning_parser_kwargs": reasoning,
+        "priority": 0,
         "trace_headers": None,
     }
     # The output the frontend builds the reply from, and the call's result.
@@ -771,6 +772,41 @@ def test_a_gym_call_that_carries_a_trace_hands_it_to_vllm() -> None:
     ((_, _, _, kwargs),) = llm.calls
     # vLLM starts its span under the caller's trace, as on the native path.
     assert kwargs["trace_headers"] == trace
+
+
+def test_a_gym_call_hands_its_priority_to_vllm() -> None:
+    llm = _FakeLLM([_output([1, 3, 4], _completion([10, 11], "stop"))])
+    engine = vllm_adapter.DynamoVllmAdapter(_host(llm), leader_worker_idx=0)
+
+    _collect(engine, _gym_call([1, 3, 4], request=_chat(priority=-2)))
+
+    ((_, _, _, kwargs),) = llm.calls
+    # As vLLM's chat serving does with the request's priority.
+    assert kwargs["priority"] == -2
+
+
+def test_a_gym_call_through_dynamo_is_aged_as_on_the_native_path(monkeypatch) -> None:
+    from nemo_rl.models.generation.vllm import chat_server
+    from nemo_rl.models.generation.vllm.config import aged_turn_priority
+
+    monkeypatch.setattr(chat_server.time, "time_ns", lambda: 7_000_000_000_000)
+    llm = _FakeLLM([_output([1, 3, 4], _completion([10, 11], "stop"))])
+    host = _host(
+        llm,
+        vllm_cfg={
+            "max_model_len": MAX_MODEL_LEN,
+            "prioritize_later_turns": True,
+            "turn_priority_aging_s": 15,
+        },
+    )
+    engine = vllm_adapter.DynamoVllmAdapter(host, leader_worker_idx=0)
+
+    _collect(engine, _gym_call([1, 3, 4], request=_chat(priority=-2)))
+
+    ((_, _, _, kwargs),) = llm.calls
+    assert kwargs["priority"] == aged_turn_priority(
+        -2, aging_s=15, arrival_ms=7_000_000
+    )
 
 
 def test_an_uncaptured_gym_call_carries_its_routes() -> None:

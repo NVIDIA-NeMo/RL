@@ -167,6 +167,7 @@ checkpointing:
   load_replay_buffer: true
   save_data_plane: false
   save_optimizer: true
+  publish_hooks: []
   ft_keep_latest_k: null
   ft_save_period: null
   pretrained_checkpoint: null
@@ -174,6 +175,7 @@ checkpointing:
 policy:
   model_name: "Qwen/Qwen2.5-1.5B"
   tokenizer:
+    use_gigatoken: false
     name: ${policy.model_name} ## specify if you'd like to use a tokenizer different from the model's default
     chat_template_kwargs: null # can be used to pass kwargs to the chat template, e.g., enable_thinking=true
     tokenizer_kwargs: null # extra kwargs forwarded to tokenizer loading, e.g., {fix_mistral_regex: false}
@@ -274,6 +276,7 @@ policy:
     pipeline_dtype: ${policy.precision}
     sequence_parallel: false
     freeze_moe_router: true
+    freeze_params_regex: null
     moe_router_dtype: "fp64"
     moe_router_load_balancing_type: "none" # "seq_aux_loss" causes logprob error divergence for grpo
     moe_router_bias_update_rate: 0.0 # by default, disable bias updates for grpo
@@ -531,6 +534,9 @@ policy:
       precision: ${policy.precision}
       # MXFP8 + Megatron only: quantize on trainer and stream E4M3 values plus scales.
       refit_prequantize: false
+      # Opt into vLLM sleep level 2 at safe lifecycle boundaries. Keep false
+      # unless host-memory pressure from level-1 weight backups is measured.
+      discard_weights_on_sleep: false
       # auto, fp8, fp8_e4m3, fp8_ds_mla, or fp8_per_token_head.
       # fp8_per_token_head requires precision=fp8 and a compatible backend (TRITON_ATTN).
       kv_cache_dtype: "auto"
@@ -555,7 +561,12 @@ policy:
       flat_logprobs: false # Requires async_engine: true and expose_http_server: true. Store logprobs in vLLM's FlatLogprobs (not for requests asking for prompt logprobs); avoids long GC pauses on the generation actor under large backlogs
       packed_capture_logprobs: false # Packs captured requests' logprobs, with or without top-k or media; requires flat_logprobs; each HTTP API server packs the requests it serves
       output_loop_yield_budget_ms: null # Requires async_engine: true. e.g. 20: make vLLM's output loops yield so refit/control calls are not starved under a backlog
+      prioritize_later_turns: false # NeMo-Gym only. true: serve vLLM with vllm_kwargs.scheduling_policy=priority and have Gym's policy model server send each model call's priority from its turn, so later turns of rollouts in flight are scheduled before the first turns of new ones
       expanded_placeholder_token: null # e.g. "<|audio|>": media placeholder that stays one token in the learner prompt and that vLLM expands into a run
+      turn_priority_aging_s: null # With prioritize_later_turns: a waiting request gains one turn of priority per this many seconds in the queue, so first turns of new rollouts are not starved. null keeps strict turn priority
+      actor_gil_switch_interval_ms: null # Requires async_engine: true. e.g. 0.5: threads that release the GIL (TransferQueue client, HTTP server) get it back sooner from vLLM's output loop
+      actor_gc_freeze: false # Requires async_engine: true. Freeze the post-startup heap out of later garbage collections
+      actor_gc_threshold: null # Requires async_engine: true. e.g. [50000, 50, 100]: collect less often with many requests in flight
       vllm_metrics_logger_interval: 0.5 # Interval in seconds to collect vLLM logger metrics
       http_refit_api_key_env_var: null # Optional env var containing the internal refit API key.
       reset_encoder_cache_after_weight_update: false # Invalidate cached multimodal encoder outputs after a successful async refit. Only safe when generation is quiesced (grpo.async_grpo.in_flight_weight_updates=false).

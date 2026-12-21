@@ -244,6 +244,8 @@ class SglangSpecificArgs(TypedDict):
     pp_size: NotRequired[int]
     # Expert parallelism size (MoE).
     ep_size: NotRequired[int]
+    # MoE GEMM runner backend (e.g. "auto", "triton", "flashinfer_cutlass").
+    moe_runner_backend: NotRequired[str]
     # --- LoRA ---
     # Enable LoRA support; auto-set when `lora_paths` is provided.
     enable_lora: NotRequired[bool | None]

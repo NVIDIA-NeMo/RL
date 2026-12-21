@@ -672,10 +672,10 @@ class TestProcessMicrobatch:
         def partition(
             batch: dict[str, torch.Tensor],
             *,
-            is_hybrid_cp: bool,
+            dynamic_cp: bool,
             cp_group: object,
         ) -> dict[str, torch.Tensor]:
-            assert is_hybrid_cp is False
+            assert dynamic_cp is False
             assert cp_group is not None
             assert torch.equal(
                 batch["cu_seqlens"],

@@ -23,7 +23,6 @@ hour three of a run.
 import warnings
 from contextlib import AbstractContextManager, nullcontext
 from typing import get_args
-from unittest.mock import MagicMock
 
 import pytest
 from pydantic import ValidationError
@@ -51,9 +50,13 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 )
 from nemo_rl.algorithms.single_controller_utils.setup import (
     _build_retry_policy,
-    setup_single_controller,
 )
 from nemo_rl.algorithms.single_controller_utils.watchdog import WatchdogConfig
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.algo import check_common
+from nemo_rl.config.validation.unsupported_checks.algo import (
+    check_common as check_common_support,
+)
 from nemo_rl.utils.checkpoint import CheckpointingConfig
 
 
@@ -71,11 +74,13 @@ def _all_sampler_names() -> list[str]:
 def _master_config(*, num_prompts_per_step: int = 8, **async_kwargs) -> MasterConfig:
     """A config the SC validator accepts, with the fields under test overridable."""
     return MasterConfig.model_construct(
+        data={"max_input_seq_length": None, "shuffle": False, "train": []},
         async_rl=AsyncRLConfig(
             min_groups_for_streaming_train=num_prompts_per_step,
             **async_kwargs,
         ),
         grpo=GRPOConfig.model_construct(
+            val_period=0,
             num_prompts_per_step=num_prompts_per_step,
             num_generations_per_prompt=4,
             skip_reference_policy_logprobs_calculation=False,
@@ -126,6 +131,18 @@ def test_queue_recycle_rejects_dynamic_filtering(queue_sampler: SamplerConfig) -
     cfg.grpo.max_num_epochs = None
     cfg.grpo.use_dynamic_sampling = True
     with pytest.raises(ValueError, match="queue_recycle.*use_dynamic_sampling"):
+        validate_single_controller_config(cfg)
+
+
+@pytest.mark.parametrize(("val_period", "val_at_end"), [(1, False), (0, True)])
+def test_queue_recycle_rejects_validation_that_drains_training(
+    queue_sampler: SamplerConfig, val_period: int, val_at_end: bool
+) -> None:
+    cfg = _master_config(sampler=queue_sampler)
+    cfg.grpo.max_num_epochs = None
+    cfg.grpo.val_period = val_period
+    cfg.grpo.val_at_end = val_at_end
+    with pytest.raises(ValueError, match="queue_recycle.*periodic or final validation"):
         validate_single_controller_config(cfg)
 
 
@@ -234,7 +251,7 @@ def test_single_forward_threshold_requires_a_threshold() -> None:
     cfg = _single_forward_config()
     cfg.grpo.seq_logprob_error_threshold = None
     with pytest.raises(ValueError, match="requires seq_logprob_error_threshold"):
-        validate_single_controller_config(cfg)
+        check_common(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize("min_groups", [1, 8])
@@ -244,7 +261,7 @@ def test_in_loss_filter_rejects_excluded_reward_statistics(min_groups: int) -> N
     cfg.grpo.masked_reward_policy = "exclude"
 
     with pytest.raises(ValueError, match="masked_reward_policy.*exclude"):
-        validate_single_controller_config(cfg)
+        check_common(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize("masked_reward_policy", ["include", "exclude"])
@@ -311,13 +328,10 @@ def test_group_token_mean_requires_megatron_before_setup() -> None:
     cfg = _master_config()
     cfg.loss_fn.normalization = "group_token_mean"
     cfg.policy["megatron_cfg"] = {"enabled": True}
-    validate_single_controller_config(cfg)
+    check_common_support(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     cfg.policy["megatron_cfg"]["enabled"] = False
-    # Missing setup fields must not hide this compatibility error.
-    with pytest.raises(
-        ValueError, match="group_token_mean requires SingleController GRPO"
-    ):
-        setup_single_controller(cfg, MagicMock(pad_token_id=0))
+    with pytest.raises(ValueError, match="group_token_mean.*SingleController GRPO"):
+        check_common_support(cfg, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 class TestRolloutFailureValidation:
@@ -555,12 +569,14 @@ class TestWrongPathFaultToleranceIsRejected:
     @staticmethod
     def _master_config(*, use_nemo_gym: bool, rollout_failure: dict) -> MasterConfig:
         return MasterConfig.model_construct(
+            data={"max_input_seq_length": None, "shuffle": False, "train": []},
             async_rl=AsyncRLConfig(
                 min_groups_for_streaming_train=2,
                 max_inflight_prompts=2,
                 rollout_failure=rollout_failure,
             ),
             grpo=GRPOConfig.model_construct(
+                val_period=0,
                 num_prompts_per_step=2,
                 num_generations_per_prompt=4,
                 skip_reference_policy_logprobs_calculation=False,

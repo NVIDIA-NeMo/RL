@@ -180,11 +180,14 @@ def media_router_id(mm_hash: str) -> Optional[int]:
     """The ID Dynamo's router knows a media item by; None for an item without one.
 
     The first 16 hex digits of the hash vLLM's processor gave the item, a whole
-    hex digest of 64 or 128 digits. Any other string is a caller's own ID for
-    the item and has none: cut to 16 digits, two could become one key in vLLM.
+    hex digest of 64 or 128 digits. vLLM 0.35 writes it as ``content:<digest>``
+    (and a caller's own ID as ``uuid:<id>``). Any other string is a caller's
+    own ID for the item and has none: cut to 16 digits, two could become one
+    key in vLLM.
     """
-    if len(mm_hash) in (64, 128) and all(d in string.hexdigits for d in mm_hash):
-        return int(mm_hash[:16], 16)
+    digest = mm_hash.removeprefix("content:")
+    if len(digest) in (64, 128) and all(d in string.hexdigits for d in digest):
+        return int(digest[:16], 16)
     return None
 
 
@@ -464,6 +467,9 @@ class NemoRLChatEngine:
             )
         request_fields: set[str] = set(GymRequestFields.model_fields)
         body.update(extras.model_dump(include=request_fields))
+        if extras.priority is not None:
+            # The adapter hands the rendered request's priority to vLLM.
+            body["priority"] = extras.priority
         first_call, self._first_call = self._first_call, False
         steps = _StepTimes()
         info = await self._pool.info()
@@ -476,6 +482,7 @@ class NemoRLChatEngine:
             rendered,
             resolve_prefix=self._capture.resolve_prefix,
             turn_end_token_ids=info["turn_end_token_ids"],
+            thinking_markers=info["thinking_markers"],
             max_model_len=info["max_model_len"],
             measure_only=extras.ng_measure,
         )

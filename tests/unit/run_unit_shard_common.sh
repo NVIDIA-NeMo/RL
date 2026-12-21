@@ -29,4 +29,4 @@ if [[ "${FAST:-0}" == "1" ]]; then
     source ${SCRIPT_DIR}/excluded_unit_tests.sh
 fi
 
-uv run tests/unit/prepare_unit_test_assets.py
+uv run --no-sync tests/unit/prepare_unit_test_assets.py

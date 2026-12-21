@@ -90,12 +90,16 @@ from nemo_rl.algorithms.grpo import (
     GRPOSaveState,
     _save_adaptive_loss_state,
     _update_adaptive_loss_state,
+    _validation_early_stop_message,
     _write_latest_checkpoint_status,
     aggregate_rollout_metrics,
+    aggregate_validation_metrics,
 )
 from nemo_rl.algorithms.loss.interfaces import LossFunction
 from nemo_rl.algorithms.metric_utils import (
     SETUP_TIMING_PREFIX,
+    VALIDATION_ACCURACY_KEY,
+    VALIDATION_NUM_SAMPLES_KEY,
     SetupTimingMetrics,
 )
 from nemo_rl.algorithms.ppo import _compute_critic_metrics
@@ -174,6 +178,7 @@ from nemo_rl.algorithms.single_controller_utils.utils import (
     reduce_advantage_pump_metrics,
 )
 from nemo_rl.data.interfaces import DatumSpec
+from nemo_rl.data.llm_message_utils import get_keys_from_message_log
 from nemo_rl.data.multimodal_utils import present_multimodal_fields
 from nemo_rl.data_plane import (
     KVBatchMeta,
@@ -208,6 +213,7 @@ from nemo_rl.environments.checkpointing.interfaces import (
 )
 from nemo_rl.environments.nemo_gym import as_nemo_gym_shard_set, should_use_nemo_gym
 from nemo_rl.experience.failures import RolloutStall
+from nemo_rl.experience.interfaces import PromptGroupRecord
 from nemo_rl.experience.metric_utils import calculate_staleness_metrics
 from nemo_rl.experience.payload import VIOLATION_TAG_KEYS
 from nemo_rl.experience.reward_penalties import (
@@ -217,10 +223,12 @@ from nemo_rl.experience.reward_penalties import (
 )
 from nemo_rl.experience.rollout_manager import (
     RolloutOutcome,
+    ValidationRollout,
 )
 from nemo_rl.experience.route_plan import decode_route_plan
 from nemo_rl.models.generation.engine_supervisor import EngineSupervisor
 from nemo_rl.models.generation.fleet_health import ShardState
+from nemo_rl.models.generation.interfaces import GenerationSamplingParams
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
 from nemo_rl.models.generation.vllm import VllmGeneration
@@ -254,6 +262,7 @@ from nemo_rl.utils.checkpoint import (
 )
 from nemo_rl.utils.logger import (
     Logger,
+    print_message_log_samples,
     should_log_nemo_gym_full_result_tables,
 )
 from nemo_rl.utils.nsys import maybe_gpu_profile_step
@@ -418,6 +427,10 @@ class SingleControllerActor:
     _admission_gate_wait_started: Optional[float] = None
     _admission_gate_wait_seconds: float = 0.0
 
+    # Closed across training rollout drain, refit and validation.
+    _validation_complete: asyncio.Event | None = None
+    _validation_in_progress: bool = False
+
     def __init__(
         self,
         master_config: MasterConfig,
@@ -459,10 +472,10 @@ class SingleControllerActor:
             and self._async_cfg.min_groups_for_streaming_train
             < self._algo_cfg.num_prompts_per_step
         )
-        self._automodel_grpo_group_multiple = actor_args.automodel_grpo_group_multiple
         self._ppo_group_multiple = actor_args.ppo_group_multiple
         self._ppo_min_remaining_groups = actor_args.ppo_min_remaining_groups
         self._value_dedicated: bool = dedicated_value_enabled(master_config)
+        self._grpo_group_multiple = actor_args.grpo_group_multiple
         # GRPO has no epoch knob: it makes one optimizer step per RL step.
         self._ppo_epochs: int = self._algo_cfg.ppo_epochs if self._is_ppo else 1
         self._critic_ppo_epochs: int = (
@@ -546,19 +559,15 @@ class SingleControllerActor:
                 actor_args.rollout_checkpoint_load_metrics["tq_load_seconds"] = (
                     time.monotonic() - data_plane_load_started
                 )
-            # A restored controller already contains the partition schema.
-            # Re-warming it with float32 placeholders conflicts with restored
-            # fields such as int64 input_ids. Fresh Mooncake runs still need
-            # the warm-up before concurrent producers start.
-            if data_plane_checkpoint_metadata is None:
-                _register_single_controller_partitions(
-                    self._dp_client,
-                    master_config=master_config,
-                    partition_id=self._partition_id,
-                    include_multimodal_fields=(
-                        actor_args.partition_includes_multimodal_fields
-                    ),
-                )
+            _register_single_controller_partitions(
+                self._dp_client,
+                master_config=master_config,
+                partition_id=self._partition_id,
+                include_multimodal_fields=(
+                    actor_args.partition_includes_multimodal_fields
+                ),
+                row_output_fields=getattr(actor_args.loss_fn, "row_output_kinds", {}),
+            )
         else:
             data_plane_checkpoint_metadata = actor_args.data_plane_checkpoint_metadata
         self._gen: Generation = actor_args.gen_handle
@@ -609,6 +618,9 @@ class SingleControllerActor:
         # exists to remove. A missing field should break loudly at construction, where
         # it costs five minutes, not quietly at hour three of a run.
         self._env_handles = actor_args.env_handles
+        self._val_dataloader = actor_args.val_dataloader
+        self._val_env_handles = actor_args.val_env_handles
+        self._validation_completed_prompts = 0
         # Rollout state the environment backend holds between turns. Only
         # turn- and prefix-level recovery keep any; otherwise this is a no-op.
         self._environment_checkpoint: EnvironmentCheckpoint = (
@@ -807,6 +819,13 @@ class SingleControllerActor:
         # Gate: cleared during _sync_weights, set when generation may proceed
         self._rollout_permitted: asyncio.Event = asyncio.Event()
         self._rollout_permitted.set()
+        if (
+            self._algo_cfg.val_at_start
+            or self._algo_cfg.val_period > 0
+            or self._algo_cfg.val_at_end
+        ):
+            self._validation_complete = asyncio.Event()
+            self._validation_complete.set()
 
         # Set only after _rollout_pump exhausts its configured epochs and all
         # dispatched tasks finish successfully. Rollout failures propagate
@@ -925,6 +944,8 @@ class SingleControllerActor:
         )
         # Receipts of the chunks the stage stored this step, across every shard.
         self._train_data_dump_receipts: list[ChunkReceipt] = []
+        # Receipts of the loss's per-row outputs added to those rows.
+        self._train_data_dump_late_receipts: list[ChunkReceipt] = []
 
         # Seeded here rather than in run(): on resume _trainer_version is the
         # checkpoint's step, so a run resuming mid-warmup needs the widened
@@ -974,65 +995,89 @@ class SingleControllerActor:
 
     async def _run_pumps(self) -> dict[str, Any]:
         """Start the rollout / train / watchdog pumps and run until one finishes."""
-        await self._environment_checkpoint.check_startup()
-        # Synchronize weights before starting the pumps, unless setup already delivered them.
-        # The RefitActor proxy answers is_stale with blocking calls to the actor.
-        if await asyncio.to_thread(lambda: self._weight_synchronizer.is_stale):
-            await self._sync_weights()
-        self._rollout_manager.set_weight_version(self._trainer_version)
-        self._rollout_manager.set_tally_step_provider(
-            lambda: self._step_assembler.assembling_version
-        )
+        tasks: list[asyncio.Task[Any]] = []
 
-        if await self._rollout_restorer.restore():
-            self._rollout_recovery_enabled = True
+        def start_health_monitors() -> tuple[
+            asyncio.Task[None], asyncio.Task[None] | None
+        ]:
+            watchdog = asyncio.create_task(self._stall_watchdog_pump())
+            tasks.append(watchdog)
+            probe = None
+            if self._gen_fleet is not None:
+                probe = asyncio.create_task(self._gen_fleet_probe_pump())
+                tasks.append(probe)
+            return watchdog, probe
 
-        # Capture the baseline before either pump can dispatch generation.
         try:
-            await asyncio.to_thread(self._gen.snapshot_step_metrics)
-        except RayActorError as error:
-            log.warning("Skipping generation snapshot metrics: %s", error)
+            await self._environment_checkpoint.check_startup()
+            # Synchronize weights before starting the pumps, unless setup already delivered them.
+            # The RefitActor proxy answers is_stale with blocking calls to the actor.
+            if await asyncio.to_thread(lambda: self._weight_synchronizer.is_stale):
+                await self._sync_weights()
+            self._rollout_manager.set_weight_version(self._trainer_version)
+            self._rollout_manager.set_tally_step_provider(
+                lambda: self._step_assembler.assembling_version
+            )
 
-        self._maybe_start_trainer_warmup()
+            watchdog_task = None
+            probe_task = None
+            if self._algo_cfg.val_at_start and self._train_steps == 0:
+                watchdog_task, probe_task = start_health_monitors()
+                validation_task = asyncio.create_task(self._validate_current_step())
+                tasks.append(validation_task)
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for task in tasks:
+                    if task is not validation_task and task in done:
+                        await task
+                metrics = await validation_task
+                tasks.remove(validation_task)
+                if self._should_early_stop(metrics, initial=True):
+                    return {"train_steps": 0, "trainer_version": self._trainer_version}
 
-        # Start the rollout and train pumps, plus the watchdog
-        rollout_task = asyncio.create_task(self._rollout_pump())
-        train_task = asyncio.create_task(self._train_pump())
-        watchdog_task = asyncio.create_task(self._stall_watchdog_pump())
-        tasks = [rollout_task, train_task, watchdog_task]
-        telemetry_interval_s = (
-            self._master_config.rollout_checkpointing.telemetry_interval_s
-        )
-        if telemetry_interval_s is not None:
-            await self._log_rollout_throughput_metrics(emit=False)
-        rollout_checkpoint_task = (
-            asyncio.create_task(self._rollout_snapshots.run())
-            if rollout_snapshots_enabled(self._master_config)
-            else None
-        )
-        if rollout_checkpoint_task is not None:
-            tasks.append(rollout_checkpoint_task)
-        rollout_telemetry_task = (
-            asyncio.create_task(self._rollout_telemetry_pump())
-            if telemetry_interval_s is not None
-            else None
-        )
-        if rollout_telemetry_task is not None:
-            tasks.append(rollout_telemetry_task)
-        # Only with fleet health on. Created unconditionally it would be a timer firing
-        # every probe_interval_s for every run that does not use the feature, which is
-        # the default.
-        probe_task = (
-            asyncio.create_task(self._gen_fleet_probe_pump())
-            if self._gen_fleet is not None
-            else None
-        )
-        if probe_task is not None:
-            tasks.append(probe_task)
-        try:
+            if await self._rollout_restorer.restore():
+                self._rollout_recovery_enabled = True
+
+            # Capture the baseline before either pump can dispatch generation.
+            try:
+                await asyncio.to_thread(self._gen.snapshot_step_metrics)
+            except RayActorError as error:
+                log.warning("Skipping generation snapshot metrics: %s", error)
+
+            self._maybe_start_trainer_warmup()
+
+            # Start the rollout and train pumps, plus the watchdog
+            rollout_task = asyncio.create_task(self._rollout_pump())
+            train_task = asyncio.create_task(self._train_pump())
+            tasks.extend((rollout_task, train_task))
+            if watchdog_task is None:
+                watchdog_task, probe_task = start_health_monitors()
+            telemetry_interval_s = (
+                self._master_config.rollout_checkpointing.telemetry_interval_s
+            )
+            if telemetry_interval_s is not None:
+                await self._log_rollout_throughput_metrics(emit=False)
+            rollout_checkpoint_task = (
+                asyncio.create_task(self._rollout_snapshots.run())
+                if rollout_snapshots_enabled(self._master_config)
+                else None
+            )
+            if rollout_checkpoint_task is not None:
+                tasks.append(rollout_checkpoint_task)
+            rollout_telemetry_task = (
+                asyncio.create_task(self._rollout_telemetry_pump())
+                if telemetry_interval_s is not None
+                else None
+            )
+            if rollout_telemetry_task is not None:
+                tasks.append(rollout_telemetry_task)
             done, _ = await asyncio.wait(
                 set(tasks), return_when=asyncio.FIRST_COMPLETED
             )
+            if done == {rollout_task}:
+                await rollout_task
+                done, _ = await asyncio.wait(
+                    set(tasks) - {rollout_task}, return_when=asyncio.FIRST_COMPLETED
+                )
             stop_after_rollout_checkpoint = False
             if rollout_checkpoint_task is not None and rollout_checkpoint_task in done:
                 await rollout_checkpoint_task
@@ -1126,6 +1171,147 @@ class SingleControllerActor:
             "train_steps": self._train_steps,
             "trainer_version": self._trainer_version,
         }
+
+    def _should_validate(self, *, step: int, is_last_step: bool) -> bool:
+        cfg = self._algo_cfg
+        if not isinstance(cfg, GRPOConfig):
+            return False
+        return (
+            cfg.val_period > 0
+            and step >= cfg.val_start_at
+            and step % cfg.val_period == 0
+        ) or (cfg.val_at_end and is_last_step)
+
+    async def _read_generation_step_metrics(self) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                self._gen.get_step_metrics, keep_snapshot=True
+            )
+        except RayActorError as error:
+            log.warning("Skipping generation step metrics: %s", error)
+            return {}
+
+    def _should_early_stop(
+        self, metrics: dict[str, Any], *, initial: bool = False
+    ) -> bool:
+        cfg = cast(GRPOConfig, self._algo_cfg)
+        message = _validation_early_stop_message(
+            metrics,
+            cfg.stop_at_validation_threshold,
+            cfg.stop_at_validation_metric,
+            initial=initial,
+        )
+        if message is not None:
+            print(message, flush=True)
+        return message is not None
+
+    async def _drain_training_rollouts_for_validation(self) -> None:
+        assert self._validation_complete is not None
+        self._validation_complete.clear()
+        await asyncio.gather(*tuple(self._dispatched_rollouts))
+
+    async def _validate_current_step(self) -> dict[str, Any]:
+        """Keep the watchdog active until the validation pass finishes."""
+        self._validation_in_progress = True
+        try:
+            return await self._run_validation()
+        finally:
+            self._validation_in_progress = False
+
+    async def _run_validation(self) -> dict[str, Any]:
+        """Evaluate the current generator without admitting training samples."""
+        if self._val_dataloader is None or self._val_env_handles is None:
+            raise RuntimeError(
+                "SingleController validation data and environments are required"
+            )
+        cfg = cast(GRPOConfig, self._algo_cfg)
+        generation = self._master_config.policy["generation"]
+        validation = ValidationRollout(
+            task_to_env=self._val_env_handles,
+            num_generations_per_prompt=cfg.val_num_generations_per_prompt,
+            sampling_params=GenerationSamplingParams(
+                temperature=generation["val_temperature"],
+                top_p=generation["val_top_p"],
+                top_k=generation["val_top_k"],
+            ),
+        )
+        rewards: list[float] = []
+        message_logs = []
+        total_length: float | None = 0.0
+        prompts_seen = 0
+        max_inflight = self._async_cfg.max_inflight_prompts
+        started_at = time.monotonic()
+
+        async def run_validation_prompt(sample: DatumSpec) -> PromptGroupRecord:
+            record = await self._rollout_manager.run_rollout(
+                sample, validation=validation
+            )
+            self._validation_completed_prompts += 1
+            return record
+
+        for batch in self._val_dataloader:
+            count = batch.size
+            if cfg.max_val_samples is not None:
+                count = min(count, cfg.max_val_samples - prompts_seen)
+            for start in range(0, count, max_inflight):
+                async with asyncio.TaskGroup() as tasks:
+                    rollouts = [
+                        tasks.create_task(
+                            run_validation_prompt(
+                                cast(
+                                    DatumSpec,
+                                    {key: value[row] for key, value in batch.items()},
+                                )
+                            )
+                        )
+                        for row in range(start, min(count, start + max_inflight))
+                    ]
+                for rollout in rollouts:
+                    record = rollout.result()
+                    rewards.extend(
+                        float(completion.reward) for completion in record.completions
+                    )
+                    mean_length = record.rollout_metrics.get(
+                        "mean_gen_tokens_per_sample"
+                    )
+                    if mean_length is None:
+                        total_length = None
+                    elif total_length is not None:
+                        total_length += mean_length * len(record.completions)
+                    message_logs.extend(
+                        get_keys_from_message_log(
+                            completion.message_log, ["role", "content"]
+                        )
+                        for completion in record.completions
+                    )
+            prompts_seen += count
+            if prompts_seen == cfg.max_val_samples:
+                break
+
+        metrics = {
+            **aggregate_validation_metrics(
+                rewards, total_length, cfg.val_num_generations_per_prompt
+            ),
+            VALIDATION_NUM_SAMPLES_KEY: len(rewards),
+        }
+        step = self._train_steps
+        print(f"Validation step {step}: {metrics}", flush=True)
+        samples_to_print = self._master_config.logger.num_val_samples_to_print
+        if samples_to_print:
+            print_message_log_samples(
+                message_logs, rewards, num_samples=samples_to_print, step=step
+            )
+        self._logger.log_batched_dict_as_jsonl(
+            {"content": message_logs, "rewards": rewards}, f"val_data_step{step}.jsonl"
+        )
+        self._logger.log_metrics(metrics, step=step, prefix="validation")
+        self._logger.log_metrics(
+            {"total_validation_time": time.monotonic() - started_at},
+            step=step,
+            prefix="timing/validation",
+            step_finished=step == 0,
+        )
+        return metrics
 
     def _maybe_start_trainer_warmup(self) -> None:
         """Run the warm-up beside the first rollouts if setup chose it and did not run it."""
@@ -2477,14 +2663,37 @@ class SingleControllerActor:
                 await wait_with_maybe_refill(self._buffer_capacity)
             finally:
                 self._buffer_capacity_waiters -= 1
-            # check if inflight rollouts is full
-            self._rollout_slot_waiters += 1
-            try:
-                await wait_with_maybe_refill(sem)
-            finally:
-                self._rollout_slot_waiters -= 1
-            # wait for rollout to be permitted
-            await self._wait_for_rollout_permit()
+            while True:
+                validation_complete = self._validation_complete
+                if validation_complete is not None and not validation_complete.is_set():
+                    if (
+                        self._dynamic_sampling_enabled
+                        and self._sampler.uses_pooled_replacements
+                    ):
+                        # Admitted groups may need spares from this iterator to drain.
+                        await maybe_refill()
+                        try:
+                            await asyncio.wait_for(
+                                validation_complete.wait(), timeout=0.1
+                            )
+                        except TimeoutError:
+                            pass
+                    else:
+                        await validation_complete.wait()
+                    continue
+                self._rollout_slot_waiters += 1
+                try:
+                    await wait_with_maybe_refill(sem)
+                finally:
+                    self._rollout_slot_waiters -= 1
+                await self._wait_for_rollout_permit()
+                if (
+                    self._validation_complete is None
+                    or self._validation_complete.is_set()
+                ):
+                    break
+                # Admitted replacements may need this slot while validation drains.
+                sem.release()
             dispatch_started = time.monotonic()
 
             task_started_event = asyncio.Event()
@@ -2971,6 +3180,10 @@ class SingleControllerActor:
         step it was stamped for, the step being assembled, or none. Without this the
         pump waits on a group no one is generating.
 
+        A shrunk GRPO target is rounded down to whole multiples of the group
+        multiple, because a remainder cannot shard evenly across the policy. Up to
+        ``multiple - 1`` ready groups of such a step stay in the buffer.
+
         Steps explicitly allowed to close short return their remaining target even
         below the floor, letting the train pump drain their groups and abort
         accumulated gradients. The final floor check decides whether to train or
@@ -2988,7 +3201,8 @@ class SingleControllerActor:
         """
         num_prompts_per_step = self._algo_cfg.num_prompts_per_step
         dropped = self._rollout_runtime.batch_shortfall.get(step, 0)
-        target = num_prompts_per_step - dropped
+        kept = num_prompts_per_step - dropped
+        target = kept - kept % self._grpo_group_multiple
         fraction = self._async_cfg.rollout_failure.min_step_batch_fraction
         # ceil, so the floor is never rounded down into allowing one more drop than the
         # fraction states. With fraction > 0 this is always >= 1, which also rules out
@@ -2999,10 +3213,17 @@ class SingleControllerActor:
             # gradients must be aborted if the final count falls below the floor.
             return target
         if target < floor:
+            unaligned = ""
+            if target < kept:
+                unaligned = (
+                    f"Groups train in multiples of {self._grpo_group_multiple}, "
+                    f"so {kept - target} more cannot train. "
+                )
             raise RuntimeError(
                 f"training step {step} lost {dropped} of {num_prompts_per_step} prompt "
                 f"group(s), leaving {target}, below the floor of {floor} set by "
                 f"async_rl.rollout_failure.min_step_batch_fraction={fraction}. "
+                f"{unaligned}"
                 "Either the generation fleet is failing a whole step's worth of "
                 "prompts, or the drop budgets are set too high to catch it: they are "
                 "run-scoped and cannot bound how short a single step gets."
@@ -3010,14 +3231,14 @@ class SingleControllerActor:
         return target
 
     def _streaming_selection_kwargs(self) -> dict[str, int]:
-        """Keep fixed AutoModel dispatches aligned before claiming prompt groups."""
+        """Align each training chunk to whole policy shards before claiming groups."""
         if self._streaming_ppo:
             return {
                 "group_multiple": self._ppo_group_multiple,
                 "min_remaining_groups": self._ppo_min_remaining_groups,
             }
-        if self._automodel_grpo_group_multiple > 1:
-            return {"group_multiple": self._automodel_grpo_group_multiple}
+        if self._grpo_group_multiple > 1:
+            return {"group_multiple": self._grpo_group_multiple}
         return {}
 
     async def _train_pump(self) -> None:
@@ -3078,6 +3299,8 @@ class SingleControllerActor:
         )
         selection_kwargs = self._streaming_selection_kwargs()
 
+        last_completed_step_metrics: dict[str, Any] | None = None
+        last_step_val_metrics: dict[str, Any] | None = None
         while self._train_steps < self._algo_cfg.max_num_steps:
             maybe_gpu_profile_step(self._trainer, self._train_steps + 1)
             if self._gen is not self._trainer and isinstance(
@@ -3112,6 +3335,8 @@ class SingleControllerActor:
                 self._warmup_policy_logprobs_required and not is_policy_training_step
             )
             consumed_metas: list[KVBatchMeta] = []
+            # Rows of chunks consumed without a training forward.
+            untrained_sample_ids: set[str] = set()
             consumed_training_claim_ids: list[str] = []
             consumed_group_count = 0
             forest_padding_rows = 0
@@ -3278,12 +3503,30 @@ class SingleControllerActor:
                         if train_meta is None:
                             if self._rollout_exhausted.is_set():
                                 buffered_groups = len(self._buffer)
-                                if groups_dispatched == 0 and buffered_groups == 0:
-                                    print(
-                                        "train_pump: rollout exhausted and "
-                                        "buffer drained",
-                                        flush=True,
-                                    )
+                                if (
+                                    groups_dispatched == 0
+                                    and buffered_groups < self._grpo_group_multiple
+                                ):
+                                    if buffered_groups == 0:
+                                        print(
+                                            "train_pump: rollout exhausted and "
+                                            "buffer drained",
+                                            flush=True,
+                                        )
+                                    else:
+                                        print(
+                                            f"train_pump: rollout exhausted and {buffered_groups} unaligned groups remain",
+                                            flush=True,
+                                        )
+                                    if (
+                                        self._algo_cfg.val_at_end
+                                        and last_completed_step_metrics is not None
+                                    ):
+                                        await self._validate_at_rollout_exhaustion(
+                                            last_completed_step_metrics,
+                                            last_step_val_metrics,
+                                        )
+                                    await self._finish_pending_save(blocking=True)
                                     return
                                 if self._sampler.closes_short_at_exhaustion:
                                     # At EOF, later groups cannot fill these slots.
@@ -3540,6 +3783,8 @@ class SingleControllerActor:
                         logical_owners.update(chunk_owners)
 
                     step_has_valid_training_tokens |= has_valid_training_tokens
+                    if not has_valid_training_tokens:
+                        untrained_sample_ids.update(train_meta.sample_ids)
                     if self._is_ppo:
                         value_train_metas.append(train_meta)
 
@@ -3943,6 +4188,16 @@ class SingleControllerActor:
                     staleness_metrics = {"staleness/skipped": 1.0}
                 else:
                     staleness_metrics["staleness/skipped"] = 0.0
+                if (
+                    self._train_data_dump is not None
+                    and policy_result is not None
+                    and getattr(self._loss_fn, "row_output_kinds", {})
+                ):
+                    # The workers' per-row output columns are cleared with the rows.
+                    with self._timer.time("train_data_dump"):
+                        self._train_data_dump_late_receipts = (
+                            await self._dump_row_outputs(untrained_sample_ids)
+                        )
                 async with self._data_plane_checkpoint_barrier.mutation(
                     "sample_clears"
                 ) as cut:
@@ -4019,14 +4274,6 @@ class SingleControllerActor:
                 step_metrics.update(self._rollout_manager.pop_mask_rule_metrics())
                 self._masking_stats_acc = new_masking_stats_accumulator()
                 self._rollout_stats_acc = new_rollout_stats_accumulator()
-                try:
-                    step_metrics.update(
-                        await asyncio.to_thread(
-                            self._gen.get_step_metrics, keep_snapshot=True
-                        )
-                    )
-                except RayActorError as error:
-                    log.warning("Skipping generation step metrics: %s", error)
                 if self._master_config.rollout_recovery.generation_prefix_cuts_enabled:
                     try:
                         prefix_counts = await asyncio.to_thread(
@@ -4070,12 +4317,27 @@ class SingleControllerActor:
                             self._train_data_dump.finish_step,
                             self._train_steps,
                             self._train_data_dump_receipts,
+                            self._train_data_dump_late_receipts,
                         )
                     self._train_data_dump_receipts = []
+                    self._train_data_dump_late_receipts = []
+
+                completed_step = self._train_steps + 1
+                is_last_step = completed_step >= self._algo_cfg.max_num_steps or (
+                    self._rollout_exhausted.is_set()
+                    and len(self._buffer) < self._grpo_group_multiple
+                )
+                should_validate = self._should_validate(
+                    step=completed_step, is_last_step=is_last_step
+                )
+                if not should_validate:
+                    # Advancing the trainer version admits the next batch. Read
+                    # metrics first so that batch cannot start before refit.
+                    step_metrics.update(await self._read_generation_step_metrics())
 
                 if not early_refit_done:
                     self._trainer_version += 1
-                self._train_steps += 1
+                self._train_steps = completed_step
                 self._rollout_trace.emit(
                     "step_trained",
                     step=self._train_steps,
@@ -4118,9 +4380,13 @@ class SingleControllerActor:
                     self._total_valid_tokens += step_metrics.get("global_valid_toks", 0)
                 self._timeout.mark_iteration()
 
-                is_last_step = self._train_steps >= self._algo_cfg.max_num_steps or (
-                    self._rollout_exhausted.is_set() and len(self._buffer) == 0
-                )
+                val_metrics = None
+                early_stop = False
+                if should_validate:
+                    with self._timer.time("validation_rollout_drain"):
+                        await self._drain_training_rollouts_for_validation()
+                    step_metrics.update(await self._read_generation_step_metrics())
+
                 ft_save_period = self._master_config.checkpointing.ft_save_period
                 # _train_steps was already incremented above, so it equals
                 # the legacy loop's 1-indexed `step + 1`.
@@ -4177,6 +4443,7 @@ class SingleControllerActor:
                             )
                             aborted_stale_inflight_groups = await self._sync_weights(
                                 calibration_data=calibration_data,
+                                reopen_rollouts=not should_validate,
                             )
                 if not early_refit_done:
                     self._retune_lookahead_versions()
@@ -4218,6 +4485,25 @@ class SingleControllerActor:
                 )
                 step_metrics.update(reward_metrics)
 
+                if should_validate:
+                    val_metrics = await self._validate_current_step()
+                    try:
+                        await asyncio.to_thread(
+                            self._gen.get_step_metrics, keep_snapshot=True
+                        )
+                    except RayActorError as error:
+                        log.warning(
+                            "Skipping post-validation generation snapshot: %s", error
+                        )
+                    early_stop = self._should_early_stop(val_metrics)
+                    will_save_checkpoint |= (
+                        early_stop and self._master_config.checkpointing.enabled
+                    )
+                    if not (early_stop or is_last_step or should_save_by_timeout):
+                        self._rollout_permitted.set()
+                        assert self._validation_complete is not None
+                        self._validation_complete.set()
+
                 # Checkpointing (mirrors async_grpo_train's save block).
                 if will_save_checkpoint:
                     with (
@@ -4231,8 +4517,9 @@ class SingleControllerActor:
                         await self._save_checkpoint(
                             step_metrics,
                             is_policy_training_step=is_policy_training_step,
-                            is_final_checkpoint=is_last_step,
+                            is_final_checkpoint=is_last_step or early_stop,
                             publish_now=should_save_by_timeout,
+                            val_metrics=val_metrics,
                         )
                     if defer_refit_for_save:
                         # The save is done; wake the engine unless the loop is about to exit.
@@ -4321,6 +4608,8 @@ class SingleControllerActor:
                 flush=True,
             )
 
+            last_completed_step_metrics = step_metrics
+            last_step_val_metrics = val_metrics
             if should_save_by_timeout:
                 if self._master_config.checkpointing.enabled:
                     # The trainer checkpoint holds no environment state, and no
@@ -4330,14 +4619,46 @@ class SingleControllerActor:
                     await self._rollout_snapshots.save_at_deadline()
                 print("Timeout has been reached, stopping training early", flush=True)
                 break
+            if early_stop:
+                break
         await self._finish_pending_save(blocking=True)
+
+    async def _validate_at_rollout_exhaustion(
+        self,
+        step_metrics: dict[str, Any],
+        val_metrics: dict[str, Any] | None,
+    ) -> None:
+        """Evaluate the last committed step once the rollout pump confirms EOF."""
+        if val_metrics is None:
+            val_metrics = await self._validate_current_step()
+        if not self._master_config.checkpointing.enabled:
+            return
+        await self._finish_pending_save(blocking=True)
+        metadata = {"val_reward": val_metrics[VALIDATION_ACCURACY_KEY]}
+        metric_name = self._master_config.checkpointing.metric_name
+        if metric_name is not None and metric_name.startswith("val:"):
+            metadata[metric_name] = val_metrics[metric_name.split(":", 1)[1]]
+        async with self._rollout_snapshots.trainer_checkpoint():
+            updated = await asyncio.to_thread(
+                self._checkpointer.update_published_training_info,
+                self._train_steps,
+                metadata,
+            )
+            if updated:
+                await asyncio.to_thread(self._checkpointer.remove_old_checkpoints)
+                return
+        await self._save_checkpoint(
+            step_metrics,
+            is_policy_training_step=True,
+            is_final_checkpoint=True,
+            val_metrics=val_metrics,
+        )
 
     async def _stall_watchdog_pump(self) -> None:
         """Report rollout health, and detect stalls nothing else catches.
 
-        Progress is the pair (committed groups, completed train steps) rather than a
-        timestamp: both counters already exist, and "neither has moved" is the property
-        that actually matters.
+        Track progress through committed rollout groups, training steps, and
+        evaluated prompts so a long validation pass can report progress in batches.
 
         Deliberately *not* conditioned on rollouts being in flight. An earlier version
         required that, on the reasoning that an idle controller has legitimately no
@@ -4352,15 +4673,20 @@ class SingleControllerActor:
         """
         watchdog_cfg = self._async_cfg.stall_watchdog
         max_num_steps = self._algo_cfg.max_num_steps
-        last_progress = (-1, -1)
+        last_progress = (-1, -1, -1)
         last_progress_at = time.monotonic()
+        gym_failures: dict[str, int] = {}  # failed checks in a row, by instance label
 
         while True:
             await asyncio.sleep(watchdog_cfg.interval_s)
             now = time.monotonic()
 
             stats = self._rollout_manager.stats
-            progress = (stats.committed, self._train_steps)
+            progress = (
+                stats.committed,
+                self._train_steps,
+                self._validation_completed_prompts,
+            )
             if progress != last_progress:
                 last_progress = progress
                 last_progress_at = now
@@ -4397,12 +4723,28 @@ class SingleControllerActor:
                 # routed through stall_action so "warn" means warn -- see
                 # _check_env_health.
                 problems = await self._check_env_health(watchdog_cfg.interval_s)
+                # One count per actor: an actor whose check passes starts from zero.
+                gym_failures = {
+                    label: gym_failures.get(label, 0) + 1 for label in problems
+                }
                 if problems:
-                    detail = "; ".join(problems)
+                    detail = "; ".join(problems.values())
                     if watchdog_cfg.stall_action == "abort":
-                        raise RuntimeError(
-                            f"environment health check failed -- {detail}"
+                        threshold = watchdog_cfg.gym_unhealthy_threshold
+                        reached = max(gym_failures.values()) >= threshold
+                        # Each count follows its own actor's problem. Below the
+                        # threshold a failed check only reports.
+                        ends = "" if reached else "run ends at "
+                        detail = "; ".join(
+                            f"{problem} (consecutive failed checks: "
+                            f"{gym_failures[label]}, {ends}"
+                            f"gym_unhealthy_threshold={threshold})"
+                            for label, problem in problems.items()
                         )
+                        if reached:
+                            raise RuntimeError(
+                                f"environment health check failed -- {detail}"
+                            )
                     print(f"WARNING: environment health -- {detail}", flush=True)
 
             if self._gen_fleet is not None and not self._recovering_from_refit:
@@ -4413,10 +4755,12 @@ class SingleControllerActor:
                 # not because the fleet is gone. See _recovery_window.
                 self._gen_fleet.raise_if_exhausted()
 
-            work_remains = self._train_steps < max_num_steps
+            work_remains = (
+                self._train_steps < max_num_steps or self._validation_in_progress
+            )
             if work_remains and idle_s > watchdog_cfg.stall_timeout_s:
                 message = (
-                    f"no rollout committed and no train step completed in "
+                    f"no rollout, train step, or validation progress in "
                     f"{idle_s:.0f}s ({self._inflight_rollouts} rollouts in flight, "
                     f"{stats.committed} groups committed, step "
                     f"{self._train_steps}/{max_num_steps}, "
@@ -4887,12 +5231,13 @@ class SingleControllerActor:
                     health.dp_shard_idx, weight_version=self._trainer_version
                 )
 
-    async def _check_env_health(self, timeout_s: float) -> list[str]:
+    async def _check_env_health(self, timeout_s: float) -> dict[str, str]:
         """Ask every NeMo-Gym actor whether its servers are alive.
 
-        Returns the problems found, empty when everything is well. It *reports* rather
-        than raises so the caller can route the verdict through ``stall_action``, the
-        same way the stall path does.
+        Returns the problem of each failing actor, keyed by its instance label, and an
+        empty mapping when everything is well. It *reports* rather than raises so the
+        caller can route the verdict through ``stall_action``, the same way the stall
+        path does.
 
         Each probe is bounded. A probe that does not answer within one tick IS the
         unhealthy signal; it is not a reason to stop watching.
@@ -4904,7 +5249,7 @@ class SingleControllerActor:
         """
         nemo_gym = self._env_handles.get("nemo_gym")
         if nemo_gym is None:
-            return []
+            return {}
         return await as_nemo_gym_shard_set(nemo_gym).check_health(timeout_s)
 
     async def _abort_stale_inflight(self) -> int:
@@ -5167,6 +5512,7 @@ class SingleControllerActor:
         is_policy_training_step: bool,
         is_final_checkpoint: bool,
         publish_now: bool = False,
+        val_metrics: dict[str, Any] | None = None,
     ) -> None:
         """Serialize full and rollout-only checkpoint publication.
 
@@ -5181,6 +5527,7 @@ class SingleControllerActor:
                 is_policy_training_step=is_policy_training_step,
                 is_final_checkpoint=is_final_checkpoint,
                 publish_now=publish_now,
+                val_metrics=val_metrics,
             )
 
     async def _save_checkpoint_impl(
@@ -5190,6 +5537,7 @@ class SingleControllerActor:
         is_policy_training_step: bool,
         is_final_checkpoint: bool,
         publish_now: bool = False,
+        val_metrics: dict[str, Any] | None = None,
     ) -> None:
         """Write a full checkpoint for the just-finished train step.
 
@@ -5200,17 +5548,21 @@ class SingleControllerActor:
         The policy optimizer is skipped during critic warmup: it has never stepped.
         """
         save_state = self._save_state
-        # SC has no validation loop yet; drop the default sentinel instead of
-        # persisting a bogus val_reward.
-        if hasattr(save_state, "val_reward"):
+        if val_metrics is not None:
+            save_state.val_reward = val_metrics[VALIDATION_ACCURACY_KEY]
+        elif hasattr(save_state, "val_reward"):
             delattr(save_state, "val_reward")
 
-        # validate_single_controller_config already rejected anything but a
-        # "train:" prefix, so step_metrics is the only source to consult.
         full_metric_name = self._master_config.checkpointing.metric_name
         if full_metric_name is not None:
-            metric_name = full_metric_name.split(":", 1)[1]
-            if not is_policy_training_step or step_metrics.get("skipped_step", 0):
+            prefix, metric_name = full_metric_name.split(":", 1)
+            if prefix == "val":
+                if val_metrics is None:
+                    if hasattr(save_state, full_metric_name):
+                        delattr(save_state, full_metric_name)
+                else:
+                    setattr(save_state, full_metric_name, val_metrics[metric_name])
+            elif not is_policy_training_step or step_metrics.get("skipped_step", 0):
                 reason = (
                     "a skipped data-exhausted step"
                     if step_metrics.get("skipped_step", 0)
@@ -5493,6 +5845,7 @@ class SingleControllerActor:
         self,
         *,
         calibration_data: Optional[BatchedDataDict[Any]] = None,
+        reopen_rollouts: bool = True,
     ) -> int:
         """Pause rollout dispatch and generation, synchronize weights, resume.
 
@@ -5515,6 +5868,7 @@ class SingleControllerActor:
         Args:
             calibration_data: Optional data used to calibrate FP8 KV-cache
                 scales before synchronizing weights.
+            reopen_rollouts: Whether to resume training dispatch after refit.
 
         Returns:
             The number of stale in-flight rollout groups aborted before the
@@ -5701,7 +6055,8 @@ class SingleControllerActor:
                     self._trainer_version - self._sampler.eviction_window
                 )
         self._rollout_trace.emit("weights_synced", weight_version=self._trainer_version)
-        self._rollout_permitted.set()
+        if reopen_rollouts:
+            self._rollout_permitted.set()
         self._rollout_manager.resume_request_deadlines()
         return aborted_stale_inflight_groups
 
@@ -5884,6 +6239,25 @@ class SingleControllerActor:
         await asyncio.gather(
             *(actor.flush_train_data_dump.remote() for actor in self._advantage_actors)
         )
+
+    async def _dump_row_outputs(
+        self, untrained_sample_ids: set[str]
+    ) -> list[ChunkReceipt]:
+        """Add this step's per-row loss outputs to every writer's dumped rows."""
+        kinds = dict(getattr(self._loss_fn, "row_output_kinds", {}))
+        if not self._advantage_actors:
+            return await self._advantage_computer.dump_row_outputs(
+                self._train_steps, kinds, untrained_sample_ids
+            )
+        per_actor = await asyncio.gather(
+            *(
+                actor.dump_row_outputs.remote(
+                    self._train_steps, kinds, untrained_sample_ids
+                )
+                for actor in self._advantage_actors
+            )
+        )
+        return [receipt for receipts in per_actor for receipt in receipts]
 
     async def _run_advantage_stage(self, request: AdvantageRequest) -> AdvantageOutcome:
         """Run one advantage stage on the pool, or in-process without one."""
