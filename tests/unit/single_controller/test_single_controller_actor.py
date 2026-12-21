@@ -2625,9 +2625,8 @@ def test_pooled_opd_metrics_weight_unequal_chunks_by_valid_token_count() -> None
 
 
 class _EmptySampler:
-    # Gated drop accounting, like ready_first: the controller reads these off the
-    # sampler, so every pump-driving stub must declare them. Specialized stubs
-    # replace individual flags to stand in for a different policy.
+    # The controller reads capabilities off the sampler, so every pump-driving stub declares them.
+    # These are ready_first's gated drop accounting; specialized stubs override single flags.
     capabilities = SamplerCapabilities(
         supports_buffer_checkpoint=False,
         supports_training_claims=False,

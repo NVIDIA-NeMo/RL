@@ -95,9 +95,8 @@ class SamplerCapabilities:
     uses_pooled_replacements: bool
     # The last step may close on the groups left once the data runs out.
     closes_short_at_exhaustion: bool
-    # A loss charged during an awaited selection must be reconciled: true for
-    # policies that charge against the assembling cursor (it can move while
-    # selection awaits its claim), false for ones that stamp a fixed target step.
+    # A loss charged during an awaited selection must be reconciled: true when it is charged against
+    # the assembling cursor (which can move meanwhile), false when it stamps a fixed target step.
     requires_shortfall_reconciliation: bool
 
     def __post_init__(self) -> None:
@@ -842,12 +841,8 @@ class WeightFifoSampler(_GatedSampler):
         supports_buffer_checkpoint=True,
         supports_training_claims=True,
         requires_single_weight_batch=True,
-        # A replacement is dispatched at whatever the weight version is once the
-        # original was given up on. Unless the trainer has not moved since, that is a
-        # newer version than the bucket the replacement is meant to fill, and select --
-        # which waits on the oldest in-window bucket alone -- then waits on a bucket
-        # nothing can top up. A pool that only works when the timing happens to line
-        # up is not one worth having.
+        # A replacement usually carries a newer weight version than the bucket it should fill, and
+        # select waits on the oldest in-window bucket alone, so a spare pool could not top it up.
         uses_pooled_replacements=False,
         closes_short_at_exhaustion=False,
         requires_shortfall_reconciliation=True,
@@ -1055,11 +1050,8 @@ class InOrderSamplerConfig(BaseModel, extra="allow"):
 
 class CustomSamplerConfig(BaseModel, extra="allow"):
     name: Literal["custom"] = "custom"
-    # "module:ClassName" of a PromptGroupSampler defined outside this repo.
-    # Extra keys are forwarded to the constructor (after ``buffer``). The
-    # target class must declare ``capabilities = SamplerCapabilities(...)`` in
-    # its own class body so setup can validate it before allocating cluster
-    # resources.
+    # "module:ClassName" of a PromptGroupSampler outside this repo; extra keys go to its constructor after ``buffer``.
+    # Its class body must declare ``capabilities`` so setup can check it before allocating resources.
     target: str
 
 
