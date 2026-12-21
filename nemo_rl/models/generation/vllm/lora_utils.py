@@ -69,6 +69,12 @@ def validate_vllm_lora_refit(policy_config: Mapping[str, Any]) -> None:
             "Native LoRA refit does not yet support vLLM's exposed HTTP server "
             "because every request must carry the in-memory LoRARequest."
         )
+    if generation_config["vllm_cfg"].get("discard_weights_on_sleep") is True:
+        raise ValueError(
+            "Native LoRA refit does not support vllm_cfg.discard_weights_on_sleep=true "
+            "because it streams only adapter tensors and cannot restore discarded "
+            "base weights."
+        )
     if generation_config.get("real_quant") or generation_config.get("quant_cfg"):
         raise ValueError(
             "Native LoRA refit does not yet support quantized rollout models."
@@ -160,6 +166,9 @@ def configure_vllm_lora_refit(policy_config: Mapping[str, Any]) -> None:
     max_loras = int(vllm_kwargs.setdefault("max_loras", 1))
     vllm_kwargs.setdefault("max_cpu_loras", max_loras)
     vllm_kwargs.setdefault("lora_dtype", lora_dtype)
+    # vLLM 0.35 skips embedding and lm_head LoRA unless asked; the trainer's
+    # adapter can carry those factors (match_all_linear covers lm_head).
+    vllm_kwargs.setdefault("enable_lora_embedding_modules", True)
     additional_config = dict(vllm_kwargs.get("additional_config") or {})
     additional_config[NATIVE_LORA_CONFIG_KEY] = {"rank": rank, "alpha": alpha}
     vllm_kwargs["additional_config"] = additional_config

@@ -22,6 +22,7 @@ launches the services and waits to see the engines.
 """
 
 import atexit
+import http.client
 import json
 import logging
 import os
@@ -216,6 +217,27 @@ _FRONTEND_LOAD = re.compile(
 def _read_metrics(url: str) -> str:
     with urllib.request.urlopen(url, timeout=5) as response:
         return response.read().decode()
+
+
+def frontend_load(frontend_urls: Sequence[str]) -> dict[str, dict[int, list[float]]]:
+    """Every frontend's queued and in-flight calls, shaped as the vLLM logger metrics.
+
+    Keyed by metric name, then by the frontend's index in ``frontend_urls``. A
+    frontend that does not answer is left out.
+    """
+    load: dict[str, dict[int, list[float]]] = {
+        f"dynamo_frontend_{name}_requests": {} for name in ("queued", "inflight")
+    }
+    for index, frontend_url in enumerate(frontend_urls):
+        try:
+            metrics = _read_metrics(f"{frontend_url.removesuffix('/v1')}/metrics")
+        # A connection reset or cut off mid-read is no URLError.
+        except (OSError, http.client.HTTPException):
+            continue
+        for match in _FRONTEND_LOAD.finditer(metrics):
+            samples = load[match["name"]].setdefault(index, [0.0])
+            samples[0] += float(match["value"])
+    return load
 
 
 def _managed_namespace() -> str:
@@ -966,25 +988,6 @@ class ManagedDynamoRuntime:
             f"  [Dynamo] router applied KV events: {json.dumps(applied)} ({url})",
             flush=True,
         )
-
-    def frontend_load(self) -> dict[str, dict[int, list[float]]]:
-        """Every frontend's queued and in-flight calls, shaped as the vLLM logger metrics.
-
-        Keyed by metric name, then by frontend index. A frontend that does not
-        answer is left out.
-        """
-        load: dict[str, dict[int, list[float]]] = {
-            f"dynamo_frontend_{name}_requests": {} for name in ("queued", "inflight")
-        }
-        for index, frontend_url in enumerate(self._frontend_urls):
-            try:
-                metrics = _read_metrics(f"{frontend_url.removesuffix('/v1')}/metrics")
-            except (urllib.error.URLError, TimeoutError):
-                continue
-            for match in _FRONTEND_LOAD.finditer(metrics):
-                samples = load[match["name"]].setdefault(index, [0.0])
-                samples[0] += float(match["value"])
-        return load
 
     def shutdown(self) -> None:
         """Best-effort, idempotent teardown of every owned resource."""

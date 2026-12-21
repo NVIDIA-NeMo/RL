@@ -1016,10 +1016,47 @@ def test_actor_registry_honors_system_flag(use_system_executable):
         assert payload["all_system"], (payload["envs"], payload["constants"])
     else:
         envs = payload["envs"]
+        from nemo_rl.utils.venvs import uv_lock_flag
+
+        expected_prefix = f"uv run {uv_lock_flag()}"
         assert envs[
             "nemo_rl.models.policy.workers.automodel_policy_worker.AutomodelPolicyWorker"
-        ].startswith("uv run")
-        assert envs["nemo_rl.environments.nemo_gym.NemoGym"].startswith("uv run")
+        ].startswith(expected_prefix)
+        assert envs["nemo_rl.environments.nemo_gym.NemoGym"].startswith(expected_prefix)
+
+
+@pytest.mark.parametrize(
+    "uv_frozen, expected_flag",
+    [
+        pytest.param(None, "--locked", id="unset"),
+        pytest.param("0", "--locked", id="falsy"),
+        pytest.param("1", "--frozen", id="enabled"),
+    ],
+)
+def test_py_executables_and_registry_honor_uv_frozen(
+    uv_frozen: str | None, expected_flag: str
+):
+    env = {k: v for k, v in os.environ.items() if k != "UV_FROZEN"}
+    env["NEMO_RL_PY_EXECUTABLES_SYSTEM"] = "0"
+    if uv_frozen is not None:
+        env["UV_FROZEN"] = uv_frozen
+    result = subprocess.run(
+        [sys.executable, "-c", _REGISTRY_PROBE],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout.strip().splitlines()[-1])
+
+    expected_prefix = f"uv run {expected_flag} "
+    uv_constants = {k: v for k, v in payload["constants"].items() if k != "SYSTEM"}
+    assert "BASE" in uv_constants
+    for name, cmd in uv_constants.items():
+        assert cmd.startswith(expected_prefix), (name, cmd)
+    for fqn, cmd in payload["envs"].items():
+        if cmd != payload["constants"]["SYSTEM"]:
+            assert cmd.startswith(expected_prefix), (fqn, cmd)
 
 
 def test_init_ray_worker_setup_drops_srun_env_in_trtllm_workers_only():
@@ -1055,10 +1092,48 @@ def test_init_ray_worker_setup_drops_srun_env_in_trtllm_workers_only():
     env = {**launcher, **kept}
     spec = "importlib.util.find_spec"
 
-    with patch.dict(os.environ, env, clear=True), patch(spec, return_value=object()):
-        hook()
-        assert dict(os.environ) == kept
+    worker_bin = "/opt/ray_venvs/trtllm/bin"
+    fake_exe = "nemo_rl.distributed.ray_worker_setup.sys.executable"
 
-    with patch.dict(os.environ, env, clear=True), patch(spec, return_value=None):
+    with (
+        patch(fake_exe, f"{worker_bin}/python"),
+        patch.dict(os.environ, env, clear=True),
+        patch(spec, return_value=object()),
+    ):
+        hook()
+        expected = {**kept, "PATH": worker_bin}
+        assert dict(os.environ) == expected
+
+    with (
+        patch(fake_exe, f"{worker_bin}/python"),
+        patch.dict(os.environ, env, clear=True),
+        patch(spec, return_value=None),
+    ):
         hook()
         assert dict(os.environ) == env
+
+    # With an existing PATH, the worker venv bin dir is prepended once in TRT-LLM
+    # workers (including when it appears later in PATH) and left untouched in
+    # other workers.
+    for initial_path in (
+        "/opt/nemo_rl_venv/bin:/usr/bin",
+        f"/opt/nemo_rl_venv/bin{os.pathsep}{worker_bin}{os.pathsep}/usr/bin",
+    ):
+        with (
+            patch(fake_exe, f"{worker_bin}/python"),
+            patch.dict(os.environ, {"PATH": initial_path}, clear=True),
+            patch(spec, return_value=object()),
+        ):
+            hook()
+            assert os.environ["PATH"] == f"{worker_bin}{os.pathsep}{initial_path}"
+            # Idempotent on repeated calls.
+            hook()
+            assert os.environ["PATH"] == f"{worker_bin}{os.pathsep}{initial_path}"
+
+    with (
+        patch(fake_exe, f"{worker_bin}/python"),
+        patch.dict(os.environ, {"PATH": "/opt/nemo_rl_venv/bin:/usr/bin"}, clear=True),
+        patch(spec, return_value=None),
+    ):
+        hook()
+        assert os.environ["PATH"] == "/opt/nemo_rl_venv/bin:/usr/bin"

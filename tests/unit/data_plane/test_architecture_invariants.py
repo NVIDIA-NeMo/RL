@@ -25,8 +25,11 @@ import pathlib
 from argparse import Namespace
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
+
+from nemo_rl.config import EntryPoint
 
 REPO = pathlib.Path(__file__).resolve().parents[3]
 
@@ -55,12 +58,12 @@ def test_generic_launchers_reject_nemo_gym_configs(
         logger=SimpleNamespace(log_dir="logs"),
         checkpointing=SimpleNamespace(enabled=False),
     )
+    validate = MagicMock(return_value=config)
     common_fakes = {
+        "validate_config": validate,
         "register_omegaconf_resolvers": lambda: None,
         "parse_args": lambda: (Namespace(config="config.yaml"), []),
         "load_config": lambda _: {},
-        "check_outdated_config": lambda _: None,
-        "MasterConfig": SimpleNamespace(model_validate=lambda _: config),
         "log_container_init_timing": lambda: None,
         "get_next_experiment_dir": lambda log_dir: log_dir,
         "init_ray": reach_ray,
@@ -85,6 +88,9 @@ def test_generic_launchers_reject_nemo_gym_configs(
         with pytest.raises(ReachedRay):
             module.main()
         assert calls == ["init_ray"]
+    validate.assert_called_once_with(
+        {}, entrypoint=EntryPoint.GRPO, config_type=module.MasterConfig
+    )
 
 
 def test_grpo_trainer_wires_deduplicate_multimodal_data_into_repeat_interleave():
