@@ -729,6 +729,69 @@ class TestMakeProcessedMicrobatchIterator:
             assert torch.equal(route[: len(row)], row)
             assert (route[len(row) :] == -1).all()
 
+    def test_pads_segmented_routed_experts_per_microbatch_and_moves_to_input_device(
+        self, mock_tokenizer
+    ):
+        """Segmented routes stay on CPU on full shards and move to input_ids.device per microbatch."""
+        from nemo_rl.data.segmented_row import SegmentedRow
+
+        prompt = torch.randint(0, 8, (2, 2, 4))
+        resp0 = torch.randint(0, 8, (3, 2, 4))
+        resp1 = torch.randint(0, 8, (1, 2, 4))
+        seg_rows = [
+            SegmentedRow.from_segments([prompt, resp0]),
+            SegmentedRow.from_segments([prompt, resp1]),
+        ]
+        batch = BatchedDataDict(
+            {
+                "input_ids": torch.randint(0, 1000, (2, 6)),
+                "input_lengths": torch.tensor([5, 3]),
+                "sample_mask": torch.ones(2, dtype=torch.bool),
+                "routed_experts": seg_rows,
+            }
+        )
+        cfg = {
+            "sequence_packing": {"enabled": False},
+            "automodel_cfg": {"sequence_parallel": False},
+        }
+
+        (processed_mb,) = make_processed_microbatch_iterator(
+            raw_iterator=iter([batch]), tokenizer=mock_tokenizer, cfg=cfg
+        )
+        routes = processed_mb.data_dict["routed_experts"]
+        assert routes.shape == (2, 6, 2, 4)
+        assert torch.equal(routes[0, :5], torch.cat([prompt, resp0], dim=0))
+        assert torch.equal(routes[1, :3], torch.cat([prompt, resp1], dim=0))
+        assert (routes[0, 5:] == -1).all() and (routes[1, 3:] == -1).all()
+
+        # Verify full-shard .to(device) keeps SegmentedRow on CPU while the
+        # iterator moves the per-microbatch padded tensor onto input_ids.device.
+        meta_batch = BatchedDataDict(
+            {
+                "input_ids": torch.empty((2, 6), dtype=torch.long, device="meta"),
+                "input_lengths": torch.tensor([5, 3]),
+                "sample_mask": torch.ones(2, dtype=torch.bool),
+                "routed_experts": seg_rows,
+            }
+        )
+        # BatchedDataDict.to(non-cpu) must leave SegmentedRow segments on CPU
+        transferred = meta_batch.to("meta")
+        assert all(row.device.type == "cpu" for row in transferred["routed_experts"])
+
+        dummy_inputs = ProcessedInputs(
+            input_ids=transferred["input_ids"],
+            seq_len=6,
+        )
+        with patch(
+            "nemo_rl.models.automodel.data.process_microbatch",
+            return_value=dummy_inputs,
+        ):
+            (meta_mb,) = make_processed_microbatch_iterator(
+                raw_iterator=iter([transferred]), tokenizer=mock_tokenizer, cfg=cfg
+            )
+        assert meta_mb.data_dict["routed_experts"].device.type == "meta"
+        assert meta_mb.data_dict["routed_experts"].shape == (2, 6, 2, 4)
+
     def test_basic_iteration(self, mock_tokenizer):
         """Test basic iteration over microbatches."""
         # Create test data

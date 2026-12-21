@@ -385,17 +385,15 @@ def test_batch_pad_message_log_custom_pad_value(
 def test_batched_message_log_to_flat_message_carries_routed_experts(
     make_sequence_length_divisible_by: int,
 ) -> None:
-    """Router replay (R3): a per-message ``routed_experts`` tensor must survive
-    the flat-message batching as a 4D ``[B, S, L, K]`` tensor, right-padded and
-    row-aligned to ``token_ids``.
+    """Router replay (R3): default dense API coverage for ``batched_message_log_to_flat_message``.
 
-    This is the precondition the ``data_plane.enabled=false`` R3 path depends on:
-    ``grpo_train`` copies ``flat_messages["routed_experts"]`` into
-    ``train_data`` / ``logprob_data`` (gated on ``router_replay_enabled``), and
-    the Megatron worker expects exactly a 4D ``[batch, seq, num_moe_layers,
-    topk]`` tensor (``nemo_rl/models/megatron/data.py``). If the key were dropped
-    or reshaped here, the dp-off copy would silently no-op and training would
-    fail late in the worker's router-replay guard.
+    When ``routed_experts_segmented=False`` (the default), a per-message
+    ``routed_experts`` tensor survives flat-message batching as a dense 4D
+    ``[B, S, L, K]`` tensor, right-padded and row-aligned to ``token_ids``.
+    GRPO callers instead opt into ``routed_experts_segmented=True`` to keep
+    unpadded per-row lists on the driver and defer padding to each microbatch in
+    the Megatron (``nemo_rl/models/megatron/data.py``) and Automodel
+    (``nemo_rl/models/automodel/data.py``) workers.
     """
     num_layers, topk = 2, 4
 

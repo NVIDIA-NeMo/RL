@@ -39,6 +39,7 @@ from nemo_rl.data.multimodal_utils import (
     PackedTensor,
 )
 from nemo_rl.data.packing import get_packer
+from nemo_rl.data.segmented_row import is_segmented_row_list
 from nemo_rl.data_plane.schema import OPD_FULL_FIELDS
 from nemo_rl.distributed.collectives import (
     gather_jagged_object_lists,
@@ -443,16 +444,17 @@ class BatchedDataDict(UserDict, Generic[DictT]):
         )
 
         indices = torch.arange(B).tensor_split(chunks)[rank]
+        index_list = indices.tolist()
 
         for k in self.data:
             if torch.is_tensor(self.data[k]) and self.data[k].is_nested:
-                chunked_batch[k] = _select_nested_rows(self.data[k], indices.tolist())
+                chunked_batch[k] = _select_nested_rows(self.data[k], index_list)
             elif torch.is_tensor(self.data[k]):
                 chunked_batch[k] = self.data[k][indices].clone()
             elif isinstance(self.data[k], PackedTensor):
                 chunked_batch[k] = self.data[k].slice(indices)
             else:
-                chunked_batch[k] = [self.data[k][i] for i in indices]
+                chunked_batch[k] = [self.data[k][i] for i in index_list]
 
         return chunked_batch
 
@@ -1162,11 +1164,15 @@ class BatchedDataDict(UserDict, Generic[DictT]):
 
     def to(self, device: str | torch.device) -> Self:
         """Move tensors in batched dict to device."""
+        target_device = torch.device(device)
         for k, v in self.data.items():
             if torch.is_tensor(v):
                 self.data[k] = v.to(device)
             elif isinstance(v, PackedTensor):
                 self.data[k] = v.to(device)
+            elif target_device.type == "cpu" and is_segmented_row_list(v):
+                memo: dict[int, torch.Tensor] = {}
+                self.data[k] = [row.to(target_device, memo=memo) for row in v]
         return self
 
     def select_indices(self, indices: Union[list[int], torch.Tensor]) -> Self:
@@ -1179,15 +1185,16 @@ class BatchedDataDict(UserDict, Generic[DictT]):
             BatchedDataDict: A new BatchedDataDict containing only the selected rows.
         """
         selected_batch: Self = type(self)()
+        index_list = indices.tolist() if isinstance(indices, torch.Tensor) else indices
         for k, v in self.data.items():
             if torch.is_tensor(v) and v.is_nested:
-                selected_batch[k] = _select_nested_rows(v, indices)
+                selected_batch[k] = _select_nested_rows(v, index_list)
             elif torch.is_tensor(v):
                 selected_batch[k] = v[indices]
             elif isinstance(v, PackedTensor):
                 selected_batch[k] = v.slice(indices)
             elif isinstance(v, list):
-                selected_batch[k] = [v[i] for i in indices]
+                selected_batch[k] = [v[i] for i in index_list]
             else:
                 # Handle other potential types if necessary, or raise error
                 raise TypeError(

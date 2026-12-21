@@ -36,7 +36,7 @@ to ``np.ndarray(dtype=object)`` for the trainer.
 from __future__ import annotations
 
 import time
-from collections.abc import Collection, Iterator
+from collections.abc import Collection, Iterator, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -44,6 +44,11 @@ import numpy as np
 import torch
 from tensordict import TensorDict, TensorDictBase
 
+from nemo_rl.data.segmented_row import (
+    SegmentedRow,
+    is_segmented_row_list,
+    pad_segmented_rows,
+)
 from nemo_rl.data_plane.schema import OPD_FULL_FIELDS, Layout
 from nemo_rl.utils.timer import ThreadSafeTimer
 
@@ -320,7 +325,10 @@ def response_from_nested(
 
 
 def pad_field(
-    key: str, value: torch.Tensor, pad: int | float, pad_to_seqlen: int
+    key: str,
+    value: torch.Tensor | Sequence[SegmentedRow],
+    pad: int | float,
+    pad_to_seqlen: int,
 ) -> torch.Tensor:
     """Rectangularize one per-row field and widen it to the forward width."""
     from nemo_rl.data.multimodal_utils import PACKED_MULTIMODAL_FIELDS
@@ -328,10 +336,18 @@ def pad_field(
     # Per-sample media rows, not sequences: padding would lose row boundaries
     # and widening their patch dim to a token seqlen inflates pixels ~40x.
     if key in PACKED_MULTIMODAL_FIELDS:
+        assert isinstance(value, torch.Tensor)
         return value
     # opd_full teacher payloads never feed the forward; widening them to the
     # forward target is what once turned them into a 100+ GiB allocation.
     widen = key not in OPD_FULL_FIELDS
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        if any(not isinstance(item, SegmentedRow) for item in value):
+            raise TypeError(
+                f"pad_field expected Sequence[SegmentedRow] for key {key!r}, "
+                f"got element types {[type(item).__name__ for item in value]}"
+            )
+        return pad_segmented_rows(value, pad, pad_to_seqlen, widen=widen)
     if value.is_nested:
         rows = value.size(0)
         seqlen = int(value.offsets().diff().max()) if rows else 0
@@ -353,7 +369,9 @@ def pad_batch(
     """Pad a ``layout='jagged'`` batch to what ``layout='padded'`` would return."""
     pads = pad_value_dict or {}
     for key, val in data.items():
-        if isinstance(val, torch.Tensor) and key not in skip:
+        if (
+            isinstance(val, torch.Tensor) or is_segmented_row_list(val)
+        ) and key not in skip:
             data[key] = pad_field(key, val, pads.get(key, 0), pad_to_seqlen)
     return data
 
