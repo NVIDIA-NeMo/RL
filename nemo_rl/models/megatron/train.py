@@ -18,6 +18,7 @@ from functools import partial
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union, cast
 
 import torch
+from megatron.bridge.training.utils.pg_utils import get_pg_collection
 from megatron.core import tensor_parallel
 from megatron.core.models.gpt import GPTModel
 from megatron.core.packed_seq_params import PackedSeqParams
@@ -68,6 +69,7 @@ from nemo_rl.distributed.model_utils import (
 from nemo_rl.models.megatron.config import MegatronModule
 from nemo_rl.models.megatron.data import ProcessedMicrobatch
 from nemo_rl.models.megatron.draft.hidden_capture import (
+    DraftPipeline,
     get_capture_context,
 )
 from nemo_rl.models.megatron.opd_full_capture import get_opd_full_capture_context
@@ -308,6 +310,7 @@ def forward_with_post_processing_fn(
     straggler_timer: Optional[StragglerDetector] = None,
     draft_model: Optional[MegatronModule] = None,
     enable_hidden_capture: Optional[bool] = False,
+    draft_pipeline: Optional[DraftPipeline] = None,
     enable_opd_full_capture: bool = False,
     use_fused_linear_logprobs: bool = False,
     use_router_replay: bool = False,
@@ -331,6 +334,7 @@ def forward_with_post_processing_fn(
         straggler_timer: Straggler detector for profiling the forward pass
         draft_model: Draft model for online draft model training
         enable_hidden_capture: Whether to enable hidden state capture for draft model training
+        draft_pipeline: Transports captured tensors to the draft stage.
         enable_opd_full_capture: Whether to capture pre-LM-head hidden states for
             the full-vocabulary MOPD teacher payload
         model_slices_context_parallel_inputs: Whether the model CP-slices its own inputs.
@@ -366,13 +370,14 @@ def forward_with_post_processing_fn(
             )
         set_router_replay_forward(model, routed_experts_cp_sharded)
 
-    # Insert hook to capture hidden states and embeddings for draft model training if draft_model is provided
-    #
-    # TODO: rename get_capture_context to get_draft_capture_context -- beside the
-    # opd_full capture below the unqualified name reads as the generic one. Not
-    # done here: it would pull draft/*.py and three @patch paths in
-    # test_train.py into an unrelated feature's review.
-    capture_context, capture = get_capture_context(model, enable_hidden_capture)
+    aux_layers = None
+    if draft_pipeline is not None:
+        aux_layers = draft_pipeline.aux_layer_indices
+    elif draft_model is not None:
+        aux_layers = tuple(draft_model.config.eagle_aux_hidden_state_layer_ids)
+    capture_context, capture = get_capture_context(
+        model, bool(enable_hidden_capture), aux_layers
+    )
     # Independent of the draft capture above: grabs the pre-LM-head hidden states
     # a frozen MOPD teacher ships for full-vocabulary distillation.
     opd_full_capture_context, opd_full_capture = get_opd_full_capture_context(
@@ -397,6 +402,9 @@ def forward_with_post_processing_fn(
                 media_token_validity_mask=media_token_validity_mask,
                 model_slices_context_parallel_inputs=model_slices_context_parallel_inputs,
             )
+        if draft_pipeline is not None:
+            assert capture is not None
+            draft_pipeline.collect(capture.tensors, output_tensor)
     except Exception:
         # The forward above armed the router-replay action (set_router_replay_forward);
         # if it raised, clear that armed state so stale replay action/indices do not
@@ -549,8 +557,19 @@ def megatron_forward_backward(
     Returns:
         Results from the forward/backward execution
     """
+    draft_pipeline = None
+    schedule_kwargs = {}
+    if enable_hidden_capture:
+        groups = get_pg_collection(model)
+        if groups.pp.size() > 1:
+            draft_pipeline = DraftPipeline(model, draft_model, groups.pp, forward_only)
+            schedule_kwargs = {
+                "p2p_communicator": draft_pipeline,
+                "pg_collection": groups,
+            }
     forward_step = partial(
         forward_with_post_processing_fn,
+        draft_pipeline=draft_pipeline,
         post_processing_fn=post_processing_fn,
         defer_fp32_logits=defer_fp32_logits,
         global_valid_seqs=global_valid_seqs,
@@ -579,6 +598,7 @@ def megatron_forward_backward(
                 micro_batch_size=mbs,
                 decoder_seq_length=seq_length,
                 forward_only=forward_only,
+                **schedule_kwargs,
             )
         finally:
             if use_router_replay:

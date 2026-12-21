@@ -3896,13 +3896,12 @@ class MegatronPolicyWorkerImpl(
             yield from self._maybe_prequantize_param(name, tensor)
             del tensor
 
-        if include_draft and self.draft_model is not None:
-            from nemo_rl.models.megatron.draft import export_eagle_weights_to_hf
+        if include_draft and "draft" in self.cfg and self.cfg["draft"].enabled:
+            from nemo_rl.models.megatron.draft.utils import iter_eagle_weights_for_refit
 
-            draft_weights = export_eagle_weights_to_hf(
-                self.draft_model,
-            )
-            for name, tensor in draft_weights:
+            for name, tensor in iter_eagle_weights_for_refit(
+                self.draft_model, get_pg_collection(self.model).pp
+            ):
                 yield f"draft.{name}", tensor
 
         # Check whether FP8 KV cache is enabled.

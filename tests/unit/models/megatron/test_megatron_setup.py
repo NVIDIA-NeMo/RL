@@ -5472,6 +5472,21 @@ class TestDraftSetup:
             mock_build_draft_model.call_args.kwargs["policy_model_chunk"] is chunks[1]
         )
 
+    @patch("nemo_rl.models.megatron.setup.register_draft_grad_norm_group")
+    def test_draft_non_owner_participates_in_clipping(self, register):
+        from nemo_rl.models.megatron.setup import _create_draft_pre_wrap_hook
+        from nemo_rl.models.policy.draft_config import Eagle3DraftConfig
+
+        hook = _create_draft_pre_wrap_hook(
+            policy_cfg={"draft": Eagle3DraftConfig(enabled=True)},
+            megatron_cfg=MagicMock(),
+            state=MagicMock(),
+            preload_policy_from_pretrained=False,
+        )
+        chunks = [SimpleNamespace(post_process=False)]
+        assert hook(chunks) is chunks
+        register.assert_called_once_with()
+
     @pytest.mark.parametrize(
         "draft_cfg_kind", ["absent", "dict-disabled", "typed-disabled"]
     )

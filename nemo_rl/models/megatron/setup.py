@@ -333,6 +333,7 @@ from nemo_rl.models.megatron.draft.training import resolve_draft_speculator
 from nemo_rl.models.megatron.draft.utils import (
     find_draft_owner_chunk,
     get_attached_draft_model,
+    register_draft_grad_norm_group,
 )
 from nemo_rl.models.megatron.hybridep import (
     configure_hybridep_packed_input_padding,
@@ -2369,6 +2370,8 @@ def _create_draft_pre_wrap_hook(
                 ignore_ckpt_step=True,
             )
 
+        # Clipping performs a collective per group, including on non-owners.
+        register_draft_grad_norm_group()
         draft_owner = find_draft_owner_chunk(model)
         if draft_owner is None:
             return model
