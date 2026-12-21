@@ -2140,7 +2140,7 @@ class VllmAsyncGenerationWorkerImpl(
                     SAMPLER_TOPK_FIELDS, result.sampler_topk, strict=True
                 )
             }
-            # A cancelled executor write can otherwise land after group cleanup.
+            # Finish the PUT before the dispatcher lets the controller clear this key.
             write = asyncio.create_task(
                 asyncio.to_thread(self._sampler_store.put, key, columns)
             )
@@ -2148,7 +2148,6 @@ class VllmAsyncGenerationWorkerImpl(
                 await asyncio.shield(write)
             except asyncio.CancelledError:
                 await write
-                await asyncio.to_thread(self._sampler_store.clear, [key])
                 raise
         yield 0, rollout_output(result, input_ids=input_ids, input_length=input_length)
 

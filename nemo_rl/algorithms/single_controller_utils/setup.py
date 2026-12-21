@@ -3053,6 +3053,7 @@ def setup_single_controller(
     # partition can race kv_retrieve_meta and kill the controller thread
     # (see TQDataPlaneClient.register_partition).
     token_capture_cfg = master_config.token_capture
+    staging_partition = master_config.rollout_staging_partition
     if not restore_data_plane_in_actor:
         _register_single_controller_partitions(
             dp_client,
@@ -3092,10 +3093,8 @@ def setup_single_controller(
                 "media column spec it pinned the staging column to"
             )
         generation.set_rollout_weight_version(0)
-    elif top_logprobs > 0:
-        generation.setup_native_sampler_staging(
-            dp_config, token_capture_cfg.staging_partition
-        )
+    elif staging_partition is not None:
+        generation.setup_native_sampler_staging(dp_config, staging_partition)
 
     # ==========================
     # Setup Algorithm + Rollout Wiring
@@ -3126,7 +3125,7 @@ def setup_single_controller(
         ),
         policy_failure_kinds=policy_failure_kinds,
         require_routed_experts=router_replay_enabled(policy_config),
-        staging_partition_id=master_config.rollout_staging_partition,
+        staging_partition_id=staging_partition,
     )
 
     def _create_finalizers() -> list[Any]:

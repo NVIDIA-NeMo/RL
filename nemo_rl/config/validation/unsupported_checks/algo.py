@@ -365,6 +365,17 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             suggestion="use GRPO with direct, non-colocated vLLM generation or disable validation.",
         )
 
+    if (
+        generation.get("dynamo")
+        and generation.get("top_logprobs")
+        and not token_capture.enabled
+    ):
+        raise_unsupported_feature(
+            feature="policy.generation.top_logprobs",
+            condition="using native rollouts with Dynamo",
+            suggestion="disable Dynamo and use async vLLM.",
+        )
+
     # token capture
     if token_capture.enabled and algo is not None:
         # generation backend

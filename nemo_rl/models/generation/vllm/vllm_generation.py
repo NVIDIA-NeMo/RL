@@ -20,6 +20,7 @@ import secrets
 import time
 import warnings
 from collections import defaultdict
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from typing import (
     TYPE_CHECKING,
@@ -1671,6 +1672,16 @@ class VllmGeneration(GenerationInterface):
             ) from error
         except (asyncio.CancelledError, GeneratorExit):
             ray.cancel(worker_gen_proxy)
+            if "sampler_staging_key" in data:
+                # RolloutManager must wait for the PUT before clearing staging
+                # under the checkpoint barrier. A sibling timeout can cancel
+                # this task again while the worker is still writing.
+                completion = asyncio.gather(
+                    worker_gen_proxy.completed(), return_exceptions=True
+                )
+                while not completion.done():
+                    with suppress(asyncio.CancelledError):
+                        await asyncio.shield(completion)
             raise
 
     async def generate_text_async(

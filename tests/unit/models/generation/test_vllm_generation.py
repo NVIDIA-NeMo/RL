@@ -1112,6 +1112,57 @@ async def test_async_vllm_generate_async_stages_sampler_topk() -> None:
     assert output["logprobs"][0, -1] == -0.5
 
 
+@pytest.mark.asyncio
+async def test_native_sampler_cancellation_drains_put_without_clearing() -> None:
+    started, release = threading.Event(), threading.Event()
+
+    def put(key, columns):
+        started.set()
+        assert release.wait(5)
+
+    worker = _rollout_worker(_ScriptedAsyncLLM([10]), top_logprobs=1)
+    worker.SamplingParams = types.SimpleNamespace
+    worker._sampler_store = MagicMock()
+    worker._sampler_store.put.side_effect = put
+    producer = asyncio.create_task(_generate_one(worker, [1, 2], sampler_key="turn"))
+    assert await asyncio.to_thread(started.wait, 5)
+
+    # Cancel while the dispatcher is waiting for the worker's first yield.
+    generation = VllmGeneration.__new__(VllmGeneration)
+    generation.weight_synchronizer = None
+    generation.worker_group = MagicMock()
+    stream = generation.worker_group.run_single_worker_single_data.return_value
+    stream.__anext__.side_effect = asyncio.CancelledError
+    stream.completed.return_value = producer
+    results = generation._generate_on_shard(
+        data=BatchedDataDict({"sampler_staging_key": ["turn"]}),
+        method_name="generate_async",
+        greedy=False,
+        dp_shard_idx=0,
+        leader_worker_idx=0,
+    )
+    cancelled = asyncio.Event()
+
+    def cancel(proxy):
+        assert proxy is stream
+        producer.cancel()
+        cancelled.set()
+
+    with patch.object(ray, "cancel", side_effect=cancel):
+        dispatch = asyncio.create_task(anext(results))
+        try:
+            await asyncio.wait_for(cancelled.wait(), 5)
+            dispatch.cancel()  # A sibling also times out during the PUT.
+            await asyncio.sleep(0)
+            assert not producer.done() and not dispatch.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await dispatch
+    assert producer.cancelled()
+    worker._sampler_store.clear.assert_not_called()
+
+
 @pytest.mark.vllm
 @pytest.mark.asyncio
 async def test_native_packed_logprobs_without_gym() -> None:

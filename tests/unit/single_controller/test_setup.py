@@ -1196,6 +1196,17 @@ def test_gym_top_logprobs_requires_capture():
     validate_single_controller_config(mc)
 
 
+def test_native_top_logprobs_rejects_dynamo():
+    mc = _make_master_config(loss_cfg=ClippedPGLossConfig(score_centering=True))
+    mc.policy["generation"].update(dynamo=True, top_logprobs=4)
+    with pytest.raises(ValueError, match="top_logprobs.*Dynamo"):
+        check_single_controller(mc)
+
+    mc.env = {"should_use_nemo_gym": True}
+    mc.token_capture.enabled = True
+    check_single_controller(mc)
+
+
 def test_native_score_centering_needs_processed_logprobs_for_bad_words():
     mc = _make_master_config(loss_cfg=ClippedPGLossConfig(score_centering=True))
     generation = mc.policy["generation"]
@@ -7425,6 +7436,7 @@ def test_token_capture_top_logprobs_reaches_partitions_workers_and_finalizers(
         }
     )
     mc.token_capture.enabled = True
+    mc.token_capture.staging_partition = "gym_staging"
     mc.policy["generation"]["top_logprobs"] = top_logprobs
     mc.env = {"should_use_nemo_gym": True, "nemo_gym": {}}
     patched_factories["setup_response_data"].return_value = (list(range(8)), None)
@@ -7468,6 +7480,7 @@ def test_native_top_logprobs_only_stages_sampler_fields(
     patched_factories, replay: bool
 ) -> None:
     mc = _make_master_config(loss_cfg=ClippedPGLossConfig(score_centering=not replay))
+    mc.token_capture.staging_partition = "gym_staging"
     generation = mc.policy["generation"]
     generation.update(
         top_logprobs=4,
@@ -7487,9 +7500,9 @@ def test_native_top_logprobs_only_stages_sampler_fields(
         for call in actor_args.dp_client.register_partition.call_args_list
     }
     assert set(SAMPLER_TOPK_FIELDS) <= partitions["rollout_data"]
-    assert partitions[mc.token_capture.staging_partition] == set(SAMPLER_TOPK_FIELDS)
+    assert partitions["rollout_staging"] == set(SAMPLER_TOPK_FIELDS)
     patched_factories["fake_gen"].setup_native_sampler_staging.assert_called_once_with(
-        mc.data_plane, mc.token_capture.staging_partition
+        mc.data_plane, "rollout_staging"
     )
     patched_factories["fake_gen"].setup_token_capture.assert_not_called()
     assert not actor_args.finalizer_actors

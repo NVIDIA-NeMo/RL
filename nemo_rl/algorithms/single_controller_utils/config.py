@@ -99,7 +99,6 @@ from nemo_rl.experience.rollout_recovery import (
 )
 from nemo_rl.experience.rollouts import get_effort_config
 from nemo_rl.modelopt.utils import validate_real_quant_policy_config
-from nemo_rl.models.generation.dynamo.config import dynamo_enabled
 from nemo_rl.models.generation.interfaces import sampler_replay_enabled
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
@@ -783,12 +782,14 @@ class ForestConfig(BaseModel, extra="allow"):
         return value
 
 
+_DEFAULT_STAGING_PARTITION = "rollout_staging"
+
+
 class TokenCaptureConfig(BaseModel, extra="allow"):
     """Ledger-authoritative token capture for NeMo Gym rollouts."""
 
     enabled: bool = False
-    # Native rollouts also use this TQ partition for temporary sampler candidates.
-    staging_partition: str = "rollout_staging"
+    staging_partition: str = _DEFAULT_STAGING_PARTITION
     # Drop the whole group when fewer than this fraction of its rollouts
     # produced valid rows (None keeps every group).
     min_valid_fraction_per_group: Optional[float] = None
@@ -1106,8 +1107,10 @@ class MasterConfig(BaseModel, extra="allow"):
     @property
     def rollout_staging_partition(self) -> str | None:
         """TQ partition for Gym token capture or native sampler candidates."""
-        if self.token_capture.enabled or self.policy["generation"].get("top_logprobs"):
+        if self.token_capture.enabled:
             return self.token_capture.staging_partition
+        if self.policy["generation"].get("top_logprobs"):
+            return _DEFAULT_STAGING_PARTITION
         return None
 
     @model_validator(mode="after")
@@ -2477,11 +2480,6 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 raise ValueError(
                     "policy.generation.top_logprobs with NeMo Gym requires "
                     "token_capture.enabled=true"
-                )
-            if dynamo_enabled(generation_cfg):
-                raise ValueError(
-                    "Native rollouts with policy.generation.top_logprobs > 0 "
-                    "do not support Dynamo. Set policy.generation.dynamo=false."
                 )
             if not cast(VllmConfig, generation_cfg)["vllm_cfg"].get("async_engine"):
                 raise ValueError(
