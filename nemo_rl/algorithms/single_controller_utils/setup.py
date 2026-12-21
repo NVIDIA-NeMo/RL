@@ -980,7 +980,7 @@ def _build_generation(
 
     external = external_dynamo_cfg(generation_config)
     if external is not None:
-        from nemo_rl.models.generation.dynamo.external_generation import (
+        from nemo_rl.models.generation.dynamo.vllm.external_generation import (
             ExternalDynamoGeneration,
         )
 

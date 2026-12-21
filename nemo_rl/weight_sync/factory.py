@@ -114,7 +114,7 @@ def create_weight_synchronizer(
         )
 
     if generation_backend == VLLM_BACKEND:
-        from nemo_rl.models.generation.dynamo.external_generation import (
+        from nemo_rl.models.generation.dynamo.vllm.external_generation import (
             ExternalDynamoGeneration,
         )
 

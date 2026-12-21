@@ -26,12 +26,11 @@ from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.generation.dynamo.config import DynamoCfg, ExternalDynamoConfig
-from nemo_rl.models.generation.dynamo.external_generation import (
+from nemo_rl.models.generation.dynamo.external_workers import ExternalDynamoWorkers
+from nemo_rl.models.generation.dynamo.vllm.external_generation import (
     ExternalDynamoGeneration,
 )
 from nemo_rl.weight_sync.factory import create_weight_synchronizer
-
-from nemo_rl.models.generation.dynamo.external_workers import ExternalDynamoWorkers
 
 
 @pytest.fixture
