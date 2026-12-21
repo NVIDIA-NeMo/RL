@@ -571,64 +571,7 @@ def check_rm(config: RMMasterConfig) -> None:
 
 def check_sft(config: SFTMasterConfig) -> None:
     """Check configuration prerequisites and conflicts for SFT."""
-    # resolve config
-    megatron = config.policy.get("megatron_cfg")
-    megatron_enabled = is_megatron_enabled(megatron)
-
-    # data
-    data = config.data
-    data_default = data.get("default")
-    default_name = data_default.get("dataset_name") if data_default else None
-    default_split_size = (
-        data_default.get("split_validation_size", 0) if data_default else 0
-    )
-    packed_train = packed_validation = 0
-    for split_name, split in (
-        ("train", data["train"]),
-        ("validation", data.get("validation")),
-    ):
-        if split is None:
-            continue
-        for dataset in split if isinstance(split, list) else [split]:
-            if isinstance(dataset, BaseModel):
-                # Energon sources do not use the response dataset loader.
-                continue
-            if dataset.get("dataset_name", default_name) != "megatron_sft_packed":
-                continue
-            if split_name == "train":
-                packed_train += 1
-                # A training dataset can also register a validation processor.
-                if dataset.get("split_validation_size", default_split_size) > 0:
-                    packed_validation += 1
-            else:
-                packed_validation += 1
-
-    # direct megatron-lm prepacked sft
-    if (packed_train or packed_validation) and not megatron_enabled:
-        raise ValueError(
-            "Direct Megatron-LM prepacked SFT requires the Megatron backend. "
-            "Set policy.megatron_cfg.enabled=true and policy.automodel_cfg.enabled=false."
-        )
-
-    # packed datasets share a task name and would overwrite each other's processors
-    for split, count in (("train", packed_train), ("validation", packed_validation)):
-        if count > 1:
-            raise ValueError(
-                f"data.{split} contains multiple megatron_sft_packed datasets ({count}). "
-                "Merge them into one packed dataset per split."
-            )
-
-    # packed training microbatches
-    if packed_train and config.policy["train_micro_batch_size"] != 1:
-        raise ValueError(
-            "Direct Megatron-LM prepacked SFT requires policy.train_micro_batch_size=1"
-        )
-
-    # packed validation microbatches
-    if packed_validation and config.sft.val_micro_batch_size != 1:
-        raise ValueError(
-            "Direct Megatron-LM prepacked SFT requires sft.val_micro_batch_size=1"
-        )
+    pass
 
 
 def check_sft_v2(config: SFTV2MasterConfig) -> None:

@@ -139,10 +139,30 @@ class MasterConfig(BaseModel, extra="allow"):
     telemetry: Optional[TelemetryConfig] = None
 
 
+def _uses_direct_megatron_sft_packing(
+    dataset: Optional[AllTaskProcessedDataset],
+) -> bool:
+    if dataset is None:
+        return False
+    task_data_processors = dataset.task_data_processors
+    return (
+        isinstance(task_data_processors, dict)
+        and "megatron_sft_packed" in task_data_processors
+    )
+
+
 def _validate_direct_megatron_sft_setup(
+    master_config: MasterConfig,
     train_dataset: Optional[AllTaskProcessedDataset],
     val_dataset: Optional[AllTaskProcessedDataset],
+    loss_fn: NLLLossFn,
 ) -> None:
+    direct_train = _uses_direct_megatron_sft_packing(train_dataset)
+    direct_validation = _uses_direct_megatron_sft_packing(val_dataset)
+    uses_direct_packing = direct_train or direct_validation
+    if not uses_direct_packing:
+        return
+
     for dataset in (train_dataset, val_dataset):
         if dataset is None or not isinstance(dataset.task_data_processors, dict):
             continue
@@ -153,6 +173,53 @@ def _validate_direct_megatron_sft_setup(
             raise ValueError(
                 "SFT cannot mix direct Megatron-LM prepacked and regular datasets"
             )
+
+    # Every MegatronSFTPackedDataset registers under task_name
+    # "megatron_sft_packed", so a second one overwrites the first in
+    # task_data_processors and the guard above still sees a single entry. The
+    # config is the only place the duplicate is still visible.
+    for split_name in ("train", "validation"):
+        split_config = master_config.data.get(split_name)
+        if split_config is None:
+            continue
+        entries = (
+            list(split_config)
+            if isinstance(split_config, (list, tuple))
+            else [split_config]
+        )
+        packed_entries = sum(
+            1
+            for entry in entries
+            if hasattr(entry, "get")
+            and entry.get("dataset_name") == "megatron_sft_packed"
+        )
+        if packed_entries > 1:
+            raise ValueError(
+                f"data.{split_name} configures {packed_entries} "
+                "megatron_sft_packed datasets, but they all register under the "
+                "same task name so only the last one would be used. Merge them "
+                "into one packed dataset."
+            )
+
+    policy_config = master_config.policy
+    megatron_cfg = policy_config.get("megatron_cfg")
+    if megatron_cfg is None or not megatron_cfg["enabled"]:
+        raise ValueError(
+            "Direct Megatron-LM prepacked SFT requires the Megatron backend"
+        )
+    if direct_train and policy_config["train_micro_batch_size"] != 1:
+        raise ValueError(
+            "Direct Megatron-LM prepacked SFT requires policy.train_micro_batch_size=1"
+        )
+    if direct_validation and master_config.sft.val_micro_batch_size != 1:
+        raise ValueError(
+            "Direct Megatron-LM prepacked SFT requires sft.val_micro_batch_size=1"
+        )
+
+    if type(loss_fn) is not NLLLossFn:
+        raise TypeError(
+            "Direct Megatron-LM prepacked SFT requires the standard NLLLossFn."
+        )
 
 
 def _build_sft_collate_fn(
@@ -216,7 +283,12 @@ def setup(
         and megatron_cfg.get("use_fused_linear_logprobs")
     )
     loss_fn = NLLLossFn(use_fused_linear_logprobs=use_fused_linear_logprobs)
-    _validate_direct_megatron_sft_setup(train_dataset, val_dataset)
+    _validate_direct_megatron_sft_setup(
+        master_config,
+        train_dataset,
+        val_dataset,
+        loss_fn,
+    )
 
     checkpointing_pretrained = checkpointing_config.pretrained_checkpoint
     if checkpointing_pretrained is not None:

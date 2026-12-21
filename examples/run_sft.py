@@ -64,10 +64,16 @@ def parse_args():
 def _load_sft_response_dataset(dataset_config: Any, policy_config: PolicyConfig):
     if dataset_config.get("dataset_name") != "megatron_sft_packed":
         return load_response_dataset(dataset_config)
-    megatron_cfg = cast(MegatronConfig, policy_config["megatron_cfg"])
+    megatron_cfg = policy_config.get("megatron_cfg")
+    if megatron_cfg is None or not megatron_cfg["enabled"]:
+        raise ValueError(
+            "Direct Megatron-LM prepacked SFT requires the Megatron backend"
+        )
     return load_response_dataset(
         dataset_config,
-        context_parallel_size=int(megatron_cfg["context_parallel_size"]),
+        context_parallel_size=int(
+            cast(MegatronConfig, megatron_cfg)["context_parallel_size"]
+        ),
     )
 
 
@@ -88,7 +94,6 @@ def setup_data(
         if "default" in data_config and data_config["default"] is not None:
             update_single_dataset_config(cfg, data_config["default"])
         data = _load_sft_response_dataset(cfg, policy_config)
-        # Custom loaders can assign the packed task name at runtime.
         if (
             data.task_name == "megatron_sft_packed"
             and data.task_name in task_data_processors
