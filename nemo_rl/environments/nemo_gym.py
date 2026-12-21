@@ -2468,6 +2468,7 @@ Depending on your data shape, you may want to change these values."""
             owner,
             manifest,
             terminal_response_id=terminal_response_id,
+            allow_heuristic=self._selection_policy != "all_captured",
             reward=float(reward),
         )
         selected_call_ids = {r.model_call_id for r in selected}
@@ -2476,9 +2477,9 @@ Depending on your data shape, you may want to change these values."""
             # stage that actually named it when the policy chose the same call.
             try:
                 named, terminal_selection, attribution_reason = resolve_scored_terminal(
-                    list(parsed.records), result
+                    list(parsed.records), result, for_telemetry=True
                 )
-            except ValueError:
+            except TerminalNotIdentified:
                 pass
             else:
                 if named.response_id == terminal_response_id:
@@ -2492,10 +2493,8 @@ Depending on your data shape, you may want to change these values."""
             receipt.update(
                 capture_poisoned=True,
                 failure_reason="terminal_not_identified",
-                # No call was scored; drop any call _assemble_receipt named.
-                terminal_model_call_id=None,
                 terminal_selection=(
-                    "declared" if result.get("terminal_response_id") else "heuristic"
+                    "declared" if result.get("terminal_response_id") else None
                 ),
                 terminal_attribution_reason=terminal_failure,
             )
@@ -2565,6 +2564,7 @@ Depending on your data shape, you may want to change these values."""
         *,
         terminal_response_id: Optional[str],
         scored_response: Optional[dict] = None,
+        allow_heuristic: bool = True,
         reward: float,
     ) -> dict:
         """Build the token-free RolloutReceipt payload from a ledger manifest.
@@ -2583,7 +2583,7 @@ Depending on your data shape, you may want to change these values."""
            fingerprints. Agreeing witnesses attribute; a declared id that
            matches no row masks and never falls back; disagreeing witnesses
            attribute nothing.
-        2. Heuristic fallback (``select_terminal_call``): with no witness,
+        2. When enabled, heuristic fallback (``select_terminal_call``): with no witness,
            the manifest's explicit parent links infer the terminal
            (fail-closed: ambiguity masks).
 
@@ -2667,7 +2667,7 @@ Depending on your data shape, you may want to change these values."""
                 # cannot confirm masks and never falls back to the heuristic.
                 terminal_selection = "declared"
                 selection_reason = None
-            else:
+            elif allow_heuristic:
                 terminal_selection = "heuristic"
                 selection = select_terminal_call(parsed_records)
                 if selection.terminal_model_call_id is not None:
