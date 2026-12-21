@@ -186,11 +186,17 @@ def make_processed_microbatch_iterator(
     for data_dict in raw_iterator:
         # The data plane leaves these fields jagged when a replica group has more
         # than one rank; pad each microbatch to its own width, as megatron/data.py does.
+        target_device = data_dict["input_ids"].device
+        use_pin = target_device.type == "cuda"
         for key, pad in MICROBATCH_PADDED_FIELDS.items():
             if key in data_dict:
                 data_dict[key] = pad_field(
-                    key, data_dict[key], pad, data_dict["input_ids"].shape[1]
-                ).to(data_dict["input_ids"].device)
+                    key,
+                    data_dict[key],
+                    pad,
+                    data_dict["input_ids"].shape[1],
+                    pin_memory=use_pin,
+                ).to(target_device, non_blocking=use_pin)
 
         # Store original shapes before processing
         original_batch_size = data_dict.get("input_ids").shape[0]

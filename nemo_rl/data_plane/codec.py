@@ -329,6 +329,8 @@ def pad_field(
     value: torch.Tensor | Sequence[SegmentedRow],
     pad: int | float,
     pad_to_seqlen: int,
+    *,
+    pin_memory: bool = False,
 ) -> torch.Tensor:
     """Rectangularize one per-row field and widen it to the forward width."""
     from nemo_rl.data.multimodal_utils import PACKED_MULTIMODAL_FIELDS
@@ -347,7 +349,7 @@ def pad_field(
                 f"pad_field expected Sequence[SegmentedRow] for key {key!r}, "
                 f"got element types {[type(item).__name__ for item in value]}"
             )
-        return pad_segmented_rows(value, pad, pad_to_seqlen, widen=widen)
+        return pad_segmented_rows(value, pad, pad_to_seqlen, widen=widen, pin_memory=pin_memory)
     if value.is_nested:
         rows = value.size(0)
         seqlen = int(value.offsets().diff().max()) if rows else 0

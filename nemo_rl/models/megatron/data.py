@@ -36,6 +36,7 @@ from nemo_rl.data.megatron_sft_packed import (
     is_direct_packed_row,
 )
 from nemo_rl.data.multimodal_utils import PACKED_MULTIMODAL_FIELDS, PackedTensor
+from nemo_rl.data.segmented_row import is_segmented_row_list, pack_segmented_rows
 from nemo_rl.data_plane.codec import pad_field
 from nemo_rl.data_plane.schema import (
     MICROBATCH_PADDED_FIELDS,
@@ -261,8 +262,20 @@ def make_processed_microbatch_iterator(
     for data_dict in raw_iterator:
         for key, pad in MICROBATCH_PADDED_FIELDS.items():
             if key in data_dict:
+                if (
+                    pack_sequences
+                    and key == "routed_experts"
+                    and is_segmented_row_list(data_dict[key])
+                    and not is_direct_packed_row(data_dict)
+                    and not cfg.get("megatron_cfg", {}).get("delegate_pack_to_model", False)
+                ):
+                    continue
                 data_dict[key] = pad_field(
-                    key, data_dict[key], pad, data_dict["input_ids"].shape[1]
+                    key,
+                    data_dict[key],
+                    pad,
+                    data_dict["input_ids"].shape[1],
+                    pin_memory=True,
                 )
 
         direct_packed_metadata = None
@@ -810,7 +823,11 @@ def process_microbatch(
             data_dict["routed_experts"] if "routed_experts" in data_dict else None
         )
         token_identity_cp_sharded = None
-        if routed_experts is not None and routed_experts.dim() != 4:
+        if (
+            routed_experts is not None
+            and not is_segmented_row_list(routed_experts)
+            and routed_experts.dim() != 4
+        ):
             raise ValueError(
                 "routed_experts must have shape [batch, seq, num_moe_layers, topk] "
                 f"before Megatron packing; got {tuple(routed_experts.shape)}"
@@ -1107,6 +1124,7 @@ def process_microbatch(
                         cu_seqlens_padded,
                         get_context_parallel_rank(),
                         get_context_parallel_world_size(),
+                        need_full_packed=model_slices_context_parallel_inputs,
                     )
                     if model_slices_context_parallel_inputs:
                         cp_partition_indices = get_packed_seq_cp_partition_indices(
@@ -1894,6 +1912,7 @@ def _shard_routed_experts_for_cp(
     ],  # [B+1] padded cumulative (None when no padding)
     cp_rank: int,
     cp_size: int,
+    need_full_packed: bool = True,
 ) -> tuple[
     Optional[torch.Tensor],
     Optional[torch.Tensor],
@@ -1914,6 +1933,44 @@ def _shard_routed_experts_for_cp(
     This additive helper is the only routed_experts-specific CP code path.
     """
     batch_size = seq_lengths.shape[0]
+
+    if routed_experts is not None and is_segmented_row_list(routed_experts):
+        target_dev = seq_lengths.device
+        use_pin = target_dev.type == "cuda"
+        routed_cp_sharded = pack_segmented_rows(
+            routed_experts,
+            seq_lengths,
+            cu_seqlens,
+            cu_seqlens_padded,
+            cp_rank=cp_rank,
+            cp_size=cp_size,
+            missing_pad=-1,
+            pad_tail_with_arange_topk=True,
+            pin_memory=use_pin,
+        ).to(target_dev, non_blocking=use_pin)
+        if cp_size == 1:
+            routed_packed = routed_cp_sharded
+        elif need_full_packed:
+            routed_packed = pack_segmented_rows(
+                routed_experts,
+                seq_lengths,
+                cu_seqlens,
+                cu_seqlens_padded,
+                cp_rank=0,
+                cp_size=1,
+                missing_pad=-1,
+                pad_tail_with_arange_topk=True,
+                pin_memory=use_pin,
+            ).to(target_dev, non_blocking=use_pin)
+        else:
+            routed_packed = None
+        if token_identity is None:
+            return routed_packed, routed_cp_sharded, None, None
+        # Fall through to build token_identity only when R3 trace verifier is active
+        routed_experts_done = (routed_packed, routed_cp_sharded)
+        routed_experts = None
+    else:
+        routed_experts_done = None
 
     all_routed = [] if routed_experts is not None else None
     cp_routed = [] if routed_experts is not None else None
@@ -1972,14 +2029,19 @@ def _shard_routed_experts_for_cp(
             )
             cp_identity.append(id_cp)
 
-    routed_packed = (
-        torch.cat(all_routed, dim=0).unsqueeze(0)
-        if routed_experts is not None
-        else None
-    )
-    routed_cp_sharded = (
-        torch.cat(cp_routed, dim=0).unsqueeze(0) if routed_experts is not None else None
-    )
+    if routed_experts_done is not None:
+        routed_packed, routed_cp_sharded = routed_experts_done
+    else:
+        routed_packed = (
+            torch.cat(all_routed, dim=0).unsqueeze(0)
+            if routed_experts is not None
+            else None
+        )
+        routed_cp_sharded = (
+            torch.cat(cp_routed, dim=0).unsqueeze(0)
+            if routed_experts is not None
+            else None
+        )
     identity_packed = (
         torch.cat(all_identity, dim=0).unsqueeze(0)
         if token_identity is not None

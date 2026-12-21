@@ -162,6 +162,18 @@ class SegmentedRow:
             length=self.length,
         )
 
+    def materialize(self) -> torch.Tensor:
+        """Concatenate segments into a dense ``[length, *trailing_shape]`` tensor."""
+        if not self.segments:
+            return torch.empty(
+                (0, *self.trailing_shape),
+                dtype=self.dtype,
+                device=self.device,
+            )
+        if len(self.segments) == 1:
+            return self.segments[0]
+        return torch.cat(self.segments, dim=0)
+
 
 def is_segmented_row_list(value: Any) -> TypeGuard[list[SegmentedRow]]:
     """Return True when ``value`` is a non-empty list of ``SegmentedRow``."""
@@ -199,6 +211,7 @@ def pad_segmented_rows(
     pad_to_seqlen: int,
     *,
     widen: bool = True,
+    pin_memory: bool = False,
 ) -> torch.Tensor:
     """Materialize and right-pad ``rows`` into one ``[batch, width, *trailing]`` tensor."""
     if not rows:
@@ -209,10 +222,12 @@ def pad_segmented_rows(
     first = rows[0]
     seqlen = max(len(row) for row in rows)
     width = max(seqlen, pad_to_seqlen) if widen else seqlen
+    use_pin = pin_memory and first.device.type == "cpu" and torch.cuda.is_available()
     out = torch.empty(
         (len(rows), width, *first.trailing_shape),
         dtype=first.dtype,
         device=first.device,
+        pin_memory=use_pin,
     )
     for row_idx, row in enumerate(rows):
         cursor = 0
@@ -223,4 +238,145 @@ def pad_segmented_rows(
                 cursor += seg_len
         if cursor < width:
             out[row_idx, cursor:width].fill_(pad)
+    return out
+
+
+def _copy_row_span(
+    row: SegmentedRow,
+    seq_len: int,
+    span_lo: int,
+    span_hi: int,
+    dst: torch.Tensor,
+    dst_offset: int,
+    *,
+    missing_pad: int | float,
+    tail_route: torch.Tensor | None,
+) -> int:
+    """Copy token positions ``[span_lo, span_hi)`` of ``row`` into ``dst`` without intermediate padding.
+
+    Positions in ``[0, min(len(row), seq_len))`` come directly from ``row.segments``.
+    Positions in ``[len(row), seq_len)`` (if a row is shorter than ``seq_len``) receive ``missing_pad``.
+    Positions in ``[seq_len, padded_len)`` (CP alignment tail) receive ``tail_route`` (``arange(topk)``)
+    if provided, else ``missing_pad``.
+    """
+    valid_end = min(len(row), seq_len)
+    # 1. Copy overlapping pieces from row.segments for [span_lo, min(span_hi, valid_end))
+    seg_lo = span_lo
+    seg_hi = min(span_hi, valid_end)
+    if seg_lo < seg_hi:
+        pos = 0
+        for seg in row.segments:
+            n = seg.shape[0]
+            if n == 0:
+                continue
+            seg_end = pos + n
+            ov_lo = max(seg_lo, pos)
+            ov_hi = min(seg_hi, seg_end)
+            if ov_lo < ov_hi:
+                src_lo = ov_lo - pos
+                src_hi = ov_hi - pos
+                d_lo = dst_offset + (ov_lo - span_lo)
+                d_hi = dst_offset + (ov_hi - span_lo)
+                dst[d_lo:d_hi].copy_(seg[src_lo:src_hi])
+            pos = seg_end
+            if pos >= seg_hi:
+                break
+
+    # 2. Fill missing valid tokens [max(span_lo, valid_end), min(span_hi, seq_len))
+    miss_lo = max(span_lo, valid_end)
+    miss_hi = min(span_hi, seq_len)
+    if miss_lo < miss_hi:
+        d_lo = dst_offset + (miss_lo - span_lo)
+        d_hi = dst_offset + (miss_hi - span_lo)
+        dst[d_lo:d_hi].fill_(missing_pad)
+
+    # 3. Fill CP/sequence-packing alignment tail [max(span_lo, seq_len), span_hi)
+    tail_lo = max(span_lo, seq_len)
+    tail_hi = span_hi
+    if tail_lo < tail_hi:
+        d_lo = dst_offset + (tail_lo - span_lo)
+        d_hi = dst_offset + (tail_hi - span_lo)
+        if tail_route is not None:
+            dst[d_lo:d_hi].copy_(tail_route.expand(tail_hi - tail_lo, *row.trailing_shape))
+        else:
+            dst[d_lo:d_hi].fill_(missing_pad)
+
+    return dst_offset + (span_hi - span_lo)
+
+
+def pack_segmented_rows(
+    rows: Sequence[SegmentedRow],
+    seq_lengths: Sequence[int] | torch.Tensor,
+    cu_seqlens: Sequence[int] | torch.Tensor,
+    cu_seqlens_padded: Sequence[int] | torch.Tensor | None = None,
+    *,
+    cp_rank: int = 0,
+    cp_size: int = 1,
+    missing_pad: int | float = -1,
+    pad_tail_with_arange_topk: bool = True,
+    pin_memory: bool = False,
+) -> torch.Tensor:
+    """Directly pack ``SegmentedRow`` entries into ``[1, total_tokens(/cp_size), *trailing]``.
+
+    Bypasses ``[batch, max_seq, *trailing]`` rectangular padding completely. When ``cp_size > 1``,
+    only the two zigzag chunks owned by ``cp_rank`` are materialized into the output buffer,
+    reducing both host allocation and PCIe H2D volume by ``cp_size`` on top of zero-pad savings.
+    """
+    validate_segmented_rows(rows)
+    if not rows:
+        return torch.empty((1, 0), dtype=torch.long)
+
+    first = rows[0]
+    seq_lens = seq_lengths.tolist() if isinstance(seq_lengths, torch.Tensor) else list(seq_lengths)
+    cu = (
+        cu_seqlens_padded.tolist()
+        if isinstance(cu_seqlens_padded, torch.Tensor)
+        else (
+            list(cu_seqlens_padded)
+            if cu_seqlens_padded is not None
+            else (cu_seqlens.tolist() if isinstance(cu_seqlens, torch.Tensor) else list(cu_seqlens))
+        )
+    )
+    padded_lens = [int(cu[b + 1] - cu[b]) for b in range(len(rows))]
+    if cp_size > 1:
+        for plen in padded_lens:
+            if plen % (cp_size * 2) != 0:
+                raise ValueError(
+                    f"padded_len {plen} must be divisible by 2 * cp_size ({2 * cp_size})"
+                )
+        total_out_tokens = sum(plen // cp_size for plen in padded_lens)
+    else:
+        total_out_tokens = sum(padded_lens)
+
+    use_pin = pin_memory and first.device.type == "cpu" and torch.cuda.is_available()
+    out = torch.empty(
+        (1, total_out_tokens, *first.trailing_shape),
+        dtype=first.dtype,
+        device=first.device,
+        pin_memory=use_pin,
+    )
+    flat_dst = out[0]
+
+    tail_route: torch.Tensor | None = None
+    if pad_tail_with_arange_topk and len(first.trailing_shape) >= 1:
+        topk = first.trailing_shape[-1]
+        view_shape = (1,) * len(first.trailing_shape) + (topk,)
+        tail_route = torch.arange(topk, dtype=first.dtype, device=first.device).view(*view_shape)
+
+    cursor = 0
+    for b, row in enumerate(rows):
+        slen = int(seq_lens[b])
+        plen = padded_lens[b]
+        if cp_size == 1:
+            cursor = _copy_row_span(
+                row, slen, 0, plen, flat_dst, cursor,
+                missing_pad=missing_pad, tail_route=tail_route,
+            )
+        else:
+            shard_size = plen // (cp_size * 2)
+            for ind in (cp_rank, (cp_size * 2) - cp_rank - 1):
+                cursor = _copy_row_span(
+                    row, slen, ind * shard_size, (ind + 1) * shard_size, flat_dst, cursor,
+                    missing_pad=missing_pad, tail_route=tail_route,
+                )
     return out
