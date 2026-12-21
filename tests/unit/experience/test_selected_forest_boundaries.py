@@ -921,6 +921,10 @@ def test_missing_scored_call_masks_only_its_owner(forest, limit, captured):
 
 
 @pytest.mark.parametrize(
+    "policy",
+    ["all_captured", "nemo_rl.environments.call_selection:select_all_captured"],
+)
+@pytest.mark.parametrize(
     "parents,contradictory",
     [
         ([None, 0, None], False),
@@ -929,10 +933,12 @@ def test_missing_scored_call_masks_only_its_owner(forest, limit, captured):
         ([None, None], True),
     ],
 )
-def test_unattributed_terminal_masks_rollout(forest, parents, contradictory):
+def test_unattributed_terminal_masks_rollout(
+    forest, parents, contradictory, policy: str
+):
     _, replies = forest.capture(parents)
     env = _env(forest.harness)
-    env._selection_policy = "all_captured"
+    env._selection_policy = policy
     result = {"reward": 1.0}
     if contradictory:
         result.update(response=replies[0], terminal_response_id=replies[1]["id"])

@@ -2468,7 +2468,8 @@ Depending on your data shape, you may want to change these values."""
             owner,
             manifest,
             terminal_response_id=terminal_response_id,
-            allow_heuristic=self._selection_policy != "all_captured",
+            # Forest selection already chose a terminal or rejected the rollout.
+            allow_heuristic=False,
             reward=float(reward),
         )
         selected_call_ids = {r.model_call_id for r in selected}
