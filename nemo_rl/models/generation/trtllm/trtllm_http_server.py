@@ -41,7 +41,9 @@ if TYPE_CHECKING:
     from fastapi import FastAPI, Request
 
 from nemo_rl.models.generation.openai_server_utils import (
+    ThinkTagIds,
     replace_prefix_tokens,
+    thinking_marker_ids,
 )
 from nemo_rl.models.generation.trtllm.config import to_trtllm_sampling_logprobs_mode
 
@@ -120,6 +122,8 @@ async def build_spliced_prompt_ids(
     template_kwargs: dict[str, Any],
     eos_token_ids: Collection[int] | None = None,
     chat_template: str | None = None,
+    *,
+    thinking_markers: ThinkTagIds | None = None,
 ) -> list[int]:
     """Render the chat template and splice in the on-policy prefix.
 
@@ -170,6 +174,7 @@ async def build_spliced_prompt_ids(
             template_prefix_token_ids=template_prefix_ids,
             template_token_ids=prompt_token_ids,
             eos_token_id=eos_token_ids or tokenizer.eos_token_id,
+            thinking_markers=thinking_markers,
         )
 
     return await asyncio.to_thread(_sync)
@@ -459,6 +464,7 @@ def create_app(
         else getattr(generation_config, "eos_token_id", None),
     )
 
+    thinking_markers = thinking_marker_ids(tokenizer)
     app = FastAPI()
 
     @app.get("/health")
@@ -538,6 +544,7 @@ def create_app(
                         effective_template_kwargs,
                         _eos_token_ids,
                         chat_template=chat_template,
+                        thinking_markers=thinking_markers,
                     )
                     if recomputed != adj_prompt:
                         diff = next(
@@ -578,6 +585,7 @@ def create_app(
                     effective_template_kwargs,
                     _eos_token_ids,
                     chat_template=chat_template,
+                    thinking_markers=thinking_markers,
                 )
             except ValueError as e:
                 return JSONResponse(status_code=400, content={"error": str(e)})

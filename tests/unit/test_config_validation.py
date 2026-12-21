@@ -25,6 +25,9 @@ import yaml
 from omegaconf import DictConfig, OmegaConf
 from pydantic import BaseModel, ValidationError
 
+from nemo_rl.algorithms.cross_tokenizer_distillation import (
+    MasterConfig as XTokenOffPolicyDistillationMasterConfig,
+)
 from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
 from nemo_rl.algorithms.dpo import MasterConfig as DPOMasterConfig
 from nemo_rl.algorithms.grpo import (
@@ -33,9 +36,8 @@ from nemo_rl.algorithms.grpo import (
 from nemo_rl.algorithms.grpo import (
     RewardPenaltyConfig,
 )
-from nemo_rl.algorithms.loss import ClippedPGLossFn
+from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossFn
 from nemo_rl.algorithms.mpo import MasterConfig as MPOMasterConfig
-from nemo_rl.algorithms.opd import get_opd_full_config
 from nemo_rl.algorithms.ppo import MasterConfig as PPOMasterConfig
 from nemo_rl.algorithms.rm import MasterConfig as RMMasterConfig
 from nemo_rl.algorithms.sft import MasterConfig as SFTMasterConfig
@@ -46,11 +48,11 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 from nemo_rl.algorithms.single_controller_utils.config import (
     validate_single_controller_config,
 )
+from nemo_rl.algorithms.single_controller_utils.setup import _build_loss_fn
 from nemo_rl.algorithms.single_controller_utils.simulator import SimulatorConfig
-from nemo_rl.algorithms.xtoken_off_policy_distillation import (
-    MasterConfig as XTokenOffPolicyDistillationMasterConfig,
-)
-from nemo_rl.config import EntryPoint, check_unsupported_feature
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.outdated_checks import check_outdated_config
+from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.evals.eval import MasterConfig as EvalMasterConfig
 from nemo_rl.experience.interfaces import DEFAULT_POLICY_FAILURE_KINDS
 from nemo_rl.models.megatron.zero_train_gen_mismatch import (
@@ -60,7 +62,6 @@ from nemo_rl.utils.config import (
     load_config_with_inheritance,
     register_omegaconf_resolvers,
 )
-from nemo_rl.utils.outdated_config_checks import check_outdated_config
 from nemo_rl.weight_sync.nccl_reshard_utils import check_nccl_reshard_refit_support
 
 # All tests in this module should run first
@@ -145,7 +146,7 @@ def _check_outdated_config(config_file: str, config: DictConfig) -> None:
     enforced on the shipped configs without a second implementation here.
     """
     # Eval configs have a different structure from training configs, so the entrypoint
-    # checks do not apply to them. run_eval.py skips them for the same reason.
+    # checks do not apply to them. validate_config skips them for the same reason.
     if "/evals/" in config_file:
         pytest.skip("eval configs have a different structure from training configs")
     # Loaded next to a recipe by run_single_controller_simulator.py; the entrypoint
@@ -158,6 +159,7 @@ def _check_outdated_config(config_file: str, config: DictConfig) -> None:
     # resolve=False: the checked keys are never interpolations, and resolving would fail
     # on the configs that interpolate an env var CI does not set.
     config_dict = OmegaConf.to_container(config, resolve=False)
+    assert isinstance(config_dict, dict)
 
     try:
         check_outdated_config(config_dict)
@@ -318,7 +320,8 @@ def _check_automodel_moe_dispatcher(config_file: str, config: DictConfig) -> Non
         )
 
 
-def _check_single_controller_config(config: DictConfig) -> None:
+def _check_single_controller_config(config: DictConfig) -> ClippedPGLossFn:
+    """Validate a SingleController config and return its loss, built as setup builds it."""
     config_dict = OmegaConf.to_container(config, resolve=True)
     if "async_rl" not in config_dict:
         pytest.skip("Not a SingleController config")
@@ -327,8 +330,8 @@ def _check_single_controller_config(config: DictConfig) -> None:
     master_config = SingleControllerMasterConfig.model_validate(config_dict)
     validate_single_controller_config(master_config)
 
-    # Validate the ClippedPGLossFn against the OPD full config
-    ClippedPGLossFn(master_config.loss_fn, opd_full=get_opd_full_config(master_config))
+    # Build the loss as setup_single_controller does
+    return _build_loss_fn(master_config)
 
 
 def _check_nccl_reshard_refit_support(config: DictConfig) -> None:
@@ -405,6 +408,29 @@ def test_shipped_config(config_file: str, subtests: pytest.Subtests) -> None:
             _check_zero_train_gen_kl(deepcopy(config))
         with subtests.test(check="policy_failure_kinds"):
             _check_policy_failure_kinds(deepcopy(config))
+
+
+def test_single_controller_check_accepts_in_loss_filter():
+    """The check passes the threshold to the loss, as training does.
+
+    No shipped SingleController config filters in the loss, so derive one.
+    """
+    config = load_config_with_inheritance(
+        configs_dir / "grpo_math_1B_megatron_single_controller.yaml"
+    )
+    config.merge_with_dotlist(
+        [
+            "grpo.seq_logprob_error_threshold=2.0",
+            "loss_fn.seq_logprob_error_in_loss=true",
+            "loss_fn.force_on_policy_ratio=true",
+        ]
+    )
+    # Without async_rl the check skips the config instead of testing it.
+    assert "async_rl" in config
+    loss_fn = _check_single_controller_config(config)
+    # The check built the loss, and both overrides reached it.
+    assert loss_fn.seq_logprob_error_in_loss is True
+    assert loss_fn.seq_logprob_error_threshold == 2.0
 
 
 @pytest.mark.parametrize(

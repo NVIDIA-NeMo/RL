@@ -10,17 +10,17 @@ Use `nemo_rl/config/validation/unsupported_checks/` when a feature or combinatio
 
 ## Call from the entrypoint
 
-After applying overrides, follow [run_grpo.py](../../../../examples/run_grpo.py). Pass the validated model directly so checks see the defaults and typed fields that training uses.
+Follow [run_grpo.py](../../../../examples/run_grpo.py). Pass the resolved dictionary to the shared validator. It runs support checks on the model with schema defaults applied.
 
 ```python
-check_outdated_config(config)
-config = MasterConfig.model_validate(config)
-check_unsupported_feature(config, entrypoint=EntryPoint.GRPO)
+from nemo_rl.config import EntryPoint, validate_config
+
+config = validate_config(config, entrypoint=EntryPoint.GRPO, config_type=MasterConfig)
 ```
 
 **Treat the validated config and its nested sections as read-only.** Checks must not change values, fill in defaults or normalize settings. Leave defaults and normalization to the schema or the code that prepares the config.
 
-Import `EntryPoint` and `check_unsupported_feature` from `nemo_rl.config`. Select the entrypoint by the execution path. A tool that reuses the GRPO schema solely to verify refitting passes `EntryPoint.NONE` and still runs all common checks. Add an enum member in `config/interfaces.py` only for a distinct support path and handle it explicitly in the dispatcher. Unknown entrypoints raise `ValueError`.
+Select the entrypoint by the execution path. A tool that reuses the GRPO schema solely to verify refitting passes `EntryPoint.NONE` and still runs all common checks. Add an enum member in `config/interfaces.py` only for a distinct support path and handle it explicitly in the dispatcher. Unknown entrypoints raise `ValueError`.
 
 Keep dispatch in [unsupported_checks/__init__.py](../../../../nemo_rl/config/validation/unsupported_checks/__init__.py). Run common checks first, then call the selected algorithm check. **Do not call these validators from backend setup or workers.** Keep training module imports used only for annotations under `TYPE_CHECKING` so importing validation stays lightweight.
 
