@@ -4583,54 +4583,60 @@ def test_setup_hands_the_vllm_http_server_api_key_to_nemo_gym(monkeypatch) -> No
     assert gym_kwargs["policy_api_key"] == "per-job-key"
 
 
-def test_grpo_teacher_budget_accounts_for_overrides_and_shared_checkpoints(
-    grpo_validation_config,
+def test_noncolocated_opd_teacher_must_fit_on_one_cluster_node(
+    mock_grpo_components,
 ):
-    from nemo_rl.algorithms.opd import (
-        NonColocatedTeachersConfig,
-        OnPolicyDistillationConfig,
-        TeacherResourceOverrides,
-    )
+    """Reject teacher placement groups wider than a physical cluster node."""
+    from unittest.mock import MagicMock, patch
 
-    config = grpo_validation_config
-    config.cluster.num_nodes = 2
-    config.on_policy_distillation = OnPolicyDistillationConfig(
-        enabled=True,
-        teacher_model_by_agent_name={"a": "shared", "b": "shared"},
-        non_colocated_teachers=NonColocatedTeachersConfig(
-            enabled=True,
-            teacher_overrides={
-                "a": TeacherResourceOverrides(gpus_per_node=2),
-                "b": TeacherResourceOverrides(gpus_per_node=2),
+    from nemo_rl.algorithms.grpo import setup
+    from nemo_rl.algorithms.opd import OnPolicyDistillationConfig
+
+    master_config = mock_grpo_components["master_config"]
+    master_config.cluster.num_nodes = 3
+    master_config.cluster.gpus_per_node = 4
+    master_config.grpo.val_period = 0
+    master_config.grpo.batch_multiplier = 1
+    master_config.on_policy_distillation = OnPolicyDistillationConfig.model_validate(
+        {
+            "enabled": True,
+            "teacher_model_by_agent_name": {
+                "default_teacher": "/checkpoints/default_teacher"
             },
+            "non_colocated_teachers": {
+                "enabled": True,
+                "default_teacher_cfg": {
+                    "num_nodes": 1,
+                },
+            },
+        }
+    )
+    master_config.data["shuffle"] = False
+    master_config.data["num_workers"] = 1
+
+    tokenizer = MagicMock()
+    dataset = MagicMock()
+    dataset.__len__ = MagicMock(return_value=10)
+
+    with (
+        patch("nemo_rl.algorithms.grpo.Logger"),
+        patch("nemo_rl.algorithms.grpo.CheckpointManager") as mock_checkpointer,
+        patch("nemo_rl.algorithms.grpo.StatefulDataLoader"),
+        patch(
+            "nemo_rl.algorithms.grpo.opd_module.reserve_teacher_clusters"
+        ) as mock_reserve_teacher_clusters,
+        pytest.raises(
+            AssertionError,
+            match=(
+                "OPD teacher 'default_teacher' requests gpus_per_node=8 > "
+                "cluster.gpus_per_node=4"
+            ),
         ),
-    )
-    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
-
-    config.on_policy_distillation.deduplicate_shared_teacher_checkpoints = False
-    with pytest.raises(ValueError, match="after reserving OPD teacher nodes"):
-        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
-
-
-def test_noncolocated_opd_teacher_must_fit_on_one_cluster_node(grpo_validation_config):
-    from nemo_rl.algorithms.opd import (
-        NonColocatedTeachersConfig,
-        OnPolicyDistillationConfig,
-    )
-
-    config = grpo_validation_config
-    config.cluster.num_nodes = 3
-    config.cluster.gpus_per_node = 4
-    config.on_policy_distillation = OnPolicyDistillationConfig(
-        enabled=True,
-        teacher_model_by_agent_name={"default_teacher": "/checkpoints/default_teacher"},
-        non_colocated_teachers=NonColocatedTeachersConfig(enabled=True),
-    )
-    with pytest.raises(
-        ValueError,
-        match="OPD teacher 'default_teacher' requests gpus_per_node=8 > cluster.gpus_per_node=4",
     ):
-        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+        mock_checkpointer.return_value.get_latest_checkpoint_path.return_value = None
+        setup(master_config, tokenizer, dataset, None)
+
+    mock_reserve_teacher_clusters.assert_not_called()
 
 
 @pytest.mark.parametrize(

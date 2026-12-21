@@ -84,6 +84,13 @@ def _check_resources(
     policy_nodes = cluster.num_nodes
     policy_gpus = cluster.gpus_per_node
     opd = getattr(config, "on_policy_distillation", None)
+    enable_opd_teachers = (
+        entrypoint == EntryPoint.GRPO
+        and opd is not None
+        and opd.enabled
+        and opd.non_colocated_teachers is not None
+        and opd.non_colocated_teachers.enabled
+    )
 
     # reward model
     if entrypoint in (
@@ -105,47 +112,12 @@ def _check_resources(
             )
 
     # non-colocated teachers
-    if (
-        entrypoint == EntryPoint.GRPO
-        and opd is not None
-        and opd.enabled
-        and opd.non_colocated_teachers is not None
-        and opd.non_colocated_teachers.enabled
-    ):
-        # resolve config
-        nodes_before_teachers = policy_nodes
-
-        # async generation
-        if not uses_async_rollouts(config, generation):
-            raise ValueError("Non-colocated OPD teachers require async rollouts.")
-
-        # teacher_worker_group imports the policy schema through the loss modules
-        from nemo_rl.models.policy.teacher_worker_group import (
-            create_teacher_configs_from_opd_config,
-        )
-
-        # teacher placement
-        for teacher in create_teacher_configs_from_opd_config(
-            opd.model_dump(exclude_none=True)
-        ):
-            if teacher.gpus_per_node > cluster.gpus_per_node:
-                raise ValueError(
-                    f"OPD teacher '{teacher.alias}' requests gpus_per_node={teacher.gpus_per_node} > "
-                    f"cluster.gpus_per_node={cluster.gpus_per_node}. Each teacher placement group must fit on one node."
-                )
-            policy_nodes -= teacher.num_nodes
-
-        # training nodes
-        if policy_nodes <= 0:
-            raise ValueError(
-                "policy_nodes must be > 0 after reserving OPD teacher nodes. "
-                f"Got policy_nodes={policy_nodes}, cluster.num_nodes={cluster.num_nodes}, "
-                f"reward_nodes={cluster.num_nodes - nodes_before_teachers}, "
-                f"teacher_nodes={nodes_before_teachers - policy_nodes}."
-            )
+    if enable_opd_teachers and not uses_async_rollouts(config, generation):
+        raise ValueError("Non-colocated OPD teachers require async rollouts.")
 
     # non-colocated generation
-    if not colocated["enabled"]:
+    # GRPO setup checks the remaining nodes after resolving teacher overrides and shared checkpoints.
+    if not colocated["enabled"] and not enable_opd_teachers:
         # resolve config
         resources = colocated.get("resources") or {}
         nodes = resources.get("num_nodes")

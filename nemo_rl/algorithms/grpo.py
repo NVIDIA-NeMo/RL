@@ -884,8 +884,17 @@ def setup(
         opd_cfg = opd_module._opd_cfg(master_config)
         teacher_configs = create_teacher_configs_from_opd_config(opd_cfg)
         for tcfg in teacher_configs:
+            assert tcfg.gpus_per_node <= cluster_config.gpus_per_node, (
+                f"OPD teacher '{tcfg.alias}' requests gpus_per_node={tcfg.gpus_per_node} > "
+                f"cluster.gpus_per_node={cluster_config.gpus_per_node}; "
+                "each teacher placement group must fit on one node."
+            )
             opd_teacher_nodes += tcfg.num_nodes
         policy_nodes -= opd_teacher_nodes
+        assert policy_nodes > 0, (
+            "policy_nodes must be > 0 after reserving OPD teacher nodes, but got "
+            f"policy_nodes:{policy_nodes} + rm_nodes:{rm_nodes} + opd_teacher_nodes:{opd_teacher_nodes} = total_nodes:{total_nodes}"
+        )
         print(
             f"policy_nodes:{policy_nodes} + rm_nodes:{rm_nodes} + opd_teacher_nodes:{opd_teacher_nodes} = total_nodes:{total_nodes}",
             flush=True,
@@ -941,14 +950,61 @@ def setup(
 
         if policy_nodes == 1:
             # When policy_nodes == 1, train and inference are on the same node
+            if enable_opd_teachers:
+                assert (
+                    inference_gpus_per_node is not None and inference_gpus_per_node > 0
+                ), (
+                    "policy.generation.colocated.resources.gpus_per_node must be explicitly set to a value > 0 "
+                    "when policy_nodes = 1 and inference is non-colocated, "
+                    f"but got {inference_gpus_per_node}."
+                )
+                configured_nodes = generation_config["colocated"]["resources"][
+                    "num_nodes"
+                ]
+                assert configured_nodes is None or configured_nodes == 1, (
+                    "policy.generation.colocated.resources.num_nodes must be 1 or set to null "
+                    "when policy_nodes = 1 and inference is non-colocated, "
+                    f"but got {configured_nodes}."
+                )
+
             # If total_nodes == 1, reward model is also on the same node; otherwise it's on a different node
             reward_gpus_to_subtract = (
                 rm_gpus_per_node if total_nodes == 1 and rm_env_enabled else 0
             )
             train_gpus_per_node -= inference_gpus_per_node + reward_gpus_to_subtract
+            if enable_opd_teachers:
+                assert train_gpus_per_node > 0, (
+                    "No enough GPUs for training, "
+                    f"train_gpus_per_node:{train_gpus_per_node} = cluster_config.gpus_per_node:{cluster_config.gpus_per_node} - inference_gpus_per_node:{inference_gpus_per_node}"
+                    + (
+                        f" - rm_gpus_per_node:{rm_gpus_per_node}"
+                        if total_nodes == 1 and rm_env_enabled
+                        else ""
+                    )
+                )
         else:
             # train, inference, and reward model are all on different nodes
+            if enable_opd_teachers:
+                assert inference_nodes > 0, (
+                    "policy.generation.colocated.resources.num_nodes must be > 0 "
+                    "when cluster.num_nodes > 1 and inference is non-colocated, "
+                    f"but got {inference_nodes}."
+                )
+                assert (
+                    inference_gpus_per_node is not None
+                    and inference_gpus_per_node == cluster_config.gpus_per_node
+                ), (
+                    "policy.generation.colocated.resources.gpus_per_node must be explicitly set and equal to cluster.gpus_per_node "
+                    "when cluster.num_nodes > 1 and inference is non-colocated, "
+                    f"but got inference_gpus_per_node={inference_gpus_per_node}, cluster.gpus_per_node={cluster_config.gpus_per_node}."
+                )
             train_nodes -= inference_nodes
+
+        if enable_opd_teachers:
+            assert train_nodes > 0 and inference_nodes > 0, (
+                f"Non-colocated mode requires train_nodes > 0 and inference_nodes > 0, "
+                f"got train_nodes={train_nodes}, inference_nodes={inference_nodes}"
+            )
 
         # Build topology-aware domain constraints for placement groups.
         # Each selected node's bundles are pinned to a specific NVLink domain so
