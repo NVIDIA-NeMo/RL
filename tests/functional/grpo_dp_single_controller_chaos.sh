@@ -287,10 +287,22 @@ for _ in $(seq 1 $((VICTIM_WAIT_S * 5))); do
     kill -0 $TRAIN_PID 2>/dev/null || { echo "[chaos] FAIL: job died before the kill"; break; }
     for pid in "${ACTORS[@]}"; do
         [[ -z "$pid" ]] && continue
-        title=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | sed -E 's/ +$//')
+        title=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | sed -E 's/ +$//') || continue
         [[ "$title" =~ ^ray:: ]] && TITLES_SEEN=1
         if [[ -z "$STATE_RE" || "$title" =~ $STATE_RE ]]; then
-            VICTIM=$pid; VICTIM_CMD=$title; break 2
+            # Ray can retitle the actor between samples; retry within the same budget.
+            NOW_CMD=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | sed -E 's/ +$//') || continue
+            if [[ -n "$STATE_RE" && ! "$NOW_CMD" =~ $STATE_RE ]]; then
+                echo "[chaos] pid $pid left state '$VICTIM_STATE' before the kill; retrying"
+                echo "[chaos]   was: $title"
+                echo "[chaos]   now: $NOW_CMD"
+                continue
+            fi
+            # Keep the signal adjacent to revalidation, before diagnostic output.
+            kill -9 "$pid"
+            KILLED_AT=$(date +%s)
+            VICTIM=$pid
+            break 2
         fi
     done
     sleep 0.2
@@ -314,17 +326,8 @@ if [[ -z "$VICTIM" ]]; then
     exit 1
 fi
 
-NOW_CMD=$(tr '\0' ' ' < "/proc/$VICTIM/cmdline" 2>/dev/null | sed -E 's/ +$//')
-if [[ -n "$STATE_RE" && ! "$NOW_CMD" =~ $STATE_RE ]]; then
-    echo "[chaos] FAIL: pid $VICTIM left state '$VICTIM_STATE' before the kill"
-    echo "[chaos]   was: $VICTIM_CMD"
-    echo "[chaos]   now: $NOW_CMD"
-    exit 1
-fi
-echo "[chaos] killing generation actor pid=$VICTIM in state '$VICTIM_STATE'"
+echo "[chaos] killed generation actor pid=$VICTIM in state '$VICTIM_STATE'"
 echo "[chaos]   cmdline: ${NOW_CMD:-<unavailable>}"
-kill -9 "$VICTIM"
-KILLED_AT=$(date +%s)
 sleep 2
 if kill -0 "$VICTIM" 2>/dev/null; then
     echo "[chaos] FAIL: victim $VICTIM survived SIGKILL; nothing was actually killed"
