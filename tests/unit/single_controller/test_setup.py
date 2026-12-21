@@ -104,10 +104,13 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     validate_single_controller_config,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.unsupported_checks.algo import check_single_controller
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
 from nemo_rl.config.validation.unsupported_checks.other import check_other
 from nemo_rl.config.validation.unsupported_checks.policy import check_policy
+from nemo_rl.data import DataConfig, ResponseDatasetConfig
+from nemo_rl.data import utils as data_utils
 from nemo_rl.data.multimodal_utils import WIRE_MULTIMODAL_FIELDS
 from nemo_rl.data_plane import DATA_PLANE_CHECKPOINT_SCHEMA_VERSION
 from nemo_rl.data_plane.schema import (
@@ -1155,7 +1158,7 @@ def test_fullvocab_recipe_rejects_tropd_before_allocation(tropd_override):
         update=tropd_override
     )
     with pytest.raises(ValueError, match="ignores advantages"):
-        validate_single_controller_config(config)
+        check_incompatible_config(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 @pytest.mark.parametrize(
@@ -1593,34 +1596,28 @@ class TestSetup:
         patched_factories["_build_generation"].assert_called_once()
         patched_factories["_build_trainer"].assert_called_once()
 
+    def test_accepts_null_legacy_async_grpo(self):
+        mc = _make_master_config(megatron_enabled=True)
+        mc.grpo.async_grpo = None
+        check_incompatible_config(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
     def test_reward_penalties_are_typed(self):
         assert isinstance(_make_master_config().reward_penalties, RewardPenaltyConfig)
 
-    def test_reward_penalties_require_gym_before_setup_factories(
-        self, patched_factories
-    ):
-        mc = _make_master_config()
+    def test_reward_penalties_require_gym(self):
+        mc = _make_master_config(megatron_enabled=True)
         mc.reward_penalties = RewardPenaltyConfig(penalize_empty_final_answer=True)
 
         with pytest.raises(ValueError, match="reward_penalties require the NeMo-Gym"):
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
+            check_incompatible_config(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
-        patched_factories["setup_response_data"].assert_not_called()
-        patched_factories["_build_clusters"].assert_not_called()
-
-    def test_invalid_reward_penalty_config_fails_before_setup_factories(
-        self, patched_factories
-    ):
-        mc = _make_master_config(env={"should_use_nemo_gym": True})
-        mc.reward_penalties = RewardPenaltyConfig.model_construct(
-            penalize_unwanted_tokens=True
+    def test_unwanted_token_penalty_requires_explicit_ids(self):
+        mc = _make_master_config(
+            megatron_enabled=True, env={"should_use_nemo_gym": True}
         )
-
+        mc.reward_penalties = RewardPenaltyConfig(penalize_unwanted_tokens=True)
         with pytest.raises(ValueError, match="reward_penalties.token_ids.unwanted"):
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
-
-        patched_factories["setup_response_data"].assert_not_called()
-        patched_factories["_build_clusters"].assert_not_called()
+            check_incompatible_config(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_token_capture_rejects_message_level_advantage_penalties(self):
         mc = _make_master_config(env={"should_use_nemo_gym": True})
@@ -1700,18 +1697,17 @@ class TestSetup:
         with pytest.raises(ValueError, match="data_plane.enabled=True"):
             setup_single_controller(mc, MagicMock())
 
-    def test_nonzero_kl_rejects_skipping_reference_logprobs(self, patched_factories):
+    def test_nonzero_kl_rejects_skipping_reference_logprobs(self):
         mc = _make_master_config(
-            loss_cfg=ClippedPGLossConfig(reference_policy_kl_penalty=0.01)
+            megatron_enabled=True,
+            loss_cfg=ClippedPGLossConfig(reference_policy_kl_penalty=0.01),
         )
         mc.grpo.skip_reference_policy_logprobs_calculation = True
 
-        with pytest.raises(ValueError, match="requires reference_policy_logprobs"):
-            setup_single_controller(mc, MagicMock(pad_token_id=0))
-
-        patched_factories["setup_response_data"].assert_not_called()
-        patched_factories["_build_clusters"].assert_not_called()
-        patched_factories["_build_trainer"].assert_not_called()
+        with pytest.raises(
+            ValueError, match="requires loss_fn.reference_policy_kl_penalty=0"
+        ):
+            check_incompatible_config(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
     def test_reward_kl_rejects_skipping_policy_logprobs(self, patched_factories):
         mc = _make_master_config(
@@ -2532,12 +2528,371 @@ class TestSetup:
         ):
             setup_single_controller(mc, MagicMock(pad_token_id=0))
 
-    def test_multiple_dataloader_not_supported(self):
-        mc = _make_master_config(use_multiple_dataloader=True)
+    @pytest.mark.parametrize(
+        ("setting", "message"),
+        [
+            ("ppo", "PPO"),
+            ("gym", "should_use_nemo_gym=true"),
+            ("opd", "on_policy_distillation.enabled=true"),
+            ("dynamic_sampling", "use_dynamic_sampling=true"),
+            ("sampler", "sampler.name=in_order"),
+            ("lookahead", "max_lookahead_versions=0"),
+            ("epochs", "max_num_epochs=null"),
+            ("three_sources", "more than two data.train sources"),
+            ("skip_save", "save_data_plane=true"),
+            ("skip_load", "load_replay_buffer=true"),
+        ],
+    )
+    def test_multiple_dataloader_rejects_unsupported_config(
+        self, setting: str, message: str
+    ) -> None:
+        mc = _make_master_config(
+            use_multiple_dataloader=True,
+            max_num_epochs=None,
+            sampler_cfg=InOrderSamplerConfig(max_lookahead_versions=0),
+        )
+        mc.data.update(
+            num_prompts_per_dataloader=2,
+            custom_dataloader="my_project.data.sample_batches",
+            train=[{"dataset_name": "short"}, {"dataset_name": "long"}],
+        )
+        mc.checkpointing.enabled = True
+        mc.checkpointing.save_data_plane = setting != "skip_save"
+        mc.checkpointing.load_replay_buffer = setting != "skip_load"
+        match setting:
+            case "ppo":
+                mc.grpo = None
+                mc.ppo = _ppo_master_config().ppo
+            case "gym":
+                mc.env["should_use_nemo_gym"] = True
+            case "opd":
+                mc.on_policy_distillation = OnPolicyDistillationConfig(enabled=True)
+            case "dynamic_sampling":
+                mc.grpo.use_dynamic_sampling = True
+            case "sampler":
+                mc.async_rl.sampler = ReadyFirstSamplerConfig()
+            case "lookahead":
+                mc.async_rl.sampler = InOrderSamplerConfig(max_lookahead_versions=1)
+            case "epochs":
+                mc.grpo.max_num_epochs = 1
+            case "three_sources":
+                mc.data["train"].append({"dataset_name": "extra"})
         with pytest.raises(
-            ValueError, match="use_multiple_dataloader.*SingleController"
+            ValueError, match=f"data.use_multiple_dataloader.*{message}"
         ):
             check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+    @pytest.mark.parametrize(
+        "missing", ["max_num_steps", "num_prompts_per_dataloader", "custom_dataloader"]
+    )
+    def test_multiple_dataloader_requires_setup_prerequisites(
+        self, missing: str
+    ) -> None:
+        mc = _make_master_config(
+            use_multiple_dataloader=True,
+            max_num_epochs=None,
+            sampler_cfg=InOrderSamplerConfig(max_lookahead_versions=0),
+        )
+        mc.data.update(
+            num_prompts_per_dataloader=2,
+            custom_dataloader="my_project.data.sample_batches",
+            train=[{"dataset_name": "short"}, {"dataset_name": "long"}],
+        )
+        if missing == "max_num_steps":
+            mc.grpo.max_num_steps = 0
+        else:
+            mc.data.pop(missing)
+
+        check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        with pytest.raises(ValueError, match=missing):
+            validate_single_controller_config(mc)
+
+    @pytest.mark.parametrize(
+        "train",
+        [
+            {"dataset_name": "short"},
+            [],
+            [{"dataset_name": "short"}],
+        ],
+    )
+    def test_multiple_dataloader_rejects_source_count_before_building(
+        self,
+        patched_factories: dict[str, Any],
+        train: ResponseDatasetConfig | list[ResponseDatasetConfig],
+    ) -> None:
+        mc = _make_master_config(
+            use_multiple_dataloader=True,
+            max_num_epochs=None,
+            sampler_cfg=InOrderSamplerConfig(max_lookahead_versions=0),
+        )
+        mc.data.update(
+            num_prompts_per_dataloader=2,
+            custom_dataloader=(
+                "examples.custom_dataloader.custom_dataloader.example_custom_dataloader"
+            ),
+            train=train,
+        )
+        with pytest.raises(ValueError, match="exactly two task sources"):
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+        patched_factories["setup_response_data"].assert_not_called()
+        patched_factories["_build_clusters"].assert_not_called()
+
+    @pytest.mark.parametrize("prompts_per_step", [2, 6])
+    def test_example_custom_dataloader_rejects_wrong_batch_size_before_building(
+        self, patched_factories: dict[str, Any], prompts_per_step: int
+    ) -> None:
+        mc = _make_master_config(
+            use_multiple_dataloader=True,
+            max_num_epochs=None,
+            num_prompts_per_step=prompts_per_step,
+            sampler_cfg=InOrderSamplerConfig(max_lookahead_versions=0),
+        )
+        mc.data.update(
+            num_prompts_per_dataloader=2,
+            custom_dataloader=(
+                "examples.custom_dataloader.custom_dataloader.example_custom_dataloader"
+            ),
+            train=[{"dataset_name": "short"}, {"dataset_name": "long"}],
+        )
+
+        patched_factories["setup_response_data"].side_effect = AssertionError(
+            "data setup began with an invalid example batch size"
+        )
+        with pytest.raises(ValueError, match="twice data.num_prompts_per_dataloader"):
+            setup_single_controller(mc, MagicMock(pad_token_id=0))
+        patched_factories["setup_response_data"].assert_not_called()
+        patched_factories["_build_clusters"].assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("callback", "prompts_per_step"),
+        [
+            (
+                "examples.custom_dataloader.custom_dataloader.example_custom_dataloader",
+                4,
+            ),
+            ("my_project.data.sample_batches", 6),
+        ],
+    )
+    def test_multiple_dataloader_accepts_callback_specific_batch_size(
+        self, callback: str, prompts_per_step: int
+    ) -> None:
+        mc = _make_master_config(
+            use_multiple_dataloader=True,
+            max_num_epochs=None,
+            num_prompts_per_step=prompts_per_step,
+            sampler_cfg=InOrderSamplerConfig(max_lookahead_versions=0),
+        )
+        mc.data.update(
+            num_prompts_per_dataloader=2,
+            custom_dataloader=callback,
+            train=[{"dataset_name": "short"}, {"dataset_name": "long"}],
+        )
+
+        check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        validate_single_controller_config(mc)
+
+    @pytest.mark.parametrize(
+        ("enabled", "save_data_plane", "message"),
+        [
+            (True, False, "data.use_multiple_dataloader.*msc://"),
+            (True, True, "checkpointing.save_data_plane=true.*msc://"),
+            (False, False, None),
+        ],
+    )
+    def test_multiple_dataloader_msc_checkpoint_support(
+        self, enabled: bool, save_data_plane: bool, message: str | None
+    ) -> None:
+        mc = _make_master_config(
+            use_multiple_dataloader=True,
+            max_num_epochs=None,
+            sampler_cfg=InOrderSamplerConfig(max_lookahead_versions=0),
+        )
+        mc.data.update(
+            num_prompts_per_dataloader=2,
+            custom_dataloader=(
+                "examples.custom_dataloader.custom_dataloader.example_custom_dataloader"
+            ),
+            train=[{"dataset_name": "short"}, {"dataset_name": "long"}],
+        )
+        mc.checkpointing.enabled = enabled
+        mc.checkpointing.checkpoint_dir = "msc://profile/run"
+        mc.checkpointing.save_data_plane = save_data_plane
+        mc.checkpointing.load_replay_buffer = enabled
+        if message is None:
+            check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        else:
+            with pytest.raises(ValueError, match=message):
+                check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+    @pytest.mark.parametrize(
+        ("resume_case", "expected"),
+        [
+            ("legacy_sync", "missing: replay_buffer_metadata.pt, rollout_recovery.pt"),
+            ("no_metadata", "missing: replay_buffer_metadata.pt"),
+            ("no_ledger", "missing: rollout_recovery.pt"),
+            ("no_replay", "checkpointing.load_replay_buffer=true"),
+            ("msc", "msc:// is unsupported"),
+            ("complete", None),
+        ],
+    )
+    def test_multiple_dataloader_preflights_selected_resume_checkpoint(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        patched_factories: dict[str, Any],
+        resume_case: str,
+        expected: str | None,
+    ) -> None:
+        mc = _make_master_config(
+            use_multiple_dataloader=True,
+            max_num_epochs=None,
+            sampler_cfg=InOrderSamplerConfig(max_lookahead_versions=0),
+        )
+        mc.data.update(
+            num_prompts_per_dataloader=2,
+            custom_dataloader=(
+                "examples.custom_dataloader.custom_dataloader.example_custom_dataloader"
+            ),
+            train=[{"dataset_name": "short"}, {"dataset_name": "long"}],
+        )
+        mc.checkpointing.checkpoint_dir = str(tmp_path)
+        mc.checkpointing.enabled = False
+        mc.checkpointing.load_replay_buffer = resume_case != "no_replay"
+        checkpoint = tmp_path / "step_3"
+        (checkpoint / "policy" / "optimizer").mkdir(parents=True)
+        (checkpoint / "training_info.json").write_text(json.dumps(vars(_save_state())))
+        if resume_case not in {"legacy_sync", "no_metadata"}:
+            (checkpoint / REPLAY_BUFFER_METADATA_FILENAME).touch()
+        if resume_case not in {"legacy_sync", "no_ledger"}:
+            (checkpoint / sc_setup_mod.ROLLOUT_RECOVERY_STATE_FILENAME).touch()
+        if resume_case == "msc":
+            checkpointer = MagicMock()
+            checkpointer.get_latest_checkpoint_path.return_value = (
+                "msc://profile/step_3"
+            )
+            checkpointer.load_training_info.return_value = vars(_save_state())
+            checkpointer.get_resume_paths.return_value = (None, None)
+            monkeypatch.setattr(
+                sc_setup_mod, "CheckpointManager", MagicMock(return_value=checkpointer)
+            )
+
+        data_setup = patched_factories["setup_response_data"]
+        if expected is None:
+            data_setup.side_effect = RuntimeError("reached data setup")
+            with pytest.raises(RuntimeError, match="reached data setup"):
+                setup_single_controller(mc, MagicMock(pad_token_id=0))
+            data_setup.assert_called_once()
+        else:
+            with pytest.raises(RuntimeError, match=expected):
+                setup_single_controller(mc, MagicMock(pad_token_id=0))
+            data_setup.assert_not_called()
+        patched_factories["_build_clusters"].assert_not_called()
+
+    @pytest.mark.parametrize("same_task", [False, True])
+    def test_real_data_setup_preserves_distinct_source_tasks(
+        self, monkeypatch: pytest.MonkeyPatch, same_task: bool
+    ) -> None:
+        task_names = ("short_task", "short_task" if same_task else "long_task")
+        response_sources = [
+            SimpleNamespace(
+                task_name=task,
+                task_spec=MagicMock(),
+                processor=MagicMock(),
+                dataset=list(range(size)),
+            )
+            for task, size in zip(task_names, (2, 6), strict=True)
+        ]
+        load_source = MagicMock(side_effect=response_sources)
+        monkeypatch.setattr(data_utils, "load_response_dataset", load_source)
+        data_config: DataConfig = {
+            "use_multiple_dataloader": True,
+            "num_prompts_per_dataloader": 2,
+            "custom_dataloader": (
+                "examples.custom_dataloader.custom_dataloader.example_custom_dataloader"
+            ),
+            "train": [{"dataset_name": "short"}, {"dataset_name": "long"}],
+            "max_input_seq_length": 32,
+            "shuffle": False,
+            "num_workers": 0,
+        }
+        sources, _ = data_utils.setup_response_data(
+            MagicMock(), data_config, load_validation=False
+        )
+        if same_task:
+            with pytest.raises(ValueError, match="distinct task names"):
+                sc_setup_mod._build_training_dataloader(
+                    sources,
+                    data_config,
+                    num_prompts_per_step=4,
+                    recovery_checkpoint_path=None,
+                )
+        else:
+            dataloader = sc_setup_mod._build_training_dataloader(
+                sources,
+                data_config,
+                num_prompts_per_step=4,
+                recovery_checkpoint_path=None,
+            )
+            assert list(dataloader.dataloaders) == list(task_names)
+            assert [len(child) for child in dataloader.dataloaders.values()] == [1, 3]
+            for task in task_names:
+                assert dataloader.dataloaders[task].dataset is sources[task]
+        assert load_source.call_count == 2
+
+    @pytest.mark.parametrize("checkpoint_enabled", [False, True])
+    @pytest.mark.parametrize("validation_enabled", [False, True])
+    def test_setup_builds_two_sources_with_step_budget(
+        self, patched_factories, checkpoint_enabled: bool, validation_enabled: bool
+    ) -> None:
+        mc = _make_master_config(
+            use_multiple_dataloader=True,
+            max_num_steps=5,
+            max_num_epochs=None,
+            sampler_cfg=InOrderSamplerConfig(max_lookahead_versions=0),
+        )
+        mc.data.update(
+            num_prompts_per_dataloader=2,
+            custom_dataloader=(
+                "examples.custom_dataloader.custom_dataloader.example_custom_dataloader"
+            ),
+            train=[{"dataset_name": "short"}, {"dataset_name": "long"}],
+        )
+        sources = {"short": list(range(2)), "long": list(range(6))}
+        val_dataset = [42]
+        val_env_handles = {"validation": MagicMock()} if validation_enabled else {}
+        val_dataloader = MagicMock()
+        patched_factories["setup_response_data"].return_value = (
+            sources,
+            val_dataset if validation_enabled else None,
+            {},
+            val_env_handles,
+        )
+        loaders = [MagicMock(__len__=lambda _: 1), MagicMock(__len__=lambda _: 3)]
+        expected_datasets = [sources["short"], sources["long"]]
+        if validation_enabled:
+            mc.grpo.val_at_start = True
+            mc.grpo.val_batch_size = 1
+            loaders.append(val_dataloader)
+            expected_datasets.append(val_dataset)
+        patched_factories["StatefulDataLoader"].side_effect = loaders
+
+        mc.checkpointing.enabled = checkpoint_enabled
+        mc.checkpointing.load_replay_buffer = checkpoint_enabled
+        mc.checkpointing.save_data_plane = checkpoint_enabled
+
+        check_other(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        actor_args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+        assert isinstance(actor_args.dataloader, sc_setup_mod.MultipleDataloaderWrapper)
+        assert list(actor_args.dataloader.dataloaders) == ["short", "long"]
+        assert [
+            call.args[0]
+            for call in patched_factories["StatefulDataLoader"].call_args_list
+        ] == expected_datasets
+        expected_val_dataloader = val_dataloader if validation_enabled else None
+        assert actor_args.val_dataloader is expected_val_dataloader
+        assert actor_args.val_env_handles == val_env_handles
+        assert mc.grpo.max_num_steps == 5
 
     @pytest.mark.parametrize(
         (
@@ -3100,6 +3455,20 @@ class TestSetup:
         actor_args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
 
         assert actor_args.tq_buffer._require_routed_experts is True
+
+    def test_single_source_setup_allows_omitted_multiple_dataloader(
+        self, patched_factories: dict[str, Any]
+    ) -> None:
+        config = _make_master_config()
+        config.data.pop("use_multiple_dataloader")
+
+        check_other(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        actor_args, _ = setup_single_controller(config, MagicMock(pad_token_id=0))
+
+        loader = patched_factories["StatefulDataLoader"]
+        loader.assert_called_once()
+        assert loader.call_args.kwargs["batch_size"] == config.grpo.num_prompts_per_step
+        assert actor_args.dataloader is patched_factories["dataloader"]
 
     def test_env_handles_sourced_from_setup_response_data(self, patched_factories):
         """setup_response_data receives master_config.env and supplies env handles."""
@@ -6258,10 +6627,11 @@ def test_master_config_reports_the_reward_scaling_field_path(
         "source_max": 1.0,
     }
 
-    with pytest.raises(ValidationError) as error:
-        MasterConfig(**config)
-
-    assert error.value.errors()[0]["loc"] == (algorithm, "reward_scaling")
+    master_config = MasterConfig(**config)
+    with pytest.raises(ValueError, match=rf"{algorithm}\.reward_scaling\.source_min"):
+        check_incompatible_config(
+            master_config, entrypoint=EntryPoint.SINGLE_CONTROLLER
+        )
 
 
 @pytest.mark.parametrize(
@@ -6600,11 +6970,10 @@ def test_forest_startup_accepts_ppo_with_gae(forest_config):
 @pytest.mark.parametrize("enabled", [False, True], ids=["neither", "both"])
 def test_forest_ppo_requires_one_critic_backend(forest_config, enabled):
     mc = _forest_ppo_config(forest_config)
-    mc.policy["megatron_cfg"]["pipeline_model_parallel_size"] = 1
     mc.value["megatron_cfg"]["enabled"] = enabled
     mc.value["automodel_cfg"] = {"enabled": enabled}
     with pytest.raises(ValueError, match="Exactly one of value.megatron_cfg.enabled"):
-        check_policy(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        check_incompatible_config(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_forest_startup_rejects_split_value_training(forest_config):

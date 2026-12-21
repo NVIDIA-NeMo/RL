@@ -22,6 +22,7 @@ import random
 import re
 import sys
 import urllib.request
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -146,6 +147,10 @@ class GitHub:
                 return result
             page += 1
 
+    def pull(self, number: int) -> dict[str, Any]:
+        """Read one PR named by a dispatched pull request event."""
+        return self.call("GET", f"/pulls/{number}")
+
     def open_prs(self) -> list[dict[str, Any]]:
         """Read every open PR so a shared commit status covers every hold."""
         result = []
@@ -267,20 +272,36 @@ def refresh(gh: GitHub, *, head: str, run_url: str, if_changed: bool = False) ->
     print(f"{head}: {CONTEXT}: {state}: {description}")
 
 
+def dispatch_inputs(env: Mapping[str, str]) -> tuple[int | None, str]:
+    """Validate the optional pr_number and head_sha inputs; errors never echo a value."""
+    number = env.get("PR_NUMBER", "")
+    head = env.get("HEAD_SHA", "")
+    if number and re.fullmatch(r"[1-9][0-9]{0,17}", number) is None:
+        raise ValueError("Input pr_number must be a pull request number.")
+    if head and re.fullmatch(r"[0-9a-f]{40}", head) is None:
+        raise ValueError("Input head_sha must be a full 40-character commit SHA.")
+    return (int(number) if number else None), head
+
+
 def event_heads(
     event_name: str,
     event: dict[str, Any],
     gh: GitHub,
     *,
+    pr_number: int | None = None,
+    head_sha: str = "",
     rng: random.Random | None = None,
 ) -> list[str]:
-    """Route events without retargeting an old payload to a different head.
+    """Route events without retargeting an old event to a different head.
 
+    A dispatch with ``pr_number`` is a pull request event: it refreshes the
+    event's ``head_sha``, or the PR's current head when the event names none.
     Only the scheduled sweep uses ``rng``; without one it draws a fresh seed
     from ``os.urandom``.
     """
-    if event_name == "pull_request_target":
-        heads = [event["pull_request"]["head"]["sha"]]
+    if event_name == "workflow_dispatch" and pr_number is not None:
+        pr = gh.pull(pr_number)
+        heads = [head_sha or pr["head"]["sha"]]
     elif event_name == "check_run":
         row = event["check_run"]
         heads = [row["head_sha"]] if is_session_row(row) else []
@@ -311,8 +332,19 @@ def main() -> int:
     args = parser.parse_args()
     gh = GitHub(repo=os.environ["REPO"], credential=os.environ["GITHUB_TOKEN"])
     if args.heads:
+        try:
+            pr_number, head_sha = dispatch_inputs(os.environ)
+        except ValueError as err:
+            print(f"::error::{err}")
+            return 1
         event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-        heads = event_heads(os.environ["GITHUB_EVENT_NAME"], event, gh)
+        heads = event_heads(
+            os.environ["GITHUB_EVENT_NAME"],
+            event,
+            gh,
+            pr_number=pr_number,
+            head_sha=head_sha,
+        )
         with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
             output.write(f"heads={json.dumps(heads)}\n")
         return 0

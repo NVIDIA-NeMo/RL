@@ -578,39 +578,43 @@ class TQWorkerMixin:
         pad_to_seqlen = self._forward_pad_seqlen(meta) if dp_aligned_seq_len else 0
         local_batch = is_local_batch_meta(meta)
 
-        if replica_group is not None and replica_group.size() > 1:
-            is_leader = self._is_replica_leader()
-            leader = torch.distributed.get_global_rank(replica_group, 0)
-            # Ship route fragments (~valid tokens) instead of the padded table
-            # and let every rank assemble locally; see _pack_route_fragments.
-            route_passthrough = bool(
-                (meta.extra_info or {}).get(ROUTE_PASSTHROUGH_FLAG)
-            )
-            ship_fragments = (
-                route_passthrough
-                and os.environ.get("NRL_ROUTE_BCAST", "fragments") != "dense"
-            )
-            plans = self._route_plans(meta) if ship_fragments else []
-            wire_layout = (
-                "padded" if route_passthrough and not ship_fragments else "jagged"
-            )
-            if is_leader:
-                dp_client = self._require_dp_client()
-                if local_batch:
-                    td = dp_client.get_data(
-                        meta,
-                        select_fields=list(meta.fields),  # type: ignore[no-matching-overload]
-                    )
-                else:
-                    td = fetch_columns(dp_client, meta, meta.fields)
-                data = _materialize_fetched(
-                    td,
-                    local_batch=local_batch,
-                    layout=wire_layout,
-                    pad_value_dict=pad_value_dict,
-                    pad_to_seqlen=pad_to_seqlen,
-                    tags=meta.tags,
+        def _read(wire_layout: Layout) -> BatchedDataDict[Any]:
+            dp_client = self._require_dp_client()
+            if local_batch:
+                td = dp_client.get_data(
+                    meta,
+                    select_fields=list(meta.fields),  # type: ignore[no-matching-overload]
                 )
+            else:
+                td = fetch_columns(dp_client, meta, meta.fields)
+            return _materialize_fetched(
+                td,
+                local_batch=local_batch,
+                layout=wire_layout,
+                pad_value_dict=pad_value_dict,
+                pad_to_seqlen=pad_to_seqlen,
+                tags=meta.tags,
+            )
+
+        should_broadcast = replica_group is not None and replica_group.size() > 1
+        is_leader = should_broadcast and self._is_replica_leader()
+        broadcast_routes = should_broadcast and bool(
+            (meta.extra_info or {}).get(ROUTE_PASSTHROUGH_FLAG)
+        )
+        # Ship route fragments (~valid tokens) instead of the padded table
+        # and let every rank assemble locally; see _pack_route_fragments.
+        ship_fragments = (
+            broadcast_routes
+            and os.environ.get("NRL_ROUTE_BCAST", "fragments") != "dense"
+        )
+        plans = self._route_plans(meta) if ship_fragments else []
+        wire_layout: Layout = (
+            "padded" if broadcast_routes and not ship_fragments else "jagged"
+        )
+        if should_broadcast:
+            leader = torch.distributed.get_global_rank(replica_group, 0)
+            if is_leader:
+                data = _read(wire_layout)
                 if ship_fragments:
                     fragments_by_row, _, _ = self._route_fragments_by_row(plans)
                     data[_ROUTE_BLOB], data[_ROUTE_INDEX] = _pack_route_fragments(
@@ -626,43 +630,22 @@ class TQWorkerMixin:
                 src=leader,
                 group=replica_group,
             )
-            if wire_layout != layout:
-                data = pad_batch(
-                    data, pad_value_dict, pad_to_seqlen, skip=MICROBATCH_PADDED_FIELDS
-                )
-            if ship_fragments:
-                fragments_by_row = _unpack_route_fragments(
-                    data.pop(_ROUTE_BLOB), data.pop(_ROUTE_INDEX)
-                )
-                data = self._assemble_routed_experts(
-                    meta, data, plans, fragments_by_row, record_fallbacks=is_leader
-                )
-            trace_tq_fetch_payload(
-                stage=meta.task_name or "unknown",
-                keys=meta.sample_ids,
-                data=data,
-            )
-            if preprocess is not None:
-                data = preprocess(self, data)
-            return data
-
-        dp_client = self._require_dp_client()
-        if local_batch:
-            td = dp_client.get_data(
-                meta,
-                select_fields=list(meta.fields),  # type: ignore[no-matching-overload]
-            )
         else:
-            td = fetch_columns(dp_client, meta, meta.fields)
-        data = _materialize_fetched(
-            td,
-            local_batch=local_batch,
-            layout=layout,
-            pad_value_dict=pad_value_dict,
-            pad_to_seqlen=pad_to_seqlen,
-            tags=meta.tags,
-        )
-        data = self._maybe_assemble_routed_experts(meta, data)
+            data = _read(wire_layout)
+
+        if wire_layout != layout:
+            data = pad_batch(
+                data, pad_value_dict, pad_to_seqlen, skip=MICROBATCH_PADDED_FIELDS
+            )
+        if not should_broadcast:
+            data = self._maybe_assemble_routed_experts(meta, data)
+        elif ship_fragments:
+            fragments_by_row = _unpack_route_fragments(
+                data.pop(_ROUTE_BLOB), data.pop(_ROUTE_INDEX)
+            )
+            data = self._assemble_routed_experts(
+                meta, data, plans, fragments_by_row, record_fallbacks=is_leader
+            )
         trace_tq_fetch_payload(
             stage=meta.task_name or "unknown",
             keys=meta.sample_ids,

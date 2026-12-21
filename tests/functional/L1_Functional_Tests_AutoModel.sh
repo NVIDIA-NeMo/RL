@@ -35,6 +35,15 @@ run_test() {
 }
 
 run_test      uv run --no-sync bash ./tests/functional/dpo_automodel_lora.sh
+
+# Exercise refit after a training step with TE attention and no state-dict adapter.
+run_test      uv run --no-sync bash ./tests/functional/grpo.sh \
+    ++policy.automodel_cfg.automodel_kwargs.force_hf=false \
+    ++policy.automodel_cfg.automodel_kwargs.backend._target_=nemo_automodel.components.models.common.utils.BackendConfig \
+    ++policy.automodel_cfg.automodel_kwargs.backend.attn=te
+run_test      uv run tests/check_metrics.py tests/functional/grpo/metrics.json \
+    'data["timing/train/prepare_for_generation/transfer_and_update_weights"]["2"] > 0'
+
 run_test      uv run --no-sync bash ./tests/functional/grpo_automodel_lora.sh
 run_test      uv run --no-sync bash ./tests/functional/grpo_automodel_ref_anchor_resume.sh
 run_test      uv run --no-sync bash ./tests/functional/grpo_automodel_lora_async.sh
