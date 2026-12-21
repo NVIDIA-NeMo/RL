@@ -13,6 +13,6 @@
 # limitations under the License.
 
 from nemo_rl.config.interfaces import EntryPoint
-from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
+from nemo_rl.config.validation import validate_config
 
-__all__ = ["EntryPoint", "check_unsupported_feature"]
+__all__ = ["EntryPoint", "validate_config"]

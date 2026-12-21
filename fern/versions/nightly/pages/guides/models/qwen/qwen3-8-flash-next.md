@@ -61,14 +61,14 @@ Recipe YAML files under `examples/configs/recipes/` are the source of truth.
 ## Launch
 
 ```bash
-uv run examples/run_grpo_single_controller.py \
+uv run examples/run_single_controller.py \
   --config examples/configs/recipes/llm/grpo-qwen3.8-flash-next-9n4g-automodel-ep32-single-controller.yaml
 ```
 
 To point at a pre-downloaded local checkpoint directory instead of downloading from Hugging Face:
 
 ```bash
-uv run examples/run_grpo_single_controller.py \
+uv run examples/run_single_controller.py \
   --config examples/configs/recipes/llm/grpo-qwen3.8-flash-next-9n4g-automodel-ep32-single-controller.yaml \
   policy.model_name=/path/to/Qwen3.8-Flash-Next \
   policy.tokenizer.name=/path/to/Qwen3.8-Flash-Next
@@ -83,7 +83,7 @@ On Slurm, keep `cluster.num_nodes` in step with the job allocation (9 nodes by d
 To overlap rollout generation with policy training on the same recipe without adding a separate YAML, pass `max_lookahead_versions=1`, double the inflight/buffer capacity (`2 * num_prompts_per_step = 64`), and set a streaming chunk size aligned to the DP32 microbatch multiple (`DP32 * MBS1 / 8 generations = 4` prompt groups; `8` groups yields 4 streaming dispatches per step):
 
 ```bash
-uv run examples/run_grpo_single_controller.py \
+uv run examples/run_single_controller.py \
   --config examples/configs/recipes/llm/grpo-qwen3.8-flash-next-9n4g-automodel-ep32-single-controller.yaml \
   async_rl.sampler.max_lookahead_versions=1 \
   async_rl.max_inflight_prompts=64 \

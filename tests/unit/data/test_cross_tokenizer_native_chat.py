@@ -20,7 +20,6 @@ from typing import Any
 
 import pytest
 
-from nemo_rl.algorithms.x_token.token_aligner import TokenAligner
 from nemo_rl.data.cross_tokenizer.cross_tokenizer_collate import (
     CrossTokenizerCollator,
     CrossTokenizerCollatorConfig,
@@ -30,6 +29,7 @@ from nemo_rl.data.cross_tokenizer.native_chat import (
     _render_and_tokenize_chat,
     _render_chat_text,
 )
+from nemo_rl.data.cross_tokenizer.token_aligner import TokenAligner
 from tests.unit.data.test_cross_tokenizer_collate import _batch_checksums
 
 

@@ -31,6 +31,7 @@ from typing import Any, Optional, Protocol
 
 from nemo_rl.models.generation.openai_server_utils import (
     PrefixSplice,
+    ThinkTagIds,
     splice_prefix_tokens,
 )
 
@@ -175,6 +176,7 @@ async def prepare_prompt(
     clamp_max_tokens: ClampMaxTokens,
     finish_prompt: Optional[FinishPrompt] = None,
     tokenizer: Any = None,
+    thinking_markers: ThinkTagIds | None = None,
 ) -> PreparedPrompt:
     """Prepare a rendered call's prompt: the ids the engine runs, and its output budget.
 
@@ -196,6 +198,7 @@ async def prepare_prompt(
         finish_prompt: The backend's step on the spliced prompt, before the
             clamp; None leaves the prompt as spliced.
         tokenizer: Only for the splice's error message; may be None.
+        thinking_markers: Marker IDs resolved once by the local or remote renderer.
     """
     prefix = rendered.required_prefix_token_ids
     serving = rendered.serving_admission
@@ -212,6 +215,7 @@ async def prepare_prompt(
             template_prefix_token_ids=rendered.history_token_ids,
             template_token_ids=rendered.template_token_ids,
             eos_token_id=turn_end_token_ids,
+            thinking_markers=thinking_markers,
         )
         prompt_token_ids = splice.token_ids
     prefix_len = None if prefix is None else len(prefix)

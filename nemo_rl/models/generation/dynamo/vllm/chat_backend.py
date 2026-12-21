@@ -94,7 +94,10 @@ class VllmRenderer:
         from vllm.renderers.registry import renderer_from_config
         from vllm.v1.engine.input_processor import InputProcessor
 
-        from nemo_rl.models.generation.openai_server_utils import turn_end_token_ids
+        from nemo_rl.models.generation.openai_server_utils import (
+            thinking_marker_ids,
+            turn_end_token_ids,
+        )
         from nemo_rl.models.generation.vllm import chat_server
         from nemo_rl.models.generation.vllm.utils import model_stop_token_ids
         from nemo_rl.models.generation.vllm.video_utils import (
@@ -159,6 +162,8 @@ class VllmRenderer:
             }
         )
         self.loop = asyncio.new_event_loop()
+        # The thinking markers the splice keeps when it restores a prefix.
+        self.thinking_markers = thinking_marker_ids(self.tokenizer)
         # Every id a turn can end on: the splice in the frontend cuts by them.
         self.turn_end_token_ids = sorted(
             turn_end_token_ids(
@@ -315,6 +320,7 @@ class VllmRenderer:
     def info(self) -> dict[str, Any]:
         return {
             "turn_end_token_ids": self.turn_end_token_ids,
+            "thinking_markers": self.thinking_markers,
             "max_model_len": self.model_config.max_model_len,
             "build_seconds": self.build_seconds,
         }
@@ -382,6 +388,7 @@ class VllmChatBackend:
             rendered,
             resolve_prefix=resolve_prefix,
             turn_end_token_ids=render_info["turn_end_token_ids"],
+            thinking_markers=render_info["thinking_markers"],
             max_model_len=render_info["max_model_len"],
             measure_only=measure_only,
         )

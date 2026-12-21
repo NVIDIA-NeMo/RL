@@ -26,9 +26,21 @@ from nemo_rl.algorithms.rm import (
     _initial_rm_save_state,
     rm_train,
 )
-from nemo_rl.config import EntryPoint, check_unsupported_feature
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
+from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
 from nemo_rl.utils.checkpoint import CheckpointingConfig
+
+
+@pytest.mark.parametrize("reward_model", [None, {"enabled": False}])
+def test_rm_requires_enabled_reward_model(reward_model):
+    policy = {"megatron_cfg": {"enabled": True}}
+    if reward_model is not None:
+        policy["reward_model_cfg"] = reward_model
+    config = MasterConfig.model_construct(policy=policy)
+    with pytest.raises(ValueError, match="policy.reward_model_cfg.enabled=true"):
+        check_incompatible_config(config, entrypoint=EntryPoint.RM)
 
 
 def test_rm_rejects_automodel_context_parallelism():

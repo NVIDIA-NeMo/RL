@@ -24,7 +24,7 @@ from unittest.mock import MagicMock
 import pytest
 from omegaconf import DictConfig, OmegaConf
 
-from examples import run_grpo_single_controller, run_single_controller_simulator
+from examples import run_single_controller, run_single_controller_simulator
 from nemo_rl.algorithms.grpo import GRPOConfig
 from nemo_rl.algorithms.metric_utils import SetupTimingMetrics
 from nemo_rl.algorithms.single_controller_utils import entrypoint_utils
@@ -44,7 +44,7 @@ from nemo_rl.utils.logger import LoggerConfig
 _RECIPE_PATH = "config.yaml"
 _SIMULATOR_PATH = "simulator.yaml"
 # Both launchers share one launch path; a test parametrized over them holds for each.
-_ENTRYPOINTS = [run_grpo_single_controller, run_single_controller_simulator]
+_ENTRYPOINTS = [run_single_controller, run_single_controller_simulator]
 
 
 @pytest.fixture
@@ -92,7 +92,7 @@ def main_context(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     apply_simulator_overrides = MagicMock()
     reject_online_quantization = MagicMock()
     reject_dummy_weights_only_checkpoint = MagicMock()
-    # What the two YAML files hold. The recipe is empty because MasterConfig is
+    # What the two YAML files hold. The recipe is empty because validate_config is
     # replaced below; the simulator YAML is read for real.
     yaml_files = {
         _RECIPE_PATH: {},
@@ -104,7 +104,7 @@ def main_context(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         return OmegaConf.create(yaml_files[path])
 
     monkeypatch.setattr(
-        run_grpo_single_controller,
+        run_single_controller,
         "parse_args",
         lambda: (Namespace(config=_RECIPE_PATH), overrides),
     )
@@ -117,13 +117,8 @@ def main_context(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         ),
     )
     monkeypatch.setattr(entrypoint_utils, "load_config", load_config)
-    monkeypatch.setattr(
-        entrypoint_utils,
-        "MasterConfig",
-        SimpleNamespace(model_validate=lambda _: config),
-    )
-    check_features = MagicMock()
-    monkeypatch.setattr(entrypoint_utils, "check_unsupported_feature", check_features)
+    validate = MagicMock(return_value=config)
+    monkeypatch.setattr(entrypoint_utils, "validate_config", validate)
     monkeypatch.setattr(entrypoint_utils, "init_ray", lambda: None)
     monkeypatch.setattr(entrypoint_utils, "get_tokenizer", lambda _: "tokenizer")
     monkeypatch.setattr(
@@ -169,7 +164,7 @@ def main_context(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         actor_args=actor_args,
         actor_options=actor_options,
         apply_simulator_overrides=apply_simulator_overrides,
-        check_features=check_features,
+        validate=validate,
         config=config,
         configure_generation=configure_generation,
         configured_generation=configured_generation,
@@ -339,7 +334,7 @@ def test_a_controller_that_answered_once_is_reported_as_stalled(
 def test_main_configures_generation_for_trained_mtp(
     main_context: SimpleNamespace,
 ) -> None:
-    run_grpo_single_controller.main()
+    run_single_controller.main()
 
     main_context.configure_generation.assert_called_once_with(
         main_context.generation_config,
@@ -356,7 +351,7 @@ def test_main_configures_generation_for_trained_mtp(
 def test_main_materializes_video_contract_before_worker_setup(
     main_context: SimpleNamespace,
 ) -> None:
-    run_grpo_single_controller.main()
+    run_single_controller.main()
 
     main_context.materialize_video_config.assert_called_once_with(
         main_context.config.policy, main_context.config.data
@@ -368,7 +363,7 @@ def test_main_accepts_policy_without_draft_config(
 ) -> None:
     main_context.config.policy.pop("draft")
 
-    run_grpo_single_controller.main()
+    run_single_controller.main()
 
     main_context.configure_generation.assert_called_once_with(
         main_context.generation_config,
@@ -388,7 +383,7 @@ def test_main_preserves_generation_config_through_setup(
         lambda generation, *_args, **_kwargs: generation
     )
 
-    run_grpo_single_controller.main()
+    run_single_controller.main()
 
     config_for_setup = main_context.setup_single_controller.call_args.args[0]
     assert (
@@ -412,7 +407,7 @@ def test_main_passes_processor_for_vlm(
         entrypoint_utils, "setup_single_controller", setup_single_controller
     )
 
-    run_grpo_single_controller.main()
+    run_single_controller.main()
 
     get_tokenizer.assert_called_once_with(
         main_context.config.policy["tokenizer"], get_processor=True
@@ -423,13 +418,13 @@ def test_main_passes_processor_for_vlm(
 
 
 @pytest.mark.parametrize("entrypoint", _ENTRYPOINTS)
-def test_main_checks_single_controller_features(
+def test_main_validates_single_controller_config(
     entrypoint: ModuleType, main_context: SimpleNamespace
 ) -> None:
     entrypoint.main()
 
-    main_context.check_features.assert_called_once_with(
-        main_context.config, entrypoint=EntryPoint.SINGLE_CONTROLLER
+    main_context.validate.assert_called_once_with(
+        {}, entrypoint=EntryPoint.SINGLE_CONTROLLER, config_type=MasterConfig
     )
 
 
@@ -451,7 +446,7 @@ def test_main_line_buffers_driver_stdout(
 def test_training_main_builds_no_simulator_config(
     main_context: SimpleNamespace,
 ) -> None:
-    run_grpo_single_controller.main()
+    run_single_controller.main()
 
     assert main_context.setup_single_controller.call_args.kwargs["simulator"] is None
     main_context.apply_simulator_overrides.assert_not_called()
@@ -573,17 +568,17 @@ def test_simulator_entrypoint_defaults_to_the_shipped_simulator_config(
         "parse_args",
         lambda: (Namespace(config="sc.yaml", simulator_config=None), []),
     )
-    run_single_controller = MagicMock()
+    mock_run_single_controller = MagicMock()
     monkeypatch.setattr(
         run_single_controller_simulator,
         "run_single_controller",
-        run_single_controller,
+        mock_run_single_controller,
     )
 
     run_single_controller_simulator.main()
 
     simulator_config_path = Path(
-        run_single_controller.call_args.kwargs["simulator_config_path"]
+        mock_run_single_controller.call_args.kwargs["simulator_config_path"]
     )
     assert simulator_config_path.parts[-3:] == (
         "configs",
@@ -591,6 +586,6 @@ def test_simulator_entrypoint_defaults_to_the_shipped_simulator_config(
         "rollout_only.yaml",
     )
     assert simulator_config_path.is_file()
-    run_single_controller.assert_called_once_with(
+    mock_run_single_controller.assert_called_once_with(
         "sc.yaml", [], simulator_config_path=str(simulator_config_path)
     )

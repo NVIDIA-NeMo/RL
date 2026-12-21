@@ -49,6 +49,7 @@ from nemo_rl.data.captured_media import MediaCaptureRejected
 from nemo_rl.models.generation import gym_prompt
 from nemo_rl.models.generation.capture_context import SystemMessageReordered
 from nemo_rl.models.generation.gym_prompt import PreparedPrompt, RenderedPrompt
+from nemo_rl.models.generation.openai_server_utils import ThinkTagIds
 from nemo_rl.models.generation.prefix_recovery.restore import (
     _classify_restored_prefix_terminal,
     _restored_prefix_terminal_routes,
@@ -248,6 +249,7 @@ async def prepare_prompt(
     max_model_len: int,
     measure_only: bool,
     tokenizer: Any = None,
+    thinking_markers: ThinkTagIds | None = None,
     run_blocking: Callable[..., Awaitable[Any]] = asyncio.to_thread,
 ) -> PreparedPrompt:
     """:func:`~nemo_rl.models.generation.gym_prompt.prepare_prompt` with vLLM's clamp.
@@ -266,6 +268,7 @@ async def prepare_prompt(
         measure_only=measure_only,
         clamp_max_tokens=clamp_max_tokens,
         tokenizer=tokenizer,
+        thinking_markers=thinking_markers,
     )
 
 

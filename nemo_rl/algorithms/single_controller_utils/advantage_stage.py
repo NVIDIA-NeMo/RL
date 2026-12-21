@@ -41,6 +41,7 @@ import torch
 from nemo_rl.algorithms.advantage_estimator import (
     GeneralizedAdvantageEstimator,
     GRPOAdvantageEstimator,
+    ReinforcePlusPlusAdvantageEstimator,
     create_advantage_estimator,
 )
 from nemo_rl.algorithms.forest_utils.logical_advantage import (
@@ -61,6 +62,7 @@ from nemo_rl.algorithms.logits_sampling_utils import (
 )
 from nemo_rl.algorithms.loss.interfaces import (
     ObjectiveReduction,
+    RowOutputKind,
     make_objective_reduction,
 )
 from nemo_rl.algorithms.reward_functions import apply_reward_shaping
@@ -113,14 +115,17 @@ if TYPE_CHECKING:
 
 
 def validate_forest_estimator(estimator: Any, *, is_ppo: bool) -> None:
-    """Forest owners support the standard GRPO estimator and PPO's GAE."""
+    """Forest owners support GRPO, Reinforce++ with baseline, and PPO's GAE."""
     if is_ppo:
         supported = isinstance(estimator, GeneralizedAdvantageEstimator)
+    elif isinstance(estimator, ReinforcePlusPlusAdvantageEstimator):
+        supported = bool(estimator.minus_baseline and not estimator.use_kl_in_reward)
     else:
         supported = isinstance(estimator, GRPOAdvantageEstimator)
     if not supported:
         raise ValueError(
-            "Forest logical owners require the standard GRPO estimator or PPO's GAE"
+            "Forest logical owners require GRPO, Reinforce++ with "
+            "minus_baseline=True and use_kl_in_reward=False, or PPO's GAE"
         )
 
 
@@ -465,11 +470,78 @@ class AdvantageComputer:
             if config.train_data_dump_dir is not None
             else None
         )
+        # Rows this process dumped for _dumped_step, in add order, so the
+        # loss's per-row outputs can follow them once the step has trained.
+        self._dumped_step: Optional[int] = None
+        self._dumped_rows: list[tuple[KVBatchMeta, torch.Tensor]] = []
 
     def flush_train_data_dump(self) -> None:
         """Wait until this process's dump chunks are written (before the merge)."""
         if self._train_data_dump is not None:
             self._train_data_dump.flush()
+
+    async def dump_row_outputs(
+        self,
+        step: int,
+        kinds: dict[str, RowOutputKind],
+        untrained_sample_ids: set[str],
+    ) -> list[ChunkReceipt]:
+        """Add the loss's per-row outputs the policy workers wrote back to the rows dumped for ``step``.
+
+        Call after the step's optimizer update and before its rows are cleared.
+        Rows of a chunk consumed without a training forward get empty per-token
+        columns and NaN per-sample columns.
+
+        Args:
+            step: Optimizer step whose dumped rows trained.
+            kinds: The loss's declared outputs to add, by column name.
+            untrained_sample_ids: Rows of the chunks consumed without training.
+
+        Returns:
+            Receipts for the late chunks, to be passed on to finish_step.
+        """
+        assert self._train_data_dump is not None
+        dumped = self._dumped_rows if self._dumped_step == step else []
+        self._dumped_rows = []
+        receipts = []
+        for meta, input_lengths in dumped:
+            if untrained_sample_ids.isdisjoint(meta.sample_ids):
+                data = await call_data_plane(
+                    self._dp_client,
+                    "get_samples",
+                    sample_ids=meta.sample_ids,
+                    partition_id=meta.partition_id,
+                    select_fields=list(kinds),
+                )
+                columns = {name: tensor_field(data, name) for name in kinds}
+            else:
+                # A chunk trains whole or not at all.
+                assert untrained_sample_ids.issuperset(meta.sample_ids)
+                columns = {
+                    name: torch.zeros(len(meta.sample_ids), 0)
+                    if kind == "token"
+                    else torch.full((len(meta.sample_ids),), torch.nan)
+                    for name, kind in kinds.items()
+                }
+                input_lengths = torch.zeros_like(input_lengths)
+            receipts.append(
+                await asyncio.to_thread(
+                    self._train_data_dump.add_late_chunk,
+                    TrainChunk(
+                        step=step,
+                        sample_ids=list(meta.sample_ids),
+                        tags=None,
+                        input_lengths=input_lengths,
+                        sequences={
+                            k: v for k, v in columns.items() if kinds[k] == "token"
+                        },
+                        scalars={
+                            k: v for k, v in columns.items() if kinds[k] == "sample"
+                        },
+                    ),
+                )
+            )
+        return receipts
 
     async def run(self, request: AdvantageRequest) -> AdvantageOutcome:
         """Run one call's advantage stage and return its reduced results."""
@@ -767,8 +839,8 @@ class AdvantageComputer:
         # Value-model estimators (GAE) hand back the regression target alongside
         # the advantages; the group-relative ones return a bare tensor.
         returns: Optional[torch.Tensor] = None
-        # PPO runs GAE per physical row with its own values (below); GRPO
-        # computes one advantage per logical owner and fans it out.
+        # PPO runs GAE per physical row with its own values (below); the
+        # group-relative estimators compute one advantage per logical owner.
         if has_valid_training_tokens and owner_batch is not None and not cfg.is_ppo:
             rows = owner_batch.representative_rows
             owner_participation = torch.zeros_like(
@@ -782,6 +854,14 @@ class AdvantageComputer:
             owner_kwargs: dict[str, torch.Tensor] = {}
             if normalize_rows is not None:
                 owner_kwargs["normalize_rows"] = normalize_rows[rows]
+            if isinstance(
+                self._advantage_estimator, ReinforcePlusPlusAdvantageEstimator
+            ):
+                # A loss-masked owner can still vote in its group's baseline,
+                # but only surviving next-token targets weight global whitening.
+                owner_kwargs["normalization_mask"] = owner_batch.action_token_counts(
+                    mask[:, 1:]
+                ).unsqueeze(-1)
             owner_advantages = self._advantage_estimator.compute_advantage(
                 prompt_ids=owner_batch.group_ids,
                 rewards=rewards[rows],
@@ -794,7 +874,7 @@ class AdvantageComputer:
                 or not torch.isfinite(owner_advantages).all()
             ):
                 raise ValueError(
-                    "GRPO must return one finite advantage per Forest owner"
+                    "The estimator must return one finite advantage per Forest owner"
                 )
             # Clip one value per rollout before fanout, preserving zero values
             # for filtered owners and ownerless execution padding.
@@ -955,6 +1035,10 @@ class AdvantageComputer:
                     },
                 ),
             )
+            if self._dumped_step != request.train_step:
+                self._dumped_step = request.train_step
+                self._dumped_rows = []
+            self._dumped_rows.append((meta, tensor_field(data, INPUT_LENGTHS)))
             train_data_dump_s = time.perf_counter() - dump_started
 
         fields_to_put = {adv_cfg.output_field: advantages}

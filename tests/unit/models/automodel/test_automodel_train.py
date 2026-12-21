@@ -12,8 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
 from contextlib import nullcontext
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -26,7 +28,11 @@ except ImportError:
     pytest.skip("nemo_automodel not available", allow_module_level=True)
 
 from nemo_rl.algorithms.logits_sampling_utils import TrainingSamplingParams
-from nemo_rl.algorithms.loss.interfaces import LossInputType
+from nemo_rl.algorithms.loss.interfaces import (
+    CURR_LOGPROBS_KEY,
+    ROW_OUTPUTS_KEY,
+    LossInputType,
+)
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.models.automodel.data import (
     ProcessedInputs,
@@ -46,6 +52,7 @@ from nemo_rl.models.automodel.train import (
     forward_with_post_processing_fn,
     model_forward,
     prepare_model_forward,
+    scale_metrics_for_global_batches,
 )
 
 
@@ -1454,6 +1461,7 @@ class TestAutomodelForwardBackward:
         ]
         assert len(results) == 1
 
+    @pytest.mark.parametrize("replayed_token_layers", [0, 3], ids=["all_live", "mixed"])
     @patch("nemo_rl.models.automodel.train.microbatch_replay_context")
     @patch("nemo_rl.models.automodel.train.forward_with_post_processing_fn")
     @patch("nemo_rl.models.automodel.train.prepare_model_forward")
@@ -1467,8 +1475,14 @@ class TestAutomodelForwardBackward:
         base_cfg,
         mock_device_mesh,
         mock_cp_mesh,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        replayed_token_layers: int,
     ):
         """R3: activation-checkpoint recompute in backward must still see the routes."""
+        monkeypatch.setenv("NRL_R3_TRACE", "1")
+        monkeypatch.setenv("NRL_R3_TRACE_STEPS", "0")
+        monkeypatch.setenv("NRL_R3_TRACE_DIR", str(tmp_path))
         batch_size, seq_len = 2, 8
         input_ids = torch.randint(0, 100, (batch_size, seq_len))
         processed_mb = ProcessedMicrobatch(
@@ -1488,6 +1502,7 @@ class TestAutomodelForwardBackward:
         class ReplayContext:
             def __enter__(self):
                 events.append("replay_enter")
+                return torch.arange(seq_len).view(-1, 1, 1) >= replayed_token_layers
 
             def __exit__(self, *args):
                 events.append("replay_exit")
@@ -1501,10 +1516,11 @@ class TestAutomodelForwardBackward:
 
         mock_replay_context.return_value = ReplayContext()
         mock_forward.side_effect = forward
+        cp_sharder = MagicMock()
         mock_prepare_model_forward.return_value = PreparedModelForward(
             model_batch={"input_ids": input_ids},
-            cp_size=1,
-            cp_sharder=None,
+            cp_size=2,
+            cp_sharder=cp_sharder,
             model_context_factory=nullcontext,
         )
         gates = [object()]
@@ -1516,20 +1532,28 @@ class TestAutomodelForwardBackward:
                 loss_fn=mock_loss_fn,
                 cfg=base_cfg,
                 cp_mesh=mock_cp_mesh,
-                cp_size=1,
+                cp_size=2,
                 dp_size=1,
             ),
             device_mesh=mock_device_mesh,
             padding_token_id=0,
             autocast_context_factory=nullcontext,
             forward_only=False,
+            cp_size=2,
             global_valid_seqs=torch.tensor(batch_size),
             global_valid_toks=torch.tensor(batch_size * seq_len),
             router_replay_gates=gates,
         )
 
-        mock_replay_context.assert_called_once_with(gates, processed_mb)
+        mock_replay_context.assert_called_once_with(
+            gates, processed_mb, cp_sharder=cp_sharder
+        )
         assert events == ["replay_enter", "forward", "backward", "replay_exit"]
+        (trace,) = tmp_path.glob("*.jsonl")
+        record = json.loads(trace.read_text())
+        assert record["event"] == "router_replay_coverage"
+        assert record["stage"] == "train"
+        assert record["replayed_token_layers"] == replayed_token_layers
 
     def test_forward_backward_with_on_microbatch_start(
         self,
@@ -2484,3 +2508,13 @@ class TestAggregateTrainingStatistics:
 
         # Verify global_loss is on CPU
         assert metrics["global_loss"].device == torch.device("cpu")
+
+
+@pytest.mark.automodel
+def test_global_batch_scaling_skips_curr_logprob_rows():
+    rows = [torch.tensor([1.0, 2.0])]
+    metrics = {"loss": 4.0, ROW_OUTPUTS_KEY: {CURR_LOGPROBS_KEY: rows}}
+
+    scale_metrics_for_global_batches(metrics, num_global_batches=2)
+
+    assert metrics == {"loss": 2.0, ROW_OUTPUTS_KEY: {CURR_LOGPROBS_KEY: rows}}
