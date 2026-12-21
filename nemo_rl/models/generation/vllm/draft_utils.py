@@ -14,6 +14,7 @@
 """vLLM-side draft co-training helpers; vllm imports stay function-local."""
 
 import os
+from collections.abc import Mapping
 from typing import Any, Optional
 
 from nemo_rl.models.generation.vllm.speculator_runtime import SPECULATOR_TYPES
@@ -28,6 +29,8 @@ COTRAINED_SPECULATIVE_METHODS = SPECULATOR_TYPES
 # spawned vLLM executor workers, which import it for worker_extension_cls
 # before loading the model).
 DRAFT_DISABLE_MODULE_SHARING_ENV = "NRL_DRAFT_DISABLE_MODULE_SHARING"
+# Same mechanism for disable_draft_lm_head_sharing().
+DRAFT_DISABLE_LM_HEAD_SHARING_ENV = "NRL_DRAFT_DISABLE_LM_HEAD_SHARING"
 
 
 def draft_module_sharing_disable_required(config: dict[str, Any]) -> bool:
@@ -84,6 +87,30 @@ def disable_draft_module_sharing() -> None:
 
     eagle_utils._should_share = _never_share
     dflash_utils._should_share = _never_share
+
+
+def draft_lm_head_sharing_disable_required(config: Mapping[str, Any]) -> bool:
+    """Megatron refits the EAGLE head but shares the policy embedding."""
+    spec_cfg = config.get("vllm_kwargs", {}).get("speculative_config")
+    if spec_cfg is None:
+        return False
+    return (
+        spec_cfg.get("method") == "eagle3"
+        and bool(config.get("_draft_weights_from_refit"))
+        and not config.get("_draft_full_refit")
+    )
+
+
+def disable_draft_lm_head_sharing() -> None:
+    """Prevent refit from overwriting the policy head through a vLLM alias."""
+    from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
+
+    should_share = eagle_utils._should_share
+
+    def _share_all_but_lm_head(eagle: Any, flag: str, draft: Any, target: Any) -> bool:
+        return flag != "has_own_lm_head" and should_share(eagle, flag, draft, target)
+
+    eagle_utils._should_share = _share_all_but_lm_head
 
 
 # Incoming draft stream keys each drafter's loader intentionally skips. They
