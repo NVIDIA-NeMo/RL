@@ -15,7 +15,7 @@
 
 Regenerate the shared golden from vLLM on one GPU with::
 
-    NEMO_RL_GENERATE_PARITY_GOLDEN=1 uv run --extra vllm pytest \
+    NEMO_RL_GENERATE_PARITY_GOLDEN=1 uv run --project packages/vllm --group test pytest \
         tests/unit/models/generation/test_vllm_http_server_parity.py \
         -k test_parity -p no:randomly --vllm-only
 """

@@ -189,7 +189,7 @@ def test_venv_cache_distinguishes_build_inputs(
     venv_module.create_local_venv_on_each_node("uv run --extra nemo_gym", "gym")
     command = "uv run --extra nemo_gym"
     if changed_input == "command":
-        command = "uv run --extra vllm"
+        command = "uv run --extra mcore"
     elif changed_input == "directory":
         monkeypatch.setenv("NEMO_RL_VENV_DIR", str(tmp_path / "other"))
     else:
@@ -239,7 +239,7 @@ def test_create_local_venv_base_sync_lock_flag(
     try:
         with patch.object(venv_module.subprocess, "run") as mock_run:
             python_path = create_local_venv(
-                py_executable=f"uv run {expected_flag} --extra vllm",
+                py_executable=f"uv run {expected_flag} --extra mcore",
                 venv_name="lock_flag_check",
             )
     finally:

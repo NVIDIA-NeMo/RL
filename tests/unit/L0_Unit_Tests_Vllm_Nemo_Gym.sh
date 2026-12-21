@@ -17,7 +17,7 @@
 
 source "$(dirname "${BASH_SOURCE[0]}")/run_unit_shard_common.sh"
 
-uv run --extra vllm --extra nemo_gym --group test \
+uv run --project packages/vllm --extra nemo_gym --group test \
     bash -x ./tests/run_unit.sh "unit/" "${EXCLUDED_UNIT_TESTS[@]}" \
     --vllm-only --nemo-gym-only \
     --cov=nemo_rl --cov-report=term-missing --cov-report=json

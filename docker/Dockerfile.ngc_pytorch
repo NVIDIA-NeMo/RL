@@ -106,6 +106,7 @@ ENV CUDA_HOME=/usr/local/cuda
 
 # First copy only the dependency files
 COPY --from=nemo-rl pyproject.toml uv.lock ./
+COPY --from=nemo-rl packages/vllm/pyproject.toml packages/vllm/uv.lock ./packages/vllm/
 COPY --from=nemo-rl --link 3rdparty/ ./3rdparty/
 
 
@@ -123,7 +124,8 @@ apt-get update
 apt-get install -y --no-install-recommends libnvidia-ml-dev
 # Ensure nvshmem is installed before building DeepEP
 uv sync --link-mode symlink --locked --inexact --no-install-project $UV_NO_INSTALL_PACKAGES
-uv sync --link-mode symlink --locked --inexact --extra vllm --no-install-project $UV_NO_INSTALL_PACKAGES
+# vLLM's own uv project (packages/vllm); nemo-rl itself is installed later, as for the root.
+uv sync --link-mode symlink --locked --inexact --directory packages/vllm --no-install-package nemo-rl $UV_NO_INSTALL_PACKAGES
 uv sync --link-mode symlink --locked --inexact --extra mcore --no-install-project $UV_NO_INSTALL_PACKAGES
 uv sync --link-mode symlink --locked --inexact --extra automodel --no-install-project $UV_NO_INSTALL_PACKAGES
 uv sync --link-mode symlink --locked --inexact --extra modelopt --no-install-project $UV_NO_INSTALL_PACKAGES

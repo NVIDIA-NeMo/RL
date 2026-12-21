@@ -11,11 +11,11 @@ Clone your vLLM fork and build it using the provided script. For example:
 # Usage: bash tools/build-custom-vllm.sh <GIT_URL> <GIT_REF> <VLLM_PRECOMPILED_WHEEL_LOCATION>
 bash tools/build-custom-vllm.sh https://github.com/terrykong/vllm.git terryk/demo-custom-vllm https://wheels.vllm.ai/862f2ef893d9751db0a92bd2d4ae0e3d9677872f/vllm-1.0.0.dev-cp38-abi3-manylinux1_x86_64.whl
 
-# [INFO] pyproject.toml updated. NeMo RL is now configured to use the local vLLM at 3rdparty/vllm.
+# [INFO] packages/vllm/pyproject.toml updated. NeMo RL's vLLM workers now use the local vLLM at 3rdparty/vllm.
 # [INFO] Verify this new vllm version by running:
 #
 # VLLM_PRECOMPILED_WHEEL_LOCATION=http://.....whl \
-#   uv run --extra vllm vllm serve Qwen/Qwen3-0.6B
+#   uv run --project packages/vllm vllm serve Qwen/Qwen3-0.6B
 #
 # [INFO] For more information on this custom install, visit https://github.com/NVIDIA-NeMo/RL/blob/main/docs/guides/use-custom-vllm.md
 # [IMPORTANT] Remember to set the shell variable 'VLLM_PRECOMPILED_WHEEL_LOCATION' when running NeMo RL apps with this custom vLLM to avoid re-compiling.
@@ -32,7 +32,7 @@ Make sure to add the updated `pyproject.toml` and `uv.lock` to version control s
 ## Verify Your Custom vLLM in Isolation
 Test your setup to ensure your custom vLLM is being used:
 ```sh
-uv run --extra vllm python -c 'import vllm; print(f"Successfully imported vLLM version: {vllm.__version__}")'
+uv run --project packages/vllm python -c 'import vllm; print(f"Successfully imported vLLM version: {vllm.__version__}")'
 # Uninstalled 1 package in 1ms
 # Installed 1 package in 2ms
 # Hi! If you see this, you're using a custom version of vLLM for the purposes of this tutorial
@@ -51,7 +51,7 @@ To ensure the custom vLLM install is setup properly in NeMo RL applications, alw
 export VLLM_PRECOMPILED_WHEEL_LOCATION=https://wheels.vllm.ai/862f2ef893d9751db0a92bd2d4ae0e3d9677872f/vllm-1.0.0.dev-cp38-abi3-manylinux1_x86_64.whl
 # Ensures worker venvs are rebuilt to use the custom vLLM. Otherwise it may use the cached version in cached venvs
 export NRL_FORCE_REBUILD_VENVS=true
-# This isn't necessary if you only do `uv run foobar.py`, but may be needed if you switching between optional extras `uv run --extra vllm foobar.py`. If you are unsure if you need this, it's safer to include it.
+# This isn't necessary if you only do `uv run foobar.py`, but may be needed if you switch between projects or extras, e.g. `uv run --project packages/vllm foobar.py`. If you are unsure if you need this, it's safer to include it.
 uv pip install setuptools_scm
 ```
 

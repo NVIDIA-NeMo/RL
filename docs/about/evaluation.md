@@ -20,7 +20,7 @@ The following example evaluates a model on AIME24.
 This example requires:
 
 - A Linux system with an NVIDIA GPU supported by vLLM.
-- A NeMo RL checkout with submodules, set up as in the [installation guide](installation.md). The commands below run through `uv run`: `--extra nemo_gym` provides the `gym` command and `--extra vllm` provides `vllm serve`.
+- A NeMo RL checkout with submodules, set up as in the [installation guide](installation.md). The commands below run through `uv run`: `--extra nemo_gym` provides the `gym` command and `--project packages/vllm` provides `vllm serve`.
 - Network access to download the public model and AIME dataset from Hugging Face.
 
 To evaluate a NeMo RL checkpoint that is not in Hugging Face format, convert it first:
@@ -34,7 +34,7 @@ The example below uses a public Hugging Face model directly.
 Start a vLLM server with the model or converted checkpoint you want to evaluate. This example uses Qwen2.5-Math-1.5B-Instruct:
 
 ```bash
-uv run --extra vllm vllm serve Qwen/Qwen2.5-Math-1.5B-Instruct \
+uv run --project packages/vllm vllm serve Qwen/Qwen2.5-Math-1.5B-Instruct \
     --host 0.0.0.0 \
     --port 10240
 ```

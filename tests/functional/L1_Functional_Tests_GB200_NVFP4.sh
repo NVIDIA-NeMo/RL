@@ -21,7 +21,7 @@ PROJECT_ROOT=$(realpath ${SCRIPT_DIR}/../..)
 cd ${PROJECT_ROOT}
 
 # Blackwell-only unit test: the H100 unit lanes skip it.
-time uv run --extra vllm pytest -q --vllm-only \
+time uv run --project packages/vllm --group test pytest -q --vllm-only \
     tests/unit/models/generation/test_vllm_nvfp4_pertoken_gpu.py
 
 cd ${PROJECT_ROOT}/tests

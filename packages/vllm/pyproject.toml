@@ -1,9 +1,13 @@
 # The vLLM generation backend as its own uv project.
 #
 # NeMo RL starts vLLM workers (nemo_rl/distributed/actor_environments.py) in a venv
-# built from this file and its uv.lock, not from the root project's extras. Change
+# built from this file and its uv.lock; the root project has no vllm extra. Change
 # the vLLM version here and re-lock only this project; the root lock and every
 # other worker's venv stay as they are.
+#
+# To run something with vLLM, use this project instead of the root:
+#   uv run --project packages/vllm python my_script.py
+#   uv run --project packages/vllm --group test pytest ... --vllm-only
 #
 # Depends on the core nemo-rl project by path, so a change to the core's
 # dependencies needs this lock refreshed too:
@@ -71,6 +75,17 @@ dependencies = [
 nemo_gym = ["nemo_gym"]
 # ModelOpt quantization-aware vLLM workers.
 modelopt = ["nvidia-modelopt"]
+
+[dependency-groups]
+# The root project's test group, for running vLLM tests in this environment.
+test = [
+  "pytest>=8.4.2",
+  "pytest-timeout",
+  "pytest-cov",
+  "pytest-asyncio",
+  "pytest-testmon",
+  "pytest-shard",
+]
 
 [tool.uv]
 # A dependency set, not an installable package.
@@ -219,7 +234,9 @@ nemo-lens = { git = "https://github.com/NVIDIA-NeMo/Lens.git", rev = "4d045c0318
 nvidia-modelopt = { git = "https://github.com/NVIDIA/Model-Optimizer", rev = "4bfb2a595cfea5d62f132b56b540912505098e5f" }
 torch = { index = "pytorch-cu130" }
 triton = { index = "pytorch-cu130" }
-# The vLLM wheels are built against PyPI's torchvision, as in the root's vllm extra.
+# vLLM 0.35 needs torchvision 0.29.2, which the cu130 index does not carry. The PyPI
+# 0.29.2 wheel is built for CUDA 13 against torch's stable ABI (it bundles
+# libcudart.so.13), so it runs on torch 2.14.0+cu130.
 torchvision = { index = "pypi" }
 flashinfer-cubin = { index = "flashinfer" }
 flashinfer-jit-cache = { index = "flashinfer-cu130" }

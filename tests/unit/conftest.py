@@ -166,7 +166,7 @@ def pytest_collection_modifyitems(config, items):
         except ImportError:
             raise ImportError(
                 "Cannot run vllm tests: vllm is not available.\n"
-                "Please run tests with: uv run --extra vllm --group test pytest ..."
+                "Please run tests with: uv run --project packages/vllm --group test pytest ..."
             )
         # Include only vllm tests
         new_items = [item for item in new_items if item.get_closest_marker("vllm")]

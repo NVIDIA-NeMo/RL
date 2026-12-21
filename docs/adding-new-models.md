@@ -133,7 +133,7 @@ Test if a new model respects the `max_model_len` passed to vllm:
 
 ```sh
 # Run that is expected to pass
-uv run --extra vllm tools/model_diagnostics/1.max_model_len_respected.py Qwen/Qwen2.5-1.5B
+uv run --project packages/vllm tools/model_diagnostics/1.max_model_len_respected.py Qwen/Qwen2.5-1.5B
 # ...
 # Prompt tokens: 8
 # Generated tokens: 12
@@ -147,7 +147,7 @@ Test that vLLM yields near-identical token log-probabilities when comparing deco
 
 ```sh
 # Run that is expected to pass
-uv run --extra vllm tools/model_diagnostics/2.long_generation_decode_vs_prefill.py --model Qwen/Qwen2.5-1.5B
+uv run --project packages/vllm tools/model_diagnostics/2.long_generation_decode_vs_prefill.py --model Qwen/Qwen2.5-1.5B
 # ...
 # [Qwen/Qwen2.5-1.5B] ALL GOOD!
 ```
@@ -225,7 +225,7 @@ Tests vLLM precision compilation by comparing log probabilities across different
 
 ```sh
 # Example run
-uv run --extra vllm tools/model_diagnostics/4.vllm_precision_compilation_test.py --model deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B
+uv run --project packages/vllm tools/model_diagnostics/4.vllm_precision_compilation_test.py --model deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B
 
 # Typical output shows mixed results:
 # Eager and cuda graph mode lps: FAILED - Arrays are different
@@ -396,10 +396,10 @@ Checks that vLLM returns a routed-experts record for **every** generated route, 
 
 ```sh
 # Baseline — expect num_failures: 0
-uv run --extra vllm tools/model_diagnostics/6.vllm_routed_experts_completeness.py Qwen/Qwen3-30B-A3B
+uv run --project packages/vllm tools/model_diagnostics/6.vllm_routed_experts_completeness.py Qwen/Qwen3-30B-A3B
 
 # Also split long prompts across steps (chunked prefill)
-uv run --extra vllm tools/model_diagnostics/6.vllm_routed_experts_completeness.py \
+uv run --project packages/vllm tools/model_diagnostics/6.vllm_routed_experts_completeness.py \
     Qwen/Qwen3-30B-A3B --enable-chunked-prefill
 ```
 

@@ -103,7 +103,7 @@ class PY_EXECUTABLES:
     # ray_actor_environment_registry.py). It carries nemo_gym so the worker can
     # host Gym's token capture (token_capture.enabled) without swapping the
     # worker's env at runtime: worker venvs are cached by actor class name, so
-    # a venv prebuilt with plain `--extra vllm` would be reused as-is and the
+    # a venv prebuilt without the nemo_gym extra would be reused as-is and the
     # nemo_gym import would fail.
     VLLM_GYM = (
         f"uv run {_uv_lock} --extra nemo_gym "

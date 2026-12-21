@@ -197,7 +197,7 @@ Each vLLM update should also print:
 Use `tools/refit_verifier.py` for a refit correctness smoke test:
 
 ```sh
-uv run --extra mcore --extra vllm python tools/refit_verifier.py \
+uv run --extra mcore python tools/refit_verifier.py \
   --model_name /path/to/model \
   --tp_size 1 \
   --ep_size 1 \

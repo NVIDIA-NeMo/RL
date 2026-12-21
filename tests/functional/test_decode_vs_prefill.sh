@@ -23,7 +23,7 @@ else
     GPU_MEM_UTIL=0.8
 fi
 
-uv run --extra vllm coverage run -a --data-file="$PROJECT_ROOT/tests/.coverage" --source="$PROJECT_ROOT/nemo_rl" \
+uv run --project packages/vllm coverage run -a --data-file="$PROJECT_ROOT/tests/.coverage" --source="$PROJECT_ROOT/nemo_rl" \
     tools/model_diagnostics/2.long_generation_decode_vs_prefill.py \
     --model nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-Base-BF16 \
     --prompts arc \

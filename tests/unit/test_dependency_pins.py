@@ -114,24 +114,45 @@ def test_transformer_engine_metadata_matches_megatron_lm() -> None:
     )
 
 
+# Every lock NeMo RL ships: the root's and each backend project's (packages/<backend>).
+LOCKFILES = ["uv.lock", "packages/vllm/uv.lock"]
+
+
+@pytest.mark.parametrize("lockfile", LOCKFILES)
 @pytest.mark.parametrize("package", ["av", "opencv-python-headless", "pynvvideocodec"])
-def test_royalty_sensitive_codecs_are_excluded(package: str) -> None:
-    lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text())
+def test_royalty_sensitive_codecs_are_excluded(package: str, lockfile: str) -> None:
+    """Each lock's own pyproject.toml excludes the codec, and the lock never resolves it.
+
+    uv records an override in the lock only while something still requires the package
+    (pynvvideocodec, for one, only reaches us through vLLM), so the declaration is
+    checked in pyproject.toml and any recorded override must carry the same marker.
+    """
     canonical_name = canonicalize_name(package)
-    overrides = [
+    pyproject = (REPO_ROOT / lockfile).with_name("pyproject.toml")
+    declared = [
+        Requirement(override)
+        for override in tomllib.loads(pyproject.read_text())["tool"]["uv"][
+            "override-dependencies"
+        ]
+        if isinstance(override, str)
+        and canonicalize_name(Requirement(override).name) == canonical_name
+    ]
+    assert len(declared) == 1, (
+        f"expected exactly one override for {package} in {pyproject.relative_to(REPO_ROOT)}"
+    )
+    assert str(declared[0].marker) == 'sys_platform == "never"'
+
+    lock = tomllib.loads((REPO_ROOT / lockfile).read_text())
+    recorded = [
         override
-        for override in lock["manifest"]["overrides"]
+        for override in lock["manifest"].get("overrides", [])
         if "name" in override and canonicalize_name(override["name"]) == canonical_name
     ]
-
-    assert len(overrides) == 1, (
-        f"expected exactly one uv.lock override for {package}, got {overrides}"
-    )
-    assert overrides[0].get("marker") == "sys_platform == 'never'"
+    assert all(o.get("marker") == "sys_platform == 'never'" for o in recorded), recorded
     assert all(
         canonicalize_name(locked_package["name"]) != canonical_name
         for locked_package in lock["package"]
-    ), f"{package} must not be resolved in uv.lock"
+    ), f"{package} must not be resolved in {lockfile}"
 
 
 @pytest.mark.parametrize(
@@ -205,3 +226,17 @@ def test_trtllm_rl_workarounds_are_still_needed() -> None:
         "NVIDIA/TensorRT-LLM#20095 is in the new ref (#5662)\n"
         "2. the glmMegakernel.cu CUDART_VERSION guard in tools/build-custom-trtllm.sh"
     )
+
+
+def test_backend_projects_require_the_root_uv_version() -> None:
+    """A backend project is locked by the same uv as the root, or its lock drifts."""
+
+    def required(pyproject: Path) -> str:
+        return tomllib.loads(pyproject.read_text())["tool"]["uv"]["required-version"]
+
+    root = required(REPO_ROOT / "pyproject.toml")
+    for project in sorted((REPO_ROOT / "packages").glob("*/pyproject.toml")):
+        assert required(project) == root, (
+            f"{project.relative_to(REPO_ROOT)} requires uv '{required(project)}', but the "
+            f"root requires '{root}'"
+        )

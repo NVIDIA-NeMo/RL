@@ -19,9 +19,9 @@
 # the unit tests (tests/unit/weight_sync/test_nccl_reshard_utils.py and
 # tests/unit/models/generation/test_nccl_reshard_backend.py).
 #
-# Requires the mcore + vllm extras and a 2-GPU allocation (the functional CI
-# runner), e.g.:
-#   uv run --extra mcore --extra vllm bash tests/functional/grpo_nccl_reshard_refit.sh
+# Requires a 2-GPU allocation (the functional CI runner); the Megatron and vLLM
+# workers get their own venvs from the actor registry, e.g.:
+#   uv run --no-sync bash tests/functional/grpo_nccl_reshard_refit.sh
 
 SCRIPT_DIR=$( cd -- "$( dirname -- "${BASH_SOURCE[0]}" )" &> /dev/null && pwd)
 PROJECT_ROOT=$(realpath $SCRIPT_DIR/../..)

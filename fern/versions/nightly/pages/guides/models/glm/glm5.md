@@ -40,7 +40,7 @@ Use the Megatron submodule and dependency lock recorded by the NeMo RL revision 
 
 ```bash
 git submodule update --init --recursive
-uv sync --locked --extra mcore --extra vllm
+uv sync --locked --extra mcore
 ```
 
 See the [installation guide](/about/installation) for container and bare-metal setup details.

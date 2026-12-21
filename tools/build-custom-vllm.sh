@@ -100,28 +100,27 @@ if [[ -n "$UV_PROJECT_ENVIRONMENT" ]]; then
     # If we do not set this then uv pip install commands will fail
     export VIRTUAL_ENV=$UV_PROJECT_ENVIRONMENT
 fi
-# Use tomlkit via uv to idempotently update pyproject.toml
+# Use tomlkit via uv to idempotently update vLLM's own uv project, packages/vllm.
 uv run --no-project --with tomlkit python - <<'PY'
 from pathlib import Path
 from tomlkit import parse, dumps, inline_table
 
-pyproject_path = Path("pyproject.toml")
+pyproject_path = Path("packages/vllm/pyproject.toml")
 text = pyproject_path.read_text()
 doc = parse(text)
 
-# 1) Ensure setuptools_scm in [project].dependencies
+# 1) Ensure setuptools_scm in [project].dependencies (vLLM builds from source here)
 project = doc.get("project")
 if project is None:
-    raise SystemExit("[ERROR] Missing [project] in pyproject.toml")
+    raise SystemExit("[ERROR] Missing [project] in packages/vllm/pyproject.toml")
 
 deps = project.get("dependencies")
 
 if not any(x.startswith("setuptools_scm") for x in deps):
     deps.append("setuptools_scm")
 
-# 2) Update [project.optional-dependencies].vllm: unpin vllm==... -> vllm
-opt = project.get("optional-dependencies")
-vllm_list = opt["vllm"]
+# 2) Update [project].dependencies: unpin vllm==... -> vllm
+vllm_list = deps
 # Remove any pinned vllm==...
 keep_items = []
 has_unpinned_vllm = False
@@ -138,12 +137,12 @@ vllm_list.clear()
 for it in keep_items:
     vllm_list.append(it)
 
-# 3) Add [tool.uv.sources].vllm = { path = "3rdparty/vllm", editable = true }
+# 3) Add [tool.uv.sources].vllm, relative to packages/vllm
 tool = doc.setdefault("tool", {})
 uv = tool.setdefault("uv", {})
 sources = uv.setdefault("sources", {})
 desired = inline_table()
-desired.update({"path": "3rdparty/vllm", "editable": True})
+desired.update({"path": "../../3rdparty/vllm", "editable": True})
 sources["vllm"] = desired
 
 # 4) Ensure [tool.uv].no-build-isolation-package includes "vllm"
@@ -153,12 +152,12 @@ if "vllm" not in nbip_strs:
     nbip.append("vllm")
 
 pyproject_path.write_text(dumps(doc))
-print("[INFO] Updated pyproject.toml for local vLLM.")
+print("[INFO] Updated packages/vllm/pyproject.toml for local vLLM.")
 PY
 
-# Ensure build deps and re-lock
+# Ensure build deps and re-lock vLLM's project (the root lock does not include vLLM)
 uv pip install setuptools_scm
-uv lock
+uv lock --directory packages/vllm
 
 # Write to a file that a docker build will use to set the necessary env vars
 cat <<EOF >$BUILD_DIR/nemo-rl.env
@@ -167,11 +166,11 @@ export VLLM_PRECOMPILED_WHEEL_LOCATION=$VLLM_PRECOMPILED_WHEEL_LOCATION
 EOF
 
 cat <<EOF
-[INFO] pyproject.toml updated. NeMo RL is now configured to use the local vLLM at 3rdparty/vllm.
+[INFO] packages/vllm/pyproject.toml updated. NeMo RL's vLLM workers now use the local vLLM at 3rdparty/vllm.
 [INFO] Verify this new vllm version by running:
 
 VLLM_PRECOMPILED_WHEEL_LOCATION=$VLLM_PRECOMPILED_WHEEL_LOCATION \\
-  uv run --extra vllm vllm serve Qwen/Qwen3-0.6B
+  uv run --project packages/vllm vllm serve Qwen/Qwen3-0.6B
 
 [INFO] For more information on this custom install, visit https://github.com/NVIDIA-NeMo/RL/blob/main/docs/guides/use-custom-vllm.md
 [IMPORTANT] Remember to set the shell variable 'VLLM_PRECOMPILED_WHEEL_LOCATION' when running NeMo RL apps with this custom vLLM to avoid re-compiling.

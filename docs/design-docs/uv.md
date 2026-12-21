@@ -53,11 +53,23 @@ class PY_EXECUTABLES:
     # Use NeMo RL direct dependencies.
     BASE = "uv run --locked"
 
-    # Use NeMo RL direct dependencies and vllm.
-    VLLM = "uv run --locked --extra vllm"
+    # vLLM's own uv project (packages/vllm), not a root extra.
+    VLLM = "uv run --locked --directory packages/vllm"
 ```
 
 To ensure consistent dependencies between actors, we run with `--locked` to make sure the dependencies are consistent with the contents of `uv.lock`.
+
+### Backend projects
+
+A generation backend can also have its own uv project under `packages/<backend>`, with
+its own `pyproject.toml` and `uv.lock` that depend on the core `nemo-rl` by path. vLLM
+works this way: its workers are registered as `UvProject("packages/vllm", ...)` in
+`nemo_rl/distributed/actor_environments.py`, so their venvs are built from
+`packages/vllm/uv.lock` instead of a root extra. To change the vLLM version, edit
+`packages/vllm/pyproject.toml` and run `uv lock --directory packages/vllm`; the root lock
+does not change. To run something with vLLM directly, use
+`uv run --project packages/vllm ...`. A change to the core's dependencies needs that lock
+refreshed too.
 
 Setting the `NEMO_RL_PY_EXECUTABLES_SYSTEM=1` environment variable rewrites every `uv run` command in `PY_EXECUTABLES` — not only the ones shown here — to `SYSTEM`, so all actors launch on the driver's interpreter and no per-actor venv is created. Use it only in an environment where every actor's dependencies are already installed, such as a single-environment container image.
 

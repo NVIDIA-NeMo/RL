@@ -367,9 +367,8 @@ apt-get update
 apt-get install -y --no-install-recommends libnvidia-ml-dev
 # Everything is hardlinked against the uv cache; this layer holds exactly one real copy of every wheel.
 UV_LINK_MODE=hardlink uv sync --frozen --no-install-project
-if [[ -z "${SKIP_VLLM_BUILD:-}" ]]; then
-    UV_LINK_MODE=hardlink uv sync --frozen --extra vllm --no-install-project
-fi
+# vLLM is not a root extra: the worker-venv prefetch below syncs packages/vllm/uv.lock
+# (and honors SKIP_VLLM_BUILD), which warms the cache with vLLM's wheels.
 if [[ -z "${SKIP_SGLANG_BUILD:-}" ]]; then
     UV_LINK_MODE=hardlink uv sync --frozen --extra sglang --no-install-project
 fi
@@ -789,7 +788,7 @@ export TRTLLM_REQUIRE_CACHED_WHEEL=1
 # dependency layer's cache from this layer would make overlayfs copy every wheel up.
 # Build exactly the venvs phase 1 built, by name. Re-deriving the list here would
 # mean filtering on the actor name again, which cannot tell that e.g.
-# AsyncTrajectoryCollector needs the vLLM extra -- so under SKIP_VLLM_BUILD the two
+# AsyncTrajectoryCollector is built from packages/vllm -- so under SKIP_VLLM_BUILD the two
 # passes would disagree and this layer would build three venvs the dependency layer
 # deliberately skipped. prefetch_venvs.py matches these positionally as substrings,
 # and a full FQN matches only itself.

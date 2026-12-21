@@ -82,7 +82,7 @@ The resolve is in the engine, not the frontend, because the check needs the engi
 
 ## Dependency coupling
 
-The vLLM workers' venv (the `vllm` extra) carries the released `ai-dynamo` and `ai-dynamo-runtime` wheels, never `ai-dynamo[vllm]`. NeMo RL imports only the Dynamo modules `tests/unit/models/generation/test_dynamo_vllm_decoupling.py` lists: the backend SDK and `dynamo.llm`, neither of which imports vLLM.
+The vLLM workers' venv (built from `packages/vllm`) carries the released `ai-dynamo` and `ai-dynamo-runtime` wheels, never `ai-dynamo[vllm]`. NeMo RL imports only the Dynamo modules `tests/unit/models/generation/test_dynamo_vllm_decoupling.py` lists: the backend SDK and `dynamo.llm`, neither of which imports vLLM.
 
 What a Dynamo upgrade has to re-check:
 - the `dynamo.common.backend` contract (`LLMEngine`, `Worker`, `WorkerConfig`, publisher and logprob helpers);
