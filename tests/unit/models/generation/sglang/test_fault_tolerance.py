@@ -609,15 +609,21 @@ def test_fault_tolerance_hooks_start_and_stop_the_monitor(
     assert bound_to == []
     assert gen._health_monitor is None
 
+    gen = _make_generation(None)
     ft_block["use_fault_tolerance"] = True
+    gen.sglang_cfg = {"sglang_cfg": {"sglang_fault_tolerance_config": ft_block}}
+    gen.start_fault_tolerance()
     gen.start_fault_tolerance()
     monitor = gen._health_monitor
     assert bound_to == [gen]
     gen.stop_fault_tolerance()
     gen.stop_fault_tolerance()
+    with pytest.raises(RuntimeError, match="already stopped"):
+        gen.start_fault_tolerance()
 
     assert monitor.events == ["start", "stop", "shutdown_restarted_engines"]
     assert gen._health_monitor is None
+    assert bound_to == [gen]
 
 
 def test_monitor_uses_config_model_defaults() -> None:

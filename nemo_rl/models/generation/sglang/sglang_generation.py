@@ -584,12 +584,20 @@ class SGLangGeneration(GenerationInterface):
 
         The constructor calls this. On the SingleController, setup stops the
         driver's monitor and the controller actor starts one on its copy, since
-        that copy runs the refits that restart engines.
+        that copy runs the refits that restart engines. A second call is a no-op.
         """
         fault_tolerance_config = SGLangFaultToleranceConfig.model_validate(
             self.sglang_cfg["sglang_cfg"]["sglang_fault_tolerance_config"]
         )
         if fault_tolerance_config.use_fault_tolerance:
+            if self._health_monitor is not None:
+                return
+            # A stopped handle starts no engine, so its monitor could not replace one.
+            if self._closing:
+                raise RuntimeError(
+                    "Fault tolerance has already stopped on this SGLangGeneration "
+                    "handle; start it on a new copy of the handle instead."
+                )
             monitor = RolloutHealthMonitor(self, fault_tolerance_config)
             monitor.start()
             self._health_monitor = monitor
