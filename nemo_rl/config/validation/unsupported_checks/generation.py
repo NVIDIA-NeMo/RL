@@ -131,7 +131,6 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             generation["colocated"]["enabled"]
             or not megatron_enabled
             or vllm.get("precision") == "fp8"
-            or kv_cache_dtype.startswith("fp8")
             or generation.get("quant_cfg")
             or generation.get("real_quant")
         ):

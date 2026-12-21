@@ -985,7 +985,7 @@ def setup(
         else:
             # train, inference, and reward model are all on different nodes
             if enable_opd_teachers:
-                assert inference_nodes > 0, (
+                assert inference_nodes is not None and inference_nodes > 0, (
                     "policy.generation.colocated.resources.num_nodes must be > 0 "
                     "when cluster.num_nodes > 1 and inference is non-colocated, "
                     f"but got {inference_nodes}."

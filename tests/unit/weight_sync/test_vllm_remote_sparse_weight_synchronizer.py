@@ -154,11 +154,6 @@ def test_reject_unknown_refit_transport():
             {},
             "refit_prequantize requires",
         ),
-        (
-            {"vllm_cfg": {"precision": "fp8", "kv_cache_dtype": "fp8_e4m3"}},
-            {},
-            "refit_transport=vllm_s3_sparse",
-        ),
     ],
 )
 def test_validate_remote_sparse_refit_rejects_unsupported_scope(
