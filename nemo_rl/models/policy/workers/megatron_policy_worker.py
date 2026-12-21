@@ -5254,6 +5254,13 @@ class MegatronPolicyWorkerImpl(
                             f"Invalid device: {device}. Only strings 'cpu' and 'cuda' are supported."
                         )
 
+    @torch.no_grad()
+    def export_hf_checkpoint(self, path: str) -> None:
+        """Export the current policy from all ranks for a vLLM disk refit."""
+        self.megatron_bridge.save_hf_pretrained(
+            [self.model], path, show_progress=False, weight_dtype=torch.bfloat16
+        )
+
     def save_checkpoint(
         self,
         weights_path: str,

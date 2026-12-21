@@ -113,6 +113,22 @@ def create_weight_synchronizer(
             f"Supported backends: {sorted(_SUPPORTED_BACKENDS)}"
         )
 
+    if generation_backend == VLLM_BACKEND:
+        from nemo_rl.models.generation.dynamo.external_generation import (
+            ExternalDynamoGeneration,
+        )
+
+        if isinstance(generation, ExternalDynamoGeneration):
+            from nemo_rl.weight_sync.external_dynamo_weight_synchronizer import (
+                ExternalDynamoWeightSynchronizer,
+            )
+
+            return ExternalDynamoWeightSynchronizer(
+                policy=policy,
+                workers=generation.workers,
+                checkpoint_dir=generation.external.checkpoint_dir,
+            )
+
     offload_policy_before_refit = policy.cfg["offload_policy_before_refit"]
 
     # Megatron owns its refit selectors (including "mcore"); the vLLM-oriented

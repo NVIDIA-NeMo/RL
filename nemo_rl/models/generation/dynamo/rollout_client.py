@@ -17,6 +17,8 @@
 import asyncio
 import json
 import logging
+import math
+from dataclasses import dataclass
 from typing import Any, Optional
 
 import aiohttp
@@ -136,10 +138,10 @@ def parse_rollout_response(response: dict[str, Any], *, url: str) -> dict[str, A
     return engine_data
 
 
-async def post_rollout(
+async def post_completion(
     url: str, payload: dict[str, Any], timeout_s: float | None
 ) -> dict[str, Any]:
-    """POST one rollout, retrying transient errors; returns its ``engine_data``."""
+    """POST a completion, retrying transient infrastructure failures."""
     response: dict[str, Any] = {}
     for attempt in range(1, _HTTP_MAX_ATTEMPTS + 1):
         response = await _post_json(url, payload, timeout_s)
@@ -160,4 +162,79 @@ async def post_rollout(
             "For longer sequences, increase "
             "policy.generation.dynamo_cfg.request_timeout_s, or set it to null."
         )
-    return parse_rollout_response(response, url=url)
+    if response.get("status") == "error":
+        raise RuntimeError(
+            f"Dynamo rollout request to {url} failed: {_format_error(response)}"
+        )
+    return response
+
+
+async def post_rollout(
+    url: str, payload: dict[str, Any], timeout_s: float | None
+) -> dict[str, Any]:
+    """POST one managed rollout and return its engine_data."""
+    return parse_rollout_response(
+        await post_completion(url, payload, timeout_s), url=url
+    )
+
+
+@dataclass(frozen=True)
+class ExternalRollout:
+    token_ids: list[int]
+    logprobs: list[float]
+    truncated: bool
+    worker_id: int | None
+
+
+def parse_external_rollout_response(
+    response: dict[str, Any], *, model: str, prompt_token_ids: list[int]
+) -> ExternalRollout:
+    """Read the token IDs and selected logprobs from one public completion."""
+    if response.get("model") != model:
+        raise RuntimeError(
+            f"Dynamo returned a different rollout model: {response.get('model')!r}"
+        )
+    nvext = response.get("nvext")
+    if not isinstance(nvext, dict) or nvext.get("prompt_token_ids") != prompt_token_ids:
+        raise RuntimeError("Dynamo returned missing or different prompt token IDs")
+    tokens = nvext.get("completion_token_ids")
+    if not isinstance(tokens, list) or any(
+        type(token) is not int or token < 0 for token in tokens
+    ):
+        raise RuntimeError("Dynamo returned invalid or missing completion token IDs")
+    choices = response.get("choices")
+    if (
+        not isinstance(choices, list)
+        or len(choices) != 1
+        or not isinstance(choices[0], dict)
+    ):
+        raise RuntimeError("Dynamo must return exactly one rollout choice")
+    choice = choices[0]
+    reason = choice.get("finish_reason")
+    if reason not in ("stop", "length"):
+        raise RuntimeError(f"Dynamo returned an unsupported finish reason: {reason!r}")
+    choice_logprobs = choice.get("logprobs")
+    logprobs = (
+        choice_logprobs.get("token_logprobs")
+        if isinstance(choice_logprobs, dict)
+        else None
+    )
+    if (
+        not isinstance(logprobs, list)
+        or len(logprobs) != len(tokens)
+        or any(
+            type(value) not in (int, float) or not math.isfinite(value)
+            for value in logprobs
+        )
+    ):
+        raise RuntimeError(
+            "Dynamo rollout token IDs and selected logprobs do not align"
+        )
+    worker = nvext.get("worker_id")
+    worker_id = worker.get("decode_worker_id") if isinstance(worker, dict) else None
+    return ExternalRollout(
+        tokens,
+        [float(value) for value in logprobs],
+        reason == "length",
+        worker_id if type(worker_id) is int else None,
+    )
