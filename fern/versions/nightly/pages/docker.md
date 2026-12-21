@@ -108,7 +108,7 @@ Rules for a requirements file:
 
 The build fails when the directory has no `<extra>.txt` file, or when a file names an extra that no venv has.
 
-Packages come from PyPI and from `VENV_PACKAGE_OVERRIDES_INDEX`, a comma-separated list of extra indexes (default: the PyTorch cu134 index and the flashinfer indexes).
+Packages come from PyPI. A file can add indexes with `--extra-index-url` lines, as `vllm.txt` does.
 
 When an overridden venv has a Triton wheel with its own `ptxas-blackwell`, the build also sets `TRITON_PTXAS_BLACKWELL_PATH` to it for that venv (through a `.pth` file, unless the variable is already set). Otherwise flashinfer points Triton at the base image's `ptxas`, which can be too old for the GPU the overridden torch targets.
 

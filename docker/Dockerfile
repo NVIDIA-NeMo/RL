@@ -760,7 +760,6 @@ RUN git rev-parse --is-shallow-repository | grep -q true && git fetch --unshallo
 # Opt-in, off by default: <dir>/<extra>.txt is installed over the locked packages in every worker
 # venv that carries that extra. Rules and limits: fern/versions/nightly/pages/docker.md, "Overriding Packages in the Worker Venvs".
 ARG VENV_PACKAGE_OVERRIDES_DIR=
-ARG VENV_PACKAGE_OVERRIDES_INDEX=https://download.pytorch.org/whl/cu134,https://flashinfer.ai/whl/,https://flashinfer.ai/whl/cu130
 RUN --mount=from=uv-cache-helper,src=/,dst=/tmp/uv-cache-helper \
     --mount=type=cache,id=uv-cache-${TARGETARCH}-${BASE_IMAGE}-${UV_VERSION}-${HYBRID_EP_MULTINODE},from=uv-cache-seed,source=.,target=/root/.uv-cache-store,sharing=locked <<"EOF" bash -exu
 # Same materialize/sync-back/strip dance as the dependency-install and
@@ -795,68 +794,8 @@ export TRTLLM_REQUIRE_CACHED_WHEEL=1
 # deliberately skipped. prefetch_venvs.py matches these positionally as substrings,
 # and a full FQN matches only itself.
 UV_LINK_MODE=hardlink uv run nemo_rl/utils/prefetch_venvs.py $(cut -f1 /opt/actor_venvs.tsv)
-# override_venv_packages <requirements file named <extra>.txt>
-# Installs the file over the locked packages in every worker venv with that extra.
-override_venv_packages() {
-    local requirements_file="$1" extra check_imports=""
-    extra="$(basename "${requirements_file}" .txt)"
-    # Import the Triton kernels each venv compiles: Triton 3.9 rejects a bad autotune key at import.
-    case "${extra}" in
-        vllm) check_imports=", vllm, transformers.audio_utils" ;;
-        automodel) check_imports=", nemo_automodel.components._peft.lora_kernel, fla.ops.gated_delta_rule" ;;
-        mcore) check_imports=", fla.ops.gated_delta_rule" ;;
-    esac
-    # --no-config: pyproject.toml's override-dependencies would pin these back.
-    # unsafe-best-match: the override index mirrors only some NVIDIA wheels, so each
-    # package must be free to come from whichever index has the requested version.
-    local override_indexes index_url index_args=()
-    IFS=, read -ra override_indexes <<< "${VENV_PACKAGE_OVERRIDES_INDEX}"
-    for index_url in "${override_indexes[@]}"; do
-        index_args+=(--index "${index_url}")
-    done
-    local venv_name stage extras venv_python venv_site venv_ptxas overridden=0
-    while IFS=$'\t' read -r venv_name stage extras; do
-        if [[ " $extras " != *" ${extra} "* ]]; then
-            continue
-        fi
-        overridden=$((overridden + 1))
-        venv_python="${NEMO_RL_VENV_DIR}/${venv_name}/bin/python"
-        UV_LINK_MODE=hardlink uv pip install --no-config \
-            --python "${venv_python}" \
-            --default-index https://pypi.org/simple \
-            "${index_args[@]}" \
-            --index-strategy unsafe-best-match \
-            --overrides "${requirements_file}" \
-            --requirement "${requirements_file}"
-        # flashinfer points Triton at the ptxas on PATH (the base image's CUDA toolkit)
-        # unless TRITON_PTXAS_BLACKWELL_PATH is already set. That ptxas can be older than
-        # the overridden packages need, so keep Triton on the ptxas its own wheel ships.
-        venv_site="$("${venv_python}" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
-        venv_ptxas="${venv_site}/triton/backends/nvidia/bin/ptxas-blackwell"
-        if [[ -x "${venv_ptxas}" ]]; then
-            echo "import os; os.environ.setdefault('TRITON_PTXAS_BLACKWELL_PATH', '${venv_ptxas}')" \
-                > "${venv_site}/nemo_rl_venv_override.pth"
-        fi
-        "${venv_python}" -c \
-            "import os, torch, triton${check_imports}; print('venv override [${extra}]:', torch.__version__, torch.version.cuda, triton.__version__, os.environ.get('TRITON_PTXAS_BLACKWELL_PATH'))"
-    done < /opt/actor_venvs.tsv
-    if (( overridden == 0 )); then
-        echo "venv override [${extra}]: no venv has the ${extra} extra (${requirements_file})" >&2
-        return 1
-    fi
-}
 if [[ -n "${VENV_PACKAGE_OVERRIDES_DIR:-}" ]]; then
-    # A mistyped directory must fail the build, not produce an image without the overrides.
-    shopt -s nullglob
-    requirements_files=("${VENV_PACKAGE_OVERRIDES_DIR}"/*.txt)
-    shopt -u nullglob
-    if (( ${#requirements_files[@]} == 0 )); then
-        echo "VENV_PACKAGE_OVERRIDES_DIR=${VENV_PACKAGE_OVERRIDES_DIR} has no <extra>.txt file" >&2
-        exit 1
-    fi
-    for requirements_file in "${requirements_files[@]}"; do
-        override_venv_packages "${requirements_file}"
-    done
+    bash docker/override_venv_packages.sh /opt/actor_venvs.tsv "${VENV_PACKAGE_OVERRIDES_DIR}"
 fi
 # The editable installs, wrapper metadata, and build-backend wheels added above are new in
 # this layer; hand only those to the runtime UID so it can re-sync the venvs offline. Stays
