@@ -76,6 +76,7 @@ from nemo_rl.algorithms.async_utils.staleness_sampler import (
     QueueRecycleSampler,
     ReadyFirstSampler,
     ReadyFirstSamplerConfig,
+    WeightFifoSamplerConfig,
     WindowedSampler,
     WindowedSamplerConfig,
     sampler_supports_buffer_checkpoint,
@@ -141,6 +142,7 @@ from nemo_rl.data_plane import DATA_PLANE_CHECKPOINT_SCHEMA_VERSION, KVBatchMeta
 from nemo_rl.data_plane.checkpoint import CheckpointCapture, CheckpointReleaseError
 from nemo_rl.data_plane.schema import (
     GROUP_ID_TAG,
+    PROMPT_IDX_TAG,
     ROUTE_PLAN_TAG,
     forest_step_padding_id,
 )
@@ -181,6 +183,7 @@ from tests.unit.environments.gym_checkpoint_fakes import (
     gym_environment_checkpoint,
 )
 from tests.unit.experience.test_rollout_recovery import _forest_sealed_ledger
+from tests.unit.single_controller._checkpoint_scenarios import _record, patch_converter
 from tests.unit.single_controller._dp_fakes import _ReadyGroupBuffer
 from tests.unit.single_controller._rollout_checkpoints import (
     attach_rollout_checkpointing,
@@ -191,6 +194,7 @@ from tests.unit.single_controller.test_setup import (
 )
 from tests.unit.single_controller.test_tq_replay_buffer import (
     _make_forest_group_entry,
+    _make_group_entry,
     _make_metadata_envelope,
 )
 
@@ -6672,6 +6676,84 @@ class TestReplayBufferPersistence:
         with pytest.raises(ValueError, match=expected_error):
             asyncio.run(regenerate())
         assert actor._rollout_manager.reserved_prompts == []
+
+    @pytest.mark.parametrize(
+        ("minimum", "capture"), [(2, False), (1, False), (2, True)]
+    )
+    def test_weight_fifo_resume_keeps_complete_batches(
+        self, tmp_path, monkeypatch, minimum, capture
+    ):
+        # At v1 only the first two v0 groups form a batch. The third cannot
+        # pair with a prompt restarted on v1, even when every slot is ready.
+        patch_converter(monkeypatch)
+        groups = [
+            _make_group_entry(f"g{i}", weight, n=2)
+            for i, weight in enumerate([0, 0, 0, 1])
+        ]
+        for i, group in enumerate(groups):
+            for tag in group["meta"].tags:
+                tag.update({PROMPT_IDX_TAG: i, GROUP_ID_TAG: group["group_id"]})
+        state = _make_metadata_envelope(groups, saved_capacity=6)
+        torch.save(state, tmp_path / REPLAY_BUFFER_METADATA_FILENAME)
+        dp = _FakeDPClient(
+            sample_ids=[sid for group in groups for sid in group["meta"].sample_ids]
+        )
+        buffer = TQReplayBuffer(
+            dp, _PARTITION_ID, pad_value_dict={}, include_message_violation_fields=False
+        )
+        mc = _actor_master_config(tmp_path, token_capture_enabled=capture)
+        mc.async_rl.sampler = WeightFifoSamplerConfig(max_staleness_versions=2)
+        mc.async_rl.min_groups_for_streaming_train = minimum
+        mc.async_rl.max_buffered_rollouts = 6
+        save = _initial_grpo_save_state()
+        save.current_step = 1
+        save.sampler_dispatch_index = 2
+        args = _make_actor_args(
+            tq_buffer=buffer,
+            dp_client=dp,
+            save_state=save,
+            dataloader=_FakeDataloader(dataset=[{"idx": i} for i in range(4)]),
+            last_checkpoint_path=str(tmp_path),
+            data_plane_checkpoint_metadata=_data_plane_checkpoint_metadata(
+                step=1,
+                sampler_name="weight_fifo",
+                group_count=4,
+                manifest_digest=state["manifest_digest"],
+            ),
+        )
+        actor = _ACTOR_CLS(mc, args, SetupTimingMetrics())
+
+        async def exercise():
+            await actor._rollout_restorer.restore()
+            assert actor._sampler.dispatch_index == 2
+            queued = actor._rollout_manager.reserved_prompts
+            if minimum == 1 or capture:
+                assert not queued
+                assert not dp.clear_calls
+                assert buffer.start_weight_list == [0, 0, 0, 1]
+                return
+
+            assert queued == [
+                {"prompt": {"idx": 2}, "target_step": None, "admitted": True}
+            ]
+            assert dp.clear_calls == [(groups[2]["meta"].sample_ids, _PARTITION_ID)]
+            assert actor._buffer_capacity._value == 3
+            # Finish the queued prompt on the restored policy, then drain
+            # both versions in order without mixing weights or losing a row.
+            gid = buffer.reserve(weight_version=1)
+            await buffer.commit(gid, dataclasses.replace(_record(), prompt_idx=2), 1, 1)
+            for version, indices in [(0, [0, 0, 1, 1]), (1, [3, 3, 2, 2])]:
+                meta, count = await actor._sampler.select(
+                    current_train_weight=1, min_prompt_groups=2, max_prompt_groups=2
+                )
+                assert count == 2
+                assert {tag["weight_version"] for tag in meta.tags} == {version}
+                assert [tag[PROMPT_IDX_TAG] for tag in meta.tags] == indices
+
+        try:
+            asyncio.run(exercise())
+        finally:
+            actor._checkpointer.shutdown()
 
     def test_restored_permits_are_released_by_a_live_pump(self, tmp_path):
         # The restore takes one capacity permit per group; a running pump must
