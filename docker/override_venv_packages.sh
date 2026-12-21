@@ -14,7 +14,8 @@
 # limitations under the License.
 
 # Install <overrides dir>/<extra>.txt over the locked packages in every worker venv that
-# carries that extra. Rules and limits: fern/versions/nightly/pages/docker.md,
+# carries that extra, or that is built from that backend's own project (packages/<extra>,
+# as the vLLM venvs are). Rules and limits: fern/versions/nightly/pages/docker.md,
 # "Overriding Packages in the Worker Venvs".
 #
 # Usage: override_venv_packages.sh <actor venvs tsv> <overrides dir>
@@ -39,7 +40,7 @@ override_venv_packages() {
     esac
     local venv_name _ extras venv_python venv_site venv_ptxas overridden=0
     while IFS=$'\t' read -r venv_name _ extras; do
-        if [[ " $extras " != *" ${extra} "* ]]; then
+        if [[ " $extras " != *" ${extra} "* && " $extras " != *" packages/${extra} "* ]]; then
             continue
         fi
         overridden=$((overridden + 1))
@@ -66,7 +67,7 @@ override_venv_packages() {
             "import os, torch, triton${check_imports}; print('venv override [${extra}]:', torch.__version__, torch.version.cuda, triton.__version__, os.environ.get('TRITON_PTXAS_BLACKWELL_PATH'))"
     done < "${actor_venvs_tsv}"
     if (( overridden == 0 )); then
-        echo "venv override [${extra}]: no venv has the ${extra} extra (${requirements_file})" >&2
+        echo "venv override [${extra}]: no venv has the ${extra} extra or project (${requirements_file})" >&2
         return 1
     fi
 }

@@ -223,7 +223,7 @@ For a BF16 baseline, copy the recipe, remove `policy.quant_cfg`, `policy.generat
 From the repository root inside the NeMo RL container:
 
 ```bash
-uv run --extra mcore --extra modelopt --extra vllm \
+uv run --extra mcore --extra modelopt \
   examples/run_grpo.py \
   --config examples/configs/recipes/llm/grpo-qwen3-8b-base-dapo-2n8g-long-megatron-qa-nvfp4-w4a16.yaml
 ```
@@ -231,7 +231,7 @@ uv run --extra mcore --extra modelopt --extra vllm \
 For Nano3:
 
 ```bash
-uv run --extra mcore --extra modelopt --extra vllm \
+uv run --extra mcore --extra modelopt \
   examples/run_grpo.py \
   --config examples/configs/recipes/llm/grpo-nanov3-30ba3b-4n4g-megatron-qa-nvfp4-w4a16-real.yaml
 ```
@@ -239,7 +239,7 @@ uv run --extra mcore --extra modelopt --extra vllm \
 For Qwen3 MoE W4A4:
 
 ```bash
-uv run --extra mcore --extra modelopt --extra vllm \
+uv run --extra mcore --extra modelopt \
   examples/run_grpo.py \
   --config examples/configs/recipes/llm/grpo-qwen3-30ba3b-4n4g-megatron-qa-nvfp4-w4a4-real.yaml
 ```

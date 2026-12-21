@@ -69,7 +69,7 @@ def fake_v2(monkeypatch):
     module.ray = _FakeRay()
     RayExecutorV2.__module__ = V2_MODULE
     monkeypatch.setitem(sys.modules, V2_MODULE, module)
-    # The plugin reads VLLM_RAY_PER_WORKER_GPUS from vllm.envs (absent without the vllm extra).
+    # The plugin reads VLLM_RAY_PER_WORKER_GPUS from vllm.envs (absent outside the vLLM project's venv).
     envs = types.ModuleType("vllm.envs")
     envs.VLLM_RAY_PER_WORKER_GPUS = 1.0
     monkeypatch.setitem(sys.modules, "vllm.envs", envs)

@@ -725,7 +725,7 @@ test uses (or should use) and run with the appropriate command:
   HF gated:               cd tests && uv run pytest <path> -x --hf-gated
   Megatron Core:          cd tests && uv run --extra mcore pytest <path> -x --hf-gated --mcore-only
   Automodel:              cd tests && uv run --extra automodel pytest <path> -x --hf-gated --automodel-only
-  vLLM:                   cd tests && uv run --extra vllm pytest <path> -x --hf-gated --vllm-only
+  vLLM:                   cd tests && uv run --project ../packages/vllm --group test pytest <path> -x --hf-gated --vllm-only
   SGLang:                 cd tests && uv run --extra sglang pytest <path> -x --hf-gated --sglang-only
 
 GPU WORK: If GPUs are available ($GPU_TESTING_AVAILABLE=true), run tests directly via

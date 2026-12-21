@@ -27,7 +27,7 @@ assert_grep() {
 cd "$PROJECT_ROOT"
 # A tied-embedding dense model and a hybrid Mamba model (the old Nemotron-H-only path).
 for MODEL in Qwen/Qwen3-0.6B nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16; do
-    uv run --extra vllm coverage run -a --data-file="$PROJECT_ROOT/tests/.coverage" --source="$PROJECT_ROOT/nemo_rl" \
+    uv run --project packages/vllm coverage run -a --data-file="$PROJECT_ROOT/tests/.coverage" --source="$PROJECT_ROOT/nemo_rl" \
         "$PROJECT_ROOT/tests/functional/vllm_fp32_lm_head.py" \
         --model "$MODEL" \
         "$@" \

@@ -14,7 +14,7 @@
 # limitations under the License.
 
 # Install the etcd and nats-server binaries the managed Dynamo services run.
-# ai-dynamo itself ships in NeMo RL's vLLM worker venvs (the vllm extra), so
+# ai-dynamo itself ships in NeMo RL's vLLM worker venvs (built from packages/vllm), so
 # Dynamo serves the same vLLM release NeMo RL pins; nothing here touches Python.
 
 set -euo pipefail
