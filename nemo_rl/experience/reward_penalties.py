@@ -34,6 +34,7 @@ from nemo_rl.utils.length_penalty import LengthPenaltyConfig, LengthPenaltyInput
 if TYPE_CHECKING:
     from nemo_rl.algorithms.grpo import RewardPenaltyConfig
     from nemo_rl.experience.rollouts import EffortLevelsConfig
+    from nemo_rl.models.generation.openai_server_utils import ThinkTagIds
 
 
 def has_duplicated_reasoning(output_items: list[dict[str, Any]]) -> bool:
@@ -126,15 +127,22 @@ def has_malformed_think_tag(
     think_tag_ids: tuple[int, int] | None,
     thinking_tags: Sequence[str],
     decode: Callable[[Sequence[int]], str],
+    template_closed: bool = False,
 ) -> bool:
-    """One turn of ``apply_reward_penalties``' malformed-think-tag check.
+    """Check one captured turn using the tag rules from ``apply_reward_penalties``.
 
-    ``carry`` is the turn's prompt delta and ``generation`` its sampled tokens.
-    With single-token tag IDs, the prompt sets the thinking mode: balanced tags
-    mean thinking off (no tags generated), one trailing open tag means thinking
-    on (exactly one close tag generated); any other prompt is a violation. Tags
-    spelled with ordinary tokens bypass the ID check, so the decoded generation
-    must also hold no open tag and at most one close tag.
+    With tag IDs, balanced prompt tags allow no generated tags and one unmatched
+    open requires one close. Other imbalances fail. Decoding also catches tags
+    spelled with ordinary tokens.
+
+    Args:
+        carry: New prompt tokens for this turn.
+        generation: Tokens sampled on this turn.
+        think_tag_ids: Single-token opening and closing IDs, when available.
+        thinking_tags: Opening and closing strings for the decoded check.
+        decode: Converts the sampled tokens to text.
+        template_closed: Only capture can count a template close once for this
+            length-limited turn after verifying it in the next prompt.
     """
     if think_tag_ids is not None:
         think_open, think_close = think_tag_ids
@@ -145,10 +153,14 @@ def has_malformed_think_tag(
             expected = (0, 1)
         else:
             return True
-        if (generation.count(think_open), generation.count(think_close)) != expected:
+        closes = generation.count(think_close) + int(template_closed)
+        if (generation.count(think_open), closes) != expected:
             return True
     text = decode(generation)
-    return text.count(thinking_tags[0]) > 0 or text.count(thinking_tags[1]) > 1
+    return (
+        thinking_tags[0] in text
+        or text.count(thinking_tags[1]) + int(template_closed) > 1
+    )
 
 
 @dataclass(frozen=True)
@@ -533,6 +545,8 @@ def finalize_capture_reward(
     effort_config: EffortLevelsConfig | None,
     token_ids: list[int],
     link_spans: list[tuple[str, int, int]],
+    cutoff_call_ids: frozenset[str] = frozenset(),
+    thinking_markers: ThinkTagIds | None = None,
     decode: Callable[[Sequence[int]], str] | None = None,
     thinking_tags: Sequence[str] | None = None,
 ) -> tuple[float, dict[str, int], dict[str, float]]:
@@ -576,6 +590,8 @@ def finalize_capture_reward(
                 penalty_config,
                 token_ids=token_ids,
                 link_spans=link_spans,
+                cutoff_call_ids=cutoff_call_ids,
+                thinking_markers=thinking_markers,
                 decode=decode,
                 thinking_tags=thinking_tags,
             )
@@ -588,6 +604,8 @@ def capture_token_penalty_counts(
     *,
     token_ids: list[int],
     link_spans: list[tuple[str, int, int]],
+    cutoff_call_ids: frozenset[str] = frozenset(),
+    thinking_markers: ThinkTagIds | None = None,
     decode: Callable[[Sequence[int]], str] | None = None,
     thinking_tags: Sequence[str] | None = None,
 ) -> dict[str, int]:
@@ -619,7 +637,8 @@ def capture_token_penalty_counts(
             think_tag_ids = (think_ids.think_open, think_ids.think_close)
         counts["malformed_think_tag"] = 0
     offset = 0
-    for _, carry, generated in link_spans:
+    previous_template_close = False
+    for i, (call_id, carry, generated) in enumerate(link_spans):
         start = offset + carry
         end = start + generated
         generation = token_ids[start:end]
@@ -629,15 +648,31 @@ def capture_token_penalty_counts(
             counts["unwanted_token"] = 1
         if "malformed_think_tag" in counts and not counts["malformed_think_tag"]:
             assert decode is not None and thinking_tags is not None
+            # The splice puts a missing close at the start of the next verified
+            # prompt. Only the tag check attributes it to the preceding generation.
+            template_closed = (
+                call_id in cutoff_call_ids
+                and thinking_markers is not None
+                and thinking_markers.turn_end is not None
+                and think_tag_ids == (thinking_markers.open, thinking_markers.close)
+                and generated > 0
+                and i + 1 < len(link_spans)
+                and link_spans[i + 1][1] >= 2
+                and link_spans[i + 1][2] > 0
+                and token_ids[end : end + 2]
+                == [thinking_markers.close, thinking_markers.turn_end]
+            )
             counts["malformed_think_tag"] = int(
                 has_malformed_think_tag(
-                    token_ids[offset:start],
+                    token_ids[offset + int(previous_template_close) : start],
                     generation,
                     think_tag_ids=think_tag_ids,
                     thinking_tags=thinking_tags,
                     decode=decode,
+                    template_closed=template_closed,
                 )
             )
+            previous_template_close = template_closed
         offset = end
     return counts
 
