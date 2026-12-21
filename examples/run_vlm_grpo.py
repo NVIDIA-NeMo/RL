@@ -107,9 +107,6 @@ def main() -> None:
         processor = get_tokenizer(config.policy["tokenizer"], get_processor=True)
     tokenizer = processor.tokenizer
 
-    assert config.policy["generation"] is not None, (
-        "A generation config is required for GRPO"
-    )
     config.policy["generation"] = configure_generation_config(
         config.policy["generation"], processor.tokenizer
     )
