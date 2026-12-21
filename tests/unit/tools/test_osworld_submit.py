@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
 import os
 import shlex
 import shutil
@@ -54,7 +55,8 @@ def checkout(tmp_path: Path) -> Path:
     (model / "config.json").write_text("{}\n")
     (inputs / "template.jinja").touch()
     (inputs / "train.jsonl").write_text("{}\n")
-    (inputs / "container.sqsh").touch()
+    image = inputs / "container.sqsh"
+    image.write_bytes(b"cluster NeMo RL snapshot")
     results_root = tmp_path / "results"
     runtime_libs = results_root / ".cache" / "runtime-libs"
     runtime_libs.mkdir(parents=True)
@@ -67,7 +69,8 @@ def checkout(tmp_path: Path) -> Path:
         (runtime_libs / lib).touch()
 
     values = {
-        "CONTAINER": str(inputs / "container.sqsh"),
+        "CONTAINER": str(image),
+        "OSWORLD_CONTAINER_SHA256": hashlib.sha256(image.read_bytes()).hexdigest(),
         "NANO_OMNI_MODEL_NAME": str(model),
         "NANO_OMNI_CHAT_TEMPLATE": str(inputs / "template.jinja"),
         "OSWORLD_GRPO_TRAIN_DATA": str(inputs / "train.jsonl"),
@@ -75,7 +78,6 @@ def checkout(tmp_path: Path) -> Path:
         "SLURM_ACCOUNT": "test",
         "SLURM_PARTITION": "test",
         "OSWORLD_RESULTS_ROOT": str(results_root),
-        "OSWORLD_VERIFY_CONTAINER_SHA256": "0",
     }
     env_file = tmp_path / "osworld.env"
     env_file.write_text(
@@ -115,6 +117,82 @@ def _submit(
         text=True,
         timeout=30,
     )
+
+
+def _import_image(checkout: Path, image: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            "bash",
+            str(checkout / SCRIPTS / "download_container.sh"),
+            "docker://nvcr.io#nvidia/nemo-rl:test",
+            str(image),
+        ],
+        cwd=checkout,
+        env={"PATH": f"{checkout.parent}:{os.defpath}"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+def test_enroot_snapshot_pins_training_and_eval(tmp_path: Path, checkout: Path) -> None:
+    image = tmp_path / "shared/nemo-rl.sqsh"
+    _executable(
+        tmp_path / "enroot",
+        """\
+test "$1 $2 $4 $5" = 'import -o -- docker://nvcr.io#nvidia/nemo-rl:test'
+printf snapshot > "$3"
+""",
+    )
+    result = _import_image(checkout, image)
+    assert result.returncode == 0, result.stderr
+    digest = hashlib.sha256(b"snapshot").hexdigest()
+    assert (
+        result.stdout
+        == f"CONTAINER={image.resolve()}\nOSWORLD_CONTAINER_SHA256={digest}\n"
+    )
+    with (tmp_path / "osworld.env").open("a") as env:
+        env.write(result.stdout)
+    for shard in (None, "inputs/train.jsonl"):
+        dry_run = _submit(checkout, shard, OSWORLD_SUBMIT_DRY_RUN="1")
+        assert dry_run.returncode == 0, dry_run.stderr
+        assert (
+            f"container={image.resolve()}\ncontainer_sha256={digest}\n"
+            in dry_run.stdout
+        )
+
+    image.write_bytes(b"changed after import")
+    assert _import_image(checkout, image).returncode != 0
+    assert image.read_bytes() == b"changed after import"
+    for shard in (None, "inputs/train.jsonl"):
+        failed = _submit(checkout, shard)
+        assert failed.returncode != 0
+        assert "Container checksum mismatch" in failed.stderr
+    assert not (checkout / "submissions").exists()
+
+
+@pytest.mark.parametrize("command", ['printf partial > "$3"; exit 1', ': > "$3"'])
+def test_incomplete_import_is_not_published(
+    tmp_path: Path, checkout: Path, command: str
+) -> None:
+    _executable(tmp_path / "enroot", command)
+    image = tmp_path / "shared/nemo-rl.sqsh"
+    result = _import_image(checkout, image)
+    assert result.returncode != 0
+    assert not result.stdout
+    assert not list(image.parent.iterdir())
+
+
+@pytest.mark.parametrize("pin", ["", "not-a-sha256"])
+def test_invalid_image_pin_prevents_submission(
+    tmp_path: Path, checkout: Path, pin: str
+) -> None:
+    with (tmp_path / "osworld.env").open("a") as env:
+        env.write(f"OSWORLD_CONTAINER_SHA256={pin}\n")
+    result = _submit(checkout)
+    assert result.returncode != 0
+    assert "OSWORLD_CONTAINER_SHA256" in result.stderr
+    assert not (checkout / "submissions").exists()
 
 
 @pytest.mark.parametrize("external_series", [False, True], ids=["default", "external"])

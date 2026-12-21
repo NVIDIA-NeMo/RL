@@ -1,13 +1,13 @@
 # Slurm deployment for OSWorld v1 on NeMo RL v2
 
 This guide covers the optional Slurm/Pyxis cluster deployment scripts for the
-OSWorld v1 training and evaluation recipes introduced in #4581 (see
+OSWorld v1 training and evaluation recipes introduced in [#4581](https://github.com/NVIDIA-NeMo/RL/pull/4581) (see
 `examples/nemo_gym/osworld_v1/README.md` for recipe details, agent settings,
 and dataset preparation).
 
 ## Files in this directory
 
-- `download_container.sh`: reconstructs and SHA-256-verifies the qualified `.sqsh` container image.
+- `download_container.sh`: imports a standard NeMo RL image with Enroot and prints the shared file path and SHA-256 for the launcher.
 - `env.example`: template environment file for cluster paths, Slurm settings, and OpenSandbox credentials.
 - `submit.sh` / `submit_eval.sh`: Slurm wrappers around top-level `ray.sub` with dry-run mount validation, segment directory management, and optional job chaining.
 - `runtime_env.sh`: exports container paths, runtime libraries, and Python/uv locations inside the container.
@@ -15,31 +15,63 @@ and dataset preparation).
 - `prepare_gym_agent.sh`: synchronizes and verifies cached NeMo Gym component venvs (`osworld_agent`, `vllm_model`, `legacy_agent`).
 - `driver.sh` / `eval_driver.sh`: container driver entry points invoked by `ray.sub` for training and evaluation. Training uses `examples/run_single_controller.py --config examples/nemo_gym/osworld_nano_omni_30ba3b_opensandbox_checkpoint.yaml` so the standard driver validates the configuration once with all launch overrides.
 
-## 1. Obtain the qualified container
+## 1. Stage a standard NeMo RL image
 
-The original GitHub release is **private**. A 404 can mean the signed-in
-account lacks access. Obtain the qualified `.sqsh` from your cluster
-administrator, or use a release mirror authorized for your team. A mirror
-must contain the original `.parts.sha256` manifest and all split parts.
-Do not substitute a nightly image.
+Use the standard [NeMo RL release image](../../../docs/docker.md) with the
+vLLM worker environments. No OSWorld-specific image or GitHub release access
+is needed. Match the image's Python, Ray and vLLM versions to the checkout
+mounted at `/opt/nemo-rl`.
 
-To check access to a mirror, run the following as a non-owner, using a fresh
-directory so the downloader cannot return an already cached image:
+**Use a cluster NeMo RL image.** If your site provides an immutable `.sqsh`,
+use its shared path and the SHA-256 supplied by the maintainer. If it provides
+a rolling nightly instead, take a snapshot so the image cannot change while
+jobs are queued. Pin the trusted **source** before copying it:
 
 ```bash
-export CONTAINER_RELEASE_REPO=OWNER/REPOSITORY  # replace with your approved mirror
-export CONTAINER_RELEASE_TAG=osworld-v2-qualified-69764640
-gh release view "$CONTAINER_RELEASE_TAG" --repo "$CONTAINER_RELEASE_REPO"
-dest="$(mktemp -d /shared/containers/osworld.XXXXXXXX)"
-bash examples/nemo_gym/osworld_v1/download_container.sh "$dest"
-sha256sum "$dest/rl-osworld-v2-qualified-69764640.sqsh"
+(
+  set -euo pipefail
+  image=/shared/ci/rl.nightly.sqsh  # replace with your site's NeMo RL image
+  dest="$(mktemp -d /shared/containers/nemo-rl.XXXXXXXX)"
+  pin="$(sha256sum < "$image" | awk '{print $1}')"
+  cp -- "$image" "$dest/nemo-rl.sqsh"
+  printf 'CONTAINER=%q\nOSWORLD_CONTAINER_SHA256=%s\n' "$dest/nemo-rl.sqsh" "$pin"
+)
 ```
 
-The reconstructed file must have SHA-256
-`1b4edcdeac017210e6abe25885372e025ac111c45aeb038bda334659436eb74e`.
-Set `CONTAINER` to its absolute path. `submit.sh` verifies the digest again
-by default. The `v2` in the image name and release tag identifies the NeMo RL
-build, not the task set.
+If your cluster does not provide a compatible image, use **one** of the
+following Enroot imports from the repository root. Choose a new output path
+visible to every compute node.
+
+**Build from this checkout** (including its submodules) when the published
+images have different dependencies:
+
+```bash
+revision="$(git rev-parse --short HEAD)"
+docker buildx build -f docker/Dockerfile --target release --build-context nemo-rl=. \
+  --load -t "nemo-rl:$revision" .
+bash examples/nemo_gym/osworld_v1/download_container.sh \
+  "dockerd://nemo-rl:$revision" "/shared/containers/nemo-rl-$revision.sqsh"
+```
+
+**Import from [NGC](https://registry.ngc.nvidia.com/orgs/nvidia/containers/nemo-rl/tags)**
+using a compatible tag available to your account. Sites with access to the
+NeMo RL nightly can use `docker://nvcr.io#nvidian/nemo-rl:nightly`.
+For an **access check only**, the example below imports the
+[v0.8.0 release](https://github.com/NVIDIA-NeMo/RL/releases/tag/v0.8.0)
+into a fresh directory. It ships vLLM 0.29.0; use the build above for
+checkouts that require a different version.
+
+```bash
+dest="$(mktemp -d /shared/containers/nemo-rl.XXXXXXXX)"
+bash examples/nemo_gym/osworld_v1/download_container.sh \
+  'docker://nvcr.io#nvidia/nemo-rl:v0.8.0' "$dest/nemo-rl.sqsh"
+```
+
+Stage once and use the same file for training, resume and evaluation. Save
+the printed `CONTAINER` and `OSWORLD_CONTAINER_SHA256` in the environment file
+below. The checksum pins the **local SquashFS file**, not the registry manifest.
+Separate Enroot imports can produce different bytes. Keep the pin outside the
+image directory and do not regenerate it on each submission.
 
 ## 2. Configure the cluster environment file
 
@@ -52,10 +84,25 @@ chmod 600 /shared/private/osworld-v1.env
 ${EDITOR:-vi} /shared/private/osworld-v1.env
 ```
 
-Required values: `CONTAINER`, `NANO_OMNI_MODEL_NAME`,
+Required values: `CONTAINER`, `OSWORLD_CONTAINER_SHA256`, `NANO_OMNI_MODEL_NAME`,
 `NANO_OMNI_CHAT_TEMPLATE`, `OSWORLD_GRPO_TRAIN_DATA`, `OPENSANDBOX_BASE_URL`
 (and `OPENSANDBOX_API_KEY` when enabled), `SLURM_ACCOUNT`, `SLURM_PARTITION`,
 and `OSWORLD_RESULTS_ROOT`.
+
+To verify access as a non-owner, stage the image from that account into a
+fresh directory, or use a site-managed snapshot readable by that account.
+Check the file against the saved pin using your own environment file. Do not
+share API keys.
+
+```bash
+(
+  source /shared/private/osworld-v1.env
+  printf '%s  %s\n' "$OSWORLD_CONTAINER_SHA256" "$CONTAINER" | sha256sum --check -
+)
+```
+
+Both launchers also verify the file before calling `sbatch`. If verification
+fails, check the source and stage a fresh snapshot at a new path.
 
 ## 3. Dry run and submit training
 
@@ -83,12 +130,15 @@ leaves the original replay files intact. Training and evaluation inherit the
 recipe's W&B setting. To log online, set both `OSWORLD_WANDB_ENABLED=true` and
 `WANDB_MODE=online` and configure credentials in the job environment.
 
-## 4. Submit evaluation
+## 4. Dry run and submit evaluation
 
 Set `OSWORLD_GRPO_VAL_DATA` (and `OSWORLD_EVAL_CHECKPOINT_DIR` for checkpoint
 evaluation) in the env file:
 
 ```bash
+OSWORLD_SUBMIT_DRY_RUN=1 \
+  bash examples/nemo_gym/osworld_v1/submit_eval.sh sft /shared/private/osworld-v1.env
+
 bash examples/nemo_gym/osworld_v1/submit_eval.sh sft /shared/private/osworld-v1.env
 bash examples/nemo_gym/osworld_v1/submit_eval.sh checkpoint /shared/private/osworld-v1.env
 ```

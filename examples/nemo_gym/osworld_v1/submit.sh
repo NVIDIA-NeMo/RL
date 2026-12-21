@@ -72,6 +72,7 @@ export OPENSANDBOX_API_KEY="${OPENSANDBOX_API_KEY:-}"
 
 required_vars=(
   CONTAINER
+  OSWORLD_CONTAINER_SHA256
   NANO_OMNI_MODEL_NAME
   NANO_OMNI_CHAT_TEMPLATE
   OPENSANDBOX_BASE_URL
@@ -121,6 +122,14 @@ canonical_dir() {
 
 export CONTAINER
 CONTAINER="$(canonical_file "$CONTAINER")"
+if [[ ! -s "$CONTAINER" || "$CONTAINER" == *[[:space:]]* ]]; then
+  echo "CONTAINER must be a nonempty image with no whitespace in its path: $CONTAINER" >&2
+  exit 2
+fi
+if [[ ! "$OSWORLD_CONTAINER_SHA256" =~ ^[[:xdigit:]]{64}$ ]]; then
+  echo "OSWORLD_CONTAINER_SHA256 must be the SHA-256 of the staged .sqsh (64 hex characters)" >&2
+  exit 2
+fi
 export NANO_OMNI_MODEL_NAME
 NANO_OMNI_MODEL_NAME="$(canonical_dir "$NANO_OMNI_MODEL_NAME")"
 export NANO_OMNI_CHAT_TEMPLATE
@@ -178,6 +187,15 @@ esac
 previous_job="${OSWORLD_CHAIN_AFTER_JOB:-}"
 if [[ -n "$previous_job" && ! "$previous_job" =~ ^[1-9][0-9]*$ ]]; then
   echo "OSWORLD_CHAIN_AFTER_JOB must be a Slurm job ID" >&2
+  exit 2
+fi
+
+# Pin the exact shared file used by both launchers, not the registry manifest.
+actual_container_sha256="$(sha256sum < "$CONTAINER" | awk '{print $1}')"
+if [[ "$actual_container_sha256" != "${OSWORLD_CONTAINER_SHA256,,}" ]]; then
+  echo "Container checksum mismatch: $CONTAINER" >&2
+  echo "expected: $OSWORLD_CONTAINER_SHA256" >&2
+  echo "actual:   $actual_container_sha256" >&2
   exit 2
 fi
 
@@ -246,17 +264,6 @@ copy_runtime_lib() {
 for library in libopenblas.so.0 libgfortran.so.5 libquadmath.so.0 libgcc_s.so.1; do
   copy_runtime_lib "$library"
 done
-
-EXPECTED_CONTAINER_SHA256="1b4edcdeac017210e6abe25885372e025ac111c45aeb038bda334659436eb74e"  # pragma: allowlist secret
-if [[ "${OSWORLD_VERIFY_CONTAINER_SHA256:-1}" == "1" ]]; then
-  actual_container_sha256="$(sha256sum "$CONTAINER" | awk '{print $1}')"
-  if [[ "$actual_container_sha256" != "$EXPECTED_CONTAINER_SHA256" ]]; then
-    echo "Qualified container checksum mismatch" >&2
-    echo "expected: $EXPECTED_CONTAINER_SHA256" >&2
-    echo "actual:   $actual_container_sha256" >&2
-    exit 2
-  fi
-fi
 
 for script in \
   "$RAY_SUB" \
@@ -349,6 +356,7 @@ if [[ -n "${OSWORLD_REAPER_COMMENT:-}" ]]; then
 fi
 
 if [[ "${OSWORLD_SUBMIT_DRY_RUN:-0}" == "1" ]]; then
+  printf 'container=%s\ncontainer_sha256=%s\n' "$CONTAINER" "$actual_container_sha256"
   printf 'dry_run=ok\nseries_root=%s\ncheckpoint_dir=%s\nmounts=%s\n' \
     "$series_root" "$OSWORLD_CHECKPOINT_DIR" "$MOUNTS"
   exit 0
