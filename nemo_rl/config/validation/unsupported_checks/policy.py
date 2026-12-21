@@ -52,6 +52,7 @@ def _check_automodel(
     lora = automodel.get("lora_cfg")
     lora_enabled = bool(lora and lora["enabled"])
     router_replay = policy.get("router_replay")
+    is_router_replay_enabled = router_replay is not None and router_replay["enabled"]
     reward_model = policy.get("reward_model_cfg")
     hf_config_overrides = policy.get("hf_config_overrides")
     rope_scaling = (
@@ -70,12 +71,11 @@ def _check_automodel(
     if entrypoint == EntryPoint.SINGLE_CONTROLLER and path == "policy":
         unsupported = {
             "policy.sequence_packing.enabled": packing_enabled,
-            "policy.dynamic_batching.enabled": policy["dynamic_batching"]["enabled"],
             "policy.automodel_cfg.tensor_parallel_size": (
                 automodel["tensor_parallel_size"] != 1
             ),
-            "policy.router_replay.enabled with context_parallel_size > 1": (
-                router_replay is not None and router_replay["enabled"] and cp_enabled
+            "policy.router_replay.enabled with non-vLLM generation": (
+                is_router_replay_enabled and policy["generation"]["backend"] != "vllm"
             ),
             "policy.automodel_cfg.dp_replicate_size": (
                 automodel.get("dp_replicate_size") not in (None, 1)
@@ -97,7 +97,7 @@ def _check_automodel(
             raise_unsupported_feature(
                 feature=", ".join(enabled),
                 condition="using an Automodel policy with SingleController",
-                suggestion="use full-parameter text training in bf16 or fp32 with fixed microbatches and TP=1; disable router replay when CP>1.",
+                suggestion="use full-parameter text training in bf16 or fp32 with TP=1. Disable router replay when the generation backend is not vLLM.",
             )
 
     # sft v2 policy backend
@@ -206,7 +206,7 @@ def _check_automodel(
             ),
             "automodel_cfg.lora_cfg.enabled": lora_enabled,
             "draft.enabled": draft is not None and draft.enabled,
-            "router_replay.enabled": router_replay and router_replay["enabled"],
+            "router_replay.enabled": is_router_replay_enabled,
             "reward_model_cfg.enabled": reward_model and reward_model["enabled"],
             "quant_cfg": policy.get("quant_cfg") is not None,
             "generation.colocated.enabled=false": generation is not None
@@ -236,6 +236,16 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
     pp_enabled = megatron["pipeline_model_parallel_size"] > 1
     packing_enabled = bool(packing and packing["enabled"])
     use_fused_linear_logprobs = megatron.get("use_fused_linear_logprobs", False)
+
+    # xtoken student and teachers
+    if entrypoint == EntryPoint.XTOKEN_OFF_POLICY_DISTILLATION and (
+        path == "policy" or path.startswith("teachers.")
+    ):
+        raise_unsupported_feature(
+            feature="Megatron",
+            condition=f"using XToken distillation with {path}",
+            suggestion=f"set {path}.automodel_cfg.enabled=true and {path}.megatron_cfg.enabled=false.",
+        )
 
     # draft training
     if draft is not None and draft.enabled:
@@ -313,10 +323,7 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
 
 def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     """Reject unsupported configurations for each training backend."""
-    # resolve config
-    policies = get_policy_configs(config)
-
-    for path, policy in policies:
+    for path, policy in get_policy_configs(config):
         megatron = policy.get("megatron_cfg")
         automodel = policy.get("automodel_cfg")
         if (
@@ -326,15 +333,8 @@ def check_policy(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         ):
             continue
 
-        megatron_enabled = is_megatron_enabled(megatron)
-        automodel_enabled = is_automodel_enabled(automodel)
-        if megatron_enabled == automodel_enabled:
-            raise ValueError(
-                f"Exactly one of {path}.megatron_cfg.enabled or "
-                f"{path}.automodel_cfg.enabled must be true."
-            )
-
         # resolve config
+        megatron_enabled = is_megatron_enabled(megatron)
         dynamic_batching = policy.get("dynamic_batching")
         packing = policy.get("sequence_packing")
 

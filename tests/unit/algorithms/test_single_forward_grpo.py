@@ -20,7 +20,6 @@ import torch
 from nemo_rl.algorithms.grpo import (
     GRPOConfig,
     MasterConfig,
-    _validate_seq_logprob_error_in_loss,
     compute_and_apply_seq_logprob_error_masking,
 )
 from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
@@ -34,10 +33,15 @@ from nemo_rl.algorithms.loss.interfaces import (
 from nemo_rl.algorithms.loss.utils import (
     pop_row_outputs,
     rescale_loss_metrics,
-    skips_policy_logprob_pass,
 )
 from nemo_rl.algorithms.loss.wrapper import SequencePackingLossWrapper
 from nemo_rl.algorithms.utils import compute_seq_logprob_errors
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.utils import skips_policy_logprob_pass
+from nemo_rl.config.validation.incompatible_checks.algo import check_common
+from nemo_rl.config.validation.unsupported_checks.algo import (
+    check_common as check_common_support,
+)
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from tests.unit.algorithms.test_opd_full import _full
 
@@ -45,19 +49,24 @@ from tests.unit.algorithms.test_opd_full import _full
 def test_legacy_in_loss_filter_rejects_excluded_reward_statistics() -> None:
     config = MasterConfig.model_construct(
         grpo=GRPOConfig(
-            masked_reward_policy="exclude", seq_logprob_error_threshold=2.0
+            num_prompts_per_step=1,
+            num_generations_per_prompt=2,
+            masked_reward_policy="exclude",
+            seq_logprob_error_threshold=2.0,
         ),
         loss_fn=ClippedPGLossConfig(
             force_on_policy_ratio=True, seq_logprob_error_in_loss=True
         ),
-        policy={"megatron_cfg": {"enabled": True}},
+        policy={"megatron_cfg": {"enabled": True}, "train_global_batch_size": 2},
     )
     with pytest.raises(ValueError, match="masked_reward_policy.*exclude"):
-        _validate_seq_logprob_error_in_loss(config)
+        check_common(config, entrypoint=EntryPoint.GRPO)
+        check_common_support(config, entrypoint=EntryPoint.GRPO)
 
     for policy in ("include", "exclude_infra"):
         config.grpo.masked_reward_policy = policy
-        _validate_seq_logprob_error_in_loss(config)
+        check_common(config, entrypoint=EntryPoint.GRPO)
+        check_common_support(config, entrypoint=EntryPoint.GRPO)
 
 
 @pytest.mark.parametrize(

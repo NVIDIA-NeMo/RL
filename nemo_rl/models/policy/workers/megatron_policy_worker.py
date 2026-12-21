@@ -49,6 +49,7 @@ from megatron.core.distributed.fsdp.mcore_fsdp_adapter import (
     FullyShardedDataParallelV2,
 )
 from megatron.core.optimizer import ChainedOptimizer
+from megatron.core.optimizer.optimizer import GRAD_NORM_GROUP_ATTR
 from megatron.core.rerun_state_machine import get_rerun_state_machine
 from megatron.core.tensor_parallel.random import get_cuda_rng_tracker
 from megatron.core.transformer.moe.moe_utils import clear_aux_losses_tracker
@@ -63,6 +64,7 @@ from nemo_rl.algorithms.logits_sampling_utils import (
     TrainingSamplingParams,
 )
 from nemo_rl.algorithms.loss.interfaces import (
+    GroupTokenMeanReduction,
     LossFunction,
     get_objective_reduction,
 )
@@ -168,8 +170,6 @@ from nemo_rl.models.policy.trainer_warmup import (
 )
 from nemo_rl.models.policy.utils import (
     broadcast_hf_buckets_via_distributed_impl,
-    connect_rollout_engines_from_distributed,
-    disconnect_rollout_engines_from_distributed,
     get_runtime_env_for_policy_worker,
     is_shared_frozen_lora_param,
     make_empty_cache_best_effort_under_expandable_segments,
@@ -2380,7 +2380,8 @@ class MegatronPolicyWorkerImpl(
             _raise_if_no_survivors(global_valid_toks)
 
         # Under in-loss filtering the token and sequence counts are survivors.
-        n_true = state["objective_reduction"].loss_divisor(
+        objective_reduction = state["objective_reduction"]
+        n_true = objective_reduction.loss_divisor(
             global_valid_toks=global_valid_toks,
             global_valid_seqs=global_valid_seqs,
             global_objective_denominator=to_reduce[2],
@@ -2406,6 +2407,17 @@ class MegatronPolicyWorkerImpl(
         if state["mtp_enabled"] and state["mtp_detach_heads"]:
             self._scale_mtp_param_grads(
                 float((n_safe / global_valid_toks.clamp(min=1)).item())
+            )
+        # The shared rescale divides the summed indexer gradient by prompt-group count.
+        # Use weighted response-token mass for the indexer, as in streaming global_token_mean.
+        if isinstance(objective_reduction, GroupTokenMeanReduction) and getattr(
+            self._get_model_config(), "experimental_attention_variant", None
+        ) in ("dsa", "dsv4_hybrid", "ssa"):
+            indexer_denominator = torch.where(
+                global_valid_toks > 0, global_valid_toks, 1.0
+            )
+            self._scale_dsa_indexer_param_grads(
+                float((n_safe / indexer_denominator).item())
             )
         # No more forward/backward calls remain in this step. Clear the
         # callable before optimizer/scheduler/checkpoint state can serialize it.
@@ -3664,6 +3676,20 @@ class MegatronPolicyWorkerImpl(
             if main_grad is not None:
                 main_grad.mul_(factor)
 
+    def _scale_dsa_indexer_param_grads(self, factor: float) -> None:
+        """Scale sparse attention indexer gradients to the response-token denominator."""
+        if factor == 1.0:
+            return
+        for name, param in self.model.named_parameters():
+            if "indexer" not in name.split(".") or not param.requires_grad:
+                continue
+            # MTP and draft groups handle their own gradient scaling.
+            if getattr(param, GRAD_NORM_GROUP_ATTR, None) is not None:
+                continue
+            main_grad = getattr(param, "main_grad", None)
+            if main_grad is not None:
+                main_grad.mul_(factor)
+
     def _get_model_config(self):
         """Get the underlying model config (handle Float16Module wrapper)."""
         model = self.model
@@ -4044,47 +4070,6 @@ class MegatronPolicyWorkerImpl(
             worker_state=state,
             weight_version=state["weight_version"],
         )
-
-    @torch.no_grad()
-    @wrap_with_nvtx_name(
-        "megatron_policy_worker/connect_sglang_rollout_engines_distributed"
-    )
-    def connect_sglang_rollout_engines_distributed(
-        self,
-        *,
-        rollout_engines: list,
-        engine_gpu_counts: list[int],
-        group_name: Optional[str] = None,
-    ) -> None:
-        """Bring up the trainer-rank-0 NCCL group for SGLang disaggregate refit.
-
-        Only trainer rank 0 broadcasts to SGLang, so only rank 0 owns the
-        torch process group. Other ranks return immediately. Calling this
-        again after engines recover destroys the stale group first.
-        """
-        if self.rank != 0:
-            return
-
-        state = self._refit_transport_state("sglang_dist")
-        if group_name is not None:
-            state["group_name"] = group_name
-        state.setdefault("group_name", "nemo_rl_sglang")
-
-        if state.get("group") is not None:
-            disconnect_rollout_engines_from_distributed(
-                group_name=state["group_name"],
-                model_update_group=state["group"],
-                rollout_engines=state.get("engines", []),
-            )
-            state["group"] = None
-            state["engines"] = []
-
-        state["group"] = connect_rollout_engines_from_distributed(
-            group_name=state["group_name"],
-            rollout_engines=list(rollout_engines),
-            engine_gpu_counts=list(engine_gpu_counts),
-        )
-        state["engines"] = list(rollout_engines)
 
     @torch.no_grad()
     @wrap_with_nvtx_name("megatron_policy_worker/update_weights_to_sglang_distributed")

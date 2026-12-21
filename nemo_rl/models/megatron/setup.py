@@ -319,6 +319,7 @@ from nemo_rl.models.generation.megatron.config import (
     dedicated_inference_megatron_cfg,
 )
 from nemo_rl.models.megatron.community_import import (
+    _wait_for_published_conversion,
     import_model_from_hf_name,
     iter_vlm_config_overrides,
     megatron_conversion_is_complete,
@@ -3037,7 +3038,8 @@ def handle_model_import(
         pretrained_path: Output directory for the Megatron checkpoint.
         pt_checkpoint_exists: Whether a Megatron checkpoint already exists at
             ``pretrained_path``. If True and ``force_reconvert_from_hf`` is
-            False, the import is skipped.
+            False, the import is skipped. In a distributed run, if any rank
+            sees the checkpoint, every rank waits until it sees it and skips.
         model_post_wrap_hook: Optional callable forwarded to
             :func:`import_model_from_hf_name`. Invoked on each Megatron model
             chunk after it is built (and before DDP wrapping).
@@ -3058,6 +3060,19 @@ def handle_model_import(
         return
 
     force_reconvert = config["megatron_cfg"].get("force_reconvert_from_hf", False)
+
+    if (
+        not force_reconvert
+        and torch.distributed.is_initialized()
+        and torch.distributed.get_world_size() > 1
+    ):
+        # Each rank probed the shared cache by itself; if some skip the import while
+        # others run it, they hang in mismatched collectives, so lagging ranks wait.
+        seen: list[bool | None] = [None] * torch.distributed.get_world_size()
+        torch.distributed.all_gather_object(seen, pt_checkpoint_exists)
+        if any(seen) and not all(seen):
+            _wait_for_published_conversion(pretrained_path)
+            pt_checkpoint_exists = True
 
     if pt_checkpoint_exists and not force_reconvert:
         print(f"Checkpoint already exists at {pretrained_path}. Skipping import.")
