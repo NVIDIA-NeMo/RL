@@ -1584,6 +1584,7 @@ class AutomodelPolicyWorkerImpl(
                 replay_context = microbatch_replay_context(
                     self._router_replay_gates if require_router_replay else None,
                     processed_mb,
+                    cp_sharder=prepared.cp_sharder,
                 )
                 with (
                     replay_context,

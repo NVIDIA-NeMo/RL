@@ -2304,6 +2304,43 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
     async_config = master_config.async_rl
     algo_cfg = algo_config(master_config)
 
+    if master_config.data.get("use_multiple_dataloader"):
+        data_config = master_config.data
+        if algo_cfg.max_num_steps <= 0:
+            raise ValueError(
+                "SingleController multiple dataloaders require a positive max_num_steps."
+            )
+        prompts_per_source = data_config.get("num_prompts_per_dataloader")
+        if (
+            prompts_per_source is None
+            or prompts_per_source <= 0
+            or algo_cfg.num_prompts_per_step % prompts_per_source
+        ):
+            raise ValueError(
+                "SingleController multiple dataloaders require a positive "
+                "num_prompts_per_dataloader that divides num_prompts_per_step."
+            )
+        custom_dataloader = data_config.get("custom_dataloader")
+        if not custom_dataloader:
+            raise ValueError(
+                "SingleController multiple dataloaders require data.custom_dataloader."
+            )
+        train_configs = data_config["train"]
+        if not isinstance(train_configs, list) or len(train_configs) < 2:
+            raise ValueError(
+                "SingleController multiple dataloaders require data.train to list "
+                "exactly two task sources."
+            )
+        if (
+            custom_dataloader
+            == "examples.custom_dataloader.custom_dataloader.example_custom_dataloader"
+            and algo_cfg.num_prompts_per_step != len(train_configs) * prompts_per_source
+        ):
+            raise ValueError(
+                "example_custom_dataloader takes one batch from each task; set "
+                "grpo.num_prompts_per_step to twice data.num_prompts_per_dataloader."
+            )
+
     uses_queue_recycling = sampler_uses_queue_recycling(async_config.sampler)
     if uses_queue_recycling:
         if algo_cfg.val_period > 0 or algo_cfg.val_at_end:
