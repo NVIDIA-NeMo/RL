@@ -58,6 +58,8 @@ def test_frozen_split_and_schema() -> None:
         request = SimpleAgentRunRequest.model_validate(row)
         assert TaskSeed.model_validate(request.model_dump()).task_id == row["task_id"]
         assert [t["name"] for t in request.responses_create_params.tools] == ["bash"]
+        params = request.responses_create_params.tools[0]["parameters"]
+        assert params["properties"]["command"]["minLength"] == 1
 
 
 @pytest.mark.parametrize("error", ["missing", "duplicate", "split", "excluded"])

@@ -32,7 +32,7 @@ BASH = {
     "description": "Execute a shell command in the task container.",
     "parameters": {
         "type": "object",
-        "properties": {"command": {"type": "string"}},
+        "properties": {"command": {"type": "string", "minLength": 1}},
         "required": ["command"],
         "additionalProperties": False,
     },
