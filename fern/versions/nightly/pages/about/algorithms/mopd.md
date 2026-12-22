@@ -183,16 +183,7 @@ See [Train with Single-Controller](/guides/single-controller) for the runtime's 
 
 The full-vocabulary variants of that recipe are `mopd-qwen3-1.7b-3n8g-megatron-pack-single-controller-fullvocab.yaml` (H100) and `mopd-qwen3-1.7b-3n4g-megatron-pack-single-controller-fullvocab.yaml` (GB200), run the same way.
 
-### Legacy async GRPO path
-
-```sh
-uv run examples/nemo_gym/run_grpo_nemo_gym.py \
-  --config examples/configs/recipes/llm/mopd-qwen3-1.7b-3n8g-megatron-pack.yaml \
-  data.train.data_path=/path/to/train.jsonl \
-  data.validation.data_path=/path/to/val.jsonl
-```
-
-Both reference recipes self-distill `Qwen/Qwen3-1.7B` (student == teacher) across 3 nodes (1 policy + 1 vLLM + 1 teacher) with sequence packing enabled.
+This reference recipe self-distills `Qwen/Qwen3-1.7B` (student == teacher) across 3 nodes (1 policy + 1 vLLM + 1 teacher) with sequence packing enabled.
 Because student and teacher are identical, the OPD loss stays near zero — it is a correctness smoke test, not a demonstration of distillation gains.
 
 ## References
