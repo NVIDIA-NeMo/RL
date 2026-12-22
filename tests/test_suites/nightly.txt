@@ -226,6 +226,7 @@ research/flow_grpo/tests/test_suites/flow_grpo-qwen-image-ocr-2n8g-dp16-lora.sh
 
 # Gemma 4 functional runs
 tests/test_suites/llm/dapo-gemma4-e2b-it-1n8g-automodel.sh
+tests/test_suites/llm/dapo-gemma4-e2b-it-1n8g-automodel-single-controller.sh
 tests/test_suites/llm/dapo-gemma4-12b-it-2n8g-automodel.sh
 
 # Functional Gemma 4 E4B VLM GRPO run

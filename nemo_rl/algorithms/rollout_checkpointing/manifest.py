@@ -394,6 +394,7 @@ def bootstrap_compatibility_identity(
     async_rl = dumped.get("async_rl", {})
     async_rl.pop("log_staleness_buckets", None)
     async_rl.pop("log_group_rewards", None)
+    async_rl.pop("max_inflight_val_prompts", None)
     capture = dumped.get("token_capture")
     if capture is not None:
         forest = capture.get("forest")
