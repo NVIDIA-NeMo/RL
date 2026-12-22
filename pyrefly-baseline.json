@@ -3761,13 +3761,6 @@
       "severity": "error"
     },
     {
-      "column": 33,
-      "path": "nemo_rl/models/automodel/setup.py",
-      "name": "bad-typed-dict-key",
-      "concise_description": "TypedDict `LoRAConfigDisabled` does not have key `use_triton`",
-      "severity": "error"
-    },
-    {
       "column": 34,
       "path": "nemo_rl/models/automodel/setup.py",
       "name": "invalid-argument",
@@ -4909,13 +4902,6 @@
       "severity": "error"
     },
     {
-      "column": 68,
-      "path": "nemo_rl/models/megatron/setup.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[str, Any] | object` is not assignable to parameter `overrides` with type `dict[str, Any]` in function `_validate_model_override_conflicts`",
-      "severity": "error"
-    },
-    {
       "column": 55,
       "path": "nemo_rl/models/megatron/setup.py",
       "name": "bad-argument-type",
@@ -5154,13 +5140,6 @@
       "severity": "error"
     },
     {
-      "column": 39,
-      "path": "nemo_rl/models/megatron/setup.py",
-      "name": "bad-typed-dict-key",
-      "concise_description": "TypedDict `MegatronConfigDisabled` does not have key `defer_fp32_logits`",
-      "severity": "error"
-    },
-    {
       "column": 51,
       "path": "nemo_rl/models/megatron/setup.py",
       "name": "bad-typed-dict-key",
@@ -5259,24 +5238,10 @@
       "severity": "error"
     },
     {
-      "column": 12,
-      "path": "nemo_rl/models/megatron/setup.py",
-      "name": "not-iterable",
-      "concise_description": "`not in` is not supported between `Literal['dim']` and `object`",
-      "severity": "error"
-    },
-    {
       "column": 37,
       "path": "nemo_rl/models/megatron/setup.py",
       "name": "bad-index",
       "concise_description": "Cannot index into `object`",
-      "severity": "error"
-    },
-    {
-      "column": 12,
-      "path": "nemo_rl/models/megatron/setup.py",
-      "name": "not-iterable",
-      "concise_description": "`not in` is not supported between `Literal['alpha']` and `object`",
       "severity": "error"
     },
     {
@@ -5497,24 +5462,10 @@
       "severity": "error"
     },
     {
-      "column": 12,
-      "path": "nemo_rl/models/megatron/setup.py",
-      "name": "not-iterable",
-      "concise_description": "`not in` is not supported between `Literal['dim']` and `object`",
-      "severity": "error"
-    },
-    {
       "column": 37,
       "path": "nemo_rl/models/megatron/setup.py",
       "name": "bad-index",
       "concise_description": "Cannot index into `object`",
-      "severity": "error"
-    },
-    {
-      "column": 12,
-      "path": "nemo_rl/models/megatron/setup.py",
-      "name": "not-iterable",
-      "concise_description": "`not in` is not supported between `Literal['alpha']` and `object`",
       "severity": "error"
     },
     {

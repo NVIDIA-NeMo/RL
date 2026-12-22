@@ -405,7 +405,7 @@ def _check_fp32_lm_head(
                 "policy.generation.vllm_cfg.fp32_lm_head instead."
             )
 
-    # matching precision
+    # matching the trainer and rollout LM-head dtypes reduces logprob drift
     if automodel_enabled and vllm_fp32:
         raise ValueError(
             "policy.generation.vllm_cfg.fp32_lm_head=true is only supported "
@@ -704,7 +704,7 @@ def _check_nccl_reshard_refit_support(
                     "storage, not transformer_impl='inference_optimized'."
                 )
 
-            # fp8 transpose cache
+            # refits do not reset the first-microbatch flag that refreshes the TE FP8 cache
             if (
                 gen_fp8.get("enabled")
                 and not gen_fp8.get("fp8_param")

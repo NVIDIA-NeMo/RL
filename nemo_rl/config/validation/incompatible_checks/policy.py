@@ -118,6 +118,8 @@ def _check_automodel(
                 f"{path}.sequence_packing requires precision='float16' or 'bfloat16' "
                 "because FlashAttention does not support float32 inputs."
             )
+
+        # packing relies on FlashAttention 2 honoring cu_seqlens at document boundaries
         if attn_implementation != "flash_attention_2":
             raise ValueError(
                 f"{path}.sequence_packing requires attn_implementation='flash_attention_2', "
@@ -139,7 +141,8 @@ def _check_automodel(
         and draft.confidence_loss_alpha != 0
     ):
         raise ValueError(
-            f"{path}.draft.speculator_type=dflash requires {path}.draft.confidence_loss_alpha=0."
+            f"{path}.draft.speculator_type=dflash requires {path}.draft.confidence_loss_alpha=0, "
+            f"got {draft.confidence_loss_alpha}."
         )
 
     # draft initialization
@@ -193,7 +196,7 @@ def _check_megatron(
                 f"HybridEP input prepadding requires {path}.sequence_packing.enabled=true."
             )
 
-    # context parallelism
+    # context parallelism splits and reassembles shards per packed sequence
     if cp_enabled and not packing_enabled:
         raise ValueError(
             f"Megatron context parallelism requires {path}.sequence_packing.enabled=true."

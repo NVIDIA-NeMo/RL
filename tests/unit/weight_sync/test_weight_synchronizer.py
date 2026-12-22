@@ -1465,9 +1465,9 @@ class TestFactory:
                 True,
                 VLLM_BACKEND,
                 False,
-                "http",
-                check_incompatible_config,
-                "Unknown vLLM refit transport",
+                "nixl",
+                check_unsupported_feature,
+                "vllm generation with refit_transport=nixl",
             ),
             (
                 True,

@@ -16,7 +16,7 @@ uv run ./examples/run_grpo.py \
   policy.generation.refit_transport=nccl_reshard
 ```
 
-At setup, `check_nccl_reshard_refit_support()` validates the configuration and raises a single `ValueError` listing every violation. The current requirements are:
+At startup, configuration validation reports all NCCL reshard refit violations in a single `ValueError`. The current requirements are:
 
 * **Non-colocated only** — `policy.generation.colocated.enabled=false`. The colocated path uses IPC and is unaffected by this feature.
 * **Megatron training backend** — `policy.megatron_cfg.enabled=true` (the Automodel training backend is not supported yet.).
@@ -48,7 +48,7 @@ The table describes supported storage combinations, subject to the backend and s
 
 * **TensorRT-LLM:** BF16 training can refit BF16, blockwise FP8 and MXFP8 engines.
   Routed MoE experts use shard-to-shard transfer; other parameters use the misc broadcast. Every engine role requires pure expert parallelism and generation PP 1, with no expert load balancer.
-* `*` vLLM's MXFP8 quantizer accepts BF16/FP16 input. Unquantized FP32 sources retain FP32 on the wire, so `check_nccl_reshard_refit_support` rejects `policy.precision='float32'` with `vllm_cfg.is_mx=true`.
+* `*` vLLM's MXFP8 quantizer accepts BF16/FP16 input. Unquantized FP32 sources retain FP32 on the wire, so startup validation rejects `policy.precision='float32'` with `vllm_cfg.is_mx=true`.
 * Blockwise FP8 training storage with vLLM requires `precision='fp8'`, `is_mx=false` because the unchanged misc path exports physical FP8 weights and inverse scales.
 * vLLM blockwise FP8 destinations use the runtime square scale grid. For MoE layers, `quant_method.moe_block_shape` can refine the checkpoint's 128×128 grid to 64×64 or 32×32 to fit the local expert shard. Receiver hooks use that refined grid for quantization and fused gate/up scale slicing; rectangular blocks are unsupported.
 * Megatron blockwise FP8 destinations require Transformer Engine layers.

@@ -745,7 +745,7 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 "group_token_mean does not support OPD-full. Set loss_fn.normalization=global_token_mean."
             )
 
-        # policy gradient options
+        # full OPD computes reverse KL directly, bypassing PPO ratios and importance sampling
         if not loss_fn.disable_ppo_ratio:
             raise ValueError("opd_full requires loss_fn.disable_ppo_ratio=true.")
         if loss_fn.ratio_clip_c is not None:
@@ -791,21 +791,22 @@ def check_xtoken_off_policy_distillation(config: XTokenMasterConfig) -> None:
     if mode != "sum":
         if loss_fn.sum_weights_metric is not None:
             raise ValueError(
-                f"loss_fn.sum_weights_metric requires kd_loss_mode=sum, got {mode}."
+                f"loss_fn.sum_weights_metric={loss_fn.sum_weights_metric!r} "
+                f"requires kd_loss_mode=sum, got {mode}."
             )
         if loss_fn.normalize_teacher_by_vocab:
             raise ValueError(
                 f"loss_fn.normalize_teacher_by_vocab requires kd_loss_mode=sum, got {mode}."
             )
 
-    # averaged logits
-    if (
-        mode == "averaged_logits"
-        and sum(teacher.weight for teacher in config.teachers) == 0
-    ):
-        raise ValueError(
-            "Teacher weights must not sum to zero in kd_loss_mode=averaged_logits."
-        )
+    # averaged logits divide by the sum of the teacher weights
+    if mode == "averaged_logits":
+        teacher_weights = [teacher.weight for teacher in config.teachers]
+        if sum(teacher_weights) == 0:
+            raise ValueError(
+                "Teacher weights must not sum to zero in "
+                f"kd_loss_mode=averaged_logits, got {teacher_weights}."
+            )
 
     # student context parallelism
     if automodel_enabled:

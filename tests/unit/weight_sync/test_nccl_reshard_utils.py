@@ -101,7 +101,7 @@ def test_local_param_spec_runs_pre_fresh_and_leaves_commit_to_caller():
 
 
 # --------------------------------------------------------------------------
-# check_nccl_reshard_refit_support
+# nccl_reshard startup config validation
 # --------------------------------------------------------------------------
 def _valid_nccl_reshard_config() -> GenerationTestConfig:
     return GenerationTestConfig(

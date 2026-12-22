@@ -92,11 +92,15 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     pp_size = vllm.get("pipeline_parallel_size", 1)
     top_k = generation.get("top_k")
     top_p = generation.get("top_p")
+    if entrypoint == EntryPoint.EVAL:
+        path = "generation"
+    else:
+        path = "policy.generation"
 
     # async ppo generation
     if async_ppo_enabled and not async_engine:
         raise ValueError(
-            "Async PPO with vLLM requires policy.generation.vllm_cfg.async_engine=true."
+            f"Async PPO with vLLM requires {path}.vllm_cfg.async_engine=true."
         )
 
     # standalone fp32 lm head
@@ -170,22 +174,20 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
 
     # prequantized refit
     if refit_prequantize is not None and not isinstance(refit_prequantize, bool):
-        raise ValueError(
-            "policy.generation.vllm_cfg.refit_prequantize must be a boolean."
-        )
+        raise ValueError(f"{path}.vllm_cfg.refit_prequantize must be a boolean.")
     if refit_prequantize and not (vllm.get("precision") == "fp8" and is_mx is True):
         raise ValueError(
-            "policy.generation.vllm_cfg.refit_prequantize requires "
+            f"{path}.vllm_cfg.refit_prequantize requires "
             "precision='fp8' and is_mx=true."
         )
     if refit_prequantize and transport == "nccl_reshard":
         raise ValueError(
-            "policy.generation.vllm_cfg.refit_prequantize is not supported with "
+            f"{path}.vllm_cfg.refit_prequantize is not supported with "
             "nccl_reshard; that transport owns its weight-format conversion."
         )
     if refit_prequantize and vllm.get("refit_with_reload_api"):
         raise ValueError(
-            "policy.generation.vllm_cfg.refit_prequantize is not supported with "
+            f"{path}.vllm_cfg.refit_prequantize is not supported with "
             "refit_with_reload_api; prequantized refit uses receiver scale names "
             "that are not accepted by vLLM's native reload path."
         )
@@ -299,16 +301,16 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             "generation.vllm_cfg.discard_weights_on_sleep has no effect when generation.colocated.enabled is false."
         )
 
-    # http server authentication
+    # a configured key would leak into logs and leave Gym requests failing with HTTP 401
     if "http_server_api_key" in vllm:
         raise ValueError(
-            "policy.generation.vllm_cfg.http_server_api_key is filled by "
+            f"{path}.vllm_cfg.http_server_api_key is filled by "
             "VllmGeneration and must not be set in the configuration; set "
             "vllm_cfg.http_server_api_key_required: true instead."
         )
     if vllm.get("http_server_api_key_required") and not expose_http_server:
         raise ValueError(
-            "policy.generation.vllm_cfg.http_server_api_key_required requires "
+            f"{path}.vllm_cfg.http_server_api_key_required requires "
             "vllm_cfg.expose_http_server: true"
         )
 
@@ -336,7 +338,7 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # flat_logprobs
     if vllm.get("flat_logprobs") and not (async_engine and expose_http_server):
         raise ValueError(
-            "policy.generation.vllm_cfg.flat_logprobs only applies to requests "
+            f"{path}.vllm_cfg.flat_logprobs only applies to requests "
             "through the async engine's HTTP server; it requires async_engine: true "
             "and expose_http_server: true."
         )
@@ -353,7 +355,7 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         and not enable_nemo_gym
     ):
         raise ValueError(
-            "policy.generation.vllm_cfg.prioritize_later_turns requires NeMo-Gym rollouts (env.should_use_nemo_gym=true)."
+            f"{path}.vllm_cfg.prioritize_later_turns requires NeMo-Gym rollouts (env.should_use_nemo_gym=true)."
         )
 
     # scheduling policy
@@ -363,8 +365,8 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         and not (enable_nemo_gym and scheduling_policy is None)
     ):
         raise ValueError(
-            "policy.generation.vllm_cfg.prioritize_later_turns requires "
-            "policy.generation.vllm_kwargs.scheduling_policy='priority', which "
+            f"{path}.vllm_cfg.prioritize_later_turns requires "
+            f"{path}.vllm_kwargs.scheduling_policy='priority', which "
             f"NeMo-Gym setup sets; got {scheduling_policy!r}."
         )
 
@@ -372,20 +374,20 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     if aging_s is not None:
         if not vllm.get("prioritize_later_turns"):
             raise ValueError(
-                "policy.generation.vllm_cfg.turn_priority_aging_s ages the turn "
+                f"{path}.vllm_cfg.turn_priority_aging_s ages the turn "
                 "priorities of prioritize_later_turns, which is not set. Set "
                 "prioritize_later_turns: true or unset turn_priority_aging_s."
             )
         if aging_s <= 0:
             raise ValueError(
-                "policy.generation.vllm_cfg.turn_priority_aging_s must be positive, "
+                f"{path}.vllm_cfg.turn_priority_aging_s must be positive, "
                 f"got {aging_s}."
             )
 
     # packed_capture_logprobs
     if vllm.get("packed_capture_logprobs") and not vllm.get("flat_logprobs"):
         raise ValueError(
-            "policy.generation.vllm_cfg.packed_capture_logprobs requires "
+            f"{path}.vllm_cfg.packed_capture_logprobs requires "
             f"flat_logprobs: true, got {vllm.get('flat_logprobs')!r}"
         )
 
@@ -393,12 +395,12 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     if budget_ms is not None:
         if not async_engine:
             raise ValueError(
-                "policy.generation.vllm_cfg.output_loop_yield_budget_ms requires "
+                f"{path}.vllm_cfg.output_loop_yield_budget_ms requires "
                 "async_engine: true."
             )
         if budget_ms <= 0:
             raise ValueError(
-                "policy.generation.vllm_cfg.output_loop_yield_budget_ms must be "
+                f"{path}.vllm_cfg.output_loop_yield_budget_ms must be "
                 f"positive (or null to disable), got {budget_ms}."
             )
 
@@ -409,12 +411,10 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         ("actor_gc_threshold", threshold is not None),
     ):
         if set_ and not async_engine:
-            raise ValueError(
-                f"policy.generation.vllm_cfg.{key} requires async_engine: true."
-            )
+            raise ValueError(f"{path}.vllm_cfg.{key} requires async_engine: true.")
     if interval_ms is not None and interval_ms <= 0:
         raise ValueError(
-            "policy.generation.vllm_cfg.actor_gil_switch_interval_ms must be "
+            f"{path}.vllm_cfg.actor_gil_switch_interval_ms must be "
             f"positive (or null for Python's default), got {interval_ms}."
         )
     if threshold is not None and (
@@ -424,7 +424,7 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         )
     ):
         raise ValueError(
-            "policy.generation.vllm_cfg.actor_gc_threshold must be three "
+            f"{path}.vllm_cfg.actor_gc_threshold must be three "
             f"non-negative integers [gen0, gen1, gen2] (or null), got {threshold}."
         )
 
@@ -444,7 +444,7 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             if plugin is None:
                 raise ValueError(
                     f"Custom checkpoint-engine transport {transport!r} requires "
-                    f"policy.generation.refit_cfg[{transport!r}]."
+                    f"{path}.refit_cfg[{transport!r}]."
                 )
             VllmCheckpointEnginePluginConfig.model_validate(plugin)
 
@@ -453,7 +453,7 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             bucket = refit.sparse.storage.s3_bucket
             if not bucket or not bucket.strip():
                 raise ValueError(
-                    "vllm_s3_sparse requires policy.generation.refit_cfg.sparse.storage.s3_bucket."
+                    f"vllm_s3_sparse requires {path}.refit_cfg.sparse.storage.s3_bucket."
                 )
 
 
@@ -567,10 +567,13 @@ def _check_sglang(generation: GenerationConfig) -> None:
     sglang = cast("SGLangConfig", generation)["sglang_cfg"]
     router = sglang.get("sglang_router_config") or {}
     quantization = sglang.get("quantization")
+    quantization_scheme = quantization.get("scheme") if quantization else None
 
     # weight synchronization
-    if not quantization or quantization.get("scheme") != "bf16":
-        raise ValueError("generation.sglang_cfg.quantization.scheme must be 'bf16'.")
+    if quantization_scheme != "bf16":
+        raise ValueError(
+            f"generation.sglang_cfg.quantization.scheme must be 'bf16', got {quantization_scheme!r}."
+        )
 
     # managed router retry budgets
     if not router.get("use_external_router"):
@@ -721,6 +724,10 @@ def _check_dynamo(generation: GenerationConfig, *, entrypoint: EntryPoint) -> No
     """Check Dynamo settings for each generation backend."""
     # resolve config
     backend = generation["backend"]
+    if entrypoint == EntryPoint.EVAL:
+        path = "generation"
+    else:
+        path = "policy.generation"
 
     if backend == "vllm":
         # dynamo frontend
@@ -731,23 +738,23 @@ def _check_dynamo(generation: GenerationConfig, *, entrypoint: EntryPoint) -> No
             colocated = generation.get("colocated")
             if vllm.get("http_server_api_key_required"):
                 raise ValueError(
-                    "policy.generation.vllm_cfg.http_server_api_key_required is not "
-                    "supported with policy.generation.dynamo=true: the Dynamo "
+                    f"{path}.vllm_cfg.http_server_api_key_required is not "
+                    f"supported with {path}.dynamo=true: the Dynamo "
                     "frontend serves the same engines on 0.0.0.0 and checks no "
                     "bearer token."
                 )
             if api_server_count > 1:
                 raise ValueError(
-                    "policy.generation.vllm_cfg.http_api_server_count > 1 is not "
-                    "supported with policy.generation.dynamo=true: NeMo-Gym's calls "
+                    f"{path}.vllm_cfg.http_api_server_count > 1 is not "
+                    f"supported with {path}.dynamo=true: NeMo-Gym's calls "
                     "go through the Dynamo frontend, so the extra vLLM HTTP "
                     "frontends would serve none of them. Size "
                     "dynamo_cfg.frontend_args.render_workers instead."
                 )
             if colocated is not None and colocated["enabled"]:
                 raise ValueError(
-                    "policy.generation.dynamo=true requires non-colocated generation "
-                    "(policy.generation.colocated.enabled=false): a colocated engine "
+                    f"{path}.dynamo=true requires non-colocated generation "
+                    f"({path}.colocated.enabled=false): a colocated engine "
                     "sleeps while the policy trains, and the Dynamo frontend would "
                     "keep routing requests to it."
                 )
@@ -787,6 +794,10 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     )
     buffer_size = policy.get("refit_buffer_size_gb") if policy else None
     async_grpo_enabled = is_async_grpo_enabled(config, entrypoint=entrypoint)
+    if entrypoint == EntryPoint.EVAL:
+        path = "generation"
+    else:
+        path = "policy.generation"
 
     # dispatch checks
     if dynamo:
@@ -813,8 +824,8 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # unused dynamo config
     if generation.get("dynamo_cfg") is not None and not dynamo:
         raise ValueError(
-            "policy.generation.dynamo_cfg is set but policy.generation.dynamo is not "
-            "true, so it would be ignored. Set policy.generation.dynamo=true to "
+            f"{path}.dynamo_cfg is set but {path}.dynamo is not "
+            f"true, so it would be ignored. Set {path}.dynamo=true to "
             "serve generation through Dynamo, or remove dynamo_cfg."
         )
 

@@ -282,6 +282,8 @@ def test_absent_checkpointing_passes():
         ("offload_policy_before_refit", False, r"policy\.offload_policy_before_refit"),
         ("buffer_guaranteed_fraction", 0.1, "paused_buffer_size_gb"),
         ("unified_memory_level", 0, "kv_cache_management_mode"),
+        ("async_engine", True, "Delete the key"),
+        ("async_engine", False, "Delete the key"),
     ],
 )
 def test_removed_mcore_generation_key_is_rejected(key, value, replacement):
@@ -565,3 +567,29 @@ def test_rejects_automodel_fields_in_checkpointing():
 )
 def test_accepts_current_checkpoint_fields(config):
     check_outdated_config(config)
+
+
+# ============================================================================
+# reject_outdated_checkpoint_engine
+# ============================================================================
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"policy": {"generation": {"checkpoint_engine": {}}}},
+        {"generation": {"checkpoint_engine": {}}},
+    ],
+)
+def test_removed_checkpoint_engine_is_rejected(config):
+    with pytest.raises(ValueError, match="refit_transport='nixl'"):
+        check_outdated_config(config)
+
+
+@pytest.mark.parametrize(
+    "generation",
+    [{"refit_transport": "nixl", "refit_cfg": {"nixl": {}}}, {}],
+)
+def test_current_or_absent_checkpoint_engine_passes(generation):
+    check_outdated_config({"policy": {"generation": generation}})
+    check_outdated_config({"generation": generation})
