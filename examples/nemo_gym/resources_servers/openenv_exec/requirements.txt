@@ -1,0 +1,4 @@
+nemo-gym
+fastmcp>=4.0.10,<5
+websockets>=15.0.1
+huggingface-hub>=1.29.0

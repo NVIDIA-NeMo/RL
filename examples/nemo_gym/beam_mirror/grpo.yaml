@@ -1,0 +1,201 @@
+# Beam SWE Mirror on two Megatron training nodes and two 16-GPU vLLM engines.
+defaults: ../../configs/grpo_math_1B.yaml
+grpo:
+  num_prompts_per_step: 8
+  num_generations_per_prompt: 8
+  max_num_steps: 100
+  max_num_epochs: null
+  val_period: 5
+  val_at_start: true
+  val_at_end: false
+  max_val_samples: null
+  val_batch_size: 14
+  val_num_generations_per_prompt: 8
+  seed: 42
+  use_leave_one_out_baseline: false
+  skip_reference_policy_logprobs_calculation: true
+  async_grpo: null
+  use_dynamic_sampling: true
+  masked_reward_policy: exclude
+async_rl:
+  sampler:
+    name: windowed
+    max_staleness_versions: 4
+  # Keep 16 groups of eight attempts in flight while training full 64-row batches.
+  max_inflight_prompts: 16
+  max_buffered_rollouts: 64
+  min_groups_for_streaming_train: ${grpo.num_prompts_per_step}
+  rollout_failure:
+    min_step_batch_fraction: 1.0
+    nemo_gym:
+      # Leave time beyond the 5,400-second environment deadline for cleanup.
+      rollout_timeout_s: 6000
+  stall_watchdog:
+    stall_timeout_s: 6600
+data_plane:
+  enabled: true
+loss_fn:
+  reference_policy_kl_penalty: 0.0
+  ratio_clip_min: 0.2
+  ratio_clip_max: 0.28
+  ratio_clip_c: 10.0
+  normalization: global_token_mean
+  use_importance_sampling_correction: true
+  truncated_importance_sampling_type: tis
+  truncated_importance_sampling_ratio: 2.0
+checkpointing:
+  enabled: true
+  checkpoint_dir: ${oc.env:BEAM_CHECKPOINT_DIR}
+  save_period: 1
+  save_data_plane: true
+  # Retain recent states without selecting adapters on the held-out tasks.
+  metric_name: null
+  keep_top_k: 2
+policy:
+  model_name: ${oc.env:BEAM_CHECKPOINT}
+  hf_config_overrides:
+    dtype: bfloat16
+  train_global_batch_size: ${mul:${grpo.num_prompts_per_step},${grpo.num_generations_per_prompt}}
+  train_micro_batch_size: 1
+  logprob_batch_size: 1
+  logprob_chunk_size: 1024
+  max_total_sequence_length: 65536
+  make_sequence_length_divisible_by: ${policy.megatron_cfg.tensor_model_parallel_size}
+  refit_buffer_size_gb: 1
+  optimizer: null
+  scheduler: null
+  automodel_cfg:
+    enabled: false
+  sequence_packing:
+    enabled: false
+  megatron_cfg:
+    enabled: true
+    tensor_model_parallel_size: 8
+    expert_model_parallel_size: 16
+    expert_tensor_parallel_size: 1
+    pipeline_model_parallel_size: 1
+    sequence_parallel: true
+    activation_checkpointing: true
+    attention_backend: flash
+    defer_fp32_logits: true
+    moe_router_dtype: fp32
+    bias_activation_fusion: false
+    peft:
+      enabled: true
+      dim: 16
+      alpha: 32
+      dropout: 0.0
+      target_modules: [linear_qkv, linear_proj, linear_fc1, linear_fc2]
+      share_expert_adapters: false
+    optimizer:
+      lr: 1.0e-4
+      min_lr: 1.0e-5
+      weight_decay: 0.0
+      use_precision_aware_optimizer: false
+    scheduler:
+      # The 100-update Miles run uses only the beginning of the cosine schedule.
+      lr_decay_style: cosine
+      lr_decay_iters: 400
+      lr_warmup_iters: 10
+      lr_warmup_init: 0.0
+  generation:
+    backend: vllm
+    temperature: 0.7
+    max_new_tokens: 16000
+    lora_refit_mode: merged
+    colocated:
+      enabled: false
+      resources:
+        num_nodes: 4
+        gpus_per_node: 8
+    vllm_kwargs:
+      # Gym clears stop_token_ids. Load both Beam EOS tokens (<|return|> and <|call|>) from the checkpoint.
+      generation_config: auto
+    vllm_cfg:
+      async_engine: true
+      expose_http_server: true
+      skip_tokenizer_init: false
+      tensor_parallel_size: 16
+      gpu_memory_utilization: 0.80
+      enforce_eager: true
+      http_server_serving_chat_kwargs:
+        enable_auto_tools: true
+        tool_parser: beam
+        reasoning_parser: beam
+data:
+  _override_: true
+  max_input_seq_length: null
+  shuffle: true
+  num_workers: 0
+  use_multiple_dataloader: false
+  train:
+    data_path: ${oc.env:MIRROR_TRAIN_JSONL}
+  validation:
+    data_path: ${oc.env:MIRROR_HELDOUT_JSONL}
+  default:
+    dataset_name: NemoGymDataset
+    env_name: nemo_gym
+    prompt_file: null
+    system_prompt_file: null
+    processor: nemo_gym_data_processor
+env:
+  _override_: true
+  should_use_nemo_gym: true
+  should_log_nemo_gym_responses: false
+  should_mask_flagged_samples: true
+  nemo_gym:
+    skip_venv_if_present: true
+    model_endpoint_readiness_timeout_seconds: 3600
+    port_range_low: 5000
+    port_range_high: 5999
+    truncate_noncontiguous_episodes: false
+    config_paths:
+      - responses_api_models/vllm_model/configs/vllm_model_for_training.yaml
+    policy_model:
+      responses_api_models:
+        vllm_model:
+          request_timeout_seconds: 1200
+    mirror_tools:
+      resources_servers:
+        openenv_exec:
+          entrypoint: app.py
+          domain: coding
+          env_class: tbench2_env.Tbench2Env
+          action_class: tbench2_env.Tbench2Action
+          base_url: ${oc.env:OPENENV_URL}
+          message_timeout_s: 2100
+          session_ttl_s: ${env.nemo_gym.mirror_environment.environment_servers.legacy_agent.default_episode_timeout_seconds}
+          # Keep a grade available for retries until the episode deadline.
+          session_close_retry_window_seconds: ${env.nemo_gym.mirror_environment.environment_servers.legacy_agent.default_episode_timeout_seconds}
+          max_output_chars: 20000
+          required_grade_info:
+            evaluation_status: graded
+            harness: tests/test.sh
+    mirror_agent:
+      responses_api_agents:
+        simple_agent:
+          entrypoint: app.py
+          max_steps: 40
+          resources_server:
+            type: resources_servers
+            name: mirror_tools
+          model_server:
+            type: responses_api_models
+            name: policy_model
+    mirror_environment:
+      environment_servers:
+        legacy_agent:
+          entrypoint: app.py
+          default_episode_timeout_seconds: 5400
+          agent_server:
+            type: responses_api_agents
+            name: mirror_agent
+logger:
+  log_dir: ${oc.env:BEAM_LOG_DIR}
+  wandb_enabled: true
+  wandb:
+    project: beam-nemo-rl
+    name: beam-swe-mirror-gym-windowed
+cluster:
+  num_nodes: 6
+  gpus_per_node: 8
