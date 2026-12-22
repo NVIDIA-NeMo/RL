@@ -158,6 +158,7 @@ def create_worker(router_info, base_gpu_id=0, tp_size=1, rank=0):
             host=host_ip,
             router_ip=router_info["ip"],
             router_port=router_info["port"],
+            register_at_boot=True,
         )
     )
     return worker

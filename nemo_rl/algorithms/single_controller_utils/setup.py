@@ -989,6 +989,8 @@ def _build_generation(
             cluster=inference_cluster,
             sglang_cfg=sglang_config,
         )
+        # The handle is pickled into the controller actor, which runs its own monitor.
+        gen.stop_fault_tolerance()
 
     elif backend == "megatron":
         assert not defer_model_load, (

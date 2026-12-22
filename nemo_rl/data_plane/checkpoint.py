@@ -71,7 +71,7 @@ class CheckpointCapture(ABC):
         """Release after writers stop; retry release if its wait times out."""
 
 
-async def _settle(task: asyncio.Task[T]) -> T:
+async def settle(task: asyncio.Task[T]) -> T:
     """Do not leave an uncancellable thread/RPC running past cleanup."""
     while not task.done():
         try:
@@ -92,7 +92,7 @@ async def checkpoint_io(operation: Callable[[], T]) -> T:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
         try:
-            await _settle(task)
+            await settle(task)
         except Exception:
             LOGGER.exception("Checkpoint I/O failed while settling cancellation")
         raise
@@ -112,7 +112,7 @@ async def capture_checkpoint(client: Any, **kwargs: Any) -> CheckpointCapture | 
     except asyncio.CancelledError:
         captured = None
         try:
-            captured = await _settle(task)
+            captured = await settle(task)
         except CheckpointReleaseError:
             raise
         except Exception:
@@ -120,7 +120,7 @@ async def capture_checkpoint(client: Any, **kwargs: Any) -> CheckpointCapture | 
         if captured is not None:
             release = asyncio.create_task(asyncio.to_thread(captured.release))
             try:
-                await _settle(release)
+                await settle(release)
             except Exception as error:
                 raise CheckpointReleaseError(
                     f"Cannot confirm release of cancelled checkpoint capture "

@@ -14,9 +14,10 @@
 
 """Weight synchronizers for the SGLang generation backend.
 
-These run in the driver process, which is synced without a training-backend
-extra, so nothing here may import ``megatron.bridge`` or ``nemo_automodel``:
-the refit only drives the ``policy`` and ``policy_generation`` facades.
+These run where the training loop runs: in the driver, or in
+``SingleControllerActor``. Neither process gets a training-backend extra, so
+nothing here may import ``megatron.bridge`` or ``nemo_automodel``. The refit
+only drives the ``policy`` and ``policy_generation`` facades.
 
 The refit lifecycle — connect, pause, conditional KV invalidation, a
 begin/end weight-update session around the bucket transfer, then continue —
@@ -30,22 +31,32 @@ Colocated:
   4. _refit()                                              -- Ray CUDA-IPC transfer
   5. policy.offload_after_refit()                          -- restore optimizer state
   6. generation.prepare_for_generation(tags=["kv_cache"])  -- rebuild KV cache
+  7. generation.register_recovered_engines()               -- router lists replacements
 
 Disaggregated:
   1. generation.recover_updatable_engines()                -- when fault tolerance is on
   2. generation.prepare_for_generation(tags=["weights"])
   3. _refit()                                              -- NCCL broadcast
   4. generation.prepare_for_generation(tags=["kv_cache"])
+  5. generation.register_recovered_engines()
 
 The policy offload steps are skipped when disaggregated: the trainer keeps
 its GPUs to itself, so there is nothing to make room for.
 
-``prepare_for_generation`` runs on both paths. It is gated internally on
-``sglang_server_config.needs_offload``, which is an independent knob — with
-``needs_offload: true`` (what every shipped config sets) these calls issue
-real ``resume_memory_occupation`` RPCs even when disaggregated, and the
-engines need them because ``finish_generation`` released that memory. They
-are only a no-op when ``needs_offload`` is false.
+``prepare_for_generation`` runs on both paths and has two separate jobs:
+restoring engine memory and resuming health checks.
+
+It restores memory only when ``sglang_server_config.needs_offload`` is true,
+and that knob is independent of colocation. ``grpo_math_1B_sglang.yaml`` and
+the recipes built on it set it to true, so both calls issue real
+``resume_memory_occupation`` RPCs under those configs, even when
+disaggregated. The engines need them because ``finish_generation`` released
+that memory. ``grpo_math_1B_sglang_single_controller.yaml`` sets it to false,
+so neither call restores memory under that config.
+
+When fault tolerance is on, ``recover_updatable_engines`` pauses the health
+monitor and the ``kv_cache`` call resumes it, whatever ``needs_offload`` is.
+The ``weights`` call leaves it paused, so no probe races the weight transfer.
 """
 
 import os
@@ -128,8 +139,8 @@ class _SGLangWeightSynchronizer(WeightSynchronizer):
     def _recover_engines(self) -> None:
         """Recover before refit so replacements receive current policy weights.
 
-        Replacements wait for this boundary rather than serving checkpoint
-        weights during the interrupted rollout.
+        Replacements stay out of the router until ``register_recovered_engines``
+        runs after this refit, rather than serving checkpoint weights.
         """
         fault_tolerance_config = SGLangFaultToleranceConfig.model_validate(
             self._generation.sglang_cfg["sglang_cfg"]["sglang_fault_tolerance_config"]
@@ -271,6 +282,8 @@ class SGLangColocatedWeightSynchronizer(_SGLangWeightSynchronizer):
             if recovery_succeeded:
                 self._generation.prepare_for_generation(tags=["kv_cache"])
 
+        # Reached only when the transfer and the KV restore succeeded.
+        self._generation.register_recovered_engines()
         self._stale = not sync_succeeded
         return None
 
@@ -321,5 +334,7 @@ class SGLangDisaggregatedWeightSynchronizer(_SGLangWeightSynchronizer):
         finally:
             self._generation.prepare_for_generation(tags=["kv_cache"])
 
+        # Reached only when the transfer and the KV restore succeeded.
+        self._generation.register_recovered_engines()
         self._stale = not sync_succeeded
         return None

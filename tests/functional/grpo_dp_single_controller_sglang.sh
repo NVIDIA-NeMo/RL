@@ -52,6 +52,25 @@ uv run --group test coverage run -a --data-file=$PROJECT_ROOT/tests/.coverage --
     $@ \
     2>&1 | tee $RUN_LOG
 
+# With fault tolerance on, the controller actor's monitor must start, probe and stop. A
+# monitor that never probes or never stops does not fail the run, so check its log.
+if [[ " ${*,,} " == *"use_fault_tolerance=true"* ]]; then
+    FT_LOG=$(sed 's/\x1b\[[0-9;]*m//g' $RUN_LOG | sed -n '/SingleControllerActor.*RolloutHealthMonitor started/,$p')
+    if ! grep -q '"GET /health_generate HTTP/1.1" 200' <<< "$FT_LOG"; then
+        echo "FT check failed: the controller actor's monitor never started or never probed"
+        exit 1
+    fi
+    if ! grep -q 'SingleControllerActor.*RolloutHealthMonitor stopped\.' <<< "$FT_LOG"; then
+        echo "FT check failed: the controller actor's monitor did not stop at teardown"
+        exit 1
+    fi
+    # A refit's liveness check kills an engine without logging "Health check failed".
+    if grep -qE 'Error stopping generation fault tolerance|Health check failed for rollout engine|SingleControllerActor.*Killing server group' <<< "$FT_LOG"; then
+        echo "FT check failed: the monitor did not stop cleanly or killed an engine"
+        exit 1
+    fi
+fi
+
 if [[ "${RUN_CONVERGENCE_CHECKS:-1}" == "1" ]]; then
     uv run tests/json_dump_tb_logs.py $LOG_DIR --output_path $JSON_METRICS
 

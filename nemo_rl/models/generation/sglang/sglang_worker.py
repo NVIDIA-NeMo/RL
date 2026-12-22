@@ -37,6 +37,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# How long a worker waits for the router to answer its POST, and as long again
+# for the router to list it.
+ROUTER_LISTING_TIMEOUT_S = 30.0
+# Limit of each GET while the worker waits for the router to list it.
+ROUTER_LISTING_GET_TIMEOUT_S = 5.0
+
 
 def _launch_server_with_parent_guard(
     server_args: "ServerArgs", parent_pid: int
@@ -81,7 +87,22 @@ class SGLangGenerationWorker:
         host,
         router_ip,
         router_port,
+        *,
+        register_at_boot: bool,
     ):
+        """Launch this worker's SGLang server.
+
+        Args:
+            dist_init_addr: ``host:port`` for SGLang's distributed init.
+            port: The server's HTTP port.
+            nccl_port: The server's NCCL port.
+            host: The server's host.
+            router_ip: The router's host.
+            router_port: The router's port.
+            register_at_boot: Join the router as soon as the server is up. Engines
+                restarted at a refit pass False and join only after it succeeds
+                (see ``SGLangGeneration.register_recovered_engines``).
+        """
         self.router_ip = router_ip
         self.router_port = router_port
 
@@ -102,6 +123,26 @@ class SGLangGenerationWorker:
         self.server_base_url = f"http://{self.server_host}:{self.server_port}"
 
         self._launch_server_process(server_args_dict)
+        if register_at_boot:
+            self.register_with_router()
+
+    def register_with_router(self) -> None:
+        """Add this server to the router and wait until the router lists it.
+
+        Only node rank 0 serves HTTP; without a router there is nothing to join.
+        """
+        if self.node_rank == 0 and self.router_ip and self.router_port:
+            payload = {
+                "url": self.server_base_url,
+                "worker_type": "regular",
+            }
+            response = requests.post(
+                f"http://{self.router_ip}:{self.router_port}/workers",
+                json=payload,
+                timeout=ROUTER_LISTING_TIMEOUT_S,
+            )
+            response.raise_for_status()
+            self._wait_for_router_registration()
 
     def _launch_server_process(self, server_args_dict):
         from sglang.srt.server_args import ServerArgs
@@ -128,20 +169,8 @@ class SGLangGenerationWorker:
 
         self.process = p
 
-        if self.node_rank == 0 and self.router_ip and self.router_port:
-            payload = {
-                "url": self.server_base_url,
-                "worker_type": "regular",
-            }
-            response = requests.post(
-                f"http://{self.router_ip}:{self.router_port}/workers",
-                json=payload,
-            )
-            response.raise_for_status()
-            self._wait_for_router_registration()
-
     def _wait_for_router_registration(
-        self, timeout: float = 30.0, interval: float = 0.5
+        self, timeout: float = ROUTER_LISTING_TIMEOUT_S, interval: float = 0.5
     ) -> None:
         """Wait until this worker is visible through the router's workers API."""
         workers_url = f"http://{self.router_ip}:{self.router_port}/workers"
@@ -150,7 +179,9 @@ class SGLangGenerationWorker:
 
         while time.monotonic() < deadline:
             try:
-                response = requests.get(workers_url, timeout=5)
+                response = requests.get(
+                    workers_url, timeout=ROUTER_LISTING_GET_TIMEOUT_S
+                )
                 response.raise_for_status()
                 workers = response.json().get("workers", [])
                 if any(worker.get("url") == self.server_base_url for worker in workers):

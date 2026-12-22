@@ -215,6 +215,9 @@ class _FakeGeneration:
     def resume_generation_after_refit(self, *, timeout_s: float | None = None) -> bool:
         return True
 
+    def start_fault_tolerance(self) -> None:
+        pass
+
 
 @ray.remote(num_cpus=0)  # pragma: no cover
 class _CallLog:
