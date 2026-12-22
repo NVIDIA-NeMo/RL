@@ -1,26 +1,29 @@
-# CUA-Gym / WebArena web-agent GRPO with context compaction: SingleController +
-# TransferQueue data plane + token capture with forest training
-# (docs/guides/context-compaction.md) + router replay, with the Gym web agent
-# (resources_servers/cuagym, responses_api_agents/webarena_agent).
+# CUA-Gym / WebArena SingleController GRPO with token capture, Forest training
+# and router replay. See fern/versions/nightly/pages/guides/context-compaction.md.
 #
-# Slurm: after setting COMMAND and SETUP_COMMAND, submit from the repo root:
-#   RAY_STRICT_SETUP=1 sbatch --export=ALL ray.sub
-# Set CC_RAY_BIN to the Ray executable inside the container if not on PATH.
-# Setup must succeed on every node before starting Ray for this recipe.
+# Export NANO_OMNI_MODEL_NAME (checkpoint directory with chat_template.jinja),
+# CUAGYM_CC_DATA_PATH (training JSONL) and CC_RUN_ROOT (writable run directory).
+# Export CUA_GYM_HUB_URL for a hub reachable from every browser node.
 #
-# Node layout: SC rejects colocated generation, so training and generation nodes
-# are separate. cluster.num_nodes counts BOTH; the generation node count is
-# policy.generation.colocated.resources.num_nodes. The launcher overrides these.
+# Slurm: export CONTAINER, MOUNTS (shared repo and paths above) and SETUP_COMMAND.
+# Each node must finish setup before starting Ray locally. Export CC_RAY_BIN
+# if the in-container Ray executable is not on PATH. Submit from the repo root:
+#   export COMMAND='uv run --extra nemo_gym python examples/run_single_controller.py --config examples/nemo_gym/grpo_cuagym_web_cc_sc.yaml'
+#   RAY_STRICT_SETUP=1 sbatch --export=ALL --account="$ACCOUNT" --partition="$PARTITION" --nodes=4 --gres=gpu:8 ray.sub
+#
+# ray.sub runs COMMAND as written. To resize, append cluster.num_nodes and
+# policy.generation.colocated.resources.num_nodes overrides to COMMAND.
+# Match --nodes to the total and keep the learner DP a divisor of the global batch.
 defaults: grpo_nanov3.yaml
 
 grpo:
-  num_prompts_per_step: 32          # TASKS_PER_STEP
-  num_generations_per_prompt: 8     # GENS_PER_TASK  (SC: prompts*gens == train_global_batch_size)
+  num_prompts_per_step: 32
+  num_generations_per_prompt: 8
   val_num_generations_per_prompt: 1
   max_rollout_turns: 1              # Gym owns the web agent's internal turns.
   max_num_epochs: 100
   max_num_steps: 100
-  val_period: 0                     # SC has no in-training validation yet (setup rejects val_period>0)
+  val_period: 0                     # Gym validation skips token capture, which WebArena context history requires.
   val_at_start: false
   val_at_end: false
   overlong_filtering: false
@@ -35,7 +38,7 @@ loss_fn:
   reference_policy_kl_penalty: 0
   use_importance_sampling_correction: true
   sequence_level_importance_ratios: false
-  # Each prompt group weighs equally, its tokens sharing that weight.
+  # Each group with valid tokens shares its unit weight across those tokens.
   normalization: group_token_mean
   truncated_importance_sampling_ratio: 5.0
   truncated_importance_sampling_ratio_min: 0.5
@@ -45,7 +48,7 @@ reward_penalties:
   penalize_malformed_think_tag: true
 
 checkpointing:
-  enabled: false                    # launcher: SAVE_PERIOD / resume
+  enabled: false
   checkpoint_dir: ${oc.env:CC_RUN_ROOT}/checkpoints
   save_period: 10
   keep_top_k: 20
@@ -71,13 +74,13 @@ policy:
   router_replay:
     enabled: true
   sequence_packing:
-    enabled: false                  # CC execution padding requires fixed batches
+    enabled: false
   dynamic_batching:
     enabled: false
   megatron_cfg:
     tensor_model_parallel_size: 8
     expert_tensor_parallel_size: 1
-    expert_model_parallel_size: 8   # launcher: POLICY_EP (16 for the 2-node TP8/EP16 learner)
+    expert_model_parallel_size: 8
     pipeline_model_parallel_size: 1
     virtual_pipeline_model_parallel_size: null
     context_parallel_size: 1
@@ -104,9 +107,6 @@ policy:
   generation:
     max_new_tokens: 2048
     bad_words: ["<image>", "<img>", "</img>"]
-    mcore_generation_config:
-      refit_backend: nvshmem
-      parsers: []
     vllm_cfg:
       tensor_parallel_size: 8
       pipeline_parallel_size: 1
@@ -114,7 +114,7 @@ policy:
       gpu_memory_utilization: 0.85
       max_model_len: 32768
       enforce_eager: true             # run eager to avoid CUDA-graph capture overhead on multimodal generation workers
-      enable_prefix_caching: true     # vLLM >= 0.33 returns routed experts (router replay) only with prefix caching on
+      enable_prefix_caching: true     # vLLM requires this to return routed experts for router replay.
       skip_tokenizer_init: false
       load_format: dummy
       logprobs_mode: raw_logprobs
@@ -142,12 +142,12 @@ policy:
       mm_processor_cache_gb: 0
       max_num_batched_tokens: 32768
       mamba_ssm_cache_dtype: float32
-      enable_chunked_prefill: true    # vLLM asserts it for Mamba prefix caching (mamba_cache_mode defaults to align)
+      enable_chunked_prefill: true
     colocated:
-      enabled: false                # SC requires disaggregated generation
+      enabled: false                # SingleController runs vLLM on separate GPUs.
       resources:
         gpus_per_node: 8
-        num_nodes: 2                # launcher: GEN_NODES
+        num_nodes: 2
 
 data:
   max_input_seq_length: 32768
@@ -163,16 +163,10 @@ env:
   should_log_nemo_gym_responses: false
   should_mask_flagged_samples: true
   nemo_gym:
-    is_trajectory_collection: false
     skip_venv_if_present: true
-    # Gym server venvs (cuagym / webarena_agent) must live on the shared FS:
-    # browser actors are spread over all nodes. The image bakes NEMO_GYM_VENV_DIR=/opt/gym_venvs
-    # and the container env wins over the host export, so pin the dir explicitly here.
+    # Browser actors use the cuagym server's Python executable on any node.
+    # Mount or provision the Gym venvs at the same path on every node.
     uv_venv_dir: ${oc.env:CC_GYM_VENV_DIR,/opt/gym_venvs}
-    # Actor-wide ceiling shared by synchronous steps and async target batches.
-    max_inflight_rollouts: 256
-    distributed_result_processing: true
-    result_workers_per_node: 1
     config_paths:
       - responses_api_models/vllm_model/configs/vllm_model.yaml
       - resources_servers/cuagym/configs/${oc.env:CC_AUTHORITY_YAML,cuagym_cc_authority_n2k2.yaml}
@@ -208,8 +202,7 @@ async_rl:
   max_buffered_rollouts: 256
   log_group_rewards: true              # per-task GROUP_REWARDS lines in the driver log
   rollout_failure:
-    # With token capture, retry a prompt after a data failure once.
-    # A second data failure ends the run; capture does not replace the prompt.
+    # One retry for a nonterminal data failure. Exhaustion stops the run.
     max_data_attempts_per_prompt: 2
     min_step_batch_fraction: 1
 
@@ -225,4 +218,5 @@ logger:
 
 cluster:
   gpus_per_node: 8
-  num_nodes: 8                      # training + generation nodes (launcher override)
+  # Bridge checks batch divisibility at startup: two TP8 learner nodes give DP2.
+  num_nodes: 4                      # Two learner nodes plus two vLLM nodes.
