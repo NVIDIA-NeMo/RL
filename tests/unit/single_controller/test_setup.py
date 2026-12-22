@@ -106,6 +106,9 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 )
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
+from nemo_rl.config.validation.incompatible_checks.generation import (
+    check_generation as check_generation_compatibility,
+)
 from nemo_rl.config.validation.unsupported_checks.algo import check_single_controller
 from nemo_rl.config.validation.unsupported_checks.cross_section import (
     check_cross_section,
@@ -7932,7 +7935,6 @@ def test_spinup_gym_after_generation_propagates_build_failure():
         ("router_replay", "router_replay"),
         ("capture_router_replay", "router_replay"),
         ("router", "generation_router"),
-        ("sync_engine", "async_engine"),
         ("native_pd", "should_use_nemo_gym"),
         ("colocated", "colocated"),
     ],
@@ -7961,10 +7963,6 @@ def test_trtllm_unsupported_options_fail_before_resources(option, expected_match
         mc.policy["router_replay"] = {"enabled": True}
     elif option == "router":
         mc.async_rl.generation_router.enabled = True
-    elif option == "sync_engine":
-        mc.env["should_use_nemo_gym"] = False
-        mc.policy["generation"]["disaggregation"]["enabled"] = False
-        mc.policy["generation"]["trtllm_cfg"]["async_engine"] = False
     elif option == "native_pd":
         mc.env["should_use_nemo_gym"] = False
     elif option == "colocated":
@@ -7977,7 +7975,7 @@ def test_trtllm_gym_allows_omitted_async_and_http_before_gym_setup():
     mc = _trtllm_sc_config()
     mc.policy["generation"]["trtllm_cfg"].pop("async_engine", None)
     mc.policy["generation"]["trtllm_cfg"].pop("expose_http_server", None)
-    check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    check_generation_compatibility(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
 def test_trtllm_in_flight_kv_recompute_mismatch_fails_before_resources(

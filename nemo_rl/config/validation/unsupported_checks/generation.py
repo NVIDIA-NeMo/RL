@@ -450,14 +450,6 @@ def _check_trtllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         env = get_env_config(config)
         enable_nemo_gym = bool(env and env.get("should_use_nemo_gym"))
 
-        # async_engine (NeMo-Gym sets async_engine=true later in setup_nemo_gym_config)
-        if not enable_nemo_gym and not trtllm.get("async_engine"):
-            raise_unsupported_feature(
-                feature="policy.generation.trtllm_cfg.async_engine=false",
-                condition="using TRT-LLM generation in SingleController",
-                suggestion="set policy.generation.trtllm_cfg.async_engine=true.",
-            )
-
         # generation_fleet_health
         fleet = sc_config.async_rl.generation_fleet_health
         if fleet.enabled or fleet.restart_dead_shards:
