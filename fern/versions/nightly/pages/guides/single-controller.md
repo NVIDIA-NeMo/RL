@@ -20,9 +20,10 @@ uv run examples/run_single_controller.py --config <your-sc.yaml>
 
 ### AutoModel full-batch baseline
 
-AutoModel supports text GRPO on dense and MoE models with full-parameter FSDP2, TP=PP=1, CP>=1, and disaggregated generation with async vLLM or native SGLang.
+AutoModel supports text GRPO on dense and MoE models with full-parameter FSDP2, TP=1, CP>=1, and disaggregated generation with async vLLM or native SGLang.
 AutoModel requires `async_rl.sampler.name=in_order` and supports any lookahead. For full-batch dispatch, set `async_rl.min_groups_for_streaming_train` to `grpo.num_prompts_per_step`.
-Both full-batch and [streaming](#automodel-streaming) dispatch support [DAPO dynamic sampling](#dynamic-sampling) with fixed or dynamic microbatches.
+With `PP=1`, both full-batch and [streaming](#automodel-streaming) dispatch support [DAPO dynamic sampling](#dynamic-sampling) with fixed or dynamic microbatches.
+Pipeline parallelism (`PP>1`) requires full-batch execution with fixed microbatches and dynamic sampling disabled.
 Packing, CPU offload, HSDP, LoRA, draft training, VLM, PPO, distillation, and token capture remain unsupported.
 Set both prompt-drop budgets and `loss_fn.positive_example_nll_weight` to zero for all AutoModel SC runs.
 Set MoE auxiliary-loss coefficients to zero when using streaming, dynamic sampling, or dynamic batching.

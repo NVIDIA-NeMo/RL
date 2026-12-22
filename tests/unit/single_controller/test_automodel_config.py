@@ -29,7 +29,6 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 )
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
-from nemo_rl.config.validation.unsupported_checks.algo import check_single_controller
 from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
 
 
@@ -471,18 +470,11 @@ def test_dapo_sglang_supported(streaming: bool) -> None:
 
 def test_dapo_rejects_pipeline_parallelism(config: dict[str, Any]) -> None:
     config["grpo"]["use_dynamic_sampling"] = True
-    config["policy"]["automodel_cfg"]["pipeline_parallel_size"] = 2
-    master = MasterConfig(**config)
-    # The common policy guard rejects disaggregated PP before the DAPO guard.
-    with pytest.raises(
-        ValueError, match=r"policy\.automodel_cfg\.pipeline_parallel_size"
-    ):
-        check_single_controller(master)
-
-
-def test_dapo_unsupported(config: dict[str, Any]) -> None:
-    config["grpo"]["use_dynamic_sampling"] = True
-    config["policy"]["automodel_cfg"]["pipeline_parallel_size"] = 2
+    config["policy"]["automodel_cfg"].update(
+        pipeline_parallel_size=2,
+        defer_fsdp_grad_sync=False,
+        pipeline={"microbatches_per_step": 2},
+    )
     master = MasterConfig(**config)
     with pytest.raises(
         ValueError, match=r"policy\.automodel_cfg\.pipeline_parallel_size"
