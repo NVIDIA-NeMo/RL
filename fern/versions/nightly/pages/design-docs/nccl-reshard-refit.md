@@ -18,6 +18,7 @@ uv run ./examples/run_grpo.py \
 
 At startup, validation raises `ValueError` on the first violation of the following NCCL reshard refit requirements.
 
+* **Entrypoints** — GRPO and SingleController support NCCL reshard refit. Distillation requires vLLM with `policy.offload_policy_before_refit=true`.
 * **Non-colocated only** — `policy.generation.colocated.enabled=false`. The colocated path uses IPC and is unaffected by this feature.
 * **Megatron training backend** — `policy.megatron_cfg.enabled=true` (the Automodel training backend is not supported yet.).
 * **vLLM, Megatron or TensorRT-LLM generation backend** — `policy.generation.backend` must be `vllm`, `megatron` or `trtllm` (SGLang is not supported yet). TensorRT-LLM moves only routed MoE experts shard-to-shard, needs pure expert parallelism (`moe_expert_parallel_size == tensor_parallel_size`, `pipeline_parallel_size: 1`) on every engine role, and rejects models with dense MLP layers. Generation-side expert TP is tracked in [#5131](https://github.com/NVIDIA-NeMo/RL/issues/5131).

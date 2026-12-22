@@ -281,23 +281,41 @@ def _check_nccl_reshard_refit(
     entrypoint: EntryPoint,
 ) -> None:
     """Reject unsupported training and generation features for nccl_reshard refit."""
-    if (
-        entrypoint not in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
-        or policy is None
-        or generation is None
-        or generation.get("refit_transport") != "nccl_reshard"
-    ):
+    if generation is None or generation.get("refit_transport") != "nccl_reshard":
         return
 
     # resolve config
-    megatron = policy.get("megatron_cfg")
-    automodel = policy.get("automodel_cfg")
+    path = "generation" if entrypoint == EntryPoint.EVAL else "policy.generation"
+    megatron = policy.get("megatron_cfg") if policy else None
+    automodel = policy.get("automodel_cfg") if policy else None
     megatron_enabled = is_megatron_enabled(megatron)
     automodel_enabled = is_automodel_enabled(automodel)
     backend = generation.get("backend")
     colocated = generation.get("colocated")
     vllm_kwargs = cast("VllmConfig", generation).get("vllm_kwargs") or {}
     speculative = vllm_kwargs.get("speculative_config")
+
+    # legacy ppo
+    if entrypoint == EntryPoint.PPO:
+        raise_unsupported_feature(
+            feature="policy.generation.refit_transport=nccl_reshard",
+            condition="using legacy PPO",
+            suggestion="set policy.generation.refit_transport=null.",
+            tracking_url="https://github.com/NVIDIA-NeMo/RL/issues/3275",
+        )
+
+    # entrypoints without policy refits
+    if policy is None or entrypoint not in (
+        EntryPoint.NONE,
+        EntryPoint.GRPO,
+        EntryPoint.SINGLE_CONTROLLER,
+        EntryPoint.DISTILLATION,
+    ):
+        raise_unsupported_feature(
+            feature="nccl_reshard refit",
+            condition=f"using {entrypoint.value}",
+            suggestion=f"set {path}.refit_transport=null.",
+        )
 
     # colocation
     if colocated and colocated["enabled"]:
@@ -313,6 +331,16 @@ def _check_nccl_reshard_refit(
             feature="nccl_reshard refit",
             condition=f"using policy.generation.backend={backend}",
             suggestion="set policy.generation.backend to vllm, megatron or trtllm.",
+        )
+
+    # distillation only creates a weight synchronizer for managed vLLM refits
+    if entrypoint == EntryPoint.DISTILLATION and (
+        backend != "vllm" or not policy.get("offload_policy_before_refit")
+    ):
+        raise_unsupported_feature(
+            feature="nccl_reshard refit",
+            condition="using distillation without both vLLM and policy offloading",
+            suggestion="use vLLM with policy.offload_policy_before_refit=true or set policy.generation.refit_transport=null.",
         )
 
     # training backend

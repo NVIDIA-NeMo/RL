@@ -387,13 +387,10 @@ def _check_nvfp4_rollout(
 def _check_nccl_reshard_refit(
     policy: PolicyConfig | None,
     generation: GenerationConfig | None,
-    *,
-    entrypoint: EntryPoint,
 ) -> None:
     """Check storage and parallelism requirements for nccl_reshard refit."""
     if (
-        entrypoint not in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER)
-        or policy is None
+        policy is None
         or generation is None
         or generation.get("refit_transport") != "nccl_reshard"
     ):
@@ -528,4 +525,4 @@ def check_cross_section(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     _check_lora_refit(policy, generation)
     _check_fp32_lm_head(policy, generation)
     _check_nvfp4_rollout(policy, generation)
-    _check_nccl_reshard_refit(policy, generation, entrypoint=entrypoint)
+    _check_nccl_reshard_refit(policy, generation)

@@ -317,7 +317,7 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
     # ppo refit
-    if entrypoint == EntryPoint.PPO and refit_transport is not None:
+    if entrypoint == EntryPoint.PPO and refit_transport not in (None, "nccl_reshard"):
         raise_unsupported_feature(
             feature=f"policy.generation.refit_transport={refit_transport}",
             condition="using legacy PPO",
@@ -788,10 +788,8 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
             )
 
     # refit_transport
-    if refit_transport is not None and not (
-        backend == "vllm"
-        or (backend == "trtllm" and refit_transport == "nccl_reshard")
-        or (backend == "megatron" and refit_transport in ("mcore", "nccl_reshard"))
+    if refit_transport not in (None, "nccl_reshard") and not (
+        backend == "vllm" or (backend == "megatron" and refit_transport == "mcore")
     ):
         raise_unsupported_feature(
             feature=f"refit_transport={refit_transport!r}",

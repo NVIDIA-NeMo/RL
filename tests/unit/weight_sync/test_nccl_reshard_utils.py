@@ -132,19 +132,52 @@ def test_check_nccl_reshard_refit_support_accepts_valid_config() -> None:
     check_cross_section_support(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
-@pytest.mark.parametrize(
-    ("entrypoint", "transport"),
-    [(EntryPoint.NONE, "nccl_reshard"), (EntryPoint.SINGLE_CONTROLLER, None)],
-)
-def test_skip_nccl_reshard_for_other_entrypoints_or_transports(entrypoint, transport):
+def test_skip_nccl_reshard_for_other_transports() -> None:
     config = _valid_nccl_reshard_config()
     generation = config.policy["generation"]
-    generation["refit_transport"] = transport
+    generation["refit_transport"] = None
     generation["colocated"]["enabled"] = True
     config.policy["megatron_cfg"]["fp8_cfg"] = {"fp8_param": True}
 
-    check_cross_section(config, entrypoint=entrypoint)
-    check_cross_section_support(config, entrypoint=entrypoint)
+    check_cross_section(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+    check_cross_section_support(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
+def test_nccl_reshard_runs_common_checks_without_an_entrypoint() -> None:
+    config = _valid_nccl_reshard_config()
+    config.policy["megatron_cfg"]["fp8_cfg"] = {"fp8_param": True}
+    with pytest.raises(ValueError, match="fp8_param=True requires"):
+        check_cross_section(config, entrypoint=EntryPoint.NONE)
+
+    config.policy["generation"]["colocated"]["enabled"] = True
+    with pytest.raises(ValueError, match="nccl_reshard refit.*colocated generation"):
+        check_cross_section_support(config, entrypoint=EntryPoint.NONE)
+
+
+def test_nccl_reshard_rejects_legacy_ppo() -> None:
+    config = _valid_nccl_reshard_config()
+    with pytest.raises(ValueError, match="refit_transport=nccl_reshard.*legacy PPO"):
+        check_cross_section_support(config, entrypoint=EntryPoint.PPO)
+
+
+def test_nccl_reshard_rejects_standalone_eval() -> None:
+    config = GenerationTestConfig(
+        generation=_valid_nccl_reshard_config().policy["generation"]
+    )
+    with pytest.raises(ValueError, match="nccl_reshard refit.*using eval"):
+        check_cross_section_support(config, entrypoint=EntryPoint.EVAL)
+
+
+def test_nccl_reshard_distillation_requires_policy_offload() -> None:
+    config = _valid_nccl_reshard_config()
+    config.policy["offload_policy_before_refit"] = False
+    with pytest.raises(
+        ValueError, match="distillation.*offload_policy_before_refit=true"
+    ):
+        check_cross_section_support(config, entrypoint=EntryPoint.DISTILLATION)
+
+    config.policy["offload_policy_before_refit"] = True
+    check_cross_section_support(config, entrypoint=EntryPoint.DISTILLATION)
 
 
 @pytest.mark.parametrize("tensor_parallel_size,expert_parallel_size", [(1, 4), (2, 16)])
