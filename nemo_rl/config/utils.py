@@ -22,6 +22,9 @@ from nemo_rl.config.interfaces import EntryPoint
 from nemo_rl.models.policy.draft_config import coerce_draft_config
 
 if TYPE_CHECKING:
+    from nemo_rl.algorithms.grpo import GRPOConfig
+    from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossConfig
+    from nemo_rl.algorithms.ppo import PPOConfig
     from nemo_rl.data import DataConfig
     from nemo_rl.models.generation.interfaces import GenerationConfig
     from nemo_rl.models.policy import (
@@ -113,6 +116,47 @@ def get_policy_configs(
 
 
 # =============================================================================
+# Derived config values
+# =============================================================================
+
+
+def get_required_env_names(data: DataConfig) -> list[str]:
+    """Return the distinct environment names referenced by the data config."""
+    env_names = set()
+    for key in ("train", "validation", "default"):
+        configs = data.get(key)
+        if not isinstance(configs, list):
+            configs = [configs]
+        for config in configs:
+            if isinstance(config, dict) and "env_name" in config:
+                env_names.add(config["env_name"])
+    return list(env_names)
+
+
+def get_inference_resources(
+    generation: GenerationConfig, policy_nodes: int
+) -> tuple[int, int]:
+    """Return the validated node and GPU counts for non-colocated generation."""
+    resources = generation["colocated"]["resources"]
+    nodes = 1 if policy_nodes == 1 else resources["num_nodes"]
+    return cast(tuple[int, int], (nodes, resources["gpus_per_node"]))
+
+
+def get_grpo_batch_sizes(grpo: GRPOConfig, data: DataConfig) -> tuple[int, int]:
+    """Return the prompt counts per step and per dataloader after scaling."""
+    step_size = grpo.num_prompts_per_step
+    loader_size = (
+        data.get("num_prompts_per_dataloader", 0)
+        if data.get("use_multiple_dataloader")
+        else step_size
+    )
+    if grpo.use_dynamic_sampling:
+        step_size = int(step_size * grpo.batch_multiplier)
+        loader_size = int(loader_size * grpo.batch_multiplier)
+    return step_size, loader_size
+
+
+# =============================================================================
 # Feature flags
 # =============================================================================
 
@@ -131,6 +175,56 @@ def is_automodel_enabled(
     return automodel is not None and automodel["enabled"] is True
 
 
+def skips_policy_logprob_pass(
+    loss_fn: ClippedPGLossConfig, seq_logprob_error_threshold: float | None
+) -> bool:
+    """Return whether training can skip the separate policy logprob pass."""
+    return loss_fn.force_on_policy_ratio and (
+        seq_logprob_error_threshold is None or loss_fn.seq_logprob_error_in_loss
+    )
+
+
+def is_validation_enabled(algo: GRPOConfig | PPOConfig | None) -> bool:
+    """Return whether validation runs at the start, periodically or at the end."""
+    return algo is not None and (
+        algo.val_period > 0 or algo.val_at_start or algo.val_at_end
+    )
+
+
+def is_validation_sampling_overridden(generation: GenerationConfig) -> bool:
+    """Return whether validation uses different sampling parameters from training."""
+    return any(
+        val_key in generation and generation.get(val_key) != generation.get(key)
+        for val_key, key in (
+            ("val_temperature", "temperature"),
+            ("val_top_p", "top_p"),
+            ("val_top_k", "top_k"),
+        )
+    )
+
+
+def uses_async_rollouts(config: BaseModel, generation: GenerationConfig) -> bool:
+    """Return whether generation uses async rollouts after setup."""
+    env = get_env_config(config)
+    if (
+        env
+        and env.get("should_use_nemo_gym")
+        and generation["backend"] in ("vllm", "trtllm")
+    ):
+        return True
+    backend = generation["backend"]
+    if backend == "vllm":
+        return bool(
+            generation.get("dynamo")
+            or (generation.get("vllm_cfg") or {}).get("async_engine")
+        )
+    if backend == "trtllm":
+        return bool((generation.get("trtllm_cfg") or {}).get("async_engine"))
+    if backend == "sglang":
+        return bool(generation.get("use_async_rollouts"))
+    return backend == "megatron"
+
+
 def is_async_grpo_enabled(config: BaseModel, *, entrypoint: EntryPoint) -> bool:
     """Return whether the GRPO entrypoint runs asynchronous training."""
     if entrypoint != EntryPoint.GRPO:
@@ -139,3 +233,13 @@ def is_async_grpo_enabled(config: BaseModel, *, entrypoint: EntryPoint) -> bool:
     grpo = getattr(config, "grpo", None)
     async_grpo = getattr(grpo, "async_grpo", None)
     return async_grpo is not None and async_grpo.enabled
+
+
+def is_async_ppo_enabled(config: BaseModel, *, entrypoint: EntryPoint) -> bool:
+    """Return whether the PPO entrypoint runs asynchronous training."""
+    if entrypoint != EntryPoint.PPO:
+        return False
+
+    ppo = getattr(config, "ppo", None)
+    async_ppo = getattr(ppo, "async_ppo", None)
+    return async_ppo is not None and async_ppo.enabled

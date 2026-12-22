@@ -123,6 +123,125 @@ def dispatch(worker):
     worker.train_microbatch(data)
 
 
+def test_pipeline_row_outputs_reach_replica_leader(worker, monkeypatch):
+    """The first stage writes back token rows computed on the last stage."""
+    worker.pipeline = SimpleNamespace(
+        pp_microbatch_size=1,
+        pp_batch_size=2,
+        info=SimpleNamespace(has_last_stage=True),
+        pp_mesh=Mock(),
+    )
+    monkeypatch.setattr(
+        worker,
+        "_plan_execution_batches",
+        Mock(return_value=[SimpleNamespace(num_real_microbatches=2)]),
+    )
+    rows = [torch.tensor([-1.0]), torch.tensor([-2.0])]
+    results = [
+        (
+            torch.tensor(1.0),
+            {
+                "num_valid_samples": 1,
+                "loss": 1.0,
+                ROW_OUTPUTS_KEY: {CURR_LOGPROBS_KEY: [row]},
+            },
+        )
+        for row in rows
+    ]
+    monkeypatch.setattr(
+        implementation, "pipeline_forward_backward", Mock(side_effect=[results, []])
+    )
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 2)
+    monkeypatch.setattr(torch.distributed, "get_global_rank", lambda group, rank: rank)
+    sent = []
+
+    def broadcast(payload, *, src, group):
+        if worker.pipeline.info.has_last_stage:
+            sent.extend(payload)
+        else:
+            payload[:] = sent
+
+    monkeypatch.setattr(torch.distributed, "broadcast_object_list", broadcast)
+    monkeypatch.setattr(implementation, "release_pipeline_runtime_state", Mock())
+    data = Mock(size=2)
+    data.to.return_value = data
+    worker.begin_train_step(Mock())
+    worker.train_microbatch(data)
+    worker.abort_train_step()
+    worker.pipeline.info.has_last_stage = False
+    worker.begin_train_step(Mock())
+    outputs = worker.train_microbatch(data)
+    torch.testing.assert_close(outputs[CURR_LOGPROBS_KEY], rows)
+    worker.abort_train_step()
+
+
+def test_pipeline_parallel_full_batch_commit_abort_and_guards(worker, monkeypatch):
+    worker.pipeline = SimpleNamespace(pp_microbatch_size=1, pp_batch_size=2)
+    execution_batches = [SimpleNamespace(num_real_microbatches=2)]
+    plan = Mock(return_value=execution_batches)
+    monkeypatch.setattr(worker, "_plan_execution_batches", plan)
+
+    def pp_backward(pipeline, batches, post_processing_fn, **kwargs):
+        assert pipeline is worker.pipeline
+        assert batches is execution_batches
+        assert kwargs["num_global_batches"] == 1
+        out = []
+        for _ in range(2):
+            loss = worker.model(torch.ones(1, 2)).sum() / 2
+            loss.backward()
+            out.append((loss, {"num_valid_samples": 1, "loss": loss.item()}))
+        return out
+
+    monkeypatch.setattr(implementation, "pipeline_forward_backward", pp_backward)
+    broadcast = Mock(side_effect=lambda _pipeline, payload: payload)
+    monkeypatch.setattr(implementation, "broadcast_object_from_last_stage", broadcast)
+    release_pp = Mock()
+    monkeypatch.setattr(implementation, "release_pipeline_runtime_state", release_pp)
+    clip = Mock(wraps=implementation.scale_grads_and_clip_grad_norm)
+    monkeypatch.setattr(implementation, "scale_grads_and_clip_grad_norm", clip)
+
+    # Mismatched mbs is rejected at begin_train_step before opening state.
+    with pytest.raises(ValueError, match="pp_microbatch_size|train_micro_batch_size"):
+        worker.begin_train_step(Mock(), gbs=4, mbs=2)
+    assert worker._train_step_state is None
+
+    # Full-batch dispatch -> finish commits one step with PP grad clipping and metrics broadcast.
+    before = worker.model.weight.detach().clone()
+    worker.begin_train_step(Mock())
+    dispatch(worker)
+    plan.assert_called_once()
+    broadcast.assert_called_once()
+    result = worker.finish_train_step()
+    assert clip.call_args.kwargs["pp_enabled"] is True
+    assert clip.call_args.kwargs["pp_axis_name"] == "pp"
+    torch.testing.assert_close(result["grad_norm"], torch.tensor(2.0).sqrt())
+    assert not torch.equal(before, worker.model.weight)
+    assert worker.scheduler.last_epoch == 1
+
+    # Partial (streaming) dispatch is rejected under PP and marks step failed until abort.
+    committed = worker.model.weight.detach().clone()
+    worker.begin_train_step(Mock())
+    partial = Mock(size=1)
+    partial.to.return_value = partial
+    with pytest.raises(
+        NotImplementedError, match="SingleController streaming training"
+    ):
+        worker.train_microbatch(partial)
+    worker.abort_train_step()
+    release_pp.assert_called_once_with(worker.pipeline)
+    torch.testing.assert_close(worker.model.weight, committed)
+    assert worker.scheduler.last_epoch == 1
+
+    # Full-batch dispatch -> abort discards gradients and releases pipeline runtime state.
+    worker.begin_train_step(Mock())
+    dispatch(worker)
+    worker.abort_train_step()
+    assert release_pp.call_count == 2
+    torch.testing.assert_close(worker.model.weight, committed)
+    assert worker.model.weight.grad is None
+    assert worker.scheduler.last_epoch == 1
+
+
 def test_single_commit_and_retained_gradients(worker):
     before = worker.model.weight.detach().clone()
     worker.begin_train_step(Mock())
@@ -396,8 +515,9 @@ def test_dynamic_rejects_invalid_sizes(worker, gbs, mbs):
 @pytest.mark.parametrize("streaming", [False, True], ids=["full_batch", "streaming"])
 @pytest.mark.parametrize("normalization", ["global_token_mean", "sequence_mean"])
 @pytest.mark.parametrize("masked_prefix", [False, True])
+@pytest.mark.parametrize("dynamic_gbs", [3, 4], ids=["complete", "dapo_tail"])
 def test_dynamic_partitions_preserve_gradients_and_optimizer_state(
-    worker, monkeypatch, streaming, normalization, masked_prefix
+    worker, monkeypatch, streaming, normalization, masked_prefix, dynamic_gbs: int
 ):
     worker.dp_size = 1
     worker.cfg.update(
@@ -488,7 +608,10 @@ def test_dynamic_partitions_preserve_gradients_and_optimizer_state(
             else:
                 batch.micro_batch_indices = [[[0, 2], [2, 3]]]
                 batch.micro_batch_lengths = [[8, 12]]
-        worker.begin_train_step(loss_fn, gbs=3, mbs=2 if dynamic else 1)
+        # Compare an exhausted DAPO step against a fixed batch of only the accepted rows.
+        worker.begin_train_step(
+            loss_fn, gbs=dynamic_gbs if dynamic else batch.size, mbs=2 if dynamic else 1
+        )
         if dynamic:
             executed_shapes.clear()
             fail_later = True
@@ -504,7 +627,7 @@ def test_dynamic_partitions_preserve_gradients_and_optimizer_state(
             worker.abort_train_step()
             assert worker.model.weight.grad is None
             fail_later = False
-            worker.begin_train_step(loss_fn, gbs=3, mbs=2)
+            worker.begin_train_step(loss_fn, gbs=dynamic_gbs, mbs=2)
         executed_shapes.clear()
         for dispatch in dispatches:
             worker.train_microbatch(dispatch)
@@ -533,23 +656,41 @@ def test_dispatch_requires_begin(worker):
         dispatch(worker)
 
 
-@pytest.mark.parametrize("dynamic", [False, True])
-@pytest.mark.parametrize("minimum,maximum", [(1, 2), (2, 3), (0, 0), (3, 3)])
+@pytest.mark.parametrize(
+    "minimum,maximum,dynamic,gbs,mbs",
+    [
+        (minimum, maximum, dynamic, 4, 1)
+        for minimum, maximum in [(1, 2), (2, 3), (0, 0), (3, 3)]
+        for dynamic in (False, True)
+    ]
+    + [(3, 3, False, 8, 2)],
+)
 def test_rejects_incomplete_or_unequal_dp_batch(
-    worker, monkeypatch, minimum, maximum, dynamic
-):
+    worker: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    minimum: int,
+    maximum: int,
+    dynamic: bool,
+    gbs: int,
+    mbs: int,
+) -> None:
     worker.cfg["dynamic_batching"]["enabled"] = dynamic
 
     def reduce_sizes(sizes, **kwargs):
         sizes.copy_(torch.tensor([minimum, -maximum]))
 
     monkeypatch.setattr(torch.distributed, "all_reduce", reduce_sizes)
-    worker.begin_train_step(Mock())
+    before = worker.model.weight.detach().clone()
+    worker.begin_train_step(Mock(), gbs=gbs, mbs=mbs)
     with pytest.raises(ValueError, match="every DP rank"):
-        dispatch(worker)
+        worker.train_microbatch(Mock(size=minimum))
     with pytest.raises(RuntimeError, match="successfully completed"):
         worker.finish_train_step()
     worker.abort_train_step()
+    torch.testing.assert_close(before, worker.model.weight)
+    assert worker.model.weight.grad is None
+    assert not worker.optimizer.state
+    assert worker.scheduler.last_epoch == 0
 
 
 @pytest.mark.parametrize("dynamic", [False, True])
@@ -646,6 +787,32 @@ def test_streaming_retains_gradients_until_one_update(
     torch.testing.assert_close(seen[0], first_grad * 2 / (4 if token_level else 2))
     assert worker.scheduler.last_epoch == 1
     assert worker.model.weight.grad is None
+
+
+@pytest.mark.parametrize("num_chunks", [1, 2])
+def test_short_step_normalizes_only_accepted_tokens(
+    worker: Any, num_chunks: int
+) -> None:
+    worker.cfg["train_global_batch_size"] = 8
+    worker.max_grad_norm = 100.0
+    before = worker.model.weight.detach().clone()
+    worker.begin_train_step(
+        ClippedPGLossFn(ClippedPGLossConfig(normalization="global_token_mean"))
+    )
+    for _ in range(num_chunks):
+        partial_batch(worker)
+        torch.testing.assert_close(worker.model.weight, before)
+        assert not worker.optimizer.state
+        assert worker.scheduler.last_epoch == 0
+    numerator_gradient = worker.model.weight.grad.detach().clone()
+    worker.finish_train_step()
+    expected_gradient = numerator_gradient / (2 * num_chunks)
+    torch.testing.assert_close(worker.model.weight, before - 0.1 * expected_gradient)
+    torch.testing.assert_close(
+        worker.optimizer.state[worker.model.weight]["momentum_buffer"],
+        expected_gradient,
+    )
+    assert worker.scheduler.last_epoch == 1
 
 
 def test_streaming_zero_tokens_requires_abort(worker: Any) -> None:
