@@ -2,7 +2,7 @@
 title: "TITO Inference Interface"
 ---
 
-The token-in/token-out (TITO) inference interface lets the vLLM HTTP server accept and return token IDs. With it enabled, the chat bridge renders and tokenizes the full conversation, then replaces its historical portion with the exact tokens the parent call produced.
+The token-in/token-out (TITO) inference interface lets the vLLM HTTP server accept and return token IDs. With it enabled, the chat bridge renders and tokenizes the full conversation, then replaces its historical portion with the exact tokens the parent call produced. For eligible continuations of a model family with an incremental tokenizer, only the appended messages are tokenized and the history is not rendered.
 
 The interface is off by default. The existing chat path is unchanged when it is off.
 
@@ -11,6 +11,7 @@ The interface is off by default. The existing chat path is unchanged when it is 
 | Key | Values | Behavior |
 | --- | --- | --- |
 | `policy.generation.vllm_cfg.tito_interface` | `false` (default), `true` | Serve `/v1/tito/generate` and bridge chat continuations onto their parent's tokens. |
+| `policy.generation.vllm_cfg.tito_model` | `null` (default), `qwen3` | Tokenize only the appended messages of a captured chat continuation; see [Incremental tokenization](#incremental-tokenization). Requires `tito_interface`. |
 | `policy.generation.vllm_cfg.tito_reject_root_reasons` | `[]` (default), list of Gym root reasons | Answer a call with HTTP 400 when it would start a root for one of these reasons. Requires `tito_interface`. `first_call` is not allowed. |
 
 Requirements, checked when the run starts:
@@ -66,11 +67,37 @@ The route answers with HTTP 400 and generates nothing when:
 | --- | --- |
 | No parent (first call, or a new root) | The chat template's rendering of the request. |
 | Parent selected by Gym's capture ledger | The parent's tokens, then the rendered tokens after the parent's turn close. |
+| Parent selected by Gym's capture ledger, `tito_model` set, request eligible | The parent's tokens, then the tokens of the appended messages. The history is not rendered. |
 | Parent tokens sent inline (`required_prefix_token_ids`, or token fields on the last assistant message) | The same, with the inline tokens as the parent. |
 
 The parent's turn close is found by counting turn-close tokens, so reasoning that the template drops from earlier turns does not move it. If the rendered history has fewer turn closes than the parent, the request fails instead of falling back to the rendered text.
 
 Requests with media fail on this path.
+
+### Incremental tokenization
+
+The bridge renders and tokenizes the whole conversation once per call to find the appended tokens. `tito_model` names a model family whose appended user and tool messages can be written directly in the chat template's format, so only they are tokenized. Both paths give the engine the same tokens; the bridge handles every request the incremental tokenizer does not.
+
+| | Bridge | Incremental tokenization |
+| --- | --- | --- |
+| Chat templates | Any template that passes [qualification](#qualification) | The official Qwen3 template, matched by SHA-256 |
+| History rendered per call | Once | Not at all |
+| Tokenization cost grows with | History and appended messages | Appended messages only |
+| What it knows about the model | The turn-close tokens | The template's format for user and tool turns, written by hand |
+
+Both paths still resolve and copy the parent's tokens; history comparisons and prompt assembly are not constant-cost operations. A continuation is bridged instead when any of these holds:
+
+- Gym did not send a parent candidate, or the appended messages do not start right after the parent's assistant message.
+- A message has non-string content, or an appended message is not a user or tool message.
+- The parent's generation did not end on the turn-close token.
+- The request overrides the chat template, sets `reasoning_effort`, `stream`, `echo`, `n` above 1, `continue_final_message`, prompt truncation, or `add_generation_prompt: false`.
+
+The two limits of the incremental tokenizer:
+
+- **It is tied to a model family.** The suffix format is hand-written for one template. Another family needs its own `IncrementalTokenizer` in `nemo_rl/models/generation/tito.py`, and the server refuses to start unless that tokenizer reproduces the template's rendering on the qualification conversations.
+- **It relies on one vLLM behavior.** The server hands vLLM the finished prompt through the request field `kv_transfer_params.prompt_token_ids`, which makes vLLM's chat preprocessing skip rendering and tokenization. Every incremental call checks that vLLM used those tokens and fails otherwise. The incremental tokenizer reads the messages as the client sent them, so it does not depend on how vLLM parses or renders them.
+
+With `tito_model` set, enable DEBUG logging for `nemo_rl.models.generation.vllm.tito` to get one `Captured TITO {JSON}` event per completed planner attempt, with `outcome` (`incremental` or `bridge`), the `reason` a request was bridged, `reused_tokens`, `suffix_tokens`, and stage durations. This population includes uncaptured and measure-only requests as well as captured continuations. Attempts that propagate a storage or prefix-length error emit no event and do not enter the counts. `total_seconds` ends when the planner returns, before downstream rendering, capture and generation. Every 1000 recorded attempts each HTTP server process logs the cumulative counts at INFO as `Captured TITO outcomes over N requests: {JSON}`.
 
 ## Qualification
 
@@ -81,6 +108,12 @@ At startup the server replays fixed conversations through the chat template and 
 - start with the template's turn close when the parent ended without one.
 
 A template that fails any of these stops the server from starting. The turn-close tokens are the configured `stop_token_ids`, the model's generation EOS, and the tokenizer's EOS.
+
+With `tito_model` set, the server also requires that:
+
+- the chat template is the family's qualified template,
+- the template takes message content as a string,
+- on the same conversations, the incremental suffix equals the tail of the template's rendering, token for token, and the parent ends on the turn-close token.
 
 ## Measuring roots
 
