@@ -32,6 +32,7 @@ from nemo_gym.server_runtime import (
     BaseVerifyResponse,
     ResourcesSeedSessionRequest,
     ResourcesSeedSessionResponse,
+    ResourcesSessionConflictError,
     ResourcesSessionLocks,
     ResourcesSessionLostError,
     lost_session_verification,
@@ -126,6 +127,14 @@ class OpenEnvExecServer(OpenEnvResourcesServer):
             else request.session[SESSION_ID_KEY]
         )
         async with self._attempt_locks.locked(session_id):
+            active = self._sessions.get(session_id)
+            if (
+                not isinstance(body, ResourcesSeedSessionRequest)
+                and active is not None
+                and active.initialized
+                and active.attempt_id != request.session.get(_ATTEMPT)
+            ):
+                raise ResourcesSessionConflictError("Stale OpenEnv attempt")
             response = await super().seed_session(body, request=request)
             session = self._sessions[session_id]
             request.session[_ATTEMPT] = session.attempt_id
@@ -139,12 +148,18 @@ class OpenEnvExecServer(OpenEnvResourcesServer):
         session_id = request.session[SESSION_ID_KEY]
         await asyncio.sleep(self.config.session_ttl_s)
         while True:
-            async with self.verifying(session_id) as verification:
-                if verification.is_live:
-                    verdict = lost_session_verification(
-                        "OpenEnv session expired", failure_kind=SESSION_EXPIRED
-                    )
-                    verification.retain((request.session[_ATTEMPT], verdict))
+            try:
+                async with self.verifying(session_id) as verification:
+                    if verification.is_live:
+                        verdict = lost_session_verification(
+                            "OpenEnv session expired", failure_kind=SESSION_EXPIRED
+                        )
+                        verification.retain((request.session[_ATTEMPT], verdict))
+            except asyncio.CancelledError:
+                # Retry an interrupted close, but respect cancellation of this timer.
+                task = asyncio.current_task()
+                if task is None or task.cancelling():
+                    raise
             if not self.session_release_pending(session_id):
                 self.checkpoint_session_ended(request)
                 return
@@ -272,6 +287,13 @@ class OpenEnvExecServer(OpenEnvResourcesServer):
         attempt_id = request.session.get(_ATTEMPT)
         session = self._sessions.get(session_id)
         if session is not None and attempt_id != session.attempt_id:
+            # A failed replacement can still be closing while the old grade is valid.
+            if not session.initialized:
+                receipt = self._verification_receipt(session_id)
+                if receipt is not None and receipt.retained:
+                    retained_attempt, verdict = receipt.payload
+                    if attempt_id == retained_attempt:
+                        return verdict
             return lost_session_verification("Stale OpenEnv attempt")
         async with self.verifying(session_id) as verification:
             if verification.is_lost:

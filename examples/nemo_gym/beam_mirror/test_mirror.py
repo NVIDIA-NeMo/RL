@@ -252,7 +252,13 @@ def test_failed_reseed_cleanup_preserves_previous_grade() -> None:
     )
     failed = AsyncMock()
     failed.reset.side_effect = TimeoutError()
-    failed.close.side_effect = [TimeoutError(), None]
+    allow_cleanup = asyncio.Event()
+
+    async def close_replacement() -> None:
+        if not allow_cleanup.is_set():
+            raise TimeoutError()
+
+    failed.close.side_effect = close_replacement
     server._env_class.side_effect = [env, failed]
 
     async def reseed() -> None:
@@ -266,13 +272,18 @@ def test_failed_reseed_cleanup_preserves_previous_grade() -> None:
             server.config.session_ttl_s = 0.01
             assert (await client.post("/seed_session", json=row)).status_code == 404
             session = next(iter(server._sessions.values()))
+            during = await client.post("/verify", json=_verify_body(row))
+            verdict = during.raise_for_status().json()
+            assert verdict["reward"] == 1 and not verdict["mask_sample"]
+            allow_cleanup.set()
             await asyncio.wait_for(session.expiry, timeout=5)
             assert not server._sessions
             retry = await client.post("/verify", json=_verify_body(row))
-            assert retry.raise_for_status().json()["reward"] == 1
+            saved = retry.raise_for_status().json()
+            assert saved["reward"] == 1 and not saved["mask_sample"]
 
     asyncio.run(reseed())
-    assert failed.close.await_count == 2
+    assert failed.close.await_count >= 2
     failed.step.assert_not_awaited()
     env.step.assert_awaited_once()
 
@@ -292,13 +303,22 @@ def test_interrupted_command_is_not_replayed_or_graded() -> None:
     env.close.assert_awaited_once()
 
 
-@pytest.mark.parametrize("fail_first_close", [False, True])
+@pytest.mark.parametrize("fail_first_close", [False, True, "cancelled_child"])
 def test_abandoned_session_expires_without_another_request(
-    fail_first_close: bool,
+    fail_first_close: bool | str,
 ) -> None:
     server, env, row = _attempt()
     server.config.session_ttl_s = 0.01
-    if fail_first_close:
+    if fail_first_close == "cancelled_child":
+
+        async def close() -> None:
+            if env.close.await_count == 1:
+                child = asyncio.create_task(asyncio.sleep(0))
+                child.cancel()
+                await child
+
+        env.close.side_effect = close
+    elif fail_first_close:
         env.close.side_effect = [TimeoutError(), None]
 
     async def abandon() -> None:
@@ -392,6 +412,9 @@ def test_reseed_rejects_previous_attempt_cookie() -> None:
             (await seed).raise_for_status()
             assert (await verify).raise_for_status().json()["mask_sample"]
             assert (await old.post("/bash", json=command)).is_error
+            # A delayed seed carrying the older cookie must not close the replacement.
+            assert (await old.post("/seed_session", json=row)).status_code == 409
+            replacement.close.assert_not_awaited()
             result = await current.post("/bash", json=command)
             assert result.raise_for_status().text == "ok"
             response = await current.post("/verify", json=_verify_body(row))
