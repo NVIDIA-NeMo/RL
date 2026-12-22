@@ -36,7 +36,10 @@ from nemo_rl.models.generation.constants import (
     VLLM_BACKEND,
 )
 from nemo_rl.models.generation.interfaces import GenerationConfig
-from nemo_rl.models.generation.vllm.config import normalize_vllm_refit_config
+from nemo_rl.models.generation.vllm.config import (
+    VllmConfig,
+    normalize_vllm_refit_config,
+)
 from nemo_rl.weight_sync.checkpoint_engine_config import (
     checkpoint_engine_refit_config,
 )
@@ -102,7 +105,7 @@ def create_weight_synchronizer(
 
     if (
         generation_backend == VLLM_BACKEND
-        and generation.cfg.get("refit_transport") in VLLM_SPARSE_REFIT_TRANSPORTS
+        and gen_cfg.get("refit_transport") in VLLM_SPARSE_REFIT_TRANSPORTS
     ):
         # Keep optional remote transport dependencies off the default path.
         from nemo_rl.weight_sync.vllm_remote_sparse_weight_synchronizer import (
@@ -111,15 +114,14 @@ def create_weight_synchronizer(
         )
 
         # validate_config already checked the topology and storage for this transport.
-        refit_config = normalize_vllm_refit_config(generation.cfg)
+        vllm_gen_cfg = cast(VllmConfig, gen_cfg)
+        refit_config = normalize_vllm_refit_config(vllm_gen_cfg)
         assert refit_config is not None
         return VllmRemoteSparseWeightSynchronizer(
             policy,
             generation,
-            transport=REMOTE_SPARSE_TRANSPORTS[generation.cfg["refit_transport"]],
-            api_key_env_var=generation.cfg["vllm_cfg"].get(
-                "http_refit_api_key_env_var"
-            ),
+            transport=REMOTE_SPARSE_TRANSPORTS[gen_cfg["refit_transport"]],
+            api_key_env_var=vllm_gen_cfg["vllm_cfg"].get("http_refit_api_key_env_var"),
             request_timeout_s=refit_config.sparse.request_timeout_s,
         )
 
