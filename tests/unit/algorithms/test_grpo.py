@@ -9150,11 +9150,27 @@ def test_grpo_forced_ratio_requires_one_global_batch(grpo_validation_config):
         check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
 
 
+@pytest.mark.parametrize("name", ["grpo", "gdpo"])
+@pytest.mark.parametrize("kl_type", ["k2", "k3"])
+def test_reward_side_kl_requires_log_ratio(grpo_validation_config, name, kl_type):
+    config = grpo_validation_config
+    config.grpo.adv_estimator = AdvEstimatorConfig(name=name)
+    config.loss_fn.use_kl_in_reward = True
+    config.loss_fn.reference_policy_kl_penalty = 0.1
+    config.loss_fn.reference_policy_kl_type = kl_type
+    with pytest.raises(ValueError, match="reference_policy_kl_type=k1"):
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+    config.loss_fn.reference_policy_kl_penalty = 0.0
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+
 def test_validate_use_kl_in_reward_requires_real_logprobs(grpo_validation_config):
     config = grpo_validation_config
     config.loss_fn.force_on_policy_ratio = True
     config.loss_fn.use_kl_in_reward = True
     config.loss_fn.reference_policy_kl_penalty = 0.1
+    config.loss_fn.reference_policy_kl_type = "k1"
     with pytest.raises(ValueError, match="use_kl_in_reward"):
         check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
 

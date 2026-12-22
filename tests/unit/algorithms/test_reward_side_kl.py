@@ -21,11 +21,10 @@ import torch
 
 from nemo_rl.algorithms.advantage_estimator import (
     AdvEstimatorConfig,
-    RewardKLPenalty,
+    _apply_reward_kl,
     create_advantage_estimator,
 )
 from nemo_rl.algorithms.loss import ClippedPGLossConfig, ClippedPGLossFn
-from nemo_rl.algorithms.utils import calculate_kl
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 
 KL_COEF = 0.3
@@ -38,14 +37,13 @@ def _loss_config(
     *,
     use_kl_in_reward: bool,
     coef: float = KL_COEF,
-    kl_type: Literal["k1", "k2", "k3"] = "k3",
     kl_input_clamp_value: float | None = 20.0,
     kl_output_clamp_value: float | None = 10.0,
 ) -> ClippedPGLossConfig:
     return ClippedPGLossConfig(
         use_kl_in_reward=use_kl_in_reward,
         reference_policy_kl_penalty=coef,
-        reference_policy_kl_type=kl_type,
+        reference_policy_kl_type="k1" if use_kl_in_reward else "k3",
         kl_input_clamp_value=kl_input_clamp_value,
         kl_output_clamp_value=kl_output_clamp_value,
     )
@@ -101,22 +99,6 @@ def _compute_advantages(
     return advantages
 
 
-def _expected_penalty(
-    mask: torch.Tensor,
-    logprobs_policy: torch.Tensor,
-    logprobs_reference: torch.Tensor,
-    coef: float = KL_COEF,
-) -> torch.Tensor:
-    kl = calculate_kl(
-        logprobs_policy,
-        logprobs_reference,
-        kl_type="k3",
-        input_clamp_value=20.0,
-        output_clamp_value=10.0,
-    )
-    return coef * kl * mask
-
-
 def _run_loss_and_grad(
     name: EstimatorName, loss_config: ClippedPGLossConfig
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, float], torch.Tensor]:
@@ -152,29 +134,6 @@ def _run_loss_and_grad(
 
 
 @pytest.mark.parametrize("name", ["grpo", "gdpo"])
-def test_nonzero_coefficient_subtracts_token_level_kl_once(name: EstimatorName) -> None:
-    _, _, mask, logprobs_policy, logprobs_reference = _inputs()
-
-    baseline = _compute_advantages(
-        name,
-        _loss_config(use_kl_in_reward=True, coef=0.0),
-        logprobs_policy=logprobs_policy,
-        logprobs_reference=logprobs_reference,
-    )
-    shaped = _compute_advantages(
-        name,
-        _loss_config(use_kl_in_reward=True),
-        logprobs_policy=logprobs_policy,
-        logprobs_reference=logprobs_reference,
-    )
-
-    penalty = _expected_penalty(mask, logprobs_policy, logprobs_reference)
-    assert penalty.abs().sum() > 0
-    torch.testing.assert_close(baseline - shaped, penalty)
-    torch.testing.assert_close(shaped[mask == 0], baseline[mask == 0])
-
-
-@pytest.mark.parametrize("name", ["grpo", "gdpo"])
 def test_nonzero_coefficient_affects_training_signal_once_and_zero_preserves_baseline(
     name: EstimatorName,
 ) -> None:
@@ -182,9 +141,8 @@ def test_nonzero_coefficient_affects_training_signal_once_and_zero_preserves_bas
     _, _, mask, logprobs_policy, logprobs_reference = _inputs()
     valid_next_mask = mask[:, 1:]
     valid_toks = valid_next_mask.sum()
-    expected_token_penalty = _expected_penalty(
-        mask, logprobs_policy, logprobs_reference
-    )[:, 1:]
+    log_ratio = logprobs_policy - logprobs_reference
+    expected_token_penalty = KL_COEF * log_ratio * mask
     expected_mean_penalty = expected_token_penalty.sum() / valid_toks
 
     adv_base, loss_base, metrics_base, grad_base = _run_loss_and_grad(
@@ -202,13 +160,14 @@ def test_nonzero_coefficient_affects_training_signal_once_and_zero_preserves_bas
 
     # Nonzero coefficient with use_kl_in_reward=True shifts the actor loss and
     # per-token logprob gradient by +coef * KL exactly once, with zero loss-side KL.
-    _, loss_reward_kl, metrics_reward_kl, grad_reward_kl = _run_loss_and_grad(
-        name, _loss_config(use_kl_in_reward=True, coef=KL_COEF)
+    adv_reward_kl, loss_reward_kl, metrics_reward_kl, grad_reward_kl = (
+        _run_loss_and_grad(name, _loss_config(use_kl_in_reward=True, coef=KL_COEF))
     )
+    torch.testing.assert_close(adv_base - adv_reward_kl, expected_token_penalty)
     assert metrics_reward_kl["kl_penalty"] == 0.0
     torch.testing.assert_close(loss_reward_kl - loss_base, expected_mean_penalty)
     torch.testing.assert_close(
-        grad_reward_kl - grad_base, expected_token_penalty / valid_toks
+        grad_reward_kl - grad_base, expected_token_penalty[:, 1:] / valid_toks
     )
 
     # Nonzero coefficient with use_kl_in_reward=False leaves advantages untouched
@@ -217,46 +176,18 @@ def test_nonzero_coefficient_affects_training_signal_once_and_zero_preserves_bas
         name, _loss_config(use_kl_in_reward=False, coef=KL_COEF)
     )
     torch.testing.assert_close(adv_loss_kl, adv_base)
-    assert metrics_loss_kl["kl_penalty"] == pytest.approx(
-        float(expected_mean_penalty / KL_COEF), rel=1e-5
-    )
-    torch.testing.assert_close(loss_loss_kl - loss_base, expected_mean_penalty)
+    k3 = ((torch.expm1(-log_ratio) + log_ratio) * mask).sum() / valid_toks
+    assert metrics_loss_kl["kl_penalty"] == pytest.approx(float(k3), rel=1e-5)
+    torch.testing.assert_close(loss_loss_kl - loss_base, KL_COEF * k3)
 
 
 @pytest.mark.parametrize("name", ["grpo", "gdpo"])
 def test_zero_coefficient_preserves_baseline_without_logprobs(
     name: EstimatorName,
 ) -> None:
-    _, _, _, logprobs_policy, logprobs_reference = _inputs()
     plain = _compute_advantages(name, _loss_config(use_kl_in_reward=False, coef=0.0))
     torch.testing.assert_close(
         _compute_advantages(name, _loss_config(use_kl_in_reward=True, coef=0.0)), plain
-    )
-    torch.testing.assert_close(
-        _compute_advantages(
-            name,
-            _loss_config(use_kl_in_reward=True, coef=0.0),
-            logprobs_policy=logprobs_policy,
-            logprobs_reference=logprobs_reference,
-        ),
-        plain,
-    )
-
-
-@pytest.mark.parametrize("name", ["grpo", "gdpo"])
-def test_estimator_is_inert_when_penalty_stays_in_the_loss(
-    name: EstimatorName,
-) -> None:
-    _, _, _, logprobs_policy, logprobs_reference = _inputs()
-    plain = _compute_advantages(name, _loss_config(use_kl_in_reward=False, coef=0.0))
-    torch.testing.assert_close(
-        _compute_advantages(
-            name,
-            _loss_config(use_kl_in_reward=False),
-            logprobs_policy=logprobs_policy,
-            logprobs_reference=logprobs_reference,
-        ),
-        plain,
     )
 
 
@@ -305,7 +236,7 @@ def test_gdpo_penalty_applies_when_every_row_but_one_is_excluded() -> None:
     assert baseline.abs().sum() == 0
     torch.testing.assert_close(
         baseline - shaped,
-        _expected_penalty(mask, logprobs_policy, logprobs_reference),
+        KL_COEF * (logprobs_policy - logprobs_reference) * mask,
     )
 
 
@@ -358,54 +289,77 @@ def test_missing_logprobs_fail_loudly_instead_of_dropping_the_penalty(
 
 
 def test_mismatched_logprob_shape_is_rejected() -> None:
-    penalty = RewardKLPenalty(_loss_config(use_kl_in_reward=True))
     mask = torch.ones(2, 5)
     with pytest.raises(ValueError, match="must match the response mask shape"):
-        penalty.apply(
+        _apply_reward_kl(
             torch.zeros(2, 5),
+            loss_config=_loss_config(use_kl_in_reward=True),
             mask=mask,
             logprobs_policy=torch.zeros(2, 4),
             logprobs_reference=torch.zeros(2, 5),
         )
 
 
-@pytest.mark.parametrize(
-    ("kl_type", "expected_clamped_kl"),
-    [
-        # logr = ref - policy = [0.0, 0.5, 4.0, -8.0], clamped to [-1.0, 1.0] -> [0.0, 0.5, 1.0, -1.0]
-        # k1 = -logr -> [0.0, -0.5, -1.0, 1.0], clamped to [-0.5, 0.5] -> [0.0, -0.5, -0.5, 0.5]
-        ("k1", [0.0, -0.5, -0.5, 0.5]),
-        # k2 = logr^2 / 2 -> [0.0, 0.125, 0.5, 0.5], clamped to [-0.5, 0.5]
-        ("k2", [0.0, 0.125, 0.5, 0.5]),
-        # k3 = exp(logr) - 1 - logr -> [0.0, exp(0.5)-1.5, e-2 (>0.5), 1/e (>0.3678)]
-        (
-            "k3",
-            [
-                0.0,
-                float(torch.exp(torch.tensor(0.5)) - 1.5),
-                0.5,
-                float(torch.exp(torch.tensor(-1.0))),
-            ],
-        ),
-    ],
-)
-def test_penalty_follows_closed_form_kl_estimator_and_clamps(
-    kl_type: Literal["k1", "k2", "k3"], expected_clamped_kl: list[float]
-) -> None:
+def test_reward_kl_clamps_the_sampled_log_ratio() -> None:
     config = _loss_config(
         use_kl_in_reward=True,
-        kl_type=kl_type,
         kl_input_clamp_value=1.0,
         kl_output_clamp_value=0.5,
     )
-    mask = torch.ones(1, 4)
     policy = torch.tensor([[-1.0, -1.0, -1.0, -1.0]])
-    reference = torch.tensor([[-1.0, -0.5, 3.0, -9.0]])
-    shaped = RewardKLPenalty(config).apply(
-        torch.zeros(1, 4),
-        mask=mask,
+    reference = torch.tensor([[-1.0, -0.75, 3.0, -9.0]])
+    shaped = _apply_reward_kl(
+        torch.zeros_like(policy),
+        loss_config=config,
+        mask=torch.ones_like(policy),
         logprobs_policy=policy,
         logprobs_reference=reference,
     )
-    expected = -KL_COEF * torch.tensor([expected_clamped_kl])
-    torch.testing.assert_close(shaped, expected)
+    torch.testing.assert_close(
+        shaped, -KL_COEF * torch.tensor([[0.0, -0.25, -0.5, 0.5]])
+    )
+
+
+@pytest.mark.parametrize("name", ["grpo", "gdpo"])
+def test_reward_side_kl_matches_on_policy_logit_gradient(name: EstimatorName) -> None:
+    # A 4:1 sample split integrates the two-action policy exactly, without sampling noise.
+    policy = torch.tensor([0.8, 0.2])
+    reference = torch.tensor([0.5, 0.5])
+    actions = torch.tensor([0, 0, 0, 0, 1])
+    logits = policy.log().requires_grad_()
+    logp = logits.log_softmax(dim=-1)
+    expected = KL_COEF * (logp.exp() * (logp - reference.log())).sum()
+    expected_grad = torch.autograd.grad(expected, logits)[0]
+
+    zero = torch.zeros(len(actions))
+    mask = torch.stack((zero, torch.ones_like(zero)), dim=1)
+    old = torch.stack((zero, policy.log()[actions]), dim=1).requires_grad_()
+    ref = torch.stack((zero, reference.log()[actions]), dim=1).requires_grad_()
+    loss_config = _loss_config(use_kl_in_reward=True)
+    estimator = create_advantage_estimator(AdvEstimatorConfig(name=name), loss_config)
+    advantages = estimator.compute_advantage(
+        prompt_ids=torch.zeros(len(actions), 1, dtype=torch.long),
+        rewards=zero,
+        repeated_batch={"reward/a": zero, "reward/b": zero},
+        mask=mask,
+        logprobs_policy=old,
+        logprobs_reference=ref,
+    )
+    assert not advantages.requires_grad
+    data = BatchedDataDict(
+        {
+            "advantages": advantages,
+            "prev_logprobs": old.detach(),
+            "generation_logprobs": old,
+            "reference_policy_logprobs": ref,
+            "token_mask": mask,
+            "sample_mask": torch.ones_like(zero),
+        }
+    )
+    loss, _ = ClippedPGLossFn(loss_config)(
+        next_token_logprobs=logits.log_softmax(dim=-1)[actions, None],
+        data=data,
+        global_valid_seqs=mask.sum(),
+        global_valid_toks=mask.sum(),
+    )
+    torch.testing.assert_close(torch.autograd.grad(loss, logits)[0], expected_grad)

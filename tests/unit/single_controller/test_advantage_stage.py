@@ -918,7 +918,9 @@ def test_reward_side_kl_reaches_the_stage_exactly_once(
     results: dict[tuple[bool, float], torch.Tensor] = {}
     for use_kl_in_reward, coef in ((False, 0.0), (True, 0.0), (True, kl_coef)):
         loss_config = ClippedPGLossConfig(
-            use_kl_in_reward=use_kl_in_reward, reference_policy_kl_penalty=coef
+            use_kl_in_reward=use_kl_in_reward,
+            reference_policy_kl_penalty=coef,
+            reference_policy_kl_type="k1",
         )
         master_config = SimpleNamespace(
             grpo=GRPOConfig(
@@ -940,13 +942,9 @@ def test_reward_side_kl_reaches_the_stage_exactly_once(
         assert config.policy_logprobs_required
         assert config.reference_logprobs_required == (coef > 0)
         assert config.shardable == (estimator_name == "grpo")
+        meta = _pool_meta()
         if estimator_name == "gdpo":
-            config = replace(
-                config,
-                advantage=AdvantageConfig(
-                    repeated_batch_fields=["reward/correctness", "reward/format"]
-                ),
-            )
+            meta = meta.with_fields(["reward/correctness", "reward/format"])
         rows = _rows()
         for idx, row in enumerate(rows.values()):
             row["token_mask"] = torch.tensor([0.0, 1.0, 1.0, 1.0, 0.0])
@@ -961,7 +959,7 @@ def test_reward_side_kl_reaches_the_stage_exactly_once(
             stage_config=config,
             loss_config=loss_config,
         )
-        asyncio.run(ctrl._advantage_stage(_pool_meta()))
+        asyncio.run(ctrl._advantage_stage(meta))
         if num_actors:
             expected_calls = [8, 8, 8] if estimator_name == "grpo" else [24]
             assert [
@@ -973,7 +971,7 @@ def test_reward_side_kl_reaches_the_stage_exactly_once(
 
     torch.testing.assert_close(results[(True, 0.0)], results[(False, 0.0)])
     policy = torch.stack([row["prev_logprobs"] for row in _rows().values()])
-    kl = torch.exp(torch.tensor(-0.5)) - 1 + 0.5  # k3 for logr = ref - policy = -0.5
+    kl = 0.5  # log policy minus log reference
     token_mask = torch.tensor([0.0, 1.0, 1.0, 1.0, 0.0]).expand_as(policy)
     penalty = (kl_coef * kl * token_mask).expand_as(policy)
     assert penalty.abs().sum() > 0

@@ -884,6 +884,21 @@ where $\sigma$ is the sample standard deviation (`correction=1`) of all valid re
 
 The option is rejected for other estimators, with `normalize_rewards: false`, and when set at all with `use_leave_one_out_baseline: false`, where $\sigma_i$ already covers the whole group. The default `null` keeps the per-rollout $\sigma_i$.
 
+### Reward-side reference KL
+
+For GRPO and GDPO on both the legacy trainer and SingleController, use these settings to apply the reference penalty to the advantage. Keep the policy and reference logprob passes enabled.
+
+```yaml
+loss_fn:
+  use_kl_in_reward: true
+  reference_policy_kl_penalty: 0.05
+  reference_policy_kl_type: k1
+```
+
+At each valid response token in policy support, the estimator subtracts $\beta(\log \pi_{\mathrm{old}} - \log \pi_{\mathrm{ref}})$ from the normalized sequence advantage, subject to the configured KL clamps. GDPO applies this after per-component normalization, weighting and batch whitening. The policy loss omits its separate KL term. A zero coefficient preserves the original advantages.
+
+With a positive coefficient, this mode requires `k1`. The policy update treats the penalty as a fixed reward, so substituting `k2` or `k3` can reverse the KL gradient even for one token. To keep the default `k3` estimator, leave `use_kl_in_reward: false` and apply KL in the loss.
+
 ## Metrics
 This feature is controlled by the parameters `wandb_name` and `tb_name`. We track a few metrics during training for scientific experimentation and to validate correctness as the run progresses.
 

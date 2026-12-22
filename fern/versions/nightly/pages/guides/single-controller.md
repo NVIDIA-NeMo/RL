@@ -695,7 +695,7 @@ The SC path is still under active development. Feature gaps are tracked in [issu
   - Setup rejections:
     - `token_capture.forest.enabled: true` — forest training requires token-level GRPO or PPO with GAE.
     - Scalar-only reward adjustments (`grpo.reward_shaping.enabled: true`, `grpo.length_penalty`, any `reward_penalties.penalize_*` flag, and active `env.nemo_gym.effort_levels`) — these adjust only the scalar reward, which GDPO does not read.
-    - `loss_fn.use_kl_in_reward: true` with positive `loss_fn.reference_policy_kl_penalty` — GDPO does not apply KL to reward.
+  - [Reward-side reference KL](/guides/grpo#reward-side-reference-kl) applies after GDPO batch whitening. A positive reward-side coefficient requires `loss_fn.reference_policy_kl_type: k1` and both policy and reference logprobs.
 - Train backend: Megatron supports the configurations described in this guide.
   AutoModel supports the [full-batch baseline](#automodel-full-batch-baseline) and [streaming GRPO](#automodel-streaming).
 - Generation backend: vLLM, Megatron and SGLang generation are supported.

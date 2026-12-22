@@ -258,6 +258,21 @@ def check_common(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         overrides = grpo.agent_overrides
         opd = getattr(config, "on_policy_distillation", None)
 
+        # reward-side KL
+        if (
+            loss_fn is not None
+            and loss_fn.use_kl_in_reward
+            and loss_fn.reference_policy_kl_penalty > 0
+            and grpo.adv_estimator.name in ("grpo", "gdpo")
+            and loss_fn.reference_policy_kl_type != "k1"
+        ):
+            raise ValueError(
+                "loss_fn.use_kl_in_reward=true with a positive KL coefficient and "
+                f"grpo.adv_estimator.name={grpo.adv_estimator.name} requires "
+                f"loss_fn.reference_policy_kl_type=k1, got {loss_fn.reference_policy_kl_type}. "
+                "Set loss_fn.use_kl_in_reward=false to apply KL in the loss."
+            )
+
         # agent overrides
         if overrides is not None:
             if not overrides:
