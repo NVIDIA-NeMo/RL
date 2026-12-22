@@ -13,8 +13,7 @@
 # limitations under the License.
 import os
 import warnings
-from collections.abc import Mapping
-from typing import Any, cast
+from typing import cast
 
 from transformers import PreTrainedTokenizerBase
 
@@ -31,7 +30,6 @@ from nemo_rl.models.generation.interfaces import (
 )
 from nemo_rl.models.generation.trtllm.config import (
     TrtllmConfig,
-    maybe_configure_trtllm_nixl_env,
     resolve_role_overrides,
     resolve_trtllm_logprobs_mode,
     validate_trtllm_kv_cache_config,
@@ -45,14 +43,6 @@ from nemo_rl.models.generation.vllm.config import (
 )
 
 TokenizerType = PreTrainedTokenizerBase
-
-
-def maybe_configure_generation_env(
-    generation_cfg: Mapping[str, Any] | None,
-) -> None:
-    """Configure backend-specific generation env vars before ``init_ray()``."""
-    if generation_cfg and generation_cfg.get("backend") == "trtllm":
-        maybe_configure_trtllm_nixl_env(generation_cfg)
 
 
 def maybe_configure_engine_reaping_env(enabled: bool) -> None:

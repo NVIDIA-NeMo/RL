@@ -27,23 +27,71 @@ from __future__ import annotations
 import logging
 import os
 import time
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 
 from nemo_rl.data_plane.nixl.errors import (
     DataPlaneFatal,
     TransferError,
+    TransportPolicyError,
 )
 from nemo_rl.utils.checkpoint_engines.nixl import (
     NIXL_DEFAULT_BACKEND_NAME,
     _create_nixl_agent,
 )
-from nemo_rl.utils.nixl import (
-    check_rdma_only as check_rdma_only,
-)
 
 log = logging.getLogger(__name__)
+
+# UCX transport names that carry bytes off the host over RDMA verbs.
+_RDMA_TLS_PREFIXES = ("rc", "dc", "ud", "ib")
+
+
+def check_rdma_only(env: Mapping[str, str] | None = None) -> str:
+    """Raise :class:`TransportPolicyError` unless UCX can only use RDMA.
+
+    Allowed: an explicit ``UCX_TLS`` list with at least one RDMA transport
+    (``rc``, ``rc_x``, ``rc_mlx5``, ``dc``, ``ud``, ``ib`` ...) and no ``tcp``
+    or ``all``, plus same-host helpers (``self``, ``sm``, ``shm``, ``cma`` ...);
+    or an exclusion list (``^...``) that names ``tcp``. ``UCX_NET_DEVICES``,
+    if set, must name RDMA devices (``<dev>:<port>``), never a netdev such as
+    ``eth0``. Unset ``UCX_TLS`` is rejected: UCX would then fall back to TCP
+    whenever RDMA is unavailable. Returns a one-line description.
+    """
+    env = os.environ if env is None else env
+    tls = (env.get("UCX_TLS") or "").strip()
+    if not tls:
+        raise TransportPolicyError(
+            "UCX_TLS is unset, so UCX may fall back to tcp. Set it to an RDMA list, "
+            "e.g. UCX_TLS=rc,cuda_copy,cuda_ipc,self,sm (maybe_configure_data_plane_env "
+            "sets this when unset)."
+        )
+    items = [t.strip() for t in tls.split(",") if t.strip()]
+    if items[0].startswith("^"):
+        excluded = {items[0][1:], *items[1:]}
+        if "tcp" not in excluded:
+            raise TransportPolicyError(
+                f"UCX_TLS={tls} excludes some transports but not tcp"
+            )
+    else:
+        bad = [t for t in items if t == "all" or t.startswith("tcp")]
+        if bad:
+            raise TransportPolicyError(
+                f"UCX_TLS={tls} allows {bad}; the NIXL data plane never runs over tcp"
+            )
+        if not any(t.split("_")[0] in _RDMA_TLS_PREFIXES for t in items):
+            raise TransportPolicyError(
+                f"UCX_TLS={tls} has no RDMA transport (rc/dc/ud/ib)"
+            )
+    devs = (env.get("UCX_NET_DEVICES") or "all").strip()
+    if devs != "all":
+        netdevs = [d for d in devs.split(",") if d and ":" not in d]
+        if netdevs:
+            raise TransportPolicyError(
+                f"UCX_NET_DEVICES={devs} names network interfaces {netdevs}; use RDMA "
+                "devices with a port, e.g. rdma_vf_rail0:1"
+            )
+    return f"UCX_TLS={tls} UCX_NET_DEVICES={devs}"
 
 
 class Graveyard:

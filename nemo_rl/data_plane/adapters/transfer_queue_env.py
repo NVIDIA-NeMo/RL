@@ -29,6 +29,7 @@ the ordering violation into an error rather than a silent misconfiguration.
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 from typing import TYPE_CHECKING
@@ -37,13 +38,7 @@ from nemo_rl.utils.nixl import (
     NIXL_UCX_TLS as NIXL_UCX_TLS,
 )
 from nemo_rl.utils.nixl import (
-    configure_nixl_ucx_env as configure_nixl_ucx_env,
-)
-from nemo_rl.utils.nixl import (
     fabric_is_roce_only as fabric_is_roce_only,
-)
-from nemo_rl.utils.nixl import (
-    rail_link_layers as rail_link_layers,
 )
 from nemo_rl.utils.nixl import (
     rdma_rails as rdma_rails,
@@ -51,6 +46,8 @@ from nemo_rl.utils.nixl import (
 
 if TYPE_CHECKING:
     from nemo_rl.data_plane.interfaces import DataPlaneConfig
+
+log = logging.getLogger(__name__)
 
 # Importing either loads mooncake's extension (transfer_queue's storage.clients
 # package eagerly imports mooncake_client, which does `from mooncake.store
@@ -121,7 +118,38 @@ def configure_engine_env(cfg: DataPlaneConfig) -> None:
             purpose — the alternative is a run that looks configured and is not.
     """
     if cfg["backend"] == "nixl":
-        configure_nixl_ucx_env(reason="NIXL data plane")
+        from nemo_rl.data_plane.nixl.errors import TransportPolicyError
+        from nemo_rl.data_plane.nixl.nixl_io import check_rdma_only
+
+        # Before any UCX loads: HPC-X's libucs_fuse is dlopen'ed RTLD_GLOBAL
+        # and would capture NIXL's bundled UCX (design doc, "Images with HPC-X").
+        os.environ.setdefault("UCX_MODULES", "^fuse")
+        tls = os.environ.get("UCX_TLS", "")
+        try:
+            check_rdma_only({"UCX_TLS": tls})
+        except TransportPolicyError:
+            if tls:
+                log.warning("Replacing UCX_TLS=%s: NIXL data plane is RDMA-only", tls)
+            os.environ["UCX_TLS"] = NIXL_UCX_TLS
+        devs = os.environ.get("UCX_NET_DEVICES", "all").split(",")
+        if devs != ["all"] and any(d and ":" not in d for d in devs):
+            log.warning(
+                "Dropping network interfaces from UCX_NET_DEVICES=%s", ",".join(devs)
+            )
+            # Not ``all``: UCX could then pick the management port rdma_rails() skips.
+            rdma_devs = [d for d in devs if ":" in d] or [
+                f"{dev}:1" for dev in rdma_rails()
+            ]
+            if not rdma_devs:
+                raise TransportPolicyError(
+                    f"UCX_NET_DEVICES={','.join(devs)} names no RDMA device and "
+                    "this host has no active RDMA rail; the NIXL data plane is "
+                    "RDMA-only."
+                )
+            # Set, never delete: init_ray() ships os.environ, so a deleted key
+            # never reaches the workers.
+            os.environ["UCX_NET_DEVICES"] = ",".join(rdma_devs)
+        check_rdma_only()  # asserts the swap above left UCX RDMA-only
         return
     if cfg["backend"] != "mooncake_cpu":
         return

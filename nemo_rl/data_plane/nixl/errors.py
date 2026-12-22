@@ -15,8 +15,6 @@
 
 from __future__ import annotations
 
-from nemo_rl.utils.nixl import TransportPolicyError as TransportPolicyError
-
 
 class UnitFull(Exception):
     """A storage unit cannot satisfy an allocation."""
@@ -125,3 +123,12 @@ class LostBlobs(Exception):
 
 class StaleRead(Exception):
     """A read outlived its pin; the caller must re-resolve."""
+
+
+class TransportPolicyError(RuntimeError):
+    """UCX is configured so that NIXL could move bytes over TCP sockets.
+
+    the NIXL data plane only runs over RDMA (plus same-host shared memory). NIXL's
+    UCX backend honours ``UCX_*`` environment variables over anything passed in
+    ``backend_init_params``, so the environment is where this is decided.
+    """

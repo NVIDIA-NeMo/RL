@@ -16,67 +16,45 @@
 from __future__ import annotations
 
 import glob
-import logging
 import os
-from collections.abc import Mapping
 from pathlib import Path
-
-log = logging.getLogger(__name__)
-
-# UCX transport names that carry bytes off the host over RDMA verbs.
-_RDMA_TLS_PREFIXES = ("rc", "dc", "ud", "ib")
+from typing import Optional
 
 # The UCX transports every NIXL user here needs: rc for RDMA, cuda_copy/cuda_ipc for GPU memory.
 NIXL_UCX_TLS = "rc,cuda_copy,cuda_ipc,self,sm"
 
+_SYSFS_IB = Path("/sys/class/infiniband")
 
-class TransportPolicyError(RuntimeError):
-    """UCX is configured so that NIXL could move bytes over TCP sockets.
 
-    NIXL only runs over RDMA (plus same-host shared memory). NIXL's UCX backend
-    honours ``UCX_*`` environment variables over anything passed in
-    ``backend_init_params``, so the environment is where this is decided.
+def ucx_tls_enables_cuda(tls: str) -> bool:
+    """Mirror of NIXL's ``tlsEnablesCudaSupport``; re-check it on a NIXL bump.
+
+    https://github.com/ai-dynamo/nixl/blob/e72c52c78478d2e1ca9e9c57b872114e113ad767/src/plugins/ucx/config.cpp#L30-L42
     """
+    deny_list = tls.startswith("^")
+    tokens = set((tls[1:] if deny_list else tls).split(","))
+    has_cuda = bool(tokens & {"all", "cuda", "cuda_copy", "\\cuda_copy"})
+    return not has_cuda if deny_list else has_cuda
 
 
-def check_rdma_only(
-    env: Mapping[str, str] | None = None, *, reason: str = "NIXL data plane"
-) -> str:
-    """Raise :class:`TransportPolicyError` unless UCX is restricted to RDMA transports and devices."""
-    env = os.environ if env is None else env
-    tls = (env.get("UCX_TLS") or "").strip()
-    if not tls:
-        raise TransportPolicyError(
-            "UCX_TLS is unset, so UCX may fall back to tcp. Set it to an RDMA list, "
-            "e.g. UCX_TLS=rc,cuda_copy,cuda_ipc,self,sm (configure_nixl_ucx_env "
-            "sets this when unset)."
-        )
-    items = [t.strip() for t in tls.split(",") if t.strip()]
-    if items[0].startswith("^"):
-        excluded = {items[0][1:], *items[1:]}
-        if "tcp" not in excluded:
-            raise TransportPolicyError(
-                f"UCX_TLS={tls} excludes some transports but not tcp"
-            )
-    else:
-        bad = [t for t in items if t == "all" or t.startswith("tcp")]
-        if bad:
-            raise TransportPolicyError(
-                f"UCX_TLS={tls} allows {bad}; {reason} never runs over tcp"
-            )
-        if not any(t.split("_")[0] in _RDMA_TLS_PREFIXES for t in items):
-            raise TransportPolicyError(
-                f"UCX_TLS={tls} has no RDMA transport (rc/dc/ud/ib)"
-            )
-    devs = (env.get("UCX_NET_DEVICES") or "all").strip()
-    if devs != "all":
-        netdevs = [d for d in devs.split(",") if d and ":" not in d]
-        if netdevs:
-            raise TransportPolicyError(
-                f"UCX_NET_DEVICES={devs} names network interfaces {netdevs}; use RDMA "
-                "devices with a port, e.g. rdma_vf_rail0:1"
-            )
-    return f"UCX_TLS={tls} UCX_NET_DEVICES={devs}"
+def routable_roce_v2_gid_index(device: str) -> Optional[int]:
+    """Lowest port-1 GID index that is RoCE v2 and neither empty nor link-local."""
+    port = _SYSFS_IB / device / "ports" / "1"
+    indices = sorted(
+        int(p.name)
+        for p in (port / "gid_attrs" / "types").glob("*")
+        if p.name.isdigit()
+    )
+    for i in indices:
+        try:
+            gid_type = (port / "gid_attrs" / "types" / str(i)).read_text().strip()
+            gid = (port / "gids" / str(i)).read_text().strip()
+        except OSError:
+            continue
+        if gid_type != "RoCE v2" or gid.startswith("fe80:") or not gid.strip("0:"):
+            continue
+        return i
+    return None
 
 
 def rail_link_layers() -> dict[str, str]:
@@ -141,40 +119,3 @@ def fabric_is_roce_only() -> bool:
     """
     layers = set(rail_link_layers().values())
     return "Ethernet" in layers and "InfiniBand" not in layers
-
-
-def configure_nixl_ucx_env(*, reason: str = "NIXL data plane") -> None:
-    """Ensure ``UCX_MODULES``, ``UCX_TLS``, and ``UCX_NET_DEVICES`` are RDMA-safe for NIXL.
-
-    Shared by the NIXL data plane and TRT-LLM's NIXL KV cache transceiver so
-    both handle clusters that inject ``UCX_TLS=tcp`` or netdevs like ``eth0``
-    identically before ``init_ray()`` snapshots the driver environment.
-    """
-    # Before any UCX loads: HPC-X's libucs_fuse is dlopen'ed RTLD_GLOBAL
-    # and would capture NIXL's bundled UCX (design doc, "Images with HPC-X").
-    os.environ.setdefault("UCX_MODULES", "^fuse")
-    tls = os.environ.get("UCX_TLS", "")
-    try:
-        check_rdma_only({"UCX_TLS": tls}, reason=reason)
-    except TransportPolicyError:
-        if tls:
-            log.warning("Replacing UCX_TLS=%s: %s requires RDMA/CUDA", tls, reason)
-        os.environ["UCX_TLS"] = NIXL_UCX_TLS
-    devs = os.environ.get("UCX_NET_DEVICES", "all").split(",")
-    if devs != ["all"] and any(d and ":" not in d for d in devs):
-        log.warning(
-            "Dropping network interfaces from UCX_NET_DEVICES=%s", ",".join(devs)
-        )
-        # Not ``all``: UCX could then pick the management port rdma_rails() skips.
-        rdma_devs = [d for d in devs if ":" in d] or [
-            f"{dev}:1" for dev in rdma_rails()
-        ]
-        if not rdma_devs:
-            raise TransportPolicyError(
-                f"UCX_NET_DEVICES={','.join(devs)} names no RDMA device and "
-                f"this host has no active RDMA rail; {reason} is RDMA-only."
-            )
-        # Set, never delete: init_ray() ships os.environ, so a deleted key
-        # never reaches the workers.
-        os.environ["UCX_NET_DEVICES"] = ",".join(rdma_devs)
-    check_rdma_only(reason=reason)  # asserts the swap above left UCX RDMA-only

@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Mapping
 from typing import Any, Literal, NotRequired, TypedDict, cast
 
 from pydantic import BaseModel
@@ -352,54 +351,6 @@ def resolve_disagg_server_config(config: TrtllmConfig) -> TrtllmDisaggServerConf
             f"layout belongs in generation.disaggregation."
         )
     return TrtllmDisaggServerConfig.model_validate(raw)
-
-
-def _uses_nixl_cache_transceiver(transceiver_cfg: Any) -> bool:
-    """Whether a ``cache_transceiver_config`` selects TRT-LLM's NIXL backend."""
-    # trtllm_worker_async.py supplies backend="DEFAULT" (resolved to "NIXL" by
-    # TRT-LLM's CacheTransceiverConfig); kept string-based before init_ray().
-    backend = (
-        transceiver_cfg.get("backend") if isinstance(transceiver_cfg, Mapping) else None
-    )
-    if backend is None:
-        return True
-    return str(backend).upper() in ("DEFAULT", "NIXL")
-
-
-def maybe_configure_trtllm_nixl_env(
-    generation_cfg: Mapping[str, Any] | None,
-) -> None:
-    """Ensure UCX env vars are RDMA/CUDA-safe for TRT-LLM NIXL KV transfer.
-
-    Must run before ``init_ray()`` so Ray snapshots them for TRT-LLM workers.
-    """
-    if not generation_cfg or generation_cfg.get("backend") != "trtllm":
-        return
-    if not resolve_disagg_layout(cast(GenerationConfig, generation_cfg)).enabled:
-        return
-    trtllm_cfg = generation_cfg.get("trtllm_cfg") or {}
-    shared_tx = (generation_cfg.get("trtllm_kwargs") or {}).get(
-        "cache_transceiver_config"
-    )
-    uses_nixl = False
-    for role in ("prefill", "decode"):
-        role_kw = (trtllm_cfg.get(f"{role}_engine") or {}).get("trtllm_kwargs") or {}
-        role_tx = role_kw.get("cache_transceiver_config")
-        if isinstance(shared_tx, Mapping) and isinstance(role_tx, Mapping):
-            tx: Any = _deep_merge(dict(shared_tx), dict(role_tx))
-        elif "cache_transceiver_config" in role_kw:
-            tx = role_tx
-        else:
-            tx = shared_tx
-        if _uses_nixl_cache_transceiver(tx):
-            uses_nixl = True
-            break
-    if not uses_nixl:
-        return
-
-    from nemo_rl.utils.nixl import configure_nixl_ucx_env
-
-    configure_nixl_ucx_env(reason="TRT-LLM NIXL KV cache transceiver")
 
 
 _VALID_TRTLLM_LOGPROBS_MODES = ("processed_logprobs", "raw_logprobs")
