@@ -376,16 +376,18 @@ def test_hybrid_fp8_kv_calibration_and_refit(include_q: bool) -> None:
 
 def test_fp8_kv_attention_prefixes_exclude_vision_and_scale_tasks() -> None:
     name = "language_model.decoder.layers.1.self_attention"
+    vision = "vision_model.decoder.layers.0.self_attention.linear_qkv.weight"
     tasks = [
         SimpleNamespace(
             global_param_name=f"{name}.linear_qkv.to_wrap.weight",
             mapping=SimpleNamespace(
-                hf_param={"q": "model.language_model.layers.1.self_attn.q_proj.weight"}
+                megatron_param=f"{name}.linear_qkv.weight",
+                hf_param={"q": "model.language_model.layers.1.self_attn.q_proj.weight"},
             ),
         ),
         SimpleNamespace(global_param_name=f"{name}.linear_qkv.weight_scale_inv"),
         SimpleNamespace(
-            global_param_name="vision_model.decoder.layers.0.self_attention.linear_qkv.weight"
+            global_param_name=vision, mapping=SimpleNamespace(megatron_param=vision)
         ),
         None,
     ]
@@ -408,9 +410,10 @@ def test_fp8_kv_scales_are_not_emitted_without_refittable_scales(
 def test_fp8_kv_scales_reject_mla_attention() -> None:
     worker = _fp8_kv_worker()
     # MLA has no linear_qkv, so it has no per-tensor K/V scales to refit.
+    name = "decoder.layers.0.self_attention.linear_q_proj.weight"
     worker.refit_conversion_tasks = [
         SimpleNamespace(
-            global_param_name="decoder.layers.0.self_attention.linear_q_proj.weight"
+            global_param_name=name, mapping=SimpleNamespace(megatron_param=name)
         )
     ]
 
@@ -424,10 +427,15 @@ def test_calibration_rejects_skipped_attention() -> None:
     worker.model.named_modules.return_value = [
         ("decoder.layers.4.self_attention.core_attention", core)
     ]
-    worker.get_logprobs = MagicMock()
 
-    with pytest.raises(RuntimeError, match="No FP8 KV calibration samples"):
+    def get_logprobs(**_: object) -> None:
+        core((torch.ones(2), torch.ones(2), torch.ones(2)))
+
+    worker.get_logprobs = get_logprobs
+    with pytest.raises(RuntimeError, match="No FP8 KV calibration samples") as exc:
         worker.calibrate_qkv_fp8_scales(data=BatchedDataDict())
+    assert "mtp.layers.0.mixer" in str(exc.value)
+    assert "backbone.layers.4.mixer" not in str(exc.value)
     assert not core._forward_pre_hooks
 
 

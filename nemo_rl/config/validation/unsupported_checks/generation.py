@@ -201,10 +201,16 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 suggestion="use Megatron or set policy.generation.vllm_cfg.kv_cache_dtype=auto.",
             )
 
-        # async rollouts
-        if entrypoint != EntryPoint.SINGLE_CONTROLLER and uses_async_rollouts(
-            config, generation
-        ):
+        # Retained blocks were encoded with the previous refit's scales.
+        if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+            sc = cast("SingleControllerMasterConfig", config)
+            if not sc.async_rl.recompute_kv_cache_after_weight_updates:
+                raise_unsupported_feature(
+                    feature="retaining KV blocks across weight updates",
+                    condition="recalibrating per-tensor FP8 KV scales",
+                    suggestion="set async_rl.recompute_kv_cache_after_weight_updates=true.",
+                )
+        elif uses_async_rollouts(config, generation):
             raise_unsupported_feature(
                 feature="async rollouts",
                 condition="using FP8 KV cache",

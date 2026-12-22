@@ -630,6 +630,21 @@ def test_single_controller_rejects_pipeline_parallel_fp8_kv_calibration() -> Non
     check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
 
 
+def test_single_controller_requires_kv_recompute_for_fp8_kv_calibration() -> None:
+    mc = _make_master_config(megatron_enabled=True)
+    cast(MegatronConfig, mc.policy["megatron_cfg"])["pipeline_model_parallel_size"] = 1
+    vllm = cast(VllmConfig, mc.policy["generation"])["vllm_cfg"]
+    vllm.update(precision="fp8", kv_cache_dtype="fp8")
+    mc.async_rl.recompute_kv_cache_after_weight_updates = False
+    with pytest.raises(
+        ValueError, match="recompute_kv_cache_after_weight_updates=true"
+    ):
+        check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+    vllm["kv_cache_dtype"] = "fp8_per_token_head"
+    check_generation(mc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
+
 def test_single_controller_rejects_discard_weights_on_sleep() -> None:
     master_config = _make_master_config(colocated=True, backend="vllm")
     master_config.policy["generation"]["vllm_cfg"]["discard_weights_on_sleep"] = True

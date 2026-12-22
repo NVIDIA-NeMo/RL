@@ -27,10 +27,11 @@ NUM_MINUTES=75
 
 exit_if_max_steps_reached
 cd "$PROJECT_ROOT"
+run_log_dir=$(mktemp -d "$LOG_DIR/run-XXXXXX")
 uv run examples/run_single_controller.py \
     --config "$CONFIG_PATH" \
     grpo.max_num_steps="$MAX_STEPS" \
-    logger.log_dir="$LOG_DIR" \
+    logger.log_dir="$run_log_dir" \
     logger.wandb_enabled=true \
     logger.wandb.project=nemo-rl \
     logger.wandb.name="$EXP_NAME" \
@@ -40,7 +41,7 @@ uv run examples/run_single_controller.py \
     "$@" 2>&1 | tee "$RUN_LOG"
 
 # Retries skip a completed run once the final metrics file exists.
-uv run tests/json_dump_tb_logs.py "$LOG_DIR" --output_path "$JSON_METRICS.pending"
+uv run tests/json_dump_tb_logs.py "$run_log_dir" --output_path "$JSON_METRICS.pending"
 # Legacy Nano runs averaged 0.0046 gen KL and 0.51 reward. Individual FP8 KV
 # token ratios can spike even with router replay, so gate on gen KL.
 uv run tests/check_metrics.py "$JSON_METRICS.pending" \

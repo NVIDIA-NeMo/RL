@@ -188,10 +188,10 @@ def get_hf_attention_prefixes(
     """Map Megatron decoder and MTP attention modules to their HF Q/QKV projection parents."""
     prefixes = {}
     for task in conversion_tasks:
-        if task is None:
+        # FP8 scale tasks share the weight mapping. Bridge already unwraps LoRA names.
+        if task is None or not task.global_param_name.endswith(".weight"):
             continue
-        # LoRA keeps the wrapped base weight as "<module>.linear_qkv.to_wrap.weight".
-        megatron_name = task.global_param_name.replace(".to_wrap.", ".")
+        megatron_name = task.mapping.megatron_param
         if not megatron_name.endswith(
             _ATTENTION_QKV_SUFFIX
         ) or not _LANGUAGE_ATTENTION_PREFIX.match(megatron_name):

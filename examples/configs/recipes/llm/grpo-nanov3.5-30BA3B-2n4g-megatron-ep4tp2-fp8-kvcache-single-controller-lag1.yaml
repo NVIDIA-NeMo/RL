@@ -2,13 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 defaults: ../../grpo_math_1B_megatron_single_controller.yaml
-# Per-tensor FP8 KV cache on Nano v3.5 (NemotronH + MTP), the hybrid counterpart of
-# grpo-qwen3-8b-base-1n8g-fp8-kvcache-megatron: KV scales go only to the attention
-# layers among the Mamba/MoE ones, and calibration covers the MTP heads' attention.
-# Only routed experts use MXFP8. Attention projections stay in BF16 while
-# the KV cache uses calibrated per-tensor FP8.
-# Router Replay keeps near-tied MoE top-k flips from producing tokens whose logprobs
-# differ by tens of nats, which would otherwise swamp the FP8 KV mismatch metrics.
+# Calibrate decoder and MTP attention on hybrid Nano. Only routed experts use MXFP8.
+# Router replay limits MoE routing noise in the FP8 KV mismatch metrics.
 grpo:
   max_num_steps: 10
   num_prompts_per_step: 8
