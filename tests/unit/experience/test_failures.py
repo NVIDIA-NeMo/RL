@@ -548,6 +548,67 @@ class TestGymFailureRowsKeepTheirRow:
             assert "WebArena seed failed" in str(failure)
             assert body.decode() not in str(failure)
 
+    @pytest.mark.parametrize("sidecar", [False, True])
+    @pytest.mark.parametrize(
+        ("detail", "expected", "reason"),
+        [
+            (
+                {"code": "webarena_initial_setup_failed", "message": "LOG_SENTINEL"},
+                RolloutDataFailure,
+                "webarena_initial_setup_failed",
+            ),
+            (
+                {"code": "webarena_seed_unavailable", "message": "LOG_SENTINEL"},
+                GymTransportError,
+                "WebArena seed failed",
+            ),
+            (
+                "WebArena seed failed: status=500 LOG_SENTINEL",
+                GymTransportError,
+                "WebArena seed failed",
+            ),
+            ({"code": "LOG_SENTINEL"}, RolloutDataFailure, "HTTP 422"),
+        ],
+    )
+    def test_422_stream_reports_only_safe_reasons(
+        self, capsys, sidecar, detail, expected, reason
+    ):
+        actor = object.__new__(NemoGym.__ray_metadata__.modified_class)
+        actor._require_spinup = lambda: None
+        actor._tokenizer = object()
+        actor.cfg = {}
+        actor.head_server_config = None
+        actor._token_capture_enabled = False
+        actor._forest_training = False
+        rows = [{"_rowidx": 0, "agent_ref": {"name": "agent"}}]
+        body = json.dumps({"detail": detail})
+
+        async def fail():
+            if sidecar:
+                return rows[0], _gym_failure_row(status=422, body=body)
+            error = TestTheRayActorBoundary._realistic_response_error(422)
+            error.response_content = body.encode()
+            raise error
+
+        actor.rch = SimpleNamespace(run_examples=lambda **_: [fail()])
+
+        async def stream() -> list:
+            return [item async for item in actor._stream_rollouts(rows, "timing/t")]
+
+        if sidecar:
+            (item,) = asyncio.run(stream())
+            assert isinstance(item, GymRowFailure)
+            failure = item.error
+        else:
+            with pytest.raises(expected) as caught:
+                asyncio.run(stream())
+            failure = caught.value
+
+        assert type(failure) is expected
+        for message in (str(failure), capsys.readouterr().err):
+            assert "HTTP 422" in message and reason in message
+            assert "LOG_SENTINEL" not in message
+
     def test_a_reply_whose_body_broke_off_after_200_is_re_sent(self):
         """Gym stamps the reply's own 200 when only reading its body failed."""
         failure = _gym_failure_row_error(

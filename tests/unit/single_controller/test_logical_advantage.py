@@ -650,11 +650,12 @@ def test_group_token_mean_weights_are_off_by_default():
     assert GROUP_TOKEN_MEAN_WEIGHT not in data.keys()
 
 
-def test_group_rewards_log_one_line_per_group(capsys):
+@pytest.mark.parametrize("enabled", [True, False])
+def test_group_rewards_log_one_line_per_group(capsys, enabled):
     meta, data = _group_token_mean_batch()
     for tag in meta.tags:
         tag["prompt_idx"] = 7 if tag["dispatch_group_id"] == "a" else 9
-    ctrl = _controller(meta, data, log_group_rewards=True)
+    ctrl = _controller(meta, data, log_group_rewards=enabled)
     ctrl._trainer_version = 3
     asyncio.run(ctrl._advantage_stage(meta))
     lines = [
@@ -662,6 +663,9 @@ def test_group_rewards_log_one_line_per_group(capsys):
         for line in capsys.readouterr().out.splitlines()
         if line.startswith("GROUP_REWARDS")
     ]
+    if not enabled:
+        assert not lines
+        return
     assert len(lines) == 2
     assert lines[0].startswith("GROUP_REWARDS trainer_version=3 ")
     assert "prompt_idx=7 group=a n=2 rewards=[0.0, 1.0]" in lines[0]
@@ -669,16 +673,18 @@ def test_group_rewards_log_one_line_per_group(capsys):
 
 
 def test_group_rewards_preserves_ordinary_group_id(capsys):
-    meta, _ = _group_token_mean_batch()
-    meta.tags = [
-        {GROUP_ID_TAG: tag[GROUP_ID_TAG], "prompt_idx": 7} for tag in meta.tags
-    ]
+    meta = KVBatchMeta(
+        partition_id="train",
+        task_name="train",
+        sample_ids=["a_g0", "a_g1", "b_g0", "b_g1"],
+        tags=[{GROUP_ID_TAG: g, "prompt_idx": 7} for g in ("a", "a", "b", "b")],
+    )
 
-    _log_group_rewards(meta, torch.zeros(len(meta.sample_ids)), 3)
+    _log_group_rewards(meta, torch.tensor([0.5, 0.0, 1.0, 0.25]), 3)
 
     output = capsys.readouterr().out
-    assert "prompt_idx=7 group=a " in output
-    assert "prompt_idx=7 group=b " in output
+    assert "prompt_idx=7 group=a n=2 rewards=[0.0, 0.5]" in output
+    assert "prompt_idx=7 group=b n=2 rewards=[0.25, 1.0]" in output
 
 
 @pytest.mark.nemo_gym
