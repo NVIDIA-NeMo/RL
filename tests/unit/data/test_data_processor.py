@@ -437,7 +437,7 @@ def test_eval_processors_render_complete_conversation(
     assert token_ids.tolist() == expected_ids
     assert result["length"] == len(expected_ids)
     assert result["loss_multiplier"] == 1.0
-    assert result["extra_env_info"] == expected_info
+    assert result["extra_env_info"] == {**expected_info, "prompt_messages": messages}
     assert result["idx"] == 7
     assert result.get("task_name") == datum.get("task_name")
 
@@ -559,6 +559,9 @@ def test_math_hf_data_processor_without_prompt():
     )
 
     assert result["extra_env_info"]["ground_truth"] == "2"
+    assert result["extra_env_info"]["prompt_messages"] == [
+        {"role": "user", "content": "Solve 1+1."}
+    ]
     assert result["loss_multiplier"] == 1.0
     assert len(result["message_log"]) == 1
     assert result["message_log"][0]["role"] == "user"
@@ -595,6 +598,10 @@ def test_math_hf_data_processor_with_system_prompt():
         )
 
         assert result["extra_env_info"]["ground_truth"] == "2"
+        assert result["extra_env_info"]["prompt_messages"] == [
+            {"role": "system", "content": "You are a math expert."},
+            {"role": "user", "content": "Solve 1+1."},
+        ]
         assert result["loss_multiplier"] == 1.0
         assert len(result["message_log"]) == 1
         assert result["message_log"][0]["role"] == "user"

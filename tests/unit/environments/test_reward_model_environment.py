@@ -13,16 +13,22 @@
 # limitations under the License.
 
 import os
+from unittest.mock import Mock
 
 import pytest
 import ray
 import torch
 
+from nemo_rl.algorithms.utils import get_tokenizer
+from nemo_rl.data.interfaces import TaskDataSpec
+from nemo_rl.data.llm_message_utils import get_keys_from_message_log
+from nemo_rl.data.processors import math_hf_data_processor
 from nemo_rl.distributed.ray_actor_environment_registry import get_actor_python_env
 from nemo_rl.environments.reward_model_environment import (
     RewardModelEnvironment,
     RewardModelEnvironmentConfig,
 )
+from nemo_rl.models.policy import TokenizerConfig
 
 # Model configuration constants for testing
 REWARD_MODEL_NAME = "Skywork/Skywork-Reward-V2-Qwen3-0.6B"
@@ -97,6 +103,57 @@ def reward_model_env():
                 env_actor.shutdown.remote()
             except Exception as e:
                 print(f"Warning: Error during actor shutdown: {e}")
+
+
+def test_step_renders_raw_prompt_with_reward_tokenizer() -> None:
+    """A mixed batch keeps policy markup out of the reward model's input."""
+    policy_tokenizer = get_tokenizer(TokenizerConfig(name="Qwen/Qwen2.5-1.5B"))
+    rm_tokenizer = get_tokenizer(TokenizerConfig(name=REWARD_MODEL_NAME))
+    task = TaskDataSpec(task_name="math")
+    task.prompt = "Solve: {}"
+    datum = math_hf_data_processor(
+        {
+            "task_name": "math",
+            "messages": [
+                {"role": "user", "content": "1+1"},
+                {"role": "assistant", "content": "2"},
+            ],
+        },
+        task,
+        policy_tokenizer,
+        max_seq_length=MAX_MODEL_LEN,
+        idx=0,
+    )
+    prompt = [{"role": "user", "content": "Solve: 1+1"}]
+    policy_text = policy_tokenizer.apply_chat_template(
+        prompt, tokenize=False, add_generation_prompt=True
+    )
+    log = get_keys_from_message_log(datum["message_log"], ["role", "content"])
+    response = {"role": "assistant", "content": "The answer is 2."}
+    log.append(response)
+    plain_log = [
+        {"role": "user", "content": "2+2"},
+        {"role": "assistant", "content": "4"},
+    ]
+
+    # Exercise step and preprocessing on CPU without starting a GPU worker.
+    env_cls = RewardModelEnvironment.__ray_metadata__.modified_class
+    env = env_cls.__new__(env_cls)
+    env.tokenizer = rm_tokenizer
+    env.task_data_spec = TaskDataSpec(task_name="reward_model_env")
+    env.virtual_cluster = Mock()
+    env.reward_model_policy = Mock()
+    env.reward_model_policy.score.return_value = {"scores": torch.zeros(2)}
+    result = env.step([plain_log, log], [None, datum["extra_env_info"]])
+
+    assert result.answers == ["4", response["content"]]
+    assert log[0]["content"] == policy_text
+    batch = env.reward_model_policy.score.call_args.args[0]
+    for i, messages in enumerate([plain_log, [*prompt, response]]):
+        text = rm_tokenizer.apply_chat_template(messages, tokenize=False)
+        expected_ids = rm_tokenizer.encode(text, add_special_tokens=False)
+        length = batch["input_lengths"][i]
+        assert batch["input_ids"][i, :length].tolist() == expected_ids
 
 
 class TestRewardModelEnvironment:
