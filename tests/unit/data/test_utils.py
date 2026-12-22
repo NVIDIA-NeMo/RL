@@ -36,6 +36,7 @@ from nemo_rl.data.utils import (
     load_dataloader_state,
     setup_response_data,
 )
+from nemo_rl.environments.utils import ENV_REGISTRY
 
 # ---------------------------------------------------------------------------
 # Test fixtures / helpers
@@ -192,6 +193,63 @@ def test_setup_response_data_skips_all_validation_sources(
 
     assert calls == ["train.jsonl"]
     assert val_dataset is None
+
+
+@pytest.mark.parametrize(
+    ("is_vlm", "env_name", "expected_env"),
+    [
+        (True, "custom_reward", "custom_reward"),
+        (True, "clevr-cogent", "vlm"),
+        (False, "custom_reward", "custom_reward"),
+    ],
+)
+def test_setup_response_data_keeps_registered_env_for_vlm(
+    monkeypatch: pytest.MonkeyPatch,
+    is_vlm: bool,
+    env_name: str,
+    expected_env: str,
+) -> None:
+    """A VLM split uses the env its env_name registers; an unregistered name gets "vlm"."""
+    created: list[str] = []
+    train_data = SimpleNamespace(
+        task_name="train",
+        dataset=["training row"],
+        val_dataset=None,
+        task_spec=object(),
+        processor=object(),
+        preprocessor=None,
+    )
+
+    def fake_create_env(env_name: str, env_config: dict[str, Any]) -> str:
+        created.append(env_name)
+        return env_name
+
+    monkeypatch.setitem(
+        ENV_REGISTRY, "custom_reward", {"actor_class_fqn": "tests.CustomReward"}
+    )
+    monkeypatch.setattr("nemo_rl.data.utils.create_env", fake_create_env)
+    monkeypatch.setattr(
+        "nemo_rl.data.utils.load_response_dataset", lambda config: train_data
+    )
+    monkeypatch.setattr(
+        "nemo_rl.data.utils.merge_datasets", lambda datasets: datasets[0]
+    )
+    monkeypatch.setattr(
+        "nemo_rl.data.utils.AllTaskProcessedDataset",
+        lambda dataset, *args, **kwargs: dataset,
+    )
+
+    data_config = {
+        "max_input_seq_length": None,
+        "shuffle": False,
+        "train": {"data_path": "train.jsonl", "env_name": env_name},
+    }
+    _, _, task_to_env, _ = setup_response_data(
+        None, data_config, env_configs={env_name: {}}, is_vlm=is_vlm
+    )
+
+    assert created == [expected_env]
+    assert task_to_env == {"train": expected_env}
 
 
 # ---------------------------------------------------------------------------

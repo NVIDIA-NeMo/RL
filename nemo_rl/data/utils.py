@@ -34,7 +34,7 @@ from nemo_rl.data.interfaces import (
 )
 from nemo_rl.data.processors import preference_preprocessor
 from nemo_rl.environments.interfaces import EnvironmentInterface
-from nemo_rl.environments.utils import create_env
+from nemo_rl.environments.utils import ENV_REGISTRY, create_env
 from nemo_rl.utils.path_utils import (
     load_checkpoint_object,
     open_path,
@@ -209,7 +209,11 @@ def setup_response_data(
         env_name_list = get_required_env_names(data_config)
         envs = {}
         for env_name in env_name_list:
-            registered_env_name = "vlm" if is_vlm else env_name
+            # A VLM split keeps an environment registered under its env_name; other names
+            # (dataset names such as clevr-cogent) fall back to the "vlm" environment.
+            registered_env_name = (
+                "vlm" if is_vlm and env_name not in ENV_REGISTRY else env_name
+            )
             envs[env_name] = create_env(
                 env_name=registered_env_name, env_config=env_configs[env_name]
             )
