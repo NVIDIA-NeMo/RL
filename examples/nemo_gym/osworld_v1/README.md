@@ -58,7 +58,7 @@ validated run used 128 sandboxes with 16 prompt groups in flight).
 ## 1. Prerequisites and dependencies
 
 - A NeMo RL environment with submodules initialized (`git submodule update --init --recursive`), including a Gym checkout containing `benchmarks/osworld/configs/osworld_nemo_rl_opensandbox.yaml` (included since [RL #5432](https://github.com/NVIDIA-NeMo/RL/pull/5432)).
-- Four homogeneous 8-GPU nodes for the full OpenSandbox recipe (one 8-GPU node for the smoke config or evaluation profiles).
+- Four homogeneous 8-GPU nodes for full OpenSandbox or AgentENV training, two 8-GPU nodes for the OpenSandbox smoke test, or one 8-GPU node for evaluation.
 - A local Nemotron-Omni SFT checkpoint in Hugging Face layout, including `config.json` and `chat_template.jinja`.
 - An OpenSandbox deployment with a live API credential (`OPENSANDBOX_BASE_URL` and, when enabled, `OPENSANDBOX_API_KEY`), a warm KVM pool (`OSWORLD_POOL_REF`, default `osworld-kvm`), and capacity for at least 8 concurrent training VMs (32 for unsharded evaluation). Every compute node must reach the OpenSandbox API, and each VM must expose the OSWorld control API on port 5000.
 - The pinned OSWorld task dependency (`JeffPengCoder/OSWorld@f32ab2b74e3ea66e6a8eb0d87876a12ce93904d5`) and NeMo Gym component environments (`osworld_agent`, `vllm_model`, `legacy_agent`) synced against the checked-out Gym lockfiles with Ray `>=2.58`.
@@ -127,9 +127,11 @@ Set these variables before launching a recipe:
 - `NANO_OMNI_CHAT_TEMPLATE`: path to `chat_template.jinja`
 - `OSWORLD_GRPO_TRAIN_DATA`: path to prepared `train-5x.jsonl` (training)
 - `OSWORLD_GRPO_VAL_DATA`: path to prepared `eval-361.jsonl` or a disjoint shard (evaluation)
+- `OSWORLD_CACHE_ROOT`: writable directory visible to Gym for the shared `osworld-assets` cache
+- `OSWORLD_CHECKPOINT_DIR`: shared checkpoint directory for checkpointed training, unless you override `checkpointing.checkpoint_dir` on the command line
 - `OSWORLD_EVAL_CHECKPOINT_DIR`: checkpoint root containing `step_N` directories (checkpoint evaluation only)
-- `OPENSANDBOX_BASE_URL` (and `OPENSANDBOX_API_KEY` if enabled), plus `OSWORLD_POOL_REF` (default `osworld-kvm`)
-- `OSWORLD_RESULTS_DIR`: output directory for logs and checkpoints (optional; defaults to recipe `logs/...`)
+- `OPENSANDBOX_BASE_URL` (and `OPENSANDBOX_API_KEY` if enabled), plus `OSWORLD_POOL_REF` (default `osworld-kvm`) for OpenSandbox only
+- `OSWORLD_RESULTS_DIR`: output directory for logs (optional; defaults to recipe `logs/...`)
 
 ## 4. Launch training
 
@@ -205,8 +207,8 @@ prompt_group`), Dr.GRPO (`grpo.adv_estimator.normalize_rewards: false`,
 
 The recipe uses FlashREINFORCE's binary-KL filtering and bounded actor
 importance weights, **not** its `flash_reinforce` advantage estimator.
-Set the model, template and training data paths as in section 3. The
-AgentENV variables below replace the OpenSandbox connection settings.
+Set the model, chat template and training data paths, `OSWORLD_CACHE_ROOT` and `OSWORLD_CHECKPOINT_DIR` as in section 3.
+The AgentENV variables below replace the OpenSandbox connection settings.
 
 ```bash
 uv run --no-sync examples/run_grpo_single_controller.py \
@@ -223,13 +225,12 @@ AgentENV-specific environment variables:
 - `OSWORLD_CANONICAL_HARNESS_ROOT`, `OSWORLD_CANONICAL_AGENT_SHA256`, `OSWORLD_CANONICAL_FEEDBACK_SHA256` *(optional)*: leave unset to use Gym's bundled canonical harness; set all three to override with a verified external checkout.
 - `OSWORLD_TOP_P` *(optional)*: overrides `policy.generation.top_p` (default `1.0`).
 
-The pinned Gym revision includes the AgentENV profile and fork registry from
-[Gym #6458](https://github.com/NVIDIA-NeMo/Gym/pull/6458). That revision can
-start a fresh desktop if a sibling arrives after its snapshot expires. For
-strict same-state training, use a Gym revision containing
-[Gym #7686](https://github.com/NVIDIA-NeMo/Gym/pull/7686). With that profile,
-an unavailable snapshot fails the request, and `prompt_group` recovery retries
-all siblings under a new attempt instead of mixing desktop states.
+The pinned Gym revision includes the AgentENV fork registry ([Gym #6458](https://github.com/NVIDIA-NeMo/Gym/pull/6458)) and strict snapshot claims ([Gym #7686](https://github.com/NVIDIA-NeMo/Gym/pull/7686)).
+This recipe enables `fork_rollout_groups` and the Gym profile sets `fork_require_snapshot: true`.
+Keep the OSWorld agent at one worker (`num_workers: 1`) because Gym tracks claims in process-local memory.
+If a sibling arrives after the claim timeout or cannot claim the shared snapshot, Gym fails `/run` with HTTP 500 (`infrastructure_error`) instead of starting a fresh desktop.
+With `prompt_group` recovery, NeMo RL discards the entire attempt, including completed siblings, and retries all four with the same `_ng_group_id` and an incremented `_ng_group_attempt`.
+Gym prepares one new shared snapshot for that attempt. The recipe allows up to eight infrastructure attempts per prompt, including the first.
 
 Optional Slurm wrapper scripts for OSWorld v1 deployment are tracked separately
 in [RL #5637](https://github.com/NVIDIA-NeMo/RL/pull/5637) and its AgentENV

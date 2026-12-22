@@ -27,17 +27,18 @@ from __future__ import annotations
 import asyncio
 import gc
 import json
-import runpy
 import tempfile
 import uuid
 import weakref
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable
 from copy import deepcopy
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 import torch
+from omegaconf import OmegaConf
 
 from nemo_rl.algorithms.async_utils.replay_buffer import (
     DataPlaneCheckpointBarrier,
@@ -89,6 +90,7 @@ from nemo_rl.experience.rollout_manager import (
     _nemo_gym_task_indices,
     _refresh_osworld_trajectory_identity,
 )
+from nemo_rl.experience.rollout_reassembler import ActionOutputFlags, RolloutSelection
 from nemo_rl.experience.rollout_recovery import (
     PromptGroupPhase,
     RecoveryGranularity,
@@ -3987,123 +3989,182 @@ class TestGenerateForFinalizationFlow:
         assert request.rollout_ids == (second_ids[0], second_ids[1])
 
     @pytest.mark.nemo_gym
-    def test_late_fork_claim_retries_full_cohort_from_one_new_snapshot(self):
-        """An expired claim invalidates even the sibling that already finished."""
-        pytest.importorskip("nemo_gym.rollout_collection")
-        forks = runpy.run_path(
-            str(GYM_ROOT / "responses_api_agents/osworld_agent/fork_groups.py")
+    @pytest.mark.asyncio
+    async def test_late_fork_claim_retries_full_cohort_from_one_new_snapshot(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Gym's expired fourth claim invalidates the three completed siblings."""
+        # Only the Gym lane needs the pinned OSWorld component and SC recipe loader.
+        monkeypatch.syspath_prepend(str(GYM_ROOT))
+        import httpx
+        from nemo_gym.client import ServerClient
+        from nemo_gym.config import BaseServerConfig
+        from nemo_gym.core import FailureHeader
+        from nemo_gym.models.token_capture.staging.records import staging_key
+        from nemo_gym.rollouts.rollout_collection import _agent_request_failure_row
+        from responses_api_agents.osworld_agent import app as osworld
+
+        from nemo_rl.algorithms.single_controller_utils.setup import _build_retry_policy
+        from tests.unit.single_controller.test_osworld_v1_recipe import (
+            _load_agentenv_recipe,
         )
-        registry = forks["ForkGroupRegistry"](claim_timeout_s=0.05)
+
+        config, gym = _load_agentenv_recipe(monkeypatch)
+        name = "osworld_nano_omni_agent"
+        settings = gym[name].responses_api_agents.osworld_agent
+        agent = osworld.OSWorldAgent(
+            config=osworld.OSWorldAgentConfig.model_validate(
+                OmegaConf.to_container(settings, resolve=True)
+                | {
+                    "name": name,
+                    "asset_input_jsonl": None,
+                    "fork_claim_timeout_s": 0.05,
+                }
+            ),
+            server_client=ServerClient(
+                head_server_config=BaseServerConfig.model_validate(gym.head_server),
+                global_config_dict=gym,
+            ),
+        )
+        app = agent.setup_webserver()
+        agent.setup_exception_middleware(app)
+
+        # Stand in for the Ray workers and provider, not the agent or its registry.
+        prepare, run = Mock(), Mock()
+        prepare.options.return_value.remote.side_effect = ["snapshot-0", "snapshot-1"]
+        run.options.return_value.remote.side_effect = lambda _task, kwargs: {
+            "reward": float(kwargs.get("sandbox_snapshot_id") == "snapshot-1"),
+            "mask_sample": False,
+        }
+        monkeypatch.setattr(osworld, "_prepare_osworld_snapshot_remote", prepare)
+        monkeypatch.setattr(osworld, "_run_osworld_task_remote", run)
+        monkeypatch.setattr(osworld.ray, "get", lambda ref, **_: ref)
         expired = asyncio.Event()
-        prepared = []
-        released = []
-        snapshots = []
+        released: list[str] = []
 
-        async def prepare():
-            snapshot = f"snapshot-{len(prepared)}"
-            prepared.append(snapshot)
-            return snapshot
-
-        async def release(snapshot):
+        async def delete(snapshot: str) -> None:
             released.append(snapshot)
             expired.set()
 
-        buf = _FakeCaptureBuffer()
-        mgr = _make_capture_manager(
-            buf,
-            recovery_config=RolloutRecoveryConfig(
-                target_level=RecoveryTargetLevel.PROMPT_GROUP
-            ),
+        monkeypatch.setattr(
+            osworld,
+            "with_sandbox_provider",
+            lambda _cfg, fn: fn(SimpleNamespace(delete_snapshot=delete)),
         )
-        mgr._retry_policy = RolloutRetryPolicy.single_attempt(
-            max_infra_attempts=2,
-            backoff_base_s=0.0,
-        )
-        gym_impl = _nemo_gym_impl(True)
-        gym_impl._num_generations_per_prompt = 2
+
         dispatched_rows: list[list[dict]] = []
 
-        async def run_row(row):
+        async def run_row(row: dict) -> tuple | GymRowFailure:
             index = row["_rowidx"]
-            if row[NEMO_GYM_GROUP_ATTEMPT_KEY] == 0 and index == 1:
-                # Wait for actual registry cleanup, not a guessed sleep duration.
+            late = row[NEMO_GYM_GROUP_ATTEMPT_KEY] == 0 and index == 3
+            if late:
+                # The real registry releases the expired snapshot after its last user finishes.
                 await asyncio.wait_for(expired.wait(), timeout=5)
-            claim = forks["fork_claim_from_request"](row, "task-7")
-            snapshot = await registry.claim(claim, prepare=prepare, release=release)
-            snapshots.append(snapshot)
-            if snapshot is None:
-                # The strict OSWorld /run reports a failed request, not a masked
-                # completion. Exercise the same sidecar translation as NemoGym.
-                error = _gym_failure_row_error(
-                    row,
-                    {
-                        "_ng_failure_class": "agent_run_error",
-                        "_ng_failure_http_status": 500,
-                        "_ng_failure_message": "OSWorldForkError: group closed",
-                    },
+            response = await client.post("/run", json=row)
+            if late:
+                assert response.status_code == 500
+                report = FailureHeader.decode(response.headers)
+                assert report is not None and report.failure_id is not None
+                event = report.events[report.failure_id]
+                assert event.operation == "osworld.sandbox_fork_failure"
+                assert f"{row[NEMO_GYM_GROUP_ID_KEY]}:0:task-7" in event.failure_reason
+                with pytest.raises(httpx.HTTPStatusError) as failure:
+                    response.raise_for_status()
+                sidecar = _agent_request_failure_row(
+                    failure.value, response.status_code, response.headers
                 )
+                assert sidecar["_ng_failure_kind"] == "infrastructure_error"
+                error = _gym_failure_row_error(row, sidecar)
                 assert isinstance(error, GymTransportError)
                 return GymRowFailure(rowidx=index, error=error)
-            await registry.finish(claim)
+
+            response.raise_for_status()
+            # No policy server: supply the token-capture receipt for a successful guest.
             rollout_id = row["_ng_rollout_id"]
             result = {
                 "message_log": [],
                 "input_message_log": [],
                 "receipt": {
                     "capture_key": rollout_id,
-                    "manifest": [{"staging_key": f"{rollout_id}/call"}],
+                    "manifest": [
+                        {
+                            "model_call_id": "call",
+                            "staging_key": staging_key(rollout_id, "call"),
+                            "response_id": rollout_id,
+                        }
+                    ],
                 },
+                "logical_selection": RolloutSelection(
+                    (rollout_id,), (ActionOutputFlags(False, False),)
+                ),
                 "scored_text_checks": (False, True),
                 "rollout_id": rollout_id,
-                "full_result": {"reward": 1.0},
+                "full_result": response.json(),
             }
             return index, row["agent_ref"], result, None
 
-        class Remote:
-            def options(self, **kwargs):
-                return self
+        async def dispatch(
+            inputs: list[dict], *_args: object, **_kwargs: object
+        ) -> AsyncIterator[Awaitable[tuple | GymRowFailure]]:
+            dispatched_rows.append(deepcopy(inputs))
+            for task in asyncio.as_completed([run_row(row) for row in inputs]):
+                yield task
 
-            async def remote(self, inputs, *args, **kwargs):
-                dispatched_rows.append(deepcopy(inputs))
-                for task in asyncio.as_completed([run_row(row) for row in inputs]):
-                    yield task
-
-        gym_impl._task_to_env = {"nemo_gym": SimpleNamespace(run_rollouts=Remote())}
-        mgr._impl = gym_impl
-
+        remote = Mock()
+        remote.options.return_value.remote.side_effect = dispatch
+        buf = _FakeCaptureBuffer()
+        mgr = RolloutManager(
+            tokenizer=None,
+            task_to_env={"nemo_gym": SimpleNamespace(run_rollouts=remote)},
+            use_nemo_gym=True,
+            num_generations_per_prompt=config.grpo.num_generations_per_prompt,
+            generation_config=config.policy["generation"],
+            max_seq_len=config.policy["max_total_sequence_length"],
+            forest_training=config.token_capture.forest.enabled,
+            rollout_recovery_config=config.rollout_recovery,
+            retry_policy=replace(_build_retry_policy(config), backoff_base_s=0.0),
+            tq_buffer=buf,
+        )
+        mgr.set_data_plane_checkpoint_barrier(buf.data_plane_checkpoint_barrier)
         prompt = {
             "prompt": "p",
             "idx": 11,
             "extra_env_info": {
-                "agent_ref": {"name": "osworld_nano_omni_agent"},
+                "agent_ref": {"name": name},
+                "responses_create_params": {"input": []},
+                "rollout_purpose": "training",
                 "verifier_metadata": {"osworld_task": {"id": "task-7"}},
             },
         }
-        request, _ = _run(mgr.generate_for_finalization(prompt))
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://gym"
+        ) as client:
+            request, _ = await mgr.generate_for_finalization(prompt)
 
         assert request.prompt_idx == 11
+        assert request.rewards == (1.0,) * 4
+        assert request.mask_sample == (False,) * 4
+        assert mgr.stats.redispatches_by_reason == {"GymTransportError": 1}
         assert len(dispatched_rows) == 2
         first_dispatch, second_dispatch = dispatched_rows
-        assert snapshots == ["snapshot-0", None, "snapshot-1", "snapshot-1"]
-        assert prepared == released == ["snapshot-0", "snapshot-1"]
+        for attempt, rows in enumerate(dispatched_rows):
+            assert [r[NEMO_GYM_ROLLOUT_INDEX_KEY] for r in rows] == [0, 1, 2, 3]
+            for row in rows:
+                assert row[NEMO_GYM_GROUP_ID_KEY] == request.group_id
+                assert row[NEMO_GYM_GROUP_ATTEMPT_KEY] == attempt
+                assert row[NEMO_GYM_GROUP_ROLLOUT_INDICES_KEY] == [0, 1, 2, 3]
+
+        assert prepare.options.return_value.remote.call_count == 2
+        assert [
+            c.args[1]["sandbox_snapshot_id"]
+            for c in run.options.return_value.remote.call_args_list
+        ] == ["snapshot-0"] * 3 + ["snapshot-1"] * 4
+        assert released == ["snapshot-0", "snapshot-1"]
+        assert set(request.rollout_ids).isdisjoint(
+            r["_ng_rollout_id"] for r in first_dispatch
+        )
         assert request.rollout_ids == tuple(
             r["_ng_rollout_id"] for r in second_dispatch
-        )
-        assert [r[NEMO_GYM_ROLLOUT_INDEX_KEY] for r in first_dispatch] == [0, 1]
-        assert [r[NEMO_GYM_ROLLOUT_INDEX_KEY] for r in second_dispatch] == [0, 1]
-        assert [r[NEMO_GYM_GROUP_ROLLOUT_INDICES_KEY] for r in first_dispatch] == [
-            [0, 1],
-            [0, 1],
-        ]
-        assert [r[NEMO_GYM_GROUP_ROLLOUT_INDICES_KEY] for r in second_dispatch] == [
-            [0, 1],
-            [0, 1],
-        ]
-        assert [r[NEMO_GYM_GROUP_ATTEMPT_KEY] for r in first_dispatch] == [0, 0]
-        assert [r[NEMO_GYM_GROUP_ATTEMPT_KEY] for r in second_dispatch] == [1, 1]
-        assert (
-            first_dispatch[0][NEMO_GYM_GROUP_ID_KEY]
-            == second_dispatch[0][NEMO_GYM_GROUP_ID_KEY]
         )
 
     def test_partial_sibling_retry_drops_the_groups_rollout_metrics(self):

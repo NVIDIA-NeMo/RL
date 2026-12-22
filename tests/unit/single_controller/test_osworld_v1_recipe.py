@@ -16,10 +16,11 @@ import runpy
 from pathlib import Path
 
 import pytest
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 
 from nemo_rl.algorithms.grpo import MasterConfig as LegacyGRPOConfig
 from nemo_rl.algorithms.single_controller_utils.config import (
+    MasterConfig,
     forest_execution_row_multiple,
     validate_single_controller_config,
 )
@@ -425,7 +426,10 @@ def test_opensandbox_checkpoint_recipe_composes_and_validates(monkeypatch):
     assert config.rollout_checkpointing.restore_mode == "trainer_checkpoint"
 
 
-def test_osworld_v1_agentenv_same_state_recipe_composes_and_validates(monkeypatch):
+def _load_agentenv_recipe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[MasterConfig, DictConfig]:
+    """Resolve the same training and Gym configs for validation and rollout tests."""
     monkeypatch.setenv("NANO_OMNI_MODEL_NAME", "/models/nemotron-omni")
     monkeypatch.setenv(
         "NANO_OMNI_CHAT_TEMPLATE",
@@ -433,22 +437,28 @@ def test_osworld_v1_agentenv_same_state_recipe_composes_and_validates(monkeypatc
     )
     monkeypatch.setenv("OSWORLD_GRPO_TRAIN_DATA", "/data/osworld-train.jsonl")
     monkeypatch.setenv("OSWORLD_CHECKPOINT_DIR", "/checkpoints/osworld-fr")
+    monkeypatch.setenv("OSWORLD_CACHE_ROOT", "/cache/osworld")
+    monkeypatch.setenv("AGENTENV_URL", "https://agentenv.invalid")
+    monkeypatch.setenv("AGENTENV_API_KEY", "test-key")
     monkeypatch.delenv("OSWORLD_HISTORY_LAYOUT", raising=False)
+    monkeypatch.delenv("OSWORLD_RLVR_FUNCTIONS_ROOT", raising=False)
+    monkeypatch.delenv("OSWORLD_FORK_ROLLOUT_GROUPS", raising=False)
 
     config = _load_training_recipe([], config_path=AGENTENV_CONFIG)
+    return config, _resolve_gym_config(config)
+
+
+def test_osworld_v1_agentenv_same_state_recipe_composes_and_validates(monkeypatch):
+    config, gym = _load_agentenv_recipe(monkeypatch)
     assert config.grpo.adv_estimator.name == "grpo"
     assert config.grpo.adv_estimator.normalize_rewards is False
     assert config.loss_fn.is_correction_gating == "binary_kl"
     assert config.rollout_recovery.target_level == "prompt_group"
 
-    monkeypatch.setenv("AGENTENV_URL", "https://agentenv.invalid")
-    monkeypatch.setenv("AGENTENV_API_KEY", "test-key")
-    monkeypatch.delenv("OSWORLD_RLVR_FUNCTIONS_ROOT", raising=False)
-    monkeypatch.delenv("OSWORLD_FORK_ROLLOUT_GROUPS", raising=False)
-    gym = _resolve_gym_config(config)
     agent = gym.osworld_nano_omni_agent.responses_api_agents.osworld_agent
     assert agent.sandbox_provider == "osworld_agentenv"
     assert agent.fork_rollout_groups is True
+    assert agent.fork_require_snapshot is True
     assert agent.frozen_evaluator_root is None
 
 

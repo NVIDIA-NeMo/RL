@@ -2,9 +2,8 @@
 #
 # B=32 prompts x N=4 same-state forks = 128 trajectories per optimizer step.
 # Gym runs each prompt group's task setup once and forks one guest per rollout
-# (osworld_nemo_rl_agentenv_flashreinforce.yaml), drives the policy with the
-# pinned canonical harness, and judges RLVR snapshot tasks with their frozen
-# evaluators. The objective is Dr.GRPO (group-mean baseline, no std
+# (osworld_nemo_rl_agentenv_flashreinforce.yaml) and drives the policy with
+# the canonical harness. The objective is Dr.GRPO (group-mean baseline, no std
 # normalization) with token-level IS correction and a per-segment binary-KL gate.
 
 defaults: osworld_nano_omni_30ba3b_opensandbox_checkpoint.yaml
@@ -88,6 +87,8 @@ env:
     osworld_nano_omni_agent:
       responses_api_agents:
         osworld_agent:
+          # The Gym profile's fork_require_snapshot only applies when forking is enabled.
+          fork_rollout_groups: true
           # Leave unset to use the standard OSWorld evaluators; set only when
           # training on an RLVR task snapshot with frozen per-task evaluators.
           frozen_evaluator_root: ${oc.env:OSWORLD_RLVR_FUNCTIONS_ROOT,null}
@@ -108,10 +109,10 @@ async_rl:
     name: in_order
     max_lookahead_versions: 0
     warmup_lookahead_versions: null
-  # The Dr.GRPO baseline is local to each complete N=4 group, so groups stream
-  # into the open gradient-accumulation step one at a time; fetching the full
-  # 128-trajectory window at once exceeds the policy node's host RAM.
+  # The Dr.GRPO baseline is local to each N=4 group. Fetch one group per
+  # training chunk to avoid materializing all 128 trajectories in host RAM.
   min_groups_for_streaming_train: 1
+  max_groups_for_streaming_train: 1
   max_inflight_prompts: 32
   max_buffered_rollouts: 32
   rollout_failure:
@@ -129,13 +130,10 @@ async_rl:
     on_dropped_prompt: replace
     max_replacement_attempts: 1
     replacement_reserve_prompts: 1
-    nemo_gym:
-      max_row_attempts: 8
 
 rollout_recovery:
-  # Preserve same-state forks across retries: if any sibling fails after
-  # claiming its forked guest, retry the complete N=4 prompt group under a
-  # fresh attempt so Gym prepares one shared snapshot for all 4 siblings.
+  # A failed snapshot claim invalidates even siblings that already finished.
+  # Retry all four under a new group attempt with one new shared snapshot.
   target_level: prompt_group
 
 checkpointing:
