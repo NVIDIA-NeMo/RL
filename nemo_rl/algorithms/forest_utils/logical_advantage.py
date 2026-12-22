@@ -173,7 +173,7 @@ def build_logical_owner_batch(
                 )
             finite = torch.isfinite(values)
             if not finite.all():
-                row = (~finite).nonzero()[0].item()
+                row = int((~finite).nonzero()[0].item())
                 raise ValueError(
                     f"Forest reward component {name} is non-finite at row {row}"
                     f" (sample_id={meta.sample_ids[row]!r}, value={values[row].item()})"
