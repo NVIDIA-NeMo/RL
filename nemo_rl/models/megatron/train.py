@@ -440,18 +440,12 @@ def forward_with_post_processing_fn(
                 cp_group=get_context_parallel_group(),
                 return_sum=False,
             )[0]
-        if draft_model.ttt_steps > 1:
-            data_dict["student_logits_by_pass"] = draft_model.forward_ttt(
-                hidden_states=captured_states.hidden_states,
-                input_embeds=shifted_input_embeds,
-            )
-        else:
-            data_dict["student_logits"] = draft_model(
-                hidden_states=captured_states.hidden_states,
-                input_embeds=shifted_input_embeds,
-                attention_mask=attention_mask,
-                packed_seq_params=packed_seq_params,
-            )
+        data_dict["student_logits_by_pass"] = draft_model(
+            hidden_states=captured_states.hidden_states,
+            input_embeds=shifted_input_embeds,
+            attention_mask=attention_mask,
+            packed_seq_params=packed_seq_params,
+        )
 
     # Non-last pipeline stages output inter-stage hidden states, not logits.
     # Only scale logits for sampling-oriented post-processors (not direct SFT labels).
@@ -749,7 +743,6 @@ class LossPostProcessor:
             prepare_loss_input_wrapped = partial(
                 prepare_loss_input,
                 sampling_params=self.sampling_params,
-                d2t=self.d2t,
                 chunk_size=logprob_chunk_size,
                 teacher_output_layer_weight_by_index=self.teacher_output_layer_weight_by_index,
             )
@@ -796,33 +789,6 @@ class LossPostProcessor:
                 vocab_parallel_group=get_tensor_model_parallel_group(),
                 context_parallel_group=get_context_parallel_group(),
             )
-            if "student_logits" in data_dict:
-                # Entrypoint validation rejects fused logprobs for drafts because
-                # the fused path never materializes the teacher's next-token logits.
-                # Keep the draft head's packed logits out of the policy-loss
-                # data so the per-sequence packing slicers never see them.
-                student_logits = data_dict.pop("student_logits")
-                loss_fn_wrapped = DraftLossWrapper(
-                    loss_fn=loss_fn_wrapped,
-                    prepare_fn=None,
-                    data_dict=data_dict,
-                    loss_weight=float(self.cfg["draft"].loss_weight),
-                    vocab_parallel_rank=get_tensor_model_parallel_rank(),
-                    vocab_parallel_group=get_tensor_model_parallel_group(),
-                    context_parallel_group=get_context_parallel_group(),
-                    cu_seqlens_q=packed_seq_params.cu_seqlens_q,
-                    cu_seqlens_q_padded=packed_seq_params.cu_seqlens_q_padded,
-                    d2t=self.d2t,
-                    student_logits=student_logits,
-                    token_chunk_size=int(
-                        getattr(
-                            self.cfg["draft"],
-                            "token_chunk_size",
-                            DEFAULT_DRAFT_TOKEN_CHUNK_SIZE,
-                        )
-                    ),
-                    defer_normalization=self.defer_draft_normalization,
-                )
         else:
             loss_fn_wrapped = partial(
                 wrap_loss_fn_with_input_preparation,
@@ -832,27 +798,30 @@ class LossPostProcessor:
                 vocab_parallel_group=get_tensor_model_parallel_group(),
                 context_parallel_group=get_context_parallel_group(),
             )
-            if "student_logits" in data_dict or "student_logits_by_pass" in data_dict:
-                loss_fn_wrapped = DraftLossWrapper(
-                    loss_fn=loss_fn_wrapped,
-                    prepare_fn=prepare_loss_input_wrapped,
-                    data_dict=data_dict,
-                    loss_weight=float(self.cfg["draft"].loss_weight),
-                    vocab_parallel_rank=get_tensor_model_parallel_rank(),
-                    vocab_parallel_group=get_tensor_model_parallel_group(),
-                    context_parallel_group=get_context_parallel_group(),
-                    token_chunk_size=int(
-                        getattr(
-                            self.cfg["draft"],
-                            "token_chunk_size",
-                            DEFAULT_DRAFT_TOKEN_CHUNK_SIZE,
-                        )
-                    ),
-                    defer_normalization=self.defer_draft_normalization,
-                    global_draft_pass_counts=self.global_draft_pass_counts,
-                    d2t=self.d2t,
-                    ttt_step_loss_decay=self.cfg["draft"].ttt_step_loss_decay,
-                )
+        # Packed policy losses slice each data field by document. Draft logits
+        # stay in the model's layout and are consumed once for the whole batch.
+        if "student_logits_by_pass" in data_dict:
+            draft = self.cfg["draft"]
+            loss_fn_wrapped = DraftLossWrapper(
+                loss_fn=loss_fn_wrapped,
+                student_logits_by_pass=data_dict.pop("student_logits_by_pass"),
+                loss_weight=draft.loss_weight,
+                vocab_parallel_rank=get_tensor_model_parallel_rank(),
+                vocab_parallel_group=get_tensor_model_parallel_group(),
+                cu_seqlens_q=packed_seq_params.cu_seqlens_q
+                if packed_seq_params
+                else None,
+                cu_seqlens_q_padded=packed_seq_params.cu_seqlens_q_padded
+                if packed_seq_params
+                else None,
+                d2t=self.d2t,
+                token_chunk_size=int(
+                    getattr(draft, "token_chunk_size", DEFAULT_DRAFT_TOKEN_CHUNK_SIZE)
+                ),
+                defer_normalization=self.defer_draft_normalization,
+                global_draft_pass_counts=self.global_draft_pass_counts,
+                ttt_step_loss_decay=draft.ttt_step_loss_decay,
+            )
 
         loss_fn_wrapped = partial(
             loss_fn_wrapped,

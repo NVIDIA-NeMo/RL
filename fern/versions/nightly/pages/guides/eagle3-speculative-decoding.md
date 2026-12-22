@@ -89,6 +89,8 @@ During the policy forward pass, NeMo RL captures:
 
 Those captured activations are the Eagle inputs. NeMo RL captures an early/middle/late-style set of policy layers for Eagle3, then the draft model predicts logits with its own draft LM head. That LM head is loaded from the draft checkpoint when `lm_head.weight` is present and otherwise initialized from the current policy output layer.
 
+For Qwen3, checkpoint `eagle_aux_hidden_state_layer_ids` count the embedding as hidden state 0. Megatron captures layer outputs only. For a 28-layer policy, checkpoint IDs `[2, 14, 25]` correspond to zero-based layer outputs `[1, 13, 24]`. When initializing a draft from scratch, `policy.draft.aux_layer_indices` already uses zero-based layer indices.
+
 ### Draft Loss and Time-Step Alignment
 
 The draft loss compares draft logits against detached policy logits, but only after aligning both sides to the same next-token event.
@@ -109,44 +111,15 @@ policy logits:       p0     p1     p2     p3
 predicts:           The    cat    sat    EOS
 ```
 
-For Eagle training, NeMo RL does not compare raw `p0, p1, p2, p3` directly to the raw draft output. Instead it shifts the draft inputs and teacher outputs so draft position `t` predicts the teacher distribution for position `t+1`.
+At anchor `i`, draft pass `d` consumes the embedding at `i+d`. The teacher logits at `i+d` predict the token at `i+d+1`, so that token's loss mask selects the training pair. Pass 1 uses this rule for both single-pass and multi-pass training.
 
-First, it rolls the captured input embeddings left by one token:
+| Pass | Anchor | Input embedding | Teacher | Target |
+|---|---|---|---|---|
+| 1 | 0 | The | p1 | cat |
+| 1 | 1 | cat | p2 | sat |
+| 2 | 0 | cat | p2 | sat |
 
-```text
-original embeddings: e(BOS)  e(The)  e(cat)  e(sat)
-shifted embeddings:  e(The)  e(cat)  e(sat)    -
-```
-
-Then it rolls the detached teacher logits left by one position:
-
-```text
-original teacher logits:  p0      p1      p2      p3
-rolled teacher logits:    p1      p2      p3       -
-teacher meaning:         cat     sat     EOS       -
-```
-
-So the aligned draft-training pairs become:
-
-```text
-(h0, e(The)) -> p1
-(h1, e(cat)) -> p2
-(h2, e(sat)) -> p3
-```
-
-In words:
-
-- use the hidden state at position `t`
-- use the embedding of the token at position `t+1`
-- predict the teacher distribution for position `t+1`
-
-After this alignment, the draft loss is:
-
-$$
-L_{draft} = \mathbb{E}*t \left[- \sum_v \mathrm{softmax}(z*{policy,t})*v \log \mathrm{softmax}(z*{draft,t})_v \right]
-$$
-
-Here `z_{policy,t}` and `z_{draft,t}` refer to the aligned tensors after rolling, truncation, and masking, not the raw unshifted outputs of the forward pass.
+Pass 3 has no in-document target here. The sequence ends at `sat`, so `p3` contributes only if the input also contains the next token. Packed documents keep separate boundaries. A masked target contributes neither loss nor token count.
 
 This has the same student gradient as forward KL from the policy distribution to the draft distribution, up to the teacher entropy constant. The total training objective is:
 
@@ -167,7 +140,7 @@ Multi-pass training requires the batched training API, FlashAttention 2.x (2.7 o
 ## Important Knobs
 
 - `policy.draft.enabled`: attach and train the Eagle draft model
-- `policy.draft.speculator_type`: which speculator implementation to build. Currently pinned to `eagle3`, which is also the default, so configs that predate this key keep working unchanged; it exists as the extension point for future speculators (DFlash/DSpark)
+- `policy.draft.speculator_type` defaults to `eagle3`. Older Megatron recipes using sequence packing, sequence parallelism or split-step training must explicitly set `policy.draft.ttt_steps=1`.
 - `policy.draft.model_name`: checkpoint used to initialize the draft model
 - `policy.draft.loss_weight`: weight on the auxiliary draft loss
 - `policy.generation.vllm_kwargs.speculative_config.model`: draft checkpoint used by the vLLM drafter

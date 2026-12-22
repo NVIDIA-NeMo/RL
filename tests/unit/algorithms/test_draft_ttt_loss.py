@@ -33,7 +33,6 @@ def test_ttt_loss_and_gradients_match_shifted_targets(length):
         {
             "token_mask": token_mask,
             "sample_mask": sample_mask,
-            "student_logits_by_pass": students,
         }
     )
     counts = compute_draft_pass_valid_counts(token_mask, sample_mask, ttt_steps=3)
@@ -44,8 +43,7 @@ def test_ttt_loss_and_gradients_match_shifted_targets(length):
     ids = torch.tensor([0, 2, 5, 7])
     wrapper = DraftLossWrapper(
         loss_fn=lambda *_: (0.0, {"loss": 0.0}),
-        prepare_fn=None,
-        data_dict=data,
+        student_logits_by_pass=students,
         d2t=ids - torch.arange(4),
         token_chunk_size=3,
         global_draft_pass_counts=counts,

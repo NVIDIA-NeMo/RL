@@ -1484,7 +1484,7 @@ class MegatronPolicyWorkerImpl(
                 # Only the draft owner's DP group consumes the shifted target counts.
                 draft_enabled = "draft" in self.cfg and self.cfg["draft"].enabled
                 global_draft_pass_counts = None
-                if self.draft_model is not None and self.draft_model.ttt_steps > 1:
+                if self.draft_model is not None:
                     global_draft_pass_counts = compute_draft_pass_valid_counts(
                         batch["token_mask"],
                         batch["sample_mask"],

@@ -148,9 +148,9 @@ class EagleModel(MegatronModule):
         attention_mask: Optional[Tensor] = None,
         bootstrap_hidden_states: bool = True,
         packed_seq_params: Optional[PackedSeqParams] = None,
-    ) -> Tensor:
+    ) -> list[Tensor]:
         if self.ttt_steps > 1:
-            raise RuntimeError("Use forward_ttt for a multi-pass draft.")
+            return self.forward_ttt(hidden_states, input_embeds)
         if bootstrap_hidden_states:
             hidden_states = self.eagle_module.fc(hidden_states)[0]
         elif hidden_states.shape[-1] != self.config.hidden_size:
@@ -175,8 +175,7 @@ class EagleModel(MegatronModule):
                 packed_seq_params=packed_seq_params,
             )
         logits, _ = self.eagle_module.eagle_output_layer(hidden_states)
-        logits = logits.transpose(0, 1).contiguous()
-        return logits
+        return [logits.transpose(0, 1).contiguous()]
 
     def forward_ttt(self, hidden_states: Tensor, input_embeds: Tensor) -> list[Tensor]:
         """Predict x[i+d+1] at anchor i in pass d, retaining cross-pass gradients."""
