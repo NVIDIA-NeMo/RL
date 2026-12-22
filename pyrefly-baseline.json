@@ -72,13 +72,6 @@
       "severity": "error"
     },
     {
-      "column": 27,
-      "path": "examples/nemo_gym/run_distillation_nemo_gym.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[DictKeyType, Any] | list[Any] | str | Any | None` is not assignable to parameter `config` with type `dict[str, Any]` in function `nemo_rl.utils.outdated_config_checks.check_outdated_config`",
-      "severity": "error"
-    },
-    {
       "column": 5,
       "path": "examples/nemo_gym/run_distillation_nemo_gym.py",
       "name": "bad-unpacking",
@@ -97,13 +90,6 @@
       "path": "examples/nemo_gym/run_grpo_nemo_gym.py",
       "name": "bad-assignment",
       "concise_description": "`Literal[10000000]` is not assignable to attribute `VALUE_BYTES_LIMIT` with type `Literal[100000]`",
-      "severity": "error"
-    },
-    {
-      "column": 31,
-      "path": "examples/nemo_gym/run_grpo_nemo_gym.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[DictKeyType, Any] | list[Any] | str | Any | None` is not assignable to parameter `config` with type `dict[str, Any]` in function `nemo_rl.utils.outdated_config_checks.check_outdated_config`",
       "severity": "error"
     },
     {
@@ -198,13 +184,6 @@
       "severity": "error"
     },
     {
-      "column": 27,
-      "path": "examples/run_cross_tokenizer_distillation.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[DictKeyType, Any] | list[Any] | str | Any | None` is not assignable to parameter `config` with type `dict[str, Any]` in function `nemo_rl.utils.outdated_config_checks.check_outdated_config`",
-      "severity": "error"
-    },
-    {
       "column": 5,
       "path": "examples/run_cross_tokenizer_distillation.py",
       "name": "bad-unpacking",
@@ -216,13 +195,6 @@
       "path": "examples/run_cross_tokenizer_distillation.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `AllTaskProcessedDataset | dict[str, AllTaskProcessedDataset]` is not assignable to parameter `train_dataset` with type `AllTaskProcessedDataset` in function `nemo_rl.algorithms.cross_tokenizer_distillation.setup`",
-      "severity": "error"
-    },
-    {
-      "column": 27,
-      "path": "examples/run_distillation.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[DictKeyType, Any] | list[Any] | str | Any | None` is not assignable to parameter `config` with type `dict[str, Any]` in function `nemo_rl.utils.outdated_config_checks.check_outdated_config`",
       "severity": "error"
     },
     {
@@ -240,20 +212,6 @@
       "severity": "error"
     },
     {
-      "column": 27,
-      "path": "examples/run_dpo.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[DictKeyType, Any] | list[Any] | str | Any | None` is not assignable to parameter `config` with type `dict[str, Any]` in function `nemo_rl.utils.outdated_config_checks.check_outdated_config`",
-      "severity": "error"
-    },
-    {
-      "column": 31,
-      "path": "examples/run_grpo.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[DictKeyType, Any] | list[Any] | str | Any | None` is not assignable to parameter `config` with type `dict[str, Any]` in function `nemo_rl.utils.outdated_config_checks.check_outdated_config`",
-      "severity": "error"
-    },
-    {
       "column": 63,
       "path": "examples/run_grpo.py",
       "name": "bad-argument-type",
@@ -268,24 +226,10 @@
       "severity": "error"
     },
     {
-      "column": 19,
-      "path": "examples/run_grpo_sliding_puzzle.py",
-      "name": "bad-assignment",
-      "concise_description": "`dict[str, Any]` is not assignable to variable `game_config` with type `SlidingPuzzleConfig`",
-      "severity": "error"
-    },
-    {
       "column": 27,
       "path": "examples/run_grpo_sliding_puzzle.py",
       "name": "bad-assignment",
       "concise_description": "`SlidingPuzzleMetadata` is not assignable to TypedDict key `extra_env_info` with type `dict[str, Any] | None`",
-      "severity": "error"
-    },
-    {
-      "column": 31,
-      "path": "examples/run_grpo_sliding_puzzle.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[DictKeyType, Any] | list[Any] | str | Any | None` is not assignable to parameter `config` with type `dict[str, Any]` in function `nemo_rl.utils.outdated_config_checks.check_outdated_config`",
       "severity": "error"
     },
     {
@@ -310,13 +254,6 @@
       "severity": "error"
     },
     {
-      "column": 27,
-      "path": "examples/run_ppo.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[DictKeyType, Any] | list[Any] | str | Any | None` is not assignable to parameter `config` with type `dict[str, Any]` in function `nemo_rl.utils.outdated_config_checks.check_outdated_config`",
-      "severity": "error"
-    },
-    {
       "column": 9,
       "path": "examples/run_ppo.py",
       "name": "bad-unpacking",
@@ -328,13 +265,6 @@
       "path": "examples/run_ppo.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `AllTaskProcessedDataset | dict[str, AllTaskProcessedDataset]` is not assignable to parameter `dataset` with type `AllTaskProcessedDataset` in function `nemo_rl.algorithms.ppo.setup`",
-      "severity": "error"
-    },
-    {
-      "column": 27,
-      "path": "examples/run_rm.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[DictKeyType, Any] | list[Any] | str | Any | None` is not assignable to parameter `config` with type `dict[str, Any]` in function `nemo_rl.utils.outdated_config_checks.check_outdated_config`",
       "severity": "error"
     },
     {
@@ -415,27 +345,6 @@
       "severity": "error"
     },
     {
-      "column": 27,
-      "path": "examples/run_sft.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[DictKeyType, Any] | list[Any] | str | Any | None` is not assignable to parameter `config` with type `dict[str, Any]` in function `nemo_rl.utils.outdated_config_checks.check_outdated_config`",
-      "severity": "error"
-    },
-    {
-      "column": 27,
-      "path": "examples/run_sft_v2.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[DictKeyType, Any] | list[Any] | str | Any | None` is not assignable to parameter `config` with type `dict[str, Any]` in function `nemo_rl.utils.outdated_config_checks.check_outdated_config`",
-      "severity": "error"
-    },
-    {
-      "column": 31,
-      "path": "examples/run_vlm_grpo.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[DictKeyType, Any] | list[Any] | str | Any | None` is not assignable to parameter `config` with type `dict[str, Any]` in function `nemo_rl.utils.outdated_config_checks.check_outdated_config`",
-      "severity": "error"
-    },
-    {
       "column": 39,
       "path": "examples/run_vlm_grpo.py",
       "name": "bad-argument-type",
@@ -461,13 +370,6 @@
       "path": "examples/run_vlm_grpo.py",
       "name": "bad-unpacking",
       "concise_description": "Cannot unpack tuple[AllTaskProcessedDataset | dict[str, AllTaskProcessedDataset], AllTaskProcessedDataset | None] | tuple[AllTaskProcessedDataset | dict[str, AllTaskProcessedDataset], AllTaskProcessedDataset | None, dict[str, EnvironmentInterface[Unknown]], dict[str, EnvironmentInterface[Unknown]]] (of size 2) into 4 values",
-      "severity": "error"
-    },
-    {
-      "column": 27,
-      "path": "examples/run_vlm_mpo.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[DictKeyType, Any] | list[Any] | str | Any | None` is not assignable to parameter `config` with type `dict[str, Any]` in function `nemo_rl.utils.outdated_config_checks.check_outdated_config`",
       "severity": "error"
     },
     {
@@ -572,20 +474,6 @@
       "column": 49,
       "path": "nemo_rl/algorithms/cross_tokenizer_distillation.py",
       "name": "bad-typed-dict-key",
-      "concise_description": "TypedDict `AutomodelConfigDisabled` does not have key `context_parallel_size`",
-      "severity": "error"
-    },
-    {
-      "column": 42,
-      "path": "nemo_rl/algorithms/cross_tokenizer_distillation.py",
-      "name": "bad-typed-dict-key",
-      "concise_description": "TypedDict `AutomodelConfigDisabled` does not have key `context_parallel_size`",
-      "severity": "error"
-    },
-    {
-      "column": 49,
-      "path": "nemo_rl/algorithms/cross_tokenizer_distillation.py",
-      "name": "bad-typed-dict-key",
       "concise_description": "TypedDict `AutomodelConfigDisabled` does not have key `tensor_parallel_size`",
       "severity": "error"
     },
@@ -608,13 +496,6 @@
       "path": "nemo_rl/algorithms/cross_tokenizer_distillation.py",
       "name": "bad-typed-dict-key",
       "concise_description": "TypedDict `AutomodelConfigDisabled` does not have key `context_parallel_size`",
-      "severity": "error"
-    },
-    {
-      "column": 48,
-      "path": "nemo_rl/algorithms/cross_tokenizer_distillation.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[str, int | list[bool | None] | list[str | None] | list[float] | list[int] | object]` is not assignable to parameter `cfg` with type `CrossTokenizerDistillationLossConfig` in function `nemo_rl.algorithms.loss.cross_tokenizer.projection_based.CrossTokenizerDistillationLossFn.__init__`",
       "severity": "error"
     },
     {
@@ -629,55 +510,6 @@
       "path": "nemo_rl/algorithms/cross_tokenizer_distillation.py",
       "name": "bad-assignment",
       "concise_description": "`dict[str, float | list[float]]` is not assignable to `dict[str, float]`",
-      "severity": "error"
-    },
-    {
-      "column": 25,
-      "path": "nemo_rl/algorithms/distillation.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `object | None` is not assignable to parameter `refit_transport` with type `str | None` in function `nemo_rl.weight_sync.factory.validate_offload_policy_before_refit`",
-      "severity": "error"
-    },
-    {
-      "column": 20,
-      "path": "nemo_rl/algorithms/distillation.py",
-      "name": "unsupported-operation",
-      "concise_description": "`>` is not supported between `None` and `Literal[0]`",
-      "severity": "error"
-    },
-    {
-      "column": 13,
-      "path": "nemo_rl/algorithms/distillation.py",
-      "name": "unsupported-operation",
-      "concise_description": "`-=` is not supported between `int` and `None`",
-      "severity": "error"
-    },
-    {
-      "column": 54,
-      "path": "nemo_rl/algorithms/distillation.py",
-      "name": "unsupported-operation",
-      "concise_description": "`>` is not supported between `None` and `Literal[0]`",
-      "severity": "error"
-    },
-    {
-      "column": 43,
-      "path": "nemo_rl/algorithms/distillation.py",
-      "name": "unsupported-operation",
-      "concise_description": "`%` is not supported between `None` and `int`",
-      "severity": "error"
-    },
-    {
-      "column": 21,
-      "path": "nemo_rl/algorithms/distillation.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `int | None` is not assignable to parameter `num_nodes` with type `int` in function `nemo_rl.distributed.virtual_cluster.prepare_segment_topology`",
-      "severity": "error"
-    },
-    {
-      "column": 37,
-      "path": "nemo_rl/algorithms/distillation.py",
-      "name": "unsupported-operation",
-      "concise_description": "`*` is not supported between `list[int]` and `None`",
       "severity": "error"
     },
     {
@@ -713,13 +545,6 @@
       "path": "nemo_rl/algorithms/distillation.py",
       "name": "unbound-name",
       "concise_description": "`inference_nodes` may be uninitialized",
-      "severity": "error"
-    },
-    {
-      "column": 41,
-      "path": "nemo_rl/algorithms/distillation.py",
-      "name": "unsupported-operation",
-      "concise_description": "`*` is not supported between `None` and `int`",
       "severity": "error"
     },
     {
@@ -877,66 +702,10 @@
       "severity": "error"
     },
     {
-      "column": 49,
-      "path": "nemo_rl/algorithms/grpo.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `DataConfig` is not assignable to parameter `data_config` with type `dict[Unknown, Unknown]` in function `nemo_rl.data.datasets.utils.extract_necessary_env_names`",
-      "severity": "error"
-    },
-    {
-      "column": 20,
-      "path": "nemo_rl/algorithms/grpo.py",
-      "name": "unsupported-operation",
-      "concise_description": "`>` is not supported between `None` and `Literal[0]`",
-      "severity": "error"
-    },
-    {
-      "column": 13,
-      "path": "nemo_rl/algorithms/grpo.py",
-      "name": "unsupported-operation",
-      "concise_description": "`-=` is not supported between `int` and `None`",
-      "severity": "error"
-    },
-    {
-      "column": 36,
-      "path": "nemo_rl/algorithms/grpo.py",
-      "name": "unsupported-operation",
-      "concise_description": "`>` is not supported between `None` and `Literal[0]`",
-      "severity": "error"
-    },
-    {
-      "column": 30,
-      "path": "nemo_rl/algorithms/grpo.py",
-      "name": "unsupported-operation",
-      "concise_description": "`+` is not supported between `int` and `None`",
-      "severity": "error"
-    },
-    {
       "column": 41,
       "path": "nemo_rl/algorithms/grpo.py",
       "name": "bad-index",
       "concise_description": "Cannot index into `object`",
-      "severity": "error"
-    },
-    {
-      "column": 47,
-      "path": "nemo_rl/algorithms/grpo.py",
-      "name": "unsupported-operation",
-      "concise_description": "`%` is not supported between `None` and `int`",
-      "severity": "error"
-    },
-    {
-      "column": 25,
-      "path": "nemo_rl/algorithms/grpo.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `int | None` is not assignable to parameter `num_nodes` with type `int` in function `nemo_rl.distributed.virtual_cluster.prepare_segment_topology`",
-      "severity": "error"
-    },
-    {
-      "column": 37,
-      "path": "nemo_rl/algorithms/grpo.py",
-      "name": "unsupported-operation",
-      "concise_description": "`*` is not supported between `list[int]` and `None`",
       "severity": "error"
     },
     {
@@ -947,24 +716,10 @@
       "severity": "error"
     },
     {
-      "column": 25,
-      "path": "nemo_rl/algorithms/grpo.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `object | None` is not assignable to parameter `refit_transport` with type `str | None` in function `nemo_rl.weight_sync.factory.validate_offload_policy_before_refit`",
-      "severity": "error"
-    },
-    {
       "column": 39,
       "path": "nemo_rl/algorithms/grpo.py",
       "name": "bad-typed-dict-key",
       "concise_description": "TypedDict `MegatronConfigDisabled` does not have key `train_iters`",
-      "severity": "error"
-    },
-    {
-      "column": 43,
-      "path": "nemo_rl/algorithms/grpo.py",
-      "name": "bad-typed-dict-key",
-      "concise_description": "TypedDict `GenerationConfig` does not have key `mcore_generation_config`",
       "severity": "error"
     },
     {
@@ -986,13 +741,6 @@
       "path": "nemo_rl/algorithms/grpo.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `GenerationConfig | SGLangConfig | TrtllmConfig | VllmConfig` is not assignable to parameter `sglang_cfg` with type `SGLangConfig` in function `nemo_rl.models.generation.sglang.sglang_generation.SGLangGeneration.__init__`",
-      "severity": "error"
-    },
-    {
-      "column": 50,
-      "path": "nemo_rl/algorithms/grpo.py",
-      "name": "bad-typed-dict-key",
-      "concise_description": "TypedDict `MegatronConfigDisabled` does not have key `pipeline_model_parallel_size`",
       "severity": "error"
     },
     {
@@ -1028,13 +776,6 @@
       "path": "nemo_rl/algorithms/grpo.py",
       "name": "unbound-name",
       "concise_description": "`inference_nodes` may be uninitialized",
-      "severity": "error"
-    },
-    {
-      "column": 36,
-      "path": "nemo_rl/algorithms/grpo.py",
-      "name": "unsupported-operation",
-      "concise_description": "`*` is not supported between `None` and `int`",
       "severity": "error"
     },
     {
@@ -2200,20 +1941,6 @@
       "severity": "error"
     },
     {
-      "column": 25,
-      "path": "nemo_rl/algorithms/ppo.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `object | None` is not assignable to parameter `refit_transport` with type `str | None` in function `nemo_rl.weight_sync.factory.validate_offload_policy_before_refit`",
-      "severity": "error"
-    },
-    {
-      "column": 74,
-      "path": "nemo_rl/algorithms/ppo.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `DataConfig` is not assignable to parameter `data_config` with type `dict[Unknown, Unknown]` in function `nemo_rl.data.datasets.utils.extract_necessary_env_names`",
-      "severity": "error"
-    },
-    {
       "column": 41,
       "path": "nemo_rl/algorithms/ppo.py",
       "name": "bad-index",
@@ -2260,13 +1987,6 @@
       "path": "nemo_rl/algorithms/ppo.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `GenerationConfig | SGLangConfig | VllmConfig` is not assignable to parameter `sglang_cfg` with type `SGLangConfig` in function `nemo_rl.models.generation.sglang.sglang_generation.SGLangGeneration.__init__`",
-      "severity": "error"
-    },
-    {
-      "column": 50,
-      "path": "nemo_rl/algorithms/ppo.py",
-      "name": "bad-typed-dict-key",
-      "concise_description": "TypedDict `MegatronConfigDisabled` does not have key `pipeline_model_parallel_size`",
       "severity": "error"
     },
     {
@@ -2820,13 +2540,6 @@
       "path": "nemo_rl/data/utils.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `Any | None` is not assignable to parameter `data_config` with type `DataConfig` in function `get_train_dataset_name`",
-      "severity": "error"
-    },
-    {
-      "column": 53,
-      "path": "nemo_rl/data/utils.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `DataConfig` is not assignable to parameter `data_config` with type `dict[Unknown, Unknown]` in function `nemo_rl.data.datasets.utils.extract_necessary_env_names`",
       "severity": "error"
     },
     {
@@ -8409,27 +8122,6 @@
       "severity": "error"
     },
     {
-      "column": 12,
-      "path": "nemo_rl/utils/length_penalty.py",
-      "name": "bad-return",
-      "concise_description": "Returned type `tuple[list[bool | float | str | Unknown], dict[str, float]]` is not assignable to declared return type `tuple[list[float], dict[str, float]]`",
-      "severity": "error"
-    },
-    {
-      "column": 13,
-      "path": "nemo_rl/utils/length_penalty.py",
-      "name": "bad-index",
-      "concise_description": "Cannot index into `bool`",
-      "severity": "error"
-    },
-    {
-      "column": 13,
-      "path": "nemo_rl/utils/length_penalty.py",
-      "name": "unsupported-operation",
-      "concise_description": "`None` is not subscriptable",
-      "severity": "error"
-    },
-    {
       "column": 21,
       "path": "nemo_rl/utils/length_penalty.py",
       "name": "bad-assignment",
@@ -8721,76 +8413,6 @@
       "path": "tools/refit_verifier.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `GenerationConfig` is not assignable to parameter `config` with type `VllmConfig` in function `nemo_rl.models.generation.vllm.vllm_generation.VllmGeneration.__init__`",
-      "severity": "error"
-    },
-    {
-      "column": 27,
-      "path": "tools/refit_verifier.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `dict[DictKeyType, Any] | list[Any] | str | Any | None` is not assignable to parameter `config` with type `dict[str, Any]` in function `nemo_rl.utils.outdated_config_checks.check_outdated_config`",
-      "severity": "error"
-    },
-    {
-      "column": 31,
-      "path": "tools/refit_verifier.py",
-      "name": "bad-index",
-      "concise_description": "Cannot index into `list[Any]`",
-      "severity": "error"
-    },
-    {
-      "column": 31,
-      "path": "tools/refit_verifier.py",
-      "name": "unsupported-operation",
-      "concise_description": "`None` is not subscriptable",
-      "severity": "error"
-    },
-    {
-      "column": 21,
-      "path": "tools/refit_verifier.py",
-      "name": "bad-index",
-      "concise_description": "Cannot index into `list[Any]`",
-      "severity": "error"
-    },
-    {
-      "column": 21,
-      "path": "tools/refit_verifier.py",
-      "name": "unsupported-operation",
-      "concise_description": "`None` is not subscriptable",
-      "severity": "error"
-    },
-    {
-      "column": 25,
-      "path": "tools/refit_verifier.py",
-      "name": "bad-index",
-      "concise_description": "Cannot index into `list[Any]`",
-      "severity": "error"
-    },
-    {
-      "column": 25,
-      "path": "tools/refit_verifier.py",
-      "name": "unsupported-operation",
-      "concise_description": "`None` is not subscriptable",
-      "severity": "error"
-    },
-    {
-      "column": 22,
-      "path": "tools/refit_verifier.py",
-      "name": "bad-index",
-      "concise_description": "Cannot index into `list[Any]`",
-      "severity": "error"
-    },
-    {
-      "column": 22,
-      "path": "tools/refit_verifier.py",
-      "name": "unsupported-operation",
-      "concise_description": "`None` is not subscriptable",
-      "severity": "error"
-    },
-    {
-      "column": 23,
-      "path": "tools/refit_verifier.py",
-      "name": "bad-typed-dict-key",
-      "concise_description": "TypedDict `GenerationConfig` does not have key `sglang_cfg`",
       "severity": "error"
     }
   ]

@@ -2214,12 +2214,6 @@ def resolve_reward_penalty_config(
         if value is not None:
             token_ids[key] = value
 
-    if resolved.get("penalize_unwanted_tokens") and not token_ids.get("unwanted"):
-        raise ValueError(
-            "reward_penalties.token_ids.unwanted must be set when "
-            "reward_penalties.penalize_unwanted_tokens is true"
-        )
-
     if resolved.get("penalize_malformed_think_tag"):
         configured_thinking_tags = _get_reward_penalty_config_value(
             reward_penalty_config, "thinking_tags"

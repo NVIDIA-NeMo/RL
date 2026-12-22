@@ -439,7 +439,11 @@ def test_training_reader_and_processor_preserve_materialized_rows(tmp_path, sele
 @pytest.mark.parametrize(
     ("overrides", "error"),
     [
-        ({"policy": {"generation": {"backend": "sglang"}}}, "vLLM generation"),
+        ({"policy": {"generation": {"backend": "megatron"}}}, "vLLM generation"),
+        (
+            {"policy": {"generation": {"backend": "sglang", "sglang_cfg": {}}}},
+            "sglang generation is not supported when using SingleController with NeMo Gym",
+        ),
         (
             {
                 "policy": {

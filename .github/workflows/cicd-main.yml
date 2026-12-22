@@ -58,6 +58,8 @@ on:
         required: false
         default: ""
 
+permissions: {}
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event.label.name || 'main' }}-${{ github.event_name }}
   cancel-in-progress: true
@@ -315,6 +317,7 @@ jobs:
           echo "image_tag=$IMAGE_TAG" | tee -a "$GITHUB_OUTPUT"
 
   ephemeral-runner-routing:
+    permissions: {}
     uses: NVIDIA-NeMo/FW-CI-templates/.github/workflows/_ephemeral_runner_routing.yml@4fe957d4ea5816af1d67fae130bbab4b434c10b3 # v1.9.2
     with:
       lane: ${{ vars.NEMO_CI_EPHEMERAL_LANE }}
@@ -486,7 +489,7 @@ jobs:
       ${{
         always() &&
         startsWith(github.ref, 'refs/heads/pull-request/') &&
-        contains('Lfast L0 L1 L2', needs.pre-flight.outputs.test_level) &&
+        contains(fromJSON('["Lfast", "L0", "L1", "L2"]'), needs.pre-flight.outputs.test_level) &&
         needs.pre-flight.result == 'success' &&
         needs.lint-check.result == 'success' &&
         !cancelled()
@@ -620,7 +623,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: ./.github/workflows/_build_container.yml
+    uses: $/.github/workflows/_build_container.yml
     with:
       build-ref: ${{ needs.pre-flight.outputs.test_sha }}
       image-name: ${{ vars.CI_CONTAINER_NAME }}
@@ -669,7 +672,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-    uses: ./.github/workflows/_build_container.yml
+    uses: $/.github/workflows/_build_container.yml
     with:
       build-ref: ${{ needs.pre-flight.outputs.test_sha }}
       image-name: ${{ vars.CI_CONTAINER_NAME }}
@@ -705,7 +708,7 @@ jobs:
     if: >-
       ${{
         always() &&
-        contains('Lfast L0 L1 L2', needs.pre-flight.outputs.test_level) &&
+        contains(fromJSON('["Lfast", "L0", "L1", "L2"]'), needs.pre-flight.outputs.test_level) &&
         needs.pre-flight.result == 'success' &&
         (
           needs.cicd-wait-in-queue.result == 'success' ||
@@ -779,7 +782,7 @@ jobs:
       ${{
         (
           always() &&
-          contains('L0 L1 L2 Lfast', needs.pre-flight.outputs.test_level) &&
+          contains(fromJSON('["L0", "L1", "L2", "Lfast"]'), needs.pre-flight.outputs.test_level) &&
           needs.pre-flight.outputs.test_platform != 'gb200' &&
           needs.pre-flight.outputs.unit_test_count != '0' &&
           needs.pre-flight.result == 'success' &&
@@ -802,7 +805,7 @@ jobs:
         with:
           persist-credentials: false
       - name: main
-        uses: ./.github/actions/test-template
+        uses: $/.github/actions/test-template
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         with:
@@ -824,7 +827,7 @@ jobs:
     if: >-
       ${{
         always() &&
-        contains('L0 L1 L2 Lfast', needs.pre-flight.outputs.test_level) &&
+        contains(fromJSON('["L0", "L1", "L2", "Lfast"]'), needs.pre-flight.outputs.test_level) &&
         needs.pre-flight.result == 'success' &&
         (
           needs.cicd-wait-in-queue.result == 'success' ||
@@ -870,7 +873,7 @@ jobs:
     if: >-
       ${{
         always() &&
-        contains('L1 L2 Lfast', needs.pre-flight.outputs.test_level) &&
+        contains(fromJSON('["L1", "L2", "Lfast"]'), needs.pre-flight.outputs.test_level) &&
         needs.pre-flight.result == 'success' &&
         (
           needs.cicd-wait-in-queue.result == 'success' ||
@@ -923,7 +926,7 @@ jobs:
     if: >-
       ${{
         always() &&
-        contains('L1 L2', needs.pre-flight.outputs.test_level) &&
+        contains(fromJSON('["L1", "L2"]'), needs.pre-flight.outputs.test_level) &&
         needs.pre-flight.outputs.test_platform != 'gb200' &&
         needs.pre-flight.outputs.h100_functional_test_count != '0' &&
         needs.pre-flight.result == 'success' &&
@@ -951,7 +954,7 @@ jobs:
         with:
           persist-credentials: false
       - name: main
-        uses: ./.github/actions/test-template
+        uses: $/.github/actions/test-template
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         with:
@@ -977,7 +980,7 @@ jobs:
     if: >-
       ${{
         always() &&
-        contains('L1 L2', needs.pre-flight.outputs.test_level) &&
+        contains(fromJSON('["L1", "L2"]'), needs.pre-flight.outputs.test_level) &&
         needs.pre-flight.outputs.test_platform != 'h100' &&
         needs.pre-flight.outputs.gb200_functional_test_count != '0' &&
         needs.org-member-pre-flight.outputs.is_member == 'true' &&
@@ -1007,7 +1010,7 @@ jobs:
         with:
           persist-credentials: false
       - name: main
-        uses: ./.github/actions/test-template
+        uses: $/.github/actions/test-template
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         with:
@@ -1032,7 +1035,7 @@ jobs:
     if: >-
       ${{
         always() &&
-        contains('Lfast', needs.pre-flight.outputs.test_level) &&
+        needs.pre-flight.outputs.test_level == 'Lfast' &&
         needs.pre-flight.outputs.test_platform != 'gb200' &&
         needs.pre-flight.outputs.h100_functional_test_count != '0' &&
         needs.pre-flight.result == 'success' &&
@@ -1053,7 +1056,7 @@ jobs:
         with:
           persist-credentials: false
       - name: main
-        uses: ./.github/actions/test-template
+        uses: $/.github/actions/test-template
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         with:
@@ -1313,5 +1316,6 @@ jobs:
     name: DCO
     if: github.event_name == 'merge_group'
     runs-on: ubuntu-latest
+    permissions: {}
     steps:
       - run: echo "The real DCO check happens on PRs only. This is a placeholder for the merge queue to keep the DCO check as a required status check."

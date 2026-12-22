@@ -553,25 +553,6 @@ def should_use_nemo_gym(master_config: NemoGymCompatibleConfig) -> bool:
     return True
 
 
-def reject_turn_priority_without_nemo_gym(
-    master_config: NemoGymCompatibleConfig,
-) -> None:
-    """Refuse ``prioritize_later_turns`` when NeMo Gym does not run the rollouts.
-
-    Only Gym's policy model server sends a per-call priority; NeMo RL's own
-    rollouts send none, so every request would get 0 and the switch would do nothing.
-    """
-    generation_config = master_config.policy["generation"]
-    if not (generation_config.get("vllm_cfg") or {}).get("prioritize_later_turns"):
-        return
-    if not should_use_nemo_gym(master_config):
-        raise ValueError(
-            "policy.generation.vllm_cfg.prioritize_later_turns requires NeMo-Gym "
-            "rollouts (env.should_use_nemo_gym=true). Set it to false, or set "
-            "policy.generation.vllm_kwargs.scheduling_policy=priority on its own."
-        )
-
-
 def set_nemo_gym_log_dir(env_config: dict[str, Any], log_dir: str) -> None:
     """Point NeMo Gym's server logs at ``<log_dir>/nemo_gym``.
 
@@ -3879,7 +3860,7 @@ class NemoGymShardSet:
                 print(f"Failed to release the NeMo-Gym placement group: {error}")
             self.placement_group = None
 
-    async def check_health(self, timeout_s: float) -> list[str]:
+    async def check_health(self, timeout_s: float) -> dict[str, str]:
         """Ask every actor of the set whether its Gym servers are alive.
 
         The actors are asked concurrently and each call has its own timeout. The check
@@ -3890,9 +3871,10 @@ class NemoGymShardSet:
             timeout_s: Seconds each actor has to answer.
 
         Returns:
-            One message per actor that raised or did not answer in time, in the order of
-            ``all_handles``. Each message names the actor by its instance label. The
-            list is empty when every actor answered without raising.
+            The message of each actor that raised or did not answer in time, keyed by
+            its instance label, in the order of ``all_handles``. Each message also names
+            the actor by that label. The mapping is empty when every actor answered
+            without raising.
         """
 
         async def check_actor(actor: Any) -> str | None:
@@ -3919,10 +3901,13 @@ class NemoGymShardSet:
                 )
             return None
 
-        results = await asyncio.gather(
-            *(check_actor(actor) for actor in self.all_handles)
-        )
-        return [problem for problem in results if problem is not None]
+        actors = self.all_handles
+        results = await asyncio.gather(*(check_actor(actor) for actor in actors))
+        return {
+            self.instance_label(actor): problem
+            for actor, problem in zip(actors, results)
+            if problem is not None
+        }
 
 
 def _shard_instances(plan: ShardPlan) -> List[tuple[ShardSpec, int]]:
