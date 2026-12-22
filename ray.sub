@@ -109,7 +109,7 @@ detect_cpus_per_node() {
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-16}
 CONTAINER=$CONTAINER
 MOUNTS=$MOUNTS
-COMMAND=${COMMAND:-}  # This is a script relative to the SLURM_SUBMIT_DIR. If left empty, it will leave the cluster idle after it's brought up.
+COMMAND=${COMMAND:-}  # Relative paths use CONTAINER_WORKDIR or SLURM_SUBMIT_DIR. Leave empty for an idle cluster.
 SETUP_COMMAND=${SETUP_COMMAND:-}  # Setup commands to run on all nodes before starting Ray.
 RAY_STRICT_SETUP=${RAY_STRICT_SETUP:-0}  # Set to 1 when Ray must not start if SETUP_COMMAND fails.
 case "$RAY_STRICT_SETUP" in
@@ -829,6 +829,24 @@ prepare_ray_cmd=$(cat <<EOF
       exit 1
     fi
   fi
+
+  # Setup may install Ray. Patch its Nsight plugin before Ray imports it so
+  # profiling preserves the worker's interpreter. Wrappers without a sibling
+  # Python use the image installation, as before.
+  ray_cli=\$(command -v -- "\$CC_RAY_BIN")
+  ray_python="\${ray_cli%/*}/python"
+  nsight_files=(/opt/nemo_rl_venv/lib64/python*/site-packages/ray/_private/runtime_env/nsight.py)
+  if [[ -n "\$ray_cli" && -x "\$ray_python" ]]; then
+    plugin=\$("\$ray_python" -I -c 'from importlib.util import find_spec; from pathlib import Path; print(Path(find_spec("ray").origin).parent / "_private/runtime_env/nsight.py")')
+    if [[ -f "\$plugin" ]]; then
+      nsight_files=("\$plugin")
+    fi
+  fi
+  for plugin in "\${nsight_files[@]}"; do
+    if [[ -f "\$plugin" ]] && grep -qF 'context.py_executable = " ".join(self.nsight_cmd) + " python"' "\$plugin"; then
+      sed -i 's/context\.py_executable = " "\.join(self\.nsight_cmd) + " python"/context.py_executable = " ".join(self.nsight_cmd) + f" {context.py_executable}"/g' "\$plugin"
+    fi
+  done
 EOF
 )
 
@@ -933,9 +951,6 @@ ray-status-sidecar() {
   done
 }
 ray-status-sidecar &
-
-# Patch nsight.py before starting Ray head
-sed -i 's/context\.py_executable = " "\.join(self\.nsight_cmd) + " python"/context.py_executable = " ".join(self.nsight_cmd) + f" {context.py_executable}"/g' /opt/nemo_rl_venv/lib64/python*/site-packages/ray/_private/runtime_env/nsight.py
 
 # Keeps model, generation, teacher, and Gym GPU actors off the Ray head. The
 # resource JSON itself is built by topology_probe.sh so head and workers keep a
@@ -1134,9 +1149,6 @@ log-sync-sidecar() {
 }
 log-sync-sidecar &
 
-# Patch nsight.py before starting Ray worker
-sed -i 's/context\.py_executable = " "\.join(self\.nsight_cmd) + " python"/context.py_executable = " ".join(self.nsight_cmd) + f" {context.py_executable}"/g' /opt/nemo_rl_venv/lib64/python*/site-packages/ray/_private/runtime_env/nsight.py
-
 source $LOG_DIR/topology_probe.sh
 
 # Wait for the head to signal that its GCS is listening before connecting.
@@ -1186,6 +1198,11 @@ touch $LOG_DIR/ENDED
 exit 1
 EOF
 )
+
+# Slurm can filter the step environment, and Pyxis can prefer image values.
+# Pin the submitter's choice before the sidecar, retry loop and nested shells.
+printf -v head_cmd 'export CC_RAY_BIN=%q\n%s' "$CC_RAY_BIN" "$head_cmd"
+printf -v worker_cmd 'export CC_RAY_BIN=%q\n%s' "$CC_RAY_BIN" "$worker_cmd"
 
 # Validate the generated head/worker scripts before submitting them to the cluster.
 bash -n <(printf '%s' "$head_cmd") || { echo "[FATAL] Head script has syntax errors" >&2; exit 1; }

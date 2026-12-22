@@ -21,8 +21,10 @@ import pytest
 
 RAY_SUB = (Path(__file__).resolve().parents[2] / "ray.sub").read_text()
 # Render the real heredocs, redirecting session cleanup to the test directory.
-RENDER = RAY_SUB[: RAY_SUB.index("# Optional sandbox sidecar")].replace(
-    "/tmp/ray/", "./ray/"
+RENDER = (
+    RAY_SUB[: RAY_SUB.index("# Optional sandbox sidecar")]
+    .replace("/tmp/ray/", "./ray/")
+    .replace("/opt/nemo_rl_venv/", "./image-venv/")
 )
 LAUNCH = RAY_SUB[
     RAY_SUB.index("# Start the Ray head.") : RAY_SUB.index(
@@ -30,6 +32,14 @@ LAUNCH = RAY_SUB[
     )
 ]
 ATTACH = RAY_SUB[RAY_SUB.index('  log_phase "generating attach helper') :]
+RUN_ATTEMPT = r"""
+# End the retry loop when the fake blocking worker returns.
+sleep() { exit 0; }
+export -f sleep
+wrapper=${ROLE}_cmd
+attempt=$(sed -n '/^export CC_RAY_BIN=/p; /^count=0$/,/^done$/p' <<< "${!wrapper}")
+bash -c "$attempt"
+"""
 MOCKS = """
 srun() { :; }
 sinfo() { :; }
@@ -99,14 +109,13 @@ def test_ray_commands(
     result = _run(
         tmp_path,
         r"""
-        # End the retry loop when the fake blocking worker returns.
-        sleep() { exit 0; }
-        export -f sleep
-        wrapper=${ROLE}_cmd
-        attempt=$(sed -n '/^count=0$/,/^done$/p' <<< "${!wrapper}")
-        bash -c "$attempt"
+        # Slurm may drop the variable or the container image may replace it.
+        if [[ $CC_RAY_BIN == ray ]]; then unset CC_RAY_BIN; else export CC_RAY_BIN=ray; fi
+        """
+        + RUN_ATTEMPT
+        + r"""
         if [[ $ROLE == head ]]; then
-          polls=$(grep -E '^ *(units|worker_units)=' <<< "$head_cmd")
+          polls=$(grep -E '^(export CC_RAY_BIN=| *(units|worker_units)=)' <<< "$head_cmd")
           bash -o pipefail -c "$polls"$'\n[[ $units == 16 && $worker_units == 16 ]]'
         fi
         """,
@@ -131,6 +140,51 @@ def test_invalid_strict_setup(tmp_path: Path) -> None:
     result = _run(tmp_path, ":", RAY_STRICT_SETUP="yes")
     assert result.returncode == 1
     assert "RAY_STRICT_SETUP must be 0 or 1" in result.stderr
+
+
+@pytest.mark.parametrize("role", ["head", "worker"])
+def test_missing_strict_setup_stops_before_ray(tmp_path: Path, role: str) -> None:
+    ray = tmp_path / "ray-cli"
+    ray.write_text('#!/bin/bash\necho "$1" >> calls\n')
+    ray.chmod(0o755)
+    result = _run(
+        tmp_path,
+        'mv "$SETUP_COMMAND_FILE" setup-away\n' + RUN_ATTEMPT,
+        CC_RAY_BIN=str(ray),
+        ROLE=role,
+        SETUP_COMMAND=":",
+        RAY_STRICT_SETUP="1",
+    )
+    assert result.returncode == 1, result.stderr
+    assert (tmp_path / "42-logs/ENDED").exists()
+    assert (tmp_path / "calls").read_text().splitlines() == ["stop"]
+
+
+@pytest.mark.parametrize("role", ["head", "worker"])
+def test_nsight_patch_uses_ray_installed_by_setup(tmp_path: Path, role: str) -> None:
+    env = tmp_path / "selected env"
+    env.mkdir()
+    ray = env / "ray"
+    ray.write_text(
+        '#!/bin/bash\nif [[ $1 == start ]]; then cp "selected env/nsight.py" seen; fi\n'
+    )
+    ray.chmod(0o755)
+    # The selected interpreter reports a plugin that setup installs at launch.
+    python = env / "python"
+    python.write_text('#!/bin/bash\necho "$PWD/selected env/nsight.py"\n')
+    python.chmod(0o755)
+    (tmp_path / "original").write_text(
+        'context.py_executable = " ".join(self.nsight_cmd) + " python"\n'
+    )
+    result = _run(
+        tmp_path,
+        RUN_ATTEMPT,
+        ROLE=role,
+        SETUP_COMMAND='cp original "selected env/nsight.py"',
+        CC_RAY_BIN=str(ray),
+    )
+    assert result.returncode == 0, result.stderr
+    assert 'f" {context.py_executable}"' in (tmp_path / "seen").read_text()
 
 
 @pytest.mark.parametrize("override", [None, "/mounted/repo", "/mounted/$my repo"])
