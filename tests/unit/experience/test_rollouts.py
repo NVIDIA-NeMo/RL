@@ -3093,6 +3093,7 @@ def test_nemo_gym_rollout_record_persists_runtime_resolved_agent_ref():
         timer,
         timer_prefix,
         *,
+        owns_osworld_identity: bool = False,
         on_completion=None,
         recovery_granularity=RecoveryGranularity.SIBLING,
         gym_instance_id=None,
@@ -3100,6 +3101,7 @@ def test_nemo_gym_rollout_record_persists_runtime_resolved_agent_ref():
     ):
         del timer, timer_prefix, on_completion, recovery_granularity, gym_instance_id
         del dispatch_recorder
+        assert owns_osworld_identity is False
         for row in inputs:
             row["agent_ref"] = resolved_agent_ref
         receipt_completion = SimpleNamespace(env_extras={"ng_receipt": {}})
