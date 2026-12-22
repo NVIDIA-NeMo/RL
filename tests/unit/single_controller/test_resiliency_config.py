@@ -469,6 +469,10 @@ def test_refit_actor_rejects_non_nccl_refit(backend, transport) -> None:
     cfg = _master_config(refit_actor=RefitActorConfig(enabled=True))
     cfg.env["should_use_nemo_gym"] = False
     cfg.policy["generation"].update(backend=backend, refit_transport=transport)
+    if transport == "vllm_zmq_sparse":
+        # Sparse refit itself needs a Megatron policy; meet that so the refit
+        # actor is what refuses the transport.
+        cfg.policy["megatron_cfg"] = {"enabled": True}
     if backend == "trtllm":
         cfg.policy["generation"]["trtllm_cfg"] = {"async_engine": True}
         cfg.async_rl.generation_fleet_health.refit_timeout_s = None
