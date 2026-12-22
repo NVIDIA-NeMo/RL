@@ -152,6 +152,18 @@ runs:
           "$RUNNER_TEMP/megatron-lock-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$UUID" \
           "." "$TEST_COMMIT_SHA" "$MEGATRON_LM_COMMIT"
 
+    - name: Keep Megatron-LM's megatron.bridge out of the checkout
+      shell: bash -e -u -o pipefail {0}
+      working-directory: ${{ github.workspace }}/${{ github.run_id }}/${{ steps.uuid.outputs.id }}/nemo-rl
+      run: |
+        # The checkout is mounted over the image's /opt/nemo-rl. Newer Megatron-LM ships its
+        # own megatron.bridge package, which shadows Megatron-Bridge's on the editable path.
+        # The image leaves it out; Bridge's script drops it from this checkout the same way.
+        bridge_dir="3rdparty/Megatron-Bridge-workspace/Megatron-Bridge"
+        if [[ -f "$bridge_dir/scripts/prepare_mcore.sh" ]]; then
+          bash "$bridge_dir/scripts/prepare_mcore.sh" "$bridge_dir/3rdparty/Megatron-LM"
+        fi
+
     - name: Run tests
       id: test
       shell: bash
@@ -213,10 +225,13 @@ runs:
         # docker/Dockerfile always installs Alloy, so NEMO_RL_REQUIRE_ALLOY turns
         # the config validation test's skip into a failure: losing that COPY should
         # be a red job rather than a silently dropped check.
+        # Keep uv from re-resolving uv.lock (and git-fetching pinned repos) on every
+        # shard's `uv run`; `--locked` / `uv pip install` calls still override as needed.
         docker run --rm -u root --runtime=nvidia --gpus all \
           --shm-size=64g \
           "${RDMA_FLAGS[@]}" \
           --env TRANSFORMERS_OFFLINE=0 \
+          --env UV_FROZEN=1 \
           --env GHA_RUNNER="$TEST_RUNNER" \
           --env NEMO_RL_REQUIRE_ALLOY=1 \
           --env HYDRA_FULL_ERROR=1 \
@@ -241,7 +256,7 @@ runs:
             # fingerprint once upfront instead of using NRL_FORCE_REBUILD_VENVS=true which
             # rebuilds on every Ray remote call.
             if [[ "${FAST:-0}" == "1" ]]; then
-              UV_LINK_MODE=symlink uv run nemo_rl/utils/prefetch_venvs.py
+              UV_LINK_MODE=symlink uv run --frozen nemo_rl/utils/prefetch_venvs.py
               python tools/generate_fingerprint.py > /opt/nemo_rl_container_fingerprint
             fi
             bash tests/${{ inputs.is_unit_test == 'true' && 'unit' || 'functional' }}/'"${SCRIPT}"'.sh && \

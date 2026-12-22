@@ -13,7 +13,7 @@
 # limitations under the License.
 import os
 from contextlib import nullcontext
-from typing import Any, Optional, Union, cast
+from typing import Any, Optional, Union
 
 import numpy as np
 import ray
@@ -30,7 +30,6 @@ from nemo_rl.distributed.named_sharding import NamedSharding
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
 from nemo_rl.distributed.worker_groups import RayWorkerBuilder, RayWorkerGroup
 from nemo_rl.models.generation.interfaces import GenerationDatumSpec
-from nemo_rl.models.policy import AutomodelConfig
 from nemo_rl.models.value.config import ValueConfig
 from nemo_rl.models.value.interfaces import ValueInterface, ValueOutputSpec
 from nemo_rl.utils.path_utils import checkpoint_abspath
@@ -80,16 +79,6 @@ class Value(ValueInterface):
 
         # Value models use the same backend configuration as policy models
         megatron_enabled = bool(config.get("megatron_cfg", {}).get("enabled", False))
-        automodel_enabled = bool(config.get("automodel_cfg", {}).get("enabled", False))
-        if megatron_enabled and automodel_enabled:
-            raise ValueError(
-                "Configure either Megatron (value.megatron_cfg.enabled=true) or "
-                "Automodel (value.automodel_cfg.enabled=true), not both. A config "
-                "that used to set value.dtensor_cfg.enabled=false must now set "
-                "value.automodel_cfg.enabled=false: dtensor_cfg has been renamed "
-                "and no longer disables anything."
-            )
-
         if megatron_enabled:
             worker_builder_cls = (
                 "nemo_rl.models.value.workers.megatron_value_worker.MegatronValueWorker"
@@ -101,28 +90,15 @@ class Value(ValueInterface):
 
             env_vars = config["megatron_cfg"].get("env_vars", {})
         else:
-            if not automodel_enabled:
-                raise ValueError(
-                    "Please set value.automodel_cfg.enabled=true to use the Automodel "
-                    "training backend (or value.megatron_cfg.enabled=true for "
-                    "Megatron-Core)."
-                )
             if config["automodel_cfg"].get("deterministic"):
                 raise ValueError(
                     "value.automodel_cfg.deterministic is not supported; "
                     "it applies to policy workers only."
                 )
-            automodel_cfg = cast(AutomodelConfig, config["automodel_cfg"])
-            if automodel_cfg["pipeline_parallel_size"] > 1:
-                raise ValueError(
-                    "value.automodel_cfg.pipeline_parallel_size > 1 is not supported."
-                )
 
             worker_builder_cls = "nemo_rl.models.value.workers.automodel_value_worker.AutomodelValueWorker"
 
             tp_size = config["automodel_cfg"]["tensor_parallel_size"]
-            # Value-model Automodel PP is rejected above; pp_size stays at the
-            # default of 1 initialised above.
             cp_size = config["automodel_cfg"]["context_parallel_size"]
 
             env_vars = config["automodel_cfg"].get("env_vars", {})

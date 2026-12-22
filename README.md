@@ -16,8 +16,8 @@
 * [11/20/2026] Inkling 2 Mini early-access GRPO training is supported on the [inkling2-small branch](https://github.com/NVIDIA-NeMo/RL/tree/inkling2-small) with the AutoModel backend and synchronous BF16 SGLang generation on 2 GB200 nodes! See the [model guide](https://github.com/NVIDIA-NeMo/RL/blob/inkling2-small/docs/guides/models/inkling/inkling2-mini.md) for setup, recipes, and training results next to Inkling 2 Small.
 * [11/16/2026] Inkling 2 Small early-access GRPO training is supported on the [inkling2-small branch](https://github.com/NVIDIA-NeMo/RL/tree/inkling2-small) with the AutoModel backend and either synchronous BF16 SGLang or asynchronous MXFP8 vLLM generation! See the [model guide](https://github.com/NVIDIA-NeMo/RL/blob/inkling2-small/docs/guides/models/inkling/inkling2-small.md) for setup, recipes, and training results.
 * [11/02/2026] Muse Spark text GRPO training is supported on the [Muse Spark support branch](https://github.com/NVIDIA-NeMo/RL/tree/larkz/muse-spark-support) with the AutoModel backend and BF16 vLLM generation! See the [model guide](https://github.com/NVIDIA-NeMo/RL/blob/larkz/muse-spark-support/docs/guides/models/muse/muse-spark.md) for setup, the validated recipe, and known limitations.
-* [11/02/2026] Flint early-access GRPO training is supported on the [flint-support branch](https://github.com/NVIDIA-NeMo/RL/tree/flint-support) with the AutoModel backend and SGLang generation! See the [model guide](https://github.com/NVIDIA-NeMo/RL/blob/flint-support/docs/guides/models/flint/flint.md) for access requirements, setup, and training results.
-* [10/22/2026] MiniMax-M3.1-Flash BF16 GRPO training is supported on the [minimax-m3-1-flash branch](https://github.com/NVIDIA-NeMo/RL/tree/minimax-m3-1-flash) with the AutoModel backend and vLLM generation! See the [model guide](https://github.com/NVIDIA-NeMo/RL/blob/minimax-m3-1-flash/docs/guides/models/minimax/minimax-m3-1-flash.md) for setup, the validated recipe, and known limitations.
+* [11/02/2026] NeMo RL now supports Flint GRPO training with AutoModel SingleController and BF16 vLLM generation on 3 GB200 nodes! See the [model guide](fern/versions/nightly/pages/guides/models/flint/flint.md) for the validated 4K recipe, training curves, and AIME-2024 results.
+* [10/22/2026] MiniMax-M3.1-Flash BF16 GRPO training is now supported in NeMo RL with the AutoModel SingleController runtime and vLLM generation! See the [model guide](docs/guides/models/minimax/minimax-m3-1-flash.md) for setup, the validated recipe, and known limitations.
 * [10/22/2026] Nemotron 3.5 Super VL (120B-A12B) is now supported in NeMo RL with text DAPO, image GRPO, and NeMo Gym agentic training on the Automodel backend with vLLM generation! See the [model guide](docs/guides/models/nemotron/nemotron-3.5-super-vl.md) for recipes and training results.
 * [10/16/2026] Beam 1.0 Day 0 support by NeMo RL with SFT and RL recipes! See the [beam-support branch](https://github.com/NVIDIA-NeMo/RL/tree/beam-support) and [doc](https://github.com/NVIDIA-NeMo/RL/blob/beam-support/docs/guides/models/reflection/beam.md).
 * [10/07/2026] We shared the [NeMo-DCR preprint](https://huggingface.co/papers/2610.08430), which presents the delta-compressed refit method used in NeMo RL for fast, bitwise-exact sparse weight synchronization between training and rollout clusters.
@@ -294,6 +294,7 @@ sudo apt-get install libibverbs-dev
 
 For faster setup and environment isolation, we use [uv](https://docs.astral.sh/uv/).
 Follow [these instructions](https://docs.astral.sh/uv/getting-started/installation/) to install uv.
+NeMo RL requires the exact uv version set by `required-version` in `pyproject.toml`; see the [installation guide](docs/about/installation.md#install-uv-package-manager) for the install command.
 
 Then, initialize the NeMo RL project virtual environment via:
 ```sh
@@ -486,12 +487,12 @@ sbatch \
 
 We support off-policy distillation between a student and a teacher that **do not share a tokenizer** (cross-tokenizer, or "x-token", distillation) — for example, distilling a `Qwen/Qwen3-4B` teacher into a `meta-llama/Llama-3.2-1B` student. The reference recipe trains on the ungated, CC-BY-4.0 [Nemotron-Pretraining-Specialized-v1.1](https://huggingface.co/datasets/nvidia/Nemotron-Pretraining-Specialized-v1.1) corpus (`Nemotron-Pretraining-Formal-Logic` subset).
 
-You can read about the details of the x-token distillation implementation [here](docs/guides/xtoken-off-policy-distillation.md) and [here](https://arxiv.org/abs/2605.21699), including how the (student, teacher) projection matrix is built and how the loss modes work.
+You can read about the details of the x-token distillation implementation [here](fern/versions/nightly/pages/guides/cross-tokenizer-distillation.md) and [here](https://arxiv.org/abs/2605.21699), including how the (student, teacher) projection matrix is built and how the loss modes work.
 
 Before launching a run, build the projection matrix for your (student, teacher) tokenizer pair:
 
 ```sh
-./tools/x_token/build_projection_matrix.sh \
+./tools/cross_tokenizer/projection_based/build_projection_matrix.sh \
   --student-model meta-llama/Llama-3.2-1B \
   --teacher-model Qwen/Qwen3-4B \
   --runtime-top-k 4 \
@@ -506,14 +507,14 @@ Before launching a run, build the projection matrix for your (student, teacher) 
 To run x-token distillation on a single node using `meta-llama/Llama-3.2-1B` as the student and `Qwen/Qwen3-4B` as the teacher:
 
 ```sh
-uv run python examples/run_xtoken_off_policy_distillation.py \
+uv run python examples/run_cross_tokenizer_distillation.py \
   teachers.0.aligner.projection_matrix_path=cross_tokenizer_data/projection_matrix_llama_qwen_top4.pt
 ```
 
 By default, this uses the configuration in `examples/configs/xtoken_off_policy_distillation.yaml`. The projection matrix path (per teacher) is the only required override. You can customize other parameters with command-line overrides. For example:
 
 ```sh
-uv run python examples/run_xtoken_off_policy_distillation.py \
+uv run python examples/run_cross_tokenizer_distillation.py \
   teachers.0.aligner.projection_matrix_path=cross_tokenizer_data/projection_matrix_llama_qwen_top4.pt \
   policy.model_name="meta-llama/Llama-3.2-1B" \
   teachers.0.model_name="Qwen/Qwen3-4B" \
@@ -526,7 +527,7 @@ uv run python examples/run_xtoken_off_policy_distillation.py \
 # Run from the root of NeMo RL repo
 NUM_ACTOR_NODES=2
 
-COMMAND="uv run ./examples/run_xtoken_off_policy_distillation.py --config examples/configs/xtoken_off_policy_distillation.yaml teachers.0.aligner.projection_matrix_path='cross_tokenizer_data/projection_matrix_llama_qwen_top4.pt' cluster.num_nodes=2 cluster.gpus_per_node=8 checkpointing.checkpoint_dir='results/xtoken_distill_2nodes' logger.wandb_enabled=True logger.wandb.name='xtoken-distill-2nodes'" \
+COMMAND="uv run ./examples/run_cross_tokenizer_distillation.py --config examples/configs/xtoken_off_policy_distillation.yaml teachers.0.aligner.projection_matrix_path='cross_tokenizer_data/projection_matrix_llama_qwen_top4.pt' cluster.num_nodes=2 cluster.gpus_per_node=8 checkpointing.checkpoint_dir='results/xtoken_distill_2nodes' logger.wandb_enabled=True logger.wandb.name='xtoken-distill-2nodes'" \
 CONTAINER=YOUR_CONTAINER \
 MOUNTS="$PWD:$PWD" \
 sbatch \

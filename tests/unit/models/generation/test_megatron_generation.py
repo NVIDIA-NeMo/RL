@@ -296,6 +296,18 @@ def test_inference_optimized_pins_generation_etp_to_one() -> None:
 
 
 @pytest.mark.mcore
+def test_merged_inference_megatron_cfg_clears_freeze_params_regex() -> None:
+    """Inference-only Megatron generation clears training freeze_params_regex."""
+    config = deepcopy(basic_megatron_test_config)
+    config["megatron_cfg"]["freeze_params_regex"] = r"\.indexer\."
+
+    merged = merged_inference_megatron_cfg(config)
+
+    assert merged["freeze_params_regex"] is None
+    assert config["megatron_cfg"]["freeze_params_regex"] == r"\.indexer\."
+
+
+@pytest.mark.mcore
 def test_inference_optimized_rejects_explicit_generation_etp_above_one() -> None:
     config = deepcopy(basic_megatron_test_config)
     config["generation"]["mcore_generation_config"]["transformer_impl"] = (

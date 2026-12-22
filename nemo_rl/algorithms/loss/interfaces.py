@@ -19,13 +19,37 @@ from typing import Any, ClassVar, Literal, Protocol
 
 import torch
 
-from nemo_rl.data_plane.schema import GROUP_TOKEN_MEAN_WEIGHT
+from nemo_rl.data_plane.schema import (
+    CURR_LOGPROBS,
+    GROUP_TOKEN_MEAN_WEIGHT,
+)
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.utils.tensor_ops import masked_mean
 
 # Per-row result of in-loss sequence filtering: a list of 0/1 floats, one per row
 # in the loss's batch order. It is not a metric; workers pop it before reduction.
 SEQ_LOGPROB_KEEP_MASK_KEY = "seq_logprob_error_keep_mask"
+
+# Per-row training-forward logprobs, a "token" output returned under
+# ``ROW_OUTPUTS_KEY``.
+CURR_LOGPROBS_KEY = CURR_LOGPROBS
+
+# Per-row train-vs-rollout logprob error the in-loss filter compares with its
+# threshold, a "sample" output returned under ``ROW_OUTPUTS_KEY``; NaN for a row
+# with no valid tokens.
+SEQ_LOGPROB_ERROR_KEY = "seq_logprob_error"
+
+# The metrics key under which a loss returns the outputs it declares in
+# ``row_output_kinds``: a dict from output name to its rows in batch order.
+ROW_OUTPUTS_KEY = "row_outputs"
+
+# What one row of a declared output is: "token" is a 1-D CPU float32 tensor of
+# next-token values ``[S - 1]``; "sample" is one float.
+RowOutputKind = Literal["token", "sample"]
+
+# Per-row outputs ride in the metrics dict but are not metrics: reducers pass
+# them through unchanged and workers join them in row order.
+ROW_OUTPUT_KEYS = frozenset({SEQ_LOGPROB_KEEP_MASK_KEY, ROW_OUTPUTS_KEY})
 
 
 class LossType(enum.Enum):
@@ -94,16 +118,6 @@ class ObjectiveReduction:
     ) -> dict[str, torch.Tensor]:
         """Prepare declared fields while final masks and complete groups coexist."""
         return {}
-
-    def validate_setup(
-        self,
-        *,
-        trainer: Literal["single_controller", "grpo", "ppo"],
-        algorithm: Literal["grpo", "ppo"],
-        megatron_enabled: bool,
-        on_policy_distillation: bool,
-    ) -> None:
-        """Validate the execution path before model construction."""
 
     def validate_loss_options(
         self,
@@ -365,29 +379,6 @@ class GroupTokenMeanReduction(ObjectiveReduction):
     token_normalized: ClassVar[bool] = False
     extra_fields: ClassVar[tuple[str, ...]] = (GROUP_TOKEN_MEAN_WEIGHT,)
 
-    def validate_setup(
-        self,
-        *,
-        trainer: Literal["single_controller", "grpo", "ppo"],
-        algorithm: Literal["grpo", "ppo"],
-        megatron_enabled: bool,
-        on_policy_distillation: bool,
-    ) -> None:
-        """Accept only SingleController GRPO on Megatron without OPD.
-
-        The synchronous train() path never supplies the group denominator.
-        """
-        if (
-            trainer != "single_controller"
-            or algorithm != "grpo"
-            or not megatron_enabled
-            or on_policy_distillation
-        ):
-            raise ValueError(
-                "group_token_mean requires SingleController GRPO with "
-                "on_policy_distillation.enabled=false and policy.megatron_cfg.enabled=true."
-            )
-
     def validate_loss_options(
         self,
         *,
@@ -529,6 +520,11 @@ class LossFunction(Protocol):
     optional: split-API trainers fall back to the objective denominator for
     metrics (or losses) that do not advertise. Survivor rescaling requires
     every returned metric to be listed.
+
+    Losses may also expose ``row_output_kinds: dict[str, RowOutputKind]``, the
+    per-row outputs they return under ``ROW_OUTPUTS_KEY``. The single
+    controller writes them back and dumps exactly these columns; a loss without
+    the attribute returns none.
     """
 
     loss_type: LossType
