@@ -282,6 +282,10 @@ Replay recovery is supported by all built-in samplers: `in_order`, `weight_fifo`
 
 [Forest-training runs](/guides/context-compaction) recover the same way and need no extra settings.
 
+With full-batch `weight_fifo` and token capture disabled, unfinished prompts restart on the restored policy.
+If an older weight version in the staleness window has too few groups to fill its last batch, SC keeps its complete batches and regenerates the remaining prompts on the restored policy.
+For example, with two prompts per step and three completed groups from the previous version, SC keeps the first two groups and regenerates the third.
+
 Restart does not resume a Gym tool call that was in progress, and it does not guarantee that external side effects happen exactly once. In token-capture runs, if Gym reports capture writes it could not confirm, the run stops instead of retrying, so no uncertain write is cleared or repeated.
 
 Every Megatron training resume (all algorithms, not only forest training) loads the saved RNG when the parallel layout supports it, and preserves it through reference-model and wrapper setup. Changing `seed` before a resume no longer reseeds the restored Megatron RNG. Fresh runs and PEFT warm starts are unchanged.
