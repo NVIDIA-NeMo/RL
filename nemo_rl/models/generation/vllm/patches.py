@@ -15,6 +15,7 @@
 import asyncio
 import functools
 import importlib.metadata
+import inspect
 import json
 import os
 import time
@@ -227,6 +228,26 @@ def _patch_vllm_compile_cache_per_device(logger) -> None:
                 )
             write_back(content.replace(old_snippet, new_snippet, 1))
     logger.info("Patched vLLM to keep one compile cache folder per GPU.")
+
+
+def disable_draft_lm_head_sharing() -> None:
+    """Keep EAGLE's refitted head private before vLLM captures CUDA graphs."""
+    from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
+
+    installed = importlib.metadata.version("vllm")
+    share = eagle_utils.share_target_lm_head
+    if (
+        isinstance(share, functools.partial)
+        and share.keywords.get("can_share") is False
+    ):
+        return
+    if Version(installed).release[:2] != (0, 35) or tuple(
+        inspect.signature(share).parameters
+    ) != ("draft_model", "target_lm_head", "quantization", "can_share"):
+        raise RuntimeError(
+            f"Recheck EAGLE head sharing for vLLM {installed}. Expected vLLM 0.35.x with can_share."
+        )
+    eagle_utils.share_target_lm_head = functools.partial(share, can_share=False)
 
 
 def _patch_vllm_llama_eagle3_own_lm_head(logger) -> None:

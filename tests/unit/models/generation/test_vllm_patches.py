@@ -1466,3 +1466,27 @@ def test_packed_capture_refuses_an_unchecked_vllm(
             processor, lambda: True, history_factory=PackedSelectedLogprobs
         )
     assert processor.add_request is original_add
+
+
+@pytest.mark.vllm
+def test_disable_draft_lm_head_sharing_keeps_embed_sharing(monkeypatch):
+    from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
+
+    share = eagle_utils.share_target_lm_head
+    monkeypatch.setattr(eagle_utils, "share_target_lm_head", share)
+    patches.disable_draft_lm_head_sharing()
+    installed = eagle_utils.share_target_lm_head
+    patches.disable_draft_lm_head_sharing()
+    assert eagle_utils.share_target_lm_head is installed
+    for owns_head in (False, True):
+        target = torch.nn.Linear(2, 3)
+        before = target.weight.detach().clone()
+        draft = SimpleNamespace(
+            lm_head=torch.nn.Linear(2, 3), has_own_lm_head=owns_head
+        )
+        draft.lm_head.load_state_dict(target.state_dict())
+        assert installed(draft, target, quantization=None) is None
+        with torch.no_grad():
+            draft.lm_head.weight.add_(1)
+        torch.testing.assert_close(target.weight, before)
+        assert eagle_utils._should_share(draft, "has_own_embed_tokens", None, None)

@@ -38,7 +38,6 @@ from nemo_rl.models.generation.vllm.draft_utils import (
     _draft_owns_speculator,
     _is_full_draft_stream,
     _validate_draft_refit_info,
-    disable_draft_lm_head_sharing,
     disable_draft_module_sharing,
 )
 from nemo_rl.models.generation.vllm.lora_utils import (
@@ -48,6 +47,7 @@ from nemo_rl.models.generation.vllm.lora_utils import (
     native_lora_refit_settings,
 )
 from nemo_rl.models.generation.vllm.patches import (
+    disable_draft_lm_head_sharing,
     finalize_radio_layerscale_loading,
     prefetch_radio_checkpoint_index,
     radio_layerscale_full_reload,

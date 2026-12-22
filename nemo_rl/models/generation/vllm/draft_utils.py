@@ -95,22 +95,11 @@ def draft_lm_head_sharing_disable_required(config: Mapping[str, Any]) -> bool:
     if spec_cfg is None:
         return False
     return (
-        spec_cfg.get("method") == "eagle3"
+        # vLLM may infer EAGLE-3 from the model name after worker setup.
+        spec_cfg.get("method") in (None, "eagle3")
         and bool(config.get("_draft_weights_from_refit"))
         and not config.get("_draft_full_refit")
     )
-
-
-def disable_draft_lm_head_sharing() -> None:
-    """Prevent refit from overwriting the policy head through a vLLM alias."""
-    from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
-
-    should_share = eagle_utils._should_share
-
-    def _share_all_but_lm_head(eagle: Any, flag: str, draft: Any, target: Any) -> bool:
-        return flag != "has_own_lm_head" and should_share(eagle, flag, draft, target)
-
-    eagle_utils._should_share = _share_all_but_lm_head
 
 
 # Incoming draft stream keys each drafter's loader intentionally skips. They

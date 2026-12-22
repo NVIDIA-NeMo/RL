@@ -5078,31 +5078,6 @@ def test_disable_draft_module_sharing_forces_ownership(monkeypatch):
         assert module._should_share(None, "has_own_embed_tokens", None, None) is False
 
 
-@pytest.mark.vllm
-def test_disable_draft_lm_head_sharing_keeps_embed_sharing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Exercise the pinned loader only in the vLLM test environment.
-    from vllm.v1.worker.gpu.spec_decode.eagle import utils as eagle_utils
-
-    from nemo_rl.models.generation.vllm.draft_utils import disable_draft_lm_head_sharing
-
-    monkeypatch.setattr(eagle_utils, "_should_share", eagle_utils._should_share)
-    disable_draft_lm_head_sharing()
-
-    own_head = torch.nn.Linear(2, 3)
-    target_head = torch.nn.Linear(2, 3)
-    target_head.load_state_dict(own_head.state_dict())
-    for owns_head in (False, True):
-        draft = SimpleNamespace(lm_head=own_head, has_own_lm_head=owns_head)
-        assert (
-            eagle_utils.share_target_lm_head(draft, target_head, quantization=None)
-            is None
-        )
-        assert draft.lm_head is own_head
-        assert eagle_utils._should_share(draft, "has_own_embed_tokens", None, None)
-
-
 class _FakeHfToVllmMapper:
     """Stands in for vLLM's WeightsMapper: only `_map_name` is consulted."""
 
