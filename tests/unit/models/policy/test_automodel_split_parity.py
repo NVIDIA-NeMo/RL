@@ -31,6 +31,7 @@ import pytest
 import ray
 import torch
 from torch.distributed.tensor import DTensor
+from transformers import AutoConfig
 
 pytest.importorskip("nemo_automodel")
 
@@ -105,6 +106,7 @@ def _make_policy(
     sequence_length_round: int = 4,
     optimizer: PytorchOptimizerConfig | None = None,
     lora_targets: tuple[str, ...] = (),
+    router_replay: bool = False,
     donor: Path | None = None,
     resume: Path | None = None,
 ) -> tuple[Policy, RayVirtualCluster]:
@@ -124,6 +126,9 @@ def _make_policy(
     )
     if optimizer is not None:
         config["optimizer"] = optimizer
+    if router_replay:
+        config["router_replay"] = {"enabled": True}
+        config["generation"].update(backend="vllm", vllm_cfg={})
     automodel_cfg = config["automodel_cfg"]
     if pipeline_parallel_size > 1:
         automodel_cfg["pipeline_parallel_size"] = pipeline_parallel_size
@@ -239,9 +244,10 @@ def _make_grpo_batch(
 
 
 def _logprob_inputs(data: BatchedDataDict) -> BatchedDataDict:
-    return BatchedDataDict(
-        {key: data[key] for key in ("input_ids", "input_lengths", "attention_mask")}
-    )
+    keys = ["input_ids", "input_lengths", "attention_mask"]
+    if "routed_experts" in data:
+        keys.append("routed_experts")
+    return BatchedDataDict({key: data[key] for key in keys})
 
 
 def _add_logprobs(policy: Policy, data: BatchedDataDict) -> None:
@@ -778,6 +784,7 @@ def test_full_batch_split_cp2_matches_cp1(
         )
     )
     case = f"ep{expert_parallel_size}"
+    router_replay = expert_parallel_size > 1 and bool(lora_targets)
 
     policy, cluster = _make_policy(
         model_path,
@@ -786,9 +793,21 @@ def test_full_batch_split_cp2_matches_cp1(
         logprob_chunk_size=None,
         context_parallel_size=1,
         lora_targets=lora_targets,
+        router_replay=router_replay,
     )
     data = _make_grpo_batch(policy.cfg["train_global_batch_size"])
     try:
+        if router_replay:
+            # BF16 roundoff can flip top-k across CP layouts. Share expert IDs
+            # while each policy still computes its own routing weights.
+            config = AutoConfig.from_pretrained(model_path)
+            scores = torch.rand(
+                *data["input_ids"].shape,
+                config.num_hidden_layers,
+                config.num_experts,
+                generator=torch.Generator().manual_seed(731),
+            )
+            data["routed_experts"] = scores.topk(config.num_experts_per_tok).indices
         adapter = _save_initial_adapter(policy, tmp_path)
         _add_logprobs(policy, data)
         cp1_results = _run_split(policy, data)
@@ -803,6 +822,7 @@ def test_full_batch_split_cp2_matches_cp1(
         logprob_chunk_size=16,
         context_parallel_size=2,
         lora_targets=lora_targets,
+        router_replay=router_replay,
         donor=adapter,
     )
     try:
