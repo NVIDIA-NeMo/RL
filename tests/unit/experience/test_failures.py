@@ -523,12 +523,17 @@ class TestGymFailureRowsKeepTheirRow:
         )
         assert type(failure) is expected
 
+    # agent_run_error is also the class of Gym's own row for a /run that failed; the
+    # flat reply differs by stating _ng_failure_terminal without an HTTP status.
+    @pytest.mark.parametrize(
+        "failure_kind", ["provider_credentials_rejected", "agent_run_error"]
+    )
     @pytest.mark.parametrize(
         ("terminal", "expected"),
         [(True, RolloutDataFailure), (False, GymTransportError)],
     )
     def test_a_failure_reply_built_by_gym_maps_like_the_hand_built_one(
-        self, terminal, expected
+        self, terminal, expected, failure_kind
     ):
         """Fail if Gym's single_agent_turn_legacy failure reply stops mapping here."""
         from environment_servers.single_agent_turn_legacy.app import (
@@ -546,7 +551,7 @@ class TestGymFailureRowsKeepTheirRow:
             failure=SingleAgentTurnFailure(
                 failure_reason="model request refused with HTTP 401",
                 terminal=terminal,
-                failure_kind="provider_credentials_rejected",
+                failure_kind=failure_kind,
             ),
         )
         # _legacy_result reads only config.agent_server.name from self.
