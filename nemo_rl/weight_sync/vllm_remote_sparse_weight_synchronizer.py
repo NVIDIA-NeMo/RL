@@ -22,6 +22,7 @@ from typing import Any
 
 import ray
 
+from nemo_rl.components.local import generator_api
 from nemo_rl.utils.timer import Timer
 from nemo_rl.utils.weight_transfer_http import (
     G_VLLM_REFIT_FLUSH_PATH,
@@ -52,7 +53,9 @@ class VllmRemoteSparseWeightSynchronizer(WeightSynchronizer):
         baseline_init_refs: list[Any] | None = None,
     ) -> None:
         self._policy = policy
-        self._generation = generation
+        # The generator's half (receiver setup, readiness) goes through its role API,
+        # so the generator may be in this process or served by another job.
+        self._generator = generator_api(generation)
         self._transport = transport
         self._api_key_env_var = api_key_env_var
         self._request_timeout_s = request_timeout_s
@@ -88,7 +91,7 @@ class VllmRemoteSparseWeightSynchronizer(WeightSynchronizer):
             if self._baseline_commit_refs:
                 ray.get(self._baseline_commit_refs)
                 self._baseline_commit_refs.clear()
-            if not self._generation.invalidate_kv_cache():
+            if not self._generator.prepare_delta_update():
                 raise RuntimeError(
                     f"vLLM KV cache invalidation failed before {self._transport} "
                     "weight update."
@@ -253,16 +256,6 @@ class VllmRemoteSparseWeightSynchronizer(WeightSynchronizer):
             shard_rank=list(range(count)),
         )
 
-    def _run_generation_workers(self, method_name: str, **kwargs: Any) -> list[Any]:
-        workers = self._generation.worker_group
-        return ray.get(
-            workers.run_all_workers_single_data(
-                method_name,
-                run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
-                **kwargs,
-            )
-        )
-
     def _request_receivers(
         self,
         path: str,
@@ -302,27 +295,16 @@ class VllmRemoteSparseWeightSynchronizer(WeightSynchronizer):
             self._baseline_init_refs = self.start_baseline(
                 self._policy, self._transport
             )
-        self._refit_urls = [
-            url
-            for url in self._run_generation_workers("report_refit_server_base_url")
-            if url
-        ]
-        self._targets = self._refit_urls
-        if self._transport == "zmq":
-            self._targets = [
-                address
-                for address in self._run_generation_workers(
-                    "start_zmq_sparse_refit_relay"
-                )
-                if address
-            ]
+        receivers = self._generator.start_delta_receivers(self._transport)
+        self._refit_urls = list(receivers["receiver_urls"])
+        self._targets = (
+            list(receivers["relay_addresses"])
+            if self._transport == "zmq"
+            else self._refit_urls
+        )
         if not self._refit_urls or not self._targets:
             raise ValueError(
                 f"vLLM {self._transport} sparse refit endpoints are missing."
-            )
-        if self._transport == "zmq":
-            self._run_generation_workers(
-                "configure_zmq_sparse_refit_relay", relay_addresses=self._targets
             )
         state_dict_info = self._merge_refit_info(
             ray.get(list(self._baseline_init_refs))
@@ -349,8 +331,7 @@ class VllmRemoteSparseWeightSynchronizer(WeightSynchronizer):
     def shutdown(self) -> None:
         for ref in self._baseline_init_refs + self._baseline_commit_refs:
             ray.cancel(ref, force=False)
-        if self._transport == "zmq":
-            self._run_generation_workers("stop_zmq_sparse_refit_relay")
+        self._generator.stop_delta_receivers()
         self._baseline_init_refs.clear()
         self._baseline_commit_refs.clear()
         self._refit_urls.clear()

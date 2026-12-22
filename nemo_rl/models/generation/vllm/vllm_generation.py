@@ -226,7 +226,13 @@ class _TokenCaptureSetup:
 class VllmGeneration(GenerationInterface):
     # Optional GeneratorAPI capabilities (nemo_rl.components.api) this backend
     # implements; the client returns the declared fallback for the rest.
-    GENERATOR_CAPABILITIES: tuple[str, ...] = ("token_capture", "collective_weights")
+    GENERATOR_CAPABILITIES: tuple[str, ...] = (
+        "token_capture",
+        "collective_weights",
+        "delta_weights",
+    )
+    # The sparse refit transport whose receivers start_delta_receivers set up.
+    _delta_transport: Optional[str] = None
 
     # Dynamo serving (policy.generation.dynamo): __init__ starts etcd, NATS and
     # the frontends; each engine registers itself once its AsyncLLM runs. Class
@@ -2258,6 +2264,52 @@ class VllmGeneration(GenerationInterface):
         except Exception as e:
             print(f"Error invalidating vLLM caches: {e}")
             return False
+
+    def start_delta_receivers(self, transport: str) -> dict[str, list[str]]:
+        """GeneratorAPI: get the sparse refit receivers ready for ``transport``.
+
+        Every engine serves a receiver on its HTTP server. For ZeroMQ, each also
+        starts a relay, and the relays learn about each other so a payload crosses
+        to this deployment once and is passed on inside it.
+        """
+        receiver_urls = [
+            url
+            for url in self._run_refit_receivers("report_refit_server_base_url")
+            if url
+        ]
+        relay_addresses: list[str] = []
+        if transport == "zmq":
+            relay_addresses = [
+                address
+                for address in self._run_refit_receivers("start_zmq_sparse_refit_relay")
+                if address
+            ]
+            if relay_addresses:
+                self._run_refit_receivers(
+                    "configure_zmq_sparse_refit_relay", relay_addresses=relay_addresses
+                )
+        self._delta_transport = transport
+        return {"receiver_urls": receiver_urls, "relay_addresses": relay_addresses}
+
+    def prepare_delta_update(self) -> bool:
+        """GeneratorAPI: drop reusable KV state before weights are patched in place."""
+        return self.invalidate_kv_cache()
+
+    def stop_delta_receivers(self) -> None:
+        """GeneratorAPI: stop the ZeroMQ relays ``start_delta_receivers`` started."""
+        if self._delta_transport == "zmq":
+            self._run_refit_receivers("stop_zmq_sparse_refit_relay")
+        self._delta_transport = None
+
+    def _run_refit_receivers(self, method_name: str, **kwargs: Any) -> list[Any]:
+        """Run a sparse refit receiver method once per engine and wait for it."""
+        return ray.get(
+            self.worker_group.run_all_workers_single_data(
+                method_name,
+                run_rank_0_only_axes=["tensor_parallel", "pipeline_parallel"],
+                **kwargs,
+            )
+        )
 
     def pause_generation_for_refit(
         self, *, clear_cache: bool, timeout_s: Optional[float] = None
