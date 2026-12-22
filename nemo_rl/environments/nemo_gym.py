@@ -627,8 +627,8 @@ def _gym_failure_row_error(
     ``run_examples(route_failures_to_sidecar=True)`` resolves a failed ``/run`` to its
     row plus ``_ng_failure_*`` fields instead of an exception that carries no row. That
     is what lets an ``admission_closed`` refusal name the row it refused while the rest
-    of the batch keeps streaming. An environment server's failed episode is data when
-    Gym marks it terminal and is re-sent otherwise. Every other failure maps to what
+    of the batch keeps streaming. A reply that reports a failed episode is data when
+    it is marked terminal and is re-sent otherwise. Every other failure maps to what
     :func:`_typed_gym_failure` returns for the same error status, and one without an
     error status, including a reply whose body broke off, is transport-shaped unless
     the reply arrived but was not JSON.
@@ -669,9 +669,8 @@ def _gym_failure_row_error(
             f"NeMo-Gym refused /run while a checkpoint has admission closed: {body}",
             row["_rowidx"],
         )
-    # A reply that reports a failed episode: the class environment_server_failed, a
-    # class outside Gym's no-result classes, or _ng_failure_terminal without an HTTP
-    # status.
+    # A reply that reports a failed episode: class environment_server_failed, a class
+    # outside Gym's no-result classes, or _ng_failure_terminal without an HTTP status.
     if (
         failure_class == ENVIRONMENT_SERVER_FAILURE_CLASS
         or failure_class not in _NO_RESULT_FAILURE_CLASSES
