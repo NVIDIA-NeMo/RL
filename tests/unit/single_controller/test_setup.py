@@ -1598,6 +1598,23 @@ class TestSetup:
         patched_factories["_build_generation"].assert_called_once()
         patched_factories["_build_trainer"].assert_called_once()
 
+    def test_automodel_merged_lora_setup(
+        self, patched_factories: dict[str, MagicMock]
+    ) -> None:
+        mc = _make_master_config()
+        mc.policy["dynamic_batching"]["enabled"] = False
+        mc.policy["train_micro_batch_size"] = 1
+        mc.policy["automodel_cfg"] = {
+            "enabled": True,
+            "pipeline_parallel_size": 1,
+            "lora_cfg": {"enabled": True},
+        }
+        mc.policy["generation"]["lora_refit_mode"] = "merged"
+        setup_single_controller(mc, MagicMock(pad_token_id=0))
+        patched_factories["fake_policy"].run_all_workers_single_data.assert_any_call(
+            "validate_sc_lora"
+        )
+
     def test_accepts_null_legacy_async_grpo(self):
         mc = _make_master_config(megatron_enabled=True)
         mc.grpo.async_grpo = None
