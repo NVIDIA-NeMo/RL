@@ -58,7 +58,7 @@ A run without chat starts none. Per call:
 
 1. the pool renders it with the native server's render step (`_render_chat_call`, shared with `vllm/chat_server.py`), including the token-capture decision for a Gym candidate, the history render the splice cuts against, and `reasoning_ended`, read from the template's render and never from a spliced prompt;
 2. the chat engine checks on-policy sampling (`on_policy_sampling`, shared with the native route), reads a token-in prefix from TQ through a read-only client, splices it in with the model's turn-end tokens, and clamps the output budget (`prepare_prompt` in `vllm/prompt_and_capture.py`, shared with the native server);
-3. the final token IDs go through the KV router to one engine, whose adapter runs the native server's `start_capture` and `save_capture`;
+3. the final token IDs go through the KV router to one engine, whose adapter runs the native server's `start_capture` and `save_capture`. A call with media also tells the router which media items each whole block of the prompt holds (`mm_routing_info`) and sends the engine the key vLLM gets for each item (`router_media_key`), the form Dynamo reads a media ID from on a KV event, so the router hashes a block of the request and the engine's event for that block alike;
 4. the pool builds the reply with vLLM's own response builder and parsers, through the same reply fixes for restored calls as the native server.
 
 A call that is refused or fails is answered through one map on both paths (`error_reply` in `vllm/prompt_and_capture.py`): the status, the error body, the reason its capture is failed with, and whether Gym is told the capture call was refused before it was staged.
@@ -89,7 +89,9 @@ What a Dynamo upgrade has to re-check:
 - the request fields of Dynamo's preprocessed request, and `extra_args` reaching the engine;
 - the custom chat processor contract: `--dyn-chat-processor`, its config, and the `chat_engine_factory` the provider returns;
 - the route extension contract: `--frontend-route-extension`, `FrontendRoute`, and the `body`, `headers` and `runtime` of the context a handler receives;
+- the KV router renewing a call in its books on every item that carries output tokens (`DYN_ROUTER_ACTIVE_REQUEST_EXPIRY_SECS`), which is why a NeMo-Gym call is answered in pieces;
 - the `vllm.general_plugins` entry point ai-dynamo installs: vLLM loads and calls it in every vLLM engine and worker process, native runs included, and does not catch an error the call raises. Today it is `dynamo.vllm.nixl_telemetry`, which imports no vLLM and acts only when `NIXL_TELEMETRY_ENABLE` is set to a false value (it then removes that variable and `NIXL_TELEMETRY_DIR` and sets `NIXL_TELEMETRY_EXPORTER=NOP`). With the pinned `nixl` 1.5.2 that changes one log line; re-check it when `nixl` moves;
+- where the KV router reads a media item's ID: `mm_routing_info` on the request, and the extra keys of vLLM's KV events in the form `router_media_key` copies (`test_dynamo_chat_engine.py` compares that form with Dynamo's own);
 - the Python chat request the hook receives, its `nvext` and annotation fields, and `EngineConfig.runtime_data` reaching the frontend.
 
 The one vLLM↔Dynamo wire coupling is vLLM's KV-event msgpack, which Dynamo's router decodes. A change there degrades routing, not serving. The managed runtime logs the router's applied-event counts at shutdown, and the Dynamo functional overlays fail if the engines published events but none were applied (`tests/functional/check_dynamo_overlay.sh`).

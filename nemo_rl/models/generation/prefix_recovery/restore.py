@@ -451,8 +451,12 @@ def restore_reply_text(
     prefix_token_ids: Sequence[int],
     engine_prompt_token_ids: Sequence[int],
     tokenizer: Any,
+    default_skip_special_tokens: bool = True,
 ) -> None:
     """Prepend a resumed call's restored text to its final output's text.
+
+    ``default_skip_special_tokens`` is the server's default for a request that
+    leaves ``skip_special_tokens`` unset, as vLLM resolves it.
 
     The engine already detokenized the tail with the request's settings and
     stripped EOS and any matched stop string from it. Re-decoding the whole
@@ -489,7 +493,12 @@ def restore_reply_text(
         include_stop_str_in_output=bool(
             getattr(request, "include_stop_str_in_output", False)
         ),
-        skip_special_tokens=getattr(request, "skip_special_tokens", True),
+        # The request field is None when unset; vLLM 0.35's decoder rejects None.
+        skip_special_tokens=(
+            default_skip_special_tokens
+            if getattr(request, "skip_special_tokens", None) is None
+            else request.skip_special_tokens
+        ),
         spaces_between_special_tokens=getattr(
             request, "spaces_between_special_tokens", True
         ),

@@ -23,8 +23,10 @@ where vLLM is installed.
 
 import asyncio
 import copy
+import functools
 import logging
 import secrets
+import time
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -71,7 +73,11 @@ from nemo_rl.models.generation.capture_context import (
     resolve_capture_input,
 )
 from nemo_rl.models.generation.gym_call import GymCallResult, GymRequestFields
-from nemo_rl.models.generation.openai_server_utils import turn_end_token_ids
+from nemo_rl.models.generation.openai_server_utils import (
+    ThinkTagIds,
+    thinking_marker_ids,
+    turn_end_token_ids,
+)
 from nemo_rl.models.generation.prefix_recovery.restore import (
     _full_generator_signature,
     _RestoredPrefixTerminal,
@@ -82,6 +88,7 @@ from nemo_rl.models.generation.prefix_recovery.restore import (
 from nemo_rl.models.generation.vllm.captured_chat_logprobs import (
     CapturedChatLogprobsMixin,
 )
+from nemo_rl.models.generation.vllm.config import aged_turn_priority
 from nemo_rl.models.generation.vllm.generation_cut_route import (
     register_generation_cut_route,
 )
@@ -157,6 +164,22 @@ class NeMoRLMeasureChatRequest(NeMoRLChatCompletionRequest):
 
     def build_tok_params(self, model_config: Any) -> Any:
         return replace(super().build_tok_params(model_config), max_total_tokens=None)
+
+
+def apply_scheduling_priority(request: Any, *, vllm_cfg: Mapping[str, Any]) -> None:
+    """Set the priority vLLM schedules a Gym call at, from the turn priority it brought.
+
+    With ``vllm_cfg.turn_priority_aging_s`` the priority is aged at the call's
+    arrival. The native route and the Dynamo engine adapter both call this, so a
+    call is scheduled the same way on either path.
+    """
+    aging_s = vllm_cfg.get("turn_priority_aging_s")
+    if aging_s is not None:
+        request.priority = aged_turn_priority(
+            request.priority,
+            aging_s=aging_s,
+            arrival_ms=time.time_ns() // 1_000_000,
+        )
 
 
 def chat_request_from_render(request: dict[str, Any]) -> NeMoRLChatCompletionRequest:
@@ -431,6 +454,8 @@ class NeMoRLOpenAIServingMixin:
     # OnlineRenderer.preprocess_chat (tool_parser/reasoning_parser were
     # folded into a single `parser`), so this override now applies via
     # the renderer subclass.
+    # vLLM 0.35 passes ``tok_params`` (None unless the caller built one);
+    # forwarding it lets vLLM build it after the budget change below.
     async def preprocess_chat(
         self,
         request,
@@ -442,6 +467,7 @@ class NeMoRLOpenAIServingMixin:
         parser=None,
         *,
         skip_mm_cache: bool = False,
+        tok_params=None,
     ):
         host = self._host
         admission = host._capture_admission(request)
@@ -460,6 +486,7 @@ class NeMoRLOpenAIServingMixin:
                 tool_dicts=tool_dicts,
                 parser=parser,
                 skip_mm_cache=skip_mm_cache,
+                tok_params=tok_params,
             ),
             admission=admission,
         )
@@ -469,6 +496,9 @@ class NeMoRLOpenAIServingMixin:
         plan = await prepare_prompt(
             rendered,
             resolve_prefix=host._resolve_admission_prefix,
+            run_blocking=functools.partial(
+                host._run_capture_io, host._capture_read_executor
+            ),
             turn_end_token_ids=turn_end_token_ids(
                 self._model_stop_token_ids, self.renderer.tokenizer
             ),
@@ -476,6 +506,7 @@ class NeMoRLOpenAIServingMixin:
             # /tokenize counts a prompt of any length, so only chat calls clamp.
             measure_only=not isinstance(request, NeMoRLChatCompletionRequest),
             tokenizer=self.renderer.tokenizer,
+            thinking_markers=self._thinking_markers,
         )
         await start_capture(
             host,
@@ -516,13 +547,19 @@ class RenderedChat:
 
 class NeMoRLOnlineRenderer(NeMoRLOpenAIServingMixin, OnlineRenderer):
     def __init__(
-        self, *args, host: Any, model_stop_token_ids: frozenset[int], **kwargs
+        self,
+        *args,
+        host: Any,
+        model_stop_token_ids: frozenset[int],
+        thinking_markers: ThinkTagIds | None,
+        **kwargs,
     ):
         super().__init__(*args, **kwargs)
         self._host = host
         # vLLM adds the generation config's EOS to every request's stop set
         # regardless of the configured stops, so a turn can end on either.
         self._model_stop_token_ids = model_stop_token_ids
+        self._thinking_markers = thinking_markers
 
 
 class FrontendRenderer(NeMoRLOpenAIServingMixin, OnlineRenderer):
@@ -562,6 +599,7 @@ class FrontendRenderer(NeMoRLOpenAIServingMixin, OnlineRenderer):
         parser=None,
         *,
         skip_mm_cache: bool = False,
+        tok_params=None,
     ):
         rendered = await self._render_chat_call(
             request,
@@ -573,6 +611,7 @@ class FrontendRenderer(NeMoRLOpenAIServingMixin, OnlineRenderer):
                 tool_dicts=tool_dicts,
                 parser=parser,
                 skip_mm_cache=True,
+                tok_params=tok_params,
             ),
             admission=request._frontend_admission,
         )
@@ -621,6 +660,9 @@ class ResumedCallReplyMixin:
                 prefix_token_ids=restored_token_ids,
                 engine_prompt_token_ids=request._restored_prompt_token_ids,
                 tokenizer=self.renderer.tokenizer,
+                default_skip_special_tokens=self.default_sampling_params.get(
+                    "skip_special_tokens", True
+                ),
             )
             yield final_res
 
@@ -897,6 +939,7 @@ def build_chat_server(
         **renderer_kwargs,
         host=host,
         model_stop_token_ids=model_stop_token_ids(model_config, cfg),
+        thinking_markers=thinking_marker_ids(engine_client.renderer.tokenizer),
     )
     serving_chat_kwargs.update(
         dict(
@@ -1024,6 +1067,7 @@ def register_routes(
                 )
                 for field, value in sampling.items():
                     setattr(request, field, value)
+            apply_scheduling_priority(request, vllm_cfg=generation_config["vllm_cfg"])
             generator = await openai_serving_chat.create_chat_completion(
                 request, raw_request
             )

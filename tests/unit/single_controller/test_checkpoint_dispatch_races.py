@@ -42,6 +42,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
+from torchdata.stateful_dataloader import StatefulDataLoader
 
 from nemo_rl.algorithms.async_utils.replay_buffer import (
     REPLAY_BUFFER_METADATA_FILENAME,
@@ -58,6 +59,7 @@ from nemo_rl.algorithms.single_controller import (
     SingleControllerActor,
 )
 from nemo_rl.data.collate_fn import rl_collate_fn
+from nemo_rl.data.dataloader import MultipleDataloaderWrapper
 from nemo_rl.data.interfaces import DatumSpec
 from nemo_rl.data_plane.adapters.noop import NoOpDataPlaneClient
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
@@ -542,6 +544,53 @@ def test_recovery_rehydration_accepts_an_identity_dict_collator() -> None:
     _run_rehydration(controller)
 
     assert ledger.get_group("rehydrate-7").prompt_payload["length"] == 99
+
+
+def test_recovery_rehydration_resolves_same_index_in_each_task() -> None:
+    controller, _ = _rehydration_controller(_identity_dict_collator)
+    prompts = {
+        task: {
+            **_reserve_prompt(0),
+            "task_name": task,
+            "message_log": [{"role": "user", "content": task}],
+        }
+        for task in ("short", "long")
+    }
+    source = RolloutRecoveryLedger()
+    for task, prompt in prompts.items():
+        _with_mutation_cut(
+            lambda cut, task=task, prompt=prompt: source.reserve_group(
+                cut,
+                group_id=task,
+                prompt_id="0",
+                prompt_payload=prompt,
+                expected_generations=2,
+                target_step=7,
+                start_weight_version=7,
+                admitted=True,
+            )
+        )
+    restored = RolloutRecoveryLedger()
+    _with_mutation_cut(lambda cut: restored.load_state_dict(cut, source.state_dict()))
+    controller._rollout_manager.recovery_ledger = restored
+    controller._dataloader = MultipleDataloaderWrapper(
+        expected_num_prompts=2,
+        data_config={
+            "custom_dataloader": "examples.custom_dataloader.custom_dataloader.example_custom_dataloader"
+        },
+        dataloaders={
+            task: StatefulDataLoader([prompt], collate_fn=rl_collate_fn)
+            for task, prompt in prompts.items()
+        },
+    )
+
+    _run_rehydration(controller)
+
+    for task in prompts:
+        restored_prompt = restored.get_group(task).prompt_payload
+        assert restored_prompt["idx"] == 0
+        assert restored_prompt["task_name"] == task
+        assert restored_prompt["message_log"][0]["content"] == task
 
 
 @pytest.mark.parametrize(
@@ -1185,6 +1234,7 @@ def test_recovery_replays_step_7_without_readmitting_the_batch(
                     for attempt in sibling["attempts"]:
                         attempt.pop("reward_checks", None)
                         attempt.pop("reward_log_context", None)
+                        attempt.pop("reward_components", None)
                         attempt.pop("logical_selection", None)
                         attempt.pop("gym_instance_id")
                         attempt.pop("gym_attempt")
@@ -1200,6 +1250,7 @@ def test_recovery_replays_step_7_without_readmitting_the_batch(
         controller = object.__new__(controller_cls)
         controller._rollout_runtime = RolloutRuntimeState()
         _init_recovery_telemetry(controller, train_steps=7)
+        controller._grpo_group_multiple = 1
         controller._sampler = sampler
         controller._rollout_manager = rollout_manager
         controller._master_config = SimpleNamespace(
@@ -1229,6 +1280,7 @@ def test_recovery_replays_step_7_without_readmitting_the_batch(
             collate_fn=rl_collate_fn,
         )
         controller._buffer = SimpleNamespace(
+            queue_recycle_enabled=False,
             count_for_target_step=lambda _target_step: 0,
             metadata_state_dict=lambda *, saved_capacity: {
                 "groups": [],
@@ -1367,6 +1419,7 @@ async def _turn_recovery_restart(
         collate_fn=rl_collate_fn,
     )
     controller._buffer = SimpleNamespace(
+        queue_recycle_enabled=False,
         count_for_target_step=lambda _target_step: 0,
         metadata_state_dict=lambda *, saved_capacity: {
             "groups": [],
@@ -1712,6 +1765,7 @@ def test_recovery_readmits_one_reserved_batch_only_once(tmp_path) -> None:
             }
         )
         controller._buffer = SimpleNamespace(
+            queue_recycle_enabled=False,
             count_for_target_step=lambda _target_step: 0,
             metadata_state_dict=lambda *, saved_capacity: {
                 "groups": [],
@@ -1879,11 +1933,13 @@ def test_recovery_load_does_not_require_every_unfinished_group_to_fit_at_once(
             }
         )
         controller._buffer = SimpleNamespace(
+            queue_recycle_enabled=False,
             metadata_state_dict=lambda *, saved_capacity: {
                 "groups": [{"group_id": f"canonical-{idx}"} for idx in range(3)],
                 "saved_capacity": saved_capacity,
-            }
+            },
         )
+        controller._sampler = _CountingInOrderSampler()
 
         # Three canonical groups plus two unfinished groups exceed capacity four,
         # but only the canonical groups occupy slots at restore time. Recovery is

@@ -81,7 +81,7 @@ uv run --no-sync examples/nemo_gym/prepare_video_dataset.py convert \
 
 # SingleController requires disaggregated generation. One frozen-decoder model
 # fits on each GB200, so split the two visible GPUs 1 trainer + 1 generator.
-uv run --no-sync python examples/run_grpo_single_controller.py \
+uv run --no-sync python examples/run_single_controller.py \
     --config examples/configs/recipes/vlm/vlm_grpo-nemotron-omni-30ba3b-16n8g-megatron-tp4ep4-async-gym-video.v1.yaml \
     cluster.num_nodes=1 \
     cluster.gpus_per_node=2 \
