@@ -487,6 +487,31 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             suggestion="use GRPO with direct, non-colocated vLLM generation or disable validation.",
         )
 
+    if backend == "sglang" and config.loss_fn.score_centering:
+        if not megatron_enabled:
+            raise_unsupported_feature(
+                feature="SGLang score centering",
+                condition="training without Megatron",
+                suggestion="use a Megatron policy or async vLLM generation.",
+            )
+        # SGLang treats -1 as unfiltered sampling and cannot replay filters.
+        if generation["top_k"] not in (None, -1) or generation["top_p"] not in (
+            None,
+            1.0,
+        ):
+            raise_unsupported_feature(
+                feature="SGLang score centering",
+                condition="using top-k/top-p sampling",
+                suggestion="set policy.generation.top_k=null and policy.generation.top_p=1.0 and disable sampler replay.",
+            )
+        # SGLang turns temperatures below 1e-6 into greedy decoding.
+        if generation["temperature"] < 1e-6 or generation.get("bad_words"):
+            raise_unsupported_feature(
+                feature="SGLang score centering",
+                condition="using greedy sampling or bad_words",
+                suggestion="use temperature >= 1e-6 and no bad_words.",
+            )
+
     if (
         generation.get("dynamo")
         and generation.get("top_logprobs")

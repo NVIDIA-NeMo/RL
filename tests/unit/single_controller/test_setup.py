@@ -1197,6 +1197,89 @@ def test_gym_top_logprobs_requires_capture():
     validate_single_controller_config(mc)
 
 
+def test_native_sglang_score_centering(patched_factories) -> None:
+    mc = _make_master_config(
+        backend="sglang",
+        megatron_enabled=True,
+        loss_cfg=ClippedPGLossConfig(score_centering=True),
+    )
+    generation = mc.policy["generation"]
+    del generation["vllm_cfg"]
+    generation.update(top_logprobs=4, temperature=0.7, top_p=1.0, top_k=None)
+    check_single_controller(mc)
+    validate_single_controller_config(mc)
+    with patch.object(sc_setup_mod.ray, "remote"):
+        args, _ = setup_single_controller(mc, MagicMock(pad_token_id=0))
+    assert "vllm_kwargs" not in generation
+    patched_factories["fake_gen"].setup_native_sampler_staging.assert_called_once_with(
+        dp_cfg=mc.data_plane,
+        dp_client=args.dp_client,
+        staging_partition="rollout_staging",
+    )
+    patched_factories["fake_gen"].setup_token_capture.assert_not_called()
+
+
+@pytest.mark.parametrize("overrides", [{"temperature": 1e-7}, {"bad_words": ["x"]}])
+def test_sglang_score_centering_rejects_unsupported_sampling(overrides: dict) -> None:
+    mc = _make_master_config(
+        backend="sglang",
+        megatron_enabled=True,
+        loss_cfg=ClippedPGLossConfig(score_centering=True),
+    )
+    generation = mc.policy["generation"]
+    generation.update(top_logprobs=4, temperature=1.0, top_p=1.0, top_k=None)
+    generation.update(overrides)
+    with pytest.raises(ValueError, match="SGLang score centering"):
+        check_single_controller(mc)
+
+
+@pytest.mark.parametrize(
+    "overrides", [{"top_k": 0}, {"top_k": -2}, {"top_k": 4}, {"top_p": 0.9}]
+)
+def test_sglang_score_centering_suggests_unfiltered_sampling(overrides: dict) -> None:
+    mc = _make_master_config(
+        backend="sglang",
+        megatron_enabled=True,
+        loss_cfg=ClippedPGLossConfig(score_centering=True),
+    )
+    generation = mc.policy["generation"]
+    generation.update(top_logprobs=4, temperature=1.0, top_p=1.0, top_k=None)
+    generation.update(overrides)
+    with pytest.raises(ValueError, match=r"top_k=null.*top_p=1\.0"):
+        check_single_controller(mc)
+
+
+@pytest.mark.parametrize("replay", [True, False])
+def test_sglang_score_centering_rejects_filters(replay: bool) -> None:
+    mc = _make_master_config(
+        backend="sglang",
+        megatron_enabled=True,
+        loss_cfg=ClippedPGLossConfig(score_centering=True),
+    )
+    mc.policy["generation"].update(
+        top_logprobs=4,
+        temperature=1.0,
+        top_p=1.0,
+        top_k=4,
+        sampler_replay=SamplerReplayConfig(enabled=replay),
+    )
+    with pytest.raises(ValueError, match="sampler replay" if replay else "top-k/top-p"):
+        validate_single_controller_config(mc)
+
+
+def test_sglang_score_centering_requires_megatron() -> None:
+    mc = _make_master_config(
+        backend="sglang",
+        megatron_enabled=False,
+        loss_cfg=ClippedPGLossConfig(score_centering=True),
+    )
+    mc.policy["generation"].update(
+        top_logprobs=4, temperature=1.0, top_p=1.0, top_k=None
+    )
+    with pytest.raises(ValueError, match="SGLang score centering"):
+        check_single_controller(mc)
+
+
 def test_native_top_logprobs_rejects_dynamo():
     mc = _make_master_config(loss_cfg=ClippedPGLossConfig(score_centering=True))
     mc.policy["generation"].update(dynamo=True, top_logprobs=4)
@@ -7524,7 +7607,9 @@ def test_native_top_logprobs_only_stages_sampler_fields(
     assert set(SAMPLER_TOPK_FIELDS) <= partitions["rollout_data"]
     assert partitions["rollout_staging"] == set(SAMPLER_TOPK_FIELDS)
     patched_factories["fake_gen"].setup_native_sampler_staging.assert_called_once_with(
-        mc.data_plane, "rollout_staging"
+        dp_cfg=mc.data_plane,
+        dp_client=actor_args.dp_client,
+        staging_partition="rollout_staging",
     )
     patched_factories["fake_gen"].setup_token_capture.assert_not_called()
     assert not actor_args.finalizer_actors

@@ -37,6 +37,7 @@ digest-covered; the finalizer checks their shape against the generated length.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -416,6 +417,29 @@ def _call_dp(dp_client: Any, method_name: str, **kwargs: Any) -> Any:
     if remote is not None:
         return ray.get(remote(**kwargs))
     return method(**kwargs)
+
+
+async def stage_sampler_topk(
+    store: TQStagingStore, key: str, sampler_topk: tuple[torch.Tensor, torch.Tensor]
+) -> None:
+    """Publish one native rollout turn before its staging key can be cleared."""
+    columns = {
+        field: tensor.unsqueeze(0)
+        for field, tensor in zip(SAMPLER_TOPK_FIELDS, sampler_topk, strict=True)
+    }
+    # Finish the PUT before the dispatcher lets the controller clear this key.
+    write = asyncio.create_task(asyncio.to_thread(store.put, key, columns))
+    try:
+        await asyncio.shield(write)
+    except asyncio.CancelledError:
+        # A sibling can cancel this turn again while the PUT runs in a thread.
+        while not write.done():
+            try:
+                await asyncio.shield(write)
+            except asyncio.CancelledError:
+                continue
+        write.result()
+        raise
 
 
 class TQStagingStore:

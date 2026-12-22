@@ -1,5 +1,5 @@
 #!/bin/bash
-# SC training smoke with SGLang generation: examples/run_single_controller.py on
+# Native score centering with SGLang generation: examples/run_single_controller.py on
 # examples/configs/grpo_math_1B_sglang_single_controller.yaml (Megatron trainer on one
 # GPU, one SGLang engine on the other). Same shape and metric gates as
 # grpo_dp_single_controller.sh, plus the logprob gate of the legacy
@@ -29,6 +29,7 @@ uv run --group test coverage run -a --data-file=$PROJECT_ROOT/tests/.coverage --
     $SC_ENTRYPOINT \
     --config $PROJECT_ROOT/examples/configs/grpo_math_1B_sglang_single_controller.yaml \
     policy.model_name=Qwen/Qwen3-0.6B \
+    loss_fn.score_centering=true policy.generation.top_logprobs=16 \
     grpo.num_prompts_per_step=2 \
     grpo.num_generations_per_prompt=4 \
     grpo.seq_logprob_error_threshold=1000 \
@@ -56,6 +57,10 @@ if [[ "${RUN_CONVERGENCE_CHECKS:-1}" == "1" ]]; then
     uv run tests/json_dump_tb_logs.py $LOG_DIR --output_path $JSON_METRICS
 
     uv run tests/check_metrics.py $JSON_METRICS \
+        'len(data["train/score_centering_head_mass"]) == 2' \
+        'all_finite(data["train/score_centering_head_mass"])' \
+        'min(data["train/score_centering_head_mass"]) > 0' \
+        'max(data["train/score_centering_head_mass"]) <= 1.0001' \
         'max(data["train/token_mult_prob_error"]) < 1.05' \
         'max(data["train/num_masked_seqs_by_logprob_error"]) == 0' \
         'max(data["train/max_seq_mult_prob_error"]) < 1000' \

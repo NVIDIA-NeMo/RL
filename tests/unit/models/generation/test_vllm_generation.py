@@ -3346,7 +3346,7 @@ def test_configure_generation_config_requires_top_k_for_top_p_replay(
 def test_configure_generation_config_sampler_replay_requires_vllm(
     backend: str,
 ) -> None:
-    """Only vLLM captures the sampler head; say so before asking for top_k/top_logprobs."""
+    """Replay requires vLLM even when another backend can collect candidates."""
     tokenizer = MagicMock(pad_token_id=0, eos_token_id=1)
     config = deepcopy(basic_vllm_test_config)
     config.update(

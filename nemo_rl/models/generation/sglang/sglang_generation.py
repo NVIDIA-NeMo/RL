@@ -21,6 +21,7 @@ import ray
 import torch
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
+from nemo_rl.data_plane.tq_token_sink import TQStagingStore, stage_sampler_topk
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import (
     DEFAULT_GENERATION_PORT_RANGE_HIGH,
@@ -41,6 +42,7 @@ from nemo_rl.models.generation.sglang.config import (
     SGLangFaultToleranceConfig,
 )
 from nemo_rl.models.generation.sglang.fault_tolerance import RolloutHealthMonitor
+from nemo_rl.models.generation.sglang.score_centering import extract_sampler_topk
 from nemo_rl.models.generation.sglang.sglang_router import _start_router
 from nemo_rl.models.generation.sglang.sglang_worker import SGLangGenerationWorker
 from nemo_rl.models.generation.sglang.utils.async_utils import AsyncLoopThread
@@ -59,6 +61,7 @@ from nemo_rl.weight_sync.interfaces import WeightSynchronizer
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
+    from nemo_rl.data_plane.interfaces import DataPlaneClient, DataPlaneConfig
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
@@ -126,6 +129,7 @@ class SGLangGeneration(GenerationInterface):
         self.weight_synchronizer: WeightSynchronizer | None = None
         self._async_loop: AsyncLoopThread | None = None
         self._http_client: HttpClient | None = None
+        self._sampler_store: TQStagingStore | None = None
         self.all_engines: list = []
         self._router_actor: ray.actor.ActorHandle | None = None
         self.rollout_engine_lock: ray.actor.ActorHandle | None = None
@@ -289,6 +293,9 @@ class SGLangGeneration(GenerationInterface):
             # Trainer and engine must agree on the NCCL transport; sglang's
             # scheduler subprocess defaults to NCCL_CUMEM_ENABLE=0.
             env_vars["NCCL_CUMEM_ENABLE"] = "0"
+            if self.sglang_cfg.get("top_logprobs"):
+                # Score centering needs the distribution after temperature scaling.
+                env_vars["SGLANG_RETURN_ORIGINAL_LOGPROB"] = "false"
 
             # Explicitly pass CUDA_VISIBLE_DEVICES through to the engine actor so
             # all engines see the same global value (Ray would otherwise remap it
@@ -877,6 +884,30 @@ class SGLangGeneration(GenerationInterface):
 
         return return_data
 
+    def setup_native_sampler_staging(
+        self,
+        *,
+        dp_cfg: "DataPlaneConfig",
+        dp_client: "DataPlaneClient",
+        staging_partition: str,
+    ) -> None:
+        """Stage candidates in the controller process that receives the HTTP reply."""
+        self._sampler_store = TQStagingStore(
+            dp_client, staging_partition=staging_partition
+        )
+
+    async def _stage_sampler_topk(
+        self, key: str, rows: list[Any], num_generated: int
+    ) -> None:
+        if self._sampler_store is None:
+            raise RuntimeError("SGLang sampler staging has not been initialized")
+        candidates = extract_sampler_topk(
+            rows,
+            num_generated=num_generated,
+            num_candidates=self.sglang_cfg["top_logprobs"],
+        )
+        await stage_sampler_topk(self._sampler_store, key, candidates)
+
     async def generate_async(
         self,
         data: BatchedDataDict[GenerationDatumSpec],
@@ -906,6 +937,10 @@ class SGLangGeneration(GenerationInterface):
             f"generate_async is restricted to handle only single samples, "
             f"but received batch_size={batch_size}. Please handle batching outside this method."
         )
+
+        (staging_key,) = data.get("sampler_staging_key") or [None]
+        if staging_key is not None and greedy:
+            raise ValueError("SGLang score centering requires non-greedy sampling")
 
         sample_idx = 0
         input_length = input_lengths_batch[sample_idx].item()
@@ -949,6 +984,8 @@ class SGLangGeneration(GenerationInterface):
                     "truncated": torch.tensor([False], dtype=torch.bool, device=device),
                 }
             )
+            if staging_key is not None:
+                await self._stage_sampler_topk(staging_key, [], 0)
             yield (sample_idx, empty_result)
             return
 
@@ -973,6 +1010,7 @@ class SGLangGeneration(GenerationInterface):
             sampling_params,
             valid_input_ids,
             sample_idx,
+            sampler_staging_key=staging_key,
         )
 
         # Build the single-sample output tensor: [input | generated].
@@ -1089,6 +1127,8 @@ class SGLangGeneration(GenerationInterface):
         sampling_params,
         input_ids,
         index: int,
+        *,
+        sampler_staging_key: str | None = None,
     ):
         """Generate using traditional SGLang router with token-based workflow."""
         url = f"http://{self.router_ip}:{self.router_port}/generate"
@@ -1100,7 +1140,21 @@ class SGLangGeneration(GenerationInterface):
             "input_ids": input_ids,
         }
 
+        if sampler_staging_key is not None:
+            payload["top_logprobs_num"] = self.sglang_cfg["top_logprobs"]
         output = await self._http_client.post(url, payload)
+
+        if sampler_staging_key is not None:
+            meta = output["meta_info"]
+            tokens = meta["output_token_logprobs"]
+            if len(tokens) != meta["completion_tokens"]:
+                raise ValueError(
+                    "SGLang sampled logprobs do not match completion length "
+                    f"(got {len(tokens)}, expected {meta['completion_tokens']})"
+                )
+            await self._stage_sampler_topk(
+                sampler_staging_key, meta["output_top_logprobs"], len(tokens)
+            )
 
         if "output_token_logprobs" in output["meta_info"]:
             response_tokens = [

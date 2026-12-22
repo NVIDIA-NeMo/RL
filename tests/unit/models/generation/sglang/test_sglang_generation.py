@@ -27,6 +27,8 @@ Model: Qwen/Qwen3-0.6B
 
 import asyncio
 import gc
+from functools import partial
+from unittest.mock import Mock, patch
 
 import pytest
 import ray
@@ -34,6 +36,7 @@ import torch
 
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
+from nemo_rl.models.generation.sglang import sglang_generation
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
 
 from .helpers import (
@@ -153,7 +156,15 @@ def sglang_gen(request, ray_cluster, tokenizer):
         tp_size=tp_size,
     )
 
-    gen = SGLangGeneration(cluster, sglang_cfg)
+    # Ask the engine for raw probabilities by default. Enabling score centering
+    # must override this setting before the sampling process starts.
+    sglang_cfg["top_logprobs"] = 4
+    raw_env = partial(
+        sglang_generation.make_actor_runtime_env,
+        extra_env_vars={"SGLANG_RETURN_ORIGINAL_LOGPROB": "true"},
+    )
+    with patch.object(sglang_generation, "make_actor_runtime_env", raw_env):
+        gen = SGLangGeneration(cluster, sglang_cfg)
     yield gen
     try:
         gen.shutdown()
@@ -416,6 +427,54 @@ def test_generate_async_yields_single_sample(sglang_gen, tokenizer):
     assert batch["generation_lengths"][0].item() > 0
 
 
+def test_score_centering_temperature_boundary() -> None:
+    """Check the native SGLang cutoff against the installed sampler."""
+    from sglang.srt.sampling.sampling_params import SamplingParams
+
+    assert SamplingParams(temperature=1e-7).top_k == 1
+    assert SamplingParams(temperature=1e-6).top_k != 1
+
+
+def test_generate_async_score_centering(
+    sglang_gen: SGLangGeneration, tokenizer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check native /generate candidates against sampled logprobs on a live engine."""
+    data = _make_input(tokenizer, "The capital of France is")
+    data["sampler_staging_key"] = ["turn"]
+    store = Mock()
+    monkeypatch.setattr(sglang_gen, "_sampler_store", store)
+    monkeypatch.setitem(sglang_gen.sglang_cfg, "temperature", 0.7)
+
+    async def generate() -> BatchedDataDict:
+        [(_, output)] = [item async for item in sglang_gen.generate_async(data)]
+        return output
+
+    output = sglang_gen._async_loop.run(generate())
+    length = int(output["generation_lengths"][0])
+    assert length > 0
+    key, columns = store.put.call_args.args
+    assert key == "turn"
+    ids = columns["sampler_topk_token_ids"]
+    lps = columns["sampler_topk_logprobs"]
+    assert ids.shape == lps.shape == (1, length, 4)
+    assert (lps.exp().sum(-1) > 0).all()
+    sampled_ids = output["output_ids"][:, -length:].unsqueeze(-1)
+    sampled_lps = output["logprobs"][:, -length:].unsqueeze(-1)
+    in_head = ids == sampled_ids
+    torch.testing.assert_close(lps[in_head], sampled_lps.expand_as(lps)[in_head])
+    assert (lps.max(-1).values >= sampled_lps.squeeze(-1) - 1e-5).all()
+
+    # The first position has the same context in both requests. Its log odds
+    # scale with inverse temperature even when the sampled tokens differ.
+    monkeypatch.setitem(sglang_gen.sglang_cfg, "temperature", 1.0)
+    sglang_gen._async_loop.run(generate())
+    unit = store.put.call_args.args[1]
+    torch.testing.assert_close(ids[0, 0, :2], unit["sampler_topk_token_ids"][0, 0, :2])
+    gap = unit["sampler_topk_logprobs"][0, 0, :2].diff()
+    assert gap.abs().item() > 0.1
+    torch.testing.assert_close(0.7 * lps[0, 0, :2].diff(), gap, atol=0.02, rtol=0.02)
+
+
 def test_generate_async_leaves_one_token_for_sglang_context_validation():
     """Async generation uses the same context clamp as generate()."""
     sglang_gen = _make_minimal_sglang_gen_for_clamp_test(
@@ -424,7 +483,9 @@ def test_generate_async_leaves_one_token_for_sglang_context_validation():
     )
     calls = []
 
-    async def _generate_one_sample(sampling_params, input_ids, original_idx):
+    async def _generate_one_sample(
+        sampling_params, input_ids, original_idx, *, sampler_staging_key=None
+    ):
         calls.append((sampling_params, input_ids, original_idx))
         return (
             original_idx,

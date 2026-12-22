@@ -100,7 +100,7 @@ from nemo_rl.weight_sync.membership import RefitMembership
 if TYPE_CHECKING:
     from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
     from nemo_rl.data.captured_media import MediaColumnSpec
-    from nemo_rl.data_plane.interfaces import DataPlaneConfig
+    from nemo_rl.data_plane.interfaces import DataPlaneClient, DataPlaneConfig
     from nemo_rl.models.generation.dynamo.managed_runtime import ManagedDynamoRuntime
 
 logger = logging.getLogger(__name__)
@@ -918,7 +918,11 @@ class VllmGeneration(GenerationInterface):
         return results
 
     def setup_native_sampler_staging(
-        self, dp_cfg: "DataPlaneConfig", staging_partition: str
+        self,
+        *,
+        dp_cfg: "DataPlaneConfig",
+        dp_client: "DataPlaneClient",
+        staging_partition: str,
     ) -> None:
         """Attach native sampler staging to each generation leader and its replacements."""
         ray.get(

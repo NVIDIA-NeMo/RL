@@ -2406,10 +2406,17 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
             "policy.generation.top_logprobs > 0 is only read by loss_fn.score_centering "
             "and policy.generation.sampler_replay.enabled; set it to 0 or enable one"
         )
-    if top_logprobs > 0:
+    native_sglang = (
+        generation_cfg["backend"] == "sglang"
+        and not use_nemo_gym
+        and not master_config.token_capture.enabled
+        and not replay
+    )
+    if top_logprobs > 0 and not native_sglang:
         if generation_cfg["backend"] != "vllm":
             raise ValueError(
-                "policy.generation.top_logprobs requires the vllm generation backend"
+                "policy.generation.top_logprobs requires the vllm generation backend "
+                "or native SGLang score centering without sampler replay"
             )
         if not master_config.token_capture.enabled:
             if use_nemo_gym:
@@ -2428,22 +2435,24 @@ def validate_single_controller_config(master_config: MasterConfig) -> None:
                 "loss_fn.score_centering requires policy.generation.top_logprobs > 0"
             )
         temperature = generation_cfg["temperature"]
-        logprobs_mode = resolve_vllm_logprobs_mode(cast(VllmConfig, generation_cfg))
         if temperature <= 0 or not math.isfinite(temperature):
             raise ValueError(
                 "loss_fn.score_centering requires a finite positive sampling temperature"
             )
-        if logprobs_mode not in (None, "raw_logprobs", "processed_logprobs"):
-            raise ValueError(
-                "loss_fn.score_centering requires log probabilities, not raw/processed logits"
-            )
-        if logprobs_mode != "processed_logprobs" and (
-            temperature != 1.0 or (not use_nemo_gym and generation_cfg.get("bad_words"))
-        ):
-            raise ValueError(
-                "loss_fn.score_centering requires policy.generation.vllm_cfg.logprobs_mode="
-                "processed_logprobs for non-unit temperature or native bad_words"
-            )
+        if generation_cfg["backend"] == "vllm":
+            logprobs_mode = resolve_vllm_logprobs_mode(cast(VllmConfig, generation_cfg))
+            if logprobs_mode not in (None, "raw_logprobs", "processed_logprobs"):
+                raise ValueError(
+                    "loss_fn.score_centering requires log probabilities, not raw/processed logits"
+                )
+            if logprobs_mode != "processed_logprobs" and (
+                temperature != 1.0
+                or (not use_nemo_gym and generation_cfg.get("bad_words"))
+            ):
+                raise ValueError(
+                    "loss_fn.score_centering requires policy.generation.vllm_cfg.logprobs_mode="
+                    "processed_logprobs for non-unit temperature or native bad_words"
+                )
         if (
             need_top_k_or_top_p_filtering(
                 TrainingSamplingParams(
