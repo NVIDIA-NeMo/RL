@@ -56,6 +56,7 @@ from nemo_rl.config.validation.incompatible_checks import check_incompatible_con
 from nemo_rl.config.validation.outdated_checks import check_outdated_config
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.distributed.virtual_cluster import ClusterConfig
+from nemo_rl.environments.nemo_gym_shards import parse_shard_plan
 from nemo_rl.evals.eval import MasterConfig as EvalMasterConfig
 from nemo_rl.experience.interfaces import DEFAULT_POLICY_FAILURE_KINDS
 from nemo_rl.models.megatron.zero_train_gen_mismatch import (
@@ -370,6 +371,357 @@ def _check_policy_failure_kinds(config: DictConfig) -> None:
     )
 
 
+_MISSING_REF = object()
+
+
+def _deep_merge_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged = deepcopy(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge_dicts(merged[key], value)
+        else:
+            merged[key] = deepcopy(value)
+    return merged
+
+
+def _coerce_gym_bool(value: Any, *, default: bool = True) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"false", "0", "no"}:
+            return False
+        if lowered in {"true", "1", "yes"}:
+            return True
+    return bool(value)
+
+
+def _discover_gym_configs(
+    config_paths: list[str],
+    gym_root: Path,
+    label: str,
+) -> list[dict[str, Any]]:
+    """Load Gym YAMLs in post-order while preserving explicit root precedence."""
+
+    def _resolve(raw_path: str) -> Path:
+        path = Path(raw_path)
+        return (path if path.is_absolute() else gym_root / path).resolve()
+
+    discovered: list[tuple[str, Path]] = []
+    seen: set[Path] = set()
+    children: list[list[int]] = []
+    for entry in config_paths:
+        if isinstance(entry, str):
+            resolved = _resolve(entry)
+            seen.add(resolved)
+            discovered.append((entry, resolved))
+            children.append([])
+
+    root_count = len(discovered)
+    configs: list[dict[str, Any]] = []
+    for index, (raw_path, resolved) in enumerate(discovered):
+        if not resolved.is_file():
+            raise AssertionError(
+                f"{label}: referenced NeMo Gym config_paths entry '{raw_path}' "
+                f"does not exist at {resolved}"
+            )
+        loaded = yaml.safe_load(resolved.read_text())
+        if not isinstance(loaded, dict):
+            loaded = {}
+        configs.append(loaded)
+        nested = loaded.get("config_paths")
+        if isinstance(nested, list):
+            for child_path in nested:
+                if isinstance(child_path, str):
+                    child_resolved = _resolve(child_path)
+                    if child_resolved not in seen:
+                        seen.add(child_resolved)
+                        discovered.append((child_path, child_resolved))
+                        children.append([])
+                        children[index].append(len(discovered) - 1)
+
+    merge_order: list[int] = []
+    pending: list[tuple[int, bool]] = [
+        (root_idx, False) for root_idx in reversed(range(root_count))
+    ]
+    while pending:
+        index, children_visited = pending.pop()
+        if children_visited:
+            merge_order.append(index)
+            continue
+        pending.append((index, True))
+        pending.extend((child, False) for child in reversed(children[index]))
+    return [configs[i] for i in merge_order]
+
+
+def _lookup_dict_path(mapping: dict[str, Any], path: list[str]) -> Any:
+    current: Any = mapping
+    for part in path:
+        if not isinstance(current, dict) or part not in current:
+            return _MISSING_REF
+        current = current[part]
+        if current == "???":
+            return _MISSING_REF
+    return current
+
+
+def _pop_delete_keys(mapping: dict[str, Any], context: str, label: str) -> set[str]:
+    if "_delete_key" not in mapping:
+        return set()
+    raw_delete = mapping.pop("_delete_key")
+    if not isinstance(raw_delete, str):
+        raise AssertionError(
+            f"{label}: _delete_key under '{context}' must be a string, "
+            f"got {type(raw_delete).__name__}"
+        )
+    keys_to_delete = {part.strip() for part in raw_delete.split(",") if part.strip()}
+    existing = {key for key in keys_to_delete if key in mapping}
+    for key in existing:
+        mapping.pop(key)
+    return keys_to_delete - existing
+
+
+def _apply_gym_directives(
+    current: dict[str, Any],
+    root: dict[str, Any],
+    frozen: dict[str, Any],
+    label: str,
+    inherit_chain: tuple[str, ...] = (),
+) -> dict[str, str]:
+    """Apply Gym _delete_key, _inherit_from, and _copy directives in place.
+
+    Returns unambiguous top-level _inherit_from renames (old_name -> new_name)
+    when called on root.
+    """
+    top_level_destinations: dict[str, list[str]] = {}
+    if current is root:
+        for name, raw_val in frozen.items():
+            source_name: Any = None
+            if (
+                isinstance(raw_val, str)
+                and raw_val.startswith("${inherit_from:")
+                and raw_val.endswith("}")
+            ):
+                source_name = raw_val.removeprefix("${inherit_from:").removesuffix("}")
+            elif isinstance(raw_val, dict) and "_inherit_from" in raw_val:
+                source_name = raw_val.get("_inherit_from")
+            if (
+                isinstance(source_name, str)
+                and "." not in source_name
+                and source_name in frozen
+            ):
+                top_level_destinations.setdefault(source_name, []).append(name)
+
+    for key, value in list(current.items()):
+        if key not in current:
+            continue
+
+        remaining_deletes = (
+            _pop_delete_keys(value, key, label) if isinstance(value, dict) else set()
+        )
+
+        if isinstance(value, dict):
+            _apply_gym_directives(value, root, frozen, label, inherit_chain)
+        elif isinstance(value, list):
+            for item in value:
+                if isinstance(item, dict):
+                    _apply_gym_directives(item, root, frozen, label, inherit_chain)
+
+        is_swap_str = (
+            isinstance(value, str)
+            and value.startswith("${inherit_from:")
+            and value.endswith("}")
+        )
+        is_swap_prop = isinstance(value, dict) and "_inherit_from" in value
+        is_copy_str = (
+            isinstance(value, str)
+            and value.startswith("${copy:")
+            and value.endswith("}")
+        )
+        is_copy_prop = isinstance(value, dict) and "_copy" in value
+        if not (is_swap_str or is_swap_prop or is_copy_str or is_copy_prop):
+            continue
+
+        if is_swap_str:
+            path_str = value.removeprefix("${inherit_from:").removesuffix("}")
+        elif is_swap_prop:
+            path_str = value.pop("_inherit_from")
+        elif is_copy_str:
+            path_str = value.removeprefix("${copy:").removesuffix("}")
+        else:
+            path_str = value.pop("_copy")
+
+        if not isinstance(path_str, str):
+            continue
+        path_parts = path_str.split(".")
+
+        if is_swap_str or is_swap_prop:
+            parent = _lookup_dict_path(root, path_parts[:-1])
+            if isinstance(parent, dict):
+                parent.pop(path_parts[-1], None)
+
+        source = _lookup_dict_path(frozen, path_parts)
+        if source is _MISSING_REF:
+            current[key] = "???"
+            continue
+
+        if isinstance(source, dict):
+            source_path = ".".join(path_parts)
+            if source_path in inherit_chain:
+                cycle = " -> ".join((*inherit_chain, source_path))
+                raise AssertionError(
+                    f"{label}: NeMo Gym config inheritance forms a cycle: {cycle}"
+                )
+            holder = {path_parts[-1]: deepcopy(source)}
+            _apply_gym_directives(
+                holder, root, frozen, label, (*inherit_chain, source_path)
+            )
+            resolved_source: Any = holder[path_parts[-1]]
+        else:
+            resolved_source = deepcopy(source)
+
+        if (
+            (is_swap_prop or is_copy_prop)
+            and isinstance(resolved_source, dict)
+            and isinstance(value, dict)
+        ):
+            resolved_source = _deep_merge_dicts(resolved_source, value)
+
+        current[key] = resolved_source
+
+        if remaining_deletes and isinstance(current[key], dict):
+            for del_key in remaining_deletes:
+                current[key].pop(del_key, None)
+
+    if current is not root:
+        return {}
+    renames: dict[str, str] = {}
+    for source, targets in top_level_destinations.items():
+        if source in root:
+            continue
+        surviving = [target for target in targets if target in root]
+        if len(surviving) == 1:
+            renames[source] = surviving[0]
+    return renames
+
+
+def _check_nemo_gym_legacy_agent_compatibility(
+    config_file: str,
+    config: DictConfig,
+    *,
+    gym_root: Path | None = None,
+) -> None:
+    """Verify legacy_agent env servers do not wrap incompatible simple_agent configs."""
+    raw = OmegaConf.to_container(config, resolve=False)
+    if not isinstance(raw, dict):
+        return
+    env_cfg = raw.get("env")
+    if not isinstance(env_cfg, dict):
+        return
+    nemo_gym_cfg = env_cfg.get("nemo_gym")
+    if not isinstance(nemo_gym_cfg, dict):
+        return
+
+    bundles: list[tuple[str, list[str], dict[str, Any]]] = []
+    if nemo_gym_cfg.get("shards"):
+        plan = parse_shard_plan(nemo_gym_cfg)
+        if plan is None:
+            return
+        for shard in plan.shards:
+            if not shard.config_paths:
+                continue
+            overlay: dict[str, Any] = {
+                key: deepcopy(nemo_gym_cfg[key])
+                for key in plan.common_inherited_overlays | shard.inherited_overlays
+            }
+            overlay = _deep_merge_dicts(overlay, plan.common_overrides)
+            overlay = _deep_merge_dicts(overlay, shard.overrides)
+            bundles.append(
+                (
+                    f"{config_file} [shard={shard.name}]",
+                    list(shard.config_paths),
+                    overlay,
+                )
+            )
+    else:
+        config_paths = nemo_gym_cfg.get("config_paths")
+        if not isinstance(config_paths, list) or not config_paths:
+            return
+        overlay = {
+            key: value for key, value in nemo_gym_cfg.items() if key != "config_paths"
+        }
+        bundles.append((config_file, config_paths, overlay))
+
+    if not bundles:
+        return
+
+    if gym_root is None:
+        gym_root = repo_root / "3rdparty/Gym-workspace/Gym"
+        if not (gym_root / "resources_servers").is_dir():
+            pytest.skip("NeMo Gym submodule is not checked out")
+
+    violations: list[str] = []
+    for label, config_paths, overlay in bundles:
+        composed: dict[str, Any] = {}
+        for gym_cfg in _discover_gym_configs(config_paths, gym_root, label):
+            composed = _deep_merge_dicts(composed, gym_cfg)
+        composed = _deep_merge_dicts(composed, overlay)
+
+        _pop_delete_keys(composed, "<root>", label)
+        top_level_renames = _apply_gym_directives(
+            composed, composed, deepcopy(composed), label
+        )
+
+        for env_server_name, entry in composed.items():
+            if not isinstance(entry, dict):
+                continue
+            env_servers = entry.get("environment_servers")
+            if not isinstance(env_servers, dict):
+                continue
+            legacy_cfg = env_servers.get("legacy_agent")
+            if not isinstance(legacy_cfg, dict):
+                continue
+
+            agent_server = legacy_cfg.get("agent_server")
+            agent_name = (
+                agent_server.get("name") if isinstance(agent_server, dict) else None
+            )
+            if not isinstance(agent_name, str):
+                continue
+            seen_agents: set[str] = set()
+            while agent_name in top_level_renames and agent_name not in seen_agents:
+                seen_agents.add(agent_name)
+                agent_name = top_level_renames[agent_name]
+            agent_entry = composed.get(agent_name)
+            if not isinstance(agent_entry, dict):
+                continue
+            agents_block = agent_entry.get("responses_api_agents")
+            if not isinstance(agents_block, dict):
+                continue
+            simple_cfg = agents_block.get("simple_agent")
+            if not isinstance(simple_cfg, dict):
+                continue
+
+            if not _coerce_gym_bool(simple_cfg.get("execute_tools", True)):
+                violations.append(
+                    f"{label}: environment server '{env_server_name}' uses legacy_agent "
+                    f"with simple_agent '{agent_name}' that sets execute_tools=False"
+                )
+            if simple_cfg.get("resources_server") is None:
+                violations.append(
+                    f"{label}: environment server '{env_server_name}' uses legacy_agent "
+                    f"with simple_agent '{agent_name}' that omits resources_server"
+                )
+
+    if violations:
+        raise AssertionError(
+            "Incompatible NeMo Gym legacy_agent configuration(s):\n"
+            + "\n".join(f"  - {item}" for item in violations)
+        )
+
+
 @pytest.mark.parametrize("config_file", full_config_files)
 def test_shipped_config(config_file: str, subtests: pytest.Subtests) -> None:
     """Load each shipped config once and report each applicable check separately."""
@@ -388,6 +740,8 @@ def test_shipped_config(config_file: str, subtests: pytest.Subtests) -> None:
     # Check each applicable check separately for all configs.
     with subtests.test(check="outdated_config"):
         _check_outdated_config(config_file, deepcopy(config))
+    with subtests.test(check="nemo_gym_legacy_agent"):
+        _check_nemo_gym_legacy_agent_compatibility(config_file, deepcopy(config))
 
     # Training configs and MM-coding overlays share the full schema checks.
     if config_file in config_files or coding_recipe:
@@ -548,3 +902,519 @@ def test_base_exemplars_pin_flash_attention_to_fa2():
             )
             if isinstance(megatron_cfg, dict) and "apply_rope_fusion" in megatron_cfg:
                 assert megatron_cfg.get("flash_attention_version") == 2, path.name
+
+
+def _write_gym_yaml(gym_root: Path, relpath: str, payload: dict[str, Any]) -> str:
+    path = gym_root / relpath
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump(payload, sort_keys=False))
+    return relpath
+
+
+@pytest.mark.parametrize("execute_tools", [False, "false"])
+def test_nemo_gym_legacy_agent_rejects_simple_agent_with_execute_tools_false(
+    tmp_path: Path, execute_tools: bool | str
+) -> None:
+    rel = _write_gym_yaml(
+        tmp_path,
+        "resources_servers/swe/configs/swe.yaml",
+        {
+            "swe_pivot_tool_simulation_agent": {
+                "responses_api_agents": {
+                    "simple_agent": {
+                        "execute_tools": execute_tools,
+                        "resources_server": {
+                            "type": "resources_servers",
+                            "name": "swe_resources",
+                        },
+                    }
+                }
+            },
+            "swe_env_server": {
+                "environment_servers": {
+                    "legacy_agent": {
+                        "agent_server": {
+                            "type": "responses_api_agents",
+                            "name": "swe_pivot_tool_simulation_agent",
+                        }
+                    }
+                }
+            },
+        },
+    )
+    cfg = OmegaConf.create({"env": {"nemo_gym": {"config_paths": [rel]}}})
+    with pytest.raises(
+        AssertionError, match="swe_pivot_tool_simulation_agent.*execute_tools=False"
+    ):
+        _check_nemo_gym_legacy_agent_compatibility(
+            "synthetic.yaml", cfg, gym_root=tmp_path
+        )
+
+
+@pytest.mark.parametrize("include_null", [True, False])
+def test_nemo_gym_legacy_agent_rejects_simple_agent_missing_resources_server(
+    tmp_path: Path, include_null: bool
+) -> None:
+    simple_cfg: dict[str, Any] = {"execute_tools": True}
+    if include_null:
+        simple_cfg["resources_server"] = None
+    rel = _write_gym_yaml(
+        tmp_path,
+        "resources_servers/demo/configs/demo.yaml",
+        {
+            "demo_agent": {"responses_api_agents": {"simple_agent": simple_cfg}},
+            "demo_env": {
+                "environment_servers": {
+                    "legacy_agent": {
+                        "agent_server": {
+                            "type": "responses_api_agents",
+                            "name": "demo_agent",
+                        }
+                    }
+                }
+            },
+        },
+    )
+    cfg = OmegaConf.create({"env": {"nemo_gym": {"config_paths": [rel]}}})
+    with pytest.raises(AssertionError, match="demo_agent.*omits resources_server"):
+        _check_nemo_gym_legacy_agent_compatibility(
+            "synthetic.yaml", cfg, gym_root=tmp_path
+        )
+
+
+def test_nemo_gym_legacy_agent_rejects_delete_key_override_of_bundled_single_turn(
+    tmp_path: Path,
+) -> None:
+    rel = _write_gym_yaml(
+        tmp_path,
+        "resources_servers/math/configs/math.yaml",
+        {
+            "math_simple_agent": {
+                "responses_api_agents": {
+                    "simple_agent": {
+                        "execute_tools": False,
+                        "resources_server": {
+                            "type": "resources_servers",
+                            "name": "math_resources",
+                        },
+                    }
+                }
+            },
+            "math_env_server": {
+                "environment_servers": {
+                    "single_agent_turn_legacy": {
+                        "agent_server": {
+                            "type": "responses_api_agents",
+                            "name": "math_simple_agent",
+                        }
+                    }
+                }
+            },
+        },
+    )
+    cfg = OmegaConf.create(
+        {
+            "env": {
+                "nemo_gym": {
+                    "config_paths": [rel],
+                    "math_env_server": {
+                        "environment_servers": {
+                            "_delete_key": "single_agent_turn_legacy",
+                            "legacy_agent": {
+                                "agent_server": {
+                                    "type": "responses_api_agents",
+                                    "name": "math_simple_agent",
+                                }
+                            },
+                        }
+                    },
+                }
+            }
+        }
+    )
+    with pytest.raises(AssertionError, match="math_simple_agent.*execute_tools=False"):
+        _check_nemo_gym_legacy_agent_compatibility(
+            "synthetic.yaml", cfg, gym_root=tmp_path
+        )
+
+
+def test_nemo_gym_legacy_agent_rejects_sharded_common_override(
+    tmp_path: Path,
+) -> None:
+    rel = _write_gym_yaml(
+        tmp_path,
+        "resources_servers/math/configs/math.yaml",
+        {
+            "math_simple_agent": {
+                "responses_api_agents": {
+                    "simple_agent": {
+                        "execute_tools": False,
+                        "resources_server": {
+                            "type": "resources_servers",
+                            "name": "math_resources",
+                        },
+                    }
+                }
+            },
+            "math_env_server": {
+                "environment_servers": {
+                    "single_agent_turn_legacy": {
+                        "agent_server": {
+                            "type": "responses_api_agents",
+                            "name": "math_simple_agent",
+                        }
+                    }
+                }
+            },
+        },
+    )
+    cfg = OmegaConf.create(
+        {
+            "env": {
+                "nemo_gym": {
+                    "shards": [{"name": "math_shard", "config_paths": [rel]}],
+                    "common_overrides": {
+                        "math_env_server": {
+                            "environment_servers": {
+                                "_delete_key": "single_agent_turn_legacy",
+                                "legacy_agent": {
+                                    "agent_server": {
+                                        "type": "responses_api_agents",
+                                        "name": "math_simple_agent",
+                                    }
+                                },
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    )
+    with pytest.raises(
+        AssertionError,
+        match=r"shard=math_shard.*math_simple_agent.*execute_tools=False",
+    ):
+        _check_nemo_gym_legacy_agent_compatibility(
+            "synthetic.yaml", cfg, gym_root=tmp_path
+        )
+
+
+def test_nemo_gym_legacy_agent_accepts_compatible_configurations(
+    tmp_path: Path,
+) -> None:
+    rel = _write_gym_yaml(
+        tmp_path,
+        "resources_servers/valid/configs/valid.yaml",
+        {
+            "tool_simple_agent": {
+                "responses_api_agents": {
+                    "simple_agent": {
+                        "execute_tools": True,
+                        "resources_server": {
+                            "type": "resources_servers",
+                            "name": "valid_resources",
+                        },
+                    }
+                }
+            },
+            "sim_agent": {
+                "responses_api_agents": {
+                    "tool_simulation_agent": {"execute_tools": False}
+                }
+            },
+            "single_turn_simple_agent": {
+                "responses_api_agents": {
+                    "simple_agent": {
+                        "execute_tools": False,
+                        "resources_server": None,
+                    }
+                }
+            },
+            "tool_env_server": {
+                "environment_servers": {
+                    "legacy_agent": {
+                        "agent_server": {
+                            "type": "responses_api_agents",
+                            "name": "tool_simple_agent",
+                        }
+                    }
+                }
+            },
+            "sim_env_server": {
+                "environment_servers": {
+                    "legacy_agent": {
+                        "agent_server": {
+                            "type": "responses_api_agents",
+                            "name": "sim_agent",
+                        }
+                    }
+                }
+            },
+            "single_turn_env_server": {
+                "environment_servers": {
+                    "single_agent_turn_legacy": {
+                        "agent_server": {
+                            "type": "responses_api_agents",
+                            "name": "single_turn_simple_agent",
+                        }
+                    }
+                }
+            },
+        },
+    )
+    cfg = OmegaConf.create({"env": {"nemo_gym": {"config_paths": [rel]}}})
+    _check_nemo_gym_legacy_agent_compatibility("synthetic.yaml", cfg, gym_root=tmp_path)
+
+
+def test_nemo_gym_legacy_agent_rejects_inherit_from_renamed_agent(
+    tmp_path: Path,
+) -> None:
+    """Unambiguous top-level _inherit_from renames retarget legacy_agent references."""
+    rel = _write_gym_yaml(
+        tmp_path,
+        "resources_servers/math/configs/math.yaml",
+        {
+            "math_simple_agent": {
+                "responses_api_agents": {
+                    "simple_agent": {
+                        "execute_tools": False,
+                        "resources_server": {
+                            "type": "resources_servers",
+                            "name": "math_resources",
+                        },
+                    }
+                }
+            },
+            "math_env_server": {
+                "environment_servers": {
+                    "legacy_agent": {
+                        "agent_server": {
+                            "type": "responses_api_agents",
+                            "name": "math_simple_agent",
+                        }
+                    }
+                }
+            },
+        },
+    )
+    cfg = OmegaConf.create(
+        {
+            "env": {
+                "nemo_gym": {
+                    "config_paths": [rel],
+                    "renamed_math_agent": {"_inherit_from": "math_simple_agent"},
+                }
+            }
+        }
+    )
+    with pytest.raises(
+        AssertionError, match=r"renamed_math_agent.*execute_tools=False"
+    ):
+        _check_nemo_gym_legacy_agent_compatibility(
+            "synthetic.yaml", cfg, gym_root=tmp_path
+        )
+
+
+def test_nemo_gym_legacy_agent_copy_does_not_retarget(tmp_path: Path) -> None:
+    """Top-level _copy leaves legacy_agent bound to the original compatible agent."""
+    rel = _write_gym_yaml(
+        tmp_path,
+        "resources_servers/math/configs/math.yaml",
+        {
+            "math_simple_agent": {
+                "responses_api_agents": {
+                    "simple_agent": {
+                        "execute_tools": False,
+                        "resources_server": {
+                            "type": "resources_servers",
+                            "name": "math_resources",
+                        },
+                    }
+                }
+            },
+            "math_env_server": {
+                "environment_servers": {
+                    "legacy_agent": {
+                        "agent_server": {
+                            "type": "responses_api_agents",
+                            "name": "math_simple_agent",
+                        }
+                    }
+                }
+            },
+        },
+    )
+    cfg = OmegaConf.create(
+        {
+            "env": {
+                "nemo_gym": {
+                    "config_paths": [rel],
+                    "math_simple_agent": {
+                        "responses_api_agents": {
+                            "simple_agent": {"execute_tools": True}
+                        }
+                    },
+                    "copied_math_agent": {
+                        "_copy": "math_simple_agent",
+                        "responses_api_agents": {
+                            "simple_agent": {"execute_tools": False}
+                        },
+                    },
+                }
+            }
+        }
+    )
+    _check_nemo_gym_legacy_agent_compatibility("synthetic.yaml", cfg, gym_root=tmp_path)
+
+
+def test_nemo_gym_legacy_agent_rejects_chained_inherit_from_surviving_rename(
+    tmp_path: Path,
+) -> None:
+    """Only surviving direct destinations count when retargeting _inherit_from renames."""
+    rel = _write_gym_yaml(
+        tmp_path,
+        "resources_servers/math/configs/math.yaml",
+        {
+            "agent_a": {
+                "responses_api_agents": {
+                    "simple_agent": {
+                        "execute_tools": True,
+                        "resources_server": {
+                            "type": "resources_servers",
+                            "name": "math_resources",
+                        },
+                    }
+                }
+            },
+            "math_env_server": {
+                "environment_servers": {
+                    "legacy_agent": {
+                        "agent_server": {
+                            "type": "responses_api_agents",
+                            "name": "agent_a",
+                        }
+                    }
+                }
+            },
+        },
+    )
+    cfg = OmegaConf.create(
+        {
+            "env": {
+                "nemo_gym": {
+                    "config_paths": [rel],
+                    "agent_b": {"_inherit_from": "agent_a"},
+                    "agent_c": {
+                        "_inherit_from": "agent_a",
+                        "responses_api_agents": {
+                            "simple_agent": {"execute_tools": False}
+                        },
+                    },
+                    "agent_d": {"_inherit_from": "agent_b"},
+                }
+            }
+        }
+    )
+    with pytest.raises(AssertionError, match=r"agent_c.*execute_tools=False"):
+        _check_nemo_gym_legacy_agent_compatibility(
+            "synthetic.yaml", cfg, gym_root=tmp_path
+        )
+
+
+def test_nemo_gym_legacy_agent_preserves_explicit_root_precedence(
+    tmp_path: Path,
+) -> None:
+    """A later explicit config_paths root overrides an earlier parent that includes it."""
+    child_rel = _write_gym_yaml(
+        tmp_path,
+        "resources_servers/math/configs/child.yaml",
+        {
+            "math_simple_agent": {
+                "responses_api_agents": {
+                    "simple_agent": {
+                        "execute_tools": False,
+                        "resources_server": {
+                            "type": "resources_servers",
+                            "name": "math_resources",
+                        },
+                    }
+                }
+            },
+            "math_env_server": {
+                "environment_servers": {
+                    "legacy_agent": {
+                        "agent_server": {
+                            "type": "responses_api_agents",
+                            "name": "math_simple_agent",
+                        }
+                    }
+                }
+            },
+        },
+    )
+    parent_rel = _write_gym_yaml(
+        tmp_path,
+        "resources_servers/math/configs/parent.yaml",
+        {
+            "config_paths": [child_rel],
+            "math_simple_agent": {
+                "responses_api_agents": {"simple_agent": {"execute_tools": True}}
+            },
+        },
+    )
+    cfg = OmegaConf.create(
+        {"env": {"nemo_gym": {"config_paths": [parent_rel, child_rel]}}}
+    )
+    with pytest.raises(AssertionError, match=r"math_simple_agent.*execute_tools=False"):
+        _check_nemo_gym_legacy_agent_compatibility(
+            "synthetic.yaml", cfg, gym_root=tmp_path
+        )
+
+
+def test_nemo_gym_legacy_agent_preserves_repeated_explicit_root_precedence(
+    tmp_path: Path,
+) -> None:
+    """A repeated explicit config_paths root [A, B, A] reapplies A over B."""
+    a_rel = _write_gym_yaml(
+        tmp_path,
+        "resources_servers/math/configs/a.yaml",
+        {
+            "math_simple_agent": {
+                "responses_api_agents": {
+                    "simple_agent": {
+                        "execute_tools": False,
+                        "resources_server": {
+                            "type": "resources_servers",
+                            "name": "math_resources",
+                        },
+                    }
+                }
+            },
+            "math_env_server": {
+                "environment_servers": {
+                    "legacy_agent": {
+                        "agent_server": {
+                            "type": "responses_api_agents",
+                            "name": "math_simple_agent",
+                        }
+                    }
+                }
+            },
+        },
+    )
+    b_rel = _write_gym_yaml(
+        tmp_path,
+        "resources_servers/math/configs/b.yaml",
+        {
+            "math_simple_agent": {
+                "responses_api_agents": {"simple_agent": {"execute_tools": True}}
+            }
+        },
+    )
+    cfg = OmegaConf.create(
+        {"env": {"nemo_gym": {"config_paths": [a_rel, b_rel, a_rel]}}}
+    )
+    with pytest.raises(AssertionError, match=r"math_simple_agent.*execute_tools=False"):
+        _check_nemo_gym_legacy_agent_compatibility(
+            "synthetic.yaml", cfg, gym_root=tmp_path
+        )
