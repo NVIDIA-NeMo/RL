@@ -26,6 +26,8 @@ uv run examples/run_single_controller.py \
 
 To use a local checkpoint, append `policy.model_name=/path/to/checkpoint`.
 
+**Checkpointing is disabled by default.** To save training checkpoints, append `checkpointing.enabled=true checkpointing.checkpoint_dir=/shared/path/to/results`. The directory must be accessible at the same path on all nodes.
+
 ## Key Recipe Settings
 
 | Setting | Value |

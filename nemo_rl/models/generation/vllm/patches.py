@@ -1244,6 +1244,7 @@ def _apply_vllm_patches(
     # when the vLLM environment uses Transformers >= 5.21.0.
     # Muse Spark: huggingface/transformers#49644 (5.20.0)
     # Flint: huggingface/transformers#49824 (5.21.0)
+    # External Gym pools can use older vLLM images that lack these config classes.
     if "flint" not in CONFIG_MAPPING and hasattr(configs, "FlintConfig"):
         AutoConfig.register("flint", configs.FlintConfig)
     if "muse_spark" not in CONFIG_MAPPING and hasattr(configs, "MuseSparkConfig"):
