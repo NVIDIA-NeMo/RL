@@ -117,6 +117,25 @@ def _end(gen: Any, **changes: Any) -> dict[str, Any]:
     return gen.resume_after_weight_update(**kwargs)
 
 
+@pytest.mark.parametrize(
+    ("refit_transport", "delta"),
+    [(None, False), ("vllm_zmq_sparse", True), ("vllm_s3_sparse", True)],
+)
+def test_delta_weights_follow_the_backends_own_refit_transport(
+    refit_transport: str | None, delta: bool
+) -> None:
+    """A host whose recipe set no sparse transport has no delta receivers to offer."""
+
+    class _DeltaGeneration(_Generation):
+        GENERATOR_CAPABILITIES = ("collective_weights", "delta_weights")
+
+    backend = _DeltaGeneration()
+    backend.cfg["refit_transport"] = refit_transport
+    capabilities = describe_generation(backend).capabilities
+    assert ("delta_weights" in capabilities) is delta
+    assert "collective_weights" in capabilities
+
+
 def test_weight_update_bracket_runs_the_existing_steps_in_order() -> None:
     backend = _Generation()
     gen = generator_api(backend)

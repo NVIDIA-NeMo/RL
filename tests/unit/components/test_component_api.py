@@ -50,6 +50,11 @@ GENERATOR_CAPABILITIES = {
         "join_weight_group",
         "receive_weights",
     },
+    "delta_weights": {
+        "start_delta_receivers",
+        "prepare_delta_update",
+        "stop_delta_receivers",
+    },
 }
 TRAINER_CORE = {
     "describe",
