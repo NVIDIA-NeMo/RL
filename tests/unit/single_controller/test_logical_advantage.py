@@ -609,9 +609,10 @@ def _group_token_mean_batch():
     meta, data = _batch(
         [("a", [(0.0, 3), (1.0, 1)]), ("b", [(1.0, 1), (0.0, 2)])], padding=True
     )
+    # Padding borrows a live response. Only sample_mask excludes its tokens.
     data["token_mask"] = torch.tensor(
         [[0.0, 1.0, 1.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 1.0]]
-        + [[0.0, 1.0, 1.0], [0.0, 1.0, 0.0], [0.0, 1.0, 1.0], [0.0, 0.0, 0.0]]
+        + [[0.0, 1.0, 1.0], [0.0, 1.0, 0.0], [0.0, 1.0, 1.0], [0.0, 1.0, 1.0]]
     )
     # Live web sessions never repeat a seed prompt byte for byte; an owner's
     # segments share its original prompt.
@@ -630,10 +631,10 @@ def test_group_token_mean_weights_give_each_dispatch_group_equal_mass():
     tokens = data["token_mask"][:, 1:].sum(dim=-1)
     mass: dict[str, float] = defaultdict(float)
     for row, tag in enumerate(meta.tags):
+        contribution = weights[row] * tokens[row] * data["sample_mask"][row]
         if tag["is_execution_padding"]:
-            assert tokens[row] == 0
-            continue
-        mass[tag["dispatch_group_id"]] += float(weights[row] * tokens[row])
+            assert tokens[row] > 0 and contribution == 0
+        mass[tag["dispatch_group_id"]] += float(contribution)
     assert mass.keys() == {"a", "b"}
     for value in mass.values():
         assert math.isclose(value, 1.0, rel_tol=1e-6)

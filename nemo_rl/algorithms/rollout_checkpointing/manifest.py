@@ -391,7 +391,9 @@ def bootstrap_compatibility_identity(
     """Remove explicitly operational paths from the fail-closed run identity."""
     dumped = master_config.model_dump(mode="json")
     # Preserve the fingerprint and exclusion list stored by earlier versions.
-    dumped.get("async_rl", {}).pop("log_staleness_buckets", None)
+    async_rl = dumped.get("async_rl", {})
+    async_rl.pop("log_staleness_buckets", None)
+    async_rl.pop("log_group_rewards", None)
     capture = dumped.get("token_capture")
     if capture is not None:
         forest = capture.get("forest")

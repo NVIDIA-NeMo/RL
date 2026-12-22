@@ -571,12 +571,12 @@ class RolloutReassembler:
         loss_excluded_call_ids: frozenset[str] = frozenset(),
         reward_checks: RewardChecks | None = None,
         reward_call_id: str | None = None,
+        apply_forest_reward: bool = True,
     ) -> FinalizedRollout:
         """Verify one receipt against its staged rows and linearize the main chain.
 
-        Never raises for rollout-level problems: every rejection returns an
-        invalid row whose reason feeds the metrics; the group publisher
-        substitutes a placeholder.
+        On rollout-level rejection, return an invalid row with a reason for
+        metrics so the group publisher can substitute a placeholder.
         """
         # Deferred: nemo_gym is an optional extra absent in non-gym runs.
         from nemo_gym.token_id_capture.records import (
@@ -673,9 +673,9 @@ class RolloutReassembler:
         )
         penalty_counts: dict[str, int] = {}
         reward_metrics: dict[str, float] = {}
-        # Forest applies shaping once, using the scored call rather than an arbitrary
-        # graph endpoint. Other segments retain the same logical rollout reward.
-        if not forest_training or reward_call_id is not None:
+        # All paths need the scored call ID for token penalties, but only the
+        # first path containing it shapes the logical rollout's reward.
+        if not forest_training or (apply_forest_reward and reward_call_id is not None):
             reward_spans = row.link_spans
             if reward_call_id is not None:
                 call_ids = [span[0] for span in reward_spans]
@@ -694,9 +694,7 @@ class RolloutReassembler:
                     thinking_tags=self._thinking_tags,
                     thinking_markers=self._thinking_markers,
                     cutoff_call_ids=cutoff_call_ids,
-                    final_span_may_be_unclosed=(
-                        forest_training and reward_call_id in cutoff_call_ids
-                    ),
+                    scored_call_id=reward_call_id if forest_training else None,
                 )
             except ValueError as error:
                 return rejected(f"reward_processing:{error}", staging_keys)
@@ -713,6 +711,7 @@ class RolloutReassembler:
                 thinking_tags=self._thinking_tags,
                 thinking_markers=self._thinking_markers,
                 cutoff_call_ids=cutoff_call_ids,
+                scored_call_id=reward_call_id,
             )
         weight_versions = [record.weight_version for record in parsed.manifest]
         min_wv, max_wv = min(weight_versions), max(weight_versions)
@@ -2002,7 +2001,8 @@ class RolloutReassembler:
                     action_flags=segment.action_flags,
                     loss_excluded_call_ids=frozenset(owner_records),
                     reward_checks=reward_checks[slot],
-                    reward_call_id=scored_call if applies_reward else None,
+                    reward_call_id=scored_call,
+                    apply_forest_reward=applies_reward,
                 )
                 if applies_reward:
                     reward_row = row
@@ -2059,6 +2059,8 @@ class RolloutReassembler:
                         action_flags=segment.action_flags,
                         loss_excluded_call_ids=frozenset(owner_records),
                         reward_checks=reward_checks[slot],
+                        reward_call_id=scored_call,
+                        apply_forest_reward=False,
                     )
                     dropped_checked.append(row)
             seen_responses.update(owner_responses)

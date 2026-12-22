@@ -1141,8 +1141,7 @@ def validate_forest_objective(
     unsupported = {
         f"{section}.adv_estimator.name": algo_cfg.adv_estimator.name
         not in (("gae",) if is_ppo else ("grpo", "reinforce_plus_plus")),
-        # Only GRPO reduces over dispatch groups. Keep the global-token
-        # objective for PPO and the token-weighted Reinforce++ baseline.
+        # Only Forest GRPO supports equal weighting of prompt groups in the loss.
         "loss_fn.normalization": loss.resolved_normalization
         not in (
             ("global_token_mean",)

@@ -49,13 +49,15 @@ from nemo_rl.data.multimodal_utils import PackedTensor
 from nemo_rl.data.processors import nemo_gym_data_processor
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.environments.interfaces import EnvironmentReturn
-from nemo_rl.environments.nemo_gym import NemoGymShardSet
+from nemo_rl.environments.nemo_gym import NemoGymShardSet, _gym_failure_row_error
 from nemo_rl.environments.nemo_gym_multi_harness import MultiHarnessRoutes
 from nemo_rl.experience.failures import (
     GenerationUnavailable,
     GymRowFailure,
     GymTerminalEpisodeFailure,
     RestoredHarnessChanged,
+    RolloutDataFailure,
+    RolloutRedispatchExhausted,
 )
 from nemo_rl.experience.interfaces import (
     NEMO_GYM_GROUP_ATTEMPT_KEY,
@@ -3834,6 +3836,44 @@ class TestGenerateForFinalizationFlow:
             f"{request.group_id}_g1",
         )
         assert mgr.stats.as_metrics()["rollout/redispatch_total"] == 1.0
+
+    @pytest.mark.nemo_gym
+    @pytest.mark.parametrize(
+        "code,attempts,exhausted",
+        [
+            ("webarena_initial_setup_failed", 2, RolloutDataFailure),
+            ("webarena_seed_unavailable", 5, RolloutRedispatchExhausted),
+        ],
+    )
+    def test_forest_seed_failure_uses_the_matching_retry_budget(
+        self, code, attempts, exhausted
+    ):
+        # Forest training retries in generate_for_finalization, not generate_and_push.
+        async def failed_seed(_sample):
+            error = _gym_failure_row_error(
+                {"_rowidx": 0},
+                {
+                    "_ng_failure_class": "agent_run_error",
+                    "_ng_failure_http_status": 422,
+                    "_ng_failure_response_body": json.dumps({"detail": {"code": code}}),
+                },
+            )
+            assert error is not None
+            raise error
+
+        buf = _FakeCaptureBuffer()
+        mgr = _make_capture_manager(
+            buf,
+            on_run=failed_seed,
+            retry_policy=RolloutRetryPolicy.single_attempt(
+                max_data_attempts=2, max_infra_attempts=5, backoff_base_s=0.0
+            ),
+        )
+        mgr._forest_training = True
+        with pytest.raises(exhausted):
+            _run(mgr.generate_for_finalization({"prompt": "p", "idx": 4}))
+        assert len(buf.abort_calls) == len(buf.reserve_rollout_ids) == attempts
+        assert len(set(buf.abort_calls)) == 1
 
     def test_prompt_group_policy_retries_the_complete_live_cohort(self):
         buf = _FakeCaptureBuffer()

@@ -598,18 +598,20 @@ def _typed_gym_failure(error: Exception) -> Optional[Exception]:
     status = getattr(error, "status", None)
     if not isinstance(status, int):
         return None
-    raw_content = getattr(error, "response_content", None)
-    if isinstance(raw_content, bytes):
-        response_content = raw_content.decode(errors="replace")
-    elif isinstance(raw_content, str):
-        response_content = raw_content
-    else:
-        response_content = ""
-    wrapped_seed_infra = _is_transient_webarena_seed_failure(status, response_content)
-    detail = f"NeMo-Gym /run failed with HTTP {status}: {error}"
-    if wrapped_seed_infra:
-        detail += f"; response={response_content[:1000]}"
-    if http_status_is_infra(status) or wrapped_seed_infra:
+    return _gym_http_failure(status, getattr(error, "response_content", None), error)
+
+
+def _gym_http_failure(
+    status: int, body: object, message: object
+) -> GymTransportError | RolloutDataFailure:
+    """Apply the same HTTP retry policy to direct exceptions and sidecar rows."""
+    if _is_transient_webarena_seed_failure(status, body):
+        # The nested exception's repr can include request and response headers.
+        return GymTransportError(
+            f"NeMo-Gym /run failed with HTTP {status}: WebArena seed failed"
+        )
+    detail = f"NeMo-Gym /run failed with HTTP {status}: {message}"
+    if http_status_is_infra(status):
         return GymTransportError(detail)
     return RolloutDataFailure(detail)
 
@@ -619,8 +621,10 @@ _WEBARENA_SEED_5XX_RE = re.compile(r"\bstatus=5\d\d\b")
 
 def _is_transient_webarena_seed_failure(status: int, body: object) -> bool:
     """Route WebArena seed outages, but not task setup failures, to infra retries."""
-    if status != 422 or not isinstance(body, str):
+    if status != 422 or not isinstance(body, (str, bytes)):
         return False
+    if isinstance(body, bytes):
+        body = body.decode(errors="replace")
     try:
         payload = json.loads(body)
     except json.JSONDecodeError:
@@ -645,6 +649,7 @@ def _is_transient_webarena_seed_failure(status: int, body: object) -> bool:
             "clientconnectorerror",
             "clientconnectionerror",
             "clientoserror",
+            "clientpayloaderror",
             "serverdisconnectederror",
             "timeouterror",
             "connect call failed",
@@ -726,12 +731,7 @@ def _gym_failure_row_error(
     # Gym stamps the reply's own status when only its body failed, so a 200
     # here is a transport failure, not a data one.
     if isinstance(status, int) and status >= 400:
-        detail = f"NeMo-Gym /run failed with HTTP {status}: {message}"
-        if isinstance(body, str) and _is_transient_webarena_seed_failure(status, body):
-            return GymTransportError(f"{detail}; response={body[:1000]}")
-        if http_status_is_infra(status):
-            return GymTransportError(detail)
-        return RolloutDataFailure(detail)
+        return _gym_http_failure(status, body, message)
     failure_type = result.get("_ng_failure_type")
     detail = f"NeMo-Gym /run failed without an HTTP reply ({failure_type}): {message}"
     if failure_type == "JSONDecodeError":
@@ -2150,13 +2150,15 @@ Depending on your data shape, you may want to change these values."""
             try:
                 nemo_gym_row, nemo_gym_result = await task
             except Exception as error:
+                typed = _typed_gym_failure(error)
                 if hasattr(error, "response_content"):
                     print(
                         "EXCEPTION RESULT",
-                        error.response_content,
+                        typed
+                        if getattr(error, "status", None) == 422
+                        else error.response_content,
                         file=sys.stderr,
                     )
-                typed = _typed_gym_failure(error)
                 if typed is not None:
                     # `from None`, deliberately: chaining the original would put the
                     # unpicklable exception back on the wire as __cause__ and undo
@@ -2181,11 +2183,12 @@ Depending on your data shape, you may want to change these values."""
                         result[HARNESS_RESULT_KEY] = harness
                 return nemo_gym_row, result
             if not isinstance(failure, GymAdmissionClosed):
-                # A refusal is expected while a checkpoint is open; only a real
-                # failure is worth its body on stderr.
+                # A 422 may wrap another HTTP exception with its headers.
                 print(
                     "EXCEPTION RESULT",
-                    nemo_gym_result.get("_ng_failure_response_body"),
+                    failure
+                    if nemo_gym_result.get("_ng_failure_http_status") == 422
+                    else nemo_gym_result.get("_ng_failure_response_body"),
                     file=sys.stderr,
                 )
             # Returned, not raised: the other rows' /runs keep going in Gym, so

@@ -556,10 +556,9 @@ backend restrictions, including the prohibition on packed deferred draft loss.
 
 `GroupTokenMeanReduction` declares one extra field,
 `group_token_mean_inverse_tokens`. Setup registers the declared fields before
-producers start, and the controller requests the same fields for training. The
-advantage stage calls `prepare_batch` after finalizing masks; the group reducer
-checks complete rollout groups and returns a float32 `1 / T_g` scalar per
-response. Global-token and sequence reducers declare no extra fields and return
+producers start, and the controller requests the same fields for training.
+The advantage stage calls `prepare_batch` after finalizing masks. Ordinary GRPO checks group size by counting response rows. Forest GRPO checks logical rollouts before reduction because one rollout can span several rows.
+The reducer returns a float32 `1 / T_g` scalar per row. Global-token and sequence reducers declare no extra fields and return
 no prepared tensors. `T_g` includes all valid generated tokens before IS
 filtering, including zero-advantage tokens. Excluded groups receive zero.
 Packing preserves these row weights. The split worker accumulates `L_i / T_g`

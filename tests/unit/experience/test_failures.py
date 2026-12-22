@@ -327,8 +327,10 @@ class TestTheRayActorBoundary:
         # Pinned Gym formats /seed_session failures with repr(exc), which omits
         # inner_500.response_content and leaves only ClientResponseError status=500.
         assert "ERR_CONNECTION_REFUSED" not in repr(inner_500)
+        interrupted = aiohttp.ClientPayloadError("Response payload is not completed")
         for detail in (
             f'WebArenaRolloutError("WebArena seed failed: {inner_500!r}")',
+            f'WebArenaRolloutError("WebArena seed failed: {interrupted!r}")',
             'WebArenaRolloutError("WebArena seed failed: '
             "ClientConnectorError(ConnectionKey(), OSError(111, 'Connect call failed'))\")",
             'WebArenaRolloutError("WebArena seed failed: '
@@ -343,6 +345,7 @@ class TestTheRayActorBoundary:
             restored = ray_cloudpickle.loads(ray_cloudpickle.dumps(typed))
             assert classify_rollout_failure(restored) is FailureClass.INFRA
             assert "WebArena seed failed" in str(restored)
+            assert detail not in str(restored)
 
     def test_ordinary_422_remains_a_data_failure(self):
         """A prompt-specific 422 still uses the bounded data retry budget."""
@@ -470,6 +473,11 @@ class TestGymFailureRowsKeepTheirRow:
             ),
             (
                 422,
+                b'{"detail":"WebArena seed failed: ClientPayloadError(\'incomplete\')"}',
+                GymTransportError,
+            ),
+            (
+                422,
                 b"WebArena seed failed: ClientResponseError(req, (), status=400, message='Bad Request')",
                 RolloutDataFailure,
             ),
@@ -500,6 +508,7 @@ class TestGymFailureRowsKeepTheirRow:
             "admission-closed",
             "bad-request",
             "seed-outage",
+            "seed-interrupted-body",
             "seed-400",
             "bad-setup",
             "coded-setup-error",
@@ -531,6 +540,9 @@ class TestGymFailureRowsKeepTheirRow:
         )
 
         assert type(failure) is expected
+        if status == 422 and expected is GymTransportError:
+            assert "WebArena seed failed" in str(failure)
+            assert body.decode() not in str(failure)
 
     def test_a_reply_whose_body_broke_off_after_200_is_re_sent(self):
         """Gym stamps the reply's own 200 when only reading its body failed."""

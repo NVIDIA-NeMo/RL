@@ -3,7 +3,8 @@
 #
 # Export NANO_OMNI_MODEL_NAME (checkpoint directory with chat_template.jinja),
 # CUAGYM_CC_DATA_PATH (training JSONL) and CC_RUN_ROOT (writable run directory).
-# Export CUA_GYM_HUB_URL for a hub reachable from every browser node.
+# Export CUA_GYM_HUB_URL without a port (e.g. http://hub) and set
+# CUA_GYM_HUB_BASE_PORT (default 8000). Each browser node must reach all app ports.
 #
 # Slurm: export CONTAINER, MOUNTS (shared repo and paths above) and SETUP_COMMAND.
 # Each node must finish setup before starting Ray locally. Export CC_RAY_BIN
@@ -65,7 +66,7 @@ policy:
     chat_template_kwargs:
       enable_thinking: true
       truncate_history_thinking: false
-  train_global_batch_size: 256      # = num_prompts_per_step * num_generations_per_prompt
+  train_global_batch_size: ${mul:${grpo.num_prompts_per_step},${grpo.num_generations_per_prompt}}
   train_micro_batch_size: 1
   logprob_batch_size: 1
   max_total_sequence_length: 32768
@@ -164,8 +165,8 @@ env:
   should_mask_flagged_samples: true
   nemo_gym:
     skip_venv_if_present: true
-    # Browser actors use the cuagym server's Python executable on any node.
-    # Mount or provision the Gym venvs at the same path on every node.
+    # Mount the Gym venvs at the same path on every node. Browser actors need
+    # Xvfb on PATH and headed Chromium (cuagym venv: python -m playwright install chromium).
     uv_venv_dir: ${oc.env:CC_GYM_VENV_DIR,/opt/gym_venvs}
     config_paths:
       - responses_api_models/vllm_model/configs/vllm_model.yaml
@@ -196,11 +197,13 @@ async_rl:
   sampler:
     name: in_order
     max_lookahead_versions: 0
-  min_groups_for_streaming_train: 32   # = num_prompts_per_step (one full step per train)
+  min_groups_for_streaming_train: ${grpo.num_prompts_per_step}  # Train on one full step.
   max_groups_for_streaming_train: null # cap on groups per streaming train chunk (learner memory); null = uncapped
-  max_inflight_prompts: 32
+  # Two active groups of eight fill the default 16-browser pool. Scale with
+  # available browsers, independently of the number of prompts in a step.
+  max_inflight_prompts: 2
   max_buffered_rollouts: 256
-  log_group_rewards: true              # per-task GROUP_REWARDS lines in the driver log
+  log_group_rewards: true              # per-task GROUP_REWARDS lines from the advantage stage
   rollout_failure:
     # One retry for a nonterminal data failure. Exhaustion stops the run.
     max_data_attempts_per_prompt: 2

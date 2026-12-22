@@ -190,6 +190,8 @@ grpo:
     minus_baseline: true
   masked_reward_policy: include
 loss_fn:
+  normalization: global_token_mean
+  use_on_policy_kl_approximation: false
   use_importance_sampling_correction: true
   truncated_importance_sampling_type: seq-mask-tis
   truncated_importance_sampling_ratio_min: 0.999  # Example lower bound.
