@@ -52,6 +52,9 @@ from nemo_rl.weight_sync.sglang_weight_synchronizer import (
     SGLangColocatedWeightSynchronizer,
     SGLangDisaggregatedWeightSynchronizer,
 )
+from nemo_rl.weight_sync.vllm_remote_sparse_weight_synchronizer import (
+    VllmRemoteSparseWeightSynchronizer,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -1351,6 +1354,39 @@ class TestFactory:
             colocated=True,
         )
         assert isinstance(sync, SGLangColocatedWeightSynchronizer)
+
+    @staticmethod
+    def _sparse_generation(transport="vllm_zmq_sparse"):
+        return _mock_generation(
+            cfg={
+                "refit_transport": transport,
+                "refit_cfg": {"sparse": {"request_timeout_s": 42.0}},
+                "vllm_cfg": {
+                    "precision": "bfloat16",
+                    "kv_cache_dtype": "auto",
+                    "http_refit_api_key_env_var": "REFIT_KEY",
+                },
+            }
+        )
+
+    def test_non_colocated_vllm_sparse_transport_returns_sparse(self):
+        """SC builds every refit here, so a sparse transport must not fall through
+        to the collective synchronizer, which would refit every weight instead."""
+        policy = _mock_policy(cfg={"megatron_cfg": {"enabled": True}})
+
+        sync = create_weight_synchronizer(
+            policy=policy,
+            generation=self._sparse_generation(),
+            generation_backend=VLLM_BACKEND,
+            colocated=False,
+            train_cluster=_mock_cluster(),
+            inference_cluster=_mock_cluster(),
+        )
+
+        assert isinstance(sync, VllmRemoteSparseWeightSynchronizer)
+        assert sync._transport == "zmq"
+        assert sync._request_timeout_s == 42.0
+        assert sync._api_key_env_var == "REFIT_KEY"
 
     def test_non_colocated_vllm_returns_collective(self):
         policy = _mock_policy()

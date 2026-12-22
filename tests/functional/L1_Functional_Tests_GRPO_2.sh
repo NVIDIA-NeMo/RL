@@ -39,6 +39,8 @@ run_test      uv run --no-sync bash ./tests/functional/grpo_multiturn.sh
 run_test      uv run --no-sync bash ./tests/functional/grpo_non_colocated.sh
 run_test      uv run --no-sync bash ./tests/functional/grpo_non_colocated_reload_refit.sh
 run_test fast uv run --no-sync bash ./tests/functional/grpo_nixl_non_colocated.sh
+# Same non-colocated smoke, refitting only the changed weights (vllm_zmq_sparse).
+run_test fast uv run --no-sync bash ./tests/functional/grpo_zmq_sparse_refit.sh
 run_test fast uv run --no-sync bash ./tests/functional/grpo_async_replay_buffer_checkpoint.sh
 
 cd ${PROJECT_ROOT}/tests

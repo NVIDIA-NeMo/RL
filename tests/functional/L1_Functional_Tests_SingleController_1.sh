@@ -51,6 +51,9 @@ run_test fast uv run --no-sync bash ./tests/functional/grpo_async_gym_single_con
 run_test fast uv run --no-sync bash ./tests/functional/grpo_async_gym_single_controller_rollout_only.sh
 run_test fast uv run --no-sync bash ./tests/functional/gdpo_single_controller.sh
 run_test fast uv run --no-sync bash ./tests/functional/gdpo_gym_single_controller.sh
+# Same non-colocated vLLM smoke as grpo_dp_single_controller.sh, refitting only
+# the changed weights (vllm_zmq_sparse delta-weight transfer).
+run_test fast uv run --no-sync bash ./tests/functional/grpo_dp_single_controller_zmq_sparse_refit.sh
 
 cd ${PROJECT_ROOT}/tests
 if compgen -G ".coverage*" > /dev/null; then

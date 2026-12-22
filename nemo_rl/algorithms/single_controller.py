@@ -582,6 +582,9 @@ class SingleControllerActor:
         self._value: Optional[TQValue] = getattr(actor_args, "value_handle", None)
         self._dataloader = actor_args.dataloader
         self._weight_synchronizer = actor_args.weight_synchronizer
+        # What the last refit's synchronizer reported (sparse refit's delta sizes),
+        # logged under refit/ with the step that triggered it.
+        self._refit_metrics: dict[str, float] = {}
         # None selects the ordinary training path.
         self._simulator: Optional[SimulatorConfig] = getattr(
             actor_args, "simulator", None
@@ -4623,6 +4626,11 @@ class SingleControllerActor:
                 step_metrics, step=self._train_steps, prefix="train"
             )
             self._logger.log_metrics(staleness_metrics, step=self._train_steps)
+            if self._refit_metrics:
+                self._logger.log_metrics(
+                    self._refit_metrics, step=self._train_steps, prefix="refit"
+                )
+                self._refit_metrics = {}
             # Must precede the step_finished=True log below. That log commits
             # the wandb step, and wandb silently discards anything logged
             # against a step it has already committed -- no exception, no
@@ -5821,9 +5829,10 @@ class SingleControllerActor:
             await self._sync_weights_in_refit_actor(kv_scales, what, budget_s)
             return
         if budget_s is None:
-            await asyncio.to_thread(
+            refit_metrics = await asyncio.to_thread(
                 self._weight_synchronizer.sync_weights, kv_scales=kv_scales
             )
+            self._refit_metrics = dict(refit_metrics or {})
             return
 
         loop = asyncio.get_running_loop()
@@ -5837,16 +5846,18 @@ class SingleControllerActor:
 
         def _run() -> None:
             try:
-                self._weight_synchronizer.sync_weights(kv_scales=kv_scales)
+                refit_metrics = self._weight_synchronizer.sync_weights(
+                    kv_scales=kv_scales
+                )
             except BaseException as exc:  # noqa: BLE001 - re-raised on the loop below
                 loop.call_soon_threadsafe(_settle, settled.set_exception, exc)
             else:
-                loop.call_soon_threadsafe(_settle, settled.set_result, None)
+                loop.call_soon_threadsafe(_settle, settled.set_result, refit_metrics)
 
         threading.Thread(target=_run, name=f"sc-refit-{what}", daemon=True).start()
 
         try:
-            await asyncio.wait_for(settled, budget_s)
+            self._refit_metrics = dict(await asyncio.wait_for(settled, budget_s) or {})
         except asyncio.TimeoutError:
             raise RefitAborted(
                 f"the {what} refit did not return within {budget_s}s. Every worker-side "

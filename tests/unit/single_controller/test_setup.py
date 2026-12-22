@@ -105,6 +105,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
     validate_single_controller_config,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation import validate_config
 from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.unsupported_checks.algo import check_single_controller
 from nemo_rl.config.validation.unsupported_checks.generation import check_generation
@@ -8020,3 +8021,112 @@ def test_trtllm_token_capture_rejects_media_before_resources(patched_factories):
         "_build_trainer",
     ]:
         patched_factories[name].assert_not_called()
+
+
+@pytest.mark.parametrize("transport", ["vllm_zmq_sparse", "vllm_s3_sparse"])
+def test_sparse_refit_rejects_a_resume(transport):
+    """vLLM restarts from model_name, so deltas against the restored trainer
+    weights would land on the wrong weights with nothing to correct them."""
+    with pytest.raises(ValueError, match="cannot resume from a checkpoint"):
+        sc_setup_mod._reject_sparse_refit_resume(
+            {"backend": "vllm", "refit_transport": transport}, "/ckpt/step_3"
+        )
+
+
+@pytest.mark.parametrize(
+    ("generation_config", "checkpoint_path"),
+    [
+        ({"backend": "vllm", "refit_transport": "vllm_zmq_sparse"}, None),
+        ({"backend": "vllm", "refit_transport": None}, "/ckpt/step_3"),
+        ({"backend": "vllm", "refit_transport": "nixl"}, "/ckpt/step_3"),
+        ({"backend": "megatron", "refit_transport": "mcore"}, "/ckpt/step_3"),
+    ],
+)
+def test_sparse_refit_resume_check_allows_other_runs(
+    generation_config, checkpoint_path
+):
+    sc_setup_mod._reject_sparse_refit_resume(generation_config, checkpoint_path)
+
+
+def test_sparse_refit_resume_fails_before_any_cluster_is_built(
+    tmp_path, patched_factories
+):
+    """A sparse-refit resume must stop setup before it reserves GPUs or starts vLLM."""
+    mc = _make_master_config(megatron_enabled=True)
+    generation = mc.policy["generation"]
+    generation["refit_transport"] = "vllm_zmq_sparse"
+    generation["vllm_cfg"].update(
+        precision="bfloat16",
+        kv_cache_dtype="auto",
+        async_engine=True,
+        expose_http_server=True,
+    )
+    checkpointer = MagicMock()
+    checkpointer.get_latest_checkpoint_path.return_value = str(tmp_path / "step_3")
+    checkpointer.load_training_info.return_value = vars(_save_state())
+    checkpointer.get_resume_paths.return_value = (None, None)
+
+    with (
+        patch.object(sc_setup_mod, "CheckpointManager", return_value=checkpointer),
+        pytest.raises(ValueError, match="cannot resume from a checkpoint"),
+    ):
+        setup_single_controller(mc, MagicMock(pad_token_id=0))
+
+    patched_factories["_build_clusters"].assert_not_called()
+
+
+def _sc_sparse_refit_recipe(overrides: list[str]) -> dict:
+    """The SC delta-weight nightly recipe, resolved with CLI-style overrides."""
+    register_omegaconf_resolvers()
+    recipe = Path(__file__).resolve().parents[3] / (
+        "examples/configs/recipes/llm/"
+        "grpo-qwen3-30ba3b-4n8g-megatron-zmq-deltaweight-noncolocated-single-controller.yaml"
+    )
+    merged = OmegaConf.merge(load_config(recipe), OmegaConf.from_dotlist(overrides))
+    return OmegaConf.to_container(merged, resolve=True)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        # SC runs vLLM's async engine, whose sparse refit routes live on its HTTP
+        # server; checked at load time, before any engine starts.
+        (["policy.generation.vllm_cfg.expose_http_server=false"], "expose_http_server"),
+        # Dynamo turns the async engine on later in setup.
+        (
+            [
+                "policy.generation.vllm_cfg.async_engine=false",
+                "policy.generation.vllm_cfg.expose_http_server=false",
+                "policy.generation.dynamo=true",
+            ],
+            "expose_http_server",
+        ),
+        # SC allows an FP8 KV cache with BF16 weights; sparse refit sends no KV scales.
+        (["policy.generation.vllm_cfg.kv_cache_dtype=fp8"], "FP8 KV cache"),
+        (["policy.generation.colocated.enabled=true"], "colocated generation"),
+    ],
+)
+def test_sc_sparse_refit_rejects_unsupported_setups_at_load(
+    monkeypatch, overrides, message
+):
+    monkeypatch.setenv("HF_HOME", "/tmp/nemo-rl-test-hf")
+    with pytest.raises(ValueError, match=message):
+        validate_config(
+            _sc_sparse_refit_recipe(overrides),
+            entrypoint=EntryPoint.SINGLE_CONTROLLER,
+            config_type=MasterConfig,
+        )
+
+
+def test_sc_sparse_refit_allows_gym_to_turn_on_the_http_server(monkeypatch):
+    """NeMo-Gym setup turns the HTTP server on itself, so it may be unset at load."""
+    monkeypatch.setenv("HF_HOME", "/tmp/nemo-rl-test-hf")
+    config = _sc_sparse_refit_recipe(
+        [
+            "policy.generation.vllm_cfg.expose_http_server=false",
+            "env.should_use_nemo_gym=true",
+        ]
+    )
+    validate_config(
+        config, entrypoint=EntryPoint.SINGLE_CONTROLLER, config_type=MasterConfig
+    )
