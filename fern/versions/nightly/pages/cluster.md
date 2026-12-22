@@ -148,6 +148,18 @@ sbatch ray.sub \
   </thead>
   <tbody>
     <tr>
+      <td><code>RAY_STRICT_SETUP</code> (0)</td>
+      <td>By default, each node attempts <code>SETUP_COMMAND</code> before starting Ray and continues on failure. Set this to <code>1</code> to stop the job before Ray starts on a node where the setup script is missing or exits nonzero.</td>
+    </tr>
+    <tr>
+      <td><code>CC_RAY_BIN</code> (ray)</td>
+      <td>Ray executable inside the container, used for startup, retry cleanup and readiness checks. Use one path or command name, without arguments. For a separate virtual environment, point to its <code>bin/ray</code> so the launcher can find the adjacent Python interpreter for Nsight profiling.</td>
+    </tr>
+    <tr>
+      <td><code>CONTAINER_WORKDIR</code> (unset)</td>
+      <td>Set the working directory inside the container for both launch and attach. Relative driver paths resolve from this directory. By default, launch uses <code>SLURM_SUBMIT_DIR</code> and attach uses the job’s Slurm <code>WorkDir</code>. Keep the shared log directory mounted at the same path on all nodes.</td>
+    </tr>
+    <tr>
       <td><code>UV_CACHE_DIR_OVERRIDE</code></td>
       <td>By default, this variable does not need to be set. If unset, <code>ray.sub</code> uses the<br /><code>UV_CACHE_DIR</code> defined within the container (<code>/opt/nemo_rl_cache/uv</code> in images built from <code>docker/Dockerfile</code>; set <code>CONTAINER_UV_CACHE_DIR</code> for a container that uses another path).<br /><code>ray.sub</code> intentionally avoids using the <code>UV_CACHE_DIR</code> from the user&#x27;s host<br />environment to prevent the host&#x27;s cache from interfering with the container&#x27;s cache.<br />Set <code>UV_CACHE_DIR_OVERRIDE</code> if you have a customized <code>uv</code> environment (e.g.,<br />with pre-downloaded packages or specific configurations) that you want to persist<br />and reuse across container runs. This variable should point to a path on a shared<br />filesystem accessible by all nodes (head and workers). This path will be mounted<br />into the container and will override the container&#x27;s default <code>UV_CACHE_DIR</code>.</td>
     </tr>
