@@ -609,28 +609,10 @@ def _has_nan_generation_logprobs(result: dict) -> bool:
 
 
 def _typed_gym_failure(error: Exception) -> Optional[Exception]:
-    """Map a NeMo-Gym HTTP failure onto a typed, PICKLABLE failure, or None if not one.
+    """Return a typed failure, or None if the exception has no HTTP status.
 
-    Classification has to happen here, on the raising side, because ``run_rollouts`` runs
-    inside the ``NemoGym`` Ray actor and the exception must survive the actor boundary to
-    reach the retry policy on the driver.
-
-    It does not survive. aiohttp's ``raise_for_status`` passes ``headers=self.headers``,
-    and those are a ``CIMultiDictProxy``, which cloudpickle cannot serialize -- so Ray
-    drops the cause and the driver receives a bare ``RayTaskError`` with no type and no
-    ``.status``. Every gym HTTP failure then classified DATA, capping the gym path at
-    ``max_data_attempts_per_prompt`` (2) and leaving ``max_attempts_per_prompt`` (5)
-    unreachable on the very path whose dead-endpoint scenario motivates it. Two things
-    made that the dominant case rather than a corner: Gym's middleware turns inner-server
-    failures into 500 -- exactly the status the INFRA branch is for -- and its transport
-    layer retries disconnects in an uncapped loop, so those never arrive at all.
-
-    ``GymTransportError`` and ``RolloutDataFailure`` take a single str, so they pickle
-    cleanly and ``classify_rollout_failure``'s explicit-class fast path wins on the far
-    side.
-
-    Returns None when the exception carries no HTTP status, leaving the caller to
-    re-raise it untouched.
+    Classify in the Gym actor so the driver can select the retry budget even
+    when Ray cannot pickle the original aiohttp headers.
     """
     status = getattr(error, "status", None)
     if not isinstance(status, int):
