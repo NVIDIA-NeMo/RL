@@ -9,6 +9,7 @@ The [single-controller guide](/guides/single-controller) describes the controlle
 This document describes the AutoModel worker contract and its full-batch execution.
 
 Supported scope is text GRPO, full-parameter FSDP2, TP=1, CP>=1, fixed or dynamic microbatches, disaggregated async vLLM or SGLang, and `in_order` sampling at any lookahead.
+Pipeline parallelism (`PP>1`) requires full-batch execution with fixed microbatches.
 Lookahead zero and one are covered by nightly recipes; lookahead four has been exercised in a 50-step functional run (see [Enabling lookahead](#enabling-lookahead)).
 Dense and MoE models use the same lifecycle.
 Expert parallelism uses AutoModel's existing MoE mesh, dispatcher, gradient synchronization, and distributed clipping.
@@ -150,7 +151,7 @@ The dispatch uses `num_global_batches=1` and known global denominators.
 It may perform many forward/backward passes.
 Gradient clipping, optimizer and scheduler each happen once at finish.
 Learning-rate metrics record the pre-update rate, matching V1.
-Retained-gradient logprob phases are allowed; finish restores training mode before the model's gate-bias update hook.
+Retained-gradient logprob phases are allowed for `PP=1` streaming; full-batch runs compute logprobs before `begin_train_step`, and finish restores training mode before the model's gate-bias update hook.
 
 AutoModel's `Gate` accumulates `_cumulative_expert_load` outside registered buffers.
 Snapshot and restore that counter explicitly, so aborted samples do not affect the next successful bias update.
@@ -362,3 +363,9 @@ The following comparisons pair `CP=1` and `CP=2` across full-batch (1 dispatch/s
 ### Qwen3-8B LA0 and LA1 (CP=1 vs CP=2)
 
 ![CP=1 versus CP=2 for Qwen3-8B across full-batch and streaming modes under LA0 and LA1. Each panel group shows reward, generated length, loss, generation KL error, entropy, and training step time; faint raw curves and trailing 10-update means retain all plotted updates.](../assets/automodel-sc/cp1-vs-cp2-qwen3-8b-la0-la1.png)
+
+## Full-batch pipeline-parallel validation
+
+The chart compares `PP=1` and `PP=2` for full-batch SingleController GRPO on Qwen3.5-35B-A3B Base.
+
+![AutoModel Single-Controller Full-Batch GRPO: PP=1 vs PP=2 on Qwen3.5-35B-A3B](../assets/automodel-pp/pp1-vs-pp2-sc-full-batch-qwen35.png)

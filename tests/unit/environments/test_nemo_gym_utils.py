@@ -32,6 +32,8 @@ import pytest
 import ray.exceptions
 from omegaconf import DictConfig, OmegaConf
 
+from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks.generation import check_generation
 from nemo_rl.environments import nemo_gym as nemo_gym_mod
 from nemo_rl.environments.nemo_gym import (
     NEMO_GYM_ACTOR_FQN,
@@ -41,7 +43,6 @@ from nemo_rl.environments.nemo_gym import (
     build_nemo_gym_config,
     get_nemo_gym_uv_cache_dir,
     get_nemo_gym_venv_dir,
-    reject_turn_priority_without_nemo_gym,
     set_nemo_gym_log_dir,
     setup_nemo_gym_config,
     spinup_nemo_gym_actor,
@@ -1696,9 +1697,16 @@ def test_prioritize_later_turns_without_nemo_gym_rollouts(prioritize_later_turns
         with pytest.raises(
             ValueError, match="prioritize_later_turns requires NeMo-Gym rollouts"
         ):
-            reject_turn_priority_without_nemo_gym(config)
+            check_generation(config, entrypoint=EntryPoint.GRPO)
     else:
-        reject_turn_priority_without_nemo_gym(config)
+        check_generation(config, entrypoint=EntryPoint.GRPO)
+
+
+def test_non_vllm_generation_ignores_vllm_turn_priority():
+    config = _turn_priority_config(
+        {"should_use_nemo_gym": False}, backend="trtllm", trtllm_cfg={}
+    )
+    check_generation(config, entrypoint=EntryPoint.GRPO)
 
 
 def test_prioritize_later_turns_with_nemo_gym_rollouts_is_accepted():
@@ -1710,7 +1718,7 @@ def test_prioritize_later_turns_with_nemo_gym_rollouts_is_accepted():
         async_engine=True, expose_http_server=True
     )
 
-    reject_turn_priority_without_nemo_gym(config)
+    check_generation(config, entrypoint=EntryPoint.GRPO)
 
 
 def test_prioritize_later_turns_rejects_another_scheduling_policy() -> None:

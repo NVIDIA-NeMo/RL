@@ -61,6 +61,7 @@ from nemo_rl.algorithms.loss.cross_tokenizer.projection_based import (
     CrossTokenizerDistillationLossFn,
 )
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
 from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from nemo_rl.data.cross_tokenizer.cross_tokenizer_collate import (
@@ -1086,6 +1087,19 @@ def test_xtoken_checks_teacher_draft_refit():
         )
 
 
+@pytest.mark.parametrize("path", ["policy", "teachers.0"])
+def test_xtoken_requires_automodel(path):
+    config = _make_master_config()
+    megatron = {"enabled": True, "pipeline_model_parallel_size": 1}
+    if path == "policy":
+        config.policy.update(megatron_cfg=megatron, automodel_cfg={"enabled": False})
+    else:
+        config.teachers[0].megatron_cfg = megatron
+        config.teachers[0].automodel_cfg = {"enabled": False}
+    with pytest.raises(ValueError, match=f"{path}.automodel_cfg.enabled=true"):
+        check_policy(config, entrypoint=EntryPoint.XTOKEN_OFF_POLICY_DISTILLATION)
+
+
 def test_xtoken_rejects_teacher_automodel_pipeline_parallel():
     cfg = _make_master_config()
     cfg.teachers.append(cfg.teachers[0].model_copy(deep=True))
@@ -1132,7 +1146,7 @@ def test_xtoken_rejects_teacher_automodel_pipeline_parallel():
         ),
     ],
 )
-def test_setup_rejects_divisor_not_divisible_by_context_parallel_size(
+def test_xtoken_rejects_divisor_not_divisible_by_context_parallel_size(
     student_cp, student_div, teacher_cp, teacher_div, same_vocab, match
 ):
     cfg = _make_master_config()
@@ -1143,19 +1157,10 @@ def test_setup_rejects_divisor_not_divisible_by_context_parallel_size(
     teacher.make_sequence_length_divisible_by = teacher_div
     if same_vocab:
         teacher.aligner.projection_matrix_path = None
-    with (
-        patch.object(xt_mod, "RayVirtualCluster") as mock_cluster,
-        pytest.raises(AssertionError, match=match),
-    ):
-        setup(
-            cfg,
-            student_tokenizer=_make_tokenizer(32),
-            teacher_tokenizers=[_make_tokenizer(32 if same_vocab else 24)],
-            train_dataset=MagicMock(),
-            val_dataset=None,
+    with pytest.raises(ValueError, match=match):
+        check_incompatible_config(
+            cfg, entrypoint=EntryPoint.XTOKEN_OFF_POLICY_DISTILLATION
         )
-    # The check fires before any cluster/policy construction.
-    assert mock_cluster.call_count == 0
 
 
 # ---------------------------------------------------------------------------

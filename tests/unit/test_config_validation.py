@@ -31,12 +31,13 @@ from nemo_rl.algorithms.cross_tokenizer_distillation import (
 from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
 from nemo_rl.algorithms.dpo import MasterConfig as DPOMasterConfig
 from nemo_rl.algorithms.grpo import (
-    MasterConfig as GRPOMasterConfig,
-)
-from nemo_rl.algorithms.grpo import (
+    GRPOConfig,
     RewardPenaltyConfig,
 )
-from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossFn
+from nemo_rl.algorithms.grpo import (
+    MasterConfig as GRPOMasterConfig,
+)
+from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossConfig, ClippedPGLossFn
 from nemo_rl.algorithms.mpo import MasterConfig as MPOMasterConfig
 from nemo_rl.algorithms.ppo import MasterConfig as PPOMasterConfig
 from nemo_rl.algorithms.rm import MasterConfig as RMMasterConfig
@@ -51,8 +52,10 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 from nemo_rl.algorithms.single_controller_utils.setup import _build_loss_fn
 from nemo_rl.algorithms.single_controller_utils.simulator import SimulatorConfig
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.outdated_checks import check_outdated_config
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
+from nemo_rl.distributed.virtual_cluster import ClusterConfig
 from nemo_rl.evals.eval import MasterConfig as EvalMasterConfig
 from nemo_rl.experience.interfaces import DEFAULT_POLICY_FAILURE_KINDS
 from nemo_rl.models.megatron.zero_train_gen_mismatch import (
@@ -394,6 +397,8 @@ def test_shipped_config(config_file: str, subtests: pytest.Subtests) -> None:
                 config_file, deepcopy(config)
             )
         if entrypoint is not None:
+            with subtests.test(check="incompatible_config"):
+                check_incompatible_config(master_config, entrypoint=entrypoint)
             with subtests.test(check="unsupported_feature"):
                 check_unsupported_feature(master_config, entrypoint=entrypoint)
         with subtests.test(check="tp_size_accuracy"):
@@ -500,28 +505,34 @@ def test_vlm_launcher_dispatches_on_async_grpo_enabled():
     assert "grpo_train" in sync_calls
 
 
-def test_reward_penalty_config_requires_explicit_unwanted_token_ids():
-    """Unwanted-token penalty requires explicit unwanted-token config.
-
-    Validates that token_ids.unwanted is present whenever penalize_unwanted_tokens
-    is enabled.
-    """
-    with pytest.raises(ValidationError, match="reward_penalties.token_ids.unwanted"):
-        RewardPenaltyConfig(penalize_unwanted_tokens=True)
-
-    with pytest.raises(ValidationError, match="reward_penalties.token_ids.unwanted"):
-        RewardPenaltyConfig(penalize_unwanted_tokens=True, token_ids=None)
-
-    with pytest.raises(ValidationError, match="reward_penalties.token_ids.unwanted"):
-        RewardPenaltyConfig(penalize_unwanted_tokens=True, token_ids={})
-
-    with pytest.raises(ValidationError, match="reward_penalties.token_ids.unwanted"):
-        RewardPenaltyConfig(penalize_unwanted_tokens=True, token_ids={"unwanted": []})
-
-    RewardPenaltyConfig(
-        penalize_unwanted_tokens=True,
-        token_ids={"unwanted": [2]},
+@pytest.mark.parametrize("token_ids", [None, {}, {"unwanted": []}])
+def test_reward_penalty_config_requires_explicit_unwanted_token_ids(token_ids):
+    config = GRPOMasterConfig.model_construct(
+        grpo=GRPOConfig(),
+        policy={
+            "megatron_cfg": {"enabled": True},
+            "generation": {
+                "backend": "vllm",
+                "vllm_cfg": {},
+                "colocated": {"enabled": True},
+            },
+        },
+        env={"should_use_nemo_gym": True},
+        cluster=ClusterConfig(num_nodes=1, gpus_per_node=1),
+        data={},
+        loss_fn=ClippedPGLossConfig(),
+        reward_penalties=RewardPenaltyConfig(
+            penalize_unwanted_tokens=True, token_ids=token_ids
+        ),
     )
+    check_incompatible_config(config, entrypoint=EntryPoint.NONE)
+    with pytest.raises(ValueError, match="reward_penalties.token_ids.unwanted"):
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+    config.reward_penalties = RewardPenaltyConfig(
+        penalize_unwanted_tokens=True, token_ids={"unwanted": [2]}
+    )
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
 
 
 def test_base_exemplars_pin_flash_attention_to_fa2():
