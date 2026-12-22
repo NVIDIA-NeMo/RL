@@ -22,6 +22,8 @@ The actor loss and the prev-logprob pass both use this renormalization. The refe
 
 ## Configuration
 
+Use these settings for both native and NeMo Gym rollouts. You can enable replay independently of score centering.
+
 ```yaml
 policy:
   generation:
@@ -37,10 +39,15 @@ policy:
 
 Replay requires:
 
-- SingleController with async vLLM. [Native rollouts](/guides/score-centering#configuration) collect candidates automatically. NeMo Gym also requires `token_capture.enabled: true`. The legacy GRPO, PPO, and distillation trainers reject the option.
+- SingleController with async vLLM. The legacy GRPO, PPO, and distillation trainers reject the option.
 - Top-k or top-p sampling. Top-p requires `top_k`, which bounds `S_q`.
 - `top_logprobs >= top_k`.
 - Vocabulary logits. On Megatron, disable fused linear logprobs. On AutoModel, use native rollouts with `policy.automodel_cfg.context_parallel_size: 1`.
+
+### Rollout settings
+
+- **Native rollouts** collect candidates directly from vLLM. Leave `env.should_use_nemo_gym` and `token_capture.enabled` disabled.
+- **NeMo Gym** uses the policy HTTP server to collect candidates. Keep `env.should_use_nemo_gym`, `token_capture.enabled` and `policy.generation.vllm_cfg.expose_http_server` enabled.
 
 ## Head Size and Top-p
 

@@ -4,7 +4,7 @@ title: "Score Centering"
 Score centering adds a correction to the policy-gradient objective when the rollout sampler and training policy assign different probabilities to tokens.
 Enable it with `loss_fn.score_centering: true`; it is disabled by default.
 
-SingleController supports native and NeMo Gym rollouts with async vLLM. The functional test uses Megatron training. This feature is experimental: distributed integration and training convergence need validation for the intended model and layout.
+SingleController supports native and NeMo Gym rollouts with async vLLM. This feature is experimental: distributed integration and training convergence need validation for the intended model and layout.
 
 ## Objective
 
@@ -45,7 +45,7 @@ This implementation adds a correction to the existing clipped objective; it does
 
 ## Configuration
 
-For native DAPO scoring, start from a SingleController GRPO math configuration with Megatron training and the TransferQueue data plane. Native rollouts collect sampler candidates automatically. Leave `token_capture.enabled` off. The math environment runs the verifier directly, so the vLLM HTTP server can stay off.
+Start with a SingleController GRPO recipe that uses TransferQueue. Apply the shared settings below, then merge in the settings for your rollout path. This example uses Megatron for training.
 
 ```yaml
 loss_fn:
@@ -56,11 +56,6 @@ loss_fn:
   truncated_importance_sampling_type: null
   truncated_importance_sampling_ratio_min: null
   truncated_importance_sampling_ratio: null
-
-env:
-  should_use_nemo_gym: false
-  math:
-    math_verify_impl: dapo_math_verify
 
 policy:
   sequence_packing:
@@ -79,14 +74,42 @@ policy:
     top_logprobs: 16
     vllm_cfg:
       async_engine: true
-      expose_http_server: false
       logprobs_mode: processed_logprobs
 ```
 
-`top_logprobs` controls how many candidates are recorded; it does not truncate sampling. Setup raises vLLM's `max_logprobs` cap to at least that count when needed; an explicit `-1` (unlimited) cap is preserved. A positive count requires score centering or sampler replay.
+`top_logprobs` sets the number of candidates recorded per token (`K`). It leaves the sampling distribution unchanged. Setup raises vLLM's `max_logprobs` cap to at least that count when needed and preserves an explicit `-1` (unlimited). A positive count requires score centering or sampler replay.
 
-For an existing NeMo Gym recipe, keep `env.should_use_nemo_gym: true`, `token_capture.enabled: true` and the policy HTTP server enabled. Dynamo only supports candidate collection through Gym token capture. HTTP requests must omit nonempty `logprob_token_ids`: vLLM would return those specific IDs instead of its top-k head, even if the list contains K IDs. Such requests are rejected.
-Use positive temperature and `processed_logprobs` to keep the reported sampler probabilities consistent with the distribution being sampled. Startup validation rejects nonpositive/nonfinite temperatures. Raw/default logprobs are accepted only at temperature 1 without sampling filters; non-unit temperatures and top-k/top-p filtering require processed logprobs. Native rollouts with `bad_words` also require processed logprobs.
+Use a finite, positive temperature and `processed_logprobs` so the reported probabilities match the sampling distribution. Raw or default logprobs require temperature 1, no sampling filters and no other processors that change the distribution.
+
+### NeMo Gym
+
+Keep token capture and the policy HTTP server enabled in your Gym recipe.
+
+```yaml
+env:
+  should_use_nemo_gym: true
+token_capture:
+  enabled: true
+policy:
+  generation:
+    vllm_cfg:
+      expose_http_server: true
+```
+
+Dynamo supports candidate collection only through Gym token capture. Omit `logprob_token_ids` from policy HTTP requests. A nonempty list asks vLLM for specific IDs instead of the top-k candidates, so the worker rejects it.
+
+### Native rollouts
+
+Leave `token_capture.enabled` at its default of `false`. Native rollouts collect candidates directly from async vLLM. For example, the native math environment can run the DAPO verifier without a policy HTTP server.
+
+```yaml
+env:
+  should_use_nemo_gym: false
+  math:
+    math_verify_impl: dapo_math_verify
+```
+
+If you set `policy.generation.bad_words`, use `processed_logprobs` even at temperature 1.
 
 ### Sampling filters
 
@@ -114,7 +137,9 @@ For adaptive-ppo-clip, use the TIS example with `truncated_importance_sampling_t
 
 ## Data Flow
 
-Native rollouts request `logprobs=K` from vLLM. Each worker stages only the two candidate columns in TransferQueue. The rollout manager keeps the sampled token IDs and logprobs for scoring and subsequent turns. After filtering, the controller fetches candidates for each accepted group in message order, zero-fills prompt and environment positions, and writes all training fields together. Filtered groups discard staging without fetching candidates or writing training rows. Both paths share steps 5 and 6 below.
+Both paths collect `K = policy.generation.top_logprobs` candidates per generated token.
+
+### NeMo Gym rollouts
 
 NeMo Gym rollouts use the policy HTTP server and require the pinned Gym capture adapter. The worker rejects older adapters that overwrite `top_logprobs` with zero.
 
@@ -125,8 +150,17 @@ NeMo Gym rollouts use the policy HTTP server and require the pinned Gym capture 
    Tokens, processed media and sampler tensors are written in one staging operation. A failed write returns `capture_failed` and attempts to discard any partial row before acknowledgement.
 3. The worker stages `sampler_topk_token_ids` as int32 and `sampler_topk_logprobs` as float32. It removes the arrays from the HTTP response, which retains completion content and capture acknowledgement.
 4. The CPU finalizer checks fragment shapes, assembles token-aligned rollout columns, and fills prompt/tool positions with zeros.
-5. The policy replica leader fetches the columns and broadcasts them to its model-parallel workers. The trainer gathers differentiable `policy_logprobs_at_sampler_topk`, aligned with the next-token predictions.
-6. `ClippedPGLossFn` uses those trainer logprobs and the sampler logprobs to compute the correction.
+
+### Native rollout messages
+
+1. The rollout manager assigns each generation request a staging key and requests `logprobs=K` from vLLM.
+2. The worker stages only the candidate IDs and logprobs in TransferQueue. The manager keeps the key on the assistant message alongside the sampled token IDs and logprobs for that turn.
+3. After filtering, the controller reads each accepted group's candidates in message order, fills prompt and environment positions with zeros, and writes the training rows. It clears staging for filtered groups without reading their candidates.
+
+### Training
+
+1. The policy replica leader fetches the columns and broadcasts them to its model-parallel workers. The trainer gathers differentiable `policy_logprobs_at_sampler_topk`, aligned with the next-token predictions.
+2. `ClippedPGLossFn` uses those trainer logprobs and the sampler logprobs to compute the correction.
 
 The fields above are separate from the teacher/student top-k tensors used by on-policy distillation.
 
@@ -155,7 +189,9 @@ Storage and transport grow linearly with K. IDs and sampler logprobs alone use `
 
 ## Functional Test
 
-In the configured NeMo-RL GPU environment, run:
+The AutoModel L1 suite runs two native training steps with score centering, sampler replay and packed vLLM logprobs. It checks that the captured candidates account for the sampled distribution and that replayed probabilities agree with vLLM.
+
+For the Megatron and NeMo Gym test, run the following command in the configured NeMo-RL GPU environment.
 
 ```bash
 uv run --no-sync bash tests/functional/grpo_score_centering_gym_single_controller.sh
