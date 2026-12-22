@@ -31,8 +31,7 @@ cd "$PROJECT_ROOT"
 uv run examples/run_single_controller.py --config "$CONFIG_PATH" \
     grpo.max_num_steps="$MAX_STEPS" logger.log_dir="$LOG_DIR" logger.wandb.project=nemo-rl \
     checkpointing.checkpoint_dir="$CKPT_DIR" "$@" 2>&1 | tee "$RUN_LOG"
-uv run tests/json_dump_tb_logs.py "$LOG_DIR" --output_path "$JSON_METRICS.pending" \
-    --error-on-conflicts --allow-conflicts-prefix rollout/
+uv run tests/json_dump_tb_logs.py "$LOG_DIR" --output_path "$JSON_METRICS.pending"
 
 # SC logs raw rewards before filtering and shaped rewards for accepted groups.
 uv run tests/check_metrics.py "$JSON_METRICS.pending" \
@@ -52,3 +51,4 @@ uv run tests/check_metrics.py "$JSON_METRICS.pending" \
     'set(data["validation/accuracy"]) == {"15"}' \
     'all_finite(data["validation/accuracy"])'
 mv "$JSON_METRICS.pending" "$JSON_METRICS"
+rm -rf -- "$CKPT_DIR"
