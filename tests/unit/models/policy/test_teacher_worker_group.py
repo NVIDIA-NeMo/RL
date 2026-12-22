@@ -302,6 +302,29 @@ def test_teacher_rejects_invalid_megatron_overrides(monkeypatch, overrides, mess
     assert "OPD teacher 'teacher'" in str(error.value)
 
 
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"defer_fp32_logits": False}, "defer_fp32_logits must be True"),
+        ({"reuse_logits_storage": True}, "reuse_logits_storage=true requires"),
+        (
+            {"context_parallel_size": 2, "use_fused_linear_logprobs": True},
+            r"fused linear logprobs \+ sequence packing",
+        ),
+    ],
+)
+def test_teacher_rejects_invalid_logprob_overrides(monkeypatch, overrides, message):
+    policy_config = _student_policy_config_with_manual_gc()
+    policy_config["sequence_packing"]["enabled"] = True
+    policy_config["logprob_chunk_size"] = 128
+    policy_config["megatron_cfg"]["defer_fp32_logits"] = True
+
+    with pytest.raises(ValueError, match=message) as error:
+        _build_teacher_cfg(monkeypatch, policy_config, overrides)
+
+    assert "OPD teacher 'teacher'" in str(error.value)
+
+
 def test_teacher_rejects_hybridep_prepadding_with_pipeline_parallelism(monkeypatch):
     policy_config = _student_policy_config_with_manual_gc()
     policy_config["sequence_packing"]["enabled"] = True

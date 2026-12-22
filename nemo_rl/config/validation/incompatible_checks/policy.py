@@ -108,6 +108,7 @@ def _check_automodel(
         # logprob microbatch size
         if (
             "logprob_batch_size" in policy
+            and "train_micro_batch_size" in policy
             and policy["logprob_batch_size"] != policy["train_micro_batch_size"]
         ):
             raise ValueError(
@@ -208,9 +209,7 @@ def check_megatron_model(megatron: Mapping[str, Any], *, path: str) -> None:
             raise ValueError(f"Set {path}.fp4_cfg.fp4 when FP4 is enabled.")
 
 
-def check_megatron_settings(
-    megatron: policy_schema.MegatronConfig, *, path: str, packing_enabled: bool
-) -> None:
+def check_megatron_settings(policy: policy_schema.PolicyConfig, *, path: str) -> None:
     """Check Megatron settings shared by policies and non-colocated teachers.
 
     TODO: Remove the check_megatron_settings call in TeacherWorkerGroup
@@ -220,7 +219,15 @@ def check_megatron_settings(
     Do not copy this pattern. Follow the contributing skill and add checks
     to the existing backend function without creating standalone helpers.
     """
+    megatron = policy["megatron_cfg"]
+    assert is_megatron_enabled(megatron)
+
     # resolve config
+    packing = policy.get("sequence_packing")
+    packing_enabled = bool(packing and packing["enabled"])
+    chunk_size = policy.get("logprob_chunk_size")
+    chunking_enabled = chunk_size is not None and chunk_size > 0
+    generation = policy.get("generation")
     tp_enabled = megatron.get("tensor_model_parallel_size", 1) > 1
     cp_enabled = megatron.get("context_parallel_size", 1) > 1
     offload_modules = megatron.get("offload_modules")
@@ -268,6 +275,37 @@ def check_megatron_settings(
             "fine_grained_activation_offloading is true."
         )
 
+    # logprob chunking
+    if chunking_enabled and not megatron.get("defer_fp32_logits"):
+        raise ValueError(
+            f"{path}.megatron_cfg.defer_fp32_logits must be True if logprob_chunk_size is set"
+        )
+
+    # logits storage reuse
+    if megatron.get("reuse_logits_storage"):
+        if not (
+            packing
+            and packing["enabled"]
+            and packing.get("fuse_loss")
+            and chunking_enabled
+        ):
+            raise ValueError(
+                f"{path}.megatron_cfg.reuse_logits_storage=true requires "
+                "sequence_packing.enabled=true, sequence_packing.fuse_loss=true and "
+                f"a positive {path}.logprob_chunk_size"
+            )
+
+        # sampling filters
+        if generation and (
+            (generation["top_k"] is not None and generation["top_k"] > 0)
+            or (generation["top_p"] is not None and generation["top_p"] != 1.0)
+        ):
+            raise ValueError(
+                f"{path}.megatron_cfg.reuse_logits_storage=true does not apply with "
+                f"training top-k/top-p filtering. Set {path}.generation.top_k=null "
+                f"and {path}.generation.top_p=1.0, or disable the reuse."
+            )
+
 
 def _check_megatron(
     config: BaseModel,
@@ -281,18 +319,13 @@ def _check_megatron(
     assert is_megatron_enabled(megatron)
 
     # resolve config
-    packing = policy.get("sequence_packing")
     rope_scaling = (policy.get("hf_config_overrides") or {}).get("rope_scaling") or {}
     optimizer = megatron.get("optimizer")
     use_fused_linear_logprobs = megatron.get("use_fused_linear_logprobs")
-    chunk_size = policy.get("logprob_chunk_size")
-    chunking_enabled = chunk_size is not None and chunk_size > 0
-    generation = policy.get("generation")
     peft = megatron.get("peft")
+
     # dispatch checks
-    check_megatron_settings(
-        megatron, path=path, packing_enabled=bool(packing and packing["enabled"])
-    )
+    check_megatron_settings(policy, path=path)
 
     # yarn
     if rope_scaling.get("rope_type") == "yarn":
@@ -355,12 +388,6 @@ def _check_megatron(
             f"{path}.megatron_cfg.optimizer.overlap_cpu_optimizer_d2h_h2d=True requires optimizer_cpu_offload=True"
         )
 
-    # logprob chunking
-    if chunking_enabled and not megatron.get("defer_fp32_logits"):
-        raise ValueError(
-            f"{path}.megatron_cfg.defer_fp32_logits must be True if logprob_chunk_size is set"
-        )
-
     # fused linear logprobs
     if (
         entrypoint == EntryPoint.SINGLE_CONTROLLER
@@ -375,31 +402,6 @@ def _check_megatron(
         if full is not None and full.enabled:
             raise ValueError(
                 "opd_full requires raw logits. Set policy.megatron_cfg.use_fused_linear_logprobs=false."
-            )
-
-    # logits storage reuse
-    if megatron.get("reuse_logits_storage"):
-        if not (
-            packing
-            and packing["enabled"]
-            and packing.get("fuse_loss")
-            and chunking_enabled
-        ):
-            raise ValueError(
-                f"{path}.megatron_cfg.reuse_logits_storage=true requires "
-                "sequence_packing.enabled=true, sequence_packing.fuse_loss=true and "
-                f"a positive {path}.logprob_chunk_size"
-            )
-
-        # sampling filters
-        if generation and (
-            (generation["top_k"] is not None and generation["top_k"] > 0)
-            or (generation["top_p"] is not None and generation["top_p"] != 1.0)
-        ):
-            raise ValueError(
-                f"{path}.megatron_cfg.reuse_logits_storage=true does not apply with "
-                f"training top-k/top-p filtering. Set {path}.generation.top_k=null "
-                f"and {path}.generation.top_p=1.0, or disable the reuse."
             )
 
     # zero train-gen mismatch

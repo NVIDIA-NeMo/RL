@@ -147,6 +147,14 @@ def test_logprob_batch_size_must_match_train_micro_batch_size():
         _validate(config)
 
 
+def test_reward_model_has_no_training_microbatch_size():
+    reward_model = _config()
+    del reward_model["train_micro_batch_size"]
+    master = MasterConfig.model_construct(env={"reward_model": reward_model})
+
+    check_policy_settings(master, entrypoint=EntryPoint.GRPO)
+
+
 @pytest.mark.parametrize(
     ("mutate", "name"),
     [

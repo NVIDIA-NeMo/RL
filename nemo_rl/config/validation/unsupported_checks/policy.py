@@ -256,19 +256,22 @@ def _check_automodel(
             )
 
 
-def check_hybridep_prepadding(
-    megatron: policy_schema.MegatronConfig, *, path: str
-) -> None:
-    """Check HybridEP input prepadding support for policies and teachers.
+def check_megatron_support(policy: PolicyConfig, *, path: str) -> None:
+    """Check Megatron feature support for policies and non-colocated teachers.
 
-    TODO: Remove the check_hybridep_prepadding call in TeacherWorkerGroup
+    TODO: Remove the check_megatron_support call in TeacherWorkerGroup
     once startup resolves teacher overrides.
     Temporary WAR until startup applies overrides before validation. Once it
     does, inline these checks in _check_megatron and remove this helper.
     Do not copy this pattern. Follow the contributing skill and add checks
     to the existing backend function without creating standalone helpers.
     """
+    megatron = policy["megatron_cfg"]
+    assert is_megatron_enabled(megatron)
+
     # resolve config
+    packing = policy.get("sequence_packing")
+    packing_enabled = bool(packing and packing["enabled"])
     pp_enabled = megatron.get("pipeline_model_parallel_size", 1) > 1
     hybridep_prepadding_enabled = is_hybridep_prepadding_enabled(megatron)
 
@@ -289,6 +292,13 @@ def check_hybridep_prepadding(
                 condition="using MTP",
                 suggestion=f"set {path}.megatron_cfg.mtp_num_layers=0.",
             )
+
+    # fused linear logprobs
+    if packing_enabled and megatron.get("use_fused_linear_logprobs"):
+        raise_unsupported_feature(
+            feature="fused linear logprobs + sequence packing",
+            suggestion=f"set {path}.megatron_cfg.use_fused_linear_logprobs=false or {path}.sequence_packing.enabled=false.",
+        )
 
 
 def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) -> None:
@@ -311,7 +321,7 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
         fp4 = policy_schema.Fp4Config.model_validate(fp4)
 
     # dispatch checks
-    check_hybridep_prepadding(megatron, path=path)
+    check_megatron_support(policy, path=path)
 
     # the Megatron critic builds its own regression head
     if path != "value" and reward_model and reward_model["enabled"]:
@@ -412,13 +422,6 @@ def _check_megatron(policy: PolicyConfig, *, path: str, entrypoint: EntryPoint) 
             raise_unsupported_feature(
                 feature="fused linear logprobs + overlap_param_gather",
                 suggestion=f"set {path}.megatron_cfg.distributed_data_parallel_config.overlap_param_gather=false.",
-            )
-
-        # sequence_packing
-        if packing_enabled:
-            raise_unsupported_feature(
-                feature="fused linear logprobs + sequence packing",
-                suggestion=f"set {path}.megatron_cfg.use_fused_linear_logprobs=false or {path}.sequence_packing.enabled=false.",
             )
 
         # top_k, top_p
