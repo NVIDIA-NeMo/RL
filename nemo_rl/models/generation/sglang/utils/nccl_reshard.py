@@ -17,6 +17,7 @@
 import base64
 import json
 import pickle
+import time
 from collections.abc import Callable
 from typing import Any, cast
 from weakref import WeakKeyDictionary, ref
@@ -155,11 +156,25 @@ class SGLangNcclReshardReceiver:
     def prepare(self, *, refit_info: dict[str, Any]) -> None:
         """Validate all live destination views before starting a transfer."""
         # NCCL bindings are available in the serving workers.
-        from nemo_rl.weight_sync.xferdtensor import follow_source_reshard_path
+        from nemo_rl.weight_sync.xferdtensor import (
+            follow_source_reshard_path,
+            uses_golden,
+        )
 
         if self.model.config.model_type != "qwen2":
             raise ValueError("SGLang NCCL reshard currently supports dense Qwen2 only.")
         follow_source_reshard_path(refit_info["source_uses_real_reshard_op"])
+        # Golden broadcasts the full tensor while the Python path sends P2P;
+        # mixing them hangs the transfer, so both ends must agree.
+        source_uses_golden = refit_info["source_uses_golden"]
+        if source_uses_golden != uses_golden():
+            raise ValueError(
+                "The refit source and this SGLang destination disagree on "
+                "NRL_XFERDTENSOR_GOLDEN (source uses golden: "
+                f"{source_uses_golden}, destination: {not source_uses_golden}). "
+                "Set NRL_XFERDTENSOR_GOLDEN identically on the Megatron and "
+                "SGLang workers."
+            )
         restored = restore_refit_info_placements(refit_info)
         mapping = build_sglang_refit_param_map(
             self.model, restored, tp_size=self.tp_size
@@ -195,7 +210,7 @@ class SGLangNcclReshardReceiver:
                         self.pp_comm_groups[info.get("pp_stage", 0)],
                         stream,
                     )
-            stream.synchronize()
+            _wait_for_stream(stream, guard)
             misc = {
                 name: (tuple(meta["shape"]), _STR_TO_DTYPE[meta["dtype"]])
                 for name, meta in refit_info["misc_meta"].items()
@@ -210,9 +225,30 @@ class SGLangNcclReshardReceiver:
                         self.model.load_weights,
                     ),
                 )
+            if guard.armed:
+                # The misc broadcast may also be stranded on the stream.
+                _wait_for_stream(stream, guard)
             torch.cuda.synchronize()
         if guard.fired:
             raise RefitAborted("SGLang NCCL reshard exceeded its refit deadline.")
+
+
+def _wait_for_stream(stream: Any, guard: RefitAbortWatchdog) -> None:
+    """Wait for ``stream``'s queued work without hanging after a refit abort.
+
+    Aborting a communicator does not retire GPU work already queued on the
+    stream, so a blocking synchronize can hang forever once the deadline fires.
+    With a deadline armed, poll a completion event and give up when the
+    watchdog fires; otherwise keep the plain synchronize.
+    """
+    if not guard.armed:
+        stream.synchronize()
+        return
+    done = stream.record_event()
+    while not guard.fired and not done.query():
+        time.sleep(0.05)
+    if guard.fired:
+        raise RefitAborted("SGLang NCCL reshard exceeded its refit deadline.")
 
 
 _RECEIVERS: WeakKeyDictionary[torch.nn.Module, SGLangNcclReshardReceiver] = (

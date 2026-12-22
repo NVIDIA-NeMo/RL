@@ -181,6 +181,7 @@ def test_refit_receives_into_live_weights_before_loading_misc(monkeypatch) -> No
     receiver.pp_comm_groups = {0: MagicMock(), 1: MagicMock()}
     plan = _metadata()
     plan["source_uses_real_reshard_op"] = False
+    plan["source_uses_golden"] = False
     plan["misc_meta"] = {"norm.weight": {"shape": [4], "dtype": "torch.bfloat16"}}
     for info in plan["per_layer_params"]["model.layers.0"]:
         shard_dim = 1 if info["name"].endswith("down_proj.weight") else 0
@@ -256,6 +257,7 @@ def test_refit_deadline_aborts_bulk_and_misc_groups(monkeypatch) -> None:
         group.abort.side_effect = aborted.set
     plan = _metadata()
     plan["source_uses_real_reshard_op"] = False
+    plan["source_uses_golden"] = False
     plan["misc_meta"] = {}
     for info in plan["per_layer_params"]["model.layers.0"]:
         shard_dim = 1 if info["name"].endswith("down_proj.weight") else 0
@@ -348,6 +350,21 @@ def test_setup_rejects_cpu_weight_offload() -> None:
     config["generation"]["sglang_cfg"]["cpu_offload_gb"] = 2
     with pytest.raises(ValueError, match="cpu_offload_gb"):
         check_nccl_reshard_refit_support(SimpleNamespace(policy=config))
+
+
+def test_setup_rejects_megatron_lora() -> None:
+    config = _config()
+    config["megatron_cfg"]["peft"] = {"enabled": True, "dim": 8}
+    with pytest.raises(ValueError, match="PEFT/LoRA") as exc:
+        check_nccl_reshard_refit_support(SimpleNamespace(policy=config))
+    assert "refit_transport=null" in str(exc.value)
+
+
+@pytest.mark.parametrize("peft", [None, {}, {"enabled": False}])
+def test_setup_accepts_disabled_megatron_peft(peft: dict | None) -> None:
+    config = _config()
+    config["megatron_cfg"]["peft"] = peft
+    check_nccl_reshard_refit_support(SimpleNamespace(policy=config))
 
 
 @pytest.mark.parametrize("dtype", [None, "auto", "float16"])
@@ -591,3 +608,160 @@ def test_validate_settings_allows_refit_deadline_only_for_nccl_reshard() -> None
     SGLangGeneration.validate_settings(_master(None, None))
     with pytest.raises(NotImplementedError, match="refit_timeout_s"):
         SGLangGeneration.validate_settings(_master(None, 300.0))
+
+
+@pytest.mark.parametrize(
+    "source_golden,local_golden",
+    [(False, False), (True, True), (True, False), (False, True)],
+)
+def test_receiver_requires_matching_golden_selection(
+    monkeypatch, source_golden: bool, local_golden: bool
+) -> None:
+    monkeypatch.setattr("nemo_rl.weight_sync.xferdtensor._reshard", None)
+    monkeypatch.delenv("NRL_XFERDTENSOR_PYTHON", raising=False)
+    monkeypatch.delenv("NRL_XFERDTENSOR_NCCL", raising=False)
+    if local_golden:
+        monkeypatch.setenv("NRL_XFERDTENSOR_GOLDEN", "1")
+    else:
+        monkeypatch.delenv("NRL_XFERDTENSOR_GOLDEN", raising=False)
+    model = _model(tp_size=2)
+    model.config = SimpleNamespace(model_type="qwen2")
+    receiver = SGLangNcclReshardReceiver(model, tp_rank=0, tp_size=2)
+    plan = {
+        **_metadata(),
+        "source_uses_real_reshard_op": False,
+        "source_uses_golden": source_golden,
+    }
+    for info in plan["per_layer_params"]["model.layers.0"]:
+        shard_dim = 1 if info["name"].endswith("down_proj.weight") else 0
+        info.update(
+            src_mesh_info={"mesh": [0]},
+            src_placements=[{}],
+            dst_mesh_info={"mesh": [1, 2]},
+            dst_placements=[{"dim": shard_dim}],
+        )
+    if source_golden == local_golden:
+        receiver.prepare(refit_info=plan)
+        assert receiver.refit_info is not None
+    else:
+        with pytest.raises(ValueError, match="NRL_XFERDTENSOR_GOLDEN"):
+            receiver.prepare(refit_info=plan)
+        assert receiver.refit_info is None
+
+
+def test_uses_golden_follows_env(monkeypatch) -> None:
+    from nemo_rl.weight_sync.xferdtensor import uses_golden
+
+    monkeypatch.delenv("NRL_XFERDTENSOR_GOLDEN", raising=False)
+    monkeypatch.setenv("NRL_XFERDTENSOR_PYTHON", "1")
+    assert not uses_golden()
+    monkeypatch.setenv("NRL_XFERDTENSOR_GOLDEN", "1")
+    assert uses_golden()
+
+
+def test_armed_stream_wait_exits_with_refit_aborted_when_watchdog_fires() -> None:
+    import threading
+    import time
+
+    from nemo_rl.distributed.refit_watchdog import RefitAborted
+    from nemo_rl.models.generation.sglang.utils.nccl_reshard import _wait_for_stream
+
+    stream = MagicMock()
+    stream.record_event.return_value.query.return_value = False
+    guard = SimpleNamespace(armed=True, fired=False)
+    threading.Timer(0.1, lambda: setattr(guard, "fired", True)).start()
+
+    start = time.monotonic()
+    with pytest.raises(RefitAborted, match="refit deadline"):
+        _wait_for_stream(stream, guard)
+    assert time.monotonic() - start < 2.0
+    stream.synchronize.assert_not_called()
+    stream.record_event.assert_called_once_with()
+
+
+def test_unarmed_stream_wait_keeps_blocking_synchronize() -> None:
+    from nemo_rl.models.generation.sglang.utils.nccl_reshard import _wait_for_stream
+
+    stream = MagicMock()
+    _wait_for_stream(stream, SimpleNamespace(armed=False, fired=False))
+    stream.synchronize.assert_called_once_with()
+    stream.record_event.assert_not_called()
+
+
+def test_engine_shutdown_kills_stuck_actor_after_grace(monkeypatch) -> None:
+    from nemo_rl.models.generation.sglang import sglang_generation
+
+    healthy, stuck = MagicMock(), MagicMock()
+    healthy_ref, stuck_ref = object(), object()
+    healthy.shutdown.remote.return_value = healthy_ref
+    stuck.shutdown.remote.return_value = stuck_ref
+    fake_ray = MagicMock()
+    fake_ray.wait.return_value = ([healthy_ref], [stuck_ref])
+    monkeypatch.setattr(sglang_generation, "ray", fake_ray)
+
+    assert not sglang_generation._shutdown_engines([healthy, stuck], grace_s=1.5)
+
+    fake_ray.wait.assert_called_once_with(
+        [healthy_ref, stuck_ref], num_returns=2, timeout=1.5
+    )
+    fake_ray.get.assert_called_once_with(healthy_ref)
+    fake_ray.kill.assert_called_once_with(stuck, no_restart=True)
+
+
+def test_engine_shutdown_succeeds_when_all_engines_finish(monkeypatch) -> None:
+    from nemo_rl.models.generation.sglang import sglang_generation
+
+    engine = MagicMock()
+    ref = engine.shutdown.remote.return_value
+    fake_ray = MagicMock()
+    fake_ray.wait.return_value = ([ref], [])
+    monkeypatch.setattr(sglang_generation, "ray", fake_ray)
+
+    assert sglang_generation._shutdown_engines([engine], grace_s=1.0)
+    fake_ray.kill.assert_not_called()
+
+
+def test_stuck_engine_actor_shutdown_is_bounded() -> None:
+    """A real actor blocked in a refit call is killed after the grace period."""
+    import time
+
+    import ray
+
+    from nemo_rl.models.generation.sglang.sglang_generation import _shutdown_engines
+
+    @ray.remote(num_cpus=0)
+    class _StuckEngine:
+        def refit(self) -> None:
+            time.sleep(600)
+
+        def shutdown(self) -> None:
+            return None
+
+    if not ray.is_initialized():
+        pytest.skip("requires the shared Ray cluster")
+    engine = _StuckEngine.remote()
+    engine.refit.remote()
+    start = time.monotonic()
+    assert not _shutdown_engines([engine], grace_s=1.0)
+    assert time.monotonic() - start < 30
+    with pytest.raises(ray.exceptions.RayActorError):
+        ray.get(engine.shutdown.remote(), timeout=30)
+
+
+@pytest.mark.parametrize(
+    "operation,payload,expected",
+    [
+        ("refit", {"refit_timeout_s": 30}, 90.0),
+        ("refit", {"refit_timeout_s": None}, None),
+        ("prepare", {"refit_info": {}}, None),
+    ],
+)
+def test_reshard_http_timeout_follows_refit_deadline(
+    operation: str, payload: dict, expected: float | None
+) -> None:
+    worker_class = SGLangGenerationWorker.__ray_metadata__.modified_class
+    worker = worker_class.__new__(worker_class)
+    worker.sglang_cfg = {"sglang_cfg": {"tp_size": 1}}
+    worker._make_request = MagicMock(return_value={"success": True})
+    assert worker.nccl_reshard_command(operation, payload)
+    assert worker._make_request.call_args.kwargs["timeout"] == expected

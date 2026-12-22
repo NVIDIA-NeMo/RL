@@ -66,6 +66,39 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 logger = logging.getLogger(__name__)
 
+# How long ``shutdown`` waits for engine actors before killing them. A refit
+# RPC stalled past its deadline would otherwise block shutdown forever, because
+# the shutdown call queues behind it on the actor.
+ENGINE_SHUTDOWN_GRACE_S = 60.0
+
+
+def _shutdown_engines(engines: list[Any], grace_s: float) -> bool:
+    """Shut engines down, killing any that do not finish within ``grace_s``."""
+    try:
+        refs = [e.shutdown.remote() for e in engines]
+    except Exception as e:
+        logger.warning(f"Engine shutdown failed: {e}")
+        return False
+    engine_by_ref = dict(zip(refs, engines))
+    done, pending = ray.wait(refs, num_returns=len(refs), timeout=grace_s)
+    ok = True
+    for ref in done:
+        try:
+            ray.get(ref)
+        except Exception as e:
+            logger.warning(f"Engine shutdown failed: {e}")
+            ok = False
+    for ref in pending:
+        logger.warning(
+            f"Engine shutdown did not finish within {grace_s}s; killing the actor."
+        )
+        ok = False
+        try:
+            ray.kill(engine_by_ref[ref], no_restart=True)
+        except Exception as e:
+            logger.warning(f"Engine kill failed: {e}")
+    return ok
+
 
 class SGLangGeneration(GenerationInterface):
     """The class to run rollout and convert rollout data to training data.
@@ -541,11 +574,7 @@ class SGLangGeneration(GenerationInterface):
 
         engines = [e for e in self.all_engines if e is not None]
         if engines:
-            try:
-                ray.get([e.shutdown.remote() for e in engines])
-            except Exception as e:
-                logger.warning(f"Engine shutdown failed: {e}")
-                ok = False
+            ok = _shutdown_engines(engines, ENGINE_SHUTDOWN_GRACE_S) and ok
             self.all_engines = [None] * len(self.all_engines)
 
         if self._router_actor is not None:

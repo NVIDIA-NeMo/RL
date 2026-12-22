@@ -1025,6 +1025,13 @@ def sglang_nccl_reshard_violations(
         "enabled"
     ):
         violations.append("SGLang NCCL reshard requires unquantized BF16 training.")
+    if (megatron.get("peft") or {}).get("enabled"):
+        violations.append(
+            "SGLang NCCL reshard does not support Megatron PEFT/LoRA adapters: it "
+            "sends the frozen base FFN weight shards rather than Megatron Bridge's "
+            "merged LoRA export, so adapter updates would be lost. Set "
+            "policy.generation.refit_transport=null for Megatron LoRA."
+        )
     if config["quantization"]["scheme"] != "bf16":
         violations.append("SGLang NCCL reshard requires BF16 generation weights.")
     if config.get("dtype") != "bfloat16":

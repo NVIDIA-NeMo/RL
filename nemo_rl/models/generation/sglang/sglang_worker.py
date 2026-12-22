@@ -37,6 +37,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Extra time a deadline-bounded NCCL reshard refit gets over its deadline for
+# the receiver's watchdog to abort and send an HTTP reply.
+NCCL_RESHARD_HTTP_TIMEOUT_MARGIN_S = 60.0
+
 
 def _launch_server_with_parent_guard(
     server_args: "ServerArgs", parent_pid: int
@@ -166,12 +170,18 @@ class SGLangGenerationWorker:
             f"router {workers_url}.{detail}"
         )
 
-    def _make_request(self, endpoint: str, payload: dict | None = None):
+    def _make_request(
+        self,
+        endpoint: str,
+        payload: dict | None = None,
+        timeout: float | None = None,
+    ):
         """Make a POST request to the specified endpoint with the given payload.
 
         Args:
             endpoint: The API endpoint to call
             payload: The JSON payload to send (default: empty dict)
+            timeout: Optional request timeout in seconds (default: no timeout)
 
         Returns:
             The JSON response from the server
@@ -180,7 +190,7 @@ class SGLangGenerationWorker:
             return
 
         url = f"{self.server_base_url}/{endpoint}"
-        response = requests.post(url, json=payload or {})
+        response = requests.post(url, json=payload or {}, timeout=timeout)
         try:
             response.raise_for_status()
         except requests.exceptions.HTTPError as e:
@@ -406,6 +416,16 @@ class SGLangGenerationWorker:
         )
 
         serialized = serialize_nccl_reshard_command(operation, payload)
+        # A refit with a deadline must not leave this actor blocked on a stalled
+        # HTTP call, or shutdown queues behind it. The receiver's watchdog
+        # enforces the deadline itself; the HTTP timeout only adds a margin for
+        # it to abort and reply. Without a deadline, long refits stay unbounded.
+        refit_timeout_s = payload.get("refit_timeout_s")
+        http_timeout = (
+            refit_timeout_s + NCCL_RESHARD_HTTP_TIMEOUT_MARGIN_S
+            if operation == "refit" and refit_timeout_s is not None
+            else None
+        )
         response = self._make_request(
             "update_weights_from_tensor",
             {
@@ -415,6 +435,7 @@ class SGLangGenerationWorker:
                 "flush_cache": False,
                 "selector": "target",
             },
+            timeout=http_timeout,
         )
         if response is None or not response["success"]:
             raise RuntimeError(f"SGLang reshard {operation!r} failed: {response!r}.")

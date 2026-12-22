@@ -95,6 +95,11 @@ def uses_real_reshard_op() -> bool:
     return _reshard is not None and _get_xferdtensor_selection() == "NCCL_EXTENSION"
 
 
+def uses_golden() -> bool:
+    """Whether this process transfers with the broadcast-based golden path."""
+    return _get_xferdtensor_selection() == "NEMO_RL_GOLDEN"
+
+
 def follow_source_reshard_path(source_uses_real_op: bool) -> None:
     """Make this refit destination transfer the way its source does.
 
