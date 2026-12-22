@@ -27,6 +27,7 @@ Model: Qwen/Qwen3-0.6B
 
 import asyncio
 import gc
+from unittest.mock import Mock
 
 import pytest
 import ray
@@ -416,6 +417,37 @@ def test_generate_async_yields_single_sample(sglang_gen, tokenizer):
     assert batch["generation_lengths"][0].item() > 0
 
 
+def test_generate_async_score_centering(
+    sglang_gen: SGLangGeneration, tokenizer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check native /generate candidates against sampled logprobs on a live engine."""
+    data = _make_input(tokenizer, "The capital of France is")
+    data["sampler_staging_key"] = ["turn"]
+    store = Mock()
+    monkeypatch.setattr(sglang_gen, "_sampler_store", store)
+    monkeypatch.setitem(sglang_gen.sglang_cfg, "top_logprobs", 4)
+    monkeypatch.setitem(sglang_gen.sglang_cfg, "temperature", 0.7)
+
+    async def generate() -> BatchedDataDict:
+        [(_, output)] = [item async for item in sglang_gen.generate_async(data)]
+        return output
+
+    output = sglang_gen._async_loop.run(generate())
+    length = int(output["generation_lengths"][0])
+    assert length > 0
+    key, columns = store.put.call_args.args
+    assert key == "turn"
+    ids = columns["sampler_topk_token_ids"]
+    lps = columns["sampler_topk_logprobs"]
+    assert ids.shape == lps.shape == (1, length, 4)
+    assert (lps.exp().sum(-1) > 0).all()
+    sampled_ids = output["output_ids"][:, -length:].unsqueeze(-1)
+    sampled_lps = output["logprobs"][:, -length:].unsqueeze(-1)
+    in_head = ids == sampled_ids
+    torch.testing.assert_close(lps[in_head], sampled_lps.expand_as(lps)[in_head])
+    assert (lps.max(-1).values >= sampled_lps.squeeze(-1) - 1e-5).all()
+
+
 def test_generate_async_leaves_one_token_for_sglang_context_validation():
     """Async generation uses the same context clamp as generate()."""
     sglang_gen = _make_minimal_sglang_gen_for_clamp_test(
@@ -424,7 +456,9 @@ def test_generate_async_leaves_one_token_for_sglang_context_validation():
     )
     calls = []
 
-    async def _generate_one_sample(sampling_params, input_ids, original_idx):
+    async def _generate_one_sample(
+        sampling_params, input_ids, original_idx, *, sampler_staging_key=None
+    ):
         calls.append((sampling_params, input_ids, original_idx))
         return (
             original_idx,

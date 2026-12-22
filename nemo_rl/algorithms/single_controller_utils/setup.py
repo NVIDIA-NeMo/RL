@@ -1689,7 +1689,7 @@ def setup_single_controller(
     generation_config = master_config.policy["generation"]
     # Normalize the optional request count once before partitions/workers start.
     top_logprobs = generation_config.setdefault("top_logprobs", 0)
-    if top_logprobs > 0:
+    if top_logprobs > 0 and generation_config["backend"] == "vllm":
         vllm_config = cast(VllmConfig, generation_config)
         vllm_kwargs = vllm_config.setdefault("vllm_kwargs", {})
         cap = vllm_kwargs.get("max_logprobs")
@@ -3105,7 +3105,11 @@ def setup_single_controller(
             )
         generation.set_rollout_weight_version(0)
     elif staging_partition is not None:
-        generation.setup_native_sampler_staging(dp_config, staging_partition)
+        if generation_config["backend"] == "sglang":
+            # The controller makes the HTTP request and already owns this client.
+            generation.setup_native_sampler_staging(dp_client, staging_partition)
+        else:
+            generation.setup_native_sampler_staging(dp_config, staging_partition)
 
     # ==========================
     # Setup Algorithm + Rollout Wiring

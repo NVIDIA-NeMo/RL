@@ -55,8 +55,11 @@ from nemo_rl.data_plane.prefix_writer_actor import (
     PrefixWriterPool,
     create_prefix_writer_pool,
 )
-from nemo_rl.data_plane.schema import SAMPLER_TOPK_FIELDS
-from nemo_rl.data_plane.tq_token_sink import MediaMetadataIntegrityError, TQStagingStore
+from nemo_rl.data_plane.tq_token_sink import (
+    MediaMetadataIntegrityError,
+    TQStagingStore,
+    stage_sampler_topk,
+)
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import (
     DEFAULT_GENERATION_PORT_RANGE_HIGH,
@@ -2134,21 +2137,7 @@ class VllmAsyncGenerationWorkerImpl(
         )
         if result.sampler_topk is not None:
             assert self._sampler_store is not None and key is not None
-            columns = {
-                field: tensor.unsqueeze(0)
-                for field, tensor in zip(
-                    SAMPLER_TOPK_FIELDS, result.sampler_topk, strict=True
-                )
-            }
-            # Finish the PUT before the dispatcher lets the controller clear this key.
-            write = asyncio.create_task(
-                asyncio.to_thread(self._sampler_store.put, key, columns)
-            )
-            try:
-                await asyncio.shield(write)
-            except asyncio.CancelledError:
-                await write
-                raise
+            await stage_sampler_topk(self._sampler_store, key, result.sampler_topk)
         yield 0, rollout_output(result, input_ids=input_ids, input_length=input_length)
 
     async def generate_text_async(

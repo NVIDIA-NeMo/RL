@@ -240,6 +240,13 @@ def _sampler_head(
         raise RuntimeError("vLLM logprob rows do not start with the sampled tokens")
     head_ids = token_ids[:, 1:]
     head_logprobs = logprobs[:, 1:]
+    return validate_sampler_head(head_ids, head_logprobs)
+
+
+def validate_sampler_head(
+    head_ids: torch.Tensor, head_logprobs: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Check unique candidate IDs and probability mass without renormalizing."""
     sorted_ids = head_ids.sort(dim=1).values
     if (sorted_ids[:, 1:] == sorted_ids[:, :-1]).any():
         raise ValueError("Sampler top-k token ids must be unique")
