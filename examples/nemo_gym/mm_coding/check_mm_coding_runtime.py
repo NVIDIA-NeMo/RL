@@ -68,21 +68,21 @@ def check_training_config(
         MasterConfig,
         validate_single_controller_config,
     )
-    from nemo_rl.config import EntryPoint, check_unsupported_feature
+    from nemo_rl.config import EntryPoint, validate_config
     from nemo_rl.utils.config import (
         load_config,
         parse_hydra_overrides,
         register_omegaconf_resolvers,
     )
-    from nemo_rl.utils.outdated_config_checks import check_outdated_config
 
     register_omegaconf_resolvers()
     loaded = load_config(config_path)
     if overrides:
         loaded = parse_hydra_overrides(loaded, list(overrides))
     resolved = cast(dict[str, Any], OmegaConf.to_container(loaded, resolve=True))
-    check_outdated_config(resolved)
-    config = MasterConfig.model_validate(resolved)
+    config = validate_config(
+        resolved, entrypoint=EntryPoint.SINGLE_CONTROLLER, config_type=MasterConfig
+    )
     if expected_checkpoint_dir is not None and (
         Path(config.checkpointing.checkpoint_dir).resolve()
         != expected_checkpoint_dir.resolve()
@@ -107,7 +107,6 @@ def check_training_config(
         )
     if not config.token_capture.enabled:
         raise ValueError("MM-coding acceptance requires token_capture.enabled=true")
-    check_unsupported_feature(config, entrypoint=EntryPoint.SINGLE_CONTROLLER)
     validate_single_controller_config(config)
 
 

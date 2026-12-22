@@ -1159,9 +1159,12 @@ def test_rollout_manager_forwards_mask_sample_rules():
     assert manager.pop_mask_rule_metrics() == {}
 
 
-@pytest.mark.parametrize("backend,accepted", [("vllm", True), ("megatron", False)])
-def test_nemo_gym_rollout_accepts_top_k_only_with_vllm(backend, accepted):
-    """NeMo-Gym requests leave top_k unset; only NeMo-RL's vLLM server pins it."""
+@pytest.mark.parametrize(
+    "backend,accepted",
+    [("vllm", True), ("trtllm", True), ("megatron", False)],
+)
+def test_nemo_gym_rollout_accepts_top_k_for_supported_backends(backend, accepted):
+    """NeMo-Gym requests leave top_k unset; only NeMo-RL's vLLM and TRT-LLM servers pin it."""
     kwargs = {
         "tokenizer": None,
         "task_to_env": {},

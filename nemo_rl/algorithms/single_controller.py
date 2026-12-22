@@ -231,6 +231,7 @@ from nemo_rl.models.generation.fleet_health import ShardState
 from nemo_rl.models.generation.interfaces import GenerationSamplingParams
 from nemo_rl.models.generation.megatron.megatron_generation import MegatronGeneration
 from nemo_rl.models.generation.sglang.sglang_generation import SGLangGeneration
+from nemo_rl.models.generation.trtllm import TrtllmGeneration
 from nemo_rl.models.generation.vllm import VllmGeneration
 from nemo_rl.models.policy.tq_policy import TQPolicy
 from nemo_rl.models.value.tq_value import TQValue
@@ -277,7 +278,9 @@ if TYPE_CHECKING:
     from nemo_rl.experience.rollout_reassembler import FinalizedGroup
     from nemo_rl.experience.rollout_reassembler_actor import ReassemblyRequest
 
-Generation = Union[VllmGeneration, SGLangGeneration, MegatronGeneration]
+Generation = Union[
+    VllmGeneration, SGLangGeneration, MegatronGeneration, TrtllmGeneration
+]
 
 # Named `log` rather than `logger` to keep it distinct from the experiment
 # Logger this module also uses as `self._logger`.
@@ -523,12 +526,6 @@ class SingleControllerActor:
                     )
                 for teacher in (actor_args.teacher_worker_groups or {}).values():
                     checkpoint_workers.extend(teacher.worker_group.workers)
-                if master_config.token_capture.enabled:
-                    generation_workers = actor_args.gen_handle.worker_group
-                    checkpoint_workers.extend(
-                        generation_workers.workers[index]
-                        for index in generation_workers.dp_leader_worker_indices
-                    )
                 checkpoint_workers.extend(actor_args.finalizer_actors)
                 checkpoint_workers.extend(actor_args.storage_units)
                 # Advantage actors write the advantages column through their own
@@ -3304,7 +3301,7 @@ class SingleControllerActor:
         while self._train_steps < self._algo_cfg.max_num_steps:
             maybe_gpu_profile_step(self._trainer, self._train_steps + 1)
             if self._gen is not self._trainer and isinstance(
-                self._gen, (VllmGeneration, MegatronGeneration)
+                self._gen, (VllmGeneration, MegatronGeneration, TrtllmGeneration)
             ):
                 maybe_gpu_profile_step(self._gen, self._train_steps + 1)
             version_during_step = self._trainer_version
@@ -4675,6 +4672,7 @@ class SingleControllerActor:
         max_num_steps = self._algo_cfg.max_num_steps
         last_progress = (-1, -1, -1)
         last_progress_at = time.monotonic()
+        gym_failures: dict[str, int] = {}  # failed checks in a row, by instance label
 
         while True:
             await asyncio.sleep(watchdog_cfg.interval_s)
@@ -4722,12 +4720,28 @@ class SingleControllerActor:
                 # routed through stall_action so "warn" means warn -- see
                 # _check_env_health.
                 problems = await self._check_env_health(watchdog_cfg.interval_s)
+                # One count per actor: an actor whose check passes starts from zero.
+                gym_failures = {
+                    label: gym_failures.get(label, 0) + 1 for label in problems
+                }
                 if problems:
-                    detail = "; ".join(problems)
+                    detail = "; ".join(problems.values())
                     if watchdog_cfg.stall_action == "abort":
-                        raise RuntimeError(
-                            f"environment health check failed -- {detail}"
+                        threshold = watchdog_cfg.gym_unhealthy_threshold
+                        reached = max(gym_failures.values()) >= threshold
+                        # Each count follows its own actor's problem. Below the
+                        # threshold a failed check only reports.
+                        ends = "" if reached else "run ends at "
+                        detail = "; ".join(
+                            f"{problem} (consecutive failed checks: "
+                            f"{gym_failures[label]}, {ends}"
+                            f"gym_unhealthy_threshold={threshold})"
+                            for label, problem in problems.items()
                         )
+                        if reached:
+                            raise RuntimeError(
+                                f"environment health check failed -- {detail}"
+                            )
                     print(f"WARNING: environment health -- {detail}", flush=True)
 
             if self._gen_fleet is not None and not self._recovering_from_refit:
@@ -5214,12 +5228,13 @@ class SingleControllerActor:
                     health.dp_shard_idx, weight_version=self._trainer_version
                 )
 
-    async def _check_env_health(self, timeout_s: float) -> list[str]:
+    async def _check_env_health(self, timeout_s: float) -> dict[str, str]:
         """Ask every NeMo-Gym actor whether its servers are alive.
 
-        Returns the problems found, empty when everything is well. It *reports* rather
-        than raises so the caller can route the verdict through ``stall_action``, the
-        same way the stall path does.
+        Returns the problem of each failing actor, keyed by its instance label, and an
+        empty mapping when everything is well. It *reports* rather than raises so the
+        caller can route the verdict through ``stall_action``, the same way the stall
+        path does.
 
         Each probe is bounded. A probe that does not answer within one tick IS the
         unhealthy signal; it is not a reason to stop watching.
@@ -5231,7 +5246,7 @@ class SingleControllerActor:
         """
         nemo_gym = self._env_handles.get("nemo_gym")
         if nemo_gym is None:
-            return []
+            return {}
         return await as_nemo_gym_shard_set(nemo_gym).check_health(timeout_s)
 
     async def _abort_stale_inflight(self) -> int:
