@@ -63,7 +63,12 @@ def connect_remote_generator(config: Any) -> ComponentClient[GeneratorAPI]:
     client: ComponentClient[GeneratorAPI] = ComponentClient(GeneratorAPI, transport)
     info = client.info
     generation = config.policy["generation"]
-    required = {"collective_weights"}
+    # A sparse (delta) refit sets the receivers up through the generator's API; the
+    # collective one joins its weight group.
+    from nemo_rl.config.constants import VLLM_SPARSE_REFIT_TRANSPORTS
+
+    sparse = generation.get("refit_transport") in VLLM_SPARSE_REFIT_TRANSPORTS
+    required = {"delta_weights" if sparse else "collective_weights"}
     if config.token_capture.enabled:
         required.add("token_capture")
     problems = []

@@ -690,8 +690,10 @@ def _check_remote_generation(config: BaseModel, *, entrypoint: EntryPoint) -> No
     vllm_cfg = cast("dict[str, Any]", generation.get("vllm_cfg") or {})
     unsupported = {
         "generation.colocated.enabled": generation["colocated"]["enabled"],
-        "refit_transport other than collective": generation.get("refit_transport")
-        is not None,
+        "refit_transport other than collective or sparse delta": generation.get(
+            "refit_transport"
+        )
+        not in (None, *VLLM_SPARSE_REFIT_TRANSPORTS),
         "async_rl.generation_fleet_health": (
             sc.async_rl.generation_fleet_health.enabled
         ),
