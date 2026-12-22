@@ -4,6 +4,8 @@ PD disaggregation is supported on the TensorRT-LLM generation backend over the N
 
 NeMo RL owns the *replica* (which engines exist, how they are placed, and their lifecycle) and the *refit safety* (what happens when weights change mid-request). It delegates both the *KV handshake* and the *routing inside a replica* to the inference backend's own disaggregation front-end — for TensorRT-LLM, `OpenAIDisaggServer`.
 
+For native vLLM workers behind Dynamo, see [vLLM prefill/decode disaggregation](../guides/dynamo-generation.md#vllm-prefilldecode-disaggregation).
+
 ## Design
 
 ### Topology

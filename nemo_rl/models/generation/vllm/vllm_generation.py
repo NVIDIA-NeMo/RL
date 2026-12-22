@@ -44,10 +44,14 @@ from nemo_rl.distributed.ray_actor_environment_registry import get_actor_python_
 from nemo_rl.distributed.refit_watchdog import RefitAborted
 from nemo_rl.distributed.virtual_cluster import NVLINK_DOMAIN_UNKNOWN, RayVirtualCluster
 from nemo_rl.distributed.worker_groups import RayWorkerBuilder, RayWorkerGroup
+from nemo_rl.models.generation.disagg_layout import plan_engines, resolve_disagg_layout
 from nemo_rl.models.generation.dynamo.config import (
     dynamo_cfg,
     dynamo_enabled,
     trace_export_env,
+)
+from nemo_rl.models.generation.dynamo.disaggregation import (
+    resolve_dynamo_disaggregation,
 )
 from nemo_rl.models.generation.fleet_health import (
     GenerationFleetHealth,
@@ -327,6 +331,20 @@ class VllmGeneration(GenerationInterface):
             f"Got world size {cluster.world_size()} and model parallel size (TP * PP) {self.model_parallel_size}."
         )
         self.dp_size = cluster.world_size() // self.model_parallel_size
+        layout = resolve_dynamo_disaggregation(self.cfg)
+        if layout.enabled:
+            if cluster.num_gpus_per_node > 16:
+                raise ValueError(
+                    "Dynamo P/D supports at most 16 generation GPUs per node"
+                )
+            plan_engines(
+                cluster.world_size(),
+                layout=layout,
+                aggregated_width=self.model_parallel_size,
+                prefill_width=self.model_parallel_size,
+                decode_width=self.model_parallel_size,
+                backend_cfg_key="vllm_cfg",
+            )
 
         if self.pp_size > 1:
             assert self.cfg["vllm_cfg"]["async_engine"], (
@@ -883,9 +901,91 @@ class VllmGeneration(GenerationInterface):
                 for idx in leader_indices
             ]
         )
-        runtime.wait_for_engines(
-            self.dp_size, check_engines=self._check_dynamo_endpoints
+        if resolve_disagg_layout(self.cfg).enabled:
+            roles = self._dynamo_engine_roles()
+            runtime.wait_for_engines(
+                {
+                    "prefill": roles.count("prefill"),
+                    "backend": roles.count("decode"),
+                },
+                check_engines=self._check_dynamo_endpoints,
+            )
+        else:
+            runtime.wait_for_engines(
+                self.dp_size, check_engines=self._check_dynamo_endpoints
+            )
+
+    def _dynamo_engine_roles(self) -> list[str]:
+        """The role of each native vLLM engine, in worker-group order."""
+        width = self.model_parallel_size
+        roles, _, _ = plan_engines(
+            self.dp_size * width,
+            layout=resolve_disagg_layout(self.cfg),
+            aggregated_width=width,
+            prefill_width=width,
+            decode_width=width,
+            backend_cfg_key="vllm_cfg",
         )
+        return roles
+
+    def _dynamo_role_workers(self, role: str) -> list[Any]:
+        """Model-owning Ray actors for one role, retaining refit rank order."""
+        return [
+            self.worker_group.workers[self.worker_group.get_dp_leader_worker_idx(shard)]
+            for shard, worker_role in enumerate(self._dynamo_engine_roles())
+            if worker_role == role
+        ]
+
+    def _pause_dynamo_pd(
+        self, *, clear_cache: bool, timeout_s: Optional[float]
+    ) -> bool:
+        """Drain P, then D, before any engine receives new weights."""
+        deadline = None if timeout_s is None else time.monotonic() + timeout_s
+
+        def remaining() -> Optional[float]:
+            if deadline is None:
+                return None
+            budget = deadline - time.monotonic()
+            if budget <= 0:
+                raise RefitAborted("Dynamo P/D did not drain before the refit deadline")
+            return budget
+
+        if not clear_cache:
+            raise ValueError("Dynamo P/D requires clear_cache=true for refit")
+        try:
+            for role in ("prefill", "decode"):
+                workers = self._dynamo_role_workers(role)
+                if role == "decode":
+                    # A wait pause does not start requests queued for remote KV.
+                    while any(
+                        ray.get(
+                            [
+                                worker.unfinished_dynamo_requests_async.remote()
+                                for worker in workers
+                            ],
+                            timeout=remaining(),
+                        )
+                    ):
+                        remaining()
+                        time.sleep(0.05)
+                results = ray.get(
+                    [
+                        worker.pause_generation_async.remote(
+                            clear_cache=clear_cache, mode="wait"
+                        )
+                        for worker in workers
+                    ],
+                    timeout=remaining(),
+                )
+                if not all(results):
+                    raise RuntimeError(
+                        f"Failed to drain Dynamo {role} engines before refit"
+                    )
+        except ray.exceptions.GetTimeoutError as exc:
+            raise RefitAborted(
+                "Dynamo P/D did not drain before the refit deadline"
+            ) from exc
+        return True
 
     def _check_dynamo_endpoints(self) -> None:
         """Raise if a DP leader exited or its Dynamo endpoint stopped serving."""
@@ -2262,6 +2362,9 @@ class VllmGeneration(GenerationInterface):
         if not self.worker_group or not self.worker_group.workers:
             raise RuntimeError("Worker group is not initialized")
 
+        if resolve_disagg_layout(self.cfg).enabled:
+            return self._pause_dynamo_pd(clear_cache=clear_cache, timeout_s=timeout_s)
+
         # Address surviving DP leaders directly. SingleController may have rebuilt the
         # refit communicator after losing a shard; walking the whole worker group here
         # would call the dead Ray actor and undo that recovery before the refit starts.
@@ -2303,6 +2406,23 @@ class VllmGeneration(GenerationInterface):
             return super().resume_generation_after_refit(timeout_s=timeout_s)
         if not self.worker_group or not self.worker_group.workers:
             raise RuntimeError("Worker group is not initialized")
+
+        if resolve_disagg_layout(self.cfg).enabled:
+            deadline = None if timeout_s is None else time.monotonic() + timeout_s
+            for role in ("decode", "prefill"):
+                budget = (
+                    None if deadline is None else max(0.0, deadline - time.monotonic())
+                )
+                results = ray.get(
+                    [
+                        worker.resume_generation_async.remote()
+                        for worker in self._dynamo_role_workers(role)
+                    ],
+                    timeout=budget,
+                )
+                if not all(results):
+                    raise RuntimeError(f"Failed to resume Dynamo {role} engines")
+            return True
 
         leaders = self._refit_leaders_by_shard()
         futures = [worker.resume_generation_async.remote() for _, _, worker in leaders]

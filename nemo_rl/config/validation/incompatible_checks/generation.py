@@ -73,6 +73,15 @@ def _check_vllm(config: BaseModel, *, entrypoint: EntryPoint) -> None:
                 f"kv_cache_dtype='{kv_cache_dtype}' requires precision='fp8'."
             )
 
+    disaggregation = generation.get("disaggregation")
+    if disaggregation is not None and disaggregation.enabled:
+        # The generation package imports config validation during initialization.
+        from nemo_rl.models.generation.dynamo.disaggregation import (
+            validate_dynamo_pd_config,
+        )
+
+        validate_dynamo_pd_config(config, entrypoint=entrypoint)
+
     # real quantization
     if (
         entrypoint in (EntryPoint.GRPO, EntryPoint.DISTILLATION)
@@ -204,6 +213,7 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
     # only NeMo-Gym reaches disaggregated frontends over HTTP
     if (
         entrypoint == EntryPoint.GRPO
+        and backend == "trtllm"
         and disaggregation is not None
         and disaggregation.enabled
         and not enable_nemo_gym

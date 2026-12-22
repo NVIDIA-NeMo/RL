@@ -53,11 +53,12 @@ from dynamo.llm.exceptions import InvalidArgument
 from pydantic_core import to_jsonable_python
 from vllm.entrypoints.serve.utils.api_utils import get_max_tokens
 from vllm.inputs import TokensPrompt
-from vllm.sampling_params import RequestOutputKind
+from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.v1.kv_cache_interface import KVCacheSpecKind
 from vllm.v1.metrics.loggers import StatLoggerBase
 
 from nemo_rl.models.generation.dynamo.config import DynamoCfg
+from nemo_rl.models.generation.dynamo.disaggregation import dynamo_worker_role
 from nemo_rl.models.generation.dynamo.engine_adapter import (
     DynamoEngineAdapter,
     RequestHandler,
@@ -78,6 +79,7 @@ from nemo_rl.models.generation.dynamo.vllm.generation_cut import (
     INVENTORY_KEY,
 )
 from nemo_rl.models.generation.gym_call import GymCallResult
+from nemo_rl.models.generation.rollout_result import rollout_result_to_wire
 from nemo_rl.models.generation.score_centering import (
     extract_output_score_centering_samples,
 )
@@ -226,6 +228,7 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
         self, host: "VllmAsyncGenerationWorkerImpl", *, leader_worker_idx: int
     ):
         super().__init__(leader_worker_idx=leader_worker_idx)
+        self._role = dynamo_worker_role(host.cfg)
         self._host = host
         self._llm = host.llm
         model_config = self._llm.vllm_config.model_config
@@ -274,6 +277,103 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
             "finish_reason": "stop",
             "engine_data": {CUT_PREFIXES_KEY: held_acks(receipt)},
         }
+
+    @staticmethod
+    def _decode_handoff(request: GenerateRequest) -> dict[str, Any]:
+        """Require and preserve the prefill worker's complete transfer metadata."""
+        prefill = request.get("prefill_result") or {}
+        transfer = (prefill.get("disaggregated_params") or {}).get("kv_transfer_params")
+        if (
+            not transfer
+            or not transfer.get("do_remote_prefill")
+            or not transfer.get("remote_engine_id")
+        ):
+            raise InvalidArgument("Decode received no NIXL remote-prefill handoff")
+        return dict(transfer)
+
+    async def _prefill(
+        self,
+        request: GenerateRequest,
+        context: Context,
+        *,
+        cache_salt: str | None = None,
+    ) -> GenerateChunk:
+        """Populate prompt KV and return its NIXL handoff without staging a rollout."""
+        prompt = TokensPrompt(prompt_token_ids=list(request["token_ids"]))
+        if cache_salt is not None:
+            prompt["cache_salt"] = cache_salt
+        params = SamplingParams(
+            temperature=0.0,
+            max_tokens=1,
+            min_tokens=1,
+            ignore_eos=True,
+            output_kind=RequestOutputKind.FINAL_ONLY,
+            extra_args={
+                "kv_transfer_params": {
+                    "do_remote_decode": True,
+                    "do_remote_prefill": False,
+                }
+            },
+        )
+        final_output = None
+        async for output in self._llm.generate(
+            prompt=prompt,
+            sampling_params=params,
+            request_id=context.id(),
+        ):
+            final_output = output
+        if final_output is None or final_output.outputs[0].finish_reason == "error":
+            raise RuntimeError("Prefill failed before returning a NIXL KV handoff")
+        transfer = final_output.kv_transfer_params
+        if not transfer or not transfer.get("remote_engine_id"):
+            raise RuntimeError("Prefill completed without a NIXL KV handoff")
+        return {
+            "token_ids": list(final_output.outputs[0].token_ids),
+            "disaggregated_params": {"kv_transfer_params": transfer},
+            "completion_usage": _usage(final_output, 1),
+        }
+
+    async def _generate_rollout(
+        self,
+        request: GenerateRequest,
+        rollout_spec: str,
+        context: Context,
+    ) -> AsyncGenerator[GenerateChunk, None]:
+        if self._role == "aggregated":
+            async for chunk in super()._generate_rollout(
+                request, rollout_spec, context
+            ):
+                yield chunk
+            return
+        if self._role == "prefill":
+            yield await self._prefill(request, context)
+            return
+        transfer = self._decode_handoff(request)
+        rollout = json.loads(rollout_spec)
+        prompt_ids = list(request["token_ids"])
+        result, output = await self._host._serve_rollout(
+            TokensPrompt(prompt_token_ids=prompt_ids),
+            prompt_token_ids=prompt_ids,
+            greedy=rollout["greedy"],
+            stop_strings=rollout["stop_strings"],
+            request_id=context.id(),
+            device=torch.device("cpu"),
+            kv_transfer_params=transfer,
+        )
+        chunk: GenerateChunk = {
+            "token_ids": result.token_ids,
+            "index": 0,
+            "finish_reason": "length"
+            if output is None
+            else output.outputs[0].finish_reason,
+            "engine_data": {
+                "rollout": rollout_result_to_wire(result),
+                "gen_leader_worker_idx": self._leader_worker_idx,
+            },
+        }
+        if output is not None:
+            chunk["completion_usage"] = _usage(output, len(result.token_ids))
+        yield chunk
 
     async def serve_rollout(
         self,
@@ -347,6 +447,12 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
                 "NeMo-Gym calls reach NeMo RL's engines through NeMo RL's chat "
                 f"engine in the Dynamo frontend (extra_args.{CALL_KEY})."
             )
+        if self._role == "prefill":
+            yield await self._prefill(
+                request, context, cache_salt=wire["request"].get("cache_salt")
+            )
+            return
+        transfer = self._decode_handoff(request) if self._role == "decode" else None
         host = self._host
         plan = PreparedPrompt.from_json(
             wire["prepared_prompt"],
@@ -358,7 +464,14 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
         # The tokens the call has generated, in pieces, then the finished call.
         events: asyncio.Queue[Any] = asyncio.Queue()
         call = asyncio.ensure_future(
-            self._answer_gym_call(chat, plan, wire, context, events.put_nowait)
+            self._answer_gym_call(
+                chat,
+                plan,
+                wire,
+                context,
+                events.put_nowait,
+                kv_transfer_params=transfer,
+            )
         )
         call.add_done_callback(events.put_nowait)
         sent = 0
@@ -385,10 +498,19 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
         wire: ForwardedCall,
         context: Context,
         on_tokens: Callable[[list[int]], None],
+        *,
+        kv_transfer_params: Optional[dict[str, Any]] = None,
     ) -> Optional[GenerateChunk]:
         """A Gym call's last chunk: its result, or the refusal that answers it."""
         try:
-            return await self._serve_gym_call(chat, plan, wire, context, on_tokens)
+            return await self._serve_gym_call(
+                chat,
+                plan,
+                wire,
+                context,
+                on_tokens,
+                kv_transfer_params=kv_transfer_params,
+            )
         except BaseException as error:
             failure = await abort_capture(self._host, chat, error)
             if failure is None:
@@ -470,6 +592,8 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
         wire: ForwardedCall,
         context: Context,
         on_tokens: Callable[[list[int]], None],
+        *,
+        kv_transfer_params: Optional[dict[str, Any]] = None,
     ) -> Optional[GenerateChunk]:
         """One NeMo-Gym chat call, after the frontend prepared its prompt.
 
@@ -506,7 +630,13 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
         )
         captured = chat in host._capture_registry
         final_output = await self._generate(
-            chat, engine_prompt, wire, engine_client, context, on_tokens
+            chat,
+            engine_prompt,
+            wire,
+            engine_client,
+            context,
+            on_tokens,
+            kv_transfer_params=kv_transfer_params,
         )
         if plan.admission is not None and context.is_stopped():
             # Dynamo aborts the vLLM request on a disconnect but never cancels
@@ -564,6 +694,8 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
         engine_client: Any,
         context: Context,
         on_tokens: Callable[[list[int]], None],
+        *,
+        kv_transfer_params: Optional[dict[str, Any]] = None,
     ) -> Any:
         """Generate with the SamplingParams the native server builds.
 
@@ -595,6 +727,11 @@ class DynamoVllmAdapter(DynamoEngineAdapter):
         # with no work per token in between.
         params.output_kind = RequestOutputKind.DELTA
         params.stream_interval = PROGRESS_INTERVAL_TOKENS
+        if kv_transfer_params is not None:
+            params.extra_args = {
+                **(params.extra_args or {}),
+                "kv_transfer_params": kv_transfer_params,
+            }
         if chat.ng_capture is not None:
             # As the native request does: a cut needs the call's resolved budget.
             self._host._prefix_recovery.on_sampling_params(chat, params)

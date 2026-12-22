@@ -446,11 +446,12 @@ def check_generation(config: BaseModel, *, entrypoint: EntryPoint) -> None:
         and disaggregation is not None
         and disaggregation.enabled
         and backend != "trtllm"
+        and not (backend == "vllm" and dynamo)
     ):
         raise_unsupported_feature(
             feature="policy.generation.disaggregation.enabled",
             condition=f"using {backend} generation",
-            suggestion="use TRT-LLM or disable disaggregation.",
+            suggestion="use TRT-LLM, vLLM with Dynamo, or disable disaggregation.",
         )
 
     # colocated generation
