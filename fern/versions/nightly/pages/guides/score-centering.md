@@ -45,7 +45,7 @@ This implementation adds a correction to the existing clipped objective; it does
 
 ## Configuration
 
-Start with a SingleController GRPO recipe that uses TransferQueue. Apply the shared settings below, then merge in the settings for your rollout path. This example uses Megatron for training.
+Start with a SingleController GRPO recipe that uses TransferQueue. For SGLang, go directly to [Native SGLang](#native-sglang). The following example uses vLLM for generation and Megatron for training.
 
 ```yaml
 loss_fn:
@@ -113,7 +113,7 @@ If you set `policy.generation.bad_words`, use `processed_logprobs` even at tempe
 
 ### Native SGLang
 
-Start from the two-GPU Megatron math recipe and enable score centering with 16 candidates per generated token.
+Start from the two-GPU Megatron math recipe and enable score centering with 16 candidates per generated token. Keep the candidate count within the model's output vocabulary size.
 
 ```bash
 uv run examples/run_single_controller.py \
@@ -127,7 +127,7 @@ SGLang reports temperature-scaled log probabilities before top-k or top-p filter
 
 ### Sampling filters
 
-Score centering under top-k or top-p sampling requires [Sampler Replay](/guides/sampler-replay): set `policy.generation.sampler_replay.enabled: true` and meet its requirements, including `top_logprobs >= top_k`. Score centering with a filter and replay disabled is rejected at setup.
+With vLLM, score centering under top-k or top-p sampling requires [Sampler Replay](/guides/sampler-replay): set `policy.generation.sampler_replay.enabled: true` and meet its requirements, including `top_logprobs >= top_k`. Score centering with a filter and replay disabled is rejected at setup.
 
 With replay, `p` is the trainer's distribution renormalized over the sampler's kept set `S_q`, the same support as `q`, and the captured head holds all of `S_q`:
 
@@ -180,7 +180,9 @@ The fields above are separate from the teacher/student top-k tensors used by on-
 
 ### Extending Candidate Collection
 
-[The sampler adapter](https://github.com/NVIDIA-NeMo/RL/blob/main/nemo_rl/models/generation/score_centering.py) keeps request preparation and extraction behind standalone functions:
+The SGLang client reads candidate triples from the HTTP response. Its `extract_sampler_topk` helper converts them into the same pair of CPU tensors as vLLM.
+
+[The vLLM sampler adapter](https://github.com/NVIDIA-NeMo/RL/blob/main/nemo_rl/models/generation/score_centering.py) keeps request preparation and extraction behind standalone functions:
 
 - `build_score_centering_request_overrides(num_candidates=K)` supplies the HTTP fields that Gym merges into each policy request.
 - `validate_score_centering_request(request, num_candidates=K)` checks the collection settings on the serving worker before capture admission.
@@ -195,13 +197,15 @@ Today these functions implement top-k collection. A future candidate-selection s
 - Internal sequence packing supports `sequence_packing.fuse_loss=true`: sampler IDs are packed and shifted per sequence, TP gathers the full-vocabulary logprobs, and CP shards are reconstructed separately for each padded sequence.
   Externally prepacked inputs are rejected. The example above uses the ordinary unpacked path; enable both packing and `fuse_loss` for the packed path.
 - With sampling filters, the sampled token and the head are scored in one pass over the captured support: a gather of the `K` head logits and a logsumexp over the finite ones (under tensor parallelism, one all-reduce of those `K` logits per position), with no vocabulary top-k or softmax.
-- For [AutoModel text GRPO](/guides/single-controller#automodel-full-batch-baseline), score centering and sampler replay require native rollouts and `policy.automodel_cfg.context_parallel_size: 1`. AutoModel rejects NeMo Gym token capture.
+- For [AutoModel text GRPO](/guides/single-controller#automodel-full-batch-baseline), score centering and sampler replay require native async vLLM rollouts and `policy.automodel_cfg.context_parallel_size: 1`. AutoModel rejects NeMo Gym token capture.
 - Full-vocabulary on-policy distillation and fused linear logprobs are rejected because this path needs ordinary vocabulary logits.
 - Extraction checks the generated-token count, candidate count, unique IDs, nonnegative int32-compatible IDs, float32-representable logprobs (`-inf` is kept for candidates the sampler filtered out), logprobs no larger than `1e-5`, and head mass no larger than `1.0001`. Sampler logprobs are preserved without flooring or renormalization. Both rollout paths zero-fill ignored prompt and tool positions.
 
-Storage and transport grow linearly with K. IDs and sampler logprobs alone use `8 * T * K` bytes for T token positions, excluding copies, padding, metadata, and trainer tensors. At 32K positions this is 32 MiB for K=128 or 256 MiB for K=1024. Avoiding HTTP serialization removes JSON overhead; CPU staging, finalization, data-plane transport, replica broadcast, and trainer gathers still carry the top-k data. Large-K performance has not been benchmarked.
+Storage and transport grow linearly with K. IDs and sampler logprobs alone use `8 * T * K` bytes for T token positions, excluding copies, padding, metadata, and trainer tensors. At 32K positions this is 32 MiB for K=128 or 256 MiB for K=1024. Native vLLM stages candidates in the worker, avoiding JSON serialization. SGLang transfers candidates in the JSON response before the controller stages them. Both paths pay for CPU staging, finalization, data-plane transport, replica broadcast, and trainer gathers. Large-K performance has not been benchmarked.
 
 ## Functional Test
+
+The SGLang L1 suite runs two native Megatron training steps with 16 candidates per generated token. It checks that both steps report positive head mass at most `1.0001` and meet the existing logprob error limits. Run `uv run --no-sync bash tests/functional/grpo_dp_single_controller_sglang.sh` on two GPUs.
 
 The AutoModel L1 suite runs two native training steps with score centering, sampler replay and packed vLLM logprobs. It checks that the captured candidates account for the sampled distribution and that replayed probabilities agree with vLLM.
 

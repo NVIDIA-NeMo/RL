@@ -432,7 +432,13 @@ async def stage_sampler_topk(
     try:
         await asyncio.shield(write)
     except asyncio.CancelledError:
-        await write
+        # A sibling can cancel this turn again while the PUT runs in a thread.
+        while not write.done():
+            try:
+                await asyncio.shield(write)
+            except asyncio.CancelledError:
+                continue
+        write.result()
         raise
 
 

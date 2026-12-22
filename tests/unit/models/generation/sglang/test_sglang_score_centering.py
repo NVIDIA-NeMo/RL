@@ -14,6 +14,8 @@
 
 """Native score centering through the SGLang HTTP and staging interfaces."""
 
+import asyncio
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -75,7 +77,11 @@ async def test_native_score_centering_stages_only_generated_candidates(
     generation: SGLangGeneration,
 ) -> None:
     put = Mock(spec=lambda **kwargs: None)
-    generation.setup_native_sampler_staging(SimpleNamespace(put_samples=put), "staging")
+    generation.setup_native_sampler_staging(
+        dp_cfg=Mock(),
+        dp_client=SimpleNamespace(put_samples=put),
+        staging_partition="staging",
+    )
     batch = await _generate(generation)
     payload = generation._http_client.post.await_args.args[1]
     assert payload["top_logprobs_num"] == 2
@@ -130,7 +136,7 @@ async def test_missing_sampled_token_fails_before_write(
     generation._http_client.post.return_value["meta_info"][
         "output_token_logprobs"
     ].pop()
-    with pytest.raises(ValueError, match="completion length"):
+    with pytest.raises(ValueError, match="got 1, expected 2"):
         await _generate(generation)
     generation._sampler_store.put.assert_not_called()
 
@@ -138,9 +144,9 @@ async def test_missing_sampled_token_fails_before_write(
 @pytest.mark.parametrize(
     "rows, error",
     [
-        ([], "one sampler"),
-        ([None], "2 SGLang candidates"),
-        ([[[-0.4, 1, None]]], "2 SGLang candidates"),
+        ([], "got 0 rows, expected 1"),
+        ([None], "row 0.*got 0 candidates, expected 2"),
+        ([[[-0.4, 1, None]]], "row 0.*got 1 candidates, expected 2"),
         ([[[-0.4, 1, None], [-2.0, 1, None]]], "unique"),
         ([[[-0.4, 1, None], [-0.3, 2, None]]], "unit mass"),
         ([[[-0.4, 1, None], [None, 2, None]]], "Invalid"),
@@ -150,3 +156,31 @@ async def test_missing_sampled_token_fails_before_write(
 def test_invalid_candidate_rows(rows: list, error: str) -> None:
     with pytest.raises(ValueError, match=error):
         extract_sampler_topk(rows, num_generated=1, num_candidates=2)
+
+
+@pytest.mark.asyncio
+async def test_sglang_score_centering_drains_put_on_repeated_cancel(
+    generation: SGLangGeneration,
+) -> None:
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def put(key, columns):
+        started.set()
+        assert release.wait(5)
+        finished.set()
+
+    generation._sampler_store = Mock()
+    generation._sampler_store.put.side_effect = put
+    turn = asyncio.create_task(_generate(generation))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        turn.cancel()  # The generation deadline expires.
+        await asyncio.sleep(0)
+        turn.cancel()  # Another sibling times out while the write drains.
+        done, _ = await asyncio.wait([turn], timeout=0.1)
+        assert not done
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await turn
+    assert finished.is_set()

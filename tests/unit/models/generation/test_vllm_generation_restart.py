@@ -191,7 +191,11 @@ class TestRestartShardTokenCapture:
 
         gen, calls = self._generation()
         monkeypatch.setattr(vllm_generation.ray, "get", lambda ref: ref)
-        gen.setup_native_sampler_staging(self.SETUP["dp_cfg"], "staging")
+        gen.setup_native_sampler_staging(
+            dp_cfg=self.SETUP["dp_cfg"],
+            dp_client=MagicMock(),
+            staging_partition="staging",
+        )
         gen.restart_shard(0)
         calls.setup_native_sampler_staging.assert_called_once_with(
             self.SETUP["dp_cfg"], "staging"

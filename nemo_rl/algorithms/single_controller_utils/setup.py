@@ -3105,11 +3105,9 @@ def setup_single_controller(
             )
         generation.set_rollout_weight_version(0)
     elif staging_partition is not None:
-        if generation_config["backend"] == "sglang":
-            # The controller makes the HTTP request and already owns this client.
-            generation.setup_native_sampler_staging(dp_client, staging_partition)
-        else:
-            generation.setup_native_sampler_staging(dp_config, staging_partition)
+        generation.setup_native_sampler_staging(
+            dp_cfg=dp_config, dp_client=dp_client, staging_partition=staging_partition
+        )
 
     # ==========================
     # Setup Algorithm + Rollout Wiring

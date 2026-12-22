@@ -494,6 +494,16 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
                 condition="training without Megatron",
                 suggestion="use a Megatron policy or async vLLM generation.",
             )
+        # SGLang treats -1 as unfiltered sampling and cannot replay filters.
+        if generation["top_k"] not in (None, -1) or generation["top_p"] not in (
+            None,
+            1.0,
+        ):
+            raise_unsupported_feature(
+                feature="SGLang score centering",
+                condition="using top-k/top-p sampling",
+                suggestion="set policy.generation.top_k=null and policy.generation.top_p=1.0 and disable sampler replay.",
+            )
         # SGLang turns temperatures below 1e-6 into greedy decoding.
         if generation["temperature"] < 1e-6 or generation.get("bad_words"):
             raise_unsupported_feature(

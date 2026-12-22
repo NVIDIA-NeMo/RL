@@ -174,8 +174,8 @@ def configure_generation_config(
             "serve generation through Dynamo, or remove dynamo_cfg."
         )
     if not is_eval and sampler_replay_enabled(config):
-        # Only vLLM returns the processed top-K log-probs replay reads; say so
-        # before asking for top_k/top_logprobs, which other backends reject anyway.
+        # Replay requires vLLM's processed logprobs. Native SGLang collects
+        # unfiltered candidates for score centering only.
         if config["backend"] != "vllm":
             raise ValueError(
                 "policy.generation.sampler_replay.enabled requires the vllm "

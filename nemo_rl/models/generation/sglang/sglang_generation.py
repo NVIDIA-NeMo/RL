@@ -21,7 +21,6 @@ import ray
 import torch
 from ray.util.scheduling_strategies import PlacementGroupSchedulingStrategy
 
-from nemo_rl.data_plane.interfaces import DataPlaneClient
 from nemo_rl.data_plane.tq_token_sink import TQStagingStore, stage_sampler_topk
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import (
@@ -62,6 +61,7 @@ from nemo_rl.weight_sync.interfaces import WeightSynchronizer
 
 if TYPE_CHECKING:
     from nemo_rl.algorithms.single_controller_utils.config import MasterConfig
+    from nemo_rl.data_plane.interfaces import DataPlaneClient, DataPlaneConfig
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
@@ -885,7 +885,11 @@ class SGLangGeneration(GenerationInterface):
         return return_data
 
     def setup_native_sampler_staging(
-        self, dp_client: DataPlaneClient, staging_partition: str
+        self,
+        *,
+        dp_cfg: "DataPlaneConfig",
+        dp_client: "DataPlaneClient",
+        staging_partition: str,
     ) -> None:
         """Stage candidates in the controller process that receives the HTTP reply."""
         self._sampler_store = TQStagingStore(
@@ -1145,7 +1149,8 @@ class SGLangGeneration(GenerationInterface):
             tokens = meta["output_token_logprobs"]
             if len(tokens) != meta["completion_tokens"]:
                 raise ValueError(
-                    "SGLang sampled logprobs do not match completion length"
+                    "SGLang sampled logprobs do not match completion length "
+                    f"(got {len(tokens)}, expected {meta['completion_tokens']})"
                 )
             await self._stage_sampler_topk(
                 sampler_staging_key, meta["output_top_logprobs"], len(tokens)
