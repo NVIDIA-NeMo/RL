@@ -85,15 +85,19 @@ def test_ttt_matches_modelopt_mask_and_gradients(kv_heads):
 def test_ttt_advances_positions_and_reuses_pre_norm_states():
     from nemo_rl.models.megatron.draft.eagle import EagleModel
 
+    from nemo_rl.models.megatron.draft.ttt import TTTEagleModule
+
     class Decoder:
         decoder = SimpleNamespace(layers=[])
         rotary_pos_emb = staticmethod(torch.arange)
         fc = eagle_output_layer = staticmethod(lambda x: (x, None))
 
         def __call__(self, embeddings, hidden_states, rotary_pos_emb, attention_mask):
-            return embeddings + rotary_pos_emb[
-                :, None, None
-            ] + hidden_states, hidden_states * 2
+            TTTEagleModule._eagle3_layer_forward_hook(
+                self, None, (), (hidden_states * 2, None)
+            )
+            decoded = embeddings + rotary_pos_emb[:, None, None] + hidden_states
+            return decoded, self._next_hidden_states_input
 
     model = SimpleNamespace(ttt_steps=3, eagle_module=Decoder())
     hidden = torch.ones(4, 1, 1, requires_grad=True)

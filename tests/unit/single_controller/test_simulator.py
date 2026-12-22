@@ -82,9 +82,11 @@ def _raw_config(*, colocated: bool = False) -> dict[str, Any]:
 
 def test_apply_overrides_sets_steps_and_drops_validation() -> None:
     raw = _raw_config()
+    raw["policy"]["draft"] = {"enabled": True, "ttt_steps": 3}
     apply_simulator_overrides(
         raw, SimulatorConfig(num_steps=20, num_nodes=4, train_time_s=1.0)
     )
+    assert not raw["policy"]["draft"]["enabled"]
     assert raw["grpo"]["max_num_steps"] == 20
     # Widened so a short dataset cannot clamp the requested steps away.
     assert raw["grpo"]["max_num_epochs"] == 20

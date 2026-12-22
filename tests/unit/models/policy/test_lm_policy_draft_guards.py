@@ -97,3 +97,16 @@ def test_ttt_requires_unpacked_full_sequences(packing: bool, sp: bool) -> None:
     policy["draft"] = Eagle3DraftConfig(enabled=True, ttt_steps=2)
     with pytest.raises(ValueError, match="ttt_steps"):
         _check_draft_policy(policy)
+
+
+@pytest.mark.parametrize(
+    "entrypoint", [EntryPoint.SINGLE_CONTROLLER, EntryPoint.SFT_V2]
+)
+def test_split_training_requires_single_pass(entrypoint):
+    policy = _draft_config(sequence_packing_enabled=False)
+    policy["draft"] = Eagle3DraftConfig(enabled=True)
+    config = MasterConfig.model_construct(policy=policy)
+    with pytest.raises(ValueError, match="ttt_steps=1"):
+        check_policy(config, entrypoint=entrypoint)
+    config.policy["draft"] = Eagle3DraftConfig(enabled=True, ttt_steps=1)
+    check_policy(config, entrypoint=entrypoint)
