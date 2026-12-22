@@ -8123,6 +8123,36 @@ class TestValidateFunction:
         ):
             check_unsupported_feature(sampling_config, entrypoint=EntryPoint.GRPO)
 
+    @pytest.mark.parametrize("colocated", [False, True])
+    @pytest.mark.parametrize("gym", [False, True])
+    def test_megatron_validation_sampling(
+        self, sampling_config, colocated: bool, gym: bool
+    ) -> None:
+        sc = SingleControllerMasterConfig.model_construct(
+            policy=sampling_config.policy,
+            grpo=sampling_config.grpo,
+            env=sampling_config.env,
+            async_rl=AsyncRLConfig(),
+        )
+        sc.env["should_use_nemo_gym"] = gym
+        generation = sc.policy["generation"]
+        generation.update(
+            backend="megatron",
+            colocated={"enabled": colocated},
+            mcore_generation_config={"expose_http_server": gym},
+            temperature=1.0,
+            val_temperature=0.5,
+            top_k=None,
+            val_top_k=None,
+        )
+        check_unsupported_feature(sc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        generation["val_top_k"] = 5
+        if gym:
+            with pytest.raises(ValueError, match="val_top_k to match top_k"):
+                check_unsupported_feature(sc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+        else:
+            check_unsupported_feature(sc, entrypoint=EntryPoint.SINGLE_CONTROLLER)
+
     def test_native_validation_sampling_overrides(self, sampling_config):
         config = sampling_config
         generation = config.policy["generation"]

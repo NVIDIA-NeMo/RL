@@ -27,6 +27,7 @@ from nemo_rl.algorithms.utils import get_tokenizer
 from nemo_rl.data.multimodal_utils import PackedTensor
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.virtual_cluster import RayVirtualCluster
+from nemo_rl.models.generation.interfaces import GenerationSamplingParams
 from nemo_rl.models.generation.megatron import MegatronGeneration, megatron_generation
 from nemo_rl.models.generation.megatron.config import (
     MediaPromptSpecOverrides,
@@ -616,6 +617,38 @@ def test_sampling_params_can_ignore_eos(
     params = worker._build_sampling_params(greedy=False, stop_words=None)
 
     assert params["termination_id"] == expected_termination_id
+
+
+@pytest.mark.mcore
+def test_megatron_sampling_profiles_are_request_local() -> None:
+    worker = object.__new__(MegatronGenerationMixin)
+    worker.cfg = {
+        "generation": {
+            "temperature": 1.0,
+            "top_k": 4,
+            "top_p": 0.9,
+            "max_new_tokens": 8,
+            "stop_strings": None,
+        }
+    }
+    worker.tokenizer = SimpleNamespace(pad_token_id=0)
+    worker.megatron_tokenizer = SimpleNamespace(eod=42)
+    data = BatchedDataDict(
+        {
+            "input_ids": torch.tensor([[1, 2], [3, 4]]),
+            "input_lengths": torch.tensor([2, 2]),
+            "sampling_params": [
+                GenerationSamplingParams(temperature=0.0, top_k=None, top_p=1.0),
+                GenerationSamplingParams(temperature=0.5, top_k=8, top_p=0.8),
+            ],
+        }
+    )
+
+    _, _, (greedy, sampled) = worker._prepare_data_for_generation(data)
+    assert (greedy.temperature, greedy.top_k, greedy.top_p) == (0, 1, 0)
+    assert (sampled.temperature, sampled.top_k, sampled.top_p) == (0.5, 8, 0.8)
+    train = worker._build_sampling_params(greedy=False, stop_words=None)
+    assert (train.temperature, train.top_k, train.top_p) == (1.0, 4, 0.9)
 
 
 @pytest.mark.mcore

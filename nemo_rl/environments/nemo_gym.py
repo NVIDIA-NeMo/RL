@@ -1505,11 +1505,12 @@ Depending on your data shape, you may want to change these values."""
                 .setdefault("vllm_model", {})
             )
             policy_overrides["return_token_id_information"] = False
-            if (
-                _external_staging_backend(token_capture)
-                in ("vllm_worker", "dynamo_worker")
-                and token_capture.get("top_logprobs", 0) > 0
-            ):
+            staging_backend = _external_staging_backend(token_capture)
+            if staging_backend == "megatron_worker":
+                # Validation skips staging. MCore then returns generation_log_probs
+                # inline, and Gym requires a list even when token echo is disabled.
+                policy_overrides["sampling_overrides"] = {"logprobs": True}
+            elif token_capture.get("top_logprobs", 0) > 0:
                 policy_overrides.setdefault("sampling_overrides", {}).update(
                     build_score_centering_request_overrides(
                         num_candidates=token_capture["top_logprobs"]
@@ -1528,7 +1529,7 @@ Depending on your data shape, you may want to change these values."""
                 "lineage_store": ("nemo_gym.token_id_capture.lineage:FileLineageStore"),
                 "lineage_store_kwargs": {"root": os.path.join(capture_dir, "lineage")},
                 "external_staging": True,
-                "external_staging_backend": _external_staging_backend(token_capture),
+                "external_staging_backend": staging_backend,
                 "parent_resolution": "source_history"
                 if self._forest_training
                 else "fingerprint",
