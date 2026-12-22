@@ -31,14 +31,14 @@ from nemo_rl.algorithms.cross_tokenizer_distillation import (
 from nemo_rl.algorithms.distillation import MasterConfig as DistillationMasterConfig
 from nemo_rl.algorithms.dpo import MasterConfig as DPOMasterConfig
 from nemo_rl.algorithms.grpo import (
-    MasterConfig as GRPOMasterConfig,
-)
-from nemo_rl.algorithms.grpo import (
+    GRPOConfig,
     RewardPenaltyConfig,
 )
-from nemo_rl.algorithms.loss import ClippedPGLossFn
+from nemo_rl.algorithms.grpo import (
+    MasterConfig as GRPOMasterConfig,
+)
+from nemo_rl.algorithms.loss.loss_functions import ClippedPGLossConfig, ClippedPGLossFn
 from nemo_rl.algorithms.mpo import MasterConfig as MPOMasterConfig
-from nemo_rl.algorithms.opd import get_opd_full_config
 from nemo_rl.algorithms.ppo import MasterConfig as PPOMasterConfig
 from nemo_rl.algorithms.rm import MasterConfig as RMMasterConfig
 from nemo_rl.algorithms.sft import MasterConfig as SFTMasterConfig
@@ -49,10 +49,13 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 from nemo_rl.algorithms.single_controller_utils.config import (
     validate_single_controller_config,
 )
+from nemo_rl.algorithms.single_controller_utils.setup import _build_loss_fn
 from nemo_rl.algorithms.single_controller_utils.simulator import SimulatorConfig
 from nemo_rl.config import EntryPoint
+from nemo_rl.config.validation.incompatible_checks import check_incompatible_config
 from nemo_rl.config.validation.outdated_checks import check_outdated_config
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
+from nemo_rl.distributed.virtual_cluster import ClusterConfig
 from nemo_rl.evals.eval import MasterConfig as EvalMasterConfig
 from nemo_rl.experience.interfaces import DEFAULT_POLICY_FAILURE_KINDS
 from nemo_rl.models.megatron.zero_train_gen_mismatch import (
@@ -320,7 +323,8 @@ def _check_automodel_moe_dispatcher(config_file: str, config: DictConfig) -> Non
         )
 
 
-def _check_single_controller_config(config: DictConfig) -> None:
+def _check_single_controller_config(config: DictConfig) -> ClippedPGLossFn:
+    """Validate a SingleController config and return its loss, built as setup builds it."""
     config_dict = OmegaConf.to_container(config, resolve=True)
     if "async_rl" not in config_dict:
         pytest.skip("Not a SingleController config")
@@ -329,8 +333,8 @@ def _check_single_controller_config(config: DictConfig) -> None:
     master_config = SingleControllerMasterConfig.model_validate(config_dict)
     validate_single_controller_config(master_config)
 
-    # Validate the ClippedPGLossFn against the OPD full config
-    ClippedPGLossFn(master_config.loss_fn, opd_full=get_opd_full_config(master_config))
+    # Build the loss as setup_single_controller does
+    return _build_loss_fn(master_config)
 
 
 def _check_nccl_reshard_refit_support(config: DictConfig) -> None:
@@ -393,6 +397,8 @@ def test_shipped_config(config_file: str, subtests: pytest.Subtests) -> None:
                 config_file, deepcopy(config)
             )
         if entrypoint is not None:
+            with subtests.test(check="incompatible_config"):
+                check_incompatible_config(master_config, entrypoint=entrypoint)
             with subtests.test(check="unsupported_feature"):
                 check_unsupported_feature(master_config, entrypoint=entrypoint)
         with subtests.test(check="tp_size_accuracy"):
@@ -407,6 +413,29 @@ def test_shipped_config(config_file: str, subtests: pytest.Subtests) -> None:
             _check_zero_train_gen_kl(deepcopy(config))
         with subtests.test(check="policy_failure_kinds"):
             _check_policy_failure_kinds(deepcopy(config))
+
+
+def test_single_controller_check_accepts_in_loss_filter():
+    """The check passes the threshold to the loss, as training does.
+
+    No shipped SingleController config filters in the loss, so derive one.
+    """
+    config = load_config_with_inheritance(
+        configs_dir / "grpo_math_1B_megatron_single_controller.yaml"
+    )
+    config.merge_with_dotlist(
+        [
+            "grpo.seq_logprob_error_threshold=2.0",
+            "loss_fn.seq_logprob_error_in_loss=true",
+            "loss_fn.force_on_policy_ratio=true",
+        ]
+    )
+    # Without async_rl the check skips the config instead of testing it.
+    assert "async_rl" in config
+    loss_fn = _check_single_controller_config(config)
+    # The check built the loss, and both overrides reached it.
+    assert loss_fn.seq_logprob_error_in_loss is True
+    assert loss_fn.seq_logprob_error_threshold == 2.0
 
 
 @pytest.mark.parametrize(
@@ -476,28 +505,34 @@ def test_vlm_launcher_dispatches_on_async_grpo_enabled():
     assert "grpo_train" in sync_calls
 
 
-def test_reward_penalty_config_requires_explicit_unwanted_token_ids():
-    """Unwanted-token penalty requires explicit unwanted-token config.
-
-    Validates that token_ids.unwanted is present whenever penalize_unwanted_tokens
-    is enabled.
-    """
-    with pytest.raises(ValidationError, match="reward_penalties.token_ids.unwanted"):
-        RewardPenaltyConfig(penalize_unwanted_tokens=True)
-
-    with pytest.raises(ValidationError, match="reward_penalties.token_ids.unwanted"):
-        RewardPenaltyConfig(penalize_unwanted_tokens=True, token_ids=None)
-
-    with pytest.raises(ValidationError, match="reward_penalties.token_ids.unwanted"):
-        RewardPenaltyConfig(penalize_unwanted_tokens=True, token_ids={})
-
-    with pytest.raises(ValidationError, match="reward_penalties.token_ids.unwanted"):
-        RewardPenaltyConfig(penalize_unwanted_tokens=True, token_ids={"unwanted": []})
-
-    RewardPenaltyConfig(
-        penalize_unwanted_tokens=True,
-        token_ids={"unwanted": [2]},
+@pytest.mark.parametrize("token_ids", [None, {}, {"unwanted": []}])
+def test_reward_penalty_config_requires_explicit_unwanted_token_ids(token_ids):
+    config = GRPOMasterConfig.model_construct(
+        grpo=GRPOConfig(),
+        policy={
+            "megatron_cfg": {"enabled": True},
+            "generation": {
+                "backend": "vllm",
+                "vllm_cfg": {},
+                "colocated": {"enabled": True},
+            },
+        },
+        env={"should_use_nemo_gym": True},
+        cluster=ClusterConfig(num_nodes=1, gpus_per_node=1),
+        data={},
+        loss_fn=ClippedPGLossConfig(),
+        reward_penalties=RewardPenaltyConfig(
+            penalize_unwanted_tokens=True, token_ids=token_ids
+        ),
     )
+    check_incompatible_config(config, entrypoint=EntryPoint.NONE)
+    with pytest.raises(ValueError, match="reward_penalties.token_ids.unwanted"):
+        check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
+
+    config.reward_penalties = RewardPenaltyConfig(
+        penalize_unwanted_tokens=True, token_ids={"unwanted": [2]}
+    )
+    check_incompatible_config(config, entrypoint=EntryPoint.GRPO)
 
 
 def test_base_exemplars_pin_flash_attention_to_fa2():
