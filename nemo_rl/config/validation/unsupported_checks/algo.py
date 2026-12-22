@@ -412,7 +412,12 @@ def check_single_controller(config: SingleControllerMasterConfig) -> None:
             raise_unsupported_feature(
                 feature="streaming training with Automodel pipeline parallelism",
                 condition="using SingleController",
-                suggestion="set async_rl.min_groups_for_streaming_train to grpo.num_prompts_per_step or set policy.automodel_cfg.pipeline_parallel_size=1.",
+                suggestion=(
+                    "set policy.automodel_cfg.pipeline_parallel_size=1 or switch to full batches "
+                    "by setting async_rl.min_groups_for_streaming_train to grpo.num_prompts_per_step "
+                    "and leaving policy.train_max_physical_rows_per_dispatch unset or at least "
+                    "policy.train_global_batch_size."
+                ),
             )
         unsupported = {
             "ppo": ppo is not None,

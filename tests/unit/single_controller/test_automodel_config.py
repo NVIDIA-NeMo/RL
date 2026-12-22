@@ -29,6 +29,7 @@ from nemo_rl.algorithms.single_controller_utils.config import (
 )
 from nemo_rl.config import EntryPoint
 from nemo_rl.config.validation.unsupported_checks import check_unsupported_feature
+from nemo_rl.config.validation.unsupported_checks.policy import check_policy
 from nemo_rl.utils.config import load_config, register_omegaconf_resolvers
 
 
@@ -42,6 +43,28 @@ def config():
         )
     )
     return OmegaConf.to_container(raw, resolve=True)
+
+
+@pytest.mark.parametrize(
+    ("entrypoint", "path", "stage"),
+    [
+        (EntryPoint.DPO, "policy", "train"),
+        (EntryPoint.GRPO, "policy", "logprob"),
+        (EntryPoint.DISTILLATION, "teacher", "train"),
+        (EntryPoint.SINGLE_CONTROLLER, "teacher", "logprob"),
+    ],
+)
+def test_dispatch_limit_requires_a_consumer(config, entrypoint, path, stage):
+    field = f"{stage}_max_physical_rows_per_dispatch"
+    block = config["policy"]
+    block[field] = 4
+    master = (
+        MasterConfig.model_construct(policy=block)
+        if path == "policy"
+        else MasterConfig.model_construct(teacher=block)
+    )
+    with pytest.raises(ValueError, match=rf"{path}\.{field}"):
+        check_policy(master, entrypoint=entrypoint)
 
 
 @pytest.mark.parametrize("lookahead", [0, 1, 2, 4])

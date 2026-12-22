@@ -453,13 +453,25 @@ def test_leader_broadcast_reports_descriptor_error_to_all_ranks(tmp_path):
     assert all("source_ids" in outcome for _, outcome in results)
 
 
-def test_packed_wire_broadcast_uses_bounded_chunks(monkeypatch):
+@pytest.mark.parametrize("bcast_device", ["cpu", "cpu:0"], ids=["direct", "staged"])
+def test_packed_wire_broadcast_uses_bounded_chunks(monkeypatch, bcast_device):
+    # cpu:0 compares unequal to a CPU tensor's device but still allocates
+    # locally. This exercises the staging branch without a CUDA dependency.
     source = torch.arange(10, dtype=torch.float32)
-    broadcast_sizes = []
+    wires = []
+
+    def check_wires():
+        assert [wire.numel() for wire in wires] == [3, 3, 3, 1]
+        if bcast_device == "cpu:0":
+            # Retain the views so allocator reuse cannot disguise reallocation.
+            assert {wire.untyped_storage().nbytes() for wire in wires} == {12}
+            assert len({wire.untyped_storage().data_ptr() for wire in wires}) == 1
 
     def leader_broadcast(wire, *, src, group):
         del src, group
-        broadcast_sizes.append(wire.numel())
+        offset = sum(part.numel() for part in wires)
+        assert torch.equal(wire, source[offset : offset + wire.numel()])
+        wires.append(wire)
 
     monkeypatch.setattr(torch.distributed, "broadcast", leader_broadcast)
     result = _broadcast_packed_wire(
@@ -467,7 +479,7 @@ def test_packed_wire_broadcast_uses_bounded_chunks(monkeypatch):
         total_elements=source.numel(),
         dtype=source.dtype,
         src_device="cpu",
-        bcast_device="cpu",
+        bcast_device=bcast_device,
         is_leader=True,
         src=0,
         group=object(),
@@ -475,13 +487,15 @@ def test_packed_wire_broadcast_uses_bounded_chunks(monkeypatch):
     )
 
     assert result is None
-    assert broadcast_sizes == [3, 3, 3, 1]
+    check_wires()
 
+    wires.clear()
     cursor = 0
 
     def follower_broadcast(wire, *, src, group):
         nonlocal cursor
         del src, group
+        wires.append(wire)
         wire.copy_(source[cursor : cursor + wire.numel()])
         cursor += wire.numel()
 
@@ -491,13 +505,14 @@ def test_packed_wire_broadcast_uses_bounded_chunks(monkeypatch):
         total_elements=source.numel(),
         dtype=source.dtype,
         src_device="cpu",
-        bcast_device="cpu",
+        bcast_device=bcast_device,
         is_leader=False,
         src=0,
         group=object(),
         chunk_bytes=12,
     )
 
+    check_wires()
     assert received is not None
     assert torch.equal(received, source)
 
