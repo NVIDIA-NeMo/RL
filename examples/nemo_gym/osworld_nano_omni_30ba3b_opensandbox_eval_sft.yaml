@@ -1,9 +1,8 @@
 # OSWorld v1 OpenSandbox inference-only benchmark with the 361-task, four-rollout
 # layout of the NeMo RL v1 comparison, but different rollout settings.
 #
-# This deliberately uses the legacy validation runner rather than
-# SingleController: SC has no validation loop yet. Training remains on
-# SingleController + TransferQueue; this config is only the external evaluator.
+# SingleController training supports non-colocated validation. This standalone
+# evaluator uses the legacy runner to colocate generation on one node.
 
 defaults: osworld_nano_omni_30ba3b_opensandbox_smoke.yaml
 
@@ -16,6 +15,7 @@ grpo:
   max_num_steps: 0
   val_period: 0
   val_at_start: true
+  resume_mode: never
   val_at_end: false
   max_val_samples: null
   async_grpo:
@@ -27,6 +27,9 @@ checkpointing:
 
 policy:
   train_global_batch_size: 2
+  # Neither standalone evaluator dispatches through TransferQueue.
+  train_max_physical_rows_per_dispatch: null
+  logprob_max_physical_rows_per_dispatch: null
   # Evaluation does not replay expert routes during a training forward pass.
   router_replay:
     enabled: false
@@ -125,6 +128,7 @@ env:
           max_tokens: 16384
           agent_kwargs:
             history_layout: osworld
+            train_invalid_terminal_call: false
           history_policy:
             name: fixed
             params:

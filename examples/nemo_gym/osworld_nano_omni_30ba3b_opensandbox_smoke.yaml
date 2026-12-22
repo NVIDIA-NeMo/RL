@@ -53,6 +53,8 @@ loss_fn:
 checkpointing:
   enabled: false
   checkpoint_dir: ${oc.env:OSWORLD_RESULTS_DIR,logs/osworld-v1-cc}/checkpoints
+  # Only the resumable training profile should stop for a save deadline.
+  checkpoint_must_save_by: null
   metric_name: null
 
 rollout_checkpointing:
@@ -133,7 +135,9 @@ policy:
           enable_thinking: true
           truncate_history_thinking: false
     vllm_kwargs:
-      limit_mm_per_prompt: {image: 9}
+      # Gym includes the current screenshot before compacting the next prompt.
+      limit_mm_per_prompt:
+        image: ${oc.decode:${oc.env:OSWORLD_HISTORY_HIGH_WATER,10}}
       mm_processor_cache_gb: 0
       max_num_batched_tokens: 4096
       mamba_ssm_cache_dtype: float32
@@ -167,6 +171,13 @@ env:
     skip_venv_if_present: true
     config_paths:
       - benchmarks/osworld/configs/osworld_nemo_rl_opensandbox.yaml
+    osworld_nano_omni_agent:
+      responses_api_agents:
+        osworld_agent:
+          agent_kwargs:
+            # The scored call must be in returned history even on parser exhaustion.
+            train_invalid_terminal_call: ${oc.decode:${oc.env:OSWORLD_TRAIN_INVALID_TERMINAL_CALL,true}}
+            unterminated_episode_policy: ${oc.env:OSWORLD_UNTERMINATED_EPISODE_POLICY,fail}
     policy_model:
       responses_api_models:
         vllm_model:

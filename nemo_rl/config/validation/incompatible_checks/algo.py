@@ -693,6 +693,19 @@ def check_grpo(config: GRPOMasterConfig) -> None:
     # resolve config
     grpo = config.grpo
 
+    # checkpoint source
+    if grpo.resume_mode == "never" and config.checkpointing.enabled:
+        raise ValueError(
+            "grpo.resume_mode='never' requires checkpointing.enabled=false to avoid "
+            "overwriting checkpoints. To train from scratch, use an empty directory."
+        )
+    if grpo.resume_mode == "never" and grpo.val_at_resume:
+        raise ValueError(
+            "grpo.val_at_resume=true conflicts with grpo.resume_mode='never'."
+        )
+    if grpo.val_at_resume and not grpo.val_at_start:
+        raise ValueError("grpo.val_at_resume=true requires grpo.val_at_start=true.")
+
     # pass at k
     if (
         grpo.stop_at_validation_metric == "pass_k"

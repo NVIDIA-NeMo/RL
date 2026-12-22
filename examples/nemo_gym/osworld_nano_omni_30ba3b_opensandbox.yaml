@@ -133,8 +133,6 @@ env:
             parse_retries: ${oc.decode:${oc.env:OSWORLD_PARSE_RETRIES,1}}
             validate_python_syntax: ${oc.decode:${oc.env:OSWORLD_VALIDATE_PYTHON_SYNTAX,false}}
             require_clean_finish: ${oc.decode:${oc.env:OSWORLD_REQUIRE_CLEAN_FINISH,false}}
-            train_invalid_terminal_call: ${oc.decode:${oc.env:OSWORLD_TRAIN_INVALID_TERMINAL_CALL,true}}
-            unterminated_episode_policy: ${oc.env:OSWORLD_UNTERMINATED_EPISODE_POLICY,fail}
             context_overflow_policy: ${oc.env:OSWORLD_CONTEXT_OVERFLOW_POLICY,stop}
 
 async_rl:
