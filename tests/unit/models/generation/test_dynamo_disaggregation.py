@@ -36,6 +36,7 @@ from nemo_rl.models.generation.dynamo import engine_adapter
 from nemo_rl.models.generation.dynamo.disaggregation import (
     dynamo_worker_role,
     resolve_dynamo_disaggregation,
+    validate_dynamo_pd_config,
 )
 from nemo_rl.models.generation.dynamo.vllm.adapter import DynamoVllmAdapter
 from nemo_rl.models.generation.vllm.vllm_generation import VllmGeneration
@@ -354,3 +355,55 @@ def test_refit_translates_a_worker_timeout_without_pausing_decode(monkeypatch):
     with pytest.raises(RefitAborted, match="deadline"):
         generation._pause_dynamo_pd(clear_cache=True, timeout_s=1)
     workers["decode"].pause_generation_async.remote.assert_not_called()
+
+
+@pytest.mark.parametrize("entrypoint_name", ["GRPO", "SINGLE_CONTROLLER"])
+@pytest.mark.parametrize(
+    "invalid_setting",
+    [None, "is_vlm", "router_replay", "async_grpo", "prefix_cuts", "no_recompute"],
+)
+def test_pd_entrypoint_validation(entrypoint_name, invalid_setting):
+    from nemo_rl.algorithms.grpo import AsyncGRPOConfig, GRPOConfig
+    from nemo_rl.algorithms.single_controller_utils.config import (
+        AsyncRLConfig,
+        MasterConfig,
+        RolloutRecoveryConfig,
+    )
+    from nemo_rl.config import EntryPoint
+
+    if invalid_setting == "async_grpo" and entrypoint_name != "GRPO":
+        pytest.skip("Legacy asynchronous GRPO restriction")
+    if (
+        invalid_setting in ("prefix_cuts", "no_recompute")
+        and entrypoint_name != "SINGLE_CONTROLLER"
+    ):
+        pytest.skip("SingleController recovery restrictions")
+    config = MasterConfig.model_construct(
+        policy={
+            "generation": _config(),
+            "is_vlm": invalid_setting == "is_vlm",
+            "router_replay": {"enabled": invalid_setting == "router_replay"},
+        },
+        grpo=GRPOConfig.model_construct(
+            async_grpo=AsyncGRPOConfig(enabled=invalid_setting == "async_grpo")
+        ),
+        async_rl=AsyncRLConfig.model_construct(
+            recompute_kv_cache_after_weight_updates=invalid_setting != "no_recompute"
+        ),
+        rollout_recovery=RolloutRecoveryConfig(
+            target_level="prefix" if invalid_setting == "prefix_cuts" else "sibling"
+        ),
+    )
+    entrypoint = EntryPoint[entrypoint_name]
+    if invalid_setting is None:
+        validate_dynamo_pd_config(config, entrypoint=entrypoint)
+    else:
+        error = {
+            "is_vlm": "text policy",
+            "router_replay": "router replay",
+            "async_grpo": "SingleController",
+            "prefix_cuts": "prefix cuts",
+            "no_recompute": "recompute_kv_cache",
+        }[invalid_setting]
+        with pytest.raises(ValueError, match=error):
+            validate_dynamo_pd_config(config, entrypoint=entrypoint)

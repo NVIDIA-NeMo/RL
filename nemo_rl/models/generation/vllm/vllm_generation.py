@@ -239,22 +239,6 @@ class VllmGeneration(GenerationInterface):
         """Reject pure-config vLLM settings the SC entrypoint cannot honor."""
         generation_config = cast(VllmConfig, master_config.policy["generation"])
         assert_reload_refit_config_supported(generation_config)
-        if resolve_dynamo_disaggregation(generation_config).enabled:
-            if (
-                master_config.policy["is_vlm"]
-                or master_config.policy["router_replay"]["enabled"]
-            ):
-                raise ValueError(
-                    "Dynamo P/D currently requires a text policy without router replay"
-                )
-            if master_config.rollout_recovery.generation_prefix_cuts_enabled:
-                raise ValueError(
-                    "Dynamo P/D does not yet support generation prefix cuts"
-                )
-            if not master_config.async_rl.recompute_kv_cache_after_weight_updates:
-                raise ValueError(
-                    "Dynamo P/D requires recompute_kv_cache_after_weight_updates=true"
-                )
         if dynamo_enabled(generation_config):
             if master_config.async_rl.generation_router.enabled:
                 raise ValueError(

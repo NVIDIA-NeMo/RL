@@ -14,9 +14,13 @@
 
 """Dynamo P/D topology over NeMo RL's native vLLM generation workers."""
 
+from __future__ import annotations
+
 import os
 from collections.abc import Mapping
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
+
+from pydantic import BaseModel
 
 from nemo_rl.models.generation.disagg_layout import plan_engines, resolve_disagg_layout
 from nemo_rl.models.generation.dynamo.config import dynamo_cfg, dynamo_enabled
@@ -25,6 +29,9 @@ from nemo_rl.models.generation.interfaces import (
     GenerationConfig,
     sampler_replay_enabled,
 )
+
+if TYPE_CHECKING:
+    from nemo_rl.config.interfaces import EntryPoint
 
 WorkerRole = Literal["aggregated", "prefill", "decode"]
 ENGINE_SLOT_ENV = "NRL_VLLM_ENGINE_SLOT"
@@ -90,3 +97,36 @@ def dynamo_worker_role(config: Mapping[str, Any]) -> WorkerRole:
     if rank < 0 or rank // width >= len(roles):
         raise ValueError("Dynamo worker rank is outside the generation fleet")
     return cast(WorkerRole, roles[rank // width])
+
+
+def validate_dynamo_pd_config(config: BaseModel, *, entrypoint: EntryPoint) -> None:
+    """Validate P/D through the shared entrypoint config pipeline."""
+    # Config validation imports backend checks while the generation package loads.
+    from nemo_rl.config.interfaces import EntryPoint
+    from nemo_rl.config.utils import (
+        get_generation_config,
+        get_policy_config,
+        is_async_grpo_enabled,
+    )
+
+    generation = get_generation_config(config)
+    if generation is None or not resolve_dynamo_disaggregation(generation).enabled:
+        return
+    if entrypoint not in (EntryPoint.GRPO, EntryPoint.SINGLE_CONTROLLER):
+        raise ValueError("Dynamo P/D supports GRPO and SingleController entrypoints")
+    policy = get_policy_config(config)
+    if policy is None or policy["is_vlm"] or policy["router_replay"]["enabled"]:
+        raise ValueError(
+            "Dynamo P/D currently requires a text policy without router replay"
+        )
+    if is_async_grpo_enabled(config, entrypoint=entrypoint):
+        raise ValueError(
+            "Dynamo P/D async training requires the SingleController entrypoint"
+        )
+    if entrypoint == EntryPoint.SINGLE_CONTROLLER:
+        if config.rollout_recovery.generation_prefix_cuts_enabled:
+            raise ValueError("Dynamo P/D does not yet support generation prefix cuts")
+        if not config.async_rl.recompute_kv_cache_after_weight_updates:
+            raise ValueError(
+                "Dynamo P/D requires recompute_kv_cache_after_weight_updates=true"
+            )

@@ -173,7 +173,7 @@ The inference GPU budget must divide into whole replicas: `(num_prefill_engines 
 Start with [`grpo-qwen3-1.7b-1n8g-megatron-dynamo-pd-single-controller.yaml`](../../examples/configs/recipes/llm/grpo-qwen3-1.7b-1n8g-megatron-dynamo-pd-single-controller.yaml), which allocates four GPUs to training and four to a TP2 prefill/decode pair:
 
 ```sh
-uv run examples/run_grpo_single_controller.py \
+uv run examples/run_single_controller.py \
   --config examples/configs/recipes/llm/grpo-qwen3-1.7b-1n8g-megatron-dynamo-pd-single-controller.yaml
 ```
 
@@ -184,3 +184,5 @@ For SingleController refit, prefill engines first stop accepting work and drain;
 This initial path supports text rollouts and text NeMo-Gym calls, one Dynamo frontend, equal TP width on both roles, PP=1, and no EP wider than TP. It rejects speculative decoding, sampler replay, router replay, multimodal policies, generation prefix cuts, and user-supplied `kv_transfer_config`. Keep `disaggregation.num_frontend_workers=1` and `disaggregation.frontend_tokenize=false`; Gym rendering still uses Dynamo's existing frontend render workers. Legacy asynchronous GRPO is not supported for P/D; use the SingleController for asynchronous training.
 
 The KV lease verification and Slurm failure-stop backport in [#5160](https://github.com/NVIDIA-NeMo/RL/pull/5160) is a separate change with its own version constraints and qualification. This feature PR does not apply that backport. GPU handoff and repeated-refit qualification of this initial implementation is pending; the recipe is an acceptance target, not a recorded successful run.
+
+The matching driver under `tests/test_suites/llm/` is registered in `disabled.txt` until real GPU handoff and repeated-refit qualification is complete.

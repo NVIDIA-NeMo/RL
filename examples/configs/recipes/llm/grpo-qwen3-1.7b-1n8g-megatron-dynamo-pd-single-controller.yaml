@@ -1,57 +1,29 @@
-# Four training GPUs and one TP2 prefill + one TP2 decode engine.
 defaults: ../../grpo_math_1B_megatron_single_controller.yaml
-
 grpo:
   num_prompts_per_step: 4
   num_generations_per_prompt: 2
   max_num_steps: 3
-  val_at_start: false
-  val_at_end: false
-
 policy:
   model_name: Qwen/Qwen3-1.7B
   tokenizer:
-    name: ${policy.model_name}
     chat_template_kwargs:
       enable_thinking: false
   train_global_batch_size: 8
   train_micro_batch_size: 1
   max_total_sequence_length: 1024
   generation:
-    backend: vllm
     dynamo: true
     max_new_tokens: 128
     disaggregation:
       enabled: true
-      num_prefill_engines: 1
-      num_decode_engines: 1
     colocated:
-      enabled: false
       resources:
         gpus_per_node: 4
-        num_nodes: 1
     vllm_cfg:
-      async_engine: true
       tensor_parallel_size: 2
-      pipeline_parallel_size: 1
-      expert_parallel_size: 1
       max_model_len: 1024
       enforce_eager: true
-      gpu_memory_utilization: 0.6
-
-async_rl:
-  recompute_kv_cache_after_weight_updates: true
-  generation_fleet_health:
-    enabled: false
-  generation_router:
-    enabled: false
-
 cluster:
-  num_nodes: 1
   gpus_per_node: 8
-
-checkpointing:
-  enabled: false
-
 logger:
   log_dir: logs/grpo-qwen3-1.7b-dynamo-pd
