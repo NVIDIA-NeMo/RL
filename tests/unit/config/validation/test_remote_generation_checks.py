@@ -84,6 +84,11 @@ def test_only_the_single_controller_reaches_a_remote_generator(
         _check(_config(), entrypoint)
 
 
+@pytest.mark.parametrize("transport", ["vllm_zmq_sparse", "vllm_s3_sparse"])
+def test_a_sparse_delta_refit_is_supported(transport: str) -> None:
+    _check(_config(generation={"refit_transport": transport}))
+
+
 @pytest.mark.parametrize("backend", ["megatron", "sglang"])
 def test_backends_whose_refit_needs_the_generator_here_are_refused(
     backend: str,
