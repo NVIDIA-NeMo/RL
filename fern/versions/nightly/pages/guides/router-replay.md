@@ -20,7 +20,7 @@ policy:
 When Router Replay is enabled with vLLM, NeMo RL configures rollout generation to return routed expert indices by setting `enable_return_routed_experts=True` in the vLLM kwargs. The generation payload is then carried through the normal rollout and policy data path as the `routed_experts` field.
 
 Keep `policy.generation.vllm_cfg.enable_prefix_caching=true` with Router Replay.
-vLLM stores the routed experts next to its prefix-cache blocks and returns them for cached prefix tokens too, so it refuses to return routed experts with prefix caching off. NeMo RL rejects that combination when the engine is created.
+vLLM stores the routed experts next to its prefix-cache blocks and returns them for cached prefix tokens too, so it refuses to return routed experts with prefix caching off. NeMo RL rejects that combination at or before engine creation.
 
 ### Megatron Inference generation
 
@@ -64,7 +64,7 @@ With the automodel backend, enabling Router Replay builds every Automodel MoE ga
 Reference-policy logprobs never replay rollout routes. Current requirements:
 
 - The model must use an Automodel MoE implementation; the HF / `force_hf` path has no replay hooks and fails at worker setup. A gate class that builds a replay hook but never consults it fails with a `RuntimeError` at the first replayed forward instead of silently routing live.
-- Sequence packing, `automodel_cfg.context_parallel_size > 1`, and `automodel_cfg.sequence_parallel` are not supported yet and fail at setup, as does `token_capture.defer_routed_experts_to_policy`.
+- Sequence packing and `automodel_cfg.sequence_parallel` are not supported yet and fail at setup, as does `token_capture.defer_routed_experts_to_policy`.
 - vLLM may emit one route slot per MoE layer or one per decoder layer (hybrid models such as NemotronH); both layouts are mapped to the gates automatically.
 - Batch padding is never replayed. Rows other than all-`-1` missing routes that are partially negative, out of range, or repeat an expert are rejected as corrupt.
 
@@ -81,14 +81,15 @@ Router Replay validation covers two end-to-end questions:
 ### Validation and Trace Debugging
 
 Router Replay on the Megatron policy can emit JSONL traces for a small number of training steps. This is intended for correctness debugging, not long training runs.
-The variables below apply to the Megatron policy only; the automodel policy always excludes MTP routers, always validates routes, and emits no traces.
+The automodel policy always excludes MTP routers and validates routes. With `NRL_R3_TRACE=1`, each rank records `replayed_token_layers` in `NRL_R3_TRACE_DIR` for each training dispatch, excluding padding and missing routes.
+Set `NRL_R3_TRACE_STEPS=0` for coverage only, without sampled tensor traces. Forward verification is Megatron-only.
 
 | Environment variable | Default | Meaning |
 | --- | --- | --- |
 | `NRL_ROUTER_REPLAY_EXCLUDE_MTP` | `1` | Skip routers under MCore MTP layers. Set to `0` to include MTP routers in replay. |
 | `NRL_ROUTER_REPLAY_VALIDATE` | `0` | Validate replay tensors before Megatron installs them, rejecting partially missing routes, duplicate top-k expert IDs, and out-of-range expert IDs. |
 | `NRL_R3_TRACE` | `0` | Master switch for R3 JSONL trace emission. |
-| `NRL_R3_TRACE_STEPS` | `1` | Number of training steps to trace. |
+| `NRL_R3_TRACE_STEPS` | `1` | Number of steps to sample for detailed traces. |
 | `NRL_R3_TRACE_SAMPLES` | `2` | Number of samples with full tensor previews. |
 | `NRL_R3_TRACE_DIR` | `logs/r3_trace` | Trace output directory. |
 | `NRL_R3_TRACE_MICROBATCHES` | `2` | Number of microbatches to trace per stage. |
